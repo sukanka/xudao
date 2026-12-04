@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -73,11 +74,33 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
 
     let mut terminate =
         signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => {
-            result.context("failed to wait for shutdown signal")?;
+    let mut hangup = signal(SignalKind::hangup()).context("failed to install SIGHUP handler")?;
+    loop {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                result.context("failed to wait for shutdown signal")?;
+                break;
+            }
+            _ = terminate.recv() => break,
+            _ = hangup.recv() => {
+                match load_from_path(&path) {
+                    Ok(_) => {
+                        tracing::info!("configuration is valid; restarting for reload");
+                        drop(api);
+                        server.shutdown();
+                        let executable = std::env::current_exe()
+                            .context("failed to resolve current executable")?;
+                        let args: Vec<_> = std::env::args_os().skip(1).collect();
+                        let error = std::process::Command::new(executable).args(args).exec();
+                        return Err(anyhow::Error::from(error)
+                            .context("failed to exec for reload"));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "configuration reload failed; keeping current config");
+                    }
+                }
+            }
         }
-        _ = terminate.recv() => {}
     }
     tracing::info!("shutting down");
     drop(api);

@@ -33,7 +33,7 @@ still under development.
 - Group health checks, rule providers, and subscriptions.
 - VMess, Hysteria2, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
-- Hot reload and API WebSocket streams.
+- Zero-downtime reload and API WebSocket streams.
 - Full Clash dashboard parity and connection tracking.
 
 ## Build
@@ -131,6 +131,19 @@ curl -X PUT -H 'Content-Type: application/json' \
 When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
 listeners require a secret. Connections, traffic, and logs streaming endpoints
 are not implemented yet.
+
+## Reload
+
+Send SIGHUP to validate and reload the configuration:
+
+```sh
+kill -HUP "$(pidof xudao)"
+```
+
+The daemon validates the new file first. If it is invalid, the current process
+keeps running and logs the error. A valid reload cleans up listeners and datapath
+state, then re-execs the binary; existing connections are dropped. This is a
+restart-based reload, not zero-downtime.
 
 ## Documentation
 

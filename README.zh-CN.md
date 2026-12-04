@@ -29,7 +29,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 代理组健康检查、rule providers、订阅。
 - VMess、Hysteria2、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
-- 热重载和 API WebSocket 流。
+- 零停机热重载和 API WebSocket 流。
 - 完整的 Clash 面板兼容和连接跟踪。
 
 ## 构建
@@ -120,6 +120,17 @@ curl -X PUT -H 'Content-Type: application/json' \
 
 设置 `secret` 后需要带 `Authorization: Bearer <secret>`。监听非回环地址时必须设置
 secret。连接列表、流量和日志 WebSocket 端点尚未实现。
+
+## 重载
+
+发送 SIGHUP 校验并重载配置：
+
+```sh
+kill -HUP "$(pidof xudao)"
+```
+
+守护进程会先校验新配置；无效时保持当前进程并记录错误。有效时会清理监听器和数据面
+状态，然后重新 exec 自身；现有连接会断开。这是重启式重载，不是零停机热重载。
 
 ## 文档
 
