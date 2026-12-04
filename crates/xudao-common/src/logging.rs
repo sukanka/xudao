@@ -1,3 +1,5 @@
+use std::io::IsTerminal;
+
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Debug, thiserror::Error)]
@@ -12,7 +14,11 @@ pub fn init_logging(default_filter: &str) -> Result<(), LoggingError> {
     };
 
     tracing_subscriber::registry()
-        .with(fmt::layer().with_target(false))
+        .with(
+            fmt::layer()
+                .with_target(false)
+                .with_ansi(std::io::stdout().is_terminal()),
+        )
         .with(filter)
         .try_init()
         .map_err(|error| LoggingError(format!("failed to install tracing subscriber: {error}")))
