@@ -73,8 +73,11 @@ sudo target/debug/xudao run --config examples/tproxy.toml
 守护进程自己的出站 socket 会设置 `0x1` mark，避免被再次捕获。
 
 启用 `[dns]` 后，本机 53 端口的 DNS 会被重定向到 xudao DNS 服务。DNS 应答会写入
-带 TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则。目前只支持普通
+TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则。目前只支持普通
 UDP 上游；DoH/DoT 和 fake-IP 尚未实现。
+
+透明模式默认丢弃 QUIC（UDP/443），避免浏览器绕过 TCP 代理；设置
+`block_quic = false` 可让 QUIC 直连。
 
 ## 配置
 

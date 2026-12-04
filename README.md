@@ -84,6 +84,9 @@ service. Answers are recorded in a TTL-bounded real-IP-to-domain map so domain
 rules still work for transparent TCP. Plain UDP upstreams are supported; DoH/
 DoT and fake-IP are pending.
 
+QUIC (UDP/443) is dropped by default in transparent mode to prevent browsers
+from bypassing the TCP proxy. Set `block_quic = false` to let QUIC go direct.
+
 ## Configuration
 
 - `examples/minimal.toml` uses the native TOML format.

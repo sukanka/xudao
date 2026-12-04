@@ -19,14 +19,18 @@ impl Drop for Guard {
     }
 }
 
-pub(crate) fn apply(port: u16, dns_port: Option<u16>) -> Result<Guard, DataPathError> {
+pub(crate) fn apply(
+    port: u16,
+    dns_port: Option<u16>,
+    block_quic: bool,
+) -> Result<Guard, DataPathError> {
     if port == 0 {
         return Err(DataPathError::ZeroPort);
     }
 
     cleanup_quiet();
     let guard = Guard;
-    run_nft(&script(port, dns_port))?;
+    run_nft(&script(port, dns_port, block_quic))?;
 
     run_ip(&[
         "rule",
@@ -74,12 +78,22 @@ pub(crate) fn apply(port: u16, dns_port: Option<u16>) -> Result<Guard, DataPathE
     Ok(guard)
 }
 
-fn script(port: u16, dns_port: Option<u16>) -> String {
+fn script(port: u16, dns_port: Option<u16>, block_quic: bool) -> String {
     let dns_rules = match dns_port {
         Some(dns_port) => format!(
             "        meta nfproto ipv4 meta l4proto udp th dport 53 redirect to :{dns_port}\n        meta nfproto ipv4 meta l4proto tcp th dport 53 redirect to :{dns_port}\n"
         ),
         None => "        meta l4proto tcp th dport 53 return\n".to_string(),
+    };
+    let (quic_prerouting, quic_output) = if block_quic {
+        (
+            "        meta l4proto udp udp dport 443 drop\n",
+            format!(
+                "\n    chain output_filter {{\n        type filter hook output priority mangle; policy accept;\n        meta mark {MARK} return\n        ip daddr {{ {BYPASS_V4} }} return\n        ip6 daddr {{ {BYPASS_V6} }} return\n        meta l4proto udp udp dport 443 drop\n    }}\n"
+            ),
+        )
+    } else {
+        ("", String::new())
     };
 
     format!(
@@ -89,7 +103,7 @@ fn script(port: u16, dns_port: Option<u16>) -> String {
         meta mark {MARK} return
         ip daddr {{ {BYPASS_V4} }} return
         ip6 daddr {{ {BYPASS_V6} }} return
-        meta l4proto tcp meta mark set {MARK} tproxy to :{port} accept
+{quic_prerouting}        meta l4proto tcp meta mark set {MARK} tproxy to :{port} accept
     }}
 
     chain output_nat {{
@@ -100,7 +114,7 @@ fn script(port: u16, dns_port: Option<u16>) -> String {
         ip6 daddr {{ {BYPASS_V6} }} return
         meta l4proto tcp redirect to :{port}
     }}
-}}
+{quic_output}}}
 "#
     )
 }
@@ -200,17 +214,19 @@ mod tests {
 
     #[test]
     fn script_contains_expected_rules() {
-        let script = script(7891, Some(1053));
+        let script = script(7891, Some(1053), true);
         assert!(script.contains("tproxy to :7891"));
         assert!(script.contains("redirect to :7891"));
         assert!(script.contains("redirect to :1053"));
         assert!(script.contains("meta mark 0x1 return"));
+        assert!(script.contains("udp dport 443 drop"));
     }
 
     #[test]
     fn script_bypasses_tcp_dns_without_dns_service() {
-        let script = script(7891, None);
+        let script = script(7891, None, false);
         assert!(script.contains("tcp th dport 53 return"));
         assert!(!script.contains("redirect to :1053"));
+        assert!(!script.contains("udp dport 443 drop"));
     }
 }

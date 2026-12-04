@@ -162,12 +162,17 @@ impl Engine {
                 continue;
             }
             let handler: Arc<dyn TrafficHandler> = self.clone();
-            let server = xudao_datapath::tproxy::start(inbound.listen, dns_port, handler)
-                .await
-                .map_err(|source| CoreError::DataPath {
-                    name: inbound.name.clone(),
-                    source,
-                })?;
+            let server = xudao_datapath::tproxy::start(
+                inbound.listen,
+                dns_port,
+                inbound.block_quic,
+                handler,
+            )
+            .await
+            .map_err(|source| CoreError::DataPath {
+                name: inbound.name.clone(),
+                source,
+            })?;
             addresses.push((inbound.name.clone(), server.local_addr()));
             tproxy.push(server);
         }

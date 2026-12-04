@@ -131,6 +131,10 @@ service, which forwards over UDP and records a TTL-bounded IP-to-domain map.
 General UDP capture and fake-IP are pending; `mode = "redir-host"` is the
 effective behavior.
 
+`block_quic` defaults to true for transparent inbounds and drops UDP/443 so
+browsers fall back to TCP instead of bypassing the proxy. Set it to false if
+QUIC should go direct.
+
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
 `load-balance`. The initial implementation resolves a group to its first member
 and allows changing `select` groups through the control API; health checks are

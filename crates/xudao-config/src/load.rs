@@ -127,6 +127,12 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
                 inbound.name
             )));
         }
+        if inbound.transparent && !inbound.block_quic {
+            warnings.push(format!(
+                "transparent inbound `{}` does not block QUIC; UDP/443 will bypass the proxy",
+                inbound.name
+            ));
+        }
         if !listens.insert(inbound.listen) {
             return Err(ConfigError::Invalid(format!(
                 "duplicate inbound listen address {}",

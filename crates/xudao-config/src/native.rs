@@ -56,6 +56,8 @@ struct NativeInbound {
     protocols: Option<Vec<String>>,
     #[serde(default)]
     transparent: bool,
+    #[serde(default)]
+    block_quic: Option<bool>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -210,6 +212,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
             listen: parse_socket_addr(&inbound.listen, &format!("inbounds.{name}.listen"))?,
             protocols: parse_protocols(inbound.protocols.as_deref(), &name)?,
             transparent: inbound.transparent,
+            block_quic: inbound.block_quic.unwrap_or(inbound.transparent),
         });
     }
 
@@ -636,6 +639,23 @@ target = "DIRECT"
 "#;
         let result = parse(config).expect("config should parse");
         assert!(result.config.inbounds[0].transparent);
+        assert!(result.config.inbounds[0].block_quic);
+    }
+
+    #[test]
+    fn can_disable_quic_blocking() {
+        let config = r#"
+version = 1
+[inbounds.tproxy]
+listen = "0.0.0.0:7891"
+transparent = true
+block_quic = false
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(!result.config.inbounds[0].block_quic);
     }
 
     #[test]

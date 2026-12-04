@@ -106,6 +106,7 @@ pub struct Inbound {
     pub listen: SocketAddr,
     pub protocols: InboundProtocols,
     pub transparent: bool,
+    pub block_quic: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -304,6 +304,7 @@ fn make_inbound(
         listen: SocketAddr::new(ip, port),
         protocols,
         transparent: false,
+        block_quic: false,
     })
 }
 

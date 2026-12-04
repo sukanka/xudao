@@ -8,6 +8,7 @@ log_level = "info"
 [inbounds.tproxy]
 listen = "0.0.0.0:7891"
 transparent = true
+block_quic = true
 
 [outbounds.proxy]
 type = "shadowsocks"

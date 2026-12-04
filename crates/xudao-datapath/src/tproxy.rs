@@ -31,13 +31,14 @@ impl Drop for TproxyServer {
 pub async fn start(
     listen: SocketAddr,
     dns_port: Option<u16>,
+    block_quic: bool,
     handler: Arc<dyn TrafficHandler>,
 ) -> Result<TproxyServer, DataPathError> {
     if listen.port() == 0 {
         return Err(DataPathError::ZeroPort);
     }
 
-    let guard = nft::apply(listen.port(), dns_port)?;
+    let guard = nft::apply(listen.port(), dns_port, block_quic)?;
     let listener = create_listener(listen)?;
     let local_addr = listener.local_addr()?;
     let proxy_port = listen.port();

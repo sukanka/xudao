@@ -48,6 +48,7 @@ fn test_config() -> Config {
         listen: "127.0.0.1:0".parse().expect("listen address"),
         protocols: InboundProtocols::MIXED,
         transparent: false,
+        block_quic: false,
     });
     config.groups.insert(
         "auto".to_string(),
