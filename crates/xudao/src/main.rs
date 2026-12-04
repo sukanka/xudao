@@ -50,6 +50,7 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
         tracing::warn!("{warning}");
     }
 
+    let api_config = loaded.config.api.clone();
     let engine = Arc::new(Engine::new(loaded.config).context("failed to build engine")?);
     let server = Arc::clone(&engine)
         .start()
@@ -59,6 +60,15 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
     for (name, address) in server.addresses() {
         tracing::info!(inbound = %name, %address, "listening");
     }
+    let api = if let Some(config) = api_config {
+        let api = xudao_api::start(Arc::clone(&engine), config)
+            .await
+            .context("failed to start API server")?;
+        tracing::info!(address = %api.address(), "API listening");
+        Some(api)
+    } else {
+        None
+    };
     tracing::info!("xudao is running; press Ctrl-C to stop");
 
     let mut terminate =
@@ -70,6 +80,7 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
         _ = terminate.recv() => {}
     }
     tracing::info!("shutting down");
+    drop(api);
     server.shutdown();
     Ok(())
 }

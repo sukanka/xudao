@@ -132,8 +132,9 @@ General UDP capture and fake-IP are pending; `mode = "redir-host"` is the
 effective behavior.
 
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
-`load-balance`. The initial implementation resolves a group to its first member;
-health checks and runtime selection are pending.
+`load-balance`. The initial implementation resolves a group to its first member
+and allows changing `select` groups through the control API; health checks are
+pending.
 
 Rules:
 

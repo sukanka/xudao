@@ -27,6 +27,14 @@ impl Mode {
             None
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Global => "global",
+            Self::Direct => "direct",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -208,6 +216,24 @@ impl GroupKind {
             Some(Self::LoadBalance)
         } else {
             None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::UrlTest => "url-test",
+            Self::Fallback => "fallback",
+            Self::LoadBalance => "load-balance",
+        }
+    }
+
+    pub fn clash_type(self) -> &'static str {
+        match self {
+            Self::Select => "Selector",
+            Self::UrlTest => "URLTest",
+            Self::Fallback => "Fallback",
+            Self::LoadBalance => "LoadBalance",
         }
     }
 }

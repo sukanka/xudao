@@ -1,13 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use xudao_config::{
-    Config, DIRECT, InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup, REJECT,
+    Config, DIRECT, GroupKind, InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup,
+    REJECT,
 };
 use xudao_dns::{DnsService, DomainMap, Options as DnsOptions, parse_upstreams};
 use xudao_proxy::{Outbound as ProxyOutbound, ProxyError, Target, TrafficHandler};
@@ -42,6 +43,7 @@ pub struct Engine {
     rules: RuleEngine,
     outbounds: BTreeMap<String, ProxyOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
+    group_selection: RwLock<HashMap<String, String>>,
     outbound_mark: Option<u32>,
     domain_map: Arc<DomainMap>,
 }
@@ -92,6 +94,7 @@ impl Engine {
             rules,
             outbounds,
             groups,
+            group_selection: RwLock::new(HashMap::new()),
             outbound_mark,
             domain_map: Arc::new(DomainMap::new()),
         })
@@ -261,8 +264,56 @@ impl Engine {
         if let Some(outbound) = self.find_outbound(name) {
             return Some(outbound);
         }
-        let (_, group) = self.find_group(name)?;
-        self.resolve_route(group.members.first()?, depth + 1)
+        let (canonical, group) = self.find_group(name)?;
+        let member = if group.kind == GroupKind::Select {
+            self.group_selection
+                .read()
+                .ok()
+                .and_then(|selected| selected.get(canonical).cloned())
+                .or_else(|| group.members.first().cloned())?
+        } else {
+            group.members.first()?.clone()
+        };
+        self.resolve_route(&member, depth + 1)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn group_now(&self, name: &str) -> Option<String> {
+        let (canonical, group) = self.find_group(name)?;
+        if group.kind == GroupKind::Select {
+            self.group_selection
+                .read()
+                .ok()
+                .and_then(|selected| selected.get(canonical).cloned())
+                .or_else(|| group.members.first().cloned())
+        } else {
+            group.members.first().cloned()
+        }
+    }
+
+    pub fn select_group(&self, name: &str, member: &str) -> Result<(), String> {
+        let (canonical, group) = self
+            .find_group(name)
+            .ok_or_else(|| format!("unknown proxy group `{name}`"))?;
+        if group.kind != GroupKind::Select {
+            return Err(format!("proxy group `{name}` is not a selector"));
+        }
+        if !group
+            .members
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(member))
+        {
+            return Err(format!("proxy group `{name}` has no member `{member}`"));
+        }
+        let mut selected = self
+            .group_selection
+            .write()
+            .map_err(|_| "proxy group state is poisoned".to_string())?;
+        selected.insert(canonical.to_string(), member.to_string());
+        Ok(())
     }
 }
 

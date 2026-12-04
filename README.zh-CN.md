@@ -13,7 +13,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
 - Linux TPROXY 透明 TCP 入站（需要 root、nftables 和 iproute2）。
 - DNS UDP/TCP 转发，并把真实 IP 关联回域名，供透明规则使用。
-- 基础代理组：select、url-test、fallback、load-balance（当前选第一个成员）。
+- 基础代理组：select、url-test、fallback、load-balance；select 组可通过 API 切换。
+- Clash 兼容的只读 API 端点，以及 select 组切换。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS）、VLESS（TCP/TLS）。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、
@@ -27,7 +28,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 代理组健康检查、订阅、GEO 数据。
 - VMess、Hysteria2、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
-- 热重载和 Clash 兼容控制 API。
+- 热重载和 API WebSocket 流。
+- 完整的 Clash 面板兼容和连接跟踪。
 
 ## 构建
 
@@ -79,6 +81,27 @@ UDP 上游；DoH/DoT 和 fake-IP 尚未实现。
 - `examples/minimal.toml` 使用原生 TOML。
 - `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
 - 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
+
+## 控制 API
+
+在配置里启用 `[api]`：
+
+```toml
+[api]
+listen = "127.0.0.1:9090"
+# secret = "change-me"
+```
+
+```sh
+curl http://127.0.0.1:9090/version
+curl http://127.0.0.1:9090/proxies
+curl http://127.0.0.1:9090/rules
+curl -X PUT -H 'Content-Type: application/json' \
+  -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
+```
+
+设置 `secret` 后需要带 `Authorization: Bearer <secret>`。监听非回环地址时必须设置
+secret。连接列表、流量和日志 WebSocket 端点尚未实现。
 
 ## 文档
 

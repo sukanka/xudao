@@ -9,6 +9,23 @@ use xudao_config::{Config, GroupKind, Inbound, InboundProtocols, ProxyGroup};
 use xudao_core::Engine;
 use xudao_rules::Rule;
 
+#[test]
+fn selects_proxy_group_member() {
+    let mut config = test_config();
+    config
+        .groups
+        .get_mut("auto")
+        .expect("group")
+        .members
+        .push("REJECT".to_string());
+    let engine = Engine::new(config).expect("engine");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("DIRECT"));
+    engine
+        .select_group("auto", "REJECT")
+        .expect("select group member");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("REJECT"));
+}
+
 #[tokio::test]
 async fn socks5_and_http_connect_reach_direct_target() {
     timeout(Duration::from_secs(10), async {

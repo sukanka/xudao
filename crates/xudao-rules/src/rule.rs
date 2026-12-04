@@ -66,6 +66,43 @@ impl Rule {
         }
     }
 
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Domain { .. } => "Domain",
+            Self::DomainSuffix { .. } => "DomainSuffix",
+            Self::DomainKeyword { .. } => "DomainKeyword",
+            Self::IpCidr { .. } => "IPCIDR",
+            Self::DstPort { .. } => "DstPort",
+            Self::Network { .. } => "Network",
+            Self::Match { .. } => "Match",
+        }
+    }
+
+    pub fn payload(&self) -> String {
+        match self {
+            Self::Domain { value, .. }
+            | Self::DomainSuffix { value, .. }
+            | Self::DomainKeyword { value, .. } => value.clone(),
+            Self::IpCidr { value, .. } => value.to_string(),
+            Self::DstPort { value, .. } => value.to_string(),
+            Self::Network { value, .. } => match value {
+                Network::Tcp => "tcp".to_string(),
+                Network::Udp => "udp".to_string(),
+            },
+            Self::Match { .. } => String::new(),
+        }
+    }
+
+    pub fn no_resolve(&self) -> bool {
+        matches!(
+            self,
+            Self::IpCidr {
+                no_resolve: true,
+                ..
+            }
+        )
+    }
+
     pub fn parse_mihomo(input: &str) -> Result<Self, RuleParseError> {
         let input = input.trim();
         if input.is_empty() {

@@ -194,6 +194,13 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
             ));
         }
     }
+    if let Some(api) = &config.api {
+        if !api.listen.ip().is_loopback() && api.secret.is_none() {
+            return Err(ConfigError::Invalid(
+                "API must require a secret when listening off-loopback".to_string(),
+            ));
+        }
+    }
     if config.mode == Mode::Global
         && !config
             .outbounds

@@ -16,7 +16,8 @@ still under development.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
 - Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
 - DNS forwarding over UDP/TCP with real-IP-to-domain association for transparent rules.
-- Basic proxy groups: select, url-test, fallback, and load-balance (first member).
+- Basic proxy groups: select, url-test, fallback, and load-balance, with selector switching through the API.
+- Clash-compatible read-only API endpoints plus selector switching.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), and VLESS (TCP/TLS).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `DST-PORT`,
@@ -31,7 +32,8 @@ still under development.
 - Group health checks, subscriptions, and GEO data.
 - VMess, Hysteria2, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
-- Hot reload and the Clash-compatible control API.
+- Hot reload and API WebSocket streams.
+- Full Clash dashboard parity and connection tracking.
 
 ## Build
 
@@ -87,6 +89,28 @@ DoT and fake-IP are pending.
 - `examples/minimal.toml` uses the native TOML format.
 - `examples/minimal.yaml` uses the mihomo-compatible YAML frontend.
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
+
+## Control API
+
+Enable the API with an `[api]` block:
+
+```toml
+[api]
+listen = "127.0.0.1:9090"
+# secret = "change-me"
+```
+
+```sh
+curl http://127.0.0.1:9090/version
+curl http://127.0.0.1:9090/proxies
+curl http://127.0.0.1:9090/rules
+curl -X PUT -H 'Content-Type: application/json' \
+  -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
+```
+
+When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
+listeners require a secret. Connections, traffic, and logs streaming endpoints
+are not implemented yet.
 
 ## Documentation
 
