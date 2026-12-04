@@ -119,13 +119,17 @@ target = "direct"
 
 [dns]
 enable = true
-listen = "0.0.0.0:1053"
-mode = "fake-ip"
+listen = "127.0.0.1:1053"
+mode = "redir-host"
+nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
 ```
 
 `inbounds.tproxy` is Linux-only. It requires root (or the required
-capabilities), `nft`, and `iproute2`. The initial implementation captures TCP
-only; UDP and DNS capture are pending.
+capabilities), `nft`, and `iproute2`. The initial implementation captures TCP;
+when `dns.enable` is set, IPv4 DNS on port 53 is redirected to the xudao DNS
+service, which forwards over UDP and records a TTL-bounded IP-to-domain map.
+General UDP capture and fake-IP are pending; `mode = "redir-host"` is the
+effective behavior.
 
 Rules:
 

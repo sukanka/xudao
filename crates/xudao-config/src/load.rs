@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
-use crate::model::{Config, DIRECT, Mode, REJECT};
+use crate::model::{Config, DIRECT, DnsMode, Mode, REJECT};
 use crate::native;
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -172,9 +172,24 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
         warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
     }
     if config.dns.enable {
-        warnings.push(
-            "DNS server is not implemented yet; DNS settings are parsed but not served".to_string(),
-        );
+        if config.dns.mode == DnsMode::FakeIp {
+            warnings.push(
+                "fake-IP mode is not implemented; real DNS answers are used for domain association"
+                    .to_string(),
+            );
+        }
+        if config.dns.listen.is_none() {
+            warnings.push(
+                "dns.listen is not set; using 127.0.0.1:1053 for the DNS service".to_string(),
+            );
+        }
+    }
+    if let Some(listen) = config.dns.listen {
+        if listen.port() == 0 {
+            return Err(ConfigError::Invalid(
+                "dns.listen must use a fixed non-zero port".to_string(),
+            ));
+        }
     }
     if config.mode == Mode::Global
         && !config

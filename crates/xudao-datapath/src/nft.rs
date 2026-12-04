@@ -19,14 +19,14 @@ impl Drop for Guard {
     }
 }
 
-pub(crate) fn apply(port: u16) -> Result<Guard, DataPathError> {
+pub(crate) fn apply(port: u16, dns_port: Option<u16>) -> Result<Guard, DataPathError> {
     if port == 0 {
         return Err(DataPathError::ZeroPort);
     }
 
     cleanup_quiet();
     let guard = Guard;
-    run_nft(&script(port))?;
+    run_nft(&script(port, dns_port))?;
 
     run_ip(&[
         "rule",
@@ -74,7 +74,14 @@ pub(crate) fn apply(port: u16) -> Result<Guard, DataPathError> {
     Ok(guard)
 }
 
-fn script(port: u16) -> String {
+fn script(port: u16, dns_port: Option<u16>) -> String {
+    let dns_rules = match dns_port {
+        Some(dns_port) => format!(
+            "        meta nfproto ipv4 meta l4proto udp th dport 53 redirect to :{dns_port}\n        meta nfproto ipv4 meta l4proto tcp th dport 53 redirect to :{dns_port}\n"
+        ),
+        None => "        meta l4proto tcp th dport 53 return\n".to_string(),
+    };
+
     format!(
         r#"table inet {TABLE_NAME} {{
     chain prerouting {{
@@ -87,11 +94,10 @@ fn script(port: u16) -> String {
 
     chain output_nat {{
         type nat hook output priority -100; policy accept;
-        meta nfproto ipv6 return
+        meta mark {MARK} return
+{dns_rules}        meta nfproto ipv6 return
         ip daddr {{ {BYPASS_V4} }} return
         ip6 daddr {{ {BYPASS_V6} }} return
-        meta mark {MARK} return
-        meta l4proto tcp th dport 53 return
         meta l4proto tcp redirect to :{port}
     }}
 }}
@@ -194,9 +200,17 @@ mod tests {
 
     #[test]
     fn script_contains_expected_rules() {
-        let script = script(7891);
+        let script = script(7891, Some(1053));
         assert!(script.contains("tproxy to :7891"));
         assert!(script.contains("redirect to :7891"));
+        assert!(script.contains("redirect to :1053"));
         assert!(script.contains("meta mark 0x1 return"));
+    }
+
+    #[test]
+    fn script_bypasses_tcp_dns_without_dns_service() {
+        let script = script(7891, None);
+        assert!(script.contains("tcp th dport 53 return"));
+        assert!(!script.contains("redirect to :1053"));
     }
 }

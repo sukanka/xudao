@@ -12,6 +12,7 @@ tokio.workspace = true
 tracing.workspace = true
 xudao-config = { path = "../xudao-config" }
 xudao-datapath = { path = "../xudao-datapath" }
+xudao-dns = { path = "../xudao-dns" }
 xudao-proxy = { path = "../xudao-proxy" }
 xudao-rules = { path = "../xudao-rules" }
 

@@ -12,6 +12,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端。
 - 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
 - Linux TPROXY 透明 TCP 入站（需要 root、nftables 和 iproute2）。
+- DNS UDP/TCP 转发，并把真实 IP 关联回域名，供透明规则使用。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS）、VLESS（TCP/TLS）。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、
@@ -20,8 +21,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 ## 尚未实现
 
-- TUN、eBPF 数据面。
-- TPROXY 的 UDP 捕获；DNS 服务、fake-IP、流量嗅探。
+- TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。
+- fake-IP、DNS 嗅探、DoH/DoT 上游。
 - 代理组、订阅、GEO 数据。
 - VMess、Hysteria2、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
@@ -67,6 +68,10 @@ sudo target/debug/xudao run --config examples/tproxy.toml
 示例里是占位的 Shadowsocks 配置，请先修改。守护进程会创建 `table inet xudao`
 和策略路由表 `2023`，并在收到 SIGINT/SIGTERM 时删除。回环和私有地址会绕过代理，
 守护进程自己的出站 socket 会设置 `0x1` mark，避免被再次捕获。
+
+启用 `[dns]` 后，本机 53 端口的 DNS 会被重定向到 xudao DNS 服务。DNS 应答会写入
+带 TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则。目前只支持普通
+UDP 上游；DoH/DoT 和 fake-IP 尚未实现。
 
 ## 配置
 

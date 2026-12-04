@@ -7,6 +7,7 @@ use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use xudao_config::{Config, DIRECT, InboundProtocols, Mode, Outbound as ConfigOutbound, REJECT};
+use xudao_dns::{DnsService, DomainMap, Options as DnsOptions, parse_upstreams};
 use xudao_proxy::{Outbound as ProxyOutbound, ProxyError, Target, TrafficHandler};
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
@@ -27,6 +28,11 @@ pub enum CoreError {
         #[source]
         source: xudao_datapath::DataPathError,
     },
+    #[error("failed to start DNS service: {source}")]
+    Dns {
+        #[source]
+        source: xudao_dns::DnsError,
+    },
 }
 
 pub struct Engine {
@@ -34,12 +40,14 @@ pub struct Engine {
     rules: RuleEngine,
     outbounds: BTreeMap<String, ProxyOutbound>,
     outbound_mark: Option<u32>,
+    domain_map: Arc<DomainMap>,
 }
 
 pub struct RunningServer {
     addresses: Vec<(String, SocketAddr)>,
     handles: Vec<JoinHandle<()>>,
     _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
+    _dns: Option<DnsService>,
 }
 
 impl RunningServer {
@@ -80,6 +88,7 @@ impl Engine {
             rules,
             outbounds,
             outbound_mark,
+            domain_map: Arc::new(DomainMap::new()),
         })
     }
 
@@ -87,6 +96,32 @@ impl Engine {
         if self.config.inbounds.is_empty() {
             return Err(CoreError::NoInbounds);
         }
+
+        let dns = if self.config.dns.enable {
+            let listen = self
+                .config
+                .dns
+                .listen
+                .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 1053)));
+            let upstreams = parse_upstreams(&self.config.dns.nameservers)
+                .map_err(|source| CoreError::Dns { source })?;
+            let options = DnsOptions {
+                listen,
+                upstreams,
+                mark: self.outbound_mark,
+            };
+            Some(
+                xudao_dns::start(options, Arc::clone(&self.domain_map))
+                    .await
+                    .map_err(|source| CoreError::Dns { source })?,
+            )
+        } else {
+            None
+        };
+        let dns_port = dns
+            .as_ref()
+            .map(DnsService::listen_addr)
+            .map(|addr| addr.port());
 
         let mut bound = Vec::with_capacity(self.config.inbounds.len());
         for inbound in &self.config.inbounds {
@@ -110,13 +145,16 @@ impl Engine {
         }
 
         let mut addresses = Vec::with_capacity(self.config.inbounds.len());
+        if let Some(service) = &dns {
+            addresses.push(("dns".to_string(), service.listen_addr()));
+        }
         let mut tproxy = Vec::new();
         for inbound in &self.config.inbounds {
             if !inbound.transparent {
                 continue;
             }
             let handler: Arc<dyn TrafficHandler> = self.clone();
-            let server = xudao_datapath::tproxy::start(inbound.listen, handler)
+            let server = xudao_datapath::tproxy::start(inbound.listen, dns_port, handler)
                 .await
                 .map_err(|source| CoreError::DataPath {
                     name: inbound.name.clone(),
@@ -144,10 +182,15 @@ impl Engine {
             addresses,
             handles,
             _tproxy: tproxy,
+            _dns: dns,
         })
     }
 
-    fn select<'a>(&'a self, target: &Target) -> Result<(&'a str, &'a ProxyOutbound), ProxyError> {
+    fn select<'a>(
+        &'a self,
+        target: &Target,
+        domain: Option<&str>,
+    ) -> Result<(&'a str, &'a ProxyOutbound), ProxyError> {
         match self.config.mode {
             Mode::Direct => self
                 .find_outbound(DIRECT)
@@ -166,7 +209,7 @@ impl Engine {
             }
             Mode::Rule => {
                 let flow = Flow {
-                    domain: target.domain(),
+                    domain: domain.or_else(|| target.domain()),
                     dst_ip: target.ip(),
                     dst_port: target.port,
                     network: Network::Tcp,
@@ -192,7 +235,10 @@ impl Engine {
 #[async_trait]
 impl TrafficHandler for Engine {
     async fn handle_tcp(&self, target: Target, stream: TcpStream) -> xudao_proxy::Result<()> {
-        let (outbound_name, outbound) = self.select(&target)?;
+        let mapped_domain = target
+            .ip()
+            .and_then(|address| self.domain_map.lookup(&address));
+        let (outbound_name, outbound) = self.select(&target, mapped_domain.as_deref())?;
         tracing::debug!(%target, outbound = %outbound_name, "connecting");
         let remote = outbound.connect(&target, self.outbound_mark).await?;
         let (uplink, downlink) = xudao_proxy::relay::relay(stream, remote).await?;

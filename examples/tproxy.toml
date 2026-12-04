@@ -17,6 +17,11 @@ method = "2022-blake3-aes-128-gcm"
 # Replace with a real base64 PSK. The value below is a placeholder.
 password = "AAAAAAAAAAAAAAAAAAAAAA=="
 
+[dns]
+enable = true
+listen = "127.0.0.1:1053"
+nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
+
 [[rules]]
 type = "match"
 target = "proxy"

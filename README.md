@@ -15,6 +15,7 @@ still under development.
   documented subset.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
 - Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
+- DNS forwarding over UDP/TCP with real-IP-to-domain association for transparent rules.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), and VLESS (TCP/TLS).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `DST-PORT`,
@@ -24,8 +25,8 @@ still under development.
 
 ## Not implemented yet
 
-- TUN and eBPF datapaths.
-- UDP capture for TPROXY; DNS server, fake-IP, and sniffing.
+- TUN and eBPF datapaths; general UDP capture for TPROXY.
+- Fake-IP, DNS sniffing, and DoH/DoT upstreams.
 - Proxy groups, subscriptions, and GEO data.
 - VMess, Hysteria2, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
@@ -74,6 +75,11 @@ The example uses a placeholder Shadowsocks server; edit it first. The daemon
 creates `table inet xudao` and policy-routing table `2023`, and removes them on
 SIGINT/SIGTERM. Loopback and private destinations bypass the proxy, and the
 damon's own outbound sockets are marked `0x1` so they do not get captured again.
+
+When `[dns]` is enabled, local DNS on port 53 is redirected to the xudao DNS
+service. Answers are recorded in a TTL-bounded real-IP-to-domain map so domain
+rules still work for transparent TCP. Plain UDP upstreams are supported; DoH/
+DoT and fake-IP are pending.
 
 ## Configuration
 
