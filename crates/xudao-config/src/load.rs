@@ -76,6 +76,15 @@ pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
 }
 
 fn finish(mut result: BuildResult) -> Result<LoadedConfig, ConfigError> {
+    let geoip_path = result.config.geoip_path.clone();
+    let geosite_path = result.config.geosite_path.clone();
+    let rules = std::mem::take(&mut result.config.rules);
+    result.config.rules = crate::geo::expand_geo_rules(
+        rules,
+        geoip_path.as_deref(),
+        geosite_path.as_deref(),
+        &mut result.warnings,
+    )?;
     validate(&result.config, &mut result.warnings)?;
     Ok(LoadedConfig {
         config: result.config,

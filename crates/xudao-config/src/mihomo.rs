@@ -269,6 +269,8 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
         groups,
         rules,
         dns,
+        geoip_path: None,
+        geosite_path: None,
     };
     config.ensure_builtins();
 

@@ -15,6 +15,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - DNS UDP/TCP 转发，并把真实 IP 关联回域名，供透明规则使用。
 - 基础代理组：select、url-test、fallback、load-balance；select 组可通过 API 切换。
 - Clash 兼容的只读 API 端点，以及 select 组切换。
+- `GEOIP`/`GEOSITE` 规则，使用本地 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS）、VLESS（TCP/TLS）。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、
@@ -25,7 +26,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 - TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。
 - fake-IP、DNS 嗅探、DoH/DoT 上游。
-- 代理组健康检查、订阅、GEO 数据。
+- 代理组健康检查、rule providers、订阅。
 - VMess、Hysteria2、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
 - 热重载和 API WebSocket 流。
@@ -84,6 +85,20 @@ UDP 上游；DoH/DoT 和 fake-IP 尚未实现。
 - `examples/minimal.toml` 使用原生 TOML。
 - `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
 - 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
+
+## GEO 数据
+
+`GEOIP` 和 `GEOSITE` 规则需要标准 V2Ray `.dat` 文件。原生 TOML 可以显式指定：
+
+```toml
+[general]
+geoip_path = "/path/to/geoip.dat"
+geosite_path = "/path/to/geosite.dat"
+```
+
+mihomo YAML 可以把 `geoip.dat`、`geosite.dat` 放在工作目录，或设置
+`XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`。`GEOIP,LAN` 和 `GEOIP,PRIVATE`
+使用内置私有地址段；GEOSITE 数据中的正则条目会跳过并给出警告。
 
 ## 控制 API
 

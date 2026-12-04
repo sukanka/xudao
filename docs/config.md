@@ -140,6 +140,12 @@ Proxy groups are supported for `select`, `url-test`, `fallback`, and
 and allows changing `select` groups through the control API; health checks are
 pending.
 
+`GEOIP` and `GEOSITE` rules are expanded at load time from `geoip.dat` and
+`geosite.dat`. Set `general.geoip_path` / `general.geosite_path`, use
+`XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`, or place the files in the working
+directory. Regex GEOSITE entries are skipped with a warning; rule providers and
+subscriptions are not implemented yet.
+
 Rules:
 
 - `version` is required for native configs; migrations are explicit.

@@ -18,6 +18,8 @@ method = "2022-blake3-aes-128-gcm"
 # Replace with a real base64 PSK. The value below is a placeholder.
 password = "AAAAAAAAAAAAAAAAAAAAAA=="
 
+# For GEOIP/GEOSITE rules, place geoip.dat/geosite.dat in the working directory
+# or set general.geoip_path / general.geosite_path.
 [dns]
 enable = true
 listen = "127.0.0.1:1053"

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod geo;
 mod load;
 mod mihomo;
 mod model;

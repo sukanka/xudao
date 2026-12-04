@@ -48,6 +48,14 @@ pub enum Rule {
         value: Network,
         target: String,
     },
+    GeoIp {
+        code: String,
+        target: String,
+    },
+    GeoSite {
+        code: String,
+        target: String,
+    },
     Match {
         target: String,
     },
@@ -62,6 +70,8 @@ impl Rule {
             | Self::IpCidr { target, .. }
             | Self::DstPort { target, .. }
             | Self::Network { target, .. }
+            | Self::GeoIp { target, .. }
+            | Self::GeoSite { target, .. }
             | Self::Match { target } => target,
         }
     }
@@ -74,6 +84,8 @@ impl Rule {
             Self::IpCidr { .. } => "IPCIDR",
             Self::DstPort { .. } => "DstPort",
             Self::Network { .. } => "Network",
+            Self::GeoIp { .. } => "GeoIP",
+            Self::GeoSite { .. } => "GeoSite",
             Self::Match { .. } => "Match",
         }
     }
@@ -89,6 +101,7 @@ impl Rule {
                 Network::Tcp => "tcp".to_string(),
                 Network::Udp => "udp".to_string(),
             },
+            Self::GeoIp { code, .. } | Self::GeoSite { code, .. } => code.clone(),
             Self::Match { .. } => String::new(),
         }
     }
@@ -186,6 +199,20 @@ impl Rule {
                     target: require_target(fields[2])?,
                 })
             }
+            "GEOIP" => {
+                require_len(&fields, 3)?;
+                Ok(Self::GeoIp {
+                    code: require_value(fields[1])?.to_ascii_uppercase(),
+                    target: require_target(fields[2])?,
+                })
+            }
+            "GEOSITE" => {
+                require_len(&fields, 3)?;
+                Ok(Self::GeoSite {
+                    code: require_value(fields[1])?.to_ascii_uppercase(),
+                    target: require_target(fields[2])?,
+                })
+            }
             other => Err(RuleParseError::UnsupportedType(other.to_string())),
         }
     }
@@ -206,6 +233,7 @@ impl Rule {
             }
             Self::DstPort { value, .. } => flow.dst_port == *value,
             Self::Network { value, .. } => flow.network == *value,
+            Self::GeoIp { .. } | Self::GeoSite { .. } => false,
             Self::Match { .. } => true,
         }
     }
@@ -372,7 +400,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_rule_types() {
         assert!(matches!(
-            Rule::parse_mihomo("GEOIP,CN,DIRECT"),
+            Rule::parse_mihomo("PROCESS-NAME,curl,DIRECT"),
             Err(RuleParseError::UnsupportedType(_))
         ));
     }

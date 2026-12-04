@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use ipnet::IpNet;
 use xudao_rules::Rule;
@@ -256,6 +257,8 @@ pub struct Config {
     pub groups: BTreeMap<String, ProxyGroup>,
     pub rules: Vec<Rule>,
     pub dns: DnsConfig,
+    pub geoip_path: Option<PathBuf>,
+    pub geosite_path: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -269,6 +272,8 @@ impl Default for Config {
             groups: BTreeMap::new(),
             rules: Vec::new(),
             dns: DnsConfig::default(),
+            geoip_path: None,
+            geosite_path: None,
         };
         config.ensure_builtins();
         config

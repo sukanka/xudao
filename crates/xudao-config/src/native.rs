@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -40,6 +41,10 @@ struct NativeGeneral {
     mode: Option<String>,
     #[serde(default, alias = "log-level")]
     log_level: Option<String>,
+    #[serde(default)]
+    geoip_path: Option<PathBuf>,
+    #[serde(default)]
+    geosite_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +148,16 @@ enum NativeRule {
         target: String,
     },
     Network {
+        value: String,
+        target: String,
+    },
+    #[serde(rename = "geoip")]
+    GeoIp {
+        value: String,
+        target: String,
+    },
+    #[serde(rename = "geosite")]
+    GeoSite {
         value: String,
         target: String,
     },
@@ -272,6 +287,8 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
         groups,
         rules,
         dns,
+        geoip_path: raw.general.geoip_path,
+        geosite_path: raw.general.geosite_path,
     };
     config.ensure_builtins();
 
@@ -489,6 +506,22 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
         NativeRule::Match { target } => {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::Match { target })
+        }
+        NativeRule::GeoIp { value, target } => {
+            validate_nonempty(&value, "geoip code")?;
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::GeoIp {
+                code: value.to_ascii_uppercase(),
+                target,
+            })
+        }
+        NativeRule::GeoSite { value, target } => {
+            validate_nonempty(&value, "geosite code")?;
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::GeoSite {
+                code: value.to_ascii_uppercase(),
+                target,
+            })
         }
     }
 }

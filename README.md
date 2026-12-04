@@ -18,6 +18,7 @@ still under development.
 - DNS forwarding over UDP/TCP with real-IP-to-domain association for transparent rules.
 - Basic proxy groups: select, url-test, fallback, and load-balance, with selector switching through the API.
 - Clash-compatible read-only API endpoints plus selector switching.
+- `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat`.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), and VLESS (TCP/TLS).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `DST-PORT`,
@@ -29,7 +30,7 @@ still under development.
 
 - TUN and eBPF datapaths; general UDP capture for TPROXY.
 - Fake-IP, DNS sniffing, and DoH/DoT upstreams.
-- Group health checks, subscriptions, and GEO data.
+- Group health checks, rule providers, and subscriptions.
 - VMess, Hysteria2, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
 - Hot reload and API WebSocket streams.
@@ -92,6 +93,22 @@ from bypassing the TCP proxy. Set `block_quic = false` to let QUIC go direct.
 - `examples/minimal.toml` uses the native TOML format.
 - `examples/minimal.yaml` uses the mihomo-compatible YAML frontend.
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
+
+## Geo data
+
+`GEOIP` and `GEOSITE` rules need the standard V2Ray `.dat` files. Native TOML can
+point at them explicitly:
+
+```toml
+[general]
+geoip_path = "/path/to/geoip.dat"
+geosite_path = "/path/to/geosite.dat"
+```
+
+For mihomo YAML, either place `geoip.dat` and `geosite.dat` in the working
+directory or set `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`. `GEOIP,LAN` and
+`GEOIP,PRIVATE` use built-in private ranges. Regex entries inside GEOSITE data
+are skipped with a warning.
 
 ## Control API
 
