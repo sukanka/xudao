@@ -1,0 +1,210 @@
+# Configuration
+
+Status: draft. The TOML schema is not final; lock it with an ADR before treating
+it as stable.
+
+## 1. Goals
+
+- **Native TOML is canonical** for new deployments and for xudao-specific
+  features.
+- **mihomo YAML is a compatibility frontend**: supported mihomo configurations
+  load without manual rewriting.
+- Both formats map into one canonical in-memory model. No component may branch on
+  the source format.
+- Validation happens before any socket, route, or eBPF state is changed.
+- Reload is atomic: an invalid reload keeps the previous configuration.
+
+"Compatible mihomo YAML subset" means the documented set of fields and semantics
+implemented by xudao. It is not a promise to silently emulate unimplemented
+features:
+
+- Unknown keys produce warnings.
+- A known key that requests an unsupported active feature fails with a clear
+  error and the config path.
+- Security-sensitive keys fail closed.
+
+## 2. Pipeline
+
+```text
+TOML frontend ─┐
+               ├─> canonical model ─> validate ─> compile rules/DNS ─> snapshot
+mihomo YAML ───┘
+```
+
+The canonical model contains:
+
+- general settings, mode, log level;
+- inbounds (mixed, SOCKS, HTTP, TUN, transparent);
+- outbounds and transports;
+- proxy groups;
+- rules and rule providers;
+- DNS policy;
+- API settings;
+- datapath/TUN settings;
+- xudao extensions.
+
+Identifiers (proxy names, group names, rule-provider names) are preserved from
+the source where possible so the API and subscriptions remain compatible.
+
+## 3. Format selection
+
+Planned CLI behavior:
+
+```sh
+xudao run --config xudao.toml
+xudao run --config config.yaml
+xudao run --config - --config-format toml
+xudao config check --config config.yaml
+xudao config convert --from mihomo-yaml --to toml
+```
+
+- `.toml` selects the native frontend.
+- `.yaml`/`.yml` selects the mihomo frontend.
+- `--config-format` overrides extension detection.
+- Reading from stdin requires an explicit format.
+- A future `xudao:` block may identify the format explicitly.
+
+## 4. Native TOML
+
+Draft shape; names and nesting may change before the schema is locked.
+
+```toml
+version = 1
+
+[general]
+mode = "rule"          # rule | global | direct
+log_level = "info"
+
+[api]
+listen = "127.0.0.1:9090"
+secret = "${XUDAO_API_SECRET}"
+
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+
+[inbounds.tun]
+enable = true
+stack = "lwip"
+mtu = 1500
+auto_route = true
+
+[outbounds.direct]
+type = "direct"
+
+[outbounds.proxy]
+type = "shadowsocks"
+server = "example.com"
+port = 8388
+method = "2022-blake3-aes-128-gcm"
+password = "${SS_PASSWORD}"
+
+[proxy-groups.select]
+type = "select"
+proxies = ["proxy", "direct"]
+
+[[rules]]
+type = "domain-suffix"
+value = "example.com"
+target = "proxy"
+
+[[rules]]
+type = "match"
+target = "direct"
+
+[dns]
+enable = true
+listen = "0.0.0.0:1053"
+mode = "fake-ip"
+```
+
+Rules:
+
+- `version` is required for native configs; migrations are explicit.
+- `${VAR}` expands environment variables. Missing variables are errors unless the
+  field is optional and marked with a default.
+- Secrets should come from environment variables, a secret file, or the API, not
+  from world-readable config.
+- Unknown tables/keys warn; misspelled security keys are errors.
+- Durations use explicit units (`30s`, `5m`); sizes use bytes or IEC units.
+- Addresses use `host:port`; IPv6 literals use brackets.
+
+## 5. mihomo YAML frontend
+
+The frontend is a typed mapping layer, not a generic YAML-to-TOML dump. It should
+cover, in order of implementation:
+
+- `mixed-port`, `port`, `socks-port`, `allow-lan`, `bind-address`, `mode`,
+  `log-level`, `ipv6`;
+- `proxies` and the supported proxy types;
+- `proxy-groups` and their policies;
+- `rules`, `sub-rules`, `rule-providers`;
+- `dns` (nameservers, fallback, fake-IP, policy, hosts);
+- `tun` (enable, stack, device, auto-route, route-address, DNS hijack);
+- `listeners`;
+- `external-controller`, `secret`, `external-ui`;
+- `profile`, `geodata-mode`, `geo-auto-update`, `geox-url` where supported.
+
+Compatibility rules:
+
+- Preserve proxy/group names exactly.
+- Preserve rule order; rule order is semantic.
+- Unsupported proxy types are errors when referenced; unused unsupported entries
+  may warn.
+- Unsupported rule types are errors unless they can be proven unreachable; do not
+  silently ignore an active rule.
+- `xudao:` is the extension namespace for options with no mihomo equivalent.
+- Anchors and aliases are allowed within limits; merge keys are resolved with a
+  documented policy.
+- Duplicate keys are errors.
+- YAML tags are rejected unless explicitly supported.
+- Bound file size, nesting depth, alias count/expansion, and string length.
+
+## 6. Canonical semantics
+
+- **Rule order:** first match wins unless the rule type documents otherwise.
+- **Proxy groups:** health checks are side-effect free and do not rewrite the
+  configured member list.
+- **DNS:** fake-IP and redir-host behavior is explicit in config; no hidden
+  fallback that changes routing.
+- **TUN:** missing privileges fail at validation/startup, not mid-traffic.
+- **Transparent capture:** when the configured backend cannot preserve the
+  original destination or cannot evaluate a rule type, the flow punts to
+  userspace.
+- **Reload:** new connections use the new snapshot; existing connections keep
+  their original outbound selection unless explicitly migrated.
+
+## 7. Validation
+
+Validation produces stable error codes and paths:
+
+```text
+E_CONFIG_PARSE       malformed TOML/YAML
+E_CONFIG_SCHEMA      unknown/invalid field
+E_CONFIG_SECURITY    insecure or conflicting security setting
+E_CONFIG_UNSUPPORTED known mihomo feature not implemented
+E_CONFIG_BOUNDS      file/depth/alias/regex limit exceeded
+```
+
+A validation report lists warnings (unknown keys, ignored deprecated keys) and
+errors. Startup and reload use the same validator.
+
+## 8. Compatibility tests
+
+- A corpus of real mihomo configurations, including proxy groups, DNS, TUN, and
+  rule providers.
+- Golden canonical-model snapshots, not byte-for-byte YAML equality.
+- Negative tests: unsupported active features, duplicate keys, oversized input,
+  alias bombs, invalid regex.
+- Wire-level interop tests against mihomo/sing-box peers for supported protocols.
+- `xudao config convert` round-trip tests: mihomo YAML -> canonical -> TOML ->
+  canonical must be semantically stable.
+
+## 9. Open questions
+
+1. Final TOML table/key naming and whether `version` is an integer or SemVer.
+2. Whether `proxies`/`proxy-groups` stay map-like in TOML or become arrays with
+   explicit `name` fields.
+3. Exact mihomo compatibility level per release; publish a support matrix.
+4. Environment-variable expansion syntax and secret-file precedence.
+5. Whether YAML `profile` store/merge behavior is supported or rejected.
+6. Whether the API can rewrite config or only reload it.
