@@ -8,9 +8,9 @@ use xudao_rules::{Network, Rule};
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, HttpOutbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, REJECT, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
-    VlessOutbound,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Inbound,
+    InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
+    Socks5Outbound, TrojanOutbound, VlessOutbound,
 };
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +24,8 @@ struct NativeConfig {
     inbounds: BTreeMap<String, NativeInbound>,
     #[serde(default)]
     outbounds: BTreeMap<String, NativeOutbound>,
+    #[serde(default, rename = "proxy-groups")]
+    proxy_groups: BTreeMap<String, NativeGroup>,
     #[serde(default)]
     rules: Vec<NativeRule>,
     #[serde(default)]
@@ -101,6 +103,16 @@ enum NativeOutbound {
         #[serde(default)]
         sni: Option<String>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeGroup {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    proxies: Vec<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,6 +228,37 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
         rules.push(convert_rule(rule)?);
     }
 
+    let mut groups = BTreeMap::new();
+    for (name, group) in raw.proxy_groups {
+        if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group name `{name}` is reserved"
+            )));
+        }
+        for key in group.extra.keys() {
+            warnings.push(format!("unknown key `{key}` in proxy-groups.{name}"));
+        }
+        let kind = GroupKind::parse(&group.kind).ok_or_else(|| {
+            ConfigError::Unsupported(format!(
+                "proxy group `{name}` uses unsupported type `{}`",
+                group.kind
+            ))
+        })?;
+        if group.proxies.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` has no members"
+            )));
+        }
+        groups.insert(
+            name.clone(),
+            ProxyGroup {
+                name,
+                kind,
+                members: group.proxies,
+            },
+        );
+    }
+
     let dns = convert_dns(raw.dns)?;
     let mut config = Config {
         mode,
@@ -223,6 +266,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
         api,
         inbounds,
         outbounds,
+        groups,
         rules,
         dns,
     };
@@ -592,6 +636,27 @@ target = "DIRECT"
 "#;
         let result = parse(config).expect("config should parse");
         assert!(result.config.inbounds[0].transparent);
+    }
+
+    #[test]
+    fn parses_proxy_group() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[proxy-groups.auto]
+type = "select"
+proxies = ["DIRECT"]
+[[rules]]
+type = "match"
+target = "auto"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert_eq!(result.config.groups.len(), 1);
+        assert_eq!(
+            result.config.groups["auto"].kind,
+            crate::model::GroupKind::Select
+        );
     }
 
     #[test]

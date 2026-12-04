@@ -188,6 +188,37 @@ impl Default for DnsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupKind {
+    Select,
+    UrlTest,
+    Fallback,
+    LoadBalance,
+}
+
+impl GroupKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("select") {
+            Some(Self::Select)
+        } else if value.eq_ignore_ascii_case("url-test") || value.eq_ignore_ascii_case("urltest") {
+            Some(Self::UrlTest)
+        } else if value.eq_ignore_ascii_case("fallback") {
+            Some(Self::Fallback)
+        } else if value.eq_ignore_ascii_case("load-balance") {
+            Some(Self::LoadBalance)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyGroup {
+    pub name: String,
+    pub kind: GroupKind,
+    pub members: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub mode: Mode,
@@ -195,6 +226,7 @@ pub struct Config {
     pub api: Option<ApiConfig>,
     pub inbounds: Vec<Inbound>,
     pub outbounds: BTreeMap<String, Outbound>,
+    pub groups: BTreeMap<String, ProxyGroup>,
     pub rules: Vec<Rule>,
     pub dns: DnsConfig,
 }
@@ -207,6 +239,7 @@ impl Default for Config {
             api: None,
             inbounds: Vec::new(),
             outbounds: BTreeMap::new(),
+            groups: BTreeMap::new(),
             rules: Vec::new(),
             dns: DnsConfig::default(),
         };

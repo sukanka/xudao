@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use xudao_config::{Config, DIRECT, InboundProtocols, Mode, Outbound as ConfigOutbound, REJECT};
+use xudao_config::{
+    Config, DIRECT, InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup, REJECT,
+};
 use xudao_dns::{DnsService, DomainMap, Options as DnsOptions, parse_upstreams};
 use xudao_proxy::{Outbound as ProxyOutbound, ProxyError, Target, TrafficHandler};
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
@@ -39,6 +41,7 @@ pub struct Engine {
     config: Config,
     rules: RuleEngine,
     outbounds: BTreeMap<String, ProxyOutbound>,
+    groups: BTreeMap<String, ProxyGroup>,
     outbound_mark: Option<u32>,
     domain_map: Arc<DomainMap>,
 }
@@ -77,6 +80,7 @@ impl Engine {
             outbounds.insert(name.clone(), convert_outbound(outbound));
         }
         let rules = RuleEngine::new(config.rules.clone());
+        let groups = config.groups.clone();
         let outbound_mark = config
             .inbounds
             .iter()
@@ -87,6 +91,7 @@ impl Engine {
             config,
             rules,
             outbounds,
+            groups,
             outbound_mark,
             domain_map: Arc::new(DomainMap::new()),
         })
@@ -197,14 +202,21 @@ impl Engine {
                 .ok_or_else(|| ProxyError::Protocol("DIRECT outbound is missing".to_string())),
             Mode::Global => {
                 let name = self
-                    .outbounds
+                    .groups
                     .keys()
-                    .find(|name| {
-                        !name.eq_ignore_ascii_case(DIRECT) && !name.eq_ignore_ascii_case(REJECT)
-                    })
+                    .next()
                     .map(String::as_str)
+                    .or_else(|| {
+                        self.outbounds
+                            .keys()
+                            .find(|name| {
+                                !name.eq_ignore_ascii_case(DIRECT)
+                                    && !name.eq_ignore_ascii_case(REJECT)
+                            })
+                            .map(String::as_str)
+                    })
                     .unwrap_or(DIRECT);
-                self.find_outbound(name)
+                self.resolve_route(name, 0)
                     .ok_or_else(|| ProxyError::Protocol(format!("outbound `{name}` is missing")))
             }
             Mode::Rule => {
@@ -217,7 +229,7 @@ impl Engine {
                 let name = self.rules.route(&flow).ok_or_else(|| {
                     ProxyError::Protocol(format!("no rule matched target {target}"))
                 })?;
-                self.find_outbound(name).ok_or_else(|| {
+                self.resolve_route(name, 0).ok_or_else(|| {
                     ProxyError::Protocol(format!("rule targets unknown outbound `{name}`"))
                 })
             }
@@ -229,6 +241,28 @@ impl Engine {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(key, value)| (key.as_str(), value))
+    }
+
+    fn find_group<'a>(&'a self, name: &str) -> Option<(&'a str, &'a ProxyGroup)> {
+        self.groups
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(key, group)| (key.as_str(), group))
+    }
+
+    fn resolve_route<'a>(
+        &'a self,
+        name: &str,
+        depth: usize,
+    ) -> Option<(&'a str, &'a ProxyOutbound)> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(outbound) = self.find_outbound(name) {
+            return Some(outbound);
+        }
+        let (_, group) = self.find_group(name)?;
+        self.resolve_route(group.members.first()?, depth + 1)
     }
 }
 

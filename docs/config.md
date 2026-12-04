@@ -131,6 +131,10 @@ service, which forwards over UDP and records a TTL-bounded IP-to-domain map.
 General UDP capture and fake-IP are pending; `mode = "redir-host"` is the
 effective behavior.
 
+Proxy groups are supported for `select`, `url-test`, `fallback`, and
+`load-balance`. The initial implementation resolves a group to its first member;
+health checks and runtime selection are pending.
+
 Rules:
 
 - `version` is required for native configs; migrations are explicit.

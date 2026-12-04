@@ -16,6 +16,7 @@ still under development.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
 - Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
 - DNS forwarding over UDP/TCP with real-IP-to-domain association for transparent rules.
+- Basic proxy groups: select, url-test, fallback, and load-balance (first member).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), and VLESS (TCP/TLS).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `DST-PORT`,
@@ -27,7 +28,7 @@ still under development.
 
 - TUN and eBPF datapaths; general UDP capture for TPROXY.
 - Fake-IP, DNS sniffing, and DoH/DoT upstreams.
-- Proxy groups, subscriptions, and GEO data.
+- Group health checks, subscriptions, and GEO data.
 - VMess, Hysteria2, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
 - Hot reload and the Clash-compatible control API.

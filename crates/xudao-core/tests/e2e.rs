@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
-use xudao_config::{Config, Inbound, InboundProtocols};
+use xudao_config::{Config, GroupKind, Inbound, InboundProtocols, ProxyGroup};
 use xudao_core::Engine;
 use xudao_rules::Rule;
 
@@ -32,8 +32,16 @@ fn test_config() -> Config {
         protocols: InboundProtocols::MIXED,
         transparent: false,
     });
+    config.groups.insert(
+        "auto".to_string(),
+        ProxyGroup {
+            name: "auto".to_string(),
+            kind: GroupKind::Select,
+            members: vec!["DIRECT".to_string()],
+        },
+    );
     config.rules.push(Rule::Match {
-        target: "DIRECT".to_string(),
+        target: "auto".to_string(),
     });
     config
 }

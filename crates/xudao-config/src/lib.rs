@@ -11,9 +11,9 @@ pub use load::{
     ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, load_from_path, parse_mihomo, parse_native,
 };
 pub use model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, HttpOutbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, REJECT, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
-    VlessOutbound,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Inbound,
+    InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
+    Socks5Outbound, TrojanOutbound, VlessOutbound,
 };
 
 pub(crate) struct BuildResult {

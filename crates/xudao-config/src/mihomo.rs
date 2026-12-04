@@ -8,9 +8,9 @@ use xudao_rules::Rule;
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, HttpOutbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, REJECT, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
-    VlessOutbound,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Inbound,
+    InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
+    Socks5Outbound, TrojanOutbound, VlessOutbound,
 };
 
 #[derive(Debug, Deserialize)]
@@ -33,7 +33,7 @@ struct MihomoConfig {
     #[serde(default)]
     proxies: Vec<MihomoProxy>,
     #[serde(default)]
-    proxy_groups: Vec<serde_yaml_ng::Value>,
+    proxy_groups: Vec<MihomoGroup>,
     #[serde(default)]
     rules: Vec<String>,
     #[serde(default)]
@@ -46,6 +46,19 @@ struct MihomoConfig {
     external_controller: Option<String>,
     #[serde(default)]
     secret: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoGroup {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    proxies: Vec<String>,
+    #[serde(default, rename = "use")]
+    providers: Vec<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -117,11 +130,6 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
     for key in raw.extra.keys() {
         warnings.push(format!("unknown top-level mihomo key `{key}`"));
     }
-    if !raw.proxy_groups.is_empty() {
-        return Err(ConfigError::Unsupported(
-            "proxy-groups are not implemented yet".to_string(),
-        ));
-    }
     if !raw.listeners.is_empty() {
         return Err(ConfigError::Unsupported(
             "custom listeners are not implemented yet".to_string(),
@@ -183,6 +191,46 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
         }
     }
 
+    let mut groups = BTreeMap::new();
+    for group in raw.proxy_groups {
+        let name = group.name.clone();
+        if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group name `{name}` is reserved"
+            )));
+        }
+        if !group.providers.is_empty() {
+            return Err(ConfigError::Unsupported(format!(
+                "proxy group `{name}` uses proxy providers, which are not implemented yet"
+            )));
+        }
+        if !group.extra.is_empty() {
+            warnings.push(format!(
+                "proxy group `{name}` has unsupported keys: {}",
+                group.extra.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let kind = GroupKind::parse(&group.kind).ok_or_else(|| {
+            ConfigError::Unsupported(format!(
+                "proxy group `{name}` uses unsupported type `{}`",
+                group.kind
+            ))
+        })?;
+        if group.proxies.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` has no members"
+            )));
+        }
+        groups.insert(
+            name.clone(),
+            ProxyGroup {
+                name,
+                kind,
+                members: group.proxies,
+            },
+        );
+    }
+
     let mut rules = Vec::with_capacity(raw.rules.len());
     for (index, rule) in raw.rules.iter().enumerate() {
         let parsed = Rule::parse_mihomo(rule).map_err(|error| {
@@ -218,6 +266,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
         api,
         inbounds,
         outbounds,
+        groups,
         rules,
         dns,
     };
@@ -571,15 +620,39 @@ rules:
     }
 
     #[test]
-    fn rejects_proxy_groups() {
+    fn maps_proxy_groups() {
         let config = r#"
 mixed-port: 7890
 proxy-groups:
   - name: auto
     type: select
+    proxies:
+      - DIRECT
 rules:
-  - MATCH,DIRECT
+  - MATCH,auto
 "#;
-        assert!(parse(config).is_err());
+        let result = parse(config).expect("config should parse");
+        assert_eq!(result.config.groups.len(), 1);
+        assert_eq!(
+            result.config.groups["auto"].kind,
+            crate::model::GroupKind::Select
+        );
+    }
+
+    #[test]
+    fn rejects_proxy_group_cycles() {
+        let config = r#"
+mixed-port: 7890
+proxy-groups:
+  - name: a
+    type: select
+    proxies: [b]
+  - name: b
+    type: select
+    proxies: [a]
+rules:
+  - MATCH,a
+"#;
+        assert!(crate::parse_mihomo(config).is_err());
     }
 }

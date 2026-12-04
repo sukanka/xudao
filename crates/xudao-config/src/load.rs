@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
-use crate::model::{Config, DIRECT, DnsMode, Mode, REJECT};
+use crate::model::{Config, DIRECT, DnsMode, Mode, ProxyGroup, REJECT};
 use crate::native;
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -156,14 +156,17 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
     }
 
     for (index, rule) in config.rules.iter().enumerate() {
-        if config.resolve_outbound(rule.target()).is_none() {
+        if config.resolve_outbound(rule.target()).is_none()
+            && find_group(config, rule.target()).is_none()
+        {
             return Err(ConfigError::Invalid(format!(
-                "rule {} targets unknown outbound `{}`",
+                "rule {} targets unknown outbound or group `{}`",
                 index + 1,
                 rule.target()
             )));
         }
     }
+    validate_groups(config)?;
 
     if config.mode == Mode::Rule && config.rules.is_empty() {
         warnings.push("mode is `rule` but no rules are configured".to_string());
@@ -203,6 +206,86 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
     }
 
     Ok(())
+}
+
+fn validate_groups(config: &Config) -> Result<(), ConfigError> {
+    let mut seen = BTreeSet::new();
+    for (name, group) in &config.groups {
+        if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group name `{name}` is reserved"
+            )));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(ConfigError::Invalid(format!(
+                "duplicate proxy group name `{name}`"
+            )));
+        }
+        if config
+            .outbounds
+            .keys()
+            .any(|outbound| outbound.eq_ignore_ascii_case(name))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` collides with an outbound name"
+            )));
+        }
+        if group.members.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` has no members"
+            )));
+        }
+    }
+
+    for name in config.groups.keys() {
+        let mut stack = Vec::new();
+        validate_group_members(config, name, &mut stack)?;
+    }
+    Ok(())
+}
+
+fn validate_group_members(
+    config: &Config,
+    name: &str,
+    stack: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    let Some((canonical, group)) = find_group(config, name) else {
+        return Err(ConfigError::Invalid(format!(
+            "unknown proxy group `{name}`"
+        )));
+    };
+    if stack
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(canonical))
+    {
+        return Err(ConfigError::Invalid(format!(
+            "proxy group cycle involving `{canonical}`"
+        )));
+    }
+
+    stack.push(canonical.to_string());
+    for member in &group.members {
+        if config.resolve_outbound(member).is_some() {
+            continue;
+        }
+        if find_group(config, member).is_some() {
+            validate_group_members(config, member, stack)?;
+        } else {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{canonical}` references unknown member `{member}`"
+            )));
+        }
+    }
+    stack.pop();
+    Ok(())
+}
+
+fn find_group<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a ProxyGroup)> {
+    config
+        .groups
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(key, group)| (key.as_str(), group))
 }
 
 #[cfg(test)]
