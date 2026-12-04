@@ -1,0 +1,12 @@
+version = 1
+
+[general]
+mode = "rule"
+log_level = "info"
+
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+
+[[rules]]
+type = "match"
+target = "DIRECT"

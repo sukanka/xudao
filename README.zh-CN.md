@@ -1,0 +1,71 @@
+# xudao
+
+[English](README.md) | 简体中文
+
+xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
+
+**状态：早期引导阶段。** 用户态代理链路已经可用；透明数据面、DNS 服务、代理组、
+控制 API 和 Android 应用仍在开发中。
+
+## 已实现
+
+- 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端。
+- 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
+- 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP。
+- 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、
+  `NETWORK`、`MATCH`。
+- 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径的端到端测试。
+
+## 尚未实现
+
+- TUN、TPROXY、eBPF 数据面。
+- DNS 服务、fake-IP、流量嗅探。
+- 代理组、订阅、GEO 数据。
+- Android `VpnService` 集成。
+- 热重载和 Clash 兼容控制 API。
+
+## 构建
+
+```sh
+cargo build --workspace
+cargo test --workspace
+```
+
+## 运行
+
+```sh
+cargo run -p xudao -- run --config examples/minimal.toml
+```
+
+只校验配置、不启动监听：
+
+```sh
+cargo run -p xudao -- check --config examples/minimal.yaml
+```
+
+示例监听 `127.0.0.1:7890`，同时支持 SOCKS5 和 HTTP CONNECT：
+
+```sh
+curl --socks5-hostname 127.0.0.1:7890 https://example.com
+curl --proxy http://127.0.0.1:7890 https://example.com
+```
+
+入站没有认证，并且只绑定回环地址。不要把端口暴露到不可信网络。
+
+## 配置
+
+- `examples/minimal.toml` 使用原生 TOML。
+- `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
+- 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
+
+## 文档
+
+- [架构](docs/architecture.md)
+- [工程规范](docs/engineering.md)
+- [配置](docs/config.md)
+- [国际化](docs/i18n.md)
+- [许可证](docs/licensing.md)
+
+## 许可证
+
+GPL-3.0-only，见 [`LICENSE`](LICENSE)。

@@ -88,8 +88,10 @@ stack = "lwip"
 mtu = 1500
 auto_route = true
 
-[outbounds.direct]
-type = "direct"
+[outbounds.socks]
+type = "socks5"
+server = "127.0.0.1"
+port = 1080
 
 [outbounds.proxy]
 type = "shadowsocks"
