@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
 use base64::Engine as _;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Duration, timeout};
@@ -8,6 +9,7 @@ use tokio::time::{Duration, timeout};
 use crate::error::{ProxyError, Result};
 use crate::http;
 use crate::target::{Target, TargetHost};
+use crate::{BoxedStream, shadowsocks, trojan, vless};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -27,12 +29,31 @@ pub enum Outbound {
         username: Option<String>,
         password: Option<String>,
     },
+    Shadowsocks {
+        server: String,
+        port: u16,
+        method: String,
+        password: String,
+    },
+    Trojan {
+        server: String,
+        port: u16,
+        password: String,
+        sni: Option<String>,
+    },
+    Vless {
+        server: String,
+        port: u16,
+        uuid: String,
+        tls: bool,
+        sni: Option<String>,
+    },
 }
 
 impl Outbound {
-    pub async fn connect(&self, target: &Target) -> Result<TcpStream> {
+    pub async fn connect(&self, target: &Target, mark: Option<u32>) -> Result<BoxedStream> {
         match self {
-            Self::Direct => direct_connect(target).await,
+            Self::Direct => Ok(Box::new(direct_connect(target, mark).await?)),
             Self::Reject => Err(ProxyError::Rejected),
             Self::Socks5 {
                 server,
@@ -40,8 +61,11 @@ impl Outbound {
                 username,
                 password,
             } => {
-                let stream = connect_host(server, *port).await?;
-                socks5_connect(stream, target, username.as_deref(), password.as_deref()).await
+                let stream = connect_host(server, *port, mark).await?;
+                let stream =
+                    socks5_connect(stream, target, username.as_deref(), password.as_deref())
+                        .await?;
+                Ok(Box::new(stream))
             }
             Self::Http {
                 server,
@@ -49,32 +73,55 @@ impl Outbound {
                 username,
                 password,
             } => {
-                let stream = connect_host(server, *port).await?;
-                http_connect(stream, target, username.as_deref(), password.as_deref()).await
+                let stream = connect_host(server, *port, mark).await?;
+                let stream =
+                    http_connect(stream, target, username.as_deref(), password.as_deref()).await?;
+                Ok(Box::new(stream))
             }
+            Self::Shadowsocks {
+                server,
+                port,
+                method,
+                password,
+            } => shadowsocks::connect(server, *port, method, password, target, mark).await,
+            Self::Trojan {
+                server,
+                port,
+                password,
+                sni,
+            } => trojan::connect(server, *port, password, sni.as_deref(), target, mark).await,
+            Self::Vless {
+                server,
+                port,
+                uuid,
+                tls,
+                sni,
+            } => vless::connect(server, *port, uuid, *tls, sni.as_deref(), target, mark).await,
         }
     }
 }
 
-async fn direct_connect(target: &Target) -> Result<TcpStream> {
+async fn direct_connect(target: &Target, mark: Option<u32>) -> Result<TcpStream> {
     match &target.host {
-        TargetHost::Ip(ip) => connect_addr(SocketAddr::new(*ip, target.port)).await,
-        TargetHost::Domain(domain) => connect_host(domain, target.port).await,
+        TargetHost::Ip(ip) => connect_addr(SocketAddr::new(*ip, target.port), mark).await,
+        TargetHost::Domain(domain) => connect_host(domain, target.port, mark).await,
     }
 }
 
-async fn connect_host(host: &str, port: u16) -> Result<TcpStream> {
+pub(crate) async fn connect_host(host: &str, port: u16, mark: Option<u32>) -> Result<TcpStream> {
     let addrs = tokio::net::lookup_host((host, port))
         .await
         .map_err(|error| ProxyError::Connect(format!("{host}:{port}: {error}")))?;
 
     let mut last_error = None;
     for addr in addrs {
-        match connect_addr(addr).await {
+        match connect_addr(addr, mark).await {
             Ok(stream) => return Ok(stream),
-            Err(ProxyError::Io(error)) => last_error = Some(error),
+            Err(ProxyError::Io(error)) => {
+                last_error = Some(error.to_string());
+            }
             Err(ProxyError::Connect(error)) => {
-                last_error = Some(std::io::Error::other(error));
+                last_error = Some(error);
             }
             Err(error) => return Err(error),
         }
@@ -86,13 +133,32 @@ async fn connect_host(host: &str, port: u16) -> Result<TcpStream> {
     }))
 }
 
-async fn connect_addr(addr: SocketAddr) -> Result<TcpStream> {
-    match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => {
-            stream.set_nodelay(true)?;
-            Ok(stream)
+pub(crate) async fn connect_addr(addr: SocketAddr, mark: Option<u32>) -> Result<TcpStream> {
+    let future = async {
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        if let Some(mark) = mark {
+            socket.set_mark(mark)?;
         }
-        Ok(Err(error)) => Err(ProxyError::Io(error)),
+        match socket.connect(&addr.into()) {
+            Ok(()) => {}
+            Err(error)
+                if error.raw_os_error() == Some(libc::EINPROGRESS)
+                    || error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(ProxyError::Io(error)),
+        }
+        let stream = TcpStream::from_std(socket.into())?;
+        stream.writable().await?;
+        if let Some(error) = stream.take_error()? {
+            return Err(ProxyError::Io(error));
+        }
+        stream.set_nodelay(true)?;
+        Ok(stream)
+    };
+
+    match timeout(CONNECT_TIMEOUT, future).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(error)) => Err(error),
         Err(_) => Err(ProxyError::Connect(format!("{addr}: connection timed out"))),
     }
 }

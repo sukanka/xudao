@@ -27,6 +27,7 @@ pub struct Engine {
     config: Config,
     rules: RuleEngine,
     outbounds: BTreeMap<String, ProxyOutbound>,
+    outbound_mark: Option<u32>,
 }
 
 pub struct RunningServer {
@@ -65,6 +66,7 @@ impl Engine {
             config,
             rules,
             outbounds,
+            outbound_mark: None,
         })
     }
 
@@ -156,7 +158,7 @@ impl TrafficHandler for Engine {
     async fn handle_tcp(&self, target: Target, stream: TcpStream) -> xudao_proxy::Result<()> {
         let (outbound_name, outbound) = self.select(&target)?;
         tracing::debug!(%target, outbound = %outbound_name, "connecting");
-        let remote = outbound.connect(&target).await?;
+        let remote = outbound.connect(&target, self.outbound_mark).await?;
         let (uplink, downlink) = xudao_proxy::relay::relay(stream, remote).await?;
         tracing::debug!(%target, outbound = %outbound_name, uplink, downlink, "connection closed");
         Ok(())
@@ -178,6 +180,25 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             port: settings.port,
             username: settings.username.clone(),
             password: settings.password.clone(),
+        },
+        ConfigOutbound::Shadowsocks(settings) => ProxyOutbound::Shadowsocks {
+            server: settings.server.clone(),
+            port: settings.port,
+            method: settings.method.clone(),
+            password: settings.password.clone(),
+        },
+        ConfigOutbound::Trojan(settings) => ProxyOutbound::Trojan {
+            server: settings.server.clone(),
+            port: settings.port,
+            password: settings.password.clone(),
+            sni: settings.sni.clone(),
+        },
+        ConfigOutbound::Vless(settings) => ProxyOutbound::Vless {
+            server: settings.server.clone(),
+            port: settings.port,
+            uuid: settings.uuid.clone(),
+            tls: settings.tls,
+            sni: settings.sni.clone(),
         },
     }
 }

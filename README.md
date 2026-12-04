@@ -14,7 +14,8 @@ still under development.
 - Native TOML configuration and a mihomo-compatible YAML frontend for the
   documented subset.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
-- Outbounds: `DIRECT`, `REJECT`, SOCKS5, and HTTP.
+- Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
+  (TLS), and VLESS (TCP/TLS).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `DST-PORT`,
   `NETWORK`, and `MATCH`.
 - Structured logging, configuration validation, and end-to-end tests for the
@@ -25,6 +26,7 @@ still under development.
 - TUN, TPROXY, and eBPF datapaths.
 - DNS server, fake-IP, and sniffing.
 - Proxy groups, subscriptions, and GEO data.
+- VMess, Hysteria2, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
 - Hot reload and the Clash-compatible control API.
 

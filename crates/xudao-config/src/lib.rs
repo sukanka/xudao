@@ -12,7 +12,8 @@ pub use load::{
 };
 pub use model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, HttpOutbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, REJECT, Socks5Outbound,
+    LogLevel, Mode, Outbound, REJECT, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
+    VlessOutbound,
 };
 
 pub(crate) struct BuildResult {

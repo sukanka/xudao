@@ -111,6 +111,9 @@ pub enum Outbound {
     Reject,
     Socks5(Socks5Outbound),
     Http(HttpOutbound),
+    Shadowsocks(ShadowsocksOutbound),
+    Trojan(TrojanOutbound),
+    Vless(VlessOutbound),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +130,31 @@ pub struct HttpOutbound {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowsocksOutbound {
+    pub server: String,
+    pub port: u16,
+    pub method: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrojanOutbound {
+    pub server: String,
+    pub port: u16,
+    pub password: String,
+    pub sni: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VlessOutbound {
+    pub server: String,
+    pub port: u16,
+    pub uuid: String,
+    pub tls: bool,
+    pub sni: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

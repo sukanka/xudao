@@ -11,7 +11,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 - 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端。
 - 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
-- 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP。
+- 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
+  Trojan（TLS）、VLESS（TCP/TLS）。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、
   `NETWORK`、`MATCH`。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径的端到端测试。
@@ -21,6 +22,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - TUN、TPROXY、eBPF 数据面。
 - DNS 服务、fake-IP、流量嗅探。
 - 代理组、订阅、GEO 数据。
+- VMess、Hysteria2、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
 - 热重载和 Clash 兼容控制 API。
 

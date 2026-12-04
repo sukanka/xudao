@@ -9,7 +9,8 @@ use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, HttpOutbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, REJECT, Socks5Outbound,
+    LogLevel, Mode, Outbound, REJECT, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
+    VlessOutbound,
 };
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +63,22 @@ struct MihomoProxy {
     username: Option<String>,
     #[serde(default)]
     password: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    cipher: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default)]
+    tls: Option<bool>,
+    #[serde(default)]
+    sni: Option<String>,
+    #[serde(default)]
+    servername: Option<String>,
+    #[serde(default)]
+    network: Option<String>,
+    #[serde(default, rename = "skip-cert-verify")]
+    skip_cert_verify: Option<bool>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -249,17 +266,18 @@ fn parse_socket_addr(value: &str, field: &str) -> Result<SocketAddr, ConfigError
 }
 
 fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
+    let name = proxy.name.clone();
     let kind = proxy.kind.to_ascii_lowercase();
     match kind.as_str() {
         "socks5" => {
             let server = proxy.server.ok_or_else(|| {
-                ConfigError::Invalid(format!("socks5 proxy `{}` is missing server", proxy.name))
+                ConfigError::Invalid(format!("socks5 proxy `{name}` is missing server"))
             })?;
             let port = proxy.port.ok_or_else(|| {
-                ConfigError::Invalid(format!("socks5 proxy `{}` is missing port", proxy.name))
+                ConfigError::Invalid(format!("socks5 proxy `{name}` is missing port"))
             })?;
-            validate_remote(&proxy.name, &server, port, "socks5")?;
-            validate_credentials(&proxy.name, &proxy.username, &proxy.password, "socks5")?;
+            validate_remote(&name, &server, port, "socks5")?;
+            validate_credentials(&name, &proxy.username, &proxy.password, "socks5")?;
             Ok(Outbound::Socks5(Socks5Outbound {
                 server,
                 port,
@@ -269,13 +287,13 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
         }
         "http" => {
             let server = proxy.server.ok_or_else(|| {
-                ConfigError::Invalid(format!("http proxy `{}` is missing server", proxy.name))
+                ConfigError::Invalid(format!("http proxy `{name}` is missing server"))
             })?;
             let port = proxy.port.ok_or_else(|| {
-                ConfigError::Invalid(format!("http proxy `{}` is missing port", proxy.name))
+                ConfigError::Invalid(format!("http proxy `{name}` is missing port"))
             })?;
-            validate_remote(&proxy.name, &server, port, "http")?;
-            validate_credentials(&proxy.name, &proxy.username, &proxy.password, "http")?;
+            validate_remote(&name, &server, port, "http")?;
+            validate_credentials(&name, &proxy.username, &proxy.password, "http")?;
             Ok(Outbound::Http(HttpOutbound {
                 server,
                 port,
@@ -283,12 +301,106 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
                 password: proxy.password,
             }))
         }
+        "ss" | "shadowsocks" => {
+            let server = proxy.server.ok_or_else(|| {
+                ConfigError::Invalid(format!("shadowsocks proxy `{name}` is missing server"))
+            })?;
+            let port = proxy.port.ok_or_else(|| {
+                ConfigError::Invalid(format!("shadowsocks proxy `{name}` is missing port"))
+            })?;
+            validate_remote(&name, &server, port, "shadowsocks")?;
+            let method = proxy.method.or(proxy.cipher).ok_or_else(|| {
+                ConfigError::Invalid(format!("shadowsocks proxy `{name}` is missing method"))
+            })?;
+            let password = proxy.password.ok_or_else(|| {
+                ConfigError::Invalid(format!("shadowsocks proxy `{name}` is missing password"))
+            })?;
+            require_nonempty(&name, &method, "method")?;
+            require_nonempty(&name, &password, "password")?;
+            Ok(Outbound::Shadowsocks(ShadowsocksOutbound {
+                server,
+                port,
+                method,
+                password,
+            }))
+        }
+        "trojan" => {
+            let server = proxy.server.ok_or_else(|| {
+                ConfigError::Invalid(format!("trojan proxy `{name}` is missing server"))
+            })?;
+            let port = proxy.port.ok_or_else(|| {
+                ConfigError::Invalid(format!("trojan proxy `{name}` is missing port"))
+            })?;
+            validate_remote(&name, &server, port, "trojan")?;
+            reject_insecure(&name, proxy.skip_cert_verify)?;
+            ensure_tcp(&name, proxy.network.as_deref())?;
+            let password = proxy.password.ok_or_else(|| {
+                ConfigError::Invalid(format!("trojan proxy `{name}` is missing password"))
+            })?;
+            require_nonempty(&name, &password, "password")?;
+            Ok(Outbound::Trojan(TrojanOutbound {
+                server,
+                port,
+                password,
+                sni: proxy.sni.or(proxy.servername),
+            }))
+        }
+        "vless" => {
+            let server = proxy.server.ok_or_else(|| {
+                ConfigError::Invalid(format!("vless proxy `{name}` is missing server"))
+            })?;
+            let port = proxy.port.ok_or_else(|| {
+                ConfigError::Invalid(format!("vless proxy `{name}` is missing port"))
+            })?;
+            validate_remote(&name, &server, port, "vless")?;
+            reject_insecure(&name, proxy.skip_cert_verify)?;
+            ensure_tcp(&name, proxy.network.as_deref())?;
+            let uuid = proxy.uuid.ok_or_else(|| {
+                ConfigError::Invalid(format!("vless proxy `{name}` is missing uuid"))
+            })?;
+            require_nonempty(&name, &uuid, "uuid")?;
+            Ok(Outbound::Vless(VlessOutbound {
+                server,
+                port,
+                uuid,
+                tls: proxy.tls.unwrap_or(false),
+                sni: proxy.sni.or(proxy.servername),
+            }))
+        }
         "direct" => Ok(Outbound::Direct),
         "reject" => Ok(Outbound::Reject),
         other => Err(ConfigError::Unsupported(format!(
-            "proxy `{}` uses unsupported type `{other}`",
-            proxy.name
+            "proxy `{name}` uses unsupported type `{other}`"
         ))),
+    }
+}
+
+fn require_nonempty(name: &str, value: &str, field: &str) -> Result<(), ConfigError> {
+    if value.trim().is_empty() {
+        Err(ConfigError::Invalid(format!(
+            "proxy `{name}` {field} must not be empty"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn reject_insecure(name: &str, skip_cert_verify: Option<bool>) -> Result<(), ConfigError> {
+    if skip_cert_verify.unwrap_or(false) {
+        Err(ConfigError::Unsupported(format!(
+            "proxy `{name}` enables skip-cert-verify, which is not supported"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_tcp(name: &str, network: Option<&str>) -> Result<(), ConfigError> {
+    match network {
+        Some(value) if !value.eq_ignore_ascii_case("tcp") => Err(ConfigError::Unsupported(
+            format!("proxy `{name}` uses unsupported network `{value}`"),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -396,6 +508,65 @@ rules:
             result.config.resolve_outbound("proxy"),
             Some(Outbound::Socks5(_))
         ));
+    }
+
+    #[test]
+    fn maps_extended_proxies() {
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - name: ss
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+  - name: tr
+    type: trojan
+    server: 127.0.0.1
+    port: 443
+    password: secret
+    sni: example.com
+  - name: vl
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    servername: example.com
+rules:
+  - MATCH,ss
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(matches!(
+            result.config.resolve_outbound("ss"),
+            Some(Outbound::Shadowsocks(_))
+        ));
+        assert!(matches!(
+            result.config.resolve_outbound("tr"),
+            Some(Outbound::Trojan(_))
+        ));
+        assert!(matches!(
+            result.config.resolve_outbound("vl"),
+            Some(Outbound::Vless(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_insecure_tls() {
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - name: tr
+    type: trojan
+    server: 127.0.0.1
+    port: 443
+    password: secret
+    skip-cert-verify: true
+rules:
+  - MATCH,tr
+"#;
+        assert!(parse(config).is_err());
     }
 
     #[test]

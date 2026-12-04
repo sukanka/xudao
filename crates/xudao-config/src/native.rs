@@ -9,7 +9,8 @@ use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, HttpOutbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, REJECT, Socks5Outbound,
+    LogLevel, Mode, Outbound, REJECT, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
+    VlessOutbound,
 };
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +76,28 @@ enum NativeOutbound {
         username: Option<String>,
         #[serde(default)]
         password: Option<String>,
+    },
+    Shadowsocks {
+        server: String,
+        port: u16,
+        method: String,
+        password: String,
+    },
+    Trojan {
+        server: String,
+        port: u16,
+        password: String,
+        #[serde(default)]
+        sni: Option<String>,
+    },
+    Vless {
+        server: String,
+        port: u16,
+        uuid: String,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default)]
+        sni: Option<String>,
     },
 }
 
@@ -287,6 +310,54 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 password,
             }))
         }
+        NativeOutbound::Shadowsocks {
+            server,
+            port,
+            method,
+            password,
+        } => {
+            validate_remote(&server, port, "shadowsocks")?;
+            validate_nonempty(&method, "shadowsocks method")?;
+            validate_nonempty(&password, "shadowsocks password")?;
+            Ok(Outbound::Shadowsocks(ShadowsocksOutbound {
+                server,
+                port,
+                method,
+                password,
+            }))
+        }
+        NativeOutbound::Trojan {
+            server,
+            port,
+            password,
+            sni,
+        } => {
+            validate_remote(&server, port, "trojan")?;
+            validate_nonempty(&password, "trojan password")?;
+            Ok(Outbound::Trojan(TrojanOutbound {
+                server,
+                port,
+                password,
+                sni,
+            }))
+        }
+        NativeOutbound::Vless {
+            server,
+            port,
+            uuid,
+            tls,
+            sni,
+        } => {
+            validate_remote(&server, port, "vless")?;
+            validate_nonempty(&uuid, "vless uuid")?;
+            Ok(Outbound::Vless(VlessOutbound {
+                server,
+                port,
+                uuid,
+                tls,
+                sni,
+            }))
+        }
     }
 }
 
@@ -459,6 +530,50 @@ type = "match"
 target = "DIRECT"
 "#;
         assert!(parse(config).is_err());
+    }
+
+    #[test]
+    fn parses_extended_outbounds() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[outbounds.ss]
+type = "shadowsocks"
+server = "127.0.0.1"
+port = 8388
+method = "aes-256-gcm"
+password = "secret"
+[outbounds.trojan]
+type = "trojan"
+server = "127.0.0.1"
+port = 443
+password = "secret"
+sni = "example.com"
+[outbounds.vless]
+type = "vless"
+server = "127.0.0.1"
+port = 443
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+tls = true
+sni = "example.com"
+[[rules]]
+type = "match"
+target = "ss"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(matches!(
+            result.config.resolve_outbound("ss"),
+            Some(Outbound::Shadowsocks(_))
+        ));
+        assert!(matches!(
+            result.config.resolve_outbound("trojan"),
+            Some(Outbound::Trojan(_))
+        ));
+        assert!(matches!(
+            result.config.resolve_outbound("vless"),
+            Some(Outbound::Vless(_))
+        ));
     }
 
     #[test]

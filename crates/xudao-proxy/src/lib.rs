@@ -1,13 +1,26 @@
 #![forbid(unsafe_code)]
 
+mod address;
 mod error;
 mod http;
 pub mod inbound;
 pub mod outbound;
 pub mod relay;
+mod shadowsocks;
 mod target;
+mod tls;
+mod trojan;
+mod vless;
+
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use error::{ProxyError, Result};
 pub use inbound::{Protocols, TrafficHandler, serve};
 pub use outbound::Outbound;
 pub use target::{Target, TargetHost};
+
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+pub type BoxedStream = Box<dyn AsyncStream>;
