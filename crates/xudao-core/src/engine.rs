@@ -21,6 +21,12 @@ pub enum CoreError {
     },
     #[error("no inbound listeners are configured")]
     NoInbounds,
+    #[error("failed to start transparent inbound `{name}`: {source}")]
+    DataPath {
+        name: String,
+        #[source]
+        source: xudao_datapath::DataPathError,
+    },
 }
 
 pub struct Engine {
@@ -33,6 +39,7 @@ pub struct Engine {
 pub struct RunningServer {
     addresses: Vec<(String, SocketAddr)>,
     handles: Vec<JoinHandle<()>>,
+    _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
 }
 
 impl RunningServer {
@@ -62,11 +69,17 @@ impl Engine {
             outbounds.insert(name.clone(), convert_outbound(outbound));
         }
         let rules = RuleEngine::new(config.rules.clone());
+        let outbound_mark = config
+            .inbounds
+            .iter()
+            .any(|inbound| inbound.transparent)
+            .then_some(xudao_datapath::MARK);
+        tracing::debug!(mark = ?outbound_mark, "engine configured");
         Ok(Self {
             config,
             rules,
             outbounds,
-            outbound_mark: None,
+            outbound_mark,
         })
     }
 
@@ -77,6 +90,9 @@ impl Engine {
 
         let mut bound = Vec::with_capacity(self.config.inbounds.len());
         for inbound in &self.config.inbounds {
+            if inbound.transparent {
+                continue;
+            }
             let listener =
                 TcpListener::bind(inbound.listen)
                     .await
@@ -93,7 +109,23 @@ impl Engine {
             bound.push((inbound.name.clone(), address, inbound.protocols, listener));
         }
 
-        let mut addresses = Vec::with_capacity(bound.len());
+        let mut addresses = Vec::with_capacity(self.config.inbounds.len());
+        let mut tproxy = Vec::new();
+        for inbound in &self.config.inbounds {
+            if !inbound.transparent {
+                continue;
+            }
+            let handler: Arc<dyn TrafficHandler> = self.clone();
+            let server = xudao_datapath::tproxy::start(inbound.listen, handler)
+                .await
+                .map_err(|source| CoreError::DataPath {
+                    name: inbound.name.clone(),
+                    source,
+                })?;
+            addresses.push((inbound.name.clone(), server.local_addr()));
+            tproxy.push(server);
+        }
+
         let mut handles = Vec::with_capacity(bound.len());
         for (name, address, protocols, listener) in bound {
             addresses.push((name.clone(), address));
@@ -108,7 +140,11 @@ impl Engine {
             }));
         }
 
-        Ok(RunningServer { addresses, handles })
+        Ok(RunningServer {
+            addresses,
+            handles,
+            _tproxy: tproxy,
+        })
     }
 
     fn select<'a>(&'a self, target: &Target) -> Result<(&'a str, &'a ProxyOutbound), ProxyError> {

@@ -11,6 +11,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 - 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端。
 - 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
+- Linux TPROXY 透明 TCP 入站（需要 root、nftables 和 iproute2）。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS）、VLESS（TCP/TLS）。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、
@@ -19,8 +20,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 ## 尚未实现
 
-- TUN、TPROXY、eBPF 数据面。
-- DNS 服务、fake-IP、流量嗅探。
+- TUN、eBPF 数据面。
+- TPROXY 的 UDP 捕获；DNS 服务、fake-IP、流量嗅探。
 - 代理组、订阅、GEO 数据。
 - VMess、Hysteria2、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
@@ -53,6 +54,19 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 ```
 
 入站没有认证，并且只绑定回环地址。不要把端口暴露到不可信网络。
+
+## Linux 透明 TCP 模式
+
+透明捕获使用 nftables TPROXY，需要 root、`nft` 和 `iproute2`。目前捕获本机
+发起和转发的 TCP，暂不捕获 UDP。
+
+```sh
+sudo target/debug/xudao run --config examples/tproxy.toml
+```
+
+示例里是占位的 Shadowsocks 配置，请先修改。守护进程会创建 `table inet xudao`
+和策略路由表 `2023`，并在收到 SIGINT/SIGTERM 时删除。回环和私有地址会绕过代理，
+守护进程自己的出站 socket 会设置 `0x1` mark，避免被再次捕获。
 
 ## 配置
 

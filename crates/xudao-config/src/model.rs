@@ -97,6 +97,7 @@ pub struct Inbound {
     pub name: String,
     pub listen: SocketAddr,
     pub protocols: InboundProtocols,
+    pub transparent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -52,6 +52,8 @@ struct NativeInbound {
     listen: String,
     #[serde(default)]
     protocols: Option<Vec<String>>,
+    #[serde(default)]
+    transparent: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -195,6 +197,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
             name: name.clone(),
             listen: parse_socket_addr(&inbound.listen, &format!("inbounds.{name}.listen"))?,
             protocols: parse_protocols(inbound.protocols.as_deref(), &name)?,
+            transparent: inbound.transparent,
         });
     }
 
@@ -574,6 +577,21 @@ target = "ss"
             result.config.resolve_outbound("vless"),
             Some(Outbound::Vless(_))
         ));
+    }
+
+    #[test]
+    fn parses_transparent_inbound() {
+        let config = r#"
+version = 1
+[inbounds.tproxy]
+listen = "0.0.0.0:7891"
+transparent = true
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(result.config.inbounds[0].transparent);
     }
 
     #[test]

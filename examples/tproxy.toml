@@ -1,0 +1,22 @@
+version = 1
+
+[general]
+mode = "rule"
+log_level = "info"
+
+# Linux TPROXY inbound. Requires root, nftables, and iproute2.
+[inbounds.tproxy]
+listen = "0.0.0.0:7891"
+transparent = true
+
+[outbounds.proxy]
+type = "shadowsocks"
+server = "127.0.0.1"
+port = 8388
+method = "2022-blake3-aes-128-gcm"
+# Replace with a real base64 PSK. The value below is a placeholder.
+password = "AAAAAAAAAAAAAAAAAAAAAA=="
+
+[[rules]]
+type = "match"
+target = "proxy"

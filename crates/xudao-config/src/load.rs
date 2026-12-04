@@ -89,6 +89,17 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
             "no inbound listeners are configured".to_string(),
         ));
     }
+    if config
+        .inbounds
+        .iter()
+        .filter(|inbound| inbound.transparent)
+        .count()
+        > 1
+    {
+        return Err(ConfigError::Invalid(
+            "only one transparent inbound is supported".to_string(),
+        ));
+    }
 
     let mut listens = BTreeSet::new();
     let mut inbound_names = BTreeSet::new();
@@ -107,6 +118,12 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
         if inbound.protocols.is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "inbound `{}` enables no protocols",
+                inbound.name
+            )));
+        }
+        if inbound.transparent && inbound.listen.port() == 0 {
+            return Err(ConfigError::Invalid(format!(
+                "transparent inbound `{}` must use a fixed non-zero port",
                 inbound.name
             )));
         }

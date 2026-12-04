@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use tokio::signal::unix::{SignalKind, signal};
 use xudao_common::init_logging;
 use xudao_config::load_from_path;
 use xudao_core::Engine;
@@ -60,9 +61,14 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
     }
     tracing::info!("xudao is running; press Ctrl-C to stop");
 
-    tokio::signal::ctrl_c()
-        .await
-        .context("failed to wait for shutdown signal")?;
+    let mut terminate =
+        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            result.context("failed to wait for shutdown signal")?;
+        }
+        _ = terminate.recv() => {}
+    }
     tracing::info!("shutting down");
     server.shutdown();
     Ok(())

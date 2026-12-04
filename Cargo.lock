@@ -1548,8 +1548,21 @@ dependencies = [
  "tokio",
  "tracing",
  "xudao-config",
+ "xudao-datapath",
  "xudao-proxy",
  "xudao-rules",
+]
+
+[[package]]
+name = "xudao-datapath"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "xudao-proxy",
 ]
 
 [[package]]

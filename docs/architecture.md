@@ -173,7 +173,7 @@ the performance path. Benchmark against gVisor before locking the choice.
 | Backend  | Platform              | Requires                                                      | Role                                                                        |
 | -------- | --------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | primary performance path; kernel direct bypass; primary rooted Android path |
-| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | fallback when eBPF is unavailable                                           |
+| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP path; UDP pending; fallback when eBPF is unavailable  |
 | `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | unrooted Android default; portable fallback                                 |
 | `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                               |
 

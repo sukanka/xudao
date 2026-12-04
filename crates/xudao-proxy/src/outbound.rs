@@ -134,6 +134,7 @@ pub(crate) async fn connect_host(host: &str, port: u16, mark: Option<u32>) -> Re
 }
 
 pub(crate) async fn connect_addr(addr: SocketAddr, mark: Option<u32>) -> Result<TcpStream> {
+    tracing::debug!(%addr, ?mark, "connecting outbound socket");
     let future = async {
         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nonblocking(true)?;

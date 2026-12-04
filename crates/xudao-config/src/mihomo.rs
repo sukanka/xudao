@@ -254,6 +254,7 @@ fn make_inbound(
         name: name.to_string(),
         listen: SocketAddr::new(ip, port),
         protocols,
+        transparent: false,
     })
 }
 

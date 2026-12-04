@@ -4,6 +4,7 @@ members = [
     "crates/xudao-common",
     "crates/xudao-config",
     "crates/xudao-core",
+    "crates/xudao-datapath",
     "crates/xudao-proxy",
     "crates/xudao-rules",
 ]

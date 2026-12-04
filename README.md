@@ -14,6 +14,7 @@ still under development.
 - Native TOML configuration and a mihomo-compatible YAML frontend for the
   documented subset.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
+- Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), and VLESS (TCP/TLS).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `DST-PORT`,
@@ -23,8 +24,8 @@ still under development.
 
 ## Not implemented yet
 
-- TUN, TPROXY, and eBPF datapaths.
-- DNS server, fake-IP, and sniffing.
+- TUN and eBPF datapaths.
+- UDP capture for TPROXY; DNS server, fake-IP, and sniffing.
 - Proxy groups, subscriptions, and GEO data.
 - VMess, Hysteria2, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
@@ -58,6 +59,21 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 
 The inbound has no authentication and binds to loopback. Do not expose it to an
 untrusted network.
+
+## Transparent TCP mode (Linux)
+
+Transparent capture uses nftables TPROXY and requires root, `nft`, and
+`iproute2`. It captures locally generated and forwarded TCP; UDP is not captured
+yet.
+
+```sh
+sudo target/debug/xudao run --config examples/tproxy.toml
+```
+
+The example uses a placeholder Shadowsocks server; edit it first. The daemon
+creates `table inet xudao` and policy-routing table `2023`, and removes them on
+SIGINT/SIGTERM. Loopback and private destinations bypass the proxy, and the
+damon's own outbound sockets are marked `0x1` so they do not get captured again.
 
 ## Configuration
 

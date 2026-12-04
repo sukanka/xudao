@@ -88,6 +88,10 @@ stack = "lwip"
 mtu = 1500
 auto_route = true
 
+[inbounds.tproxy]
+listen = "0.0.0.0:7891"
+transparent = true
+
 [outbounds.socks]
 type = "socks5"
 server = "127.0.0.1"
@@ -118,6 +122,10 @@ enable = true
 listen = "0.0.0.0:1053"
 mode = "fake-ip"
 ```
+
+`inbounds.tproxy` is Linux-only. It requires root (or the required
+capabilities), `nft`, and `iproute2`. The initial implementation captures TCP
+only; UDP and DNS capture are pending.
 
 Rules:
 

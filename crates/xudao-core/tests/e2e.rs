@@ -30,6 +30,7 @@ fn test_config() -> Config {
         name: "mixed".to_string(),
         listen: "127.0.0.1:0".parse().expect("listen address"),
         protocols: InboundProtocols::MIXED,
+        transparent: false,
     });
     config.rules.push(Rule::Match {
         target: "DIRECT".to_string(),
