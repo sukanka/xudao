@@ -1,0 +1,18 @@
+[package]
+name = "xudao-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+xudao-config = { path = "../xudao-config" }
+xudao-proxy = { path = "../xudao-proxy" }
+xudao-rules = { path = "../xudao-rules" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

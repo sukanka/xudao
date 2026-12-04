@@ -1,0 +1,222 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Duration, sleep};
+
+use crate::error::{ProxyError, Result};
+use crate::http;
+use crate::target::{Target, TargetHost};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Protocols {
+    pub socks: bool,
+    pub http: bool,
+}
+
+#[async_trait]
+pub trait TrafficHandler: Send + Sync {
+    async fn handle_tcp(&self, target: Target, stream: TcpStream) -> Result<()>;
+}
+
+pub async fn serve(
+    listener: TcpListener,
+    protocols: Protocols,
+    handler: Arc<dyn TrafficHandler>,
+) -> Result<()> {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    if let Err(error) = handle_connection(stream, protocols, handler).await {
+                        tracing::debug!(%peer, %error, "connection closed with error");
+                    }
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "inbound accept failed");
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    protocols: Protocols,
+    handler: Arc<dyn TrafficHandler>,
+) -> Result<()> {
+    let mut first = [0u8; 1];
+    let read = stream.peek(&mut first).await?;
+    if read == 0 {
+        return Ok(());
+    }
+
+    let target = if first[0] == 0x05 {
+        if !protocols.socks {
+            return Err(ProxyError::Unsupported(
+                "SOCKS is disabled on this inbound".to_string(),
+            ));
+        }
+        socks5_handshake(&mut stream).await?
+    } else {
+        if !protocols.http {
+            return Err(ProxyError::Unsupported(
+                "HTTP is disabled on this inbound".to_string(),
+            ));
+        }
+        http_handshake(&mut stream).await?
+    };
+
+    handler.handle_tcp(target, stream).await
+}
+
+async fn socks5_handshake(stream: &mut TcpStream) -> Result<Target> {
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).await?;
+    if header[0] != 0x05 {
+        return Err(ProxyError::Protocol(format!(
+            "unexpected SOCKS version {}",
+            header[0]
+        )));
+    }
+
+    let method_count = header[1] as usize;
+    if method_count == 0 {
+        return Err(ProxyError::Protocol(
+            "SOCKS client offered no authentication methods".to_string(),
+        ));
+    }
+    let mut methods = vec![0u8; method_count];
+    stream.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        let _ = stream.write_all(&[0x05, 0xff]).await;
+        return Err(ProxyError::Unsupported(
+            "SOCKS authentication is not implemented; no-auth required".to_string(),
+        ));
+    }
+    stream.write_all(&[0x05, 0x00]).await?;
+
+    let mut request = [0u8; 4];
+    stream.read_exact(&mut request).await?;
+    if request[0] != 0x05 {
+        return Err(ProxyError::Protocol(
+            "invalid SOCKS request version".to_string(),
+        ));
+    }
+    if request[1] != 0x01 {
+        socks5_reply(stream, 0x07).await;
+        return Err(ProxyError::Unsupported(
+            "only SOCKS CONNECT is supported".to_string(),
+        ));
+    }
+    if request[2] != 0x00 {
+        return Err(ProxyError::Protocol(
+            "invalid SOCKS reserved byte".to_string(),
+        ));
+    }
+
+    let host = match request[3] {
+        0x01 => {
+            let mut address = [0u8; 4];
+            stream.read_exact(&mut address).await?;
+            TargetHost::Ip(Ipv4Addr::from(address).into())
+        }
+        0x03 => {
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).await?;
+            let length = length[0] as usize;
+            if length == 0 {
+                socks5_reply(stream, 0x08).await;
+                return Err(ProxyError::Protocol("empty SOCKS domain name".to_string()));
+            }
+            let mut address = vec![0u8; length];
+            stream.read_exact(&mut address).await?;
+            let domain = String::from_utf8(address).map_err(|_| {
+                ProxyError::Protocol("SOCKS domain name is not valid UTF-8".to_string())
+            })?;
+            TargetHost::Domain(domain)
+        }
+        0x04 => {
+            let mut address = [0u8; 16];
+            stream.read_exact(&mut address).await?;
+            TargetHost::Ip(Ipv6Addr::from(address).into())
+        }
+        other => {
+            socks5_reply(stream, 0x08).await;
+            return Err(ProxyError::Unsupported(format!(
+                "unsupported SOCKS address type {other}"
+            )));
+        }
+    };
+
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).await?;
+    let target = match Target::new(host, u16::from_be_bytes(port)) {
+        Ok(target) => target,
+        Err(error) => {
+            socks5_reply(stream, 0x08).await;
+            return Err(error);
+        }
+    };
+
+    stream
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+    Ok(target)
+}
+
+async fn socks5_reply(stream: &mut TcpStream, code: u8) {
+    let _ = stream
+        .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await;
+}
+
+async fn http_handshake(stream: &mut TcpStream) -> Result<Target> {
+    let head = http::read_head(stream, 16 * 1024).await?;
+    let text = std::str::from_utf8(&head)
+        .map_err(|_| ProxyError::Protocol("HTTP header is not valid UTF-8".to_string()))?;
+    let request_line = text
+        .lines()
+        .next()
+        .ok_or_else(|| ProxyError::Protocol("empty HTTP request".to_string()))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| ProxyError::Protocol("missing HTTP method".to_string()))?;
+    let authority = parts
+        .next()
+        .ok_or_else(|| ProxyError::Protocol("missing HTTP target".to_string()))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| ProxyError::Protocol("missing HTTP version".to_string()))?;
+
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        http::write_status(stream, "400 Bad Request").await?;
+        return Err(ProxyError::Protocol(
+            "malformed HTTP request line".to_string(),
+        ));
+    }
+    if !method.eq_ignore_ascii_case("CONNECT") {
+        http::write_status(stream, "405 Method Not Allowed").await?;
+        return Err(ProxyError::Unsupported(
+            "only HTTP CONNECT is supported".to_string(),
+        ));
+    }
+
+    let target = match Target::parse_authority(authority) {
+        Ok(target) => target,
+        Err(error) => {
+            http::write_status(stream, "400 Bad Request").await?;
+            return Err(error);
+        }
+    };
+
+    stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    Ok(target)
+}

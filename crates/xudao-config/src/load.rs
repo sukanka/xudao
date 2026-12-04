@@ -1,0 +1,228 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::BuildResult;
+use crate::error::ConfigError;
+use crate::mihomo;
+use crate::model::{Config, DIRECT, Mode, REJECT};
+use crate::native;
+
+pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    Toml,
+    MihomoYaml,
+}
+
+impl ConfigFormat {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("toml") => Some(Self::Toml),
+            Some("yaml" | "yml") => Some(Self::MihomoYaml),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub warnings: Vec<String>,
+}
+
+pub fn load_from_path(path: &Path) -> Result<LoadedConfig, ConfigError> {
+    let metadata = std::fs::metadata(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::TooLarge {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+            limit: MAX_CONFIG_BYTES,
+        });
+    }
+
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let format = ConfigFormat::from_path(path).ok_or_else(|| {
+        ConfigError::Unsupported(format!(
+            "cannot infer config format from `{}`; use .toml, .yaml, or .yml",
+            path.display()
+        ))
+    })?;
+
+    match format {
+        ConfigFormat::Toml => parse_native(&text),
+        ConfigFormat::MihomoYaml => parse_mihomo(&text),
+    }
+}
+
+pub fn parse_native(text: &str) -> Result<LoadedConfig, ConfigError> {
+    finish(native::parse(text)?)
+}
+
+pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
+    finish(mihomo::parse(text)?)
+}
+
+fn finish(mut result: BuildResult) -> Result<LoadedConfig, ConfigError> {
+    validate(&result.config, &mut result.warnings)?;
+    Ok(LoadedConfig {
+        config: result.config,
+        warnings: result.warnings,
+    })
+}
+
+fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+    if config.inbounds.is_empty() {
+        return Err(ConfigError::Invalid(
+            "no inbound listeners are configured".to_string(),
+        ));
+    }
+
+    let mut listens = BTreeSet::new();
+    let mut inbound_names = BTreeSet::new();
+    for inbound in &config.inbounds {
+        if inbound.name.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "inbound name must not be empty".to_string(),
+            ));
+        }
+        if !inbound_names.insert(inbound.name.to_ascii_lowercase()) {
+            return Err(ConfigError::Invalid(format!(
+                "duplicate inbound name `{}`",
+                inbound.name
+            )));
+        }
+        if inbound.protocols.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "inbound `{}` enables no protocols",
+                inbound.name
+            )));
+        }
+        if !listens.insert(inbound.listen) {
+            return Err(ConfigError::Invalid(format!(
+                "duplicate inbound listen address {}",
+                inbound.listen
+            )));
+        }
+    }
+
+    let mut outbound_names = BTreeSet::new();
+    for (name, outbound) in &config.outbounds {
+        if !outbound_names.insert(name.to_ascii_lowercase()) {
+            return Err(ConfigError::Invalid(format!(
+                "outbound name `{name}` collides with another name ignoring case"
+            )));
+        }
+        let reserved = name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT);
+        if reserved
+            && !matches!(
+                outbound,
+                crate::model::Outbound::Direct | crate::model::Outbound::Reject
+            )
+        {
+            return Err(ConfigError::Invalid(format!(
+                "outbound name `{name}` is reserved"
+            )));
+        }
+    }
+
+    for (index, rule) in config.rules.iter().enumerate() {
+        if config.resolve_outbound(rule.target()).is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "rule {} targets unknown outbound `{}`",
+                index + 1,
+                rule.target()
+            )));
+        }
+    }
+
+    if config.mode == Mode::Rule && config.rules.is_empty() {
+        warnings.push("mode is `rule` but no rules are configured".to_string());
+    }
+    if !matches!(config.rules.last(), Some(xudao_rules::Rule::Match { .. })) {
+        warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
+    }
+    if config.dns.enable {
+        warnings.push(
+            "DNS server is not implemented yet; DNS settings are parsed but not served".to_string(),
+        );
+    }
+    if config.mode == Mode::Global
+        && !config
+            .outbounds
+            .keys()
+            .any(|name| !name.eq_ignore_ascii_case(DIRECT) && !name.eq_ignore_ascii_case(REJECT))
+    {
+        warnings.push(
+            "mode is `global` but no proxy outbound is configured; DIRECT will be used".to_string(),
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOML_CONFIG: &str = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+
+    const YAML_CONFIG: &str = r#"
+mixed-port: 7890
+rules:
+  - MATCH,DIRECT
+"#;
+
+    #[test]
+    fn parses_both_frontends() {
+        let toml_config = parse_native(TOML_CONFIG).expect("toml");
+        let yaml_config = parse_mihomo(YAML_CONFIG).expect("yaml");
+        assert_eq!(toml_config.config.inbounds.len(), 1);
+        assert_eq!(yaml_config.config.inbounds.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unknown_rule_target() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "match"
+target = "missing"
+"#;
+        assert!(parse_native(config).is_err());
+    }
+
+    #[test]
+    fn infers_format_from_extension() {
+        assert_eq!(
+            ConfigFormat::from_path(Path::new("config.toml")),
+            Some(ConfigFormat::Toml)
+        );
+        assert_eq!(
+            ConfigFormat::from_path(Path::new("config.YAML")),
+            Some(ConfigFormat::MihomoYaml)
+        );
+        assert_eq!(ConfigFormat::from_path(Path::new("config.json")), None);
+    }
+}

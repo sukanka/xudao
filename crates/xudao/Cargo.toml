@@ -1,0 +1,20 @@
+[package]
+name = "xudao"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "High-performance transparent proxy for Linux and Android"
+
+[[bin]]
+name = "xudao"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+xudao-common = { path = "../xudao-common" }
+xudao-config = { path = "../xudao-config" }
+xudao-core = { path = "../xudao-core" }

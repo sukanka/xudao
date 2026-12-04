@@ -1,0 +1,80 @@
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use xudao_common::init_logging;
+use xudao_config::load_from_path;
+use xudao_core::Engine;
+
+#[derive(Debug, Parser)]
+#[command(name = "xudao", version, about = "High-performance transparent proxy")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the proxy daemon.
+    Run {
+        /// Path to a TOML or mihomo YAML configuration file.
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+    /// Validate a configuration file without starting listeners.
+    Check {
+        /// Path to a TOML or mihomo YAML configuration file.
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Run { config } => run(config).await,
+        Command::Check { config } => check(config),
+    }
+}
+
+async fn run(path: PathBuf) -> anyhow::Result<()> {
+    let loaded = load_from_path(&path)
+        .with_context(|| format!("failed to load config {}", path.display()))?;
+    init_logging(loaded.config.log_level.as_filter()).context("failed to initialize logging")?;
+    for warning in &loaded.warnings {
+        tracing::warn!("{warning}");
+    }
+
+    let engine = Arc::new(Engine::new(loaded.config).context("failed to build engine")?);
+    let server = Arc::clone(&engine)
+        .start()
+        .await
+        .context("failed to start listeners")?;
+
+    for (name, address) in server.addresses() {
+        tracing::info!(inbound = %name, %address, "listening");
+    }
+    tracing::info!("xudao is running; press Ctrl-C to stop");
+
+    tokio::signal::ctrl_c()
+        .await
+        .context("failed to wait for shutdown signal")?;
+    tracing::info!("shutting down");
+    server.shutdown();
+    Ok(())
+}
+
+fn check(path: PathBuf) -> anyhow::Result<()> {
+    let loaded = load_from_path(&path)
+        .with_context(|| format!("failed to load config {}", path.display()))?;
+    init_logging(loaded.config.log_level.as_filter()).context("failed to initialize logging")?;
+    for warning in &loaded.warnings {
+        tracing::warn!("{warning}");
+    }
+    println!("configuration is valid");
+    Ok(())
+}
