@@ -14,7 +14,8 @@ datapaths, protocol breadth, and the Android app are still under development.
   documented subset.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
 - Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
-- DNS forwarding over UDP/TCP with real-IP-to-domain association for transparent rules.
+- DNS service over UDP/TCP with UDP and TCP upstreams and real-IP-to-domain
+  association for transparent rules.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks and selector switching through the API.
 - Clash-compatible API endpoints, live connection tracking, a `/traffic`
@@ -84,8 +85,9 @@ damon's own outbound sockets are marked `0x1` so they do not get captured again.
 
 When `[dns]` is enabled, local DNS on port 53 is redirected to the xudao DNS
 service. Answers are recorded in a TTL-bounded real-IP-to-domain map so domain
-rules still work for transparent TCP. Plain UDP upstreams are supported; DoH/
-DoT and fake-IP are pending.
+rules still work for transparent TCP. Bare IPs, `udp://`, and `tcp://` upstreams
+are supported; UDP answers with the truncated (TC) bit are retried over TCP.
+DoH/DoT and fake-IP are pending.
 
 QUIC (UDP/443) is dropped by default in transparent mode to prevent browsers
 from bypassing the TCP proxy. Set `block_quic = false` to let QUIC go direct.

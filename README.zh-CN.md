@@ -12,7 +12,7 @@ Android 应用仍在开发中。
 - 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端。
 - 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
 - Linux TPROXY 透明 TCP 入站（需要 root、nftables 和 iproute2）。
-- DNS UDP/TCP 转发，并把真实 IP 关联回域名，供透明规则使用。
+- DNS 服务支持 UDP/TCP 监听和 UDP/TCP 上游，并把真实 IP 关联回域名，供透明规则使用。
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查，
   select 组可通过 API 切换。
 - Clash 兼容的 API、实时连接跟踪、`/traffic` WebSocket、select 组切换，以及
@@ -77,8 +77,9 @@ sudo target/debug/xudao run --config examples/tproxy.toml
 守护进程自己的出站 socket 会设置 `0x1` mark，避免被再次捕获。
 
 启用 `[dns]` 后，本机 53 端口的 DNS 会被重定向到 xudao DNS 服务。DNS 应答会写入
-TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则。目前只支持普通
-UDP 上游；DoH/DoT 和 fake-IP 尚未实现。
+TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则。支持裸 IP、
+`udp://` 和 `tcp://` 上游；UDP 应答带截断（TC）位时会改用 TCP 重试。
+DoH/DoT 和 fake-IP 尚未实现。
 
 透明模式默认丢弃 QUIC（UDP/443），避免浏览器绕过 TCP 代理；设置
 `block_quic = false` 可让 QUIC 直连。Hysteria2 使用 UDP，如果服务端端口是 443，

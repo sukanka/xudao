@@ -2574,6 +2574,7 @@ name = "xudao-dns"
 version = "0.1.0"
 dependencies = [
  "hickory-proto",
+ "libc",
  "socket2",
  "thiserror",
  "tokio",

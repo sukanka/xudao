@@ -127,8 +127,10 @@ nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
 `inbounds.tproxy` is Linux-only. It requires root (or the required
 capabilities), `nft`, and `iproute2`. The initial implementation captures TCP;
 when `dns.enable` is set, IPv4 DNS on port 53 is redirected to the xudao DNS
-service, which forwards over UDP and records a TTL-bounded IP-to-domain map.
-General UDP capture and fake-IP are pending; `mode = "redir-host"` is the
+service, which forwards to the configured upstreams and records a TTL-bounded
+IP-to-domain map. `nameservers` accepts bare IPs and `udp://` or `tcp://`
+endpoints; truncated UDP answers are retried over TCP. General UDP capture,
+DoH/DoT upstreams, and fake-IP are pending; `mode = "redir-host"` is the
 effective behavior.
 
 `block_quic` defaults to true for transparent inbounds and drops UDP/443 so
