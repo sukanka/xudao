@@ -23,13 +23,14 @@ Android 应用仍在开发中。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、
   `DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、`NETWORK`、`MATCH`，以及逻辑
   `AND`/`OR`/`NOT` 组合。
+- 文件型 rule providers 和 `RULE-SET`，支持 domain、ipcidr、classical 载荷。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径的端到端测试。
 
 ## 尚未实现
 
 - TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。
 - fake-IP、DNS 嗅探、DoH/DoT 上游。
-- 进程/UID 匹配、rule providers 和订阅。
+- 进程/UID 匹配、远程（HTTP）rule providers 和订阅。
 - VMess、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
 - 零停机热重载。

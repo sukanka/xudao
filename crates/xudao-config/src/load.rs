@@ -61,9 +61,10 @@ pub fn load_from_path(path: &Path) -> Result<LoadedConfig, ConfigError> {
         ))
     })?;
 
+    let base = path.parent();
     match format {
-        ConfigFormat::Toml => parse_native(&text),
-        ConfigFormat::MihomoYaml => parse_mihomo(&text),
+        ConfigFormat::Toml => finish(native::parse_at(&text, base)?),
+        ConfigFormat::MihomoYaml => finish(mihomo::parse_at(&text, base)?),
     }
 }
 
@@ -415,6 +416,39 @@ type = "match"
 target = "auto"
 "#;
         assert!(parse_native(config).is_err());
+    }
+
+    #[test]
+    fn resolves_provider_paths_relative_to_config() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("rules.yaml"),
+            "payload:\n  - example.com\n",
+        )
+        .expect("write provider");
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            r#"
+mixed-port: 7890
+rule-providers:
+  local:
+    type: file
+    behavior: domain
+    path: rules.yaml
+rules:
+  - RULE-SET,local,DIRECT
+"#,
+        )
+        .expect("write config");
+
+        let loaded = load_from_path(&config_path).expect("load config");
+        assert_eq!(loaded.config.rules.len(), 1);
+        assert!(matches!(
+            &loaded.config.rules[0],
+            xudao_rules::Rule::DomainSuffix { value, target }
+                if value == "example.com" && target == "DIRECT"
+        ));
     }
 
     #[test]

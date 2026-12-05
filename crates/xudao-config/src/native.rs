@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use crate::model::{
     Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
     Socks5Outbound, TrojanOutbound, VlessOutbound,
 };
+use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 
 #[derive(Debug, Deserialize)]
 struct NativeConfig {
@@ -31,6 +32,8 @@ struct NativeConfig {
     rules: Vec<NativeRule>,
     #[serde(default)]
     dns: NativeDns,
+    #[serde(default, rename = "rule-providers")]
+    rule_providers: BTreeMap<String, NativeRuleProvider>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -148,6 +151,18 @@ enum IntervalValue {
 }
 
 #[derive(Debug, Deserialize)]
+struct NativeRuleProvider {
+    #[serde(rename = "type")]
+    kind: String,
+    behavior: String,
+    path: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum NativeRule {
     Domain {
@@ -190,6 +205,10 @@ enum NativeRule {
     },
     Network {
         value: String,
+        target: String,
+    },
+    RuleSet {
+        provider: String,
         target: String,
     },
     And {
@@ -290,6 +309,10 @@ struct NativeDns {
 }
 
 pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
+    parse_at(text, None)
+}
+
+pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, ConfigError> {
     let raw: NativeConfig = toml::from_str(text)?;
     if raw.version != 1 {
         return Err(ConfigError::Unsupported(format!(
@@ -348,9 +371,52 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
         outbounds.insert(name, convert_outbound(outbound)?);
     }
 
+    let mut providers = ProviderSet::new(base);
+    for (name, provider) in raw.rule_providers {
+        for key in provider.extra.keys() {
+            warnings.push(format!("unknown key `{key}` in rule-providers.{name}"));
+        }
+        if !provider.kind.eq_ignore_ascii_case("file") {
+            return Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` uses unsupported type `{}`; only file providers are implemented",
+                provider.kind
+            )));
+        }
+        let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
+            ConfigError::Unsupported(format!(
+                "rule provider `{name}` uses unsupported behavior `{}`",
+                provider.behavior
+            ))
+        })?;
+        let format = match provider.format.as_deref() {
+            None => ProviderFormat::Yaml,
+            Some(value) => ProviderFormat::parse(value).ok_or_else(|| {
+                ConfigError::Unsupported(format!(
+                    "rule provider `{name}` uses unsupported format `{value}`"
+                ))
+            })?,
+        };
+        validate_nonempty(&provider.path, "rule provider path")?;
+        providers.insert(
+            name.clone(),
+            ProviderSpec {
+                behavior,
+                format,
+                path: PathBuf::from(provider.path),
+            },
+        )?;
+    }
+
     let mut rules = Vec::with_capacity(raw.rules.len());
     for rule in raw.rules {
-        rules.push(convert_rule(rule)?);
+        match rule {
+            NativeRule::RuleSet { provider, target } => {
+                validate_nonempty(&provider, "rule-set provider")?;
+                validate_nonempty(&target, "rule target")?;
+                rules.extend(providers.expand(&provider, &target)?);
+            }
+            other => rules.push(convert_rule(other)?),
+        }
     }
 
     let mut groups = BTreeMap::new();
@@ -681,6 +747,9 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::Network { value, target })
         }
+        NativeRule::RuleSet { .. } => Err(ConfigError::Invalid(
+            "rule-set entries must be expanded before conversion".to_string(),
+        )),
         NativeRule::And { rules, target } => convert_logical_rule(LogicalKind::And, rules, target),
         NativeRule::Or { rules, target } => convert_logical_rule(LogicalKind::Or, rules, target),
         NativeRule::Not { rules, target } => convert_logical_rule(LogicalKind::Not, rules, target),
@@ -1058,6 +1127,80 @@ target = "auto"
         );
         assert_eq!(group.interval_secs, Some(300));
         assert_eq!(group.tolerance_ms, Some(100));
+    }
+
+    #[test]
+    fn expands_file_rule_providers() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("ads.yaml");
+        std::fs::write(&path, "payload:\n  - '+.example.com'\n  - example.org\n")
+            .expect("write provider");
+        let config = format!(
+            r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[rule-providers.ads]
+type = "file"
+behavior = "domain"
+path = "{}"
+[[rules]]
+type = "rule-set"
+provider = "ads"
+target = "REJECT"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#,
+            path.display()
+        );
+        let result = parse(&config).expect("config should parse");
+        assert_eq!(result.config.rules.len(), 3);
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::DomainSuffix { value, target }
+                if value == "example.com" && target == "REJECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[1],
+            Rule::DomainSuffix { value, target }
+                if value == "example.org" && target == "REJECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[2],
+            Rule::Match { target } if target == "DIRECT"
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_rule_provider() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "rule-set"
+provider = "missing"
+target = "DIRECT"
+"#;
+        assert!(parse(config).is_err());
+    }
+
+    #[test]
+    fn rejects_remote_rule_provider() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[rule-providers.remote]
+type = "http"
+behavior = "domain"
+path = "rules.yaml"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        assert!(parse(config).is_err());
     }
 
     #[test]

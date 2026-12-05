@@ -6,6 +6,7 @@ mod load;
 mod mihomo;
 mod model;
 mod native;
+mod providers;
 
 pub use error::ConfigError;
 pub use load::{

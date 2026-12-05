@@ -164,8 +164,9 @@ are exposed through `/proxies`; active connections are exposed through
 `GEOIP` and `GEOSITE` rules are expanded at load time from `geoip.dat` and
 `geosite.dat`. Set `general.geoip_path` / `general.geosite_path`, use
 `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`, or place the files in the working
-directory. Regex GEOSITE entries are skipped with a warning; rule providers and
-subscriptions are not implemented yet.
+directory. Regex GEOSITE entries are skipped with a warning. File-based rule
+providers are supported; remote (HTTP) providers, subscriptions, and provider
+refresh are not implemented yet.
 
 Rules:
 
@@ -241,6 +242,41 @@ target = "DIRECT"
 `SRC-IP-CIDR` and `SRC-PORT` use the client address reported by the datapath.
 `GEOIP`/`GEOSITE` are expanded at load time and are rejected inside logical
 rules; process and UID rules are not implemented.
+
+File-based rule providers are supported in both frontends. `RULE-SET` expands in
+place at load time, so rule order is preserved and `/rules` shows the expanded
+rules:
+
+```yaml
+rule-providers:
+  ads:
+    type: file
+    behavior: domain
+    format: yaml # yaml (default) or text
+    path: ./rules/ads.yaml
+rules:
+  - RULE-SET,ads,REJECT
+```
+
+```toml
+[rule-providers.ads]
+type = "file"
+behavior = "domain"
+path = "./rules/ads.yaml"
+
+[[rules]]
+type = "rule-set"
+provider = "ads"
+target = "REJECT"
+```
+
+`behavior` is `domain`, `ipcidr`, or `classical`. Domain entries use suffix
+semantics and may start with `+.` or `.`; wildcards are rejected. `ipcidr`
+entries set `no-resolve`. Classical entries are full rules without a target and
+must not contain `MATCH`. Paths are resolved relative to the config file. File
+providers are loaded once; `interval`, `url`, and remote HTTP providers are not
+implemented. Limits are 8 MiB per file, 100,000 entries, and 4096 bytes per
+entry.
 
 ## 6. Canonical semantics
 

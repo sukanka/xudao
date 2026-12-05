@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -12,6 +13,7 @@ use crate::model::{
     Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
     Socks5Outbound, TrojanOutbound, VlessOutbound,
 };
+use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -46,6 +48,8 @@ struct MihomoConfig {
     external_controller: Option<String>,
     #[serde(default)]
     secret: Option<String>,
+    #[serde(default, rename = "rule-providers")]
+    rule_providers: BTreeMap<String, MihomoRuleProvider>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -67,6 +71,23 @@ struct MihomoGroup {
     tolerance: Option<u64>,
     #[serde(default)]
     lazy: Option<bool>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoRuleProvider {
+    #[serde(rename = "type")]
+    kind: String,
+    behavior: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    interval: Option<u64>,
+    #[serde(default)]
+    format: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -136,6 +157,10 @@ struct MihomoTun {
 }
 
 pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
+    parse_at(text, None)
+}
+
+pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, ConfigError> {
     let raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
     let mut warnings = Vec::new();
 
@@ -256,8 +281,92 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
         );
     }
 
+    let mut providers = ProviderSet::new(base);
+    for (name, provider) in raw.rule_providers {
+        if !provider.extra.is_empty() {
+            warnings.push(format!(
+                "rule provider `{name}` has unsupported keys: {}",
+                provider
+                    .extra
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !provider.kind.eq_ignore_ascii_case("file") {
+            return Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` uses unsupported type `{}`; only file providers are implemented",
+                provider.kind
+            )));
+        }
+        if provider.url.is_some() {
+            return Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` sets url; remote providers are not implemented"
+            )));
+        }
+        if provider.interval.is_some() {
+            warnings.push(format!(
+                "rule provider `{name}` interval is ignored; file providers are loaded once"
+            ));
+        }
+        let path = provider.path.ok_or_else(|| {
+            ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
+        })?;
+        if path.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "rule provider `{name}` path must not be empty"
+            )));
+        }
+        let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
+            ConfigError::Unsupported(format!(
+                "rule provider `{name}` uses unsupported behavior `{}`",
+                provider.behavior
+            ))
+        })?;
+        let format = match provider.format.as_deref() {
+            None => ProviderFormat::Yaml,
+            Some(value) => ProviderFormat::parse(value).ok_or_else(|| {
+                ConfigError::Unsupported(format!(
+                    "rule provider `{name}` uses unsupported format `{value}`"
+                ))
+            })?,
+        };
+        providers.insert(
+            name,
+            ProviderSpec {
+                behavior,
+                format,
+                path: PathBuf::from(path),
+            },
+        )?;
+    }
+
     let mut rules = Vec::with_capacity(raw.rules.len());
     for (index, rule) in raw.rules.iter().enumerate() {
+        let fields: Vec<&str> = rule.split(',').map(str::trim).collect();
+        if fields
+            .first()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
+        {
+            if fields.len() != 3 {
+                return Err(ConfigError::Invalid(format!(
+                    "rule {} (`{rule}`): RULE-SET expects 3 fields",
+                    index + 1
+                )));
+            }
+            if fields[1].is_empty() || fields[2].is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "rule {} (`{rule}`): RULE-SET provider and target must not be empty",
+                    index + 1
+                )));
+            }
+            let expanded = providers.expand(fields[1], fields[2]).map_err(|error| {
+                ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
+            })?;
+            rules.extend(expanded);
+            continue;
+        }
         let parsed = Rule::parse_mihomo(rule).map_err(|error| {
             ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
         })?;
@@ -737,6 +846,64 @@ rules:
         );
         assert_eq!(group.interval_secs, Some(600));
         assert_eq!(group.tolerance_ms, Some(100));
+    }
+
+    #[test]
+    fn expands_file_rule_providers() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("ads.yaml");
+        std::fs::write(&path, "payload:\n  - '+.example.com'\n  - example.org\n")
+            .expect("write provider");
+        let config = format!(
+            r#"
+mixed-port: 7890
+rule-providers:
+  ads:
+    type: file
+    behavior: domain
+    path: "{}"
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+"#,
+            path.display()
+        );
+        let result = parse(&config).expect("config should parse");
+        assert_eq!(result.config.rules.len(), 3);
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::DomainSuffix { value, target }
+                if value == "example.com" && target == "REJECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[2],
+            Rule::Match { target } if target == "DIRECT"
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_rule_provider() {
+        let config = r#"
+mixed-port: 7890
+rules:
+  - RULE-SET,missing,DIRECT
+"#;
+        assert!(parse(config).is_err());
+    }
+
+    #[test]
+    fn rejects_remote_rule_provider() {
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  remote:
+    type: http
+    behavior: domain
+    url: https://example.com/rules.yaml
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(parse(config).is_err());
     }
 
     #[test]

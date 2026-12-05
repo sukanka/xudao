@@ -26,6 +26,8 @@ datapaths, protocol breadth, and the Android app are still under development.
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `SRC-IP-CIDR`,
   `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`, `NETWORK`, `MATCH`, and logical
   `AND`/`OR`/`NOT` groups.
+- File-based rule providers and `RULE-SET` for domain, ipcidr, and classical
+  payloads.
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path.
 
@@ -33,7 +35,7 @@ datapaths, protocol breadth, and the Android app are still under development.
 
 - TUN and eBPF datapaths; general UDP capture for TPROXY.
 - Fake-IP, DNS sniffing, and DoH/DoT upstreams.
-- Process/UID matching, rule providers, and subscriptions.
+- Process/UID matching, remote (HTTP) rule providers, and subscriptions.
 - VMess, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
 - Zero-downtime reload.
