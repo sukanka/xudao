@@ -12,7 +12,8 @@ use xudao_config::{
 };
 use xudao_dns::{DnsService, DomainMap, Options as DnsOptions, parse_upstreams};
 use xudao_proxy::{
-    Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError, Target, TrafficHandler,
+    ConnectionMeta, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError, Target,
+    TrafficHandler,
 };
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
@@ -165,6 +166,7 @@ impl Engine {
             }
             let handler: Arc<dyn TrafficHandler> = self.clone();
             let server = xudao_datapath::tproxy::start(
+                inbound.name.clone(),
                 inbound.listen,
                 dns_port,
                 inbound.block_quic,
@@ -185,8 +187,14 @@ impl Engine {
             let handler: Arc<dyn TrafficHandler> = self.clone();
             handles.push(tokio::spawn(async move {
                 tracing::info!(inbound = %name, %address, "listening");
-                if let Err(error) =
-                    xudao_proxy::serve(listener, to_proxy_protocols(protocols), handler).await
+                let inbound_name: Arc<str> = Arc::from(name.as_str());
+                if let Err(error) = xudao_proxy::serve(
+                    listener,
+                    inbound_name,
+                    to_proxy_protocols(protocols),
+                    handler,
+                )
+                .await
                 {
                     tracing::error!(inbound = %name, %error, "inbound stopped");
                 }
@@ -205,6 +213,7 @@ impl Engine {
         &'a self,
         target: &Target,
         domain: Option<&str>,
+        meta: &ConnectionMeta,
     ) -> Result<(&'a str, &'a ProxyOutbound), ProxyError> {
         match self.config.mode {
             Mode::Direct => self
@@ -234,6 +243,10 @@ impl Engine {
                     domain: domain.or_else(|| target.domain()),
                     dst_ip: target.ip(),
                     dst_port: target.port,
+                    src_ip: Some(meta.source.ip()),
+                    src_port: meta.source.port(),
+                    inbound: Some(meta.inbound.as_ref()),
+                    inbound_port: meta.inbound_port,
                     network: Network::Tcp,
                 };
                 let name = self.rules.route(&flow).ok_or_else(|| {
@@ -326,11 +339,16 @@ impl Engine {
 
 #[async_trait]
 impl TrafficHandler for Engine {
-    async fn handle_tcp(&self, target: Target, stream: TcpStream) -> xudao_proxy::Result<()> {
+    async fn handle_tcp(
+        &self,
+        target: Target,
+        stream: TcpStream,
+        meta: ConnectionMeta,
+    ) -> xudao_proxy::Result<()> {
         let mapped_domain = target
             .ip()
             .and_then(|address| self.domain_map.lookup(&address));
-        let (outbound_name, outbound) = self.select(&target, mapped_domain.as_deref())?;
+        let (outbound_name, outbound) = self.select(&target, mapped_domain.as_deref(), &meta)?;
         tracing::debug!(%target, outbound = %outbound_name, "connecting");
         let remote = outbound.connect(&target, self.outbound_mark).await?;
         let (uplink, downlink) = xudao_proxy::relay::relay(stream, remote).await?;
@@ -389,5 +407,50 @@ fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {
     xudao_proxy::Protocols {
         socks: protocols.socks,
         http: protocols.http,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_evaluation_uses_connection_metadata() {
+        let config = Config {
+            rules: vec![
+                xudao_rules::Rule::parse_mihomo("SRC-IP-CIDR,10.0.0.0/8,REJECT").expect("rule"),
+                xudao_rules::Rule::parse_mihomo("IN-NAME,mixed,REJECT").expect("rule"),
+                xudao_rules::Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+            ],
+            ..Config::default()
+        };
+        let engine = Engine::new(config).expect("engine");
+        let target = Target::parse_authority("example.com:443").expect("target");
+
+        let source_match = ConnectionMeta {
+            inbound: Arc::from("tproxy"),
+            inbound_port: 7891,
+            source: "10.1.2.3:1234".parse().expect("source"),
+        };
+        assert_eq!(
+            engine
+                .select(&target, None, &source_match)
+                .expect("route")
+                .0,
+            "REJECT"
+        );
+
+        let inbound_match = ConnectionMeta {
+            inbound: Arc::from("mixed"),
+            inbound_port: 7890,
+            source: "192.0.2.1:1234".parse().expect("source"),
+        };
+        assert_eq!(
+            engine
+                .select(&target, None, &inbound_match)
+                .expect("route")
+                .0,
+            "REJECT"
+        );
     }
 }

@@ -40,8 +40,24 @@ pub enum Rule {
         target: String,
         no_resolve: bool,
     },
+    SrcIpCidr {
+        value: IpNet,
+        target: String,
+    },
     DstPort {
         value: u16,
+        target: String,
+    },
+    SrcPort {
+        value: u16,
+        target: String,
+    },
+    InPort {
+        value: u16,
+        target: String,
+    },
+    InName {
+        value: String,
         target: String,
     },
     Network {
@@ -56,6 +72,18 @@ pub enum Rule {
         code: String,
         target: String,
     },
+    And {
+        rules: Vec<Rule>,
+        target: String,
+    },
+    Or {
+        rules: Vec<Rule>,
+        target: String,
+    },
+    Not {
+        rules: Vec<Rule>,
+        target: String,
+    },
     Match {
         target: String,
     },
@@ -68,10 +96,17 @@ impl Rule {
             | Self::DomainSuffix { target, .. }
             | Self::DomainKeyword { target, .. }
             | Self::IpCidr { target, .. }
+            | Self::SrcIpCidr { target, .. }
             | Self::DstPort { target, .. }
+            | Self::SrcPort { target, .. }
+            | Self::InPort { target, .. }
+            | Self::InName { target, .. }
             | Self::Network { target, .. }
             | Self::GeoIp { target, .. }
             | Self::GeoSite { target, .. }
+            | Self::And { target, .. }
+            | Self::Or { target, .. }
+            | Self::Not { target, .. }
             | Self::Match { target } => target,
         }
     }
@@ -82,10 +117,17 @@ impl Rule {
             Self::DomainSuffix { .. } => "DomainSuffix",
             Self::DomainKeyword { .. } => "DomainKeyword",
             Self::IpCidr { .. } => "IPCIDR",
+            Self::SrcIpCidr { .. } => "SrcIPCIDR",
             Self::DstPort { .. } => "DstPort",
+            Self::SrcPort { .. } => "SrcPort",
+            Self::InPort { .. } => "InPort",
+            Self::InName { .. } => "InName",
             Self::Network { .. } => "Network",
             Self::GeoIp { .. } => "GeoIP",
             Self::GeoSite { .. } => "GeoSite",
+            Self::And { .. } => "And",
+            Self::Or { .. } => "Or",
+            Self::Not { .. } => "Not",
             Self::Match { .. } => "Match",
         }
     }
@@ -94,14 +136,20 @@ impl Rule {
         match self {
             Self::Domain { value, .. }
             | Self::DomainSuffix { value, .. }
-            | Self::DomainKeyword { value, .. } => value.clone(),
-            Self::IpCidr { value, .. } => value.to_string(),
-            Self::DstPort { value, .. } => value.to_string(),
+            | Self::DomainKeyword { value, .. }
+            | Self::InName { value, .. } => value.clone(),
+            Self::IpCidr { value, .. } | Self::SrcIpCidr { value, .. } => value.to_string(),
+            Self::DstPort { value, .. }
+            | Self::SrcPort { value, .. }
+            | Self::InPort { value, .. } => value.to_string(),
             Self::Network { value, .. } => match value {
                 Network::Tcp => "tcp".to_string(),
                 Network::Udp => "udp".to_string(),
             },
             Self::GeoIp { code, .. } | Self::GeoSite { code, .. } => code.clone(),
+            Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
+                join_conditions(rules)
+            }
             Self::Match { .. } => String::new(),
         }
     }
@@ -122,10 +170,30 @@ impl Rule {
             return Err(RuleParseError::Empty);
         }
 
-        let fields: Vec<&str> = input.split(',').map(str::trim).collect();
+        let fields = split_fields(input)?;
         let kind = fields[0].to_ascii_uppercase();
 
         match kind.as_str() {
+            "AND" | "OR" | "NOT" => {
+                require_len(&fields, 3)?;
+                let rules = parse_condition_list(fields[1])?;
+                if rules.is_empty() {
+                    return Err(RuleParseError::Invalid(
+                        "logical rule has no conditions".to_string(),
+                    ));
+                }
+                if kind == "NOT" && rules.len() != 1 {
+                    return Err(RuleParseError::Invalid(
+                        "NOT rule requires exactly one condition".to_string(),
+                    ));
+                }
+                let target = require_target(fields[2])?;
+                Ok(match kind.as_str() {
+                    "AND" => Self::And { rules, target },
+                    "OR" => Self::Or { rules, target },
+                    _ => Self::Not { rules, target },
+                })
+            }
             "MATCH" => {
                 require_len(&fields, 2)?;
                 Ok(Self::Match {
@@ -177,16 +245,41 @@ impl Rule {
                     no_resolve,
                 })
             }
+            "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
+                require_len(&fields, 3)?;
+                let value = fields[1].parse::<IpNet>().map_err(|error| {
+                    RuleParseError::InvalidCidr(format!("{}: {error}", fields[1]))
+                })?;
+                Ok(Self::SrcIpCidr {
+                    value,
+                    target: require_target(fields[2])?,
+                })
+            }
             "DST-PORT" => {
                 require_len(&fields, 3)?;
-                let port = fields[1]
-                    .parse::<u16>()
-                    .map_err(|_| RuleParseError::InvalidPort(fields[1].to_string()))?;
-                if port == 0 {
-                    return Err(RuleParseError::InvalidPort(fields[1].to_string()));
-                }
                 Ok(Self::DstPort {
-                    value: port,
+                    value: parse_port(fields[1])?,
+                    target: require_target(fields[2])?,
+                })
+            }
+            "SRC-PORT" => {
+                require_len(&fields, 3)?;
+                Ok(Self::SrcPort {
+                    value: parse_port(fields[1])?,
+                    target: require_target(fields[2])?,
+                })
+            }
+            "IN-PORT" => {
+                require_len(&fields, 3)?;
+                Ok(Self::InPort {
+                    value: parse_port(fields[1])?,
+                    target: require_target(fields[2])?,
+                })
+            }
+            "IN-NAME" => {
+                require_len(&fields, 3)?;
+                Ok(Self::InName {
+                    value: require_value(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
@@ -231,9 +324,25 @@ impl Rule {
             Self::IpCidr { value, .. } => {
                 flow.dst_ip.is_some_and(|address| value.contains(&address))
             }
+            Self::SrcIpCidr { value, .. } => {
+                flow.src_ip.is_some_and(|address| value.contains(&address))
+            }
             Self::DstPort { value, .. } => flow.dst_port == *value,
+            Self::SrcPort { value, .. } => flow.src_port == *value,
+            Self::InPort { value, .. } => flow.inbound_port == *value,
+            Self::InName { value, .. } => flow
+                .inbound
+                .is_some_and(|name| name.eq_ignore_ascii_case(value)),
             Self::Network { value, .. } => flow.network == *value,
             Self::GeoIp { .. } | Self::GeoSite { .. } => false,
+            Self::And { rules, .. } => {
+                !rules.is_empty() && rules.iter().all(|rule| rule.matches(flow))
+            }
+            Self::Or { rules, .. } => rules.iter().any(|rule| rule.matches(flow)),
+            Self::Not { rules, .. } => match rules.as_slice() {
+                [rule] => !rule.matches(flow),
+                _ => false,
+            },
             Self::Match { .. } => true,
         }
     }
@@ -244,7 +353,261 @@ pub struct Flow<'a> {
     pub domain: Option<&'a str>,
     pub dst_ip: Option<IpAddr>,
     pub dst_port: u16,
+    pub src_ip: Option<IpAddr>,
+    pub src_port: u16,
+    pub inbound: Option<&'a str>,
+    pub inbound_port: u16,
     pub network: Network,
+}
+
+fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
+    let text = input.trim();
+    if !text.starts_with('(') || !text.ends_with(')') {
+        return Err(RuleParseError::Invalid(
+            "logical rule conditions must be parenthesized".to_string(),
+        ));
+    }
+    if text.len() < 2 {
+        return Err(RuleParseError::Invalid(
+            "logical rule conditions are empty".to_string(),
+        ));
+    }
+
+    let inner = &text[1..text.len() - 1];
+    let mut rules = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            ')' => {
+                if depth == 0 {
+                    return Err(RuleParseError::Invalid(
+                        "unbalanced ')' in logical rule".to_string(),
+                    ));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    let Some(start_index) = start.take() else {
+                        return Err(RuleParseError::Invalid(
+                            "malformed logical rule condition".to_string(),
+                        ));
+                    };
+                    rules.push(parse_condition(&inner[start_index..=index])?);
+                }
+            }
+            ',' if depth == 0 => {
+                if start.is_some() {
+                    return Err(RuleParseError::Invalid(
+                        "unterminated logical rule condition".to_string(),
+                    ));
+                }
+            }
+            other if depth == 0 && !other.is_whitespace() => {
+                return Err(RuleParseError::Invalid(
+                    "logical rules require parenthesized conditions".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if depth != 0 || start.is_some() {
+        return Err(RuleParseError::Invalid(
+            "unbalanced parentheses in logical rule".to_string(),
+        ));
+    }
+    if rules.is_empty() {
+        return Err(RuleParseError::Invalid(
+            "logical rule has no conditions".to_string(),
+        ));
+    }
+    Ok(rules)
+}
+
+fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
+    let text = input.trim();
+    if !text.starts_with('(') || !text.ends_with(')') {
+        return Err(RuleParseError::Invalid(
+            "logical rule condition must be parenthesized".to_string(),
+        ));
+    }
+    if text.len() < 2 {
+        return Err(RuleParseError::Invalid(
+            "logical rule condition is empty".to_string(),
+        ));
+    }
+
+    let fields = split_fields(&text[1..text.len() - 1])?;
+    let kind = fields[0].to_ascii_uppercase();
+    let target = String::new();
+
+    match kind.as_str() {
+        "AND" | "OR" | "NOT" => {
+            require_len(&fields, 2)?;
+            let rules = parse_condition_list(fields[1])?;
+            if kind == "NOT" && rules.len() != 1 {
+                return Err(RuleParseError::Invalid(
+                    "NOT rule requires exactly one condition".to_string(),
+                ));
+            }
+            Ok(match kind.as_str() {
+                "AND" => Rule::And { rules, target },
+                "OR" => Rule::Or { rules, target },
+                _ => Rule::Not { rules, target },
+            })
+        }
+        "DOMAIN" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::Domain {
+                value: require_value(fields[1])?,
+                target,
+            })
+        }
+        "DOMAIN-SUFFIX" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::DomainSuffix {
+                value: require_value(fields[1])?,
+                target,
+            })
+        }
+        "DOMAIN-KEYWORD" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::DomainKeyword {
+                value: require_value(fields[1])?,
+                target,
+            })
+        }
+        "IP-CIDR" | "IP-CIDR6" => {
+            if fields.len() != 2 && fields.len() != 3 {
+                return Err(RuleParseError::Invalid(format!(
+                    "{kind} condition expects 2 or 3 fields"
+                )));
+            }
+            let no_resolve = match fields.get(2) {
+                None => false,
+                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
+                Some(value) => {
+                    return Err(RuleParseError::Invalid(format!(
+                        "unexpected {kind} option: {value}"
+                    )));
+                }
+            };
+            let value = fields[1]
+                .parse::<IpNet>()
+                .map_err(|error| RuleParseError::InvalidCidr(format!("{}: {error}", fields[1])))?;
+            Ok(Rule::IpCidr {
+                value,
+                target,
+                no_resolve,
+            })
+        }
+        "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
+            require_len(&fields, 2)?;
+            let value = fields[1]
+                .parse::<IpNet>()
+                .map_err(|error| RuleParseError::InvalidCidr(format!("{}: {error}", fields[1])))?;
+            Ok(Rule::SrcIpCidr { value, target })
+        }
+        "DST-PORT" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::DstPort {
+                value: parse_port(fields[1])?,
+                target,
+            })
+        }
+        "SRC-PORT" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::SrcPort {
+                value: parse_port(fields[1])?,
+                target,
+            })
+        }
+        "IN-PORT" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::InPort {
+                value: parse_port(fields[1])?,
+                target,
+            })
+        }
+        "IN-NAME" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::InName {
+                value: require_value(fields[1])?,
+                target,
+            })
+        }
+        "NETWORK" => {
+            require_len(&fields, 2)?;
+            let network = Network::parse(fields[1])
+                .ok_or_else(|| RuleParseError::InvalidNetwork(fields[1].to_string()))?;
+            Ok(Rule::Network {
+                value: network,
+                target,
+            })
+        }
+        "GEOIP" | "GEOSITE" => Err(RuleParseError::UnsupportedType(format!(
+            "{kind} inside logical rules"
+        ))),
+        "MATCH" => Err(RuleParseError::Invalid(
+            "MATCH is not allowed inside logical rules".to_string(),
+        )),
+        other => Err(RuleParseError::UnsupportedType(other.to_string())),
+    }
+}
+
+fn split_fields(input: &str) -> Result<Vec<&str>, RuleParseError> {
+    let mut fields = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Err(RuleParseError::Invalid(
+                        "unbalanced ')' in rule".to_string(),
+                    ));
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                fields.push(input[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(RuleParseError::Invalid(
+            "unbalanced '(' in rule".to_string(),
+        ));
+    }
+    fields.push(input[start..].trim());
+    Ok(fields)
+}
+
+fn join_conditions(rules: &[Rule]) -> String {
+    rules
+        .iter()
+        .map(condition_repr)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn condition_repr(rule: &Rule) -> String {
+    match rule {
+        Rule::And { rules, .. } => format!("(AND,({}))", join_conditions(rules)),
+        Rule::Or { rules, .. } => format!("(OR,({}))", join_conditions(rules)),
+        Rule::Not { rules, .. } => format!("(NOT,({}))", join_conditions(rules)),
+        Rule::Match { .. } => "(MATCH)".to_string(),
+        other => format!("({},{})", other.kind(), other.payload()),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -262,10 +625,15 @@ impl Engine {
     }
 
     pub fn route(&self, flow: &Flow<'_>) -> Option<&str> {
+        self.route_with_rule(flow).map(|(target, _)| target)
+    }
+
+    /// Return the target of the first matching rule together with the rule.
+    pub fn route_with_rule(&self, flow: &Flow<'_>) -> Option<(&str, &Rule)> {
         self.rules
             .iter()
             .find(|rule| rule.matches(flow))
-            .map(Rule::target)
+            .map(|rule| (rule.target(), rule))
     }
 }
 
@@ -312,6 +680,16 @@ fn require_target(value: &str) -> Result<String, RuleParseError> {
     }
 }
 
+fn parse_port(value: &str) -> Result<u16, RuleParseError> {
+    let port = value
+        .parse::<u16>()
+        .map_err(|_| RuleParseError::InvalidPort(value.to_string()))?;
+    if port == 0 {
+        return Err(RuleParseError::InvalidPort(value.to_string()));
+    }
+    Ok(port)
+}
+
 fn domain_suffix_matches(domain: &str, suffix: &str) -> bool {
     let domain = domain.as_bytes();
     let suffix = suffix.as_bytes();
@@ -344,6 +722,10 @@ mod tests {
             domain,
             dst_ip,
             dst_port: port,
+            src_ip: None,
+            src_port: 0,
+            inbound: None,
+            inbound_port: 0,
             network: Network::Tcp,
         }
     }
@@ -413,5 +795,124 @@ mod tests {
             engine.route(&flow(Some("cdn.EXAMPLE.net"), None, 443)),
             Some("proxy")
         );
+    }
+
+    #[test]
+    fn matches_source_and_inbound_metadata() {
+        let rules = vec![
+            Rule::parse_mihomo("SRC-IP-CIDR,10.0.0.0/8,REJECT").expect("rule"),
+            Rule::parse_mihomo("SRC-PORT,4000,REJECT").expect("rule"),
+            Rule::parse_mihomo("IN-PORT,7890,REJECT").expect("rule"),
+            Rule::parse_mihomo("IN-NAME,mixed,REJECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+        ];
+        let engine = Engine::new(rules);
+
+        let mut candidate = flow(None, None, 443);
+        candidate.src_ip = Some("10.1.2.3".parse().expect("ip"));
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow(None, None, 443);
+        candidate.src_port = 4000;
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow(None, None, 443);
+        candidate.inbound_port = 7890;
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow(None, None, 443);
+        candidate.inbound = Some("MIXED");
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        assert_eq!(engine.route(&flow(None, None, 443)), Some("DIRECT"));
+    }
+
+    #[test]
+    fn parses_and_matches_logical_rules() {
+        let rule = Rule::parse_mihomo("AND,((DOMAIN-SUFFIX,example.com),(DST-PORT,443)),proxy")
+            .expect("rule");
+        let engine = Engine::new(vec![
+            rule,
+            Rule::Match {
+                target: "DIRECT".to_string(),
+            },
+        ]);
+
+        assert_eq!(
+            engine.route(&flow(Some("www.example.com"), None, 443)),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(Some("www.example.com"), None, 80)),
+            Some("DIRECT")
+        );
+
+        let rule =
+            Rule::parse_mihomo("OR,((DOMAIN,example.com),(DST-PORT,53)),proxy").expect("rule");
+        let engine = Engine::new(vec![
+            rule,
+            Rule::Match {
+                target: "DIRECT".to_string(),
+            },
+        ]);
+        assert_eq!(
+            engine.route(&flow(Some("example.com"), None, 443)),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(Some("other.test"), None, 53)),
+            Some("proxy")
+        );
+
+        let rule = Rule::parse_mihomo("NOT,((DOMAIN-SUFFIX,example.com)),proxy").expect("rule");
+        let engine = Engine::new(vec![
+            rule,
+            Rule::Match {
+                target: "DIRECT".to_string(),
+            },
+        ]);
+        assert_eq!(
+            engine.route(&flow(Some("www.example.com"), None, 443)),
+            Some("DIRECT")
+        );
+        assert_eq!(
+            engine.route(&flow(Some("other.test"), None, 443)),
+            Some("proxy")
+        );
+    }
+
+    #[test]
+    fn parses_nested_logical_rules() {
+        let rule =
+            Rule::parse_mihomo("AND,((OR,((DOMAIN,a.test),(DOMAIN,b.test))),(NETWORK,tcp)),proxy")
+                .expect("rule");
+        let engine = Engine::new(vec![
+            rule,
+            Rule::Match {
+                target: "DIRECT".to_string(),
+            },
+        ]);
+        assert_eq!(
+            engine.route(&flow(Some("a.test"), None, 443)),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(Some("b.test"), None, 443)),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(Some("c.test"), None, 443)),
+            Some("DIRECT")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_logical_rules() {
+        assert!(Rule::parse_mihomo("AND,((DOMAIN,a.test),proxy").is_err());
+        assert!(Rule::parse_mihomo("AND,(),proxy").is_err());
+        assert!(Rule::parse_mihomo("NOT,((DOMAIN,a.test),(DOMAIN,b.test)),proxy").is_err());
+        assert!(Rule::parse_mihomo("AND,((GEOIP,CN),(DOMAIN,a.test)),proxy").is_err());
+        assert!(Rule::parse_mihomo("AND,((MATCH)),proxy").is_err());
+        assert!(Rule::parse_mihomo("DOMAIN-SUFFIX,example.com)").is_err());
     }
 }

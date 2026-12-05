@@ -15,7 +15,7 @@ mod vless;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use error::{ProxyError, Result};
-pub use inbound::{Protocols, TrafficHandler, serve};
+pub use inbound::{ConnectionMeta, Protocols, TrafficHandler, serve};
 pub use outbound::{Hysteria2Outbound, Outbound};
 pub use target::{Target, TargetHost};
 

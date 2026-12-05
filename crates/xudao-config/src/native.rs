@@ -155,12 +155,40 @@ enum NativeRule {
         #[serde(default, alias = "no-resolve")]
         no_resolve: bool,
     },
+    SrcIpCidr {
+        value: String,
+        target: String,
+    },
     DstPort {
         value: u16,
         target: String,
     },
+    SrcPort {
+        value: u16,
+        target: String,
+    },
+    InPort {
+        value: u16,
+        target: String,
+    },
+    InName {
+        value: String,
+        target: String,
+    },
     Network {
         value: String,
+        target: String,
+    },
+    And {
+        rules: Vec<NativeCondition>,
+        target: String,
+    },
+    Or {
+        rules: Vec<NativeCondition>,
+        target: String,
+    },
+    Not {
+        rules: Vec<NativeCondition>,
         target: String,
     },
     #[serde(rename = "geoip")]
@@ -175,6 +203,60 @@ enum NativeRule {
     },
     Match {
         target: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum NativeCondition {
+    Domain {
+        value: String,
+    },
+    DomainSuffix {
+        value: String,
+    },
+    DomainKeyword {
+        value: String,
+    },
+    IpCidr {
+        value: String,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    SrcIpCidr {
+        value: String,
+    },
+    DstPort {
+        value: u16,
+    },
+    SrcPort {
+        value: u16,
+    },
+    InPort {
+        value: u16,
+    },
+    InName {
+        value: String,
+    },
+    Network {
+        value: String,
+    },
+    #[serde(rename = "geoip")]
+    GeoIp {
+        value: String,
+    },
+    #[serde(rename = "geosite")]
+    GeoSite {
+        value: String,
+    },
+    And {
+        rules: Vec<NativeCondition>,
+    },
+    Or {
+        rules: Vec<NativeCondition>,
+    },
+    Not {
+        rules: Vec<NativeCondition>,
     },
 }
 
@@ -508,9 +590,7 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             target,
             no_resolve,
         } => {
-            let value = value.parse::<IpNet>().map_err(|error| {
-                ConfigError::Invalid(format!("invalid IP CIDR `{value}`: {error}"))
-            })?;
+            let value = parse_cidr(&value)?;
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::IpCidr {
                 value,
@@ -518,14 +598,30 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
                 no_resolve,
             })
         }
+        NativeRule::SrcIpCidr { value, target } => {
+            let value = parse_cidr(&value)?;
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::SrcIpCidr { value, target })
+        }
         NativeRule::DstPort { value, target } => {
-            if value == 0 {
-                return Err(ConfigError::Invalid(
-                    "destination port must not be zero".to_string(),
-                ));
-            }
+            validate_port(value, "destination port")?;
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::DstPort { value, target })
+        }
+        NativeRule::SrcPort { value, target } => {
+            validate_port(value, "source port")?;
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::SrcPort { value, target })
+        }
+        NativeRule::InPort { value, target } => {
+            validate_port(value, "inbound port")?;
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::InPort { value, target })
+        }
+        NativeRule::InName { value, target } => {
+            validate_nonempty(&value, "inbound name")?;
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::InName { value, target })
         }
         NativeRule::Network { value, target } => {
             let value = Network::parse(&value).ok_or_else(|| {
@@ -534,6 +630,9 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::Network { value, target })
         }
+        NativeRule::And { rules, target } => convert_logical_rule(LogicalKind::And, rules, target),
+        NativeRule::Or { rules, target } => convert_logical_rule(LogicalKind::Or, rules, target),
+        NativeRule::Not { rules, target } => convert_logical_rule(LogicalKind::Not, rules, target),
         NativeRule::Match { target } => {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::Match { target })
@@ -555,6 +654,146 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             })
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogicalKind {
+    And,
+    Or,
+    Not,
+}
+
+fn convert_logical_rule(
+    kind: LogicalKind,
+    conditions: Vec<NativeCondition>,
+    target: String,
+) -> Result<Rule, ConfigError> {
+    validate_nonempty(&target, "rule target")?;
+    let rules = convert_conditions(conditions)?;
+    if rules.is_empty() {
+        return Err(ConfigError::Invalid(
+            "logical rule has no conditions".to_string(),
+        ));
+    }
+    if kind == LogicalKind::Not && rules.len() != 1 {
+        return Err(ConfigError::Invalid(
+            "NOT rule requires exactly one condition".to_string(),
+        ));
+    }
+    Ok(match kind {
+        LogicalKind::And => Rule::And { rules, target },
+        LogicalKind::Or => Rule::Or { rules, target },
+        LogicalKind::Not => Rule::Not { rules, target },
+    })
+}
+
+fn convert_conditions(conditions: Vec<NativeCondition>) -> Result<Vec<Rule>, ConfigError> {
+    conditions.into_iter().map(convert_condition).collect()
+}
+
+fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
+    let target = String::new();
+    match condition {
+        NativeCondition::Domain { value } => {
+            validate_nonempty(&value, "domain value")?;
+            Ok(Rule::Domain { value, target })
+        }
+        NativeCondition::DomainSuffix { value } => {
+            validate_nonempty(&value, "domain-suffix value")?;
+            Ok(Rule::DomainSuffix { value, target })
+        }
+        NativeCondition::DomainKeyword { value } => {
+            validate_nonempty(&value, "domain-keyword value")?;
+            Ok(Rule::DomainKeyword { value, target })
+        }
+        NativeCondition::IpCidr { value, no_resolve } => {
+            let value = parse_cidr(&value)?;
+            Ok(Rule::IpCidr {
+                value,
+                target,
+                no_resolve,
+            })
+        }
+        NativeCondition::SrcIpCidr { value } => {
+            let value = parse_cidr(&value)?;
+            Ok(Rule::SrcIpCidr { value, target })
+        }
+        NativeCondition::DstPort { value } => {
+            validate_port(value, "destination port")?;
+            Ok(Rule::DstPort { value, target })
+        }
+        NativeCondition::SrcPort { value } => {
+            validate_port(value, "source port")?;
+            Ok(Rule::SrcPort { value, target })
+        }
+        NativeCondition::InPort { value } => {
+            validate_port(value, "inbound port")?;
+            Ok(Rule::InPort { value, target })
+        }
+        NativeCondition::InName { value } => {
+            validate_nonempty(&value, "inbound name")?;
+            Ok(Rule::InName { value, target })
+        }
+        NativeCondition::Network { value } => {
+            let value = Network::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!("invalid network `{value}`; expected tcp or udp"))
+            })?;
+            Ok(Rule::Network { value, target })
+        }
+        NativeCondition::GeoIp { value } | NativeCondition::GeoSite { value } => {
+            Err(ConfigError::Unsupported(format!(
+                "GEOIP/GEOSITE condition `{value}` inside logical rules is not supported"
+            )))
+        }
+        NativeCondition::And { rules } => {
+            let kind = LogicalKind::And;
+            convert_logical_condition(kind, rules, target)
+        }
+        NativeCondition::Or { rules } => {
+            let kind = LogicalKind::Or;
+            convert_logical_condition(kind, rules, target)
+        }
+        NativeCondition::Not { rules } => {
+            let kind = LogicalKind::Not;
+            convert_logical_condition(kind, rules, target)
+        }
+    }
+}
+
+fn convert_logical_condition(
+    kind: LogicalKind,
+    conditions: Vec<NativeCondition>,
+    target: String,
+) -> Result<Rule, ConfigError> {
+    let rules = convert_conditions(conditions)?;
+    if rules.is_empty() {
+        return Err(ConfigError::Invalid(
+            "logical rule has no conditions".to_string(),
+        ));
+    }
+    if kind == LogicalKind::Not && rules.len() != 1 {
+        return Err(ConfigError::Invalid(
+            "NOT rule requires exactly one condition".to_string(),
+        ));
+    }
+    Ok(match kind {
+        LogicalKind::And => Rule::And { rules, target },
+        LogicalKind::Or => Rule::Or { rules, target },
+        LogicalKind::Not => Rule::Not { rules, target },
+    })
+}
+
+fn parse_cidr(value: &str) -> Result<IpNet, ConfigError> {
+    value
+        .parse::<IpNet>()
+        .map_err(|error| ConfigError::Invalid(format!("invalid IP CIDR `{value}`: {error}")))
+}
+
+fn validate_port(value: u16, field: &str) -> Result<(), ConfigError> {
+    if value == 0 {
+        return Err(ConfigError::Invalid(format!("{field} must not be zero")));
+    }
+    Ok(())
 }
 
 fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
@@ -766,6 +1005,58 @@ target = "hy"
             result.config.resolve_outbound("hy"),
             Some(Outbound::Hysteria2(_))
         ));
+    }
+
+    #[test]
+    fn parses_source_and_logical_rules() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "src-ip-cidr"
+value = "10.0.0.0/8"
+target = "REJECT"
+[[rules]]
+type = "and"
+target = "DIRECT"
+rules = [
+  { type = "domain-suffix", value = "example.com" },
+  { type = "in-port", value = 7890 },
+]
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert_eq!(result.config.rules.len(), 3);
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::SrcIpCidr { target, .. } if target == "REJECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[1],
+            Rule::And { rules, target }
+                if target == "DIRECT"
+                    && matches!(rules.first(), Some(Rule::DomainSuffix { .. }))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_logical_rule() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "not"
+target = "DIRECT"
+rules = [
+  { type = "domain", value = "a.test" },
+  { type = "domain", value = "b.test" },
+]
+"#;
+        assert!(parse(config).is_err());
     }
 
     #[test]

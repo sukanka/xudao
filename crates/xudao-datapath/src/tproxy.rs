@@ -5,7 +5,7 @@ use std::sync::Arc;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use xudao_proxy::{Target, TargetHost, TrafficHandler};
+use xudao_proxy::{ConnectionMeta, Target, TargetHost, TrafficHandler};
 
 use crate::DataPathError;
 use crate::nft;
@@ -29,6 +29,7 @@ impl Drop for TproxyServer {
 }
 
 pub async fn start(
+    inbound: String,
     listen: SocketAddr,
     dns_port: Option<u16>,
     block_quic: bool,
@@ -42,7 +43,8 @@ pub async fn start(
     let listener = create_listener(listen)?;
     let local_addr = listener.local_addr()?;
     let proxy_port = listen.port();
-    let handle = tokio::spawn(accept_loop(listener, proxy_port, handler));
+    let inbound: Arc<str> = Arc::from(inbound);
+    let handle = tokio::spawn(accept_loop(listener, inbound, proxy_port, handler));
 
     Ok(TproxyServer {
         local_addr,
@@ -116,13 +118,24 @@ fn set_transparent(socket: &Socket, ipv6: bool) -> Result<(), DataPathError> {
     }
 }
 
-async fn accept_loop(listener: TcpListener, proxy_port: u16, handler: Arc<dyn TrafficHandler>) {
+async fn accept_loop(
+    listener: TcpListener,
+    inbound: Arc<str>,
+    proxy_port: u16,
+    handler: Arc<dyn TrafficHandler>,
+) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let handler = Arc::clone(&handler);
+                let inbound = Arc::clone(&inbound);
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, proxy_port, handler).await {
+                    let meta = ConnectionMeta {
+                        inbound,
+                        inbound_port: proxy_port,
+                        source: peer,
+                    };
+                    if let Err(error) = handle_connection(stream, meta, proxy_port, handler).await {
                         tracing::debug!(%peer, %error, "tproxy connection closed with error");
                     }
                 });
@@ -137,6 +150,7 @@ async fn accept_loop(listener: TcpListener, proxy_port: u16, handler: Arc<dyn Tr
 
 async fn handle_connection(
     stream: TcpStream,
+    meta: ConnectionMeta,
     proxy_port: u16,
     handler: Arc<dyn TrafficHandler>,
 ) -> Result<(), DataPathError> {
@@ -146,7 +160,7 @@ async fn handle_connection(
     let target = Target::new(TargetHost::Ip(original.ip()), original.port())
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))?;
     handler
-        .handle_tcp(target, stream)
+        .handle_tcp(target, stream, meta)
         .await
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))
 }

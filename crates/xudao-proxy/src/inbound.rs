@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,13 +16,30 @@ pub struct Protocols {
     pub http: bool,
 }
 
+/// Metadata accompanying a connection accepted by an inbound.
+#[derive(Debug, Clone)]
+pub struct ConnectionMeta {
+    /// Inbound name from the configuration.
+    pub inbound: Arc<str>,
+    /// Port the inbound is listening on.
+    pub inbound_port: u16,
+    /// Peer address of the client.
+    pub source: SocketAddr,
+}
+
 #[async_trait]
 pub trait TrafficHandler: Send + Sync {
-    async fn handle_tcp(&self, target: Target, stream: TcpStream) -> Result<()>;
+    async fn handle_tcp(
+        &self,
+        target: Target,
+        stream: TcpStream,
+        meta: ConnectionMeta,
+    ) -> Result<()>;
 }
 
 pub async fn serve(
     listener: TcpListener,
+    inbound: Arc<str>,
     protocols: Protocols,
     handler: Arc<dyn TrafficHandler>,
 ) -> Result<()> {
@@ -30,8 +47,14 @@ pub async fn serve(
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let handler = Arc::clone(&handler);
+                let inbound = Arc::clone(&inbound);
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, protocols, handler).await {
+                    let meta = ConnectionMeta {
+                        inbound: Arc::clone(&inbound),
+                        inbound_port: stream.local_addr().map(|addr| addr.port()).unwrap_or(0),
+                        source: peer,
+                    };
+                    if let Err(error) = handle_connection(stream, meta, protocols, handler).await {
                         tracing::debug!(%peer, %error, "connection closed with error");
                     }
                 });
@@ -46,6 +69,7 @@ pub async fn serve(
 
 async fn handle_connection(
     mut stream: TcpStream,
+    meta: ConnectionMeta,
     protocols: Protocols,
     handler: Arc<dyn TrafficHandler>,
 ) -> Result<()> {
@@ -71,7 +95,7 @@ async fn handle_connection(
         http_handshake(&mut stream).await?
     };
 
-    handler.handle_tcp(target, stream).await
+    handler.handle_tcp(target, stream, meta).await
 }
 
 async fn socks5_handshake(stream: &mut TcpStream) -> Result<Target> {
