@@ -133,7 +133,8 @@ effective behavior.
 
 `block_quic` defaults to true for transparent inbounds and drops UDP/443 so
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
-QUIC should go direct.
+QUIC should go direct. Hysteria2 uses UDP; when its server port is 443,
+`block_quic` must be false or config validation fails.
 
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
 `load-balance`. The initial implementation resolves a group to its first member

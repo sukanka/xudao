@@ -20,7 +20,7 @@ still under development.
 - Clash-compatible read-only API endpoints plus selector switching.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat`.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
-  (TLS), and VLESS (TCP/TLS).
+  (TLS), VLESS (TCP/TLS), and Hysteria2 (QUIC).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `DST-PORT`,
   `NETWORK`, and `MATCH`.
 - Structured logging, configuration validation, and end-to-end tests for the
@@ -31,7 +31,7 @@ still under development.
 - TUN and eBPF datapaths; general UDP capture for TPROXY.
 - Fake-IP, DNS sniffing, and DoH/DoT upstreams.
 - Group health checks, rule providers, and subscriptions.
-- VMess, Hysteria2, TUIC, Reality/uTLS, and multiplexed transports.
+- VMess, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
 - Zero-downtime reload and API WebSocket streams.
 - Full Clash dashboard parity and connection tracking.
@@ -87,6 +87,9 @@ DoT and fake-IP are pending.
 
 QUIC (UDP/443) is dropped by default in transparent mode to prevent browsers
 from bypassing the TCP proxy. Set `block_quic = false` to let QUIC go direct.
+Hysteria2 uses UDP, so if its server port is 443 the transparent inbound must
+set `block_quic = false`; config validation enforces this. `skip-cert-verify` is
+honored for Hysteria2 but rejected for Trojan/VLESS.
 
 ## Configuration
 

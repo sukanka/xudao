@@ -17,7 +17,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - Clash 兼容的只读 API 端点，以及 select 组切换。
 - `GEOIP`/`GEOSITE` 规则，使用本地 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
-  Trojan（TLS）、VLESS（TCP/TLS）。
+  Trojan（TLS）、VLESS（TCP/TLS）、Hysteria2（QUIC）。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、
   `NETWORK`、`MATCH`。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径的端到端测试。
@@ -27,7 +27,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。
 - fake-IP、DNS 嗅探、DoH/DoT 上游。
 - 代理组健康检查、rule providers、订阅。
-- VMess、Hysteria2、TUIC、Reality/uTLS、多路复用传输。
+- VMess、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
 - 零停机热重载和 API WebSocket 流。
 - 完整的 Clash 面板兼容和连接跟踪。
@@ -78,7 +78,9 @@ TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规
 UDP 上游；DoH/DoT 和 fake-IP 尚未实现。
 
 透明模式默认丢弃 QUIC（UDP/443），避免浏览器绕过 TCP 代理；设置
-`block_quic = false` 可让 QUIC 直连。
+`block_quic = false` 可让 QUIC 直连。Hysteria2 使用 UDP，如果服务端端口是 443，
+透明入站必须设置 `block_quic = false`；配置校验会强制这一点。Hysteria2 支持
+`skip-cert-verify`，Trojan/VLESS 则仍会拒绝该选项。
 
 ## 配置
 
