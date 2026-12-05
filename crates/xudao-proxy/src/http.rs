@@ -1,9 +1,11 @@
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{ProxyError, Result};
 
-pub(crate) async fn read_head(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_head<S>(stream: &mut S, limit: usize) -> Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buffer = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
 
@@ -21,7 +23,10 @@ pub(crate) async fn read_head(stream: &mut TcpStream, limit: usize) -> Result<Ve
     }
 }
 
-pub(crate) async fn write_status(stream: &mut TcpStream, status: &str) -> Result<()> {
+pub(crate) async fn write_status<S>(stream: &mut S, status: &str) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     stream.write_all(response.as_bytes()).await?;
     Ok(())

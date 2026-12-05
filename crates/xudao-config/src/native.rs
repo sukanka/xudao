@@ -130,8 +130,21 @@ struct NativeGroup {
     kind: String,
     #[serde(default)]
     proxies: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    interval: Option<IntervalValue>,
+    #[serde(default)]
+    tolerance: Option<u64>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum IntervalValue {
+    Seconds(u64),
+    Text(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -361,12 +374,26 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
                 "proxy group `{name}` has no members"
             )));
         }
+        let interval_secs = group
+            .interval
+            .as_ref()
+            .map(|value| parse_interval(value, &format!("proxy-groups.{name}.interval")))
+            .transpose()?;
+        let tolerance_ms = group.tolerance;
+        if interval_secs == Some(0) {
+            return Err(ConfigError::Invalid(format!(
+                "proxy-groups.{name}.interval must be greater than zero"
+            )));
+        }
         groups.insert(
             name.clone(),
             ProxyGroup {
                 name,
                 kind,
                 members: group.proxies,
+                url: group.url,
+                interval_secs,
+                tolerance_ms,
             },
         );
     }
@@ -387,6 +414,30 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
     config.ensure_builtins();
 
     Ok(BuildResult { config, warnings })
+}
+
+fn parse_interval(value: &IntervalValue, field: &str) -> Result<u64, ConfigError> {
+    match value {
+        IntervalValue::Seconds(value) => Ok(*value),
+        IntervalValue::Text(value) => {
+            let value = value.trim();
+            let (number, multiplier) = if let Some(number) = value.strip_suffix('s') {
+                (number, 1)
+            } else if let Some(number) = value.strip_suffix('m') {
+                (number, 60)
+            } else if let Some(number) = value.strip_suffix('h') {
+                (number, 3600)
+            } else {
+                (value, 1)
+            };
+            let number = number.trim().parse::<u64>().map_err(|error| {
+                ConfigError::Invalid(format!("{field}: invalid duration `{value}`: {error}"))
+            })?;
+            number.checked_mul(multiplier).ok_or_else(|| {
+                ConfigError::Invalid(format!("{field}: duration `{value}` is too large"))
+            })
+        }
+    }
 }
 
 fn parse_socket_addr(value: &str, field: &str) -> Result<SocketAddr, ConfigError> {
@@ -980,6 +1031,33 @@ target = "auto"
             result.config.groups["auto"].kind,
             crate::model::GroupKind::Select
         );
+    }
+
+    #[test]
+    fn parses_proxy_group_health_settings() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[proxy-groups.auto]
+type = "url-test"
+proxies = ["DIRECT"]
+url = "https://example.com/generate_204"
+interval = "5m"
+tolerance = 100
+[[rules]]
+type = "match"
+target = "auto"
+"#;
+        let result = parse(config).expect("config should parse");
+        let group = &result.config.groups["auto"];
+        assert_eq!(group.kind, crate::model::GroupKind::UrlTest);
+        assert_eq!(
+            group.url.as_deref(),
+            Some("https://example.com/generate_204")
+        );
+        assert_eq!(group.interval_secs, Some(300));
+        assert_eq!(group.tolerance_ms, Some(100));
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod error;
 mod http;
 pub mod inbound;
 pub mod outbound;
+pub mod probe;
 pub mod relay;
 mod shadowsocks;
 mod target;

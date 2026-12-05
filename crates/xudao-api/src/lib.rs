@@ -148,12 +148,30 @@ async fn proxies(
     let mut proxies = Map::new();
 
     for (name, outbound) in &config.outbounds {
+        let health = state.engine.health_entry(name);
+        let history: Vec<Value> = health
+            .as_ref()
+            .map(|entry| {
+                entry
+                    .history
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "time": format_rfc3339(item.time),
+                            "delay": item.delay.unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         proxies.insert(
             name.clone(),
             json!({
                 "name": name,
                 "type": outbound_type(outbound),
-                "alive": true,
+                "alive": state.engine.is_alive(name),
+                "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
+                "history": history,
             }),
         );
     }
@@ -166,7 +184,7 @@ async fn proxies(
                 "type": group.kind.clash_type(),
                 "now": now,
                 "all": group.members,
-                "alive": true,
+                "alive": state.engine.is_alive(name),
             }),
         );
     }

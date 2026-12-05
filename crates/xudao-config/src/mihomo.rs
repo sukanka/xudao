@@ -59,6 +59,14 @@ struct MihomoGroup {
     proxies: Vec<String>,
     #[serde(default, rename = "use")]
     providers: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    interval: Option<u64>,
+    #[serde(default)]
+    tolerance: Option<u64>,
+    #[serde(default)]
+    lazy: Option<bool>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -214,6 +222,11 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
                 group.extra.keys().cloned().collect::<Vec<_>>().join(", ")
             ));
         }
+        if group.lazy.unwrap_or(false) {
+            warnings.push(format!(
+                "proxy group `{name}` sets lazy; health checks run unconditionally"
+            ));
+        }
         let kind = GroupKind::parse(&group.kind).ok_or_else(|| {
             ConfigError::Unsupported(format!(
                 "proxy group `{name}` uses unsupported type `{}`",
@@ -225,12 +238,20 @@ pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
                 "proxy group `{name}` has no members"
             )));
         }
+        if group.interval == Some(0) {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` interval must be greater than zero"
+            )));
+        }
         groups.insert(
             name.clone(),
             ProxyGroup {
                 name,
                 kind,
                 members: group.proxies,
+                url: group.url,
+                interval_secs: group.interval,
+                tolerance_ms: group.tolerance,
             },
         );
     }
@@ -690,6 +711,32 @@ rules:
             result.config.groups["auto"].kind,
             crate::model::GroupKind::Select
         );
+    }
+
+    #[test]
+    fn maps_group_health_settings() {
+        let config = r#"
+mixed-port: 7890
+proxy-groups:
+  - name: auto
+    type: url-test
+    proxies:
+      - DIRECT
+    url: https://example.com/generate_204
+    interval: 600
+    tolerance: 100
+rules:
+  - MATCH,auto
+"#;
+        let result = parse(config).expect("config should parse");
+        let group = &result.config.groups["auto"];
+        assert_eq!(group.kind, crate::model::GroupKind::UrlTest);
+        assert_eq!(
+            group.url.as_deref(),
+            Some("https://example.com/generate_204")
+        );
+        assert_eq!(group.interval_secs, Some(600));
+        assert_eq!(group.tolerance_ms, Some(100));
     }
 
     #[test]

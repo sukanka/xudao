@@ -3,18 +3,16 @@ use std::sync::Arc;
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::BoxedStream;
 use crate::error::{ProxyError, Result};
+use crate::{AsyncStream, BoxedStream};
 
 #[allow(deprecated)]
-pub(crate) async fn wrap_tls(
-    server: &str,
-    stream: TcpStream,
-    sni: Option<&str>,
-) -> Result<BoxedStream> {
+pub(crate) async fn wrap_tls<S>(server: &str, stream: S, sni: Option<&str>) -> Result<BoxedStream>
+where
+    S: AsyncStream + 'static,
+{
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 

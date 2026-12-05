@@ -256,6 +256,25 @@ pub struct ProxyGroup {
     pub name: String,
     pub kind: GroupKind,
     pub members: Vec<String>,
+    /// Health check URL. Only used by url-test, fallback, and load-balance.
+    pub url: Option<String>,
+    /// Health check interval in seconds.
+    pub interval_secs: Option<u64>,
+    /// URL-test tolerance in milliseconds.
+    pub tolerance_ms: Option<u64>,
+}
+
+impl ProxyGroup {
+    pub fn new(name: impl Into<String>, kind: GroupKind, members: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            members,
+            url: None,
+            interval_secs: None,
+            tolerance_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

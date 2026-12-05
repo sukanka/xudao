@@ -1,22 +1,29 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinHandle, JoinSet};
 use xudao_config::{
     Config, DIRECT, GroupKind, InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup,
     REJECT,
 };
 use xudao_dns::{DnsService, DomainMap, Options as DnsOptions, parse_upstreams};
+use xudao_proxy::probe;
 use xudao_proxy::{
     ConnectionMeta, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError, Target,
     TrafficHandler,
 };
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
+use crate::health::{
+    DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TOLERANCE_MS, DEFAULT_HEALTH_URL, HealthState,
+};
 use crate::tracker::{ConnectionInfo, MAX_TRACKED_CONNECTIONS, Tracker};
 
 #[derive(Debug, Error)]
@@ -41,6 +48,8 @@ pub enum CoreError {
         #[source]
         source: xudao_dns::DnsError,
     },
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
 }
 
 pub struct Engine {
@@ -49,8 +58,10 @@ pub struct Engine {
     outbounds: BTreeMap<String, ProxyOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
     group_selection: RwLock<HashMap<String, String>>,
+    group_counters: RwLock<HashMap<String, AtomicU64>>,
     outbound_mark: Option<u32>,
     domain_map: Arc<DomainMap>,
+    health: Arc<HealthState>,
     tracker: Arc<Tracker>,
 }
 
@@ -100,6 +111,24 @@ impl Engine {
             .iter()
             .any(|inbound| inbound.transparent)
             .then_some(xudao_datapath::MARK);
+
+        for (name, group) in &groups {
+            if group.kind != GroupKind::Select {
+                let url = group.url.as_deref().unwrap_or(DEFAULT_HEALTH_URL);
+                probe::HttpUrl::parse(url).map_err(|error| {
+                    CoreError::InvalidConfig(format!(
+                        "proxy group `{name}` health check URL is invalid: {error}"
+                    ))
+                })?;
+            }
+        }
+        let mut group_counters = HashMap::new();
+        for (name, group) in &groups {
+            if group.kind == GroupKind::LoadBalance {
+                group_counters.insert(name.clone(), AtomicU64::new(0));
+            }
+        }
+
         tracing::debug!(mark = ?outbound_mark, "engine configured");
         Ok(Self {
             config,
@@ -107,8 +136,10 @@ impl Engine {
             outbounds,
             groups,
             group_selection: RwLock::new(HashMap::new()),
+            group_counters: RwLock::new(group_counters),
             outbound_mark,
             domain_map: Arc::new(DomainMap::new()),
+            health: Arc::new(HealthState::new()),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
         })
     }
@@ -209,6 +240,19 @@ impl Engine {
                     tracing::error!(inbound = %name, %error, "inbound stopped");
                 }
             }));
+        }
+
+        for (name, group) in &self.groups {
+            if matches!(
+                group.kind,
+                GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance
+            ) {
+                let engine = Arc::clone(&self);
+                let name = name.clone();
+                handles.push(tokio::spawn(async move {
+                    engine.run_health_loop(name).await;
+                }));
+            }
         }
 
         Ok(RunningServer {
@@ -313,20 +357,149 @@ impl Engine {
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
-        let member = if group.kind == GroupKind::Select {
-            self.group_selection
-                .read()
-                .ok()
-                .and_then(|selected| selected.get(canonical).cloned())
-                .or_else(|| group.members.first().cloned())?
-        } else {
-            group.members.first()?.clone()
-        };
+        let member = self.choose_member(canonical, group, true)?;
         self.resolve_route(&member, depth + 1)
+    }
+
+    fn choose_member(&self, canonical: &str, group: &ProxyGroup, advance: bool) -> Option<String> {
+        let first = group.members.first()?.clone();
+        match group.kind {
+            GroupKind::Select => {
+                let selected = self
+                    .group_selection
+                    .read()
+                    .ok()
+                    .and_then(|selection| selection.get(canonical).cloned());
+                Some(selected.unwrap_or(first))
+            }
+            GroupKind::UrlTest => {
+                if let Some(selected) = self.health.selected(canonical) {
+                    if self.member_alive(&selected, 0) {
+                        return Some(selected);
+                    }
+                }
+                let mut best: Option<(String, u32)> = None;
+                for member in &group.members {
+                    if !self.member_alive(member, 0) {
+                        continue;
+                    }
+                    let delay = self.member_delay(member, 0).unwrap_or(u32::MAX);
+                    if best.as_ref().is_none_or(|(_, current)| delay < *current) {
+                        best = Some((member.clone(), delay));
+                    }
+                }
+                Some(best.map(|(member, _)| member).unwrap_or(first))
+            }
+            GroupKind::Fallback => Some(
+                group
+                    .members
+                    .iter()
+                    .find(|member| self.member_alive(member, 0))
+                    .cloned()
+                    .unwrap_or(first),
+            ),
+            GroupKind::LoadBalance => {
+                let alive: Vec<&String> = group
+                    .members
+                    .iter()
+                    .filter(|member| self.member_alive(member, 0))
+                    .collect();
+                let members: Vec<&String> = if alive.is_empty() {
+                    group.members.iter().collect()
+                } else {
+                    alive
+                };
+                let index = self
+                    .group_counters
+                    .read()
+                    .ok()
+                    .and_then(|counters| {
+                        counters.get(canonical).map(|counter| {
+                            let value = if advance {
+                                counter.fetch_add(1, Ordering::Relaxed)
+                            } else {
+                                counter.load(Ordering::Relaxed)
+                            };
+                            value as usize
+                        })
+                    })
+                    .unwrap_or(0);
+                members
+                    .get(index % members.len())
+                    .map(|member| (*member).clone())
+            }
+        }
+    }
+
+    fn member_alive(&self, name: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if let Some((canonical, _)) = self.find_outbound(name) {
+            return self
+                .health
+                .get(canonical)
+                .map(|entry| entry.alive)
+                .unwrap_or(true);
+        }
+        if let Some((_, group)) = self.find_group(name) {
+            return group
+                .members
+                .iter()
+                .any(|member| self.member_alive(member, depth + 1));
+        }
+        false
+    }
+
+    fn member_delay(&self, name: &str, depth: usize) -> Option<u32> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some((canonical, _)) = self.find_outbound(name) {
+            return self.health.get(canonical).and_then(|entry| entry.delay);
+        }
+        let (canonical, group) = self.find_group(name)?;
+        match group.kind {
+            GroupKind::Select => {
+                let member = self
+                    .group_selection
+                    .read()
+                    .ok()
+                    .and_then(|selection| selection.get(canonical).cloned())
+                    .or_else(|| group.members.first().cloned())?;
+                self.member_delay(&member, depth + 1)
+            }
+            GroupKind::Fallback => group
+                .members
+                .iter()
+                .find(|member| self.member_alive(member, depth + 1))
+                .and_then(|member| self.member_delay(member, depth + 1))
+                .or_else(|| {
+                    group
+                        .members
+                        .first()
+                        .and_then(|member| self.member_delay(member, depth + 1))
+                }),
+            GroupKind::UrlTest | GroupKind::LoadBalance => group
+                .members
+                .iter()
+                .filter(|member| self.member_alive(member, depth + 1))
+                .filter_map(|member| self.member_delay(member, depth + 1))
+                .min(),
+        }
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn group_now(&self, name: &str) -> Option<String> {
+        let (canonical, group) = self.find_group(name)?;
+        self.choose_member(canonical, group, false)
+    }
+
+    pub fn health(&self) -> &HealthState {
+        &self.health
     }
 
     pub fn tracker(&self) -> &Tracker {
@@ -342,17 +515,20 @@ impl Engine {
         self.tracker.track(info)
     }
 
-    pub fn group_now(&self, name: &str) -> Option<String> {
-        let (canonical, group) = self.find_group(name)?;
-        if group.kind == GroupKind::Select {
-            self.group_selection
-                .read()
-                .ok()
-                .and_then(|selected| selected.get(canonical).cloned())
-                .or_else(|| group.members.first().cloned())
-        } else {
-            group.members.first().cloned()
-        }
+    /// Whether an outbound or group currently has a healthy route.
+    pub fn is_alive(&self, name: &str) -> bool {
+        self.member_alive(name, 0)
+    }
+
+    /// Latest delay in milliseconds for an outbound or group.
+    pub fn delay(&self, name: &str) -> Option<u32> {
+        self.member_delay(name, 0)
+    }
+
+    /// Health entry for an outbound, including check history.
+    pub fn health_entry(&self, name: &str) -> Option<crate::health::MemberHealth> {
+        let (canonical, _) = self.find_outbound(name)?;
+        self.health.get(canonical)
     }
 
     pub fn select_group(&self, name: &str, member: &str) -> Result<(), String> {
@@ -375,6 +551,125 @@ impl Engine {
             .map_err(|_| "proxy group state is poisoned".to_string())?;
         selected.insert(canonical.to_string(), member.to_string());
         Ok(())
+    }
+
+    async fn run_health_loop(self: Arc<Self>, name: String) {
+        loop {
+            let Some((canonical, group)) = self
+                .find_group(&name)
+                .map(|(canonical, group)| (canonical.to_string(), group.clone()))
+            else {
+                return;
+            };
+            let url = group
+                .url
+                .clone()
+                .unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
+            let interval = Duration::from_secs(
+                group
+                    .interval_secs
+                    .unwrap_or(DEFAULT_HEALTH_INTERVAL.as_secs()),
+            );
+            let tolerance = group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS);
+            self.check_group(&canonical, &group, &url, tolerance).await;
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    async fn check_group(&self, canonical: &str, group: &ProxyGroup, url: &str, tolerance_ms: u64) {
+        let targets = self.probe_targets(&group.members);
+        if targets.is_empty() {
+            return;
+        }
+
+        let semaphore = Arc::new(Semaphore::new(16));
+        let mut tasks = JoinSet::new();
+        for target in targets {
+            let Some((outbound_name, outbound)) = self.find_outbound(&target) else {
+                continue;
+            };
+            let outbound = outbound.clone();
+            let outbound_name = outbound_name.to_string();
+            let url = url.to_string();
+            let mark = self.outbound_mark;
+            let semaphore = Arc::clone(&semaphore);
+            tasks.spawn(async move {
+                let _permit = semaphore.acquire_owned().await.ok()?;
+                let result = probe::http_delay(&outbound, &url, mark).await;
+                Some((outbound_name, result))
+            });
+        }
+
+        while let Some(joined) = tasks.join_next().await {
+            let Ok(Some((name, result))) = joined else {
+                continue;
+            };
+            match result {
+                Ok(delay) => {
+                    let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
+                    self.health.record(&name, Some(millis));
+                }
+                Err(error) => {
+                    tracing::debug!(group = %canonical, outbound = %name, %error, "health check failed");
+                    self.health.record(&name, None);
+                }
+            }
+        }
+
+        if group.kind == GroupKind::UrlTest {
+            self.refresh_url_test(canonical, group, tolerance_ms);
+        }
+    }
+
+    fn probe_targets(&self, members: &[String]) -> BTreeSet<String> {
+        let mut targets = BTreeSet::new();
+        for member in members {
+            self.collect_probe_targets(member, 0, &mut targets);
+        }
+        targets
+    }
+
+    fn collect_probe_targets(&self, name: &str, depth: usize, targets: &mut BTreeSet<String>) {
+        if depth > 16 {
+            return;
+        }
+        if let Some((canonical, _)) = self.find_outbound(name) {
+            targets.insert(canonical.to_string());
+            return;
+        }
+        if let Some((_, group)) = self.find_group(name) {
+            for member in &group.members {
+                self.collect_probe_targets(member, depth + 1, targets);
+            }
+        }
+    }
+
+    fn refresh_url_test(&self, canonical: &str, group: &ProxyGroup, tolerance_ms: u64) {
+        let fastest = group
+            .members
+            .iter()
+            .filter(|member| self.member_alive(member, 0))
+            .filter_map(|member| {
+                self.member_delay(member, 0)
+                    .map(|delay| (member.clone(), delay))
+            })
+            .min_by_key(|(_, delay)| *delay);
+        let Some((fastest_member, fastest_delay)) = fastest else {
+            return;
+        };
+        let tolerance = u32::try_from(tolerance_ms).unwrap_or(u32::MAX);
+        let chosen = self
+            .health
+            .selected(canonical)
+            .and_then(|current| {
+                if !self.member_alive(&current, 0) {
+                    return None;
+                }
+                let current_delay = self.member_delay(&current, 0).unwrap_or(u32::MAX);
+                (current_delay <= fastest_delay.saturating_add(tolerance)).then_some(current)
+            })
+            .unwrap_or(fastest_member);
+        self.health.set_selected(canonical, &chosen);
     }
 }
 
@@ -495,6 +790,72 @@ fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {
 mod tests {
     use super::*;
 
+    fn engine(kind: GroupKind, members: &[&str]) -> Engine {
+        let mut config = Config::default();
+        config.groups.insert(
+            "auto".to_string(),
+            ProxyGroup::new(
+                "auto",
+                kind,
+                members.iter().map(|member| member.to_string()).collect(),
+            ),
+        );
+        Engine::new(config).expect("engine")
+    }
+
+    #[test]
+    fn url_test_prefers_lowest_delay() {
+        let engine = engine(GroupKind::UrlTest, &["DIRECT", "REJECT"]);
+        engine.health.record("DIRECT", Some(120));
+        engine.health.record("REJECT", Some(20));
+        assert_eq!(engine.group_now("auto").as_deref(), Some("REJECT"));
+    }
+
+    #[test]
+    fn fallback_skips_dead_members() {
+        let engine = engine(GroupKind::Fallback, &["DIRECT", "REJECT"]);
+        engine.health.record("DIRECT", None);
+        engine.health.record("REJECT", Some(30));
+        assert_eq!(engine.group_now("auto").as_deref(), Some("REJECT"));
+
+        engine.health.record("REJECT", None);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("DIRECT"));
+        assert!(!engine.is_alive("auto"));
+    }
+
+    #[test]
+    fn load_balance_rotates_members() {
+        let engine = engine(GroupKind::LoadBalance, &["DIRECT", "REJECT"]);
+        let first = engine
+            .resolve_route("auto", 0)
+            .expect("route")
+            .0
+            .to_string();
+        let second = engine
+            .resolve_route("auto", 0)
+            .expect("route")
+            .0
+            .to_string();
+        assert_eq!(first, "DIRECT");
+        assert_eq!(second, "REJECT");
+    }
+
+    #[test]
+    fn url_test_tolerance_keeps_current_member() {
+        let engine = engine(GroupKind::UrlTest, &["DIRECT", "REJECT"]);
+        engine.health.record("DIRECT", Some(100));
+        engine.health.record("REJECT", Some(130));
+        engine.health.set_selected("auto", "DIRECT");
+        let group = engine.groups.get("auto").expect("group");
+
+        engine.refresh_url_test("auto", group, 50);
+        assert_eq!(engine.health.selected("auto").as_deref(), Some("DIRECT"));
+
+        engine.health.record("REJECT", Some(10));
+        engine.refresh_url_test("auto", group, 50);
+        assert_eq!(engine.health.selected("auto").as_deref(), Some("REJECT"));
+    }
+
     #[test]
     fn rule_evaluation_uses_connection_metadata() {
         let config = Config {
@@ -533,5 +894,15 @@ mod tests {
                 .outbound_name,
             "REJECT"
         );
+    }
+
+    #[test]
+    fn reports_outbound_health_entries() {
+        let engine = engine(GroupKind::UrlTest, &["DIRECT"]);
+        engine.health.record("DIRECT", Some(42));
+        let entry = engine.health_entry("DIRECT").expect("health entry");
+        assert!(entry.alive);
+        assert_eq!(entry.delay, Some(42));
+        assert_eq!(engine.delay("DIRECT"), Some(42));
     }
 }

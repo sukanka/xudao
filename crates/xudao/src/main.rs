@@ -115,6 +115,7 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
     for warning in &loaded.warnings {
         tracing::warn!("{warning}");
     }
+    Engine::new(loaded.config).context("failed to validate engine configuration")?;
     println!("configuration is valid");
     Ok(())
 }

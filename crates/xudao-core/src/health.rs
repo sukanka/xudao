@@ -1,0 +1,125 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, SystemTime};
+
+use xudao_proxy::probe;
+
+pub const DEFAULT_HEALTH_URL: &str = probe::DEFAULT_HEALTH_URL;
+pub const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(300);
+pub const DEFAULT_HEALTH_TOLERANCE_MS: u64 = 50;
+pub const MAX_HEALTH_HISTORY: usize = 10;
+
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub time: SystemTime,
+    /// Latency in milliseconds; `None` records a failed check.
+    pub delay: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberHealth {
+    pub alive: bool,
+    pub delay: Option<u32>,
+    pub history: VecDeque<HistoryEntry>,
+}
+
+impl Default for MemberHealth {
+    fn default() -> Self {
+        Self {
+            alive: true,
+            delay: None,
+            history: VecDeque::new(),
+        }
+    }
+}
+
+/// Health-check results and the selected member of url-test groups.
+#[derive(Default)]
+pub struct HealthState {
+    entries: RwLock<BTreeMap<String, MemberHealth>>,
+    selected: RwLock<BTreeMap<String, String>>,
+}
+
+impl HealthState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, name: &str, delay: Option<u32>) {
+        let now = SystemTime::now();
+        let mut entries = write_lock(&self.entries);
+        let entry = entries.entry(name.to_string()).or_default();
+        entry.alive = delay.is_some();
+        entry.delay = delay;
+        entry.history.push_back(HistoryEntry { time: now, delay });
+        while entry.history.len() > MAX_HEALTH_HISTORY {
+            entry.history.pop_front();
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<MemberHealth> {
+        read_lock(&self.entries).get(name).cloned()
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<String, MemberHealth> {
+        read_lock(&self.entries).clone()
+    }
+
+    pub fn selected(&self, group: &str) -> Option<String> {
+        read_lock(&self.selected).get(group).cloned()
+    }
+
+    pub fn set_selected(&self, group: &str, member: &str) {
+        write_lock(&self.selected).insert(group.to_string(), member.to_string());
+    }
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    match lock.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    match lock.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_history_and_failures() {
+        let state = HealthState::new();
+        state.record("proxy", Some(42));
+        let entry = state.get("proxy").expect("entry");
+        assert!(entry.alive);
+        assert_eq!(entry.delay, Some(42));
+
+        state.record("proxy", None);
+        let entry = state.get("proxy").expect("entry");
+        assert!(!entry.alive);
+        assert_eq!(entry.delay, None);
+        assert_eq!(entry.history.len(), 2);
+
+        for delay in 0..20 {
+            state.record("proxy", Some(delay));
+        }
+        assert_eq!(
+            state.get("proxy").expect("entry").history.len(),
+            MAX_HEALTH_HISTORY
+        );
+    }
+
+    #[test]
+    fn stores_group_selection() {
+        let state = HealthState::new();
+        assert_eq!(state.selected("auto"), None);
+        state.set_selected("auto", "proxy-a");
+        assert_eq!(state.selected("auto").as_deref(), Some("proxy-a"));
+    }
+}

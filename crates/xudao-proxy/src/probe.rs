@@ -1,0 +1,263 @@
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncWriteExt;
+use tokio::time::timeout;
+
+use crate::BoxedStream;
+use crate::error::{ProxyError, Result};
+use crate::http;
+use crate::outbound::Outbound;
+use crate::target::{Target, TargetHost};
+use crate::tls::wrap_tls;
+
+pub const DEFAULT_HEALTH_URL: &str = "http://www.gstatic.com/generate_204";
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+
+/// Minimal HTTP URL used by health checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpUrl {
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl HttpUrl {
+    pub fn parse(input: &str) -> Result<Self> {
+        let input = input.trim();
+        let (tls, rest) = if let Some(rest) = input
+            .strip_prefix("http://")
+            .or_else(|| input.strip_prefix("HTTP://"))
+        {
+            (false, rest)
+        } else if let Some(rest) = input
+            .strip_prefix("https://")
+            .or_else(|| input.strip_prefix("HTTPS://"))
+        {
+            (true, rest)
+        } else {
+            return Err(ProxyError::Protocol(format!(
+                "health check URL `{input}` must use http:// or https://"
+            )));
+        };
+
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if authority.is_empty() {
+            return Err(ProxyError::Protocol(
+                "health check URL is missing a host".to_string(),
+            ));
+        }
+        if authority.contains('@') {
+            return Err(ProxyError::Protocol(
+                "health check URL must not contain user information".to_string(),
+            ));
+        }
+
+        let (host, port) = split_authority(authority, tls)?;
+        let remainder = &rest[authority_end..];
+        let path = match remainder {
+            "" => "/".to_string(),
+            value if value.starts_with('#') => "/".to_string(),
+            value if value.starts_with('?') => format!("/{value}"),
+            value => value.split('#').next().unwrap_or("/").to_string(),
+        };
+
+        Ok(Self {
+            tls,
+            host,
+            port,
+            path,
+        })
+    }
+
+    fn host_header(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let default_port = if self.tls { 443 } else { 80 };
+        if self.port == default_port {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
+fn split_authority(authority: &str, tls: bool) -> Result<(String, u16)> {
+    let default_port = if tls { 443 } else { 80 };
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']').ok_or_else(|| {
+            ProxyError::Protocol("health check URL has an unterminated IPv6 literal".to_string())
+        })?;
+        if host.parse::<IpAddr>().is_err() {
+            return Err(ProxyError::Protocol(format!(
+                "health check URL has an invalid IPv6 literal `{host}`"
+            )));
+        }
+        let port = match rest {
+            "" => default_port,
+            value => {
+                let value = value.strip_prefix(':').ok_or_else(|| {
+                    ProxyError::Protocol(
+                        "health check URL has trailing data after the IPv6 literal".to_string(),
+                    )
+                })?;
+                parse_port(value)?
+            }
+        };
+        return Ok((host.to_string(), port));
+    }
+
+    if authority.contains(':') {
+        let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
+            ProxyError::Protocol("health check URL has an invalid authority".to_string())
+        })?;
+        return Ok((validate_host(host)?, parse_port(port)?));
+    }
+
+    Ok((validate_host(authority)?, default_port))
+}
+
+fn validate_host(host: &str) -> Result<String> {
+    if host.is_empty() {
+        return Err(ProxyError::Protocol(
+            "health check URL is missing a host".to_string(),
+        ));
+    }
+    if host
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/')
+    {
+        return Err(ProxyError::Protocol(format!(
+            "health check URL has an invalid host `{host}`"
+        )));
+    }
+    Ok(host.to_string())
+}
+
+fn parse_port(value: &str) -> Result<u16> {
+    let port = value.parse::<u16>().map_err(|error| {
+        ProxyError::Protocol(format!(
+            "health check URL has an invalid port `{value}`: {error}"
+        ))
+    })?;
+    if port == 0 {
+        return Err(ProxyError::Protocol(
+            "health check URL port must not be zero".to_string(),
+        ));
+    }
+    Ok(port)
+}
+
+/// Perform an HTTP GET through an outbound and return the observed latency.
+///
+/// Any 2xx or 3xx response counts as healthy.
+pub async fn http_delay(outbound: &Outbound, url: &str, mark: Option<u32>) -> Result<Duration> {
+    let url = HttpUrl::parse(url)?;
+    let host = match url.host.parse::<IpAddr>() {
+        Ok(ip) => TargetHost::Ip(ip),
+        Err(_) => TargetHost::Domain(url.host.clone()),
+    };
+    let target = Target::new(host, url.port)?;
+    let started = Instant::now();
+
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xudao-health-check\r\nConnection: close\r\n\r\n",
+        url.path,
+        url.host_header()
+    );
+    let tls = url.tls;
+    let sni = url.host.clone();
+
+    let probe = async {
+        let stream = outbound.connect(&target, mark).await?;
+        let mut stream: BoxedStream = if tls {
+            wrap_tls(&sni, stream, Some(&sni)).await?
+        } else {
+            stream
+        };
+        stream.write_all(request.as_bytes()).await?;
+        let head = http::read_head(&mut stream, MAX_HEAD_BYTES).await?;
+        let status = http::status_code(&head).ok_or_else(|| {
+            ProxyError::Protocol("health check returned a malformed response".to_string())
+        })?;
+        if !(200..400).contains(&status) {
+            return Err(ProxyError::Protocol(format!(
+                "health check returned status {status}"
+            )));
+        }
+        Ok::<(), ProxyError>(())
+    };
+
+    match timeout(PROBE_TIMEOUT, probe).await {
+        Ok(Ok(())) => Ok(started.elapsed()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(ProxyError::Connect(format!(
+            "health check for {url:?} timed out"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parses_health_urls() {
+        let url = HttpUrl::parse("http://example.com").expect("url");
+        assert_eq!(url.host, "example.com");
+        assert_eq!(url.port, 80);
+        assert_eq!(url.path, "/");
+        assert!(!url.tls);
+
+        let url = HttpUrl::parse("https://example.com:8443/status?x=1").expect("url");
+        assert!(url.tls);
+        assert_eq!(url.port, 8443);
+        assert_eq!(url.path, "/status?x=1");
+
+        let url = HttpUrl::parse("http://[2001:db8::1]:8080/generate_204").expect("url");
+        assert_eq!(url.host, "2001:db8::1");
+        assert_eq!(url.host_header(), "[2001:db8::1]:8080");
+    }
+
+    #[test]
+    fn rejects_invalid_health_urls() {
+        assert!(HttpUrl::parse("ftp://example.com").is_err());
+        assert!(HttpUrl::parse("http://").is_err());
+        assert!(HttpUrl::parse("http://user@example.com").is_err());
+        assert!(HttpUrl::parse("http://example.com:0").is_err());
+        assert!(HttpUrl::parse("http://[2001:db8::1").is_err());
+    }
+
+    #[tokio::test]
+    async fn probes_a_local_http_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await.expect("read request");
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write response");
+        });
+
+        let url = format!("http://{address}/generate_204");
+        let delay = http_delay(&Outbound::Direct, &url, None)
+            .await
+            .expect("health check");
+        assert!(delay < Duration::from_secs(5));
+        server.await.expect("server task");
+    }
+}

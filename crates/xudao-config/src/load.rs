@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
-use crate::model::{Config, DIRECT, DnsMode, Mode, Outbound, ProxyGroup, REJECT};
+use crate::model::{Config, DIRECT, DnsMode, GroupKind, Mode, Outbound, ProxyGroup, REJECT};
 use crate::native;
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -269,6 +269,25 @@ fn validate_groups(config: &Config) -> Result<(), ConfigError> {
                 "proxy group `{name}` has no members"
             )));
         }
+        if group.interval_secs == Some(0) {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` interval must be greater than zero"
+            )));
+        }
+        if group.kind != GroupKind::Select {
+            if let Some(url) = &group.url {
+                let url = url.trim();
+                if !(url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with("HTTP://")
+                    || url.starts_with("HTTPS://"))
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "proxy group `{name}` health check URL must use http:// or https://"
+                    )));
+                }
+            }
+        }
     }
 
     for name in config.groups.keys() {
@@ -377,6 +396,23 @@ password = "secret"
 [[rules]]
 type = "match"
 target = "hy"
+"#;
+        assert!(parse_native(config).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_group_health_url() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[proxy-groups.auto]
+type = "url-test"
+proxies = ["DIRECT"]
+url = "ftp://example.com/generate_204"
+[[rules]]
+type = "match"
+target = "auto"
 "#;
         assert!(parse_native(config).is_err());
     }
