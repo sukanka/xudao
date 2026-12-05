@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
     UPGRADE,
@@ -68,6 +68,7 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/configs", get(configs).patch(update_configs))
         .route("/proxies", get(proxies))
         .route("/proxies/{name}", put(select_proxy))
+        .route("/proxies/{name}/delay", get(proxy_delay))
         .route("/rules", get(rules))
         .route("/connections", get(connections).delete(close_connections))
         .route("/connections/{id}", delete(close_connection))
@@ -236,6 +237,36 @@ async fn select_proxy(
             StatusCode::BAD_REQUEST
         })?;
     Ok(Json(json!({})))
+}
+
+#[derive(Debug, Deserialize)]
+struct DelayQuery {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn proxy_delay(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Query(query): Query<DelayQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&state, &headers)?;
+    if !state.engine.knows_proxy(&name) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let url = query
+        .url
+        .unwrap_or_else(|| xudao_core::health::DEFAULT_HEALTH_URL.to_string());
+    let delay = state
+        .engine
+        .probe_delay(&name, &url)
+        .await
+        .map_err(|error| {
+            tracing::debug!(%name, %error, "latency probe failed");
+            StatusCode::GATEWAY_TIMEOUT
+        })?;
+    Ok(Json(json!({ "delay": delay })))
 }
 
 async fn rules(
@@ -721,6 +752,61 @@ mod tests {
             .await
             .expect("close notification");
         drop(tracked);
+    }
+
+    async fn health_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("health bind");
+        let address = listener.local_addr().expect("health address");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 1024];
+                    let _ = stream.read(&mut buffer).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn proxy_delay_probes_outbound() {
+        let health = health_server().await;
+        let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let url = format!("http://{health}/generate_204");
+        let response = request(
+            server.address(),
+            &format!(
+                "GET /proxies/DIRECT/delay?url={url} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"delay\":"), "{response}");
+
+        let missing = request(
+            server.address(),
+            "GET /proxies/missing/delay HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
     }
 
     async fn read_head(stream: &mut TcpStream) -> Vec<u8> {

@@ -545,6 +545,25 @@ impl Engine {
         self.member_delay(name, 0)
     }
 
+    /// Whether an outbound or group with this name exists.
+    pub fn knows_proxy(&self, name: &str) -> bool {
+        self.find_outbound(name).is_some() || self.find_group(name).is_some()
+    }
+
+    /// Probe the current route for a proxy or group and record the result.
+    pub async fn probe_delay(&self, name: &str, url: &str) -> Result<u32, String> {
+        let (outbound_name, outbound) = self
+            .resolve_route(name, 0)
+            .ok_or_else(|| format!("unknown proxy or group `{name}`"))?;
+        let delay = xudao_proxy::probe::http_delay(outbound, url, self.outbound_mark)
+            .await
+            .map_err(|error| error.to_string())?;
+        let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
+        let canonical = outbound_name.to_string();
+        self.health.record(&canonical, Some(millis));
+        Ok(millis)
+    }
+
     /// Health entry for an outbound, including check history.
     pub fn health_entry(&self, name: &str) -> Option<crate::health::MemberHealth> {
         let (canonical, _) = self.find_outbound(name)?;

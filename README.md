@@ -19,7 +19,8 @@ datapaths, protocol breadth, and the Android app are still under development.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks and selector switching through the API.
 - Clash-compatible API endpoints, live connection tracking, `/traffic` and
-  `/logs` WebSockets, selector switching, and runtime mode switching.
+  `/logs` WebSockets, selector switching, runtime mode switching, and on-demand
+  latency probes.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat`.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), VLESS (TCP/TLS), and Hysteria2 (QUIC).
@@ -144,6 +145,7 @@ curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
 curl -X PATCH -H 'Content-Type: application/json' \
   -d '{"mode":"global"}' http://127.0.0.1:9090/configs
+curl 'http://127.0.0.1:9090/proxies/DIRECT/delay?url=http://www.gstatic.com/generate_204'
 ```
 
 The `/proxies` response includes `alive`, `delay`, and recent `history` entries
@@ -153,6 +155,10 @@ connections with byte counters and routing metadata; `DELETE /connections` or
 sends Clash-style `{"up":<delta>,"down":<delta>}` messages once per second.
 `/logs` is a WebSocket that streams `{"type":"info","payload":"..."}` records
 from the daemon's tracing log.
+
+`GET /proxies/<name>/delay?url=...` runs an on-demand HTTP(S) probe through the
+selected route, records the result, and returns `{"delay":<ms>}`. Failures
+return 504.
 
 `PATCH /configs` changes the routing mode (`rule`, `global`, or `direct`) for
 new connections. Existing connections keep their outbound selection, and the

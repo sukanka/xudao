@@ -15,8 +15,8 @@ Android 应用仍在开发中。
 - DNS 服务支持 UDP/TCP 监听和 UDP/TCP 上游，并把真实 IP 关联回域名，供透明规则使用。
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查，
   select 组可通过 API 切换。
-- Clash 兼容的 API、实时连接跟踪、`/traffic` 和 `/logs` WebSocket、select 组切换，
-  以及运行时模式切换。
+- Clash 兼容的 API、实时连接跟踪、`/traffic` 和 `/logs` WebSocket、select 组切换、
+  运行时模式切换，以及按需延迟探测。
 - `GEOIP`/`GEOSITE` 规则，使用本地 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS）、VLESS（TCP/TLS）、Hysteria2（QUIC）。
@@ -131,6 +131,7 @@ curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
 curl -X PATCH -H 'Content-Type: application/json' \
   -d '{"mode":"global"}' http://127.0.0.1:9090/configs
+curl 'http://127.0.0.1:9090/proxies/DIRECT/delay?url=http://www.gstatic.com/generate_204'
 ```
 
 `/proxies` 会为参与健康检查的出站返回 `alive`、`delay` 和最近的 `history`；
@@ -138,6 +139,9 @@ curl -X PATCH -H 'Content-Type: application/json' \
 `DELETE /connections/<id>` 可终止连接；`/traffic` 是 WebSocket，每秒发送一次
 Clash 风格的 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。
+
+`GET /proxies/<name>/delay?url=...` 会通过当前选中路由执行一次按需 HTTP(S)
+探测，记录结果并返回 `{"delay":<毫秒>}`；失败返回 504。
 
 `PATCH /configs` 可把路由模式切换为 `rule`、`global` 或 `direct`，仅影响新连接；
 已有连接保持原来的出站选择，切换结果不会写回配置文件。
