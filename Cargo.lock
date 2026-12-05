@@ -2506,8 +2506,12 @@ name = "xudao-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
+ "sha1",
  "thiserror",
  "tokio",
  "tracing",

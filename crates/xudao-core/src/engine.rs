@@ -17,6 +17,8 @@ use xudao_proxy::{
 };
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
+use crate::tracker::{ConnectionInfo, MAX_TRACKED_CONNECTIONS, Tracker};
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("failed to bind inbound `{name}` on {addr}: {source}")]
@@ -49,6 +51,13 @@ pub struct Engine {
     group_selection: RwLock<HashMap<String, String>>,
     outbound_mark: Option<u32>,
     domain_map: Arc<DomainMap>,
+    tracker: Arc<Tracker>,
+}
+
+struct Route<'a> {
+    outbound_name: &'a str,
+    outbound: &'a ProxyOutbound,
+    rule: Option<String>,
 }
 
 pub struct RunningServer {
@@ -100,6 +109,7 @@ impl Engine {
             group_selection: RwLock::new(HashMap::new()),
             outbound_mark,
             domain_map: Arc::new(DomainMap::new()),
+            tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
         })
     }
 
@@ -214,11 +224,18 @@ impl Engine {
         target: &Target,
         domain: Option<&str>,
         meta: &ConnectionMeta,
-    ) -> Result<(&'a str, &'a ProxyOutbound), ProxyError> {
+    ) -> Result<Route<'a>, ProxyError> {
         match self.config.mode {
-            Mode::Direct => self
-                .find_outbound(DIRECT)
-                .ok_or_else(|| ProxyError::Protocol("DIRECT outbound is missing".to_string())),
+            Mode::Direct => {
+                let (outbound_name, outbound) = self.find_outbound(DIRECT).ok_or_else(|| {
+                    ProxyError::Protocol("DIRECT outbound is missing".to_string())
+                })?;
+                Ok(Route {
+                    outbound_name,
+                    outbound,
+                    rule: None,
+                })
+            }
             Mode::Global => {
                 let name = self
                     .groups
@@ -235,8 +252,14 @@ impl Engine {
                             .map(String::as_str)
                     })
                     .unwrap_or(DIRECT);
-                self.resolve_route(name, 0)
-                    .ok_or_else(|| ProxyError::Protocol(format!("outbound `{name}` is missing")))
+                let (outbound_name, outbound) = self
+                    .resolve_route(name, 0)
+                    .ok_or_else(|| ProxyError::Protocol(format!("outbound `{name}` is missing")))?;
+                Ok(Route {
+                    outbound_name,
+                    outbound,
+                    rule: None,
+                })
             }
             Mode::Rule => {
                 let flow = Flow {
@@ -249,11 +272,16 @@ impl Engine {
                     inbound_port: meta.inbound_port,
                     network: Network::Tcp,
                 };
-                let name = self.rules.route(&flow).ok_or_else(|| {
+                let (name, rule) = self.rules.route_with_rule(&flow).ok_or_else(|| {
                     ProxyError::Protocol(format!("no rule matched target {target}"))
                 })?;
-                self.resolve_route(name, 0).ok_or_else(|| {
+                let (outbound_name, outbound) = self.resolve_route(name, 0).ok_or_else(|| {
                     ProxyError::Protocol(format!("rule targets unknown outbound `{name}`"))
+                })?;
+                Ok(Route {
+                    outbound_name,
+                    outbound,
+                    rule: Some(describe_rule(rule)),
                 })
             }
         }
@@ -299,6 +327,19 @@ impl Engine {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn tracker(&self) -> &Tracker {
+        &self.tracker
+    }
+
+    /// Register a connection manually; primarily useful for tests and embedded
+    /// users that relay traffic outside the built-in inbounds.
+    pub fn track_connection(
+        &self,
+        info: ConnectionInfo,
+    ) -> Option<crate::tracker::TrackedConnection> {
+        self.tracker.track(info)
     }
 
     pub fn group_now(&self, name: &str) -> Option<String> {
@@ -348,12 +389,52 @@ impl TrafficHandler for Engine {
         let mapped_domain = target
             .ip()
             .and_then(|address| self.domain_map.lookup(&address));
-        let (outbound_name, outbound) = self.select(&target, mapped_domain.as_deref(), &meta)?;
-        tracing::debug!(%target, outbound = %outbound_name, "connecting");
-        let remote = outbound.connect(&target, self.outbound_mark).await?;
-        let (uplink, downlink) = xudao_proxy::relay::relay(stream, remote).await?;
-        tracing::debug!(%target, outbound = %outbound_name, uplink, downlink, "connection closed");
+        let route = self.select(&target, mapped_domain.as_deref(), &meta)?;
+        let info = ConnectionInfo {
+            source: meta.source,
+            inbound: meta.inbound.to_string(),
+            inbound_port: meta.inbound_port,
+            destination: target.authority(),
+            host: mapped_domain
+                .clone()
+                .or_else(|| target.domain().map(str::to_string)),
+            destination_ip: target.ip(),
+            destination_port: target.port,
+            outbound: route.outbound_name.to_string(),
+            rule: route.rule.clone(),
+        };
+        let tracked = self.tracker.track(info);
+        tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
+        let remote = route.outbound.connect(&target, self.outbound_mark).await?;
+        let (uplink, downlink) = match &tracked {
+            Some(connection) => {
+                tokio::select! {
+                    result = xudao_proxy::relay::relay_counted(
+                        stream,
+                        remote,
+                        connection.upload_counter(),
+                        connection.download_counter(),
+                    ) => result?,
+                    _ = connection.closed() => {
+                        tracing::debug!(%target, outbound = %route.outbound_name, "connection closed through the API");
+                        (0, 0)
+                    }
+                }
+            }
+            None => xudao_proxy::relay::relay(stream, remote).await?,
+        };
+        drop(tracked);
+        tracing::debug!(%target, outbound = %route.outbound_name, uplink, downlink, "connection closed");
         Ok(())
+    }
+}
+
+fn describe_rule(rule: &xudao_rules::Rule) -> String {
+    let payload = rule.payload();
+    if payload.is_empty() {
+        rule.kind().to_string()
+    } else {
+        format!("{},{payload}", rule.kind())
     }
 }
 
@@ -436,7 +517,7 @@ mod tests {
             engine
                 .select(&target, None, &source_match)
                 .expect("route")
-                .0,
+                .outbound_name,
             "REJECT"
         );
 
@@ -449,7 +530,7 @@ mod tests {
             engine
                 .select(&target, None, &inbound_match)
                 .expect("route")
-                .0,
+                .outbound_name,
             "REJECT"
         );
     }

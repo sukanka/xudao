@@ -2,18 +2,28 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
-use axum::response::Json;
-use axum::routing::{get, put};
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::http::header::{
+    AUTHORIZATION, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
+    UPGRADE,
+};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Json, Response};
+use axum::routing::{delete, get, put};
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha1::{Digest, Sha1};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use xudao_config::{ApiConfig, Outbound};
 use xudao_core::Engine;
+use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -57,7 +67,9 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/proxies", get(proxies))
         .route("/proxies/{name}", put(select_proxy))
         .route("/rules", get(rules))
-        .route("/connections", get(connections))
+        .route("/connections", get(connections).delete(close_connections))
+        .route("/connections/{id}", delete(close_connection))
+        .route("/traffic", get(traffic))
         .with_state(state);
 
     let handle = tokio::spawn(async move {
@@ -210,11 +222,229 @@ async fn connections(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
+    let snapshot = state.engine.tracker().snapshot();
+    let connections: Vec<Value> = snapshot
+        .connections
+        .iter()
+        .map(|record| connection_json(record))
+        .collect();
     Ok(Json(json!({
-        "downloadTotal": 0,
-        "uploadTotal": 0,
-        "connections": [],
+        "downloadTotal": snapshot.download_total,
+        "uploadTotal": snapshot.upload_total,
+        "memory": 0,
+        "connections": connections,
     })))
+}
+
+async fn close_connections(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&state, &headers)?;
+    state.engine.tracker().close_all();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn close_connection(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&state, &headers)?;
+    let id = id.parse::<u64>().map_err(|_| StatusCode::BAD_REQUEST)?;
+    if state.engine.tracker().close(id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+fn connection_json(record: &ConnectionRecord) -> Value {
+    let destination_ip = record
+        .destination_ip
+        .map(|address| address.to_string())
+        .unwrap_or_default();
+    json!({
+        "id": record.id.to_string(),
+        "metadata": {
+            "network": "tcp",
+            "sourceIP": record.source.ip().to_string(),
+            "sourcePort": record.source.port().to_string(),
+            "destinationIP": destination_ip,
+            "destinationPort": record.destination_port.to_string(),
+            "host": record.host.clone().unwrap_or_default(),
+            "remoteDestination": record.destination,
+            "inboundName": record.inbound,
+            "inboundPort": record.inbound_port,
+        },
+        "upload": record.upload(),
+        "download": record.download(),
+        "start": format_rfc3339(record.started),
+        "chains": [record.outbound],
+        "rule": record.rule.clone().unwrap_or_default(),
+        "rulePayload": "",
+    })
+}
+
+async fn traffic(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    authorize(&state, &headers)?;
+    if !header_contains(&headers, CONNECTION, "upgrade")
+        || !header_contains(&headers, UPGRADE, "websocket")
+    {
+        return Err(StatusCode::UPGRADE_REQUIRED);
+    }
+    let key = headers
+        .get(SEC_WEBSOCKET_KEY)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if headers
+        .get(SEC_WEBSOCKET_VERSION)
+        .and_then(|value| value.to_str().ok())
+        != Some("13")
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let accept = websocket_accept(key);
+    let response = Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(CONNECTION, "upgrade")
+        .header(UPGRADE, "websocket")
+        .header(SEC_WEBSOCKET_ACCEPT, accept)
+        .body(Body::empty())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let engine = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        match hyper::upgrade::on(request).await {
+            Ok(upgraded) => {
+                let upgraded = hyper_util::rt::TokioIo::new(upgraded);
+                if let Err(error) = stream_traffic(upgraded, engine).await {
+                    tracing::debug!(%error, "traffic WebSocket closed");
+                }
+            }
+            Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
+        }
+    });
+
+    Ok(response)
+}
+
+fn header_contains(
+    headers: &HeaderMap,
+    name: axum::http::header::HeaderName,
+    needle: &str,
+) -> bool {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(needle))
+        })
+}
+
+fn websocket_accept(key: &str) -> String {
+    const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(GUID.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+async fn stream_traffic<S>(stream: S, engine: Arc<Engine>) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut last = engine.tracker().totals();
+
+    let send = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let total = engine.tracker().totals();
+            let upload = total.0.saturating_sub(last.0);
+            let download = total.1.saturating_sub(last.1);
+            last = total;
+            let payload = format!("{{\"up\":{upload},\"down\":{download}}}");
+            write_text_frame(&mut writer, payload.as_bytes()).await?;
+        }
+    };
+    let receive = read_websocket(&mut reader);
+
+    tokio::select! {
+        result = send => result,
+        result = receive => result,
+    }
+}
+
+async fn write_text_frame<W>(writer: &mut W, payload: &[u8]) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer.write_all(&[0x81]).await?;
+    if payload.len() < 126 {
+        writer.write_all(&[payload.len() as u8]).await?;
+    } else if payload.len() <= u16::MAX as usize {
+        writer.write_all(&[126]).await?;
+        writer
+            .write_all(&(payload.len() as u16).to_be_bytes())
+            .await?;
+    } else {
+        writer.write_all(&[127]).await?;
+        writer
+            .write_all(&(payload.len() as u64).to_be_bytes())
+            .await?;
+    }
+    writer.write_all(payload).await?;
+    writer.flush().await
+}
+
+async fn read_websocket<R>(reader: &mut R) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let mut header = [0u8; 2];
+        reader.read_exact(&mut header).await?;
+        let opcode = header[0] & 0x0f;
+        let masked = header[1] & 0x80 != 0;
+        let mut length = u64::from(header[1] & 0x7f);
+        if length == 126 {
+            let mut extended = [0u8; 2];
+            reader.read_exact(&mut extended).await?;
+            length = u64::from(u16::from_be_bytes(extended));
+        } else if length == 127 {
+            let mut extended = [0u8; 8];
+            reader.read_exact(&mut extended).await?;
+            length = u64::from_be_bytes(extended);
+        }
+        if length > 64 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "WebSocket frame is too large",
+            ));
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            reader.read_exact(&mut mask).await?;
+        }
+        let mut payload = vec![0u8; length as usize];
+        reader.read_exact(&mut payload).await?;
+        if masked {
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+        }
+        if opcode == 0x08 {
+            return Ok(());
+        }
+    }
 }
 
 fn outbound_type(outbound: &Outbound) -> &'static str {
@@ -236,6 +466,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use xudao_config::Config;
+    use xudao_core::tracker::ConnectionInfo;
 
     async fn request(address: SocketAddr, raw: &str) -> String {
         let mut stream = TcpStream::connect(address).await.expect("connect API");
@@ -282,5 +513,127 @@ mod tests {
         .await;
         assert!(authorized.starts_with("HTTP/1.1 200"), "{authorized}");
         assert!(authorized.contains("\"meta\":true"));
+    }
+
+    #[tokio::test]
+    async fn connections_endpoint_reports_tracked_connections() {
+        let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+        let tracked = engine
+            .track_connection(ConnectionInfo {
+                source: "127.0.0.1:34567".parse().expect("source"),
+                inbound: "mixed".to_string(),
+                inbound_port: 7890,
+                destination: "example.com:443".to_string(),
+                host: Some("example.com".to_string()),
+                destination_ip: None,
+                destination_port: 443,
+                outbound: "proxy".to_string(),
+                rule: Some("DomainSuffix,example.com".to_string()),
+            })
+            .expect("track connection");
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let response = request(
+            server.address(),
+            "GET /connections HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.contains("\"destinationPort\":\"443\""),
+            "{response}"
+        );
+        assert!(response.contains("\"chains\":[\"proxy\"]"), "{response}");
+        assert!(response.contains("DomainSuffix,example.com"), "{response}");
+
+        let id = tracked.record().id;
+        let closed = request(
+            server.address(),
+            &format!(
+                "DELETE /connections/{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(closed.starts_with("HTTP/1.1 204"), "{closed}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), tracked.closed())
+            .await
+            .expect("close notification");
+        drop(tracked);
+    }
+
+    async fn read_head(stream: &mut TcpStream) -> Vec<u8> {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).await.expect("read head");
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                return head;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn traffic_websocket_upgrades_and_streams() {
+        let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let mut stream = TcpStream::connect(server.address())
+            .await
+            .expect("connect API");
+        stream
+            .write_all(
+                b"GET /traffic HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .expect("write handshake");
+
+        let head = read_head(&mut stream).await;
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="),
+            "{head}"
+        );
+
+        let mut header = [0u8; 2];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_exact(&mut header),
+        )
+        .await
+        .expect("frame timeout")
+        .expect("read frame header");
+        assert_eq!(header[0], 0x81);
+        let length = header[1] as usize;
+        assert!(length < 126);
+        let mut payload = vec![0u8; length];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_exact(&mut payload),
+        )
+        .await
+        .expect("payload timeout")
+        .expect("read frame payload");
+        let payload = String::from_utf8(payload).expect("frame payload");
+        assert!(payload.contains("\"up\":"), "{payload}");
+        assert!(payload.contains("\"down\":"), "{payload}");
     }
 }

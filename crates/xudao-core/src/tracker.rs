@@ -1,0 +1,322 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Notify;
+
+/// Maximum number of simultaneously tracked connections.
+pub const MAX_TRACKED_CONNECTIONS: usize = 16_384;
+
+#[derive(Debug, Clone)]
+pub struct ConnectionInfo {
+    pub source: SocketAddr,
+    pub inbound: String,
+    pub inbound_port: u16,
+    pub destination: String,
+    pub host: Option<String>,
+    pub destination_ip: Option<IpAddr>,
+    pub destination_port: u16,
+    pub outbound: String,
+    pub rule: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ConnectionRecord {
+    pub id: u64,
+    pub source: SocketAddr,
+    pub inbound: String,
+    pub inbound_port: u16,
+    pub destination: String,
+    pub host: Option<String>,
+    pub destination_ip: Option<IpAddr>,
+    pub destination_port: u16,
+    pub outbound: String,
+    pub rule: Option<String>,
+    pub started: SystemTime,
+    upload: AtomicU64,
+    download: AtomicU64,
+    closed: AtomicBool,
+    close_notify: Notify,
+}
+
+impl ConnectionRecord {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.close_notify.notify_one();
+    }
+}
+
+impl ConnectionRecord {
+    pub fn upload(&self) -> u64 {
+        self.upload.load(Ordering::Relaxed)
+    }
+
+    pub fn download(&self) -> u64 {
+        self.download.load(Ordering::Relaxed)
+    }
+}
+
+pub struct TrackerSnapshot {
+    pub connections: Vec<Arc<ConnectionRecord>>,
+    pub upload_total: u64,
+    pub download_total: u64,
+}
+
+struct Inner {
+    next_id: u64,
+    active: BTreeMap<u64, Arc<ConnectionRecord>>,
+}
+
+pub struct Tracker {
+    inner: Mutex<Inner>,
+    max_connections: usize,
+    finished_upload: AtomicU64,
+    finished_download: AtomicU64,
+}
+
+impl Tracker {
+    pub fn new(max_connections: usize) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                next_id: 1,
+                active: BTreeMap::new(),
+            }),
+            max_connections: max_connections.max(1),
+            finished_upload: AtomicU64::new(0),
+            finished_download: AtomicU64::new(0),
+        }
+    }
+
+    /// Register a new connection.
+    ///
+    /// Returns `None` when the tracking limit is reached; the connection itself
+    /// should continue without tracking.
+    pub fn track(self: &Arc<Self>, info: ConnectionInfo) -> Option<TrackedConnection> {
+        let mut inner = lock(&self.inner);
+        if inner.active.len() >= self.max_connections {
+            return None;
+        }
+        let mut id = inner.next_id;
+        while inner.active.contains_key(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        inner.next_id = id.wrapping_add(1).max(1);
+        let record = Arc::new(ConnectionRecord {
+            id,
+            source: info.source,
+            inbound: info.inbound,
+            inbound_port: info.inbound_port,
+            destination: info.destination,
+            host: info.host,
+            destination_ip: info.destination_ip,
+            destination_port: info.destination_port,
+            outbound: info.outbound,
+            rule: info.rule,
+            started: SystemTime::now(),
+            upload: AtomicU64::new(0),
+            download: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            close_notify: Notify::new(),
+        });
+        inner.active.insert(id, Arc::clone(&record));
+        Some(TrackedConnection {
+            tracker: Arc::clone(self),
+            record,
+        })
+    }
+
+    pub fn snapshot(&self) -> TrackerSnapshot {
+        let inner = lock(&self.inner);
+        let connections: Vec<_> = inner.active.values().cloned().collect();
+        let mut upload_total = self.finished_upload.load(Ordering::Relaxed);
+        let mut download_total = self.finished_download.load(Ordering::Relaxed);
+        for record in &connections {
+            upload_total = upload_total.saturating_add(record.upload());
+            download_total = download_total.saturating_add(record.download());
+        }
+        TrackerSnapshot {
+            connections,
+            upload_total,
+            download_total,
+        }
+    }
+
+    pub fn totals(&self) -> (u64, u64) {
+        let inner = lock(&self.inner);
+        let mut upload = self.finished_upload.load(Ordering::Relaxed);
+        let mut download = self.finished_download.load(Ordering::Relaxed);
+        for record in inner.active.values() {
+            upload = upload.saturating_add(record.upload());
+            download = download.saturating_add(record.download());
+        }
+        (upload, download)
+    }
+
+    /// Request that a tracked connection stops relaying.
+    ///
+    /// Returns `false` when the connection is no longer tracked.
+    pub fn close(&self, id: u64) -> bool {
+        let record = lock(&self.inner).active.get(&id).cloned();
+        match record {
+            Some(record) => {
+                record.close();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Request that all tracked connections stop relaying.
+    pub fn close_all(&self) {
+        let records: Vec<_> = lock(&self.inner).active.values().cloned().collect();
+        for record in records {
+            record.close();
+        }
+    }
+}
+
+pub struct TrackedConnection {
+    tracker: Arc<Tracker>,
+    record: Arc<ConnectionRecord>,
+}
+
+impl TrackedConnection {
+    pub fn record(&self) -> &Arc<ConnectionRecord> {
+        &self.record
+    }
+
+    pub fn upload_counter(&self) -> &AtomicU64 {
+        &self.record.upload
+    }
+
+    pub fn download_counter(&self) -> &AtomicU64 {
+        &self.record.download
+    }
+
+    /// Resolves once a close has been requested through [`Tracker::close`].
+    pub async fn closed(&self) {
+        if self.record.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.record.close_notify.notified().await;
+    }
+}
+
+impl Drop for TrackedConnection {
+    fn drop(&mut self) {
+        let removed = {
+            let mut inner = lock(&self.tracker.inner);
+            inner.active.remove(&self.record.id)
+        };
+        if let Some(record) = removed {
+            self.tracker
+                .finished_upload
+                .fetch_add(record.upload(), Ordering::Relaxed);
+            self.tracker
+                .finished_download
+                .fetch_add(record.download(), Ordering::Relaxed);
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Format a timestamp as an RFC 3339 UTC string without pulling in a date crate.
+pub fn format_rfc3339(time: SystemTime) -> String {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    let seconds = duration.as_secs();
+    let days = (seconds / 86_400) as i64;
+    let seconds_of_day = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(destination: &str) -> ConnectionInfo {
+        ConnectionInfo {
+            source: "127.0.0.1:12345".parse().expect("source"),
+            inbound: "mixed".to_string(),
+            inbound_port: 7890,
+            destination: destination.to_string(),
+            host: Some(destination.to_string()),
+            destination_ip: None,
+            destination_port: 443,
+            outbound: "proxy".to_string(),
+            rule: Some("DomainSuffix,example.com".to_string()),
+        }
+    }
+
+    #[test]
+    fn tracks_and_finishes_connections() {
+        let tracker = Arc::new(Tracker::new(2));
+        let first = tracker.track(info("example.com")).expect("track");
+        let second = tracker.track(info("example.org")).expect("track");
+        assert!(tracker.track(info("example.net")).is_none());
+
+        first.upload_counter().fetch_add(10, Ordering::Relaxed);
+        first.download_counter().fetch_add(20, Ordering::Relaxed);
+        assert_eq!(tracker.totals(), (10, 20));
+        assert_eq!(tracker.snapshot().connections.len(), 2);
+
+        drop(first);
+        assert_eq!(tracker.snapshot().connections.len(), 1);
+        assert_eq!(tracker.totals(), (10, 20));
+        drop(second);
+        assert_eq!(tracker.totals(), (10, 20));
+        assert!(tracker.snapshot().connections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closes_connections() {
+        let tracker = Arc::new(Tracker::new(4));
+        let first = tracker.track(info("example.com")).expect("track");
+        let second = tracker.track(info("example.org")).expect("track");
+        let first_id = first.record().id;
+
+        assert!(tracker.close(first_id));
+        assert!(!tracker.close(9999));
+        tokio::time::timeout(Duration::from_secs(1), first.closed())
+            .await
+            .expect("close notification");
+        tracker.close_all();
+        tokio::time::timeout(Duration::from_secs(1), second.closed())
+            .await
+            .expect("close notification");
+    }
+
+    #[test]
+    fn formats_rfc3339() {
+        assert_eq!(format_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_rfc3339(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            "2023-11-14T22:13:20Z"
+        );
+    }
+}
