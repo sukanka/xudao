@@ -9,8 +9,8 @@ use xudao_rules::{Network, Rule};
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Inbound,
-    InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
+    Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
     Socks5Outbound, TrojanOutbound, VlessOutbound,
 };
 
@@ -109,6 +109,18 @@ enum NativeOutbound {
         tls: bool,
         #[serde(default)]
         sni: Option<String>,
+    },
+    #[serde(rename = "hysteria2")]
+    Hysteria2 {
+        server: String,
+        port: u16,
+        password: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        obfs_password: Option<String>,
     },
 }
 
@@ -425,6 +437,25 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 sni,
             }))
         }
+        NativeOutbound::Hysteria2 {
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+            obfs_password,
+        } => {
+            validate_remote(&server, port, "hysteria2")?;
+            validate_nonempty(&password, "hysteria2 password")?;
+            Ok(Outbound::Hysteria2(Hysteria2Outbound {
+                server,
+                port,
+                password,
+                sni,
+                skip_cert_verify,
+                obfs_password,
+            }))
+        }
     }
 }
 
@@ -710,6 +741,31 @@ target = "auto"
             result.config.groups["auto"].kind,
             crate::model::GroupKind::Select
         );
+    }
+
+    #[test]
+    fn parses_hysteria2_outbound() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[outbounds.hy]
+type = "hysteria2"
+server = "127.0.0.1"
+port = 443
+password = "secret"
+sni = "example.com"
+skip_cert_verify = true
+obfs_password = "obfs-secret"
+[[rules]]
+type = "match"
+target = "hy"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(matches!(
+            result.config.resolve_outbound("hy"),
+            Some(Outbound::Hysteria2(_))
+        ));
     }
 
     #[test]

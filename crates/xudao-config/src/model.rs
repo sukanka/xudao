@@ -125,6 +125,7 @@ pub enum Outbound {
     Shadowsocks(ShadowsocksOutbound),
     Trojan(TrojanOutbound),
     Vless(VlessOutbound),
+    Hysteria2(Hysteria2Outbound),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +167,16 @@ pub struct VlessOutbound {
     pub uuid: String,
     pub tls: bool,
     pub sni: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hysteria2Outbound {
+    pub server: String,
+    pub port: u16,
+    pub password: String,
+    pub sni: Option<String>,
+    pub skip_cert_verify: bool,
+    pub obfs_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

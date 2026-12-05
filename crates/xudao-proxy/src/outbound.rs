@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use base64::Engine as _;
+use rsteria2::ReconnectableClient;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -13,7 +15,7 @@ use crate::{BoxedStream, shadowsocks, trojan, vless};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Outbound {
     Direct,
     Reject,
@@ -48,6 +50,49 @@ pub enum Outbound {
         tls: bool,
         sni: Option<String>,
     },
+    Hysteria2(Hysteria2Outbound),
+}
+
+#[derive(Clone)]
+pub struct Hysteria2Outbound {
+    client: Arc<ReconnectableClient>,
+}
+
+impl Hysteria2Outbound {
+    pub fn new(
+        server: &str,
+        port: u16,
+        password: &str,
+        sni: Option<&str>,
+        skip_cert_verify: bool,
+        obfs_password: Option<&str>,
+    ) -> Self {
+        let server_addr = if server.starts_with('[') || !server.contains(':') {
+            format!("{server}:{port}")
+        } else {
+            format!("[{server}]:{port}")
+        };
+        let config = rsteria2::Config {
+            server_addr,
+            server_name: sni.unwrap_or_default().to_string(),
+            auth: password.to_string(),
+            insecure: skip_cert_verify,
+            obfs_password: obfs_password.unwrap_or_default().to_string(),
+            ..Default::default()
+        };
+        Self {
+            client: Arc::new(ReconnectableClient::new(config)),
+        }
+    }
+
+    async fn connect(&self, target: &Target) -> Result<BoxedStream> {
+        let stream = self
+            .client
+            .tcp_connect(&target.authority())
+            .await
+            .map_err(|error| ProxyError::Connect(format!("hysteria2: {error}")))?;
+        Ok(Box::new(stream))
+    }
 }
 
 impl Outbound {
@@ -97,6 +142,7 @@ impl Outbound {
                 tls,
                 sni,
             } => vless::connect(server, *port, uuid, *tls, sni.as_deref(), target, mark).await,
+            Self::Hysteria2(settings) => settings.connect(target).await,
         }
     }
 }

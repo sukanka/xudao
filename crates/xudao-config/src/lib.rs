@@ -12,8 +12,8 @@ pub use load::{
     ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, load_from_path, parse_mihomo, parse_native,
 };
 pub use model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Inbound,
-    InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
+    Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
     Socks5Outbound, TrojanOutbound, VlessOutbound,
 };
 

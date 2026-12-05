@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
-use crate::model::{Config, DIRECT, DnsMode, Mode, ProxyGroup, REJECT};
+use crate::model::{Config, DIRECT, DnsMode, Mode, Outbound, ProxyGroup, REJECT};
 use crate::native;
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -216,6 +216,18 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
             ));
         }
     }
+    if config
+        .inbounds
+        .iter()
+        .any(|inbound| inbound.transparent && inbound.block_quic)
+        && config.outbounds.values().any(
+            |outbound| matches!(outbound, Outbound::Hysteria2(settings) if settings.port == 443),
+        )
+    {
+        return Err(ConfigError::Invalid(
+            "Hysteria2 uses UDP/443; set block_quic = false in the transparent inbound".to_string(),
+        ));
+    }
     if config.mode == Mode::Global
         && !config
             .outbounds
@@ -346,6 +358,25 @@ listen = "127.0.0.1:7890"
 [[rules]]
 type = "match"
 target = "missing"
+"#;
+        assert!(parse_native(config).is_err());
+    }
+
+    #[test]
+    fn rejects_quic_block_with_hysteria2_on_443() {
+        let config = r#"
+version = 1
+[inbounds.tproxy]
+listen = "127.0.0.1:7891"
+transparent = true
+[outbounds.hy]
+type = "hysteria2"
+server = "127.0.0.1"
+port = 443
+password = "secret"
+[[rules]]
+type = "match"
+target = "hy"
 "#;
         assert!(parse_native(config).is_err());
     }

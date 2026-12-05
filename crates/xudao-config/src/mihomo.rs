@@ -8,8 +8,8 @@ use xudao_rules::Rule;
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Inbound,
-    InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
+    Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
     Socks5Outbound, TrojanOutbound, VlessOutbound,
 };
 
@@ -90,6 +90,10 @@ struct MihomoProxy {
     servername: Option<String>,
     #[serde(default)]
     network: Option<String>,
+    #[serde(default)]
+    obfs: Option<String>,
+    #[serde(default, rename = "obfs-password")]
+    obfs_password: Option<String>,
     #[serde(default, rename = "skip-cert-verify")]
     skip_cert_verify: Option<bool>,
     #[serde(flatten)]
@@ -420,6 +424,39 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
                 sni: proxy.sni.or(proxy.servername),
             }))
         }
+        "hysteria2" => {
+            let server = proxy.server.ok_or_else(|| {
+                ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing server"))
+            })?;
+            let port = proxy.port.ok_or_else(|| {
+                ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing port"))
+            })?;
+            validate_remote(&name, &server, port, "hysteria2")?;
+            let password = proxy.password.ok_or_else(|| {
+                ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing password"))
+            })?;
+            require_nonempty(&name, &password, "password")?;
+            if let Some(obfs) = proxy.obfs.as_deref() {
+                if !obfs.eq_ignore_ascii_case("salamander") {
+                    return Err(ConfigError::Unsupported(format!(
+                        "hysteria2 proxy `{name}` uses unsupported obfs `{obfs}`"
+                    )));
+                }
+            }
+            if proxy.obfs_password.is_some() && proxy.obfs.is_none() {
+                return Err(ConfigError::Invalid(format!(
+                    "hysteria2 proxy `{name}` sets obfs-password without obfs"
+                )));
+            }
+            Ok(Outbound::Hysteria2(Hysteria2Outbound {
+                server,
+                port,
+                password,
+                sni: proxy.sni.or(proxy.servername),
+                skip_cert_verify: proxy.skip_cert_verify.unwrap_or(false),
+                obfs_password: proxy.obfs_password,
+            }))
+        }
         "direct" => Ok(Outbound::Direct),
         "reject" => Ok(Outbound::Reject),
         other => Err(ConfigError::Unsupported(format!(
@@ -587,6 +624,15 @@ proxies:
     uuid: b831381d-6324-4d53-ad4f-8cda48b30811
     tls: true
     servername: example.com
+  - name: hy
+    type: hysteria2
+    server: 127.0.0.1
+    port: 8443
+    password: secret
+    sni: example.com
+    skip-cert-verify: true
+    obfs: salamander
+    obfs-password: obfs-secret
 rules:
   - MATCH,ss
 "#;
@@ -602,6 +648,10 @@ rules:
         assert!(matches!(
             result.config.resolve_outbound("vl"),
             Some(Outbound::Vless(_))
+        ));
+        assert!(matches!(
+            result.config.resolve_outbound("hy"),
+            Some(Outbound::Hysteria2(_))
         ));
     }
 

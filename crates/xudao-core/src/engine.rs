@@ -11,7 +11,9 @@ use xudao_config::{
     REJECT,
 };
 use xudao_dns::{DnsService, DomainMap, Options as DnsOptions, parse_upstreams};
-use xudao_proxy::{Outbound as ProxyOutbound, ProxyError, Target, TrafficHandler};
+use xudao_proxy::{
+    Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError, Target, TrafficHandler,
+};
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
 #[derive(Debug, Error)]
@@ -372,6 +374,14 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             tls: settings.tls,
             sni: settings.sni.clone(),
         },
+        ConfigOutbound::Hysteria2(settings) => ProxyOutbound::Hysteria2(Hysteria2Outbound::new(
+            &settings.server,
+            settings.port,
+            &settings.password,
+            settings.sni.as_deref(),
+            settings.skip_cert_verify,
+            settings.obfs_password.as_deref(),
+        )),
     }
 }
 
