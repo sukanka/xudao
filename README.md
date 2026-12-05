@@ -17,8 +17,8 @@ datapaths, protocol breadth, and the Android app are still under development.
 - DNS forwarding over UDP/TCP with real-IP-to-domain association for transparent rules.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks and selector switching through the API.
-- Clash-compatible read-only API endpoints, live connection tracking, a
-  `/traffic` WebSocket, and selector switching.
+- Clash-compatible API endpoints, live connection tracking, a `/traffic`
+  WebSocket, selector switching, and runtime mode switching.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat`.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), VLESS (TCP/TLS), and Hysteria2 (QUIC).
@@ -138,6 +138,8 @@ curl http://127.0.0.1:9090/connections
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
+curl -X PATCH -H 'Content-Type: application/json' \
+  -d '{"mode":"global"}' http://127.0.0.1:9090/configs
 ```
 
 The `/proxies` response includes `alive`, `delay`, and recent `history` entries
@@ -145,6 +147,10 @@ for outbounds checked by group health checks. `/connections` lists active TCP
 connections with byte counters and routing metadata; `DELETE /connections` or
 `DELETE /connections/<id>` terminates them. `/traffic` is a WebSocket that
 sends Clash-style `{"up":<delta>,"down":<delta>}` messages once per second.
+
+`PATCH /configs` changes the routing mode (`rule`, `global`, or `direct`) for
+new connections. Existing connections keep their outbound selection, and the
+change is not written back to the config file.
 
 When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
 listeners require a secret. `/logs` streaming is not implemented yet.

@@ -59,6 +59,7 @@ pub struct Engine {
     groups: BTreeMap<String, ProxyGroup>,
     group_selection: RwLock<HashMap<String, String>>,
     group_counters: RwLock<HashMap<String, AtomicU64>>,
+    mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
     domain_map: Arc<DomainMap>,
     health: Arc<HealthState>,
@@ -129,6 +130,7 @@ impl Engine {
             }
         }
 
+        let initial_mode = config.mode;
         tracing::debug!(mark = ?outbound_mark, "engine configured");
         Ok(Self {
             config,
@@ -137,6 +139,7 @@ impl Engine {
             groups,
             group_selection: RwLock::new(HashMap::new()),
             group_counters: RwLock::new(group_counters),
+            mode: RwLock::new(initial_mode),
             outbound_mark,
             domain_map: Arc::new(DomainMap::new()),
             health: Arc::new(HealthState::new()),
@@ -269,7 +272,7 @@ impl Engine {
         domain: Option<&str>,
         meta: &ConnectionMeta,
     ) -> Result<Route<'a>, ProxyError> {
-        match self.config.mode {
+        match self.mode() {
             Mode::Direct => {
                 let (outbound_name, outbound) = self.find_outbound(DIRECT).ok_or_else(|| {
                     ProxyError::Protocol("DIRECT outbound is missing".to_string())
@@ -491,6 +494,23 @@ impl Engine {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+            .read()
+            .map(|mode| *mode)
+            .unwrap_or(self.config.mode)
+    }
+
+    /// Change the routing mode for new connections.
+    pub fn set_mode(&self, mode: Mode) -> Result<(), String> {
+        let mut current = self
+            .mode
+            .write()
+            .map_err(|_| "routing mode state is poisoned".to_string())?;
+        *current = mode;
+        Ok(())
     }
 
     pub fn group_now(&self, name: &str) -> Option<String> {
@@ -894,6 +914,16 @@ mod tests {
                 .outbound_name,
             "REJECT"
         );
+    }
+
+    #[test]
+    fn mode_can_change_at_runtime() {
+        let engine = Engine::new(Config::default()).expect("engine");
+        assert_eq!(engine.mode(), Mode::Rule);
+        engine.set_mode(Mode::Global).expect("set mode");
+        assert_eq!(engine.mode(), Mode::Global);
+        engine.set_mode(Mode::Direct).expect("set mode");
+        assert_eq!(engine.mode(), Mode::Direct);
     }
 
     #[test]

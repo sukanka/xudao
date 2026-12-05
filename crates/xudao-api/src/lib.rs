@@ -21,7 +21,7 @@ use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use xudao_config::{ApiConfig, Outbound};
+use xudao_config::{ApiConfig, Mode, Outbound};
 use xudao_core::Engine;
 use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
 
@@ -63,7 +63,7 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
 
     let app = Router::new()
         .route("/version", get(version))
-        .route("/configs", get(configs))
+        .route("/configs", get(configs).patch(update_configs))
         .route("/proxies", get(proxies))
         .route("/proxies/{name}", put(select_proxy))
         .route("/rules", get(rules))
@@ -131,12 +131,33 @@ async fn configs(
     }
 
     Ok(Json(json!({
-        "mode": config.mode.as_str(),
+        "mode": state.engine.mode().as_str(),
         "log-level": config.log_level.as_filter(),
         "mixed-port": mixed_port,
         "socks-port": socks_port,
         "port": http_port,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateConfigs {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+async fn update_configs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(request): Json<UpdateConfigs>,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&state, &headers)?;
+    let mode = request.mode.ok_or(StatusCode::BAD_REQUEST)?;
+    let mode = Mode::parse(&mode).ok_or(StatusCode::BAD_REQUEST)?;
+    state
+        .engine
+        .set_mode(mode)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn proxies(
@@ -531,6 +552,54 @@ mod tests {
         .await;
         assert!(authorized.starts_with("HTTP/1.1 200"), "{authorized}");
         assert!(authorized.contains("\"meta\":true"));
+    }
+
+    #[tokio::test]
+    async fn configs_mode_can_be_changed() {
+        let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+        let address = server.address();
+
+        let before = request(
+            address,
+            "GET /configs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(before.starts_with("HTTP/1.1 200"), "{before}");
+        assert!(before.contains("\"mode\":\"rule\""), "{before}");
+
+        let body = r#"{"mode":"global"}"#;
+        let patch = format!(
+            "PATCH /configs HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let response = request(address, &patch).await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+        let after = request(
+            address,
+            "GET /configs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(after.contains("\"mode\":\"global\""), "{after}");
+
+        let body = r#"{"mode":"nonsense"}"#;
+        let bad = format!(
+            "PATCH /configs HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let response = request(address, &bad).await;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     }
 
     #[tokio::test]

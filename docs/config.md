@@ -253,6 +253,9 @@ rules; process and UID rules are not implemented.
   userspace.
 - **Reload:** new connections use the new snapshot; existing connections keep
   their original outbound selection unless explicitly migrated.
+- **Runtime mode:** `PATCH /configs` changes `mode` for new connections through
+  the control API. Existing connections keep their outbound selection, and the
+  change is not written back to the configuration file.
 
 ## 7. Validation
 

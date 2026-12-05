@@ -15,7 +15,8 @@ Android 应用仍在开发中。
 - DNS UDP/TCP 转发，并把真实 IP 关联回域名，供透明规则使用。
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查，
   select 组可通过 API 切换。
-- Clash 兼容的只读 API、实时连接跟踪、`/traffic` WebSocket，以及 select 组切换。
+- Clash 兼容的 API、实时连接跟踪、`/traffic` WebSocket、select 组切换，以及
+  运行时模式切换。
 - `GEOIP`/`GEOSITE` 规则，使用本地 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS）、VLESS（TCP/TLS）、Hysteria2（QUIC）。
@@ -126,12 +127,17 @@ curl http://127.0.0.1:9090/connections
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
+curl -X PATCH -H 'Content-Type: application/json' \
+  -d '{"mode":"global"}' http://127.0.0.1:9090/configs
 ```
 
 `/proxies` 会为参与健康检查的出站返回 `alive`、`delay` 和最近的 `history`；
 `/connections` 列出活动 TCP 连接的字节计数和路由信息，`DELETE /connections` 或
 `DELETE /connections/<id>` 可终止连接；`/traffic` 是 WebSocket，每秒发送一次
 Clash 风格的 `{"up":<增量>,"down":<增量>}`。
+
+`PATCH /configs` 可把路由模式切换为 `rule`、`global` 或 `direct`，仅影响新连接；
+已有连接保持原来的出站选择，切换结果不会写回配置文件。
 
 设置 `secret` 后需要带 `Authorization: Bearer <secret>`。监听非回环地址时必须设置
 secret。`/logs` 流尚未实现。
