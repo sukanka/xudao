@@ -4,8 +4,8 @@
 
 xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
-**状态：早期引导阶段。** 用户态代理链路已经可用；透明数据面、DNS 服务、代理组、
-控制 API 和 Android 应用仍在开发中。
+**状态：早期开发阶段。** 用户态代理链路已经可用；透明数据面、协议覆盖和
+Android 应用仍在开发中。
 
 ## 已实现
 
@@ -13,24 +13,26 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
 - Linux TPROXY 透明 TCP 入站（需要 root、nftables 和 iproute2）。
 - DNS UDP/TCP 转发，并把真实 IP 关联回域名，供透明规则使用。
-- 基础代理组：select、url-test、fallback、load-balance；select 组可通过 API 切换。
-- Clash 兼容的只读 API 端点，以及 select 组切换。
+- 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查，
+  select 组可通过 API 切换。
+- Clash 兼容的只读 API、实时连接跟踪、`/traffic` WebSocket，以及 select 组切换。
 - `GEOIP`/`GEOSITE` 规则，使用本地 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS）、VLESS（TCP/TLS）、Hysteria2（QUIC）。
-- 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、
-  `NETWORK`、`MATCH`。
+- 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、
+  `DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、`NETWORK`、`MATCH`，以及逻辑
+  `AND`/`OR`/`NOT` 组合。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径的端到端测试。
 
 ## 尚未实现
 
 - TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。
 - fake-IP、DNS 嗅探、DoH/DoT 上游。
-- 代理组健康检查、rule providers、订阅。
+- 进程/UID 匹配、rule providers 和订阅。
 - VMess、TUIC、Reality/uTLS、多路复用传输。
 - Android `VpnService` 集成。
-- 零停机热重载和 API WebSocket 流。
-- 完整的 Clash 面板兼容和连接跟踪。
+- 零停机热重载和 API `/logs` 流。
+- 完整的 Clash 面板兼容。
 
 ## 构建
 
@@ -88,6 +90,10 @@ UDP 上游；DoH/DoT 和 fake-IP 尚未实现。
 - `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
 - 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
 
+启用健康检查的代理组可设置 `url`、`interval`（秒，或 `"5m"` 这类时长字符串）
+和 `tolerance`（毫秒，仅 url-test）字段。默认值分别是 mihomo 健康检查 URL、
+300 秒和 50 毫秒。
+
 ## GEO 数据
 
 `GEOIP` 和 `GEOSITE` 规则需要标准 V2Ray `.dat` 文件。原生 TOML 可以显式指定：
@@ -116,12 +122,19 @@ listen = "127.0.0.1:9090"
 curl http://127.0.0.1:9090/version
 curl http://127.0.0.1:9090/proxies
 curl http://127.0.0.1:9090/rules
+curl http://127.0.0.1:9090/connections
+curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
 ```
 
+`/proxies` 会为参与健康检查的出站返回 `alive`、`delay` 和最近的 `history`；
+`/connections` 列出活动 TCP 连接的字节计数和路由信息，`DELETE /connections` 或
+`DELETE /connections/<id>` 可终止连接；`/traffic` 是 WebSocket，每秒发送一次
+Clash 风格的 `{"up":<增量>,"down":<增量>}`。
+
 设置 `secret` 后需要带 `Authorization: Bearer <secret>`。监听非回环地址时必须设置
-secret。连接列表、流量和日志 WebSocket 端点尚未实现。
+secret。`/logs` 流尚未实现。
 
 ## 重载
 

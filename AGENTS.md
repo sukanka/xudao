@@ -4,8 +4,9 @@ Operating manual for AI coding agents working on **xudao**. Keep this file
 short: project facts and non-negotiable rules only. Plans, commands, and design
 details live under `docs/`.
 
-> **Status: bootstrap.** The repository contains a placeholder Rust binary only.
-> Planned crates, commands, and features are not implemented yet.
+> **Status: early development.** The userspace proxy pipeline is implemented;
+> TUN/eBPF datapaths, broader protocol support, and the Android app are in
+> progress. See `README.md` for the current feature list.
 
 ## Project
 

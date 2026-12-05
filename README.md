@@ -5,9 +5,8 @@ English | [简体中文](README.zh-CN.md)
 xudao is a high-performance transparent proxy for Linux and Android, written in
 Rust.
 
-**Status: early bootstrap.** The userspace proxy pipeline works; transparent
-datapaths, DNS server, proxy groups, the control API, and the Android app are
-still under development.
+**Status: early development.** The userspace proxy pipeline works; transparent
+datapaths, protocol breadth, and the Android app are still under development.
 
 ## What works
 
@@ -16,13 +15,16 @@ still under development.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
 - Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
 - DNS forwarding over UDP/TCP with real-IP-to-domain association for transparent rules.
-- Basic proxy groups: select, url-test, fallback, and load-balance, with selector switching through the API.
-- Clash-compatible read-only API endpoints plus selector switching.
+- Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
+  health checks and selector switching through the API.
+- Clash-compatible read-only API endpoints, live connection tracking, a
+  `/traffic` WebSocket, and selector switching.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat`.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), VLESS (TCP/TLS), and Hysteria2 (QUIC).
-- Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `DST-PORT`,
-  `NETWORK`, and `MATCH`.
+- Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `SRC-IP-CIDR`,
+  `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`, `NETWORK`, `MATCH`, and logical
+  `AND`/`OR`/`NOT` groups.
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path.
 
@@ -30,11 +32,11 @@ still under development.
 
 - TUN and eBPF datapaths; general UDP capture for TPROXY.
 - Fake-IP, DNS sniffing, and DoH/DoT upstreams.
-- Group health checks, rule providers, and subscriptions.
+- Process/UID matching, rule providers, and subscriptions.
 - VMess, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
-- Zero-downtime reload and API WebSocket streams.
-- Full Clash dashboard parity and connection tracking.
+- Zero-downtime reload and API `/logs` streaming.
+- Full Clash dashboard parity.
 
 ## Build
 
@@ -97,6 +99,11 @@ honored for Hysteria2 but rejected for Trojan/VLESS.
 - `examples/minimal.yaml` uses the mihomo-compatible YAML frontend.
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
 
+Health-checked groups accept optional `url`, `interval` (seconds or a duration
+string such as `"5m"`), and `tolerance` (milliseconds) fields for `url-test`,
+`fallback`, and `load-balance`. Defaults are the mihomo health-check URL, 300
+seconds, and 50 milliseconds.
+
 ## Geo data
 
 `GEOIP` and `GEOSITE` rules need the standard V2Ray `.dat` files. Native TOML can
@@ -127,13 +134,20 @@ listen = "127.0.0.1:9090"
 curl http://127.0.0.1:9090/version
 curl http://127.0.0.1:9090/proxies
 curl http://127.0.0.1:9090/rules
+curl http://127.0.0.1:9090/connections
+curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
 ```
 
+The `/proxies` response includes `alive`, `delay`, and recent `history` entries
+for outbounds checked by group health checks. `/connections` lists active TCP
+connections with byte counters and routing metadata; `DELETE /connections` or
+`DELETE /connections/<id>` terminates them. `/traffic` is a WebSocket that
+sends Clash-style `{"up":<delta>,"down":<delta>}` messages once per second.
+
 When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
-listeners require a secret. Connections, traffic, and logs streaming endpoints
-are not implemented yet.
+listeners require a secret. `/logs` streaming is not implemented yet.
 
 ## Reload
 

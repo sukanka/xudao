@@ -137,9 +137,27 @@ QUIC should go direct. Hysteria2 uses UDP; when its server port is 443,
 `block_quic` must be false or config validation fails.
 
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
-`load-balance`. The initial implementation resolves a group to its first member
-and allows changing `select` groups through the control API; health checks are
-pending.
+`load-balance`. `url-test`, `fallback`, and `load-balance` groups run periodic
+HTTP/HTTPS health checks, and `select` groups can be changed through the control
+API. Health-check settings are optional:
+
+```toml
+[proxy-groups.auto]
+type = "url-test"
+proxies = ["proxy", "direct"]
+url = "http://www.gstatic.com/generate_204"  # default
+interval = "5m"                              # seconds or duration, default 300s
+tolerance = 50                               # milliseconds, url-test only
+```
+
+`url-test` chooses the member with the lowest observed latency, keeping the
+current member when it is within `tolerance`. `fallback` chooses the first
+healthy member. `load-balance` rotates over healthy members. A group with no
+healthy member falls back to its first member. `lazy` is accepted with a
+warning; checks run unconditionally. Nested groups are probed through the
+outbound currently resolved for each member. Health results and recent history
+are exposed through `/proxies`; active connections are exposed through
+`/connections`.
 
 `GEOIP` and `GEOSITE` rules are expanded at load time from `geoip.dat` and
 `geosite.dat`. Set `general.geoip_path` / `general.geosite_path`, use
@@ -188,6 +206,39 @@ Compatibility rules:
 - Duplicate keys are errors.
 - YAML tags are rejected unless explicitly supported.
 - Bound file size, nesting depth, alias count/expansion, and string length.
+
+Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`,
+`SRC-IP-CIDR`, `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`, `NETWORK`, `MATCH`,
+`GEOIP`, `GEOSITE`, and the logical `AND`/`OR`/`NOT` groups. Logical rules use
+mihomo's parenthesized condition syntax:
+
+```yaml
+rules:
+  - AND,((DOMAIN-SUFFIX,example.com),(DST-PORT,443)),proxy
+  - NOT,((IN-NAME,lan)),proxy
+  - MATCH,DIRECT
+```
+
+Native TOML expresses the same conditions with a `rules` array:
+
+```toml
+[[rules]]
+type = "and"
+target = "proxy"
+rules = [
+  { type = "domain-suffix", value = "example.com" },
+  { type = "dst-port", value = 443 },
+]
+
+[[rules]]
+type = "match"
+target = "DIRECT"
+```
+
+`IN-NAME` matches the inbound name and `IN-PORT` matches its listen port.
+`SRC-IP-CIDR` and `SRC-PORT` use the client address reported by the datapath.
+`GEOIP`/`GEOSITE` are expanded at load time and are rejected inside logical
+rules; process and UID rules are not implemented.
 
 ## 6. Canonical semantics
 
