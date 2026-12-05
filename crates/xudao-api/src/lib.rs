@@ -20,7 +20,9 @@ use serde_json::{Map, Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
+use xudao_common::{LogEvent, log_bus};
 use xudao_config::{ApiConfig, Mode, Outbound};
 use xudao_core::Engine;
 use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
@@ -70,6 +72,7 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/connections", get(connections).delete(close_connections))
         .route("/connections/{id}", delete(close_connection))
         .route("/traffic", get(traffic))
+        .route("/logs", get(logs))
         .with_state(state);
 
     let handle = tokio::spawn(async move {
@@ -331,8 +334,54 @@ async fn traffic(
     request: Request,
 ) -> Result<Response, StatusCode> {
     authorize(&state, &headers)?;
-    if !header_contains(&headers, CONNECTION, "upgrade")
-        || !header_contains(&headers, UPGRADE, "websocket")
+    let (response, request) = accept_websocket(&headers, request)?;
+
+    let engine = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        match hyper::upgrade::on(request).await {
+            Ok(upgraded) => {
+                let upgraded = hyper_util::rt::TokioIo::new(upgraded);
+                if let Err(error) = stream_traffic(upgraded, engine).await {
+                    tracing::debug!(%error, "traffic WebSocket closed");
+                }
+            }
+            Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
+        }
+    });
+
+    Ok(response)
+}
+
+async fn logs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    authorize(&state, &headers)?;
+    let receiver = log_bus().subscribe();
+    let (response, request) = accept_websocket(&headers, request)?;
+
+    tokio::spawn(async move {
+        match hyper::upgrade::on(request).await {
+            Ok(upgraded) => {
+                let upgraded = hyper_util::rt::TokioIo::new(upgraded);
+                if let Err(error) = stream_logs(upgraded, receiver).await {
+                    tracing::debug!(%error, "log WebSocket closed");
+                }
+            }
+            Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
+        }
+    });
+
+    Ok(response)
+}
+
+fn accept_websocket(
+    headers: &HeaderMap,
+    request: Request,
+) -> Result<(Response, Request), StatusCode> {
+    if !header_contains(headers, CONNECTION, "upgrade")
+        || !header_contains(headers, UPGRADE, "websocket")
     {
         return Err(StatusCode::UPGRADE_REQUIRED);
     }
@@ -356,21 +405,39 @@ async fn traffic(
         .header(SEC_WEBSOCKET_ACCEPT, accept)
         .body(Body::empty())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((response, request))
+}
 
-    let engine = Arc::clone(&state.engine);
-    tokio::spawn(async move {
-        match hyper::upgrade::on(request).await {
-            Ok(upgraded) => {
-                let upgraded = hyper_util::rt::TokioIo::new(upgraded);
-                if let Err(error) = stream_traffic(upgraded, engine).await {
-                    tracing::debug!(%error, "traffic WebSocket closed");
+async fn stream_logs<S>(
+    stream: S,
+    mut receiver: broadcast::Receiver<LogEvent>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let send = async {
+        loop {
+            match receiver.recv().await {
+                Ok(event) => {
+                    let payload = json!({
+                        "type": event.level,
+                        "payload": event.message,
+                    })
+                    .to_string();
+                    write_text_frame(&mut writer, payload.as_bytes()).await?;
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
-            Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
         }
-    });
+    };
+    let receive = read_websocket(&mut reader);
 
-    Ok(response)
+    tokio::select! {
+        result = send => result,
+        result = receive => result,
+    }
 }
 
 fn header_contains(
@@ -722,5 +789,58 @@ mod tests {
         let payload = String::from_utf8(payload).expect("frame payload");
         assert!(payload.contains("\"up\":"), "{payload}");
         assert!(payload.contains("\"down\":"), "{payload}");
+    }
+
+    #[tokio::test]
+    async fn logs_websocket_streams_events() {
+        let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let mut stream = TcpStream::connect(server.address())
+            .await
+            .expect("connect API");
+        stream
+            .write_all(
+                b"GET /logs HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .expect("write handshake");
+
+        let head = read_head(&mut stream).await;
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+
+        xudao_common::log_bus().publish("info", "hello from test");
+
+        let mut header = [0u8; 2];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_exact(&mut header),
+        )
+        .await
+        .expect("frame timeout")
+        .expect("read frame header");
+        assert_eq!(header[0], 0x81);
+        let length = header[1] as usize;
+        assert!(length < 126);
+        let mut payload = vec![0u8; length];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_exact(&mut payload),
+        )
+        .await
+        .expect("payload timeout")
+        .expect("read frame payload");
+        let payload = String::from_utf8(payload).expect("frame payload");
+        assert!(payload.contains("\"type\":\"info\""), "{payload}");
+        assert!(payload.contains("hello from test"), "{payload}");
     }
 }

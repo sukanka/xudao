@@ -7,5 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

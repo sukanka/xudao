@@ -18,8 +18,8 @@ datapaths, protocol breadth, and the Android app are still under development.
   association for transparent rules.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks and selector switching through the API.
-- Clash-compatible API endpoints, live connection tracking, a `/traffic`
-  WebSocket, selector switching, and runtime mode switching.
+- Clash-compatible API endpoints, live connection tracking, `/traffic` and
+  `/logs` WebSockets, selector switching, and runtime mode switching.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat`.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
   (TLS), VLESS (TCP/TLS), and Hysteria2 (QUIC).
@@ -36,7 +36,7 @@ datapaths, protocol breadth, and the Android app are still under development.
 - Process/UID matching, rule providers, and subscriptions.
 - VMess, TUIC, Reality/uTLS, and multiplexed transports.
 - Android `VpnService` integration.
-- Zero-downtime reload and API `/logs` streaming.
+- Zero-downtime reload.
 - Full Clash dashboard parity.
 
 ## Build
@@ -149,13 +149,15 @@ for outbounds checked by group health checks. `/connections` lists active TCP
 connections with byte counters and routing metadata; `DELETE /connections` or
 `DELETE /connections/<id>` terminates them. `/traffic` is a WebSocket that
 sends Clash-style `{"up":<delta>,"down":<delta>}` messages once per second.
+`/logs` is a WebSocket that streams `{"type":"info","payload":"..."}` records
+from the daemon's tracing log.
 
 `PATCH /configs` changes the routing mode (`rule`, `global`, or `direct`) for
 new connections. Existing connections keep their outbound selection, and the
 change is not written back to the config file.
 
 When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
-listeners require a secret. `/logs` streaming is not implemented yet.
+listeners require a secret.
 
 ## Reload
 

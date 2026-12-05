@@ -16,5 +16,6 @@ sha1 = "0.11"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+xudao-common = { path = "../xudao-common" }
 xudao-config = { path = "../xudao-config" }
 xudao-core = { path = "../xudao-core" }
