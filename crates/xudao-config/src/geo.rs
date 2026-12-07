@@ -13,13 +13,19 @@ pub(crate) fn expand_geo_rules(
     rules: Vec<Rule>,
     geoip_path: Option<&Path>,
     geosite_path: Option<&Path>,
+    base: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Rule>, ConfigError> {
     let needs_geoip = rules.iter().any(rule_needs_geoip);
     let needs_geosite = rules.iter().any(rule_needs_geosite);
 
     let geoip = if needs_geoip {
-        match resolve_path(geoip_path, "XUDAO_GEOIP_PATH", "geoip.dat") {
+        match resolve_geo_path(
+            geoip_path,
+            "XUDAO_GEOIP_PATH",
+            base,
+            &["GeoIP.dat", "geoip.dat"],
+        ) {
             Some(path) => Some(decode_geoip(&read_file(&path)?).map_err(|error| {
                 ConfigError::Invalid(format!(
                     "failed to parse geoip data {}: {error}",
@@ -38,7 +44,12 @@ pub(crate) fn expand_geo_rules(
         None
     };
     let geosite = if needs_geosite {
-        match resolve_path(geosite_path, "XUDAO_GEOSITE_PATH", "geosite.dat") {
+        match resolve_geo_path(
+            geosite_path,
+            "XUDAO_GEOSITE_PATH",
+            base,
+            &["GeoSite.dat", "geosite.dat"],
+        ) {
             Some(path) => Some(decode_geosite(&read_file(&path)?).map_err(|error| {
                 ConfigError::Invalid(format!(
                     "failed to parse geosite data {}: {error}",
@@ -393,15 +404,33 @@ fn split_attribute(code: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn resolve_path(explicit: Option<&Path>, env: &str, default: &str) -> Option<PathBuf> {
+fn resolve_geo_path(
+    explicit: Option<&Path>,
+    env: &str,
+    base: Option<&Path>,
+    names: &[&str],
+) -> Option<PathBuf> {
     if let Some(path) = explicit {
         return Some(path.to_path_buf());
     }
     if let Some(path) = std::env::var_os(env) {
         return Some(PathBuf::from(path));
     }
-    let path = PathBuf::from(default);
-    path.exists().then_some(path)
+    if let Some(base) = base {
+        for name in names {
+            let candidate = base.join(name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    for name in names {
+        let candidate = PathBuf::from(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, ConfigError> {
@@ -499,6 +528,7 @@ mod tests {
             ],
             Some(&geoip_path),
             Some(&geosite_path),
+            None,
             &mut warnings,
         )
         .expect("expand rules");
@@ -530,6 +560,7 @@ mod tests {
             }],
             None,
             Some(&geosite_path),
+            None,
             &mut warnings,
         )
         .expect("expand rules");
@@ -562,6 +593,7 @@ mod tests {
             }],
             None,
             Some(&geosite_path),
+            None,
             &mut warnings,
         )
         .expect("expand rules");
@@ -592,6 +624,7 @@ mod tests {
                 no_resolve: true,
                 target: "DIRECT".to_string(),
             }],
+            None,
             None,
             None,
             &mut warnings,

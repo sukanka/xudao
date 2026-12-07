@@ -77,23 +77,32 @@ pub fn load_from_path_with_base(path: &Path, base: &Path) -> Result<LoadedConfig
     })?;
 
     match format {
-        ConfigFormat::Toml => finish(native::parse_at(&text, Some(base))?, ConfigFormat::Toml),
+        ConfigFormat::Toml => finish(
+            native::parse_at(&text, Some(base))?,
+            ConfigFormat::Toml,
+            Some(base),
+        ),
         ConfigFormat::MihomoYaml => finish(
             mihomo::parse_at(&text, Some(base))?,
             ConfigFormat::MihomoYaml,
+            Some(base),
         ),
     }
 }
 
 pub fn parse_native(text: &str) -> Result<LoadedConfig, ConfigError> {
-    finish(native::parse(text)?, ConfigFormat::Toml)
+    finish(native::parse(text)?, ConfigFormat::Toml, None)
 }
 
 pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
-    finish(mihomo::parse(text)?, ConfigFormat::MihomoYaml)
+    finish(mihomo::parse(text)?, ConfigFormat::MihomoYaml, None)
 }
 
-fn finish(mut result: BuildResult, format: ConfigFormat) -> Result<LoadedConfig, ConfigError> {
+fn finish(
+    mut result: BuildResult,
+    format: ConfigFormat,
+    base: Option<&Path>,
+) -> Result<LoadedConfig, ConfigError> {
     let geoip_path = result.config.geoip_path.clone();
     let geosite_path = result.config.geosite_path.clone();
     let rules = std::mem::take(&mut result.config.rules);
@@ -101,6 +110,7 @@ fn finish(mut result: BuildResult, format: ConfigFormat) -> Result<LoadedConfig,
         rules,
         geoip_path.as_deref(),
         geosite_path.as_deref(),
+        base,
         &mut result.warnings,
     )?;
     validate(&result.config, &mut result.warnings, format)?;
@@ -578,5 +588,84 @@ target = "DIRECT"
             Some(ConfigFormat::MihomoYaml)
         );
         assert_eq!(ConfigFormat::from_path(Path::new("config.json")), None);
+    }
+
+    fn write_geo_data(base: &Path) {
+        use geosite_rs::{Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList};
+
+        let geoip = GeoIpList {
+            entry: vec![GeoIp {
+                country_code: "TEST".to_string(),
+                cidr: vec![Cidr {
+                    ip: vec![192, 0, 2, 0],
+                    prefix: 24,
+                }],
+                reverse_match: false,
+            }],
+        };
+        let geosite = GeoSiteList {
+            entry: vec![GeoSite {
+                country_code: "TEST".to_string(),
+                domain: vec![Domain {
+                    r#type: 2,
+                    value: "example.com".to_string(),
+                    attribute: Vec::new(),
+                }],
+            }],
+        };
+        std::fs::write(base.join("GeoIP.dat"), geosite_rs::encode_geoip(geoip))
+            .expect("write geoip");
+        std::fs::write(
+            base.join("GeoSite.dat"),
+            geosite_rs::encode_geosite(geosite),
+        )
+        .expect("write geosite");
+    }
+
+    #[test]
+    fn discovers_geo_data_in_the_base_directory() {
+        let data = tempfile::tempdir().expect("data dir");
+        let configs = tempfile::tempdir().expect("config dir");
+        write_geo_data(data.path());
+
+        let config_path = configs.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            r#"
+mixed-port: 7890
+rules:
+  - GEOIP,TEST,DIRECT
+  - GEOSITE,TEST,DIRECT
+  - MATCH,DIRECT
+"#,
+        )
+        .expect("write config");
+
+        let loaded = load_from_path_with_base(&config_path, data.path()).expect("load config");
+        assert_eq!(loaded.config.rules.len(), 3);
+        assert!(matches!(
+            &loaded.config.rules[0],
+            xudao_rules::Rule::IpCidr { .. }
+        ));
+        assert!(matches!(
+            &loaded.config.rules[1],
+            xudao_rules::Rule::DomainSuffix { .. }
+        ));
+        assert!(matches!(
+            &loaded.config.rules[2],
+            xudao_rules::Rule::Match { .. }
+        ));
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("geoip.dat was not found"))
+        );
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("geosite.dat was not found"))
+        );
     }
 }

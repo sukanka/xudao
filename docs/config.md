@@ -162,14 +162,15 @@ are exposed through `/proxies`; active connections are exposed through
 `/connections`.
 
 `GEOIP` and `GEOSITE` rules are expanded at load time from `geoip.dat` and
-`geosite.dat`. Set `general.geoip_path` / `general.geosite_path`, use
-`XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`, or place the files in the working
-directory. Regex GEOSITE entries are skipped with a warning, and
-`GEOSITE,code@attr` filters by entry attribute. If geo data is missing, loading
-warns and keeps the rules unexpanded; `check` still succeeds and `run` refuses
-to start. Native TOML supports file-based rule providers; the mihomo frontend
-also supports HTTP rule providers and proxy providers (see section 5). Provider
-refresh loops are not implemented.
+`geosite.dat`. Resolution order is: explicit `general.geoip_path` /
+`general.geosite_path`; `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`; a data
+directory passed with `-d`, trying `GeoIP.dat` then `geoip.dat` and `GeoSite.dat`
+then `geosite.dat`; and finally the working directory. Regex GEOSITE entries are
+skipped with a warning, and `GEOSITE,code@attr` filters by entry attribute. If
+geo data is missing, loading warns and keeps the rules unexpanded; `check` still
+succeeds and `run` refuses to start. Native TOML supports file-based rule
+providers; the mihomo frontend also supports HTTP rule providers and proxy
+providers (see section 5). Provider refresh loops are not implemented.
 
 Rules:
 
@@ -371,7 +372,9 @@ frontend an unauthenticated off-loopback API is accepted with a prominent
 warning; native TOML keeps the fail-closed error. General settings such as
 `unified-delay`, `tcp-concurrent`, `find-process-mode`, keep-alive values,
 CORS, profile persistence, geodata/geox URLs, `interface-name`, and
-`routing-mark` are stored for future runtimes.
+`routing-mark` are stored for future runtimes. Geo databases are discovered in
+the `-d` data directory as `GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat`
+unless an explicit config path or environment variable takes precedence.
 
 Use `-d/--directory` to set the data directory and `-f/--config` for the config
 path:

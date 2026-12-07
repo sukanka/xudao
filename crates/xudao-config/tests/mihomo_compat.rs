@@ -13,6 +13,16 @@ fn fixture_dir() -> PathBuf {
         .join("mihomo-desktop")
 }
 
+fn has_unexpanded_geo(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| match rule {
+        Rule::GeoIp { .. } | Rule::GeoSite { .. } => true,
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+            has_unexpanded_geo(rules)
+        }
+        _ => false,
+    })
+}
+
 #[test]
 fn loads_full_desktop_fixture() {
     let dir = fixture_dir();
@@ -237,4 +247,25 @@ fn loads_real_mihomo_config_when_configured() {
         .get("自动选择")
         .expect("自动选择 group");
     assert!(auto.members.len() >= 50, "members={}", auto.members.len());
+
+    let has_geoip = data.join("GeoIP.dat").exists() || data.join("geoip.dat").exists();
+    let has_geosite = data.join("GeoSite.dat").exists() || data.join("geosite.dat").exists();
+    if has_geoip && has_geosite {
+        assert!(
+            !has_unexpanded_geo(&loaded.config.rules),
+            "geo rules should expand from the data directory"
+        );
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("geoip.dat was not found"))
+        );
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("geosite.dat was not found"))
+        );
+    }
 }

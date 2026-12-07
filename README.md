@@ -138,12 +138,14 @@ geoip_path = "/path/to/geoip.dat"
 geosite_path = "/path/to/geosite.dat"
 ```
 
-For mihomo YAML, either place `geoip.dat` and `geosite.dat` in the working
-directory or set `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`. `GEOIP,LAN` and
-`GEOIP,PRIVATE` use built-in private ranges. Regex entries inside GEOSITE data
-are skipped with a warning, and `GEOSITE,code@attr` filters by entry attribute.
-If geo data is unavailable, `check` reports a warning and keeps the rules
-unexpanded; `run` refuses to start rather than silently ignoring them.
+For mihomo YAML, place `GeoIP.dat` and `GeoSite.dat` (or lowercase
+`geoip.dat`/`geosite.dat`) in the `-d` data directory or the working directory,
+or set `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`. Explicit native TOML paths and
+environment variables take precedence over data-directory discovery.
+`GEOIP,LAN` and `GEOIP,PRIVATE` use built-in private ranges. Regex entries inside
+GEOSITE data are skipped with a warning, and `GEOSITE,code@attr` filters by entry
+attribute. If geo data is unavailable, `check` reports a warning and keeps the
+rules unexpanded; `run` refuses to start rather than silently ignoring them.
 
 ## Control API
 
