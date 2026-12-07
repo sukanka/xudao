@@ -65,15 +65,16 @@ Rust.
    model. Validate before applying; reload atomically; an invalid reload keeps the
    old config. Unknown keys warn; security-sensitive keys fail closed. Bound file
    size, nesting depth, and alias expansion.
-10. **Security.** Redact/zeroize secrets. The API binds to loopback by default and
-    requires a secret off-loopback. No telemetry. Validate all untrusted input and
-    never build shell commands from it.
-11. **Licensing.** GPL-3.0-only. No AGPL code or dependencies. GPL-3.0-compatible
-    third-party code needs attribution. Do not copy dae (AGPL-3.0) code.
-12. **Docs.** User-facing changes update English docs and the `zh-CN` translation,
+10. **Docs.** User-facing changes update English docs and the `zh-CN` translation,
     or explicitly mark it pending. Use stable error codes plus English messages.
-13. **Git hygiene.** No secrets, binaries, or large geo databases. Do not reformat
-    unrelated code. Never overwrite or revert user changes you did not make.
+11. **Agent workflow.** The main agent only decomposes work, dispatches it, and
+    reviews the result; it does not edit files itself. All development actions —
+    code, tests, docs, configuration — are performed by subagents, each in its
+    own `git worktree` (for example `.worktrees/<task>`, Git-ignored) on a
+    dedicated branch. Give every subagent a disjoint write scope and the full
+    context it needs; never run two subagents in the same worktree. The main
+    agent validates each diff (format, lint, tests, docs) before accepting and
+    merging it, then removes the worktree and branch.
 
 ## Where to look
 
@@ -86,6 +87,8 @@ Rust.
 
 ## Agent checklist
 
+- **Every task:** the main agent decomposes, dispatches, and reviews; subagents
+  perform all edits in separate worktrees (rule 11).
 - **Before:** read this file, `docs/architecture.md`, and relevant ADRs; verify
   that planned crates actually exist; write an ADR first for cross-cutting work.
 - **During:** keep changes focused, add tests with the code, respect platform gates.
