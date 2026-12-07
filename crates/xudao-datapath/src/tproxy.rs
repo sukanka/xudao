@@ -39,7 +39,7 @@ pub async fn start(
         return Err(DataPathError::ZeroPort);
     }
 
-    let guard = nft::apply(listen.port(), dns_port, block_quic)?;
+    let guard = nft::apply(listen.port(), dns_port, block_quic, None)?;
     let listener = create_listener(listen)?;
     let local_addr = listener.local_addr()?;
     let proxy_port = listen.port();
@@ -53,7 +53,7 @@ pub async fn start(
     })
 }
 
-fn create_listener(listen: SocketAddr) -> Result<TcpListener, DataPathError> {
+pub(crate) fn create_listener(listen: SocketAddr) -> Result<TcpListener, DataPathError> {
     let domain = if listen.is_ipv4() {
         Domain::IPV4
     } else {
@@ -71,7 +71,7 @@ fn create_listener(listen: SocketAddr) -> Result<TcpListener, DataPathError> {
     Ok(TcpListener::from_std(listener)?)
 }
 
-fn set_mark(fd: RawFd, mark: u32) -> Result<(), DataPathError> {
+pub(crate) fn set_mark(fd: RawFd, mark: u32) -> Result<(), DataPathError> {
     let value = mark as libc::c_int;
     // SAFETY: `fd` is a valid socket, and `value` is a valid `c_int` for the
     // duration of the call.
@@ -118,7 +118,7 @@ fn set_transparent(socket: &Socket, ipv6: bool) -> Result<(), DataPathError> {
     }
 }
 
-async fn accept_loop(
+pub(crate) async fn accept_loop(
     listener: TcpListener,
     inbound: Arc<str>,
     proxy_port: u16,

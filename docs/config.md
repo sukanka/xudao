@@ -82,11 +82,14 @@ secret = "${XUDAO_API_SECRET}"
 [inbounds.mixed]
 listen = "127.0.0.1:7890"
 
-[inbounds.tun]
+[tun]
 enable = true
-stack = "lwip"
-mtu = 1500
+device = "xudao0"
+stack = "mips"
 auto_route = true
+auto_redirect = true
+dns_hijack = ["any:53"]
+mtu = 1500
 
 [inbounds.tproxy]
 listen = "0.0.0.0:7891"
@@ -401,12 +404,11 @@ stored but not run yet; the `proxy` field does not affect fetching.
 
 ### 5.1 Runtime-pending settings
 
-TUN settings are stored faithfully, but the TUN datapath is not wired into the
-CLI yet. `check` validates the model; `run` fails with a clear error when
-`tun.enable` is true. The TCP sniffer is wired (see 5.3); QUIC sniffer entries
-are accepted with a warning because QUIC Initial decryption is pending.
-Transparent UDP capture remains pending; the userspace UDP core and outbound
-sessions are described in 5.4.
+TUN settings are mapped to the Linux hybrid datapath (see 5.5). `check`
+validates the model; `run` starts the datapath when `tun.enable` is true. The TCP
+sniffer is wired (see 5.3); QUIC sniffer entries are accepted with a warning
+because QUIC Initial decryption is pending. Transparent UDP uses the TUN relay
+described in 5.4 and 5.5.
 
 DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
@@ -436,8 +438,9 @@ Known deviations from mihomo in this package:
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
   authenticated transports, and plugin transports are not implemented; affected
   nodes are skipped with warnings.
-- TUN and provider refresh loops are modeled but not running yet. TCP HTTP/TLS
-  sniffing is implemented; QUIC sniffing is pending.
+- TUN maps to the Linux hybrid datapath with documented approximations (5.5);
+  provider refresh loops are modeled but not running yet. TCP HTTP/TLS sniffing
+  is implemented; QUIC sniffing is pending.
 - DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
   Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
@@ -601,8 +604,12 @@ UDP outbound support:
 
 Limitations:
 
-- Transparent UDP capture for TUN, TPROXY, and eBPF is pending. The datapath
-  package does not call `handle_udp` yet.
+- Transparent UDP capture is implemented on Linux through the hybrid TUN
+  datapath (5.5). TPROXY-only UDP capture is not used because the output hook
+  cannot TPROXY local traffic; eBPF UDP is pending.
+- Transparent UDP fragments and IPv6 extension headers are dropped; oversized
+  replies rely on kernel fragmentation. Strict rp_filter can drop forwarded
+  replies (see 5.5).
 - There is no local SOCKS5 UDP inbound; the mixed listener still accepts only TCP
   `CONNECT` and HTTP.
 - SOCKS5 UDP fragmentation (`FRAG != 0`) is rejected.
@@ -614,6 +621,39 @@ Limitations:
   reference harness.
 
 Translation status: the `zh-CN` update for this UDP section is pending.
+
+### 5.5 TUN datapath mapping (Linux)
+
+`tun.enable: true` starts the hybrid Linux datapath. TCP keeps the existing
+nftables TPROXY/redirect path; UDP is captured into a TUN device, marked `0x2`,
+and policy-routed through table `2024`. The userspace relay calls
+`TrafficHandler::handle_udp`, preserves the original destination in replies, and
+uses the existing fake-IP and rule evaluation.
+
+Mapping and deviations:
+
+- `device` is the TUN name (`xudao0` when unset). Creation is exclusive; an
+  existing interface with the same name is an error.
+- `mtu` sets the TUN MTU (default 1500).
+- `stack` is ignored; there is no gVisor/system/mips userspace stack.
+- `auto-route` and `auto-redirect` are approximated: the hybrid always installs
+  the nftables and policy-routing state it needs.
+- `auto-detect-interface` is ignored; outbound sockets use the system route and
+  the `0x1` mark.
+- `strict-route` is not enforced.
+- `dns-hijack` entries with UDP/53 capture forwarded DNS into the TUN; local DNS
+  keeps the output redirect. `tcp://` entries are approximated by proxying TCP
+  DNS as a normal connection.
+- `route-exclude-address` CIDRs bypass UDP capture.
+- If no transparent inbound exists, an implicit transparent TCP listener starts
+  at `0.0.0.0:7893` (up to ten consecutive ports are tried).
+- QUIC blocking follows a configured transparent inbound's `block_quic`; with no
+  transparent inbound, TUN mode does not block QUIC.
+- Reply forwarding to LAN clients requires `net.ipv4.conf.all.rp_filter` to be
+  loose (`2`) or disabled (`0`). The datapath disables rp_filter on its own TUN
+  interface and warns when the global value is strict.
+
+The root-only e2e harness is `tests/netns/udp_hybrid.sh`; see the README.
 
 ## 6. Canonical semantics
 

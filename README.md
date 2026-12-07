@@ -5,8 +5,9 @@ English | [简体中文](README.zh-CN.md)
 xudao is a high-performance transparent proxy for Linux and Android, written in
 Rust.
 
-**Status: early development.** The userspace proxy pipeline works; transparent
-datapaths, protocol breadth, and the Android app are still under development.
+**Status: early development.** The userspace proxy pipeline and the Linux
+hybrid TCP-TPROXY/UDP-TUN datapath work; eBPF, protocol breadth, and the Android
+app are still under development.
 
 ## What works
 
@@ -14,7 +15,9 @@ datapaths, protocol breadth, and the Android app are still under development.
   documented subset, including `-d/--directory` data-directory resolution.
 - Mixed inbound listener with SOCKS5 `CONNECT`, HTTP `CONNECT`, and plain HTTP
   forward proxying of absolute-form `http://` requests.
-- Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
+- Linux hybrid datapath for transparent TCP and UDP capture (root, nftables +
+  iproute2): TPROXY/redirect for TCP and a TUN device for UDP; replies preserve
+  the original destination. See [Transparent mode](#transparent-mode-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH and
   DoT upstreams, direct/proxy-server resolver lists, and real-IP-to-domain
   association for rules. All outbound hostname resolution uses this resolver;
@@ -39,7 +42,8 @@ datapaths, protocol breadth, and the Android app are still under development.
   transport; UDP support is listed in the matrix below.
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
-  Transparent UDP capture is pending; see [UDP support](#udp-support).
+  The Linux hybrid datapath feeds this path from a TUN device; see
+  [UDP support](#udp-support).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `IP-CIDR6`,
   `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`,
   `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, and logical
@@ -58,10 +62,9 @@ datapaths, protocol breadth, and the Android app are still under development.
 
 ## Not implemented yet
 
-- Transparent UDP capture (TUN, TPROXY, eBPF) and the local SOCKS5 UDP inbound.
-  The userspace UDP core and outbound sessions exist, but no datapath feeds them
-  yet. A config with `tun.enable: true` loads and validates, but `run` refuses to
-  start.
+- The eBPF datapath, the local SOCKS5 UDP inbound, and transparent capture on
+  non-Linux platforms. Linux captures UDP through the hybrid TUN datapath; eBPF
+  remains the planned fast path.
 - VMess, Trojan, and HTTP outbound UDP; Shadowsocks 2022 UDP. These return
   explicit unsupported errors instead of falling back to DIRECT.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
@@ -110,33 +113,52 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 The inbound has no authentication and binds to loopback. Do not expose it to an
 untrusted network.
 
-## Transparent TCP mode (Linux)
+## Transparent mode (Linux)
 
-Transparent capture uses nftables TPROXY and requires root, `nft`, and
-`iproute2`. It captures locally generated and forwarded TCP; UDP is not captured
-yet.
+Transparent capture requires root, `nft`, `iproute2`, and `/dev/net/tun`. TCP
+uses nftables TPROXY for forwarded traffic and an output REDIRECT for locally
+generated connections. UDP uses a TUN device: nftables marks datagrams with
+`0x2`, policy table `2024` routes them to the TUN, and the userspace relay
+reconstructs replies from the original destination. Both local and forwarded
+UDP are captured.
 
 ```sh
 sudo target/debug/xudao run --config examples/tproxy.toml
+# or start the hybrid datapath from a mihomo config with tun.enable: true:
+sudo target/debug/xudao run --config /path/to/config.yaml
 ```
 
-The example uses a placeholder Shadowsocks server; edit it first. The daemon
-creates `table inet xudao` and policy-routing table `2023`, and removes them on
-SIGINT/SIGTERM. Loopback and private destinations bypass the proxy, and the
-damon's own outbound sockets are marked `0x1` so they do not get captured again.
+`examples/tproxy.toml` uses a placeholder Shadowsocks server and an explicit
+transparent inbound. With `tun.enable`, an implicit transparent TCP listener is
+started on `0.0.0.0:7893` (the next few ports are tried if it is taken) unless a
+transparent inbound is configured. The daemon creates `table inet xudao` and
+policy-routing tables `2023` (TCP) and `2024` (UDP), and removes the table,
+rules, routes, and TUN device on SIGINT/SIGTERM. Loopback, private, broadcast,
+and `tun.route-exclude-address` destinations bypass capture; the daemon's own
+outbound sockets are marked `0x1` so they are not captured again.
+
+Forwarded UDP replies require reverse-path filtering to accept the TUN ingress.
+The datapath disables `rp_filter` on its TUN interface; if
+`net.ipv4.conf.all.rp_filter` is strict (`1`), replies to LAN clients may be
+dropped, so use loose mode (`2`) or disable it. UDP fragments and IPv6 extension
+headers are dropped, and oversized replies rely on kernel fragmentation.
 
 When `[dns]` is enabled, local DNS on port 53 is redirected to the xudao DNS
-service. Real answers are recorded in a TTL-bounded real-IP-to-domain map so
-domain rules still work for transparent TCP, while fake-IP mode maps allocated
-addresses back to their domains before routing and dialing. Nameservers support
+service. Forwarded UDP/53 is captured by the TUN when `tun.dns-hijack` includes
+a UDP/53 entry and relayed to the same listener; forwarded TCP DNS is proxied as
+a normal TCP connection. Real answers are recorded in a TTL-bounded
+real-IP-to-domain map so domain rules still work for transparent TCP, while
+fake-IP mode maps allocated addresses back to their domains before routing and
+dialing. Nameservers support
 bare IPs, `udp://`, `tcp://`, DoT (`tls://`), and DoH (`https://`) endpoints;
 the last `#` selects a proxy, so proxied DoH upstreams dial through the engine's
 outbounds. UDP answers with the truncated (TC) bit are retried over TCP.
 
-QUIC (UDP/443) is dropped by default in transparent mode to prevent browsers
-from bypassing the TCP proxy. Set `block_quic = false` to let QUIC go direct.
-Hysteria2 uses UDP, so if its server port is 443 the transparent inbound must
-set `block_quic = false`; config validation enforces this. `skip-cert-verify` is
+A transparent inbound with `block_quic = true` drops QUIC in both TCP and TUN
+modes. TUN-only mode does not block QUIC by default; QUIC sniffing is not
+implemented, so QUIC connections use IP/port rules. Hysteria2 uses UDP, so if
+its server port is 443 the transparent inbound must set `block_quic = false`;
+config validation enforces this. `skip-cert-verify` is
 honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning; it is
 never enabled implicitly.
 
@@ -146,7 +168,8 @@ The userspace UDP core is exposed by `xudao_proxy::udp`. A datapath creates a
 `UdpFlow` and two bounded channels (256 datagrams each); `Engine` applies fake-IP
 and real-IP-to-domain mapping, evaluates rules with `Network::Udp`, and opens the
 selected outbound's UDP session. Flows expire after 60 seconds without a datagram
-or reply. Transparent capture and the local SOCKS5 UDP inbound are not wired yet.
+or reply. On Linux, the hybrid datapath feeds this path from the TUN device; the
+local SOCKS5 UDP inbound is not wired yet.
 
 | Outbound | UDP support |
 | --- | --- |
@@ -163,10 +186,27 @@ SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 still uses
 `rsteria2`'s own socket handling, so the outbound mark is not applied to its QUIC
 socket; all other UDP outbound sockets honor the mark.
 
+Transparent UDP limitations: IPv4 and IPv6 headers are parsed, but IP fragments
+and IPv6 extension headers are dropped, oversized replies rely on kernel
+fragmentation, and QUIC sniffing, VMess/Trojan UDP, and the local SOCKS5 UDP
+inbound remain unimplemented. See
+[`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md).
+
+The datapath has a root-only network-namespace test:
+
+```sh
+cargo build -p xudao
+sudo tests/netns/udp_hybrid.sh
+```
+
+It covers DNS hijack, DIRECT and SOCKS5 UDP through fake-IP, mixed-inbound TCP,
+transparent TCP, forwarded UDP, and cleanup.
+
 ## Configuration
 
 - `examples/minimal.toml` uses the native TOML format.
 - `examples/minimal.yaml` uses the mihomo-compatible YAML frontend.
+- `examples/tun.toml` starts the Linux hybrid datapath from native TOML.
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
 
 Health-checked groups accept optional `url`, `interval` (seconds or a duration

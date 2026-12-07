@@ -13,8 +13,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use xudao_config::{
     Config, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
     FakeIpFilterMode as ConfigFakeIpFilterMode, GeoSiteData, GroupKind, InboundProtocols, Mode,
-    Outbound as ConfigOutbound, ProxyGroup, REJECT, WsOptions as ConfigWsOptions,
+    Outbound as ConfigOutbound, ProxyGroup, REJECT, TunConfig, WsOptions as ConfigWsOptions,
 };
+use xudao_datapath::tun::{DnsCapture, HybridOptions};
 use xudao_dns::{
     BoxedIo, DnsDialer, DnsError, DnsMode, DnsService, DomainMap, ListenerOptions, Resolver,
     ResolverOptions, start_with_resolver,
@@ -89,6 +90,7 @@ pub struct RunningServer {
     addresses: Vec<(String, SocketAddr)>,
     handles: Vec<JoinHandle<()>>,
     _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
+    _hybrid: Option<xudao_datapath::tun::HybridServer>,
     _dns: Option<DnsService>,
 }
 
@@ -120,11 +122,9 @@ impl Engine {
         }
         let rules = RuleEngine::new(config.rules.clone());
         let groups = config.groups.clone();
-        let outbound_mark = config
-            .inbounds
-            .iter()
-            .any(|inbound| inbound.transparent)
-            .then_some(xudao_datapath::MARK);
+        let outbound_mark = (config.tun.as_ref().is_some_and(|tun| tun.enable)
+            || config.inbounds.iter().any(|inbound| inbound.transparent))
+        .then_some(xudao_datapath::MARK);
 
         for (name, group) in &groups {
             if group.kind != GroupKind::Select {
@@ -184,11 +184,6 @@ impl Engine {
         if self.config.inbounds.is_empty() {
             return Err(CoreError::NoInbounds);
         }
-        if self.config.tun.as_ref().is_some_and(|tun| tun.enable) {
-            return Err(CoreError::Unsupported(
-                "TUN datapath is not implemented yet; set tun.enable to false".to_string(),
-            ));
-        }
         if config_has_geo_rules(&self.config.rules) {
             return Err(CoreError::InvalidConfig(
                 "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
@@ -246,25 +241,71 @@ impl Engine {
             addresses.push(("dns".to_string(), service.listen_addr()));
         }
         let mut tproxy = Vec::new();
-        for inbound in &self.config.inbounds {
-            if !inbound.transparent {
-                continue;
-            }
+        let mut hybrid = None;
+        if let Some(tun) = self.config.tun.as_ref().filter(|tun| tun.enable) {
+            let transparent = self
+                .config
+                .inbounds
+                .iter()
+                .find(|inbound| inbound.transparent);
+            let (name, listen, block_quic, fallback) = match transparent {
+                Some(inbound) => (
+                    inbound.name.clone(),
+                    inbound.listen,
+                    inbound.block_quic,
+                    false,
+                ),
+                None => (
+                    "tun".to_string(),
+                    SocketAddr::from(([0, 0, 0, 0], 7893)),
+                    false,
+                    true,
+                ),
+            };
+            let dns_capture = dns.as_ref().map(|service| DnsCapture {
+                listen: service.listen_addr(),
+                hijack_udp: dns_hijack_udp(tun, service.listen_addr()),
+            });
             let handler: Arc<dyn TrafficHandler> = self.clone();
-            let server = xudao_datapath::tproxy::start(
-                inbound.name.clone(),
-                inbound.listen,
-                dns_port,
-                inbound.block_quic,
+            let server = xudao_datapath::tun::start(HybridOptions {
+                inbound: name.clone(),
+                tcp_listen: listen,
+                tcp_port_fallback: fallback,
+                tun_device: tun.device.clone(),
+                tun_mtu: tun.mtu,
+                dns: dns_capture,
+                block_quic,
+                route_exclude: tun.route_exclude_address.clone(),
                 handler,
-            )
+            })
             .await
             .map_err(|source| CoreError::DataPath {
-                name: inbound.name.clone(),
+                name: name.clone(),
                 source,
             })?;
-            addresses.push((inbound.name.clone(), server.local_addr()));
-            tproxy.push(server);
+            addresses.push((name, server.local_addr()));
+            hybrid = Some(server);
+        } else {
+            for inbound in &self.config.inbounds {
+                if !inbound.transparent {
+                    continue;
+                }
+                let handler: Arc<dyn TrafficHandler> = self.clone();
+                let server = xudao_datapath::tproxy::start(
+                    inbound.name.clone(),
+                    inbound.listen,
+                    dns_port,
+                    inbound.block_quic,
+                    handler,
+                )
+                .await
+                .map_err(|source| CoreError::DataPath {
+                    name: inbound.name.clone(),
+                    source,
+                })?;
+                addresses.push((inbound.name.clone(), server.local_addr()));
+                tproxy.push(server);
+            }
         }
 
         let mut handles = Vec::with_capacity(bound.len());
@@ -304,6 +345,7 @@ impl Engine {
             addresses,
             handles,
             _tproxy: tproxy,
+            _hybrid: hybrid,
             _dns: dns,
         })
     }
@@ -1385,6 +1427,29 @@ fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {
         socks: protocols.socks,
         http: protocols.http,
     }
+}
+
+/// Whether `tun.dns-hijack` asks for forwarded UDP/53 capture.
+///
+/// Entries may be `any:53`, `udp://any:53`, or `tcp://any:53`. Only the UDP
+/// port 53 entries are relevant here; local DNS still uses the output redirect.
+fn dns_hijack_udp(tun: &TunConfig, listen: SocketAddr) -> bool {
+    if listen.port() == 0 {
+        return false;
+    }
+    tun.dns_hijack.iter().any(|entry| {
+        let (scheme, target) = match entry.split_once("://") {
+            Some((scheme, target)) => (Some(scheme), target),
+            None => (None, entry.as_str()),
+        };
+        if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("tcp")) {
+            return false;
+        }
+        target
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            == Some(53)
+    })
 }
 
 fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {

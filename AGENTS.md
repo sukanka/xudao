@@ -4,9 +4,10 @@ Operating manual for AI coding agents working on **xudao**. Keep this file
 short: project facts and non-negotiable rules only. Plans, commands, and design
 details live under `docs/`.
 
-> **Status: early development.** The userspace proxy pipeline is implemented;
-> TUN/eBPF datapaths, broader protocol support, and the Android app are in
-> progress. See `README.md` for the current feature list.
+> **Status: early development.** The userspace proxy pipeline and the Linux
+> hybrid TPROXY/TUN datapath are implemented; eBPF, broader protocol support,
+> and the Android app are in progress. See `README.md` for the current feature
+> list.
 
 ## Project
 

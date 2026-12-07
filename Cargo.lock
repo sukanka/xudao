@@ -2631,6 +2631,8 @@ dependencies = [
 name = "xudao-datapath"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "ipnet",
  "libc",
  "socket2",
  "thiserror",

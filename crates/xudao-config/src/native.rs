@@ -12,7 +12,7 @@ use crate::error::ConfigError;
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
     Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, TrojanOutbound, VlessOutbound, VmessOutbound, WsOptions,
+    Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 
@@ -33,6 +33,8 @@ struct NativeConfig {
     rules: Vec<NativeRule>,
     #[serde(default)]
     dns: NativeDns,
+    #[serde(default)]
+    tun: Option<NativeTun>,
     #[serde(default, rename = "rule-providers")]
     rule_providers: BTreeMap<String, NativeRuleProvider>,
     #[serde(flatten)]
@@ -56,6 +58,32 @@ struct NativeApi {
     listen: String,
     #[serde(default)]
     secret: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NativeTun {
+    #[serde(default)]
+    enable: bool,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    stack: Option<String>,
+    #[serde(default)]
+    auto_route: Option<bool>,
+    #[serde(default)]
+    auto_redirect: Option<bool>,
+    #[serde(default)]
+    auto_detect_interface: Option<bool>,
+    #[serde(default)]
+    strict_route: Option<bool>,
+    #[serde(default)]
+    dns_hijack: Vec<String>,
+    #[serde(default)]
+    route_exclude_address: Vec<String>,
+    #[serde(default)]
+    mtu: Option<u16>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -495,6 +523,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     }
 
     let dns = convert_dns(raw.dns)?;
+    let tun = convert_tun(raw.tun, &mut warnings)?;
     let mut config = Config {
         mode,
         log_level,
@@ -504,6 +533,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         groups,
         rules,
         dns,
+        tun,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,
         ..Config::default()
@@ -511,6 +541,39 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     config.ensure_builtins();
 
     Ok(BuildResult { config, warnings })
+}
+
+fn convert_tun(
+    tun: Option<NativeTun>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<TunConfig>, ConfigError> {
+    let Some(tun) = tun else {
+        return Ok(None);
+    };
+    for key in tun.extra.keys() {
+        warnings.push(format!("unknown key `{key}` in tun"));
+    }
+    let mut route_exclude_address = Vec::with_capacity(tun.route_exclude_address.len());
+    for value in tun.route_exclude_address {
+        let network = value.parse::<IpNet>().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "tun.route-exclude-address: invalid CIDR `{value}`: {error}"
+            ))
+        })?;
+        route_exclude_address.push(network);
+    }
+    Ok(Some(TunConfig {
+        enable: tun.enable,
+        device: tun.device.filter(|value| !value.trim().is_empty()),
+        stack: tun.stack,
+        auto_route: tun.auto_route,
+        auto_redirect: tun.auto_redirect,
+        auto_detect_interface: tun.auto_detect_interface,
+        strict_route: tun.strict_route,
+        dns_hijack: tun.dns_hijack,
+        route_exclude_address,
+        mtu: tun.mtu,
+    }))
 }
 
 fn parse_interval(value: &IntervalValue, field: &str) -> Result<u64, ConfigError> {
@@ -1100,6 +1163,34 @@ target = "DIRECT"
         assert_eq!(result.config.inbounds.len(), 1);
         assert_eq!(result.config.rules.len(), 1);
         assert!(result.config.resolve_outbound("direct").is_some());
+    }
+
+    #[test]
+    fn parses_tun_settings() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[tun]
+enable = true
+device = "xudao0"
+stack = "mips"
+auto_route = true
+auto_redirect = true
+dns_hijack = ["any:53"]
+route_exclude_address = ["203.0.113.0/24", "2001:db8::/32"]
+mtu = 1500
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        let tun = result.config.tun.as_ref().expect("tun");
+        assert!(tun.enable);
+        assert_eq!(tun.device.as_deref(), Some("xudao0"));
+        assert_eq!(tun.dns_hijack, ["any:53"]);
+        assert_eq!(tun.route_exclude_address.len(), 2);
+        assert_eq!(tun.mtu, Some(1500));
     }
 
     #[test]

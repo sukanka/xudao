@@ -235,7 +235,7 @@ fn loads_full_desktop_fixture() {
         loaded
             .warnings
             .iter()
-            .any(|warning| warning.contains("TUN is enabled"))
+            .any(|warning| warning.contains("tun.stack"))
     );
     assert!(
         !loaded

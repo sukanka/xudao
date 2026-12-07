@@ -171,10 +171,13 @@ fn validate(
             )));
         }
         if inbound.transparent && !inbound.block_quic {
-            warnings.push(format!(
-                "transparent inbound `{}` does not block QUIC; UDP/443 will bypass the proxy",
-                inbound.name
-            ));
+            let hybrid = config.tun.as_ref().is_some_and(|tun| tun.enable);
+            if !hybrid {
+                warnings.push(format!(
+                    "transparent inbound `{}` does not block QUIC; UDP/443 will bypass the proxy",
+                    inbound.name
+                ));
+            }
         }
         if !listens.insert(inbound.listen) {
             return Err(ConfigError::Invalid(format!(
@@ -251,10 +254,78 @@ fn validate(
     }
     if let Some(tun) = &config.tun {
         if tun.enable {
-            warnings.push(
-                "TUN is enabled but the TUN datapath is not implemented yet; `check` validates the model and `run` will fail at startup"
-                    .to_string(),
-            );
+            if let Some(device) = &tun.device {
+                validate_tun_device(device)?;
+            }
+            if let Some(mtu) = tun.mtu
+                && mtu < 576
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "tun.mtu {mtu} is too small; the minimum is 576"
+                )));
+            }
+            if let Some(stack) = tun
+                .stack
+                .as_deref()
+                .filter(|stack| !stack.trim().is_empty())
+            {
+                warnings.push(format!(
+                    "tun.stack `{stack}` is ignored; the Linux hybrid datapath uses a raw L3 TUN device"
+                ));
+            }
+            if tun.auto_route == Some(false) {
+                warnings.push(
+                    "tun.auto-route=false is approximated; the hybrid datapath still installs the policy routes required for UDP capture"
+                        .to_string(),
+                );
+            }
+            if tun.auto_redirect == Some(false) {
+                warnings.push(
+                    "tun.auto-redirect=false is approximated; transparent TCP still uses nftables TPROXY"
+                        .to_string(),
+                );
+            }
+            if tun.strict_route == Some(true) {
+                warnings.push(
+                    "tun.strict-route is not enforced by the hybrid datapath; traffic can still leave through other routes"
+                        .to_string(),
+                );
+            }
+            if tun.auto_detect_interface.is_some() {
+                warnings.push(
+                    "tun.auto-detect-interface is approximated; outbound sockets rely on the system route and the proxy mark"
+                        .to_string(),
+                );
+            }
+            let mut forwards_tcp_dns = false;
+            for entry in &tun.dns_hijack {
+                match dns_hijack_entry(entry) {
+                    Some((tcp_only, port)) => {
+                        if port != 53 {
+                            warnings.push(format!(
+                                "tun.dns-hijack entry `{entry}` is not port 53; only UDP/53 capture is implemented"
+                            ));
+                        }
+                        if tcp_only {
+                            forwards_tcp_dns = true;
+                        } else if !config.dns.enable {
+                            warnings.push(
+                                "tun.dns-hijack requests UDP/53 capture but dns.enable is false; forwarded DNS will not be intercepted"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    None => warnings.push(format!(
+                        "tun.dns-hijack entry `{entry}` is not understood; expected any:53, udp://any:53, or tcp://any:53"
+                    )),
+                }
+            }
+            if forwards_tcp_dns {
+                warnings.push(
+                    "forwarded TCP DNS hijack is approximated: TCP/53 is proxied as a normal TCP connection"
+                        .to_string(),
+                );
+            }
         }
     }
     if config.sniffer.enable
@@ -299,6 +370,32 @@ fn validate(
     }
 
     Ok(())
+}
+
+fn validate_tun_device(device: &str) -> Result<(), ConfigError> {
+    let valid = !device.is_empty()
+        && device.len() < 16
+        && device
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(ConfigError::Invalid(format!(
+            "tun.device `{device}` is not a valid Linux interface name (1-15 characters: letters, digits, `_`, `-`, `.`)"
+        )))
+    }
+}
+
+/// Parse a mihomo `dns-hijack` entry into `(tcp_only, port)`.
+fn dns_hijack_entry(entry: &str) -> Option<(bool, u16)> {
+    let (scheme, target) = match entry.split_once("://") {
+        Some((scheme, target)) => (Some(scheme), target),
+        None => (None, entry),
+    };
+    let port = target.rsplit_once(':')?.1.parse::<u16>().ok()?;
+    let tcp_only = scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("tcp"));
+    Some((tcp_only, port))
 }
 
 fn rule_uses_process_metadata(rule: &xudao_rules::Rule) -> bool {
@@ -467,6 +564,22 @@ password = "fixture"
 [[rules]]
 type = "match"
 target = "hy"
+"#;
+        assert!(parse_native(config).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_tun_device() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[tun]
+enable = true
+device = "bad/name"
+[[rules]]
+type = "match"
+target = "DIRECT"
 "#;
         assert!(parse_native(config).is_err());
     }

@@ -1,0 +1,29 @@
+version = 1
+
+[general]
+mode = "rule"
+log_level = "info"
+
+# Local SOCKS5/HTTP listener. The hybrid datapath adds transparent TCP on
+# 0.0.0.0:7893 when no explicit transparent inbound is configured.
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+
+# Linux hybrid datapath: TPROXY/redirect for TCP and a TUN device for UDP.
+# Requires root, nft, iproute2, and /dev/net/tun.
+[tun]
+enable = true
+device = "xudao0"
+auto_route = true
+auto_redirect = true
+dns_hijack = ["any:53"]
+
+[dns]
+enable = true
+listen = "127.0.0.1:1053"
+mode = "fake-ip"
+nameservers = ["1.1.1.1:53"]
+
+[[rules]]
+type = "match"
+target = "DIRECT"
