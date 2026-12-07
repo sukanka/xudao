@@ -1,16 +1,18 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use rand::RngCore;
 use shadowsocks_crypto::{CipherKind, v1, v2};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, split};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 
 use crate::BoxedStream;
-use crate::address::encode_socks_addr;
+use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
+use crate::udp::{MAX_UDP_DATAGRAM, UdpSession};
 
 const MAX_V1_CHUNK: usize = 0x3fff;
 const MAX_V2_CHUNK: usize = 0xffff;
@@ -39,6 +41,102 @@ pub(crate) async fn connect(
     });
 
     Ok(Box::new(client))
+}
+
+pub(crate) async fn connect_udp(
+    server: &str,
+    port: u16,
+    method: &str,
+    password: &str,
+    target: &Target,
+    dialer: &Dialer,
+) -> Result<Box<dyn UdpSession>> {
+    let kind = method.parse::<CipherKind>().map_err(|error| {
+        ProxyError::Unsupported(format!("unsupported SS method `{method}`: {error}"))
+    })?;
+    if kind.is_aead_2022() {
+        return Err(ProxyError::Unsupported(format!(
+            "shadowsocks 2022 UDP is not implemented for method `{kind}`"
+        )));
+    }
+    let key = derive_key(kind, password)?;
+    let socket = dialer.connect_udp_proxy_server(server, port).await?;
+    Ok(Box::new(ShadowsocksUdpSession {
+        socket,
+        kind,
+        key,
+        target: target.clone(),
+        buffer: vec![0u8; MAX_UDP_DATAGRAM],
+    }))
+}
+
+struct ShadowsocksUdpSession {
+    socket: UdpSocket,
+    kind: CipherKind,
+    key: Vec<u8>,
+    target: Target,
+    buffer: Vec<u8>,
+}
+
+#[async_trait]
+impl UdpSession for ShadowsocksUdpSession {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        let salt_len = self.kind.salt_len();
+        let mut salt = vec![0u8; salt_len];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+
+        let mut plaintext = Vec::with_capacity(1 + 255 + 2 + payload.len());
+        encode_socks_addr(&self.target, &mut plaintext)?;
+        plaintext.extend_from_slice(payload);
+
+        let mut cipher = v1::Cipher::new(self.kind, &self.key, &salt);
+        let tag_len = cipher.tag_len();
+        plaintext.resize(plaintext.len() + tag_len, 0);
+        cipher.encrypt_packet(&mut plaintext);
+
+        if salt_len + plaintext.len() > MAX_UDP_DATAGRAM {
+            return Err(ProxyError::Protocol(format!(
+                "shadowsocks UDP datagram is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
+                salt_len + plaintext.len()
+            )));
+        }
+
+        let mut datagram = Vec::with_capacity(salt_len + plaintext.len());
+        datagram.extend_from_slice(&salt);
+        datagram.extend_from_slice(&plaintext);
+        self.socket.send(&datagram).await?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        let length = self.socket.recv(&mut self.buffer).await?;
+        let salt_len = self.kind.salt_len();
+        let datagram = &self.buffer[..length];
+        if datagram.len() < salt_len {
+            return Err(ProxyError::Protocol(
+                "truncated shadowsocks UDP datagram".to_string(),
+            ));
+        }
+        let (salt, ciphertext) = datagram.split_at(salt_len);
+
+        let mut cipher = v1::Cipher::new(self.kind, &self.key, salt);
+        let tag_len = cipher.tag_len();
+        if ciphertext.len() < tag_len {
+            return Err(ProxyError::Protocol(
+                "truncated shadowsocks UDP ciphertext".to_string(),
+            ));
+        }
+        let mut plaintext = ciphertext.to_vec();
+        if !cipher.decrypt_packet(&mut plaintext) {
+            return Err(ProxyError::Protocol(
+                "shadowsocks UDP authentication failed".to_string(),
+            ));
+        }
+        plaintext.truncate(plaintext.len().saturating_sub(tag_len));
+
+        let (_source, consumed) = decode_socks_addr(&plaintext)?;
+        Ok(plaintext[consumed..].to_vec())
+    }
 }
 
 fn derive_key(kind: CipherKind, password: &str) -> Result<Vec<u8>> {

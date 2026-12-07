@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
+use async_trait::async_trait;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, split};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -10,10 +13,12 @@ use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
 use crate::transport::connect_transport;
+use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpSession};
 use crate::ws::WsOptions;
 
 const DUPLEX_BUFFER: usize = 64 * 1024;
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // VLESS takes both the TLS switch and the verification override; grouping them
 // would only add an allocation-free wrapper without improving clarity.
@@ -29,7 +34,7 @@ pub(crate) async fn connect(
     target: &Target,
     dialer: &Dialer,
 ) -> Result<BoxedStream> {
-    let request = build_request(uuid, target)?;
+    let request = build_request(uuid, target, 0x01)?;
     let mut stream =
         connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
     stream.write_all(&request).await?;
@@ -43,7 +48,7 @@ pub(crate) async fn connect(
     Ok(Box::new(plain))
 }
 
-fn build_request(uuid: &str, target: &Target) -> Result<Vec<u8>> {
+fn build_request(uuid: &str, target: &Target, command: u8) -> Result<Vec<u8>> {
     let uuid = Uuid::parse_str(uuid)
         .map_err(|error| ProxyError::Protocol(format!("invalid VLESS UUID: {error}")))?;
 
@@ -51,9 +56,134 @@ fn build_request(uuid: &str, target: &Target) -> Result<Vec<u8>> {
     request.push(0x00); // version
     request.extend_from_slice(uuid.as_bytes());
     request.push(0x00); // addons length
-    request.push(0x01); // TCP command
+    request.push(command);
     encode_port_then_addr(target, &mut request)?;
     Ok(request)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_udp(
+    server: &str,
+    port: u16,
+    uuid: &str,
+    tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    websocket: Option<&WsOptions>,
+    target: &Target,
+    dialer: &Dialer,
+) -> Result<Box<dyn UdpSession>> {
+    let request = build_request(uuid, target, 0x02)?;
+    let mut stream =
+        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
+
+    timeout(RESPONSE_HEADER_TIMEOUT, async {
+        stream.write_all(&request).await?;
+        read_response_header(&mut stream).await
+    })
+    .await
+    .map_err(|_| ProxyError::Connect("VLESS UDP handshake timed out".to_string()))??;
+
+    let (reader, writer) = tokio::io::split(stream);
+    let (sender, incoming) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+    let task = tokio::spawn(read_udp_frames(reader, sender));
+    Ok(Box::new(VlessUdpSession {
+        writer,
+        incoming,
+        task,
+    }))
+}
+
+struct VlessUdpSession {
+    writer: tokio::io::WriteHalf<BoxedStream>,
+    incoming: mpsc::Receiver<Result<Vec<u8>>>,
+    task: JoinHandle<()>,
+}
+
+#[async_trait]
+impl UdpSession for VlessUdpSession {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        let length = u16::try_from(payload.len()).map_err(|_| {
+            ProxyError::Protocol(format!(
+                "VLESS UDP payload is {} bytes, maximum is {}",
+                payload.len(),
+                u16::MAX
+            ))
+        })?;
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(payload);
+        timeout(UDP_WRITE_TIMEOUT, self.writer.write_all(&frame))
+            .await
+            .map_err(|_| ProxyError::Timeout("VLESS UDP write timed out".to_string()))??;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        match self.incoming.recv().await {
+            Some(result) => result,
+            None => Err(ProxyError::Protocol("VLESS UDP session closed".to_string())),
+        }
+    }
+}
+
+impl Drop for VlessUdpSession {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_udp_frames<R>(mut reader: R, sender: mpsc::Sender<Result<Vec<u8>>>)
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let mut length = [0u8; 2];
+        match reader.read_exact(&mut length).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return,
+            Err(error) => {
+                let _ = sender.send(Err(error.into())).await;
+                return;
+            }
+        }
+        let length = u16::from_be_bytes(length) as usize;
+        if length > MAX_UDP_DATAGRAM {
+            let _ = sender
+                .send(Err(ProxyError::Protocol(format!(
+                    "VLESS UDP reply is {length} bytes, maximum is {MAX_UDP_DATAGRAM}"
+                ))))
+                .await;
+            return;
+        }
+        let mut payload = vec![0u8; length];
+        if let Err(error) = reader.read_exact(&mut payload).await {
+            let _ = sender.send(Err(error.into())).await;
+            return;
+        }
+        if sender.send(Ok(payload)).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn read_response_header<R>(reader: &mut R) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut version = [0u8; 1];
+    reader.read_exact(&mut version).await?;
+    if version[0] != 0x00 {
+        return Err(ProxyError::Protocol(format!(
+            "unexpected VLESS response version {}",
+            version[0]
+        )));
+    }
+    let mut addons_length = [0u8; 1];
+    reader.read_exact(&mut addons_length).await?;
+    let mut addons = vec![0u8; addons_length[0] as usize];
+    reader.read_exact(&mut addons).await?;
+    Ok(())
 }
 
 async fn relay(server_side: tokio::io::DuplexStream, stream: BoxedStream) -> Result<()> {
@@ -67,22 +197,12 @@ async fn relay(server_side: tokio::io::DuplexStream, stream: BoxedStream) -> Res
     };
 
     let downlink = async {
-        let response_header = timeout(RESPONSE_HEADER_TIMEOUT, async {
-            let mut version = [0u8; 1];
-            remote_read.read_exact(&mut version).await?;
-            let mut addons_length = [0u8; 1];
-            remote_read.read_exact(&mut addons_length).await?;
-            let mut addons = vec![0u8; addons_length[0] as usize];
-            remote_read.read_exact(&mut addons).await?;
-            Ok::<u8, ProxyError>(version[0])
-        })
+        timeout(
+            RESPONSE_HEADER_TIMEOUT,
+            read_response_header(&mut remote_read),
+        )
         .await
         .map_err(|_| ProxyError::Connect("VLESS response header timed out".to_string()))??;
-        if response_header != 0x00 {
-            return Err(ProxyError::Protocol(format!(
-                "unexpected VLESS response version {response_header}"
-            )));
-        }
         tokio::io::copy(&mut remote_read, &mut plain_write).await?;
         plain_write.shutdown().await?;
         Ok::<(), ProxyError>(())
@@ -98,11 +218,22 @@ mod tests {
     use crate::TargetHost;
 
     #[test]
+    fn encodes_vless_udp_request() {
+        let target =
+            Target::new(TargetHost::Domain("example.invalid".to_string()), 53).expect("target");
+        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let request = build_request(uuid, &target, 0x02).expect("request");
+        assert_eq!(request[18], 0x02);
+        assert_eq!(&request[19..21], &53u16.to_be_bytes());
+        assert_eq!(request[21], 0x02);
+    }
+
+    #[test]
     fn encodes_vless_tcp_request() {
         let target =
             Target::new(TargetHost::Domain("example.invalid".to_string()), 443).expect("target");
         let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
-        let request = build_request(uuid, &target).expect("request");
+        let request = build_request(uuid, &target, 0x01).expect("request");
         assert_eq!(request[0], 0x00);
         assert_eq!(
             &request[1..17],

@@ -1,10 +1,10 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::{TcpStream, UdpSocket, lookup_host};
 use tokio::time::timeout;
 
 use crate::error::{ProxyError, Result};
@@ -64,6 +64,99 @@ impl Dialer {
     /// Connect to an already resolved socket address.
     pub async fn connect_addr(&self, address: SocketAddr) -> Result<TcpStream> {
         connect_addr(address, self.mark).await
+    }
+
+    /// Resolve a DIRECT target to socket addresses, preserving address order.
+    pub async fn resolve_direct_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        self.resolve_addresses(host, port, ResolveKind::Direct)
+            .await
+    }
+
+    /// Resolve a proxy server to socket addresses, preserving address order.
+    pub async fn resolve_proxy_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        self.resolve_addresses(host, port, ResolveKind::ProxyServer)
+            .await
+    }
+
+    /// Bind a connected UDP socket for a DIRECT target, trying resolved
+    /// addresses in order.
+    pub async fn connect_udp_direct(&self, host: &str, port: u16) -> Result<UdpSocket> {
+        self.connect_udp_host(host, port, ResolveKind::Direct).await
+    }
+
+    /// Bind a connected UDP socket for a proxy server. Hostnames use the
+    /// proxy-server resolver.
+    pub async fn connect_udp_proxy_server(&self, host: &str, port: u16) -> Result<UdpSocket> {
+        self.connect_udp_host(host, port, ResolveKind::ProxyServer)
+            .await
+    }
+
+    /// Bind a connected UDP socket for an already resolved remote address.
+    pub async fn connect_udp_addr(&self, remote: SocketAddr) -> Result<UdpSocket> {
+        bind_udp(remote, self.mark, true).await
+    }
+
+    /// Bind an unconnected UDP socket matching the address family of `remote`.
+    /// The outbound mark is applied before use.
+    pub async fn bind_udp(&self, remote: SocketAddr) -> Result<UdpSocket> {
+        bind_udp(remote, self.mark, false).await
+    }
+
+    async fn connect_udp_host(
+        &self,
+        host: &str,
+        port: u16,
+        kind: ResolveKind,
+    ) -> Result<UdpSocket> {
+        let addresses = self.resolve_addresses(host, port, kind).await?;
+        if addresses.is_empty() {
+            return Err(ProxyError::Connect(format!(
+                "{host}:{port}: no addresses returned"
+            )));
+        }
+
+        let mut last_error = None;
+        for address in addresses {
+            match bind_udp(address, self.mark, true).await {
+                Ok(socket) => return Ok(socket),
+                Err(ProxyError::Io(error)) => last_error = Some(error.to_string()),
+                Err(ProxyError::Connect(error)) => last_error = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(ProxyError::Connect(match last_error {
+            Some(error) => format!("{host}:{port}: {error}"),
+            None => format!("{host}:{port}: no UDP socket could be bound"),
+        }))
+    }
+
+    async fn resolve_addresses(
+        &self,
+        host: &str,
+        port: u16,
+        kind: ResolveKind,
+    ) -> Result<Vec<SocketAddr>> {
+        if port == 0 {
+            return Err(ProxyError::Protocol(
+                "outbound port must not be zero".to_string(),
+            ));
+        }
+        let host = normalize_host(host);
+        if host.is_empty() {
+            return Err(ProxyError::Protocol(
+                "outbound host must not be empty".to_string(),
+            ));
+        }
+        if let Ok(address) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(address, port)]);
+        }
+
+        let addresses = self.resolve(&host, port, kind).await?;
+        Ok(addresses
+            .into_iter()
+            .map(|address| SocketAddr::new(address, port))
+            .collect())
     }
 
     async fn connect_host(&self, host: &str, port: u16, kind: ResolveKind) -> Result<TcpStream> {
@@ -177,5 +270,37 @@ async fn connect_addr(address: SocketAddr, mark: Option<u32>) -> Result<TcpStrea
         Err(_) => Err(ProxyError::Connect(format!(
             "{address}: connection timed out"
         ))),
+    }
+}
+
+async fn bind_udp(remote: SocketAddr, mark: Option<u32>, connect: bool) -> Result<UdpSocket> {
+    tracing::debug!(%remote, ?mark, connect, "binding outbound UDP socket");
+    let future = async {
+        let socket = Socket::new(
+            Domain::for_address(remote),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        socket.set_nonblocking(true)?;
+        if let Some(mark) = mark {
+            socket.set_mark(mark)?;
+        }
+        let local = if remote.is_ipv4() {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+        socket.bind(&local.into())?;
+        let socket = UdpSocket::from_std(socket.into())?;
+        if connect {
+            socket.connect(remote).await?;
+        }
+        Ok(socket)
+    };
+
+    match timeout(CONNECT_TIMEOUT, future).await {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(ProxyError::Connect(format!("{remote}: UDP bind timed out"))),
     }
 }

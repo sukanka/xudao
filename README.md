@@ -35,7 +35,11 @@ datapaths, protocol breadth, and the Android app are still under development.
   Trojan (TLS TCP and WebSocket), VLESS (TCP and WebSocket, optional TLS), VMess
   AEAD (TCP and WebSocket, optional TLS; `auto`, `aes-128-gcm`, and
   `chacha20-poly1305`), and Hysteria2 (QUIC). `skip-cert-verify` is honored for
-  Trojan, VLESS, VMess, and Hysteria2 with a warning.
+  Trojan, VLESS, VMess, and Hysteria2 with a warning. TCP remains the default
+  transport; UDP support is listed in the matrix below.
+- Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
+  60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
+  Transparent UDP capture is pending; see [UDP support](#udp-support).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `IP-CIDR6`,
   `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`,
   `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, and logical
@@ -49,12 +53,17 @@ datapaths, protocol breadth, and the Android app are still under development.
   filtering, and recursive logical-rule expansion.
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
-  routing, and resolver-based proxy-server dialing.
+  routing, resolver-based proxy-server dialing, and DIRECT/fake-IP/SOCKS5 UDP
+  flows.
 
 ## Not implemented yet
 
-- TUN and eBPF datapaths; general UDP capture for TPROXY. A config with
-  `tun.enable: true` loads and validates, but `run` refuses to start.
+- Transparent UDP capture (TUN, TPROXY, eBPF) and the local SOCKS5 UDP inbound.
+  The userspace UDP core and outbound sessions exist, but no datapath feeds them
+  yet. A config with `tun.enable: true` loads and validates, but `run` refuses to
+  start.
+- VMess, Trojan, and HTTP outbound UDP; Shadowsocks 2022 UDP. These return
+  explicit unsupported errors instead of falling back to DIRECT.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
   DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts` maps. Hysteria2
   server hostnames still use the system resolver.
@@ -130,6 +139,29 @@ Hysteria2 uses UDP, so if its server port is 443 the transparent inbound must
 set `block_quic = false`; config validation enforces this. `skip-cert-verify` is
 honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning; it is
 never enabled implicitly.
+
+## UDP support
+
+The userspace UDP core is exposed by `xudao_proxy::udp`. A datapath creates a
+`UdpFlow` and two bounded channels (256 datagrams each); `Engine` applies fake-IP
+and real-IP-to-domain mapping, evaluates rules with `Network::Udp`, and opens the
+selected outbound's UDP session. Flows expire after 60 seconds without a datagram
+or reply. Transparent capture and the local SOCKS5 UDP inbound are not wired yet.
+
+| Outbound | UDP support |
+| --- | --- |
+| `DIRECT` | Yes: marked ephemeral socket, targets tried in resolver order |
+| SOCKS5 | Yes: UDP ASSOCIATE, no-auth and username/password |
+| Shadowsocks | Legacy AEAD methods; SS-2022 UDP is unsupported |
+| Hysteria2 | Yes: QUIC datagrams via `rsteria2` |
+| VLESS | Yes: UDP command over the configured TCP/TLS/WebSocket transport |
+| VMess | Unsupported; returns a clear error |
+| Trojan | Unsupported; returns a clear error |
+| HTTP | Unsupported; returns a clear error |
+
+SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 still uses
+`rsteria2`'s own socket handling, so the outbound mark is not applied to its QUIC
+socket; all other UDP outbound sockets honor the mark.
 
 ## Configuration
 

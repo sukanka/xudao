@@ -405,6 +405,8 @@ TUN settings are stored faithfully, but the TUN datapath is not wired into the
 CLI yet. `check` validates the model; `run` fails with a clear error when
 `tun.enable` is true. The TCP sniffer is wired (see 5.3); QUIC sniffer entries
 are accepted with a warning because QUIC Initial decryption is pending.
+Transparent UDP capture remains pending; the userspace UDP core and outbound
+sessions are described in 5.4.
 
 DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
@@ -439,6 +441,8 @@ Known deviations from mihomo in this package:
 - DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
   Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
+- UDP outbounds are limited to the matrix in 5.4; VMess, Trojan, HTTP, and
+  Shadowsocks 2022 UDP fail with explicit errors.
 - Process/UID rules parse, but no datapath supplies the metadata yet.
 - Missing geo data downgrades loading to a warning; `run` then refuses to start
   rather than silently ignoring GEOIP/GEOSITE rules.
@@ -565,6 +569,51 @@ request head and body are relayed unchanged, so the origin receives the
 absolute-form request that RFC 9112 requires servers to accept. TLS still uses
 `CONNECT`; an `https://` absolute URI is rejected with `400 Bad Request` rather
 than being forwarded in clear text.
+
+### 5.4 UDP relay
+
+The userspace UDP path is implemented independently of transparent capture.
+`xudao_proxy::udp::UdpFlow` carries the target, client address, and inbound
+metadata. `TrafficHandler::handle_udp` receives a bounded `tokio::sync::mpsc`
+receiver of client payloads and a bounded reply sender; both channels use capacity
+256 (`UDP_CHANNEL_CAPACITY`). A flow ends when either channel closes or after 60
+seconds (`UDP_IDLE_TIMEOUT`) without traffic. The relay rejects datagrams larger
+than 65535 bytes and applies a 10-second send timeout.
+
+`Engine::handle_udp` applies the same fake-IP mapping as TCP, falls back to the
+real-IP-to-domain map, evaluates rules with `Network::Udp`, resolves DIRECT
+domains through the engine resolver, and records the flow in the tracker with
+network `udp`. Unsupported outbound UDP protocols return a clear error and send
+no reply; they never fall back to DIRECT.
+
+UDP outbound support:
+
+| Outbound | Status |
+| --- | --- |
+| `DIRECT` | Implemented: ephemeral marked socket, resolver-ordered targets |
+| SOCKS5 | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password |
+| Shadowsocks | Legacy AEAD UDP implemented; AEAD-2022 UDP returns Unsupported |
+| Hysteria2 | Implemented through `rsteria2` QUIC datagrams |
+| VLESS | Implemented: command 0x02 with 2-byte length framing |
+| VMess | Not implemented: returns Unsupported |
+| Trojan | Not implemented: returns Unsupported |
+| HTTP | Not implemented: returns Unsupported |
+
+Limitations:
+
+- Transparent UDP capture for TUN, TPROXY, and eBPF is pending. The datapath
+  package does not call `handle_udp` yet.
+- There is no local SOCKS5 UDP inbound; the mixed listener still accepts only TCP
+  `CONNECT` and HTTP.
+- SOCKS5 UDP fragmentation (`FRAG != 0`) is rejected.
+- Hysteria2 uses `rsteria2`'s internal QUIC socket; the outbound mark is not
+  applied there. Other UDP outbound sockets are marked.
+- Shadowsocks 2022 UDP is not implemented; legacy AEAD methods are supported.
+- VLESS UDP assumes the standard response header followed by length-framed
+  datagrams; interop is covered by protocol tests but not yet by the mihomo
+  reference harness.
+
+Translation status: the `zh-CN` update for this UDP section is pending.
 
 ## 6. Canonical semantics
 

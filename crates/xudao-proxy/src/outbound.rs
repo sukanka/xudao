@@ -1,16 +1,24 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use rsteria2::ReconnectableClient;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::timeout;
 
+use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::http;
 use crate::target::{Target, TargetHost};
+use crate::udp::{MAX_UDP_DATAGRAM, UdpSession};
 use crate::ws::WsOptions as WebSocketOptions;
 use crate::{BoxedStream, shadowsocks, trojan, vless, vmess};
+
+const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub enum Outbound {
@@ -69,6 +77,28 @@ pub struct Hysteria2Outbound {
     client: Arc<ReconnectableClient>,
 }
 
+struct Hysteria2UdpSession {
+    session: rsteria2::UdpSession,
+    target: String,
+}
+
+#[async_trait]
+impl UdpSession for Hysteria2UdpSession {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        self.session
+            .send(payload, &self.target)
+            .map_err(|error| ProxyError::Protocol(format!("hysteria2: {error}")))
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        self.session
+            .recv()
+            .await
+            .map(|(payload, _source)| payload)
+            .map_err(|error| ProxyError::Protocol(format!("hysteria2: {error}")))
+    }
+}
+
 impl Hysteria2Outbound {
     pub fn new(
         server: &str,
@@ -103,6 +133,17 @@ impl Hysteria2Outbound {
             .await
             .map_err(|error| ProxyError::Connect(format!("hysteria2: {error}")))?;
         Ok(Box::new(stream))
+    }
+
+    async fn connect_udp(&self, target: &Target) -> Result<Box<dyn UdpSession>> {
+        let session = timeout(UDP_HANDSHAKE_TIMEOUT, self.client.udp())
+            .await
+            .map_err(|_| ProxyError::Connect("hysteria2: UDP session timed out".to_string()))?
+            .map_err(|error| ProxyError::Connect(format!("hysteria2: {error}")))?;
+        Ok(Box::new(Hysteria2UdpSession {
+            session,
+            target: target.authority(),
+        }))
     }
 }
 
@@ -211,6 +252,77 @@ impl Outbound {
             Self::Hysteria2(settings) => settings.connect(target).await,
         }
     }
+
+    /// Open a UDP session for one flow target.
+    ///
+    /// Protocols without a UDP implementation return a clear unsupported error;
+    /// they never fall back to DIRECT.
+    pub async fn connect_udp(
+        &self,
+        target: &Target,
+        dialer: &Dialer,
+    ) -> Result<Box<dyn UdpSession>> {
+        match self {
+            Self::Direct => Ok(Box::new(DirectUdpSession::new(
+                direct_udp_connect(target, dialer).await?,
+            ))),
+            Self::Reject => Err(ProxyError::Rejected),
+            Self::Socks5 {
+                server,
+                port,
+                username,
+                password,
+            } => {
+                let stream = dialer.connect_proxy_server(server, *port).await?;
+                socks5_udp_associate(
+                    stream,
+                    target,
+                    username.as_deref(),
+                    password.as_deref(),
+                    dialer,
+                )
+                .await
+            }
+            Self::Shadowsocks {
+                server,
+                port,
+                method,
+                password,
+            } => shadowsocks::connect_udp(server, *port, method, password, target, dialer).await,
+            Self::Vless {
+                server,
+                port,
+                uuid,
+                tls,
+                sni,
+                skip_cert_verify,
+                ws,
+            } => {
+                vless::connect_udp(
+                    server,
+                    *port,
+                    uuid,
+                    *tls,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    ws.as_ref(),
+                    target,
+                    dialer,
+                )
+                .await
+            }
+            Self::Hysteria2(settings) => settings.connect_udp(target).await,
+            Self::Http { .. } => Err(ProxyError::Unsupported(
+                "HTTP outbound does not support UDP; use DIRECT or SOCKS5".to_string(),
+            )),
+            Self::Trojan { .. } => Err(ProxyError::Unsupported(
+                "Trojan UDP is not implemented".to_string(),
+            )),
+            Self::Vmess { .. } => Err(ProxyError::Unsupported(
+                "VMess UDP is not implemented".to_string(),
+            )),
+        }
+    }
 }
 
 async fn direct_connect(target: &Target, dialer: &Dialer) -> Result<TcpStream> {
@@ -224,12 +336,164 @@ async fn direct_connect(target: &Target, dialer: &Dialer) -> Result<TcpStream> {
     }
 }
 
+struct DirectUdpSession {
+    socket: UdpSocket,
+    buffer: Vec<u8>,
+}
+
+impl DirectUdpSession {
+    fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            buffer: vec![0u8; MAX_UDP_DATAGRAM],
+        }
+    }
+}
+
+#[async_trait]
+impl UdpSession for DirectUdpSession {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        self.socket.send(payload).await?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        let length = self.socket.recv(&mut self.buffer).await?;
+        Ok(self.buffer[..length].to_vec())
+    }
+}
+
+async fn direct_udp_connect(target: &Target, dialer: &Dialer) -> Result<UdpSocket> {
+    match &target.host {
+        TargetHost::Ip(ip) => {
+            dialer
+                .connect_udp_addr(SocketAddr::new(*ip, target.port))
+                .await
+        }
+        TargetHost::Domain(domain) => dialer.connect_udp_direct(domain, target.port).await,
+    }
+}
+
+struct Socks5UdpSession {
+    socket: UdpSocket,
+    relay: SocketAddr,
+    target: Target,
+    _control: TcpStream,
+    buffer: Vec<u8>,
+}
+
+#[async_trait]
+impl UdpSession for Socks5UdpSession {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        let mut datagram = Vec::with_capacity(3 + 1 + 255 + 2 + payload.len());
+        datagram.extend_from_slice(&[0x00, 0x00, 0x00]);
+        encode_socks_addr(&self.target, &mut datagram)?;
+        datagram.extend_from_slice(payload);
+        if datagram.len() > MAX_UDP_DATAGRAM {
+            return Err(ProxyError::Protocol(format!(
+                "SOCKS5 UDP datagram is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
+                datagram.len()
+            )));
+        }
+        self.socket.send_to(&datagram, self.relay).await?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        loop {
+            let (length, source) = self.socket.recv_from(&mut self.buffer).await?;
+            if source != self.relay {
+                continue;
+            }
+            let datagram = &self.buffer[..length];
+            if datagram.len() < 4 {
+                return Err(ProxyError::Protocol(
+                    "truncated SOCKS5 UDP reply".to_string(),
+                ));
+            }
+            if datagram[0] != 0 || datagram[1] != 0 {
+                return Err(ProxyError::Protocol(
+                    "invalid SOCKS5 UDP reserved bytes".to_string(),
+                ));
+            }
+            if datagram[2] != 0 {
+                return Err(ProxyError::Unsupported(
+                    "fragmented SOCKS5 UDP replies are not supported".to_string(),
+                ));
+            }
+            let (_source, consumed) = decode_socks_addr(&datagram[3..])?;
+            let start = 3 + consumed;
+            return Ok(datagram[start..].to_vec());
+        }
+    }
+}
+
+struct Socks5Bound {
+    host: TargetHost,
+    port: u16,
+}
+
 async fn socks5_connect(
     mut stream: TcpStream,
     target: &Target,
     username: Option<&str>,
     password: Option<&str>,
 ) -> Result<TcpStream> {
+    socks5_authenticate(&mut stream, username, password).await?;
+    let _bound = socks5_request(&mut stream, 0x01, Some(target)).await?;
+    Ok(stream)
+}
+
+async fn socks5_udp_associate(
+    mut stream: TcpStream,
+    target: &Target,
+    username: Option<&str>,
+    password: Option<&str>,
+    dialer: &Dialer,
+) -> Result<Box<dyn UdpSession>> {
+    let bound = timeout(UDP_HANDSHAKE_TIMEOUT, async {
+        socks5_authenticate(&mut stream, username, password).await?;
+        socks5_request(&mut stream, 0x03, None).await
+    })
+    .await
+    .map_err(|_| ProxyError::Connect("SOCKS5 UDP ASSOCIATE timed out".to_string()))??;
+
+    if bound.port == 0 {
+        return Err(ProxyError::Protocol(
+            "SOCKS5 UDP relay returned port zero".to_string(),
+        ));
+    }
+    let peer = stream.peer_addr()?;
+    let relay = match bound.host {
+        TargetHost::Ip(ip) if ip.is_unspecified() => SocketAddr::new(peer.ip(), bound.port),
+        TargetHost::Ip(ip) => SocketAddr::new(ip, bound.port),
+        TargetHost::Domain(domain) => dialer
+            .resolve_proxy_addresses(&domain, bound.port)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                ProxyError::Protocol(format!(
+                    "SOCKS5 UDP relay host `{domain}` resolved to no addresses"
+                ))
+            })?,
+    };
+
+    let socket = dialer.bind_udp(relay).await?;
+    Ok(Box::new(Socks5UdpSession {
+        socket,
+        relay,
+        target: target.clone(),
+        _control: stream,
+        buffer: vec![0u8; MAX_UDP_DATAGRAM],
+    }))
+}
+
+async fn socks5_authenticate(
+    stream: &mut TcpStream,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
     let method = if username.is_some() { 0x02 } else { 0x00 };
     stream.write_all(&[0x05, 0x01, method]).await?;
     let mut selection = [0u8; 2];
@@ -272,65 +536,77 @@ async fn socks5_connect(
             )));
         }
     }
+    Ok(())
+}
 
+async fn socks5_request(
+    stream: &mut TcpStream,
+    command: u8,
+    target: Option<&Target>,
+) -> Result<Socks5Bound> {
     let mut request = Vec::with_capacity(10 + 255);
-    request.extend_from_slice(&[0x05, 0x01, 0x00]);
-    match &target.host {
-        TargetHost::Ip(std::net::IpAddr::V4(ip)) => {
-            request.push(0x01);
-            request.extend_from_slice(&ip.octets());
-        }
-        TargetHost::Ip(std::net::IpAddr::V6(ip)) => {
-            request.push(0x04);
-            request.extend_from_slice(&ip.octets());
-        }
-        TargetHost::Domain(domain) => {
-            if domain.len() > 255 {
-                return Err(ProxyError::Protocol(
-                    "SOCKS target domain is longer than 255 bytes".to_string(),
-                ));
-            }
-            request.push(0x03);
-            request.push(domain.len() as u8);
-            request.extend_from_slice(domain.as_bytes());
-        }
+    request.extend_from_slice(&[0x05, command, 0x00]);
+    match target {
+        Some(target) => encode_socks_addr(target, &mut request)?,
+        // UDP ASSOCIATE uses the unspecified address and port when the client
+        // does not know which local address it will send from.
+        None => request.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
     }
-    request.extend_from_slice(&target.port.to_be_bytes());
     stream.write_all(&request).await?;
 
     let mut reply = [0u8; 4];
     stream.read_exact(&mut reply).await?;
-    if reply[0] != 0x05 || reply[1] != 0x00 {
+    if reply[0] != 0x05 {
         return Err(ProxyError::Protocol(format!(
-            "SOCKS CONNECT failed with reply {}",
+            "unexpected SOCKS reply version {}",
+            reply[0]
+        )));
+    }
+    if reply[1] != 0x00 {
+        return Err(ProxyError::Protocol(format!(
+            "SOCKS request failed with reply {}",
             reply[1]
         )));
     }
-    match reply[3] {
+
+    let host = match reply[3] {
         0x01 => {
             let mut address = [0u8; 4];
             stream.read_exact(&mut address).await?;
+            TargetHost::Ip(std::net::Ipv4Addr::from(address).into())
         }
         0x03 => {
             let mut length = [0u8; 1];
             stream.read_exact(&mut length).await?;
+            if length[0] == 0 {
+                return Err(ProxyError::Protocol(
+                    "SOCKS reply has an empty domain".to_string(),
+                ));
+            }
             let mut address = vec![0u8; length[0] as usize];
             stream.read_exact(&mut address).await?;
+            let domain = String::from_utf8(address).map_err(|_| {
+                ProxyError::Protocol("SOCKS reply domain is not valid UTF-8".to_string())
+            })?;
+            TargetHost::Domain(domain)
         }
         0x04 => {
             let mut address = [0u8; 16];
             stream.read_exact(&mut address).await?;
+            TargetHost::Ip(std::net::Ipv6Addr::from(address).into())
         }
         other => {
             return Err(ProxyError::Protocol(format!(
                 "SOCKS reply has unsupported address type {other}"
             )));
         }
-    }
+    };
     let mut port = [0u8; 2];
     stream.read_exact(&mut port).await?;
-
-    Ok(stream)
+    Ok(Socks5Bound {
+        host,
+        port: u16::from_be_bytes(port),
+    })
 }
 
 async fn http_connect(

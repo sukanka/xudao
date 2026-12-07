@@ -30,7 +30,10 @@ Android 应用仍在开发中。
   Trojan（TLS TCP 与 WebSocket）、VLESS（TCP 与 WebSocket，可选 TLS）、
   VMess AEAD（TCP 与 WebSocket，可选 TLS；支持 `auto`、`aes-128-gcm` 和
   `chacha20-poly1305`）、Hysteria2（QUIC）。Trojan、VLESS、VMess 和 Hysteria2
-  会遵循 `skip-cert-verify`，并给出警告。
+  会遵循 `skip-cert-verify`，并给出警告。TCP 仍是默认传输；UDP 支持见下方矩阵。
+- 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
+  回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。透明 UDP 捕获
+  仍在开发中，见下方 UDP 支持矩阵。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、
   `SRC-IP-CIDR`、`SRC-IP-CIDR6`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、
   `NETWORK`、`PROCESS-NAME`、`PROCESS-PATH`、`UID`、`MATCH`，以及逻辑
@@ -42,12 +45,16 @@ Android 应用仍在开发中。
 - `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
   过滤，以及逻辑规则内递归展开。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
-  路由、fake-IP DNS 路由和基于解析器的 proxy-server 拨号的端到端测试。
+  路由、fake-IP DNS 路由、基于解析器的 proxy-server 拨号，以及 DIRECT、fake-IP
+  和 SOCKS5 UDP 流的端到端测试。
 
 ## 尚未实现
 
-- TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。`tun.enable: true` 的配置可以加载
-  并校验，但 `run` 会拒绝启动。
+- 透明 UDP 捕获（TUN、TPROXY、eBPF）和本地 SOCKS5 UDP 入站。用户态 UDP 核心
+  与出站会话已存在，但尚无数据面接入。`tun.enable: true` 的配置可以加载并校验，
+  但 `run` 会拒绝启动。
+- VMess、Trojan、HTTP 的 UDP 出站，以及 Shadowsocks 2022 UDP；这些会返回明确的
+  不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现）、DoQ（`quic://`）
   上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。Hysteria2 服务端主机名仍使用
   系统解析器。
@@ -114,6 +121,27 @@ TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规
 `block_quic = false` 可让 QUIC 直连。Hysteria2 使用 UDP，如果服务端端口是 443，
 透明入站必须设置 `block_quic = false`；配置校验会强制这一点。`skip-cert-verify`
 会为 Trojan、VLESS、VMess 和 Hysteria2 显式生效并给出警告，绝不会隐式开启。
+
+## UDP 支持
+
+用户态 UDP 核心由 `xudao_proxy::udp` 提供。数据面创建 `UdpFlow` 和两个有界通道
+（各 256 个数据报）；`Engine` 会应用 fake-IP 与真实 IP 到域名的映射，使用
+`Network::Udp` 评估规则，并打开所选出站的 UDP 会话。60 秒无数据或回复的流会被
+回收。透明捕获与本地 SOCKS5 UDP 入站尚未接入。
+
+| 出站 | UDP 支持 |
+| --- | --- |
+| `DIRECT` | 支持：带 mark 的临时套接字，按解析顺序尝试目标 |
+| SOCKS5 | 支持：UDP ASSOCIATE，无认证与用户名/密码认证 |
+| Shadowsocks | 支持旧版 AEAD；SS-2022 UDP 不支持 |
+| Hysteria2 | 支持：通过 `rsteria2` 的 QUIC 数据报 |
+| VLESS | 支持：在已配置的 TCP/TLS/WebSocket 传输上使用 UDP 命令 |
+| VMess | 未实现；返回明确错误 |
+| Trojan | 未实现；返回明确错误 |
+| HTTP | 未实现；返回明确错误 |
+
+SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 仍使用 `rsteria2` 自己的套接字
+处理，因此其 QUIC 套接字不会应用出站 mark；其他 UDP 出站套接字会应用 mark。
 
 ## 配置
 

@@ -9,6 +9,22 @@ use tokio::sync::Notify;
 /// Maximum number of simultaneously tracked connections.
 pub const MAX_TRACKED_CONNECTIONS: usize = 16_384;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionNetwork {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl ConnectionNetwork {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub source: SocketAddr,
@@ -34,6 +50,7 @@ pub struct ConnectionRecord {
     pub destination_port: u16,
     pub outbound: String,
     pub rule: Option<String>,
+    pub network: ConnectionNetwork,
     pub started: SystemTime,
     upload: AtomicU64,
     download: AtomicU64,
@@ -89,11 +106,23 @@ impl Tracker {
         }
     }
 
-    /// Register a new connection.
+    /// Register a new TCP connection.
     ///
     /// Returns `None` when the tracking limit is reached; the connection itself
     /// should continue without tracking.
     pub fn track(self: &Arc<Self>, info: ConnectionInfo) -> Option<TrackedConnection> {
+        self.track_with_network(info, ConnectionNetwork::Tcp)
+    }
+
+    /// Register a new connection with an explicit network type.
+    ///
+    /// Returns `None` when the tracking limit is reached; the connection itself
+    /// should continue without tracking.
+    pub fn track_with_network(
+        self: &Arc<Self>,
+        info: ConnectionInfo,
+        network: ConnectionNetwork,
+    ) -> Option<TrackedConnection> {
         let mut inner = lock(&self.inner);
         if inner.active.len() >= self.max_connections {
             return None;
@@ -114,6 +143,7 @@ impl Tracker {
             destination_port: info.destination_port,
             outbound: info.outbound,
             rule: info.rule,
+            network,
             started: SystemTime::now(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
@@ -309,6 +339,18 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), second.closed())
             .await
             .expect("close notification");
+    }
+
+    #[test]
+    fn tracks_network_type_without_breaking_tcp_default() {
+        let tracker = Arc::new(Tracker::new(2));
+        let tcp = tracker.track(info("example.com")).expect("track TCP");
+        let udp = tracker
+            .track_with_network(info("example.org"), ConnectionNetwork::Udp)
+            .expect("track UDP");
+        assert_eq!(tcp.record().network, ConnectionNetwork::Tcp);
+        assert_eq!(udp.record().network, ConnectionNetwork::Udp);
+        assert_eq!(udp.record().network.as_str(), "udp");
     }
 
     #[test]

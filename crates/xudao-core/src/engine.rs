@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use xudao_config::{
     Config, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
@@ -23,7 +23,7 @@ use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError,
-    Target, TargetHost, TrafficHandler, WsOptions as ProxyWsOptions,
+    Target, TargetHost, TrafficHandler, UdpCounters, UdpFlow, WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
@@ -31,7 +31,7 @@ use crate::health::{
     DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TOLERANCE_MS, DEFAULT_HEALTH_URL, HealthState,
 };
 use crate::sniffer::SnifferSettings;
-use crate::tracker::{ConnectionInfo, MAX_TRACKED_CONNECTIONS, Tracker};
+use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -313,6 +313,7 @@ impl Engine {
         target: &Target,
         domain: Option<&str>,
         meta: &ConnectionMeta,
+        network: Network,
     ) -> Result<Route<'a>, ProxyError> {
         match self.mode() {
             Mode::Direct => {
@@ -359,7 +360,7 @@ impl Engine {
                     src_port: meta.source.port(),
                     inbound: Some(meta.inbound.as_ref()),
                     inbound_port: meta.inbound_port,
-                    network: Network::Tcp,
+                    network,
                     process_name: None,
                     process_path: None,
                     uid: None,
@@ -916,7 +917,7 @@ impl TrafficHandler for Engine {
         let domain = self
             .resolve_domain(&mut target, mapped_domain, &stream)
             .await?;
-        let route = self.select(&target, domain.as_deref(), &meta)?;
+        let route = self.select(&target, domain.as_deref(), &meta, Network::Tcp)?;
         let info = ConnectionInfo {
             source: meta.source,
             inbound: meta.inbound.to_string(),
@@ -953,6 +954,95 @@ impl TrafficHandler for Engine {
         drop(tracked);
         tracing::debug!(%target, outbound = %route.outbound_name, uplink, downlink, "connection closed");
         Ok(())
+    }
+
+    async fn handle_udp(
+        &self,
+        flow: UdpFlow,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Vec<u8>>,
+    ) -> xudao_proxy::Result<()> {
+        let original_ip = flow.target.ip();
+        let (target, mapped_domain) = self.map_target(flow.target)?;
+        // UDP has no stream to sniff, so rule matching uses the fake-IP mapping,
+        // the real-IP-to-domain map, or an explicit domain target.
+        let domain = mapped_domain.or_else(|| {
+            target
+                .ip()
+                .and_then(|address| self.domain_map.lookup(&address))
+                .or_else(|| target.domain().map(str::to_string))
+        });
+
+        // The datapath reports the client separately; use it for source rules.
+        let meta = ConnectionMeta {
+            source: flow.client,
+            ..flow.meta
+        };
+        let route = self.select(&target, domain.as_deref(), &meta, Network::Udp)?;
+        let info = ConnectionInfo {
+            source: flow.client,
+            inbound: meta.inbound.to_string(),
+            inbound_port: meta.inbound_port,
+            destination: target.authority(),
+            host: domain
+                .clone()
+                .or_else(|| target.domain().map(str::to_string)),
+            destination_ip: original_ip,
+            destination_port: target.port,
+            outbound: route.outbound_name.to_string(),
+            rule: route.rule.clone(),
+        };
+        let tracked = self
+            .tracker
+            .track_with_network(info, ConnectionNetwork::Udp);
+        tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
+
+        let session = match route.outbound.connect_udp(&target, &self.dialer).await {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP outbound unavailable");
+                return Err(error);
+            }
+        };
+        let counters = tracked.as_ref().map(|connection| UdpCounters {
+            upload: connection.upload_counter(),
+            download: connection.download_counter(),
+        });
+        let result = match &tracked {
+            Some(connection) => {
+                tokio::select! {
+                    result = udp::run(
+                        session,
+                        packets,
+                        replies,
+                        xudao_proxy::UDP_IDLE_TIMEOUT,
+                        counters,
+                    ) => result,
+                    _ = connection.closed() => {
+                        tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed through the API");
+                        Ok(())
+                    }
+                }
+            }
+            None => {
+                udp::run(
+                    session,
+                    packets,
+                    replies,
+                    xudao_proxy::UDP_IDLE_TIMEOUT,
+                    counters,
+                )
+                .await
+            }
+        };
+        drop(tracked);
+        match &result {
+            Ok(()) => tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed"),
+            Err(error) => {
+                tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP flow closed with error")
+            }
+        }
+        result
     }
 }
 
@@ -1401,7 +1491,7 @@ mod tests {
         };
         assert_eq!(
             engine
-                .select(&target, None, &source_match)
+                .select(&target, None, &source_match, Network::Tcp)
                 .expect("route")
                 .outbound_name,
             "REJECT"
@@ -1414,7 +1504,7 @@ mod tests {
         };
         assert_eq!(
             engine
-                .select(&target, None, &inbound_match)
+                .select(&target, None, &inbound_match, Network::Tcp)
                 .expect("route")
                 .outbound_name,
             "REJECT"

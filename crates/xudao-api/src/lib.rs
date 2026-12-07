@@ -340,7 +340,7 @@ fn connection_json(record: &ConnectionRecord) -> Value {
     json!({
         "id": record.id.to_string(),
         "metadata": {
-            "network": "tcp",
+            "network": record.network.as_str(),
             "sourceIP": record.source.ip().to_string(),
             "sourcePort": record.source.port().to_string(),
             "destinationIP": destination_ip,

@@ -14,6 +14,7 @@ mod target;
 mod tls;
 mod transport;
 mod trojan;
+pub mod udp;
 mod vless;
 mod vmess;
 mod ws;
@@ -25,6 +26,9 @@ pub use error::{ProxyError, Result};
 pub use inbound::{ConnectionMeta, Protocols, TrafficHandler, serve};
 pub use outbound::{Hysteria2Outbound, Outbound};
 pub use target::{Target, TargetHost};
+pub use udp::{
+    MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT, UdpCounters, UdpFlow, UdpSession,
+};
 pub use ws::WsOptions;
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}

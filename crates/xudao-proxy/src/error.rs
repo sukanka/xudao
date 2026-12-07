@@ -12,6 +12,8 @@ pub enum ProxyError {
     Rejected,
     #[error("failed to connect: {0}")]
     Connect(String),
+    #[error("timed out: {0}")]
+    Timeout(String),
 }
 
 pub type Result<T> = std::result::Result<T, ProxyError>;

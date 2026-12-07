@@ -4,11 +4,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 
 use crate::error::{ProxyError, Result};
 use crate::http;
 use crate::target::{Target, TargetHost};
+use crate::udp::UdpFlow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Protocols {
@@ -35,6 +37,22 @@ pub trait TrafficHandler: Send + Sync {
         stream: TcpStream,
         meta: ConnectionMeta,
     ) -> Result<()>;
+
+    /// Handle one UDP flow.
+    ///
+    /// Implementations that only support TCP keep this default, which reports a
+    /// clear unsupported error instead of silently dropping or misrouting
+    /// datagrams.
+    async fn handle_udp(
+        &self,
+        _flow: UdpFlow,
+        _packets: mpsc::Receiver<Vec<u8>>,
+        _replies: mpsc::Sender<Vec<u8>>,
+    ) -> Result<()> {
+        Err(ProxyError::Unsupported(
+            "UDP is not supported by this traffic handler".to_string(),
+        ))
+    }
 }
 
 pub async fn serve(
