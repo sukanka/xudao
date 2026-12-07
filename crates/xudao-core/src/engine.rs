@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
@@ -1001,8 +1002,11 @@ fn build_resolver(
             geosites.as_ref(),
             "dns.fake-ip-filter",
         )?,
-        use_hosts: dns.use_hosts,
+        // mihomo's `hosts:` map is not modeled; `use-hosts` has nothing to
+        // load, so it is a no-op rather than a warning.
+        use_hosts: false,
         use_system_hosts: dns.use_system_hosts,
+        system_hosts_file: dns.use_system_hosts.then(|| PathBuf::from("/etc/hosts")),
         listen: dns.enable.then(|| {
             dns.listen
                 .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 1053)))

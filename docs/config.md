@@ -408,8 +408,8 @@ DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
 options, including geosite expansion for policies and fake-IP filters, without
 binding listeners. `system` is accepted as a DNS server value. `dns.hosts`
-maps are not modeled, so `use-hosts` has no hosts file to read and currently
-only warns.
+maps are not modeled, so `use-hosts` is a no-op (and does not warn).
+`use-system-hosts` reads `/etc/hosts` when enabled.
 
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
@@ -499,8 +499,9 @@ Resolution behavior:
   qtype, qclass, and upstream-list identity. Entries expire with the smallest
   answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
   answers are not cached.
-- `use-system-hosts` reads `/etc/hosts`. `use-hosts` expects a hosts file; the
-  current configuration model has no `hosts` map, so it has nothing to load.
+- `use-system-hosts` reads `/etc/hosts`. `use-hosts` controls mihomo's
+  `hosts:` map, which the current configuration model does not implement, so it
+  is a no-op.
 - `system` resolves `/etc/resolv.conf` at construction and ignores loopback and
   the listener's own address to avoid loops. An empty result is reported only
   when `system` is actually selected.
