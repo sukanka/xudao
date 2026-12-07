@@ -16,7 +16,7 @@ use crate::model::{
     FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound,
     InboundProtocols, LogLevel, Mode, Outbound, PortRange, ProfileConfig, ProxyGroup,
     ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound, SnifferConfig, SnifferProtocol,
-    Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound,
+    Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 
@@ -248,6 +248,17 @@ impl StringOrList {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MihomoWsOpts {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, StringOrList>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
 // Many mihomo proxy options are accepted for compatibility even when the
 // corresponding runtime feature is not implemented yet.
 #[allow(dead_code)]
@@ -286,11 +297,11 @@ struct MihomoProxy {
     #[serde(default)]
     network: Option<String>,
     #[serde(default)]
-    ws_opts: Option<serde_yaml_ng::Value>,
+    ws_opts: Option<MihomoWsOpts>,
     #[serde(default)]
-    ws_path: Option<serde_yaml_ng::Value>,
+    ws_path: Option<String>,
     #[serde(default)]
-    ws_headers: Option<serde_yaml_ng::Value>,
+    ws_headers: Option<BTreeMap<String, StringOrList>>,
     #[serde(default)]
     reality_opts: Option<serde_yaml_ng::Value>,
     #[serde(default)]
@@ -912,6 +923,16 @@ fn convert_proxy(
     let skip_cert_verify = proxy.skip_cert_verify.unwrap_or(false);
     let uses_websocket =
         proxy.ws_opts.is_some() || proxy.ws_path.is_some() || proxy.ws_headers.is_some();
+    let network = proxy
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let unsupported_transport = network
+        .filter(|value| !value.eq_ignore_ascii_case("tcp") && !value.eq_ignore_ascii_case("ws"))
+        .map(str::to_string);
+    let ws_requested =
+        network.is_some_and(|value| value.eq_ignore_ascii_case("ws")) || uses_websocket;
     if proxy.client_fingerprint.is_some() {
         stats.ignore("client-fingerprint");
     }
@@ -1017,13 +1038,11 @@ fn convert_proxy(
                 stats.skip("`trojan` with Reality");
                 return Ok(None);
             }
-            if uses_websocket {
-                stats.skip("`trojan` with WebSocket");
+            if let Some(transport) = unsupported_transport.as_deref() {
+                stats.skip(format!("`trojan` with `{transport}` transport"));
                 return Ok(None);
             }
-            if !ensure_tcp(proxy.network.as_deref(), stats, "trojan") {
-                return Ok(None);
-            }
+            let websocket = take_ws_options(&mut proxy, ws_requested, stats)?;
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("trojan proxy `{name}` is missing server"))
             })?;
@@ -1044,6 +1063,7 @@ fn convert_proxy(
                 password,
                 sni,
                 skip_cert_verify,
+                ws: websocket,
             })))
         }
         "vless" => {
@@ -1051,15 +1071,9 @@ fn convert_proxy(
                 stats.skip("`vless` with Reality");
                 return Ok(None);
             }
-            if uses_websocket {
-                stats.skip("`vless` with WebSocket");
+            if let Some(transport) = unsupported_transport.as_deref() {
+                stats.skip(format!("`vless` with `{transport}` transport"));
                 return Ok(None);
-            }
-            if let Some(network) = proxy.network.as_deref() {
-                if !network.eq_ignore_ascii_case("tcp") {
-                    stats.skip(format!("`vless` with `{network}` transport"));
-                    return Ok(None);
-                }
             }
             if proxy
                 .flow
@@ -1069,6 +1083,7 @@ fn convert_proxy(
                 stats.skip("`vless` with xtls flow");
                 return Ok(None);
             }
+            let websocket = take_ws_options(&mut proxy, ws_requested, stats)?;
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("vless proxy `{name}` is missing server"))
             })?;
@@ -1090,6 +1105,62 @@ fn convert_proxy(
                 tls: proxy.tls.unwrap_or(false),
                 sni,
                 skip_cert_verify,
+                ws: websocket,
+            })))
+        }
+        "vmess" => {
+            if proxy.reality_opts.is_some() {
+                stats.skip("`vmess` with Reality");
+                return Ok(None);
+            }
+            if let Some(transport) = unsupported_transport.as_deref() {
+                stats.skip(format!("`vmess` with `{transport}` transport"));
+                return Ok(None);
+            }
+            let alter_id = proxy.alter_id.unwrap_or(0);
+            if alter_id != 0 {
+                stats.skip("`vmess` with nonzero alterId");
+                return Ok(None);
+            }
+            if proxy.global_padding.is_some() {
+                stats.ignore("global-padding");
+            }
+            if proxy.authenticated_length.is_some() {
+                stats.ignore("authenticated-length");
+            }
+            if proxy.packet_encoding.is_some() {
+                stats.ignore("packet-encoding");
+            }
+            let cipher = proxy.cipher.take().unwrap_or_else(|| "auto".to_string());
+            if !is_supported_vmess_cipher(&cipher) {
+                stats.skip(format!("`vmess` with cipher `{cipher}`"));
+                return Ok(None);
+            }
+            let websocket = take_ws_options(&mut proxy, ws_requested, stats)?;
+            let server = proxy.server.ok_or_else(|| {
+                ConfigError::Invalid(format!("vmess proxy `{name}` is missing server"))
+            })?;
+            let port = proxy.port.ok_or_else(|| {
+                ConfigError::Invalid(format!("vmess proxy `{name}` is missing port"))
+            })?;
+            validate_remote(&name, &server, port, "vmess")?;
+            if skip_cert_verify {
+                stats.skip_cert_verify += 1;
+            }
+            let uuid = proxy.uuid.ok_or_else(|| {
+                ConfigError::Invalid(format!("vmess proxy `{name}` is missing uuid"))
+            })?;
+            require_nonempty(&name, &uuid, "uuid")?;
+            Ok(Some(Outbound::Vmess(VmessOutbound {
+                server,
+                port,
+                uuid,
+                alter_id,
+                cipher,
+                tls: proxy.tls.unwrap_or(false),
+                sni,
+                skip_cert_verify,
+                ws: websocket,
             })))
         }
         "hysteria2" => {
@@ -1137,6 +1208,87 @@ fn convert_proxy(
             Ok(None)
         }
     }
+}
+
+fn take_ws_options(
+    proxy: &mut MihomoProxy,
+    enabled: bool,
+    stats: &mut ProxyStats,
+) -> Result<Option<WsOptions>, ConfigError> {
+    if !enabled {
+        return Ok(None);
+    }
+
+    let mut path = None;
+    let mut headers = BTreeMap::new();
+    if let Some(ws) = proxy.ws_opts.take() {
+        for key in ws.extra.keys() {
+            stats.ignore(format!("ws-opts.{key}"));
+        }
+        path = ws.path;
+        merge_ws_headers(&mut headers, ws.headers);
+    }
+    if path.is_none() {
+        path = proxy.ws_path.take();
+    }
+    if let Some(legacy) = proxy.ws_headers.take() {
+        merge_ws_headers(&mut headers, legacy);
+    }
+
+    let mut host = None;
+    let mut custom = BTreeMap::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("host") {
+            match &host {
+                Some(existing) if existing != &value => {
+                    return Err(ConfigError::Invalid(format!(
+                        "proxy `{}` sets conflicting WebSocket Host headers",
+                        proxy.name
+                    )));
+                }
+                Some(_) => {}
+                None => host = Some(value),
+            }
+        } else {
+            custom.insert(name, value);
+        }
+    }
+
+    let path = match path.unwrap_or_default() {
+        value if value.is_empty() => "/".to_string(),
+        value if value.starts_with('/') => value,
+        value => format!("/{value}"),
+    };
+    let options = WsOptions {
+        path,
+        host,
+        headers: custom,
+    };
+    options.validate().map_err(|error| {
+        ConfigError::Invalid(format!(
+            "proxy `{}` WebSocket options are invalid: {error}",
+            proxy.name
+        ))
+    })?;
+    Ok(Some(options))
+}
+
+fn merge_ws_headers(
+    target: &mut BTreeMap<String, String>,
+    headers: BTreeMap<String, StringOrList>,
+) {
+    for (name, values) in headers {
+        target
+            .entry(name)
+            .or_insert_with(|| values.into_vec().join(", "));
+    }
+}
+
+fn is_supported_vmess_cipher(cipher: &str) -> bool {
+    matches!(
+        cipher.trim().to_ascii_lowercase().as_str(),
+        "auto" | "aes-128-gcm" | "chacha20-poly1305" | "chacha20-ietf-poly1305"
+    )
 }
 
 fn ensure_tcp(network: Option<&str>, stats: &mut ProxyStats, kind: &str) -> bool {
@@ -1785,7 +1937,7 @@ rules: ['MATCH,all']
         let result = parse_with_base(config, directory.path());
         assert_eq!(
             result.config.proxy_providers["p"].nodes,
-            ["[p]HK 01", "[p]JP 01"]
+            ["[p]HK 01", "[p]JP 01", "[p]VM 01"]
         );
         assert_eq!(result.config.groups["only-hk"].members, ["[p]HK 01"]);
         assert_eq!(result.config.groups["none"].members, ["REJECT"]);
@@ -1801,11 +1953,15 @@ rules: ['MATCH,all']
                 .any(|warning| warning.contains("default-selected"))
         );
         assert!(
-            result
+            !result
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("vmess"))
+                .any(|warning| warning.contains("unsupported kind: `vmess`"))
         );
+        assert!(matches!(
+            result.config.resolve_outbound("[p]VM 01"),
+            Some(Outbound::Vmess(_))
+        ));
     }
 
     #[test]
@@ -1908,6 +2064,58 @@ rules: ['MATCH,tr']
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("skip-cert-verify"))
+        );
+    }
+
+    #[test]
+    fn maps_vmess_aead_websocket_and_rejects_alter_id() {
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - name: vm
+    type: vmess
+    server: 192.0.2.20
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000010
+    alterId: 0
+    cipher: chacha20-poly1305
+    tls: true
+    servername: example.invalid
+    skip-cert-verify: true
+    network: ws
+    ws-opts:
+      path: /vmess
+      headers:
+        Host: cdn.example.invalid
+        X-Test: fixture
+  - name: legacy
+    type: vmess
+    server: 192.0.2.21
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000011
+    alterId: 32
+rules: ['MATCH,vm']
+"#;
+        let result = parse(config).expect("config should parse");
+        match result.config.resolve_outbound("vm") {
+            Some(Outbound::Vmess(settings)) => {
+                assert_eq!(settings.cipher, "chacha20-poly1305");
+                assert!(settings.tls);
+                assert_eq!(settings.sni.as_deref(), Some("example.invalid"));
+                assert!(settings.skip_cert_verify);
+                let ws = settings.ws.as_ref().expect("ws options");
+                assert_eq!(ws.path, "/vmess");
+                assert_eq!(ws.host.as_deref(), Some("cdn.example.invalid"));
+                assert_eq!(ws.headers["X-Test"], "fixture");
+            }
+            other => panic!("expected VMess, got {other:?}"),
+        }
+        assert!(result.config.resolve_outbound("legacy").is_none());
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("nonzero alterId"))
         );
     }
 }

@@ -125,6 +125,7 @@ pub enum Outbound {
     Shadowsocks(ShadowsocksOutbound),
     Trojan(TrojanOutbound),
     Vless(VlessOutbound),
+    Vmess(VmessOutbound),
     Hysteria2(Hysteria2Outbound),
 }
 
@@ -152,6 +153,105 @@ pub struct ShadowsocksOutbound {
     pub password: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WsOptions {
+    pub path: String,
+    pub host: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+impl WsOptions {
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            host: None,
+            headers: BTreeMap::new(),
+        }
+    }
+
+    /// Validate user-provided WebSocket options before they reach a request.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.path.len() > 4096 {
+            return Err("WebSocket path is longer than 4096 bytes".to_string());
+        }
+        if self.path.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+            return Err("WebSocket path contains whitespace or control characters".to_string());
+        }
+        if let Some(host) = &self.host {
+            validate_header("Host", host)?;
+        }
+        if self.headers.len() > 32 {
+            return Err("WebSocket has more than 32 headers".to_string());
+        }
+        for (name, value) in &self.headers {
+            validate_header(name, value)?;
+            if is_reserved_header(name) {
+                return Err(format!(
+                    "WebSocket header `{name}` is managed by the transport"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_header(name: &str, value: &str) -> std::result::Result<(), String> {
+    if name.is_empty() || name.len() > 128 {
+        return Err("WebSocket header name is empty or too long".to_string());
+    }
+    if !name.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }) {
+        return Err(format!("WebSocket header name `{name}` is invalid"));
+    }
+    if value.len() > 8192 {
+        return Err(format!(
+            "WebSocket header `{name}` is longer than 8192 bytes"
+        ));
+    }
+    if value
+        .bytes()
+        .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
+    {
+        return Err(format!(
+            "WebSocket header `{name}` contains a control character"
+        ));
+    }
+    Ok(())
+}
+
+fn is_reserved_header(name: &str) -> bool {
+    [
+        "host",
+        "upgrade",
+        "connection",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "sec-websocket-accept",
+        "sec-websocket-extensions",
+        "sec-websocket-protocol",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrojanOutbound {
     pub server: String,
@@ -159,6 +259,7 @@ pub struct TrojanOutbound {
     pub password: String,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
+    pub ws: Option<WsOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +270,20 @@ pub struct VlessOutbound {
     pub tls: bool,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
+    pub ws: Option<WsOptions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmessOutbound {
+    pub server: String,
+    pub port: u16,
+    pub uuid: String,
+    pub alter_id: u32,
+    pub cipher: String,
+    pub tls: bool,
+    pub sni: Option<String>,
+    pub skip_cert_verify: bool,
+    pub ws: Option<WsOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

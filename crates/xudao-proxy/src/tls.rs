@@ -7,10 +7,13 @@ use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio::time::{Duration, timeout};
 use tokio_rustls::TlsConnector;
 
 use crate::error::{ProxyError, Result};
 use crate::{AsyncStream, BoxedStream};
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[allow(deprecated)]
 pub(crate) async fn wrap_tls<S>(
@@ -48,13 +51,16 @@ where
         })?,
     };
 
-    let stream = TlsConnector::from(Arc::new(config))
-        .connect(server_name, stream)
-        .await
-        .map_err(|error| {
-            ProxyError::Connect(format!("TLS handshake with {name} failed: {error}"))
-        })?;
-    Ok(Box::new(stream))
+    let handshake = TlsConnector::from(Arc::new(config)).connect(server_name, stream);
+    match timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(stream)) => Ok(Box::new(stream)),
+        Ok(Err(error)) => Err(ProxyError::Connect(format!(
+            "TLS handshake with {name} failed: {error}"
+        ))),
+        Err(_) => Err(ProxyError::Connect(format!(
+            "TLS handshake with {name} timed out"
+        ))),
+    }
 }
 
 /// Certificate verifier used only when `skip-cert-verify` is enabled.

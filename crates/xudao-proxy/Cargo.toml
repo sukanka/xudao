@@ -6,13 +6,18 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+chacha20poly1305.workspace = true
 hex.workspace = true
 libc.workspace = true
+md-5.workspace = true
 rand.workspace = true
 rsteria2 = "0.1"
 rustls.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 shadowsocks-crypto.workspace = true
 socket2.workspace = true

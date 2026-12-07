@@ -19,16 +19,20 @@ license = "GPL-3.0-only"
 rust-version = "1.85"
 
 [workspace.dependencies]
+aes = "0.9"
+aes-gcm = "0.11"
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
+chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive"] }
 fancy-regex = "0.21"
 hex = "0.4"
 hickory-proto = "0.26"
 ipnet = "2"
 libc = "0.2"
+md-5 = "0.11"
 rand = "0.8"
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = [
@@ -39,6 +43,7 @@ rustls = { version = "0.23", default-features = false, features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
+sha1 = "0.11"
 sha2 = "0.10"
 shadowsocks-crypto = { version = "0.8", features = ["v1-aead", "v2"] }
 socket2 = { version = "0.6", features = ["all"] }

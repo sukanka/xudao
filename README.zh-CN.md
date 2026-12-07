@@ -20,8 +20,10 @@ Android 应用仍在开发中。
   运行时模式切换，以及按需延迟探测。
 - `GEOIP`/`GEOSITE` 规则，使用本地可用的 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
-  Trojan（TLS）、VLESS（TCP/TLS）、Hysteria2（QUIC）。Trojan、VLESS 和
-  Hysteria2 会遵循 `skip-cert-verify`，并给出警告。
+  Trojan（TLS TCP 与 WebSocket）、VLESS（TCP 与 WebSocket，可选 TLS）、
+  VMess AEAD（TCP 与 WebSocket，可选 TLS；支持 `auto`、`aes-128-gcm` 和
+  `chacha20-poly1305`）、Hysteria2（QUIC）。Trojan、VLESS、VMess 和 Hysteria2
+  会遵循 `skip-cert-verify`，并给出警告。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、
   `SRC-IP-CIDR`、`SRC-IP-CIDR6`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、
   `NETWORK`、`PROCESS-NAME`、`PROCESS-PATH`、`UID`、`MATCH`，以及逻辑
@@ -40,8 +42,8 @@ Android 应用仍在开发中。
   并校验，但 `run` 会拒绝启动。
 - fake-IP 服务、DNS 嗅探、DoH/DoT/QUIC 上游和 DNS 策略求值。
 - 提供者刷新循环与健康检查；当前只加载一次缓存数据。
-- 数据面的进程/UID 元数据（规则本身已可解析）、VMess、VLESS WebSocket/Reality、
-  Hysteria2 端口跳跃和多路复用传输。
+- 数据面的进程/UID 元数据（规则本身已可解析）、VLESS Reality/xtls `flow`、
+  旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
 - Android `VpnService` 集成。
 - 零停机热重载。
 - 完整的 Clash 面板兼容。
@@ -100,7 +102,7 @@ DoH/DoT 和 fake-IP 尚未实现。
 透明模式默认丢弃 QUIC（UDP/443），避免浏览器绕过 TCP 代理；设置
 `block_quic = false` 可让 QUIC 直连。Hysteria2 使用 UDP，如果服务端端口是 443，
 透明入站必须设置 `block_quic = false`；配置校验会强制这一点。`skip-cert-verify`
-会为 Trojan、VLESS 和 Hysteria2 显式生效并给出警告，绝不会隐式开启。
+会为 Trojan、VLESS、VMess 和 Hysteria2 显式生效并给出警告，绝不会隐式开启。
 
 ## 配置
 
@@ -111,6 +113,20 @@ DoH/DoT 和 fake-IP 尚未实现。
 启用健康检查的代理组可设置 `url`、`interval`（秒，或 `"5m"` 这类时长字符串）
 和 `tolerance`（毫秒，仅 url-test）字段。默认值分别是 mihomo 健康检查 URL、
 300 秒和 50 毫秒。
+
+## 协议互通测试
+
+VMess/VLESS/Trojan 的 TCP、TLS 和 WebSocket 路径提供环境变量控制的线级互通测试，
+对端为参考 mihomo 监听器：
+
+```sh
+./tests/interop/run-mihomo.sh
+```
+
+脚本使用临时 `-d` 目录和回环端口 21001-21007 启动 `/usr/bin/mihomo`，然后以
+`XUDAO_MIHOMO_REFERENCE=1` 运行 Rust 集成测试。该测试不进入普通 CI，脚本在
+任何退出路径都会清理参考进程和临时文件。可通过 `MIHOMO_BIN=/path/to/mihomo`
+指定其他二进制。
 
 ## GEO 数据
 

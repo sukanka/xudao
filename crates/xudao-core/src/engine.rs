@@ -11,13 +11,13 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use xudao_config::{
     Config, DIRECT, GroupKind, InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup,
-    REJECT,
+    REJECT, WsOptions as ConfigWsOptions,
 };
 use xudao_dns::{DnsService, DomainMap, Options as DnsOptions, parse_upstreams};
 use xudao_proxy::probe;
 use xudao_proxy::{
     ConnectionMeta, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError, Target,
-    TrafficHandler,
+    TrafficHandler, WsOptions as ProxyWsOptions,
 };
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
@@ -825,6 +825,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             password: settings.password.clone(),
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
+            ws: convert_ws(settings.ws.as_ref()),
         },
         ConfigOutbound::Vless(settings) => ProxyOutbound::Vless {
             server: settings.server.clone(),
@@ -833,6 +834,17 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             tls: settings.tls,
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
+            ws: convert_ws(settings.ws.as_ref()),
+        },
+        ConfigOutbound::Vmess(settings) => ProxyOutbound::Vmess {
+            server: settings.server.clone(),
+            port: settings.port,
+            uuid: settings.uuid.clone(),
+            cipher: settings.cipher.clone(),
+            tls: settings.tls,
+            sni: settings.sni.clone(),
+            skip_cert_verify: settings.skip_cert_verify,
+            ws: convert_ws(settings.ws.as_ref()),
         },
         ConfigOutbound::Hysteria2(settings) => ProxyOutbound::Hysteria2(Hysteria2Outbound::new(
             &settings.server,
@@ -843,6 +855,14 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             settings.obfs_password.as_deref(),
         )),
     }
+}
+
+fn convert_ws(options: Option<&ConfigWsOptions>) -> Option<ProxyWsOptions> {
+    options.map(|options| ProxyWsOptions {
+        path: options.path.clone(),
+        host: options.host.clone(),
+        headers: options.headers.clone(),
+    })
 }
 
 fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {

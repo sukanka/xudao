@@ -12,7 +12,7 @@ use crate::error::ConfigError;
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
     Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, TrojanOutbound, VlessOutbound,
+    Socks5Outbound, TrojanOutbound, VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 
@@ -72,6 +72,16 @@ struct NativeInbound {
 }
 
 #[derive(Debug, Deserialize)]
+struct NativeWsOptions {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum NativeOutbound {
     Direct,
@@ -104,6 +114,10 @@ enum NativeOutbound {
         password: String,
         #[serde(default)]
         sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        ws: Option<NativeWsOptions>,
     },
     Vless {
         server: String,
@@ -113,6 +127,27 @@ enum NativeOutbound {
         tls: bool,
         #[serde(default)]
         sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        ws: Option<NativeWsOptions>,
+    },
+    Vmess {
+        server: String,
+        port: u16,
+        uuid: String,
+        #[serde(default, alias = "alterId")]
+        alter_id: Option<u32>,
+        #[serde(default)]
+        cipher: Option<String>,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        ws: Option<NativeWsOptions>,
     },
     #[serde(rename = "hysteria2")]
     Hysteria2 {
@@ -605,6 +640,8 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
             port,
             password,
             sni,
+            skip_cert_verify,
+            ws,
         } => {
             validate_remote(&server, port, "trojan")?;
             validate_nonempty(&password, "trojan password")?;
@@ -613,7 +650,8 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 port,
                 password,
                 sni,
-                skip_cert_verify: false,
+                skip_cert_verify,
+                ws: convert_ws_options(ws)?,
             }))
         }
         NativeOutbound::Vless {
@@ -622,6 +660,8 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
             uuid,
             tls,
             sni,
+            skip_cert_verify,
+            ws,
         } => {
             validate_remote(&server, port, "vless")?;
             validate_nonempty(&uuid, "vless uuid")?;
@@ -631,7 +671,48 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 uuid,
                 tls,
                 sni,
-                skip_cert_verify: false,
+                skip_cert_verify,
+                ws: convert_ws_options(ws)?,
+            }))
+        }
+        NativeOutbound::Vmess {
+            server,
+            port,
+            uuid,
+            alter_id,
+            cipher,
+            tls,
+            sni,
+            skip_cert_verify,
+            ws,
+        } => {
+            validate_remote(&server, port, "vmess")?;
+            validate_nonempty(&uuid, "vmess uuid")?;
+            let alter_id = alter_id.unwrap_or(0);
+            if alter_id != 0 {
+                return Err(ConfigError::Unsupported(
+                    "vmess alter_id must be 0; legacy VMess is not supported".to_string(),
+                ));
+            }
+            let cipher = cipher.unwrap_or_else(|| "auto".to_string());
+            if !matches!(
+                cipher.trim().to_ascii_lowercase().as_str(),
+                "auto" | "aes-128-gcm" | "chacha20-poly1305" | "chacha20-ietf-poly1305"
+            ) {
+                return Err(ConfigError::Unsupported(format!(
+                    "vmess cipher `{cipher}` is not supported; use auto, aes-128-gcm, or chacha20-poly1305"
+                )));
+            }
+            Ok(Outbound::Vmess(VmessOutbound {
+                server,
+                port,
+                uuid,
+                alter_id,
+                cipher,
+                tls,
+                sni,
+                skip_cert_verify,
+                ws: convert_ws_options(ws)?,
             }))
         }
         NativeOutbound::Hysteria2 {
@@ -654,6 +735,37 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
             }))
         }
     }
+}
+
+fn convert_ws_options(ws: Option<NativeWsOptions>) -> Result<Option<WsOptions>, ConfigError> {
+    let Some(ws) = ws else {
+        return Ok(None);
+    };
+    let path = match ws.path.unwrap_or_default() {
+        value if value.is_empty() => "/".to_string(),
+        value if value.starts_with('/') => value,
+        value => format!("/{value}"),
+    };
+    let mut host = ws.host;
+    let mut headers = BTreeMap::new();
+    for (name, value) in ws.headers {
+        if name.eq_ignore_ascii_case("host") {
+            if host.is_none() {
+                host = Some(value);
+            }
+        } else {
+            headers.insert(name, value);
+        }
+    }
+    let options = WsOptions {
+        path,
+        host,
+        headers,
+    };
+    options
+        .validate()
+        .map_err(|error| ConfigError::Invalid(format!("WebSocket options are invalid: {error}")))?;
+    Ok(Some(options))
 }
 
 fn validate_remote(server: &str, port: u16, kind: &str) -> Result<(), ConfigError> {
@@ -1030,6 +1142,16 @@ port = 443
 uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
 tls = true
 sni = "example.com"
+[outbounds.vmess]
+type = "vmess"
+server = "127.0.0.1"
+port = 443
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+cipher = "chacha20-poly1305"
+tls = true
+sni = "example.com"
+skip_cert_verify = true
+ws = { path = "/vm", host = "example.com", headers = { "X-Test" = "fixture" } }
 [[rules]]
 type = "match"
 target = "ss"
@@ -1047,6 +1169,18 @@ target = "ss"
             result.config.resolve_outbound("vless"),
             Some(Outbound::Vless(_))
         ));
+        match result.config.resolve_outbound("vmess") {
+            Some(Outbound::Vmess(settings)) => {
+                assert_eq!(settings.cipher, "chacha20-poly1305");
+                assert!(settings.tls);
+                assert!(settings.skip_cert_verify);
+                let ws = settings.ws.as_ref().expect("ws options");
+                assert_eq!(ws.path, "/vm");
+                assert_eq!(ws.host.as_deref(), Some("example.com"));
+                assert_eq!(ws.headers["X-Test"], "fixture");
+            }
+            other => panic!("expected VMess, got {other:?}"),
+        }
     }
 
     #[test]

@@ -2652,13 +2652,18 @@ dependencies = [
 name = "xudao-proxy"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
  "async-trait",
  "base64",
+ "chacha20poly1305",
  "hex",
  "libc",
+ "md-5",
  "rand 0.8.8",
  "rsteria2",
  "rustls",
+ "sha1",
  "sha2",
  "shadowsocks-crypto",
  "socket2",

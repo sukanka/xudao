@@ -26,10 +26,16 @@ pub(crate) fn encode_socks_addr(target: &Target, out: &mut Vec<u8>) -> Result<()
     Ok(())
 }
 
-pub(crate) fn encode_vless_addr(target: &Target, out: &mut Vec<u8>) -> Result<()> {
+/// Encode a port-then-address destination, as used by VMess and VLESS.
+pub(crate) fn encode_port_then_addr(target: &Target, out: &mut Vec<u8>) -> Result<()> {
+    out.extend_from_slice(&target.port.to_be_bytes());
     match &target.host {
         TargetHost::Ip(std::net::IpAddr::V4(ip)) => {
             out.push(0x01);
+            out.extend_from_slice(&ip.octets());
+        }
+        TargetHost::Ip(std::net::IpAddr::V6(ip)) => {
+            out.push(0x03);
             out.extend_from_slice(&ip.octets());
         }
         TargetHost::Domain(domain) => {
@@ -42,11 +48,6 @@ pub(crate) fn encode_vless_addr(target: &Target, out: &mut Vec<u8>) -> Result<()
             out.push(domain.len() as u8);
             out.extend_from_slice(domain.as_bytes());
         }
-        TargetHost::Ip(std::net::IpAddr::V6(ip)) => {
-            out.push(0x03);
-            out.extend_from_slice(&ip.octets());
-        }
     }
-    out.extend_from_slice(&target.port.to_be_bytes());
     Ok(())
 }

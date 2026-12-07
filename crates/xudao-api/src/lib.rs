@@ -593,6 +593,7 @@ fn outbound_type(outbound: &Outbound) -> &'static str {
         Outbound::Shadowsocks(_) => "Shadowsocks",
         Outbound::Trojan(_) => "Trojan",
         Outbound::Vless(_) => "Vless",
+        Outbound::Vmess(_) => "Vmess",
         Outbound::Hysteria2(_) => "Hysteria2",
     }
 }

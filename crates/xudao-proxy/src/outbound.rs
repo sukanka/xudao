@@ -11,7 +11,8 @@ use tokio::time::{Duration, timeout};
 use crate::error::{ProxyError, Result};
 use crate::http;
 use crate::target::{Target, TargetHost};
-use crate::{BoxedStream, shadowsocks, trojan, vless};
+use crate::ws::WsOptions as WebSocketOptions;
+use crate::{BoxedStream, shadowsocks, trojan, vless, vmess};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -43,6 +44,7 @@ pub enum Outbound {
         password: String,
         sni: Option<String>,
         skip_cert_verify: bool,
+        ws: Option<WebSocketOptions>,
     },
     Vless {
         server: String,
@@ -51,6 +53,17 @@ pub enum Outbound {
         tls: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
+        ws: Option<WebSocketOptions>,
+    },
+    Vmess {
+        server: String,
+        port: u16,
+        uuid: String,
+        cipher: String,
+        tls: bool,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        ws: Option<WebSocketOptions>,
     },
     Hysteria2(Hysteria2Outbound),
 }
@@ -137,6 +150,7 @@ impl Outbound {
                 password,
                 sni,
                 skip_cert_verify,
+                ws,
             } => {
                 trojan::connect(
                     server,
@@ -144,6 +158,7 @@ impl Outbound {
                     password,
                     sni.as_deref(),
                     *skip_cert_verify,
+                    ws.as_ref(),
                     target,
                     mark,
                 )
@@ -156,6 +171,7 @@ impl Outbound {
                 tls,
                 sni,
                 skip_cert_verify,
+                ws,
             } => {
                 vless::connect(
                     server,
@@ -164,6 +180,31 @@ impl Outbound {
                     *tls,
                     sni.as_deref(),
                     *skip_cert_verify,
+                    ws.as_ref(),
+                    target,
+                    mark,
+                )
+                .await
+            }
+            Self::Vmess {
+                server,
+                port,
+                uuid,
+                cipher,
+                tls,
+                sni,
+                skip_cert_verify,
+                ws,
+            } => {
+                vmess::connect(
+                    server,
+                    *port,
+                    uuid,
+                    cipher,
+                    *tls,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    ws.as_ref(),
                     target,
                     mark,
                 )

@@ -104,6 +104,35 @@ port = 8388
 method = "2022-blake3-aes-128-gcm"
 password = "${SS_PASSWORD}"
 
+[outbounds.vmess]
+type = "vmess"
+server = "example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000001"
+alter_id = 0                 # only AEAD (alter_id = 0) is supported
+cipher = "auto"             # auto | aes-128-gcm | chacha20-poly1305
+tls = true
+sni = "example.com"
+skip_cert_verify = false
+ws = { path = "/vmess", host = "example.com" }
+
+[outbounds.trojan]
+type = "trojan"
+server = "example.com"
+port = 443
+password = "${TROJAN_PASSWORD}"
+sni = "example.com"
+ws = { path = "/trojan" }
+
+[outbounds.vless]
+type = "vless"
+server = "example.com"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000002"
+tls = true
+sni = "example.com"
+ws = { path = "/vless", headers = { "X-Example" = "value" } }
+
 [proxy-groups.select]
 type = "select"
 proxies = ["proxy", "direct"]
@@ -137,6 +166,12 @@ effective behavior.
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
 QUIC should go direct. Hysteria2 uses UDP; when its server port is 443,
 `block_quic` must be false or config validation fails.
+
+For `vmess`, `vless`, and `trojan` outbounds, omit `ws` for plain TCP or set
+`ws = { path = "/path", host = "cdn.example.com", headers = { ... } }` to
+select WebSocket. `tls` enables TLS for VMess and VLESS; Trojan is always TLS.
+When `sni` is absent, the WebSocket `Host` value is used as the TLS server name,
+falling back to `server`. `skip_cert_verify` is explicit and warns at load time.
 
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
 `load-balance`. `url-test`, `fallback`, and `load-balance` groups run periodic
@@ -222,15 +257,21 @@ Compatibility rules:
 - Bound file size, nesting depth, alias count/expansion, and string length.
 
 Supported proxy types are `DIRECT`, `REJECT`, `socks5`, `http`,
-`ss`/`shadowsocks`, `trojan`, `vless` over TCP/TLS, and `hysteria2`. Unknown
-proxy types, VMess, VLESS over WebSocket, VLESS with Reality, VLESS with an
-xtls `flow`, authenticated transports, and plugin-based Shadowsocks are skipped
-with an aggregate warning; the warning names the node type and never includes
-credentials or node names. `skip-cert-verify` is honored for Trojan, VLESS, and
-Hysteria2 after an explicit warning; it stays off by default. Hysteria2
-`ports`/`mport` keep the base `port` and warn that port hopping is pending.
-`ws-opts`, legacy `ws-path`/`ws-headers`, `reality-opts`, `client-fingerprint`,
-and certificate `fingerprint` are accepted without failing.
+`ss`/`shadowsocks`, `trojan`, `vless`, `vmess`, and `hysteria2`. Trojan supports
+TLS/TCP and TLS/WebSocket. VLESS supports TCP and WebSocket, with optional TLS.
+VMess AEAD supports TCP and WebSocket, with optional TLS, and the `auto`,
+`aes-128-gcm`, and `chacha20-poly1305` ciphers. Unknown proxy types, VLESS with
+Reality, VLESS with a non-empty xtls `flow`, VMess with a nonzero `alterId`,
+non-AEAD VMess, authenticated transports, and plugin-based Shadowsocks are
+skipped with an aggregate warning; the warning names the node type and never
+includes credentials or node names. `skip-cert-verify` is honored for Trojan,
+VLESS, VMess, and Hysteria2 after an explicit warning; it stays off by default.
+Hysteria2 `ports`/`mport` keep the base `port` and warn that port hopping is
+pending. `ws-opts.path`, `ws-opts.headers`, legacy `ws-path`/`ws-headers`,
+`servername`/`sni`, `tls`, and `cipher` are parsed. The WebSocket `Host` header
+is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
+`servername`/`sni` is set. `reality-opts`, `client-fingerprint`, and certificate
+`fingerprint` are accepted without failing; Reality nodes are skipped.
 
 Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`,
 `IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`,
@@ -385,8 +426,9 @@ xudao check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 
 Known deviations from mihomo in this package:
 
-- VMess, VLESS over WebSocket/Reality, uTLS fingerprints, and plugin transports
-  are not implemented; affected nodes are skipped with warnings.
+- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
+  authenticated transports, and plugin transports are not implemented; affected
+  nodes are skipped with warnings.
 - TUN, fake-IP serving, packet sniffing, DoH/DoT/QUIC DNS, and provider refresh
   loops are modeled but not running yet.
 - Hysteria2 port hopping is not implemented; only the base port is used.

@@ -1,0 +1,159 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+use xudao_proxy::{Outbound, Target, TargetHost, WsOptions};
+
+const VMESS_UUID: &str = "11111111-1111-4111-8111-111111111111";
+const VLESS_UUID: &str = "22222222-2222-4222-8222-222222222222";
+const TROJAN_PASSWORD: &str = "fixture-trojan";
+const SNI: &str = "example.invalid";
+
+fn enabled() -> bool {
+    std::env::var("XUDAO_MIHOMO_REFERENCE").as_deref() == Ok("1")
+}
+
+fn ws(path: &str) -> Option<WsOptions> {
+    Some(WsOptions {
+        path: path.to_string(),
+        host: Some(SNI.to_string()),
+        headers: BTreeMap::new(),
+    })
+}
+
+fn vmess(port: u16, tls: bool, cipher: &str, ws: Option<WsOptions>) -> Outbound {
+    Outbound::Vmess {
+        server: "127.0.0.1".to_string(),
+        port,
+        uuid: VMESS_UUID.to_string(),
+        cipher: cipher.to_string(),
+        tls,
+        sni: tls.then(|| SNI.to_string()),
+        skip_cert_verify: true,
+        ws,
+    }
+}
+
+fn vless(port: u16, ws: Option<WsOptions>) -> Outbound {
+    Outbound::Vless {
+        server: "127.0.0.1".to_string(),
+        port,
+        uuid: VLESS_UUID.to_string(),
+        tls: true,
+        sni: Some(SNI.to_string()),
+        skip_cert_verify: true,
+        ws,
+    }
+}
+
+fn trojan(port: u16, ws: Option<WsOptions>) -> Outbound {
+    Outbound::Trojan {
+        server: "127.0.0.1".to_string(),
+        port,
+        password: TROJAN_PASSWORD.to_string(),
+        sni: Some(SNI.to_string()),
+        skip_cert_verify: true,
+        ws,
+    }
+}
+
+async fn start_echo() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let port = listener.local_addr().expect("echo address").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 32 * 1024];
+                loop {
+                    let read = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => read,
+                    };
+                    if stream.write_all(&buffer[..read]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn run_case(name: &str, outbound: Outbound, target: Target) -> Result<(), String> {
+    let payload: Vec<u8> = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
+    let result = timeout(Duration::from_secs(20), async {
+        let mut stream = outbound.connect(&target, None).await?;
+        stream.write_all(&payload).await?;
+        let mut received = vec![0u8; payload.len()];
+        stream.read_exact(&mut received).await?;
+        if received != payload {
+            return Err(xudao_proxy::ProxyError::Protocol(format!(
+                "{name}: echoed payload did not match"
+            )));
+        }
+        stream.shutdown().await?;
+        Ok::<(), xudao_proxy::ProxyError>(())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => {
+            eprintln!("interop {name}: PASS");
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            eprintln!("interop {name}: FAIL: {error}");
+            Err(format!("{name}: {error}"))
+        }
+        Err(_) => {
+            eprintln!("interop {name}: FAIL: timed out");
+            Err(format!("{name}: timed out"))
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mihomo_reference_interop() {
+    if !enabled() {
+        eprintln!("skipping mihomo interop; set XUDAO_MIHOMO_REFERENCE=1");
+        return;
+    }
+
+    let echo_port = start_echo().await;
+    let target = Target::new(
+        TargetHost::Ip("127.0.0.1".parse().expect("loopback")),
+        echo_port,
+    )
+    .expect("target");
+
+    let cases = [
+        ("vmess-tcp", vmess(21001, false, "auto", None)),
+        ("vmess-tls-tcp", vmess(21002, true, "auto", None)),
+        ("vmess-tls-ws", vmess(21003, true, "auto", ws("/vmess"))),
+        (
+            "vmess-tls-ws-chacha",
+            vmess(21003, true, "chacha20-poly1305", ws("/vmess")),
+        ),
+        ("vless-tls-tcp", vless(21004, None)),
+        ("vless-tls-ws", vless(21005, ws("/vless"))),
+        ("trojan-tls-tcp", trojan(21006, None)),
+        ("trojan-tls-ws", trojan(21007, ws("/trojan"))),
+    ];
+
+    let mut failures = Vec::new();
+    for (name, outbound) in cases {
+        if let Err(error) = run_case(name, outbound, target.clone()).await {
+            failures.push(error);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "mihomo interop failures: {}",
+        failures.join("; ")
+    );
+}

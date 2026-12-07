@@ -23,9 +23,11 @@ datapaths, protocol breadth, and the Android app are still under development.
   latency probes.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat` when
   available.
-- Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
-  (TLS), VLESS (TCP/TLS), and Hysteria2 (QUIC). `skip-cert-verify` is honored
-  for Trojan, VLESS, and Hysteria2 with a warning.
+- Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
+  Trojan (TLS TCP and WebSocket), VLESS (TCP and WebSocket, optional TLS), VMess
+  AEAD (TCP and WebSocket, optional TLS; `auto`, `aes-128-gcm`, and
+  `chacha20-poly1305`), and Hysteria2 (QUIC). `skip-cert-verify` is honored for
+  Trojan, VLESS, VMess, and Hysteria2 with a warning.
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `IP-CIDR6`,
   `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`,
   `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, and logical
@@ -47,8 +49,9 @@ datapaths, protocol breadth, and the Android app are still under development.
 - Fake-IP serving, DNS sniffing, DoH/DoT/QUIC upstreams, and DNS policy
   evaluation.
 - Provider refresh loops and provider health checks; cached data is loaded once.
-- Process/UID metadata from datapaths (rules can parse and match it), VMess,
-  VLESS WebSocket/Reality, Hysteria2 port hopping, and multiplexed transports.
+- Process/UID metadata from datapaths (rules can parse and match it), VLESS
+  Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and
+  multiplexed transports.
 - Android `VpnService` integration.
 - Zero-downtime reload.
 - Full Clash dashboard parity.
@@ -113,8 +116,8 @@ QUIC (UDP/443) is dropped by default in transparent mode to prevent browsers
 from bypassing the TCP proxy. Set `block_quic = false` to let QUIC go direct.
 Hysteria2 uses UDP, so if its server port is 443 the transparent inbound must
 set `block_quic = false`; config validation enforces this. `skip-cert-verify` is
-honored for Trojan, VLESS, and Hysteria2 with an explicit warning; it is never
-enabled implicitly.
+honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning; it is
+never enabled implicitly.
 
 ## Configuration
 
@@ -126,6 +129,21 @@ Health-checked groups accept optional `url`, `interval` (seconds or a duration
 string such as `"5m"`), and `tolerance` (milliseconds) fields for `url-test`,
 `fallback`, and `load-balance`. Defaults are the mihomo health-check URL, 300
 seconds, and 50 milliseconds.
+
+## Protocol interop tests
+
+The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths have an env-gated wire
+interop harness against reference mihomo listeners:
+
+```sh
+./tests/interop/run-mihomo.sh
+```
+
+The script starts `/usr/bin/mihomo` with a temporary `-d` directory and loopback
+ports 21001-21007, then runs the Rust integration test with
+`XUDAO_MIHOMO_REFERENCE=1`. It is intentionally excluded from normal CI and
+always removes its temporary reference process and files. Override the binary
+with `MIHOMO_BIN=/path/to/mihomo` if needed.
 
 ## Geo data
 

@@ -110,7 +110,10 @@ fn loads_full_desktop_fixture() {
         [
             "[primary]HK 01".to_string(),
             "[primary]JP 01".to_string(),
-            "[primary]HY ports".to_string()
+            "[primary]JP WS".to_string(),
+            "[primary]VM 01".to_string(),
+            "[primary]HY ports".to_string(),
+            "[primary]TR WS".to_string()
         ]
     );
     assert!(matches!(
@@ -121,7 +124,36 @@ fn loads_full_desktop_fixture() {
         config.resolve_outbound("[primary]JP 01"),
         Some(Outbound::Vless(_))
     ));
-    assert!(config.resolve_outbound("[primary]VM 01").is_none());
+    match config.resolve_outbound("[primary]JP WS") {
+        Some(Outbound::Vless(settings)) => {
+            let ws = settings.ws.as_ref().expect("VLESS WebSocket options");
+            assert_eq!(ws.path, "/ws");
+            assert_eq!(ws.host.as_deref(), Some("example.invalid"));
+            assert!(settings.tls);
+        }
+        other => panic!("expected VLESS WebSocket, got {other:?}"),
+    }
+    match config.resolve_outbound("[primary]VM 01") {
+        Some(Outbound::Vmess(settings)) => {
+            assert_eq!(settings.cipher, "auto");
+            assert_eq!(settings.alter_id, 0);
+            assert!(settings.tls);
+            assert_eq!(settings.sni.as_deref(), Some("example.invalid"));
+            assert!(settings.ws.is_none());
+        }
+        other => panic!("expected VMess, got {other:?}"),
+    }
+    match config.resolve_outbound("[primary]TR WS") {
+        Some(Outbound::Trojan(settings)) => {
+            let ws = settings.ws.as_ref().expect("Trojan WebSocket options");
+            assert_eq!(ws.path, "/trojan");
+            assert_eq!(ws.host.as_deref(), Some("example.invalid"));
+            assert!(settings.skip_cert_verify);
+        }
+        other => panic!("expected Trojan WebSocket, got {other:?}"),
+    }
+    assert!(config.resolve_outbound("[primary]JP Reality").is_none());
+    assert!(config.resolve_outbound("[primary]JP Vision").is_none());
     let hk = match config.resolve_outbound("[primary]HK 01") {
         Some(Outbound::Hysteria2(settings)) => settings,
         other => panic!("expected Hysteria2, got {other:?}"),
@@ -146,6 +178,7 @@ fn loads_full_desktop_fixture() {
         stable.members,
         [
             "[primary]JP 01".to_string(),
+            "[primary]VM 01".to_string(),
             "[primary]HY ports".to_string()
         ]
     );
@@ -205,10 +238,22 @@ fn loads_full_desktop_fixture() {
             .any(|warning| warning.contains("TUN is enabled"))
     );
     assert!(
+        !loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unsupported kind: `vmess`"))
+    );
+    assert!(
         loaded
             .warnings
             .iter()
-            .any(|warning| warning.contains("vmess"))
+            .any(|warning| warning.contains("`vless` with Reality"))
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("`vless` with xtls flow"))
     );
     assert!(
         loaded
