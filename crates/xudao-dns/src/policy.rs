@@ -1,0 +1,539 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::upstream::NameserverSet;
+
+fn normalize(domain: &str) -> String {
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn normalize_pattern(domain: &str) -> String {
+    domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// A set of domain patterns used for boolean matching (for example
+/// `fake-ip-filter`). Matching walks the query name's labels and performs
+/// hash lookups, so it does not scale with the number of patterns.
+#[derive(Debug, Default, Clone)]
+pub struct DomainSet {
+    exact: HashSet<String>,
+    suffix: HashSet<String>,
+    wildcard: HashSet<String>,
+    globs: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl DomainSet {
+    pub fn builder() -> DomainSetBuilder {
+        DomainSetBuilder::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+            && self.suffix.is_empty()
+            && self.wildcard.is_empty()
+            && self.globs.is_empty()
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    pub fn matches(&self, domain: &str) -> bool {
+        let domain = normalize(domain);
+        if domain.is_empty() {
+            return false;
+        }
+        if self.exact.contains(&domain) {
+            return true;
+        }
+
+        // `+.example.com` matches example.com and every subdomain.
+        let mut suffix = domain.as_str();
+        loop {
+            if self.suffix.contains(suffix) {
+                return true;
+            }
+            match suffix.split_once('.') {
+                Some((_, rest)) => suffix = rest,
+                None => break,
+            }
+        }
+
+        // `*.example.com` matches subdomains but not example.com itself.
+        let mut wildcard = domain.as_str();
+        while let Some((_, rest)) = wildcard.split_once('.') {
+            if self.wildcard.contains(rest) {
+                return true;
+            }
+            wildcard = rest;
+        }
+
+        // Middle or embedded wildcards (`time.*.com`) are rare; keep them in
+        // a small linear list instead of scaling the suffix indexes.
+        self.globs
+            .iter()
+            .any(|pattern| wildcard_match(pattern.as_bytes(), domain.as_bytes()))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct DomainSetBuilder {
+    patterns: Vec<String>,
+    geosites: HashMap<String, Vec<String>>,
+}
+
+impl DomainSetBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_pattern(&mut self, pattern: impl Into<String>) -> &mut Self {
+        self.patterns.push(pattern.into());
+        self
+    }
+
+    /// Supply the suffix expansion for a `geosite:CODE` pattern. The caller
+    /// expands the geosite database before constructing the resolver.
+    pub fn define_geosite<I, S>(&mut self, code: impl Into<String>, suffixes: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.geosites.insert(
+            code.into().trim().to_ascii_lowercase(),
+            suffixes
+                .into_iter()
+                .map(|suffix| normalize_pattern(&suffix.into()))
+                .filter(|suffix| !suffix.is_empty())
+                .collect(),
+        );
+        self
+    }
+
+    pub fn build(self) -> DomainSet {
+        let mut set = DomainSet::default();
+        for raw in self.patterns {
+            let pattern = raw.trim();
+            if pattern.is_empty() {
+                set.warnings
+                    .push("empty DNS domain pattern was skipped".to_string());
+                continue;
+            }
+            if let Some(code) = pattern.strip_prefix("geosite:") {
+                let code = code.trim().to_ascii_lowercase();
+                match self.geosites.get(&code) {
+                    Some(suffixes) if !suffixes.is_empty() => {
+                        for suffix in suffixes {
+                            set.suffix.insert(suffix.clone());
+                        }
+                    }
+                    Some(_) => set.warnings.push(format!(
+                        "geosite code `{code}` has an empty expansion and was skipped"
+                    )),
+                    None => set.warnings.push(format!(
+                        "geosite code `{code}` was not supplied and its pattern was skipped"
+                    )),
+                }
+            } else if let Some(suffix) = pattern.strip_prefix("+.") {
+                let suffix = normalize_pattern(suffix);
+                if suffix.is_empty() {
+                    set.warnings
+                        .push(format!("invalid suffix pattern `{pattern}` was skipped"));
+                } else {
+                    set.suffix.insert(suffix);
+                }
+            } else if let Some(suffix) = pattern.strip_prefix("*.") {
+                let suffix = normalize_pattern(suffix);
+                if suffix.is_empty() {
+                    set.warnings
+                        .push(format!("invalid wildcard pattern `{pattern}` was skipped"));
+                } else {
+                    set.wildcard.insert(suffix);
+                }
+            } else if pattern.contains('*') {
+                let glob = normalize_pattern(pattern);
+                if glob.is_empty() {
+                    set.warnings
+                        .push(format!("invalid glob pattern `{pattern}` was skipped"));
+                } else {
+                    set.globs.push(glob);
+                }
+            } else {
+                let exact = normalize_pattern(pattern);
+                if exact.is_empty() {
+                    set.warnings
+                        .push(format!("invalid exact pattern `{pattern}` was skipped"));
+                } else {
+                    set.exact.insert(exact);
+                }
+            }
+        }
+        set
+    }
+}
+
+type MatchedServers = (usize, Arc<NameserverSet>);
+
+/// Ordered `nameserver-policy` rules. The first rule whose pattern matches
+/// wins, so matching collects the smallest rule index from the exact, suffix,
+/// and wildcard indexes.
+#[derive(Debug, Default)]
+pub struct PolicySet {
+    exact: HashMap<String, MatchedServers>,
+    suffix: HashMap<String, MatchedServers>,
+    wildcard: HashMap<String, MatchedServers>,
+    globs: Vec<(usize, String, Arc<NameserverSet>)>,
+    warnings: Vec<String>,
+}
+
+impl PolicySet {
+    pub fn builder() -> PolicySetBuilder {
+        PolicySetBuilder::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+            && self.suffix.is_empty()
+            && self.wildcard.is_empty()
+            && self.globs.is_empty()
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    pub fn match_domain(&self, domain: &str) -> Option<Arc<NameserverSet>> {
+        let domain = normalize(domain);
+        if domain.is_empty() {
+            return None;
+        }
+        let mut best: Option<MatchedServers> = None;
+
+        if let Some((index, servers)) = self.exact.get(&domain) {
+            update_best(&mut best, *index, servers);
+        }
+
+        let mut suffix = domain.as_str();
+        loop {
+            if let Some((index, servers)) = self.suffix.get(suffix) {
+                update_best(&mut best, *index, servers);
+            }
+            match suffix.split_once('.') {
+                Some((_, rest)) => suffix = rest,
+                None => break,
+            }
+        }
+
+        let mut wildcard = domain.as_str();
+        while let Some((_, rest)) = wildcard.split_once('.') {
+            if let Some((index, servers)) = self.wildcard.get(rest) {
+                update_best(&mut best, *index, servers);
+            }
+            wildcard = rest;
+        }
+
+        for (index, pattern, servers) in &self.globs {
+            if wildcard_match(pattern.as_bytes(), domain.as_bytes()) {
+                update_best(&mut best, *index, servers);
+            }
+        }
+
+        best.map(|(_, servers)| servers)
+    }
+}
+
+fn update_best(best: &mut Option<MatchedServers>, index: usize, servers: &Arc<NameserverSet>) {
+    if best
+        .as_ref()
+        .is_none_or(|(best_index, _)| index < *best_index)
+    {
+        *best = Some((index, Arc::clone(servers)));
+    }
+}
+
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pattern_index, mut text_index) = (0usize, 0usize);
+    let mut star = None;
+    let mut star_text = 0usize;
+
+    while text_index < text.len() {
+        if pattern_index < pattern.len() && pattern[pattern_index] == text[text_index] {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            star_text = text_index;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_text += 1;
+            text_index = star_text;
+        } else {
+            return false;
+        }
+    }
+
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+#[derive(Debug, Default)]
+pub struct PolicySetBuilder {
+    rules: Vec<(String, Arc<NameserverSet>)>,
+    geosites: HashMap<String, Vec<String>>,
+}
+
+impl PolicySetBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_rule(
+        &mut self,
+        pattern: impl Into<String>,
+        servers: Arc<NameserverSet>,
+    ) -> &mut Self {
+        self.rules.push((pattern.into(), servers));
+        self
+    }
+
+    pub fn define_geosite<I, S>(&mut self, code: impl Into<String>, suffixes: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.geosites.insert(
+            code.into().trim().to_ascii_lowercase(),
+            suffixes
+                .into_iter()
+                .map(|suffix| normalize_pattern(&suffix.into()))
+                .filter(|suffix| !suffix.is_empty())
+                .collect(),
+        );
+        self
+    }
+
+    pub fn build(self) -> PolicySet {
+        let mut set = PolicySet::default();
+        for (index, (raw, servers)) in self.rules.into_iter().enumerate() {
+            let pattern = raw.trim();
+            if pattern.is_empty() {
+                set.warnings
+                    .push("empty nameserver-policy pattern was skipped".to_string());
+                continue;
+            }
+            if let Some(code) = pattern.strip_prefix("geosite:") {
+                let code = code.trim().to_ascii_lowercase();
+                match self.geosites.get(&code) {
+                    Some(suffixes) if !suffixes.is_empty() => {
+                        for suffix in suffixes {
+                            set.suffix
+                                .entry(suffix.clone())
+                                .or_insert_with(|| (index, Arc::clone(&servers)));
+                        }
+                    }
+                    Some(_) => set.warnings.push(format!(
+                        "nameserver-policy geosite `{code}` has an empty expansion and was skipped"
+                    )),
+                    None => set.warnings.push(format!(
+                        "nameserver-policy geosite `{code}` was not supplied and was skipped"
+                    )),
+                }
+            } else if let Some(suffix) = pattern.strip_prefix("+.") {
+                let suffix = normalize_pattern(suffix);
+                if suffix.is_empty() {
+                    set.warnings.push(format!(
+                        "invalid nameserver-policy suffix `{pattern}` was skipped"
+                    ));
+                } else {
+                    set.suffix
+                        .entry(suffix)
+                        .or_insert_with(|| (index, Arc::clone(&servers)));
+                }
+            } else if let Some(suffix) = pattern.strip_prefix("*.") {
+                let suffix = normalize_pattern(suffix);
+                if suffix.is_empty() {
+                    set.warnings.push(format!(
+                        "invalid nameserver-policy wildcard `{pattern}` was skipped"
+                    ));
+                } else {
+                    set.wildcard
+                        .entry(suffix)
+                        .or_insert_with(|| (index, Arc::clone(&servers)));
+                }
+            } else if pattern.contains('*') {
+                let glob = normalize_pattern(pattern);
+                if glob.is_empty() {
+                    set.warnings.push(format!(
+                        "invalid nameserver-policy glob `{pattern}` was skipped"
+                    ));
+                } else {
+                    set.globs.push((index, glob, Arc::clone(&servers)));
+                }
+            } else {
+                let exact = normalize_pattern(pattern);
+                if exact.is_empty() {
+                    set.warnings.push(format!(
+                        "invalid nameserver-policy pattern `{pattern}` was skipped"
+                    ));
+                } else {
+                    set.exact
+                        .entry(exact)
+                        .or_insert_with(|| (index, Arc::clone(&servers)));
+                }
+            }
+        }
+        set
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use crate::upstream::{Nameserver, NameserverKind};
+
+    use super::*;
+
+    fn servers(ip: [u8; 4]) -> Arc<NameserverSet> {
+        NameserverSet::new(vec![Nameserver {
+            kind: NameserverKind::Udp(SocketAddr::from((ip, 53))),
+            proxy: None,
+        }])
+    }
+
+    #[test]
+    fn domain_set_matches_all_pattern_kinds() {
+        let mut builder = DomainSet::builder();
+        builder.add_pattern("exact.example");
+        builder.add_pattern("+.suffix.example");
+        builder.add_pattern("*.wild.example");
+        builder.add_pattern("time.*.com");
+        builder.define_geosite("cn", ["cn", "qq.com"]);
+        builder.add_pattern("geosite:cn");
+        let set = builder.build();
+        assert!(set.warnings().is_empty());
+
+        assert!(set.matches("exact.example"));
+        assert!(set.matches("EXACT.EXAMPLE."));
+        assert!(!set.matches("sub.exact.example"));
+
+        assert!(set.matches("suffix.example"));
+        assert!(set.matches("a.b.suffix.example"));
+        assert!(!set.matches("notsuffix.example"));
+
+        assert!(!set.matches("wild.example"));
+        assert!(set.matches("a.wild.example"));
+        assert!(set.matches("a.b.wild.example"));
+
+        assert!(set.matches("time.windows.com"));
+        assert!(set.matches("time.apple.com"));
+        assert!(!set.matches("ntp.windows.com"));
+
+        assert!(set.matches("cn"));
+        assert!(set.matches("www.qq.com"));
+        assert!(!set.matches("notcn"));
+    }
+
+    #[test]
+    fn missing_geosite_is_skipped_with_a_warning() {
+        let mut builder = DomainSet::builder();
+        builder.add_pattern("geosite:missing");
+        let set = builder.build();
+        assert!(set.is_empty());
+        assert_eq!(set.warnings().len(), 1);
+        assert!(!set.matches("example.com"));
+    }
+
+    #[test]
+    fn policy_first_match_wins_across_pattern_kinds() {
+        let suffix = servers([192, 0, 2, 1]);
+        let exact = servers([192, 0, 2, 2]);
+        let wildcard = servers([192, 0, 2, 3]);
+
+        let mut builder = PolicySet::builder();
+        builder.add_rule("+.example.com", Arc::clone(&suffix));
+        builder.add_rule("www.example.com", Arc::clone(&exact));
+        builder.add_rule("*.user.example.com", Arc::clone(&wildcard));
+        let policy = builder.build();
+
+        let matched = policy
+            .match_domain("www.example.com")
+            .expect("suffix rule matches first");
+        assert_eq!(matched.id(), suffix.id());
+        assert_eq!(
+            policy
+                .match_domain("a.user.example.com")
+                .expect("suffix still first")
+                .id(),
+            suffix.id()
+        );
+        assert_eq!(
+            policy
+                .match_domain("example.com")
+                .expect("suffix matches apex")
+                .id(),
+            suffix.id()
+        );
+        assert!(policy.match_domain("other.test").is_none());
+    }
+
+    #[test]
+    fn policy_wildcard_does_not_match_the_apex() {
+        let wildcard = servers([192, 0, 2, 3]);
+        let mut builder = PolicySet::builder();
+        builder.add_rule("*.example.com", wildcard);
+        let policy = builder.build();
+        assert!(policy.match_domain("a.example.com").is_some());
+        assert!(policy.match_domain("example.com").is_none());
+    }
+
+    #[test]
+    fn policy_geosite_expands_as_a_suffix() {
+        let cn = servers([192, 0, 2, 4]);
+        let mut builder = PolicySet::builder();
+        builder.define_geosite("cn", ["cn", "qq.com"]);
+        builder.add_rule("geosite:cn", Arc::clone(&cn));
+        let policy = builder.build();
+        assert!(policy.warnings().is_empty());
+        assert_eq!(
+            policy.match_domain("www.qq.com").expect("match").id(),
+            cn.id()
+        );
+        assert_eq!(policy.match_domain("a.cn").expect("match").id(), cn.id());
+        assert!(policy.match_domain("com").is_none());
+    }
+
+    #[test]
+    fn policy_matches_middle_glob_patterns() {
+        let time = servers([192, 0, 2, 6]);
+        let mut builder = PolicySet::builder();
+        builder.add_rule("time.*.com", Arc::clone(&time));
+        let policy = builder.build();
+        assert_eq!(
+            policy
+                .match_domain("time.windows.com")
+                .expect("glob match")
+                .id(),
+            time.id()
+        );
+        assert!(policy.match_domain("ntp.windows.com").is_none());
+    }
+
+    #[test]
+    fn policy_missing_geosite_is_skipped() {
+        let fallback = servers([192, 0, 2, 5]);
+        let mut builder = PolicySet::builder();
+        builder.add_rule("geosite:missing", fallback);
+        let policy = builder.build();
+        assert!(policy.is_empty());
+        assert_eq!(policy.warnings().len(), 1);
+    }
+}

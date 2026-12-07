@@ -2,10 +2,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_proto::op::Message;
-use hickory_proto::rr::RData;
+use hickory_proto::op::{Message, OpCode};
 use socket2::{Domain, Protocol, Socket, Type};
-use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
@@ -13,20 +11,13 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::domain_map::DomainMap;
+use crate::resolver::{Resolver, ResolverOptions};
 
-#[derive(Debug, Error)]
-pub enum DnsError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("invalid DNS message: {0}")]
-    Invalid(String),
-    #[error("DNS upstream error: {0}")]
-    Resolve(String),
-    #[error("unsupported DNS upstream: {0}")]
-    Unsupported(String),
-    #[error("DNS listen port must not be zero")]
-    ZeroPort,
-}
+pub use crate::error::DnsError;
+
+const SEMAPHORE_PERMITS: usize = 256;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upstream {
@@ -34,10 +25,19 @@ pub enum Upstream {
     Tcp(SocketAddr),
 }
 
+/// Legacy listener options. New code should build a [`Resolver`] and use
+/// [`ListenerOptions`] instead.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub listen: SocketAddr,
     pub upstreams: Vec<Upstream>,
+    pub mark: Option<u32>,
+}
+
+#[derive(Clone)]
+pub struct ListenerOptions {
+    pub listen: SocketAddr,
+    pub resolver: Arc<Resolver>,
     pub mark: Option<u32>,
 }
 
@@ -60,6 +60,8 @@ impl Drop for DnsService {
     }
 }
 
+/// Start a listener with a normal-mode resolver built from plain UDP/TCP
+/// upstreams. This preserves the original `start(options, DomainMap)` API.
 pub async fn start(options: Options, map: Arc<DomainMap>) -> Result<DnsService, DnsError> {
     if options.listen.port() == 0 {
         return Err(DnsError::ZeroPort);
@@ -70,19 +72,49 @@ pub async fn start(options: Options, map: Arc<DomainMap>) -> Result<DnsService, 
         ));
     }
 
-    let udp = Arc::new(UdpSocket::bind(options.listen).await?);
-    let tcp = TcpListener::bind(options.listen).await?;
-    let listen = udp.local_addr()?;
-    let options = Arc::new(options);
-    let semaphore = Arc::new(Semaphore::new(256));
+    let nameservers = options
+        .upstreams
+        .iter()
+        .map(|upstream| match upstream {
+            Upstream::Udp(address) => format!("udp://{address}"),
+            Upstream::Tcp(address) => format!("tcp://{address}"),
+        })
+        .collect();
+    let resolver = Resolver::new(ResolverOptions {
+        nameservers,
+        mark: options.mark,
+        listen: Some(options.listen),
+        domain_map: map,
+        ..ResolverOptions::default()
+    })?;
 
+    start_with_resolver(ListenerOptions {
+        listen: options.listen,
+        resolver: Arc::new(resolver),
+        mark: None,
+    })
+    .await
+}
+
+pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService, DnsError> {
+    if options.listen.port() == 0 {
+        return Err(DnsError::ZeroPort);
+    }
+
+    let udp = bind_udp(options.listen, options.mark)?;
+    let udp = UdpSocket::from_std(udp)?;
+    let tcp = bind_tcp(options.listen, options.mark)?;
+    let tcp = TcpListener::from_std(tcp)?;
+    let listen = udp.local_addr()?;
+
+    let resolver = options.resolver;
+    let semaphore = Arc::new(Semaphore::new(SEMAPHORE_PERMITS));
     let udp_handle = tokio::spawn(udp_loop(
-        Arc::clone(&udp),
-        Arc::clone(&options),
-        Arc::clone(&map),
+        Arc::new(udp),
+        Arc::clone(&resolver),
         Arc::clone(&semaphore),
     ));
-    let tcp_handle = tokio::spawn(tcp_loop(tcp, options, map, semaphore));
+    let tcp_handle = tokio::spawn(tcp_loop(tcp, resolver, semaphore));
 
     Ok(DnsService {
         listen,
@@ -90,12 +122,38 @@ pub async fn start(options: Options, map: Arc<DomainMap>) -> Result<DnsService, 
     })
 }
 
-async fn udp_loop(
-    socket: Arc<UdpSocket>,
-    options: Arc<Options>,
-    map: Arc<DomainMap>,
-    semaphore: Arc<Semaphore>,
-) {
+fn bind_udp(address: SocketAddr, mark: Option<u32>) -> Result<std::net::UdpSocket, DnsError> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    if let Some(mark) = mark {
+        socket.set_mark(mark)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+
+fn bind_tcp(address: SocketAddr, mark: Option<u32>) -> Result<std::net::TcpListener, DnsError> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    if let Some(mark) = mark {
+        socket.set_mark(mark)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    Ok(socket.into())
+}
+
+async fn udp_loop(socket: Arc<UdpSocket>, resolver: Arc<Resolver>, semaphore: Arc<Semaphore>) {
     let mut buffer = vec![0u8; 65_535];
     loop {
         let (length, peer) = match socket.recv_from(&mut buffer).await {
@@ -114,30 +172,34 @@ async fn udp_loop(
             Err(_) => return,
         };
         let socket = Arc::clone(&socket);
-        let options = Arc::clone(&options);
-        let map = Arc::clone(&map);
+        let resolver = Arc::clone(&resolver);
         tokio::spawn(async move {
             let _permit = permit;
-            match resolve(&request, &options, &map).await {
-                Ok(response) => {
+            let max_payload = max_udp_payload(&request);
+            match timeout(REQUEST_TIMEOUT, resolver.query(&request)).await {
+                Ok(Ok(response)) => {
+                    let response = truncate_udp_response(&request, &response, max_payload);
                     if let Err(error) = socket.send_to(&response, peer).await {
                         tracing::debug!(%peer, %error, "DNS UDP send failed");
                     }
                 }
-                Err(error) => {
-                    tracing::debug!(%peer, %error, "DNS query failed");
+                Ok(Err(error)) => {
+                    tracing::debug!(
+                        %peer,
+                        code = error.code(),
+                        %error,
+                        "DNS query failed"
+                    );
+                }
+                Err(_) => {
+                    tracing::debug!(%peer, "DNS query timed out");
                 }
             }
         });
     }
 }
 
-async fn tcp_loop(
-    listener: TcpListener,
-    options: Arc<Options>,
-    map: Arc<DomainMap>,
-    semaphore: Arc<Semaphore>,
-) {
+async fn tcp_loop(listener: TcpListener, resolver: Arc<Resolver>, semaphore: Arc<Semaphore>) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(result) => result,
@@ -150,143 +212,119 @@ async fn tcp_loop(
             Ok(permit) => permit,
             Err(_) => return,
         };
-        let options = Arc::clone(&options);
-        let map = Arc::clone(&map);
+        let resolver = Arc::clone(&resolver);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle_tcp(stream, &options, &map).await {
-                tracing::debug!(%peer, %error, "DNS TCP query failed");
+            if let Err(error) = handle_tcp(stream, &resolver).await {
+                tracing::debug!(
+                    %peer,
+                    code = error.code(),
+                    %error,
+                    "DNS TCP query failed"
+                );
             }
         });
     }
 }
 
-async fn handle_tcp(
-    mut stream: TcpStream,
-    options: &Options,
-    map: &DomainMap,
-) -> Result<(), DnsError> {
+async fn handle_tcp(mut stream: TcpStream, resolver: &Resolver) -> Result<(), DnsError> {
     let mut length = [0u8; 2];
-    stream.read_exact(&mut length).await?;
+    timeout(CLIENT_IO_TIMEOUT, stream.read_exact(&mut length))
+        .await
+        .map_err(|_| DnsError::Resolve("timeout reading DNS TCP length".to_string()))??;
     let length = u16::from_be_bytes(length) as usize;
     if length == 0 {
         return Err(DnsError::Invalid("empty DNS TCP message".to_string()));
     }
     let mut request = vec![0u8; length];
-    stream.read_exact(&mut request).await?;
+    timeout(CLIENT_IO_TIMEOUT, stream.read_exact(&mut request))
+        .await
+        .map_err(|_| DnsError::Resolve("timeout reading DNS TCP request".to_string()))??;
 
-    let response = resolve(&request, options, map).await?;
+    let response = timeout(REQUEST_TIMEOUT, resolver.query(&request))
+        .await
+        .map_err(|_| DnsError::Resolve("timeout resolving DNS TCP request".to_string()))??;
     if response.len() > u16::MAX as usize {
         return Err(DnsError::Invalid(
             "DNS TCP response is larger than 65535 bytes".to_string(),
         ));
     }
-    stream
-        .write_all(&(response.len() as u16).to_be_bytes())
-        .await?;
-    stream.write_all(&response).await?;
+
+    let write = async {
+        stream
+            .write_all(&(response.len() as u16).to_be_bytes())
+            .await?;
+        stream.write_all(&response).await?;
+        Ok::<(), std::io::Error>(())
+    };
+    timeout(CLIENT_IO_TIMEOUT, write)
+        .await
+        .map_err(|_| DnsError::Resolve("timeout writing DNS TCP response".to_string()))??;
     Ok(())
 }
 
-async fn resolve(request: &[u8], options: &Options, map: &DomainMap) -> Result<Vec<u8>, DnsError> {
-    let message =
-        Message::from_vec(request).map_err(|error| DnsError::Invalid(error.to_string()))?;
-    if message.queries.is_empty() {
-        return Err(DnsError::Invalid("DNS request has no query".to_string()));
-    }
-
-    let mut last_error = None;
-    for upstream in &options.upstreams {
-        match query_upstream(*upstream, request, options.mark).await {
-            Ok(response) => {
-                record_answers(&response, map);
-                return Ok(response);
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-
-    Err(last_error
-        .unwrap_or_else(|| DnsError::Unsupported("no DNS upstreams are configured".to_string())))
+/// Effective UDP response budget from the request EDNS payload, defaulting to
+/// 512 bytes and never below the RFC 1035 minimum.
+pub fn max_udp_payload(request: &[u8]) -> usize {
+    Message::from_vec(request)
+        .ok()
+        .and_then(|message| message.edns.map(|edns| usize::from(edns.max_payload())))
+        .unwrap_or(512)
+        .max(512)
 }
 
-fn record_answers(response: &[u8], map: &DomainMap) {
+/// Truncate a UDP response to `max_payload`, setting TC and dropping response
+/// records. The question and OPT record are preserved when they fit.
+pub fn truncate_udp_response(request: &[u8], response: &[u8], max_payload: usize) -> Vec<u8> {
+    let max_payload = max_payload.max(512);
+    if response.len() <= max_payload {
+        return response.to_vec();
+    }
     let Ok(message) = Message::from_vec(response) else {
-        return;
+        return header_only_truncated(request, max_payload);
     };
-    for record in &message.answers {
-        let domain = record.name.to_utf8();
-        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-        if domain.is_empty() {
-            continue;
-        }
-        let address = match &record.data {
-            RData::A(address) => IpAddr::V4(address.0),
-            RData::AAAA(address) => IpAddr::V6(address.0),
-            _ => continue,
-        };
-        map.insert(address, domain, record.ttl);
+    let truncated = message.truncate();
+    match truncated.to_vec() {
+        Ok(bytes) if bytes.len() <= max_payload => bytes,
+        _ => header_only_truncated(request, max_payload),
     }
-    map.gc();
 }
 
-async fn query_upstream(
-    upstream: Upstream,
-    request: &[u8],
-    mark: Option<u32>,
-) -> Result<Vec<u8>, DnsError> {
-    match upstream {
-        Upstream::Udp(address) => {
-            let response = query_udp(address, request, mark).await?;
-            if is_truncated(&response) {
-                query_tcp(address, request, mark).await
-            } else {
-                Ok(response)
+fn header_only_truncated(request: &[u8], max_payload: usize) -> Vec<u8> {
+    let mut response = match Message::from_vec(request) {
+        Ok(message) => {
+            let mut response = Message::response(message.metadata.id, message.metadata.op_code);
+            response.metadata.truncation = true;
+            response.metadata.recursion_desired = message.metadata.recursion_desired;
+            response.metadata.recursion_available = true;
+            response.queries = message.queries;
+            if let Some(edns) = message.edns {
+                response.set_edns(edns);
             }
+            response
         }
-        Upstream::Tcp(address) => query_tcp(address, request, mark).await,
-    }
-}
-
-fn is_truncated(response: &[u8]) -> bool {
-    response.len() >= 4 && response[2] & 0x02 != 0
-}
-
-async fn query_udp(
-    upstream: SocketAddr,
-    request: &[u8],
-    mark: Option<u32>,
-) -> Result<Vec<u8>, DnsError> {
-    let socket = Socket::new(
-        Domain::for_address(upstream),
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )?;
-    socket.set_nonblocking(true)?;
-    if let Some(mark) = mark {
-        socket.set_mark(mark)?;
-    }
-
-    let bind_address = if upstream.is_ipv4() {
-        SocketAddr::from(([0u8; 4], 0))
-    } else {
-        SocketAddr::from(([0u16; 8], 0))
+        Err(_) => {
+            let mut response = Message::response(0, OpCode::Query);
+            response.metadata.truncation = true;
+            response
+        }
     };
-    socket.bind(&bind_address.into())?;
-    socket.connect(&upstream.into())?;
-    let std_socket: std::net::UdpSocket = socket.into();
-    let socket = UdpSocket::from_std(std_socket)?;
-
-    socket.send(request).await?;
-    let mut buffer = vec![0u8; 65_535];
-    let length = timeout(Duration::from_secs(5), socket.recv(&mut buffer))
-        .await
-        .map_err(|_| DnsError::Resolve(format!("timeout querying {upstream}")))??;
-    if length == 0 {
-        return Err(DnsError::Resolve(format!("empty response from {upstream}")));
+    if let Some(edns) = response.edns.as_mut() {
+        edns.set_max_payload(edns.max_payload().max(512));
     }
-    buffer.truncate(length);
-    Ok(buffer)
+    match response.to_vec() {
+        Ok(bytes) if bytes.len() <= max_payload => bytes,
+        Ok(_) => {
+            let mut header = Message::response(0, OpCode::Query);
+            header.metadata.truncation = true;
+            header.to_vec().unwrap_or_default()
+        }
+        Err(_) => {
+            let mut header = Message::response(0, OpCode::Query);
+            header.metadata.truncation = true;
+            header.to_vec().unwrap_or_default()
+        }
+    }
 }
 
 pub fn parse_upstreams(values: &[String]) -> Result<Vec<Upstream>, DnsError> {
@@ -312,7 +350,7 @@ pub fn parse_upstreams(values: &[String]) -> Result<Vec<Upstream>, DnsError> {
             || value.starts_with("quic://")
         {
             return Err(DnsError::Unsupported(format!(
-                "DNS upstream `{value}` is not implemented yet; use udp:// or tcp://"
+                "DNS upstream `{value}` is not implemented by the legacy listener; use a Resolver"
             )));
         } else {
             (false, value)
@@ -342,65 +380,6 @@ pub fn parse_upstreams(values: &[String]) -> Result<Vec<Upstream>, DnsError> {
     Ok(upstreams)
 }
 
-async fn query_tcp(
-    address: SocketAddr,
-    request: &[u8],
-    mark: Option<u32>,
-) -> Result<Vec<u8>, DnsError> {
-    if request.len() > u16::MAX as usize {
-        return Err(DnsError::Invalid(
-            "DNS request is larger than 65535 bytes".to_string(),
-        ));
-    }
-
-    let query = async {
-        let mut stream = connect_tcp(address, mark).await?;
-        stream
-            .write_all(&(request.len() as u16).to_be_bytes())
-            .await?;
-        stream.write_all(request).await?;
-
-        let mut length = [0u8; 2];
-        stream.read_exact(&mut length).await?;
-        let length = u16::from_be_bytes(length) as usize;
-        if length == 0 {
-            return Err(DnsError::Invalid("empty DNS TCP response".to_string()));
-        }
-        let mut response = vec![0u8; length];
-        stream.read_exact(&mut response).await?;
-        Ok::<Vec<u8>, DnsError>(response)
-    };
-
-    timeout(Duration::from_secs(5), query)
-        .await
-        .map_err(|_| DnsError::Resolve(format!("timeout querying {address} over TCP")))?
-}
-
-async fn connect_tcp(address: SocketAddr, mark: Option<u32>) -> Result<TcpStream, DnsError> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    socket.set_nonblocking(true)?;
-    if let Some(mark) = mark {
-        socket.set_mark(mark)?;
-    }
-    match socket.connect(&address.into()) {
-        Ok(()) => {}
-        Err(error)
-            if error.raw_os_error() == Some(libc::EINPROGRESS)
-                || error.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(error) => return Err(DnsError::Io(error)),
-    }
-    let stream = TcpStream::from_std(socket.into())?;
-    stream.writable().await?;
-    if let Some(error) = stream.take_error()? {
-        return Err(DnsError::Io(error));
-    }
-    Ok(stream)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,7 +399,7 @@ mod tests {
     fn response_for(request: &[u8], address: [u8; 4], truncated: bool) -> Vec<u8> {
         let request = Message::from_vec(request).expect("request parse");
         let name = request.queries[0].name().clone();
-        let mut response = Message::response(request.id, OpCode::Query);
+        let mut response = Message::response(request.metadata.id, OpCode::Query);
         response.add_query(request.queries[0].clone());
         if !truncated {
             response.add_answer(Record::from_rdata(
@@ -488,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unimplemented_upstreams() {
+    fn rejects_unimplemented_legacy_upstreams() {
         assert!(parse_upstreams(&["https://dns.google/dns-query".to_string()]).is_err());
         assert!(parse_upstreams(&["tls://1.1.1.1".to_string()]).is_err());
         assert!(parse_upstreams(&["quic://1.1.1.1".to_string()]).is_err());
@@ -588,5 +567,29 @@ mod tests {
         drop(service);
         udp_task.await.expect("udp task");
         tcp_task.await.expect("tcp task");
+    }
+
+    #[test]
+    fn truncates_large_udp_responses() {
+        let request_bytes = request();
+        let request_message = Message::from_vec(&request_bytes).expect("parse request");
+        let name = request_message.queries[0].name().clone();
+        let mut response = Message::response(request_message.metadata.id, OpCode::Query);
+        response.add_query(request_message.queries[0].clone());
+        for last in 1..=60u8 {
+            response.add_answer(Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A(A::new(192, 0, 2, last)),
+            ));
+        }
+        let response = response.to_vec().expect("response encode");
+        assert!(response.len() > 512);
+
+        let truncated = truncate_udp_response(&request_bytes, &response, 512);
+        let message = Message::from_vec(&truncated).expect("parse truncated");
+        assert!(message.metadata.truncation);
+        assert!(message.answers.is_empty());
+        assert!(truncated.len() <= 512);
     }
 }

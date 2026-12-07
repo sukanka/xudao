@@ -1,0 +1,407 @@
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use url::Url;
+
+use crate::error::DnsError;
+
+/// A parsed DNS upstream (`nameserver`) entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nameserver {
+    pub kind: NameserverKind,
+    /// Proxy selector from `url#proxy`; `None` means a direct upstream.
+    pub proxy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameserverKind {
+    /// Use the system resolvers from `/etc/resolv.conf`.
+    System,
+    /// Plain DNS over UDP.
+    Udp(SocketAddr),
+    /// Plain DNS over TCP.
+    Tcp(SocketAddr),
+    /// DNS over TLS (RFC 7858), default port 853.
+    Tls { host: String, port: u16 },
+    /// DNS over HTTPS (RFC 8484), default port 443.
+    Https {
+        host: String,
+        port: u16,
+        path: String,
+    },
+}
+
+impl Nameserver {
+    pub fn parse(raw: &str) -> Result<Self, DnsError> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(DnsError::Config("DNS server must not be empty".to_string()));
+        }
+
+        // mihomo selects the proxy with the last `#`, so that URL fragments
+        // remain part of the URL.
+        let (value, proxy) = match raw.rsplit_once('#') {
+            Some((value, proxy)) => {
+                let proxy = proxy.trim();
+                (value.trim(), (!proxy.is_empty()).then(|| proxy.to_string()))
+            }
+            None => (raw, None),
+        };
+        if value.is_empty() {
+            return Err(DnsError::Config(format!(
+                "DNS server `{raw}` has no value before its proxy selector"
+            )));
+        }
+
+        let kind = if value.eq_ignore_ascii_case("system") {
+            NameserverKind::System
+        } else if let Some(rest) = value.strip_prefix("udp://") {
+            NameserverKind::Udp(parse_ip_socket(rest, 53, value)?)
+        } else if let Some(rest) = value.strip_prefix("tcp://") {
+            NameserverKind::Tcp(parse_ip_socket(rest, 53, value)?)
+        } else if let Some(rest) = value.strip_prefix("tls://") {
+            let (host, port) = parse_host_port(rest, 853, value)?;
+            NameserverKind::Tls { host, port }
+        } else if value.starts_with("https://") {
+            parse_https(value)?
+        } else if value.starts_with("quic://") {
+            return Err(DnsError::Unsupported(format!(
+                "DNS-over-QUIC upstream `{value}` is not supported yet"
+            )));
+        } else if let Some((scheme, _)) = value.split_once("://") {
+            return Err(DnsError::Unsupported(format!(
+                "unsupported DNS upstream scheme `{scheme}` in `{value}`"
+            )));
+        } else if let Ok(address) = value.parse::<SocketAddr>() {
+            NameserverKind::Udp(address)
+        } else if let Ok(ip) = value.parse::<IpAddr>() {
+            NameserverKind::Udp(SocketAddr::new(ip, 53))
+        } else {
+            return Err(DnsError::Config(format!(
+                "DNS server `{value}` must be `system`, an IP address, or a udp://, tcp://, tls://, or https:// URL"
+            )));
+        };
+
+        Ok(Self { kind, proxy })
+    }
+
+    pub fn is_proxied(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        match &self.kind {
+            NameserverKind::Tls { host, .. } | NameserverKind::Https { host, .. } => Some(host),
+            NameserverKind::System | NameserverKind::Udp(_) | NameserverKind::Tcp(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Nameserver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            NameserverKind::System => write!(formatter, "system"),
+            NameserverKind::Udp(address) => write!(formatter, "udp://{address}"),
+            NameserverKind::Tcp(address) => write!(formatter, "tcp://{address}"),
+            NameserverKind::Tls { host, port } => write!(formatter, "tls://{host}:{port}"),
+            NameserverKind::Https { host, port, path } => {
+                let path = path.split('?').next().unwrap_or("/");
+                write!(formatter, "https://{host}:{port}{path}")
+            }
+        }?;
+        if let Some(proxy) = &self.proxy {
+            write!(formatter, "#{proxy}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Parse a plain UDP/TCP upstream. These transports require an IP address;
+/// hostnames are only resolvable for DoT/DoH with bootstrap DNS.
+fn parse_ip_socket(rest: &str, default_port: u16, original: &str) -> Result<SocketAddr, DnsError> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err(DnsError::Config(format!(
+            "DNS server `{original}` is missing a host"
+        )));
+    }
+    if let Ok(address) = rest.parse::<SocketAddr>() {
+        if address.port() == 0 {
+            return Err(DnsError::Config(format!(
+                "DNS server `{original}` uses port 0"
+            )));
+        }
+        return Ok(address);
+    }
+    let unbracketed = rest
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(rest);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    Err(DnsError::Unsupported(format!(
+        "plain DNS server `{original}` must use an IP address; use tls:// or https:// for hostnames"
+    )))
+}
+
+fn parse_host_port(
+    rest: &str,
+    default_port: u16,
+    original: &str,
+) -> Result<(String, u16), DnsError> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err(DnsError::Config(format!(
+            "DNS server `{original}` is missing a host"
+        )));
+    }
+    if rest.contains('/') {
+        return Err(DnsError::Config(format!(
+            "DNS server `{original}` must not contain a path"
+        )));
+    }
+
+    let (host, port) = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let Some(end) = after_bracket.find(']') else {
+            return Err(DnsError::Config(format!(
+                "DNS server `{original}` has an unterminated IPv6 address"
+            )));
+        };
+        let host = &after_bracket[..end];
+        let remainder = &after_bracket[end + 1..];
+        let port = if remainder.is_empty() {
+            default_port
+        } else if let Some(port) = remainder.strip_prefix(':') {
+            parse_port(port, original)?
+        } else {
+            return Err(DnsError::Config(format!(
+                "DNS server `{original}` has trailing data after its IPv6 address"
+            )));
+        };
+        (host.to_string(), port)
+    } else if let Ok(ip) = rest.parse::<IpAddr>() {
+        (ip.to_string(), default_port)
+    } else {
+        match rest.matches(':').count() {
+            0 => (rest.to_string(), default_port),
+            1 => {
+                let (host, port) = rest.rsplit_once(':').unwrap_or((rest, ""));
+                (host.to_string(), parse_port(port, original)?)
+            }
+            _ => {
+                // A bare IPv6 address with an explicit port. Brackets are
+                // required by the URL syntax, but accept the unambiguous
+                // host:port form when the host is a valid IPv6 literal.
+                let (host, port) = rest.rsplit_once(':').unwrap_or((rest, ""));
+                if host.parse::<IpAddr>().is_err() {
+                    return Err(DnsError::Config(format!(
+                        "DNS server `{original}` is ambiguous; bracket the IPv6 address"
+                    )));
+                }
+                (host.to_string(), parse_port(port, original)?)
+            }
+        }
+    };
+
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(DnsError::Config(format!(
+            "DNS server `{original}` is missing a host"
+        )));
+    }
+    Ok((host, port))
+}
+
+fn parse_port(value: &str, original: &str) -> Result<u16, DnsError> {
+    let port = value.parse::<u16>().map_err(|_| {
+        DnsError::Config(format!(
+            "DNS server `{original}` has an invalid port `{value}`"
+        ))
+    })?;
+    if port == 0 {
+        return Err(DnsError::Config(format!(
+            "DNS server `{original}` uses port 0"
+        )));
+    }
+    Ok(port)
+}
+
+fn parse_https(value: &str) -> Result<NameserverKind, DnsError> {
+    let url = Url::parse(value)
+        .map_err(|error| DnsError::Config(format!("invalid DoH URL `{value}`: {error}")))?;
+    if url.scheme() != "https" {
+        return Err(DnsError::Config(format!(
+            "DNS server `{value}` must use the https scheme"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(DnsError::Config(format!(
+            "DNS server `{value}` must not contain credentials"
+        )));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| DnsError::Config(format!("DNS server `{value}` is missing a host")))?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(DnsError::Config(format!(
+            "DNS server `{value}` is missing a host"
+        )));
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let path = if url.path().is_empty() {
+        "/".to_string()
+    } else {
+        url.path().to_string()
+    };
+    let path = match url.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    Ok(NameserverKind::Https { host, port, path })
+}
+
+pub fn parse_nameserver(raw: &str) -> Result<Nameserver, DnsError> {
+    Nameserver::parse(raw)
+}
+
+pub fn parse_nameservers(values: &[String]) -> Result<Vec<Nameserver>, DnsError> {
+    values
+        .iter()
+        .map(|value| Nameserver::parse(value))
+        .collect()
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// An immutable, identifiable upstream list. The id participates in the
+/// response cache key so answers from different policies never mix.
+#[derive(Debug)]
+pub struct NameserverSet {
+    id: u64,
+    servers: Vec<Nameserver>,
+}
+
+impl NameserverSet {
+    pub fn new(servers: Vec<Nameserver>) -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            servers,
+        })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn servers(&self) -> &[Nameserver] {
+        &self.servers
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.servers.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn udp(raw: &str) -> SocketAddr {
+        match Nameserver::parse(raw).expect("parse").kind {
+            NameserverKind::Udp(address) => address,
+            other => panic!("expected UDP, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_bare_and_udp_upstreams() {
+        assert_eq!(udp("1.1.1.1").port(), 53);
+        assert_eq!(udp("1.1.1.1:5353").port(), 5353);
+        assert_eq!(udp("udp://8.8.8.8").port(), 53);
+        assert_eq!(udp("udp://8.8.8.8:5300").port(), 5300);
+        assert_eq!(udp("[2001:4860:4860::8888]:53").port(), 53);
+        assert!(udp("udp://[2001:4860:4860::8888]").is_ipv6());
+    }
+
+    #[test]
+    fn parses_tcp_defaults() {
+        let parsed = Nameserver::parse("tcp://9.9.9.9").expect("parse");
+        assert!(matches!(
+            parsed.kind,
+            NameserverKind::Tcp(address) if address.port() == 53
+        ));
+    }
+
+    #[test]
+    fn parses_dot_and_doh() {
+        let dot = Nameserver::parse("tls://dns.example").expect("dot");
+        assert!(matches!(
+            dot.kind,
+            NameserverKind::Tls { ref host, port } if host == "dns.example" && port == 853
+        ));
+        let dot = Nameserver::parse("tls://dns.example:8853").expect("dot port");
+        assert!(matches!(dot.kind, NameserverKind::Tls { port: 8853, .. }));
+
+        let doh = Nameserver::parse("https://1.1.1.1/dns-query").expect("doh");
+        assert!(matches!(
+            doh.kind,
+            NameserverKind::Https {
+                ref host,
+                port: 443,
+                ref path
+            } if host == "1.1.1.1" && path == "/dns-query"
+        ));
+        let doh = Nameserver::parse("https://dns.google:8443/resolve?x=1").expect("doh url");
+        assert!(matches!(
+            doh.kind,
+            NameserverKind::Https {
+                port: 8443,
+                ref path,
+                ..
+            } if path == "/resolve?x=1"
+        ));
+    }
+
+    #[test]
+    fn splits_proxy_at_last_hash() {
+        let parsed = Nameserver::parse("https://1.1.1.1/dns-query#auto").expect("parse");
+        assert_eq!(parsed.proxy.as_deref(), Some("auto"));
+        assert_eq!(
+            parsed.kind,
+            parse_https("https://1.1.1.1/dns-query").expect("kind")
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_and_invalid_upstreams() {
+        assert!(matches!(
+            Nameserver::parse("quic://1.1.1.1"),
+            Err(DnsError::Unsupported(_))
+        ));
+        assert!(matches!(
+            Nameserver::parse("dns.example"),
+            Err(DnsError::Config(_))
+        ));
+        assert!(matches!(
+            Nameserver::parse("udp://dns.example"),
+            Err(DnsError::Unsupported(_))
+        ));
+        assert!(matches!(
+            Nameserver::parse("https://"),
+            Err(DnsError::Config(_))
+        ));
+        assert!(matches!(
+            Nameserver::parse("tls://dns.example:0"),
+            Err(DnsError::Config(_))
+        ));
+        assert!(matches!(
+            Nameserver::parse("tls://dns.example/path"),
+            Err(DnsError::Config(_))
+        ));
+    }
+}

@@ -1,0 +1,317 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::{Duration, Instant};
+
+use ipnet::IpNet;
+
+use crate::error::DnsError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeIpFilterMode {
+    /// Domains matching the filter are resolved normally; everything else is
+    /// assigned a fake IP.
+    Blacklist,
+    /// Only domains matching the filter are assigned a fake IP.
+    Whitelist,
+}
+
+pub(crate) const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.0/15";
+const MAX_ENTRIES_LIMIT: usize = 65_536;
+const MAX_MAPPING_TTL_SECS: u64 = 86_400;
+
+struct ForwardEntry {
+    address: Ipv4Addr,
+    expires: Instant,
+    last_used: Instant,
+    sequence: u64,
+}
+
+struct ReverseEntry {
+    domain: String,
+    expires: Instant,
+}
+
+/// Bounded fake-IP allocator with a stable domain -> address mapping and a
+/// TTL-bounded reverse mapping.
+pub struct FakeIpAllocator {
+    range: IpNet,
+    network: u32,
+    first_offset: u64,
+    last_offset: u64,
+    next_offset: u64,
+    max_entries: usize,
+    mapping_ttl: Duration,
+    next_sequence: u64,
+    forward: HashMap<String, ForwardEntry>,
+    reverse: HashMap<Ipv4Addr, ReverseEntry>,
+}
+
+impl FakeIpAllocator {
+    pub fn new(range: IpNet, max_entries: usize, mapping_ttl_secs: u64) -> Result<Self, DnsError> {
+        let IpNet::V4(network) = range else {
+            return Err(DnsError::Unsupported(
+                "fake-IP range must be an IPv4 network".to_string(),
+            ));
+        };
+        let prefix = network.prefix_len();
+        let size = 1u64 << (32 - prefix);
+        // Avoid the network and broadcast addresses for normal subnets so the
+        // first allocated address matches mihomo's 198.18.0.1 default.
+        let (first_offset, last_offset) = if prefix <= 30 {
+            (1, size - 2)
+        } else {
+            (0, size - 1)
+        };
+        let capacity = last_offset - first_offset + 1;
+        let max_entries = max_entries.clamp(1, MAX_ENTRIES_LIMIT) as u64;
+        let max_entries = max_entries.min(capacity) as usize;
+
+        Ok(Self {
+            range,
+            network: u32::from(network.network()),
+            first_offset,
+            last_offset,
+            next_offset: first_offset,
+            max_entries,
+            mapping_ttl: Duration::from_secs(mapping_ttl_secs.clamp(1, MAX_MAPPING_TTL_SECS)),
+            next_sequence: 0,
+            forward: HashMap::new(),
+            reverse: HashMap::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.forward.len()
+    }
+
+    pub fn contains(&self, address: IpAddr) -> bool {
+        self.range.contains(&address)
+    }
+
+    /// Return the stable fake address for `domain`, allocating one if needed.
+    pub fn allocate(&mut self, domain: &str) -> Result<Ipv4Addr, DnsError> {
+        self.allocate_at(domain, Instant::now())
+    }
+
+    pub fn domain_for_ip(&self, address: Ipv4Addr) -> Option<String> {
+        self.domain_for_ip_at(address, Instant::now())
+    }
+
+    pub(crate) fn allocate_at(&mut self, domain: &str, now: Instant) -> Result<Ipv4Addr, DnsError> {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if domain.is_empty() {
+            return Err(DnsError::Config(
+                "cannot allocate a fake IP for an empty domain".to_string(),
+            ));
+        }
+
+        let expires = now + self.mapping_ttl;
+        if let Some(entry) = self.forward.get_mut(&domain) {
+            if entry.expires > now {
+                entry.expires = expires;
+                entry.last_used = now;
+                let address = entry.address;
+                if let Some(reverse) = self.reverse.get_mut(&address) {
+                    reverse.expires = expires;
+                }
+                return Ok(address);
+            }
+            let address = entry.address;
+            self.forward.remove(&domain);
+            self.reverse.remove(&address);
+        }
+
+        if self.forward.len() >= self.max_entries {
+            self.evict(now);
+            if self.forward.len() >= self.max_entries {
+                if let Some(oldest) = self
+                    .forward
+                    .iter()
+                    .min_by_key(|(_, entry)| (entry.last_used, entry.sequence))
+                    .map(|(domain, _)| domain.clone())
+                {
+                    self.remove_domain(&oldest);
+                }
+            }
+        }
+
+        let capacity = self.last_offset - self.first_offset + 1;
+        for _ in 0..capacity {
+            let offset = self.next_offset;
+            self.next_offset = if offset >= self.last_offset {
+                self.first_offset
+            } else {
+                offset + 1
+            };
+            let address = Ipv4Addr::from(self.network.wrapping_add(offset as u32));
+            if !self.reverse.contains_key(&address) {
+                self.next_sequence = self.next_sequence.wrapping_add(1);
+                let sequence = self.next_sequence;
+                self.forward.insert(
+                    domain.clone(),
+                    ForwardEntry {
+                        address,
+                        expires,
+                        last_used: now,
+                        sequence,
+                    },
+                );
+                self.reverse.insert(
+                    address,
+                    ReverseEntry {
+                        domain: domain.clone(),
+                        expires,
+                    },
+                );
+                return Ok(address);
+            }
+        }
+
+        Err(DnsError::Resolve(
+            "fake-IP address range is exhausted".to_string(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_at(&mut self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let entry = self.forward.get_mut(&domain)?;
+        if entry.expires <= now {
+            let address = entry.address;
+            self.forward.remove(&domain);
+            self.reverse.remove(&address);
+            return None;
+        }
+        entry.last_used = now;
+        let address = entry.address;
+        if let Some(reverse) = self.reverse.get_mut(&address) {
+            reverse.expires = now + self.mapping_ttl;
+        }
+        entry.expires = now + self.mapping_ttl;
+        Some(address)
+    }
+
+    pub(crate) fn domain_for_ip_at(&self, address: Ipv4Addr, now: Instant) -> Option<String> {
+        let entry = self.reverse.get(&address)?;
+        if entry.expires <= now {
+            return None;
+        }
+        Some(entry.domain.clone())
+    }
+
+    fn evict(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .forward
+            .iter()
+            .filter(|(_, entry)| entry.expires <= now)
+            .map(|(domain, _)| domain.clone())
+            .collect();
+        for domain in expired {
+            self.remove_domain(&domain);
+        }
+    }
+
+    fn remove_domain(&mut self, domain: &str) {
+        if let Some(entry) = self.forward.remove(domain) {
+            self.reverse.remove(&entry.address);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    fn allocator() -> FakeIpAllocator {
+        FakeIpAllocator::new(
+            IpNet::from_str("198.18.0.0/16").expect("range"),
+            65_536,
+            3600,
+        )
+        .expect("allocator")
+    }
+
+    #[test]
+    fn allocation_is_stable_and_reversible() {
+        let mut allocator = allocator();
+        let now = Instant::now();
+        let first = allocator.allocate_at("example.com", now).expect("allocate");
+        let second = allocator
+            .allocate_at("example.com", now + Duration::from_secs(2))
+            .expect("allocate again");
+        assert_eq!(first, second);
+        assert!(allocator.contains(IpAddr::V4(first)));
+        assert_eq!(
+            allocator
+                .domain_for_ip_at(first, now + Duration::from_secs(2))
+                .as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(allocator.len(), 1);
+    }
+
+    #[test]
+    fn distinct_domains_get_distinct_addresses() {
+        let mut allocator = allocator();
+        let now = Instant::now();
+        let first = allocator.allocate_at("one.example", now).expect("one");
+        let second = allocator.allocate_at("two.example", now).expect("two");
+        assert_ne!(first, second);
+        assert_eq!(
+            allocator.domain_for_ip_at(first, now).as_deref(),
+            Some("one.example")
+        );
+        assert_eq!(
+            allocator.domain_for_ip_at(second, now).as_deref(),
+            Some("two.example")
+        );
+    }
+
+    #[test]
+    fn reverse_mapping_expires() {
+        let mut allocator = allocator();
+        let now = Instant::now();
+        let address = allocator
+            .allocate_at("expire.example", now)
+            .expect("allocate");
+        assert!(
+            allocator
+                .domain_for_ip_at(address, now + Duration::from_secs(3599))
+                .is_some()
+        );
+        assert!(
+            allocator
+                .domain_for_ip_at(address, now + Duration::from_secs(3601))
+                .is_none()
+        );
+        assert!(
+            allocator
+                .lookup_at("expire.example", now + Duration::from_secs(3601))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn allocation_starts_at_the_first_host_address() {
+        let mut allocator = allocator();
+        let address = allocator
+            .allocate_at("first.example", Instant::now())
+            .expect("allocate");
+        assert_eq!(address, Ipv4Addr::new(198, 18, 0, 1));
+    }
+
+    #[test]
+    fn table_eviction_is_bounded() {
+        let range = IpNet::from_str("198.18.0.0/24").expect("range");
+        let mut allocator = FakeIpAllocator::new(range, 2, 60).expect("allocator");
+        let now = Instant::now();
+        allocator.allocate_at("one.example", now).expect("one");
+        allocator.allocate_at("two.example", now).expect("two");
+        allocator.allocate_at("three.example", now).expect("three");
+        assert_eq!(allocator.len(), 2);
+        assert!(allocator.lookup_at("one.example", now).is_none());
+    }
+}

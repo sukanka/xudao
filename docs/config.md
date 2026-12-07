@@ -400,13 +400,13 @@ stored but not run yet; the `proxy` field does not affect fetching.
 ### 5.1 Runtime-pending settings
 
 The model stores TUN, fake-IP DNS, and sniffer settings faithfully, but the
-corresponding runtimes are not implemented in this package. `check` validates
+corresponding runtimes are not all wired into the CLI yet. `check` validates
 the model; `run` fails with a clear error when `tun.enable` is true. Enabling the
 sniffer only warns. DNS stores `enhanced-mode`, fake-IP ranges and filters,
 nameserver policies, fallback, DoH/DoT/QUIC specs, and the `url#proxy` syntax
-(split at the last `#`); the resolver currently uses only bare IP, `udp://`, and
-`tcp://` nameservers, so advanced DNS settings warn at load time. `system` is
-accepted as a DNS server value.
+(split at the last `#`). The `xudao-dns` resolver core supports the DNS features
+listed in 5.2; the CLI still warns at load time because engine integration lands
+in the next package. `system` is accepted as a DNS server value.
 
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
@@ -435,6 +435,62 @@ Known deviations from mihomo in this package:
 - Process/UID rules parse, but no datapath supplies the metadata yet.
 - Missing geo data downgrades loading to a warning; `run` then refuses to start
   rather than silently ignoring GEOIP/GEOSITE rules.
+
+### 5.2 DNS resolver core
+
+`crates/xudao-dns` now exposes a resolver core that the engine integration can
+use directly. The existing `xudao_dns::start(options, DomainMap)` listener API is
+unchanged; new code builds a `Resolver` and uses
+`start_with_resolver(ListenerOptions)`.
+
+Supported upstream syntax: `system`, bare IPs, `udp://`, `tcp://`, `tls://`
+(DoT, default port 853), and `https://` (DoH, default port 443, URL path). The
+last `#` selects a proxy, matching the mihomo frontend. DoT uses rustls with
+webpki roots and ALPN `dot`; DoH uses HTTP/1.1 over TLS with ALPN `http/1.1`
+(HTTP/2 is deliberately not advertised), `application/dns-message` POST bodies,
+Content-Length and chunked responses, and a 64 KiB body cap. Direct upstreams
+honor `mark` and 5-second connect/read timeouts.
+
+Resolution behavior:
+
+- `nameserver-policy` is ordered first-match-wins with exact, `+.suffix`,
+  `*.suffix`, middle `*` globs (`time.*.com`), and `geosite:CODE` patterns.
+  Suffix matching walks labels and uses hash lookups. The caller supplies
+  pre-expanded geosite suffix lists; missing codes are skipped with a warning.
+  Selected upstreams fall back to the default nameserver list, then the
+  configured fallback list.
+- `fake-ip` mode allocates stable addresses from `fake-ip-range` (IPv4 only,
+  first host address, bounded at 64k entries) with a TTL-bounded reverse map.
+  `fake-ip-filter-mode` supports blacklist and whitelist; filter entries use the
+  same left-to-right pattern matcher. A answers use a 1-second TTL (clamped to
+  1-60); AAAA answers are empty NOERROR responses. Other query types are
+  forwarded. Filtered names resolve real addresses.
+- A bounded response cache (8192 entries by default) keys on lowercased qname,
+  qtype, qclass, and upstream-list identity. Entries expire with the smallest
+  answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
+  answers are not cached.
+- `use-system-hosts` reads `/etc/hosts`; `use-hosts` reads a hosts file supplied
+  by the caller. A/AAAA answers from hosts are returned before policy lookup.
+- `system` resolves `/etc/resolv.conf` at construction and ignores loopback and
+  the listener's own address to avoid loops. An empty result is reported only
+  when `system` is actually selected.
+- DoH/DoT hostnames are bootstrapped through `default-nameservers` over plain,
+  direct UDP/TCP (falling back to 1.1.1.1 and 8.8.8.8). Bootstrap answers are
+  cached; DoH is never used for bootstrap to avoid recursion.
+- UDP listener responses are truncated to the request EDNS payload size (512
+  bytes minimum) with TC set; TCP listener replies remain length-prefixed.
+
+Known DNS deviations:
+
+- DoQ (`quic://`) is not implemented; parsing returns a clear unsupported error.
+- Proxied UDP upstreams are unsupported: construction warns and skips them.
+  Proxied TCP/DoT/DoH upstreams require an injected `DnsDialer`; without one the
+  upstream returns a clear error.
+- Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
+- `respect-rules`, `direct-nameserver`, `cache-algorithm`, and `prefer-h3` remain
+  configuration-only; the resolver core does not act on them yet.
+
+Translation status: the `zh-CN` update for this DNS section is pending.
 
 ## 6. Canonical semantics
 

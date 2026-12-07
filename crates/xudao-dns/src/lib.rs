@@ -1,7 +1,24 @@
 #![forbid(unsafe_code)]
 
+mod cache;
 mod domain_map;
+mod error;
+mod fake_ip;
+mod hosts;
+mod policy;
+pub mod resolver;
 mod server;
+mod upstream;
 
 pub use domain_map::DomainMap;
-pub use server::{DnsError, DnsService, Options, parse_upstreams, start};
+pub use fake_ip::FakeIpFilterMode;
+pub use hosts::HostsTable;
+pub use policy::{DomainSet, DomainSetBuilder, PolicySet, PolicySetBuilder};
+pub use resolver::{BoxedIo, DnsDialer, DnsMode, DnsStream, Resolver, ResolverOptions};
+pub use server::{
+    DnsError, DnsService, ListenerOptions, Options, Upstream, max_udp_payload, parse_upstreams,
+    start, start_with_resolver, truncate_udp_response,
+};
+pub use upstream::{
+    Nameserver, NameserverKind, NameserverSet, parse_nameserver, parse_nameservers,
+};
