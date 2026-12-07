@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use xudao_common::{LogEvent, log_bus};
-use xudao_config::{ApiConfig, Mode, Outbound};
+use xudao_config::{ApiConfig, Mode, Outbound, ProxyProviderKind};
 use xudao_core::Engine;
 use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
 
@@ -69,6 +69,8 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/proxies", get(proxies))
         .route("/proxies/{name}", put(select_proxy))
         .route("/proxies/{name}/delay", get(proxy_delay))
+        .route("/providers/proxies", get(provider_proxies))
+        .route("/providers/rules", get(provider_rules))
         .route("/rules", get(rules))
         .route("/connections", get(connections).delete(close_connections))
         .route("/connections/{id}", delete(close_connection))
@@ -174,21 +176,6 @@ async fn proxies(
 
     for (name, outbound) in &config.outbounds {
         let health = state.engine.health_entry(name);
-        let history: Vec<Value> = health
-            .as_ref()
-            .map(|entry| {
-                entry
-                    .history
-                    .iter()
-                    .map(|item| {
-                        json!({
-                            "time": format_rfc3339(item.time),
-                            "delay": item.delay.unwrap_or(0),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         proxies.insert(
             name.clone(),
             json!({
@@ -196,25 +183,112 @@ async fn proxies(
                 "type": outbound_type(outbound),
                 "alive": state.engine.is_alive(name),
                 "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
-                "history": history,
+                "history": history_json(health.as_ref()),
             }),
         );
     }
     for (name, group) in &config.groups {
         let now = state.engine.group_now(name).unwrap_or_default();
-        proxies.insert(
-            name.clone(),
-            json!({
-                "name": name,
-                "type": group.kind.clash_type(),
-                "now": now,
-                "all": group.members,
-                "alive": state.engine.is_alive(name),
-            }),
-        );
+        let mut value = json!({
+            "name": name,
+            "type": group.kind.clash_type(),
+            "now": now,
+            "all": group.members,
+            "alive": state.engine.is_alive(name),
+        });
+        if let Some(icon) = &group.icon {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("icon".to_string(), json!(icon));
+            }
+        }
+        proxies.insert(name.clone(), value);
     }
 
     Ok(Json(json!({ "proxies": proxies })))
+}
+
+async fn provider_proxies(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    let mut providers = Map::new();
+    for (name, provider) in &config.proxy_providers {
+        let mut nodes = Vec::with_capacity(provider.nodes.len());
+        for node in &provider.nodes {
+            let health = state.engine.health_entry(node);
+            let proxy_type = config
+                .outbounds
+                .get(node)
+                .map(outbound_type)
+                .unwrap_or("Unknown");
+            nodes.push(json!({
+                "name": node,
+                "type": proxy_type,
+                "alive": state.engine.is_alive(node),
+                "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
+                "history": history_json(health.as_ref()),
+            }));
+        }
+        providers.insert(
+            name.clone(),
+            json!({
+                "name": name,
+                "type": "Proxy",
+                "vehicleType": provider_vehicle_type(provider.kind),
+                "proxies": nodes,
+            }),
+        );
+    }
+    Ok(Json(json!({ "providers": providers })))
+}
+
+async fn provider_rules(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    let mut providers = Map::new();
+    for (name, provider) in &config.rule_providers {
+        providers.insert(
+            name.clone(),
+            json!({
+                "name": name,
+                "type": "Rule",
+                "vehicleType": provider_vehicle_type(provider.kind),
+                "behavior": provider.behavior,
+                "format": provider.format,
+                "ruleCount": provider.rule_count,
+            }),
+        );
+    }
+    Ok(Json(json!({ "providers": providers })))
+}
+
+fn history_json(health: Option<&xudao_core::health::MemberHealth>) -> Vec<Value> {
+    health
+        .map(|entry| {
+            entry
+                .history
+                .iter()
+                .map(|item| {
+                    json!({
+                        "time": format_rfc3339(item.time),
+                        "delay": item.delay.unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn provider_vehicle_type(kind: ProxyProviderKind) -> &'static str {
+    match kind {
+        ProxyProviderKind::Http => "HTTP",
+        ProxyProviderKind::File => "File",
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -601,9 +675,15 @@ fn outbound_type(outbound: &Outbound) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
-    use xudao_config::Config;
+    use xudao_config::{
+        Config, GroupKind, HealthCheckConfig, Outbound, ProxyGroup, ProxyProvider,
+        ProxyProviderKind, RuleProvider,
+    };
     use xudao_core::tracker::ConnectionInfo;
 
     async fn request(address: SocketAddr, raw: &str) -> String {
@@ -753,6 +833,101 @@ mod tests {
             .await
             .expect("close notification");
         drop(tracked);
+    }
+
+    #[tokio::test]
+    async fn provider_endpoints_report_metadata_and_group_icons() {
+        let mut config = Config::default();
+        config
+            .outbounds
+            .insert("node".to_string(), Outbound::Direct);
+        let mut group = ProxyGroup::new("manual", GroupKind::Select, vec!["node".to_string()]);
+        group.icon = Some("https://example.invalid/manual.png".to_string());
+        config.groups.insert("manual".to_string(), group);
+        config.proxy_providers.insert(
+            "sub".to_string(),
+            ProxyProvider {
+                kind: ProxyProviderKind::File,
+                url: None,
+                path: PathBuf::from("sub.yaml"),
+                interval_secs: Some(300),
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                health_check: HealthCheckConfig::default(),
+                proxy: None,
+                nodes: vec!["node".to_string()],
+            },
+        );
+        config.rule_providers.insert(
+            "ads".to_string(),
+            RuleProvider {
+                kind: ProxyProviderKind::File,
+                behavior: "domain".to_string(),
+                format: "yaml".to_string(),
+                rule_count: 2,
+            },
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let proxies = request(
+            server.address(),
+            "GET /proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(proxies.starts_with("HTTP/1.1 200"), "{proxies}");
+        assert!(
+            proxies.contains("\"icon\":\"https://example.invalid/manual.png\""),
+            "{proxies}"
+        );
+
+        let providers = request(
+            server.address(),
+            "GET /providers/proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(providers.starts_with("HTTP/1.1 200"), "{providers}");
+        let body = response_body(&providers);
+        let value: Value = serde_json::from_str(body).expect("provider JSON");
+        let provider = &value["providers"]["sub"];
+        assert_eq!(provider["type"], "Proxy");
+        assert_eq!(provider["vehicleType"], "File");
+        let node = &provider["proxies"][0];
+        assert_eq!(node["name"], "node");
+        assert_eq!(node["type"], "Direct");
+        assert_eq!(node["alive"], true);
+        assert_eq!(node["delay"], 0);
+        assert_eq!(node["history"], json!([]));
+
+        let rules = request(
+            server.address(),
+            "GET /providers/rules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(rules.starts_with("HTTP/1.1 200"), "{rules}");
+        let value: Value = serde_json::from_str(response_body(&rules)).expect("rule JSON");
+        let provider = &value["providers"]["ads"];
+        assert_eq!(provider["type"], "Rule");
+        assert_eq!(provider["vehicleType"], "File");
+        assert_eq!(provider["behavior"], "domain");
+        assert_eq!(provider["ruleCount"], 2);
+    }
+
+    fn response_body(response: &str) -> &str {
+        response
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or("")
     }
 
     async fn health_server() -> SocketAddr {

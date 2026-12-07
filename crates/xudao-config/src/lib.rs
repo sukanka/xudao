@@ -21,9 +21,9 @@ pub use model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, ExternalControllerCors,
     FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound,
     Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, PortRange,
-    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
-    SnifferConfig, SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound,
-    VmessOutbound, WsOptions,
+    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, RuleProvider,
+    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig,
+    VlessOutbound, VmessOutbound, WsOptions,
 };
 
 #[derive(Debug)]

@@ -547,6 +547,16 @@ pub struct ProxyProvider {
     pub nodes: Vec<String>,
 }
 
+/// Rule-provider metadata retained for the control API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleProvider {
+    pub kind: ProxyProviderKind,
+    pub behavior: String,
+    pub format: String,
+    /// Number of rules expanded from this provider during loading.
+    pub rule_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunConfig {
     pub enable: bool,
@@ -691,6 +701,8 @@ pub struct Config {
     pub geosite_path: Option<PathBuf>,
     /// Proxy provider definitions after expansion, keyed by provider name.
     pub proxy_providers: BTreeMap<String, ProxyProvider>,
+    /// Rule provider definitions retained for the control API.
+    pub rule_providers: BTreeMap<String, RuleProvider>,
     pub tun: Option<TunConfig>,
     pub sniffer: SnifferConfig,
     pub ipv6: bool,
@@ -726,6 +738,7 @@ impl Default for Config {
             geoip_path: None,
             geosite_path: None,
             proxy_providers: BTreeMap::new(),
+            rule_providers: BTreeMap::new(),
             tun: None,
             sniffer: SnifferConfig::default(),
             ipv6: false,

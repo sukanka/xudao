@@ -188,17 +188,37 @@ type = "url-test"
 proxies = ["proxy", "direct"]
 url = "http://www.gstatic.com/generate_204"  # default
 interval = "5m"                              # seconds or duration, default 300s
+timeout = 5000                               # milliseconds, default 5000
+expected-status = 204                        # exact status; default any 2xx
+max-failed-times = 2                         # consecutive failures, default 1
+lazy = false                                 # defer checks until first use
 tolerance = 50                               # milliseconds, url-test only
 ```
 
 `url-test` chooses the member with the lowest observed latency, keeping the
 current member when it is within `tolerance`. `fallback` chooses the first
 healthy member. `load-balance` rotates over healthy members. A group with no
-healthy member falls back to its first member. `lazy` is accepted with a
-warning; checks run unconditionally. Nested groups are probed through the
-outbound currently resolved for each member. Health results and recent history
-are exposed through `/proxies`; active connections are exposed through
-`/connections`.
+healthy member falls back to its first member. `select` groups start at
+`default-selected` when it names a member, otherwise at their first member.
+
+`max-failed-times` tracks consecutive failed checks per member; a success resets
+the count. A member is dead once the threshold is reached, and `fallback`,
+`url-test`, and `load-balance` skip dead members. The default threshold is 1.
+`lazy: true` is an approximation of mihomo: the group does not run periodic
+checks until it is first used by route resolution or queried through the API
+(`/proxies`, `group_now`, `is_alive`, or `delay`). First use triggers an
+immediate check, after which the group polls normally.
+
+When a `url-test`, `fallback`, or `load-balance` group has no `url`, it adopts
+the health-check settings of the first health-checked provider in its `use:`
+list and logs a warning. Group-level settings win for fields that are set;
+provider health checks are not run independently.
+
+Nested groups are probed through the outbound currently resolved for each
+member. Health results and recent history are exposed through `/proxies` and
+`/providers/proxies`; active connections are exposed through `/connections`.
+Provider metadata, including rule counts, is exposed through
+`/providers/proxies` and `/providers/rules`.
 
 `GEOIP` and `GEOSITE` rules are expanded at load time from `geoip.dat` and
 `geosite.dat`. Resolution order is: explicit `general.geoip_path` /
@@ -398,9 +418,12 @@ proxies first, then provider nodes in provider order, deduplicated. When the
 result is empty, `empty-fallback` supplies the single member (mihomo behavior);
 an empty group without a fallback is an error. An unknown `use` provider is an
 error. `default-selected` must be a member; otherwise it is warned about and
-ignored. Duplicate resulting node names are an error that names the provider.
-Provider health checks, refresh intervals, and the provider `proxy` field are
-stored but not run yet; the `proxy` field does not affect fetching.
+ignored, and the group starts at its first member. Duplicate resulting node
+names are an error that names the provider. Provider refresh intervals and the
+provider `proxy` field are stored but refresh loops are not implemented; cached
+data is loaded once, and the `proxy` field does not affect fetching. Provider
+health checks are not run independently; a group without a `url` adopts the
+first health-checked provider's settings as described above.
 
 ### 5.1 Runtime-pending settings
 
@@ -439,8 +462,9 @@ Known deviations from mihomo in this package:
   authenticated transports, and plugin transports are not implemented; affected
   nodes are skipped with warnings.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5);
-  provider refresh loops are modeled but not running yet. TCP HTTP/TLS sniffing
-  is implemented; QUIC sniffing is pending.
+  provider refresh loops are modeled but not running yet, and provider health
+  checks only run through groups that adopt them. TCP HTTP/TLS sniffing is
+  implemented; QUIC sniffing is pending.
 - DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
   Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
@@ -591,16 +615,16 @@ no reply; they never fall back to DIRECT.
 
 UDP outbound support:
 
-| Outbound | Status |
-| --- | --- |
-| `DIRECT` | Implemented: ephemeral marked socket, resolver-ordered targets |
-| SOCKS5 | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password |
-| Shadowsocks | Legacy AEAD UDP implemented; AEAD-2022 UDP returns Unsupported |
-| Hysteria2 | Implemented through `rsteria2` QUIC datagrams |
-| VLESS | Implemented: command 0x02 with 2-byte length framing |
-| VMess | Not implemented: returns Unsupported |
-| Trojan | Not implemented: returns Unsupported |
-| HTTP | Not implemented: returns Unsupported |
+| Outbound    | Status                                                                   |
+| ----------- | ------------------------------------------------------------------------ |
+| `DIRECT`    | Implemented: ephemeral marked socket, resolver-ordered targets           |
+| SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password |
+| Shadowsocks | Legacy AEAD UDP implemented; AEAD-2022 UDP returns Unsupported           |
+| Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
+| VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
+| VMess       | Not implemented: returns Unsupported                                     |
+| Trojan      | Not implemented: returns Unsupported                                     |
+| HTTP        | Not implemented: returns Unsupported                                     |
 
 Limitations:
 
@@ -659,7 +683,8 @@ The root-only e2e harness is `tests/netns/udp_hybrid.sh`; see the README.
 
 - **Rule order:** first match wins unless the rule type documents otherwise.
 - **Proxy groups:** health checks are side-effect free and do not rewrite the
-  configured member list.
+  configured member list. `default-selected` applies at startup, and
+  `max-failed-times` uses consecutive failures with reset on success.
 - **DNS:** fake-IP and redir-host behavior is explicit in config; no hidden
   fallback that changes routing.
 - **Sniffing:** sniffing is advisory. A failed or skipped sniff falls back to

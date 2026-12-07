@@ -23,8 +23,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
   `override-destination`、端口范围和 `skip-domain`；嗅探使用有界 peek，不会
   消耗转发字节。QUIC 嗅探尚未实现。
-- 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查，
-  select 组可通过 API 切换。
+- 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查、
+  `default-selected`、`timeout`、`expected-status`、`max-failed-times`、延迟启动
+  检查，以及通过 API 切换 select 组。
 - Clash 兼容的 API、实时连接跟踪、`/traffic` 和 `/logs` WebSocket、select 组切换、
   运行时模式切换，以及按需延迟探测。
 - `GEOIP`/`GEOSITE` 规则，使用本地可用的 `geoip.dat`/`geosite.dat`。
@@ -59,7 +60,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现）、DoQ（`quic://`）
   上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。Hysteria2 服务端主机名仍使用
   系统解析器。
-- 提供者刷新循环与健康检查；当前只加载一次缓存数据。
+- 提供者刷新循环；当前只加载一次缓存数据。提供者健康检查不会独立运行，但未设置
+  `url` 的组会采用首个启用健康检查的 provider 设置。
 - 数据面的进程/UID 元数据（规则本身已可解析）、VLESS Reality/xtls `flow`、
   旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
 - Android `VpnService` 集成。
@@ -145,16 +147,16 @@ TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规
 `Network::Udp` 评估规则，并打开所选出站的 UDP 会话。60 秒无数据或回复的流会被
 回收。Linux 混合数据面已通过 TUN 接入该路径；本地 SOCKS5 UDP 入站尚未接入。
 
-| 出站 | UDP 支持 |
-| --- | --- |
-| `DIRECT` | 支持：带 mark 的临时套接字，按解析顺序尝试目标 |
-| SOCKS5 | 支持：UDP ASSOCIATE，无认证与用户名/密码认证 |
-| Shadowsocks | 支持旧版 AEAD；SS-2022 UDP 不支持 |
-| Hysteria2 | 支持：通过 `rsteria2` 的 QUIC 数据报 |
-| VLESS | 支持：在已配置的 TCP/TLS/WebSocket 传输上使用 UDP 命令 |
-| VMess | 未实现；返回明确错误 |
-| Trojan | 未实现；返回明确错误 |
-| HTTP | 未实现；返回明确错误 |
+| 出站        | UDP 支持                                               |
+| ----------- | ------------------------------------------------------ |
+| `DIRECT`    | 支持：带 mark 的临时套接字，按解析顺序尝试目标         |
+| SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/密码认证           |
+| Shadowsocks | 支持旧版 AEAD；SS-2022 UDP 不支持                      |
+| Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                   |
+| VLESS       | 支持：在已配置的 TCP/TLS/WebSocket 传输上使用 UDP 命令 |
+| VMess       | 未实现；返回明确错误                                   |
+| Trojan      | 未实现；返回明确错误                                   |
+| HTTP        | 未实现；返回明确错误                                   |
 
 SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 仍使用 `rsteria2` 自己的套接字
 处理，因此其 QUIC 套接字不会应用出站 mark；其他 UDP 出站套接字会应用 mark。
@@ -180,9 +182,16 @@ sudo tests/netns/udp_hybrid.sh
 - `examples/tun.toml` 使用原生 TOML 启动 Linux 混合数据面。
 - 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
 
-启用健康检查的代理组可设置 `url`、`interval`（秒，或 `"5m"` 这类时长字符串）
-和 `tolerance`（毫秒，仅 url-test）字段。默认值分别是 mihomo 健康检查 URL、
-300 秒和 50 毫秒。
+启用健康检查的代理组可设置 `url`、`interval`（秒，或 `"5m"` 这类时长字符串）、
+`timeout`（毫秒）、`expected-status`、`max-failed-times`、`lazy` 和 `tolerance`
+（毫秒，仅 url-test）。默认值分别是 mihomo 健康检查 URL、300 秒、5000 毫秒、
+任意 2xx 状态、失败阈值 1 和 50 毫秒。
+
+`max-failed-times` 按成员统计连续失败次数，成功后清零；达到阈值的成员会被
+`fallback`、`url-test` 和 `load-balance` 跳过。`lazy: true` 是对 mihomo 的近似：
+首次被路由解析或 API 查询使用前不执行周期性检查，首次使用会立即检查一次，之后
+正常轮询。未设置 `url` 的组会采用 `use:` 列表中首个启用健康检查的 provider 设置，
+组级字段优先。
 
 ## 协议互通测试
 
@@ -228,6 +237,8 @@ listen = "127.0.0.1:9090"
 ```sh
 curl http://127.0.0.1:9090/version
 curl http://127.0.0.1:9090/proxies
+curl http://127.0.0.1:9090/providers/proxies
+curl http://127.0.0.1:9090/providers/rules
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl -X DELETE http://127.0.0.1:9090/connections
@@ -238,8 +249,10 @@ curl -X PATCH -H 'Content-Type: application/json' \
 curl 'http://127.0.0.1:9090/proxies/DIRECT/delay?url=http://www.gstatic.com/generate_204'
 ```
 
-`/proxies` 会为参与健康检查的出站返回 `alive`、`delay` 和最近的 `history`；
-`/connections` 列出活动 TCP 连接的字节计数和路由信息，`DELETE /connections` 或
+`/proxies` 会为参与健康检查的出站返回 `alive`、`delay` 和最近的 `history`，
+并包含代理组配置的 `icon`。`/providers/proxies` 和 `/providers/rules` 提供
+Clash 兼容的 provider 元数据，包括每个节点的类型、存活状态、延迟、历史和规则
+数量。`/connections` 列出活动 TCP 连接的字节计数和路由信息，`DELETE /connections` 或
 `DELETE /connections/<id>` 可终止连接；`/traffic` 是 WebSocket，每秒发送一次
 Clash 风格的 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。

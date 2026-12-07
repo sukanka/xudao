@@ -14,7 +14,10 @@ use crate::tls::wrap_tls;
 
 pub const DEFAULT_HEALTH_URL: &str = "http://www.gstatic.com/generate_204";
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default connect/read timeout for one health check.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for a configured health-check timeout.
+pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 
 /// Minimal HTTP URL used by health checks.
@@ -156,16 +159,46 @@ fn parse_port(value: &str) -> Result<u16> {
     Ok(port)
 }
 
+/// Result of one HTTP health check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeResponse {
+    pub status: u16,
+    pub delay: Duration,
+}
+
 /// Perform an HTTP GET through an outbound and return the observed latency.
 ///
-/// Any 2xx or 3xx response counts as healthy.
+/// Any 2xx response counts as healthy.
 pub async fn http_delay(outbound: &Outbound, url: &str, dialer: &Dialer) -> Result<Duration> {
+    Ok(
+        http_probe(outbound, url, dialer, DEFAULT_PROBE_TIMEOUT, None)
+            .await?
+            .delay,
+    )
+}
+
+/// Perform an HTTP GET through an outbound and return the status and latency.
+///
+/// When `expected_status` is set only that status is accepted. Otherwise any
+/// 2xx response is accepted. Timeouts are normalized to a bounded range.
+pub async fn http_probe(
+    outbound: &Outbound,
+    url: &str,
+    dialer: &Dialer,
+    request_timeout: Duration,
+    expected_status: Option<u16>,
+) -> Result<ProbeResponse> {
     let url = HttpUrl::parse(url)?;
     let host = match url.host.parse::<IpAddr>() {
         Ok(ip) => TargetHost::Ip(ip),
         Err(_) => TargetHost::Domain(url.host.clone()),
     };
     let target = Target::new(host, url.port)?;
+    let limit = if request_timeout.is_zero() {
+        DEFAULT_PROBE_TIMEOUT
+    } else {
+        request_timeout.min(MAX_PROBE_TIMEOUT)
+    };
     let started = Instant::now();
 
     let request = format!(
@@ -188,16 +221,26 @@ pub async fn http_delay(outbound: &Outbound, url: &str, dialer: &Dialer) -> Resu
         let status = http::status_code(&head).ok_or_else(|| {
             ProxyError::Protocol("health check returned a malformed response".to_string())
         })?;
-        if !(200..400).contains(&status) {
+        let healthy = match expected_status {
+            Some(expected) => status == expected,
+            None => (200..300).contains(&status),
+        };
+        if !healthy {
+            let expected = expected_status
+                .map(|value| format!("expected {value}"))
+                .unwrap_or_else(|| "expected any 2xx".to_string());
             return Err(ProxyError::Protocol(format!(
-                "health check returned status {status}"
+                "health check returned status {status} ({expected})"
             )));
         }
-        Ok::<(), ProxyError>(())
+        Ok::<u16, ProxyError>(status)
     };
 
-    match timeout(PROBE_TIMEOUT, probe).await {
-        Ok(Ok(())) => Ok(started.elapsed()),
+    match timeout(limit, probe).await {
+        Ok(Ok(status)) => Ok(ProbeResponse {
+            status,
+            delay: started.elapsed(),
+        }),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(ProxyError::Connect(format!(
             "health check for {url:?} timed out"
@@ -259,6 +302,47 @@ mod tests {
             .await
             .expect("health check");
         assert!(delay < Duration::from_secs(5));
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn reports_status_and_enforces_expected_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await.expect("read request");
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .expect("write response");
+            }
+        });
+
+        let url = format!("http://{address}/status");
+        let probe = http_probe(
+            &Outbound::Direct,
+            &url,
+            &Dialer::default(),
+            Duration::from_secs(5),
+            Some(200),
+        )
+        .await
+        .expect("expected status");
+        assert_eq!(probe.status, 200);
+
+        let error = http_probe(
+            &Outbound::Direct,
+            &url,
+            &Dialer::default(),
+            Duration::from_secs(5),
+            Some(204),
+        )
+        .await
+        .expect_err("status mismatch");
+        assert!(error.to_string().contains("status 200"), "{error}");
         server.await.expect("server task");
     }
 }

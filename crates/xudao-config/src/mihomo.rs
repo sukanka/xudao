@@ -693,7 +693,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         }
         let resolved = resolve_path(base, Path::new(path));
         let headers = normalize_headers(provider.header);
-        if provider.kind.eq_ignore_ascii_case("http") {
+        let kind = if provider.kind.eq_ignore_ascii_case("http") {
             let url = provider.url.as_deref().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
             })?;
@@ -705,18 +705,20 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
                 &headers,
                 &mut warnings,
             )?;
+            ProxyProviderKind::Http
         } else if provider.kind.eq_ignore_ascii_case("file") {
             if provider.url.is_some() {
                 warnings.push(format!(
                     "rule provider `{name}` sets url on a file provider; url is ignored"
                 ));
             }
+            ProxyProviderKind::File
         } else {
             return Err(ConfigError::Unsupported(format!(
                 "rule provider `{name}` uses unsupported type `{}`; expected http or file",
                 provider.kind
             )));
-        }
+        };
         if provider.interval.is_some() {
             warnings.push(format!(
                 "rule provider `{name}` interval is ignored; providers are loaded once"
@@ -730,6 +732,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         providers.insert(
             name,
             ProviderSpec {
+                kind,
                 behavior,
                 format,
                 path: PathBuf::from(path),
@@ -775,6 +778,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
     }
 
+    let rule_providers = providers.metadata();
     let dns = convert_dns(raw.dns, &mut warnings)?;
     let tun = convert_tun(raw.tun, &mut warnings)?;
     let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
@@ -804,6 +808,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         rules,
         dns,
         proxy_providers,
+        rule_providers,
         tun,
         sniffer,
         ipv6: raw.ipv6.unwrap_or(false),
@@ -1357,7 +1362,6 @@ fn convert_proxy_providers(
     let mut providers = BTreeMap::new();
     let mut providers_with_proxy = Vec::new();
     let mut providers_with_interval = Vec::new();
-    let mut providers_with_health_check = Vec::new();
 
     for (name, provider) in raw {
         require_proxy_name(&name, "proxy provider")?;
@@ -1407,7 +1411,6 @@ fn convert_proxy_providers(
                     &format!("proxy provider `{name}` health-check"),
                     &health.extra,
                 );
-                providers_with_health_check.push(name.clone());
                 HealthCheckConfig {
                     enabled: health.enable.unwrap_or(true),
                     url: health.url,
@@ -1550,13 +1553,6 @@ fn convert_proxy_providers(
             providers_with_interval.join(", ")
         ));
     }
-    if !providers_with_health_check.is_empty() {
-        warnings.push(format!(
-            "proxy provider health checks are stored but not run yet: {}",
-            providers_with_health_check.join(", ")
-        ));
-    }
-
     Ok(providers)
 }
 
@@ -1582,11 +1578,6 @@ fn expand_group(
         return Err(ConfigError::Invalid(format!(
             "proxy group `{name}` timeout must be greater than zero"
         )));
-    }
-    if group.lazy == Some(true) {
-        warnings.push(format!(
-            "proxy group `{name}` sets lazy; health checks run unconditionally"
-        ));
     }
 
     let kind = GroupKind::parse(&group.kind).ok_or_else(|| {
@@ -1663,6 +1654,33 @@ fn expand_group(
         }
     }
 
+    let mut url = group.url;
+    let mut interval_secs = group.interval;
+    let mut timeout_ms = group.timeout;
+    let mut lazy = group.lazy;
+    let mut expected_status = group.expected_status;
+    if matches!(
+        kind,
+        GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance
+    ) && url.is_none()
+    {
+        if let Some((provider_name, health)) = group.providers.iter().find_map(|provider_name| {
+            providers
+                .get(provider_name)
+                .filter(|provider| provider.health_check.enabled)
+                .map(|provider| (provider_name, provider.health_check.clone()))
+        }) {
+            warnings.push(format!(
+                "proxy group `{name}` has no health-check URL; adopting settings from proxy provider `{provider_name}`"
+            ));
+            url = health.url;
+            interval_secs = interval_secs.or(health.interval_secs);
+            timeout_ms = timeout_ms.or(health.timeout_ms);
+            lazy = lazy.or(health.lazy);
+            expected_status = expected_status.or(health.expected_status);
+        }
+    }
+
     let mut default_selected = group.default_selected;
     if let Some(selected) = default_selected.as_deref() {
         if !members
@@ -1677,18 +1695,18 @@ fn expand_group(
     }
 
     let mut parsed = ProxyGroup::new(name, kind, members);
-    parsed.url = group.url;
-    parsed.interval_secs = group.interval;
+    parsed.url = url;
+    parsed.interval_secs = interval_secs;
     parsed.tolerance_ms = group.tolerance;
     parsed.providers = group.providers;
     parsed.filter = group.filter;
     parsed.exclude_filter = group.exclude_filter;
     parsed.default_selected = default_selected;
     parsed.empty_fallback = group.empty_fallback;
-    parsed.expected_status = group.expected_status;
+    parsed.expected_status = expected_status;
     parsed.max_failed_times = group.max_failed_times;
-    parsed.timeout_ms = group.timeout;
-    parsed.lazy = group.lazy;
+    parsed.timeout_ms = timeout_ms;
+    parsed.lazy = lazy;
     parsed.icon = group.icon;
     Ok(parsed)
 }
@@ -1963,6 +1981,123 @@ rules: ['MATCH,all']
             result.config.resolve_outbound("[p]VM 01"),
             Some(Outbound::Vmess(_))
         ));
+    }
+
+    #[test]
+    fn group_adopts_provider_health_check() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("provider.yaml"),
+            "proxies:\n  - { name: node, type: direct }\n",
+        )
+        .expect("write provider");
+
+        let config = r#"
+port: 7890
+proxy-providers:
+  p:
+    type: file
+    path: provider.yaml
+    health-check:
+      enable: true
+      url: http://health.example/generate_204
+      interval: 123
+      timeout: 4321
+      lazy: true
+      expected-status: 204
+proxy-groups:
+  - name: adopted
+    type: fallback
+    use: [p]
+    interval: 10
+  - name: partial
+    type: fallback
+    use: [p]
+    timeout: 999
+    expected-status: 200
+  - name: explicit
+    type: fallback
+    use: [p]
+    url: http://group.example/generate_204
+    timeout: 999
+rules: ['MATCH,DIRECT']
+"#;
+
+        let result = parse_with_base(config, directory.path());
+        let adopted = &result.config.groups["adopted"];
+        assert_eq!(
+            adopted.url.as_deref(),
+            Some("http://health.example/generate_204")
+        );
+        assert_eq!(adopted.interval_secs, Some(10));
+        assert_eq!(adopted.timeout_ms, Some(4321));
+        assert_eq!(adopted.lazy, Some(true));
+        assert_eq!(adopted.expected_status, Some(204));
+
+        let partial = &result.config.groups["partial"];
+        assert_eq!(
+            partial.url.as_deref(),
+            Some("http://health.example/generate_204")
+        );
+        assert_eq!(partial.interval_secs, Some(123));
+        assert_eq!(partial.timeout_ms, Some(999));
+        assert_eq!(partial.lazy, Some(true));
+        assert_eq!(partial.expected_status, Some(200));
+
+        // A group with its own URL does not adopt provider settings.
+        let explicit = &result.config.groups["explicit"];
+        assert_eq!(
+            explicit.url.as_deref(),
+            Some("http://group.example/generate_204")
+        );
+        assert_eq!(explicit.interval_secs, None);
+        assert_eq!(explicit.timeout_ms, Some(999));
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("adopting settings from proxy provider `p`"))
+        );
+    }
+
+    #[test]
+    fn records_rule_provider_metadata() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("ads.yaml"),
+            "payload:\n  - '+.ads.example'\n  - tracker.example\n",
+        )
+        .expect("write ads");
+        std::fs::write(
+            directory.path().join("unused.yaml"),
+            "payload:\n  - unused.example\n",
+        )
+        .expect("write unused");
+
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  ads:
+    type: file
+    behavior: domain
+    format: yaml
+    path: ads.yaml
+  unused:
+    type: file
+    behavior: domain
+    path: unused.yaml
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+"#;
+
+        let result = parse_with_base(config, directory.path());
+        let ads = &result.config.rule_providers["ads"];
+        assert_eq!(ads.kind, ProxyProviderKind::File);
+        assert_eq!(ads.behavior, "domain");
+        assert_eq!(ads.format, "yaml");
+        assert_eq!(ads.rule_count, 2);
+        assert_eq!(result.config.rule_providers["unused"].rule_count, 0);
     }
 
     #[test]

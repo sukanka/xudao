@@ -7,6 +7,7 @@ use xudao_rules::Rule;
 
 use crate::error::ConfigError;
 use crate::fetch::{read_text, resolve_path};
+use crate::model::{ProxyProviderKind, RuleProvider};
 
 const MAX_PROVIDER_ENTRIES: usize = 500_000;
 const MAX_ENTRY_BYTES: usize = 4096;
@@ -30,6 +31,14 @@ impl ProviderBehavior {
             None
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Domain => "domain",
+            Self::IpCidr => "ipcidr",
+            Self::Classical => "classical",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,10 +57,18 @@ impl ProviderFormat {
             None
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yaml => "yaml",
+            Self::Text => "text",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderSpec {
+    pub kind: ProxyProviderKind,
     pub behavior: ProviderBehavior,
     pub format: ProviderFormat,
     pub path: PathBuf,
@@ -62,6 +79,16 @@ enum ProviderRules {
     Domain(Vec<String>),
     IpCidr(Vec<IpNet>),
     Classical(Vec<String>),
+}
+
+impl ProviderRules {
+    fn len(&self) -> usize {
+        match self {
+            Self::Domain(values) => values.len(),
+            Self::IpCidr(values) => values.len(),
+            Self::Classical(values) => values.len(),
+        }
+    }
 }
 
 pub(crate) struct ProviderSet {
@@ -87,6 +114,25 @@ impl ProviderSet {
         }
         self.specs.insert(name, spec);
         Ok(())
+    }
+
+    /// Metadata for the control API, including the loaded rule count.
+    pub fn metadata(&self) -> BTreeMap<String, RuleProvider> {
+        self.specs
+            .iter()
+            .map(|(name, spec)| {
+                let rule_count = self.loaded.get(name).map(ProviderRules::len).unwrap_or(0);
+                (
+                    name.clone(),
+                    RuleProvider {
+                        kind: spec.kind,
+                        behavior: spec.behavior.as_str().to_string(),
+                        format: spec.format.as_str().to_string(),
+                        rule_count,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn expand(&mut self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
@@ -251,6 +297,7 @@ mod tests {
 
     fn spec(behavior: ProviderBehavior, format: ProviderFormat, path: PathBuf) -> ProviderSpec {
         ProviderSpec {
+            kind: ProxyProviderKind::File,
             behavior,
             format,
             path,

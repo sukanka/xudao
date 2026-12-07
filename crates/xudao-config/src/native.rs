@@ -11,8 +11,9 @@ use crate::dns_conf::parse_servers;
 use crate::error::ConfigError;
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
-    Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
+    Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, ProxyProviderKind, REJECT,
+    ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
+    WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 
@@ -464,6 +465,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         providers.insert(
             name.clone(),
             ProviderSpec {
+                kind: ProxyProviderKind::File,
                 behavior,
                 format,
                 path: PathBuf::from(provider.path),
@@ -522,6 +524,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         groups.insert(name, parsed_group);
     }
 
+    let rule_providers = providers.metadata();
     let dns = convert_dns(raw.dns)?;
     let tun = convert_tun(raw.tun, &mut warnings)?;
     let mut config = Config {
@@ -533,6 +536,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         groups,
         rules,
         dns,
+        rule_providers,
         tun,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,

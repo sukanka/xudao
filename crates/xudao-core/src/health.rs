@@ -6,7 +6,10 @@ use xudao_proxy::probe;
 
 pub const DEFAULT_HEALTH_URL: &str = probe::DEFAULT_HEALTH_URL;
 pub const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(300);
+pub const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_HEALTH_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_HEALTH_TOLERANCE_MS: u64 = 50;
+pub const DEFAULT_MAX_FAILED_TIMES: u32 = 1;
 pub const MAX_HEALTH_HISTORY: usize = 10;
 
 #[derive(Debug, Clone)]
@@ -20,6 +23,8 @@ pub struct HistoryEntry {
 pub struct MemberHealth {
     pub alive: bool,
     pub delay: Option<u32>,
+    /// Consecutive failed checks since the last success.
+    pub consecutive_failures: u32,
     pub history: VecDeque<HistoryEntry>,
 }
 
@@ -28,6 +33,7 @@ impl Default for MemberHealth {
         Self {
             alive: true,
             delay: None,
+            consecutive_failures: 0,
             history: VecDeque::new(),
         }
     }
@@ -51,6 +57,10 @@ impl HealthState {
         let entry = entries.entry(name.to_string()).or_default();
         entry.alive = delay.is_some();
         entry.delay = delay;
+        entry.consecutive_failures = match delay {
+            Some(_) => 0,
+            None => entry.consecutive_failures.saturating_add(1),
+        };
         entry.history.push_back(HistoryEntry { time: now, delay });
         while entry.history.len() > MAX_HEALTH_HISTORY {
             entry.history.pop_front();
@@ -104,7 +114,13 @@ mod tests {
         let entry = state.get("proxy").expect("entry");
         assert!(!entry.alive);
         assert_eq!(entry.delay, None);
+        assert_eq!(entry.consecutive_failures, 1);
         assert_eq!(entry.history.len(), 2);
+
+        state.record("proxy", None);
+        assert_eq!(state.get("proxy").expect("entry").consecutive_failures, 2);
+        state.record("proxy", Some(10));
+        assert_eq!(state.get("proxy").expect("entry").consecutive_failures, 0);
 
         for delay in 0..20 {
             state.record("proxy", Some(delay));

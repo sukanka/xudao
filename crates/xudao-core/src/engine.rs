@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use xudao_config::{
     Config, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
@@ -29,7 +29,8 @@ use xudao_proxy::{
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
 use crate::health::{
-    DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TOLERANCE_MS, DEFAULT_HEALTH_URL, HealthState,
+    DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_TOLERANCE_MS,
+    DEFAULT_HEALTH_URL, DEFAULT_MAX_FAILED_TIMES, HealthState, MAX_HEALTH_TIMEOUT_MS,
 };
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
@@ -69,6 +70,8 @@ pub struct Engine {
     groups: BTreeMap<String, ProxyGroup>,
     group_selection: RwLock<HashMap<String, String>>,
     group_counters: RwLock<HashMap<String, AtomicU64>>,
+    /// Lazy groups wait on this notification before their first health check.
+    lazy_activations: BTreeMap<String, LazyActivation>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
     resolver: Arc<Resolver>,
@@ -84,6 +87,11 @@ struct Route<'a> {
     outbound_name: &'a str,
     outbound: &'a ProxyOutbound,
     rule: Option<String>,
+}
+
+struct LazyActivation {
+    activated: AtomicBool,
+    notify: Notify,
 }
 
 pub struct RunningServer {
@@ -137,9 +145,30 @@ impl Engine {
             }
         }
         let mut group_counters = HashMap::new();
+        let mut group_selection = HashMap::new();
+        let mut lazy_activations = BTreeMap::new();
         for (name, group) in &groups {
             if group.kind == GroupKind::LoadBalance {
                 group_counters.insert(name.clone(), AtomicU64::new(0));
+            }
+            if group.kind == GroupKind::Select {
+                if let Some(selected) = group.default_selected.as_deref() {
+                    if let Some(member) = group
+                        .members
+                        .iter()
+                        .find(|member| member.eq_ignore_ascii_case(selected))
+                    {
+                        group_selection.insert(name.clone(), member.clone());
+                    }
+                }
+            } else if group.lazy == Some(true) {
+                lazy_activations.insert(
+                    name.clone(),
+                    LazyActivation {
+                        activated: AtomicBool::new(false),
+                        notify: Notify::new(),
+                    },
+                );
             }
         }
 
@@ -165,8 +194,9 @@ impl Engine {
             rules,
             outbounds,
             groups,
-            group_selection: RwLock::new(HashMap::new()),
+            group_selection: RwLock::new(group_selection),
             group_counters: RwLock::new(group_counters),
+            lazy_activations,
             mode: RwLock::new(initial_mode),
             outbound_mark,
             resolver,
@@ -454,6 +484,8 @@ impl Engine {
 
     fn choose_member(&self, canonical: &str, group: &ProxyGroup, advance: bool) -> Option<String> {
         let first = group.members.first()?.clone();
+        let max_failed_times = group_max_failed_times(group);
+        self.activate_group(canonical);
         match group.kind {
             GroupKind::Select => {
                 let selected = self
@@ -465,16 +497,18 @@ impl Engine {
             }
             GroupKind::UrlTest => {
                 if let Some(selected) = self.health.selected(canonical) {
-                    if self.member_alive(&selected, 0) {
+                    if self.member_alive(&selected, 0, max_failed_times) {
                         return Some(selected);
                     }
                 }
                 let mut best: Option<(String, u32)> = None;
                 for member in &group.members {
-                    if !self.member_alive(member, 0) {
+                    if !self.member_alive(member, 0, max_failed_times) {
                         continue;
                     }
-                    let delay = self.member_delay(member, 0).unwrap_or(u32::MAX);
+                    let delay = self
+                        .member_delay(member, 0, max_failed_times)
+                        .unwrap_or(u32::MAX);
                     if best.as_ref().is_none_or(|(_, current)| delay < *current) {
                         best = Some((member.clone(), delay));
                     }
@@ -485,7 +519,7 @@ impl Engine {
                 group
                     .members
                     .iter()
-                    .find(|member| self.member_alive(member, 0))
+                    .find(|member| self.member_alive(member, 0, max_failed_times))
                     .cloned()
                     .unwrap_or(first),
             ),
@@ -493,7 +527,7 @@ impl Engine {
                 let alive: Vec<&String> = group
                     .members
                     .iter()
-                    .filter(|member| self.member_alive(member, 0))
+                    .filter(|member| self.member_alive(member, 0, max_failed_times))
                     .collect();
                 let members: Vec<&String> = if alive.is_empty() {
                     group.members.iter().collect()
@@ -522,34 +556,49 @@ impl Engine {
         }
     }
 
-    fn member_alive(&self, name: &str, depth: usize) -> bool {
+    /// Wake a lazy group's health loop on first use.
+    fn activate_group(&self, canonical: &str) {
+        if let Some(activation) = self.lazy_activations.get(canonical) {
+            if !activation.activated.load(Ordering::Acquire)
+                && !activation.activated.swap(true, Ordering::AcqRel)
+            {
+                activation.notify.notify_one();
+            }
+        }
+    }
+
+    fn member_alive(&self, name: &str, depth: usize, max_failed_times: u32) -> bool {
         if depth > 16 {
             return false;
         }
+        let max_failed_times = max_failed_times.max(1);
         if let Some((canonical, _)) = self.find_outbound(name) {
             return self
                 .health
                 .get(canonical)
-                .map(|entry| entry.alive)
+                .map(|entry| entry.consecutive_failures < max_failed_times)
                 .unwrap_or(true);
         }
-        if let Some((_, group)) = self.find_group(name) {
+        if let Some((canonical, group)) = self.find_group(name) {
+            self.activate_group(canonical);
             return group
                 .members
                 .iter()
-                .any(|member| self.member_alive(member, depth + 1));
+                .any(|member| self.member_alive(member, depth + 1, max_failed_times));
         }
         false
     }
 
-    fn member_delay(&self, name: &str, depth: usize) -> Option<u32> {
+    fn member_delay(&self, name: &str, depth: usize, max_failed_times: u32) -> Option<u32> {
         if depth > 16 {
             return None;
         }
+        let max_failed_times = max_failed_times.max(1);
         if let Some((canonical, _)) = self.find_outbound(name) {
             return self.health.get(canonical).and_then(|entry| entry.delay);
         }
         let (canonical, group) = self.find_group(name)?;
+        self.activate_group(canonical);
         match group.kind {
             GroupKind::Select => {
                 let member = self
@@ -558,24 +607,24 @@ impl Engine {
                     .ok()
                     .and_then(|selection| selection.get(canonical).cloned())
                     .or_else(|| group.members.first().cloned())?;
-                self.member_delay(&member, depth + 1)
+                self.member_delay(&member, depth + 1, max_failed_times)
             }
             GroupKind::Fallback => group
                 .members
                 .iter()
-                .find(|member| self.member_alive(member, depth + 1))
-                .and_then(|member| self.member_delay(member, depth + 1))
+                .find(|member| self.member_alive(member, depth + 1, max_failed_times))
+                .and_then(|member| self.member_delay(member, depth + 1, max_failed_times))
                 .or_else(|| {
                     group
                         .members
                         .first()
-                        .and_then(|member| self.member_delay(member, depth + 1))
+                        .and_then(|member| self.member_delay(member, depth + 1, max_failed_times))
                 }),
             GroupKind::UrlTest | GroupKind::LoadBalance => group
                 .members
                 .iter()
-                .filter(|member| self.member_alive(member, depth + 1))
-                .filter_map(|member| self.member_delay(member, depth + 1))
+                .filter(|member| self.member_alive(member, depth + 1, max_failed_times))
+                .filter_map(|member| self.member_delay(member, depth + 1, max_failed_times))
                 .min(),
         }
     }
@@ -771,12 +820,20 @@ impl Engine {
 
     /// Whether an outbound or group currently has a healthy route.
     pub fn is_alive(&self, name: &str) -> bool {
-        self.member_alive(name, 0)
+        let max_failed_times = self
+            .find_group(name)
+            .map(|(_, group)| group_max_failed_times(group))
+            .unwrap_or(DEFAULT_MAX_FAILED_TIMES);
+        self.member_alive(name, 0, max_failed_times)
     }
 
     /// Latest delay in milliseconds for an outbound or group.
     pub fn delay(&self, name: &str) -> Option<u32> {
-        self.member_delay(name, 0)
+        let max_failed_times = self
+            .find_group(name)
+            .map(|(_, group)| group_max_failed_times(group))
+            .unwrap_or(DEFAULT_MAX_FAILED_TIMES);
+        self.member_delay(name, 0, max_failed_times)
     }
 
     /// Whether an outbound or group with this name exists.
@@ -827,6 +884,15 @@ impl Engine {
     }
 
     async fn run_health_loop(self: Arc<Self>, name: String) {
+        let Some(canonical) = self
+            .find_group(&name)
+            .map(|(canonical, _)| canonical.to_string())
+        else {
+            return;
+        };
+        if let Some(activation) = self.lazy_activations.get(&canonical) {
+            activation.notify.notified().await;
+        }
         loop {
             let Some((canonical, group)) = self
                 .find_group(&name)
@@ -844,12 +910,29 @@ impl Engine {
                     .unwrap_or(DEFAULT_HEALTH_INTERVAL.as_secs()),
             );
             let tolerance = group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS);
-            self.check_group(&canonical, &group, &url, tolerance).await;
+            let timeout = health_timeout(&group);
+            self.check_group(
+                &canonical,
+                &group,
+                &url,
+                tolerance,
+                timeout,
+                group.expected_status,
+            )
+            .await;
             tokio::time::sleep(interval).await;
         }
     }
 
-    async fn check_group(&self, canonical: &str, group: &ProxyGroup, url: &str, tolerance_ms: u64) {
+    async fn check_group(
+        &self,
+        canonical: &str,
+        group: &ProxyGroup,
+        url: &str,
+        tolerance_ms: u64,
+        timeout: Duration,
+        expected_status: Option<u16>,
+    ) {
         let targets = self.probe_targets(&group.members);
         if targets.is_empty() {
             return;
@@ -868,7 +951,8 @@ impl Engine {
             let semaphore = Arc::clone(&semaphore);
             tasks.spawn(async move {
                 let _permit = semaphore.acquire_owned().await.ok()?;
-                let result = probe::http_delay(&outbound, &url, &dialer).await;
+                let result =
+                    probe::http_probe(&outbound, &url, &dialer, timeout, expected_status).await;
                 Some((outbound_name, result))
             });
         }
@@ -878,8 +962,10 @@ impl Engine {
                 continue;
             };
             match result {
-                Ok(delay) => {
-                    let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
+                Ok(probe) => {
+                    let millis = u32::try_from(probe.delay.as_millis())
+                        .unwrap_or(u32::MAX)
+                        .max(1);
                     self.health.record(&name, Some(millis));
                 }
                 Err(error) => {
@@ -918,12 +1004,13 @@ impl Engine {
     }
 
     fn refresh_url_test(&self, canonical: &str, group: &ProxyGroup, tolerance_ms: u64) {
+        let max_failed_times = group_max_failed_times(group);
         let fastest = group
             .members
             .iter()
-            .filter(|member| self.member_alive(member, 0))
+            .filter(|member| self.member_alive(member, 0, max_failed_times))
             .filter_map(|member| {
-                self.member_delay(member, 0)
+                self.member_delay(member, 0, max_failed_times)
                     .map(|delay| (member.clone(), delay))
             })
             .min_by_key(|(_, delay)| *delay);
@@ -935,10 +1022,12 @@ impl Engine {
             .health
             .selected(canonical)
             .and_then(|current| {
-                if !self.member_alive(&current, 0) {
+                if !self.member_alive(&current, 0, max_failed_times) {
                     return None;
                 }
-                let current_delay = self.member_delay(&current, 0).unwrap_or(u32::MAX);
+                let current_delay = self
+                    .member_delay(&current, 0, max_failed_times)
+                    .unwrap_or(u32::MAX);
                 (current_delay <= fastest_delay.saturating_add(tolerance)).then_some(current)
             })
             .unwrap_or(fastest_member);
@@ -1345,6 +1434,22 @@ fn build_dns_policy(
     Ok(rules)
 }
 
+fn group_max_failed_times(group: &ProxyGroup) -> u32 {
+    group
+        .max_failed_times
+        .unwrap_or(DEFAULT_MAX_FAILED_TIMES)
+        .max(1)
+}
+
+fn health_timeout(group: &ProxyGroup) -> Duration {
+    let millis = group
+        .timeout_ms
+        .filter(|millis| *millis > 0)
+        .unwrap_or(DEFAULT_HEALTH_TIMEOUT_MS)
+        .min(MAX_HEALTH_TIMEOUT_MS);
+    Duration::from_millis(millis)
+}
+
 fn describe_rule(rule: &xudao_rules::Rule) -> String {
     let payload = rule.payload();
     if payload.is_empty() {
@@ -1464,9 +1569,11 @@ fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
-    use xudao_config::{PortRange, SnifferConfig, SnifferProtocol};
+    use xudao_config::{Inbound, InboundProtocols, PortRange, SnifferConfig, SnifferProtocol};
 
     use super::*;
 
@@ -1481,6 +1588,153 @@ mod tests {
             ),
         );
         Engine::new(config).expect("engine")
+    }
+
+    #[test]
+    fn initializes_select_group_from_default_selected() {
+        let mut config = Config::default();
+        let mut group = ProxyGroup::new(
+            "manual",
+            GroupKind::Select,
+            vec!["DIRECT".to_string(), "REJECT".to_string()],
+        );
+        group.default_selected = Some("REJECT".to_string());
+        config.groups.insert("manual".to_string(), group);
+        let engine = Engine::new(config).expect("engine");
+        assert_eq!(engine.group_now("manual").as_deref(), Some("REJECT"));
+
+        let mut config = Config::default();
+        let mut stale = ProxyGroup::new("manual", GroupKind::Select, vec!["DIRECT".to_string()]);
+        stale.default_selected = Some("missing".to_string());
+        config.groups.insert("manual".to_string(), stale);
+        let engine = Engine::new(config).expect("engine");
+        assert_eq!(engine.group_now("manual").as_deref(), Some("DIRECT"));
+    }
+
+    #[tokio::test]
+    async fn health_check_enforces_expected_status() {
+        timeout(Duration::from_secs(10), async {
+            let address = status_server(200).await;
+            let url = format!("http://{address}/status");
+            let mut config = Config::default();
+            let mut group = ProxyGroup::new("auto", GroupKind::UrlTest, vec!["DIRECT".to_string()]);
+            group.url = Some(url.clone());
+            config.groups.insert("auto".to_string(), group);
+            let engine = Engine::new(config).expect("engine");
+            let group = engine.groups.get("auto").expect("group");
+
+            engine
+                .check_group("auto", group, &url, 50, Duration::from_secs(2), Some(204))
+                .await;
+            let entry = engine.health_entry("DIRECT").expect("health entry");
+            assert!(!entry.alive);
+            assert_eq!(entry.consecutive_failures, 1);
+
+            engine
+                .check_group("auto", group, &url, 50, Duration::from_secs(2), Some(200))
+                .await;
+            let entry = engine.health_entry("DIRECT").expect("health entry");
+            assert!(entry.alive);
+            assert_eq!(entry.consecutive_failures, 0);
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[test]
+    fn max_failed_times_marks_members_dead() {
+        let mut config = Config::default();
+        config
+            .outbounds
+            .insert("a".to_string(), xudao_config::Outbound::Direct);
+        config
+            .outbounds
+            .insert("b".to_string(), xudao_config::Outbound::Direct);
+        let mut group = ProxyGroup::new(
+            "auto",
+            GroupKind::Fallback,
+            vec!["a".to_string(), "b".to_string()],
+        );
+        group.max_failed_times = Some(2);
+        config.groups.insert("auto".to_string(), group);
+        let engine = Engine::new(config).expect("engine");
+
+        engine.health.record("a", None);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        engine.health.record("a", None);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+        assert!(!engine.is_alive("a"));
+
+        engine.health.record("a", Some(10));
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn lazy_group_checks_only_after_first_use() {
+        timeout(Duration::from_secs(15), async {
+            let address = status_server(204).await;
+            let url = format!("http://{address}/generate_204");
+            let mut config = Config::default();
+            config.inbounds.push(Inbound {
+                name: "mixed".to_string(),
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                protocols: InboundProtocols::MIXED,
+                transparent: false,
+                block_quic: false,
+            });
+            let mut group = ProxyGroup::new("lazy", GroupKind::UrlTest, vec!["DIRECT".to_string()]);
+            group.url = Some(url);
+            group.interval_secs = Some(1);
+            group.lazy = Some(true);
+            config.groups.insert("lazy".to_string(), group);
+            let engine = Arc::new(Engine::new(config).expect("engine"));
+            let server = Arc::clone(&engine).start().await.expect("server");
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                engine.health_entry("DIRECT").is_none(),
+                "lazy group must not check before first use"
+            );
+
+            assert_eq!(engine.group_now("lazy").as_deref(), Some("DIRECT"));
+            let mut checked = false;
+            for _ in 0..50 {
+                if engine
+                    .health_entry("DIRECT")
+                    .and_then(|entry| entry.delay)
+                    .is_some()
+                {
+                    checked = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(checked, "first use must trigger an immediate check");
+            server.shutdown();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    async fn status_server(status: u16) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        address
     }
 
     #[test]

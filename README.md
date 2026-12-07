@@ -28,7 +28,8 @@ app are still under development.
   are honored; sniffing uses a bounded peek and never consumes relay bytes.
   QUIC sniffing is pending.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
-  health checks and selector switching through the API.
+  health checks, `default-selected`, `timeout`, `expected-status`,
+  `max-failed-times`, lazy activation, and selector switching through the API.
 - Clash-compatible API endpoints, live connection tracking, `/traffic` and
   `/logs` WebSockets, selector switching, runtime mode switching, and on-demand
   latency probes.
@@ -70,7 +71,9 @@ app are still under development.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
   DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts` maps. Hysteria2
   server hostnames still use the system resolver.
-- Provider refresh loops and provider health checks; cached data is loaded once.
+- Provider refresh loops; cached data is loaded once. Provider health checks are
+  not run independently, but groups without a `url` adopt the first
+  health-checked provider's settings.
 - Process/UID metadata from datapaths (rules can parse and match it), VLESS
   Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and
   multiplexed transports.
@@ -171,16 +174,16 @@ selected outbound's UDP session. Flows expire after 60 seconds without a datagra
 or reply. On Linux, the hybrid datapath feeds this path from the TUN device; the
 local SOCKS5 UDP inbound is not wired yet.
 
-| Outbound | UDP support |
-| --- | --- |
-| `DIRECT` | Yes: marked ephemeral socket, targets tried in resolver order |
-| SOCKS5 | Yes: UDP ASSOCIATE, no-auth and username/password |
-| Shadowsocks | Legacy AEAD methods; SS-2022 UDP is unsupported |
-| Hysteria2 | Yes: QUIC datagrams via `rsteria2` |
-| VLESS | Yes: UDP command over the configured TCP/TLS/WebSocket transport |
-| VMess | Unsupported; returns a clear error |
-| Trojan | Unsupported; returns a clear error |
-| HTTP | Unsupported; returns a clear error |
+| Outbound    | UDP support                                                      |
+| ----------- | ---------------------------------------------------------------- |
+| `DIRECT`    | Yes: marked ephemeral socket, targets tried in resolver order    |
+| SOCKS5      | Yes: UDP ASSOCIATE, no-auth and username/password                |
+| Shadowsocks | Legacy AEAD methods; SS-2022 UDP is unsupported                  |
+| Hysteria2   | Yes: QUIC datagrams via `rsteria2`                               |
+| VLESS       | Yes: UDP command over the configured TCP/TLS/WebSocket transport |
+| VMess       | Unsupported; returns a clear error                               |
+| Trojan      | Unsupported; returns a clear error                               |
+| HTTP        | Unsupported; returns a clear error                               |
 
 SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 still uses
 `rsteria2`'s own socket handling, so the outbound mark is not applied to its QUIC
@@ -210,9 +213,18 @@ transparent TCP, forwarded UDP, and cleanup.
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
 
 Health-checked groups accept optional `url`, `interval` (seconds or a duration
-string such as `"5m"`), and `tolerance` (milliseconds) fields for `url-test`,
-`fallback`, and `load-balance`. Defaults are the mihomo health-check URL, 300
-seconds, and 50 milliseconds.
+string such as `"5m"`), `timeout` (milliseconds), `expected-status`,
+`max-failed-times`, `lazy`, and `tolerance` (milliseconds, `url-test` only) for
+`url-test`, `fallback`, and `load-balance`. Defaults are the mihomo health-check
+URL, 300 seconds, a 5000 ms timeout, any 2xx status, a failure threshold of 1,
+and 50 milliseconds.
+
+`max-failed-times` counts consecutive failures per member and resets on success;
+`fallback`, `url-test`, and `load-balance` skip members that reached the
+threshold. `lazy: true` approximates mihomo: the group stays idle until route
+resolution or an API query first uses it, then runs an immediate check and polls
+normally. A group without a `url` adopts the first health-checked provider in
+its `use:` list; group-level fields win.
 
 ## Protocol interop tests
 
@@ -262,6 +274,8 @@ listen = "127.0.0.1:9090"
 ```sh
 curl http://127.0.0.1:9090/version
 curl http://127.0.0.1:9090/proxies
+curl http://127.0.0.1:9090/providers/proxies
+curl http://127.0.0.1:9090/providers/rules
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl -X DELETE http://127.0.0.1:9090/connections
@@ -273,7 +287,10 @@ curl 'http://127.0.0.1:9090/proxies/DIRECT/delay?url=http://www.gstatic.com/gene
 ```
 
 The `/proxies` response includes `alive`, `delay`, and recent `history` entries
-for outbounds checked by group health checks. `/connections` lists active TCP
+for outbounds checked by group health checks, plus `icon` for groups that set
+one. `/providers/proxies` and `/providers/rules` expose Clash-compatible
+provider metadata, including per-node type, liveness, delay, history, and rule
+counts. `/connections` lists active TCP
 connections with byte counters and routing metadata; `DELETE /connections` or
 `DELETE /connections/<id>` terminates them. `/traffic` is a WebSocket that
 sends Clash-style `{"up":<delta>,"down":<delta>}` messages once per second.
