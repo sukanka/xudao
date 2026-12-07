@@ -27,7 +27,7 @@ use xudao_proxy::{ConnectionMeta, ProxyError, Target, TargetHost, TrafficHandler
 
 use crate::nft::{self, UdpCapture};
 use crate::tproxy;
-use crate::{DataPathError, MARK};
+use crate::{DataPathError, OUTBOUND_MARK};
 
 const DEFAULT_DEVICE: &str = "xudao0";
 const DEFAULT_MTU: u16 = 1500;
@@ -475,7 +475,7 @@ impl DnsForwardSession {
         };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_nonblocking(true)?;
-        tproxy::set_mark(socket.as_raw_fd(), MARK)
+        tproxy::set_mark(socket.as_raw_fd(), OUTBOUND_MARK)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         socket.connect(&target.into())?;
         let socket: std::net::UdpSocket = socket.into();

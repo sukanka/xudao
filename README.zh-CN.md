@@ -106,7 +106,10 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 透明捕获需要 root、`nft`、`iproute2` 和 `/dev/net/tun`。TCP 对本机流量使用
 output REDIRECT，对转发流量使用 nftables TPROXY；UDP 使用 TUN：nftables 用
 `0x2` mark 标记数据报，策略路由表 `2024` 将其送到 TUN，用户态中继再从 IP 头恢复
-原始目标并构造应答。本机与转发 UDP 都会被捕获。
+原始目标并构造应答。本机与转发 UDP 都会被捕获。mark 按用途分离：`0x1` 标记
+TPROXY 投递的报文和套接字（策略路由表 `2023`），`0x2` 标记送入 TUN 的 UDP
+（表 `2024`），`0x4` 标记守护进程自己的出站套接字。`0x4` 只跳过捕获、没有策略
+路由规则，因此出站流量走主路由表并到达真实网络。
 
 ```sh
 sudo target/debug/xudao run --config examples/tproxy.toml
@@ -117,9 +120,10 @@ sudo target/debug/xudao run --config /path/to/config.yaml
 `examples/tproxy.toml` 使用占位的 Shadowsocks 配置和显式透明入站。启用
 `tun.enable` 时，如果没有透明入站，会启动 `0.0.0.0:7893` 上的隐式透明 TCP
 监听（端口被占用时尝试后续端口）。守护进程会创建 `table inet xudao`、策略路由表
-`2023`（TCP）和 `2024`（UDP），并在收到 SIGINT/SIGTERM 时删除表、规则、路由和
-TUN 设备。回环、私有、广播和 `tun.route-exclude-address` 目标会绕过捕获；守护
-进程自己的出站 socket 会设置 `0x1` mark，避免被再次捕获。
+`2023`（TPROXY 投递）和 `2024`（UDP TUN），并在收到 SIGINT/SIGTERM 时删除表、
+规则、路由和 TUN 设备。回环、私有、广播和 `tun.route-exclude-address` 目标会
+绕过捕获；守护进程自己的出站 socket 会设置 `0x4` mark，仅跳过捕获，不会被策略
+路由到回环。
 
 转发 UDP 应答要求反向路径过滤接受 TUN 入包。数据面会在自己的 TUN 接口上关闭
 `rp_filter`；如果 `net.ipv4.conf.all.rp_filter` 为严格模式（`1`），发往局域网

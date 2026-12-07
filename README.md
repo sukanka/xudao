@@ -123,7 +123,11 @@ uses nftables TPROXY for forwarded traffic and an output REDIRECT for locally
 generated connections. UDP uses a TUN device: nftables marks datagrams with
 `0x2`, policy table `2024` routes them to the TUN, and the userspace relay
 reconstructs replies from the original destination. Both local and forwarded
-UDP are captured.
+UDP are captured. Marks are split by role: `0x1` marks TPROXY-delivered packets
+and sockets (policy table `2023`), `0x2` marks UDP captured into the TUN (table
+`2024`), and `0x4` marks the daemon's own outbound sockets. The `0x4` mark only
+suppresses capture and has no policy rule, so outbound sockets use the main table
+and the real network.
 
 ```sh
 sudo target/debug/xudao run --config examples/tproxy.toml
@@ -135,10 +139,11 @@ sudo target/debug/xudao run --config /path/to/config.yaml
 transparent inbound. With `tun.enable`, an implicit transparent TCP listener is
 started on `0.0.0.0:7893` (the next few ports are tried if it is taken) unless a
 transparent inbound is configured. The daemon creates `table inet xudao` and
-policy-routing tables `2023` (TCP) and `2024` (UDP), and removes the table,
-rules, routes, and TUN device on SIGINT/SIGTERM. Loopback, private, broadcast,
-and `tun.route-exclude-address` destinations bypass capture; the daemon's own
-outbound sockets are marked `0x1` so they are not captured again.
+policy-routing tables `2023` (TPROXY delivery) and `2024` (UDP TUN), and removes
+the table, rules, routes, and TUN device on SIGINT/SIGTERM. Loopback, private,
+broadcast, and `tun.route-exclude-address` destinations bypass capture; the
+daemon's own outbound sockets are marked `0x4` so they skip capture without being
+policy-routed to loopback.
 
 Forwarded UDP replies require reverse-path filtering to accept the TUN ingress.
 The datapath disables `rp_filter` on its TUN interface; if

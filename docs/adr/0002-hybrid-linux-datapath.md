@@ -40,16 +40,28 @@ Use a hybrid datapath on Linux:
 
 Kernel state:
 
-- `table inet xudao` marks UDP with mark `0x2` in a `type route` output chain
+| Mark  | Owner                             | Policy routing                                                             | Capture behavior                                                                                        |
+| ----- | --------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `0x1` | TPROXY delivery                   | `fwmark 0x1/0x1 lookup 2023`; table 2023 contains `local 0.0.0.0/0 dev lo` | Set on TPROXY-delivered packets and accepted transparent TCP sockets; every capture chain returns on it |
+| `0x2` | UDP TUN capture                   | `fwmark 0x2/0x2 lookup 2024`; table 2024 defaults to the TUN device        | Set in the route output chain for local UDP and in prerouting for forwarded UDP; TUN ingress returns    |
+| `0x4` | Proxy-originated outbound sockets | None                                                                       | `meta mark 0x4 return` in prerouting, output NAT, UDP output, and QUIC filter chains                    |
+
+The marks must not overlap. The policy rule for `0x1` sends every marked packet
+to the loopback table; when the engine also marked outbound sockets with `0x1`,
+proxy dials were routed to `lo` instead of the real interface. `0x4` therefore
+only suppresses nftables capture: it has no `ip rule`, so marked sockets follow
+the main table and reach the network through the normal route. The engine passes
+`0x4` as the outbound mark to its `Dialer` and DNS resolver, covering DIRECT and
+proxy-server dials, health probes, DNS upstreams, and the TUN DNS relay.
+
+The remaining kernel state is:
+
+- `table inet xudao` marks UDP with `0x2` in a `type route` output chain
   (required for mark-triggered rerouting) and in the prerouting chain.
-- Policy table `2024` routes mark `0x2` to the TUN device; table `2023` keeps
-  the existing proxy-mark (`0x1`) local route.
 - Injected replies are exempted with `iifname "<tun>" return` so they cannot be
   captured again.
 - Loopback, private, broadcast, DNS, QUIC-drop (when configured), and
   `tun.route-exclude-address` destinations bypass UDP capture.
-- The proxy's own sockets use mark `0x1`. DNS upstream and relay sockets are
-  marked as well.
 
 Userspace:
 
@@ -65,13 +77,16 @@ Userspace:
   to the same listener. `tcp://` hijack entries are approximated by normal TCP
   proxying.
 
-Cleanup removes the nft table, both policy rules/routes, and the TUN device on
-normal shutdown, `SIGTERM`, and setup failure.
+Cleanup removes the nft table, both policy rules/routes (`0x1`/2023 and
+`0x2`/2024), and the TUN device on normal shutdown, `SIGTERM`, and setup failure.
+No policy rule or route is installed for `0x4`.
 
 ## Consequences
 
 - Transparent UDP works for local and forwarded clients on supported kernels,
   and replies preserve the original destination.
+- Proxy-originated sockets bypass capture without being policy-routed to
+  loopback, so DIRECT and proxied dials use the real network path.
 - The TCP path is not replaced, so existing TPROXY behavior and tests remain
   valid.
 - The userspace relay allocates one payload buffer per datagram because

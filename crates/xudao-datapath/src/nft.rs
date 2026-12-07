@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use ipnet::IpNet;
 
-use crate::{DataPathError, MARK, UDP_MARK};
+use crate::{DataPathError, MARK, OUTBOUND_MARK, UDP_MARK};
 
 const TABLE_NAME: &str = "xudao";
 const TCP_ROUTE_TABLE: &str = "2023";
@@ -160,7 +160,7 @@ fn script(
         (
             "        meta l4proto udp udp dport 443 drop\n",
             format!(
-                "\n    chain output_filter {{\n        type filter hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n        meta l4proto udp udp dport 443 drop\n    }}\n",
+                "\n    chain output_filter {{\n        type filter hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n        meta l4proto udp udp dport 443 drop\n    }}\n",
                 v4 = bypass_v4(udp),
                 v6 = bypass_v6(udp),
             ),
@@ -190,7 +190,7 @@ fn script(
                 ),
                 format!("        iifname \"{device}\" return\n", device = udp.device),
                 format!(
-                    "\n    chain output_udp {{\n        type route hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n{dns_bypass}        meta l4proto udp meta mark set {UDP_MARK:#x}\n    }}\n",
+                    "\n    chain output_udp {{\n        type route hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n{dns_bypass}        meta l4proto udp meta mark set {UDP_MARK:#x}\n    }}\n",
                     v4 = bypass_v4(Some(udp)),
                     v6 = bypass_v6(Some(udp)),
                 ),
@@ -204,6 +204,7 @@ fn script(
     chain prerouting {{
         type filter hook prerouting priority mangle; policy accept;
         meta mark {MARK:#x} return
+        meta mark {OUTBOUND_MARK:#x} return
 {tun_return}        ip daddr {{ {v4} }} return
         ip6 daddr {{ {v6} }} return
 {quic_prerouting}{udp_prerouting}        meta l4proto tcp meta mark set {MARK:#x} tproxy to :{port} accept
@@ -212,6 +213,7 @@ fn script(
     chain output_nat {{
         type nat hook output priority -100; policy accept;
         meta mark {MARK:#x} return
+        meta mark {OUTBOUND_MARK:#x} return
 {dns_rules}        meta nfproto ipv6 return
         ip daddr {{ {v4} }} return
         ip6 daddr {{ {v6} }} return
@@ -371,6 +373,42 @@ mod tests {
         }
     }
 
+    fn chain_body<'a>(script: &'a str, chain: &str) -> &'a str {
+        let needle = format!("chain {chain} ");
+        let start = script.find(&needle).expect("chain present");
+        let rest = &script[start..];
+        let end = rest.find("\n    }").expect("chain end");
+        &rest[..end]
+    }
+
+    #[test]
+    fn mark_values_do_not_collide() {
+        assert_ne!(MARK, UDP_MARK);
+        assert_ne!(MARK, OUTBOUND_MARK);
+        assert_ne!(UDP_MARK, OUTBOUND_MARK);
+    }
+
+    #[test]
+    fn outbound_mark_bypasses_every_capture_chain() {
+        let script = script(7891, Some(1053), true, Some(capture()));
+        for chain in ["prerouting", "output_nat", "output_filter", "output_udp"] {
+            let body = chain_body(&script, chain);
+            assert!(
+                body.contains("meta mark 0x4 return"),
+                "chain {chain} must bypass outbound traffic: {body}"
+            );
+        }
+
+        let output_udp = chain_body(&script, "output_udp");
+        let bypass = output_udp
+            .find("meta mark 0x4 return")
+            .expect("outbound bypass");
+        let udp_mark = output_udp
+            .find("meta mark set 0x2")
+            .expect("UDP capture mark");
+        assert!(bypass < udp_mark);
+    }
+
     #[test]
     fn script_contains_expected_tcp_rules() {
         let script = script(7891, Some(1053), true, None);
@@ -378,6 +416,7 @@ mod tests {
         assert!(script.contains("redirect to :7891"));
         assert!(script.contains("redirect to :1053"));
         assert!(script.contains("meta mark 0x1 return"));
+        assert!(script.contains("meta mark 0x4 return"));
         assert!(script.contains("udp dport 443 drop"));
         assert!(!script.contains("meta mark set 0x2"));
     }

@@ -12,10 +12,16 @@ pub mod tun;
 
 use thiserror::Error;
 
-/// Mark used to keep the proxy's own outbound sockets out of the capture rules.
+/// TPROXY delivery mark. Packets captured by the prerouting rule carry this
+/// mark and policy table 2023 routes marked traffic to loopback so the
+/// transparent socket can accept it.
 pub const MARK: u32 = 0x1;
 /// Mark used to policy-route captured UDP datagrams into the TUN device.
 pub const UDP_MARK: u32 = 0x2;
+/// Mark applied to proxy-originated outbound sockets. It only bypasses the
+/// capture rules; it must not have a policy-routing rule, so marked sockets
+/// keep using the main routing table and reach the real network.
+pub const OUTBOUND_MARK: u32 = 0x4;
 
 #[derive(Debug, Error)]
 pub enum DataPathError {

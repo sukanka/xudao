@@ -1,14 +1,16 @@
 import socket
+import sys
 import threading
 
 UDP_PORT = 19001
 TCP_PORT = 19003
+HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
 
 
 def udp_echo():
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    server.bind(("127.0.0.1", UDP_PORT))
-    print("UDP echo listening", flush=True)
+    server.bind((HOST, UDP_PORT))
+    print(f"UDP echo listening on {HOST}", flush=True)
     while True:
         data, peer = server.recvfrom(65535)
         server.sendto(data, peer)
@@ -17,9 +19,9 @@ def udp_echo():
 def tcp_echo():
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", TCP_PORT))
+    server.bind((HOST, TCP_PORT))
     server.listen(16)
-    print("TCP echo listening", flush=True)
+    print(f"TCP echo listening on {HOST}", flush=True)
     while True:
         connection, _peer = server.accept()
         threading.Thread(target=handle, args=(connection,), daemon=True).start()

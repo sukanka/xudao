@@ -132,7 +132,7 @@ impl Engine {
         let groups = config.groups.clone();
         let outbound_mark = (config.tun.as_ref().is_some_and(|tun| tun.enable)
             || config.inbounds.iter().any(|inbound| inbound.transparent))
-        .then_some(xudao_datapath::MARK);
+        .then_some(xudao_datapath::OUTBOUND_MARK);
 
         for (name, group) in &groups {
             if group.kind != GroupKind::Select {
@@ -1588,6 +1588,41 @@ mod tests {
             ),
         );
         Engine::new(config).expect("engine")
+    }
+
+    #[test]
+    fn transparent_datapath_uses_the_outbound_mark() {
+        let config = Config {
+            tun: Some(TunConfig {
+                enable: true,
+                device: None,
+                stack: None,
+                auto_route: None,
+                auto_redirect: None,
+                auto_detect_interface: None,
+                strict_route: None,
+                dns_hijack: Vec::new(),
+                route_exclude_address: Vec::new(),
+                mtu: None,
+            }),
+            ..Config::default()
+        };
+        let engine = Engine::new(config).expect("engine");
+        assert_eq!(engine.outbound_mark, Some(xudao_datapath::OUTBOUND_MARK));
+
+        let mut config = Config::default();
+        config.inbounds.push(Inbound {
+            name: "tproxy".to_string(),
+            listen: "127.0.0.1:7891".parse().expect("listen"),
+            protocols: InboundProtocols::MIXED,
+            transparent: true,
+            block_quic: false,
+        });
+        let engine = Engine::new(config).expect("engine");
+        assert_eq!(engine.outbound_mark, Some(xudao_datapath::OUTBOUND_MARK));
+
+        let engine = Engine::new(Config::default()).expect("engine");
+        assert_eq!(engine.outbound_mark, None);
     }
 
     #[test]

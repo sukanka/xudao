@@ -15,6 +15,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 BIN=${XUDAO_BIN:-"$ROOT/target/debug/xudao"}
 NS="xudao-e2e-$$"
 CLIENT_NS="xudao-e2e-$$-c"
+ECHO_NS="xudao-e2e-$$-e"
 TUN=xde2e0
 TMP=$(mktemp -d /tmp/xudao-e2e.XXXXXX)
 LOG="$TMP/xudao.log"
@@ -32,11 +33,12 @@ cleanup() {
     if [ -n "${XUDAO_PID:-}" ]; then
         kill -KILL "$XUDAO_PID" 2>/dev/null || true
     fi
-    for pid in $(ip netns pids "$NS" 2>/dev/null); do
-        kill -KILL "$pid" 2>/dev/null || true
+    for ns in "$NS" "$CLIENT_NS" "$ECHO_NS"; do
+        for pid in $(ip netns pids "$ns" 2>/dev/null); do
+            kill -KILL "$pid" 2>/dev/null || true
+        done
+        ip netns del "$ns" 2>/dev/null || true
     done
-    ip netns del "$CLIENT_NS" 2>/dev/null || true
-    ip netns del "$NS" 2>/dev/null || true
     rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -88,6 +90,7 @@ YAML
 
 cleanup_before_start() {
     ip netns del "$CLIENT_NS" 2>/dev/null || true
+    ip netns del "$ECHO_NS" 2>/dev/null || true
     ip netns del "$NS" 2>/dev/null || true
 }
 cleanup_before_start
@@ -113,9 +116,27 @@ ip netns exec "$CLIENT_NS" ip addr add 10.99.0.2/24 dev veth-c
 ip netns exec "$CLIENT_NS" ip link set veth-c up
 ip netns exec "$CLIENT_NS" ip route add default via 10.99.0.1 dev veth-c
 
+# A separate namespace provides a non-loopback TCP/UDP echo destination. The
+# 198.51.100.0/24 TEST-NET-2 range is outside the datapath bypass ranges and the
+# fake-IP range, so transparent TCP and UDP flows must traverse the veth path.
+ip netns add "$ECHO_NS"
+ip netns exec "$ECHO_NS" ip link set lo up
+ip netns exec "$NS" ip link add veth-o type veth peer name veth-e
+ip netns exec "$NS" ip link set veth-e netns "$ECHO_NS"
+ip netns exec "$NS" ip addr add 198.51.100.1/24 dev veth-o
+ip netns exec "$NS" ip link set veth-o up
+ip netns exec "$NS" sysctl -qw net.ipv4.conf.veth-o.rp_filter=0
+ip netns exec "$ECHO_NS" ip addr add 198.51.100.2/24 dev veth-e
+ip netns exec "$ECHO_NS" ip link set veth-e up
+ip netns exec "$ECHO_NS" ip route add default via 198.51.100.1 dev veth-e
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.veth-e.rp_filter=0
+
 ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_dns.py" >"$TMP/dns.log" 2>&1 &
 ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_socks5.py" >"$TMP/socks.log" 2>&1 &
 ip netns exec "$NS" python3 "$ROOT/tests/netns/echo_servers.py" >"$TMP/echo.log" 2>&1 &
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" 198.51.100.2 >"$TMP/echo-veth.log" 2>&1 &
 sleep 0.5
 
 ip netns exec "$NS" "$BIN" run -f "$TMP/config.yaml" >"$LOG" 2>&1 &
@@ -136,6 +157,9 @@ while [ "$attempt" -lt 100 ]; do
     sleep 0.1
 done
 [ "$ready" -eq 1 ] || fail "xudao did not start the hybrid datapath"
+if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x4/(0x)?4'; then
+    fail "OUTBOUND_MARK must not have a policy-routing rule"
+fi
 
 ip netns exec "$NS" python3 "$ROOT/tests/netns/client.py" || fail "local client failed"
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" ||
@@ -157,7 +181,7 @@ XUDAO_PID=
 if ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1; then
     fail "nft table inet xudao still exists after shutdown"
 fi
-if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x(1|2)/(0x)?(1|2)'; then
+if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
     fail "policy routing rules still exist after shutdown"
 fi
 if [ -n "$(ip netns exec "$NS" ip route show table 2023)" ]; then

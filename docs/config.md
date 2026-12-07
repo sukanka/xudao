@@ -654,6 +654,18 @@ and policy-routed through table `2024`. The userspace relay calls
 `TrafficHandler::handle_udp`, preserves the original destination in replies, and
 uses the existing fake-IP and rule evaluation.
 
+Mark allocation:
+
+| Mark  | Purpose                                                                     | Policy routing                                                  |
+| ----- | --------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `0x1` | TPROXY delivery and accepted transparent TCP sockets                        | `fwmark 0x1/0x1 lookup 2023` with a local default route on `lo` |
+| `0x2` | UDP captured into the TUN device                                            | `fwmark 0x2/0x2 lookup 2024` with a default route via the TUN   |
+| `0x4` | Proxy-originated outbound sockets (DIRECT, proxy dials, health probes, DNS) | None; the main table is used                                    |
+
+`0x1` must not be applied to outbound sockets: its policy rule would route every
+proxy dial to loopback. `0x4` only makes the nftables capture chains return, so
+outbound sockets reach the real network through the system route.
+
 Mapping and deviations:
 
 - `device` is the TUN name (`xudao0` when unset). Creation is exclusive; an
@@ -663,7 +675,7 @@ Mapping and deviations:
 - `auto-route` and `auto-redirect` are approximated: the hybrid always installs
   the nftables and policy-routing state it needs.
 - `auto-detect-interface` is ignored; outbound sockets use the system route and
-  the `0x1` mark.
+  the `0x4` mark.
 - `strict-route` is not enforced.
 - `dns-hijack` entries with UDP/53 capture forwarded DNS into the TUN; local DNS
   keeps the output redirect. `tcp://` entries are approximated by proxying TCP

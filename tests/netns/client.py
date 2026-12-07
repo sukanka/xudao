@@ -7,6 +7,8 @@ SOCKS_UDP_PORT = 19002
 TCP_ECHO_PORT = 19003
 MIXED_PORT = 17890
 TRANSPARENT_TARGET = ("203.0.113.5", 19003)
+VETH_TCP_TARGET = ("198.51.100.2", 19003)
+VETH_UDP_TARGET = ("198.51.100.2", 19001)
 
 
 def skip_name(message, offset):
@@ -100,6 +102,15 @@ def main():
     assert transparent.recv(64) == b"transparent-tcp"
     transparent.close()
     print("transparent TCP ok", flush=True)
+
+    veth_tcp = socket.create_connection(VETH_TCP_TARGET, 5)
+    veth_tcp.settimeout(5)
+    veth_tcp.sendall(b"direct-veth-tcp")
+    assert veth_tcp.recv(64) == b"direct-veth-tcp"
+    veth_tcp.close()
+    print("DIRECT veth TCP ok", flush=True)
+    udp_roundtrip(VETH_UDP_TARGET[0], VETH_UDP_TARGET[1], b"direct-veth-udp")
+    print("DIRECT veth UDP ok", flush=True)
     print("LOCAL PASS", flush=True)
 
 
