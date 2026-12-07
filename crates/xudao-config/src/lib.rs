@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod dns_conf;
 mod error;
+mod fetch;
+mod filter;
 mod geo;
 mod load;
 mod mihomo;
@@ -10,14 +13,18 @@ mod providers;
 
 pub use error::ConfigError;
 pub use load::{
-    ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, load_from_path, parse_mihomo, parse_native,
+    ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, load_from_path, load_from_path_with_base,
+    parse_mihomo, parse_native,
 };
 pub use model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
-    Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, TrojanOutbound, VlessOutbound,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, ExternalControllerCors,
+    FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound,
+    Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, PortRange,
+    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
+    SnifferConfig, SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound,
 };
 
+#[derive(Debug)]
 pub(crate) struct BuildResult {
     pub config: Config,
     pub warnings: Vec<String>,

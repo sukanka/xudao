@@ -8,18 +8,22 @@ use crate::outbound::connect_host;
 use crate::target::Target;
 use crate::tls::wrap_tls;
 
+// VLESS takes both the TLS switch and the verification override; grouping them
+// would only add an allocation-free wrapper without improving clarity.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect(
     server: &str,
     port: u16,
     uuid: &str,
     tls: bool,
     sni: Option<&str>,
+    skip_cert_verify: bool,
     target: &Target,
     mark: Option<u32>,
 ) -> Result<BoxedStream> {
     let tcp = connect_host(server, port, mark).await?;
     let mut stream = if tls {
-        wrap_tls(server, tcp, sni).await?
+        wrap_tls(server, tcp, sni, skip_cert_verify).await?
     } else {
         Box::new(tcp)
     };

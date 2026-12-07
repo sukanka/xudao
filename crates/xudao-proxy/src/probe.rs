@@ -178,7 +178,7 @@ pub async fn http_delay(outbound: &Outbound, url: &str, mark: Option<u32>) -> Re
     let probe = async {
         let stream = outbound.connect(&target, mark).await?;
         let mut stream: BoxedStream = if tls {
-            wrap_tls(&sni, stream, Some(&sni)).await?
+            wrap_tls(&sni, stream, Some(&sni), false).await?
         } else {
             stream
         };

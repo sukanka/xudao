@@ -164,9 +164,12 @@ are exposed through `/proxies`; active connections are exposed through
 `GEOIP` and `GEOSITE` rules are expanded at load time from `geoip.dat` and
 `geosite.dat`. Set `general.geoip_path` / `general.geosite_path`, use
 `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`, or place the files in the working
-directory. Regex GEOSITE entries are skipped with a warning. File-based rule
-providers are supported; remote (HTTP) providers, subscriptions, and provider
-refresh are not implemented yet.
+directory. Regex GEOSITE entries are skipped with a warning, and
+`GEOSITE,code@attr` filters by entry attribute. If geo data is missing, loading
+warns and keeps the rules unexpanded; `check` still succeeds and `run` refuses
+to start. Native TOML supports file-based rule providers; the mihomo frontend
+also supports HTTP rule providers and proxy providers (see section 5). Provider
+refresh loops are not implemented.
 
 Rules:
 
@@ -181,26 +184,33 @@ Rules:
 
 ## 5. mihomo YAML frontend
 
-The frontend is a typed mapping layer, not a generic YAML-to-TOML dump. It should
-cover, in order of implementation:
+The frontend is a typed mapping layer, not a generic YAML-to-TOML dump. It
+covers:
 
-- `mixed-port`, `port`, `socks-port`, `allow-lan`, `bind-address`, `mode`,
-  `log-level`, `ipv6`;
+- general settings: `mode`, `log-level`, `ipv6`, `allow-lan`, `bind-address`,
+  `mixed-port`, `port`, `socks-port`, `unified-delay`, `tcp-concurrent`,
+  `find-process-mode`, `keep-alive-idle`, `keep-alive-interval`,
+  `interface-name`, `routing-mark`, `external-controller`,
+  `external-controller-cors`, `secret`, `profile`, `geodata-mode`,
+  `geodata-loader`, `geo-auto-update`, `geo-update-interval`, and `geox-url`;
 - `proxies` and the supported proxy types;
-- `proxy-groups` and their policies;
-- `rules`, `sub-rules`, `rule-providers`;
-- `dns` (nameservers, fallback, fake-IP, policy, hosts);
-- `tun` (enable, stack, device, auto-route, route-address, DNS hijack);
-- `listeners`;
-- `external-controller`, `secret`, `external-ui`;
-- `profile`, `geodata-mode`, `geo-auto-update`, `geox-url` where supported.
+- `proxy-providers` with local files and HTTP subscription caches;
+- `proxy-groups` with `use`, `filter`, `exclude-filter`, `empty-fallback`,
+  `default-selected`, and health-check settings;
+- `rules`, `rule-providers`, and in-place `RULE-SET` expansion;
+- `dns` (nameservers, fake-IP, policy, fallback, hosts flags, DoH/DoT/QUIC
+  specs);
+- `tun` (enable, stack, device, auto-route, auto-redirect,
+  auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
+- `sniffer` (enable, DNS mapping, protocol port ranges, skipped domains);
+- `listeners` is not implemented and remains an error when non-empty.
 
 Compatibility rules:
 
 - Preserve proxy/group names exactly.
 - Preserve rule order; rule order is semantic.
-- Unsupported proxy types are errors when referenced; unused unsupported entries
-  may warn.
+- Unsupported proxy types and transports are skipped with a warning that names
+  the type. A group or rule that references a skipped node fails validation.
 - Unsupported rule types are errors unless they can be proven unreachable; do not
   silently ignore an active rule.
 - `xudao:` is the extension namespace for options with no mihomo equivalent.
@@ -210,10 +220,22 @@ Compatibility rules:
 - YAML tags are rejected unless explicitly supported.
 - Bound file size, nesting depth, alias count/expansion, and string length.
 
+Supported proxy types are `DIRECT`, `REJECT`, `socks5`, `http`,
+`ss`/`shadowsocks`, `trojan`, `vless` over TCP/TLS, and `hysteria2`. Unknown
+proxy types, VMess, VLESS over WebSocket, VLESS with Reality, VLESS with an
+xtls `flow`, authenticated transports, and plugin-based Shadowsocks are skipped
+with an aggregate warning; the warning names the node type and never includes
+credentials or node names. `skip-cert-verify` is honored for Trojan, VLESS, and
+Hysteria2 after an explicit warning; it stays off by default. Hysteria2
+`ports`/`mport` keep the base `port` and warn that port hopping is pending.
+`ws-opts`, legacy `ws-path`/`ws-headers`, `reality-opts`, `client-fingerprint`,
+and certificate `fingerprint` are accepted without failing.
+
 Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`,
-`SRC-IP-CIDR`, `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`, `NETWORK`, `MATCH`,
-`GEOIP`, `GEOSITE`, and the logical `AND`/`OR`/`NOT` groups. Logical rules use
-mihomo's parenthesized condition syntax:
+`IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`,
+`IN-NAME`, `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, `GEOIP`,
+`GEOSITE`, and the logical `AND`/`OR`/`NOT` groups. Logical rules use mihomo's
+parenthesized condition syntax:
 
 ```yaml
 rules:
@@ -240,20 +262,27 @@ target = "DIRECT"
 
 `IN-NAME` matches the inbound name and `IN-PORT` matches its listen port.
 `SRC-IP-CIDR` and `SRC-PORT` use the client address reported by the datapath.
-`GEOIP`/`GEOSITE` are expanded at load time and are rejected inside logical
-rules; process and UID rules are not implemented.
+`IP-CIDR6` is stored as an IPv6 `IpNet`. `GEOIP` accepts a trailing
+`no-resolve`, and `GEOSITE` accepts an `@attribute` suffix such as
+`steam@cn`; the attribute filters the geo entries. `GEOIP`/`GEOSITE` and
+process conditions are allowed inside logical rules; geo conditions are expanded
+recursively. If geo data is unavailable, the rules are kept unexpanded with a
+warning and `check` still succeeds; starting the daemon refuses to run instead
+of silently misrouting those rules. `PROCESS-NAME`, `PROCESS-PATH`, and `UID`
+parse and match, but datapaths do not supply process or UID metadata yet, so
+these rules currently never match; loading warns about it.
 
-File-based rule providers are supported in both frontends. `RULE-SET` expands in
-place at load time, so rule order is preserved and `/rules` shows the expanded
-rules:
+Rule providers are supported in both frontends. `RULE-SET` expands in place at
+load time, so rule order is preserved and `/rules` shows the expanded rules:
 
 ```yaml
 rule-providers:
   ads:
-    type: file
+    type: file # file or http
     behavior: domain
     format: yaml # yaml (default) or text
     path: ./rules/ads.yaml
+    # url: https://example.invalid/ads.txt   # type: http only
 rules:
   - RULE-SET,ads,REJECT
 ```
@@ -273,10 +302,94 @@ target = "REJECT"
 `behavior` is `domain`, `ipcidr`, or `classical`. Domain entries use suffix
 semantics and may start with `+.` or `.`; wildcards are rejected. `ipcidr`
 entries set `no-resolve`. Classical entries are full rules without a target and
-must not contain `MATCH`. Paths are resolved relative to the config file. File
-providers are loaded once; `interval`, `url`, and remote HTTP providers are not
-implemented. Limits are 8 MiB per file, 100,000 entries, and 4096 bytes per
-entry.
+must not contain `MATCH`. `path` is required and resolved against the data
+directory passed with `-d` (or the config file's parent when `-d` is omitted).
+For `type: http`, an existing `path` cache is read without touching the network;
+on a cache miss the URL is fetched with the configured headers, a 10-second
+connect/read timeout, redirects, and an 8 MiB limit, then written atomically
+with mode 0600. Fetch failures fall back to an existing cache with a warning;
+otherwise the error names the provider and a URL redacted to scheme and host.
+`interval` and `proxy` are stored but refresh loops are not implemented. Limits
+are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. Native TOML
+supports file rule providers only.
+
+Proxy providers inject their nodes into `outbounds` before group expansion:
+
+```yaml
+proxy-providers:
+  sub:
+    type: http
+    url: https://example.invalid/subscription
+    path: ./proxy_provider/sub.yaml
+    header:
+      User-Agent: [clashmeta]
+    filter: "^HK"
+    exclude-filter: "quota|expire"
+    override:
+      additional-prefix: "[sub]"
+    health-check:
+      enable: true
+      url: https://example.invalid/generate_204
+      interval: 300
+      timeout: 5000
+      expected-status: 204
+
+proxy-groups:
+  - name: auto
+    type: url-test
+    use: [sub]
+    filter: '^\[sub\]HK'
+    exclude-filter: "backup"
+    empty-fallback: REJECT
+    default-selected: "[sub]HK 01"
+```
+
+Provider `filter`/`exclude-filter` match node names before the prefix is
+applied; group filters match the prefixed names and apply only to
+provider-derived members, never to explicit `proxies`. Members are explicit
+proxies first, then provider nodes in provider order, deduplicated. When the
+result is empty, `empty-fallback` supplies the single member (mihomo behavior);
+an empty group without a fallback is an error. An unknown `use` provider is an
+error. `default-selected` must be a member; otherwise it is warned about and
+ignored. Duplicate resulting node names are an error that names the provider.
+Provider health checks, refresh intervals, and the provider `proxy` field are
+stored but not run yet; the `proxy` field does not affect fetching.
+
+### 5.1 Runtime-pending settings
+
+The model stores TUN, fake-IP DNS, and sniffer settings faithfully, but the
+corresponding runtimes are not implemented in this package. `check` validates
+the model; `run` fails with a clear error when `tun.enable` is true. Enabling the
+sniffer only warns. DNS stores `enhanced-mode`, fake-IP ranges and filters,
+nameserver policies, fallback, DoH/DoT/QUIC specs, and the `url#proxy` syntax
+(split at the last `#`); the resolver currently uses only bare IP, `udp://`, and
+`tcp://` nameservers, so advanced DNS settings warn at load time. `system` is
+accepted as a DNS server value.
+
+`external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
+frontend an unauthenticated off-loopback API is accepted with a prominent
+warning; native TOML keeps the fail-closed error. General settings such as
+`unified-delay`, `tcp-concurrent`, `find-process-mode`, keep-alive values,
+CORS, profile persistence, geodata/geox URLs, `interface-name`, and
+`routing-mark` are stored for future runtimes.
+
+Use `-d/--directory` to set the data directory and `-f/--config` for the config
+path:
+
+```sh
+xudao check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
+```
+
+Known deviations from mihomo in this package:
+
+- VMess, VLESS over WebSocket/Reality, uTLS fingerprints, and plugin transports
+  are not implemented; affected nodes are skipped with warnings.
+- TUN, fake-IP serving, packet sniffing, DoH/DoT/QUIC DNS, and provider refresh
+  loops are modeled but not running yet.
+- Hysteria2 port hopping is not implemented; only the base port is used.
+- Process/UID rules parse, but no datapath supplies the metadata yet.
+- Missing geo data downgrades loading to a warning; `run` then refuses to start
+  rather than silently ignoring GEOIP/GEOSITE rules.
 
 ## 6. Canonical semantics
 

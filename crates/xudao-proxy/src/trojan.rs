@@ -13,11 +13,12 @@ pub(crate) async fn connect(
     port: u16,
     password: &str,
     sni: Option<&str>,
+    skip_cert_verify: bool,
     target: &Target,
     mark: Option<u32>,
 ) -> Result<BoxedStream> {
     let tcp = connect_host(server, port, mark).await?;
-    let mut stream = wrap_tls(server, tcp, sni).await?;
+    let mut stream = wrap_tls(server, tcp, sni, skip_cert_verify).await?;
 
     let password_hash = hex::encode(Sha224::digest(password.as_bytes()));
     let mut request = Vec::with_capacity(64);

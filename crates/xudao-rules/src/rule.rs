@@ -66,10 +66,23 @@ pub enum Rule {
     },
     GeoIp {
         code: String,
+        no_resolve: bool,
         target: String,
     },
     GeoSite {
         code: String,
+        target: String,
+    },
+    ProcessName {
+        value: String,
+        target: String,
+    },
+    ProcessPath {
+        value: String,
+        target: String,
+    },
+    Uid {
+        value: u32,
         target: String,
     },
     And {
@@ -104,6 +117,9 @@ impl Rule {
             | Self::Network { target, .. }
             | Self::GeoIp { target, .. }
             | Self::GeoSite { target, .. }
+            | Self::ProcessName { target, .. }
+            | Self::ProcessPath { target, .. }
+            | Self::Uid { target, .. }
             | Self::And { target, .. }
             | Self::Or { target, .. }
             | Self::Not { target, .. }
@@ -125,6 +141,9 @@ impl Rule {
             Self::Network { .. } => "Network",
             Self::GeoIp { .. } => "GeoIP",
             Self::GeoSite { .. } => "GeoSite",
+            Self::ProcessName { .. } => "ProcessName",
+            Self::ProcessPath { .. } => "ProcessPath",
+            Self::Uid { .. } => "Uid",
             Self::And { .. } => "And",
             Self::Or { .. } => "Or",
             Self::Not { .. } => "Not",
@@ -147,6 +166,8 @@ impl Rule {
                 Network::Udp => "udp".to_string(),
             },
             Self::GeoIp { code, .. } | Self::GeoSite { code, .. } => code.clone(),
+            Self::ProcessName { value, .. } | Self::ProcessPath { value, .. } => value.clone(),
+            Self::Uid { value, .. } => value.to_string(),
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
                 join_conditions(rules)
             }
@@ -158,6 +179,9 @@ impl Rule {
         matches!(
             self,
             Self::IpCidr {
+                no_resolve: true,
+                ..
+            } | Self::GeoIp {
                 no_resolve: true,
                 ..
             }
@@ -293,9 +317,23 @@ impl Rule {
                 })
             }
             "GEOIP" => {
-                require_len(&fields, 3)?;
+                if fields.len() != 3 && fields.len() != 4 {
+                    return Err(RuleParseError::Invalid(
+                        "GEOIP expects 3 or 4 fields".to_string(),
+                    ));
+                }
+                let no_resolve = match fields.get(3) {
+                    None => false,
+                    Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
+                    Some(value) => {
+                        return Err(RuleParseError::Invalid(format!(
+                            "unexpected GEOIP option: {value}"
+                        )));
+                    }
+                };
                 Ok(Self::GeoIp {
                     code: require_value(fields[1])?.to_ascii_uppercase(),
+                    no_resolve,
                     target: require_target(fields[2])?,
                 })
             }
@@ -303,6 +341,30 @@ impl Rule {
                 require_len(&fields, 3)?;
                 Ok(Self::GeoSite {
                     code: require_value(fields[1])?.to_ascii_uppercase(),
+                    target: require_target(fields[2])?,
+                })
+            }
+            "PROCESS-NAME" => {
+                require_len(&fields, 3)?;
+                Ok(Self::ProcessName {
+                    value: require_value(fields[1])?,
+                    target: require_target(fields[2])?,
+                })
+            }
+            "PROCESS-PATH" => {
+                require_len(&fields, 3)?;
+                Ok(Self::ProcessPath {
+                    value: require_value(fields[1])?,
+                    target: require_target(fields[2])?,
+                })
+            }
+            "UID" => {
+                require_len(&fields, 3)?;
+                let value = fields[1]
+                    .parse::<u32>()
+                    .map_err(|_| RuleParseError::Invalid(format!("invalid UID: {}", fields[1])))?;
+                Ok(Self::Uid {
+                    value,
                     target: require_target(fields[2])?,
                 })
             }
@@ -335,6 +397,11 @@ impl Rule {
                 .is_some_and(|name| name.eq_ignore_ascii_case(value)),
             Self::Network { value, .. } => flow.network == *value,
             Self::GeoIp { .. } | Self::GeoSite { .. } => false,
+            Self::ProcessName { value, .. } => {
+                flow.process_name.is_some_and(|process| process == value)
+            }
+            Self::ProcessPath { value, .. } => flow.process_path.is_some_and(|path| path == value),
+            Self::Uid { value, .. } => flow.uid.is_some_and(|uid| uid == *value),
             Self::And { rules, .. } => {
                 !rules.is_empty() && rules.iter().all(|rule| rule.matches(flow))
             }
@@ -358,6 +425,9 @@ pub struct Flow<'a> {
     pub inbound: Option<&'a str>,
     pub inbound_port: u16,
     pub network: Network,
+    pub process_name: Option<&'a str>,
+    pub process_path: Option<&'a str>,
+    pub uid: Option<u32>,
 }
 
 fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
@@ -551,9 +621,55 @@ fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
                 target,
             })
         }
-        "GEOIP" | "GEOSITE" => Err(RuleParseError::UnsupportedType(format!(
-            "{kind} inside logical rules"
-        ))),
+        "GEOIP" => {
+            if fields.len() != 2 && fields.len() != 3 {
+                return Err(RuleParseError::Invalid(
+                    "GEOIP condition expects 2 or 3 fields".to_string(),
+                ));
+            }
+            let no_resolve = match fields.get(2) {
+                None => false,
+                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
+                Some(value) => {
+                    return Err(RuleParseError::Invalid(format!(
+                        "unexpected GEOIP option: {value}"
+                    )));
+                }
+            };
+            Ok(Rule::GeoIp {
+                code: require_value(fields[1])?.to_ascii_uppercase(),
+                no_resolve,
+                target,
+            })
+        }
+        "GEOSITE" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::GeoSite {
+                code: require_value(fields[1])?.to_ascii_uppercase(),
+                target,
+            })
+        }
+        "PROCESS-NAME" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::ProcessName {
+                value: require_value(fields[1])?,
+                target,
+            })
+        }
+        "PROCESS-PATH" => {
+            require_len(&fields, 2)?;
+            Ok(Rule::ProcessPath {
+                value: require_value(fields[1])?,
+                target,
+            })
+        }
+        "UID" => {
+            require_len(&fields, 2)?;
+            let value = fields[1]
+                .parse::<u32>()
+                .map_err(|_| RuleParseError::Invalid(format!("invalid UID: {}", fields[1])))?;
+            Ok(Rule::Uid { value, target })
+        }
         "MATCH" => Err(RuleParseError::Invalid(
             "MATCH is not allowed inside logical rules".to_string(),
         )),
@@ -727,6 +843,9 @@ mod tests {
             inbound: None,
             inbound_port: 0,
             network: Network::Tcp,
+            process_name: None,
+            process_path: None,
+            uid: None,
         }
     }
 
@@ -782,7 +901,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_rule_types() {
         assert!(matches!(
-            Rule::parse_mihomo("PROCESS-NAME,curl,DIRECT"),
+            Rule::parse_mihomo("SCRIPT,foo,DIRECT"),
             Err(RuleParseError::UnsupportedType(_))
         ));
     }
@@ -911,8 +1030,62 @@ mod tests {
         assert!(Rule::parse_mihomo("AND,((DOMAIN,a.test),proxy").is_err());
         assert!(Rule::parse_mihomo("AND,(),proxy").is_err());
         assert!(Rule::parse_mihomo("NOT,((DOMAIN,a.test),(DOMAIN,b.test)),proxy").is_err());
-        assert!(Rule::parse_mihomo("AND,((GEOIP,CN),(DOMAIN,a.test)),proxy").is_err());
         assert!(Rule::parse_mihomo("AND,((MATCH)),proxy").is_err());
         assert!(Rule::parse_mihomo("DOMAIN-SUFFIX,example.com)").is_err());
+    }
+
+    #[test]
+    fn matches_process_and_uid_metadata() {
+        let rules = vec![
+            Rule::parse_mihomo("PROCESS-NAME,git,REJECT").expect("rule"),
+            Rule::parse_mihomo("PROCESS-PATH,/usr/bin/curl,REJECT").expect("rule"),
+            Rule::parse_mihomo("UID,1000,REJECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+        ];
+        let engine = Engine::new(rules);
+
+        let mut candidate = flow(None, None, 443);
+        candidate.process_name = Some("git");
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow(None, None, 443);
+        candidate.process_path = Some("/usr/bin/curl");
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow(None, None, 443);
+        candidate.uid = Some(1000);
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow(None, None, 443);
+        candidate.process_name = Some("git");
+        candidate.uid = Some(1001);
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        assert_eq!(engine.route(&flow(None, None, 443)), Some("DIRECT"));
+    }
+
+    #[test]
+    fn parses_ipv6_cidr_and_geoip_no_resolve() {
+        let rule = Rule::parse_mihomo("IP-CIDR6,2001:db8::/32,DIRECT,no-resolve").expect("rule");
+        assert!(matches!(
+            &rule,
+            Rule::IpCidr { value: ipnet::IpNet::V6(_), no_resolve: true, target }
+                if target == "DIRECT"
+        ));
+
+        let rule = Rule::parse_mihomo("GEOIP,CN,DIRECT,no-resolve").expect("rule");
+        assert!(matches!(
+            &rule,
+            Rule::GeoIp { code, no_resolve: true, target }
+                if code == "CN" && target == "DIRECT"
+        ));
+    }
+
+    #[test]
+    fn parses_process_and_geosite_logical_conditions() {
+        let rule =
+            Rule::parse_mihomo("AND,((PROCESS-NAME,git),(GEOSITE,github@cn)),Git").expect("rule");
+        assert_eq!(rule.kind(), "And");
+        assert_eq!(rule.target(), "Git");
     }
 }

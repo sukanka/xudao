@@ -11,7 +11,7 @@ datapaths, protocol breadth, and the Android app are still under development.
 ## What works
 
 - Native TOML configuration and a mihomo-compatible YAML frontend for the
-  documented subset.
+  documented subset, including `-d/--directory` data-directory resolution.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
 - Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
 - DNS service over UDP/TCP with UDP and TCP upstreams and real-IP-to-domain
@@ -21,23 +21,34 @@ datapaths, protocol breadth, and the Android app are still under development.
 - Clash-compatible API endpoints, live connection tracking, `/traffic` and
   `/logs` WebSockets, selector switching, runtime mode switching, and on-demand
   latency probes.
-- `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat`.
+- `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat` when
+  available.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022), Trojan
-  (TLS), VLESS (TCP/TLS), and Hysteria2 (QUIC).
-- Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `SRC-IP-CIDR`,
-  `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`, `NETWORK`, `MATCH`, and logical
-  `AND`/`OR`/`NOT` groups.
-- File-based rule providers and `RULE-SET` for domain, ipcidr, and classical
-  payloads.
+  (TLS), VLESS (TCP/TLS), and Hysteria2 (QUIC). `skip-cert-verify` is honored
+  for Trojan, VLESS, and Hysteria2 with a warning.
+- Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `IP-CIDR6`,
+  `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`,
+  `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, and logical
+  `AND`/`OR`/`NOT` groups. Process and UID rules parse and match when metadata
+  is supplied; current datapaths do not supply it yet.
+- File and HTTP rule providers with local caches and in-place `RULE-SET`
+  expansion.
+- Proxy providers (`http` and `file`) with group `use`, `filter`,
+  `exclude-filter`, `empty-fallback`, and `default-selected` expansion.
+- `GEOIP`/`GEOSITE` expansion with `no-resolve`, `GEOSITE` `@attribute`
+  filtering, and recursive logical-rule expansion.
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path.
 
 ## Not implemented yet
 
-- TUN and eBPF datapaths; general UDP capture for TPROXY.
-- Fake-IP, DNS sniffing, and DoH/DoT upstreams.
-- Process/UID matching, remote (HTTP) rule providers, and subscriptions.
-- VMess, TUIC, Reality/uTLS, and multiplexed transports.
+- TUN and eBPF datapaths; general UDP capture for TPROXY. A config with
+  `tun.enable: true` loads and validates, but `run` refuses to start.
+- Fake-IP serving, DNS sniffing, DoH/DoT/QUIC upstreams, and DNS policy
+  evaluation.
+- Provider refresh loops and provider health checks; cached data is loaded once.
+- Process/UID metadata from datapaths (rules can parse and match it), VMess,
+  VLESS WebSocket/Reality, Hysteria2 port hopping, and multiplexed transports.
 - Android `VpnService` integration.
 - Zero-downtime reload.
 - Full Clash dashboard parity.
@@ -58,8 +69,14 @@ cargo run -p xudao -- run --config examples/minimal.toml
 Validate a configuration without starting listeners:
 
 ```sh
-cargo run -p xudao -- check --config examples/minimal.yaml
+cargo run -p xudao -- check -f examples/minimal.yaml
+# mihomo-style data directory and config path:
+cargo run -p xudao -- check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 ```
+
+`-d/--directory` resolves relative proxy-provider and rule-provider paths; it
+defaults to the config file's parent directory. `--config` remains available as
+the long form of `-f`.
 
 The example listens on `127.0.0.1:7890` and allows both SOCKS5 and HTTP CONNECT:
 
@@ -96,7 +113,8 @@ QUIC (UDP/443) is dropped by default in transparent mode to prevent browsers
 from bypassing the TCP proxy. Set `block_quic = false` to let QUIC go direct.
 Hysteria2 uses UDP, so if its server port is 443 the transparent inbound must
 set `block_quic = false`; config validation enforces this. `skip-cert-verify` is
-honored for Hysteria2 but rejected for Trojan/VLESS.
+honored for Trojan, VLESS, and Hysteria2 with an explicit warning; it is never
+enabled implicitly.
 
 ## Configuration
 
@@ -123,7 +141,9 @@ geosite_path = "/path/to/geosite.dat"
 For mihomo YAML, either place `geoip.dat` and `geosite.dat` in the working
 directory or set `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`. `GEOIP,LAN` and
 `GEOIP,PRIVATE` use built-in private ranges. Regex entries inside GEOSITE data
-are skipped with a warning.
+are skipped with a warning, and `GEOSITE,code@attr` filters by entry attribute.
+If geo data is unavailable, `check` reports a warning and keeps the rules
+unexpanded; `run` refuses to start rather than silently ignoring them.
 
 ## Control API
 

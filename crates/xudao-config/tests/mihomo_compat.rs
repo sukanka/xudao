@@ -1,0 +1,240 @@
+use std::path::{Path, PathBuf};
+
+use xudao_config::{
+    DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, Mode, Outbound, ProxyProviderKind,
+    SnifferProtocol, load_from_path_with_base,
+};
+use xudao_rules::Rule;
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("mihomo-desktop")
+}
+
+#[test]
+fn loads_full_desktop_fixture() {
+    let dir = fixture_dir();
+    let loaded = load_from_path_with_base(&dir.join("config.yaml"), &dir)
+        .expect("fixture config should load");
+    let config = &loaded.config;
+
+    assert_eq!(config.mode, Mode::Rule);
+    assert!(config.ipv6);
+    assert_eq!(config.find_process_mode, Some(FindProcessMode::Strict));
+    assert_eq!(config.keep_alive_idle_secs, Some(15));
+    assert_eq!(config.keep_alive_interval_secs, Some(15));
+    assert!(config.allow_lan);
+    assert_eq!(config.inbounds.len(), 1);
+    assert_eq!(config.inbounds[0].listen.port(), 7890);
+
+    let api = config.api.as_ref().expect("api");
+    assert_eq!(api.listen, "0.0.0.0:9090".parse().expect("socket"));
+    assert!(api.secret.is_none());
+    let cors = config.external_controller_cors.as_ref().expect("cors");
+    assert_eq!(cors.allow_origins, ["*"]);
+    assert!(cors.allow_private_network);
+    assert!(config.profile.store_selected);
+    assert!(config.profile.store_fake_ip);
+    assert_eq!(config.geodata_mode, Some(true));
+    assert_eq!(config.geodata_loader.as_deref(), Some("standard"));
+    assert_eq!(config.geox_url.len(), 3);
+
+    let tun = config.tun.as_ref().expect("tun");
+    assert!(tun.enable);
+    assert_eq!(tun.device.as_deref(), Some("Meta"));
+    assert_eq!(tun.stack.as_deref(), Some("mips"));
+    assert_eq!(tun.dns_hijack, ["any:53", "tcp://any:53"]);
+    assert_eq!(tun.route_exclude_address.len(), 2);
+    assert_eq!(tun.mtu, None);
+
+    assert!(config.sniffer.enable);
+    assert!(config.sniffer.force_dns_mapping);
+    assert!(config.sniffer.parse_pure_ip);
+    assert!(!config.sniffer.override_destination);
+    let http = &config.sniffer.protocols[&SnifferProtocol::Http];
+    assert_eq!(http.len(), 2);
+    assert!(http[1].contains(8880));
+    assert!(config.sniffer.protocols.contains_key(&SnifferProtocol::Tls));
+    assert!(
+        config
+            .sniffer
+            .protocols
+            .contains_key(&SnifferProtocol::Quic)
+    );
+    assert_eq!(config.sniffer.skip_domain.len(), 1);
+
+    assert_eq!(config.dns.mode, DnsMode::FakeIp);
+    assert_eq!(config.dns.fake_ip_filter_mode, FakeIpFilterMode::Blacklist);
+    assert_eq!(
+        config.dns.fake_ip_range.map(|range| range.to_string()),
+        Some("198.18.0.1/16".to_string())
+    );
+    assert_eq!(config.dns.nameservers.len(), 2);
+    assert_eq!(config.dns.nameservers[0].value, "https://1.1.1.1/dns-query");
+    assert_eq!(config.dns.nameservers[0].proxy.as_deref(), Some("auto"));
+    assert_eq!(config.dns.default_nameservers.len(), 1);
+    assert_eq!(config.dns.direct_nameservers.len(), 1);
+    assert!(config.dns.direct_nameserver_follow_policy);
+    assert_eq!(
+        config.dns.nameserver_policy["geosite:private"][0]
+            .value
+            .as_str(),
+        "system"
+    );
+    assert_eq!(config.dns.fake_ip_filter.len(), 2);
+    assert_eq!(config.dns.prefer_h3, Some(false));
+
+    let provider = &config.proxy_providers["primary"];
+    assert_eq!(provider.kind, ProxyProviderKind::Http);
+    assert_eq!(
+        provider.headers["User-Agent"],
+        vec!["clashmeta".to_string()]
+    );
+    assert_eq!(provider.additional_prefix.as_deref(), Some("[primary]"));
+    assert_eq!(provider.health_check.expected_status, Some(204));
+    assert_eq!(provider.health_check.timeout_ms, Some(5000));
+    assert_eq!(
+        provider.nodes,
+        [
+            "[primary]HK 01".to_string(),
+            "[primary]JP 01".to_string(),
+            "[primary]HY ports".to_string()
+        ]
+    );
+    assert!(matches!(
+        config.resolve_outbound("[primary]HK 01"),
+        Some(Outbound::Hysteria2(_))
+    ));
+    assert!(matches!(
+        config.resolve_outbound("[primary]JP 01"),
+        Some(Outbound::Vless(_))
+    ));
+    assert!(config.resolve_outbound("[primary]VM 01").is_none());
+    let hk = match config.resolve_outbound("[primary]HK 01") {
+        Some(Outbound::Hysteria2(settings)) => settings,
+        other => panic!("expected Hysteria2, got {other:?}"),
+    };
+    assert!(hk.skip_cert_verify);
+
+    let auto = &config.groups["自动选择"];
+    assert_eq!(auto.kind, GroupKind::UrlTest);
+    assert_eq!(auto.members, provider.nodes);
+    assert_eq!(auto.expected_status, Some(204));
+    assert_eq!(auto.max_failed_times, Some(2));
+    assert_eq!(auto.timeout_ms, Some(5000));
+    assert_eq!(auto.tolerance_ms, Some(80));
+    assert_eq!(auto.empty_fallback.as_deref(), Some("REJECT"));
+    assert_eq!(auto.providers, ["primary"]);
+
+    let manual = &config.groups["手动节点"];
+    assert_eq!(manual.default_selected.as_deref(), Some("[primary]HK 01"));
+
+    let stable = &config.groups["稳定优选"];
+    assert_eq!(
+        stable.members,
+        [
+            "[primary]JP 01".to_string(),
+            "[primary]HY ports".to_string()
+        ]
+    );
+    let empty = &config.groups["仅美国"];
+    assert_eq!(empty.members, ["REJECT".to_string()]);
+
+    assert!(config.rules.iter().any(|rule| matches!(
+        rule,
+        Rule::IpCidr {
+            value: ipnet::IpNet::V6(_),
+            no_resolve: true,
+            ..
+        }
+    )));
+    assert!(config.rules.iter().any(|rule| matches!(
+        rule,
+        Rule::ProcessName { value, .. } if value == "udpxy"
+    )));
+    assert!(
+        config
+            .rules
+            .iter()
+            .any(|rule| matches!(rule, Rule::And { .. }))
+    );
+    assert!(config.rules.iter().any(|rule| matches!(
+        rule,
+        Rule::GeoSite { code, .. } if code == "STEAM@CN"
+    )));
+    assert!(config.rules.iter().any(|rule| matches!(
+        rule,
+        Rule::GeoIp {
+            code,
+            no_resolve: true,
+            ..
+        } if code == "CN"
+    )));
+    assert!(config.rules.iter().any(|rule| matches!(
+        rule,
+        Rule::DomainSuffix { value, target }
+            if value == "ads.example.invalid" && target == "REJECT"
+    )));
+    assert!(matches!(
+        config.rules.last(),
+        Some(Rule::Match { target }) if target == "默认线路"
+    ));
+
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("external-controller listens"))
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("TUN is enabled"))
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("vmess"))
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("port hopping"))
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("geoip.dat"))
+    );
+}
+
+#[test]
+fn loads_real_mihomo_config_when_configured() {
+    let Some(path) = std::env::var_os("XUDAO_MIHOMO_CONFIG") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let data = std::env::var_os("XUDAO_MIHOMO_DATA")
+        .map(PathBuf::from)
+        .or_else(|| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let loaded = load_from_path_with_base(&path, &data).expect("real config should load");
+    assert!(!loaded.config.outbounds.is_empty());
+    assert!(loaded.config.tun.as_ref().is_some_and(|tun| tun.enable));
+    assert!(!loaded.config.proxy_providers.is_empty());
+    assert!(!loaded.config.groups.is_empty());
+    assert_eq!(loaded.config.dns.mode, DnsMode::FakeIp);
+    let auto = loaded
+        .config
+        .groups
+        .get("自动选择")
+        .expect("自动选择 group");
+    assert!(auto.members.len() >= 50, "members={}", auto.members.len());
+}

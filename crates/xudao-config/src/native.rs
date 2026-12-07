@@ -7,6 +7,7 @@ use serde::Deserialize;
 use xudao_rules::{Network, Rule};
 
 use crate::BuildResult;
+use crate::dns_conf::parse_servers;
 use crate::error::ConfigError;
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
@@ -451,17 +452,11 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
                 "proxy-groups.{name}.interval must be greater than zero"
             )));
         }
-        groups.insert(
-            name.clone(),
-            ProxyGroup {
-                name,
-                kind,
-                members: group.proxies,
-                url: group.url,
-                interval_secs,
-                tolerance_ms,
-            },
-        );
+        let mut parsed_group = ProxyGroup::new(name.clone(), kind, group.proxies);
+        parsed_group.url = group.url;
+        parsed_group.interval_secs = interval_secs;
+        parsed_group.tolerance_ms = tolerance_ms;
+        groups.insert(name, parsed_group);
     }
 
     let dns = convert_dns(raw.dns)?;
@@ -476,6 +471,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         dns,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,
+        ..Config::default()
     };
     config.ensure_builtins();
 
@@ -617,6 +613,7 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 port,
                 password,
                 sni,
+                skip_cert_verify: false,
             }))
         }
         NativeOutbound::Vless {
@@ -634,6 +631,7 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 uuid,
                 tls,
                 sni,
+                skip_cert_verify: false,
             }))
         }
         NativeOutbound::Hysteria2 {
@@ -762,6 +760,7 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::GeoIp {
                 code: value.to_ascii_uppercase(),
+                no_resolve: false,
                 target,
             })
         }
@@ -946,9 +945,10 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         enable: dns.enable,
         listen,
         mode,
-        nameservers: dns.nameservers,
-        fallback: dns.fallback,
+        nameservers: parse_servers(&dns.nameservers, "dns.nameservers")?,
+        fallback: parse_servers(&dns.fallback, "dns.fallback")?,
         fake_ip_range,
+        ..DnsConfig::default()
     })
 }
 

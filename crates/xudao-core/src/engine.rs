@@ -37,6 +37,8 @@ pub enum CoreError {
     },
     #[error("no inbound listeners are configured")]
     NoInbounds,
+    #[error("unsupported runtime feature: {0}")]
+    Unsupported(String),
     #[error("failed to start transparent inbound `{name}`: {source}")]
     DataPath {
         name: String,
@@ -151,6 +153,18 @@ impl Engine {
         if self.config.inbounds.is_empty() {
             return Err(CoreError::NoInbounds);
         }
+        if self.config.tun.as_ref().is_some_and(|tun| tun.enable) {
+            return Err(CoreError::Unsupported(
+                "TUN datapath is not implemented yet; set tun.enable to false".to_string(),
+            ));
+        }
+        if config_has_geo_rules(&self.config.rules) {
+            return Err(CoreError::InvalidConfig(
+                "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
+                 set general.geoip_path/general.geosite_path or XUDAO_GEOIP_PATH/XUDAO_GEOSITE_PATH"
+                    .to_string(),
+            ));
+        }
 
         let dns = if self.config.dns.enable {
             let listen = self
@@ -158,8 +172,16 @@ impl Engine {
                 .dns
                 .listen
                 .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 1053)));
-            let upstreams = parse_upstreams(&self.config.dns.nameservers)
-                .map_err(|source| CoreError::Dns { source })?;
+            let upstream_values: Vec<String> = self
+                .config
+                .dns
+                .nameservers
+                .iter()
+                .filter(|server| !server.value.eq_ignore_ascii_case("system"))
+                .map(|server| server.value.clone())
+                .collect();
+            let upstreams =
+                parse_upstreams(&upstream_values).map_err(|source| CoreError::Dns { source })?;
             let options = DnsOptions {
                 listen,
                 upstreams,
@@ -318,6 +340,9 @@ impl Engine {
                     inbound: Some(meta.inbound.as_ref()),
                     inbound_port: meta.inbound_port,
                     network: Network::Tcp,
+                    process_name: None,
+                    process_path: None,
+                    uid: None,
                 };
                 let (name, rule) = self.rules.route_with_rule(&flow).ok_or_else(|| {
                     ProxyError::Protocol(format!("no rule matched target {target}"))
@@ -799,6 +824,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             port: settings.port,
             password: settings.password.clone(),
             sni: settings.sni.clone(),
+            skip_cert_verify: settings.skip_cert_verify,
         },
         ConfigOutbound::Vless(settings) => ProxyOutbound::Vless {
             server: settings.server.clone(),
@@ -806,6 +832,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             uuid: settings.uuid.clone(),
             tls: settings.tls,
             sni: settings.sni.clone(),
+            skip_cert_verify: settings.skip_cert_verify,
         },
         ConfigOutbound::Hysteria2(settings) => ProxyOutbound::Hysteria2(Hysteria2Outbound::new(
             &settings.server,
@@ -823,6 +850,16 @@ fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {
         socks: protocols.socks,
         http: protocols.http,
     }
+}
+
+fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
+    rules.iter().any(|rule| match rule {
+        xudao_rules::Rule::GeoIp { .. } | xudao_rules::Rule::GeoSite { .. } => true,
+        xudao_rules::Rule::And { rules, .. }
+        | xudao_rules::Rule::Or { rules, .. }
+        | xudao_rules::Rule::Not { rules, .. } => config_has_geo_rules(rules),
+        _ => false,
+    })
 }
 
 #[cfg(test)]

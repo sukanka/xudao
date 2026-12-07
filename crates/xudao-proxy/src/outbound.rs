@@ -42,6 +42,7 @@ pub enum Outbound {
         port: u16,
         password: String,
         sni: Option<String>,
+        skip_cert_verify: bool,
     },
     Vless {
         server: String,
@@ -49,6 +50,7 @@ pub enum Outbound {
         uuid: String,
         tls: bool,
         sni: Option<String>,
+        skip_cert_verify: bool,
     },
     Hysteria2(Hysteria2Outbound),
 }
@@ -134,14 +136,39 @@ impl Outbound {
                 port,
                 password,
                 sni,
-            } => trojan::connect(server, *port, password, sni.as_deref(), target, mark).await,
+                skip_cert_verify,
+            } => {
+                trojan::connect(
+                    server,
+                    *port,
+                    password,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    target,
+                    mark,
+                )
+                .await
+            }
             Self::Vless {
                 server,
                 port,
                 uuid,
                 tls,
                 sni,
-            } => vless::connect(server, *port, uuid, *tls, sni.as_deref(), target, mark).await,
+                skip_cert_verify,
+            } => {
+                vless::connect(
+                    server,
+                    *port,
+                    uuid,
+                    *tls,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    target,
+                    mark,
+                )
+                .await
+            }
             Self::Hysteria2(settings) => settings.connect(target).await,
         }
     }

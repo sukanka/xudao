@@ -1,10 +1,13 @@
 use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
-use crate::model::{Config, DIRECT, DnsMode, GroupKind, Mode, Outbound, ProxyGroup, REJECT};
+use crate::model::{
+    Config, DIRECT, DnsConfig, DnsMode, GroupKind, Mode, Outbound, ProxyGroup, REJECT,
+};
 use crate::native;
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -37,6 +40,18 @@ pub struct LoadedConfig {
 }
 
 pub fn load_from_path(path: &Path) -> Result<LoadedConfig, ConfigError> {
+    let base = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    load_from_path_with_base(path, base)
+}
+
+/// Load a configuration, resolving relative provider paths against `base`.
+///
+/// mihomo resolves provider paths against its `-d` data directory, which may
+/// differ from the configuration file's parent directory.
+pub fn load_from_path_with_base(path: &Path, base: &Path) -> Result<LoadedConfig, ConfigError> {
     let metadata = std::fs::metadata(path).map_err(|source| ConfigError::Read {
         path: path.to_path_buf(),
         source,
@@ -61,22 +76,24 @@ pub fn load_from_path(path: &Path) -> Result<LoadedConfig, ConfigError> {
         ))
     })?;
 
-    let base = path.parent();
     match format {
-        ConfigFormat::Toml => finish(native::parse_at(&text, base)?),
-        ConfigFormat::MihomoYaml => finish(mihomo::parse_at(&text, base)?),
+        ConfigFormat::Toml => finish(native::parse_at(&text, Some(base))?, ConfigFormat::Toml),
+        ConfigFormat::MihomoYaml => finish(
+            mihomo::parse_at(&text, Some(base))?,
+            ConfigFormat::MihomoYaml,
+        ),
     }
 }
 
 pub fn parse_native(text: &str) -> Result<LoadedConfig, ConfigError> {
-    finish(native::parse(text)?)
+    finish(native::parse(text)?, ConfigFormat::Toml)
 }
 
 pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
-    finish(mihomo::parse(text)?)
+    finish(mihomo::parse(text)?, ConfigFormat::MihomoYaml)
 }
 
-fn finish(mut result: BuildResult) -> Result<LoadedConfig, ConfigError> {
+fn finish(mut result: BuildResult, format: ConfigFormat) -> Result<LoadedConfig, ConfigError> {
     let geoip_path = result.config.geoip_path.clone();
     let geosite_path = result.config.geosite_path.clone();
     let rules = std::mem::take(&mut result.config.rules);
@@ -86,14 +103,18 @@ fn finish(mut result: BuildResult) -> Result<LoadedConfig, ConfigError> {
         geosite_path.as_deref(),
         &mut result.warnings,
     )?;
-    validate(&result.config, &mut result.warnings)?;
+    validate(&result.config, &mut result.warnings, format)?;
     Ok(LoadedConfig {
         config: result.config,
         warnings: result.warnings,
     })
 }
 
-fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+fn validate(
+    config: &Config,
+    warnings: &mut Vec<String>,
+    format: ConfigFormat,
+) -> Result<(), ConfigError> {
     if config.inbounds.is_empty() {
         return Err(ConfigError::Invalid(
             "no inbound listeners are configured".to_string(),
@@ -210,12 +231,45 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
             ));
         }
     }
+    if dns_has_unimplemented_settings(&config.dns) {
+        warnings.push(
+            "advanced DNS settings (DoH/DoT/QUIC upstreams, fallback, or policy) are stored but the DNS runtime does not implement them yet; only bare IP, udp://, and tcp:// nameservers are used"
+                .to_string(),
+        );
+    }
     if let Some(api) = &config.api {
         if !api.listen.ip().is_loopback() && api.secret.is_none() {
-            return Err(ConfigError::Invalid(
-                "API must require a secret when listening off-loopback".to_string(),
-            ));
+            if format == ConfigFormat::MihomoYaml {
+                warnings.push(format!(
+                    "external-controller listens on {} without a secret; the API is reachable from the network. Set `secret` or bind to loopback",
+                    api.listen
+                ));
+            } else {
+                return Err(ConfigError::Invalid(
+                    "API must require a secret when listening off-loopback".to_string(),
+                ));
+            }
         }
+    }
+    if let Some(tun) = &config.tun {
+        if tun.enable {
+            warnings.push(
+                "TUN is enabled but the TUN datapath is not implemented yet; `check` validates the model and `run` will fail at startup"
+                    .to_string(),
+            );
+        }
+    }
+    if config.sniffer.enable {
+        warnings.push(
+            "sniffer is enabled but packet sniffing is not implemented yet; the settings are stored and unused"
+                .to_string(),
+        );
+    }
+    if config.rules.iter().any(rule_uses_process_metadata) {
+        warnings.push(
+            "PROCESS-NAME, PROCESS-PATH, and UID rules are parsed but connection metadata does not include process or UID information yet; those rules will not match"
+                .to_string(),
+        );
     }
     if config
         .inbounds
@@ -241,6 +295,37 @@ fn validate(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigErr
     }
 
     Ok(())
+}
+
+fn dns_has_unimplemented_settings(dns: &DnsConfig) -> bool {
+    if !dns.fallback.is_empty()
+        || !dns.default_nameservers.is_empty()
+        || !dns.proxy_server_nameservers.is_empty()
+        || !dns.direct_nameservers.is_empty()
+        || !dns.nameserver_policy.is_empty()
+    {
+        return true;
+    }
+    dns.nameservers.iter().any(|server| {
+        let value = server.value.as_str();
+        !(value.eq_ignore_ascii_case("system")
+            || value.starts_with("udp://")
+            || value.starts_with("tcp://")
+            || value.parse::<IpAddr>().is_ok()
+            || value.parse::<SocketAddr>().is_ok())
+    })
+}
+
+fn rule_uses_process_metadata(rule: &xudao_rules::Rule) -> bool {
+    match rule {
+        xudao_rules::Rule::ProcessName { .. }
+        | xudao_rules::Rule::ProcessPath { .. }
+        | xudao_rules::Rule::Uid { .. } => true,
+        xudao_rules::Rule::And { rules, .. }
+        | xudao_rules::Rule::Or { rules, .. }
+        | xudao_rules::Rule::Not { rules, .. } => rules.iter().any(rule_uses_process_metadata),
+        _ => false,
+    }
 }
 
 fn validate_groups(config: &Config) -> Result<(), ConfigError> {
@@ -393,7 +478,7 @@ transparent = true
 type = "hysteria2"
 server = "127.0.0.1"
 port = 443
-password = "secret"
+password = "fixture"
 [[rules]]
 type = "match"
 target = "hy"
@@ -419,14 +504,15 @@ target = "auto"
     }
 
     #[test]
-    fn resolves_provider_paths_relative_to_config() {
-        let directory = tempfile::tempdir().expect("temp dir");
+    fn resolves_provider_paths_relative_to_the_base_directory() {
+        let data = tempfile::tempdir().expect("data dir");
+        let configs = tempfile::tempdir().expect("config dir");
         std::fs::write(
-            directory.path().join("rules.yaml"),
+            data.path().join("rules.yaml"),
             "payload:\n  - example.com\n",
         )
         .expect("write provider");
-        let config_path = directory.path().join("config.yaml");
+        let config_path = configs.path().join("config.yaml");
         std::fs::write(
             &config_path,
             r#"
@@ -438,17 +524,47 @@ rule-providers:
     path: rules.yaml
 rules:
   - RULE-SET,local,DIRECT
+  - MATCH,DIRECT
 "#,
         )
         .expect("write config");
 
-        let loaded = load_from_path(&config_path).expect("load config");
-        assert_eq!(loaded.config.rules.len(), 1);
-        assert!(matches!(
-            &loaded.config.rules[0],
-            xudao_rules::Rule::DomainSuffix { value, target }
-                if value == "example.com" && target == "DIRECT"
-        ));
+        let loaded = load_from_path_with_base(&config_path, data.path()).expect("load config");
+        assert_eq!(loaded.config.rules.len(), 2);
+
+        assert!(load_from_path(&config_path).is_err());
+    }
+
+    #[test]
+    fn mihomo_allows_unauthenticated_off_loopback_api_with_warning() {
+        let config = r#"
+mixed-port: 7890
+external-controller: 0.0.0.0:9090
+rules:
+  - MATCH,DIRECT
+"#;
+        let loaded = parse_mihomo(config).expect("config");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("without a secret"))
+        );
+    }
+
+    #[test]
+    fn native_rejects_unauthenticated_off_loopback_api() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[api]
+listen = "0.0.0.0:9090"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        assert!(parse_native(config).is_err());
     }
 
     #[test]

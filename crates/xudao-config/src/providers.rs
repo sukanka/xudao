@@ -6,9 +6,9 @@ use serde::Deserialize;
 use xudao_rules::Rule;
 
 use crate::error::ConfigError;
+use crate::fetch::{read_text, resolve_path};
 
-const MAX_PROVIDER_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_PROVIDER_ENTRIES: usize = 100_000;
+const MAX_PROVIDER_ENTRIES: usize = 500_000;
 const MAX_ENTRY_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,34 +155,10 @@ fn load_provider(
     base: Option<&Path>,
 ) -> Result<ProviderRules, ConfigError> {
     let path = resolve_path(base, &spec.path);
-    let metadata = std::fs::metadata(&path).map_err(|error| {
-        ConfigError::Invalid(format!(
-            "rule provider `{name}`: failed to read {}: {error}",
-            path.display()
-        ))
-    })?;
-    if metadata.len() > MAX_PROVIDER_BYTES {
-        return Err(ConfigError::Invalid(format!(
-            "rule provider `{name}` file {} is too large ({} bytes, limit is {MAX_PROVIDER_BYTES})",
-            path.display(),
-            metadata.len()
-        )));
-    }
-    let bytes = std::fs::read(&path).map_err(|error| {
-        ConfigError::Invalid(format!(
-            "rule provider `{name}`: failed to read {}: {error}",
-            path.display()
-        ))
-    })?;
-    let text = std::str::from_utf8(&bytes).map_err(|error| {
-        ConfigError::Invalid(format!(
-            "rule provider `{name}` file {} is not valid UTF-8: {error}",
-            path.display()
-        ))
-    })?;
+    let text = read_text("rule provider", name, &path)?;
 
     let entries = match spec.format {
-        ProviderFormat::Yaml => parse_yaml(name, &path, text)?,
+        ProviderFormat::Yaml => parse_yaml(name, &path, &text)?,
         ProviderFormat::Text => text
             .lines()
             .map(str::trim)
@@ -267,16 +243,6 @@ fn normalize_domain(name: &str, index: usize, entry: &str) -> Result<String, Con
         )));
     }
     Ok(entry.to_string())
-}
-
-fn resolve_path(base: Option<&Path>, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    match base {
-        Some(base) => base.join(path),
-        None => path.to_path_buf(),
-    }
 }
 
 #[cfg(test)]

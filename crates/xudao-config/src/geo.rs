@@ -15,73 +15,239 @@ pub(crate) fn expand_geo_rules(
     geosite_path: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Rule>, ConfigError> {
-    let needs_geoip = rules
-        .iter()
-        .any(|rule| matches!(rule, Rule::GeoIp { code, .. } if !is_private_code(code)));
-    let needs_geosite = rules
-        .iter()
-        .any(|rule| matches!(rule, Rule::GeoSite { .. }));
-    if !needs_geoip && !needs_geosite {
-        return Ok(rules);
-    }
+    let needs_geoip = rules.iter().any(rule_needs_geoip);
+    let needs_geosite = rules.iter().any(rule_needs_geosite);
 
     let geoip = if needs_geoip {
-        let path = resolve_path(geoip_path, "XUDAO_GEOIP_PATH", "geoip.dat").ok_or_else(|| {
-            ConfigError::Invalid(
-                "GEOIP rules require geoip.dat; set general.geoip_path or XUDAO_GEOIP_PATH"
-                    .to_string(),
-            )
-        })?;
-        Some(decode_geoip(&read_file(&path)?).map_err(|error| {
-            ConfigError::Invalid(format!(
-                "failed to parse geoip data {}: {error}",
-                path.display()
-            ))
-        })?)
+        match resolve_path(geoip_path, "XUDAO_GEOIP_PATH", "geoip.dat") {
+            Some(path) => Some(decode_geoip(&read_file(&path)?).map_err(|error| {
+                ConfigError::Invalid(format!(
+                    "failed to parse geoip data {}: {error}",
+                    path.display()
+                ))
+            })?),
+            None => {
+                let count = count_geoip(&rules);
+                warnings.push(format!(
+                    "geoip.dat was not found; {count} GEOIP rule(s) are kept unexpanded and will not match until geo data is available"
+                ));
+                None
+            }
+        }
     } else {
         None
     };
     let geosite = if needs_geosite {
-        let path =
-            resolve_path(geosite_path, "XUDAO_GEOSITE_PATH", "geosite.dat").ok_or_else(|| {
-                ConfigError::Invalid(
-                    "GEOSITE rules require geosite.dat; set general.geosite_path or XUDAO_GEOSITE_PATH"
-                        .to_string(),
-                )
-            })?;
-        Some(decode_geosite(&read_file(&path)?).map_err(|error| {
-            ConfigError::Invalid(format!(
-                "failed to parse geosite data {}: {error}",
-                path.display()
-            ))
-        })?)
+        match resolve_path(geosite_path, "XUDAO_GEOSITE_PATH", "geosite.dat") {
+            Some(path) => Some(decode_geosite(&read_file(&path)?).map_err(|error| {
+                ConfigError::Invalid(format!(
+                    "failed to parse geosite data {}: {error}",
+                    path.display()
+                ))
+            })?),
+            None => {
+                let count = count_geosite(&rules);
+                warnings.push(format!(
+                    "geosite.dat was not found; {count} GEOSITE rule(s) are kept unexpanded and will not match until geo data is available"
+                ));
+                None
+            }
+        }
     } else {
         None
     };
 
     let mut expanded = Vec::with_capacity(rules.len());
     for rule in rules {
-        match rule {
-            Rule::GeoIp { code, target } => {
-                if is_private_code(&code) {
-                    expand_private(&target, &mut expanded);
-                    continue;
-                }
-                let list = geoip
-                    .as_ref()
-                    .ok_or_else(|| ConfigError::Invalid("geoip data was not loaded".to_string()))?;
-                expand_geoip(list, &code, &target, &mut expanded)?;
-            }
-            Rule::GeoSite { code, target } => {
-                let list = geosite.as_ref().ok_or_else(|| {
-                    ConfigError::Invalid("geosite data was not loaded".to_string())
-                })?;
-                expand_geosite(list, &code, &target, &mut expanded, warnings)?;
-            }
-            other => expanded.push(other),
-        }
+        expand_top_level(
+            rule,
+            geoip.as_ref(),
+            geosite.as_ref(),
+            &mut expanded,
+            warnings,
+        )?;
     }
     Ok(expanded)
+}
+
+fn rule_needs_geoip(rule: &Rule) -> bool {
+    match rule {
+        Rule::GeoIp { code, .. } => !is_private_code(code),
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+            rules.iter().any(rule_needs_geoip)
+        }
+        _ => false,
+    }
+}
+
+fn rule_needs_geosite(rule: &Rule) -> bool {
+    match rule {
+        Rule::GeoSite { .. } => true,
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+            rules.iter().any(rule_needs_geosite)
+        }
+        _ => false,
+    }
+}
+
+fn count_geoip(rules: &[Rule]) -> usize {
+    rules
+        .iter()
+        .map(|rule| match rule {
+            Rule::GeoIp { code, .. } if !is_private_code(code) => 1,
+            Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+                count_geoip(rules)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn count_geosite(rules: &[Rule]) -> usize {
+    rules
+        .iter()
+        .map(|rule| match rule {
+            Rule::GeoSite { .. } => 1,
+            Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+                count_geosite(rules)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn expand_top_level(
+    rule: Rule,
+    geoip: Option<&GeoIpList>,
+    geosite: Option<&GeoSiteList>,
+    expanded: &mut Vec<Rule>,
+    warnings: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    match rule {
+        Rule::GeoIp {
+            code,
+            target,
+            no_resolve,
+        } if is_private_code(&code) => {
+            let _ = no_resolve;
+            expand_private(&target, expanded);
+            Ok(())
+        }
+        Rule::GeoIp {
+            code,
+            target,
+            no_resolve,
+        } => {
+            let Some(list) = geoip else {
+                expanded.push(Rule::GeoIp {
+                    code,
+                    target,
+                    no_resolve,
+                });
+                return Ok(());
+            };
+            expand_geoip(list, &code, &target, expanded)
+        }
+        Rule::GeoSite { code, target } => {
+            let Some(list) = geosite else {
+                expanded.push(Rule::GeoSite { code, target });
+                return Ok(());
+            };
+            expand_geosite(list, &code, &target, expanded, warnings)
+        }
+        Rule::And { rules, target } => {
+            let rules = expand_conditions(rules, geoip, geosite, warnings)?;
+            expanded.push(Rule::And { rules, target });
+            Ok(())
+        }
+        Rule::Or { rules, target } => {
+            let rules = expand_conditions(rules, geoip, geosite, warnings)?;
+            expanded.push(Rule::Or { rules, target });
+            Ok(())
+        }
+        Rule::Not { rules, target } => {
+            let rules = expand_conditions(rules, geoip, geosite, warnings)?;
+            expanded.push(Rule::Not { rules, target });
+            Ok(())
+        }
+        other => {
+            expanded.push(other);
+            Ok(())
+        }
+    }
+}
+
+fn expand_conditions(
+    rules: Vec<Rule>,
+    geoip: Option<&GeoIpList>,
+    geosite: Option<&GeoSiteList>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Rule>, ConfigError> {
+    rules
+        .into_iter()
+        .map(|rule| expand_condition(rule, geoip, geosite, warnings))
+        .collect()
+}
+
+fn expand_condition(
+    rule: Rule,
+    geoip: Option<&GeoIpList>,
+    geosite: Option<&GeoSiteList>,
+    warnings: &mut Vec<String>,
+) -> Result<Rule, ConfigError> {
+    match rule {
+        Rule::GeoIp {
+            code, no_resolve, ..
+        } => {
+            let target = String::new();
+            if is_private_code(&code) {
+                let mut children = Vec::new();
+                expand_private(&target, &mut children);
+                return Ok(Rule::Or {
+                    rules: children,
+                    target,
+                });
+            }
+            let Some(list) = geoip else {
+                return Ok(Rule::GeoIp {
+                    code,
+                    no_resolve,
+                    target,
+                });
+            };
+            let mut children = Vec::new();
+            expand_geoip(list, &code, &target, &mut children)?;
+            Ok(Rule::Or {
+                rules: children,
+                target,
+            })
+        }
+        Rule::GeoSite { code, .. } => {
+            let target = String::new();
+            let Some(list) = geosite else {
+                return Ok(Rule::GeoSite { code, target });
+            };
+            let mut children = Vec::new();
+            expand_geosite(list, &code, &target, &mut children, warnings)?;
+            Ok(Rule::Or {
+                rules: children,
+                target,
+            })
+        }
+        Rule::And { rules, target } => Ok(Rule::And {
+            rules: expand_conditions(rules, geoip, geosite, warnings)?,
+            target,
+        }),
+        Rule::Or { rules, target } => Ok(Rule::Or {
+            rules: expand_conditions(rules, geoip, geosite, warnings)?,
+            target,
+        }),
+        Rule::Not { rules, target } => Ok(Rule::Not {
+            rules: expand_conditions(rules, geoip, geosite, warnings)?,
+            target,
+        }),
+        other => Ok(other),
+    }
 }
 
 fn is_private_code(code: &str) -> bool {
@@ -166,17 +332,29 @@ fn expand_geosite(
     expanded: &mut Vec<Rule>,
     warnings: &mut Vec<String>,
 ) -> Result<(), ConfigError> {
+    let (base_code, attribute) = split_attribute(code);
     let entry = list
         .entry
         .iter()
-        .find(|entry| entry.country_code.eq_ignore_ascii_case(code))
-        .ok_or_else(|| ConfigError::Invalid(format!("unknown GEOSITE code `{code}`")))?;
+        .find(|entry| entry.country_code.eq_ignore_ascii_case(base_code))
+        .ok_or_else(|| ConfigError::Invalid(format!("unknown GEOSITE code `{base_code}`")))?;
 
     let mut skipped_regex = 0;
+    let mut matched = 0;
     for domain in &entry.domain {
+        if let Some(attribute) = attribute {
+            if !domain
+                .attribute
+                .iter()
+                .any(|candidate| candidate.key.eq_ignore_ascii_case(attribute))
+            {
+                continue;
+            }
+        }
         if domain.value.trim().is_empty() {
             continue;
         }
+        matched += 1;
         let target = target.to_string();
         match domain.r#type {
             0 => expanded.push(Rule::DomainKeyword {
@@ -197,10 +375,22 @@ fn expand_geosite(
     }
     if skipped_regex > 0 {
         warnings.push(format!(
-            "GEOSITE `{code}` skipped {skipped_regex} regex entries"
+            "GEOSITE `{base_code}` skipped {skipped_regex} regex entries"
+        ));
+    }
+    if attribute.is_some() && matched == 0 {
+        warnings.push(format!(
+            "GEOSITE code `{code}` matches no domains; the rule will not match"
         ));
     }
     Ok(())
+}
+
+fn split_attribute(code: &str) -> (&str, Option<&str>) {
+    match code.split_once('@') {
+        Some((base, attribute)) if !attribute.is_empty() => (base, Some(attribute)),
+        _ => (code, None),
+    }
 }
 
 fn resolve_path(explicit: Option<&Path>, env: &str, default: &str) -> Option<PathBuf> {
@@ -239,14 +429,12 @@ fn read_file(path: &Path) -> Result<Vec<u8>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use geosite_rs::domain::Attribute;
     use geosite_rs::{Cidr, Domain, GeoIp, GeoSite};
 
-    #[test]
-    fn expands_geoip_and_geosite_rules() {
-        let directory = tempfile::tempdir().expect("temp dir");
+    fn write_geo_files(directory: &tempfile::TempDir) -> (PathBuf, PathBuf) {
         let geoip_path = directory.path().join("geoip.dat");
         let geosite_path = directory.path().join("geosite.dat");
-
         let geoip = GeoIpList {
             entry: vec![GeoIp {
                 country_code: "TEST".to_string(),
@@ -269,6 +457,14 @@ mod tests {
                     Domain {
                         r#type: 2,
                         value: "example.com".to_string(),
+                        attribute: vec![Attribute {
+                            key: "cn".to_string(),
+                            typed_value: None,
+                        }],
+                    },
+                    Domain {
+                        r#type: 2,
+                        value: "global.example".to_string(),
                         attribute: Vec::new(),
                     },
                     Domain {
@@ -279,15 +475,21 @@ mod tests {
                 ],
             }],
         };
-
         std::fs::write(&geoip_path, geosite_rs::encode_geoip(geoip)).expect("write geoip");
         std::fs::write(&geosite_path, geosite_rs::encode_geosite(geosite)).expect("write geosite");
+        (geoip_path, geosite_path)
+    }
 
+    #[test]
+    fn expands_geoip_and_geosite_rules() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (geoip_path, geosite_path) = write_geo_files(&directory);
         let mut warnings = Vec::new();
         let rules = expand_geo_rules(
             vec![
                 Rule::GeoIp {
                     code: "TEST".to_string(),
+                    no_resolve: false,
                     target: "DIRECT".to_string(),
                 },
                 Rule::GeoSite {
@@ -301,7 +503,7 @@ mod tests {
         )
         .expect("expand rules");
 
-        assert_eq!(rules.len(), 4);
+        assert_eq!(rules.len(), 5);
         assert!(matches!(
             &rules[0],
             Rule::IpCidr {
@@ -312,6 +514,96 @@ mod tests {
         ));
         assert!(matches!(&rules[1], Rule::DomainKeyword { .. }));
         assert!(matches!(&rules[2], Rule::DomainSuffix { .. }));
-        assert!(matches!(&rules[3], Rule::Domain { .. }));
+        assert!(matches!(&rules[3], Rule::DomainSuffix { .. }));
+        assert!(matches!(&rules[4], Rule::Domain { .. }));
+    }
+
+    #[test]
+    fn filters_geosite_by_attribute() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (_, geosite_path) = write_geo_files(&directory);
+        let mut warnings = Vec::new();
+        let rules = expand_geo_rules(
+            vec![Rule::GeoSite {
+                code: "TEST@CN".to_string(),
+                target: "DIRECT".to_string(),
+            }],
+            None,
+            Some(&geosite_path),
+            &mut warnings,
+        )
+        .expect("expand rules");
+
+        assert_eq!(rules.len(), 1);
+        assert!(matches!(
+            &rules[0],
+            Rule::DomainSuffix { value, .. } if value == "example.com"
+        ));
+    }
+
+    #[test]
+    fn expands_nested_logical_geo_conditions() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (_, geosite_path) = write_geo_files(&directory);
+        let mut warnings = Vec::new();
+        let rules = expand_geo_rules(
+            vec![Rule::And {
+                rules: vec![
+                    Rule::GeoSite {
+                        code: "TEST".to_string(),
+                        target: String::new(),
+                    },
+                    Rule::ProcessName {
+                        value: "git".to_string(),
+                        target: String::new(),
+                    },
+                ],
+                target: "Git".to_string(),
+            }],
+            None,
+            Some(&geosite_path),
+            &mut warnings,
+        )
+        .expect("expand rules");
+
+        assert_eq!(rules.len(), 1);
+        match &rules[0] {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "Git");
+                assert!(matches!(
+                    &rules[0],
+                    Rule::Or { rules, .. } if rules.len() == 4
+                ));
+                assert!(matches!(
+                    &rules[1],
+                    Rule::ProcessName { value, .. } if value == "git"
+                ));
+            }
+            other => panic!("expected AND, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expands_private_geoip_without_database() {
+        let mut warnings = Vec::new();
+        let rules = expand_geo_rules(
+            vec![Rule::GeoIp {
+                code: "PRIVATE".to_string(),
+                no_resolve: true,
+                target: "DIRECT".to_string(),
+            }],
+            None,
+            None,
+            &mut warnings,
+        )
+        .expect("expand rules");
+        assert_eq!(rules.len(), 12);
+        assert!(rules.iter().all(|rule| matches!(
+            rule,
+            Rule::IpCidr {
+                no_resolve: true,
+                ..
+            }
+        )));
     }
 }

@@ -158,6 +158,7 @@ pub struct TrojanOutbound {
     pub port: u16,
     pub password: String,
     pub sni: Option<String>,
+    pub skip_cert_verify: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +168,7 @@ pub struct VlessOutbound {
     pub uuid: String,
     pub tls: bool,
     pub sni: Option<String>,
+    pub skip_cert_verify: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,14 +188,77 @@ pub enum DnsMode {
     FakeIp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FakeIpFilterMode {
+    #[default]
+    Blacklist,
+    Whitelist,
+}
+
+impl FakeIpFilterMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("blacklist") {
+            Some(Self::Blacklist)
+        } else if value.eq_ignore_ascii_case("whitelist") {
+            Some(Self::Whitelist)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blacklist => "blacklist",
+            Self::Whitelist => "whitelist",
+        }
+    }
+}
+
+/// A DNS upstream as written in mihomo configuration.
+///
+/// `url#proxy` selects the proxy used to reach the upstream; only the last
+/// `#` separates the two so that URL fragments remain part of the URL.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DnsServerSpec {
+    pub value: String,
+    pub proxy: Option<String>,
+}
+
+impl DnsServerSpec {
+    pub fn parse(raw: &str) -> Self {
+        match raw.rsplit_once('#') {
+            Some((value, proxy)) => Self {
+                value: value.trim().to_string(),
+                proxy: (!proxy.trim().is_empty()).then(|| proxy.trim().to_string()),
+            },
+            None => Self {
+                value: raw.trim().to_string(),
+                proxy: None,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsConfig {
     pub enable: bool,
     pub listen: Option<SocketAddr>,
     pub mode: DnsMode,
-    pub nameservers: Vec<String>,
-    pub fallback: Vec<String>,
+    pub ipv6: bool,
+    pub nameservers: Vec<DnsServerSpec>,
+    pub fallback: Vec<DnsServerSpec>,
     pub fake_ip_range: Option<IpNet>,
+    pub fake_ip_filter_mode: FakeIpFilterMode,
+    pub fake_ip_filter: Vec<String>,
+    pub use_hosts: bool,
+    pub use_system_hosts: bool,
+    pub respect_rules: bool,
+    pub default_nameservers: Vec<DnsServerSpec>,
+    pub proxy_server_nameservers: Vec<DnsServerSpec>,
+    pub nameserver_policy: BTreeMap<String, Vec<DnsServerSpec>>,
+    pub direct_nameservers: Vec<DnsServerSpec>,
+    pub direct_nameserver_follow_policy: bool,
+    pub prefer_h3: Option<bool>,
 }
 
 impl Default for DnsConfig {
@@ -202,9 +267,21 @@ impl Default for DnsConfig {
             enable: false,
             listen: None,
             mode: DnsMode::RedirHost,
+            ipv6: false,
             nameservers: Vec::new(),
             fallback: Vec::new(),
             fake_ip_range: None,
+            fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
+            fake_ip_filter: Vec::new(),
+            use_hosts: true,
+            use_system_hosts: true,
+            respect_rules: false,
+            default_nameservers: Vec::new(),
+            proxy_server_nameservers: Vec::new(),
+            nameserver_policy: BTreeMap::new(),
+            direct_nameservers: Vec::new(),
+            direct_nameserver_follow_policy: false,
+            prefer_h3: None,
         }
     }
 }
@@ -251,6 +328,17 @@ impl GroupKind {
     }
 }
 
+/// Health checking as configured for a provider or a group.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HealthCheckConfig {
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub interval_secs: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub lazy: Option<bool>,
+    pub expected_status: Option<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyGroup {
     pub name: String,
@@ -262,6 +350,26 @@ pub struct ProxyGroup {
     pub interval_secs: Option<u64>,
     /// URL-test tolerance in milliseconds.
     pub tolerance_ms: Option<u64>,
+    /// Proxy providers referenced through `use:`.
+    pub providers: Vec<String>,
+    /// Include only provider-derived members matching this regex.
+    pub filter: Option<String>,
+    /// Exclude provider-derived members matching this regex.
+    pub exclude_filter: Option<String>,
+    /// Initially selected member recorded by the source format.
+    pub default_selected: Option<String>,
+    /// Member used when provider expansion produces an empty group.
+    pub empty_fallback: Option<String>,
+    /// Expected health check HTTP status.
+    pub expected_status: Option<u16>,
+    /// Consecutive failures before a member is considered dead.
+    pub max_failed_times: Option<u32>,
+    /// Health check timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Only run health checks lazily.
+    pub lazy: Option<bool>,
+    /// Dashboard icon URL.
+    pub icon: Option<String>,
 }
 
 impl ProxyGroup {
@@ -273,8 +381,183 @@ impl ProxyGroup {
             url: None,
             interval_secs: None,
             tolerance_ms: None,
+            providers: Vec::new(),
+            filter: None,
+            exclude_filter: None,
+            default_selected: None,
+            empty_fallback: None,
+            expected_status: None,
+            max_failed_times: None,
+            timeout_ms: None,
+            lazy: None,
+            icon: None,
         }
     }
+
+    pub fn health_check(&self) -> HealthCheckConfig {
+        HealthCheckConfig {
+            enabled: self.url.is_some(),
+            url: self.url.clone(),
+            interval_secs: self.interval_secs,
+            timeout_ms: self.timeout_ms,
+            lazy: self.lazy,
+            expected_status: self.expected_status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyProviderKind {
+    Http,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyProvider {
+    pub kind: ProxyProviderKind,
+    pub url: Option<String>,
+    /// Local file path, or the cache path for HTTP providers.
+    pub path: PathBuf,
+    pub interval_secs: Option<u64>,
+    pub headers: BTreeMap<String, Vec<String>>,
+    pub filter: Option<String>,
+    pub exclude_filter: Option<String>,
+    pub additional_prefix: Option<String>,
+    pub health_check: HealthCheckConfig,
+    /// Proxy used by mihomo to refresh this provider.
+    pub proxy: Option<String>,
+    /// Proxy names contributed by this provider after filtering and prefixing.
+    pub nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunConfig {
+    pub enable: bool,
+    pub device: Option<String>,
+    pub stack: Option<String>,
+    pub auto_route: Option<bool>,
+    pub auto_redirect: Option<bool>,
+    pub auto_detect_interface: Option<bool>,
+    pub strict_route: Option<bool>,
+    /// DNS hijack targets such as `any:53` or `tcp://any:53`.
+    pub dns_hijack: Vec<String>,
+    pub route_exclude_address: Vec<IpNet>,
+    pub mtu: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SnifferProtocol {
+    Http,
+    Tls,
+    Quic,
+}
+
+impl SnifferProtocol {
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("http") {
+            Some(Self::Http)
+        } else if value.eq_ignore_ascii_case("tls") {
+            Some(Self::Tls)
+        } else if value.eq_ignore_ascii_case("quic") {
+            Some(Self::Quic)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Tls => "tls",
+            Self::Quic => "quic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortRange {
+    /// Inclusive lower bound.
+    pub start: u16,
+    /// Inclusive upper bound.
+    pub end: u16,
+}
+
+impl PortRange {
+    pub fn new(start: u16, end: u16) -> Option<Self> {
+        (start != 0 && end != 0 && start <= end).then_some(Self { start, end })
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        match value.split_once('-') {
+            Some((start, end)) => {
+                let start = start.trim().parse::<u16>().ok()?;
+                let end = end.trim().parse::<u16>().ok()?;
+                Self::new(start, end)
+            }
+            None => {
+                let port = value.parse::<u16>().ok()?;
+                Self::new(port, port)
+            }
+        }
+    }
+
+    pub fn contains(self, port: u16) -> bool {
+        (self.start..=self.end).contains(&port)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SnifferConfig {
+    pub enable: bool,
+    pub force_dns_mapping: bool,
+    pub parse_pure_ip: bool,
+    pub override_destination: bool,
+    /// Sniffed protocols and the destination ports they apply to.
+    pub protocols: BTreeMap<SnifferProtocol, Vec<PortRange>>,
+    pub skip_domain: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindProcessMode {
+    #[default]
+    Strict,
+    Always,
+    Off,
+}
+
+impl FindProcessMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("strict") {
+            Some(Self::Strict)
+        } else if value.eq_ignore_ascii_case("always") {
+            Some(Self::Always)
+        } else if value.eq_ignore_ascii_case("off") {
+            Some(Self::Off)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExternalControllerCors {
+    pub allow_origins: Vec<String>,
+    pub allow_private_network: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProfileConfig {
+    pub store_selected: bool,
+    pub store_fake_ip: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +572,27 @@ pub struct Config {
     pub dns: DnsConfig,
     pub geoip_path: Option<PathBuf>,
     pub geosite_path: Option<PathBuf>,
+    /// Proxy provider definitions after expansion, keyed by provider name.
+    pub proxy_providers: BTreeMap<String, ProxyProvider>,
+    pub tun: Option<TunConfig>,
+    pub sniffer: SnifferConfig,
+    pub ipv6: bool,
+    pub unified_delay: Option<bool>,
+    pub tcp_concurrent: Option<bool>,
+    pub find_process_mode: Option<FindProcessMode>,
+    pub keep_alive_idle_secs: Option<u64>,
+    pub keep_alive_interval_secs: Option<u64>,
+    pub allow_lan: bool,
+    pub bind_address: Option<String>,
+    pub external_controller_cors: Option<ExternalControllerCors>,
+    pub profile: ProfileConfig,
+    pub geodata_mode: Option<bool>,
+    pub geodata_loader: Option<String>,
+    pub geo_auto_update: Option<bool>,
+    pub geo_update_interval_hours: Option<u64>,
+    pub geox_url: BTreeMap<String, String>,
+    pub interface_name: Option<String>,
+    pub routing_mark: Option<u32>,
 }
 
 impl Default for Config {
@@ -304,6 +608,26 @@ impl Default for Config {
             dns: DnsConfig::default(),
             geoip_path: None,
             geosite_path: None,
+            proxy_providers: BTreeMap::new(),
+            tun: None,
+            sniffer: SnifferConfig::default(),
+            ipv6: false,
+            unified_delay: None,
+            tcp_concurrent: None,
+            find_process_mode: None,
+            keep_alive_idle_secs: None,
+            keep_alive_interval_secs: None,
+            allow_lan: false,
+            bind_address: None,
+            external_controller_cors: None,
+            profile: ProfileConfig::default(),
+            geodata_mode: None,
+            geodata_loader: None,
+            geo_auto_update: None,
+            geo_update_interval_hours: None,
+            geox_url: BTreeMap::new(),
+            interface_name: None,
+            routing_mark: None,
         };
         config.ensure_builtins();
         config

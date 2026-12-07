@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use xudao_common::init_logging;
-use xudao_config::load_from_path;
+use xudao_config::load_from_path_with_base;
 use xudao_core::Engine;
 
 #[derive(Debug, Parser)]
@@ -22,14 +22,20 @@ struct Cli {
 enum Command {
     /// Run the proxy daemon.
     Run {
+        /// Data directory for relative provider paths (mihomo `-d`).
+        #[arg(short = 'd', long = "directory")]
+        directory: Option<PathBuf>,
         /// Path to a TOML or mihomo YAML configuration file.
-        #[arg(short, long)]
+        #[arg(short = 'f', long = "config")]
         config: PathBuf,
     },
     /// Validate a configuration file without starting listeners.
     Check {
+        /// Data directory for relative provider paths (mihomo `-d`).
+        #[arg(short = 'd', long = "directory")]
+        directory: Option<PathBuf>,
         /// Path to a TOML or mihomo YAML configuration file.
-        #[arg(short, long)]
+        #[arg(short = 'f', long = "config")]
         config: PathBuf,
     },
 }
@@ -38,13 +44,24 @@ enum Command {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Run { config } => run(config).await,
-        Command::Check { config } => check(config),
+        Command::Run { directory, config } => run(config, directory).await,
+        Command::Check { directory, config } => check(config, directory),
     }
 }
 
-async fn run(path: PathBuf) -> anyhow::Result<()> {
-    let loaded = load_from_path(&path)
+fn base_directory(config: &Path, directory: Option<PathBuf>) -> PathBuf {
+    directory.unwrap_or_else(|| {
+        config
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    })
+}
+
+async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
+    let base = base_directory(&path, directory);
+    let loaded = load_from_path_with_base(&path, &base)
         .with_context(|| format!("failed to load config {}", path.display()))?;
     init_logging(loaded.config.log_level.as_filter()).context("failed to initialize logging")?;
     for warning in &loaded.warnings {
@@ -83,7 +100,7 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
             }
             _ = terminate.recv() => break,
             _ = hangup.recv() => {
-                match load_from_path(&path) {
+                match load_from_path_with_base(&path, &base) {
                     Ok(_) => {
                         tracing::info!("configuration is valid; restarting for reload");
                         drop(api);
@@ -108,8 +125,9 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check(path: PathBuf) -> anyhow::Result<()> {
-    let loaded = load_from_path(&path)
+fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
+    let base = base_directory(&path, directory);
+    let loaded = load_from_path_with_base(&path, &base)
         .with_context(|| format!("failed to load config {}", path.display()))?;
     init_logging(loaded.config.log_level.as_filter()).context("failed to initialize logging")?;
     for warning in &loaded.warnings {

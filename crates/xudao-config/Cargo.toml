@@ -6,12 +6,15 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+fancy-regex.workspace = true
 geosite-rs = "0.1"
 ipnet.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+ureq.workspace = true
 xudao-rules = { path = "../xudao-rules" }
 
 [dev-dependencies]

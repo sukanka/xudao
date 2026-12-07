@@ -9,7 +9,8 @@ Android 应用仍在开发中。
 
 ## 已实现
 
-- 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端。
+- 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端，支持
+  `-d/--directory` 数据目录解析。
 - 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
 - Linux TPROXY 透明 TCP 入站（需要 root、nftables 和 iproute2）。
 - DNS 服务支持 UDP/TCP 监听和 UDP/TCP 上游，并把真实 IP 关联回域名，供透明规则使用。
@@ -17,21 +18,30 @@ Android 应用仍在开发中。
   select 组可通过 API 切换。
 - Clash 兼容的 API、实时连接跟踪、`/traffic` 和 `/logs` WebSocket、select 组切换、
   运行时模式切换，以及按需延迟探测。
-- `GEOIP`/`GEOSITE` 规则，使用本地 `geoip.dat`/`geosite.dat`。
+- `GEOIP`/`GEOSITE` 规则，使用本地可用的 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
-  Trojan（TLS）、VLESS（TCP/TLS）、Hysteria2（QUIC）。
-- 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、
-  `DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、`NETWORK`、`MATCH`，以及逻辑
-  `AND`/`OR`/`NOT` 组合。
-- 文件型 rule providers 和 `RULE-SET`，支持 domain、ipcidr、classical 载荷。
+  Trojan（TLS）、VLESS（TCP/TLS）、Hysteria2（QUIC）。Trojan、VLESS 和
+  Hysteria2 会遵循 `skip-cert-verify`，并给出警告。
+- 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、
+  `SRC-IP-CIDR`、`SRC-IP-CIDR6`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、
+  `NETWORK`、`PROCESS-NAME`、`PROCESS-PATH`、`UID`、`MATCH`，以及逻辑
+  `AND`/`OR`/`NOT` 组合。进程/UID 规则可解析并在有元数据时匹配，当前数据面尚未
+  提供该元数据。
+- 文件型与 HTTP rule providers，带本地缓存，并就地展开 `RULE-SET`。
+- 代理提供者（`http`/`file`），支持组的 `use`、`filter`、`exclude-filter`、
+  `empty-fallback` 和 `default-selected` 展开。
+- `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
+  过滤，以及逻辑规则内递归展开。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径的端到端测试。
 
 ## 尚未实现
 
-- TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。
-- fake-IP、DNS 嗅探、DoH/DoT 上游。
-- 进程/UID 匹配、远程（HTTP）rule providers 和订阅。
-- VMess、TUIC、Reality/uTLS、多路复用传输。
+- TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。`tun.enable: true` 的配置可以加载
+  并校验，但 `run` 会拒绝启动。
+- fake-IP 服务、DNS 嗅探、DoH/DoT/QUIC 上游和 DNS 策略求值。
+- 提供者刷新循环与健康检查；当前只加载一次缓存数据。
+- 数据面的进程/UID 元数据（规则本身已可解析）、VMess、VLESS WebSocket/Reality、
+  Hysteria2 端口跳跃和多路复用传输。
 - Android `VpnService` 集成。
 - 零停机热重载。
 - 完整的 Clash 面板兼容。
@@ -52,8 +62,13 @@ cargo run -p xudao -- run --config examples/minimal.toml
 只校验配置、不启动监听：
 
 ```sh
-cargo run -p xudao -- check --config examples/minimal.yaml
+cargo run -p xudao -- check -f examples/minimal.yaml
+# mihomo 风格的数据目录与配置路径：
+cargo run -p xudao -- check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 ```
+
+`-d/--directory` 用于解析相对的 proxy-provider 和 rule-provider 路径，默认是配置
+文件所在目录。`--config` 仍可作为 `-f` 的长选项使用。
 
 示例监听 `127.0.0.1:7890`，同时支持 SOCKS5 和 HTTP CONNECT：
 
@@ -84,8 +99,8 @@ DoH/DoT 和 fake-IP 尚未实现。
 
 透明模式默认丢弃 QUIC（UDP/443），避免浏览器绕过 TCP 代理；设置
 `block_quic = false` 可让 QUIC 直连。Hysteria2 使用 UDP，如果服务端端口是 443，
-透明入站必须设置 `block_quic = false`；配置校验会强制这一点。Hysteria2 支持
-`skip-cert-verify`，Trojan/VLESS 则仍会拒绝该选项。
+透明入站必须设置 `block_quic = false`；配置校验会强制这一点。`skip-cert-verify`
+会为 Trojan、VLESS 和 Hysteria2 显式生效并给出警告，绝不会隐式开启。
 
 ## 配置
 
@@ -109,7 +124,9 @@ geosite_path = "/path/to/geosite.dat"
 
 mihomo YAML 可以把 `geoip.dat`、`geosite.dat` 放在工作目录，或设置
 `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`。`GEOIP,LAN` 和 `GEOIP,PRIVATE`
-使用内置私有地址段；GEOSITE 数据中的正则条目会跳过并给出警告。
+使用内置私有地址段；GEOSITE 数据中的正则条目会跳过并给出警告，
+`GEOSITE,code@attr` 会按条目属性过滤。geo 数据缺失时，`check` 会警告并保留
+未展开的规则；`run` 会拒绝启动，而不是静默忽略这些规则。
 
 ## 控制 API
 

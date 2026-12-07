@@ -7,13 +7,20 @@ use serde::Deserialize;
 use xudao_rules::Rule;
 
 use crate::BuildResult;
+use crate::dns_conf::parse_servers;
 use crate::error::ConfigError;
+use crate::fetch::{ensure_cached, read_text, resolve_path};
+use crate::filter::CompiledFilter;
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
-    Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, TrojanOutbound, VlessOutbound,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, ExternalControllerCors, FakeIpFilterMode,
+    FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound,
+    InboundProtocols, LogLevel, Mode, Outbound, PortRange, ProfileConfig, ProxyGroup,
+    ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound, SnifferConfig, SnifferProtocol,
+    Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
+
+const MAX_PROVIDER_PROXIES: usize = 100_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -33,28 +40,85 @@ struct MihomoConfig {
     #[serde(default)]
     log_level: Option<String>,
     #[serde(default)]
+    ipv6: Option<bool>,
+    #[serde(default)]
+    unified_delay: Option<bool>,
+    #[serde(default)]
+    tcp_concurrent: Option<bool>,
+    #[serde(default)]
+    find_process_mode: Option<String>,
+    #[serde(default)]
+    keep_alive_idle: Option<u64>,
+    #[serde(default)]
+    keep_alive_interval: Option<u64>,
+    #[serde(default)]
+    interface_name: Option<String>,
+    #[serde(default)]
+    routing_mark: Option<u32>,
+    #[serde(default)]
+    external_controller: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    external_controller_cors: Option<MihomoCors>,
+    #[serde(default)]
+    profile: Option<MihomoProfile>,
+    #[serde(default)]
+    geodata_mode: Option<bool>,
+    #[serde(default)]
+    geodata_loader: Option<String>,
+    #[serde(default)]
+    geo_auto_update: Option<bool>,
+    #[serde(default)]
+    geo_update_interval: Option<u64>,
+    #[serde(default)]
+    geox_url: BTreeMap<String, String>,
+    #[serde(default)]
     proxies: Vec<MihomoProxy>,
+    #[serde(default)]
+    proxy_providers: BTreeMap<String, MihomoProxyProvider>,
     #[serde(default)]
     proxy_groups: Vec<MihomoGroup>,
     #[serde(default)]
     rules: Vec<String>,
     #[serde(default)]
+    rule_providers: BTreeMap<String, MihomoRuleProvider>,
+    #[serde(default)]
     dns: Option<MihomoDns>,
     #[serde(default)]
     tun: Option<MihomoTun>,
     #[serde(default)]
+    sniffer: Option<MihomoSniffer>,
+    #[serde(default)]
     listeners: Vec<serde_yaml_ng::Value>,
-    #[serde(default)]
-    external_controller: Option<String>,
-    #[serde(default)]
-    secret: Option<String>,
-    #[serde(default, rename = "rule-providers")]
-    rule_providers: BTreeMap<String, MihomoRuleProvider>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MihomoCors {
+    #[serde(default)]
+    allow_origins: Vec<String>,
+    #[serde(default)]
+    allow_private_network: bool,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MihomoProfile {
+    #[serde(default)]
+    store_selected: bool,
+    #[serde(default)]
+    store_fake_ip: bool,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 struct MihomoGroup {
     name: String,
     #[serde(rename = "type")]
@@ -71,11 +135,28 @@ struct MihomoGroup {
     tolerance: Option<u64>,
     #[serde(default)]
     lazy: Option<bool>,
+    #[serde(default)]
+    filter: Option<String>,
+    #[serde(default)]
+    exclude_filter: Option<String>,
+    #[serde(default)]
+    default_selected: Option<String>,
+    #[serde(default)]
+    empty_fallback: Option<String>,
+    #[serde(default)]
+    expected_status: Option<u16>,
+    #[serde(default)]
+    max_failed_times: Option<u32>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default)]
+    icon: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 struct MihomoRuleProvider {
     #[serde(rename = "type")]
     kind: String,
@@ -88,11 +169,90 @@ struct MihomoRuleProvider {
     interval: Option<u64>,
     #[serde(default)]
     format: Option<String>,
+    #[serde(default)]
+    header: BTreeMap<String, StringOrList>,
+    #[serde(default)]
+    proxy: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MihomoProxyProvider {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    interval: Option<u64>,
+    #[serde(default)]
+    header: BTreeMap<String, StringOrList>,
+    #[serde(default)]
+    filter: Option<String>,
+    #[serde(default)]
+    exclude_filter: Option<String>,
+    #[serde(default)]
+    health_check: Option<MihomoHealthCheck>,
+    #[serde(default)]
+    proxy: Option<String>,
+    #[serde(default, rename = "override")]
+    override_config: Option<MihomoProviderOverride>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MihomoProviderOverride {
+    #[serde(default)]
+    additional_prefix: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MihomoHealthCheck {
+    #[serde(default)]
+    enable: Option<bool>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    interval: Option<u64>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default)]
+    lazy: Option<bool>,
+    #[serde(default)]
+    expected_status: Option<u16>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrList {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
+}
+
+// Many mihomo proxy options are accepted for compatibility even when the
+// corresponding runtime feature is not implemented yet.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 struct MihomoProxy {
     name: String,
     #[serde(rename = "type")]
@@ -101,6 +261,10 @@ struct MihomoProxy {
     server: Option<String>,
     #[serde(default)]
     port: Option<u16>,
+    #[serde(default)]
+    ports: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    mport: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
@@ -111,6 +275,8 @@ struct MihomoProxy {
     cipher: Option<String>,
     #[serde(default)]
     uuid: Option<String>,
+    #[serde(default, rename = "alterId")]
+    alter_id: Option<u32>,
     #[serde(default)]
     tls: Option<bool>,
     #[serde(default)]
@@ -120,11 +286,61 @@ struct MihomoProxy {
     #[serde(default)]
     network: Option<String>,
     #[serde(default)]
+    ws_opts: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    ws_path: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    ws_headers: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    reality_opts: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    flow: Option<String>,
+    #[serde(default)]
+    client_fingerprint: Option<String>,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
     obfs: Option<String>,
-    #[serde(default, rename = "obfs-password")]
+    #[serde(default)]
     obfs_password: Option<String>,
-    #[serde(default, rename = "skip-cert-verify")]
+    #[serde(default)]
     skip_cert_verify: Option<bool>,
+    #[serde(default)]
+    udp: Option<bool>,
+    #[serde(default)]
+    plugin: Option<String>,
+    #[serde(default)]
+    plugin_opts: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    auth_str: Option<String>,
+    #[serde(default)]
+    up: Option<u64>,
+    #[serde(default)]
+    down: Option<u64>,
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    protocol_param: Option<String>,
+    #[serde(default)]
+    alpn: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    packet_encoding: Option<String>,
+    #[serde(default)]
+    global_padding: Option<bool>,
+    #[serde(default)]
+    authenticated_length: Option<bool>,
+    #[serde(default)]
+    disable_mtu_discovery: Option<bool>,
+    #[serde(default)]
+    smux: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    tfo: Option<bool>,
+    #[serde(default)]
+    mptcp: Option<bool>,
+    #[serde(default)]
+    ip_version: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -137,23 +353,177 @@ struct MihomoDns {
     #[serde(default)]
     listen: Option<String>,
     #[serde(default)]
+    ipv6: Option<bool>,
+    #[serde(default)]
     enhanced_mode: Option<String>,
     #[serde(default)]
     fake_ip_range: Option<String>,
-    #[serde(default, alias = "nameserver")]
+    #[serde(default)]
+    fake_ip_filter_mode: Option<String>,
+    #[serde(default)]
+    fake_ip_filter: Vec<String>,
+    #[serde(default)]
+    use_hosts: Option<bool>,
+    #[serde(default)]
+    use_system_hosts: Option<bool>,
+    #[serde(default)]
+    respect_rules: Option<bool>,
+    #[serde(default)]
+    default_nameserver: Vec<String>,
+    #[serde(default)]
+    proxy_server_nameserver: Vec<String>,
+    #[serde(default)]
     nameserver: Vec<String>,
     #[serde(default)]
     fallback: Vec<String>,
+    #[serde(default)]
+    nameserver_policy: BTreeMap<String, StringOrList>,
+    #[serde(default)]
+    direct_nameserver: Vec<String>,
+    #[serde(default)]
+    direct_nameserver_follow_policy: Option<bool>,
+    #[serde(default)]
+    prefer_h3: Option<bool>,
+    #[serde(default)]
+    cache_algorithm: Option<String>,
+    #[serde(default)]
+    fallback_filter: Option<serde_yaml_ng::Value>,
     #[serde(flatten)]
-    _extra: BTreeMap<String, serde_yaml_ng::Value>,
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 struct MihomoTun {
     #[serde(default)]
-    enable: Option<bool>,
+    enable: bool,
+    #[serde(default, alias = "name")]
+    device: Option<String>,
+    #[serde(default)]
+    stack: Option<String>,
+    #[serde(default)]
+    auto_route: Option<bool>,
+    #[serde(default)]
+    auto_redirect: Option<bool>,
+    #[serde(default)]
+    auto_detect_interface: Option<bool>,
+    #[serde(default)]
+    strict_route: Option<bool>,
+    #[serde(default)]
+    dns_hijack: Vec<String>,
+    #[serde(default)]
+    route_exclude_address: Vec<String>,
+    #[serde(default)]
+    mtu: Option<u16>,
     #[serde(flatten)]
-    _extra: BTreeMap<String, serde_yaml_ng::Value>,
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MihomoSniffer {
+    #[serde(default)]
+    enable: bool,
+    #[serde(default)]
+    force_dns_mapping: Option<bool>,
+    #[serde(default)]
+    parse_pure_ip: Option<bool>,
+    #[serde(default)]
+    override_destination: Option<bool>,
+    #[serde(default)]
+    sniff: BTreeMap<String, MihomoSniffProtocol>,
+    #[serde(default)]
+    skip_domain: Vec<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MihomoSniffProtocol {
+    #[serde(default)]
+    ports: Vec<PortSpecValue>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PortSpecValue {
+    Number(u16),
+    Text(String),
+}
+
+impl PortSpecValue {
+    fn into_range(self, context: &str) -> Result<PortRange, ConfigError> {
+        match self {
+            Self::Number(port) => PortRange::new(port, port).ok_or_else(|| {
+                ConfigError::Invalid(format!("{context}: port {port} is not a valid port number"))
+            }),
+            Self::Text(value) => PortRange::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "{context}: `{value}` is not a valid port or port range"
+                ))
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MihomoProviderDocument {
+    proxies: Vec<MihomoProxy>,
+}
+
+#[derive(Default)]
+struct ProxyStats {
+    skipped: BTreeMap<String, usize>,
+    ignored_fields: BTreeMap<String, usize>,
+    skip_cert_verify: usize,
+    port_hopping: usize,
+}
+
+impl ProxyStats {
+    fn skip(&mut self, kind: impl Into<String>) {
+        *self.skipped.entry(kind.into()).or_default() += 1;
+    }
+
+    fn ignore(&mut self, field: impl Into<String>) {
+        *self.ignored_fields.entry(field.into()).or_default() += 1;
+    }
+
+    fn finish(self, warnings: &mut Vec<String>) {
+        for (kind, count) in self.skipped {
+            warnings.push(format!(
+                "skipped {count} proxy node(s) of unsupported kind: {kind}"
+            ));
+        }
+        if !self.ignored_fields.is_empty() {
+            let mut fields: Vec<String> = self
+                .ignored_fields
+                .iter()
+                .map(|(field, count)| format!("{field} ({count})"))
+                .collect();
+            if fields.len() > 20 {
+                fields.truncate(20);
+                fields.push("...".to_string());
+            }
+            warnings.push(format!(
+                "ignored unsupported proxy fields: {}",
+                fields.join(", ")
+            ));
+        }
+        if self.skip_cert_verify > 0 {
+            warnings.push(format!(
+                "{} proxy node(s) enable skip-cert-verify; TLS certificate verification is disabled for them",
+                self.skip_cert_verify
+            ));
+        }
+        if self.port_hopping > 0 {
+            warnings.push(format!(
+                "{} Hysteria2 node(s) use ports/mport; port hopping is not implemented, using the base port",
+                self.port_hopping
+            ));
+        }
+    }
 }
 
 pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
@@ -164,17 +534,10 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     let raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
     let mut warnings = Vec::new();
 
-    for key in raw.extra.keys() {
-        warnings.push(format!("unknown top-level mihomo key `{key}`"));
-    }
+    warn_extra(&mut warnings, "top-level mihomo config", &raw.extra);
     if !raw.listeners.is_empty() {
         return Err(ConfigError::Unsupported(
             "custom listeners are not implemented yet".to_string(),
-        ));
-    }
-    if raw.tun.as_ref().and_then(|tun| tun.enable).unwrap_or(false) {
-        return Err(ConfigError::Unsupported(
-            "TUN is not implemented yet; set tun.enable to false".to_string(),
         ));
     }
 
@@ -188,6 +551,41 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             .ok_or_else(|| ConfigError::Invalid(format!("unknown log level `{value}`")))?,
         None => LogLevel::default(),
     };
+    let find_process_mode = match raw.find_process_mode.as_deref() {
+        Some(value) => match FindProcessMode::parse(value) {
+            Some(mode) => Some(mode),
+            None => {
+                warnings.push(format!(
+                    "unknown find-process-mode `{value}`; process matching mode is ignored"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+
+    let external_controller_cors = raw.external_controller_cors.map(|cors| {
+        warn_extra(&mut warnings, "external-controller-cors", &cors.extra);
+        ExternalControllerCors {
+            allow_origins: cors.allow_origins,
+            allow_private_network: cors.allow_private_network,
+        }
+    });
+    let profile = match raw.profile {
+        Some(profile) => {
+            warn_extra(&mut warnings, "profile", &profile.extra);
+            ProfileConfig {
+                store_selected: profile.store_selected,
+                store_fake_ip: profile.store_fake_ip,
+            }
+        }
+        None => ProfileConfig::default(),
+    };
+    for key in raw.geox_url.keys() {
+        if !matches!(key.as_str(), "geoip" | "geosite" | "mmdb" | "asn") {
+            warnings.push(format!("unknown geox-url key `{key}`"));
+        }
+    }
 
     let bind = choose_bind(raw.bind_address.as_deref(), raw.allow_lan.unwrap_or(false));
     let mut inbounds = Vec::new();
@@ -206,118 +604,59 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         ));
     }
 
-    let mut outbounds = BTreeMap::new();
+    let mut stats = ProxyStats::default();
+    let mut outbounds: BTreeMap<String, Outbound> = BTreeMap::new();
     for proxy in raw.proxies {
         let name = proxy.name.clone();
-        if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
+        require_proxy_name(&name, "proxy")?;
+        if is_reserved(&name) {
             return Err(ConfigError::Invalid(format!(
                 "proxy name `{name}` is reserved"
             )));
         }
-        if !proxy.extra.is_empty() {
-            warnings.push(format!(
-                "proxy `{name}` has unsupported keys: {}",
-                proxy.extra.keys().cloned().collect::<Vec<_>>().join(", ")
-            ));
-        }
-        let outbound = convert_proxy(proxy)?;
-        if outbounds.insert(name.clone(), outbound).is_some() {
+        if outbounds
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
             return Err(ConfigError::Invalid(format!(
                 "duplicate proxy name `{name}`"
             )));
         }
+        if let Some(outbound) = convert_proxy(proxy, &mut stats)? {
+            outbounds.insert(name, outbound);
+        }
     }
 
-    let mut groups = BTreeMap::new();
+    let proxy_providers = convert_proxy_providers(
+        raw.proxy_providers,
+        base,
+        &mut outbounds,
+        &mut stats,
+        &mut warnings,
+    )?;
+
+    let mut groups: BTreeMap<String, ProxyGroup> = BTreeMap::new();
     for group in raw.proxy_groups {
-        let name = group.name.clone();
-        if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
+        let expanded = expand_group(group, &proxy_providers, &mut warnings)?;
+        if groups
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&expanded.name))
+        {
             return Err(ConfigError::Invalid(format!(
-                "proxy group name `{name}` is reserved"
+                "duplicate proxy group name `{}`",
+                expanded.name
             )));
         }
-        if !group.providers.is_empty() {
-            return Err(ConfigError::Unsupported(format!(
-                "proxy group `{name}` uses proxy providers, which are not implemented yet"
-            )));
-        }
-        if !group.extra.is_empty() {
-            warnings.push(format!(
-                "proxy group `{name}` has unsupported keys: {}",
-                group.extra.keys().cloned().collect::<Vec<_>>().join(", ")
-            ));
-        }
-        if group.lazy.unwrap_or(false) {
-            warnings.push(format!(
-                "proxy group `{name}` sets lazy; health checks run unconditionally"
-            ));
-        }
-        let kind = GroupKind::parse(&group.kind).ok_or_else(|| {
-            ConfigError::Unsupported(format!(
-                "proxy group `{name}` uses unsupported type `{}`",
-                group.kind
-            ))
-        })?;
-        if group.proxies.is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "proxy group `{name}` has no members"
-            )));
-        }
-        if group.interval == Some(0) {
-            return Err(ConfigError::Invalid(format!(
-                "proxy group `{name}` interval must be greater than zero"
-            )));
-        }
-        groups.insert(
-            name.clone(),
-            ProxyGroup {
-                name,
-                kind,
-                members: group.proxies,
-                url: group.url,
-                interval_secs: group.interval,
-                tolerance_ms: group.tolerance,
-            },
-        );
+        groups.insert(expanded.name.clone(), expanded);
     }
 
     let mut providers = ProviderSet::new(base);
     for (name, provider) in raw.rule_providers {
-        if !provider.extra.is_empty() {
-            warnings.push(format!(
-                "rule provider `{name}` has unsupported keys: {}",
-                provider
-                    .extra
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        if !provider.kind.eq_ignore_ascii_case("file") {
-            return Err(ConfigError::Unsupported(format!(
-                "rule provider `{name}` uses unsupported type `{}`; only file providers are implemented",
-                provider.kind
-            )));
-        }
-        if provider.url.is_some() {
-            return Err(ConfigError::Unsupported(format!(
-                "rule provider `{name}` sets url; remote providers are not implemented"
-            )));
-        }
-        if provider.interval.is_some() {
-            warnings.push(format!(
-                "rule provider `{name}` interval is ignored; file providers are loaded once"
-            ));
-        }
-        let path = provider.path.ok_or_else(|| {
-            ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
-        })?;
-        if path.trim().is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "rule provider `{name}` path must not be empty"
-            )));
-        }
+        warn_extra(
+            &mut warnings,
+            &format!("rule provider `{name}`"),
+            &provider.extra,
+        );
         let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
             ConfigError::Unsupported(format!(
                 "rule provider `{name}` uses unsupported behavior `{}`",
@@ -332,6 +671,50 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
                 ))
             })?,
         };
+        let path = provider.path.as_deref().ok_or_else(|| {
+            ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
+        })?;
+        if path.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "rule provider `{name}` path must not be empty"
+            )));
+        }
+        let resolved = resolve_path(base, Path::new(path));
+        let headers = normalize_headers(provider.header);
+        if provider.kind.eq_ignore_ascii_case("http") {
+            let url = provider.url.as_deref().ok_or_else(|| {
+                ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
+            })?;
+            ensure_cached(
+                "rule provider",
+                &name,
+                Some(url),
+                &resolved,
+                &headers,
+                &mut warnings,
+            )?;
+        } else if provider.kind.eq_ignore_ascii_case("file") {
+            if provider.url.is_some() {
+                warnings.push(format!(
+                    "rule provider `{name}` sets url on a file provider; url is ignored"
+                ));
+            }
+        } else {
+            return Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` uses unsupported type `{}`; expected http or file",
+                provider.kind
+            )));
+        }
+        if provider.interval.is_some() {
+            warnings.push(format!(
+                "rule provider `{name}` interval is ignored; providers are loaded once"
+            ));
+        }
+        if provider.proxy.is_some() {
+            warnings.push(format!(
+                "rule provider `{name}` fetch proxy is ignored; the provider is fetched directly"
+            ));
+        }
         providers.insert(
             name,
             ProviderSpec {
@@ -380,10 +763,13 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
     }
 
-    let dns = convert_dns(raw.dns)?;
+    let dns = convert_dns(raw.dns, &mut warnings)?;
+    let tun = convert_tun(raw.tun, &mut warnings)?;
+    let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
+
     let api = match raw.external_controller.as_deref() {
         Some(value) => Some(ApiConfig {
-            listen: parse_socket_addr(value, "external-controller")?,
+            listen: parse_controller_addr(value)?,
             secret: raw.secret.filter(|value| !value.is_empty()),
         }),
         None => {
@@ -394,6 +780,8 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         }
     };
 
+    stats.finish(&mut warnings);
+
     let mut config = Config {
         mode,
         log_level,
@@ -403,12 +791,57 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         groups,
         rules,
         dns,
-        geoip_path: None,
-        geosite_path: None,
+        proxy_providers,
+        tun,
+        sniffer,
+        ipv6: raw.ipv6.unwrap_or(false),
+        unified_delay: raw.unified_delay,
+        tcp_concurrent: raw.tcp_concurrent,
+        find_process_mode,
+        keep_alive_idle_secs: raw.keep_alive_idle,
+        keep_alive_interval_secs: raw.keep_alive_interval,
+        allow_lan: raw.allow_lan.unwrap_or(false),
+        bind_address: raw.bind_address.filter(|value| !value.trim().is_empty()),
+        external_controller_cors,
+        profile,
+        geodata_mode: raw.geodata_mode,
+        geodata_loader: raw.geodata_loader,
+        geo_auto_update: raw.geo_auto_update,
+        geo_update_interval_hours: raw.geo_update_interval,
+        geox_url: raw.geox_url,
+        interface_name: raw.interface_name.filter(|value| !value.trim().is_empty()),
+        routing_mark: raw.routing_mark,
+        ..Config::default()
     };
     config.ensure_builtins();
 
     Ok(BuildResult { config, warnings })
+}
+
+fn warn_extra(
+    warnings: &mut Vec<String>,
+    context: &str,
+    extra: &BTreeMap<String, serde_yaml_ng::Value>,
+) {
+    if !extra.is_empty() {
+        warnings.push(format!(
+            "{context} has unsupported keys: {}",
+            extra.keys().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+}
+
+fn is_reserved(name: &str) -> bool {
+    name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT)
+}
+
+fn require_proxy_name(name: &str, context: &str) -> Result<(), ConfigError> {
+    if name.trim().is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "{context} name must not be empty"
+        )));
+    }
+    Ok(())
 }
 
 fn choose_bind(bind_address: Option<&str>, allow_lan: bool) -> String {
@@ -444,19 +877,61 @@ fn make_inbound(
     })
 }
 
-fn parse_socket_addr(value: &str, field: &str) -> Result<SocketAddr, ConfigError> {
+fn parse_controller_addr(value: &str) -> Result<SocketAddr, ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(ConfigError::Invalid(
+            "external-controller must not be empty".to_string(),
+        ));
+    }
+    if let Some(port) = value.strip_prefix(':') {
+        let port = port.parse::<u16>().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "external-controller: invalid port in `{value}`: {error}"
+            ))
+        })?;
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
     value.parse().map_err(|error| {
         ConfigError::Invalid(format!(
-            "{field}: invalid socket address `{value}`: {error}"
+            "external-controller: invalid socket address `{value}`: {error}"
         ))
     })
 }
 
-fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
+fn convert_proxy(
+    mut proxy: MihomoProxy,
+    stats: &mut ProxyStats,
+) -> Result<Option<Outbound>, ConfigError> {
+    for key in proxy.extra.keys() {
+        stats.ignore(key.clone());
+    }
     let name = proxy.name.clone();
     let kind = proxy.kind.to_ascii_lowercase();
+    let sni = proxy.sni.take().or_else(|| proxy.servername.take());
+    let skip_cert_verify = proxy.skip_cert_verify.unwrap_or(false);
+    let uses_websocket =
+        proxy.ws_opts.is_some() || proxy.ws_path.is_some() || proxy.ws_headers.is_some();
+    if proxy.client_fingerprint.is_some() {
+        stats.ignore("client-fingerprint");
+    }
+    if proxy.fingerprint.is_some() {
+        stats.ignore("fingerprint");
+    }
+
     match kind.as_str() {
         "socks5" => {
+            if proxy.tls == Some(true) {
+                stats.skip("`socks5` over TLS");
+                return Ok(None);
+            }
+            if uses_websocket {
+                stats.skip("`socks5` with WebSocket");
+                return Ok(None);
+            }
+            if !ensure_tcp(proxy.network.as_deref(), stats, "socks5") {
+                return Ok(None);
+            }
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("socks5 proxy `{name}` is missing server"))
             })?;
@@ -465,14 +940,25 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
             })?;
             validate_remote(&name, &server, port, "socks5")?;
             validate_credentials(&name, &proxy.username, &proxy.password, "socks5")?;
-            Ok(Outbound::Socks5(Socks5Outbound {
+            Ok(Some(Outbound::Socks5(Socks5Outbound {
                 server,
                 port,
                 username: proxy.username,
                 password: proxy.password,
-            }))
+            })))
         }
         "http" => {
+            if proxy.tls == Some(true) {
+                stats.skip("`http` over TLS");
+                return Ok(None);
+            }
+            if uses_websocket {
+                stats.skip("`http` with WebSocket");
+                return Ok(None);
+            }
+            if !ensure_tcp(proxy.network.as_deref(), stats, "http") {
+                return Ok(None);
+            }
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("http proxy `{name}` is missing server"))
             })?;
@@ -481,14 +967,29 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
             })?;
             validate_remote(&name, &server, port, "http")?;
             validate_credentials(&name, &proxy.username, &proxy.password, "http")?;
-            Ok(Outbound::Http(HttpOutbound {
+            Ok(Some(Outbound::Http(HttpOutbound {
                 server,
                 port,
                 username: proxy.username,
                 password: proxy.password,
-            }))
+            })))
         }
         "ss" | "shadowsocks" => {
+            if proxy
+                .plugin
+                .as_deref()
+                .is_some_and(|plugin| !plugin.trim().is_empty())
+            {
+                stats.skip("`shadowsocks` with plugin");
+                return Ok(None);
+            }
+            if uses_websocket {
+                stats.skip("`shadowsocks` with WebSocket");
+                return Ok(None);
+            }
+            if !ensure_tcp(proxy.network.as_deref(), stats, "shadowsocks") {
+                return Ok(None);
+            }
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("shadowsocks proxy `{name}` is missing server"))
             })?;
@@ -504,14 +1005,25 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
             })?;
             require_nonempty(&name, &method, "method")?;
             require_nonempty(&name, &password, "password")?;
-            Ok(Outbound::Shadowsocks(ShadowsocksOutbound {
+            Ok(Some(Outbound::Shadowsocks(ShadowsocksOutbound {
                 server,
                 port,
                 method,
                 password,
-            }))
+            })))
         }
         "trojan" => {
+            if proxy.reality_opts.is_some() {
+                stats.skip("`trojan` with Reality");
+                return Ok(None);
+            }
+            if uses_websocket {
+                stats.skip("`trojan` with WebSocket");
+                return Ok(None);
+            }
+            if !ensure_tcp(proxy.network.as_deref(), stats, "trojan") {
+                return Ok(None);
+            }
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("trojan proxy `{name}` is missing server"))
             })?;
@@ -519,20 +1031,44 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
                 ConfigError::Invalid(format!("trojan proxy `{name}` is missing port"))
             })?;
             validate_remote(&name, &server, port, "trojan")?;
-            reject_insecure(&name, proxy.skip_cert_verify)?;
-            ensure_tcp(&name, proxy.network.as_deref())?;
+            if skip_cert_verify {
+                stats.skip_cert_verify += 1;
+            }
             let password = proxy.password.ok_or_else(|| {
                 ConfigError::Invalid(format!("trojan proxy `{name}` is missing password"))
             })?;
             require_nonempty(&name, &password, "password")?;
-            Ok(Outbound::Trojan(TrojanOutbound {
+            Ok(Some(Outbound::Trojan(TrojanOutbound {
                 server,
                 port,
                 password,
-                sni: proxy.sni.or(proxy.servername),
-            }))
+                sni,
+                skip_cert_verify,
+            })))
         }
         "vless" => {
+            if proxy.reality_opts.is_some() {
+                stats.skip("`vless` with Reality");
+                return Ok(None);
+            }
+            if uses_websocket {
+                stats.skip("`vless` with WebSocket");
+                return Ok(None);
+            }
+            if let Some(network) = proxy.network.as_deref() {
+                if !network.eq_ignore_ascii_case("tcp") {
+                    stats.skip(format!("`vless` with `{network}` transport"));
+                    return Ok(None);
+                }
+            }
+            if proxy
+                .flow
+                .as_deref()
+                .is_some_and(|flow| !flow.trim().is_empty() && !flow.eq_ignore_ascii_case("none"))
+            {
+                stats.skip("`vless` with xtls flow");
+                return Ok(None);
+            }
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("vless proxy `{name}` is missing server"))
             })?;
@@ -540,21 +1076,26 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
                 ConfigError::Invalid(format!("vless proxy `{name}` is missing port"))
             })?;
             validate_remote(&name, &server, port, "vless")?;
-            reject_insecure(&name, proxy.skip_cert_verify)?;
-            ensure_tcp(&name, proxy.network.as_deref())?;
+            if skip_cert_verify {
+                stats.skip_cert_verify += 1;
+            }
             let uuid = proxy.uuid.ok_or_else(|| {
                 ConfigError::Invalid(format!("vless proxy `{name}` is missing uuid"))
             })?;
             require_nonempty(&name, &uuid, "uuid")?;
-            Ok(Outbound::Vless(VlessOutbound {
+            Ok(Some(Outbound::Vless(VlessOutbound {
                 server,
                 port,
                 uuid,
                 tls: proxy.tls.unwrap_or(false),
-                sni: proxy.sni.or(proxy.servername),
-            }))
+                sni,
+                skip_cert_verify,
+            })))
         }
         "hysteria2" => {
+            if proxy.ports.is_some() || proxy.mport.is_some() {
+                stats.port_hopping += 1;
+            }
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing server"))
             })?;
@@ -562,15 +1103,17 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
                 ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing port"))
             })?;
             validate_remote(&name, &server, port, "hysteria2")?;
+            if skip_cert_verify {
+                stats.skip_cert_verify += 1;
+            }
             let password = proxy.password.ok_or_else(|| {
                 ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing password"))
             })?;
             require_nonempty(&name, &password, "password")?;
             if let Some(obfs) = proxy.obfs.as_deref() {
                 if !obfs.eq_ignore_ascii_case("salamander") {
-                    return Err(ConfigError::Unsupported(format!(
-                        "hysteria2 proxy `{name}` uses unsupported obfs `{obfs}`"
-                    )));
+                    stats.skip(format!("`hysteria2` with obfs `{obfs}`"));
+                    return Ok(None);
                 }
             }
             if proxy.obfs_password.is_some() && proxy.obfs.is_none() {
@@ -578,20 +1121,31 @@ fn convert_proxy(proxy: MihomoProxy) -> Result<Outbound, ConfigError> {
                     "hysteria2 proxy `{name}` sets obfs-password without obfs"
                 )));
             }
-            Ok(Outbound::Hysteria2(Hysteria2Outbound {
+            Ok(Some(Outbound::Hysteria2(Hysteria2Outbound {
                 server,
                 port,
                 password,
-                sni: proxy.sni.or(proxy.servername),
-                skip_cert_verify: proxy.skip_cert_verify.unwrap_or(false),
+                sni,
+                skip_cert_verify,
                 obfs_password: proxy.obfs_password,
-            }))
+            })))
         }
-        "direct" => Ok(Outbound::Direct),
-        "reject" => Ok(Outbound::Reject),
-        other => Err(ConfigError::Unsupported(format!(
-            "proxy `{name}` uses unsupported type `{other}`"
-        ))),
+        "direct" => Ok(Some(Outbound::Direct)),
+        "reject" => Ok(Some(Outbound::Reject)),
+        other => {
+            stats.skip(format!("`{other}`"));
+            Ok(None)
+        }
+    }
+}
+
+fn ensure_tcp(network: Option<&str>, stats: &mut ProxyStats, kind: &str) -> bool {
+    match network {
+        Some(value) if !value.eq_ignore_ascii_case("tcp") => {
+            stats.skip(format!("`{kind}` with `{value}` transport"));
+            false
+        }
+        _ => true,
     }
 }
 
@@ -602,25 +1156,6 @@ fn require_nonempty(name: &str, value: &str, field: &str) -> Result<(), ConfigEr
         )))
     } else {
         Ok(())
-    }
-}
-
-fn reject_insecure(name: &str, skip_cert_verify: Option<bool>) -> Result<(), ConfigError> {
-    if skip_cert_verify.unwrap_or(false) {
-        Err(ConfigError::Unsupported(format!(
-            "proxy `{name}` enables skip-cert-verify, which is not supported"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-fn ensure_tcp(name: &str, network: Option<&str>) -> Result<(), ConfigError> {
-    match network {
-        Some(value) if !value.eq_ignore_ascii_case("tcp") => Err(ConfigError::Unsupported(
-            format!("proxy `{name}` uses unsupported network `{value}`"),
-        )),
-        _ => Ok(()),
     }
 }
 
@@ -652,14 +1187,377 @@ fn validate_credentials(
     Ok(())
 }
 
-fn convert_dns(dns: Option<MihomoDns>) -> Result<DnsConfig, ConfigError> {
+fn normalize_headers(headers: BTreeMap<String, StringOrList>) -> BTreeMap<String, Vec<String>> {
+    headers
+        .into_iter()
+        .map(|(name, values)| (name, values.into_vec()))
+        .collect()
+}
+
+fn convert_proxy_providers(
+    raw: BTreeMap<String, MihomoProxyProvider>,
+    base: Option<&Path>,
+    outbounds: &mut BTreeMap<String, Outbound>,
+    stats: &mut ProxyStats,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, ProxyProvider>, ConfigError> {
+    let mut providers = BTreeMap::new();
+    let mut providers_with_proxy = Vec::new();
+    let mut providers_with_interval = Vec::new();
+    let mut providers_with_health_check = Vec::new();
+
+    for (name, provider) in raw {
+        require_proxy_name(&name, "proxy provider")?;
+        warn_extra(
+            warnings,
+            &format!("proxy provider `{name}`"),
+            &provider.extra,
+        );
+
+        let kind = if provider.kind.eq_ignore_ascii_case("http") {
+            ProxyProviderKind::Http
+        } else if provider.kind.eq_ignore_ascii_case("file") {
+            ProxyProviderKind::File
+        } else {
+            return Err(ConfigError::Unsupported(format!(
+                "proxy provider `{name}` uses unsupported type `{}`; expected http or file",
+                provider.kind
+            )));
+        };
+        let path = provider.path.as_deref().ok_or_else(|| {
+            ConfigError::Invalid(format!("proxy provider `{name}` is missing path"))
+        })?;
+        if path.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "proxy provider `{name}` path must not be empty"
+            )));
+        }
+        let resolved = resolve_path(base, Path::new(path));
+        let headers = normalize_headers(provider.header);
+
+        let context = format!("proxy provider `{name}`");
+        let include = provider
+            .filter
+            .as_deref()
+            .map(|pattern| CompiledFilter::new(pattern, &context))
+            .transpose()?;
+        let exclude = provider
+            .exclude_filter
+            .as_deref()
+            .map(|pattern| CompiledFilter::new(pattern, &context))
+            .transpose()?;
+
+        let health_check = match provider.health_check {
+            Some(health) => {
+                warn_extra(
+                    warnings,
+                    &format!("proxy provider `{name}` health-check"),
+                    &health.extra,
+                );
+                providers_with_health_check.push(name.clone());
+                HealthCheckConfig {
+                    enabled: health.enable.unwrap_or(true),
+                    url: health.url,
+                    interval_secs: health.interval,
+                    timeout_ms: health.timeout,
+                    lazy: health.lazy,
+                    expected_status: health.expected_status,
+                }
+            }
+            None => HealthCheckConfig::default(),
+        };
+
+        let (additional_prefix, override_warnings) = match provider.override_config {
+            Some(override_config) => {
+                let mut nested = Vec::new();
+                warn_extra(
+                    &mut nested,
+                    &format!("proxy provider `{name}` override"),
+                    &override_config.extra,
+                );
+                (override_config.additional_prefix, nested)
+            }
+            None => (None, Vec::new()),
+        };
+        warnings.extend(override_warnings);
+
+        let text = match kind {
+            ProxyProviderKind::Http => {
+                let url = provider.url.as_deref().ok_or_else(|| {
+                    ConfigError::Invalid(format!("proxy provider `{name}` is missing url"))
+                })?;
+                ensure_cached(
+                    "proxy provider",
+                    &name,
+                    Some(url),
+                    &resolved,
+                    &headers,
+                    warnings,
+                )?;
+                read_text("proxy provider", &name, &resolved)?
+            }
+            ProxyProviderKind::File => {
+                if provider.url.is_some() {
+                    warnings.push(format!(
+                        "proxy provider `{name}` sets url on a file provider; url is ignored"
+                    ));
+                }
+                read_text("proxy provider", &name, &resolved)?
+            }
+        };
+
+        let document: MihomoProviderDocument = serde_yaml_ng::from_str(&text).map_err(|error| {
+            ConfigError::Invalid(format!(
+                "proxy provider `{name}` failed to parse provider document: {error}"
+            ))
+        })?;
+        if document.proxies.len() > MAX_PROVIDER_PROXIES {
+            return Err(ConfigError::Invalid(format!(
+                "proxy provider `{name}` has {} proxies, limit is {MAX_PROVIDER_PROXIES}",
+                document.proxies.len()
+            )));
+        }
+
+        if let Some(proxy) = provider.proxy.as_deref() {
+            providers_with_proxy.push(name.clone());
+            let _ = proxy;
+        }
+        if provider.interval.is_some() {
+            providers_with_interval.push(name.clone());
+        }
+
+        let mut nodes = Vec::new();
+        for mut proxy in document.proxies {
+            let source_name = proxy.name.clone();
+            require_proxy_name(&source_name, &format!("proxy provider `{name}` proxy"))?;
+            if let Some(filter) = &include {
+                if !filter.is_match(&source_name, &context)? {
+                    continue;
+                }
+            }
+            if let Some(filter) = &exclude {
+                if filter.is_match(&source_name, &context)? {
+                    continue;
+                }
+            }
+
+            let final_name = match additional_prefix.as_deref() {
+                Some(prefix) if !prefix.is_empty() => format!("{prefix}{source_name}"),
+                _ => source_name,
+            };
+            if is_reserved(&final_name) {
+                return Err(ConfigError::Invalid(format!(
+                    "proxy provider `{name}` produces reserved proxy name `{final_name}`"
+                )));
+            }
+            if outbounds
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(&final_name))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "proxy provider `{name}` produces duplicate proxy name `{final_name}`"
+                )));
+            }
+
+            proxy.name = final_name.clone();
+            if let Some(outbound) = convert_proxy(proxy, stats)? {
+                outbounds.insert(final_name.clone(), outbound);
+                nodes.push(final_name);
+            }
+        }
+
+        providers.insert(
+            name.clone(),
+            ProxyProvider {
+                kind,
+                url: provider.url,
+                path: resolved,
+                interval_secs: provider.interval,
+                headers,
+                filter: provider.filter,
+                exclude_filter: provider.exclude_filter,
+                additional_prefix,
+                health_check,
+                proxy: provider.proxy,
+                nodes,
+            },
+        );
+    }
+
+    if !providers_with_proxy.is_empty() {
+        warnings.push(format!(
+            "proxy provider refresh proxy is ignored for {} provider(s): {}",
+            providers_with_proxy.len(),
+            providers_with_proxy.join(", ")
+        ));
+    }
+    if !providers_with_interval.is_empty() {
+        warnings.push(format!(
+            "proxy provider refresh is not implemented; cached data is loaded once for: {}",
+            providers_with_interval.join(", ")
+        ));
+    }
+    if !providers_with_health_check.is_empty() {
+        warnings.push(format!(
+            "proxy provider health checks are stored but not run yet: {}",
+            providers_with_health_check.join(", ")
+        ));
+    }
+
+    Ok(providers)
+}
+
+fn expand_group(
+    group: MihomoGroup,
+    providers: &BTreeMap<String, ProxyProvider>,
+    warnings: &mut Vec<String>,
+) -> Result<ProxyGroup, ConfigError> {
+    let name = group.name;
+    require_proxy_name(&name, "proxy group")?;
+    if is_reserved(&name) {
+        return Err(ConfigError::Invalid(format!(
+            "proxy group name `{name}` is reserved"
+        )));
+    }
+    warn_extra(warnings, &format!("proxy group `{name}`"), &group.extra);
+    if group.interval == Some(0) {
+        return Err(ConfigError::Invalid(format!(
+            "proxy group `{name}` interval must be greater than zero"
+        )));
+    }
+    if group.timeout == Some(0) {
+        return Err(ConfigError::Invalid(format!(
+            "proxy group `{name}` timeout must be greater than zero"
+        )));
+    }
+    if group.lazy == Some(true) {
+        warnings.push(format!(
+            "proxy group `{name}` sets lazy; health checks run unconditionally"
+        ));
+    }
+
+    let kind = GroupKind::parse(&group.kind).ok_or_else(|| {
+        ConfigError::Unsupported(format!(
+            "proxy group `{name}` uses unsupported type `{}`",
+            group.kind
+        ))
+    })?;
+    let context = format!("proxy group `{name}`");
+    let include = group
+        .filter
+        .as_deref()
+        .map(|pattern| CompiledFilter::new(pattern, &context))
+        .transpose()?;
+    let exclude = group
+        .exclude_filter
+        .as_deref()
+        .map(|pattern| CompiledFilter::new(pattern, &context))
+        .transpose()?;
+
+    let mut provider_nodes = Vec::new();
+    for provider_name in &group.providers {
+        let provider = providers.get(provider_name).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "proxy group `{name}` references unknown proxy provider `{provider_name}`"
+            ))
+        })?;
+        for node in &provider.nodes {
+            if !provider_nodes.iter().any(|existing| existing == node) {
+                provider_nodes.push(node.clone());
+            }
+        }
+    }
+
+    let mut derived = Vec::new();
+    for node in provider_nodes {
+        if let Some(filter) = &include {
+            if !filter.is_match(&node, &context)? {
+                continue;
+            }
+        }
+        if let Some(filter) = &exclude {
+            if filter.is_match(&node, &context)? {
+                continue;
+            }
+        }
+        derived.push(node);
+    }
+
+    let mut members = Vec::new();
+    for member in group.proxies {
+        if member.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` has an empty member"
+            )));
+        }
+        if !members.contains(&member) {
+            members.push(member);
+        }
+    }
+    for node in derived {
+        if !members.contains(&node) {
+            members.push(node);
+        }
+    }
+    if members.is_empty() {
+        match group.empty_fallback.as_deref() {
+            Some(fallback) if !fallback.trim().is_empty() => members.push(fallback.to_string()),
+            _ => {
+                return Err(ConfigError::Invalid(format!(
+                    "proxy group `{name}` has no members after provider expansion and filtering"
+                )));
+            }
+        }
+    }
+
+    let mut default_selected = group.default_selected;
+    if let Some(selected) = default_selected.as_deref() {
+        if !members
+            .iter()
+            .any(|member| member.eq_ignore_ascii_case(selected))
+        {
+            warnings.push(format!(
+                "proxy group `{name}` default-selected `{selected}` is not a member; ignored"
+            ));
+            default_selected = None;
+        }
+    }
+
+    let mut parsed = ProxyGroup::new(name, kind, members);
+    parsed.url = group.url;
+    parsed.interval_secs = group.interval;
+    parsed.tolerance_ms = group.tolerance;
+    parsed.providers = group.providers;
+    parsed.filter = group.filter;
+    parsed.exclude_filter = group.exclude_filter;
+    parsed.default_selected = default_selected;
+    parsed.empty_fallback = group.empty_fallback;
+    parsed.expected_status = group.expected_status;
+    parsed.max_failed_times = group.max_failed_times;
+    parsed.timeout_ms = group.timeout;
+    parsed.lazy = group.lazy;
+    parsed.icon = group.icon;
+    Ok(parsed)
+}
+
+fn convert_dns(
+    dns: Option<MihomoDns>,
+    warnings: &mut Vec<String>,
+) -> Result<DnsConfig, ConfigError> {
     let Some(dns) = dns else {
         return Ok(DnsConfig::default());
     };
+    warn_extra(warnings, "dns", &dns.extra);
     let listen = dns
         .listen
         .as_deref()
-        .map(|value| parse_socket_addr(value, "dns.listen"))
+        .map(|value| {
+            value.parse::<SocketAddr>().map_err(|error| {
+                ConfigError::Invalid(format!(
+                    "dns.listen: invalid socket address `{value}`: {error}"
+                ))
+            })
+        })
         .transpose()?;
     let mode = match dns.enhanced_mode.as_deref() {
         Some(value) if value.eq_ignore_ascii_case("fake-ip") => DnsMode::FakeIp,
@@ -675,19 +1573,135 @@ fn convert_dns(dns: Option<MihomoDns>) -> Result<DnsConfig, ConfigError> {
         .fake_ip_range
         .as_deref()
         .map(|value| {
-            value.parse::<IpNet>().map_err(|error| {
+            let network = value.parse::<IpNet>().map_err(|error| {
                 ConfigError::Invalid(format!("invalid fake-IP range `{value}`: {error}"))
-            })
+            })?;
+            if matches!(network, IpNet::V6(_)) {
+                return Err(ConfigError::Invalid(format!(
+                    "fake-IP range `{value}` must be IPv4"
+                )));
+            }
+            Ok(network)
         })
         .transpose()?;
+    let fake_ip_filter_mode = match dns.fake_ip_filter_mode.as_deref() {
+        Some(value) => FakeIpFilterMode::parse(value).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "unknown fake-ip-filter-mode `{value}`; expected blacklist or whitelist"
+            ))
+        })?,
+        None => FakeIpFilterMode::default(),
+    };
+
+    let mut nameserver_policy = BTreeMap::new();
+    for (key, values) in dns.nameserver_policy {
+        if key.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "dns.nameserver-policy key must not be empty".to_string(),
+            ));
+        }
+        let servers = parse_servers(&values.into_vec(), &format!("dns.nameserver-policy.{key}"))?;
+        nameserver_policy.insert(key, servers);
+    }
+
+    if dns.cache_algorithm.is_some() {
+        warnings.push("dns.cache-algorithm is ignored".to_string());
+    }
+    if dns.fallback_filter.is_some() {
+        warnings.push("dns.fallback-filter is ignored".to_string());
+    }
 
     Ok(DnsConfig {
         enable: dns.enable.unwrap_or(true),
         listen,
         mode,
-        nameservers: dns.nameserver,
-        fallback: dns.fallback,
+        ipv6: dns.ipv6.unwrap_or(false),
+        nameservers: parse_servers(&dns.nameserver, "dns.nameserver")?,
+        fallback: parse_servers(&dns.fallback, "dns.fallback")?,
         fake_ip_range,
+        fake_ip_filter_mode,
+        fake_ip_filter: dns.fake_ip_filter,
+        use_hosts: dns.use_hosts.unwrap_or(true),
+        use_system_hosts: dns.use_system_hosts.unwrap_or(true),
+        respect_rules: dns.respect_rules.unwrap_or(false),
+        default_nameservers: parse_servers(&dns.default_nameserver, "dns.default-nameserver")?,
+        proxy_server_nameservers: parse_servers(
+            &dns.proxy_server_nameserver,
+            "dns.proxy-server-nameserver",
+        )?,
+        nameserver_policy,
+        direct_nameservers: parse_servers(&dns.direct_nameserver, "dns.direct-nameserver")?,
+        direct_nameserver_follow_policy: dns.direct_nameserver_follow_policy.unwrap_or(false),
+        prefer_h3: dns.prefer_h3,
+    })
+}
+
+fn convert_tun(
+    tun: Option<MihomoTun>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<TunConfig>, ConfigError> {
+    let Some(tun) = tun else {
+        return Ok(None);
+    };
+    warn_extra(warnings, "tun", &tun.extra);
+    let mut route_exclude_address = Vec::with_capacity(tun.route_exclude_address.len());
+    for value in tun.route_exclude_address {
+        let network = value.parse::<IpNet>().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "tun.route-exclude-address: invalid CIDR `{value}`: {error}"
+            ))
+        })?;
+        route_exclude_address.push(network);
+    }
+    Ok(Some(TunConfig {
+        enable: tun.enable,
+        device: tun.device.filter(|value| !value.trim().is_empty()),
+        stack: tun.stack,
+        auto_route: tun.auto_route,
+        auto_redirect: tun.auto_redirect,
+        auto_detect_interface: tun.auto_detect_interface,
+        strict_route: tun.strict_route,
+        dns_hijack: tun.dns_hijack,
+        route_exclude_address,
+        mtu: tun.mtu,
+    }))
+}
+
+fn convert_sniffer(
+    sniffer: Option<MihomoSniffer>,
+    warnings: &mut Vec<String>,
+) -> Result<SnifferConfig, ConfigError> {
+    let Some(sniffer) = sniffer else {
+        return Ok(SnifferConfig::default());
+    };
+    warn_extra(warnings, "sniffer", &sniffer.extra);
+    let mut protocols = BTreeMap::new();
+    for (protocol, spec) in sniffer.sniff {
+        let Some(protocol) = SnifferProtocol::parse(&protocol) else {
+            warnings.push(format!(
+                "sniffer protocol `{protocol}` is not supported; ignored"
+            ));
+            continue;
+        };
+        warn_extra(
+            warnings,
+            &format!("sniffer {}", protocol.as_str()),
+            &spec.extra,
+        );
+        let mut ports = Vec::with_capacity(spec.ports.len());
+        for port in spec.ports {
+            ports.push(port.into_range(&format!("sniffer {}", protocol.as_str()))?);
+        }
+        protocols.insert(protocol, ports);
+    }
+
+    Ok(SnifferConfig {
+        enable: sniffer.enable,
+        force_dns_mapping: sniffer.force_dns_mapping.unwrap_or(false),
+        parse_pure_ip: sniffer.parse_pure_ip.unwrap_or(false),
+        override_destination: sniffer.override_destination.unwrap_or(false),
+        protocols,
+        skip_domain: sniffer.skip_domain,
     })
 }
 
@@ -695,231 +1709,205 @@ fn convert_dns(dns: Option<MihomoDns>) -> Result<DnsConfig, ConfigError> {
 mod tests {
     use super::*;
 
-    const MINIMAL: &str = r#"
-mixed-port: 7890
-mode: rule
-log-level: info
-proxies: []
-rules:
-  - MATCH,DIRECT
-"#;
-
-    #[test]
-    fn parses_minimal_yaml() {
-        let result = parse(MINIMAL).expect("config should parse");
-        assert_eq!(result.config.inbounds.len(), 1);
-        assert!(result.config.resolve_outbound("DIRECT").is_some());
+    fn parse_with_base(config: &str, base: &Path) -> BuildResult {
+        parse_at(config, Some(base)).expect("config should parse")
     }
 
     #[test]
-    fn maps_socks5_proxy() {
-        let config = r#"
-mixed-port: 7890
-proxies:
-  - name: proxy
-    type: socks5
-    server: 127.0.0.1
-    port: 1080
-rules:
-  - MATCH,proxy
-"#;
-        let result = parse(config).expect("config should parse");
-        assert!(matches!(
-            result.config.resolve_outbound("proxy"),
-            Some(Outbound::Socks5(_))
-        ));
-    }
-
-    #[test]
-    fn maps_extended_proxies() {
-        let config = r#"
-mixed-port: 7890
-proxies:
-  - name: ss
-    type: ss
-    server: 127.0.0.1
-    port: 8388
-    cipher: aes-256-gcm
-    password: secret
-  - name: tr
-    type: trojan
-    server: 127.0.0.1
-    port: 443
-    password: secret
-    sni: example.com
-  - name: vl
-    type: vless
-    server: 127.0.0.1
-    port: 443
-    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
-    tls: true
-    servername: example.com
-  - name: hy
-    type: hysteria2
-    server: 127.0.0.1
-    port: 8443
-    password: secret
-    sni: example.com
-    skip-cert-verify: true
-    obfs: salamander
-    obfs-password: obfs-secret
-rules:
-  - MATCH,ss
-"#;
-        let result = parse(config).expect("config should parse");
-        assert!(matches!(
-            result.config.resolve_outbound("ss"),
-            Some(Outbound::Shadowsocks(_))
-        ));
-        assert!(matches!(
-            result.config.resolve_outbound("tr"),
-            Some(Outbound::Trojan(_))
-        ));
-        assert!(matches!(
-            result.config.resolve_outbound("vl"),
-            Some(Outbound::Vless(_))
-        ));
-        assert!(matches!(
-            result.config.resolve_outbound("hy"),
-            Some(Outbound::Hysteria2(_))
-        ));
-    }
-
-    #[test]
-    fn rejects_insecure_tls() {
-        let config = r#"
-mixed-port: 7890
-proxies:
-  - name: tr
-    type: trojan
-    server: 127.0.0.1
-    port: 443
-    password: secret
-    skip-cert-verify: true
-rules:
-  - MATCH,tr
-"#;
-        assert!(parse(config).is_err());
-    }
-
-    #[test]
-    fn maps_proxy_groups() {
-        let config = r#"
-mixed-port: 7890
-proxy-groups:
-  - name: auto
-    type: select
-    proxies:
-      - DIRECT
-rules:
-  - MATCH,auto
-"#;
-        let result = parse(config).expect("config should parse");
-        assert_eq!(result.config.groups.len(), 1);
-        assert_eq!(
-            result.config.groups["auto"].kind,
-            crate::model::GroupKind::Select
-        );
-    }
-
-    #[test]
-    fn maps_group_health_settings() {
-        let config = r#"
-mixed-port: 7890
-proxy-groups:
-  - name: auto
-    type: url-test
-    proxies:
-      - DIRECT
-    url: https://example.com/generate_204
-    interval: 600
-    tolerance: 100
-rules:
-  - MATCH,auto
-"#;
-        let result = parse(config).expect("config should parse");
-        let group = &result.config.groups["auto"];
-        assert_eq!(group.kind, crate::model::GroupKind::UrlTest);
-        assert_eq!(
-            group.url.as_deref(),
-            Some("https://example.com/generate_204")
-        );
-        assert_eq!(group.interval_secs, Some(600));
-        assert_eq!(group.tolerance_ms, Some(100));
-    }
-
-    #[test]
-    fn expands_file_rule_providers() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let path = directory.path().join("ads.yaml");
-        std::fs::write(&path, "payload:\n  - '+.example.com'\n  - example.org\n")
-            .expect("write provider");
-        let config = format!(
+    fn parses_controller_shorthand_and_warns() {
+        let loaded = crate::parse_mihomo(
             r#"
 mixed-port: 7890
-rule-providers:
-  ads:
-    type: file
-    behavior: domain
-    path: "{}"
-rules:
-  - RULE-SET,ads,REJECT
-  - MATCH,DIRECT
+external-controller: ':9090'
+rules: ['MATCH,DIRECT']
 "#,
-            path.display()
+        )
+        .expect("config should parse");
+        assert_eq!(
+            loaded.config.api.as_ref().expect("api").listen,
+            "0.0.0.0:9090".parse().expect("address")
         );
-        let result = parse(&config).expect("config should parse");
-        assert_eq!(result.config.rules.len(), 3);
-        assert!(matches!(
-            &result.config.rules[0],
-            Rule::DomainSuffix { value, target }
-                if value == "example.com" && target == "REJECT"
-        ));
-        assert!(matches!(
-            &result.config.rules[2],
-            Rule::Match { target } if target == "DIRECT"
-        ));
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("without a secret"))
+        );
     }
 
     #[test]
-    fn rejects_unknown_rule_provider() {
+    fn expands_provider_prefix_filters_and_empty_fallback() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("provider.yaml"),
+            r#"
+proxies:
+  - { name: 'HK 01', type: direct }
+  - { name: 'JP 01', type: direct }
+  - { name: 'quota 1', type: direct }
+  - { name: 'VM 01', type: vmess, server: 192.0.2.1, port: 443, uuid: 00000000-0000-0000-0000-000000000001 }
+"#,
+        )
+        .expect("write provider");
+
         let config = r#"
 mixed-port: 7890
-rules:
-  - RULE-SET,missing,DIRECT
+proxy-providers:
+  p:
+    type: file
+    path: provider.yaml
+    exclude-filter: quota
+    override:
+      additional-prefix: '[p]'
+proxy-groups:
+  - name: all
+    type: select
+    use: [p]
+    empty-fallback: REJECT
+  - name: only-hk
+    type: select
+    use: [p]
+    filter: '^\[p\]HK'
+    empty-fallback: REJECT
+  - name: none
+    type: select
+    use: [p]
+    filter: '^\[p\]US'
+    empty-fallback: REJECT
+  - name: stale-default
+    type: select
+    use: [p]
+    default-selected: missing
+    empty-fallback: REJECT
+rules: ['MATCH,all']
 "#;
-        assert!(parse(config).is_err());
+
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(
+            result.config.proxy_providers["p"].nodes,
+            ["[p]HK 01", "[p]JP 01"]
+        );
+        assert_eq!(result.config.groups["only-hk"].members, ["[p]HK 01"]);
+        assert_eq!(result.config.groups["none"].members, ["REJECT"]);
+        assert!(
+            result.config.groups["stale-default"]
+                .default_selected
+                .is_none()
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("default-selected"))
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("vmess"))
+        );
     }
 
     #[test]
-    fn rejects_remote_rule_provider() {
+    fn reads_http_provider_cache_without_network() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("cache.yaml"),
+            "proxies:\n  - { name: cached, type: direct }\n",
+        )
+        .expect("write cache");
+
         let config = r#"
 mixed-port: 7890
-rule-providers:
-  remote:
+proxy-providers:
+  p:
     type: http
-    behavior: domain
-    url: https://example.com/rules.yaml
-rules:
-  - MATCH,DIRECT
+    url: https://example.invalid/subscription
+    path: cache.yaml
+proxy-groups:
+  - name: all
+    type: select
+    use: [p]
+    empty-fallback: REJECT
+rules: ['MATCH,all']
 "#;
-        assert!(parse(config).is_err());
+
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(result.config.proxy_providers["p"].nodes, ["cached"]);
+        assert!(
+            result.config.groups["all"]
+                .members
+                .contains(&"cached".to_string())
+        );
     }
 
     #[test]
-    fn rejects_proxy_group_cycles() {
+    fn rejects_duplicate_provider_names() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("a.yaml"),
+            "proxies:\n  - { name: dup, type: direct }\n",
+        )
+        .expect("write a");
+        std::fs::write(
+            directory.path().join("b.yaml"),
+            "proxies:\n  - { name: dup, type: direct }\n",
+        )
+        .expect("write b");
+
+        let config = r#"
+mixed-port: 7890
+proxy-providers:
+  a: { type: file, path: a.yaml }
+  b: { type: file, path: b.yaml }
+rules: ['MATCH,DIRECT']
+"#;
+
+        let error = parse_at(config, Some(directory.path())).expect_err("duplicate");
+        assert!(
+            format!("{error}").contains("proxy provider `b` produces duplicate proxy name `dup`")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_provider_in_group() {
         let config = r#"
 mixed-port: 7890
 proxy-groups:
-  - name: a
+  - name: all
     type: select
-    proxies: [b]
-  - name: b
-    type: select
-    proxies: [a]
-rules:
-  - MATCH,a
+    use: [missing]
+    empty-fallback: REJECT
+rules: ['MATCH,all']
 "#;
-        assert!(crate::parse_mihomo(config).is_err());
+        let error = parse(config).expect_err("unknown provider");
+        assert!(format!("{error}").contains("unknown proxy provider `missing`"));
+    }
+
+    #[test]
+    fn honors_skip_cert_verify_on_trojan() {
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - name: tr
+    type: trojan
+    server: 192.0.2.1
+    port: 443
+    password: fixture
+    sni: example.invalid
+    skip-cert-verify: true
+rules: ['MATCH,tr']
+"#;
+        let result = parse(config).expect("config should parse");
+        match result.config.resolve_outbound("tr") {
+            Some(Outbound::Trojan(settings)) => assert!(settings.skip_cert_verify),
+            other => panic!("expected trojan, got {other:?}"),
+        }
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("skip-cert-verify"))
+        );
     }
 }
