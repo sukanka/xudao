@@ -239,7 +239,8 @@ covers:
   specs);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
-- `sniffer` (enable, DNS mapping, protocol port ranges, skipped domains);
+- `sniffer` (enable, DNS mapping, HTTP/TLS TCP port ranges, skipped domains;
+  QUIC entries are accepted but pending);
 - `listeners` is not implemented and remains an error when non-empty.
 
 Compatibility rules:
@@ -400,9 +401,10 @@ stored but not run yet; the `proxy` field does not affect fetching.
 
 ### 5.1 Runtime-pending settings
 
-The model stores TUN and sniffer settings faithfully, but those runtimes are not
-wired into the CLI yet. `check` validates the model; `run` fails with a clear
-error when `tun.enable` is true. Enabling the sniffer only warns.
+TUN settings are stored faithfully, but the TUN datapath is not wired into the
+CLI yet. `check` validates the model; `run` fails with a clear error when
+`tun.enable` is true. The TCP sniffer is wired (see 5.3); QUIC sniffer entries
+are accepted with a warning because QUIC Initial decryption is pending.
 
 DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
@@ -432,8 +434,8 @@ Known deviations from mihomo in this package:
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
   authenticated transports, and plugin transports are not implemented; affected
   nodes are skipped with warnings.
-- TUN, packet sniffing, and provider refresh loops are modeled but not running
-  yet.
+- TUN and provider refresh loops are modeled but not running yet. TCP HTTP/TLS
+  sniffing is implemented; QUIC sniffing is pending.
 - DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
   Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
@@ -525,6 +527,45 @@ Known DNS deviations:
 
 Translation status: the `zh-CN` update for this DNS section is pending.
 
+### 5.3 TCP sniffing and plain HTTP forwarding
+
+TCP sniffing applies to bare-IP destinations such as transparent captures.
+SOCKS5, HTTP `CONNECT`, and absolute-form HTTP targets that already carry a
+domain are used as-is and never sniffed.
+
+- `sniffer.enable` turns sniffing on. `sniff.<protocol>.ports` accepts single
+  ports and inclusive ranges such as `8080-8880`.
+- `HTTP` parses the request line and headers up to `CRLFCRLF` (8 KiB maximum)
+  and uses the case-insensitive `Host` header; `CONNECT` requests are ignored.
+- `TLS` parses a single TLS record carrying a ClientHello (16 KiB maximum) and
+  extracts the SNI hostname; ALPN identifiers are parsed but not routed on.
+  Malformed, truncated, or non-TLS records never panic and never fail the
+  connection.
+- `QUIC` is accepted by the configuration but pending: recovering QUIC SNI
+  requires decrypting the Initial packet, so no domain is guessed.
+- `parse-pure-ip` gates sniffing for bare-IP targets. When disabled, only the
+  real-IP-to-domain map can supply a domain.
+- `force-dns-mapping: true` gives a known real-IP-to-domain mapping precedence
+  over sniffing; when no mapping exists the sniffer still runs. When false, the
+  mapping is only used if sniffing produced no usable domain.
+- `override-destination: true` replaces the dial target with the sniffed domain.
+  The default keeps the original IP for dialing while still using the sniffed
+  domain for rule matching and connection tracking.
+- `skip-domain` supports exact names, `+.suffix` (suffix and the suffix root),
+  `*.suffix`, and generic `*`/`?` wildcards. A skipped sniff result is ignored,
+  exactly as if sniffing had found nothing.
+- Sniffing uses `TcpStream::peek` with an overall 500 ms budget. It does not
+  consume bytes, so the relay still forwards the ClientHello or HTTP request
+  unchanged; a timeout or parse failure leaves the connection on its original
+  route.
+
+The mixed inbound also accepts plain HTTP forward-proxy requests in absolute
+form (`GET http://host[:port]/... HTTP/1.1`). The default port is 80. The
+request head and body are relayed unchanged, so the origin receives the
+absolute-form request that RFC 9112 requires servers to accept. TLS still uses
+`CONNECT`; an `https://` absolute URI is rejected with `400 Bad Request` rather
+than being forwarded in clear text.
+
 ## 6. Canonical semantics
 
 - **Rule order:** first match wins unless the rule type documents otherwise.
@@ -532,6 +573,8 @@ Translation status: the `zh-CN` update for this DNS section is pending.
   configured member list.
 - **DNS:** fake-IP and redir-host behavior is explicit in config; no hidden
   fallback that changes routing.
+- **Sniffing:** sniffing is advisory. A failed or skipped sniff falls back to
+  the configured DNS mapping behavior and never discards or blocks traffic.
 - **TUN:** missing privileges fail at validation/startup, not mid-traffic.
 - **Transparent capture:** when the configured backend cannot preserve the
   original destination or cannot evaluate a rule type, the flow punts to

@@ -200,47 +200,44 @@ async fn socks5_reply(stream: &mut TcpStream, code: u8) {
 }
 
 async fn http_handshake(stream: &mut TcpStream) -> Result<Target> {
-    let head = http::read_head(stream, 16 * 1024).await?;
-    let text = std::str::from_utf8(&head)
-        .map_err(|_| ProxyError::Protocol("HTTP header is not valid UTF-8".to_string()))?;
-    let request_line = text
-        .lines()
-        .next()
-        .ok_or_else(|| ProxyError::Protocol("empty HTTP request".to_string()))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| ProxyError::Protocol("missing HTTP method".to_string()))?;
-    let authority = parts
-        .next()
-        .ok_or_else(|| ProxyError::Protocol("missing HTTP target".to_string()))?;
-    let version = parts
-        .next()
-        .ok_or_else(|| ProxyError::Protocol("missing HTTP version".to_string()))?;
-
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    let head = match http::peek_head(stream, 16 * 1024, http::HEAD_TIMEOUT).await {
+        Ok(head) => head,
+        Err(error) => {
+            let _ = http::write_status(stream, "400 Bad Request").await;
+            return Err(error);
+        }
+    };
+    let Some(request) = http::parse_request_head(&head) else {
         http::write_status(stream, "400 Bad Request").await?;
         return Err(ProxyError::Protocol(
             "malformed HTTP request line".to_string(),
         ));
-    }
-    if !method.eq_ignore_ascii_case("CONNECT") {
-        http::write_status(stream, "405 Method Not Allowed").await?;
-        return Err(ProxyError::Unsupported(
-            "only HTTP CONNECT is supported".to_string(),
-        ));
-    }
-
-    let target = match Target::parse_authority(authority) {
-        Ok(target) => target,
-        Err(error) => {
-            http::write_status(stream, "400 Bad Request").await?;
-            return Err(error);
-        }
     };
 
-    stream
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
-    Ok(target)
+    if request.method.eq_ignore_ascii_case("CONNECT") {
+        // CONNECT has no body; consume the head so the tunnel starts with
+        // application bytes.
+        http::read_head(stream, 16 * 1024).await?;
+        let target = match Target::parse_authority(request.target) {
+            Ok(target) => target,
+            Err(error) => {
+                http::write_status(stream, "400 Bad Request").await?;
+                return Err(error);
+            }
+        };
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        return Ok(target);
+    }
+
+    // Absolute-form requests are valid for a proxy. Leave the head in the
+    // socket: the relay forwards it, and any body, to the origin unchanged.
+    match http::parse_forward_target(request.target) {
+        Ok(target) => Ok(target),
+        Err(error) => {
+            http::write_status(stream, "400 Bad Request").await?;
+            Err(error)
+        }
+    }
 }

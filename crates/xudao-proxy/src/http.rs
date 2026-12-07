@@ -1,6 +1,164 @@
+use std::net::IpAddr;
+use std::time::Duration;
+
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use crate::error::{ProxyError, Result};
+use crate::target::{Target, TargetHost, parse_port};
+
+/// Overall budget for reading an HTTP request head from a client.
+pub(crate) const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) struct RequestHead<'a> {
+    pub method: &'a str,
+    pub target: &'a str,
+}
+
+/// Parse the request line of an HTTP/1.x request head.
+pub(crate) fn parse_request_head(head: &[u8]) -> Option<RequestHead<'_>> {
+    let text = std::str::from_utf8(head).ok()?;
+    let line = text.split("\r\n").next()?;
+    let mut parts = line.split(' ');
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some()
+        || method.is_empty()
+        || target.is_empty()
+        || !version.starts_with("HTTP/1.")
+    {
+        return None;
+    }
+    Some(RequestHead { method, target })
+}
+
+/// Parse an absolute-form `http://` request target into a connection target.
+pub(crate) fn parse_forward_target(uri: &str) -> Result<Target> {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return Err(ProxyError::Protocol(
+            "HTTP proxy requests must use CONNECT or an absolute http:// URI".to_string(),
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err(ProxyError::Unsupported(format!(
+            "absolute URI scheme `{scheme}` is not supported by the mixed inbound; use CONNECT for TLS"
+        )));
+    }
+
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ProxyError::Protocol(
+            "invalid HTTP absolute-form authority".to_string(),
+        ));
+    }
+
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest
+            .split_once(']')
+            .ok_or_else(|| ProxyError::Protocol(format!("invalid IPv6 authority: {authority}")))?;
+        let port = match rest.strip_prefix(':') {
+            Some(port) => parse_port(port)?,
+            None if rest.is_empty() => 80,
+            None => {
+                return Err(ProxyError::Protocol(format!(
+                    "invalid authority: {authority}"
+                )));
+            }
+        };
+        let ip = host.parse::<IpAddr>().map_err(|error| {
+            ProxyError::Protocol(format!("invalid IPv6 address `{host}`: {error}"))
+        })?;
+        return Target::new(TargetHost::Ip(ip), port);
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return Err(ProxyError::Protocol(format!(
+                        "IPv6 target must be bracketed: {authority}"
+                    )));
+                }
+                (host, parse_port(port)?)
+            }
+            None => (authority, 80),
+        }
+    };
+    let host = parse_host(host)?;
+    Target::new(host, port)
+}
+
+fn parse_host(host: &str) -> Result<TargetHost> {
+    if host.is_empty() || !host.is_ascii() {
+        return Err(ProxyError::Protocol(
+            "HTTP target host is empty or not ASCII".to_string(),
+        ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(TargetHost::Ip(ip));
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return Err(ProxyError::Protocol(
+            "HTTP target host is not a valid domain".to_string(),
+        ));
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(ProxyError::Protocol(format!(
+                "HTTP target host `{host}` is not a valid domain"
+            )));
+        }
+    }
+    Ok(TargetHost::Domain(host.to_ascii_lowercase()))
+}
+
+/// Read an HTTP head without consuming it from the stream.
+///
+pub(crate) async fn peek_head(
+    stream: &TcpStream,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    match tokio::time::timeout(timeout, peek_head_inner(stream, limit)).await {
+        Ok(result) => result,
+        Err(_) => Err(ProxyError::Protocol(
+            "timed out waiting for the HTTP request head".to_string(),
+        )),
+    }
+}
+
+async fn peek_head_inner(stream: &TcpStream, limit: usize) -> Result<Vec<u8>> {
+    let mut buffer = vec![0u8; limit];
+    loop {
+        let available = stream.peek(&mut buffer).await?;
+        if available == 0 {
+            return Err(ProxyError::Protocol(
+                "connection closed before the HTTP request head".to_string(),
+            ));
+        }
+        if let Some(position) = buffer[..available]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let end = position + 4;
+            return Ok(buffer[..end].to_vec());
+        }
+        if available >= limit {
+            return Err(ProxyError::Protocol(format!(
+                "HTTP header exceeds {limit} bytes"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
 
 pub(crate) async fn read_head<S>(stream: &mut S, limit: usize) -> Result<Vec<u8>>
 where
@@ -41,4 +199,55 @@ pub(crate) fn status_code(head: &[u8]) -> Option<u16> {
         return None;
     }
     parts.next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_request_line() {
+        let head = b"GET http://example.com/path HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let request = parse_request_head(head).expect("request head");
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "http://example.com/path");
+
+        assert!(parse_request_head(b"GET / HTTP/2.0\r\n\r\n").is_none());
+        assert!(parse_request_head(b"GET / HTTP/1.1 extra\r\n\r\n").is_none());
+        assert!(parse_request_head(b"\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn parses_absolute_http_targets() {
+        let target = parse_forward_target("http://example.com/path").expect("target");
+        assert_eq!(target.domain(), Some("example.com"));
+        assert_eq!(target.port, 80);
+
+        let target = parse_forward_target("HTTP://Example.COM:8080/path?x=1").expect("target");
+        assert_eq!(target.domain(), Some("example.com"));
+        assert_eq!(target.port, 8080);
+
+        let target = parse_forward_target("http://[::1]:8080/").expect("ipv6 target");
+        assert_eq!(target.ip(), Some("::1".parse().expect("ipv6")));
+        assert_eq!(target.port, 8080);
+
+        let target = parse_forward_target("http://[::1]/path").expect("ipv6 target");
+        assert_eq!(target.port, 80);
+
+        let target = parse_forward_target("http://127.0.0.1:81/").expect("ipv4 target");
+        assert_eq!(target.ip(), Some("127.0.0.1".parse().expect("ipv4")));
+        assert_eq!(target.port, 81);
+    }
+
+    #[test]
+    fn rejects_unsupported_forward_targets() {
+        assert!(parse_forward_target("https://example.com/").is_err());
+        assert!(parse_forward_target("ftp://example.com/").is_err());
+        assert!(parse_forward_target("/origin-form").is_err());
+        assert!(parse_forward_target("http://user@example.com/").is_err());
+        assert!(parse_forward_target("http://example.com:0/").is_err());
+        assert!(parse_forward_target("http://bad..example/").is_err());
+        assert!(parse_forward_target("http://[2001:db8::1/").is_err());
+        assert!(parse_forward_target("http://:80/").is_err());
+    }
 }

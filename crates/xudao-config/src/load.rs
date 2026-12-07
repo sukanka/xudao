@@ -4,7 +4,9 @@ use std::path::Path;
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
-use crate::model::{Config, DIRECT, GroupKind, Mode, Outbound, ProxyGroup, REJECT};
+use crate::model::{
+    Config, DIRECT, GroupKind, Mode, Outbound, ProxyGroup, REJECT, SnifferProtocol,
+};
 use crate::native;
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -255,9 +257,15 @@ fn validate(
             );
         }
     }
-    if config.sniffer.enable {
+    if config.sniffer.enable
+        && config
+            .sniffer
+            .protocols
+            .get(&SnifferProtocol::Quic)
+            .is_some_and(|ports| !ports.is_empty())
+    {
         warnings.push(
-            "sniffer is enabled but packet sniffing is not implemented yet; the settings are stored and unused"
+            "QUIC sniffing is not implemented yet; QUIC sniffer ports are accepted but ignored"
                 .to_string(),
         );
     }

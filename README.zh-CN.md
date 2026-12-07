@@ -11,11 +11,16 @@ Android 应用仍在开发中。
 
 - 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端，支持
   `-d/--directory` 数据目录解析。
-- 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
+- 混合入站：SOCKS5 `CONNECT`、HTTP `CONNECT`，以及绝对形式 `http://`
+  请求的普通 HTTP 正向代理。
 - Linux TPROXY 透明 TCP 入站（需要 root、nftables 和 iproute2）。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 上游、
   直连与 proxy-server 解析列表，并把真实 IP 关联回域名，供透明规则使用。所有
   出站主机名解析都使用该解析器；带代理的 DoH 上游通过配置的出站拨号。
+- 纯 IP 连接的 TCP 域名嗅探：HTTP/1.x `Host` 和 TLS ClientHello SNI 会参与
+  域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
+  `override-destination`、端口范围和 `skip-domain`；嗅探使用有界 peek，不会
+  消耗转发字节。QUIC 嗅探尚未实现。
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查，
   select 组可通过 API 切换。
 - Clash 兼容的 API、实时连接跟踪、`/traffic` 和 `/logs` WebSocket、select 组切换、
@@ -36,15 +41,16 @@ Android 应用仍在开发中。
   `empty-fallback` 和 `default-selected` 展开。
 - `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
   过滤，以及逻辑规则内递归展开。
-- 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、fake-IP DNS 路由和基于
-  解析器的 proxy-server 拨号的端到端测试。
+- 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
+  路由、fake-IP DNS 路由和基于解析器的 proxy-server 拨号的端到端测试。
 
 ## 尚未实现
 
 - TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。`tun.enable: true` 的配置可以加载
   并校验，但 `run` 会拒绝启动。
-- DNS 嗅探、DoQ（`quic://`）上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。
-  Hysteria2 服务端主机名仍使用系统解析器。
+- DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现）、DoQ（`quic://`）
+  上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。Hysteria2 服务端主机名仍使用
+  系统解析器。
 - 提供者刷新循环与健康检查；当前只加载一次缓存数据。
 - 数据面的进程/UID 元数据（规则本身已可解析）、VLESS Reality/xtls `flow`、
   旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。

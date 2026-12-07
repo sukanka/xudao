@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use xudao_config::{
     Config, DnsConfig, DnsMode, DnsServerSpec, GroupKind, Inbound, InboundProtocols,
-    Outbound as ConfigOutbound, ProxyGroup, Socks5Outbound,
+    Outbound as ConfigOutbound, PortRange, ProxyGroup, SnifferConfig, SnifferProtocol,
+    Socks5Outbound,
 };
 use xudao_core::Engine;
 use xudao_rules::Rule;
@@ -94,6 +96,134 @@ async fn socks5_and_http_connect_reach_direct_target() {
         socks5_roundtrip(proxy, echo).await;
         http_connect_roundtrip(proxy, echo).await;
 
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn sniffer_domain_rules_reject_and_leave_stream_intact() {
+    timeout(Duration::from_secs(20), async {
+        let port = free_local_addr().port();
+        let echo = echo_server_on(port).await;
+        let hello = tls_client_hello("blocked.test");
+        let mut expected = hello.clone();
+        expected.extend_from_slice(b"ping");
+
+        // Sniffing is enabled: the SNI domain must reach the rule engine and
+        // REJECT must stop the connection before any echo bytes flow.
+        let mut config = test_config();
+        config.groups.clear();
+        config.sniffer = tls_sniffer_config(port);
+        config.rules = vec![
+            Rule::parse_mihomo("DOMAIN,blocked.test,REJECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+        ];
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let proxy = server.addresses()[0].1;
+
+        let mut client = socks5_connect(proxy, echo).await;
+        client.write_all(&hello).await.expect("client hello");
+        client.write_all(b"ping").await.expect("payload");
+        let mut byte = [0u8; 1];
+        let read = timeout(Duration::from_secs(3), client.read(&mut byte))
+            .await
+            .expect("rejected connection should close");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "sniffed domain should be rejected, got {read:?}"
+        );
+        server.shutdown();
+
+        // Sniffing a DIRECT route must not consume the bytes that the relay
+        // forwards to the origin.
+        let mut config = test_config();
+        config.groups.clear();
+        config.sniffer = tls_sniffer_config(port);
+        config.rules = vec![
+            Rule::parse_mihomo("DOMAIN,blocked.test,DIRECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,REJECT").expect("rule"),
+        ];
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let proxy = server.addresses()[0].1;
+
+        let mut client = socks5_connect(proxy, echo).await;
+        client.write_all(&hello).await.expect("client hello");
+        client.write_all(b"ping").await.expect("payload");
+        let mut echoed = vec![0u8; expected.len()];
+        client
+            .read_exact(&mut echoed)
+            .await
+            .expect("sniffed direct echo");
+        assert_eq!(echoed, expected);
+        server.shutdown();
+
+        // With sniffing disabled the same bytes fall through to MATCH,DIRECT
+        // and the echo server receives the complete stream.
+        let mut config = test_config();
+        config.groups.clear();
+        config.rules = vec![
+            Rule::parse_mihomo("DOMAIN,blocked.test,REJECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+        ];
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let proxy = server.addresses()[0].1;
+
+        let mut client = socks5_connect(proxy, echo).await;
+        client.write_all(&hello).await.expect("client hello");
+        client.write_all(b"ping").await.expect("payload");
+        let mut echoed = vec![0u8; expected.len()];
+        client
+            .read_exact(&mut echoed)
+            .await
+            .expect("unsniffed direct echo");
+        assert_eq!(echoed, expected);
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn http_forward_proxy_relays_absolute_form() {
+    timeout(Duration::from_secs(10), async {
+        let origin = http_origin_server().await;
+        let (proxy, server) = start_proxy().await;
+
+        let mut client = TcpStream::connect(proxy).await.expect("forward proxy");
+        let request = format!(
+            "GET http://127.0.0.1:{}/path HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            origin.port(),
+            origin.port()
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("forward request");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("forward response");
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("hello"), "{response}");
+        server.shutdown();
+
+        let (proxy, server) = start_proxy().await;
+        let mut client = TcpStream::connect(proxy).await.expect("forward proxy");
+        client
+            .write_all(
+                b"GET https://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("unsupported request");
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with(b"HTTP/1.1 400"), "response: {head:?}");
         server.shutdown();
     })
     .await
@@ -287,6 +417,109 @@ async fn echo_server() -> SocketAddr {
         }
     });
     address
+}
+
+async fn echo_server_on(port: u16) -> SocketAddr {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("echo bind");
+    let address = listener.local_addr().expect("echo address");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = stream.into_split();
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            });
+        }
+    });
+    address
+}
+
+async fn http_origin_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("http origin bind");
+    let address = listener.local_addr().expect("http origin address");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    if stream.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    address
+}
+
+fn tls_sniffer_config(port: u16) -> SnifferConfig {
+    let mut protocols = BTreeMap::new();
+    protocols.insert(
+        SnifferProtocol::Tls,
+        vec![PortRange::new(port, port).expect("sniff port")],
+    );
+    SnifferConfig {
+        enable: true,
+        force_dns_mapping: false,
+        parse_pure_ip: true,
+        override_destination: false,
+        protocols,
+        skip_domain: Vec::new(),
+    }
+}
+
+fn tls_client_hello(domain: &str) -> Vec<u8> {
+    let name = domain.as_bytes();
+    let mut extensions = Vec::new();
+    extensions.extend_from_slice(&0u16.to_be_bytes()); // server_name
+    extensions.extend_from_slice(&((name.len() + 5) as u16).to_be_bytes());
+    extensions.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+    extensions.push(0); // host_name
+    extensions.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(name);
+
+    let mut hello = Vec::new();
+    hello.extend_from_slice(&[0x03, 0x03]);
+    hello.extend_from_slice(&[0x5a; 32]);
+    hello.push(0);
+    hello.extend_from_slice(&2u16.to_be_bytes());
+    hello.extend_from_slice(&[0x13, 0x01]);
+    hello.push(1);
+    hello.push(0);
+    hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    hello.extend_from_slice(&extensions);
+
+    let mut handshake = Vec::new();
+    handshake.push(0x01);
+    handshake.extend_from_slice(&(hello.len() as u32).to_be_bytes()[1..]);
+    handshake.extend_from_slice(&hello);
+
+    let mut record = Vec::new();
+    record.push(0x16);
+    record.extend_from_slice(&[0x03, 0x01]);
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
 }
 
 async fn socks5_connect(proxy: SocketAddr, target: SocketAddr) -> TcpStream {

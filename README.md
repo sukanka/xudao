@@ -12,12 +12,18 @@ datapaths, protocol breadth, and the Android app are still under development.
 
 - Native TOML configuration and a mihomo-compatible YAML frontend for the
   documented subset, including `-d/--directory` data-directory resolution.
-- Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
+- Mixed inbound listener with SOCKS5 `CONNECT`, HTTP `CONNECT`, and plain HTTP
+  forward proxying of absolute-form `http://` requests.
 - Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH and
   DoT upstreams, direct/proxy-server resolver lists, and real-IP-to-domain
   association for rules. All outbound hostname resolution uses this resolver;
   proxied DoH upstreams dial through the configured outbounds.
+- TCP domain sniffing for bare-IP connections: HTTP/1.x `Host` and TLS
+  ClientHello SNI feed domain rules and connection tracking. `parse-pure-ip`,
+  `force-dns-mapping`, `override-destination`, port ranges, and `skip-domain`
+  are honored; sniffing uses a bounded peek and never consumes relay bytes.
+  QUIC sniffing is pending.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks and selector switching through the API.
 - Clash-compatible API endpoints, live connection tracking, `/traffic` and
@@ -42,15 +48,16 @@ datapaths, protocol breadth, and the Android app are still under development.
 - `GEOIP`/`GEOSITE` expansion with `no-resolve`, `GEOSITE` `@attribute`
   filtering, and recursive logical-rule expansion.
 - Structured logging, configuration validation, and end-to-end tests for the
-  SOCKS5/HTTP direct path, fake-IP DNS routing, and resolver-based proxy-server
-  dialing.
+  SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
+  routing, and resolver-based proxy-server dialing.
 
 ## Not implemented yet
 
 - TUN and eBPF datapaths; general UDP capture for TPROXY. A config with
   `tun.enable: true` loads and validates, but `run` refuses to start.
-- DNS sniffing, DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts`
-  maps. Hysteria2 server hostnames still use the system resolver.
+- DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
+  DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts` maps. Hysteria2
+  server hostnames still use the system resolver.
 - Provider refresh loops and provider health checks; cached data is loaded once.
 - Process/UID metadata from datapaths (rules can parse and match it), VLESS
   Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and

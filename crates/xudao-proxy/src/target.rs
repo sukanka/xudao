@@ -93,7 +93,7 @@ impl std::fmt::Display for Target {
     }
 }
 
-fn parse_port(value: &str) -> Result<u16> {
+pub(crate) fn parse_port(value: &str) -> Result<u16> {
     if value.is_empty() {
         return Err(ProxyError::Protocol("target port is empty".to_string()));
     }

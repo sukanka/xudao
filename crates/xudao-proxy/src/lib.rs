@@ -9,6 +9,7 @@ pub mod outbound;
 pub mod probe;
 pub mod relay;
 mod shadowsocks;
+pub mod sniff;
 mod target;
 mod tls;
 mod transport;

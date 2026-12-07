@@ -20,6 +20,7 @@ use xudao_dns::{
     ResolverOptions, start_with_resolver,
 };
 use xudao_proxy::probe;
+use xudao_proxy::sniff;
 use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError,
     Target, TargetHost, TrafficHandler, WsOptions as ProxyWsOptions,
@@ -29,6 +30,7 @@ use xudao_rules::{Engine as RuleEngine, Flow, Network};
 use crate::health::{
     DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TOLERANCE_MS, DEFAULT_HEALTH_URL, HealthState,
 };
+use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, MAX_TRACKED_CONNECTIONS, Tracker};
 
 #[derive(Debug, Error)]
@@ -70,6 +72,7 @@ pub struct Engine {
     outbound_mark: Option<u32>,
     resolver: Arc<Resolver>,
     domain_map: Arc<DomainMap>,
+    sniffer: Option<SnifferSettings>,
     dialer: Dialer,
     dns_dialer: Arc<EngineDnsDialer>,
     health: Arc<HealthState>,
@@ -155,7 +158,8 @@ impl Engine {
                 resolver: Arc::clone(&resolver),
             })),
         );
-        tracing::debug!(mark = ?outbound_mark, "engine configured");
+        let sniffer = SnifferSettings::from_config(&config.sniffer);
+        tracing::debug!(mark = ?outbound_mark, sniffer = ?sniffer.is_some(), "engine configured");
         Ok(Self {
             config,
             rules,
@@ -167,6 +171,7 @@ impl Engine {
             outbound_mark,
             resolver,
             domain_map,
+            sniffer,
             dialer,
             dns_dialer,
             health: Arc::new(HealthState::new()),
@@ -535,8 +540,9 @@ impl Engine {
     /// Map a connection target for routing and dialing.
     ///
     /// Fake-IP destinations are replaced by their associated domain so rules and
-    /// outbounds never see or dial a fake-IP address. Real-IP associations are
-    /// only returned for rule matching; the IP target is preserved.
+    /// outbounds never see or dial a fake-IP address. Domain targets are
+    /// returned as-is. Real-IP associations are resolved later by
+    /// [`Self::resolve_domain`] so that sniffing can take precedence.
     fn map_target(&self, target: Target) -> Result<(Target, Option<String>), ProxyError> {
         let Some(address) = target.ip() else {
             let domain = target.domain().map(str::to_string);
@@ -551,8 +557,61 @@ impl Engine {
             let mapped = Target::new(TargetHost::Domain(domain.clone()), target.port)?;
             return Ok((mapped, Some(domain)));
         }
-        let mapped = self.domain_map.lookup(&address);
-        Ok((target, mapped))
+        Ok((target, None))
+    }
+
+    /// Choose the domain used for rule matching and tracking.
+    ///
+    /// Fake-IP and explicit domain targets are never sniffed. For bare-IP
+    /// targets, `parse-pure-ip` enables a peek-based sniff on ports configured
+    /// for the destination protocol. `force-dns-mapping` gives the
+    /// real-IP-to-domain map precedence over sniffing; otherwise the map is
+    /// only consulted when sniffing produced no usable domain. A sniff failure
+    /// or timeout leaves the connection untouched.
+    async fn resolve_domain(
+        &self,
+        target: &mut Target,
+        mapped: Option<String>,
+        stream: &TcpStream,
+    ) -> Result<Option<String>, ProxyError> {
+        if mapped.is_some() || target.ip().is_none() {
+            return Ok(mapped);
+        }
+        let Some(address) = target.ip() else {
+            return Ok(None);
+        };
+        let Some(sniffer) = &self.sniffer else {
+            return Ok(self.domain_map.lookup(&address));
+        };
+
+        if sniffer.force_dns_mapping() {
+            if let Some(domain) = self.domain_map.lookup(&address) {
+                return Ok(Some(domain));
+            }
+        }
+
+        if sniffer.parse_pure_ip() {
+            let protocols = sniffer.protocols_for_port(target.port);
+            if !protocols.is_empty() {
+                if let Some(found) =
+                    sniff::sniff_tcp(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
+                {
+                    if !sniffer.is_skipped(&found.domain) {
+                        if sniffer.override_destination() {
+                            *target =
+                                Target::new(TargetHost::Domain(found.domain.clone()), target.port)?;
+                        }
+                        return Ok(Some(found.domain));
+                    }
+                }
+            }
+        }
+
+        if sniffer.force_dns_mapping() {
+            Ok(None)
+        } else {
+            Ok(self.domain_map.lookup(&address))
+        }
     }
 
     async fn dial_dns_upstream(
@@ -853,14 +912,17 @@ impl TrafficHandler for Engine {
         meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
         let original_ip = target.ip();
-        let (target, mapped_domain) = self.map_target(target)?;
-        let route = self.select(&target, mapped_domain.as_deref(), &meta)?;
+        let (mut target, mapped_domain) = self.map_target(target)?;
+        let domain = self
+            .resolve_domain(&mut target, mapped_domain, &stream)
+            .await?;
+        let route = self.select(&target, domain.as_deref(), &meta)?;
         let info = ConnectionInfo {
             source: meta.source,
             inbound: meta.inbound.to_string(),
             inbound_port: meta.inbound_port,
             destination: target.authority(),
-            host: mapped_domain
+            host: domain
                 .clone()
                 .or_else(|| target.domain().map(str::to_string)),
             destination_ip: original_ip,
@@ -1247,6 +1309,10 @@ fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+
+    use xudao_config::{PortRange, SnifferConfig, SnifferProtocol};
+
     use super::*;
 
     fn engine(kind: GroupKind, members: &[&str]) -> Engine {
@@ -1390,6 +1456,108 @@ mod tests {
             .map_target(unmapped)
             .expect_err("unmapped fake IP must be rejected");
         assert!(error.to_string().contains("no domain mapping"), "{error}");
+    }
+
+    fn sniffing_engine(port: u16, force_dns_mapping: bool, override_destination: bool) -> Engine {
+        let config = Config {
+            sniffer: SnifferConfig {
+                enable: true,
+                force_dns_mapping,
+                parse_pure_ip: true,
+                override_destination,
+                protocols: BTreeMap::from([(
+                    SnifferProtocol::Http,
+                    vec![PortRange::new(port, port).expect("sniff port")],
+                )]),
+                skip_domain: Vec::new(),
+            },
+            ..Config::default()
+        };
+        Engine::new(config).expect("engine")
+    }
+
+    async fn http_sniff_stream(host: &str) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("sniff listener");
+        let address = listener.local_addr().expect("sniff address");
+        let host = host.to_string();
+        tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.expect("sniff client");
+            let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .expect("sniff write");
+        });
+        let (stream, _) = listener.accept().await.expect("sniff accept");
+        stream
+    }
+
+    #[tokio::test]
+    async fn sniffer_precedence_and_override_destination() {
+        let stream = http_sniff_stream("sniffed.test").await;
+        let address = stream.local_addr().expect("stream address");
+        let mut target =
+            Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
+
+        let engine = sniffing_engine(address.port(), false, false);
+        let domain = engine
+            .resolve_domain(&mut target, None, &stream)
+            .await
+            .expect("domain");
+        assert_eq!(domain.as_deref(), Some("sniffed.test"));
+        assert_eq!(target.ip(), Some(address.ip()));
+
+        let stream = http_sniff_stream("sniffed.test").await;
+        let address = stream.local_addr().expect("stream address");
+        let mut target =
+            Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
+        let engine = sniffing_engine(address.port(), false, true);
+        let domain = engine
+            .resolve_domain(&mut target, None, &stream)
+            .await
+            .expect("domain");
+        assert_eq!(domain.as_deref(), Some("sniffed.test"));
+        assert_eq!(target.domain(), Some("sniffed.test"));
+
+        let stream = http_sniff_stream("sniffed.test").await;
+        let address = stream.local_addr().expect("stream address");
+        let mut target =
+            Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
+        let engine = sniffing_engine(address.port(), true, false);
+        engine.domain_map.insert(address.ip(), "mapped.test", 60);
+        let domain = engine
+            .resolve_domain(&mut target, None, &stream)
+            .await
+            .expect("domain");
+        assert_eq!(domain.as_deref(), Some("mapped.test"));
+
+        let stream = http_sniff_stream("sniffed.test").await;
+        let address = stream.local_addr().expect("stream address");
+        let mut target =
+            Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
+        let config = Config {
+            sniffer: SnifferConfig {
+                enable: true,
+                force_dns_mapping: false,
+                parse_pure_ip: true,
+                override_destination: false,
+                protocols: BTreeMap::from([(
+                    SnifferProtocol::Http,
+                    vec![PortRange::new(address.port(), address.port()).expect("sniff port")],
+                )]),
+                skip_domain: vec!["+.sniffed.test".to_string()],
+            },
+            ..Config::default()
+        };
+        let engine = Engine::new(config).expect("engine");
+        engine.domain_map.insert(address.ip(), "mapped.test", 60);
+        let domain = engine
+            .resolve_domain(&mut target, None, &stream)
+            .await
+            .expect("domain");
+        assert_eq!(domain.as_deref(), Some("mapped.test"));
     }
 
     #[test]
