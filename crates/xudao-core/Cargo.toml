@@ -17,4 +17,5 @@ xudao-proxy = { path = "../xudao-proxy" }
 xudao-rules = { path = "../xudao-rules" }
 
 [dev-dependencies]
+hickory-proto.workspace = true
 tokio = { workspace = true, features = ["full"] }

@@ -66,6 +66,11 @@ pub struct ResolverOptions {
     pub fallback: Vec<String>,
     pub default_nameservers: Vec<String>,
     pub proxy_server_nameservers: Vec<String>,
+    pub direct_nameservers: Vec<String>,
+    /// Apply `nameserver-policy` to direct-name resolution as well.
+    pub direct_nameserver_follow_policy: bool,
+    /// Query AAAA records when resolving hostnames.
+    pub ipv6: bool,
     /// Ordered `nameserver-policy` rules; the first matching rule wins.
     pub nameserver_policy: Vec<(String, Vec<String>)>,
     /// Pre-expanded geosite suffix lists keyed by `geosite:CODE`.
@@ -119,6 +124,9 @@ impl Default for ResolverOptions {
             fallback: Vec::new(),
             default_nameservers: Vec::new(),
             proxy_server_nameservers: Vec::new(),
+            direct_nameservers: Vec::new(),
+            direct_nameserver_follow_policy: false,
+            ipv6: true,
             nameserver_policy: Vec::new(),
             geosites: HashMap::new(),
             fake_ip_range: None,
@@ -175,6 +183,9 @@ pub struct Resolver {
     normal: Arc<NameserverSet>,
     fallback: Option<Arc<NameserverSet>>,
     proxy_resolution_sets: Vec<Arc<NameserverSet>>,
+    direct: Option<Arc<NameserverSet>>,
+    direct_follow_policy: bool,
+    ipv6: bool,
     policy: PolicySet,
     fake: Option<FakeIpState>,
     cache: ResponseCache,
@@ -209,6 +220,11 @@ impl Resolver {
             &mut warnings,
         )?;
         let fallback = build_nameserver_set(&options.fallback, "dns.fallback", &mut warnings)?;
+        let direct = build_nameserver_set(
+            &options.direct_nameservers,
+            "dns.direct-nameserver",
+            &mut warnings,
+        )?;
 
         let normal = nameservers
             .clone()
@@ -267,6 +283,9 @@ impl Resolver {
             normal,
             fallback,
             proxy_resolution_sets,
+            direct,
+            direct_follow_policy: options.direct_nameserver_follow_policy,
+            ipv6: options.ipv6,
             policy,
             fake,
             cache: ResponseCache::new(options.cache_size),
@@ -362,18 +381,72 @@ impl Resolver {
             return Ok(vec![address]);
         }
 
+        self.resolve_from_sets(host, &self.proxy_resolution_sets, true)
+            .await
+    }
+
+    /// Resolve a direct target hostname. Uses `direct-nameserver` when
+    /// configured, optionally following `nameserver-policy`; otherwise follows
+    /// the normal policy path.
+    pub async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
+        let host = host.trim();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(address) = host.parse::<IpAddr>() {
+            return Ok(vec![address]);
+        }
+
+        let policy_match = self.policy.match_domain(host);
+        let mut candidates: Vec<Arc<NameserverSet>> = Vec::new();
+        if let Some(direct) = &self.direct {
+            if self.direct_follow_policy {
+                if let Some(set) = policy_match {
+                    push_unique(&mut candidates, set);
+                }
+            }
+            push_unique(&mut candidates, Arc::clone(direct));
+            push_unique(&mut candidates, Arc::clone(&self.normal));
+        } else {
+            if let Some(set) = policy_match {
+                push_unique(&mut candidates, set);
+            }
+            push_unique(&mut candidates, Arc::clone(&self.normal));
+        }
+        if let Some(fallback) = &self.fallback {
+            push_unique(&mut candidates, Arc::clone(fallback));
+        }
+
+        self.resolve_from_sets(host, &candidates, false).await
+    }
+
+    fn query_types(&self) -> &'static [RecordType] {
+        if self.ipv6 {
+            &[RecordType::A, RecordType::AAAA]
+        } else {
+            &[RecordType::A]
+        }
+    }
+
+    async fn resolve_from_sets(
+        &self,
+        host: &str,
+        sets: &[Arc<NameserverSet>],
+        direct_only: bool,
+    ) -> Result<Vec<IpAddr>, DnsError> {
         let mut last_error = None;
-        for qtype in [RecordType::A, RecordType::AAAA] {
-            let request = build_query(host, qtype)?;
+        for qtype in self.query_types() {
+            let request = build_query(host, *qtype)?;
             let bytes = encode_message_ref(&request)?;
             let request_id = request.metadata.id;
-            for set in &self.proxy_resolution_sets {
-                match self.query_set(&bytes, request_id, set, true).await {
+            for set in sets {
+                match self.query_set(&bytes, request_id, set, direct_only).await {
                     Ok(response) => {
                         self.record_answers(&response);
                         let message = Message::from_vec(&response)
                             .map_err(|error| DnsError::Invalid(error.to_string()))?;
-                        let addresses = extract_addresses(&message, qtype);
+                        let addresses = extract_addresses(&message, *qtype);
                         if !addresses.is_empty() {
                             return Ok(addresses);
                         }
@@ -383,9 +456,8 @@ impl Resolver {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            DnsError::Resolve(format!("no addresses found for proxy server `{host}`"))
-        }))
+        Err(last_error
+            .unwrap_or_else(|| DnsError::Resolve(format!("no addresses found for `{host}`"))))
     }
 
     pub fn fake_ip_for(&self, domain: &str) -> Option<IpAddr> {
@@ -561,7 +633,7 @@ impl Resolver {
         let mut attempted = false;
 
         for server in set.servers() {
-            if direct_only && server.is_proxied() {
+            if direct_only && is_effectively_proxied(server) {
                 continue;
             }
             let servers: Vec<Nameserver> = match &server.kind {
@@ -575,7 +647,7 @@ impl Resolver {
                 _ => vec![server.clone()],
             };
             for nameserver in &servers {
-                if direct_only && nameserver.is_proxied() {
+                if direct_only && is_effectively_proxied(nameserver) {
                     continue;
                 }
                 attempted = true;
@@ -657,7 +729,7 @@ impl Resolver {
                 "system resolver was not expanded".to_string(),
             )),
             NameserverKind::Udp(address) => {
-                if nameserver.proxy.is_some() {
+                if is_effectively_proxied(nameserver) {
                     return Err(DnsError::Unsupported(format!(
                         "proxied UDP DNS upstream `{nameserver}` is not supported"
                     )));
@@ -1046,7 +1118,7 @@ fn build_nameserver_set(
     let mut servers = Vec::new();
     for raw in values {
         let server = Nameserver::parse(raw)?;
-        if matches!(&server.kind, NameserverKind::Udp(_)) && server.proxy.is_some() {
+        if matches!(&server.kind, NameserverKind::Udp(_)) && is_effectively_proxied(&server) {
             warnings.push(format!(
                 "{field}: proxied UDP DNS server `{raw}` is not supported; skipping it"
             ));
@@ -1094,6 +1166,14 @@ fn push_unique(sets: &mut Vec<Arc<NameserverSet>>, set: Arc<NameserverSet>) {
     if !sets.iter().any(|existing| existing.id() == set.id()) {
         sets.push(set);
     }
+}
+
+/// `#DIRECT` is an explicit direct transport, not a proxy hop.
+fn is_effectively_proxied(server: &Nameserver) -> bool {
+    server
+        .proxy
+        .as_deref()
+        .is_some_and(|proxy| !proxy.eq_ignore_ascii_case("DIRECT"))
 }
 
 fn build_bootstrap(default_set: Option<&Arc<NameserverSet>>) -> Arc<NameserverSet> {

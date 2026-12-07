@@ -13,7 +13,9 @@ Android 应用仍在开发中。
   `-d/--directory` 数据目录解析。
 - 混合入站：SOCKS5 `CONNECT` 和 HTTP `CONNECT`。
 - Linux TPROXY 透明 TCP 入站（需要 root、nftables 和 iproute2）。
-- DNS 服务支持 UDP/TCP 监听和 UDP/TCP 上游，并把真实 IP 关联回域名，供透明规则使用。
+- DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 上游、
+  直连与 proxy-server 解析列表，并把真实 IP 关联回域名，供透明规则使用。所有
+  出站主机名解析都使用该解析器；带代理的 DoH 上游通过配置的出站拨号。
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查，
   select 组可通过 API 切换。
 - Clash 兼容的 API、实时连接跟踪、`/traffic` 和 `/logs` WebSocket、select 组切换、
@@ -34,13 +36,15 @@ Android 应用仍在开发中。
   `empty-fallback` 和 `default-selected` 展开。
 - `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
   过滤，以及逻辑规则内递归展开。
-- 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径的端到端测试。
+- 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、fake-IP DNS 路由和基于
+  解析器的 proxy-server 拨号的端到端测试。
 
 ## 尚未实现
 
 - TUN、eBPF 数据面；TPROXY 的通用 UDP 捕获。`tun.enable: true` 的配置可以加载
   并校验，但 `run` 会拒绝启动。
-- fake-IP 服务、DNS 嗅探、DoH/DoT/QUIC 上游和 DNS 策略求值。
+- DNS 嗅探、DoQ（`quic://`）上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。
+  Hysteria2 服务端主机名仍使用系统解析器。
 - 提供者刷新循环与健康检查；当前只加载一次缓存数据。
 - 数据面的进程/UID 元数据（规则本身已可解析）、VLESS Reality/xtls `flow`、
   旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
@@ -94,10 +98,11 @@ sudo target/debug/xudao run --config examples/tproxy.toml
 和策略路由表 `2023`，并在收到 SIGINT/SIGTERM 时删除。回环和私有地址会绕过代理，
 守护进程自己的出站 socket 会设置 `0x1` mark，避免被再次捕获。
 
-启用 `[dns]` 后，本机 53 端口的 DNS 会被重定向到 xudao DNS 服务。DNS 应答会写入
-TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则。支持裸 IP、
-`udp://` 和 `tcp://` 上游；UDP 应答带截断（TC）位时会改用 TCP 重试。
-DoH/DoT 和 fake-IP 尚未实现。
+启用 `[dns]` 后，本机 53 端口的 DNS 会被重定向到 xudao DNS 服务。真实应答会写入
+TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则；fake-IP 模式会在路由
+和拨号前把分配的地址映射回域名。上游支持裸 IP、`udp://`、`tcp://`、DoT
+（`tls://`）和 DoH（`https://`）；最后一个 `#` 选择代理，因此带代理的 DoH 上游会
+通过引擎的出站拨号。UDP 应答带截断（TC）位时会改用 TCP 重试。
 
 透明模式默认丢弃 QUIC（UDP/443），避免浏览器绕过 TCP 代理；设置
 `block_quic = false` 可让 QUIC 直连。Hysteria2 使用 UDP，如果服务端端口是 443，

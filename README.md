@@ -14,8 +14,10 @@ datapaths, protocol breadth, and the Android app are still under development.
   documented subset, including `-d/--directory` data-directory resolution.
 - Mixed inbound listener with SOCKS5 `CONNECT` and HTTP `CONNECT`.
 - Linux TPROXY inbound for transparent TCP capture (root, nftables + iproute2).
-- DNS service over UDP/TCP with UDP and TCP upstreams and real-IP-to-domain
-  association for transparent rules.
+- DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH and
+  DoT upstreams, direct/proxy-server resolver lists, and real-IP-to-domain
+  association for rules. All outbound hostname resolution uses this resolver;
+  proxied DoH upstreams dial through the configured outbounds.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks and selector switching through the API.
 - Clash-compatible API endpoints, live connection tracking, `/traffic` and
@@ -40,14 +42,15 @@ datapaths, protocol breadth, and the Android app are still under development.
 - `GEOIP`/`GEOSITE` expansion with `no-resolve`, `GEOSITE` `@attribute`
   filtering, and recursive logical-rule expansion.
 - Structured logging, configuration validation, and end-to-end tests for the
-  SOCKS5/HTTP direct path.
+  SOCKS5/HTTP direct path, fake-IP DNS routing, and resolver-based proxy-server
+  dialing.
 
 ## Not implemented yet
 
 - TUN and eBPF datapaths; general UDP capture for TPROXY. A config with
   `tun.enable: true` loads and validates, but `run` refuses to start.
-- Fake-IP serving, DNS sniffing, DoH/DoT/QUIC upstreams, and DNS policy
-  evaluation.
+- DNS sniffing, DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts`
+  maps. Hysteria2 server hostnames still use the system resolver.
 - Provider refresh loops and provider health checks; cached data is loaded once.
 - Process/UID metadata from datapaths (rules can parse and match it), VLESS
   Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and
@@ -107,10 +110,12 @@ SIGINT/SIGTERM. Loopback and private destinations bypass the proxy, and the
 damon's own outbound sockets are marked `0x1` so they do not get captured again.
 
 When `[dns]` is enabled, local DNS on port 53 is redirected to the xudao DNS
-service. Answers are recorded in a TTL-bounded real-IP-to-domain map so domain
-rules still work for transparent TCP. Bare IPs, `udp://`, and `tcp://` upstreams
-are supported; UDP answers with the truncated (TC) bit are retried over TCP.
-DoH/DoT and fake-IP are pending.
+service. Real answers are recorded in a TTL-bounded real-IP-to-domain map so
+domain rules still work for transparent TCP, while fake-IP mode maps allocated
+addresses back to their domains before routing and dialing. Nameservers support
+bare IPs, `udp://`, `tcp://`, DoT (`tls://`), and DoH (`https://`) endpoints;
+the last `#` selects a proxy, so proxied DoH upstreams dial through the engine's
+outbounds. UDP answers with the truncated (TC) bit are retried over TCP.
 
 QUIC (UDP/443) is dropped by default in transparent mode to prevent browsers
 from bypassing the TCP proxy. Set `block_quic = false` to let QUIC go direct.

@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 fancy-regex.workspace = true
 geosite-rs = "0.1"
+indexmap.workspace = true
 ipnet.workspace = true
 regex.workspace = true
 serde.workspace = true

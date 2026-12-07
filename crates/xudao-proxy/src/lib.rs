@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod dialer;
 mod error;
 mod http;
 pub mod inbound;
@@ -18,6 +19,7 @@ mod ws;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub use dialer::{Dialer, HostResolver};
 pub use error::{ProxyError, Result};
 pub use inbound::{ConnectionMeta, Protocols, TrafficHandler, serve};
 pub use outbound::{Hysteria2Outbound, Outbound};

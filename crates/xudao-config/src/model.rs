@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use indexmap::IndexMap;
+
 use ipnet::IpNet;
 use xudao_rules::Rule;
 
@@ -370,7 +372,7 @@ pub struct DnsConfig {
     pub respect_rules: bool,
     pub default_nameservers: Vec<DnsServerSpec>,
     pub proxy_server_nameservers: Vec<DnsServerSpec>,
-    pub nameserver_policy: BTreeMap<String, Vec<DnsServerSpec>>,
+    pub nameserver_policy: IndexMap<String, Vec<DnsServerSpec>>,
     pub direct_nameservers: Vec<DnsServerSpec>,
     pub direct_nameserver_follow_policy: bool,
     pub prefer_h3: Option<bool>,
@@ -393,7 +395,7 @@ impl Default for DnsConfig {
             respect_rules: false,
             default_nameservers: Vec::new(),
             proxy_server_nameservers: Vec::new(),
-            nameserver_policy: BTreeMap::new(),
+            nameserver_policy: IndexMap::new(),
             direct_nameservers: Vec::new(),
             direct_nameserver_follow_policy: false,
             prefer_h3: None,

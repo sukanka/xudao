@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::BoxedStream;
 use crate::address::encode_port_then_addr;
+use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
 use crate::transport::connect_transport;
@@ -218,11 +219,11 @@ pub(crate) async fn connect(
     skip_cert_verify: bool,
     websocket: Option<&WsOptions>,
     target: &Target,
-    mark: Option<u32>,
+    dialer: &Dialer,
 ) -> Result<BoxedStream> {
     let (header, session) = build_request(uuid, cipher, target)?;
     let mut stream =
-        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, mark).await?;
+        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
 
     match timeout(HEADER_WRITE_TIMEOUT, stream.write_all(&header)).await {
         Ok(Ok(())) => {}

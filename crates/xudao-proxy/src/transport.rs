@@ -1,6 +1,6 @@
 use crate::BoxedStream;
+use crate::dialer::Dialer;
 use crate::error::Result;
-use crate::outbound::connect_host;
 use crate::tls::wrap_tls;
 use crate::ws::{self, WsOptions};
 
@@ -13,9 +13,9 @@ pub(crate) async fn connect_transport(
     sni: Option<&str>,
     skip_cert_verify: bool,
     websocket: Option<&WsOptions>,
-    mark: Option<u32>,
+    dialer: &Dialer,
 ) -> Result<BoxedStream> {
-    let tcp = connect_host(server, port, mark).await?;
+    let tcp = dialer.connect_proxy_server(server, port).await?;
     let mut stream: BoxedStream = if tls {
         let tls_name = ws::tls_server_name(sni, websocket);
         wrap_tls(server, tcp, tls_name, skip_cert_verify).await?

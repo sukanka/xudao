@@ -5,6 +5,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
 use crate::BoxedStream;
+use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::http;
 use crate::outbound::Outbound;
@@ -158,7 +159,7 @@ fn parse_port(value: &str) -> Result<u16> {
 /// Perform an HTTP GET through an outbound and return the observed latency.
 ///
 /// Any 2xx or 3xx response counts as healthy.
-pub async fn http_delay(outbound: &Outbound, url: &str, mark: Option<u32>) -> Result<Duration> {
+pub async fn http_delay(outbound: &Outbound, url: &str, dialer: &Dialer) -> Result<Duration> {
     let url = HttpUrl::parse(url)?;
     let host = match url.host.parse::<IpAddr>() {
         Ok(ip) => TargetHost::Ip(ip),
@@ -176,7 +177,7 @@ pub async fn http_delay(outbound: &Outbound, url: &str, mark: Option<u32>) -> Re
     let sni = url.host.clone();
 
     let probe = async {
-        let stream = outbound.connect(&target, mark).await?;
+        let stream = outbound.connect(&target, dialer).await?;
         let mut stream: BoxedStream = if tls {
             wrap_tls(&sni, stream, Some(&sni), false).await?
         } else {
@@ -254,7 +255,7 @@ mod tests {
         });
 
         let url = format!("http://{address}/generate_204");
-        let delay = http_delay(&Outbound::Direct, &url, None)
+        let delay = http_delay(&Outbound::Direct, &url, &Dialer::default())
             .await
             .expect("health check");
         assert!(delay < Duration::from_secs(5));

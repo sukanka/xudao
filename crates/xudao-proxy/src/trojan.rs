@@ -3,6 +3,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::BoxedStream;
 use crate::address::encode_socks_addr;
+use crate::dialer::Dialer;
 use crate::error::Result;
 use crate::target::Target;
 use crate::transport::connect_transport;
@@ -17,11 +18,11 @@ pub(crate) async fn connect(
     skip_cert_verify: bool,
     websocket: Option<&WsOptions>,
     target: &Target,
-    mark: Option<u32>,
+    dialer: &Dialer,
 ) -> Result<BoxedStream> {
     let request = build_request(password, target)?;
     let mut stream =
-        connect_transport(server, port, true, sni, skip_cert_verify, websocket, mark).await?;
+        connect_transport(server, port, true, sni, skip_cert_verify, websocket, dialer).await?;
     stream.write_all(&request).await?;
     Ok(stream)
 }

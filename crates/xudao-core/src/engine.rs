@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,14 +10,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use xudao_config::{
-    Config, DIRECT, GroupKind, InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup,
-    REJECT, WsOptions as ConfigWsOptions,
+    Config, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
+    FakeIpFilterMode as ConfigFakeIpFilterMode, GeoSiteData, GroupKind, InboundProtocols, Mode,
+    Outbound as ConfigOutbound, ProxyGroup, REJECT, WsOptions as ConfigWsOptions,
 };
-use xudao_dns::{DnsService, DomainMap, Options as DnsOptions, parse_upstreams};
+use xudao_dns::{
+    BoxedIo, DnsDialer, DnsError, DnsMode, DnsService, DomainMap, ListenerOptions, Resolver,
+    ResolverOptions, start_with_resolver,
+};
 use xudao_proxy::probe;
 use xudao_proxy::{
-    ConnectionMeta, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError, Target,
-    TrafficHandler, WsOptions as ProxyWsOptions,
+    ConnectionMeta, Dialer, HostResolver, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError,
+    Target, TargetHost, TrafficHandler, WsOptions as ProxyWsOptions,
 };
 use xudao_rules::{Engine as RuleEngine, Flow, Network};
 
@@ -63,7 +67,10 @@ pub struct Engine {
     group_counters: RwLock<HashMap<String, AtomicU64>>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
+    resolver: Arc<Resolver>,
     domain_map: Arc<DomainMap>,
+    dialer: Dialer,
+    dns_dialer: Arc<EngineDnsDialer>,
     health: Arc<HealthState>,
     tracker: Arc<Tracker>,
 }
@@ -133,6 +140,20 @@ impl Engine {
         }
 
         let initial_mode = config.mode;
+        let dns_dialer = Arc::new(EngineDnsDialer::new());
+        let domain_map = Arc::new(DomainMap::new());
+        let resolver = Arc::new(build_resolver(
+            &config,
+            outbound_mark,
+            Arc::clone(&dns_dialer) as Arc<dyn DnsDialer>,
+            Arc::clone(&domain_map),
+        )?);
+        let dialer = Dialer::new(
+            outbound_mark,
+            Some(Arc::new(EngineHostResolver {
+                resolver: Arc::clone(&resolver),
+            })),
+        );
         tracing::debug!(mark = ?outbound_mark, "engine configured");
         Ok(Self {
             config,
@@ -143,13 +164,17 @@ impl Engine {
             group_counters: RwLock::new(group_counters),
             mode: RwLock::new(initial_mode),
             outbound_mark,
-            domain_map: Arc::new(DomainMap::new()),
+            resolver,
+            domain_map,
+            dialer,
+            dns_dialer,
             health: Arc::new(HealthState::new()),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
         })
     }
 
     pub async fn start(self: Arc<Self>) -> Result<RunningServer, CoreError> {
+        self.dns_dialer.set_engine(Arc::downgrade(&self));
         if self.config.inbounds.is_empty() {
             return Err(CoreError::NoInbounds);
         }
@@ -172,25 +197,14 @@ impl Engine {
                 .dns
                 .listen
                 .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 1053)));
-            let upstream_values: Vec<String> = self
-                .config
-                .dns
-                .nameservers
-                .iter()
-                .filter(|server| !server.value.eq_ignore_ascii_case("system"))
-                .map(|server| server.value.clone())
-                .collect();
-            let upstreams =
-                parse_upstreams(&upstream_values).map_err(|source| CoreError::Dns { source })?;
-            let options = DnsOptions {
-                listen,
-                upstreams,
-                mark: self.outbound_mark,
-            };
             Some(
-                xudao_dns::start(options, Arc::clone(&self.domain_map))
-                    .await
-                    .map_err(|source| CoreError::Dns { source })?,
+                start_with_resolver(ListenerOptions {
+                    listen,
+                    resolver: Arc::clone(&self.resolver),
+                    mark: self.outbound_mark,
+                })
+                .await
+                .map_err(|source| CoreError::Dns { source })?,
             )
         } else {
             None
@@ -517,6 +531,98 @@ impl Engine {
         }
     }
 
+    /// Map a connection target for routing and dialing.
+    ///
+    /// Fake-IP destinations are replaced by their associated domain so rules and
+    /// outbounds never see or dial a fake-IP address. Real-IP associations are
+    /// only returned for rule matching; the IP target is preserved.
+    fn map_target(&self, target: Target) -> Result<(Target, Option<String>), ProxyError> {
+        let Some(address) = target.ip() else {
+            let domain = target.domain().map(str::to_string);
+            return Ok((target, domain));
+        };
+        if self.resolver.is_fake_ip(address) {
+            let domain = self.resolver.domain_for_ip(address).ok_or_else(|| {
+                ProxyError::Protocol(format!(
+                    "fake-IP destination {address} has no domain mapping; refusing to connect"
+                ))
+            })?;
+            let mapped = Target::new(TargetHost::Domain(domain.clone()), target.port)?;
+            return Ok((mapped, Some(domain)));
+        }
+        let mapped = self.domain_map.lookup(&address);
+        Ok((target, mapped))
+    }
+
+    async fn dial_dns_upstream(
+        &self,
+        proxy: Option<&str>,
+        host: &str,
+        port: u16,
+    ) -> Result<BoxedIo, DnsError> {
+        match proxy {
+            None => {
+                let address = host.parse::<IpAddr>().map_err(|_| {
+                    DnsError::Resolve(format!(
+                        "DNS upstream host `{host}` must be an IP address when dialed directly; \
+                         configure an IP upstream or route it through a proxy"
+                    ))
+                })?;
+                let stream = self
+                    .dialer
+                    .connect_addr(SocketAddr::new(address, port))
+                    .await
+                    .map_err(|error| {
+                        DnsError::Resolve(format!(
+                            "direct DNS connection to {address}:{port} failed: {error}"
+                        ))
+                    })?;
+                Ok(Box::new(stream))
+            }
+            Some(proxy) if proxy.eq_ignore_ascii_case(DIRECT) => {
+                // DIRECT proxied upstreams are bootstrapped through the system
+                // resolver, never through the DNS resolver they belong to.
+                let system_dialer = Dialer::new(self.outbound_mark, None);
+                let stream = system_dialer
+                    .connect_proxy_server(host, port)
+                    .await
+                    .map_err(|error| {
+                        DnsError::Resolve(format!(
+                            "direct DNS connection to `{host}:{port}` failed: {error}"
+                        ))
+                    })?;
+                Ok(Box::new(stream))
+            }
+            Some(proxy) => {
+                let (_, outbound) = self.resolve_route(proxy, 0).ok_or_else(|| {
+                    DnsError::Resolve(format!("DNS upstream proxy `{proxy}` is unknown"))
+                })?;
+                if matches!(outbound, ProxyOutbound::Reject) {
+                    return Err(DnsError::Resolve(format!(
+                        "DNS upstream proxy `{proxy}` resolves to REJECT"
+                    )));
+                }
+                let label = format!("{host}:{port}");
+                let host = match host.parse::<IpAddr>() {
+                    Ok(address) => TargetHost::Ip(address),
+                    Err(_) => TargetHost::Domain(host.to_string()),
+                };
+                let target = Target::new(host, port).map_err(|error| {
+                    DnsError::Resolve(format!("invalid DNS upstream target `{label}`: {error}"))
+                })?;
+                let stream = outbound
+                    .connect(&target, &self.dialer)
+                    .await
+                    .map_err(|error| {
+                        DnsError::Resolve(format!(
+                            "DNS upstream `{label}` via `{proxy}` failed: {error}"
+                        ))
+                    })?;
+                Ok(Box::new(stream))
+            }
+        }
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -580,7 +686,7 @@ impl Engine {
         let (outbound_name, outbound) = self
             .resolve_route(name, 0)
             .ok_or_else(|| format!("unknown proxy or group `{name}`"))?;
-        let delay = xudao_proxy::probe::http_delay(outbound, url, self.outbound_mark)
+        let delay = xudao_proxy::probe::http_delay(outbound, url, &self.dialer)
             .await
             .map_err(|error| error.to_string())?;
         let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
@@ -655,11 +761,11 @@ impl Engine {
             let outbound = outbound.clone();
             let outbound_name = outbound_name.to_string();
             let url = url.to_string();
-            let mark = self.outbound_mark;
+            let dialer = self.dialer.clone();
             let semaphore = Arc::clone(&semaphore);
             tasks.spawn(async move {
                 let _permit = semaphore.acquire_owned().await.ok()?;
-                let result = probe::http_delay(&outbound, &url, mark).await;
+                let result = probe::http_delay(&outbound, &url, &dialer).await;
                 Some((outbound_name, result))
             });
         }
@@ -745,9 +851,8 @@ impl TrafficHandler for Engine {
         stream: TcpStream,
         meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
-        let mapped_domain = target
-            .ip()
-            .and_then(|address| self.domain_map.lookup(&address));
+        let original_ip = target.ip();
+        let (target, mapped_domain) = self.map_target(target)?;
         let route = self.select(&target, mapped_domain.as_deref(), &meta)?;
         let info = ConnectionInfo {
             source: meta.source,
@@ -757,14 +862,14 @@ impl TrafficHandler for Engine {
             host: mapped_domain
                 .clone()
                 .or_else(|| target.domain().map(str::to_string)),
-            destination_ip: target.ip(),
+            destination_ip: original_ip,
             destination_port: target.port,
             outbound: route.outbound_name.to_string(),
             rule: route.rule.clone(),
         };
         let tracked = self.tracker.track(info);
         tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
-        let remote = route.outbound.connect(&target, self.outbound_mark).await?;
+        let remote = route.outbound.connect(&target, &self.dialer).await?;
         let (uplink, downlink) = match &tracked {
             Some(connection) => {
                 tokio::select! {
@@ -786,6 +891,260 @@ impl TrafficHandler for Engine {
         tracing::debug!(%target, outbound = %route.outbound_name, uplink, downlink, "connection closed");
         Ok(())
     }
+}
+
+struct EngineDnsDialer {
+    engine: OnceLock<Weak<Engine>>,
+}
+
+impl EngineDnsDialer {
+    fn new() -> Self {
+        Self {
+            engine: OnceLock::new(),
+        }
+    }
+
+    fn set_engine(&self, engine: Weak<Engine>) {
+        if self.engine.set(engine).is_err() {
+            tracing::debug!("DNS dialer was already attached to an engine");
+        }
+    }
+}
+
+#[async_trait]
+impl DnsDialer for EngineDnsDialer {
+    async fn dial(&self, proxy: Option<&str>, host: &str, port: u16) -> Result<BoxedIo, DnsError> {
+        let engine = self.engine.get().and_then(Weak::upgrade).ok_or_else(|| {
+            DnsError::Resolve("DNS dialer is not attached to a running engine".to_string())
+        })?;
+        engine.dial_dns_upstream(proxy, host, port).await
+    }
+}
+
+struct EngineHostResolver {
+    resolver: Arc<Resolver>,
+}
+
+#[async_trait]
+impl HostResolver for EngineHostResolver {
+    async fn resolve_proxy_server(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
+        self.resolver
+            .resolve_proxy_server(host)
+            .await
+            .map_err(|error| {
+                ProxyError::Connect(format!(
+                    "proxy server DNS resolution for `{host}` failed: {error}"
+                ))
+            })
+    }
+
+    async fn resolve_direct(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
+        self.resolver.resolve_direct(host).await.map_err(|error| {
+            ProxyError::Connect(format!(
+                "direct DNS resolution for `{host}` failed: {error}"
+            ))
+        })
+    }
+}
+
+fn build_resolver(
+    config: &Config,
+    mark: Option<u32>,
+    dialer: Arc<dyn DnsDialer>,
+    domain_map: Arc<DomainMap>,
+) -> Result<Resolver, CoreError> {
+    let dns = &config.dns;
+    let geosites = load_dns_geosites(config)?;
+
+    let mut nameservers = dns_server_values(&dns.nameservers);
+    let mut proxy_server_nameservers = dns_server_values(&dns.proxy_server_nameservers);
+    let mut fallback = dns_server_values(&dns.fallback);
+    if !dns.enable && !nameservers.iter().any(|value| !is_system_server(value)) {
+        // DNS is disabled, but hostnames still need resolution. Prefer the
+        // system resolver locally, falling back to public defaults.
+        if nameservers.is_empty() {
+            nameservers = vec!["system".to_string()];
+        }
+        if proxy_server_nameservers.is_empty() {
+            proxy_server_nameservers = vec![
+                "system".to_string(),
+                "1.1.1.1".to_string(),
+                "8.8.8.8".to_string(),
+            ];
+        }
+        if fallback.is_empty() {
+            fallback = vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()];
+        }
+    }
+
+    let options = ResolverOptions {
+        mode: if dns.enable && dns.mode == ConfigDnsMode::FakeIp {
+            DnsMode::FakeIp
+        } else {
+            DnsMode::Normal
+        },
+        nameservers,
+        fallback,
+        default_nameservers: dns_server_values(&dns.default_nameservers),
+        proxy_server_nameservers,
+        direct_nameservers: dns_server_values(&dns.direct_nameservers),
+        direct_nameserver_follow_policy: dns.direct_nameserver_follow_policy,
+        ipv6: dns.ipv6,
+        nameserver_policy: build_dns_policy(dns, geosites.as_ref())?,
+        fake_ip_range: dns.fake_ip_range,
+        fake_ip_filter_mode: match dns.fake_ip_filter_mode {
+            ConfigFakeIpFilterMode::Blacklist => xudao_dns::FakeIpFilterMode::Blacklist,
+            ConfigFakeIpFilterMode::Whitelist => xudao_dns::FakeIpFilterMode::Whitelist,
+        },
+        fake_ip_filter: expand_dns_patterns(
+            &dns.fake_ip_filter,
+            geosites.as_ref(),
+            "dns.fake-ip-filter",
+        )?,
+        use_hosts: dns.use_hosts,
+        use_system_hosts: dns.use_system_hosts,
+        listen: dns.enable.then(|| {
+            dns.listen
+                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 1053)))
+        }),
+        mark,
+        dialer: Some(dialer),
+        domain_map,
+        ..ResolverOptions::default()
+    };
+    Resolver::new(options).map_err(|source| CoreError::Dns { source })
+}
+
+fn dns_server_values(servers: &[DnsServerSpec]) -> Vec<String> {
+    servers
+        .iter()
+        .map(|server| match &server.proxy {
+            Some(proxy) => format!("{}#{proxy}", server.value),
+            None => server.value.clone(),
+        })
+        .collect()
+}
+
+fn is_system_server(value: &str) -> bool {
+    let value = value
+        .rsplit_once('#')
+        .map(|(value, _)| value)
+        .unwrap_or(value);
+    value.trim().eq_ignore_ascii_case("system")
+}
+
+fn dns_geosite_codes(dns: &DnsConfig) -> Vec<String> {
+    let mut codes = Vec::new();
+    for pattern in &dns.fake_ip_filter {
+        if let Some(code) = pattern.strip_prefix("geosite:") {
+            if !code.trim().is_empty() {
+                codes.push(code.trim().to_string());
+            }
+        }
+    }
+    for pattern in dns.nameserver_policy.keys() {
+        if let Some(code) = pattern.strip_prefix("geosite:") {
+            if !code.trim().is_empty() {
+                codes.push(code.trim().to_string());
+            }
+        }
+    }
+    codes.sort();
+    codes.dedup();
+    codes
+}
+
+fn load_dns_geosites(config: &Config) -> Result<Option<GeoSiteData>, CoreError> {
+    let codes = dns_geosite_codes(&config.dns);
+    if codes.is_empty() {
+        return Ok(None);
+    }
+    let Some(path) = &config.geosite_path else {
+        tracing::warn!(
+            codes = ?codes,
+            "dns geosite entries are configured but geosite data is unavailable; they will be skipped"
+        );
+        return Ok(None);
+    };
+    GeoSiteData::load(path).map(Some).map_err(|error| {
+        CoreError::InvalidConfig(format!(
+            "failed to load geosite data for DNS settings: {error}"
+        ))
+    })
+}
+
+fn expand_dns_patterns(
+    patterns: &[String],
+    geosites: Option<&GeoSiteData>,
+    field: &str,
+) -> Result<Vec<String>, CoreError> {
+    let mut expanded = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let Some(code) = pattern.strip_prefix("geosite:") else {
+            expanded.push(pattern.clone());
+            continue;
+        };
+        let Some(geosites) = geosites else {
+            tracing::warn!(
+                field,
+                %pattern,
+                "geosite data is unavailable; DNS pattern will be skipped"
+            );
+            expanded.push(pattern.clone());
+            continue;
+        };
+        let domains = geosites
+            .domains(code)
+            .map_err(|error| CoreError::InvalidConfig(format!("{field}: {error}")))?;
+        if domains.is_empty() {
+            tracing::warn!(
+                field,
+                %pattern,
+                "geosite entry matches no domains; DNS pattern will not match"
+            );
+        }
+        expanded.extend(domains);
+    }
+    Ok(expanded)
+}
+
+fn build_dns_policy(
+    dns: &DnsConfig,
+    geosites: Option<&GeoSiteData>,
+) -> Result<Vec<(String, Vec<String>)>, CoreError> {
+    let mut rules = Vec::new();
+    for (pattern, servers) in &dns.nameserver_policy {
+        let values = dns_server_values(servers);
+        if values.is_empty() {
+            continue;
+        }
+        let Some(code) = pattern.strip_prefix("geosite:") else {
+            rules.push((pattern.clone(), values));
+            continue;
+        };
+        let Some(geosites) = geosites else {
+            tracing::warn!(
+                %pattern,
+                "geosite data is unavailable; nameserver-policy entry will be skipped"
+            );
+            rules.push((pattern.clone(), values));
+            continue;
+        };
+        let domains = geosites
+            .domains(code)
+            .map_err(|error| CoreError::InvalidConfig(format!("dns.nameserver-policy: {error}")))?;
+        if domains.is_empty() {
+            tracing::warn!(
+                %pattern,
+                "nameserver-policy geosite entry matches no domains"
+            );
+            continue;
+        }
+        for domain in domains {
+            rules.push((domain, values.clone()));
+        }
+    }
+    Ok(rules)
 }
 
 fn describe_rule(rule: &xudao_rules::Rule) -> String {
@@ -1000,6 +1359,33 @@ mod tests {
         assert_eq!(engine.mode(), Mode::Global);
         engine.set_mode(Mode::Direct).expect("set mode");
         assert_eq!(engine.mode(), Mode::Direct);
+    }
+
+    #[test]
+    fn fake_ip_targets_map_to_domains_and_unmapped_are_rejected() {
+        let mut config = Config::default();
+        config.dns.enable = true;
+        config.dns.mode = ConfigDnsMode::FakeIp;
+        config.dns.fake_ip_range = Some("198.18.0.0/24".parse().expect("fake range"));
+        config.dns.use_hosts = false;
+        config.dns.use_system_hosts = false;
+        let engine = Engine::new(config).expect("engine");
+
+        let fake = engine
+            .resolver
+            .fake_ip_for("example.test")
+            .expect("fake address");
+        let target = Target::parse_authority(&format!("{fake}:443")).expect("target");
+        let (mapped, domain) = engine.map_target(target).expect("mapped target");
+        assert_eq!(domain.as_deref(), Some("example.test"));
+        assert_eq!(mapped.domain(), Some("example.test"));
+        assert_eq!(mapped.port, 443);
+
+        let unmapped = Target::parse_authority("198.18.0.254:443").expect("unmapped target");
+        let error = engine
+            .map_target(unmapped)
+            .expect_err("unmapped fake IP must be rejected");
+        assert!(error.to_string().contains("no domain mapping"), "{error}");
     }
 
     #[test]

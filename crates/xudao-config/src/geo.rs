@@ -8,6 +8,7 @@ use xudao_rules::Rule;
 use crate::error::ConfigError;
 
 const MAX_GEO_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_GEOSITE_DOMAINS: usize = 200_000;
 
 pub(crate) fn expand_geo_rules(
     rules: Vec<Rule>,
@@ -79,6 +80,87 @@ pub(crate) fn expand_geo_rules(
         )?;
     }
     Ok(expanded)
+}
+
+/// A decoded `GeoSite.dat`, reusable for DNS-side domain expansion.
+///
+/// Loading is bounded by [`MAX_GEO_FILE_BYTES`] and shared across all codes so
+/// expanding several `nameserver-policy` or `fake-ip-filter` entries decodes
+/// the database only once.
+pub struct GeoSiteData {
+    list: GeoSiteList,
+}
+
+impl GeoSiteData {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let data = read_file(path)?;
+        let list = decode_geosite(&data).map_err(|error| {
+            ConfigError::Invalid(format!(
+                "failed to parse geosite data {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { list })
+    }
+
+    /// Return DNS match patterns for `code`.
+    ///
+    /// `code` may carry an `@attribute` suffix, which filters entries exactly
+    /// like `GEOSITE` rule expansion. Keyword entries become `*value*` globs,
+    /// suffix entries become `+.value`, exact entries stay literal, and regex
+    /// entries are skipped because the DNS matcher has no regex support.
+    pub fn domains(&self, code: &str) -> Result<Vec<String>, ConfigError> {
+        let (base_code, attribute) = split_attribute(code);
+        let base_code = base_code.trim();
+        if base_code.is_empty() {
+            return Err(ConfigError::Invalid(
+                "geosite code must not be empty".to_string(),
+            ));
+        }
+        let entry = self
+            .list
+            .entry
+            .iter()
+            .find(|entry| entry.country_code.eq_ignore_ascii_case(base_code))
+            .ok_or_else(|| ConfigError::Invalid(format!("unknown GEOSITE code `{base_code}`")))?;
+
+        let mut patterns = Vec::new();
+        for domain in &entry.domain {
+            if let Some(attribute) = attribute {
+                if !domain
+                    .attribute
+                    .iter()
+                    .any(|candidate| candidate.key.eq_ignore_ascii_case(attribute))
+                {
+                    continue;
+                }
+            }
+            let value = domain.value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if patterns.len() >= MAX_GEOSITE_DOMAINS {
+                return Err(ConfigError::Invalid(format!(
+                    "GEOSITE code `{base_code}` expands to more than {MAX_GEOSITE_DOMAINS} domains"
+                )));
+            }
+            match domain.r#type {
+                0 => patterns.push(format!("*{value}*")),
+                1 => {}
+                2 => patterns.push(format!("+.{value}")),
+                3 => patterns.push(value.to_string()),
+                _ => {}
+            }
+        }
+        Ok(patterns)
+    }
+}
+
+/// Decode a `GeoSite.dat` and return the DNS match patterns for `code`.
+///
+/// Prefer [`GeoSiteData`] when expanding more than one code.
+pub fn geosite_domains(path: &Path, code: &str) -> Result<Vec<String>, ConfigError> {
+    GeoSiteData::load(path)?.domains(code)
 }
 
 fn rule_needs_geoip(rule: &Rule) -> bool {
@@ -404,6 +486,15 @@ fn split_attribute(code: &str) -> (&str, Option<&str>) {
     }
 }
 
+pub(crate) fn discover_geosite_path(base: Option<&Path>) -> Option<PathBuf> {
+    resolve_geo_path(
+        None,
+        "XUDAO_GEOSITE_PATH",
+        base,
+        &["GeoSite.dat", "geosite.dat"],
+    )
+}
+
 fn resolve_geo_path(
     explicit: Option<&Path>,
     env: &str,
@@ -613,6 +704,28 @@ mod tests {
             }
             other => panic!("expected AND, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn public_geosite_helper_returns_match_patterns() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (_, geosite_path) = write_geo_files(&directory);
+
+        let patterns = geosite_domains(&geosite_path, "TEST").expect("expand geosite");
+        assert_eq!(
+            patterns,
+            vec![
+                "*keyword*".to_string(),
+                "+.example.com".to_string(),
+                "+.global.example".to_string(),
+                "full.example.com".to_string(),
+            ]
+        );
+
+        let data = GeoSiteData::load(&geosite_path).expect("load geosite");
+        let filtered = data.domains("test@CN").expect("expand attribute");
+        assert_eq!(filtered, vec!["+.example.com".to_string()]);
+        assert!(data.domains("MISSING").is_err());
     }
 
     #[test]

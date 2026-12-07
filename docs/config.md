@@ -157,10 +157,11 @@ nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
 capabilities), `nft`, and `iproute2`. The initial implementation captures TCP;
 when `dns.enable` is set, IPv4 DNS on port 53 is redirected to the xudao DNS
 service, which forwards to the configured upstreams and records a TTL-bounded
-IP-to-domain map. `nameservers` accepts bare IPs and `udp://` or `tcp://`
-endpoints; truncated UDP answers are retried over TCP. General UDP capture,
-DoH/DoT upstreams, and fake-IP are pending; `mode = "redir-host"` is the
-effective behavior.
+IP-to-domain map. `nameservers` accepts bare IPs, `udp://`, `tcp://`, DoT
+(`tls://`), and DoH (`https://`) endpoints; truncated UDP answers are retried
+over TCP. Fake-IP mode maps allocated addresses back to their domains before
+routing and dialing, so rules and outbounds see the domain. General UDP capture
+is still pending.
 
 `block_quic` defaults to true for transparent inbounds and drops UDP/443 so
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
@@ -399,14 +400,16 @@ stored but not run yet; the `proxy` field does not affect fetching.
 
 ### 5.1 Runtime-pending settings
 
-The model stores TUN, fake-IP DNS, and sniffer settings faithfully, but the
-corresponding runtimes are not all wired into the CLI yet. `check` validates
-the model; `run` fails with a clear error when `tun.enable` is true. Enabling the
-sniffer only warns. DNS stores `enhanced-mode`, fake-IP ranges and filters,
-nameserver policies, fallback, DoH/DoT/QUIC specs, and the `url#proxy` syntax
-(split at the last `#`). The `xudao-dns` resolver core supports the DNS features
-listed in 5.2; the CLI still warns at load time because engine integration lands
-in the next package. `system` is accepted as a DNS server value.
+The model stores TUN and sniffer settings faithfully, but those runtimes are not
+wired into the CLI yet. `check` validates the model; `run` fails with a clear
+error when `tun.enable` is true. Enabling the sniffer only warns.
+
+DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
+and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
+options, including geosite expansion for policies and fake-IP filters, without
+binding listeners. `system` is accepted as a DNS server value. `dns.hosts`
+maps are not modeled, so `use-hosts` has no hosts file to read and currently
+only warns.
 
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
@@ -429,19 +432,34 @@ Known deviations from mihomo in this package:
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
   authenticated transports, and plugin transports are not implemented; affected
   nodes are skipped with warnings.
-- TUN, fake-IP serving, packet sniffing, DoH/DoT/QUIC DNS, and provider refresh
-  loops are modeled but not running yet.
+- TUN, packet sniffing, and provider refresh loops are modeled but not running
+  yet.
+- DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
+  Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
 - Process/UID rules parse, but no datapath supplies the metadata yet.
 - Missing geo data downgrades loading to a warning; `run` then refuses to start
   rather than silently ignoring GEOIP/GEOSITE rules.
 
-### 5.2 DNS resolver core
+### 5.2 DNS resolver and engine integration
 
-`crates/xudao-dns` now exposes a resolver core that the engine integration can
-use directly. The existing `xudao_dns::start(options, DomainMap)` listener API is
-unchanged; new code builds a `Resolver` and uses
-`start_with_resolver(ListenerOptions)`.
+`xudao-core` builds an `xudao-dns::Resolver` synchronously in `Engine::new` and
+starts the UDP/TCP listener with `start_with_resolver`. The resolver owns the
+real-IP-to-domain map used for rule matching. If DNS is disabled, a normal-mode
+resolver is still built for proxy-server hostnames: configured nameservers are
+used when present, otherwise the system resolver with public fallback.
+
+All outbound dialing takes a `xudao-proxy::Dialer` carrying the socket mark and
+the engine resolver. Proxy server hostnames use `resolve_proxy_server`; DIRECT
+target domains use `resolve_direct`. TLS SNI and WebSocket `Host` continue to use
+the original hostnames. Protocol unit tests without an injected resolver fall
+back to `tokio::net::lookup_host`.
+
+Fake-IP routing: when a destination IP belongs to the fake-IP range, the engine
+replaces the target host with the mapped domain (keeping the port) before rule
+selection and dialing. An unmapped fake IP is rejected with a clear error and is
+never dialed. Real DNS answers still populate the IP-to-domain map, but the
+destination IP is kept for dialing.
 
 Supported upstream syntax: `system`, bare IPs, `udp://`, `tcp://`, `tls://`
 (DoT, default port 853), and `https://` (DoH, default port 443, URL path). The
@@ -451,14 +469,26 @@ webpki roots and ALPN `dot`; DoH uses HTTP/1.1 over TLS with ALPN `http/1.1`
 Content-Length and chunked responses, and a 64 KiB body cap. Direct upstreams
 honor `mark` and 5-second connect/read timeouts.
 
+Proxied TCP/DoT/DoH upstreams dial through the engine `DnsDialer`: the proxy
+selector resolves like a rule target, including nested groups. `#DIRECT` dials
+directly and `REJECT` or unknown selectors are errors. A proxied UDP upstream is
+still unsupported.
+
 Resolution behavior:
 
 - `nameserver-policy` is ordered first-match-wins with exact, `+.suffix`,
   `*.suffix`, middle `*` globs (`time.*.com`), and `geosite:CODE` patterns.
-  Suffix matching walks labels and uses hash lookups. The caller supplies
-  pre-expanded geosite suffix lists; missing codes are skipped with a warning.
-  Selected upstreams fall back to the default nameserver list, then the
-  configured fallback list.
+  Geosite entries are expanded from `GeoSite.dat`, including `@attribute`
+  filters, while preserving policy order; keyword, suffix, and exact entries map
+  to the same matcher forms and regex entries are skipped. Selected upstreams
+  fall back to the default nameserver list, then the configured fallback list.
+- `fake-ip-filter` geosite entries are expanded the same way at engine
+  construction.
+- `direct-nameserver` is used for direct host resolution. With
+  `direct-nameserver-follow-policy`, a matching policy rule is tried first;
+  normal nameservers and the fallback list remain final fallbacks.
+- `ipv6` controls whether AAAA records are queried when resolving proxy-server
+  and direct hostnames. The listener still forwards explicit AAAA queries.
 - `fake-ip` mode allocates stable addresses from `fake-ip-range` (IPv4 only,
   first host address, bounded at 64k entries) with a TTL-bounded reverse map.
   `fake-ip-filter-mode` supports blacklist and whitelist; filter entries use the
@@ -469,8 +499,8 @@ Resolution behavior:
   qtype, qclass, and upstream-list identity. Entries expire with the smallest
   answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
   answers are not cached.
-- `use-system-hosts` reads `/etc/hosts`; `use-hosts` reads a hosts file supplied
-  by the caller. A/AAAA answers from hosts are returned before policy lookup.
+- `use-system-hosts` reads `/etc/hosts`. `use-hosts` expects a hosts file; the
+  current configuration model has no `hosts` map, so it has nothing to load.
 - `system` resolves `/etc/resolv.conf` at construction and ignores loopback and
   the listener's own address to avoid loops. An empty result is reported only
   when `system` is actually selected.
@@ -483,12 +513,14 @@ Resolution behavior:
 Known DNS deviations:
 
 - DoQ (`quic://`) is not implemented; parsing returns a clear unsupported error.
-- Proxied UDP upstreams are unsupported: construction warns and skips them.
-  Proxied TCP/DoT/DoH upstreams require an injected `DnsDialer`; without one the
-  upstream returns a clear error.
+- Proxied UDP DNS is unsupported: construction warns and skips those entries.
 - Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
-- `respect-rules`, `direct-nameserver`, `cache-algorithm`, and `prefer-h3` remain
-  configuration-only; the resolver core does not act on them yet.
+- `respect-rules`, `cache-algorithm`, `prefer-h3`, and a `hosts` map remain
+  configuration-only or unsupported.
+- Hysteria2 is provided by `rsteria2`; its server hostname still uses the system
+  resolver rather than `HostResolver`.
+- A direct DNS dialer only accepts an IP literal. If a hostname reaches that
+  path it returns a clear error instead of recursively querying itself.
 
 Translation status: the `zh-CN` update for this DNS section is pending.
 

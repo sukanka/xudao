@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::BoxedStream;
 use crate::address::encode_port_then_addr;
+use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
 use crate::transport::connect_transport;
@@ -26,11 +27,11 @@ pub(crate) async fn connect(
     skip_cert_verify: bool,
     websocket: Option<&WsOptions>,
     target: &Target,
-    mark: Option<u32>,
+    dialer: &Dialer,
 ) -> Result<BoxedStream> {
     let request = build_request(uuid, target)?;
     let mut stream =
-        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, mark).await?;
+        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
     stream.write_all(&request).await?;
 
     let (plain, server_side) = tokio::io::duplex(DUPLEX_BUFFER);

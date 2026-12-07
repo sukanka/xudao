@@ -1,11 +1,17 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
-use xudao_config::{Config, GroupKind, Inbound, InboundProtocols, ProxyGroup};
+use xudao_config::{
+    Config, DnsConfig, DnsMode, DnsServerSpec, GroupKind, Inbound, InboundProtocols,
+    Outbound as ConfigOutbound, ProxyGroup, Socks5Outbound,
+};
 use xudao_core::Engine;
 use xudao_rules::Rule;
 
@@ -87,6 +93,152 @@ async fn socks5_and_http_connect_reach_direct_target() {
 
         socks5_roundtrip(proxy, echo).await;
         http_connect_roundtrip(proxy, echo).await;
+
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn fake_ip_dns_routes_back_to_the_domain() {
+    timeout(Duration::from_secs(20), async {
+        let echo = echo_server().await;
+        let dns_upstream = spawn_udp_dns_upstream([127, 0, 0, 1], 1).await;
+
+        let mut config = test_config();
+        config.groups.clear();
+        config.rules = vec![
+            Rule::parse_mihomo("DOMAIN,example.test,DIRECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,REJECT").expect("rule"),
+        ];
+        config.dns = DnsConfig {
+            enable: true,
+            listen: Some(free_local_addr()),
+            mode: DnsMode::FakeIp,
+            nameservers: vec![DnsServerSpec::parse(&format!("udp://{dns_upstream}"))],
+            fake_ip_range: Some("198.18.0.0/24".parse().expect("fake range")),
+            use_hosts: false,
+            use_system_hosts: false,
+            ..DnsConfig::default()
+        };
+
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let dns = server
+            .addresses()
+            .iter()
+            .find(|(name, _)| name == "dns")
+            .map(|(_, address)| *address)
+            .expect("dns address");
+        let proxy = server
+            .addresses()
+            .iter()
+            .find(|(name, _)| name == "mixed")
+            .map(|(_, address)| *address)
+            .expect("mixed address");
+
+        let fake = query_a(dns, "example.test.").await;
+        assert!(fake.is_ipv4());
+
+        let mut client = socks5_connect(proxy, SocketAddr::new(fake, echo.port())).await;
+        client.write_all(b"fake").await.expect("socks payload");
+        let mut payload = [0u8; 4];
+        client.read_exact(&mut payload).await.expect("socks echo");
+        assert_eq!(&payload, b"fake");
+
+        let unmapped = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 254)), echo.port());
+        let mut rejected = socks5_connect(proxy, unmapped).await;
+        let mut byte = [0u8; 1];
+        let read = timeout(Duration::from_secs(3), rejected.read(&mut byte))
+            .await
+            .expect("unmapped fake IP should close the connection");
+        assert!(matches!(read, Ok(0) | Err(_)), "unexpected data: {read:?}");
+
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn tcp_dns_upstream_resolves_through_the_engine_group() {
+    timeout(Duration::from_secs(20), async {
+        let echo = echo_server().await;
+        let dns_upstream = spawn_tcp_dns_upstream([127, 0, 0, 1], 1).await;
+
+        let mut config = test_config();
+        config.groups.clear();
+        config.groups.insert(
+            "dns-direct".to_string(),
+            ProxyGroup::new("dns-direct", GroupKind::Select, vec!["DIRECT".to_string()]),
+        );
+        config.rules = vec![
+            Rule::parse_mihomo("DOMAIN,example.test,DIRECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,REJECT").expect("rule"),
+        ];
+        config.dns = DnsConfig {
+            enable: false,
+            nameservers: vec![DnsServerSpec::parse(&format!(
+                "tcp://{dns_upstream}#dns-direct"
+            ))],
+            use_hosts: false,
+            use_system_hosts: false,
+            ..DnsConfig::default()
+        };
+
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let proxy = server.addresses()[0].1;
+
+        let mut client = socks5_connect_domain(proxy, "example.test", echo.port()).await;
+        client.write_all(b"dialer").await.expect("socks payload");
+        let mut payload = [0u8; 6];
+        client.read_exact(&mut payload).await.expect("socks echo");
+        assert_eq!(&payload, b"dialer");
+
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn proxy_server_hostname_is_resolved_by_the_engine() {
+    timeout(Duration::from_secs(20), async {
+        let echo = echo_server().await;
+        let dns_upstream = spawn_udp_dns_upstream([127, 0, 0, 1], 1).await;
+        let socks_proxy = socks5_echo_server().await;
+
+        let mut config = test_config();
+        config.groups.clear();
+        config.outbounds.insert(
+            "named".to_string(),
+            ConfigOutbound::Socks5(Socks5Outbound {
+                server: "proxy.test".to_string(),
+                port: socks_proxy.port(),
+                username: None,
+                password: None,
+            }),
+        );
+        config.rules = vec![Rule::parse_mihomo("MATCH,named").expect("rule")];
+        config.dns = DnsConfig {
+            enable: false,
+            nameservers: vec![DnsServerSpec::parse(&format!("udp://{dns_upstream}"))],
+            use_hosts: false,
+            use_system_hosts: false,
+            ..DnsConfig::default()
+        };
+
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let address = server.addresses()[0].1;
+
+        let mut client = socks5_connect(address, echo).await;
+        client.write_all(b"named").await.expect("socks payload");
+        let mut payload = [0u8; 5];
+        client.read_exact(&mut payload).await.expect("socks echo");
+        assert_eq!(&payload, b"named");
 
         server.shutdown();
     })
@@ -210,6 +362,31 @@ async fn tracks_active_connection_bytes() {
     .expect("test timed out");
 }
 
+async fn socks5_connect_domain(proxy: SocketAddr, domain: &str, port: u16) -> TcpStream {
+    let mut client = TcpStream::connect(proxy).await.expect("socks connect");
+    client
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .expect("greeting");
+    let mut greeting = [0u8; 2];
+    client
+        .read_exact(&mut greeting)
+        .await
+        .expect("greeting reply");
+    assert_eq!(greeting, [0x05, 0x00]);
+
+    assert!(domain.len() <= 255, "test domain must fit in SOCKS");
+    let mut request = vec![0x05, 0x01, 0x00, 0x03, domain.len() as u8];
+    request.extend_from_slice(domain.as_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
+    client.write_all(&request).await.expect("socks request");
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.expect("socks reply");
+    assert_eq!(reply[0], 0x05);
+    assert_eq!(reply[1], 0x00);
+    client
+}
+
 async fn http_connect_roundtrip(proxy: SocketAddr, target: SocketAddr) {
     let mut client = TcpStream::connect(proxy).await.expect("http connect");
     let authority = target.to_string();
@@ -237,4 +414,148 @@ async fn read_head(stream: &mut TcpStream) -> Vec<u8> {
             return head;
         }
     }
+}
+
+fn free_local_addr() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
+    listener.local_addr().expect("probe address")
+}
+
+fn query_bytes(name: &str, qtype: RecordType, id: u16) -> Vec<u8> {
+    let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(
+        Name::from_ascii(name).expect("query name"),
+        qtype,
+    ));
+    message.to_vec().expect("query encode")
+}
+
+fn a_response(request: &[u8], address: [u8; 4]) -> Option<Vec<u8>> {
+    let request = Message::from_vec(request).ok()?;
+    let query = request.queries.first()?.clone();
+    let mut response = Message::response(request.metadata.id, OpCode::Query);
+    response.metadata.recursion_available = true;
+    response.add_query(query.clone());
+    response.add_answer(Record::from_rdata(
+        query.name().clone(),
+        60,
+        RData::A(A::new(address[0], address[1], address[2], address[3])),
+    ));
+    response.to_vec().ok()
+}
+
+async fn spawn_tcp_dns_upstream(address: [u8; 4], expected: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("dns tcp bind");
+    let listen = listener.local_addr().expect("dns tcp address");
+    tokio::spawn(async move {
+        for _ in 0..expected {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut length = [0u8; 2];
+            if stream.read_exact(&mut length).await.is_err() {
+                continue;
+            }
+            let mut request = vec![0u8; u16::from_be_bytes(length) as usize];
+            if stream.read_exact(&mut request).await.is_err() {
+                continue;
+            }
+            let Some(response) = a_response(&request, address) else {
+                continue;
+            };
+            let _ = stream
+                .write_all(&(response.len() as u16).to_be_bytes())
+                .await;
+            let _ = stream.write_all(&response).await;
+        }
+    });
+    listen
+}
+
+async fn spawn_udp_dns_upstream(address: [u8; 4], expected: usize) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("dns udp bind");
+    let listen = socket.local_addr().expect("dns udp address");
+    tokio::spawn(async move {
+        for _ in 0..expected {
+            let mut buffer = [0u8; 1500];
+            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
+                return;
+            };
+            let Some(response) = a_response(&buffer[..length], address) else {
+                continue;
+            };
+            let _ = socket.send_to(&response, peer).await;
+        }
+    });
+    listen
+}
+
+async fn query_a(server: SocketAddr, name: &str) -> IpAddr {
+    let request = query_bytes(name, RecordType::A, 7);
+    let client = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("dns client bind");
+    client.send_to(&request, server).await.expect("dns send");
+    let mut buffer = [0u8; 1500];
+    let (length, _) = timeout(Duration::from_secs(5), client.recv_from(&mut buffer))
+        .await
+        .expect("dns response timeout")
+        .expect("dns response");
+    let message = Message::from_vec(&buffer[..length]).expect("dns response parse");
+    let answer = message.answers.first().expect("dns answer");
+    match &answer.data {
+        RData::A(address) => IpAddr::V4(address.0),
+        other => panic!("expected an A answer, got {other:?}"),
+    }
+}
+
+async fn socks5_echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("socks echo bind");
+    let listen = listener.local_addr().expect("socks echo address");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = socks5_echo_session(stream).await;
+            });
+        }
+    });
+    listen
+}
+
+async fn socks5_echo_session(mut stream: TcpStream) -> std::io::Result<()> {
+    let mut greeting = [0u8; 2];
+    stream.read_exact(&mut greeting).await?;
+    let mut methods = vec![0u8; greeting[1] as usize];
+    stream.read_exact(&mut methods).await?;
+    stream.write_all(&[0x05, 0x00]).await?;
+
+    let mut request = [0u8; 4];
+    stream.read_exact(&mut request).await?;
+    let remaining = match request[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).await?;
+            length[0] as usize + 2
+        }
+        _ => return Ok(()),
+    };
+    let mut rest = vec![0u8; remaining];
+    stream.read_exact(&mut rest).await?;
+    stream
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+
+    let (mut reader, mut writer) = stream.into_split();
+    tokio::io::copy(&mut reader, &mut writer).await?;
+    Ok(())
 }

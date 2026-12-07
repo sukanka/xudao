@@ -8,8 +8,8 @@ use tokio::net::TcpStream;
 
 use crate::BoxedStream;
 use crate::address::encode_socks_addr;
+use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
-use crate::outbound::connect_host;
 use crate::target::Target;
 
 const MAX_V1_CHUNK: usize = 0x3fff;
@@ -22,13 +22,13 @@ pub(crate) async fn connect(
     method: &str,
     password: &str,
     target: &Target,
-    mark: Option<u32>,
+    dialer: &Dialer,
 ) -> Result<BoxedStream> {
     let kind = method.parse::<CipherKind>().map_err(|error| {
         ProxyError::Unsupported(format!("unsupported SS method `{method}`: {error}"))
     })?;
     let key = derive_key(kind, password)?;
-    let tcp = connect_host(server, port, mark).await?;
+    let tcp = dialer.connect_proxy_server(server, port).await?;
 
     let (client, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
     let target = target.clone();

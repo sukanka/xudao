@@ -12,6 +12,7 @@ mod native;
 mod providers;
 
 pub use error::ConfigError;
+pub use geo::{GeoSiteData, geosite_domains};
 pub use load::{
     ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, load_from_path, load_from_path_with_base,
     parse_mihomo, parse_native,

@@ -1,13 +1,10 @@
 use std::collections::BTreeSet;
-use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
-use crate::model::{
-    Config, DIRECT, DnsConfig, DnsMode, GroupKind, Mode, Outbound, ProxyGroup, REJECT,
-};
+use crate::model::{Config, DIRECT, GroupKind, Mode, Outbound, ProxyGroup, REJECT};
 use crate::native;
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -113,6 +110,9 @@ fn finish(
         base,
         &mut result.warnings,
     )?;
+    if result.config.geosite_path.is_none() {
+        result.config.geosite_path = crate::geo::discover_geosite_path(base);
+    }
     validate(&result.config, &mut result.warnings, format)?;
     Ok(LoadedConfig {
         config: result.config,
@@ -221,18 +221,9 @@ fn validate(
     if !matches!(config.rules.last(), Some(xudao_rules::Rule::Match { .. })) {
         warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
     }
-    if config.dns.enable {
-        if config.dns.mode == DnsMode::FakeIp {
-            warnings.push(
-                "fake-IP mode is not implemented; real DNS answers are used for domain association"
-                    .to_string(),
-            );
-        }
-        if config.dns.listen.is_none() {
-            warnings.push(
-                "dns.listen is not set; using 127.0.0.1:1053 for the DNS service".to_string(),
-            );
-        }
+    if config.dns.enable && config.dns.listen.is_none() {
+        warnings
+            .push("dns.listen is not set; using 127.0.0.1:1053 for the DNS service".to_string());
     }
     if let Some(listen) = config.dns.listen {
         if listen.port() == 0 {
@@ -241,12 +232,7 @@ fn validate(
             ));
         }
     }
-    if dns_has_unimplemented_settings(&config.dns) {
-        warnings.push(
-            "advanced DNS settings (DoH/DoT/QUIC upstreams, fallback, or policy) are stored but the DNS runtime does not implement them yet; only bare IP, udp://, and tcp:// nameservers are used"
-                .to_string(),
-        );
-    }
+
     if let Some(api) = &config.api {
         if !api.listen.ip().is_loopback() && api.secret.is_none() {
             if format == ConfigFormat::MihomoYaml {
@@ -305,25 +291,6 @@ fn validate(
     }
 
     Ok(())
-}
-
-fn dns_has_unimplemented_settings(dns: &DnsConfig) -> bool {
-    if !dns.fallback.is_empty()
-        || !dns.default_nameservers.is_empty()
-        || !dns.proxy_server_nameservers.is_empty()
-        || !dns.direct_nameservers.is_empty()
-        || !dns.nameserver_policy.is_empty()
-    {
-        return true;
-    }
-    dns.nameservers.iter().any(|server| {
-        let value = server.value.as_str();
-        !(value.eq_ignore_ascii_case("system")
-            || value.starts_with("udp://")
-            || value.starts_with("tcp://")
-            || value.parse::<IpAddr>().is_ok()
-            || value.parse::<SocketAddr>().is_ok())
-    })
 }
 
 fn rule_uses_process_metadata(rule: &xudao_rules::Rule) -> bool {

@@ -87,7 +87,9 @@ async fn start_echo() -> u16 {
 async fn run_case(name: &str, outbound: Outbound, target: Target) -> Result<(), String> {
     let payload: Vec<u8> = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
     let result = timeout(Duration::from_secs(20), async {
-        let mut stream = outbound.connect(&target, None).await?;
+        let mut stream = outbound
+            .connect(&target, &xudao_proxy::Dialer::default())
+            .await?;
         stream.write_all(&payload).await?;
         let mut received = vec![0u8; payload.len()];
         stream.read_exact(&mut received).await?;

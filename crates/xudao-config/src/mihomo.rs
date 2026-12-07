@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
 use ipnet::IpNet;
 use serde::Deserialize;
 use xudao_rules::Rule;
@@ -388,7 +389,7 @@ struct MihomoDns {
     #[serde(default)]
     fallback: Vec<String>,
     #[serde(default)]
-    nameserver_policy: BTreeMap<String, StringOrList>,
+    nameserver_policy: IndexMap<String, StringOrList>,
     #[serde(default)]
     direct_nameserver: Vec<String>,
     #[serde(default)]
@@ -1745,7 +1746,7 @@ fn convert_dns(
         None => FakeIpFilterMode::default(),
     };
 
-    let mut nameserver_policy = BTreeMap::new();
+    let mut nameserver_policy = IndexMap::new();
     for (key, values) in dns.nameserver_policy {
         if key.trim().is_empty() {
             return Err(ConfigError::Invalid(
