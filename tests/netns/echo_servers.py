@@ -5,10 +5,13 @@ import threading
 UDP_PORT = 19001
 TCP_PORT = 19003
 HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
+FAMILY = socket.AF_INET6 if ":" in HOST else socket.AF_INET
 
 
 def udp_echo():
-    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server = socket.socket(FAMILY, socket.SOCK_DGRAM)
+    if FAMILY == socket.AF_INET6:
+        server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
     server.bind((HOST, UDP_PORT))
     print(f"UDP echo listening on {HOST}", flush=True)
     while True:
@@ -17,8 +20,10 @@ def udp_echo():
 
 
 def tcp_echo():
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server = socket.socket(FAMILY, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if FAMILY == socket.AF_INET6:
+        server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
     server.bind((HOST, TCP_PORT))
     server.listen(16)
     print(f"TCP echo listening on {HOST}", flush=True)

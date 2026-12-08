@@ -16,7 +16,10 @@ BIN=${XUDAO_BIN:-"$ROOT/target/debug/xudao"}
 NS="xudao-e2e-$$"
 CLIENT_NS="xudao-e2e-$$-c"
 ECHO_NS="xudao-e2e-$$-e"
+FAIL_NS="xudao-e2e-$$-f"
 TUN=xde2e0
+TRANSPARENT_PORT=7893
+FAIL_PORT=17893
 TMP=$(mktemp -d /tmp/xudao-e2e.XXXXXX)
 LOG="$TMP/xudao.log"
 
@@ -26,6 +29,11 @@ fail() {
         echo "--- xudao log ---" >&2
         tail -60 "$LOG" >&2 || true
     fi
+    for log in "$TMP"/*.log; do
+        [ "$log" = "$LOG" ] && continue
+        echo "--- $(basename "$log") ---" >&2
+        tail -20 "$log" >&2 || true
+    done
     exit 1
 }
 
@@ -33,7 +41,10 @@ cleanup() {
     if [ -n "${XUDAO_PID:-}" ]; then
         kill -KILL "$XUDAO_PID" 2>/dev/null || true
     fi
-    for ns in "$NS" "$CLIENT_NS" "$ECHO_NS"; do
+    if [ -n "${FAIL_PID:-}" ]; then
+        kill -KILL "$FAIL_PID" 2>/dev/null || true
+    fi
+    for ns in "$NS" "$CLIENT_NS" "$ECHO_NS" "$FAIL_NS"; do
         for pid in $(ip netns pids "$ns" 2>/dev/null); do
             kill -KILL "$pid" 2>/dev/null || true
         done
@@ -47,6 +58,7 @@ trap cleanup EXIT INT TERM
 [ -x "$BIN" ] || fail "xudao binary not found at $BIN; run cargo build -p xudao first"
 command -v nft >/dev/null 2>&1 || fail "nft is required"
 command -v python3 >/dev/null 2>&1 || fail "python3 is required"
+command -v ss >/dev/null 2>&1 || fail "ss from iproute2 is required"
 
 cat >"$TMP/config.yaml" <<'YAML'
 mode: rule
@@ -66,6 +78,7 @@ tun:
     - any:53
   route-exclude-address:
     - 203.0.113.200/32
+    - 2001:db8:3::/64
 
 dns:
   enable: true
@@ -91,17 +104,25 @@ YAML
 cleanup_before_start() {
     ip netns del "$CLIENT_NS" 2>/dev/null || true
     ip netns del "$ECHO_NS" 2>/dev/null || true
+    ip netns del "$FAIL_NS" 2>/dev/null || true
     ip netns del "$NS" 2>/dev/null || true
 }
 cleanup_before_start
 
 ip netns add "$NS"
 ip netns exec "$NS" ip link set lo up
+# Disable IPv6 duplicate-address detection in the test namespaces. With DAD
+# enabled the first TCP SYN can race the address becoming usable, which looks
+# like a datapath failure.
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$NS" ip link add dummy0 type dummy
 ip netns exec "$NS" ip addr add 10.11.0.2/24 dev dummy0
 ip netns exec "$NS" ip link set dummy0 up
 ip netns exec "$NS" ip route add default dev dummy0
 ip netns exec "$NS" sysctl -qw net.ipv4.ip_forward=1
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.forwarding=1
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
 # Reproduce the host defaults: `default` is 2 and `all` is 0, so a newly
 # created TUN inherits rp_filter=2. Injected UDP replies are then dropped by
@@ -112,28 +133,40 @@ ip netns exec "$NS" sysctl -qw net.ipv4.conf.default.rp_filter=2
 
 ip netns add "$CLIENT_NS"
 ip netns exec "$CLIENT_NS" ip link set lo up
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$NS" ip link add veth-s type veth peer name veth-c
 ip netns exec "$NS" ip link set veth-c netns "$CLIENT_NS"
 ip netns exec "$NS" ip addr add 10.99.0.1/24 dev veth-s
+ip netns exec "$NS" ip -6 addr add 2001:db8:1::1/64 dev veth-s
 ip netns exec "$NS" ip link set veth-s up
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.veth-s.rp_filter=0
 ip netns exec "$CLIENT_NS" ip addr add 10.99.0.2/24 dev veth-c
+ip netns exec "$CLIENT_NS" ip -6 addr add 2001:db8:1::2/64 dev veth-c
 ip netns exec "$CLIENT_NS" ip link set veth-c up
 ip netns exec "$CLIENT_NS" ip route add default via 10.99.0.1 dev veth-c
+ip netns exec "$CLIENT_NS" ip -6 route add default via 2001:db8:1::1 dev veth-c
 
 # A separate namespace provides a non-loopback TCP/UDP echo destination. The
 # 198.51.100.0/24 TEST-NET-2 range is outside the datapath bypass ranges and the
 # fake-IP range, so transparent TCP and UDP flows must traverse the veth path.
 ip netns add "$ECHO_NS"
 ip netns exec "$ECHO_NS" ip link set lo up
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$NS" ip link add veth-o type veth peer name veth-e
 ip netns exec "$NS" ip link set veth-e netns "$ECHO_NS"
 ip netns exec "$NS" ip addr add 198.51.100.1/24 dev veth-o
+ip netns exec "$NS" ip -6 addr add 2001:db8:2::1/64 dev veth-o
 ip netns exec "$NS" ip link set veth-o up
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.veth-o.rp_filter=0
 ip netns exec "$ECHO_NS" ip addr add 198.51.100.2/24 dev veth-e
+ip netns exec "$ECHO_NS" ip -6 addr add 2001:db8:2::2/64 dev veth-e
 ip netns exec "$ECHO_NS" ip link set veth-e up
 ip netns exec "$ECHO_NS" ip route add default via 198.51.100.1 dev veth-e
+ip netns exec "$ECHO_NS" ip -6 route add default via 2001:db8:2::1 dev veth-e
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.veth-e.rp_filter=0
@@ -142,7 +175,9 @@ ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_dns.py" >"$TMP/dns.log" 2>&1
 ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_socks5.py" >"$TMP/socks.log" 2>&1 &
 ip netns exec "$NS" python3 "$ROOT/tests/netns/echo_servers.py" >"$TMP/echo.log" 2>&1 &
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" 198.51.100.2 >"$TMP/echo-veth.log" 2>&1 &
-sleep 0.5
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" 2001:db8:2::2 >"$TMP/echo-v6.log" 2>&1 &
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 2001:db8:2::2 53 >"$TMP/dns-v6.log" 2>&1 &
+sleep 1
 
 ip netns exec "$NS" "$BIN" run -f "$TMP/config.yaml" >"$LOG" 2>&1 &
 XUDAO_PID=$!
@@ -154,17 +189,60 @@ while [ "$attempt" -lt 100 ]; do
         break
     fi
     if ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1 &&
-        ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1; then
+        ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1 &&
+        ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x1/(0x)?1.*2023'; then
         ready=1
         break
     fi
     attempt=$((attempt + 1))
     sleep 0.1
 done
-[ "$ready" -eq 1 ] || fail "xudao did not start the hybrid datapath"
+[ "$ready" -eq 1 ] || fail "xudao did not start the hybrid datapath with IPv6 TCP capture"
 if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x4/(0x)?4'; then
     fail "OUTBOUND_MARK must not have a policy-routing rule"
 fi
+
+# The implicit hybrid listener must serve both families on the same port. A
+# dual-stack wildcard is not enough: the two sockets must be family-specific so
+# TPROXY and REDIRECT select the right one.
+listeners=$(ip netns exec "$NS" ss -H -ltn "sport = :$TRANSPARENT_PORT")
+printf '%s\n' "$listeners" | grep -Fq "0.0.0.0:$TRANSPARENT_PORT" ||
+    fail "IPv4 transparent listener on port $TRANSPARENT_PORT is missing"
+printf '%s\n' "$listeners" | grep -Fq "[::]:$TRANSPARENT_PORT" ||
+    fail "IPv6 transparent listener on port $TRANSPARENT_PORT is missing"
+
+# Forwarded IPv6 TPROXY requires the IPv6 policy route and rule, and both
+# families of TCP must be captured by family-qualified rules.
+if ! ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x1/(0x)?1.*2023'; then
+    fail "IPv6 fwmark 0x1 policy rule is missing"
+fi
+if ! ip netns exec "$NS" ip -6 route show table 2023 | grep -Eq '(^| )local (default|::/0)( |$)'; then
+    fail "IPv6 local ::/0 policy route is missing"
+fi
+if ! ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x1/(0x)?1.*2023'; then
+    fail "IPv4 fwmark 0x1 policy rule is missing"
+fi
+if ! ip netns exec "$NS" ip route show table 2023 | grep -Eq '(^| )local (default|0\.0\.0\.0/0)( |$)'; then
+    fail "IPv4 local default policy route is missing"
+fi
+if ! ip netns exec "$NS" ip -6 route show table 2024 | grep -q .; then
+    fail "IPv6 UDP policy route is missing"
+fi
+
+nft_rules=$(ip netns exec "$NS" nft list table inet xudao)
+printf '%s\n' "$nft_rules" | grep -Fq "tproxy ip to :$TRANSPARENT_PORT" ||
+    fail "IPv4 TPROXY rule is missing"
+printf '%s\n' "$nft_rules" | grep -Fq "tproxy ip6 to :$TRANSPARENT_PORT" ||
+    fail "IPv6 TPROXY rule is missing"
+printf '%s\n' "$nft_rules" | grep -Fq "2001:db8:3::/64" ||
+    fail "IPv6 route-exclude address is missing from the bypass sets"
+output_nat=$(ip netns exec "$NS" nft list chain inet xudao output_nat)
+if printf '%s\n' "$output_nat" | grep -Fq "meta nfproto ipv6 return"; then
+    fail "output_nat still returns unconditionally for IPv6"
+fi
+printf '%s\n' "$output_nat" | grep -Fq "meta nfproto ipv6 tcp dport 53 return" ||
+    fail "IPv6 TCP DNS bypass is missing from output_nat"
+
 # With the namespace defaults above (default=2, all=0), a TUN left at
 # rp_filter=2 silently drops replies injected by the userspace UDP relay, so
 # the local and forwarded UDP checks below would time out.
@@ -197,14 +275,99 @@ fi
 if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
     fail "policy routing rules still exist after shutdown"
 fi
+if ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
+    fail "IPv6 policy routing rules still exist after shutdown"
+fi
 if [ -n "$(ip netns exec "$NS" ip route show table 2023)" ]; then
     fail "TCP policy routing table 2023 is not empty"
 fi
 if [ -n "$(ip netns exec "$NS" ip route show table 2024)" ]; then
     fail "UDP policy routing table 2024 is not empty"
 fi
+if [ -n "$(ip netns exec "$NS" ip -6 route show table 2023)" ]; then
+    fail "IPv6 TCP policy routing table 2023 is not empty"
+fi
+if [ -n "$(ip netns exec "$NS" ip -6 route show table 2024)" ]; then
+    fail "IPv6 UDP policy routing table 2024 is not empty"
+fi
+if ip netns exec "$NS" ss -H -ltn "sport = :$TRANSPARENT_PORT" | grep -q .; then
+    fail "transparent TCP listeners on port $TRANSPARENT_PORT still exist after shutdown"
+fi
 if ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1; then
     fail "TUN device $TUN still exists after shutdown"
 fi
 
-echo "PASS: hybrid TCP TPROXY + UDP TUN network-namespace e2e"
+# Setup-failure cleanup: run a standalone IPv6 transparent inbound with an
+# `ip` wrapper that fails only on IPv6 rule commands. nftables, the IPv4 policy
+# route/rule, and the IPv6 route are installed before the IPv6 rule fails, so
+# the guard must remove the table, both policy routes/rules, and the listener.
+REAL_IP=$(command -v ip)
+mkdir -p "$TMP/fakebin"
+cat >"$TMP/fakebin/ip" <<'FAKE_IP'
+#!/bin/sh
+if [ "$1" = "-6" ]; then
+    for arg in "$@"; do
+        if [ "$arg" = "rule" ]; then
+            echo "simulated IPv6 policy rule failure" >&2
+            exit 1
+        fi
+    done
+fi
+exec "$REAL_IP" "$@"
+FAKE_IP
+chmod +x "$TMP/fakebin/ip"
+cat >"$TMP/fail.toml" <<'TOML'
+version = 1
+
+[general]
+mode = "rule"
+log_level = "debug"
+
+[inbounds.tproxy]
+listen = "[::]:17893"
+transparent = true
+
+[[rules]]
+type = "match"
+target = "DIRECT"
+TOML
+ip netns add "$FAIL_NS"
+ip netns exec "$FAIL_NS" ip link set lo up
+ip netns exec "$FAIL_NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$FAIL_NS" env REAL_IP="$REAL_IP" PATH="$TMP/fakebin:$PATH" \
+    "$BIN" run -f "$TMP/fail.toml" >"$TMP/fail.log" 2>&1 &
+FAIL_PID=$!
+attempt=0
+while [ "$attempt" -lt 100 ] && kill -0 "$FAIL_PID" 2>/dev/null; do
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+if kill -0 "$FAIL_PID" 2>/dev/null; then
+    kill -KILL "$FAIL_PID" 2>/dev/null || true
+    fail "xudao did not exit after the simulated IPv6 policy failure"
+fi
+wait "$FAIL_PID" 2>/dev/null || true
+FAIL_PID=
+if ! grep -q "simulated IPv6 policy rule failure" "$TMP/fail.log"; then
+    fail "setup-failure test did not reach the IPv6 policy rule step"
+fi
+if ip netns exec "$FAIL_NS" nft list table inet xudao >/dev/null 2>&1; then
+    fail "nft table inet xudao survived a setup failure"
+fi
+if ip netns exec "$FAIL_NS" ip rule show | grep -Eq 'fwmark 0x1/(0x)?1.*2023'; then
+    fail "IPv4 fwmark 0x1 rule survived a setup failure"
+fi
+if ip netns exec "$FAIL_NS" ip -6 rule show | grep -Eq 'fwmark 0x1/(0x)?1.*2023'; then
+    fail "IPv6 fwmark 0x1 rule survived a setup failure"
+fi
+if [ -n "$(ip netns exec "$FAIL_NS" ip route show table 2023)" ]; then
+    fail "IPv4 TCP policy routing table 2023 survived a setup failure"
+fi
+if [ -n "$(ip netns exec "$FAIL_NS" ip -6 route show table 2023)" ]; then
+    fail "IPv6 TCP policy routing table 2023 survived a setup failure"
+fi
+if ip netns exec "$FAIL_NS" ss -H -ltn "sport = :$FAIL_PORT" | grep -q .; then
+    fail "transparent listener on port $FAIL_PORT survived a setup failure"
+fi
+
+echo "PASS: hybrid TCP TPROXY + UDP TUN (IPv4/IPv6 TCP) network-namespace e2e"

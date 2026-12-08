@@ -16,8 +16,9 @@ app are still under development.
 - Mixed inbound listener with SOCKS5 `CONNECT`, HTTP `CONNECT`, and plain HTTP
   forward proxying of absolute-form `http://` requests.
 - Linux hybrid datapath for transparent TCP and UDP capture (root, nftables +
-  iproute2): TPROXY/redirect for TCP and a TUN device for UDP; replies preserve
-  the original destination. See [Transparent mode](#transparent-mode-linux).
+  iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
+  replies preserve the original destination. See
+  [Transparent mode](#transparent-mode-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH and
   DoT upstreams, direct/proxy-server resolver lists, and real-IP-to-domain
   association for rules. All outbound hostname resolution uses this resolver;
@@ -120,14 +121,15 @@ untrusted network.
 
 Transparent capture requires root, `nft`, `iproute2`, and `/dev/net/tun`. TCP
 uses nftables TPROXY for forwarded traffic and an output REDIRECT for locally
-generated connections. UDP uses a TUN device: nftables marks datagrams with
-`0x2`, policy table `2024` routes them to the TUN, and the userspace relay
-reconstructs replies from the original destination. Both local and forwarded
-UDP are captured. Marks are split by role: `0x1` marks TPROXY-delivered packets
-and sockets (policy table `2023`), `0x2` marks UDP captured into the TUN (table
-`2024`), and `0x4` marks the daemon's own outbound sockets. The `0x4` mark only
-suppresses capture and has no policy rule, so outbound sockets use the main table
-and the real network.
+generated connections, for both IPv4 and IPv6. UDP uses a TUN device: nftables
+marks datagrams with `0x2`, policy table `2024` routes them to the TUN, and the
+userspace relay reconstructs replies from the original destination. Both local
+and forwarded UDP are captured. Marks are split by role: `0x1` marks
+TPROXY-delivered packets (policy table `2023`), `0x2` marks UDP captured into the
+TUN (table `2024`), and `0x4` marks the daemon's own outbound sockets and
+accepted transparent TCP sockets. The `0x4` mark only suppresses capture and has
+no policy rule, so outbound sockets and replies use the main table and the real
+network.
 
 ```sh
 sudo target/debug/xudao run --config examples/tproxy.toml
@@ -138,12 +140,24 @@ sudo target/debug/xudao run --config /path/to/config.yaml
 `examples/tproxy.toml` uses a placeholder Shadowsocks server and an explicit
 transparent inbound. With `tun.enable`, an implicit transparent TCP listener is
 started on `0.0.0.0:7893` (the next few ports are tried if it is taken) unless a
-transparent inbound is configured. The daemon creates `table inet xudao` and
-policy-routing tables `2023` (TPROXY delivery) and `2024` (UDP TUN), and removes
-the table, rules, routes, and TUN device on SIGINT/SIGTERM. Loopback, private,
-broadcast, and `tun.route-exclude-address` destinations bypass capture; the
-daemon's own outbound sockets are marked `0x4` so they skip capture without being
-policy-routed to loopback.
+transparent inbound is configured. The implicit listener also binds a v6-only
+`[::]:7893` socket on the same port, so forwarded TPROXY and local REDIRECT can
+select the correct family. An explicit IPv4 listener captures IPv4 only; an
+explicit IPv6 listener captures IPv6. The daemon creates `table inet xudao` and
+policy-routing tables `2023` (TPROXY delivery, with local default routes for both
+families) and `2024` (UDP TUN), and removes the table, rules, routes, listeners,
+and TUN device on SIGINT/SIGTERM. Loopback, private, broadcast, IPv6
+link-local/unique-local/multicast, and `tun.route-exclude-address` destinations
+bypass capture; the daemon's own outbound sockets are marked `0x4` so they skip
+capture without being policy-routed to loopback.
+
+When an IPv6 listener is present, the IPv6 `fwmark 0x1/0x1` policy rule and
+`local ::/0` route are required and verified during startup; if they cannot be
+installed, startup fails instead of leaving forwarded IPv6 TCP uncaptured. If
+the host has IPv6 disabled, the implicit listener falls back to IPv4-only with a
+warning and does not claim IPv6 capture. For locally generated IPv6 connections,
+the original destination is recovered with `IP6T_SO_ORIGINAL_DST` at
+`SOL_IPV6`; recovery failure closes the connection rather than guessing.
 
 Forwarded UDP replies require reverse-path filtering to accept the TUN ingress.
 The datapath disables `rp_filter` on its TUN interface; if
@@ -151,16 +165,21 @@ The datapath disables `rp_filter` on its TUN interface; if
 dropped, so use loose mode (`2`) or disable it. UDP fragments and IPv6 extension
 headers are dropped, and oversized replies rely on kernel fragmentation.
 
-When `[dns]` is enabled, local DNS on port 53 is redirected to the xudao DNS
-service. Forwarded UDP/53 is captured by the TUN when `tun.dns-hijack` includes
-a UDP/53 entry and relayed to the same listener; forwarded TCP DNS is proxied as
-a normal TCP connection. Real answers are recorded in a TTL-bounded
+When `[dns]` is enabled, local IPv4 DNS on port 53 is redirected to the xudao
+DNS service. IPv6 DNS is redirected only when the DNS listener has an IPv6
+socket; with a v4-only listener, IPv6 TCP and UDP DNS bypass capture so
+resolution keeps working. When TUN mode is disabled, the datapath receives only
+the DNS port, not the listener family, so IPv6 DNS redirect is conservatively
+disabled. Forwarded UDP/53 is captured by the TUN when `tun.dns-hijack` includes
+a UDP/53 entry and relayed to the same listener; forwarded IPv6 UDP/53 is only
+hijacked when the listener is IPv6-capable. Forwarded TCP DNS is proxied as a
+normal TCP connection. Real answers are recorded in a TTL-bounded
 real-IP-to-domain map so domain rules still work for transparent TCP, while
 fake-IP mode maps allocated addresses back to their domains before routing and
-dialing. Nameservers support
-bare IPs, `udp://`, `tcp://`, DoT (`tls://`), and DoH (`https://`) endpoints;
-the last `#` selects a proxy, so proxied DoH upstreams dial through the engine's
-outbounds. UDP answers with the truncated (TC) bit are retried over TCP.
+dialing. Nameservers support bare IPs, `udp://`, `tcp://`, DoT (`tls://`), and
+DoH (`https://`) endpoints; the last `#` selects a proxy, so proxied DoH
+upstreams dial through the engine's outbounds. UDP answers with the truncated
+(TC) bit are retried over TCP.
 
 A transparent inbound with `block_quic = true` drops QUIC in both TCP and TUN
 modes. TUN-only mode does not block QUIC by default; QUIC sniffing is not
@@ -213,7 +232,11 @@ sudo tests/netns/udp_hybrid.sh
 ```
 
 It covers DNS hijack, DIRECT and SOCKS5 UDP through fake-IP, mixed-inbound TCP,
-transparent TCP, forwarded UDP, and cleanup.
+IPv4 and IPv6 local and forwarded transparent TCP, IPv6 UDP, IPv6 DNS bypass
+with a v4-only DNS listener, and cleanup after SIGTERM and setup failure.
+
+Translation status: the `README.zh-CN.md` update for IPv6 TCP transparent
+capture is pending.
 
 ## Configuration
 

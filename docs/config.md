@@ -661,23 +661,24 @@ Translation status: the `zh-CN` update for this UDP section is pending.
 
 ### 5.5 TUN datapath mapping (Linux)
 
-`tun.enable: true` starts the hybrid Linux datapath. TCP keeps the existing
-nftables TPROXY/redirect path; UDP is captured into a TUN device, marked `0x2`,
-and policy-routed through table `2024`. The userspace relay calls
+`tun.enable: true` starts the hybrid Linux datapath. TCP uses the nftables
+TPROXY/redirect path for IPv4 and IPv6; UDP is captured into a TUN device,
+marked `0x2`, and policy-routed through table `2024`. The userspace relay calls
 `TrafficHandler::handle_udp`, preserves the original destination in replies, and
 uses the existing fake-IP and rule evaluation.
 
 Mark allocation:
 
-| Mark  | Purpose                                                                     | Policy routing                                                  |
-| ----- | --------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `0x1` | TPROXY delivery and accepted transparent TCP sockets                        | `fwmark 0x1/0x1 lookup 2023` with a local default route on `lo` |
-| `0x2` | UDP captured into the TUN device                                            | `fwmark 0x2/0x2 lookup 2024` with a default route via the TUN   |
-| `0x4` | Proxy-originated outbound sockets (DIRECT, proxy dials, health probes, DNS) | None; the main table is used                                    |
+| Mark  | Purpose                                                                | Policy routing                                                  |
+| ----- | ---------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `0x1` | TPROXY delivery                                                        | `fwmark 0x1/0x1 lookup 2023` with a local default route on `lo` |
+| `0x2` | UDP captured into the TUN device                                       | `fwmark 0x2/0x2 lookup 2024` with a default route via the TUN   |
+| `0x4` | Accepted transparent TCP sockets and proxy-originated outbound sockets | None; the main table is used                                    |
 
-`0x1` must not be applied to outbound sockets: its policy rule would route every
-proxy dial to loopback. `0x4` only makes the nftables capture chains return, so
-outbound sockets reach the real network through the system route.
+`0x1` must not be applied to outbound or accepted sockets: its policy rule would
+route their traffic to loopback. `0x4` only makes the nftables capture chains
+return, so replies and outbound sockets reach the network through the system
+route.
 
 Mapping and deviations:
 
@@ -691,18 +692,42 @@ Mapping and deviations:
   the `0x4` mark.
 - `strict-route` is not enforced.
 - `dns-hijack` entries with UDP/53 capture forwarded DNS into the TUN; local DNS
-  keeps the output redirect. `tcp://` entries are approximated by proxying TCP
-  DNS as a normal connection.
-- `route-exclude-address` CIDRs bypass UDP capture.
+  keeps the output redirect. Forwarded IPv6 UDP/53 is hijacked only when the DNS
+  listener has an IPv6 socket; otherwise it bypasses capture. `tcp://` entries
+  are approximated by proxying TCP DNS as a normal connection.
+- `route-exclude-address` CIDRs bypass TCP and UDP capture in both families.
 - If no transparent inbound exists, an implicit transparent TCP listener starts
-  at `0.0.0.0:7893` (up to ten consecutive ports are tried).
+  at `0.0.0.0:7893` (up to ten consecutive ports are tried). It also binds a
+  v6-only `[::]:7893` socket with `IPV6_V6ONLY=1` on the same port. An explicit
+  IPv4 listener captures IPv4 only; an explicit IPv6 listener captures IPv6.
+- When an IPv6 listener is bound, the IPv6 `fwmark 0x1/0x1` policy rule and the
+  `local ::/0` route must install successfully or startup fails. If the host has
+  IPv6 disabled, the implicit listener warns and falls back to IPv4-only, and no
+  IPv6 capture is claimed.
+- Forwarded IPv6 TCP uses TPROXY and keeps the original destination as the
+  accepted socket's local address. Locally generated IPv6 TCP uses output
+  REDIRECT and recovers the destination with `IP6T_SO_ORIGINAL_DST` at
+  `SOL_IPV6`; a failed recovery closes the connection instead of guessing.
+- Link-local (`fe80::/10`), unique-local (`fc00::/7`), multicast (`ff00::/8`),
+  loopback, and configured exclude ranges bypass IPv6 capture. There is no
+  NAT64/464XLAT translation.
+- IPv6 UDP policy routing remains best-effort, matching the pre-existing TUN
+  behavior; IPv6 TCP policy routing is mandatory whenever an IPv6 listener is
+  bound.
+- When TUN mode is disabled and only a transparent inbound is used, the datapath
+  receives the DNS port but not the DNS listener's address family, so IPv6 DNS
+  redirect is conservatively disabled.
 - QUIC blocking follows a configured transparent inbound's `block_quic`; with no
   transparent inbound, TUN mode does not block QUIC.
 - Reply forwarding to LAN clients requires `net.ipv4.conf.all.rp_filter` to be
   loose (`2`) or disabled (`0`). The datapath disables rp_filter on its own TUN
   interface and warns when the global value is strict.
 
-The root-only e2e harness is `tests/netns/udp_hybrid.sh`; see the README.
+The root-only e2e harness is `tests/netns/udp_hybrid.sh`; see the README. It
+covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, IPv6 DNS bypass with a
+v4-only DNS listener, and cleanup after SIGTERM and setup failure.
+
+Translation status: the `zh-CN` update for this section is pending.
 
 ## 6. Canonical semantics
 

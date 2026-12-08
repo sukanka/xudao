@@ -1,4 +1,5 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use crate::nft;
 
 pub struct TproxyServer {
     local_addr: SocketAddr,
-    handle: JoinHandle<()>,
+    handles: Vec<JoinHandle<()>>,
     _guard: nft::Guard,
 }
 
@@ -24,7 +25,9 @@ impl TproxyServer {
 
 impl Drop for TproxyServer {
     fn drop(&mut self) {
-        self.handle.abort();
+        for handle in &self.handles {
+            handle.abort();
+        }
     }
 }
 
@@ -39,21 +42,133 @@ pub async fn start(
         return Err(DataPathError::ZeroPort);
     }
 
-    let guard = nft::apply(listen.port(), dns_port, block_quic, None)?;
-    let listener = create_listener(listen)?;
+    // Bind before installing kernel state so a bind failure cannot leave
+    // nftables rules or policy routing behind.
+    let (listener, listener_v6) = bind_transparent_pair(listen, false)?;
     let local_addr = listener.local_addr()?;
-    let proxy_port = listen.port();
+    let proxy_port = local_addr.port();
+    let ipv6_tcp = listener_v6.is_some() || local_addr.is_ipv6();
+    // `tproxy::start` only receives the DNS port, so it cannot prove that the
+    // DNS listener has an IPv6 socket. Never redirect IPv6 DNS in this mode.
+    let dns = dns_port.map(|port| nft::DnsRedirect { port, ipv6: false });
+    let guard = nft::apply(proxy_port, dns, block_quic, ipv6_tcp, None)?;
     let inbound: Arc<str> = Arc::from(inbound);
-    let handle = tokio::spawn(accept_loop(listener, inbound, proxy_port, handler));
+    let mut handles = Vec::with_capacity(2);
+    handles.push(tokio::spawn(accept_loop(
+        listener,
+        Arc::clone(&inbound),
+        proxy_port,
+        Arc::clone(&handler),
+    )));
+    if let Some(listener_v6) = listener_v6 {
+        handles.push(tokio::spawn(accept_loop(
+            listener_v6,
+            inbound,
+            proxy_port,
+            handler,
+        )));
+    }
 
     Ok(TproxyServer {
         local_addr,
-        handle,
+        handles,
         _guard: guard,
     })
 }
 
+/// Bind the configured transparent TCP listener.
+///
+/// An unspecified IPv4 address (the implicit hybrid listener) also gets a
+/// separate v6-only listener on the same port. Two sockets give the kernel an
+/// unambiguous family-specific match for TPROXY delivery and output REDIRECT;
+/// a dual-stack wildcard would make IPv6 and IPv4 handling depend on
+/// `IPV6_V6ONLY` defaults and could collide with an existing IPv4 bind.
+pub(crate) fn bind_transparent_pair(
+    listen: SocketAddr,
+    fallback: bool,
+) -> Result<(TcpListener, Option<TcpListener>), DataPathError> {
+    if !fallback {
+        let primary = create_listener(listen)?;
+        if !needs_ipv6_sibling(listen) {
+            return Ok((primary, None));
+        }
+        return match ipv6_sibling(listen.port()) {
+            Ok(listener) => Ok((primary, Some(listener))),
+            Err(error) if ipv6_unavailable(&error) => {
+                tracing::warn!(
+                    %error,
+                    "IPv6 is unavailable; transparent capture stays IPv4-only"
+                );
+                Ok((primary, None))
+            }
+            Err(error) => Err(error),
+        };
+    }
+
+    let base = listen.port();
+    if base == 0 {
+        return Err(DataPathError::NoPort(base));
+    }
+    for offset in 0..10u16 {
+        let Some(port) = base.checked_add(offset) else {
+            break;
+        };
+        let address = SocketAddr::new(listen.ip(), port);
+        let primary = match create_listener(address) {
+            Ok(listener) => listener,
+            Err(DataPathError::Io(error)) if error.kind() == ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error),
+        };
+        if !needs_ipv6_sibling(listen) {
+            return Ok((primary, None));
+        }
+        match ipv6_sibling(port) {
+            Ok(listener) => return Ok((primary, Some(listener))),
+            Err(DataPathError::Io(error)) if error.kind() == ErrorKind::AddrInUse => {
+                drop(primary);
+                continue;
+            }
+            Err(error) if ipv6_unavailable(&error) => {
+                tracing::warn!(
+                    %error,
+                    "IPv6 is unavailable; transparent capture stays IPv4-only"
+                );
+                return Ok((primary, None));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(DataPathError::NoPort(base))
+}
+
+fn needs_ipv6_sibling(listen: SocketAddr) -> bool {
+    listen.is_ipv4() && listen.ip().is_unspecified()
+}
+
+fn ipv6_sibling(port: u16) -> Result<TcpListener, DataPathError> {
+    create_listener_ipv6_only(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port))
+}
+
+fn ipv6_unavailable(error: &DataPathError) -> bool {
+    matches!(
+        error,
+        DataPathError::Io(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+            )
+    )
+}
+
 pub(crate) fn create_listener(listen: SocketAddr) -> Result<TcpListener, DataPathError> {
+    create_listener_with(listen, false)
+}
+
+fn create_listener_ipv6_only(listen: SocketAddr) -> Result<TcpListener, DataPathError> {
+    create_listener_with(listen, true)
+}
+
+fn create_listener_with(listen: SocketAddr, ipv6_only: bool) -> Result<TcpListener, DataPathError> {
     let domain = if listen.is_ipv4() {
         Domain::IPV4
     } else {
@@ -62,8 +177,13 @@ pub(crate) fn create_listener(listen: SocketAddr) -> Result<TcpListener, DataPat
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
+    if ipv6_only && listen.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
     set_transparent(&socket, listen.is_ipv6())?;
-    set_mark(socket.as_raw_fd(), crate::MARK)?;
+    // The listening socket is intentionally left unmarked. Accepted sockets
+    // are marked with OUTBOUND_MARK in `handle_connection`, so replies bypass
+    // capture without being policy-routed to loopback.
     socket.bind(&listen.into())?;
     socket.listen(1024)?;
 
@@ -155,7 +275,10 @@ async fn handle_connection(
     handler: Arc<dyn TrafficHandler>,
 ) -> Result<(), DataPathError> {
     // Replies generated by the accepted socket must not be captured again.
-    set_mark(stream.as_raw_fd(), crate::MARK)?;
+    // Use the outbound mark rather than MARK: MARK has a policy rule pointing
+    // at the TPROXY loopback table, which would send replies for forwarded
+    // clients back into the local stack.
+    set_mark(stream.as_raw_fd(), crate::OUTBOUND_MARK)?;
     let original = original_dst(&stream, proxy_port)?;
     let target = Target::new(TargetHost::Ip(original.ip()), original.port())
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))?;
@@ -169,14 +292,17 @@ fn original_dst(stream: &TcpStream, proxy_port: u16) -> Result<SocketAddr, DataP
     let local = stream.local_addr()?;
     if local.port() != proxy_port {
         // TPROXY keeps the original destination as the socket's local address.
+        // The accepted port therefore differs from the configured proxy port.
         return Ok(local);
     }
-    if local.is_ipv4() {
-        original_dst_v4(stream)
-    } else {
-        Err(DataPathError::OriginalDestination(
-            "IPv6 local redirect is not supported; use TPROXY".to_string(),
-        ))
+    // The local port matches the configured listener, so this socket can only
+    // be a locally REDIRECTed connection. Recover the pre-NAT destination;
+    // never guess the redirect target. A TPROXY connection whose original
+    // port happens to equal the proxy port also lands here and fails closed if
+    // the kernel cannot report an original destination.
+    match local {
+        SocketAddr::V4(_) => original_dst_v4(stream),
+        SocketAddr::V6(_) => original_dst_v6(stream),
     }
 }
 
@@ -213,4 +339,112 @@ fn original_dst_v4(stream: &TcpStream) -> Result<SocketAddr, DataPathError> {
     let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
     let port = u16::from_be(address.sin_port);
     Ok(SocketAddr::from((ip, port)))
+}
+
+fn original_dst_v6(stream: &TcpStream) -> Result<SocketAddr, DataPathError> {
+    let fd = stream.as_raw_fd();
+    let mut address = std::mem::MaybeUninit::<libc::sockaddr_in6>::zeroed();
+    let mut length = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+
+    // `IP6T_SO_ORIGINAL_DST` (80) is the ip6_tables UAPI option that returns
+    // the pre-NAT destination for an IPv6 REDIRECT. It must be read at
+    // `SOL_IPV6`, not `SOL_IP`; libc exposes it on Linux and Android.
+    //
+    // SAFETY: `fd` is a valid connected socket, `address` points to a writable
+    // `sockaddr_in6`, and `length` describes its size. On success the kernel
+    // initializes the structure and updates the length.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_IPV6,
+            libc::IP6T_SO_ORIGINAL_DST,
+            address.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(DataPathError::OriginalDestination(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    // SAFETY: the successful `getsockopt` call initialized the `sockaddr_in6`.
+    let address = unsafe { address.assume_init() };
+    parse_original_dst_v6(&address)
+}
+
+fn parse_original_dst_v6(address: &libc::sockaddr_in6) -> Result<SocketAddr, DataPathError> {
+    if address.sin6_family != libc::AF_INET6 as libc::sa_family_t {
+        return Err(DataPathError::OriginalDestination(format!(
+            "unexpected address family {}",
+            address.sin6_family
+        )));
+    }
+
+    let ip = Ipv6Addr::from(address.sin6_addr.s6_addr);
+    let port = u16::from_be(address.sin6_port);
+    Ok(SocketAddr::V6(SocketAddrV6::new(
+        ip,
+        port,
+        address.sin6_flowinfo,
+        address.sin6_scope_id,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sockaddr_in6(octets: [u8; 16], port: u16, family: libc::sa_family_t) -> libc::sockaddr_in6 {
+        libc::sockaddr_in6 {
+            sin6_family: family,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: libc::in6_addr { s6_addr: octets },
+            sin6_scope_id: 0,
+        }
+    }
+
+    #[test]
+    fn parses_ipv6_original_destination() {
+        let address = sockaddr_in6(
+            [
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02,
+            ],
+            19003,
+            libc::AF_INET6 as libc::sa_family_t,
+        );
+        let parsed = parse_original_dst_v6(&address).expect("parse IPv6 original destination");
+        assert_eq!(parsed, "[2001:db8::2]:19003".parse().expect("expected"));
+    }
+
+    #[test]
+    fn parses_ipv4_mapped_ipv6_original_destination() {
+        let mut octets = [0u8; 16];
+        octets[10] = 0xff;
+        octets[11] = 0xff;
+        octets[12..].copy_from_slice(&[203, 0, 113, 5]);
+        let address = sockaddr_in6(octets, 443, libc::AF_INET6 as libc::sa_family_t);
+        let parsed = parse_original_dst_v6(&address).expect("parse mapped destination");
+        assert_eq!(
+            parsed,
+            "[::ffff:203.0.113.5]:443".parse().expect("expected")
+        );
+    }
+
+    #[test]
+    fn rejects_non_ipv6_original_destination() {
+        let address = sockaddr_in6([0u8; 16], 80, libc::AF_INET as libc::sa_family_t);
+        assert!(parse_original_dst_v6(&address).is_err());
+    }
+
+    #[test]
+    fn binds_ipv6_sibling_only_for_unspecified_ipv4() {
+        assert!(needs_ipv6_sibling(
+            "0.0.0.0:7893".parse().expect("wildcard")
+        ));
+        assert!(!needs_ipv6_sibling(
+            "127.0.0.1:7893".parse().expect("loopback")
+        ));
+        assert!(!needs_ipv6_sibling("[::]:7893".parse().expect("IPv6")));
+    }
 }

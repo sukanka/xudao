@@ -170,12 +170,12 @@ the performance path. Benchmark against gVisor before locking the choice.
 
 ## 6. Datapath backends
 
-| Backend  | Platform              | Requires                                                      | Role                                                                        |
-| -------- | --------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | primary performance path; kernel direct bypass; primary rooted Android path |
+| Backend  | Platform              | Requires                                                      | Role                                                                                    |
+| -------- | --------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | primary performance path; kernel direct bypass; primary rooted Android path             |
 | `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP path; UDP uses the TUN capture; fallback when eBPF is unavailable |
-| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback |
-| `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                               |
+| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback              |
+| `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                           |
 
 All backends implement:
 
@@ -190,8 +190,10 @@ degrade to userspace evaluation explicitly, never silently.
 
 Original-destination fidelity is a hard requirement.
 
-- TPROXY: `SO_ORIGINAL_DST` for TCP; `IP_ORIGDSTADDR`/`IPV6_RECVORIGDSTADDR`
-  ancillary data for UDP.
+- TPROXY: the accepted TCP socket's local address is the original destination.
+  Locally redirected TCP uses `SO_ORIGINAL_DST` (IPv4) or
+  `IP6T_SO_ORIGINAL_DST` (IPv6, `SOL_IPV6`). UDP uses
+  `IP_ORIGDSTADDR`/`IPV6_RECVORIGDSTADDR` ancillary data.
 - TUN/netstack: destination from the IP header. The Linux UDP hybrid marks
   datagrams into a TUN device and rebuilds replies from the original destination.
 - eBPF redirect: preserve the IP packet and use transparent sockets; do not depend

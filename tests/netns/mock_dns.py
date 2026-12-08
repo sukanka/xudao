@@ -1,7 +1,11 @@
 import socket
 import struct
+import sys
 
-UPSTREAM = ("127.0.0.1", 15353)
+HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 15353
+UPSTREAM = (HOST, PORT)
+FAMILY = socket.AF_INET6 if ":" in UPSTREAM[0] else socket.AF_INET
 
 
 def skip_name(message, offset):
@@ -15,11 +19,14 @@ def skip_name(message, offset):
     raise ValueError("truncated name")
 
 
-server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+server = socket.socket(FAMILY, socket.SOCK_DGRAM)
+if FAMILY == socket.AF_INET6:
+    server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
 server.bind(UPSTREAM)
-print("mock DNS listening", flush=True)
+print(f"mock DNS listening on {UPSTREAM[0]}:{UPSTREAM[1]}", flush=True)
 while True:
     data, peer = server.recvfrom(4096)
+    print(f"query from {peer}", flush=True)
     if len(data) < 12:
         continue
     question_count = struct.unpack("!H", data[4:6])[0]

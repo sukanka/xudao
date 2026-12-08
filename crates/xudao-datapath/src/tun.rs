@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use ipnet::IpNet;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::unix::AsyncFd;
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use xudao_proxy::udp::{self, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT, UdpFlow, UdpSession};
@@ -55,7 +55,8 @@ pub struct DnsCapture {
 pub struct HybridOptions {
     pub inbound: String,
     /// Requested transparent TCP listener. TPROXY preserves the original
-    /// destination for accepted TCP streams.
+    /// destination for accepted TCP streams. An unspecified IPv4 address gets
+    /// a v6-only sibling on the same port automatically.
     pub tcp_listen: SocketAddr,
     /// Try up to ten consecutive ports when the implicit listener port is taken.
     pub tcp_port_fallback: bool,
@@ -102,11 +103,22 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
         options.tun_device.as_deref(),
         options.tun_mtu.unwrap_or(DEFAULT_MTU),
     )?;
-    let listener = bind_transparent(options.tcp_listen, options.tcp_port_fallback)?;
+    let (listener, listener_v6) =
+        tproxy::bind_transparent_pair(options.tcp_listen, options.tcp_port_fallback)?;
     let local_addr = listener.local_addr()?;
     let tcp_port = local_addr.port();
+    let local_addr_v6 = match &listener_v6 {
+        Some(listener) => Some(listener.local_addr()?),
+        None => None,
+    };
+    // A second v6-only listener captures IPv6 alongside the IPv4 listener. An
+    // explicit IPv6 listener is also treated as IPv6-capable.
+    let ipv6_tcp = listener_v6.is_some() || local_addr.is_ipv6();
 
-    let dns_port = options.dns.as_ref().map(|dns| dns.listen.port());
+    let dns_redirect = options.dns.map(|dns| nft::DnsRedirect {
+        port: dns.listen.port(),
+        ipv6: dns.listen.is_ipv6(),
+    });
     let dns_hijack_udp = options.dns.as_ref().is_some_and(|dns| dns.hijack_udp);
     let dns_target = options
         .dns
@@ -116,8 +128,9 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
 
     let kernel = nft::apply(
         tcp_port,
-        dns_port,
+        dns_redirect,
         options.block_quic,
+        ipv6_tcp,
         Some(UdpCapture {
             device: &tun.name,
             dns_hijack_udp,
@@ -137,7 +150,7 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
     );
 
     let (writer_tx, writer_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
-    let mut handles = Vec::with_capacity(3);
+    let mut handles = Vec::with_capacity(4);
     handles.push(tokio::spawn(writer_loop(Arc::clone(&tun_fd), writer_rx)));
 
     let table = Arc::new(Mutex::new(FlowTable::default()));
@@ -153,14 +166,24 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
     )));
     handles.push(tokio::spawn(tproxy::accept_loop(
         listener,
-        inbound,
+        Arc::clone(&inbound),
         tcp_port,
-        options.handler,
+        Arc::clone(&options.handler),
     )));
+    if let Some(listener) = listener_v6 {
+        handles.push(tokio::spawn(tproxy::accept_loop(
+            listener,
+            inbound,
+            tcp_port,
+            options.handler,
+        )));
+    }
 
     tracing::info!(
         device = %tun.name,
         tcp_port,
+        ipv6_tcp,
+        local_addr_v6 = ?local_addr_v6,
         dns_hijack_udp,
         "hybrid TPROXY/TUN datapath started"
     );
@@ -172,29 +195,6 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
         _kernel: kernel,
         _tun: tun,
     })
-}
-
-fn bind_transparent(listen: SocketAddr, fallback: bool) -> Result<TcpListener, DataPathError> {
-    if !fallback {
-        return tproxy::create_listener(listen);
-    }
-
-    let base = listen.port();
-    if base == 0 {
-        return Err(DataPathError::NoPort(base));
-    }
-    for offset in 0..10u16 {
-        let Some(port) = base.checked_add(offset) else {
-            break;
-        };
-        let address = SocketAddr::new(listen.ip(), port);
-        match tproxy::create_listener(address) {
-            Ok(listener) => return Ok(listener),
-            Err(DataPathError::Io(error)) if error.kind() == ErrorKind::AddrInUse => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(DataPathError::NoPort(base))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
