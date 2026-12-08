@@ -55,7 +55,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 - eBPF 数据面、本地 SOCKS5 UDP 入站，以及非 Linux 平台的透明捕获。Linux 已通过
   混合 TUN 数据面捕获 UDP；eBPF 仍是后续的性能路径。
-- VMess、Trojan、HTTP 的 UDP 出站，以及 Shadowsocks 2022 UDP；这些会返回明确的
+- Trojan、HTTP 的 UDP 出站，以及 Shadowsocks 2022 UDP；这些会返回明确的
   不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现）、DoQ（`quic://`）
   上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。Hysteria2 服务端主机名仍使用
@@ -158,15 +158,19 @@ TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规
 | Shadowsocks | 支持旧版 AEAD；SS-2022 UDP 不支持                      |
 | Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                   |
 | VLESS       | 支持：在已配置的 TCP/TLS/WebSocket 传输上使用 UDP 命令 |
-| VMess       | 未实现；返回明确错误                                   |
+| VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块          |
 | Trojan      | 未实现；返回明确错误                                   |
 | HTTP        | 未实现；返回明确错误                                   |
+
+VMess UDP 使用命令 0x02，每个数据报对应一个 AEAD 分块。零长度数据报无法表示
+（空分块会结束会话）；单个数据报上限为 65,519 字节；每个方向使用 16 位分块
+计数器，每个会话最多 65,536 个数据报。
 
 SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 仍使用 `rsteria2` 自己的套接字
 处理，因此其 QUIC 套接字不会应用出站 mark；其他 UDP 出站套接字会应用 mark。
 
 透明 UDP 限制：会解析 IPv4/IPv6 头，但丢弃 IP 分片和 IPv6 扩展头；超大应答依赖
-内核分片；QUIC 嗅探、VMess/Trojan UDP 和本地 SOCKS5 UDP 入站仍未实现。详见
+内核分片；QUIC 嗅探、Trojan UDP 和本地 SOCKS5 UDP 入站仍未实现。详见
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md)。
 
 数据面提供仅限 root 的网络命名空间测试：

@@ -66,8 +66,8 @@ app are still under development.
 - The eBPF datapath, the local SOCKS5 UDP inbound, and transparent capture on
   non-Linux platforms. Linux captures UDP through the hybrid TUN datapath; eBPF
   remains the planned fast path.
-- VMess, Trojan, and HTTP outbound UDP; Shadowsocks 2022 UDP. These return
-  explicit unsupported errors instead of falling back to DIRECT.
+- Trojan and HTTP outbound UDP; Shadowsocks 2022 UDP. These return explicit
+  unsupported errors instead of falling back to DIRECT.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
   DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts` maps. Hysteria2
   server hostnames still use the system resolver.
@@ -186,9 +186,14 @@ local SOCKS5 UDP inbound is not wired yet.
 | Shadowsocks | Legacy AEAD methods; SS-2022 UDP is unsupported                  |
 | Hysteria2   | Yes: QUIC datagrams via `rsteria2`                               |
 | VLESS       | Yes: UDP command over the configured TCP/TLS/WebSocket transport |
-| VMess       | Unsupported; returns a clear error                               |
+| VMess       | Yes: command 0x02, one AEAD chunk per datagram                   |
 | Trojan      | Unsupported; returns a clear error                               |
 | HTTP        | Unsupported; returns a clear error                               |
+
+VMess UDP uses command 0x02 and one AEAD chunk per datagram. Zero-length
+datagrams cannot be represented (an empty chunk ends the session), payloads are
+limited to 65,519 bytes, and the 16-bit chunk counter caps each direction at
+65,536 datagrams per session.
 
 SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 still uses
 `rsteria2`'s own socket handling, so the outbound mark is not applied to its QUIC
@@ -196,7 +201,7 @@ socket; all other UDP outbound sockets honor the mark.
 
 Transparent UDP limitations: IPv4 and IPv6 headers are parsed, but IP fragments
 and IPv6 extension headers are dropped, oversized replies rely on kernel
-fragmentation, and QUIC sniffing, VMess/Trojan UDP, and the local SOCKS5 UDP
+fragmentation, and QUIC sniffing, Trojan UDP, and the local SOCKS5 UDP
 inbound remain unimplemented. See
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md).
 

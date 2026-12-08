@@ -476,7 +476,7 @@ Known deviations from mihomo in this package:
 - DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
   Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
-- UDP outbounds are limited to the matrix in 5.4; VMess, Trojan, HTTP, and
+- UDP outbounds are limited to the matrix in 5.4; Trojan, HTTP, and
   Shadowsocks 2022 UDP fail with explicit errors.
 - Process/UID rules parse, but no datapath supplies the metadata yet.
 - Missing geo data downgrades loading to a warning; `run` then refuses to start
@@ -631,7 +631,7 @@ UDP outbound support:
 | Shadowsocks | Legacy AEAD UDP implemented; AEAD-2022 UDP returns Unsupported           |
 | Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
 | VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
-| VMess       | Not implemented: returns Unsupported                                     |
+| VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
 | Trojan      | Not implemented: returns Unsupported                                     |
 | HTTP        | Not implemented: returns Unsupported                                     |
 
@@ -649,6 +649,10 @@ Limitations:
 - Hysteria2 uses `rsteria2`'s internal QUIC socket; the outbound mark is not
   applied there. Other UDP outbound sockets are marked.
 - Shadowsocks 2022 UDP is not implemented; legacy AEAD methods are supported.
+- VMess UDP uses command 0x02 and one AEAD chunk per datagram. It cannot
+  represent zero-length datagrams (an empty chunk terminates the session),
+  caps payloads at 65,519 bytes, and its 16-bit chunk counter allows at most
+  65,536 datagrams per direction per session.
 - VLESS UDP assumes the standard response header followed by length-framed
   datagrams; interop is covered by protocol tests but not yet by the mihomo
   reference harness.
