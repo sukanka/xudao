@@ -7,6 +7,7 @@
 //! userspace proxy does not depend on root-only kernel features.
 
 pub mod nft;
+pub mod process;
 pub mod tproxy;
 pub mod tun;
 

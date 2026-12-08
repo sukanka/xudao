@@ -18,6 +18,23 @@ pub struct Protocols {
     pub http: bool,
 }
 
+/// Process and UID attribution for the client socket.
+///
+/// Attribution is best-effort. `uid` is the socket's creator UID when the
+/// resolver produced this value; the process fields are present only when the
+/// owning process could be read from `/proc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessMetadata {
+    /// UID of the socket that owns the client tuple.
+    pub uid: u32,
+    /// Process ID that owns the socket, when known.
+    pub pid: Option<u32>,
+    /// `/proc/<pid>/comm`, trimmed to the kernel's 15-character limit.
+    pub name: Option<Arc<str>>,
+    /// Raw `/proc/<pid>/exe` target, including a ` (deleted)` suffix.
+    pub path: Option<Arc<str>>,
+}
+
 /// Metadata accompanying a connection accepted by an inbound.
 #[derive(Debug, Clone)]
 pub struct ConnectionMeta {
@@ -27,6 +44,13 @@ pub struct ConnectionMeta {
     pub inbound_port: u16,
     /// Peer address of the client.
     pub source: SocketAddr,
+    /// Remote endpoint of the client's socket, used only for attribution.
+    ///
+    /// This is not the proxy's dial target. It is unknown when the datapath
+    /// cannot observe a client socket tuple, such as SOCKS UDP association.
+    pub client_remote: Option<SocketAddr>,
+    /// Process and UID attribution for the client socket, when available.
+    pub process: Option<Arc<ProcessMetadata>>,
 }
 
 #[async_trait]
@@ -67,10 +91,13 @@ pub async fn serve(
                 let handler = Arc::clone(&handler);
                 let inbound = Arc::clone(&inbound);
                 tokio::spawn(async move {
+                    let local = stream.local_addr().ok();
                     let meta = ConnectionMeta {
                         inbound: Arc::clone(&inbound),
-                        inbound_port: stream.local_addr().map(|addr| addr.port()).unwrap_or(0),
+                        inbound_port: local.map(|addr| addr.port()).unwrap_or(0),
                         source: peer,
+                        client_remote: local,
+                        process: None,
                     };
                     if let Err(error) = handle_connection(stream, meta, protocols, handler).await {
                         tracing::debug!(%peer, %error, "connection closed with error");

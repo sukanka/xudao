@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use dialer::{Dialer, HostResolver};
 pub use error::{ProxyError, Result};
-pub use inbound::{ConnectionMeta, Protocols, TrafficHandler, serve};
+pub use inbound::{ConnectionMeta, ProcessMetadata, Protocols, TrafficHandler, serve};
 pub use outbound::{Hysteria2Outbound, Outbound};
 pub use target::{Target, TargetHost};
 pub use udp::{

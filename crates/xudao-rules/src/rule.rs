@@ -539,6 +539,20 @@ impl Rule {
         }
     }
 
+    /// Collect the UID/process metadata this rule can consume.
+    fn collect_metadata_requirements(&self, requirements: &mut MetadataRequirements) {
+        match self {
+            Self::Uid { .. } => requirements.uid = true,
+            Self::ProcessName { .. } | Self::ProcessPath { .. } => requirements.process = true,
+            Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
+                for rule in rules {
+                    rule.collect_metadata_requirements(requirements);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn matches(&self, flow: &Flow<'_>) -> bool {
         match self {
             Self::Domain { value, .. } => flow
@@ -593,6 +607,20 @@ impl Rule {
             },
             Self::Match { .. } => true,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetadataRequirements {
+    /// At least one rule matches on the client UID.
+    pub uid: bool,
+    /// At least one rule matches on the process name or executable path.
+    pub process: bool,
+}
+
+impl MetadataRequirements {
+    pub fn is_empty(self) -> bool {
+        !self.uid && !self.process
     }
 }
 
@@ -935,6 +963,18 @@ impl Engine {
 
     pub fn rules(&self) -> &[Rule] {
         &self.rules
+    }
+
+    /// Report the connection metadata consumed by the compiled rule set.
+    ///
+    /// Logical `AND`/`OR`/`NOT` rules are scanned recursively so `find-process`
+    /// can skip netlink and `/proc` work when no rule can use the result.
+    pub fn metadata_requirements(&self) -> MetadataRequirements {
+        let mut requirements = MetadataRequirements::default();
+        for rule in &self.rules {
+            rule.collect_metadata_requirements(&mut requirements);
+        }
+        requirements
     }
 }
 
@@ -1463,5 +1503,53 @@ mod tests {
             Rule::parse_mihomo("AND,((PROCESS-NAME,git),(GEOSITE,github@cn)),Git").expect("rule");
         assert_eq!(rule.kind(), "And");
         assert_eq!(rule.target(), "Git");
+    }
+
+    #[test]
+    fn reports_metadata_requirements_for_nested_rules() {
+        let engine = Engine::new(vec![
+            Rule::parse_mihomo("DOMAIN,example.com,DIRECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+        ]);
+        assert!(engine.metadata_requirements().is_empty());
+
+        let engine = Engine::new(vec![
+            Rule::parse_mihomo("UID,1000,REJECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+        ]);
+        assert_eq!(
+            engine.metadata_requirements(),
+            MetadataRequirements {
+                uid: true,
+                process: false,
+            }
+        );
+
+        let engine = Engine::new(vec![
+            Rule::parse_mihomo("AND,((UID,1000),(PROCESS-NAME,git)),REJECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+        ]);
+        assert_eq!(
+            engine.metadata_requirements(),
+            MetadataRequirements {
+                uid: true,
+                process: true,
+            }
+        );
+
+        let engine = Engine::new(vec![
+            Rule::parse_mihomo(
+                "OR,((NOT,((PROCESS-PATH,/usr/bin/curl))),(DOMAIN,example.com)),REJECT",
+            )
+            .expect("rule"),
+            Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+        ]);
+        assert_eq!(
+            engine.metadata_requirements(),
+            MetadataRequirements {
+                uid: false,
+                process: true,
+            }
+        );
     }
 }

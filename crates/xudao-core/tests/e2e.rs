@@ -416,6 +416,8 @@ async fn udp_unsupported_outbound_returns_a_clear_error() {
                 inbound: Arc::from("mixed"),
                 inbound_port: 7890,
                 source,
+                client_remote: None,
+                process: None,
             },
         };
 
@@ -611,6 +613,8 @@ async fn udp_roundtrip(engine: Arc<Engine>, target: SocketAddr, payload: &[u8]) 
             inbound: Arc::from("mixed"),
             inbound_port: 7890,
             source,
+            client_remote: None,
+            process: None,
         },
     };
 

@@ -415,6 +415,8 @@ fn spawn_flow(
                             inbound,
                             inbound_port: tcp_port,
                             source: key.client,
+                            client_remote: Some(key.target),
+                            process: None,
                         },
                     };
                     handler.handle_udp(flow, packets, handler_tx).await

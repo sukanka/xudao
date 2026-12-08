@@ -3,6 +3,6 @@
 mod rule;
 
 pub use rule::{
-    DomainMatcher, Engine, Flow, IpMatcher, Network, Rule, RuleParseError, RuleSetBehavior,
-    RuleSetMatcher,
+    DomainMatcher, Engine, Flow, IpMatcher, MetadataRequirements, Network, Rule, RuleParseError,
+    RuleSetBehavior, RuleSetMatcher,
 };

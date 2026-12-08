@@ -254,6 +254,8 @@ pub(crate) async fn accept_loop(
                         inbound,
                         inbound_port: proxy_port,
                         source: peer,
+                        client_remote: None,
+                        process: None,
                     };
                     if let Err(error) = handle_connection(stream, meta, proxy_port, handler).await {
                         tracing::debug!(%peer, %error, "tproxy connection closed with error");
@@ -270,7 +272,7 @@ pub(crate) async fn accept_loop(
 
 async fn handle_connection(
     stream: TcpStream,
-    meta: ConnectionMeta,
+    mut meta: ConnectionMeta,
     proxy_port: u16,
     handler: Arc<dyn TrafficHandler>,
 ) -> Result<(), DataPathError> {
@@ -280,6 +282,11 @@ async fn handle_connection(
     // clients back into the local stack.
     set_mark(stream.as_raw_fd(), crate::OUTBOUND_MARK)?;
     let original = original_dst(&stream, proxy_port)?;
+    // The original destination is the remote endpoint of the client's socket.
+    // For local REDIRECT this identifies the client socket; for forwarded
+    // TPROXY no socket exists in this namespace and the lookup misses by
+    // design.
+    meta.client_remote = Some(original);
     let target = Target::new(TargetHost::Ip(original.ip()), original.port())
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))?;
     handler

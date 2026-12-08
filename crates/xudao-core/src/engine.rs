@@ -13,9 +13,11 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use xudao_config::{
     Config, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
-    FakeIpFilterMode as ConfigFakeIpFilterMode, GeoSiteData, GroupKind, Inbound, InboundProtocols,
-    Mode, Outbound as ConfigOutbound, ProxyGroup, REJECT, TunConfig, WsOptions as ConfigWsOptions,
+    FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GeoSiteData, GroupKind, Inbound,
+    InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup, REJECT, TunConfig,
+    WsOptions as ConfigWsOptions,
 };
+use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
 use xudao_datapath::tun::{DnsCapture, HybridOptions};
 use xudao_dns::{
     BoxedIo, DnsDialer, DnsError, DnsMode, DnsService, DomainMap, ListenerOptions, Resolver,
@@ -27,7 +29,7 @@ use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError,
     Target, TargetHost, TrafficHandler, UdpCounters, UdpFlow, WsOptions as ProxyWsOptions, udp,
 };
-use xudao_rules::{DomainMatcher, Engine as RuleEngine, Flow, Network, Rule};
+use xudao_rules::{DomainMatcher, Engine as RuleEngine, Flow, MetadataRequirements, Network, Rule};
 
 use crate::health::{
     DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_TOLERANCE_MS,
@@ -37,6 +39,9 @@ use crate::health::{
 use crate::provider_refresh::{ProviderRefreshTask, ProviderSpec, ReloadNotifier};
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
+
+/// Upper bound for one blocking process/UID attribution call.
+const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -89,10 +94,38 @@ struct EngineState {
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
     resolver: Arc<Resolver>,
+    process_resolver: Arc<dyn ProcessResolver>,
+    process_resolution: ProcessResolution,
     sniffer: Option<SnifferSettings>,
     dialer: Dialer,
     dns_dialer: Arc<EngineDnsDialer>,
     shared: Arc<SharedState>,
+}
+
+/// Precomputed process attribution policy for one routing snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcessResolution {
+    enabled: bool,
+    need_process: bool,
+}
+
+impl ProcessResolution {
+    fn from_config(config: &Config, requirements: MetadataRequirements) -> Self {
+        match config.find_process_mode.unwrap_or_default() {
+            FindProcessMode::Off => Self {
+                enabled: false,
+                need_process: false,
+            },
+            FindProcessMode::Strict => Self {
+                enabled: !requirements.is_empty(),
+                need_process: requirements.process,
+            },
+            FindProcessMode::Always => Self {
+                enabled: true,
+                need_process: requirements.process,
+            },
+        }
+    }
 }
 
 /// State that survives a reload and is shared by every snapshot.
@@ -102,6 +135,8 @@ pub(crate) struct SharedState {
     /// One limit shared by all group health checks.
     health_probes: Arc<Semaphore>,
     domain_map: Arc<DomainMap>,
+    /// Process resolver shared across reloads so its caches survive.
+    process_resolver: Arc<dyn ProcessResolver>,
     /// Runtime selector choices, keyed by the canonical group name.
     group_selection: RwLock<HashMap<String, String>>,
     /// Round-robin counters for load-balance groups.
@@ -117,6 +152,7 @@ impl SharedState {
             health: Arc::new(HealthState::new()),
             health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
             domain_map: Arc::new(DomainMap::new()),
+            process_resolver: xudao_datapath::process::platform_process_resolver(),
             group_selection: RwLock::new(HashMap::new()),
             group_counters: RwLock::new(HashMap::new()),
             #[cfg(test)]
@@ -579,6 +615,8 @@ impl EngineState {
                     .to_string(),
             ));
         }
+        let process_resolution =
+            ProcessResolution::from_config(&config, rules.metadata_requirements());
         let groups = config.groups.clone();
         let outbound_mark = outbound_mark_for(&config);
 
@@ -630,6 +668,8 @@ impl EngineState {
             mode: RwLock::new(initial_mode),
             outbound_mark,
             resolver,
+            process_resolver: Arc::clone(&shared.process_resolver),
+            process_resolution,
             sniffer,
             dialer,
             dns_dialer,
@@ -639,6 +679,35 @@ impl EngineState {
         // keeps using the routes this resolver was built with.
         state.dns_dialer.set_engine(Arc::downgrade(&state));
         Ok(state)
+    }
+
+    /// Resolve the client socket's process/UID metadata once.
+    ///
+    /// The blocking resolver always runs on a blocking worker with a short
+    /// timeout. Failure, timeout, an unavailable resolver, or a missing client
+    /// tuple leaves `meta.process` unset and never fails the connection.
+    async fn enrich_process(&self, meta: &mut ConnectionMeta, protocol: ProcessProtocol) {
+        if !self.process_resolution.enabled || meta.process.is_some() {
+            return;
+        }
+        let Some(client_remote) = meta.client_remote else {
+            return;
+        };
+        let query = ProcessQuery {
+            protocol,
+            client_local: meta.source,
+            client_remote,
+            need_process: self.process_resolution.need_process,
+        };
+        let resolver = Arc::clone(&self.process_resolver);
+        let resolved = tokio::time::timeout(
+            PROCESS_RESOLVE_TIMEOUT,
+            tokio::task::spawn_blocking(move || resolver.resolve(query)),
+        )
+        .await;
+        if let Ok(Ok(Some(metadata))) = resolved {
+            meta.process = Some(Arc::new(metadata));
+        }
     }
 
     fn select<'a>(
@@ -685,6 +754,7 @@ impl EngineState {
                 })
             }
             Mode::Rule => {
+                let process = meta.process.as_deref();
                 let flow = Flow {
                     domain: domain.or_else(|| target.domain()),
                     dst_ip: target.ip(),
@@ -694,9 +764,9 @@ impl EngineState {
                     inbound: Some(meta.inbound.as_ref()),
                     inbound_port: meta.inbound_port,
                     network,
-                    process_name: None,
-                    process_path: None,
-                    uid: None,
+                    process_name: process.and_then(|process| process.name.as_deref()),
+                    process_path: process.and_then(|process| process.path.as_deref()),
+                    uid: process.map(|process| process.uid),
                 };
                 let (name, rule) = self.rules.route_with_rule(&flow).ok_or_else(|| {
                     ProxyError::Protocol(format!("no rule matched target {target}"))
@@ -1383,13 +1453,14 @@ impl TrafficHandler for EngineState {
         &self,
         target: Target,
         stream: TcpStream,
-        meta: ConnectionMeta,
+        mut meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
         let original_ip = target.ip();
         let (mut target, mapped_domain) = self.map_target(target)?;
         let domain = self
             .resolve_domain(&mut target, mapped_domain, &stream)
             .await?;
+        self.enrich_process(&mut meta, ProcessProtocol::Tcp).await;
         let route = self.select(&target, domain.as_deref(), &meta, Network::Tcp)?;
         let info = ConnectionInfo {
             source: meta.source,
@@ -1447,10 +1518,11 @@ impl TrafficHandler for EngineState {
         });
 
         // The datapath reports the client separately; use it for source rules.
-        let meta = ConnectionMeta {
+        let mut meta = ConnectionMeta {
             source: flow.client,
             ..flow.meta
         };
+        self.enrich_process(&mut meta, ProcessProtocol::Udp).await;
         let route = self.select(&target, domain.as_deref(), &meta, Network::Udp)?;
         let info = ConnectionInfo {
             source: flow.client,
@@ -1885,6 +1957,7 @@ mod tests {
     use tokio::time::timeout;
 
     use xudao_config::{Inbound, InboundProtocols, PortRange, SnifferConfig, SnifferProtocol};
+    use xudao_proxy::ProcessMetadata;
 
     use super::*;
 
@@ -2259,6 +2332,8 @@ mod tests {
             inbound: Arc::from("tproxy"),
             inbound_port: 7891,
             source: "10.1.2.3:1234".parse().expect("source"),
+            client_remote: None,
+            process: None,
         };
         assert_eq!(
             state
@@ -2272,10 +2347,56 @@ mod tests {
             inbound: Arc::from("mixed"),
             inbound_port: 7890,
             source: "192.0.2.1:1234".parse().expect("source"),
+            client_remote: None,
+            process: None,
         };
         assert_eq!(
             state
                 .select(&target, None, &inbound_match, Network::Tcp)
+                .expect("route")
+                .outbound_name,
+            "REJECT"
+        );
+    }
+
+    #[test]
+    fn rule_evaluation_uses_process_metadata() {
+        let config = Config {
+            rules: vec![
+                xudao_rules::Rule::parse_mihomo("PROCESS-NAME,git,REJECT").expect("rule"),
+                xudao_rules::Rule::parse_mihomo("UID,1000,REJECT").expect("rule"),
+                xudao_rules::Rule::parse_mihomo("MATCH,DIRECT").expect("rule"),
+            ],
+            ..Config::default()
+        };
+        let engine = Engine::new(config).expect("engine");
+        let state = engine.current();
+        let target = Target::parse_authority("example.com:443").expect("target");
+        let mut meta = ConnectionMeta {
+            inbound: Arc::from("mixed"),
+            inbound_port: 7890,
+            source: "192.0.2.1:1234".parse().expect("source"),
+            client_remote: None,
+            process: None,
+        };
+
+        assert_eq!(
+            state
+                .select(&target, None, &meta, Network::Tcp)
+                .expect("route")
+                .outbound_name,
+            "DIRECT"
+        );
+
+        meta.process = Some(Arc::new(ProcessMetadata {
+            uid: 1000,
+            pid: Some(42),
+            name: Some(Arc::from("git")),
+            path: Some(Arc::from("/usr/bin/git")),
+        }));
+        assert_eq!(
+            state
+                .select(&target, None, &meta, Network::Tcp)
                 .expect("route")
                 .outbound_name,
             "REJECT"
