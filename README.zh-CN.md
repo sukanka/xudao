@@ -5,7 +5,7 @@
 xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
 **状态：早期开发阶段。** 用户态代理链路和 Linux TCP-TPROXY/UDP-TUN 混合数据面
-（含 IPv6 TCP）已经可用；eBPF、协议覆盖和 Android 应用仍在开发中。
+（含 IPv6 TCP）已经可用；eBPF 与 Android 应用尚未实现，协议覆盖仍在扩展。
 
 ## 已实现
 
@@ -41,12 +41,21 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、
   `SRC-IP-CIDR`、`SRC-IP-CIDR6`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、
   `NETWORK`、`PROCESS-NAME`、`PROCESS-PATH`、`UID`、`MATCH`，以及逻辑
-  `AND`/`OR`/`NOT` 组合。进程/UID 规则可解析并在有元数据时匹配，当前数据面尚未
-  提供该元数据。
-- 文件型与 HTTP rule providers，带本地缓存，并就地展开 `RULE-SET`。
+  `AND`/`OR`/`NOT` 组合。`UID`、`PROCESS-NAME` 和 `PROCESS-PATH` 在 Linux 本地流
+  获得元数据时可以匹配；转发/容器流没有本地套接字，条件为假，连接继续。
+- Linux 本地 TCP 连接与 TUN UDP 流的进程/UID 归属：通过精确的
+  `NETLINK_SOCK_DIAG` 查询获取套接字 UID；仅当已加载规则需要时，才进行有界
+  `/proc` 扫描以获取 `PROCESS-NAME`/`PROCESS-PATH`。归属是尽力而为，绝不会因
+  归属失败而断开连接；SOCKS UDP 没有可归属的元组。
+- 文件型与 HTTP rule provider，带本地缓存、就地编译的 `RULE-SET` 匹配器，
+  HTTP provider 支持定时刷新。
 - 代理提供者（`http`/`file`），支持组的 `use`、`filter`、`exclude-filter`、
-  `empty-fallback` 和 `default-selected` 展开。HTTP provider 缓存会按配置的
-  interval 定时刷新（最小 60 秒），内容变化时触发校验后的重启式重载。
+  `empty-fallback` 和 `default-selected` 展开。HTTP provider 缓存按配置的
+  interval 定时刷新（最小 60 秒）；同一轮刷新的变化会触发一次校验后的进程内重载。
+- 收到 SIGHUP 或 provider 刷新时进行进程内重载：新配置先校验，再以不可变
+  快照原子发布。新流使用新快照；已建立的 TCP 连接和 UDP 流继续使用启动时的
+  快照。监听器、TUN、DNS 监听、出站 mark、API 和日志过滤器变更仍需重启进程；
+  见[重载](#重载)。
 - `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
   过滤，以及逻辑规则内递归展开。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
@@ -56,18 +65,21 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 ## 尚未实现
 
 - eBPF 数据面、本地 SOCKS5 UDP 入站，以及非 Linux 平台的透明捕获。Linux 已通过
-  混合 TUN 数据面捕获 UDP；eBPF 仍是后续的性能路径。
+  混合 TUN 数据面捕获 UDP；首个“转发入口 DIRECT”切片在
+  [ADR 0010](docs/adr/0010-ebpf-fast-path.md) 中仍为提案，`xudao-ebpf` 及其
+  loader 尚不存在。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现）、DoQ（`quic://`）
   上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。Hysteria2 服务端主机名仍使用
   系统解析器。
-- rule provider 和文件型 proxy provider 的定时刷新；两者只在配置加载或重载时
-  读取。HTTP proxy provider 会按 interval 定时刷新。提供者健康检查不会独立运行，
-  但未设置 `url` 的组会采用首个启用健康检查的 provider 设置。
-- 数据面的进程/UID 元数据（规则本身已可解析）、VLESS Reality/xtls `flow`、
-  旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
+- 文件型 provider 的自动刷新（它们只在加载或重载时读取）、按 provider 热切换，
+  以及 provider `proxy` 的抓取路由。provider 健康检查仍只通过采用其设置的组运行。
+- Android `VpnService` 的 UID 归属，以及原生 TOML 的 `PROCESS-NAME`、
+  `PROCESS-PATH`、`UID` 和 `find-process-mode` 支持（目前请使用 mihomo YAML
+  前端）。转发/容器流量和 SOCKS UDP 没有可归属的元组，因此无法进行进程/UID
+  匹配。
+- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
 - Android `VpnService` 集成。
-- 零停机热重载。
 - 完整的 Clash 面板兼容。
 
 ## 构建
@@ -228,6 +240,25 @@ SIGTERM 和启动失败后的清理。
 正常轮询。未设置 `url` 的组会采用 `use:` 列表中首个启用健康检查的 provider 设置，
 组级字段优先。
 
+HTTP proxy provider 和 HTTP rule provider 会按配置的正 `interval` 定时刷新缓存；
+小于 60 秒的值会被提升到 60 秒，缺失或为零的 interval 不调度。抓取限定为
+HTTP(S)，校验 header，使用 10 秒超时和 8 MiB 上限；内容未变化时不重写，变化时
+以 0600 权限原子替换。抓取失败保留上一份可用缓存。同一轮刷新的变化合并为一次
+校验后的进程内重载。文件型 provider 只在加载或重载时读取；mihomo 的 provider
+`proxy` 字段会被接受但不生效，并给出警告。
+
+原生 TOML rule provider 除 `type = "file"` 外，也支持 `type = "http"`，可设置
+`url`、`interval`（秒，或 `30s`、`5m`、`1h` 这类时长）和 `header`（字符串或
+字符串列表）。HTTP provider 的 `path` 是缓存路径。
+
+`find-process-mode` 通过 mihomo YAML 前端提供：`off` 关闭归属；`strict`（默认）
+只在已加载规则需要 UID 或进程元数据时解析；`always` 会为每个 TCP 连接和 TUN
+UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 TOML 尚不能表达
+`find-process-mode` 或 `UID`/`PROCESS-*` 规则。UID 对本机 TCP 和 TUN UDP 有效。
+进程名/路径是尽力而为，需要可读的 `/proc`（同 UID，或 root/`CAP_SYS_PTRACE`）。
+转发或容器流量以及 SOCKS UDP 没有可归属的元组，因此这些条件为假，连接继续。
+详见 [`docs/config.md`](docs/config.md#56-process-and-uid-attribution-linux)。
+
 ## 协议互通测试
 
 VMess/VLESS/Trojan 的 TCP、TLS 和 WebSocket 路径，以及 Trojan 与
@@ -310,11 +341,29 @@ secret。
 kill -HUP "$(pidof xudao)"
 ```
 
-守护进程会先校验新配置；无效时保持当前进程并记录错误。有效时会清理监听器和数据面
-状态，然后重新 exec 自身；现有连接会断开。这是重启式重载，不是零停机热重载。
-定时刷新 HTTP proxy provider 缓存并检测到内容变化时，也会走同一条校验后的重启
-路径；如果刷新后的缓存无法通过校验，重载失败，当前进程继续运行。rule provider
-和文件型 proxy provider 不参与定时刷新。
+守护进程加载并校验新文件，构建并校验完整的新路由快照，然后原子发布；不会
+重新 exec，也不会重启进程。新的 TCP 连接和 UDP 流使用新快照；已建立的流继续
+使用其启动时的快照。规则、出站、代理组、同一监听地址上的 DNS nameserver 和
+策略、嗅探设置、模式、geo 数据和 provider 定义都在进程内生效。运行时状态会
+保留：连接跟踪、健康历史、真实 IP 到域名的映射和 select 组选择。fake-IP 分配
+属于解析器本地状态，因此受 DNS 影响的重载后，仍在使用旧 fake-IP 的客户端可能
+需要重新解析。
+
+无效重载会保留上一份快照并记录错误。以下变更需要新的内核状态，会被拒绝并返回
+需要重启的错误，同时旧配置继续运行：
+
+- 非透明入站的集合、名称、监听地址或协议；
+- 透明入站的集合、名称、监听地址或 `block_quic`；
+- 任意 `tun` 变更；
+- 启用/禁用 DNS 监听器或修改其监听地址；
+- 派生出的出站套接字 mark 发生变化。
+
+API 监听地址或 secret 变更会在重载前被拒绝；日志级别过滤器只安装一次，因此
+`log-level` 变更会通过 API 反映配置值，但要重启进程才会生效。
+
+HTTP proxy provider 和 HTTP rule provider 的定时刷新走同一路径。同一轮刷新中的
+变化合并为一次重载；刷新后的缓存格式错误或校验失败时，该次重载被拒绝，上一份
+快照继续运行。文件型 provider 只在加载或重载时读取。
 
 ## 文档
 

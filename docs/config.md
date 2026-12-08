@@ -12,7 +12,9 @@ it as stable.
 - Both formats map into one canonical in-memory model. No component may branch on
   the source format.
 - Validation happens before any socket, route, or eBPF state is changed.
-- Reload is atomic: an invalid reload keeps the previous configuration.
+- Reload builds and validates a complete new snapshot, then publishes it
+  atomically. An invalid reload keeps the previous configuration; new flows use
+  the new snapshot and established flows keep the one they started with.
 
 "Compatible mihomo YAML subset" means the documented set of fields and semantics
 implemented by xudao. It is not a promise to silently emulate unimplemented
@@ -234,10 +236,10 @@ with `Arc` when a code appears more than once. Resolution order is: explicit
 directory. Regex GEOSITE entries are skipped with a warning, and
 `GEOSITE,code@attr` filters by entry attribute. If geo data is missing, loading
 warns and keeps the rules unexpanded; `check` still succeeds and `run` refuses
-to start. Native TOML supports file-based rule providers; the mihomo frontend
-also supports HTTP rule providers and proxy providers (see section 5). Rule
-providers are read during configuration load or reload and are not refreshed on
-a schedule; their `interval` and `proxy` fields are stored but unused.
+to start. Native TOML supports file and HTTP rule providers; the mihomo
+frontend also supports proxy providers (see section 5). HTTP rule providers
+refresh on their configured interval; file providers are read only during
+configuration load or reload.
 
 Rules:
 
@@ -345,8 +347,9 @@ compiled recursively into those rules. If geo data is unavailable, the rules
 are kept unexpanded with a warning and `check` still succeeds; starting the
 daemon refuses to run instead of silently misrouting those rules.
 `PROCESS-NAME`, `PROCESS-PATH`, and `UID`
-parse and match, but datapaths do not supply process or UID metadata yet, so
-these rules currently never match; loading warns about it.
+match when the Linux attribution path supplies metadata (see 5.6). A condition
+whose datum is unavailable evaluates false and the connection continues. Native
+TOML cannot express these rule types yet; use the mihomo YAML frontend.
 
 Rule providers are supported in both frontends. `RULE-SET` compiles in place at
 load time, so rule order is preserved and an entire provider becomes one rule.
@@ -356,20 +359,38 @@ payload, rather than its expanded entries:
 ```yaml
 rule-providers:
   ads:
-    type: file # file or http
+    type: http
     behavior: domain
     format: yaml # yaml (default) or text
-    path: ./rules/ads.yaml
-    # url: https://example.invalid/ads.txt   # type: http only
+    url: https://example.invalid/ads.txt
+    path: ./rules/ads.yaml # cache file for HTTP providers
+    interval: 3600 # seconds; 0 or absent disables refresh
+    header:
+      User-Agent: [xudao]
+    # proxy: DIRECT               # accepted, but fetch routing is not implemented
+  local:
+    type: file
+    behavior: domain
+    format: yaml
+    path: ./rules/local.yaml
 rules:
   - RULE-SET,ads,REJECT
 ```
 
 ```toml
 [rule-providers.ads]
+type = "http"
+behavior = "domain"
+format = "yaml"                    # yaml (default) or text
+url = "https://example.invalid/ads.txt"
+path = "./rules/ads.yaml"          # cache file for HTTP providers
+interval = "1h"                    # seconds or 30s / 5m / 1h
+header = { "User-Agent" = ["xudao"] }
+
+[rule-providers.local]
 type = "file"
 behavior = "domain"
-path = "./rules/ads.yaml"
+path = "./rules/local.yaml"
 
 [[rules]]
 type = "rule-set"
@@ -383,17 +404,21 @@ wildcards are rejected. An `ipcidr` provider is compiled into one IP matcher
 whose rule sets `no-resolve`. A `classical` provider expands its individual
 entries in place because classical entries are full rules without a target and
 may not contain `MATCH`; these providers are normally small. `path` is required
-and resolved against the data
-directory passed with `-d` (or the config file's parent when `-d` is omitted).
-For `type: http`, an existing `path` cache is read without touching the network;
-on a cache miss the URL is fetched with the configured headers, a 10-second
+and resolved against the data directory passed with `-d` (or the config file's
+parent when `-d` is omitted); for `type: http` it is the cache path. For
+`type: http`, an existing cache is read without touching the network; on a
+cache miss the URL is fetched with the configured headers, a 10-second
 connect/read timeout, redirects, and an 8 MiB limit, then written atomically
 with mode 0600. Fetch failures fall back to an existing cache with a warning;
-otherwise the error names the provider and a URL redacted to scheme and host.
-`interval` and `proxy` are stored but have no effect: rule providers are read
-during configuration load or reload and are not refreshed on a schedule. Limits
-are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. Native TOML
-supports file rule providers only.
+otherwise the error names the provider and a URL redacted to scheme and host. A
+positive `interval` schedules refresh; a missing or zero interval disables it,
+and values below 60 seconds are clamped to 60. The mihomo `proxy` field is
+stored but does not route fetches and warns. File providers are read only during
+configuration load or reload; an `interval` on a file provider warns and is
+ignored. Limits are 8 MiB per file, 500,000 entries, and 4096 bytes per entry.
+Native TOML supports both file and HTTP rule providers. Changed HTTP content
+triggers the in-process reload described in 5.7 after validation; changes from
+one round are coalesced.
 
 Proxy providers inject their nodes into `outbounds` before group expansion:
 
@@ -403,6 +428,7 @@ proxy-providers:
     type: http
     url: https://example.invalid/subscription
     path: ./proxy_provider/sub.yaml
+    interval: 3600
     header:
       User-Agent: [clashmeta]
     filter: "^HK"
@@ -439,14 +465,14 @@ cache at `interval` seconds. A missing or zero interval disables automatic
 refresh; positive values below 60 seconds are clamped to 60. A round fetches due
 providers through the same bounded loader as startup, skips rewriting unchanged
 content, and atomically replaces changed caches with mode 0600. A fetch failure
-keeps the last good cache. Changed content triggers the same validated
-restart-based reload as SIGHUP; if the refreshed cache no longer validates, the
-reload fails and the current process keeps running. File proxy providers and
-rule providers are read during configuration load or reload and are not
-refreshed on a schedule. The provider `proxy` field is stored but does not
-affect fetching. Provider health checks are not run independently; a group
-without a `url` adopts the first health-checked provider's settings as described
-above.
+keeps the last good cache. Changed content triggers one validated in-process
+reload per round (5.7); if the refreshed cache no longer validates, the reload is
+rejected and the running snapshot stays live. HTTP rule providers use the same
+scheduler; file proxy providers and file rule providers are read only during
+configuration load or reload. The mihomo `proxy` field is stored but does not
+affect fetching and warns. Provider health checks are not run independently; a
+group without a `url` adopts the first health-checked provider's settings as
+described above.
 
 ### 5.1 Runtime-pending settings
 
@@ -466,11 +492,13 @@ maps are not modeled, so `use-hosts` is a no-op (and does not warn).
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
 warning; native TOML keeps the fail-closed error. General settings such as
-`unified-delay`, `tcp-concurrent`, `find-process-mode`, keep-alive values,
-CORS, profile persistence, geodata/geox URLs, `interface-name`, and
-`routing-mark` are stored for future runtimes. Geo databases are discovered in
-the `-d` data directory as `GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat`
-unless an explicit config path or environment variable takes precedence.
+`unified-delay`, `tcp-concurrent`, keep-alive values, CORS, profile persistence,
+geodata/geox URLs, `interface-name`, and `routing-mark` are stored for future
+runtimes. `find-process-mode` drives Linux-local attribution (5.6); it is
+available through the mihomo frontend and is not expressible in native TOML.
+Geo databases are discovered in the `-d` data directory as
+`GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat` unless an explicit config
+path or environment variable takes precedence.
 
 Use `-d/--directory` to set the data directory and `-f/--config` for the config
 path:
@@ -485,16 +513,20 @@ Known deviations from mihomo in this package:
   authenticated transports, and plugin transports are not implemented; affected
   nodes are skipped with warnings.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
-  HTTP proxy providers refresh on schedule (60-second minimum); file proxy
-  providers and rule providers are read only during configuration load or
-  reload. Provider health checks only run through groups that adopt them. TCP
-  HTTP/TLS sniffing is implemented; QUIC sniffing is pending.
+  HTTP proxy and HTTP rule providers refresh on schedule (60-second minimum);
+  file providers are read only during configuration load or reload.
+  Rule-provider `proxy` fetch routing is not implemented; fetches are direct.
+  Provider health checks only run through groups that adopt them. TCP HTTP/TLS
+  sniffing is implemented; QUIC sniffing is pending.
 - DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
   Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error.
-- Process/UID rules parse, but no datapath supplies the metadata yet.
+- Process/UID rules match only where Linux-local attribution succeeds; forwarded
+  or container traffic and SOCKS UDP have no metadata. Native TOML cannot express
+  `UID`/`PROCESS-*` rules or `find-process-mode`, and Android UID lookup is not
+  implemented.
 - Missing geo data downgrades loading to a warning; `run` then refuses to start
   rather than silently ignoring GEOIP/GEOSITE rules.
 
@@ -753,6 +785,95 @@ v4-only DNS listener, and cleanup after SIGTERM and setup failure.
 
 Translation status: the `zh-CN` update for this section is pending.
 
+### 5.6 Process and UID attribution (Linux)
+
+`UID`, `PROCESS-NAME`, and `PROCESS-PATH` are available through the mihomo YAML
+frontend. Native TOML cannot express these rule types or `find-process-mode`
+yet. Attribution happens once per TCP connection or UDP flow, never per packet:
+
+1. An exact `NETLINK_SOCK_DIAG` query maps the client's original tuple to the
+   client socket's UID and inode. For local TCP, the client tuple comes from the
+   mixed listener or the locally redirected transparent socket; for TUN UDP it
+   comes from the first datagram's original source/destination.
+2. When only `UID` rules exist, that UID is the result and `/proc` is never
+   scanned.
+3. When `PROCESS-NAME` or `PROCESS-PATH` rules exist, a bounded `/proc` scan
+   maps the inode to a process and reads `comm`/`exe`. The scan is limited to
+   4096 PIDs, 16,384 file-descriptor links, a 10 ms deadline, and two
+   concurrent scans; on denial, timeout, or exhaustion it returns UID-only
+   metadata.
+4. Results are cached with bounded TTL caches (5 seconds for tuples, 30
+   seconds for processes).
+
+`find-process-mode` controls the work:
+
+- `off`: attribution is disabled; `UID`/`PROCESS-*` conditions evaluate false.
+- `strict` (default): resolve only when a loaded rule needs UID or process
+  metadata, including inside logical rules.
+- `always`: resolve every TCP connection and TUN UDP flow; the `/proc` scan
+  still runs only when process rules exist.
+
+Availability and limits:
+
+| Traffic                         | UID     | PROCESS-NAME/PATH   |
+| ------------------------------- | ------- | ------------------- |
+| Local TCP, mixed inbound        | yes     | best-effort `/proc` |
+| Local TCP, transparent REDIRECT | yes     | best-effort `/proc` |
+| Forwarded TCP, TPROXY           | no      | no                  |
+| Local UDP, TUN                  | yes     | best-effort `/proc` |
+| Forwarded UDP, TUN              | no      | no                  |
+| SOCKS UDP                       | no      | no                  |
+| Container with a separate netns | no      | no                  |
+| Android `VpnService`            | pending | no                  |
+
+`UID` is the socket creator's UID from SOCK_DIAG and works across UIDs for local
+TCP and TUN UDP. Process name/path are best-effort and require `/proc`
+readability: the same UID by default, or root/`CAP_SYS_PTRACE`. Forwarded and
+container traffic has no local socket in the proxy namespace; SOCKS UDP has no
+attributable tuple. In those cases the conditions evaluate false and the
+connection continues; attribution never fails a connection and never guesses an
+identity. `PROCESS-NAME` is `comm`, truncated to 15 characters.
+`PROCESS-PATH` is the `/proc/<pid>/exe` target, including a ` (deleted)` suffix;
+scripts report their interpreter. Both are advisory and spoofable, not a
+security boundary. Android UID lookup through `getConnectionOwnerUid` is not
+implemented yet; eBPF attribution is proposed in
+[ADR 0010](adr/0010-ebpf-fast-path.md). See
+[ADR 0008](adr/0008-process-metadata.md) for the source evaluation.
+
+Translation status: the `zh-CN` update for this section is pending.
+
+### 5.7 In-process reload
+
+SIGHUP and provider-refresh notifications load and validate the file, build and
+validate a complete new `EngineState`, and publish it atomically
+([ADR 0007](adr/0007-zero-downtime-reload.md)). There is no `exec` and no
+process restart. New TCP connections and UDP flows use the new snapshot;
+established flows keep the snapshot they started with. Rules, outbounds, proxy
+groups, DNS nameservers and policies on the same listen address, sniffer
+settings, mode, geo data, and provider definitions apply in process. Connection
+tracking, health history, the real-IP-to-domain map, and selector choices survive
+a reload.
+
+An invalid reload keeps the previous snapshot and logs the error. The following
+changes need new kernel state and are rejected with a restart-required error
+while the old configuration stays live:
+
+- the set, names, listen addresses, or protocols of non-transparent inbounds;
+- the set, names, listen addresses, or `block_quic` of transparent inbounds;
+- any `tun` change;
+- enabling or disabling the DNS listener or changing its listen address;
+- a change to the derived outbound socket mark.
+
+API listen-address or secret changes are rejected before reload. The tracing
+log-level filter is installed once; a `log_level` change is reflected through
+the API but takes effect only after a process restart. Each snapshot owns its
+resolver and fake-IP allocator, so clients that still use a fake IP from before
+a DNS-affecting reload may need to re-resolve the name. Provider refresh uses
+the same path; changes from one round coalesce into one reload, and a malformed
+refreshed cache rejects that reload without disturbing the running snapshot.
+
+Translation status: the `zh-CN` update for this section is pending.
+
 ## 6. Canonical semantics
 
 - **Rule order:** first match wins unless the rule type documents otherwise.
@@ -767,8 +888,10 @@ Translation status: the `zh-CN` update for this section is pending.
 - **Transparent capture:** when the configured backend cannot preserve the
   original destination or cannot evaluate a rule type, the flow punts to
   userspace.
-- **Reload:** new connections use the new snapshot; existing connections keep
-  their original outbound selection unless explicitly migrated.
+- **Reload:** new flows use the atomically published snapshot; existing TCP
+  connections and UDP flows keep the snapshot they started with. Listener,
+  TUN, DNS-listen, outbound-mark, API, and log-filter changes require a process
+  restart (5.7).
 - **Runtime mode:** `PATCH /configs` changes `mode` for new connections through
   the control API. Existing connections keep their outbound selection, and the
   change is not written back to the configuration file.

@@ -6,8 +6,8 @@ xudao is a high-performance transparent proxy for Linux and Android, written in
 Rust.
 
 **Status: early development.** The userspace proxy pipeline and the Linux
-hybrid TCP-TPROXY/UDP-TUN datapath work; eBPF, protocol breadth, and the Android
-app are still under development.
+hybrid TCP-TPROXY/UDP-TUN datapath work; eBPF and the Android app are not
+implemented yet, and protocol breadth is still growing.
 
 ## What works
 
@@ -49,14 +49,26 @@ app are still under development.
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `IP-CIDR6`,
   `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`,
   `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, and logical
-  `AND`/`OR`/`NOT` groups. Process and UID rules parse and match when metadata
-  is supplied; current datapaths do not supply it yet.
-- File and HTTP rule providers with local caches and in-place compiled
-  `RULE-SET` matchers.
+  `AND`/`OR`/`NOT` groups. `UID`, `PROCESS-NAME`, and `PROCESS-PATH` match
+  Linux-local flows when attribution supplies metadata; forwarded/container
+  flows have no local socket, so those conditions are false and the connection
+  continues.
+- Linux process/UID attribution for local TCP connections and TUN UDP flows: an
+  exact `NETLINK_SOCK_DIAG` lookup supplies the socket UID, and a bounded
+  `/proc` scan supplies `PROCESS-NAME`/`PROCESS-PATH` only when a loaded rule
+  needs it. Attribution is best-effort and never fails a connection; SOCKS UDP
+  has no attributable tuple.
+- File and HTTP rule providers with local caches, in-place compiled `RULE-SET`
+  matchers, and scheduled refresh for HTTP providers.
 - Proxy providers (`http` and `file`) with group `use`, `filter`,
   `exclude-filter`, `empty-fallback`, and `default-selected` expansion. HTTP
-  provider caches refresh at their configured interval (60-second minimum) and
-  trigger a validated restart reload when content changes.
+  provider caches refresh at their configured interval (60-second minimum);
+  changes from one refresh round trigger one validated in-process reload.
+- In-process reload from SIGHUP or provider refresh: the new configuration is
+  validated and published as an immutable snapshot. New flows use it;
+  established TCP connections and UDP flows keep the snapshot they started
+  with. Listener, TUN, DNS-listen, outbound-mark, API, and log-filter changes
+  still require a process restart; see [Reload](#reload).
 - Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
   `@attribute` filtering, and recursive logical-rule support.
 - Structured logging, configuration validation, and end-to-end tests for the
@@ -67,22 +79,27 @@ app are still under development.
 ## Not implemented yet
 
 - The eBPF datapath, the local SOCKS5 UDP inbound, and transparent capture on
-  non-Linux platforms. Linux captures UDP through the hybrid TUN datapath; eBPF
-  remains the planned fast path.
+  non-Linux platforms. Linux captures UDP through the hybrid TUN datapath; the
+  first forwarded-ingress DIRECT slice is proposed in
+  [ADR 0010](docs/adr/0010-ebpf-fast-path.md), and neither `xudao-ebpf` nor its
+  loader exists yet.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
   DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts` maps. Hysteria2
   server hostnames still use the system resolver.
-- Scheduled refresh for rule providers and file proxy providers; they are read
-  only during configuration load or reload. HTTP proxy providers refresh on
-  their configured interval. Provider health checks are not run independently,
-  but groups without a `url` adopt the first health-checked provider's settings.
-- Process/UID metadata from datapaths (rules can parse and match it), VLESS
-  Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and
+- Automatic refresh for file providers; they are read only at load or reload.
+  Per-provider hot swaps and provider `proxy` fetch routing are also not
+  implemented. Provider health checks still run only through groups that adopt
+  them.
+- Android UID attribution for `VpnService`, and native TOML
+  `PROCESS-NAME`/`PROCESS-PATH`/`UID` and `find-process-mode` support (use the
+  mihomo YAML frontend today). Process/UID matching is unavailable for
+  forwarded/container traffic and SOCKS UDP because they have no attributable
+  tuple.
+- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and
   multiplexed transports.
 - Android `VpnService` integration.
-- Zero-downtime reload.
 - Full Clash dashboard parity.
 
 ## Build
@@ -272,6 +289,32 @@ resolution or an API query first uses it, then runs an immediate check and polls
 normally. A group without a `url` adopts the first health-checked provider in
 its `use:` list; group-level fields win.
 
+HTTP proxy providers and HTTP rule providers refresh their caches on their
+configured positive `interval`; values below 60 seconds are clamped to 60, and a
+missing or zero interval disables scheduling. Fetches are bounded to HTTP(S)
+with validated headers, 10-second timeouts, and an 8 MiB limit; unchanged
+content is not rewritten, and changed content is atomically replaced with mode
+`0600`. A failed fetch keeps the last good cache. Changes from one refresh round
+coalesce into one validated in-process reload. File providers are read only at
+load or reload, and the mihomo provider `proxy` field is accepted but inert and
+warns.
+
+Native TOML rule providers support `type = "http"` with `url`, `interval`
+(seconds or a duration such as `30s`, `5m`, or `1h`), and `header` (a string or a
+list of strings), in addition to `type = "file"`. `path` is the cache path for
+HTTP providers.
+
+`find-process-mode` is available through the mihomo YAML frontend: `off`
+disables attribution; `strict` (the default) resolves only when a loaded rule
+needs UID or process metadata; `always` resolves every TCP connection and TUN
+UDP flow, while the `/proc` scan still runs only when process rules exist.
+Native TOML cannot express `find-process-mode` or `UID`/`PROCESS-*` rules yet.
+UID works for local TCP and TUN UDP. Process name/path are best-effort and
+require `/proc` readability (same UID, or root/`CAP_SYS_PTRACE`). Forwarded or
+container traffic and SOCKS UDP have no attributable tuple, so those conditions
+evaluate false and the connection continues. See
+[`docs/config.md`](docs/config.md#56-process-and-uid-attribution-linux).
+
 ## Protocol interop tests
 
 The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths, plus Trojan and
@@ -367,13 +410,34 @@ Send SIGHUP to validate and reload the configuration:
 kill -HUP "$(pidof xudao)"
 ```
 
-The daemon validates the new file first. If it is invalid, the current process
-keeps running and logs the error. A valid reload cleans up listeners and datapath
-state, then re-execs the binary; existing connections are dropped. This is a
-restart-based reload, not zero-downtime. Scheduled HTTP proxy-provider refreshes
-that change cached content use this same validated restart path; a refreshed
-cache that no longer validates aborts the reload and the current process keeps
-running. Rule providers and file proxy providers are not refreshed.
+The daemon loads and validates the new file, builds and validates a complete new
+routing snapshot, and publishes it atomically without re-executing or restarting
+the process. New TCP connections and UDP flows use the new snapshot; established
+flows keep the snapshot they started with. Rules, outbounds, proxy groups, DNS
+nameservers and policies on the same listen address, sniffer settings, mode, geo
+data, and provider definitions apply in process. Runtime state survives:
+connection tracking, health history, the real-IP-to-domain map, and selector
+choices. Fake-IP allocations are resolver-local, so clients that still use a
+pre-reload fake IP may need to re-resolve after a DNS-affecting reload.
+
+Invalid reloads keep the previous snapshot and log the error. Changes that need
+new kernel state are rejected with a restart-required error while the old
+configuration stays live:
+
+- the set, names, listen addresses, or protocols of non-transparent inbounds;
+- the set, names, listen addresses, or `block_quic` of transparent inbounds;
+- any `tun` change;
+- enabling/disabling the DNS listener or changing its listen address;
+- a change to the derived outbound socket mark.
+
+API listen-address or secret changes are rejected before reload; the tracing
+log-level filter is installed once, so a `log-level` change is reported through
+the API but takes effect only after a process restart.
+
+Scheduled HTTP proxy-provider and HTTP rule-provider refresh uses the same path.
+Changes from one refresh round coalesce into one reload, and a malformed or
+invalid refreshed cache rejects that reload while the previous snapshot stays
+live. File providers are read only during load or reload.
 
 ## Documentation
 

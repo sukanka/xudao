@@ -3,6 +3,12 @@
 - Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers
+- Status note: partially superseded by
+  [0007](0007-zero-downtime-reload.md) and
+  [0009](0009-scheduled-rule-provider-refresh.md). Changed caches now trigger an
+  in-process snapshot reload, and HTTP rule providers are scheduled too. The
+  refresh mechanics below still apply; the historical decision text is left
+  unchanged.
 
 ## Context
 

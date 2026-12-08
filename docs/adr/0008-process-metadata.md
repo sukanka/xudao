@@ -3,19 +3,25 @@
 - Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers
-- Related: [0002](0002-hybrid-linux-datapath.md), [0005](0005-ipv6-tcp-transparent.md)
-- Implementation: not implemented; see the staged checklist below.
+- Related: [0002](0002-hybrid-linux-datapath.md),
+  [0005](0005-ipv6-tcp-transparent.md),
+  [0010](0010-ebpf-fast-path.md)
+- Implementation: partially implemented. Linux local TCP and TUN UDP
+  attribution is in place; Android UID lookup, eBPF metadata, runtime
+  warnings/metrics, and IPv6 e2e coverage remain pending. See the checklist
+  below.
 
 ## Context
 
 `xudao-rules` parses and matches `PROCESS-NAME`, `PROCESS-PATH`, and `UID`, and
 `Flow` already carries `process_name`, `process_path`, and `uid`
-([rule.rs](../../crates/xudao-rules/src/rule.rs)). The datapath never supplies
-them: `Engine::select` constructs `Flow` with `None` for all three
-([engine.rs](../../crates/xudao-core/src/engine.rs)), and `ConnectionMeta` only
-contains the inbound name/port and client address
+([rule.rs](../../crates/xudao-rules/src/rule.rs)). At the time of this decision,
+the datapath did not supply them: `Engine::select` constructed `Flow` with
+`None` for all three ([engine.rs](../../crates/xudao-core/src/engine.rs)), and
+`ConnectionMeta` only contained the inbound name/port and client address
 ([inbound.rs](../../crates/xudao-proxy/src/inbound.rs)). `docs/config.md`
-therefore documents that these rules never match and warns at load time.
+therefore documented that these rules never match and warned at load time; this
+ADR replaced that limitation.
 
 The metadata must be supplied without violating the project constraints:
 
@@ -533,15 +539,19 @@ None, path: None }` and stop. No `/proc` access is needed.
   boundary.
 - The datapath gains unsafe netlink code and a `/proc` scanner; both need
   `// SAFETY:` comments, bounded state, tests, and cleanup on all exits.
-- No configuration schema change is made here. Existing configs keep working;
-  `find-process-mode` semantics, warnings, and `PROCESS-*`/`UID` documentation
-  are follow-up work including the `zh-CN` translation.
+- No native TOML schema change is made here. Existing configs keep working.
+  `find-process-mode` is wired through the mihomo frontend; warnings, metrics,
+  and translations beyond `docs/config.md` remain follow-up work.
 - Cache staleness, inode/PID reuse, wildcard binds, `SO_REUSEPORT`, and
   permission errors can produce a false negative. They must not produce a
   guessed identity; ambiguous results are discarded.
-- **Implementation status:** not implemented. `Engine::select` still passes
-  `None`, `ConnectionMeta` has no metadata fields, no resolver exists, and the
-  Android UID bridge is absent. The checklist below is the follow-up plan.
+- **Implementation status:** partially implemented. Linux local TCP and TUN UDP
+  flows are attributed through `NETLINK_SOCK_DIAG`; a bounded `/proc` scan
+  supplies process name/path only when a loaded rule requires it. The TPROXY,
+  TUN, and mixed paths populate `client_remote`, and `xudao-core` resolves once
+  per connection/flow and wires `find-process-mode`. Android
+  `getConnectionOwnerUid`, eBPF metadata, runtime warnings/metrics, and IPv6 e2e
+  coverage remain pending.
 
 ### Validation plan
 
@@ -564,26 +574,30 @@ None, path: None }` and stop. No `/proc` access is needed.
 
 ## Implementation checklist
 
-- [ ] `xudao-proxy`: add `ProcessMetadata`, `client_remote`, and `process` to
+- [x] `xudao-proxy`: add `ProcessMetadata`, `client_remote`, and `process` to
       `ConnectionMeta`; set `client_remote` in `inbound::serve`; update all
       constructors and tests.
-- [ ] `xudao-rules`: expose `Engine::metadata_requirements()` covering logical
+- [x] `xudao-rules`: expose `Engine::metadata_requirements()` covering logical
       rules; test it.
-- [ ] `xudao-datapath`: add a `process` module with the `ProcessResolver` trait
+- [x] `xudao-datapath`: add a `process` module with the `ProcessResolver` trait
       and a SOCK_DIAG implementation for TCP/UDP IPv4/IPv6, including exact
-      lookup, dump fallback, state masks, and the TCP/UDP orientation difference.
-- [ ] `xudao-datapath`: add the bounded `/proc` inode scanner, cache, limits,
-      blocking worker, metrics, and error handling; no `unwrap()`/`expect()` on
-      runtime paths.
-- [ ] `xudao-datapath`: set `client_remote` in the TPROXY/REDIRECT accept path
+      lookup, state masks, and the TCP/UDP orientation difference. The dump
+      fallback is still pending.
+- [x] `xudao-datapath`: add the bounded `/proc` inode scanner, cache, limits,
+      blocking worker, and error handling; no `unwrap()`/`expect()` on runtime
+      paths.
+- [x] `xudao-datapath`: set `client_remote` in the TPROXY/REDIRECT accept path
       from `original_dst`, and in the TUN UDP `spawn_flow` path from the target.
-- [ ] `xudao-core`: own/inject the resolver, resolve before `Engine::select`
+- [x] `xudao-core`: own/inject the resolver, resolve before `Engine::select`
       for TCP and UDP, pass the fields into `Flow`, skip work when no rule needs
       metadata, and wire `find-process-mode`.
+- [x] Integration tests for SOCKS TCP UID attribution, `find-process-mode`, and
+      the Linux netns local-REDIRECT/forwarded-no-metadata cases.
 - [ ] Warnings and metrics for rules that cannot be satisfied by the selected
-      datapath/platform; update the current config-load warning and `docs/config.md`
-      plus the `zh-CN` translation when the behavior lands.
-- [ ] Netns e2e tests and benchmarks listed in the validation plan.
+      datapath/platform; the config-load warning still needs narrowing. The new
+      process/UID documentation has a `zh-CN` pending marker.
+- [ ] Remaining netns e2e coverage (including IPv6) and benchmarks listed in the
+      validation plan.
 - [ ] `xudao-android`: Kotlin `getConnectionOwnerUid` provider (API 29+),
       JNI bridge, bounded cache, runtime guard, and instrumentation tests; no
       `/proc` dependency.

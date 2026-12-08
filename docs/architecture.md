@@ -223,13 +223,38 @@ silently.
   model. "Compatible subset" means the documented set of supported fields; active
   unsupported features fail with a clear error.
 - Unknown keys warn; security-sensitive keys fail closed.
-- Validate before applying. Reload validates the new file; an invalid reload
-  keeps the old config. Applying a valid reload is restart-based today and drops
-  existing connections.
-- HTTP proxy-provider caches refresh at their configured interval (60-second
-  minimum). A changed cache triggers the same validate-then-restart path as
-  SIGHUP; rule providers and file proxy providers are not refreshed on a
-  schedule.
+- Validate before applying. Build and validate the complete new engine snapshot,
+  then publish it atomically. An invalid reload keeps the old snapshot. SIGHUP
+  and provider-refresh notifications use the same path. Rules, outbounds,
+  groups, DNS nameservers and policies on the same listen address, sniffer
+  settings, mode, geo data, and provider definitions apply in process. New flows
+  use the new snapshot while established TCP connections and UDP flows keep the
+  snapshot they started with. See
+  [ADR 0007](adr/0007-zero-downtime-reload.md).
+- Changes that need new kernel state are rejected with an explicit
+  restart-required error and the old snapshot stays live: the set, names,
+  addresses, or protocols of non-transparent inbounds; the set, names, listen
+  addresses, or `block_quic` of transparent inbounds; any `tun` change; enabling
+  or disabling the DNS listener or changing its listen address; and changes to
+  the derived outbound socket mark. API listen-address/secret changes are
+  rejected before reload, and the tracing log-level filter is installed once and
+  changes only after a restart.
+- HTTP proxy-provider and HTTP rule-provider caches refresh on their configured
+  positive interval; values below 60 seconds are clamped to 60, and missing or
+  zero intervals are not scheduled. Fetches share the bounded loader: HTTP(S)
+  only, validated headers, 10-second timeouts, an 8 MiB limit, unchanged-content
+  detection, and atomic `0600` replacement. A failure keeps the last good cache
+  and does not reload. Changes from one round coalesce into one reload. File
+  providers are read only at load or reload, and provider `proxy` fetch routing
+  is not implemented. See [ADR 0006](adr/0006-scheduled-provider-refresh.md) and
+  [ADR 0009](adr/0009-scheduled-rule-provider-refresh.md).
+- Process/UID metadata is attributed for Linux-local TCP connections and TUN UDP
+  flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
+  process rules need it. Forwarded and container flows have no local socket in
+  the proxy namespace and cannot match process/UID conditions; the connection
+  continues. Android `VpnService` UID lookup is pending, and eBPF remains the
+  proposed fast path in [ADR 0010](adr/0010-ebpf-fast-path.md). See
+  [ADR 0008](adr/0008-process-metadata.md).
 - Bound file size, nesting depth, and alias expansion.
 - See `docs/config.md`.
 
@@ -288,7 +313,10 @@ platform code contained.
 
 ## 11. Roadmap
 
-Plans are directional and may change.
+Plans are directional and may change. Current implementation status is
+summarized in `README.md`: process/UID matching is Linux-local today
+([ADR 0008](adr/0008-process-metadata.md)), and the first eBPF slice is proposed,
+not implemented ([ADR 0010](adr/0010-ebpf-fast-path.md)).
 
 ### Phase 0 — Bootstrap
 

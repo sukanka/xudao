@@ -3,7 +3,9 @@
 - Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers
-- Related: [0006](0006-scheduled-provider-refresh.md)
+- Related: [0006](0006-scheduled-provider-refresh.md),
+  [0009](0009-scheduled-rule-provider-refresh.md),
+  [0010](0010-ebpf-fast-path.md)
 
 ## Context
 
