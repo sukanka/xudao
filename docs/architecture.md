@@ -223,8 +223,13 @@ silently.
   model. "Compatible subset" means the documented set of supported fields; active
   unsupported features fail with a clear error.
 - Unknown keys warn; security-sensitive keys fail closed.
-- Validate before applying. Reload builds a new snapshot atomically; an invalid
-  reload keeps the old config.
+- Validate before applying. Reload validates the new file; an invalid reload
+  keeps the old config. Applying a valid reload is restart-based today and drops
+  existing connections.
+- HTTP proxy-provider caches refresh at their configured interval (60-second
+  minimum). A changed cache triggers the same validate-then-restart path as
+  SIGHUP; rule providers and file proxy providers are not refreshed on a
+  schedule.
 - Bound file size, nesting depth, and alias expansion.
 - See `docs/config.md`.
 

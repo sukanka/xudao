@@ -34,13 +34,14 @@ Capture IPv6 TCP only when the datapath actually binds an IPv6 listener.
 
 ### Listener strategy
 
-- `bind_transparent_pair` detects an unspecified IPv4 listener
-  (`0.0.0.0:port`, the implicit hybrid listener) and binds two sockets on the
-  same port: the configured IPv4 listener and a separate `[::]:port` listener
-  with `IPV6_V6ONLY=1`. Family-specific sockets give TPROXY and REDIRECT an
-  unambiguous match and avoid wildcard-bind collisions.
-- An explicit IPv4 listener captures IPv4 only. An explicit IPv6 listener is
-  bound exactly as configured and captures IPv6.
+- `bind_transparent_pair` treats any unspecified IPv4 listener
+  (`0.0.0.0:port`) this way, including the implicit hybrid listener and an
+  explicitly configured wildcard. It binds the configured IPv4 socket plus a
+  separate `[::]:port` listener with `IPV6_V6ONLY=1`. Family-specific sockets
+  give TPROXY and REDIRECT an unambiguous match and avoid wildcard-bind
+  collisions.
+- A specific explicit IPv4 address captures IPv4 only. An explicit IPv6
+  listener is bound exactly as configured and captures IPv6.
 - The implicit listener's port fallback tries up to ten consecutive ports and
   only accepts a port when both sockets can bind. If the host genuinely lacks
   usable IPv6 (`EAFNOSUPPORT`/`EADDRNOTAVAIL`), the implicit listener logs a
@@ -121,9 +122,9 @@ failure leaves no nft, policy, or listener state behind.
   with the original destination preserved in both directions.
 - Forwarded IPv4 TCP replies now use `0x4` instead of a loopback policy mark, so
   they reach the remote client as well.
-- IPv6 capture is opt-in by listener family. An explicit IPv4 transparent
-  inbound intentionally leaves IPv6 traffic uncaptured rather than sending it to
-  a family-mismatched socket.
+- IPv6 capture is opt-in by listener family. A specific explicit IPv4
+  transparent inbound leaves IPv6 traffic uncaptured; an explicit `0.0.0.0`
+  wildcard is IPv4 plus the v6-only sibling.
 - Startup fails loudly when an IPv6 listener exists but the IPv6 policy route or
   rule cannot be installed, avoiding a silent forwarded-IPv6 regression.
 - Local IPv6 REDIRECT depends on IPv6 conntrack and `IP6T_SO_ORIGINAL_DST`.
@@ -134,9 +135,9 @@ failure leaves no nft, policy, or listener state behind.
 
 ## Limitations
 
-- The implicit pair is created only for an unspecified IPv4 listener. An
-  explicit IPv4 address captures IPv4 only; an explicit IPv6 address captures
-  IPv6.
+- The v6 sibling is created for an unspecified IPv4 listener (implicit or
+  explicit `0.0.0.0`). A specific explicit IPv4 address captures IPv4 only; an
+  explicit IPv6 address captures IPv6.
 - Forwarded IPv6 TCP requires IPv6 forwarding and the system policy route; the
   datapath installs the route and rule but does not change forwarding sysctls.
 - Link-local, unique-local, multicast, loopback, and configured exclude ranges

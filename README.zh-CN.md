@@ -5,7 +5,7 @@
 xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
 **状态：早期开发阶段。** 用户态代理链路和 Linux TCP-TPROXY/UDP-TUN 混合数据面
-已经可用；eBPF、协议覆盖和 Android 应用仍在开发中。
+（含 IPv6 TCP）已经可用；eBPF、协议覆盖和 Android 应用仍在开发中。
 
 ## 已实现
 
@@ -13,8 +13,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   `-d/--directory` 数据目录解析。
 - 混合入站：SOCKS5 `CONNECT`、HTTP `CONNECT`，以及绝对形式 `http://`
   请求的普通 HTTP 正向代理。
-- Linux 透明 TCP/UDP 混合数据面（需要 root、nftables、iproute2 和
-  `/dev/net/tun`）：TCP 使用 TPROXY/redirect，UDP 使用 TUN；应答保留原始目标地址。
+- Linux 透明 TCP/UDP 混合数据面（需要 root、nftables 和 iproute2；混合 UDP
+  还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
+  output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
   见 [Linux 透明模式](#linux-透明模式)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 上游、
   直连与 proxy-server 解析列表，并把真实 IP 关联回域名，供透明规则使用。所有
@@ -44,7 +45,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   提供该元数据。
 - 文件型与 HTTP rule providers，带本地缓存，并就地展开 `RULE-SET`。
 - 代理提供者（`http`/`file`），支持组的 `use`、`filter`、`exclude-filter`、
-  `empty-fallback` 和 `default-selected` 展开。
+  `empty-fallback` 和 `default-selected` 展开。HTTP provider 缓存会按配置的
+  interval 定时刷新（最小 60 秒），内容变化时触发校验后的重启式重载。
 - `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
   过滤，以及逻辑规则内递归展开。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
@@ -55,13 +57,13 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 - eBPF 数据面、本地 SOCKS5 UDP 入站，以及非 Linux 平台的透明捕获。Linux 已通过
   混合 TUN 数据面捕获 UDP；eBPF 仍是后续的性能路径。
-- Trojan、HTTP 的 UDP 出站，以及 Shadowsocks 2022 UDP；这些会返回明确的
-  不支持错误，不会静默回退到 DIRECT。
+- HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现）、DoQ（`quic://`）
   上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。Hysteria2 服务端主机名仍使用
   系统解析器。
-- 提供者刷新循环；当前只加载一次缓存数据。提供者健康检查不会独立运行，但未设置
-  `url` 的组会采用首个启用健康检查的 provider 设置。
+- rule provider 和文件型 proxy provider 的定时刷新；两者只在配置加载或重载时
+  读取。HTTP proxy provider 会按 interval 定时刷新。提供者健康检查不会独立运行，
+  但未设置 `url` 的组会采用首个启用健康检查的 provider 设置。
 - 数据面的进程/UID 元数据（规则本身已可解析）、VLESS Reality/xtls `flow`、
   旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
 - Android `VpnService` 集成。
@@ -103,13 +105,15 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 
 ## Linux 透明模式
 
-透明捕获需要 root、`nft`、`iproute2` 和 `/dev/net/tun`。TCP 对本机流量使用
-output REDIRECT，对转发流量使用 nftables TPROXY；UDP 使用 TUN：nftables 用
-`0x2` mark 标记数据报，策略路由表 `2024` 将其送到 TUN，用户态中继再从 IP 头恢复
+透明捕获需要 root、`nft` 和 `iproute2`；混合 UDP 捕获还需要 `/dev/net/tun`。
+TCP 对本机流量使用 output REDIRECT，对转发流量使用 nftables TPROXY，覆盖
+IPv4 与 IPv6；UDP 使用 TUN：nftables 用 `0x2` mark 标记数据报，策略路由表
+`2024` 将其送到 TUN，用户态中继再从 IP 头恢复
 原始目标并构造应答。本机与转发 UDP 都会被捕获。mark 按用途分离：`0x1` 标记
-TPROXY 投递的报文和套接字（策略路由表 `2023`），`0x2` 标记送入 TUN 的 UDP
-（表 `2024`），`0x4` 标记守护进程自己的出站套接字。`0x4` 只跳过捕获、没有策略
-路由规则，因此出站流量走主路由表并到达真实网络。
+nftables TPROXY 投递的报文（策略路由表 `2023`），`0x2` 标记送入 TUN 的 UDP
+（表 `2024`），`0x4` 标记守护进程自己的出站套接字和被接受的透明 TCP 套接字。
+监听套接字不设置 mark，接受连接时再设置 `0x4`。`0x4` 只跳过捕获、没有策略
+路由规则，因此出站流量和应答走主路由表并到达真实网络。
 
 ```sh
 sudo target/debug/xudao run --config examples/tproxy.toml
@@ -119,20 +123,34 @@ sudo target/debug/xudao run --config /path/to/config.yaml
 
 `examples/tproxy.toml` 使用占位的 Shadowsocks 配置和显式透明入站。启用
 `tun.enable` 时，如果没有透明入站，会启动 `0.0.0.0:7893` 上的隐式透明 TCP
-监听（端口被占用时尝试后续端口）。守护进程会创建 `table inet xudao`、策略路由表
-`2023`（TPROXY 投递）和 `2024`（UDP TUN），并在收到 SIGINT/SIGTERM 时删除表、
-规则、路由和 TUN 设备。回环、私有、广播和 `tun.route-exclude-address` 目标会
-绕过捕获；守护进程自己的出站 socket 会设置 `0x4` mark，仅跳过捕获，不会被策略
+监听（端口被占用时尝试后续端口），并在同一端口绑定 v6-only `[::]:7893`，
+让 TPROXY 和 REDIRECT 选择正确协议族。显式配置的 `0.0.0.0` 监听同样会获得
+v6-only 兄弟套接字；具体 IPv4 地址的显式监听只捕获 IPv4，显式 IPv6 监听
+捕获 IPv6。守护进程会创建 `table inet xudao`、策略路由表 `2023`（TPROXY
+投递，包含两个协议族的本地默认路由）和 `2024`（UDP TUN），并在收到
+SIGINT/SIGTERM 时删除表、规则、路由、监听器和 TUN 设备。回环、私有、广播、
+IPv6 链路本地/唯一本地/组播，以及 `tun.route-exclude-address` 目标会绕过
+捕获；守护进程自己的出站 socket 会设置 `0x4` mark，仅跳过捕获，不会被策略
 路由到回环。
+
+绑定 IPv6 监听器时，IPv6 的 `fwmark 0x1/0x1` 策略规则和 `local ::/0`
+路由必须在启动时安装成功；失败会终止启动，而不是让转发的 IPv6 TCP 静默绕过
+代理。主机禁用 IPv6 时，隐式监听会给出警告并回退到仅 IPv4，不声称捕获
+IPv6。本机产生的 IPv6 连接通过 `SOL_IPV6` 上的 `IP6T_SO_ORIGINAL_DST`
+恢复原始目标；恢复失败会关闭连接，而不是猜测目标。
 
 转发 UDP 应答要求反向路径过滤接受 TUN 入包。数据面会在自己的 TUN 接口上关闭
 `rp_filter`；如果 `net.ipv4.conf.all.rp_filter` 为严格模式（`1`），发往局域网
 客户端的应答可能被丢弃，应使用松散模式（`2`）或关闭。UDP 分片和 IPv6 扩展头会
 被丢弃，超大应答依赖内核分片。
 
-启用 `[dns]` 后，本机 53 端口的 DNS 会被重定向到 xudao DNS 服务；`tun.dns-hijack`
-包含 UDP/53 条目时，转发的 UDP/53 也会被 TUN 捕获并转发到同一监听器，转发的 TCP
-DNS 则按普通 TCP 连接代理。真实应答会写入
+启用 `[dns]` 后，本机 IPv4 DNS 会被重定向到 xudao DNS 服务；只有 DNS
+监听器具有 IPv6 套接字时，本机 IPv6 TCP/UDP DNS 才会被重定向或由 TUN
+劫持；v4-only 监听器下 IPv6 DNS 绕过捕获，以保持解析可用。仅使用透明入站
+（未启用 TUN）时，数据面只知道 DNS 端口、不知道监听器协议族，因此保守地禁用
+IPv6 DNS 重定向。`tun.dns-hijack` 包含 UDP/53 条目时，转发的 UDP/53 会被
+TUN 捕获并转发到同一监听器；只有监听器支持 IPv6 时才劫持转发的 IPv6
+UDP/53。转发的 TCP DNS 按普通 TCP 连接代理。真实应答会写入
 TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则；fake-IP 模式会在路由
 和拨号前把分配的地址映射回域名。上游支持裸 IP、`udp://`、`tcp://`、DoT
 （`tls://`）和 DoH（`https://`）；最后一个 `#` 选择代理，因此带代理的 DoH 上游会
@@ -151,16 +169,24 @@ TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规
 `Network::Udp` 评估规则，并打开所选出站的 UDP 会话。60 秒无数据或回复的流会被
 回收。Linux 混合数据面已通过 TUN 接入该路径；本地 SOCKS5 UDP 入站尚未接入。
 
-| 出站        | UDP 支持                                               |
-| ----------- | ------------------------------------------------------ |
-| `DIRECT`    | 支持：带 mark 的临时套接字，按解析顺序尝试目标         |
-| SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/密码认证           |
-| Shadowsocks | 支持旧版 AEAD；SS-2022 UDP 不支持                      |
-| Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                   |
-| VLESS       | 支持：在已配置的 TCP/TLS/WebSocket 传输上使用 UDP 命令 |
-| VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块          |
-| Trojan      | 未实现；返回明确错误                                   |
-| HTTP        | 未实现；返回明确错误                                   |
+| 出站        | UDP 支持                                                                       |
+| ----------- | ------------------------------------------------------------------------------ |
+| `DIRECT`    | 支持：带 mark 的临时套接字，按解析顺序尝试目标                                 |
+| SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/password认证                               |
+| Shadowsocks | 支持：旧版 AEAD 与 2022（AES-128/256-GCM、ChaCha20-Poly1305）；单个 base64 PSK |
+| Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
+| VLESS       | 支持：在已配置的 TCP/TLS/WebSocket 传输上使用 UDP 命令                         |
+| VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
+| Trojan      | 支持：在 TLS/TCP 或 TLS/WebSocket 上传送命令 0x03                              |
+| HTTP        | 不支持；返回明确错误                                                           |
+
+Trojan UDP 在现有 TLS/TCP 或 TLS/WebSocket 传输上建立关联，每个数据报发送一个
+SOCKS5 地址帧：地址、大端长度、CRLF 和载荷。单帧上限 8192 字节，不做拆分；
+超大数据报直接报错。
+
+Shadowsocks 2022 UDP 支持 `2022-blake3-aes-128-gcm`、
+`2022-blake3-aes-256-gcm` 和 `2022-blake3-chacha20-poly1305`。密码是单个
+base64 PSK；多用户 EIH 身份未实现。旧版 AEAD UDP 保持原有路径。
 
 VMess UDP 使用命令 0x02，每个数据报对应一个 AEAD 分块。零长度数据报无法表示
 （空分块会结束会话）；单个数据报上限为 65,519 字节；每个方向使用 16 位分块
@@ -170,7 +196,7 @@ SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 仍使用 `rsteria2` �
 处理，因此其 QUIC 套接字不会应用出站 mark；其他 UDP 出站套接字会应用 mark。
 
 透明 UDP 限制：会解析 IPv4/IPv6 头，但丢弃 IP 分片和 IPv6 扩展头；超大应答依赖
-内核分片；QUIC 嗅探、Trojan UDP 和本地 SOCKS5 UDP 入站仍未实现。详见
+内核分片；QUIC 嗅探和本地 SOCKS5 UDP 入站仍未实现。详见
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md)。
 
 数据面提供仅限 root 的网络命名空间测试：
@@ -180,8 +206,9 @@ cargo build -p xudao
 sudo tests/netns/udp_hybrid.sh
 ```
 
-覆盖 DNS 劫持、fake-IP 下的 DIRECT 与 SOCKS5 UDP、混合入站 TCP、透明 TCP、
-转发 UDP 以及清理。
+覆盖 DNS 劫持、fake-IP 下的 DIRECT 与 SOCKS5 UDP、混合入站 TCP、本机与转发
+的 IPv4/IPv6 透明 TCP、IPv6 UDP、v4-only DNS 监听器下的 IPv6 DNS 绕过，以及
+SIGTERM 和启动失败后的清理。
 
 ## 配置
 
@@ -203,14 +230,15 @@ sudo tests/netns/udp_hybrid.sh
 
 ## 协议互通测试
 
-VMess/VLESS/Trojan 的 TCP、TLS 和 WebSocket 路径提供环境变量控制的线级互通测试，
+VMess/VLESS/Trojan 的 TCP、TLS 和 WebSocket 路径，以及 Trojan 与
+Shadowsocks UDP（旧版 AEAD 和 2022），提供环境变量控制的线级互通测试，
 对端为参考 mihomo 监听器：
 
 ```sh
 ./tests/interop/run-mihomo.sh
 ```
 
-脚本使用临时 `-d` 目录和回环端口 21001-21007 启动 `/usr/bin/mihomo`，然后以
+脚本使用临时 `-d` 目录和回环端口 21001-21011 启动 `/usr/bin/mihomo`，然后以
 `XUDAO_MIHOMO_REFERENCE=1` 运行 Rust 集成测试。该测试不进入普通 CI，脚本在
 任何退出路径都会清理参考进程和临时文件。可通过 `MIHOMO_BIN=/path/to/mihomo`
 指定其他二进制。
@@ -284,6 +312,9 @@ kill -HUP "$(pidof xudao)"
 
 守护进程会先校验新配置；无效时保持当前进程并记录错误。有效时会清理监听器和数据面
 状态，然后重新 exec 自身；现有连接会断开。这是重启式重载，不是零停机热重载。
+定时刷新 HTTP proxy provider 缓存并检测到内容变化时，也会走同一条校验后的重启
+路径；如果刷新后的缓存无法通过校验，重载失败，当前进程继续运行。rule provider
+和文件型 proxy provider 不参与定时刷新。
 
 ## 文档
 

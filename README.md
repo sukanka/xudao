@@ -54,7 +54,9 @@ app are still under development.
 - File and HTTP rule providers with local caches and in-place compiled
   `RULE-SET` matchers.
 - Proxy providers (`http` and `file`) with group `use`, `filter`,
-  `exclude-filter`, `empty-fallback`, and `default-selected` expansion.
+  `exclude-filter`, `empty-fallback`, and `default-selected` expansion. HTTP
+  provider caches refresh at their configured interval (60-second minimum) and
+  trigger a validated restart reload when content changes.
 - Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
   `@attribute` filtering, and recursive logical-rule support.
 - Structured logging, configuration validation, and end-to-end tests for the
@@ -67,14 +69,15 @@ app are still under development.
 - The eBPF datapath, the local SOCKS5 UDP inbound, and transparent capture on
   non-Linux platforms. Linux captures UDP through the hybrid TUN datapath; eBPF
   remains the planned fast path.
-- Trojan and HTTP outbound UDP; Shadowsocks 2022 UDP. These return explicit
-  unsupported errors instead of falling back to DIRECT.
+- HTTP outbound UDP. It returns an explicit unsupported error instead of
+  falling back to DIRECT.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
   DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts` maps. Hysteria2
   server hostnames still use the system resolver.
-- Provider refresh loops; cached data is loaded once. Provider health checks are
-  not run independently, but groups without a `url` adopt the first
-  health-checked provider's settings.
+- Scheduled refresh for rule providers and file proxy providers; they are read
+  only during configuration load or reload. HTTP proxy providers refresh on
+  their configured interval. Provider health checks are not run independently,
+  but groups without a `url` adopt the first health-checked provider's settings.
 - Process/UID metadata from datapaths (rules can parse and match it), VLESS
   Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and
   multiplexed transports.
@@ -119,17 +122,19 @@ untrusted network.
 
 ## Transparent mode (Linux)
 
-Transparent capture requires root, `nft`, `iproute2`, and `/dev/net/tun`. TCP
-uses nftables TPROXY for forwarded traffic and an output REDIRECT for locally
-generated connections, for both IPv4 and IPv6. UDP uses a TUN device: nftables
+Transparent capture requires root, `nft`, and `iproute2`; hybrid UDP capture
+also requires `/dev/net/tun`. TCP uses nftables TPROXY for forwarded traffic and
+an output REDIRECT for locally generated connections, for both IPv4 and IPv6.
+UDP uses a TUN device: nftables
 marks datagrams with `0x2`, policy table `2024` routes them to the TUN, and the
 userspace relay reconstructs replies from the original destination. Both local
 and forwarded UDP are captured. Marks are split by role: `0x1` marks
 TPROXY-delivered packets (policy table `2023`), `0x2` marks UDP captured into the
 TUN (table `2024`), and `0x4` marks the daemon's own outbound sockets and
-accepted transparent TCP sockets. The `0x4` mark only suppresses capture and has
-no policy rule, so outbound sockets and replies use the main table and the real
-network.
+accepted transparent TCP sockets. Listener sockets are unmarked; the accept path
+applies `0x4` to accepted transparent TCP sockets. The `0x4` mark only suppresses
+capture and has no policy rule, so outbound sockets and replies use the main
+table and the real network.
 
 ```sh
 sudo target/debug/xudao run --config examples/tproxy.toml
@@ -142,8 +147,9 @@ transparent inbound. With `tun.enable`, an implicit transparent TCP listener is
 started on `0.0.0.0:7893` (the next few ports are tried if it is taken) unless a
 transparent inbound is configured. The implicit listener also binds a v6-only
 `[::]:7893` socket on the same port, so forwarded TPROXY and local REDIRECT can
-select the correct family. An explicit IPv4 listener captures IPv4 only; an
-explicit IPv6 listener captures IPv6. The daemon creates `table inet xudao` and
+select the correct family. An explicit `0.0.0.0` listener gets the same v6-only
+sibling; a specific explicit IPv4 address captures IPv4 only, and an explicit
+IPv6 listener captures IPv6. The daemon creates `table inet xudao` and
 policy-routing tables `2023` (TPROXY delivery, with local default routes for both
 families) and `2024` (UDP TUN), and removes the table, rules, routes, listeners,
 and TUN device on SIGINT/SIGTERM. Loopback, private, broadcast, IPv6
@@ -198,16 +204,26 @@ selected outbound's UDP session. Flows expire after 60 seconds without a datagra
 or reply. On Linux, the hybrid datapath feeds this path from the TUN device; the
 local SOCKS5 UDP inbound is not wired yet.
 
-| Outbound    | UDP support                                                      |
-| ----------- | ---------------------------------------------------------------- |
-| `DIRECT`    | Yes: marked ephemeral socket, targets tried in resolver order    |
-| SOCKS5      | Yes: UDP ASSOCIATE, no-auth and username/password                |
-| Shadowsocks | Legacy AEAD methods; SS-2022 UDP is unsupported                  |
-| Hysteria2   | Yes: QUIC datagrams via `rsteria2`                               |
-| VLESS       | Yes: UDP command over the configured TCP/TLS/WebSocket transport |
-| VMess       | Yes: command 0x02, one AEAD chunk per datagram                   |
-| Trojan      | Unsupported; returns a clear error                               |
-| HTTP        | Unsupported; returns a clear error                               |
+| Outbound    | UDP support                                                                       |
+| ----------- | --------------------------------------------------------------------------------- |
+| `DIRECT`    | Yes: marked ephemeral socket, targets tried in resolver order                     |
+| SOCKS5      | Yes: UDP ASSOCIATE, no-auth and username/password                                 |
+| Shadowsocks | Yes: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305); single base64 PSK |
+| Hysteria2   | Yes: QUIC datagrams via `rsteria2`                                                |
+| VLESS       | Yes: UDP command over the configured TCP/TLS/WebSocket transport                  |
+| VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
+| Trojan      | Yes: command 0x03 over TLS/TCP or TLS/WS; SOCKS5-style frames, 8192-byte max      |
+| HTTP        | Unsupported; returns a clear error                                                |
+
+Trojan UDP opens an association over the existing TLS/TCP or TLS/WebSocket
+transport and sends one SOCKS5-addressed frame per datagram: address, big-endian
+length, CRLF, and payload. Frames are capped at 8192 bytes and are never split;
+larger datagrams fail instead of being fragmented.
+
+Shadowsocks 2022 UDP supports `2022-blake3-aes-128-gcm`,
+`2022-blake3-aes-256-gcm`, and `2022-blake3-chacha20-poly1305`. The password is a
+single base64 PSK; multi-user EIH identities are not implemented. Legacy AEAD UDP
+keeps its existing path.
 
 VMess UDP uses command 0x02 and one AEAD chunk per datagram. Zero-length
 datagrams cannot be represented (an empty chunk ends the session), payloads are
@@ -220,8 +236,8 @@ socket; all other UDP outbound sockets honor the mark.
 
 Transparent UDP limitations: IPv4 and IPv6 headers are parsed, but IP fragments
 and IPv6 extension headers are dropped, oversized replies rely on kernel
-fragmentation, and QUIC sniffing, Trojan UDP, and the local SOCKS5 UDP
-inbound remain unimplemented. See
+fragmentation, and QUIC sniffing and the local SOCKS5 UDP inbound remain
+unimplemented. See
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md).
 
 The datapath has a root-only network-namespace test:
@@ -234,9 +250,6 @@ sudo tests/netns/udp_hybrid.sh
 It covers DNS hijack, DIRECT and SOCKS5 UDP through fake-IP, mixed-inbound TCP,
 IPv4 and IPv6 local and forwarded transparent TCP, IPv6 UDP, IPv6 DNS bypass
 with a v4-only DNS listener, and cleanup after SIGTERM and setup failure.
-
-Translation status: the `README.zh-CN.md` update for IPv6 TCP transparent
-capture is pending.
 
 ## Configuration
 
@@ -261,15 +274,16 @@ its `use:` list; group-level fields win.
 
 ## Protocol interop tests
 
-The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths have an env-gated wire
-interop harness against reference mihomo listeners:
+The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths, plus Trojan and
+Shadowsocks UDP (legacy AEAD and 2022), have an env-gated wire interop harness
+against reference mihomo listeners:
 
 ```sh
 ./tests/interop/run-mihomo.sh
 ```
 
 The script starts `/usr/bin/mihomo` with a temporary `-d` directory and loopback
-ports 21001-21007, then runs the Rust integration test with
+ports 21001-21011, then runs the Rust integration test with
 `XUDAO_MIHOMO_REFERENCE=1`. It is intentionally excluded from normal CI and
 always removes its temporary reference process and files. Override the binary
 with `MIHOMO_BIN=/path/to/mihomo` if needed.
@@ -356,7 +370,10 @@ kill -HUP "$(pidof xudao)"
 The daemon validates the new file first. If it is invalid, the current process
 keeps running and logs the error. A valid reload cleans up listeners and datapath
 state, then re-execs the binary; existing connections are dropped. This is a
-restart-based reload, not zero-downtime.
+restart-based reload, not zero-downtime. Scheduled HTTP proxy-provider refreshes
+that change cached content use this same validated restart path; a refreshed
+cache that no longer validates aborts the reload and the current process keeps
+running. Rule providers and file proxy providers are not refreshed.
 
 ## Documentation
 

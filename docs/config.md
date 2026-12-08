@@ -157,14 +157,19 @@ nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
 ```
 
 `inbounds.tproxy` is Linux-only. It requires root (or the required
-capabilities), `nft`, and `iproute2`. The initial implementation captures TCP;
-when `dns.enable` is set, IPv4 DNS on port 53 is redirected to the xudao DNS
-service, which forwards to the configured upstreams and records a TTL-bounded
-IP-to-domain map. `nameservers` accepts bare IPs, `udp://`, `tcp://`, DoT
-(`tls://`), and DoH (`https://`) endpoints; truncated UDP answers are retried
-over TCP. Fake-IP mode maps allocated addresses back to their domains before
-routing and dialing, so rules and outbounds see the domain. General UDP capture
-is still pending.
+capabilities), `nft`, and `iproute2`; the hybrid datapath started by
+`tun.enable` also needs `/dev/net/tun`. The hybrid datapath captures TCP with
+nftables TPROXY for forwarded traffic and output REDIRECT for locally generated
+connections, for IPv4 and IPv6, and captures UDP through a TUN device. Without
+TUN, a transparent inbound captures TCP only. When `dns.enable` is set, IPv4 DNS
+on port 53 is redirected to the xudao DNS service, which forwards to the
+configured upstreams and records a TTL-bounded IP-to-domain map. In the hybrid
+datapath, IPv6 DNS is redirected or TUN-hijacked only when the DNS listener has
+an IPv6 socket; otherwise IPv6 DNS bypasses capture. Transparent-inbound-only
+mode never redirects IPv6 DNS. `nameservers` accepts bare IPs, `udp://`,
+`tcp://`, DoT (`tls://`), and DoH (`https://`) endpoints; truncated UDP answers
+are retried over TCP. Fake-IP mode maps allocated addresses back to their domains
+before routing and dialing, so rules and outbounds see the domain.
 
 `block_quic` defaults to true for transparent inbounds and drops UDP/443 so
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
@@ -230,8 +235,9 @@ directory. Regex GEOSITE entries are skipped with a warning, and
 `GEOSITE,code@attr` filters by entry attribute. If geo data is missing, loading
 warns and keeps the rules unexpanded; `check` still succeeds and `run` refuses
 to start. Native TOML supports file-based rule providers; the mihomo frontend
-also supports HTTP rule providers and proxy providers (see section 5). Provider
-refresh loops are not implemented.
+also supports HTTP rule providers and proxy providers (see section 5). Rule
+providers are read during configuration load or reload and are not refreshed on
+a schedule; their `interval` and `proxy` fields are stored but unused.
 
 Rules:
 
@@ -384,7 +390,8 @@ on a cache miss the URL is fetched with the configured headers, a 10-second
 connect/read timeout, redirects, and an 8 MiB limit, then written atomically
 with mode 0600. Fetch failures fall back to an existing cache with a warning;
 otherwise the error names the provider and a URL redacted to scheme and host.
-`interval` and `proxy` are stored but refresh loops are not implemented. Limits
+`interval` and `proxy` are stored but have no effect: rule providers are read
+during configuration load or reload and are not refreshed on a schedule. Limits
 are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. Native TOML
 supports file rule providers only.
 
@@ -427,11 +434,19 @@ result is empty, `empty-fallback` supplies the single member (mihomo behavior);
 an empty group without a fallback is an error. An unknown `use` provider is an
 error. `default-selected` must be a member; otherwise it is warned about and
 ignored, and the group starts at its first member. Duplicate resulting node
-names are an error that names the provider. Provider refresh intervals and the
-provider `proxy` field are stored but refresh loops are not implemented; cached
-data is loaded once, and the `proxy` field does not affect fetching. Provider
-health checks are not run independently; a group without a `url` adopts the
-first health-checked provider's settings as described above.
+names are an error that names the provider. HTTP proxy providers refresh their
+cache at `interval` seconds. A missing or zero interval disables automatic
+refresh; positive values below 60 seconds are clamped to 60. A round fetches due
+providers through the same bounded loader as startup, skips rewriting unchanged
+content, and atomically replaces changed caches with mode 0600. A fetch failure
+keeps the last good cache. Changed content triggers the same validated
+restart-based reload as SIGHUP; if the refreshed cache no longer validates, the
+reload fails and the current process keeps running. File proxy providers and
+rule providers are read during configuration load or reload and are not
+refreshed on a schedule. The provider `proxy` field is stored but does not
+affect fetching. Provider health checks are not run independently; a group
+without a `url` adopts the first health-checked provider's settings as described
+above.
 
 ### 5.1 Runtime-pending settings
 
@@ -469,15 +484,16 @@ Known deviations from mihomo in this package:
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
   authenticated transports, and plugin transports are not implemented; affected
   nodes are skipped with warnings.
-- TUN maps to the Linux hybrid datapath with documented approximations (5.5);
-  provider refresh loops are modeled but not running yet, and provider health
-  checks only run through groups that adopt them. TCP HTTP/TLS sniffing is
-  implemented; QUIC sniffing is pending.
+- TUN maps to the Linux hybrid datapath with documented approximations (5.5).
+  HTTP proxy providers refresh on schedule (60-second minimum); file proxy
+  providers and rule providers are read only during configuration load or
+  reload. Provider health checks only run through groups that adopt them. TCP
+  HTTP/TLS sniffing is implemented; QUIC sniffing is pending.
 - DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
   Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
-- UDP outbounds are limited to the matrix in 5.4; Trojan, HTTP, and
-  Shadowsocks 2022 UDP fail with explicit errors.
+- UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
+  explicit error.
 - Process/UID rules parse, but no datapath supplies the metadata yet.
 - Missing geo data downgrades loading to a warning; `run` then refuses to start
   rather than silently ignoring GEOIP/GEOSITE rules.
@@ -628,12 +644,17 @@ UDP outbound support:
 | ----------- | ------------------------------------------------------------------------ |
 | `DIRECT`    | Implemented: ephemeral marked socket, resolver-ordered targets           |
 | SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password |
-| Shadowsocks | Legacy AEAD UDP implemented; AEAD-2022 UDP returns Unsupported           |
+| Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)   |
 | Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
 | VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
 | VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
-| Trojan      | Not implemented: returns Unsupported                                     |
+| Trojan      | Implemented: command 0x03 over TLS/TCP or TLS/WS                         |
 | HTTP        | Not implemented: returns Unsupported                                     |
+
+Trojan UDP sends one SOCKS5-addressed frame per datagram (address, big-endian
+length, CRLF, payload). Frames are capped at 8192 bytes and never split; larger
+datagrams return an error. Shadowsocks 2022 UDP requires a single base64 PSK;
+multi-user EIH identities are not implemented.
 
 Limitations:
 
@@ -648,7 +669,6 @@ Limitations:
 - SOCKS5 UDP fragmentation (`FRAG != 0`) is rejected.
 - Hysteria2 uses `rsteria2`'s internal QUIC socket; the outbound mark is not
   applied there. Other UDP outbound sockets are marked.
-- Shadowsocks 2022 UDP is not implemented; legacy AEAD methods are supported.
 - VMess UDP uses command 0x02 and one AEAD chunk per datagram. It cannot
   represent zero-length datagrams (an empty chunk terminates the session),
   caps payloads at 65,519 bytes, and its 16-bit chunk counter allows at most
@@ -676,9 +696,10 @@ Mark allocation:
 | `0x4` | Accepted transparent TCP sockets and proxy-originated outbound sockets | None; the main table is used                                    |
 
 `0x1` must not be applied to outbound or accepted sockets: its policy rule would
-route their traffic to loopback. `0x4` only makes the nftables capture chains
-return, so replies and outbound sockets reach the network through the system
-route.
+route their traffic to loopback. The listening socket is unmarked; accepted
+transparent TCP sockets receive `0x4` in the accept path. `0x4` only makes the
+nftables capture chains return, so replies and outbound sockets reach the
+network through the system route.
 
 Mapping and deviations:
 
@@ -691,15 +712,18 @@ Mapping and deviations:
 - `auto-detect-interface` is ignored; outbound sockets use the system route and
   the `0x4` mark.
 - `strict-route` is not enforced.
-- `dns-hijack` entries with UDP/53 capture forwarded DNS into the TUN; local DNS
-  keeps the output redirect. Forwarded IPv6 UDP/53 is hijacked only when the DNS
-  listener has an IPv6 socket; otherwise it bypasses capture. `tcp://` entries
-  are approximated by proxying TCP DNS as a normal connection.
+- `dns-hijack` entries with UDP/53 capture forwarded DNS into the TUN; local IPv4
+  DNS keeps the output redirect. Local IPv6 TCP/UDP DNS is redirected only when
+  the DNS listener has an IPv6 socket; otherwise it bypasses capture. Forwarded
+  IPv6 UDP/53 is hijacked only when the DNS listener has an IPv6 socket;
+  otherwise it bypasses capture. `tcp://` entries are approximated by proxying
+  TCP DNS as a normal connection.
 - `route-exclude-address` CIDRs bypass TCP and UDP capture in both families.
 - If no transparent inbound exists, an implicit transparent TCP listener starts
   at `0.0.0.0:7893` (up to ten consecutive ports are tried). It also binds a
   v6-only `[::]:7893` socket with `IPV6_V6ONLY=1` on the same port. An explicit
-  IPv4 listener captures IPv4 only; an explicit IPv6 listener captures IPv6.
+  `0.0.0.0` listener gets the same v6-only sibling; a specific explicit IPv4
+  address captures IPv4 only, and an explicit IPv6 listener captures IPv6.
 - When an IPv6 listener is bound, the IPv6 `fwmark 0x1/0x1` policy rule and the
   `local ::/0` route must install successfully or startup fails. If the host has
   IPv6 disabled, the implicit listener warns and falls back to IPv4-only, and no

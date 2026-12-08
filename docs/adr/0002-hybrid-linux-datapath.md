@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers
+- Related: [0005](0005-ipv6-tcp-transparent.md)
 
 ## Context
 
@@ -30,7 +31,8 @@ replies so clients continue to see the server address and port.
 
 Use a hybrid datapath on Linux:
 
-- **TCP:** keep the existing nftables TPROXY/redirect backend unchanged.
+- **TCP:** keep the existing nftables TPROXY/redirect backend unchanged in
+  this decision (later extended to IPv6 by ADR 0005).
 - **UDP:** capture datagrams into a TUN device, relay payloads in userspace, and
   synthesize replies from the original destination in the IP header.
 - **Single entry point:** `tun.enable` starts the hybrid. If a transparent
@@ -40,19 +42,22 @@ Use a hybrid datapath on Linux:
 
 Kernel state:
 
-| Mark  | Owner                             | Policy routing                                                             | Capture behavior                                                                                        |
-| ----- | --------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `0x1` | TPROXY delivery                   | `fwmark 0x1/0x1 lookup 2023`; table 2023 contains `local 0.0.0.0/0 dev lo` | Set on TPROXY-delivered packets and accepted transparent TCP sockets; every capture chain returns on it |
-| `0x2` | UDP TUN capture                   | `fwmark 0x2/0x2 lookup 2024`; table 2024 defaults to the TUN device        | Set in the route output chain for local UDP and in prerouting for forwarded UDP; TUN ingress returns    |
-| `0x4` | Proxy-originated outbound sockets | None                                                                       | `meta mark 0x4 return` in prerouting, output NAT, UDP output, and QUIC filter chains                    |
+| Mark  | Owner                                         | Policy routing                                                             | Capture behavior                                                                                     |
+| ----- | --------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `0x1` | TPROXY delivery                               | `fwmark 0x1/0x1 lookup 2023`; table 2023 contains `local 0.0.0.0/0 dev lo` | Set by nftables on TPROXY-delivered packets; every capture chain returns on it                       |
+| `0x2` | UDP TUN capture                               | `fwmark 0x2/0x2 lookup 2024`; table 2024 defaults to the TUN device        | Set in the route output chain for local UDP and in prerouting for forwarded UDP; TUN ingress returns |
+| `0x4` | Outbound and accepted transparent TCP sockets | None                                                                       | `meta mark 0x4 return` in prerouting, output NAT, UDP output, and QUIC filter chains                 |
 
 The marks must not overlap. The policy rule for `0x1` sends every marked packet
-to the loopback table; when the engine also marked outbound sockets with `0x1`,
-proxy dials were routed to `lo` instead of the real interface. `0x4` therefore
-only suppresses nftables capture: it has no `ip rule`, so marked sockets follow
-the main table and reach the network through the normal route. The engine passes
-`0x4` as the outbound mark to its `Dialer` and DNS resolver, covering DIRECT and
-proxy-server dials, health probes, DNS upstreams, and the TUN DNS relay.
+to the loopback table. Accepted transparent TCP sockets are marked `0x4`, not
+`0x1`, because `0x1` would route their replies to loopback; the listening socket
+is left unmarked. Previously, when the engine also marked outbound sockets with
+`0x1`, proxy dials were routed to `lo` instead of the real interface. `0x4`
+therefore only suppresses nftables capture: it has no `ip rule`, so marked
+sockets follow the main table and reach the network through the normal route.
+The engine passes `0x4` as the outbound mark to its `Dialer` and DNS resolver,
+covering DIRECT and proxy-server dials, health probes, DNS upstreams, and the
+TUN DNS relay.
 
 The remaining kernel state is:
 
@@ -100,8 +105,8 @@ No policy rule or route is installed for `0x4`.
   use loose mode or disable it.
 - `tun.stack`, `auto-route`, `auto-redirect`, `auto-detect-interface`, and
   `strict-route` are approximated rather than implemented as separate stacks.
-- QUIC sniffing, VMess/Trojan UDP outbounds, and the local SOCKS5 UDP inbound
-  remain out of scope for this decision.
+- QUIC sniffing, HTTP UDP outbounds, and the local SOCKS5 UDP inbound remain
+  out of scope for this decision.
 
 ## Alternatives
 
