@@ -11,9 +11,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use xudao_config::{
-    Config, DnsConfig, DnsMode, DnsServerSpec, GroupKind, Inbound, InboundProtocols,
+    Config, DnsConfig, DnsMode, DnsServerSpec, GroupKind, HttpOutbound, Inbound, InboundProtocols,
     Outbound as ConfigOutbound, PortRange, ProxyGroup, SnifferConfig, SnifferProtocol,
-    Socks5Outbound, VmessOutbound,
+    Socks5Outbound,
 };
 use xudao_core::Engine;
 use xudao_proxy::{ConnectionMeta, ProxyError, Target, TrafficHandler, UdpFlow};
@@ -395,20 +395,15 @@ async fn udp_unsupported_outbound_returns_a_clear_error() {
         let mut config = test_config();
         config.groups.clear();
         config.outbounds.insert(
-            "vmess".to_string(),
-            ConfigOutbound::Vmess(VmessOutbound {
+            "http".to_string(),
+            ConfigOutbound::Http(HttpOutbound {
                 server: "127.0.0.1".to_string(),
                 port: 1,
-                uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".to_string(),
-                alter_id: 0,
-                cipher: "auto".to_string(),
-                tls: false,
-                sni: None,
-                skip_cert_verify: false,
-                ws: None,
+                username: None,
+                password: None,
             }),
         );
-        config.rules = vec![Rule::parse_mihomo("MATCH,vmess").expect("rule")];
+        config.rules = vec![Rule::parse_mihomo("MATCH,http").expect("rule")];
 
         let engine = Arc::new(Engine::new(config).expect("engine"));
         let (packets_tx, packets_rx) = mpsc::channel(4);
@@ -427,9 +422,13 @@ async fn udp_unsupported_outbound_returns_a_clear_error() {
         let error = engine
             .handle_udp(flow, packets_rx, replies_tx)
             .await
-            .expect_err("VMess UDP must not fall back to DIRECT");
+            .expect_err("HTTP UDP must not fall back to DIRECT");
         assert!(matches!(error, ProxyError::Unsupported(_)), "{error:?}");
-        assert!(error.to_string().contains("VMess"), "{error}");
+        assert!(error.to_string().contains("HTTP"), "{error}");
+        assert!(
+            error.to_string().contains("does not support UDP"),
+            "{error}"
+        );
         drop(packets_tx);
         assert!(replies_rx.try_recv().is_err(), "no reply may be sent");
     })
