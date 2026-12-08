@@ -1,6 +1,6 @@
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
@@ -15,7 +15,56 @@ use crate::{AsyncStream, BoxedStream};
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// TLS configurations are immutable after construction, so we build one per
+/// verification mode and share it across every connection. This avoids
+/// rebuilding the webpki root store, crypto provider, and client config for
+/// each outbound TLS session (notably one per VMess UDP association).
+static VERIFIED_CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, String>> = OnceLock::new();
+static SKIP_VERIFY_CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, String>> =
+    OnceLock::new();
+
+fn client_config(skip_cert_verify: bool) -> Result<Arc<ClientConfig>> {
+    let cached = if skip_cert_verify {
+        &SKIP_VERIFY_CONFIG
+    } else {
+        &VERIFIED_CONFIG
+    };
+
+    // Construction failure is deterministic (the provider and protocol
+    // versions are fixed), so caching the error keeps OnceLock semantics while
+    // every caller still receives a contextual error.
+    cached
+        .get_or_init(|| build_client_config(skip_cert_verify))
+        .clone()
+        .map_err(ProxyError::Protocol)
+}
+
 #[allow(deprecated)]
+fn build_client_config(skip_cert_verify: bool) -> std::result::Result<Arc<ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let supported_algorithms = provider.signature_verification_algorithms;
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("failed to build TLS config: {error}"))?;
+
+    let config = if skip_cert_verify {
+        // The custom verifier never consults a trust anchor, so skip building
+        // the unused webpki root store.
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {
+                supported: supported_algorithms,
+            }))
+            .with_no_client_auth()
+    } else {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+
+    Ok(Arc::new(config))
+}
+
 pub(crate) async fn wrap_tls<S>(
     server: &str,
     stream: S,
@@ -25,23 +74,7 @@ pub(crate) async fn wrap_tls<S>(
 where
     S: AsyncStream + 'static,
 {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let supported_algorithms = provider.signature_verification_algorithms;
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| ProxyError::Protocol(format!("failed to build TLS config: {error}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    if skip_cert_verify {
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(NoCertificateVerification {
-                supported: supported_algorithms,
-            }));
-    }
+    let config = client_config(skip_cert_verify)?;
 
     let name = sni.unwrap_or(server);
     let server_name = match name.parse::<IpAddr>() {
@@ -51,7 +84,7 @@ where
         })?,
     };
 
-    let handshake = TlsConnector::from(Arc::new(config)).connect(server_name, stream);
+    let handshake = TlsConnector::from(Arc::clone(&config)).connect(server_name, stream);
     match timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(stream)) => Ok(Box::new(stream)),
         Ok(Err(error)) => Err(ProxyError::Connect(format!(
@@ -110,5 +143,28 @@ impl ServerCertVerifier for NoCertificateVerification {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.supported.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_config_is_cached() {
+        let first = client_config(false).expect("verified TLS config");
+        let second = client_config(false).expect("verified TLS config");
+
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn skip_verify_config_is_cached_and_distinct_from_verified() {
+        let verified = client_config(false).expect("verified TLS config");
+        let first = client_config(true).expect("skip-verify TLS config");
+        let second = client_config(true).expect("skip-verify TLS config");
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&verified, &first));
     }
 }
