@@ -87,6 +87,12 @@ cargo build --workspace
 cargo test --workspace
 ```
 
+## 打包
+
+Linux 打包与安装说明（包括 systemd 服务单元、所需能力（capability）、provider
+缓存权限、升级与卸载步骤）见 [`packaging/README.md`](packaging/README.md)，服务单元见
+[`packaging/systemd/xudao.service`](packaging/systemd/xudao.service)。
+
 ## 运行
 
 ```sh

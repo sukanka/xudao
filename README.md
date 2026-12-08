@@ -107,6 +107,13 @@ cargo build --workspace
 cargo test --workspace
 ```
 
+## Packaging
+
+Linux packaging and installation notes, including the systemd unit, required
+capabilities, provider cache permissions, upgrades, and uninstall steps, are in
+[`packaging/README.md`](packaging/README.md). The service unit is
+[`packaging/systemd/xudao.service`](packaging/systemd/xudao.service).
+
 ## Run
 
 ```sh

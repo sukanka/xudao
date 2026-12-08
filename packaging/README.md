@@ -1,0 +1,310 @@
+# Packaging and installation
+
+This is the manual, systemd-based installation for the Linux daemon. It is not
+a distribution package; distribution packaging should reuse
+[`systemd/xudao.service`](systemd/xudao.service) and the paths below. Android is
+packaged separately and is not covered here.
+
+## Requirements
+
+- Linux 6.18 or newer. Lower kernel versions are unsupported; see
+  [`../docs/architecture.md`](../docs/architecture.md).
+- systemd. The unit uses ambient capabilities and `StateDirectory=`; systemd
+  245 or newer is recommended.
+- For transparent TPROXY/TUN mode, the `nft` (nftables) and `ip` (iproute2)
+  binaries must be installed and available in `PATH`. The datapath executes
+  them to create and remove nftables state and policy routing. They are not
+  optional for this mode.
+- A working `/dev/net/tun` for the hybrid TUN datapath.
+- For non-transparent SOCKS/HTTP mode, no capabilities and no helper binaries
+  are required: an unprivileged user can bind an unprivileged port and serve
+  local clients.
+
+## Build
+
+```sh
+cargo build --release -p xudao
+```
+
+The binary is `target/release/xudao`. Run the workspace tests before installing
+a custom build:
+
+```sh
+cargo test --workspace
+```
+
+## Install layout
+
+| Path                                                 | Purpose                                                     | Owner and mode        |
+| ---------------------------------------------------- | ----------------------------------------------------------- | --------------------- |
+| `/usr/bin/xudao`                                     | daemon binary                                               | `root:root`, `0755`   |
+| `/usr/lib/systemd/system/xudao.service`              | unit for distribution packages                              | `root:root`, `0644`   |
+| `/etc/systemd/system/xudao.service`                  | unit for local/manual installs                              | `root:root`, `0644`   |
+| `/etc/xudao/`                                        | configuration and read-only data                            | `xudao:xudao`, `0700` |
+| `/etc/xudao/config.toml`                             | main configuration; may contain secrets                     | `xudao:xudao`, `0600` |
+| `/etc/xudao/GeoIP.dat`, `/etc/xudao/GeoSite.dat`     | optional geo databases                                      | `xudao:xudao`, `0644` |
+| `/var/lib/xudao/`                                    | provider caches and persistent state (`StateDirectory=`)    | `xudao:xudao`, `0700` |
+| `/var/lib/xudao/rules/`, `/var/lib/xudao/providers/` | optional HTTP provider cache directories; created on demand | `xudao:xudao`, `0700` |
+
+The service sees `/etc/xudao` read-only because the unit uses
+`ProtectSystem=strict`. The daemon can read the configuration and geo data but
+cannot modify them, even though `xudao` owns the directory. `/var/lib/xudao` is
+the only persistent writable path; the install step below creates it with mode
+`0700`, and `StateDirectory=` keeps it writable and owned by `xudao`.
+
+## Install
+
+Create the dedicated user and group. Use `/sbin/nologin` instead of
+`/usr/sbin/nologin` on distributions that do not provide the latter. Skip this
+step if the user already exists.
+
+```sh
+sudo useradd --system --user-group --no-create-home \
+  --home-dir /var/lib/xudao --shell /usr/sbin/nologin xudao
+```
+
+Install the binary, state directory, configuration, and unit. The
+configuration below starts from
+[`../examples/minimal.toml`](../examples/minimal.toml); replace it with your own
+file. `install` applies the ownership and mode. Create `/var/lib/xudao` before
+the first `check` so HTTP provider caches can be written:
+
+```sh
+sudo install -Dm0755 target/release/xudao /usr/bin/xudao
+sudo install -d -o xudao -g xudao -m0700 /var/lib/xudao /etc/xudao
+sudo install -o xudao -g xudao -m0600 examples/minimal.toml \
+  /etc/xudao/config.toml
+sudo install -Dm0644 packaging/systemd/xudao.service \
+  /etc/systemd/system/xudao.service
+sudo systemctl daemon-reload
+```
+
+Distribution packages should install the unit under
+`/usr/lib/systemd/system/xudao.service` instead of `/etc/systemd/system`.
+
+## Configuration
+
+A minimal `/etc/xudao/config.toml` equivalent to
+[`../examples/minimal.toml`](../examples/minimal.toml) is:
+
+```toml
+version = 1
+
+[general]
+mode = "rule"
+log_level = "info"
+
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+
+[api]
+listen = "127.0.0.1:9090"
+
+[[rules]]
+type = "match"
+target = "DIRECT"
+```
+
+This serves SOCKS5 and HTTP CONNECT on loopback and needs no capabilities. The
+mixed inbound has no authentication; keep it on loopback or protect it with a
+firewall. For transparent capture, start from
+[`../examples/tproxy.toml`](../examples/tproxy.toml) for an explicit TPROXY
+inbound or [`../examples/tun.toml`](../examples/tun.toml) for the hybrid
+TPROXY/TUN datapath. Both require the capabilities and kernel features below.
+
+Geo databases are discovered in the `--directory` path (`/etc/xudao`) as
+`GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat`, unless
+`general.geoip_path` or `general.geosite_path` overrides them. They are
+read-only to the service and are not secrets; mode `0644` is sufficient. See
+[`../docs/config.md`](../docs/config.md) for discovery precedence.
+
+### Provider caches
+
+Relative provider `path` values resolve against `/etc/xudao`, which is
+read-only inside the service. HTTP rule-provider and proxy-provider caches must
+use absolute paths below the writable state directory. For example, add:
+
+```toml
+[rule-providers.ads]
+type = "http"
+behavior = "domain"
+format = "yaml"
+url = "https://example.invalid/ads.yaml"   # replace with the real URL
+path = "/var/lib/xudao/rules/ads.yaml"
+interval = "24h"
+
+[[rules]]
+type = "rule-set"
+provider = "ads"
+target = "REJECT"
+```
+
+Proxy providers use the same rule: point `path` at `/var/lib/xudao/...`. With
+the unit's `UMask=0077`, missing parent directories are created as `0700`, and
+cache files are replaced atomically with mode `0600`. File providers can stay
+under `/etc/xudao` and are only read during load or reload.
+
+Run configuration checks as the service user so that any provider cache
+created during validation is owned by `xudao`, not root. `check` fetches a
+missing HTTP cache, so the URL above must be reachable for a first run:
+
+```sh
+sudo -u xudao /usr/bin/xudao check --directory /etc/xudao \
+  --config /etc/xudao/config.toml
+```
+
+If caches or state files were created by an earlier root run, restore
+ownership before starting the service:
+
+```sh
+sudo chown -R xudao:xudao /var/lib/xudao
+```
+
+## Enable, start, and logs
+
+```sh
+sudo systemctl enable --now xudao.service
+systemctl status xudao.service
+journalctl -u xudao.service -f
+```
+
+The daemon logs to stderr, which the unit sends to the journal. It runs in the
+foreground and is supervised by systemd.
+
+## Capabilities
+
+The unit runs as the unprivileged `xudao` user and grants only these ambient
+capabilities:
+
+| Capability             | Needed for                                                                                                                                                  | Notes                                                           |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `CAP_NET_ADMIN`        | nftables tables/rules, policy routing tables `2023`/`2024`, TUN creation and interface setup, socket marks, `IP_TRANSPARENT`, and the TUN `rp_filter` write | Transparent/TUN mode                                            |
+| `CAP_NET_RAW`          | Transparent and raw socket setup for the TPROXY path (`IP_TRANSPARENT`, `SO_MARK`; either this or `CAP_NET_ADMIN` is sufficient)                            | Transparent/TUN mode                                            |
+| `CAP_NET_BIND_SERVICE` | Listeners on ports below 1024, such as DNS on `:53` or HTTP on `:80`/`:443`                                                                                 | Optional; remove it if every listener uses an unprivileged port |
+
+`AmbientCapabilities=` gives the capabilities to the non-root service, and
+`CapabilityBoundingSet=` prevents it from ever holding anything else. The
+datapath executes `nft` and `ip` as child processes; those helpers inherit the
+ambient set across `execve`.
+
+Non-transparent SOCKS/HTTP mode needs no capabilities. Remove them with a
+systemd drop-in (`sudo systemctl edit xudao.service`):
+
+```ini
+[Service]
+AmbientCapabilities=
+CapabilityBoundingSet=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+```
+
+Remove the drop-in (or restore the capability lines) before enabling
+transparent mode again.
+
+The eBPF datapath is still in progress. It will need `CAP_BPF` (and possibly
+other capabilities depending on the final program types); the unit
+intentionally does not grant unused capabilities today.
+
+## Kernel features
+
+Transparent mode requires:
+
+- `CONFIG_TUN` and a `/dev/net/tun` device node that the `xudao` user can
+  open. Standard udev rules create it mode `0666`; restrictive device rules
+  must grant `xudao` read/write access.
+- nftables: `CONFIG_NF_TABLES`, `CONFIG_NF_TABLES_INET`, `CONFIG_NFT_TPROXY`,
+  `CONFIG_NFT_NAT`, and `CONFIG_NFT_REDIR`.
+- Policy routing: `CONFIG_IP_MULTIPLE_TABLES` for IPv4 and
+  `CONFIG_IPV6_MULTIPLE_TABLES` for IPv6.
+- IPv6 support (`CONFIG_IPV6`) if IPv6 capture is wanted. A host with IPv6
+  disabled starts IPv4-only and logs a warning.
+
+Most distribution kernels ship these as modules and load them on demand. Do
+not blacklist `nft_tproxy`, `nft_nat`, `nft_redir`, or `tun`. The userspace
+`nft` and `ip` binaries must also be installed, as noted above.
+
+For forwarded UDP, `net.ipv4.conf.all.rp_filter=1` (strict) can drop replies
+injected from the TUN. The daemon disables `rp_filter` on its own TUN interface
+but cannot override the global strict setting; use strict mode only if you do
+not forward UDP. Loose mode (`2`) or `0` is recommended. See
+[`../README.md#transparent-mode-linux`](../README.md#transparent-mode-linux).
+
+## Upgrade and reload
+
+1. Build the new binary and validate the current configuration:
+
+   ```sh
+   cargo build --release -p xudao
+   sudo -u xudao /usr/bin/xudao check --directory /etc/xudao \
+     --config /etc/xudao/config.toml
+   ```
+
+2. Replace a running binary without `ETXTBSY`, then restart:
+
+   ```sh
+   sudo install -m0755 target/release/xudao /usr/bin/xudao.new
+   sudo mv /usr/bin/xudao.new /usr/bin/xudao
+   sudo systemctl restart xudao.service
+   ```
+
+   The `mv` is an atomic rename within `/usr/bin`; the running process keeps
+   its old inode until the restart.
+
+3. For a configuration-only change, stage and validate the new file, then
+   rename it over the old one and reload:
+
+   ```sh
+   sudo install -o xudao -g xudao -m0600 new.toml /etc/xudao/config.toml.new
+   sudo -u xudao /usr/bin/xudao check --directory /etc/xudao \
+     --config /etc/xudao/config.toml.new
+   sudo mv /etc/xudao/config.toml.new /etc/xudao/config.toml
+   sudo systemctl reload xudao.service
+   ```
+
+   `systemctl reload` runs `ExecReload=/bin/kill -HUP $MAINPID`. The daemon
+   validates the file and swaps the routing snapshot in-process; an invalid
+   reload keeps the old configuration. Changes to non-transparent inbounds,
+   transparent inbound sets or listen addresses, TUN settings, the DNS
+   listener, the API, or the derived socket mark require a restart instead.
+   See [`../README.md#reload`](../README.md#reload).
+
+## Uninstall
+
+```sh
+sudo systemctl disable --now xudao.service
+sudo rm -f /etc/systemd/system/xudao.service
+sudo systemctl daemon-reload
+sudo rm -f /usr/bin/xudao
+sudo rm -rf /etc/xudao /var/lib/xudao
+sudo userdel xudao
+sudo groupdel xudao
+```
+
+Remove `/usr/lib/systemd/system/xudao.service` instead if the unit was
+installed by a package. `/etc/xudao/config.toml` may contain credentials; back
+it up before deleting the directory. User and group deletion is optional.
+
+## Notes and assumptions
+
+- These instructions assume a merged- or split-`/usr` Linux with systemd.
+  Distribution package scripts should create the user with `systemd-sysusers`,
+  install the unit under `/usr/lib/systemd/system`, and keep `/etc/xudao` and
+  `/var/lib/xudao` out of the package payload.
+- SELinux and AppArmor policies are not included. A confined service may need
+  allow rules for nftables netlink access, TUN ioctls,
+  `/proc/sys/net/ipv4/conf/*/rp_filter` writes, and execution of `nft`/`ip`.
+- Process-name and process-path rules are best-effort and, with this
+  unprivileged unit, only resolve processes owned by `xudao`. UID rules still
+  work from `SOCK_DIAG`. Running the daemon as root would restore broader
+  `/proc` visibility but is not recommended.
+- `PrivateDevices=no`, `ProtectKernelTunables=no`, and the absence of
+  `ProcSubset=pid` are intentional: the TUN datapath needs `/dev/net/tun` and
+  `/proc/sys/net/ipv4/conf/<device>/rp_filter`. The unit also avoids a
+  `SystemCallFilter` because `nft` and `ip` are executed at runtime; add one
+  only after testing the datapath and its helpers.
+- No distro package metadata (deb, rpm, or Arch package) is provided; this is a
+  manual installation baseline. Non-FHS distributions such as NixOS need the
+  `/usr/bin/xudao` path, `PATH`, and helper locations adjusted.
+- Translation status: this file is English-only. [`../README.zh-CN.md`](../README.zh-CN.md)
+  has a short packaging section; a full Simplified Chinese translation is
+  pending.
