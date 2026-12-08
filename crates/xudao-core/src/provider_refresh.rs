@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use xudao_config::{
     Config, MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
-    ProxyProviderKind, refresh_provider_cache,
+    ProxyProviderKind, refresh_provider_cache, refresh_rule_provider_cache,
 };
 
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(MIN_PROVIDER_REFRESH_INTERVAL_SECS);
@@ -41,8 +41,29 @@ impl ReloadNotifier {
     }
 }
 
+/// Where a scheduled provider cache comes from.
+///
+/// Proxy and rule providers are separate configuration namespaces, so the same
+/// provider name may exist in both. Structured logs and tests therefore report
+/// the source alongside the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderSource {
+    Proxy,
+    Rule,
+}
+
+impl ProviderSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Rule => "rule",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ProviderSpec {
+    source: ProviderSource,
     name: String,
     url: String,
     path: PathBuf,
@@ -52,30 +73,66 @@ pub(crate) struct ProviderSpec {
 
 impl ProviderSpec {
     pub(crate) fn from_config(config: &Config) -> Vec<Self> {
-        config
+        let proxy = config
             .proxy_providers
             .iter()
             .filter_map(|(name, provider)| {
-                if provider.kind != ProxyProviderKind::Http {
-                    return None;
-                }
-                let interval_secs = provider.interval_secs?;
-                if interval_secs == 0 {
-                    return None;
-                }
-                let url = provider.url.as_deref()?.trim();
-                if url.is_empty() {
-                    return None;
-                }
-                Some(Self {
-                    name: name.clone(),
-                    url: url.to_string(),
-                    path: provider.path.clone(),
-                    headers: provider.headers.clone(),
-                    interval: Duration::from_secs(interval_secs).max(MIN_REFRESH_INTERVAL),
-                })
-            })
-            .collect()
+                Self::new(
+                    ProviderSource::Proxy,
+                    name,
+                    provider.kind,
+                    provider.url.as_deref(),
+                    provider.path.clone(),
+                    provider.interval_secs,
+                    provider.headers.clone(),
+                )
+            });
+        let rule = config
+            .rule_provider_caches
+            .iter()
+            .filter_map(|(name, cache)| {
+                Self::new(
+                    ProviderSource::Rule,
+                    name,
+                    cache.kind,
+                    cache.url.as_deref(),
+                    cache.path.clone(),
+                    cache.interval_secs,
+                    cache.headers.clone(),
+                )
+            });
+        proxy.chain(rule).collect()
+    }
+
+    fn new(
+        source: ProviderSource,
+        name: &str,
+        kind: ProxyProviderKind,
+        url: Option<&str>,
+        path: PathBuf,
+        interval_secs: Option<u64>,
+        headers: BTreeMap<String, Vec<String>>,
+    ) -> Option<Self> {
+        if kind != ProxyProviderKind::Http {
+            return None;
+        }
+        let interval_secs = interval_secs.filter(|secs| *secs > 0)?;
+        let url = url?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        Some(Self {
+            source,
+            name: name.to_string(),
+            url: url.to_string(),
+            path,
+            headers,
+            interval: Duration::from_secs(interval_secs).max(MIN_REFRESH_INTERVAL),
+        })
+    }
+
+    fn source(&self) -> ProviderSource {
+        self.source
     }
 
     fn name(&self) -> &str {
@@ -87,7 +144,14 @@ impl ProviderSpec {
     }
 
     fn refresh(&self) -> Result<ProviderCacheStatus, ProviderRefreshError> {
-        refresh_provider_cache(&self.name, &self.url, &self.path, &self.headers)
+        match self.source {
+            ProviderSource::Proxy => {
+                refresh_provider_cache(&self.name, &self.url, &self.path, &self.headers)
+            }
+            ProviderSource::Rule => {
+                refresh_rule_provider_cache(&self.name, &self.url, &self.path, &self.headers)
+            }
+        }
     }
 }
 
@@ -95,6 +159,7 @@ impl fmt::Debug for ProviderSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ProviderSpec")
+            .field("source", &self.source)
             .field("name", &self.name)
             .field("path", &self.path)
             .field("interval", &self.interval)
@@ -139,6 +204,7 @@ async fn run(
             let next_due = now.checked_add(spec.interval());
             if next_due.is_none() {
                 tracing::warn!(
+                    source = spec.source().as_str(),
                     provider = %spec.name(),
                     "provider refresh interval is too large; automatic refresh is disabled"
                 );
@@ -174,6 +240,7 @@ async fn run(
                 item.next_due = now.checked_add(item.spec.interval());
                 if item.next_due.is_none() {
                     tracing::warn!(
+                        source = item.spec.source().as_str(),
                         provider = %item.spec.name(),
                         "provider refresh interval is too large; automatic refresh is disabled"
                     );
@@ -192,34 +259,53 @@ async fn run(
     tracing::debug!("provider refresh task stopped");
 }
 
-fn refresh_round(
-    specs: Vec<ProviderSpec>,
-) -> Vec<(String, Result<ProviderCacheStatus, ProviderRefreshError>)> {
+struct RefreshOutcome {
+    source: ProviderSource,
+    name: String,
+    result: Result<ProviderCacheStatus, ProviderRefreshError>,
+}
+
+fn refresh_round(specs: Vec<ProviderSpec>) -> Vec<RefreshOutcome> {
     specs
         .into_iter()
-        .map(|spec| {
-            let name = spec.name().to_string();
-            (name, spec.refresh())
+        .map(|spec| RefreshOutcome {
+            source: spec.source(),
+            name: spec.name().to_string(),
+            result: spec.refresh(),
         })
         .collect()
 }
 
-fn request_reload_if_changed(
-    outcomes: Vec<(String, Result<ProviderCacheStatus, ProviderRefreshError>)>,
-    reload: &ReloadNotifier,
-) {
+fn request_reload_if_changed(outcomes: Vec<RefreshOutcome>, reload: &ReloadNotifier) {
     let mut changed = 0usize;
-    for (name, outcome) in outcomes {
-        match outcome {
+    for outcome in outcomes {
+        let RefreshOutcome {
+            source,
+            name,
+            result,
+        } = outcome;
+        let source = source.as_str();
+        match result {
             Ok(ProviderCacheStatus::Changed) => {
                 changed += 1;
-                tracing::info!(provider = %name, changed = true, "provider cache refreshed");
+                tracing::info!(
+                    source = %source,
+                    provider = %name,
+                    changed = true,
+                    "provider cache refreshed"
+                );
             }
             Ok(ProviderCacheStatus::Unchanged) => {
-                tracing::debug!(provider = %name, changed = false, "provider cache unchanged");
+                tracing::debug!(
+                    source = %source,
+                    provider = %name,
+                    changed = false,
+                    "provider cache unchanged"
+                );
             }
             Err(error) => {
                 tracing::warn!(
+                    source = %source,
                     provider = %name,
                     error_code = error.code(),
                     error = %error,
@@ -248,7 +334,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::{self, JoinHandle};
 
-    use xudao_config::{HealthCheckConfig, ProxyProvider};
+    use xudao_config::{HealthCheckConfig, ProxyProvider, RuleProviderCache};
 
     use super::*;
 
@@ -341,14 +427,42 @@ mod tests {
         }
     }
 
-    fn spec(name: &str, server: &MockServer, path: PathBuf, interval: Duration) -> ProviderSpec {
+    fn spec(
+        source: ProviderSource,
+        name: &str,
+        server: &MockServer,
+        path: PathBuf,
+        interval: Duration,
+    ) -> ProviderSpec {
         ProviderSpec {
+            source,
             name: name.to_string(),
             url: server.url(&format!("/{name}")),
             path,
             headers: BTreeMap::new(),
             interval,
         }
+    }
+
+    fn rule_cache(interval_secs: Option<u64>) -> RuleProviderCache {
+        RuleProviderCache {
+            kind: ProxyProviderKind::Http,
+            url: Some("http://127.0.0.1:9/rules".to_string()),
+            path: PathBuf::from("rules.yaml"),
+            interval_secs,
+            headers: BTreeMap::new(),
+        }
+    }
+
+    fn find_spec<'a>(
+        specs: &'a [ProviderSpec],
+        source: ProviderSource,
+        name: &str,
+    ) -> &'a ProviderSpec {
+        specs
+            .iter()
+            .find(|spec| spec.source() == source && spec.name() == name)
+            .unwrap_or_else(|| panic!("missing {source:?} provider `{name}`"))
     }
 
     fn provider(interval_secs: Option<u64>) -> ProxyProvider {
@@ -402,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_missing_zero_and_file_intervals() {
+    fn skips_file_providers_and_invalid_intervals() {
         let mut config = Config::default();
         config
             .proxy_providers
@@ -415,28 +529,85 @@ mod tests {
         config
             .proxy_providers
             .insert("file".to_string(), file_provider);
+        let mut no_url = provider(Some(300));
+        no_url.url = None;
+        config.proxy_providers.insert("no-url".to_string(), no_url);
+        let mut empty_url = provider(Some(300));
+        empty_url.url = Some("  ".to_string());
+        config
+            .proxy_providers
+            .insert("empty-url".to_string(), empty_url);
+
+        config
+            .rule_provider_caches
+            .insert("rule-missing".to_string(), rule_cache(None));
+        config
+            .rule_provider_caches
+            .insert("rule-zero".to_string(), rule_cache(Some(0)));
+        let mut rule_file = rule_cache(Some(300));
+        rule_file.kind = ProxyProviderKind::File;
+        config
+            .rule_provider_caches
+            .insert("rule-file".to_string(), rule_file);
+        let mut rule_no_url = rule_cache(Some(300));
+        rule_no_url.url = None;
+        config
+            .rule_provider_caches
+            .insert("rule-no-url".to_string(), rule_no_url);
+        let mut rule_empty_url = rule_cache(Some(300));
+        rule_empty_url.url = Some(String::new());
+        config
+            .rule_provider_caches
+            .insert("rule-empty-url".to_string(), rule_empty_url);
+
         assert!(ProviderSpec::from_config(&config).is_empty());
 
         config
             .proxy_providers
             .insert("short".to_string(), provider(Some(5)));
+        config
+            .rule_provider_caches
+            .insert("rule-short".to_string(), rule_cache(Some(5)));
         let specs = ProviderSpec::from_config(&config);
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].interval(), MIN_REFRESH_INTERVAL);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(
+            find_spec(&specs, ProviderSource::Proxy, "short").interval(),
+            MIN_REFRESH_INTERVAL
+        );
+        assert_eq!(
+            find_spec(&specs, ProviderSource::Rule, "rule-short").interval(),
+            MIN_REFRESH_INTERVAL
+        );
 
         config
             .proxy_providers
             .insert("huge".to_string(), provider(Some(u64::MAX)));
         let specs = ProviderSpec::from_config(&config);
-        assert!(specs.iter().any(|spec| spec.name() == "huge"));
         assert_eq!(
-            specs
-                .iter()
-                .find(|spec| spec.name() == "huge")
-                .expect("huge provider")
-                .interval(),
+            find_spec(&specs, ProviderSource::Proxy, "huge").interval(),
             Duration::from_secs(u64::MAX)
         );
+    }
+
+    #[test]
+    fn reports_the_source_for_colliding_proxy_and_rule_names() {
+        let mut config = Config::default();
+        config
+            .proxy_providers
+            .insert("shared".to_string(), provider(Some(300)));
+        config
+            .rule_provider_caches
+            .insert("shared".to_string(), rule_cache(Some(120)));
+
+        let specs = ProviderSpec::from_config(&config);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(
+            find_spec(&specs, ProviderSource::Proxy, "shared").interval(),
+            Duration::from_secs(300)
+        );
+        let rule = find_spec(&specs, ProviderSource::Rule, "shared");
+        assert_eq!(rule.interval(), Duration::from_secs(120));
+        assert!(matches!(rule.source(), ProviderSource::Rule));
     }
 
     #[tokio::test]
@@ -450,6 +621,7 @@ mod tests {
         let counter = Arc::clone(&reloads);
         let task = ProviderRefreshTask::spawn(
             vec![spec(
+                ProviderSource::Proxy,
                 "primary",
                 &server,
                 path.clone(),
@@ -480,7 +652,13 @@ mod tests {
         let reloads = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&reloads);
         let task = ProviderRefreshTask::spawn(
-            vec![spec("primary", &server, path, Duration::from_millis(40))],
+            vec![spec(
+                ProviderSource::Proxy,
+                "primary",
+                &server,
+                path,
+                Duration::from_millis(40),
+            )],
             ReloadNotifier::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
             }),
@@ -504,6 +682,7 @@ mod tests {
         let counter = Arc::clone(&reloads);
         let task = ProviderRefreshTask::spawn(
             vec![spec(
+                ProviderSource::Proxy,
                 "primary",
                 &server,
                 path.clone(),
@@ -537,8 +716,20 @@ mod tests {
         let counter = Arc::clone(&reloads);
         let task = ProviderRefreshTask::spawn(
             vec![
-                spec("one", &server, first.clone(), Duration::from_millis(40)),
-                spec("two", &server, second.clone(), Duration::from_millis(40)),
+                spec(
+                    ProviderSource::Proxy,
+                    "one",
+                    &server,
+                    first.clone(),
+                    Duration::from_millis(40),
+                ),
+                spec(
+                    ProviderSource::Proxy,
+                    "two",
+                    &server,
+                    second.clone(),
+                    Duration::from_millis(40),
+                ),
             ],
             ReloadNotifier::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -565,6 +756,7 @@ mod tests {
         let counter = Arc::clone(&reloads);
         let task = ProviderRefreshTask::spawn(
             vec![spec(
+                ProviderSource::Proxy,
                 "primary",
                 &server,
                 path.clone(),
@@ -578,6 +770,144 @@ mod tests {
         wait_for(|| server.request_count() >= 2).await;
         assert_eq!(fs::read_to_string(&path).expect("cache"), "old\n");
         assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn writes_a_missing_rule_provider_cache_and_notifies_once() {
+        let server = MockServer::start();
+        let body = "payload:\n  - example.com\n";
+        server.enqueue(200, body);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules/cache.yaml");
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reloads);
+        let task = ProviderRefreshTask::spawn(
+            vec![spec(
+                ProviderSource::Rule,
+                "rules",
+                &server,
+                path.clone(),
+                Duration::from_millis(50),
+            )],
+            ReloadNotifier::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        wait_for(|| reloads.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(fs::read_to_string(&path).expect("cache"), body);
+        assert_mode_0600(&path);
+        assert_no_temp_files(path.parent().expect("cache parent"));
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn unchanged_rule_content_does_not_request_a_reload() {
+        let server = MockServer::start();
+        let body = "payload:\n  - example.com\n";
+        for _ in 0..4 {
+            server.enqueue(200, body);
+        }
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules.yaml");
+        fs::write(&path, body).expect("write cache");
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reloads);
+        let task = ProviderRefreshTask::spawn(
+            vec![spec(
+                ProviderSource::Rule,
+                "rules",
+                &server,
+                path,
+                Duration::from_millis(40),
+            )],
+            ReloadNotifier::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        wait_for(|| server.request_count() >= 2).await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn rule_fetch_failure_keeps_the_cached_copy_and_does_not_request_a_reload() {
+        let server = MockServer::start();
+        server.enqueue(500, "failure");
+        server.enqueue(500, "failure");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules.yaml");
+        fs::write(&path, "payload:\n  - old.example\n").expect("write cache");
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reloads);
+        let task = ProviderRefreshTask::spawn(
+            vec![spec(
+                ProviderSource::Rule,
+                "rules",
+                &server,
+                path.clone(),
+                Duration::from_millis(40),
+            )],
+            ReloadNotifier::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        wait_for(|| server.request_count() >= 2).await;
+        assert_eq!(
+            fs::read_to_string(&path).expect("cache"),
+            "payload:\n  - old.example\n"
+        );
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn coalesces_proxy_and_rule_changes_in_one_round() {
+        let server = MockServer::start();
+        for body in ["proxy\n", "rule\n", "proxy\n", "rule\n"] {
+            server.enqueue(200, body);
+        }
+        let directory = tempfile::tempdir().expect("temp dir");
+        let proxy_path = directory.path().join("proxy.yaml");
+        let rule_path = directory.path().join("rules.yaml");
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reloads);
+        let task = ProviderRefreshTask::spawn(
+            vec![
+                spec(
+                    ProviderSource::Proxy,
+                    "shared",
+                    &server,
+                    proxy_path.clone(),
+                    Duration::from_millis(40),
+                ),
+                spec(
+                    ProviderSource::Rule,
+                    "shared",
+                    &server,
+                    rule_path.clone(),
+                    Duration::from_millis(40),
+                ),
+            ],
+            ReloadNotifier::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        wait_for(|| reloads.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(
+            fs::read_to_string(&proxy_path).expect("proxy cache"),
+            "proxy\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&rule_path).expect("rule cache"),
+            "rule\n"
+        );
+        wait_for(|| server.request_count() >= 4).await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
         drop(task);
     }
 
@@ -607,6 +937,7 @@ mod tests {
         let (_, receiver) = watch::channel(false);
         let handle = tokio::spawn(run(
             vec![ProviderSpec {
+                source: ProviderSource::Proxy,
                 name: "primary".to_string(),
                 url: "http://127.0.0.1:9/provider".to_string(),
                 path: directory.path().join("provider.yaml"),
@@ -629,6 +960,7 @@ mod tests {
         let (shutdown, receiver) = watch::channel(false);
         let handle = tokio::spawn(run(
             vec![ProviderSpec {
+                source: ProviderSource::Proxy,
                 name: "primary".to_string(),
                 url: "http://127.0.0.1:9/provider".to_string(),
                 path: directory.path().join("provider.yaml"),

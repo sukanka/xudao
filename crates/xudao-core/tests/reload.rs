@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,6 +95,120 @@ fn mixed_address(server: &xudao_core::RunningServer) -> SocketAddr {
         .find(|(name, _)| name == "mixed")
         .map(|(_, address)| *address)
         .expect("mixed address")
+}
+
+/// Serve one HTTP provider response, then close the connection.
+fn serve_provider_once(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("provider bind");
+    let address = listener.local_addr().expect("provider address");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("provider accept");
+        let mut request = [0u8; 2048];
+        let _ = stream.read(&mut request);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+    (format!("http://{address}/rules.txt"), handle)
+}
+
+#[tokio::test]
+async fn refreshed_rule_provider_cache_applies_on_reload_and_keeps_live_connection() {
+    timeout(Duration::from_secs(20), async {
+        let echo = echo_server().await;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (url, provider_server) = serve_provider_once("127.0.0.1/32\n");
+        std::fs::write(directory.path().join("rules.txt"), "198.51.100.0/24\n")
+            .expect("initial cache");
+        let config_path = directory.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"version = 1
+
+[inbounds.mixed]
+listen = "127.0.0.1:0"
+
+[outbounds.alt]
+type = "direct"
+
+[rule-providers.switch]
+type = "http"
+behavior = "ipcidr"
+format = "text"
+url = "{url}"
+path = "rules.txt"
+interval = 3600
+
+[[rules]]
+type = "rule-set"
+provider = "switch"
+target = "alt"
+
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            ),
+        )
+        .expect("config file");
+
+        let loaded = xudao_config::load_from_path_with_base(&config_path, directory.path())
+            .expect("load config");
+        let engine = Arc::new(Engine::new(loaded.config).expect("engine"));
+        let mut server = Arc::clone(&engine).start().await.expect("server");
+        let proxy = mixed_address(&server);
+
+        let mut live = socks5_connect(proxy, echo).await;
+        roundtrip(&mut live, b"before").await;
+
+        let refresh_path = directory.path().join("rules.txt");
+        let status = tokio::task::spawn_blocking(move || {
+            xudao_config::refresh_rule_provider_cache(
+                "switch",
+                &url,
+                &refresh_path,
+                &BTreeMap::new(),
+            )
+        })
+        .await
+        .expect("refresh task")
+        .expect("refresh cache");
+        assert_eq!(status, xudao_config::ProviderCacheStatus::Changed);
+        provider_server.join().expect("provider server");
+
+        let refreshed = xudao_config::load_from_path_with_base(&config_path, directory.path())
+            .expect("reload config");
+        server.reload(refreshed.config).expect("reload");
+
+        // The connection that started before the reload keeps its original
+        // snapshot and keeps relaying.
+        roundtrip(&mut live, b"after").await;
+
+        // A new connection is routed by the refreshed rule set to `alt`.
+        let mut fresh = socks5_connect(proxy, echo).await;
+        roundtrip(&mut fresh, b"new").await;
+        let record = engine
+            .tracker()
+            .snapshot()
+            .connections
+            .iter()
+            .find(|record| record.outbound == "alt" && record.destination_port == echo.port())
+            .cloned()
+            .expect("new connection tracked through the alt outbound");
+        assert_eq!(record.outbound, "alt");
+
+        drop(fresh);
+        drop(live);
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
