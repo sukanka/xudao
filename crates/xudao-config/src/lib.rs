@@ -23,12 +23,12 @@ pub use model::{
     FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound,
     Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, PortRange,
     ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, RuleProvider,
-    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig,
-    VlessOutbound, VmessOutbound, WsOptions,
+    RuleProviderCache, ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound,
+    TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
-    refresh_provider_cache,
+    refresh_provider_cache, refresh_rule_provider_cache,
 };
 
 #[derive(Debug)]

@@ -9,6 +9,7 @@ use xudao_rules::{Network, Rule};
 use crate::BuildResult;
 use crate::dns_conf::parse_servers;
 use crate::error::ConfigError;
+use crate::fetch::{ensure_cached, resolve_path, validate_headers, validate_http_url};
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
     Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, ProxyProviderKind, REJECT,
@@ -16,6 +17,7 @@ use crate::model::{
     WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
+use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 
 #[derive(Debug, Deserialize)]
 struct NativeConfig {
@@ -222,9 +224,31 @@ struct NativeRuleProvider {
     behavior: String,
     path: String,
     #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    interval: Option<IntervalValue>,
+    #[serde(default)]
     format: Option<String>,
+    #[serde(default)]
+    header: BTreeMap<String, HeaderValue>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum HeaderValue {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl HeaderValue {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,12 +465,6 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         for key in provider.extra.keys() {
             warnings.push(format!("unknown key `{key}` in rule-providers.{name}"));
         }
-        if !provider.kind.eq_ignore_ascii_case("file") {
-            return Err(ConfigError::Unsupported(format!(
-                "rule provider `{name}` uses unsupported type `{}`; only file providers are implemented",
-                provider.kind
-            )));
-        }
         let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
             ConfigError::Unsupported(format!(
                 "rule provider `{name}` uses unsupported behavior `{}`",
@@ -462,12 +480,80 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             })?,
         };
         validate_nonempty(&provider.path, "rule provider path")?;
+        let resolved = resolve_path(base, Path::new(&provider.path));
+        let headers = normalize_headers(provider.header);
+        let kind = if provider.kind.eq_ignore_ascii_case("http") {
+            let url = provider.url.as_deref().ok_or_else(|| {
+                ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
+            })?;
+            validate_http_url(url, "rule provider", &name)?;
+            validate_headers(&headers, "rule provider", &name)?;
+            ensure_cached(
+                "rule provider",
+                &name,
+                Some(url),
+                &resolved,
+                &headers,
+                &mut warnings,
+            )?;
+            ProxyProviderKind::Http
+        } else if provider.kind.eq_ignore_ascii_case("file") {
+            if provider.url.is_some() {
+                warnings.push(format!(
+                    "rule provider `{name}` sets url on a file provider; url is ignored"
+                ));
+            }
+            ProxyProviderKind::File
+        } else {
+            return Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` uses unsupported type `{}`; expected http or file",
+                provider.kind
+            )));
+        };
+
+        let (url, interval_secs, headers) = match kind {
+            ProxyProviderKind::Http => {
+                let interval_secs = match provider.interval.as_ref() {
+                    Some(value) => {
+                        let interval =
+                            parse_interval(value, &format!("rule-providers.{name}.interval"))?;
+                        if interval == 0 {
+                            warnings.push(format!(
+                                "rule provider `{name}` interval is zero; automatic refresh is \
+                                 disabled"
+                            ));
+                        } else if interval < MIN_PROVIDER_REFRESH_INTERVAL_SECS {
+                            warnings.push(format!(
+                                "rule provider `{name}` interval {interval}s is below the minimum \
+                                 of {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s; automatic refresh uses \
+                                 {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s"
+                            ));
+                        }
+                        Some(interval)
+                    }
+                    None => None,
+                };
+                (provider.url, interval_secs, headers)
+            }
+            ProxyProviderKind::File => {
+                if provider.interval.is_some() {
+                    warnings.push(format!(
+                        "rule provider `{name}` interval is ignored; providers are loaded once"
+                    ));
+                }
+                (None, None, BTreeMap::new())
+            }
+        };
+
         providers.insert(
             name.clone(),
             ProviderSpec {
-                kind: ProxyProviderKind::File,
+                kind,
                 behavior,
                 format,
+                url,
+                interval_secs,
+                headers,
                 path: PathBuf::from(provider.path),
             },
         )?;
@@ -525,6 +611,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     }
 
     let rule_providers = providers.metadata();
+    let rule_provider_caches = providers.refresh_specs();
     let dns = convert_dns(raw.dns)?;
     let tun = convert_tun(raw.tun, &mut warnings)?;
     let mut config = Config {
@@ -537,6 +624,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         rules,
         dns,
         rule_providers,
+        rule_provider_caches,
         tun,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,
@@ -602,6 +690,13 @@ fn parse_interval(value: &IntervalValue, field: &str) -> Result<u64, ConfigError
             })
         }
     }
+}
+
+fn normalize_headers(headers: BTreeMap<String, HeaderValue>) -> BTreeMap<String, Vec<String>> {
+    headers
+        .into_iter()
+        .map(|(name, values)| (name, values.into_vec()))
+        .collect()
 }
 
 fn parse_socket_addr(value: &str, field: &str) -> Result<SocketAddr, ConfigError> {
@@ -1394,6 +1489,8 @@ target = "DIRECT"
             &result.config.rules[1],
             Rule::Match { target } if target == "DIRECT"
         ));
+        assert_eq!(result.config.rule_providers["ads"].format, "yaml");
+        assert_eq!(result.config.rule_provider_caches["ads"].path, path);
     }
 
     #[test]
@@ -1411,7 +1508,13 @@ target = "DIRECT"
     }
 
     #[test]
-    fn rejects_remote_rule_provider() {
+    fn rejects_http_rule_provider_without_url() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("rules.yaml"),
+            "payload:\n  - example.com\n",
+        )
+        .expect("write cache");
         let config = r#"
 version = 1
 [inbounds.mixed]
@@ -1424,7 +1527,153 @@ path = "rules.yaml"
 type = "match"
 target = "DIRECT"
 "#;
-        assert!(parse(config).is_err());
+        let error = parse_at(config, Some(directory.path())).expect_err("missing url");
+        assert!(format!("{error}").contains("rule provider `remote` is missing url"));
+    }
+
+    #[test]
+    fn retains_http_rule_provider_refresh_metadata() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("cache.yaml"),
+            "payload:\n  - example.com\n",
+        )
+        .expect("write cache");
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[rule-providers.ads]
+type = "http"
+behavior = "domain"
+url = "https://example.invalid/ads.yaml"
+path = "cache.yaml"
+interval = "5m"
+header = { "User-Agent" = ["xudao-test"], X-Single = "value" }
+[[rules]]
+type = "rule-set"
+provider = "ads"
+target = "REJECT"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+
+        let result = parse_at(config, Some(directory.path())).expect("config should parse");
+        let cache = &result.config.rule_provider_caches["ads"];
+        assert_eq!(cache.kind, ProxyProviderKind::Http);
+        assert_eq!(
+            cache.url.as_deref(),
+            Some("https://example.invalid/ads.yaml")
+        );
+        assert_eq!(cache.path, directory.path().join("cache.yaml"));
+        assert_eq!(cache.interval_secs, Some(300));
+        assert_eq!(cache.headers["User-Agent"], ["xudao-test"]);
+        assert_eq!(cache.headers["X-Single"], ["value"]);
+        assert_eq!(result.config.rule_providers["ads"].format, "yaml");
+        assert_eq!(result.config.rule_providers["ads"].rule_count, 1);
+    }
+
+    #[test]
+    fn rejects_invalid_rule_provider_url_even_with_cached_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("cache.yaml"),
+            "payload:\n  - example.com\n",
+        )
+        .expect("write cache");
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[rule-providers.ads]
+type = "http"
+behavior = "domain"
+url = "ftp://example.invalid/ads.yaml"
+path = "cache.yaml"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let error = parse_at(config, Some(directory.path())).expect_err("non-http url");
+        assert!(format!("{error}").contains("must use http:// or https://"));
+    }
+
+    #[test]
+    fn rejects_invalid_rule_provider_header_even_with_cached_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("cache.yaml"),
+            "payload:\n  - example.com\n",
+        )
+        .expect("write cache");
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[rule-providers.ads]
+type = "http"
+behavior = "domain"
+url = "https://example.invalid/ads.yaml"
+path = "cache.yaml"
+header = { X-Test = "ok\r\nInjected: yes" }
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let error = parse_at(config, Some(directory.path())).expect_err("unsafe header");
+        assert!(format!("{error}").contains("contains a line break"));
+    }
+
+    #[test]
+    fn warns_when_file_rule_provider_sets_url_and_interval() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("local.yaml"),
+            "payload:\n  - example.com\n",
+        )
+        .expect("write provider");
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[rule-providers.local]
+type = "file"
+behavior = "domain"
+path = "local.yaml"
+url = "https://example.invalid/local.yaml"
+interval = 300
+header = { X-Test = "value" }
+[[rules]]
+type = "rule-set"
+provider = "local"
+target = "DIRECT"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+
+        let result = parse_at(config, Some(directory.path())).expect("config should parse");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("sets url on a file provider; url is ignored"))
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("interval is ignored; providers are loaded once"))
+        );
+
+        let cache = &result.config.rule_provider_caches["local"];
+        assert_eq!(cache.kind, ProxyProviderKind::File);
+        assert_eq!(cache.url, None);
+        assert_eq!(cache.interval_secs, None);
+        assert!(cache.headers.is_empty());
+        assert_eq!(cache.path, directory.path().join("local.yaml"));
+        assert_eq!(result.config.rule_providers["local"].rule_count, 1);
     }
 
     #[test]

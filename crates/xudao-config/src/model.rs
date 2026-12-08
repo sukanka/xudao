@@ -557,6 +557,22 @@ pub struct RuleProvider {
     pub rule_count: usize,
 }
 
+/// Refresh metadata for a rule-provider cache.
+///
+/// This is kept separate from [`RuleProvider`] so the control API never sees
+/// provider URLs or request headers. The scheduled refresher consumes these
+/// specs and calls [`crate::refresh_rule_provider_cache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleProviderCache {
+    pub kind: ProxyProviderKind,
+    pub url: Option<String>,
+    /// Local file path, or the cache path for HTTP providers. Relative paths are
+    /// resolved against the configuration base directory during parsing.
+    pub path: PathBuf,
+    pub interval_secs: Option<u64>,
+    pub headers: BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunConfig {
     pub enable: bool,
@@ -703,6 +719,8 @@ pub struct Config {
     pub proxy_providers: BTreeMap<String, ProxyProvider>,
     /// Rule provider definitions retained for the control API.
     pub rule_providers: BTreeMap<String, RuleProvider>,
+    /// HTTP rule-provider cache refresh metadata, keyed by provider name.
+    pub rule_provider_caches: BTreeMap<String, RuleProviderCache>,
     pub tun: Option<TunConfig>,
     pub sniffer: SnifferConfig,
     pub ipv6: bool,
@@ -739,6 +757,7 @@ impl Default for Config {
             geosite_path: None,
             proxy_providers: BTreeMap::new(),
             rule_providers: BTreeMap::new(),
+            rule_provider_caches: BTreeMap::new(),
             tun: None,
             sniffer: SnifferConfig::default(),
             ipv6: false,

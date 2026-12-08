@@ -59,15 +59,40 @@ pub fn refresh_provider_cache(
     path: &Path,
     headers: &BTreeMap<String, Vec<String>>,
 ) -> Result<ProviderCacheStatus, ProviderRefreshError> {
-    validate_http_url(url, "provider", name)
+    refresh_cache("provider", name, url, path, headers)
+}
+
+/// Fetch an HTTP rule provider and atomically replace its cache when content
+/// changed.
+///
+/// This shares the fetch validation and atomic write behavior of
+/// [`refresh_provider_cache`], including leaving the last good cache in place on
+/// any failure and keeping URL credentials out of error messages.
+pub fn refresh_rule_provider_cache(
+    name: &str,
+    url: &str,
+    path: &Path,
+    headers: &BTreeMap<String, Vec<String>>,
+) -> Result<ProviderCacheStatus, ProviderRefreshError> {
+    refresh_cache("rule provider", name, url, path, headers)
+}
+
+fn refresh_cache(
+    kind: &str,
+    name: &str,
+    url: &str,
+    path: &Path,
+    headers: &BTreeMap<String, Vec<String>>,
+) -> Result<ProviderCacheStatus, ProviderRefreshError> {
+    validate_http_url(url, kind, name)
         .map_err(|error| ProviderRefreshError::new("invalid-url", error.to_string()))?;
-    validate_headers(headers, "provider", name)
+    validate_headers(headers, kind, name)
         .map_err(|error| ProviderRefreshError::new("invalid-headers", error.to_string()))?;
 
     let bytes = fetch(url, headers)
         .map_err(|error| ProviderRefreshError::new(error.code(), error.to_string()))?;
 
-    if let Ok(current) = read_bounded("provider", name, path) {
+    if let Ok(current) = read_bounded(kind, name, path) {
         if current == bytes {
             return Ok(ProviderCacheStatus::Unchanged);
         }
@@ -85,8 +110,44 @@ pub fn refresh_provider_cache(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::JoinHandle;
 
     use super::*;
+
+    /// Serve one HTTP response, then close the connection.
+    fn serve(status: u16, body: &'static [u8]) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let address = listener.local_addr().expect("mock server address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).expect("read request");
+            assert!(read > 0);
+            let reason = if status == 200 { "OK" } else { "Error" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write headers");
+            stream.write_all(body).expect("write body");
+        });
+        (format!("http://{address}/rules.yaml"), handle)
+    }
+
+    /// Accept one connection and close it without a response.
+    fn serve_disconnect() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let address = listener.local_addr().expect("mock server address");
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept request");
+            drop(stream);
+        });
+        (format!("http://{address}/rules.yaml"), handle)
+    }
 
     #[test]
     fn rejects_a_non_http_url_without_touching_the_cache() {
@@ -116,6 +177,115 @@ mod tests {
             .expect_err("line breaks must be rejected");
 
         assert_eq!(error.code(), "invalid-headers");
+        assert_eq!(fs::read(&path).expect("read cache"), b"old");
+    }
+
+    #[test]
+    fn rule_provider_refresh_replaces_changed_content_atomically() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules.yaml");
+        fs::write(&path, b"old\n").expect("write cache");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("set mode");
+        }
+
+        let (url, server) = serve(200, b"new\n");
+        let status = refresh_rule_provider_cache("rules", &url, &path, &BTreeMap::new())
+            .expect("refresh cache");
+        server.join().expect("mock server");
+
+        assert_eq!(status, ProviderCacheStatus::Changed);
+        assert_eq!(fs::read(&path).expect("read cache"), b"new\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn rule_provider_refresh_detects_unchanged_content() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules.yaml");
+        fs::write(&path, b"same\n").expect("write cache");
+
+        let (url, server) = serve(200, b"same\n");
+        let status = refresh_rule_provider_cache("rules", &url, &path, &BTreeMap::new())
+            .expect("refresh cache");
+        server.join().expect("mock server");
+
+        assert_eq!(status, ProviderCacheStatus::Unchanged);
+        assert_eq!(fs::read(&path).expect("read cache"), b"same\n");
+    }
+
+    #[test]
+    fn rule_provider_refresh_keeps_the_last_good_cache_on_failure() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules.yaml");
+        fs::write(&path, b"old\n").expect("write cache");
+
+        let (url, server) = serve(500, b"failure");
+        let error = refresh_rule_provider_cache("rules", &url, &path, &BTreeMap::new())
+            .expect_err("status must fail the refresh");
+        server.join().expect("mock server");
+
+        assert_eq!(error.code(), "fetch-http-status");
+        assert_eq!(fs::read(&path).expect("read cache"), b"old\n");
+    }
+
+    #[test]
+    fn rule_provider_refresh_rejects_a_non_http_url_without_touching_the_cache() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules.yaml");
+        fs::write(&path, b"old").expect("write cache");
+
+        let error =
+            refresh_rule_provider_cache("rules", "file:///tmp/rules", &path, &BTreeMap::new())
+                .expect_err("file URL must be rejected");
+
+        assert_eq!(error.code(), "invalid-url");
+        assert!(error.to_string().contains("rule provider `rules`"));
+        assert_eq!(fs::read(&path).expect("read cache"), b"old");
+    }
+
+    #[test]
+    fn rule_provider_refresh_rejects_unsafe_headers_without_touching_the_cache() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules.yaml");
+        fs::write(&path, b"old").expect("write cache");
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-Test".to_string(),
+            vec!["ok\r\nInjected: yes".to_string()],
+        );
+
+        let error =
+            refresh_rule_provider_cache("rules", "http://127.0.0.1:1/rules", &path, &headers)
+                .expect_err("line breaks must be rejected");
+
+        assert_eq!(error.code(), "invalid-headers");
+        assert_eq!(fs::read(&path).expect("read cache"), b"old");
+    }
+
+    #[test]
+    fn rule_provider_refresh_errors_do_not_leak_url_credentials() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rules.yaml");
+        fs::write(&path, b"old").expect("write cache");
+
+        let token = "fixture-credential";
+        let (url, server) = serve_disconnect();
+        let url = url.replacen("http://", &format!("http://user:{}@", token), 1);
+        let error = refresh_rule_provider_cache("rules", &url, &path, &BTreeMap::new())
+            .expect_err("closed connection must fail the refresh");
+        server.join().expect("mock server");
+
+        assert_eq!(error.code(), "fetch-transport");
+        assert!(!error.to_string().contains(token));
+        assert!(!error.to_string().contains("user"));
         assert_eq!(fs::read(&path).expect("read cache"), b"old");
     }
 }

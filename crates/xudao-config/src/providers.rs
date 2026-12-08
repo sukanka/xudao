@@ -8,7 +8,7 @@ use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatche
 
 use crate::error::ConfigError;
 use crate::fetch::{read_text, resolve_path};
-use crate::model::{ProxyProviderKind, RuleProvider};
+use crate::model::{ProxyProviderKind, RuleProvider, RuleProviderCache};
 
 const MAX_PROVIDER_ENTRIES: usize = 500_000;
 const MAX_ENTRY_BYTES: usize = 4096;
@@ -72,6 +72,11 @@ pub(crate) struct ProviderSpec {
     pub kind: ProxyProviderKind,
     pub behavior: ProviderBehavior,
     pub format: ProviderFormat,
+    pub url: Option<String>,
+    pub interval_secs: Option<u64>,
+    pub headers: BTreeMap<String, Vec<String>>,
+    /// Local file path, or the cache path for HTTP providers. `ProviderSet::insert`
+    /// resolves relative paths against the configuration base directory.
     pub path: PathBuf,
 }
 
@@ -112,12 +117,13 @@ impl ProviderSet {
         }
     }
 
-    pub fn insert(&mut self, name: String, spec: ProviderSpec) -> Result<(), ConfigError> {
+    pub fn insert(&mut self, name: String, mut spec: ProviderSpec) -> Result<(), ConfigError> {
         if name.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "rule provider name must not be empty".to_string(),
             ));
         }
+        spec.path = resolve_path(self.base.as_deref(), &spec.path);
         self.specs.insert(name, spec);
         Ok(())
     }
@@ -141,6 +147,29 @@ impl ProviderSet {
             .collect()
     }
 
+    /// Refresh specs for scheduled HTTP cache updates.
+    ///
+    /// Unlike [`Self::metadata`], these retain the URL and headers and are not
+    /// exposed through the control API. Paths are resolved against the
+    /// configuration base directory.
+    pub fn refresh_specs(&self) -> BTreeMap<String, RuleProviderCache> {
+        self.specs
+            .iter()
+            .map(|(name, spec)| {
+                (
+                    name.clone(),
+                    RuleProviderCache {
+                        kind: spec.kind,
+                        url: spec.url.clone(),
+                        path: spec.path.clone(),
+                        interval_secs: spec.interval_secs,
+                        headers: spec.headers.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub fn expand(&mut self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
         if target.trim().is_empty() {
             return Err(ConfigError::Invalid(
@@ -151,7 +180,7 @@ impl ProviderSet {
             let spec = self.specs.get(name).cloned().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
             })?;
-            let rules = load_provider(name, &spec, self.base.as_deref())?;
+            let rules = load_provider(name, &spec)?;
             self.loaded.insert(name.to_string(), rules);
         }
         let rules = self.loaded.get(name).ok_or_else(|| {
@@ -198,16 +227,11 @@ impl ProviderSet {
     }
 }
 
-fn load_provider(
-    name: &str,
-    spec: &ProviderSpec,
-    base: Option<&Path>,
-) -> Result<ProviderRules, ConfigError> {
-    let path = resolve_path(base, &spec.path);
-    let text = read_text("rule provider", name, &path)?;
+fn load_provider(name: &str, spec: &ProviderSpec) -> Result<ProviderRules, ConfigError> {
+    let text = read_text("rule provider", name, &spec.path)?;
 
     let entries = match spec.format {
-        ProviderFormat::Yaml => parse_yaml(name, &path, &text)?,
+        ProviderFormat::Yaml => parse_yaml(name, &spec.path, &text)?,
         ProviderFormat::Text => text
             .lines()
             .map(str::trim)
@@ -309,6 +333,9 @@ mod tests {
             kind: ProxyProviderKind::File,
             behavior,
             format,
+            url: None,
+            interval_secs: None,
+            headers: BTreeMap::new(),
             path,
         }
     }
@@ -439,6 +466,64 @@ mod tests {
         let rules = providers.expand("relative", "DIRECT").expect("expand");
         assert_eq!(rules.len(), 1);
         assert!(matches!(&rules[0], Rule::RuleSet { .. }));
+        assert_eq!(
+            providers.refresh_specs()["relative"].path,
+            directory.path().join("rules.yaml")
+        );
+    }
+
+    #[test]
+    fn refresh_specs_retain_http_metadata() {
+        let mut providers = ProviderSet::new(None);
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), vec!["xudao".to_string()]);
+        providers
+            .insert(
+                "remote".to_string(),
+                ProviderSpec {
+                    kind: ProxyProviderKind::Http,
+                    behavior: ProviderBehavior::Domain,
+                    format: ProviderFormat::Text,
+                    url: Some("https://example.invalid/rules.txt".to_string()),
+                    interval_secs: Some(300),
+                    headers,
+                    path: PathBuf::from("rules.txt"),
+                },
+            )
+            .expect("insert");
+
+        let specs = providers.refresh_specs();
+        let spec = &specs["remote"];
+        assert_eq!(spec.kind, ProxyProviderKind::Http);
+        assert_eq!(
+            spec.url.as_deref(),
+            Some("https://example.invalid/rules.txt")
+        );
+        assert_eq!(spec.interval_secs, Some(300));
+        assert_eq!(spec.headers["User-Agent"], ["xudao"]);
+        assert_eq!(spec.path, PathBuf::from("rules.txt"));
+        assert_eq!(providers.metadata()["remote"].format, "text");
+        assert_eq!(providers.metadata()["remote"].rule_count, 0);
+    }
+
+    #[test]
+    fn resolves_relative_paths_exactly_once() {
+        let mut providers = ProviderSet::new(Some(Path::new("data")));
+        providers
+            .insert(
+                "relative".to_string(),
+                spec(
+                    ProviderBehavior::Domain,
+                    ProviderFormat::Yaml,
+                    PathBuf::from("rules.yaml"),
+                ),
+            )
+            .expect("insert");
+
+        assert_eq!(
+            providers.refresh_specs()["relative"].path,
+            PathBuf::from("data/rules.yaml")
+        );
     }
 
     #[test]
