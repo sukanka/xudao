@@ -1462,6 +1462,7 @@ impl TrafficHandler for EngineState {
             .await?;
         self.enrich_process(&mut meta, ProcessProtocol::Tcp).await;
         let route = self.select(&target, domain.as_deref(), &meta, Network::Tcp)?;
+        let process = meta.process.as_deref();
         let info = ConnectionInfo {
             source: meta.source,
             inbound: meta.inbound.to_string(),
@@ -1474,6 +1475,13 @@ impl TrafficHandler for EngineState {
             destination_port: target.port,
             outbound: route.outbound_name.to_string(),
             rule: route.rule.clone(),
+            uid: process.map(|process| process.uid),
+            process_name: process
+                .and_then(|process| process.name.as_deref())
+                .map(str::to_string),
+            process_path: process
+                .and_then(|process| process.path.as_deref())
+                .map(str::to_string),
         };
         let tracked = self.shared.tracker.track(info);
         tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
@@ -1524,6 +1532,7 @@ impl TrafficHandler for EngineState {
         };
         self.enrich_process(&mut meta, ProcessProtocol::Udp).await;
         let route = self.select(&target, domain.as_deref(), &meta, Network::Udp)?;
+        let process = meta.process.as_deref();
         let info = ConnectionInfo {
             source: flow.client,
             inbound: meta.inbound.to_string(),
@@ -1536,6 +1545,13 @@ impl TrafficHandler for EngineState {
             destination_port: target.port,
             outbound: route.outbound_name.to_string(),
             rule: route.rule.clone(),
+            uid: process.map(|process| process.uid),
+            process_name: process
+                .and_then(|process| process.name.as_deref())
+                .map(str::to_string),
+            process_path: process
+                .and_then(|process| process.path.as_deref())
+                .map(str::to_string),
         };
         let tracked = self
             .shared

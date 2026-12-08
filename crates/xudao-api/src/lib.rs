@@ -423,6 +423,9 @@ fn connection_json(record: &ConnectionRecord) -> Value {
             "remoteDestination": record.destination,
             "inboundName": record.inbound,
             "inboundPort": record.inbound_port,
+            "uid": record.uid.unwrap_or(0),
+            "process": record.process_name.as_deref().unwrap_or_default(),
+            "processPath": record.process_path.as_deref().unwrap_or_default(),
         },
         "upload": record.upload(),
         "download": record.download(),
@@ -796,6 +799,9 @@ mod tests {
                 destination_port: 443,
                 outbound: "proxy".to_string(),
                 rule: Some("DomainSuffix,example.com".to_string()),
+                uid: Some(1000),
+                process_name: Some("curl".to_string()),
+                process_path: Some("/usr/bin/curl".to_string()),
             })
             .expect("track connection");
         let server = start(
@@ -820,6 +826,12 @@ mod tests {
         );
         assert!(response.contains("\"chains\":[\"proxy\"]"), "{response}");
         assert!(response.contains("DomainSuffix,example.com"), "{response}");
+        assert!(response.contains("\"uid\":1000"), "{response}");
+        assert!(response.contains("\"process\":\"curl\""), "{response}");
+        assert!(
+            response.contains("\"processPath\":\"/usr/bin/curl\""),
+            "{response}"
+        );
 
         let id = tracked.record().id;
         let closed = request(
@@ -833,6 +845,47 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), tracked.closed())
             .await
             .expect("close notification");
+        drop(tracked);
+    }
+
+    #[tokio::test]
+    async fn connections_endpoint_renders_missing_process_metadata_as_empty() {
+        let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+        let tracked = engine
+            .track_connection(ConnectionInfo {
+                source: "127.0.0.1:34568".parse().expect("source"),
+                inbound: "mixed".to_string(),
+                inbound_port: 7890,
+                destination: "example.com:443".to_string(),
+                host: Some("example.com".to_string()),
+                destination_ip: None,
+                destination_port: 443,
+                outbound: "proxy".to_string(),
+                rule: Some("DomainSuffix,example.com".to_string()),
+                uid: None,
+                process_name: None,
+                process_path: None,
+            })
+            .expect("track connection");
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let response = request(
+            server.address(),
+            "GET /connections HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"uid\":0"), "{response}");
+        assert!(response.contains("\"process\":\"\""), "{response}");
+        assert!(response.contains("\"processPath\":\"\""), "{response}");
         drop(tracked);
     }
 

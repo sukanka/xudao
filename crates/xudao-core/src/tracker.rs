@@ -36,6 +36,12 @@ pub struct ConnectionInfo {
     pub destination_port: u16,
     pub outbound: String,
     pub rule: Option<String>,
+    /// Best-effort UID of the socket that created the connection.
+    pub uid: Option<u32>,
+    /// Best-effort process name from the kernel `comm` field.
+    pub process_name: Option<String>,
+    /// Best-effort executable path from `/proc/<pid>/exe`.
+    pub process_path: Option<String>,
 }
 
 #[derive(Debug)]
@@ -50,6 +56,12 @@ pub struct ConnectionRecord {
     pub destination_port: u16,
     pub outbound: String,
     pub rule: Option<String>,
+    /// Best-effort UID of the socket that created the connection.
+    pub uid: Option<u32>,
+    /// Best-effort process name from the kernel `comm` field.
+    pub process_name: Option<String>,
+    /// Best-effort executable path from `/proc/<pid>/exe`.
+    pub process_path: Option<String>,
     pub network: ConnectionNetwork,
     pub started: SystemTime,
     upload: AtomicU64,
@@ -143,6 +155,9 @@ impl Tracker {
             destination_port: info.destination_port,
             outbound: info.outbound,
             rule: info.rule,
+            uid: info.uid,
+            process_name: info.process_name,
+            process_path: info.process_path,
             network,
             started: SystemTime::now(),
             upload: AtomicU64::new(0),
@@ -300,6 +315,9 @@ mod tests {
             destination_port: 443,
             outbound: "proxy".to_string(),
             rule: Some("DomainSuffix,example.com".to_string()),
+            uid: None,
+            process_name: None,
+            process_path: None,
         }
     }
 
@@ -351,6 +369,21 @@ mod tests {
         assert_eq!(tcp.record().network, ConnectionNetwork::Tcp);
         assert_eq!(udp.record().network, ConnectionNetwork::Udp);
         assert_eq!(udp.record().network.as_str(), "udp");
+    }
+
+    #[test]
+    fn copies_process_metadata() {
+        let tracker = Arc::new(Tracker::new(1));
+        let mut connection = info("example.com");
+        connection.uid = Some(1000);
+        connection.process_name = Some("curl".to_string());
+        connection.process_path = Some("/usr/bin/curl".to_string());
+
+        let tracked = tracker.track(connection).expect("track");
+        let record = tracked.record();
+        assert_eq!(record.uid, Some(1000));
+        assert_eq!(record.process_name.as_deref(), Some("curl"));
+        assert_eq!(record.process_path.as_deref(), Some("/usr/bin/curl"));
     }
 
     #[test]
