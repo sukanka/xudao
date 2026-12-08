@@ -83,6 +83,8 @@ pub struct Engine {
     health: Arc<HealthState>,
     /// One limit shared by all group health checks.
     health_probes: Arc<Semaphore>,
+    #[cfg(test)]
+    health_task_peak: std::sync::atomic::AtomicUsize,
     tracker: Arc<Tracker>,
 }
 
@@ -211,6 +213,8 @@ impl Engine {
             dns_dialer,
             health: Arc::new(HealthState::new()),
             health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
+            #[cfg(test)]
+            health_task_peak: std::sync::atomic::AtomicUsize::new(0),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
         })
     }
@@ -949,26 +953,40 @@ impl Engine {
         }
 
         let semaphore = Arc::clone(&self.health_probes);
+        let mut targets = targets.into_iter();
         let mut tasks = JoinSet::new();
-        for target in targets {
-            let Some((outbound_name, outbound)) = self.find_outbound(&target) else {
-                continue;
-            };
-            let outbound = outbound.clone();
-            let outbound_name = outbound_name.to_string();
-            let url = url.to_string();
-            let dialer = self.dialer.clone();
-            let semaphore = Arc::clone(&semaphore);
-            tasks.spawn(async move {
-                let _permit = semaphore.acquire_owned().await.ok()?;
-                let result =
-                    probe::http_probe(&outbound, &url, &dialer, timeout, expected_status).await;
-                Some((outbound_name, result))
-            });
-        }
+        loop {
+            while tasks.len() < MAX_CONCURRENT_HEALTH_PROBES {
+                let Some(target) = targets.next() else {
+                    break;
+                };
+                let Some((outbound_name, outbound)) = self.find_outbound(&target) else {
+                    continue;
+                };
+                // Hold the permit before cloning the outbound and connection
+                // settings so queued targets cost nothing beyond their name.
+                let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                    break;
+                };
+                let outbound = outbound.clone();
+                let outbound_name = outbound_name.to_string();
+                let url = url.to_string();
+                let dialer = self.dialer.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let result =
+                        probe::http_probe(&outbound, &url, &dialer, timeout, expected_status).await;
+                    (outbound_name, result)
+                });
+                #[cfg(test)]
+                self.health_task_peak
+                    .fetch_max(tasks.len(), Ordering::Relaxed);
+            }
 
-        while let Some(joined) = tasks.join_next().await {
-            let Ok(Some((name, result))) = joined else {
+            let Some(joined) = tasks.join_next().await else {
+                break;
+            };
+            let Ok((name, result)) = joined else {
                 continue;
             };
             match result {
@@ -1667,6 +1685,10 @@ mod tests {
         assert!(
             peak <= MAX_CONCURRENT_HEALTH_PROBES,
             "global probe limit exceeded: peak={peak}"
+        );
+        assert!(
+            engine.health_task_peak.load(Ordering::Relaxed) <= MAX_CONCURRENT_HEALTH_PROBES,
+            "too many live probe tasks"
         );
     }
 

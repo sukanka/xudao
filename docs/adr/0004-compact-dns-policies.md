@@ -49,9 +49,11 @@ preserved. Non-geosite policy patterns keep the existing exact, `+.suffix`,
 Health probes now use one `Arc<Semaphore>` owned by `Engine`, shared by every
 group. The limit is `MAX_CONCURRENT_HEALTH_PROBES = 16`. Sixteen is the previous
 per-group bound, so worst-case in-flight probe memory stays close to one old
-group's burst rather than scaling with the number of groups. Per-group
-scheduling, intervals, URL-test selection, and health-state updates are
-unchanged.
+group's burst rather than scaling with the number of groups. `check_group`
+acquires a permit before it clones the outbound, URL, or dialer, and it keeps at
+most 16 `JoinSet` tasks alive. Targets still waiting for a permit retain only
+their name. Per-group scheduling, intervals, URL-test selection, and health-state
+updates are unchanged.
 
 ## Consequences
 
