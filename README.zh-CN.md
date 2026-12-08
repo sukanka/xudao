@@ -74,10 +74,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   系统解析器。
 - 文件型 provider 的自动刷新（它们只在加载或重载时读取）、按 provider 热切换，
   以及 provider `proxy` 的抓取路由。provider 健康检查仍只通过采用其设置的组运行。
-- Android `VpnService` 的 UID 归属，以及原生 TOML 的 `PROCESS-NAME`、
-  `PROCESS-PATH`、`UID` 和 `find-process-mode` 支持（目前请使用 mihomo YAML
-  前端）。转发/容器流量和 SOCKS UDP 没有可归属的元组，因此无法进行进程/UID
-  匹配。
+- Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
+  元组，因此无法进行进程/UID 匹配。
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
 - Android `VpnService` 集成。
 - 完整的 Clash 面板兼容。
@@ -251,10 +249,11 @@ HTTP(S)，校验 header，使用 10 秒超时和 8 MiB 上限；内容未变化�
 `url`、`interval`（秒，或 `30s`、`5m`、`1h` 这类时长）和 `header`（字符串或
 字符串列表）。HTTP provider 的 `path` 是缓存路径。
 
-`find-process-mode` 通过 mihomo YAML 前端提供：`off` 关闭归属；`strict`（默认）
+`find-process-mode` 在两种前端中均可用（原生 TOML 使用 `[general]` 下的
+`find-process-mode` 或 `find_process_mode`）：`off` 关闭归属；`strict`（默认）
 只在已加载规则需要 UID 或进程元数据时解析；`always` 会为每个 TCP 连接和 TUN
-UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 TOML 尚不能表达
-`find-process-mode` 或 `UID`/`PROCESS-*` 规则。UID 对本机 TCP 和 TUN UDP 有效。
+UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 TOML 和 mihomo YAML
+都可表达 `UID`/`PROCESS-*` 规则。UID 对本机 TCP 和 TUN UDP 有效。
 进程名/路径是尽力而为，需要可读的 `/proc`（同 UID，或 root/`CAP_SYS_PTRACE`）。
 转发或容器流量以及 SOCKS UDP 没有可归属的元组，因此这些条件为假，连接继续。
 详见 [`docs/config.md`](docs/config.md#56-process-and-uid-attribution-linux)。

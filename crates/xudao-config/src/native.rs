@@ -11,10 +11,10 @@ use crate::dns_conf::parse_servers;
 use crate::error::ConfigError;
 use crate::fetch::{ensure_cached, resolve_path, validate_headers, validate_http_url};
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, GroupKind, HttpOutbound, Hysteria2Outbound,
-    Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup, ProxyProviderKind, REJECT,
-    ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
-    WsOptions,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, FindProcessMode, GroupKind, HttpOutbound,
+    Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup,
+    ProxyProviderKind, REJECT, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, TunConfig,
+    VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
@@ -50,6 +50,8 @@ struct NativeGeneral {
     mode: Option<String>,
     #[serde(default, alias = "log-level")]
     log_level: Option<String>,
+    #[serde(default, alias = "find-process-mode")]
+    find_process_mode: Option<String>,
     #[serde(default)]
     geoip_path: Option<PathBuf>,
     #[serde(default)]
@@ -296,6 +298,18 @@ enum NativeRule {
         value: String,
         target: String,
     },
+    ProcessName {
+        value: String,
+        target: String,
+    },
+    ProcessPath {
+        value: String,
+        target: String,
+    },
+    Uid {
+        value: u32,
+        target: String,
+    },
     RuleSet {
         provider: String,
         target: String,
@@ -362,6 +376,15 @@ enum NativeCondition {
     Network {
         value: String,
     },
+    ProcessName {
+        value: String,
+    },
+    ProcessPath {
+        value: String,
+    },
+    Uid {
+        value: u32,
+    },
     #[serde(rename = "geoip")]
     GeoIp {
         value: String,
@@ -424,6 +447,14 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         Some(value) => LogLevel::parse(value)
             .ok_or_else(|| ConfigError::Invalid(format!("unknown log level `{value}`")))?,
         None => LogLevel::default(),
+    };
+    let find_process_mode = match raw.general.find_process_mode.as_deref() {
+        Some(value) => Some(FindProcessMode::parse(value).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "unknown find-process-mode `{value}`; expected off, strict, or always"
+            ))
+        })?),
+        None => None,
     };
 
     let api = raw
@@ -626,6 +657,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         rule_providers,
         rule_provider_caches,
         tun,
+        find_process_mode,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,
         ..Config::default()
@@ -1019,6 +1051,20 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::Network { value, target })
         }
+        NativeRule::ProcessName { value, target } => {
+            validate_nonempty(&value, "process name")?;
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::ProcessName { value, target })
+        }
+        NativeRule::ProcessPath { value, target } => {
+            validate_nonempty(&value, "process path")?;
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::ProcessPath { value, target })
+        }
+        NativeRule::Uid { value, target } => {
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::Uid { value, target })
+        }
         NativeRule::RuleSet { .. } => Err(ConfigError::Invalid(
             "rule-set entries must be expanded before conversion".to_string(),
         )),
@@ -1133,6 +1179,15 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
             })?;
             Ok(Rule::Network { value, target })
         }
+        NativeCondition::ProcessName { value } => {
+            validate_nonempty(&value, "process name")?;
+            Ok(Rule::ProcessName { value, target })
+        }
+        NativeCondition::ProcessPath { value } => {
+            validate_nonempty(&value, "process path")?;
+            Ok(Rule::ProcessPath { value, target })
+        }
+        NativeCondition::Uid { value } => Ok(Rule::Uid { value, target }),
         NativeCondition::GeoIp { value } | NativeCondition::GeoSite { value } => {
             Err(ConfigError::Unsupported(format!(
                 "GEOIP/GEOSITE condition `{value}` inside logical rules is not supported"
@@ -1765,6 +1820,202 @@ type = "direct"
 [[rules]]
 type = "match"
 target = "DIRECT"
+"#;
+        assert!(parse(config).is_err());
+    }
+
+    fn flow() -> xudao_rules::Flow<'static> {
+        xudao_rules::Flow {
+            domain: None,
+            dst_ip: None,
+            dst_port: 443,
+            src_ip: None,
+            src_port: 0,
+            inbound: None,
+            inbound_port: 0,
+            network: Network::Tcp,
+            process_name: None,
+            process_path: None,
+            uid: None,
+        }
+    }
+
+    #[test]
+    fn parses_find_process_mode() {
+        for (value, expected) in [
+            ("off", FindProcessMode::Off),
+            ("strict", FindProcessMode::Strict),
+            ("always", FindProcessMode::Always),
+        ] {
+            let config = format!(
+                r#"
+version = 1
+[general]
+find-process-mode = "{value}"
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            );
+            let result = parse(&config).expect("config should parse");
+            assert_eq!(result.config.find_process_mode, Some(expected));
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_find_process_mode() {
+        let config = r#"
+version = 1
+[general]
+find-process-mode = "sometimes"
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        assert!(matches!(
+            parse(config),
+            Err(ConfigError::Invalid(message)) if message.contains("find-process-mode")
+        ));
+    }
+
+    #[test]
+    fn parses_and_routes_process_and_uid_rules() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "process-name"
+value = "curl"
+target = "REJECT"
+[[rules]]
+type = "process-path"
+value = "/usr/bin/curl"
+target = "REJECT"
+[[rules]]
+type = "uid"
+value = 1000
+target = "REJECT"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert_eq!(result.config.rules.len(), 4);
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::ProcessName { value, target } if value == "curl" && target == "REJECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[1],
+            Rule::ProcessPath { value, target }
+                if value == "/usr/bin/curl" && target == "REJECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[2],
+            Rule::Uid { value: 1000, target } if target == "REJECT"
+        ));
+
+        let engine = xudao_rules::Engine::new(result.config.rules);
+        let mut candidate = flow();
+        candidate.process_name = Some("curl");
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow();
+        candidate.process_path = Some("/usr/bin/curl");
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow();
+        candidate.uid = Some(1000);
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        assert_eq!(engine.route(&flow()), Some("DIRECT"));
+    }
+
+    #[test]
+    fn parses_and_matches_logical_process_conditions() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "and"
+target = "REJECT"
+rules = [
+  { type = "process-name", value = "curl" },
+  { type = "uid", value = 1000 },
+]
+[[rules]]
+type = "or"
+target = "REJECT"
+rules = [
+  { type = "process-path", value = "/usr/bin/wget" },
+  { type = "uid", value = 0 },
+]
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::And { rules, target } if target == "REJECT" && rules.len() == 2
+        ));
+        assert!(matches!(
+            &result.config.rules[1],
+            Rule::Or { rules, target } if target == "REJECT" && rules.len() == 2
+        ));
+
+        let engine = xudao_rules::Engine::new(result.config.rules);
+
+        let mut candidate = flow();
+        candidate.process_name = Some("curl");
+        candidate.uid = Some(1000);
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow();
+        candidate.process_name = Some("curl");
+        assert_eq!(engine.route(&candidate), Some("DIRECT"));
+
+        let mut candidate = flow();
+        candidate.process_path = Some("/usr/bin/wget");
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        let mut candidate = flow();
+        candidate.uid = Some(0);
+        assert_eq!(engine.route(&candidate), Some("REJECT"));
+
+        assert_eq!(engine.route(&flow()), Some("DIRECT"));
+    }
+
+    #[test]
+    fn rejects_empty_process_rule_values() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "process-name"
+value = "  "
+target = "REJECT"
+"#;
+        assert!(parse(config).is_err());
+    }
+
+    #[test]
+    fn rejects_uid_values_outside_u32() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "uid"
+value = -1
+target = "REJECT"
 "#;
         assert!(parse(config).is_err());
     }

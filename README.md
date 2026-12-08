@@ -92,11 +92,9 @@ implemented yet, and protocol breadth is still growing.
   Per-provider hot swaps and provider `proxy` fetch routing are also not
   implemented. Provider health checks still run only through groups that adopt
   them.
-- Android UID attribution for `VpnService`, and native TOML
-  `PROCESS-NAME`/`PROCESS-PATH`/`UID` and `find-process-mode` support (use the
-  mihomo YAML frontend today). Process/UID matching is unavailable for
-  forwarded/container traffic and SOCKS UDP because they have no attributable
-  tuple.
+- Android UID attribution for `VpnService`. Process/UID matching is unavailable
+  for forwarded/container traffic and SOCKS UDP because they have no
+  attributable tuple.
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and
   multiplexed transports.
 - Android `VpnService` integration.
@@ -304,15 +302,16 @@ Native TOML rule providers support `type = "http"` with `url`, `interval`
 list of strings), in addition to `type = "file"`. `path` is the cache path for
 HTTP providers.
 
-`find-process-mode` is available through the mihomo YAML frontend: `off`
-disables attribution; `strict` (the default) resolves only when a loaded rule
-needs UID or process metadata; `always` resolves every TCP connection and TUN
-UDP flow, while the `/proc` scan still runs only when process rules exist.
-Native TOML cannot express `find-process-mode` or `UID`/`PROCESS-*` rules yet.
-UID works for local TCP and TUN UDP. Process name/path are best-effort and
-require `/proc` readability (same UID, or root/`CAP_SYS_PTRACE`). Forwarded or
-container traffic and SOCKS UDP have no attributable tuple, so those conditions
-evaluate false and the connection continues. See
+`find-process-mode` is available in both frontends (`find-process-mode` or
+`find_process_mode` under `[general]` in native TOML): `off` disables
+attribution; `strict` (the default) resolves only when a loaded rule needs UID
+or process metadata; `always` resolves every TCP connection and TUN UDP flow,
+while the `/proc` scan still runs only when process rules exist. Both
+frontends support `UID`/`PROCESS-*` rules. UID works for local TCP
+and TUN UDP. Process name/path are best-effort and require `/proc` readability
+(same UID, or root/`CAP_SYS_PTRACE`). Forwarded or container traffic and SOCKS
+UDP have no attributable tuple, so those conditions evaluate false and the
+connection continues. See
 [`docs/config.md`](docs/config.md#56-process-and-uid-attribution-linux).
 
 ## Protocol interop tests

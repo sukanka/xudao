@@ -5,7 +5,7 @@ use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
 use crate::model::{
-    Config, DIRECT, GroupKind, Mode, Outbound, ProxyGroup, REJECT, SnifferProtocol,
+    Config, DIRECT, FindProcessMode, GroupKind, Mode, Outbound, ProxyGroup, REJECT, SnifferProtocol,
 };
 use crate::native;
 
@@ -340,9 +340,11 @@ fn validate(
                 .to_string(),
         );
     }
-    if config.rules.iter().any(rule_uses_process_metadata) {
+    if config.find_process_mode == Some(FindProcessMode::Off)
+        && config.rules.iter().any(rule_uses_process_metadata)
+    {
         warnings.push(
-            "PROCESS-NAME, PROCESS-PATH, and UID rules are parsed but connection metadata does not include process or UID information yet; those rules will not match"
+            "PROCESS-NAME, PROCESS-PATH, and UID rules are disabled by find-process-mode = \"off\" and will not match"
                 .to_string(),
         );
     }
@@ -754,6 +756,73 @@ rules:
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("geosite.dat was not found"))
+        );
+    }
+
+    #[test]
+    fn warns_only_when_process_rules_are_disabled_by_mode() {
+        fn config(mode: &str, rule: &str) -> String {
+            format!(
+                r#"
+version = 1
+[general]
+find-process-mode = "{mode}"
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+{rule}
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            )
+        }
+
+        let uid_rule = r#"[[rules]]
+type = "uid"
+value = 1000
+target = "REJECT"
+"#;
+
+        let loaded = parse_native(&config("off", uid_rule)).expect("config");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("disabled by find-process-mode"))
+        );
+
+        for mode in ["strict", "always"] {
+            let loaded = parse_native(&config(mode, uid_rule)).expect("config");
+            assert!(
+                !loaded
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("disabled by find-process-mode"))
+            );
+        }
+
+        let logical_rule = r#"[[rules]]
+type = "and"
+target = "REJECT"
+rules = [
+  { type = "process-name", value = "curl" },
+  { type = "domain-suffix", value = "example.com" },
+]
+"#;
+        let loaded = parse_native(&config("off", logical_rule)).expect("config");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("disabled by find-process-mode"))
+        );
+
+        let loaded = parse_native(&config("off", "")).expect("config");
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("disabled by find-process-mode"))
         );
     }
 }

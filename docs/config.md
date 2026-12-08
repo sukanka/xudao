@@ -337,6 +337,29 @@ type = "match"
 target = "DIRECT"
 ```
 
+Native TOML configures process attribution under `[general]` and supports the
+process/UID rule types:
+
+```toml
+[general]
+find-process-mode = "strict" # off, strict (default), or always
+
+[[rules]]
+type = "process-name"
+value = "curl"
+target = "proxy"
+
+[[rules]]
+type = "process-path"
+value = "/usr/bin/curl"
+target = "REJECT"
+
+[[rules]]
+type = "uid"
+value = 1000
+target = "REJECT"
+```
+
 `IN-NAME` matches the inbound name and `IN-PORT` matches its listen port.
 `SRC-IP-CIDR` and `SRC-PORT` use the client address reported by the datapath.
 `IP-CIDR6` is stored as an IPv6 `IpNet`. `GEOIP` accepts a trailing
@@ -346,10 +369,11 @@ process conditions are allowed inside logical rules; geo conditions are
 compiled recursively into those rules. If geo data is unavailable, the rules
 are kept unexpanded with a warning and `check` still succeeds; starting the
 daemon refuses to run instead of silently misrouting those rules.
-`PROCESS-NAME`, `PROCESS-PATH`, and `UID`
-match when the Linux attribution path supplies metadata (see 5.6). A condition
-whose datum is unavailable evaluates false and the connection continues. Native
-TOML cannot express these rule types yet; use the mihomo YAML frontend.
+`PROCESS-NAME`, `PROCESS-PATH`, and `UID` match when the Linux attribution
+path supplies metadata (see 5.6); native TOML spells them
+`type = "process-name"`, `type = "process-path"`, and `type = "uid"`. A
+condition whose datum is unavailable evaluates false and the connection
+continues.
 
 Rule providers are supported in both frontends. `RULE-SET` compiles in place at
 load time, so rule order is preserved and an entire provider becomes one rule.
@@ -495,7 +519,8 @@ warning; native TOML keeps the fail-closed error. General settings such as
 `unified-delay`, `tcp-concurrent`, keep-alive values, CORS, profile persistence,
 geodata/geox URLs, `interface-name`, and `routing-mark` are stored for future
 runtimes. `find-process-mode` drives Linux-local attribution (5.6); it is
-available through the mihomo frontend and is not expressible in native TOML.
+available as `find-process-mode` (or `find_process_mode`) under `[general]` in
+native TOML and as `find-process-mode` in the mihomo frontend.
 Geo databases are discovered in the `-d` data directory as
 `GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat` unless an explicit config
 path or environment variable takes precedence.
@@ -524,8 +549,8 @@ Known deviations from mihomo in this package:
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error.
 - Process/UID rules match only where Linux-local attribution succeeds; forwarded
-  or container traffic and SOCKS UDP have no metadata. Native TOML cannot express
-  `UID`/`PROCESS-*` rules or `find-process-mode`, and Android UID lookup is not
+  or container traffic and SOCKS UDP have no metadata. Both frontends support
+  `UID`/`PROCESS-*` rules and `find-process-mode`; Android UID lookup is not
   implemented.
 - Missing geo data downgrades loading to a warning; `run` then refuses to start
   rather than silently ignoring GEOIP/GEOSITE rules.
@@ -787,9 +812,10 @@ Translation status: the `zh-CN` update for this section is pending.
 
 ### 5.6 Process and UID attribution (Linux)
 
-`UID`, `PROCESS-NAME`, and `PROCESS-PATH` are available through the mihomo YAML
-frontend. Native TOML cannot express these rule types or `find-process-mode`
-yet. Attribution happens once per TCP connection or UDP flow, never per packet:
+`UID`, `PROCESS-NAME`, and `PROCESS-PATH` are available through both the native
+TOML and mihomo YAML frontends; native TOML configures `find-process-mode` (or
+`find_process_mode`) under `[general]`. Attribution happens once per TCP
+connection or UDP flow, never per packet:
 
 1. An exact `NETLINK_SOCK_DIAG` query maps the client's original tuple to the
    client socket's UID and inode. For local TCP, the client tuple comes from the
@@ -812,6 +838,9 @@ yet. Attribution happens once per TCP connection or UDP flow, never per packet:
   metadata, including inside logical rules.
 - `always`: resolve every TCP connection and TUN UDP flow; the `/proc` scan
   still runs only when process rules exist.
+
+In native TOML an unknown `find-process-mode` value is a load error; the mihomo
+frontend warns and ignores it.
 
 Availability and limits:
 
