@@ -14,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ipnet::IpNet;
@@ -37,6 +38,10 @@ const FLOW_CAPACITY: usize = 8192;
 const WRITE_QUEUE_CAPACITY: usize = 1024;
 const READ_BUFFER: usize = 65_536;
 const READY_RETRIES: usize = 16;
+/// Bounded settle window for udev's per-interface sysctl job after TUN creation.
+const RP_FILTER_SETTLE: Duration = Duration::from_secs(3);
+/// Poll interval while keeping `rp_filter` disabled during the settle window.
+const RP_FILTER_POLL: Duration = Duration::from_millis(100);
 
 /// DNS listener used to answer forwarded UDP/53 queries captured by the TUN.
 #[derive(Debug, Clone, Copy)]
@@ -771,7 +776,7 @@ impl TunDevice {
 
         let mtu = mtu.to_string();
         nft::run_ip(&["link", "set", "dev", name, "up", "mtu", &mtu])?;
-        tune_rp_filter(name);
+        tune_rp_filter(name)?;
 
         Ok(Self {
             name: name.to_string(),
@@ -805,14 +810,89 @@ fn validate_device_name(name: &str) -> Result<(), DataPathError> {
     Ok(())
 }
 
-fn tune_rp_filter(name: &str) {
+fn tune_rp_filter(name: &str) -> Result<(), DataPathError> {
     // Reverse-path filtering is evaluated when the userspace relay injects a
-    // reply into the TUN. Disable it for our own interface (the sysctl entry is
-    // removed with the device) and warn when the global setting is strict.
+    // reply into the TUN. Disable it on our own interface (the sysctl entry is
+    // removed with the device).
+    //
+    // A single write is not enough: udev's net-add rule (99-systemd.rules)
+    // runs `systemd-sysctl --prefix=/net/ipv4/conf/$name` asynchronously, and
+    // distributions commonly ship `net.ipv4.conf.*.rp_filter = 2` in
+    // `sysctl.d`, so that job can overwrite the value seconds after the device
+    // is created (observed ~2 s after TUN creation). Keep re-asserting it for a
+    // bounded settle window. This is control-plane setup, not the packet path.
+    //
+    // Fail closed when the value cannot be kept at 0. Starting anyway would
+    // silently drop every injected UDP reply (NTP, DNS, QUIC, ...), which is
+    // much harder to diagnose than a failed startup.
     let path = format!("/proc/sys/net/ipv4/conf/{name}/rp_filter");
-    if let Err(error) = std::fs::write(&path, "0") {
-        tracing::debug!(%error, %path, "could not disable rp_filter on the TUN device");
+    let deadline = Instant::now() + RP_FILTER_SETTLE;
+    let mut last_error: Option<String>;
+    let mut applied = false;
+
+    loop {
+        let needs_write = match std::fs::read_to_string(&path) {
+            Ok(value) if value.trim() == "0" => {
+                last_error = None;
+                false
+            }
+            Ok(value) => {
+                last_error = Some(format!("read back `{}`", value.trim()));
+                true
+            }
+            Err(error) => {
+                // The sysctl entry is registered with the netdevice; it can be
+                // briefly absent right after creation.
+                last_error = Some(format!("read failed: {error}"));
+                true
+            }
+        };
+
+        if needs_write {
+            match std::fs::write(&path, "0") {
+                Ok(()) => match std::fs::read_to_string(&path) {
+                    Ok(value) if value.trim() == "0" => {
+                        last_error = None;
+                        if applied {
+                            tracing::debug!(
+                                %path,
+                                "rp_filter was reset after being disabled; re-applied"
+                            );
+                        }
+                        applied = true;
+                    }
+                    Ok(value) => {
+                        last_error = Some(format!("read back `{}` after write", value.trim()));
+                    }
+                    Err(error) => {
+                        last_error = Some(format!("read failed after write: {error}"));
+                    }
+                },
+                Err(error) => {
+                    last_error = Some(format!("write failed: {error}"));
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(RP_FILTER_POLL.min(deadline - now));
     }
+
+    if let Some(error) = last_error {
+        tracing::error!(
+            %path,
+            %error,
+            "cannot keep rp_filter disabled on the TUN device; refusing to start \
+             because injected UDP replies would be dropped"
+        );
+        return Err(DataPathError::Tun(format!(
+            "cannot disable rp_filter on TUN device `{name}`: {error}"
+        )));
+    }
+
     if let Ok(value) = std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter")
         && value.trim() == "1"
     {
@@ -821,6 +901,7 @@ fn tune_rp_filter(name: &str) {
              Set it to 0 (or loose mode) to forward replies to LAN clients"
         );
     }
+    Ok(())
 }
 
 #[repr(C)]

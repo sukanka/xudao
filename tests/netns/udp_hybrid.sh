@@ -103,7 +103,12 @@ ip netns exec "$NS" ip link set dummy0 up
 ip netns exec "$NS" ip route add default dev dummy0
 ip netns exec "$NS" sysctl -qw net.ipv4.ip_forward=1
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
-ip netns exec "$NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
+# Reproduce the host defaults: `default` is 2 and `all` is 0, so a newly
+# created TUN inherits rp_filter=2. Injected UDP replies are then dropped by
+# the kernel's reverse-path check before local delivery (NTP, DNS, and other
+# UDP flows time out). xudao must disable rp_filter on its own TUN; the test
+# must not do that for it.
+ip netns exec "$NS" sysctl -qw net.ipv4.conf.default.rp_filter=2
 
 ip netns add "$CLIENT_NS"
 ip netns exec "$CLIENT_NS" ip link set lo up
@@ -159,6 +164,14 @@ done
 [ "$ready" -eq 1 ] || fail "xudao did not start the hybrid datapath"
 if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x4/(0x)?4'; then
     fail "OUTBOUND_MARK must not have a policy-routing rule"
+fi
+# With the namespace defaults above (default=2, all=0), a TUN left at
+# rp_filter=2 silently drops replies injected by the userspace UDP relay, so
+# the local and forwarded UDP checks below would time out.
+tun_rp_filter=$(ip netns exec "$NS" cat "/proc/sys/net/ipv4/conf/$TUN/rp_filter" 2>/dev/null) ||
+    tun_rp_filter=missing
+if [ "$tun_rp_filter" != "0" ]; then
+    fail "TUN $TUN rp_filter is '$tun_rp_filter', expected 0; injected UDP replies would be dropped"
 fi
 
 ip netns exec "$NS" python3 "$ROOT/tests/netns/client.py" || fail "local client failed"
