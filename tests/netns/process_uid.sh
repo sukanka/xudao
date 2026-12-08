@@ -11,10 +11,14 @@
 #
 #   sudo env XUDAO_NETNS_E2E=1 cargo test -p xudao-core --test netns_process -- --ignored
 #
-# The local client is redirected by the output chain and its UID rule must
-# reject it. The forwarded client crosses a veth into the proxy namespace and
-# has no client socket there, so attribution must fail without failing the
-# connection: the UID rule is false and MATCH routes it DIRECT.
+# IPv4 local output REDIRECT and IPv6 local output REDIRECT TCP clients are
+# rejected by their UID rule, proving SOCK_DIAG attribution for both families.
+# A local IPv6 UDP client is captured by the TUN; its first datagram is
+# attributed to the local UID and rejected (a control run with a UID outside
+# the rule echoes). Forwarded IPv4/IPv6 TCP and IPv6 UDP clients cross a veth
+# into the proxy namespace and have no client socket there, so attribution
+# must fail without failing the flow: the UID rule is false and MATCH routes
+# it DIRECT.
 #
 # PROCESS-NAME/PROCESS-PATH are intentionally not asserted: both depend on
 # /proc readability and the bounded scan deadline, so a busy host may return
@@ -28,6 +32,7 @@ CLIENT_NS="xudao-pid-$$-c"
 ECHO_NS="xudao-pid-$$-e"
 TUN=xde2e1
 TARGET_IP=198.51.100.2
+TARGET_IP6=2001:db8:2::2
 TARGET_PORT=19003
 TMP=$(mktemp -d /tmp/xudao-pid.XXXXXX)
 LOG="$TMP/xudao.log"
@@ -52,6 +57,9 @@ cleanup() {
     fi
     if [ -n "${ECHO_PID:-}" ]; then
         kill -KILL "$ECHO_PID" 2>/dev/null || true
+    fi
+    if [ -n "${ECHO6_PID:-}" ]; then
+        kill -KILL "$ECHO6_PID" 2>/dev/null || true
     fi
     for ns in "$NS" "$CLIENT_NS" "$ECHO_NS"; do
         for pid in $(ip netns pids "$ns" 2>/dev/null); do
@@ -114,40 +122,56 @@ ip netns exec "$NS" ip link set lo up
 ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
 ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
 ip netns exec "$NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.forwarding=1
 ip netns exec "$NS" sysctl -qw net.ipv4.ip_forward=1
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
 
 ip netns add "$CLIENT_NS"
 ip netns exec "$CLIENT_NS" ip link set lo up
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$CLIENT_NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
 ip netns exec "$CLIENT_NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
 ip netns exec "$NS" ip link add veth-s type veth peer name veth-c
 ip netns exec "$NS" ip link set veth-c netns "$CLIENT_NS"
 ip netns exec "$NS" ip addr add 10.99.0.1/24 dev veth-s
+ip netns exec "$NS" ip -6 addr add 2001:db8:1::1/64 dev veth-s
 ip netns exec "$NS" ip link set veth-s up
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.veth-s.rp_filter=0
 ip netns exec "$CLIENT_NS" ip addr add 10.99.0.2/24 dev veth-c
+ip netns exec "$CLIENT_NS" ip -6 addr add 2001:db8:1::2/64 dev veth-c
 ip netns exec "$CLIENT_NS" ip link set veth-c up
 ip netns exec "$CLIENT_NS" ip route add default via 10.99.0.1 dev veth-c
+ip netns exec "$CLIENT_NS" ip -6 route add default via 2001:db8:1::1 dev veth-c
 
 ip netns add "$ECHO_NS"
 ip netns exec "$ECHO_NS" ip link set lo up
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
 ip netns exec "$NS" ip link add veth-o type veth peer name veth-e
 ip netns exec "$NS" ip link set veth-e netns "$ECHO_NS"
 ip netns exec "$NS" ip addr add 198.51.100.1/24 dev veth-o
+ip netns exec "$NS" ip -6 addr add 2001:db8:2::1/64 dev veth-o
 ip netns exec "$NS" ip link set veth-o up
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.veth-o.rp_filter=0
 ip netns exec "$ECHO_NS" ip addr add "$TARGET_IP/24" dev veth-e
+ip netns exec "$ECHO_NS" ip -6 addr add "$TARGET_IP6/64" dev veth-e
 ip netns exec "$ECHO_NS" ip link set veth-e up
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.veth-e.rp_filter=0
 ip netns exec "$ECHO_NS" ip route add default via 198.51.100.1 dev veth-e
+ip netns exec "$ECHO_NS" ip -6 route add default via 2001:db8:2::1 dev veth-e
 
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" "$TARGET_IP" \
     >"$TMP/echo.log" 2>&1 &
 ECHO_PID=$!
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" "$TARGET_IP6" \
+    >"$TMP/echo6.log" 2>&1 &
+ECHO6_PID=$!
 sleep 1
 
 ip netns exec "$NS" "$BIN" run -f "$TMP/config.yaml" >"$LOG" 2>&1 &
@@ -160,30 +184,73 @@ while [ "$attempt" -lt 100 ]; do
         break
     fi
     if ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1 &&
-        ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1; then
+        ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1 &&
+        ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x2/(0x)?2.*2024'; then
         ready=1
         break
     fi
     attempt=$((attempt + 1))
     sleep 0.1
 done
-[ "$ready" -eq 1 ] || fail "xudao did not start the hybrid datapath"
+[ "$ready" -eq 1 ] || fail "xudao did not start the hybrid datapath with the IPv6 UDP policy rule"
+
+run_as_client() {
+    if [ -n "$CLIENT_GID" ]; then
+        ip netns exec "$NS" setpriv --reuid="$CLIENT_UID" --regid="$CLIENT_GID" --clear-groups \
+            "$@"
+    else
+        ip netns exec "$NS" "$@"
+    fi
+}
 
 # Local output REDIRECT: the client socket lives in this namespace and its UID
 # matches the rule, so the connection must be rejected.
-if [ -n "$CLIENT_GID" ]; then
-    ip netns exec "$NS" setpriv --reuid="$CLIENT_UID" --regid="$CLIENT_GID" --clear-groups \
-        python3 "$TMP/process_uid_client.py" local ||
-        fail "local REDIRECT client was not rejected by its UID rule"
-else
-    ip netns exec "$NS" python3 "$TMP/process_uid_client.py" local ||
-        fail "local REDIRECT client was not rejected by its UID rule"
-fi
+run_as_client python3 "$TMP/process_uid_client.py" local ||
+    fail "local REDIRECT client was not rejected by its UID rule"
 
 # Forwarded TPROXY: the client socket is in another namespace, so metadata is
 # unavailable and MATCH,DIRECT must still deliver the connection.
 ip netns exec "$CLIENT_NS" python3 "$TMP/process_uid_client.py" forwarded ||
     fail "forwarded TPROXY client without a local socket did not succeed"
+
+# IPv6 local output REDIRECT: the same UID lookup must work for IPv6 client
+# sockets, so the rule rejects this connection as well.
+run_as_client python3 "$TMP/process_uid_client.py" local6 ||
+    fail "local IPv6 REDIRECT client was not rejected by its UID rule"
+
+# IPv6 local UDP is captured by the TUN. The control runs as root, whose UID is
+# not in the rule, so it proves the capture and DIRECT delivery work. When the
+# host cannot switch users the control would use the same UID as the reject
+# case and is skipped.
+if [ -n "$CLIENT_GID" ]; then
+    ip netns exec "$NS" python3 "$TMP/process_uid_client.py" local-udp6-echo ||
+        fail "local IPv6 TUN UDP control was not delivered"
+fi
+
+# The first datagram from the unprivileged client must be attributed and
+# dropped by the UID rule. A missing attribution would fall through to
+# MATCH,DIRECT and the datagram above (control) proves that would echo.
+log_offset=$(wc -l <"$LOG")
+run_as_client python3 "$TMP/process_uid_client.py" local-udp6-reject ||
+    fail "local IPv6 TUN UDP was not attributed and rejected"
+rejected=0
+attempt=0
+while [ "$attempt" -lt 20 ]; do
+    if tail -n "+$((log_offset + 1))" "$LOG" | grep -q "UDP outbound unavailable" &&
+        tail -n "+$((log_offset + 1))" "$LOG" | grep -q "outbound=REJECT"; then
+        rejected=1
+        break
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+[ "$rejected" -eq 1 ] || fail "IPv6 TUN UDP flow did not select the UID REJECT rule"
+
+# Forwarded IPv6: TCP crosses the veth and is TPROXYed, UDP is captured by the
+# TUN. Neither has a client socket in this namespace, so both must fall
+# through to MATCH,DIRECT and echo.
+ip netns exec "$CLIENT_NS" python3 "$TMP/process_uid_client.py" forwarded6 ||
+    fail "forwarded IPv6 client without a local socket did not succeed"
 
 kill -TERM "$XUDAO_PID" 2>/dev/null || true
 attempt=0
@@ -202,6 +269,10 @@ kill -KILL "$ECHO_PID" 2>/dev/null || true
 wait "$ECHO_PID" 2>/dev/null || true
 ECHO_PID=
 
+kill -KILL "$ECHO6_PID" 2>/dev/null || true
+wait "$ECHO6_PID" 2>/dev/null || true
+ECHO6_PID=
+
 if ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1; then
     fail "nft table inet xudao still exists after shutdown"
 fi
@@ -211,5 +282,14 @@ fi
 if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
     fail "policy routing rules still exist after shutdown"
 fi
+if ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
+    fail "IPv6 policy routing rules still exist after shutdown"
+fi
+if [ -n "$(ip netns exec "$NS" ip route show table 2023)" ] ||
+    [ -n "$(ip netns exec "$NS" ip route show table 2024)" ] ||
+    [ -n "$(ip netns exec "$NS" ip -6 route show table 2023)" ] ||
+    [ -n "$(ip netns exec "$NS" ip -6 route show table 2024)" ]; then
+    fail "policy routing tables are not empty after shutdown"
+fi
 
-echo "PASS: local REDIRECT UID attribution and forwarded TPROXY without metadata"
+echo "PASS: IPv4/IPv6 local UID attribution and forwarded fallback without metadata"

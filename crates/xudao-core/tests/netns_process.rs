@@ -3,6 +3,9 @@ use std::process::Command;
 
 /// Run the network-namespace harness for process/UID attribution.
 ///
+/// Covers IPv4 and IPv6 local REDIRECT TCP, IPv6 local TUN UDP, and forwarded
+/// IPv4/IPv6 traffic without a local socket.
+///
 /// This test is ignored because it needs root, nftables, iproute2, python3, and
 /// a kernel with TUN support. Build the binary first and run it explicitly:
 ///
