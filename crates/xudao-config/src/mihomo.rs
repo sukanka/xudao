@@ -20,6 +20,7 @@ use crate::model::{
     Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
+use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
 
@@ -1361,7 +1362,6 @@ fn convert_proxy_providers(
 ) -> Result<BTreeMap<String, ProxyProvider>, ConfigError> {
     let mut providers = BTreeMap::new();
     let mut providers_with_proxy = Vec::new();
-    let mut providers_with_interval = Vec::new();
 
     for (name, provider) in raw {
         require_proxy_name(&name, "proxy provider")?;
@@ -1478,8 +1478,22 @@ fn convert_proxy_providers(
             providers_with_proxy.push(name.clone());
             let _ = proxy;
         }
-        if provider.interval.is_some() {
-            providers_with_interval.push(name.clone());
+        if let Some(interval) = provider.interval {
+            if kind == ProxyProviderKind::File {
+                warnings.push(format!(
+                    "proxy provider `{name}` interval is ignored for file providers"
+                ));
+            } else if interval == 0 {
+                warnings.push(format!(
+                    "proxy provider `{name}` interval is zero; automatic refresh is disabled"
+                ));
+            } else if interval < MIN_PROVIDER_REFRESH_INTERVAL_SECS {
+                warnings.push(format!(
+                    "proxy provider `{name}` interval {interval}s is below the minimum of \
+                     {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s; automatic refresh uses \
+                     {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s"
+                ));
+            }
         }
 
         let mut nodes = Vec::new();
@@ -1547,12 +1561,7 @@ fn convert_proxy_providers(
             providers_with_proxy.join(", ")
         ));
     }
-    if !providers_with_interval.is_empty() {
-        warnings.push(format!(
-            "proxy provider refresh is not implemented; cached data is loaded once for: {}",
-            providers_with_interval.join(", ")
-        ));
-    }
+
     Ok(providers)
 }
 

@@ -33,6 +33,7 @@ use crate::health::{
     DEFAULT_HEALTH_URL, DEFAULT_MAX_FAILED_TIMES, HealthState, MAX_CONCURRENT_HEALTH_PROBES,
     MAX_HEALTH_TIMEOUT_MS,
 };
+use crate::provider_refresh::{ProviderRefreshTask, ProviderSpec, ReloadNotifier};
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
@@ -105,6 +106,7 @@ pub struct RunningServer {
     _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
     _dns: Option<DnsService>,
+    _refresh: Option<ProviderRefreshTask>,
 }
 
 impl RunningServer {
@@ -220,6 +222,25 @@ impl Engine {
     }
 
     pub async fn start(self: Arc<Self>) -> Result<RunningServer, CoreError> {
+        self.start_inner(None).await
+    }
+
+    /// Start listeners and a background provider refresh loop.
+    ///
+    /// The refresher calls `reload` once per round that changed at least one
+    /// provider cache. The daemon maps that callback to its validated reload
+    /// path; the core crate never re-execs or sends signals itself.
+    pub async fn start_with_reload(
+        self: Arc<Self>,
+        reload: ReloadNotifier,
+    ) -> Result<RunningServer, CoreError> {
+        self.start_inner(Some(reload)).await
+    }
+
+    async fn start_inner(
+        self: Arc<Self>,
+        reload: Option<ReloadNotifier>,
+    ) -> Result<RunningServer, CoreError> {
         self.dns_dialer.set_engine(Arc::downgrade(&self));
         if self.config.inbounds.is_empty() {
             return Err(CoreError::NoInbounds);
@@ -381,12 +402,22 @@ impl Engine {
             }
         }
 
+        let refresh = reload.and_then(|reload| {
+            let specs = ProviderSpec::from_config(&self.config);
+            if specs.is_empty() {
+                None
+            } else {
+                Some(ProviderRefreshTask::spawn(specs, reload))
+            }
+        });
+
         Ok(RunningServer {
             addresses,
             handles,
             _tproxy: tproxy,
             _hybrid: hybrid,
             _dns: dns,
+            _refresh: refresh,
         })
     }
 

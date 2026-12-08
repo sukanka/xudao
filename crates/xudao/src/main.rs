@@ -7,9 +7,10 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 use xudao_common::init_logging;
 use xudao_config::load_from_path_with_base;
-use xudao_core::Engine;
+use xudao_core::{Engine, ReloadNotifier};
 
 #[derive(Debug, Parser)]
 #[command(name = "xudao", version, about = "High-performance transparent proxy")]
@@ -59,6 +60,21 @@ fn base_directory(config: &Path, directory: Option<PathBuf>) -> PathBuf {
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ReloadCause {
+    Signal,
+    ProviderRefresh,
+}
+
+impl ReloadCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::ProviderRefresh => "provider-refresh",
+        }
+    }
+}
+
 async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
     let loaded = load_from_path_with_base(&path, &base)
@@ -70,8 +86,11 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
 
     let api_config = loaded.config.api.clone();
     let engine = Arc::new(Engine::new(loaded.config).context("failed to build engine")?);
+    let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let server = Arc::clone(&engine)
-        .start()
+        .start_with_reload(ReloadNotifier::new(move || {
+            let _ = reload_tx.try_send(());
+        }))
         .await
         .context("failed to start listeners")?;
 
@@ -93,29 +112,31 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
         signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
     let mut hangup = signal(SignalKind::hangup()).context("failed to install SIGHUP handler")?;
     loop {
-        tokio::select! {
+        let cause = tokio::select! {
             result = tokio::signal::ctrl_c() => {
                 result.context("failed to wait for shutdown signal")?;
                 break;
             }
             _ = terminate.recv() => break,
-            _ = hangup.recv() => {
-                match load_from_path_with_base(&path, &base) {
-                    Ok(_) => {
-                        tracing::info!("configuration is valid; restarting for reload");
-                        drop(api);
-                        server.shutdown();
-                        let executable = std::env::current_exe()
-                            .context("failed to resolve current executable")?;
-                        let args: Vec<_> = std::env::args_os().skip(1).collect();
-                        let error = std::process::Command::new(executable).args(args).exec();
-                        return Err(anyhow::Error::from(error)
-                            .context("failed to exec for reload"));
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "configuration reload failed; keeping current config");
-                    }
-                }
+            _ = hangup.recv() => ReloadCause::Signal,
+            Some(()) = reload_rx.recv() => ReloadCause::ProviderRefresh,
+        };
+        match load_from_path_with_base(&path, &base) {
+            Ok(_) => {
+                tracing::info!(
+                    cause = cause.as_str(),
+                    "configuration is valid; restarting for reload"
+                );
+                drop(api);
+                server.shutdown();
+                let executable =
+                    std::env::current_exe().context("failed to resolve current executable")?;
+                let args: Vec<_> = std::env::args_os().skip(1).collect();
+                let error = std::process::Command::new(executable).args(args).exec();
+                return Err(anyhow::Error::from(error).context("failed to exec for reload"));
+            }
+            Err(error) => {
+                tracing::error!(%error, "configuration reload failed; keeping current config");
             }
         }
     }

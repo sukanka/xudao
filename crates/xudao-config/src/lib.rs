@@ -10,6 +10,7 @@ mod mihomo;
 mod model;
 mod native;
 mod providers;
+mod refresh;
 
 pub use error::ConfigError;
 pub use geo::{GeoSiteData, geosite_domains};
@@ -24,6 +25,10 @@ pub use model::{
     ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, RuleProvider,
     ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig,
     VlessOutbound, VmessOutbound, WsOptions,
+};
+pub use refresh::{
+    MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
+    refresh_provider_cache,
 };
 
 #[derive(Debug)]

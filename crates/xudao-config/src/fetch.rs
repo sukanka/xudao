@@ -16,6 +16,29 @@ const MAX_REDIRECTS: u32 = 10;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum FetchError {
+    #[error("HTTP status {0}")]
+    HttpStatus(u16),
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("response is too large (limit is {MAX_PROVIDER_BYTES} bytes)")]
+    TooLarge,
+    #[error("failed to read response body: {0}")]
+    Body(String),
+}
+
+impl FetchError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::HttpStatus(_) => "fetch-http-status",
+            Self::Transport(_) => "fetch-transport",
+            Self::TooLarge => "fetch-too-large",
+            Self::Body(_) => "fetch-body",
+        }
+    }
+}
+
 pub(crate) fn resolve_path(base: Option<&Path>, path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
@@ -128,7 +151,7 @@ pub(crate) fn ensure_cached(
     }
 }
 
-fn validate_http_url(url: &str, kind: &str, name: &str) -> Result<(), ConfigError> {
+pub(crate) fn validate_http_url(url: &str, kind: &str, name: &str) -> Result<(), ConfigError> {
     let url = url.trim();
     if url.is_empty() {
         return Err(ConfigError::Invalid(format!(
@@ -144,7 +167,7 @@ fn validate_http_url(url: &str, kind: &str, name: &str) -> Result<(), ConfigErro
     Ok(())
 }
 
-fn validate_headers(
+pub(crate) fn validate_headers(
     headers: &BTreeMap<String, Vec<String>>,
     kind: &str,
     name: &str,
@@ -170,7 +193,10 @@ fn validate_headers(
     Ok(())
 }
 
-fn fetch(url: &str, headers: &BTreeMap<String, Vec<String>>) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch(
+    url: &str,
+    headers: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<u8>, FetchError> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(READ_TIMEOUT)
@@ -192,29 +218,27 @@ fn fetch(url: &str, headers: &BTreeMap<String, Vec<String>>) -> Result<Vec<u8>, 
                 .and_then(|value| value.parse::<u64>().ok())
             {
                 if length > MAX_PROVIDER_BYTES {
-                    return Err(format!(
-                        "response is too large ({length} bytes, limit is {MAX_PROVIDER_BYTES})"
-                    ));
+                    return Err(FetchError::TooLarge);
                 }
             }
             let mut reader = response.into_reader().take(MAX_PROVIDER_BYTES + 1);
             let mut bytes = Vec::new();
             reader
                 .read_to_end(&mut bytes)
-                .map_err(|error| format!("failed to read response body: {error}"))?;
+                .map_err(|error| FetchError::Body(error.to_string()))?;
             if bytes.len() as u64 > MAX_PROVIDER_BYTES {
-                return Err(format!(
-                    "response is too large (limit is {MAX_PROVIDER_BYTES} bytes)"
-                ));
+                return Err(FetchError::TooLarge);
             }
             Ok(bytes)
         }
-        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP status {code}")),
-        Err(ureq::Error::Transport(error)) => Err(format!("transport error: {:?}", error.kind())),
+        Err(ureq::Error::Status(code, _)) => Err(FetchError::HttpStatus(code)),
+        Err(ureq::Error::Transport(error)) => {
+            Err(FetchError::Transport(format!("{:?}", error.kind())))
+        }
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
