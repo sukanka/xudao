@@ -289,6 +289,26 @@ impl Outbound {
                 method,
                 password,
             } => shadowsocks::connect_udp(server, *port, method, password, target, dialer).await,
+            Self::Trojan {
+                server,
+                port,
+                password,
+                sni,
+                skip_cert_verify,
+                ws,
+            } => {
+                trojan::connect_udp(
+                    server,
+                    *port,
+                    password,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    ws.as_ref(),
+                    target,
+                    dialer,
+                )
+                .await
+            }
             Self::Vless {
                 server,
                 port,
@@ -338,9 +358,6 @@ impl Outbound {
             Self::Hysteria2(settings) => settings.connect_udp(target).await,
             Self::Http { .. } => Err(ProxyError::Unsupported(
                 "HTTP outbound does not support UDP; use DIRECT or SOCKS5".to_string(),
-            )),
-            Self::Trojan { .. } => Err(ProxyError::Unsupported(
-                "Trojan UDP is not implemented".to_string(),
             )),
         }
     }

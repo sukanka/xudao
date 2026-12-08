@@ -136,22 +136,30 @@ async fn run_case(name: &str, outbound: Outbound, target: Target) -> Result<(), 
     }
 }
 
-async fn run_udp_case(name: &str, outbound: Outbound, target: Target) -> Result<(), String> {
+fn udp_payloads() -> Vec<Vec<u8>> {
     // Keep replies below sing-vmess's 15000-byte stream chunk size. Larger
     // datagrams are a reference-implementation limitation, not a framing test.
-    let payloads: Vec<Vec<u8>> = vec![
+    vec![
         b"ping".to_vec(),
         vec![0u8],
         vec![0x42; 16],
         vec![0x55; 1200],
         vec![0xaa; 8192],
         vec![0x11; 12_000],
-    ];
+    ]
+}
+
+async fn run_udp_case_with_payloads(
+    name: &str,
+    outbound: Outbound,
+    target: Target,
+    payloads: &[Vec<u8>],
+) -> Result<(), String> {
     let result = timeout(Duration::from_secs(20), async {
         let mut session = outbound
             .connect_udp(&target, &xudao_proxy::Dialer::default())
             .await?;
-        for payload in &payloads {
+        for payload in payloads {
             session.send(payload).await?;
             let reply = session.recv().await?;
             if reply != *payload {
@@ -180,6 +188,23 @@ async fn run_udp_case(name: &str, outbound: Outbound, target: Target) -> Result<
             Err(format!("{name}: timed out"))
         }
     }
+}
+
+async fn run_udp_case(name: &str, outbound: Outbound, target: Target) -> Result<(), String> {
+    run_udp_case_with_payloads(name, outbound, target, &udp_payloads()).await
+}
+
+async fn run_udp_case_limited(
+    name: &str,
+    outbound: Outbound,
+    target: Target,
+    max_payload: usize,
+) -> Result<(), String> {
+    let payloads: Vec<Vec<u8>> = udp_payloads()
+        .into_iter()
+        .filter(|payload| payload.len() <= max_payload)
+        .collect();
+    run_udp_case_with_payloads(name, outbound, target, &payloads).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -234,6 +259,18 @@ async fn mihomo_reference_interop() {
     ];
     for (name, outbound) in udp_cases {
         if let Err(error) = run_udp_case(name, outbound, udp_target.clone()).await {
+            failures.push(error);
+        }
+    }
+
+    // Trojan frames carry at most 8192 payload bytes in the reference
+    // implementation, so keep the datagrams within that protocol limit.
+    let trojan_udp_cases = [
+        ("trojan-tls-udp", trojan(21006, None)),
+        ("trojan-tls-ws-udp", trojan(21007, ws("/trojan"))),
+    ];
+    for (name, outbound) in trojan_udp_cases {
+        if let Err(error) = run_udp_case_limited(name, outbound, udp_target.clone(), 8192).await {
             failures.push(error);
         }
     }
