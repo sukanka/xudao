@@ -1,4 +1,6 @@
+use std::cmp::Ordering;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use thiserror::Error;
@@ -21,6 +23,140 @@ impl Network {
     }
 }
 
+/// A compact case-insensitive domain matcher.
+///
+/// Exact and suffix values are sorted with an ASCII case-insensitive comparator
+/// and searched with binary search. Suffix matching checks only label
+/// boundaries, so `example.com` matches `www.example.com` but not
+/// `notexample.com`. Keyword values use a linear scan. None of the match paths
+/// lowercase or allocate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomainMatcher {
+    exact: Vec<Box<str>>,
+    suffix: Vec<Box<str>>,
+    keyword: Vec<Box<str>>,
+}
+
+impl DomainMatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_exact(&mut self, value: impl Into<Box<str>>) {
+        self.exact.push(value.into());
+    }
+
+    pub fn push_suffix(&mut self, value: impl Into<Box<str>>) {
+        self.suffix.push(value.into());
+    }
+
+    pub fn push_keyword(&mut self, value: impl Into<Box<str>>) {
+        self.keyword.push(value.into());
+    }
+
+    /// Sort and deduplicate the accumulated values.
+    pub fn build(mut self) -> Self {
+        sort_domain_values(&mut self.exact);
+        sort_domain_values(&mut self.suffix);
+        sort_domain_values(&mut self.keyword);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.suffix.is_empty() && self.keyword.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.exact.len() + self.suffix.len() + self.keyword.len()
+    }
+
+    pub fn matches(&self, domain: &str) -> bool {
+        self.matches_exact(domain) || self.matches_suffix(domain) || self.matches_keyword(domain)
+    }
+
+    fn matches_exact(&self, domain: &str) -> bool {
+        !self.exact.is_empty()
+            && self
+                .exact
+                .binary_search_by(|probe| compare_ignore_ascii_case(probe, domain))
+                .is_ok()
+    }
+
+    fn matches_suffix(&self, domain: &str) -> bool {
+        if self.suffix.is_empty() {
+            return false;
+        }
+
+        let mut start = 0;
+        loop {
+            let candidate = &domain[start..];
+            if self
+                .suffix
+                .binary_search_by(|probe| compare_ignore_ascii_case(probe, candidate))
+                .is_ok()
+            {
+                return true;
+            }
+            let Some(offset) = candidate.find('.') else {
+                return false;
+            };
+            start += offset + 1;
+        }
+    }
+
+    fn matches_keyword(&self, domain: &str) -> bool {
+        self.keyword
+            .iter()
+            .any(|keyword| contains_ignore_ascii_case(domain.as_bytes(), keyword.as_bytes()))
+    }
+}
+
+/// A compact IP/CIDR matcher.
+///
+/// Matching is a linear scan over the stored networks. GeoIP country sets are
+/// small enough for this to be acceptable; this is the place to add a prefix
+/// trie if larger sets appear.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IpMatcher {
+    networks: Vec<IpNet>,
+}
+
+impl IpMatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, value: IpNet) {
+        self.networks.push(value);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.networks.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.networks.len()
+    }
+
+    pub fn contains(&self, address: IpAddr) -> bool {
+        self.networks
+            .iter()
+            .any(|network| network.contains(&address))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleSetBehavior {
+    Domain,
+    IpCidr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleSetMatcher {
+    Domain(Arc<DomainMatcher>),
+    Ip(Arc<IpMatcher>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
     Domain {
@@ -39,6 +175,12 @@ pub enum Rule {
         value: IpNet,
         target: String,
         no_resolve: bool,
+    },
+    RuleSet {
+        name: String,
+        behavior: RuleSetBehavior,
+        matcher: RuleSetMatcher,
+        target: String,
     },
     SrcIpCidr {
         value: IpNet,
@@ -69,8 +211,19 @@ pub enum Rule {
         no_resolve: bool,
         target: String,
     },
+    GeoIpSet {
+        code: String,
+        matcher: Arc<IpMatcher>,
+        no_resolve: bool,
+        target: String,
+    },
     GeoSite {
         code: String,
+        target: String,
+    },
+    GeoSiteSet {
+        code: String,
+        matcher: Arc<DomainMatcher>,
         target: String,
     },
     ProcessName {
@@ -109,6 +262,7 @@ impl Rule {
             | Self::DomainSuffix { target, .. }
             | Self::DomainKeyword { target, .. }
             | Self::IpCidr { target, .. }
+            | Self::RuleSet { target, .. }
             | Self::SrcIpCidr { target, .. }
             | Self::DstPort { target, .. }
             | Self::SrcPort { target, .. }
@@ -116,7 +270,9 @@ impl Rule {
             | Self::InName { target, .. }
             | Self::Network { target, .. }
             | Self::GeoIp { target, .. }
+            | Self::GeoIpSet { target, .. }
             | Self::GeoSite { target, .. }
+            | Self::GeoSiteSet { target, .. }
             | Self::ProcessName { target, .. }
             | Self::ProcessPath { target, .. }
             | Self::Uid { target, .. }
@@ -133,14 +289,15 @@ impl Rule {
             Self::DomainSuffix { .. } => "DomainSuffix",
             Self::DomainKeyword { .. } => "DomainKeyword",
             Self::IpCidr { .. } => "IPCIDR",
+            Self::RuleSet { .. } => "RuleSet",
             Self::SrcIpCidr { .. } => "SrcIPCIDR",
             Self::DstPort { .. } => "DstPort",
             Self::SrcPort { .. } => "SrcPort",
             Self::InPort { .. } => "InPort",
             Self::InName { .. } => "InName",
             Self::Network { .. } => "Network",
-            Self::GeoIp { .. } => "GeoIP",
-            Self::GeoSite { .. } => "GeoSite",
+            Self::GeoIp { .. } | Self::GeoIpSet { .. } => "GeoIP",
+            Self::GeoSite { .. } | Self::GeoSiteSet { .. } => "GeoSite",
             Self::ProcessName { .. } => "ProcessName",
             Self::ProcessPath { .. } => "ProcessPath",
             Self::Uid { .. } => "Uid",
@@ -158,6 +315,7 @@ impl Rule {
             | Self::DomainKeyword { value, .. }
             | Self::InName { value, .. } => value.clone(),
             Self::IpCidr { value, .. } | Self::SrcIpCidr { value, .. } => value.to_string(),
+            Self::RuleSet { name, .. } => name.clone(),
             Self::DstPort { value, .. }
             | Self::SrcPort { value, .. }
             | Self::InPort { value, .. } => value.to_string(),
@@ -165,7 +323,10 @@ impl Rule {
                 Network::Tcp => "tcp".to_string(),
                 Network::Udp => "udp".to_string(),
             },
-            Self::GeoIp { code, .. } | Self::GeoSite { code, .. } => code.clone(),
+            Self::GeoIp { code, .. }
+            | Self::GeoIpSet { code, .. }
+            | Self::GeoSite { code, .. }
+            | Self::GeoSiteSet { code, .. } => code.clone(),
             Self::ProcessName { value, .. } | Self::ProcessPath { value, .. } => value.clone(),
             Self::Uid { value, .. } => value.to_string(),
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
@@ -183,6 +344,12 @@ impl Rule {
                 ..
             } | Self::GeoIp {
                 no_resolve: true,
+                ..
+            } | Self::GeoIpSet {
+                no_resolve: true,
+                ..
+            } | Self::RuleSet {
+                matcher: RuleSetMatcher::Ip(_),
                 ..
             }
         )
@@ -386,6 +553,14 @@ impl Rule {
             Self::IpCidr { value, .. } => {
                 flow.dst_ip.is_some_and(|address| value.contains(&address))
             }
+            Self::RuleSet { matcher, .. } => match matcher {
+                RuleSetMatcher::Domain(matcher) => {
+                    flow.domain.is_some_and(|domain| matcher.matches(domain))
+                }
+                RuleSetMatcher::Ip(matcher) => {
+                    flow.dst_ip.is_some_and(|address| matcher.contains(address))
+                }
+            },
             Self::SrcIpCidr { value, .. } => {
                 flow.src_ip.is_some_and(|address| value.contains(&address))
             }
@@ -397,6 +572,12 @@ impl Rule {
                 .is_some_and(|name| name.eq_ignore_ascii_case(value)),
             Self::Network { value, .. } => flow.network == *value,
             Self::GeoIp { .. } | Self::GeoSite { .. } => false,
+            Self::GeoIpSet { matcher, .. } => {
+                flow.dst_ip.is_some_and(|address| matcher.contains(address))
+            }
+            Self::GeoSiteSet { matcher, .. } => {
+                flow.domain.is_some_and(|domain| matcher.matches(domain))
+            }
             Self::ProcessName { value, .. } => {
                 flow.process_name.is_some_and(|process| process == value)
             }
@@ -751,6 +932,10 @@ impl Engine {
             .find(|rule| rule.matches(flow))
             .map(|rule| (rule.target(), rule))
     }
+
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -827,6 +1012,26 @@ fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack
             .windows(needle.len())
             .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn compare_ignore_ascii_case(left: &str, right: &str) -> Ordering {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let shared = left.len().min(right.len());
+    for index in 0..shared {
+        let ordering = left[index]
+            .to_ascii_lowercase()
+            .cmp(&right[index].to_ascii_lowercase());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+fn sort_domain_values(values: &mut Vec<Box<str>>) {
+    values.sort_unstable_by(|left, right| compare_ignore_ascii_case(left, right));
+    values.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
 }
 
 #[cfg(test)]
@@ -914,6 +1119,177 @@ mod tests {
             engine.route(&flow(Some("cdn.EXAMPLE.net"), None, 443)),
             Some("proxy")
         );
+    }
+
+    #[test]
+    fn compiled_domain_matcher_supports_exact_suffix_and_keyword() {
+        let mut matcher = DomainMatcher::new();
+        matcher.push_exact("Exact.Example");
+        matcher.push_exact("exact.example");
+        matcher.push_suffix("Suffix.Example");
+        matcher.push_keyword("KeyWord");
+        let matcher = matcher.build();
+
+        assert_eq!(matcher.len(), 3);
+        assert!(matcher.matches("exact.example"));
+        assert!(matcher.matches("EXACT.EXAMPLE"));
+        assert!(!matcher.matches("www.exact.example"));
+        assert!(matcher.matches("suffix.example"));
+        assert!(matcher.matches("www.SUFFIX.example"));
+        assert!(!matcher.matches("notsuffix.example"));
+        assert!(!matcher.matches("suffix.example.evil"));
+        assert!(matcher.matches("cdn.keyword.net"));
+        assert!(matcher.matches("CDN.KEYWORD.NET"));
+        assert!(!matcher.matches("unrelated.test"));
+    }
+
+    #[test]
+    fn compiled_ip_matcher_supports_ipv4_and_ipv6() {
+        let mut matcher = IpMatcher::new();
+        matcher.push("10.0.0.0/8".parse().expect("ipv4 cidr"));
+        matcher.push("2001:db8::/32".parse().expect("ipv6 cidr"));
+
+        assert!(matcher.contains("10.1.2.3".parse().expect("ip")));
+        assert!(matcher.contains("2001:db8::1".parse().expect("ip")));
+        assert!(!matcher.contains("192.0.2.1".parse().expect("ip")));
+        assert!(!matcher.contains("2001:db9::1".parse().expect("ip")));
+    }
+
+    #[test]
+    fn compiled_rule_sets_preserve_rule_order_and_targets() {
+        let mut domains = DomainMatcher::new();
+        domains.push_suffix("ads.example");
+        let mut ips = IpMatcher::new();
+        ips.push("203.0.113.0/24".parse().expect("cidr"));
+        let rules = vec![
+            Rule::RuleSet {
+                name: "ads".to_string(),
+                behavior: RuleSetBehavior::Domain,
+                matcher: RuleSetMatcher::Domain(Arc::new(domains.build())),
+                target: "REJECT".to_string(),
+            },
+            Rule::RuleSet {
+                name: "reserved".to_string(),
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(Arc::new(ips)),
+                target: "DIRECT".to_string(),
+            },
+            Rule::Match {
+                target: "proxy".to_string(),
+            },
+        ];
+        let engine = Engine::new(rules);
+
+        assert_eq!(
+            engine.route(&flow(Some("cdn.ads.example"), None, 443)),
+            Some("REJECT")
+        );
+        assert_eq!(
+            engine.route(&flow(None, Some("203.0.113.9".parse().expect("ip")), 443)),
+            Some("DIRECT")
+        );
+        assert_eq!(
+            engine.route(&flow(Some("other.test"), None, 443)),
+            Some("proxy")
+        );
+    }
+
+    #[test]
+    fn compiled_geo_rules_work_inside_logical_rules() {
+        let mut domains = DomainMatcher::new();
+        domains.push_suffix("example.com");
+        let mut ips = IpMatcher::new();
+        ips.push("10.0.0.0/8".parse().expect("cidr"));
+        let rules = vec![
+            Rule::And {
+                rules: vec![
+                    Rule::GeoSiteSet {
+                        code: "TEST@CN".to_string(),
+                        matcher: Arc::new(domains.build()),
+                        target: String::new(),
+                    },
+                    Rule::Not {
+                        rules: vec![Rule::GeoIpSet {
+                            code: "PRIVATE".to_string(),
+                            matcher: Arc::new(ips),
+                            no_resolve: true,
+                            target: String::new(),
+                        }],
+                        target: String::new(),
+                    },
+                ],
+                target: "proxy".to_string(),
+            },
+            Rule::Match {
+                target: "DIRECT".to_string(),
+            },
+        ];
+        let engine = Engine::new(rules);
+
+        assert_eq!(
+            engine.route(&flow(
+                Some("www.example.com"),
+                Some("198.51.100.1".parse().expect("ip")),
+                443
+            )),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(
+                Some("www.example.com"),
+                Some("10.1.2.3".parse().expect("ip")),
+                443
+            )),
+            Some("DIRECT")
+        );
+        assert_eq!(
+            engine.route(&flow(
+                Some("other.test"),
+                Some("198.51.100.1".parse().expect("ip")),
+                443
+            )),
+            Some("DIRECT")
+        );
+    }
+
+    #[test]
+    fn compiled_rules_report_api_shape_and_no_resolve() {
+        let rules = [
+            Rule::RuleSet {
+                name: "ads".to_string(),
+                behavior: RuleSetBehavior::Domain,
+                matcher: RuleSetMatcher::Domain(Arc::new(DomainMatcher::new())),
+                target: "REJECT".to_string(),
+            },
+            Rule::RuleSet {
+                name: "reserved".to_string(),
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(Arc::new(IpMatcher::new())),
+                target: "DIRECT".to_string(),
+            },
+            Rule::GeoSiteSet {
+                code: "STEAM@CN".to_string(),
+                matcher: Arc::new(DomainMatcher::new()),
+                target: "DIRECT".to_string(),
+            },
+            Rule::GeoIpSet {
+                code: "CN".to_string(),
+                matcher: Arc::new(IpMatcher::new()),
+                no_resolve: true,
+                target: "DIRECT".to_string(),
+            },
+        ];
+
+        assert_eq!(rules[0].kind(), "RuleSet");
+        assert_eq!(rules[0].payload(), "ads");
+        assert!(!rules[0].no_resolve());
+        assert!(rules[1].no_resolve());
+        assert_eq!(rules[1].payload(), "reserved");
+        assert_eq!(rules[2].kind(), "GeoSite");
+        assert_eq!(rules[2].payload(), "STEAM@CN");
+        assert_eq!(rules[3].kind(), "GeoIP");
+        assert_eq!(rules[3].payload(), "CN");
+        assert!(rules[3].no_resolve());
     }
 
     #[test]

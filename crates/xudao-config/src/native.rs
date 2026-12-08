@@ -1384,19 +1384,14 @@ target = "DIRECT"
             path.display()
         );
         let result = parse(&config).expect("config should parse");
-        assert_eq!(result.config.rules.len(), 3);
+        assert_eq!(result.config.rules.len(), 2);
         assert!(matches!(
             &result.config.rules[0],
-            Rule::DomainSuffix { value, target }
-                if value == "example.com" && target == "REJECT"
+            Rule::RuleSet { name, target, .. }
+                if name == "ads" && target == "REJECT"
         ));
         assert!(matches!(
             &result.config.rules[1],
-            Rule::DomainSuffix { value, target }
-                if value == "example.org" && target == "REJECT"
-        ));
-        assert!(matches!(
-            &result.config.rules[2],
             Rule::Match { target } if target == "DIRECT"
         ));
     }

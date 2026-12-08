@@ -26,7 +26,7 @@ use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError,
     Target, TargetHost, TrafficHandler, UdpCounters, UdpFlow, WsOptions as ProxyWsOptions, udp,
 };
-use xudao_rules::{Engine as RuleEngine, Flow, Network};
+use xudao_rules::{Engine as RuleEngine, Flow, Network, Rule};
 
 use crate::health::{
     DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_TOLERANCE_MS,
@@ -123,12 +123,14 @@ impl Drop for RunningServer {
 }
 
 impl Engine {
-    pub fn new(config: Config) -> Result<Self, CoreError> {
+    pub fn new(mut config: Config) -> Result<Self, CoreError> {
         let mut outbounds = BTreeMap::new();
         for (name, outbound) in &config.outbounds {
             outbounds.insert(name.clone(), convert_outbound(outbound));
         }
-        let rules = RuleEngine::new(config.rules.clone());
+        // The rule engine owns the rules. Keeping a second copy in `Config` was
+        // measurable before compiled rule sets made clones cheap.
+        let rules = RuleEngine::new(std::mem::take(&mut config.rules));
         let groups = config.groups.clone();
         let outbound_mark = (config.tun.as_ref().is_some_and(|tun| tun.enable)
             || config.inbounds.iter().any(|inbound| inbound.transparent))
@@ -214,7 +216,7 @@ impl Engine {
         if self.config.inbounds.is_empty() {
             return Err(CoreError::NoInbounds);
         }
-        if config_has_geo_rules(&self.config.rules) {
+        if config_has_geo_rules(self.rules.rules()) {
             return Err(CoreError::InvalidConfig(
                 "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
                  set general.geoip_path/general.geosite_path or XUDAO_GEOIP_PATH/XUDAO_GEOSITE_PATH"
@@ -777,6 +779,10 @@ impl Engine {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn rules(&self) -> &[Rule] {
+        self.rules.rules()
     }
 
     pub fn mode(&self) -> Mode {

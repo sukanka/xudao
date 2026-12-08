@@ -220,16 +220,18 @@ member. Health results and recent history are exposed through `/proxies` and
 Provider metadata, including rule counts, is exposed through
 `/providers/proxies` and `/providers/rules`.
 
-`GEOIP` and `GEOSITE` rules are expanded at load time from `geoip.dat` and
-`geosite.dat`. Resolution order is: explicit `general.geoip_path` /
-`general.geosite_path`; `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`; a data
-directory passed with `-d`, trying `GeoIP.dat` then `geoip.dat` and `GeoSite.dat`
-then `geosite.dat`; and finally the working directory. Regex GEOSITE entries are
-skipped with a warning, and `GEOSITE,code@attr` filters by entry attribute. If
-geo data is missing, loading warns and keeps the rules unexpanded; `check` still
-succeeds and `run` refuses to start. Native TOML supports file-based rule
-providers; the mihomo frontend also supports HTTP rule providers and proxy
-providers (see section 5). Provider refresh loops are not implemented.
+`GEOIP` and `GEOSITE` rules are compiled at load time from `geoip.dat` and
+`geosite.dat` into one compact matcher per configured code. Matchers are shared
+with `Arc` when a code appears more than once. Resolution order is: explicit
+`general.geoip_path` / `general.geosite_path`; `XUDAO_GEOIP_PATH` /
+`XUDAO_GEOSITE_PATH`; a data directory passed with `-d`, trying `GeoIP.dat` then
+`geoip.dat` and `GeoSite.dat` then `geosite.dat`; and finally the working
+directory. Regex GEOSITE entries are skipped with a warning, and
+`GEOSITE,code@attr` filters by entry attribute. If geo data is missing, loading
+warns and keeps the rules unexpanded; `check` still succeeds and `run` refuses
+to start. Native TOML supports file-based rule providers; the mihomo frontend
+also supports HTTP rule providers and proxy providers (see section 5). Provider
+refresh loops are not implemented.
 
 Rules:
 
@@ -257,7 +259,7 @@ covers:
 - `proxy-providers` with local files and HTTP subscription caches;
 - `proxy-groups` with `use`, `filter`, `exclude-filter`, `empty-fallback`,
   `default-selected`, and health-check settings;
-- `rules`, `rule-providers`, and in-place `RULE-SET` expansion;
+- `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
 - `dns` (nameservers, fake-IP, policy, fallback, hosts flags, DoH/DoT/QUIC
   specs);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
@@ -332,15 +334,18 @@ target = "DIRECT"
 `IP-CIDR6` is stored as an IPv6 `IpNet`. `GEOIP` accepts a trailing
 `no-resolve`, and `GEOSITE` accepts an `@attribute` suffix such as
 `steam@cn`; the attribute filters the geo entries. `GEOIP`/`GEOSITE` and
-process conditions are allowed inside logical rules; geo conditions are expanded
-recursively. If geo data is unavailable, the rules are kept unexpanded with a
-warning and `check` still succeeds; starting the daemon refuses to run instead
-of silently misrouting those rules. `PROCESS-NAME`, `PROCESS-PATH`, and `UID`
+process conditions are allowed inside logical rules; geo conditions are
+compiled recursively into those rules. If geo data is unavailable, the rules
+are kept unexpanded with a warning and `check` still succeeds; starting the
+daemon refuses to run instead of silently misrouting those rules.
+`PROCESS-NAME`, `PROCESS-PATH`, and `UID`
 parse and match, but datapaths do not supply process or UID metadata yet, so
 these rules currently never match; loading warns about it.
 
-Rule providers are supported in both frontends. `RULE-SET` expands in place at
-load time, so rule order is preserved and `/rules` shows the expanded rules:
+Rule providers are supported in both frontends. `RULE-SET` compiles in place at
+load time, so rule order is preserved and an entire provider becomes one rule.
+`/rules` shows the configured rule, with type `RuleSet` and the provider name as
+payload, rather than its expanded entries:
 
 ```yaml
 rule-providers:
@@ -367,9 +372,12 @@ target = "REJECT"
 ```
 
 `behavior` is `domain`, `ipcidr`, or `classical`. Domain entries use suffix
-semantics and may start with `+.` or `.`; wildcards are rejected. `ipcidr`
-entries set `no-resolve`. Classical entries are full rules without a target and
-must not contain `MATCH`. `path` is required and resolved against the data
+semantics, may start with `+.` or `.`, and are compiled into one suffix matcher;
+wildcards are rejected. An `ipcidr` provider is compiled into one IP matcher
+whose rule sets `no-resolve`. A `classical` provider expands its individual
+entries in place because classical entries are full rules without a target and
+may not contain `MATCH`; these providers are normally small. `path` is required
+and resolved against the data
 directory passed with `-d` (or the config file's parent when `-d` is omitted).
 For `type: http`, an existing `path` cache is read without touching the network;
 on a cache miss the URL is fetched with the configured headers, a 10-second

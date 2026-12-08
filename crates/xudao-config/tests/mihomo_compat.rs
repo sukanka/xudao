@@ -217,8 +217,8 @@ fn loads_full_desktop_fixture() {
     )));
     assert!(config.rules.iter().any(|rule| matches!(
         rule,
-        Rule::DomainSuffix { value, target }
-            if value == "ads.example.invalid" && target == "REJECT"
+        Rule::RuleSet { name, target, .. }
+            if name == "ads" && target == "REJECT"
     )));
     assert!(matches!(
         config.rules.last(),

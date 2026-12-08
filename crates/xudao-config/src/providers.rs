@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use serde::Deserialize;
-use xudao_rules::Rule;
+use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
 
 use crate::error::ConfigError;
 use crate::fetch::{read_text, resolve_path};
@@ -74,18 +75,23 @@ pub(crate) struct ProviderSpec {
     pub path: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum ProviderRules {
-    Domain(Vec<String>),
-    IpCidr(Vec<IpNet>),
+    Domain {
+        matcher: Arc<DomainMatcher>,
+        count: usize,
+    },
+    IpCidr {
+        matcher: Arc<IpMatcher>,
+        count: usize,
+    },
     Classical(Vec<String>),
 }
 
 impl ProviderRules {
     fn len(&self) -> usize {
         match self {
-            Self::Domain(values) => values.len(),
-            Self::IpCidr(values) => values.len(),
+            Self::Domain { count, .. } | Self::IpCidr { count, .. } => *count,
             Self::Classical(values) => values.len(),
         }
     }
@@ -141,33 +147,30 @@ impl ProviderSet {
                 "rule-set target must not be empty".to_string(),
             ));
         }
-        let rules = if let Some(rules) = self.loaded.get(name) {
-            rules.clone()
-        } else {
-            let spec = self.specs.get(name).ok_or_else(|| {
+        if !self.loaded.contains_key(name) {
+            let spec = self.specs.get(name).cloned().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
             })?;
-            let rules = load_provider(name, spec, self.base.as_deref())?;
-            self.loaded.insert(name.to_string(), rules.clone());
-            rules
-        };
+            let rules = load_provider(name, &spec, self.base.as_deref())?;
+            self.loaded.insert(name.to_string(), rules);
+        }
+        let rules = self.loaded.get(name).ok_or_else(|| {
+            ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
+        })?;
 
         match rules {
-            ProviderRules::Domain(values) => Ok(values
-                .into_iter()
-                .map(|value| Rule::DomainSuffix {
-                    value,
-                    target: target.to_string(),
-                })
-                .collect()),
-            ProviderRules::IpCidr(values) => Ok(values
-                .into_iter()
-                .map(|value| Rule::IpCidr {
-                    value,
-                    target: target.to_string(),
-                    no_resolve: true,
-                })
-                .collect()),
+            ProviderRules::Domain { matcher, .. } => Ok(vec![Rule::RuleSet {
+                name: name.to_string(),
+                behavior: RuleSetBehavior::Domain,
+                matcher: RuleSetMatcher::Domain(Arc::clone(matcher)),
+                target: target.to_string(),
+            }]),
+            ProviderRules::IpCidr { matcher, .. } => Ok(vec![Rule::RuleSet {
+                name: name.to_string(),
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(Arc::clone(matcher)),
+                target: target.to_string(),
+            }]),
             ProviderRules::Classical(entries) => {
                 let mut rules = Vec::with_capacity(entries.len());
                 for (index, entry) in entries.iter().enumerate() {
@@ -228,14 +231,17 @@ fn load_provider(
 
     match spec.behavior {
         ProviderBehavior::Domain => {
-            let mut values = Vec::with_capacity(entries.len());
+            let mut matcher = DomainMatcher::new();
             for (index, entry) in entries.iter().enumerate() {
-                values.push(normalize_domain(name, index, entry)?);
+                matcher.push_suffix(normalize_domain(name, index, entry)?);
             }
-            Ok(ProviderRules::Domain(values))
+            Ok(ProviderRules::Domain {
+                matcher: Arc::new(matcher.build()),
+                count: entries.len(),
+            })
         }
         ProviderBehavior::IpCidr => {
-            let mut values = Vec::with_capacity(entries.len());
+            let mut matcher = IpMatcher::new();
             for (index, entry) in entries.iter().enumerate() {
                 let network = entry.parse::<IpNet>().map_err(|error| {
                     ConfigError::Invalid(format!(
@@ -243,9 +249,12 @@ fn load_provider(
                         index + 1
                     ))
                 })?;
-                values.push(network);
+                matcher.push(network);
             }
-            Ok(ProviderRules::IpCidr(values))
+            Ok(ProviderRules::IpCidr {
+                matcher: Arc::new(matcher),
+                count: entries.len(),
+            })
         }
         ProviderBehavior::Classical => Ok(ProviderRules::Classical(entries)),
     }
@@ -319,15 +328,22 @@ mod tests {
             )
             .expect("insert");
         let rules = providers.expand("ads", "REJECT").expect("expand");
-        assert_eq!(rules.len(), 2);
-        assert!(matches!(
-            &rules[0],
-            Rule::DomainSuffix { value, target } if value == "example.com" && target == "REJECT"
-        ));
-        assert!(matches!(
-            &rules[1],
-            Rule::DomainSuffix { value, .. } if value == "example.org"
-        ));
+        assert_eq!(rules.len(), 1);
+        match &rules[0] {
+            Rule::RuleSet {
+                name,
+                behavior: RuleSetBehavior::Domain,
+                matcher: RuleSetMatcher::Domain(matcher),
+                target,
+            } => {
+                assert_eq!(name, "ads");
+                assert_eq!(target, "REJECT");
+                assert!(matcher.matches("www.example.com"));
+                assert!(matcher.matches("EXAMPLE.ORG"));
+                assert!(!matcher.matches("notexample.com"));
+            }
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        }
     }
 
     #[test]
@@ -344,11 +360,23 @@ mod tests {
             )
             .expect("insert");
         let rules = providers.expand("cidrs", "DIRECT").expect("expand");
-        assert_eq!(rules.len(), 2);
-        assert!(matches!(
-            &rules[0],
-            Rule::IpCidr { target, no_resolve: true, .. } if target == "DIRECT"
-        ));
+        assert_eq!(rules.len(), 1);
+        match &rules[0] {
+            Rule::RuleSet {
+                name,
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(matcher),
+                target,
+            } => {
+                assert_eq!(name, "cidrs");
+                assert_eq!(target, "DIRECT");
+                assert!(matcher.contains("10.1.2.3".parse().expect("ip")));
+                assert!(matcher.contains("192.0.2.1".parse().expect("ip")));
+                assert!(!matcher.contains("198.51.100.1".parse().expect("ip")));
+                assert!(rules[0].no_resolve());
+            }
+            other => panic!("expected compiled IP rule set, got {other:?}"),
+        }
     }
 
     #[test]
@@ -410,6 +438,7 @@ mod tests {
             .expect("insert");
         let rules = providers.expand("relative", "DIRECT").expect("expand");
         assert_eq!(rules.len(), 1);
+        assert!(matches!(&rules[0], Rule::RuleSet { .. }));
     }
 
     #[test]
@@ -427,5 +456,39 @@ mod tests {
             )
             .expect("insert");
         assert!(providers.expand("bad", "DIRECT").is_err());
+    }
+
+    #[test]
+    fn reuses_one_compiled_matcher_across_rule_set_targets() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("domain.yaml");
+        std::fs::write(&path, "payload:\n  - example.com\n").expect("write provider");
+
+        let mut providers = ProviderSet::new(None);
+        providers
+            .insert(
+                "shared".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Yaml, path),
+            )
+            .expect("insert");
+        let first = providers.expand("shared", "REJECT").expect("first expand");
+        let second = providers.expand("shared", "DIRECT").expect("second expand");
+
+        let first = match &first[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => Arc::clone(matcher),
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        let second = match &second[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => Arc::clone(matcher),
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(providers.metadata()["shared"].rule_count, 1);
     }
 }

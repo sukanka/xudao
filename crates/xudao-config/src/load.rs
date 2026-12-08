@@ -733,11 +733,11 @@ rules:
         assert_eq!(loaded.config.rules.len(), 3);
         assert!(matches!(
             &loaded.config.rules[0],
-            xudao_rules::Rule::IpCidr { .. }
+            xudao_rules::Rule::GeoIpSet { code, .. } if code == "TEST"
         ));
         assert!(matches!(
             &loaded.config.rules[1],
-            xudao_rules::Rule::DomainSuffix { .. }
+            xudao_rules::Rule::GeoSiteSet { code, .. } if code == "TEST"
         ));
         assert!(matches!(
             &loaded.config.rules[2],

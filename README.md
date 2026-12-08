@@ -50,12 +50,12 @@ app are still under development.
   `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, and logical
   `AND`/`OR`/`NOT` groups. Process and UID rules parse and match when metadata
   is supplied; current datapaths do not supply it yet.
-- File and HTTP rule providers with local caches and in-place `RULE-SET`
-  expansion.
+- File and HTTP rule providers with local caches and in-place compiled
+  `RULE-SET` matchers.
 - Proxy providers (`http` and `file`) with group `use`, `filter`,
   `exclude-filter`, `empty-fallback`, and `default-selected` expansion.
-- `GEOIP`/`GEOSITE` expansion with `no-resolve`, `GEOSITE` `@attribute`
-  filtering, and recursive logical-rule expansion.
+- Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
+  `@attribute` filtering, and recursive logical-rule support.
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
   routing, resolver-based proxy-server dialing, and DIRECT/fake-IP/SOCKS5 UDP
@@ -263,8 +263,10 @@ or set `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`. Explicit native TOML paths and
 environment variables take precedence over data-directory discovery.
 `GEOIP,LAN` and `GEOIP,PRIVATE` use built-in private ranges. Regex entries inside
 GEOSITE data are skipped with a warning, and `GEOSITE,code@attr` filters by entry
-attribute. If geo data is unavailable, `check` reports a warning and keeps the
-rules unexpanded; `run` refuses to start rather than silently ignoring them.
+attribute. Geo entries are compiled into one compact matcher per configured
+code, and rule-provider and geo matchers are shared with `Arc`. If geo data is
+unavailable, `check` reports a warning and keeps the rules unexpanded; `run`
+refuses to start rather than silently ignoring them.
 
 ## Control API
 
@@ -295,7 +297,9 @@ The `/proxies` response includes `alive`, `delay`, and recent `history` entries
 for outbounds checked by group health checks, plus `icon` for groups that set
 one. `/providers/proxies` and `/providers/rules` expose Clash-compatible
 provider metadata, including per-node type, liveness, delay, history, and rule
-counts. `/connections` lists active TCP
+counts. `/rules` returns the configured rules, not their expanded provider
+entries: a `RULE-SET`, `GEOSITE`, or `GEOIP` entry is one rule whose payload is
+the provider name or geo code, matching mihomo. `/connections` lists active TCP
 connections with byte counters and routing metadata; `DELETE /connections` or
 `DELETE /connections/<id>` terminates them. `/traffic` is a WebSocket that
 sends Clash-style `{"up":<delta>,"down":<delta>}` messages once per second.

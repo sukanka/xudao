@@ -2,4 +2,7 @@
 
 mod rule;
 
-pub use rule::{Engine, Flow, Network, Rule, RuleParseError};
+pub use rule::{
+    DomainMatcher, Engine, Flow, IpMatcher, Network, Rule, RuleParseError, RuleSetBehavior,
+    RuleSetMatcher,
+};

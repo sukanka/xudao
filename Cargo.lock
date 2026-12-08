@@ -2581,6 +2581,7 @@ dependencies = [
  "xudao-common",
  "xudao-config",
  "xudao-core",
+ "xudao-rules",
 ]
 
 [[package]]

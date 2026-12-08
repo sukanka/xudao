@@ -348,9 +348,9 @@ async fn rules(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
-    let rules: Vec<Value> = config
-        .rules
+    let rules: Vec<Value> = state
+        .engine
+        .rules()
         .iter()
         .map(|rule| {
             json!({
@@ -685,6 +685,7 @@ mod tests {
         ProxyProviderKind, RuleProvider,
     };
     use xudao_core::tracker::ConnectionInfo;
+    use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
 
     async fn request(address: SocketAddr, raw: &str) -> String {
         let mut stream = TcpStream::connect(address).await.expect("connect API");
@@ -921,6 +922,73 @@ mod tests {
         assert_eq!(provider["vehicleType"], "File");
         assert_eq!(provider["behavior"], "domain");
         assert_eq!(provider["ruleCount"], 2);
+    }
+
+    #[tokio::test]
+    async fn rules_endpoint_reports_compiled_rule_sets() {
+        let mut domains = DomainMatcher::new();
+        domains.push_suffix("ads.example.invalid");
+        let mut ips = IpMatcher::new();
+        ips.push("203.0.113.0/24".parse().expect("cidr"));
+        let config = Config {
+            rules: vec![
+                Rule::RuleSet {
+                    name: "ads".to_string(),
+                    behavior: RuleSetBehavior::Domain,
+                    matcher: RuleSetMatcher::Domain(Arc::new(domains.build())),
+                    target: "REJECT".to_string(),
+                },
+                Rule::GeoSiteSet {
+                    code: "STEAM@CN".to_string(),
+                    matcher: Arc::new(DomainMatcher::new()),
+                    target: "DIRECT".to_string(),
+                },
+                Rule::GeoIpSet {
+                    code: "CN".to_string(),
+                    matcher: Arc::new(ips),
+                    no_resolve: true,
+                    target: "DIRECT".to_string(),
+                },
+                Rule::Match {
+                    target: "DIRECT".to_string(),
+                },
+            ],
+            ..Config::default()
+        };
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let response = request(
+            server.address(),
+            "GET /rules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response_body(&response).len() < 16 * 1024,
+            "configured rule response should stay small"
+        );
+        let value: Value = serde_json::from_str(response_body(&response)).expect("rule JSON");
+        let rules = value["rules"].as_array().expect("rules array");
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[0]["type"], "RuleSet");
+        assert_eq!(rules[0]["payload"], "ads");
+        assert_eq!(rules[0]["proxy"], "REJECT");
+        assert_eq!(rules[0]["no-resolve"], false);
+        assert_eq!(rules[1]["type"], "GeoSite");
+        assert_eq!(rules[1]["payload"], "STEAM@CN");
+        assert_eq!(rules[2]["type"], "GeoIP");
+        assert_eq!(rules[2]["payload"], "CN");
+        assert_eq!(rules[2]["no-resolve"], true);
+        assert_eq!(rules[3]["type"], "Match");
     }
 
     fn response_body(response: &str) -> &str {
