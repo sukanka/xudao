@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use xudao_rules::DomainMatcher;
+
 use crate::upstream::NameserverSet;
 
 fn normalize(domain: &str) -> String {
@@ -16,14 +18,15 @@ fn normalize_pattern(domain: &str) -> String {
 }
 
 /// A set of domain patterns used for boolean matching (for example
-/// `fake-ip-filter`). Matching walks the query name's labels and performs
-/// hash lookups, so it does not scale with the number of patterns.
+/// `fake-ip-filter`). Ordinary patterns use label walks and hash lookups;
+/// compiled geosite matchers use their own sorted indexes.
 #[derive(Debug, Default, Clone)]
 pub struct DomainSet {
     exact: HashSet<String>,
     suffix: HashSet<String>,
     wildcard: HashSet<String>,
     globs: Vec<String>,
+    geosites: Vec<Arc<DomainMatcher>>,
     warnings: Vec<String>,
 }
 
@@ -37,6 +40,7 @@ impl DomainSet {
             && self.suffix.is_empty()
             && self.wildcard.is_empty()
             && self.globs.is_empty()
+            && self.geosites.is_empty()
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -78,13 +82,14 @@ impl DomainSet {
         self.globs
             .iter()
             .any(|pattern| wildcard_match(pattern.as_bytes(), domain.as_bytes()))
+            || self.geosites.iter().any(|matcher| matcher.matches(&domain))
     }
 }
 
 #[derive(Debug, Default)]
 pub struct DomainSetBuilder {
     patterns: Vec<String>,
-    geosites: HashMap<String, Vec<String>>,
+    geosites: HashMap<String, Arc<DomainMatcher>>,
 }
 
 impl DomainSetBuilder {
@@ -97,21 +102,15 @@ impl DomainSetBuilder {
         self
     }
 
-    /// Supply the suffix expansion for a `geosite:CODE` pattern. The caller
-    /// expands the geosite database before constructing the resolver.
-    pub fn define_geosite<I, S>(&mut self, code: impl Into<String>, suffixes: I) -> &mut Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.geosites.insert(
-            code.into().trim().to_ascii_lowercase(),
-            suffixes
-                .into_iter()
-                .map(|suffix| normalize_pattern(&suffix.into()))
-                .filter(|suffix| !suffix.is_empty())
-                .collect(),
-        );
+    /// Supply the compiled matcher for a `geosite:CODE` pattern. The caller
+    /// compiles the geosite database once before constructing the resolver.
+    pub fn define_geosite(
+        &mut self,
+        code: impl Into<String>,
+        matcher: Arc<DomainMatcher>,
+    ) -> &mut Self {
+        self.geosites
+            .insert(code.into().trim().to_ascii_lowercase(), matcher);
         self
     }
 
@@ -127,10 +126,8 @@ impl DomainSetBuilder {
             if let Some(code) = pattern.strip_prefix("geosite:") {
                 let code = code.trim().to_ascii_lowercase();
                 match self.geosites.get(&code) {
-                    Some(suffixes) if !suffixes.is_empty() => {
-                        for suffix in suffixes {
-                            set.suffix.insert(suffix.clone());
-                        }
+                    Some(matcher) if !matcher.is_empty() => {
+                        set.geosites.push(Arc::clone(matcher));
                     }
                     Some(_) => set.warnings.push(format!(
                         "geosite code `{code}` has an empty expansion and was skipped"
@@ -181,13 +178,14 @@ type MatchedServers = (usize, Arc<NameserverSet>);
 
 /// Ordered `nameserver-policy` rules. The first rule whose pattern matches
 /// wins, so matching collects the smallest rule index from the exact, suffix,
-/// and wildcard indexes.
+/// wildcard, glob, and compiled geosite candidates.
 #[derive(Debug, Default)]
 pub struct PolicySet {
     exact: HashMap<String, MatchedServers>,
     suffix: HashMap<String, MatchedServers>,
     wildcard: HashMap<String, MatchedServers>,
     globs: Vec<(usize, String, Arc<NameserverSet>)>,
+    geosites: Vec<(usize, Arc<DomainMatcher>, Arc<NameserverSet>)>,
     warnings: Vec<String>,
 }
 
@@ -201,6 +199,7 @@ impl PolicySet {
             && self.suffix.is_empty()
             && self.wildcard.is_empty()
             && self.globs.is_empty()
+            && self.geosites.is_empty()
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -239,6 +238,12 @@ impl PolicySet {
 
         for (index, pattern, servers) in &self.globs {
             if wildcard_match(pattern.as_bytes(), domain.as_bytes()) {
+                update_best(&mut best, *index, servers);
+            }
+        }
+
+        for (index, matcher, servers) in &self.geosites {
+            if matcher.matches(&domain) {
                 update_best(&mut best, *index, servers);
             }
         }
@@ -287,7 +292,7 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
 #[derive(Debug, Default)]
 pub struct PolicySetBuilder {
     rules: Vec<(String, Arc<NameserverSet>)>,
-    geosites: HashMap<String, Vec<String>>,
+    geosites: HashMap<String, Arc<DomainMatcher>>,
 }
 
 impl PolicySetBuilder {
@@ -304,19 +309,13 @@ impl PolicySetBuilder {
         self
     }
 
-    pub fn define_geosite<I, S>(&mut self, code: impl Into<String>, suffixes: I) -> &mut Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.geosites.insert(
-            code.into().trim().to_ascii_lowercase(),
-            suffixes
-                .into_iter()
-                .map(|suffix| normalize_pattern(&suffix.into()))
-                .filter(|suffix| !suffix.is_empty())
-                .collect(),
-        );
+    pub fn define_geosite(
+        &mut self,
+        code: impl Into<String>,
+        matcher: Arc<DomainMatcher>,
+    ) -> &mut Self {
+        self.geosites
+            .insert(code.into().trim().to_ascii_lowercase(), matcher);
         self
     }
 
@@ -332,12 +331,9 @@ impl PolicySetBuilder {
             if let Some(code) = pattern.strip_prefix("geosite:") {
                 let code = code.trim().to_ascii_lowercase();
                 match self.geosites.get(&code) {
-                    Some(suffixes) if !suffixes.is_empty() => {
-                        for suffix in suffixes {
-                            set.suffix
-                                .entry(suffix.clone())
-                                .or_insert_with(|| (index, Arc::clone(&servers)));
-                        }
+                    Some(matcher) if !matcher.is_empty() => {
+                        set.geosites
+                            .push((index, Arc::clone(matcher), Arc::clone(&servers)))
                     }
                     Some(_) => set.warnings.push(format!(
                         "nameserver-policy geosite `{code}` has an empty expansion and was skipped"
@@ -409,6 +405,14 @@ mod tests {
         }])
     }
 
+    fn suffix_matcher(suffixes: &[&str]) -> Arc<DomainMatcher> {
+        let mut matcher = DomainMatcher::new();
+        for suffix in suffixes {
+            matcher.push_suffix(*suffix);
+        }
+        Arc::new(matcher.build())
+    }
+
     #[test]
     fn domain_set_matches_all_pattern_kinds() {
         let mut builder = DomainSet::builder();
@@ -416,7 +420,7 @@ mod tests {
         builder.add_pattern("+.suffix.example");
         builder.add_pattern("*.wild.example");
         builder.add_pattern("time.*.com");
-        builder.define_geosite("cn", ["cn", "qq.com"]);
+        builder.define_geosite("cn", suffix_matcher(&["cn", "qq.com"]));
         builder.add_pattern("geosite:cn");
         let set = builder.build();
         assert!(set.warnings().is_empty());
@@ -499,7 +503,7 @@ mod tests {
     fn policy_geosite_expands_as_a_suffix() {
         let cn = servers([192, 0, 2, 4]);
         let mut builder = PolicySet::builder();
-        builder.define_geosite("cn", ["cn", "qq.com"]);
+        builder.define_geosite("cn", suffix_matcher(&["cn", "qq.com"]));
         builder.add_rule("geosite:cn", Arc::clone(&cn));
         let policy = builder.build();
         assert!(policy.warnings().is_empty());
@@ -509,6 +513,86 @@ mod tests {
         );
         assert_eq!(policy.match_domain("a.cn").expect("match").id(), cn.id());
         assert!(policy.match_domain("com").is_none());
+    }
+
+    #[test]
+    fn policy_geosite_preserves_exact_and_keyword_entries() {
+        let mut matcher = DomainMatcher::new();
+        matcher.push_exact("full.example");
+        matcher.push_keyword("keyword");
+        let cn = servers([192, 0, 2, 4]);
+        let mut builder = PolicySet::builder();
+        builder.define_geosite("cn", Arc::new(matcher.build()));
+        builder.add_rule("geosite:cn", Arc::clone(&cn));
+        let policy = builder.build();
+
+        assert_eq!(
+            policy.match_domain("full.example").expect("exact").id(),
+            cn.id()
+        );
+        assert!(policy.match_domain("sub.full.example").is_none());
+        assert_eq!(
+            policy
+                .match_domain("cdn.keyword.example")
+                .expect("keyword")
+                .id(),
+            cn.id()
+        );
+    }
+
+    #[test]
+    fn policy_geosite_stays_one_compact_rule() {
+        let mut matcher = DomainMatcher::new();
+        for index in 0..10_000 {
+            matcher.push_suffix(format!("d{index}.example"));
+        }
+        let cn = servers([192, 0, 2, 4]);
+        let mut builder = PolicySet::builder();
+        builder.define_geosite("cn", Arc::new(matcher.build()));
+        builder.add_rule("geosite:cn", Arc::clone(&cn));
+        let policy = builder.build();
+
+        assert_eq!(policy.geosites.len(), 1);
+        assert!(policy.suffix.is_empty());
+        assert_eq!(
+            policy
+                .match_domain("www.d9999.example")
+                .expect("compiled geosite match")
+                .id(),
+            cn.id()
+        );
+    }
+
+    #[test]
+    fn policy_geosite_ordering_uses_rule_index() {
+        let geosite = servers([192, 0, 2, 4]);
+        let exact = servers([192, 0, 2, 2]);
+
+        let mut builder = PolicySet::builder();
+        builder.define_geosite("cn", suffix_matcher(&["example.com"]));
+        builder.add_rule("geosite:cn", Arc::clone(&geosite));
+        builder.add_rule("www.example.com", Arc::clone(&exact));
+        let policy = builder.build();
+        assert_eq!(
+            policy
+                .match_domain("www.example.com")
+                .expect("geosite first")
+                .id(),
+            geosite.id()
+        );
+
+        let mut builder = PolicySet::builder();
+        builder.define_geosite("cn", suffix_matcher(&["example.com"]));
+        builder.add_rule("www.example.com", Arc::clone(&exact));
+        builder.add_rule("geosite:cn", geosite);
+        let policy = builder.build();
+        assert_eq!(
+            policy
+                .match_domain("www.example.com")
+                .expect("exact first")
+                .id(),
+            exact.id()
+        );
     }
 
     #[test]

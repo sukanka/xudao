@@ -20,6 +20,7 @@ use tokio::io::{
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use xudao_rules::DomainMatcher;
 
 use crate::cache::{CacheKey, ResponseCache};
 use crate::domain_map::DomainMap;
@@ -73,8 +74,9 @@ pub struct ResolverOptions {
     pub ipv6: bool,
     /// Ordered `nameserver-policy` rules; the first matching rule wins.
     pub nameserver_policy: Vec<(String, Vec<String>)>,
-    /// Pre-expanded geosite suffix lists keyed by `geosite:CODE`.
-    pub geosites: HashMap<String, Vec<String>>,
+    /// Compiled geosite matchers keyed by the lowercase `code` (without the
+    /// `geosite:` prefix).
+    pub geosites: HashMap<String, Arc<DomainMatcher>>,
     pub fake_ip_range: Option<IpNet>,
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_filter: Vec<String>,
@@ -258,6 +260,12 @@ impl Resolver {
                 let mut filter = DomainSet::builder();
                 for pattern in &options.fake_ip_filter {
                     filter.add_pattern(pattern.clone());
+                    if let Some(code) = pattern.trim().strip_prefix("geosite:") {
+                        let code = code.trim().to_ascii_lowercase();
+                        if let Some(matcher) = options.geosites.get(&code) {
+                            filter.define_geosite(code, Arc::clone(matcher));
+                        }
+                    }
                 }
                 let filter = filter.build();
                 warnings.extend(filter.warnings().iter().cloned());
@@ -1203,8 +1211,8 @@ fn build_policy(
     warnings: &mut Vec<String>,
 ) -> Result<PolicySet, DnsError> {
     let mut builder = PolicySet::builder();
-    for (code, suffixes) in &options.geosites {
-        builder.define_geosite(code, suffixes.clone());
+    for (code, matcher) in &options.geosites {
+        builder.define_geosite(code, Arc::clone(matcher));
     }
     for (pattern, values) in &options.nameserver_policy {
         match build_nameserver_set(values, "dns.nameserver-policy", warnings)? {
@@ -1653,6 +1661,25 @@ mod tests {
         let resolver = Resolver::new(options).expect("resolver");
         assert!(resolver.fake_ip_for("example.com").is_none());
         assert!(resolver.fake_ip_for("printer.lan").is_some());
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_uses_compiled_geosite_matcher() {
+        let mut options = fake_options();
+        options.fake_ip_filter = vec!["geosite:private".to_string()];
+        let mut matcher = DomainMatcher::new();
+        matcher.push_suffix("lan");
+        options
+            .geosites
+            .insert("private".to_string(), Arc::new(matcher.build()));
+        let mut unrelated = DomainMatcher::new();
+        unrelated.push_suffix("example.com");
+        options
+            .geosites
+            .insert("unrelated".to_string(), Arc::new(unrelated.build()));
+        let resolver = Resolver::new(options).expect("resolver");
+        assert!(resolver.fake_ip_for("printer.lan").is_none());
+        assert!(resolver.fake_ip_for("example.com").is_some());
     }
 
     #[tokio::test]

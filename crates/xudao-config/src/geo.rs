@@ -120,6 +120,17 @@ impl GeoSiteData {
         Ok(Self { list })
     }
 
+    /// Compile `code` into the same compact matcher used by rules.
+    ///
+    /// The DNS layer uses this for `nameserver-policy` and `fake-ip-filter`
+    /// entries so a geosite code remains one policy rule instead of expanding
+    /// tens of thousands of domains. Regex entries are skipped, consistent with
+    /// [`Self::domains`].
+    pub fn matcher(&self, code: &str) -> Result<Arc<DomainMatcher>, ConfigError> {
+        let mut warnings = Vec::new();
+        compile_geosite(&self.list, code, &mut warnings)
+    }
+
     /// Return DNS match patterns for `code`.
     ///
     /// `code` may carry an `@attribute` suffix, which filters entries exactly

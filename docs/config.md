@@ -443,8 +443,8 @@ described in 5.4 and 5.5.
 
 DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
-options, including geosite expansion for policies and fake-IP filters, without
-binding listeners. `system` is accepted as a DNS server value. `dns.hosts`
+options, including compiled geosite matching for policies and fake-IP filters,
+without binding listeners. `system` is accepted as a DNS server value. `dns.hosts`
 maps are not modeled, so `use-hosts` is a no-op (and does not warn).
 `use-system-hosts` reads `/etc/hosts` when enabled.
 
@@ -519,11 +519,12 @@ Resolution behavior:
 
 - `nameserver-policy` is ordered first-match-wins with exact, `+.suffix`,
   `*.suffix`, middle `*` globs (`time.*.com`), and `geosite:CODE` patterns.
-  Geosite entries are expanded from `GeoSite.dat`, including `@attribute`
-  filters, while preserving policy order; keyword, suffix, and exact entries map
-  to the same matcher forms and regex entries are skipped. Selected upstreams
-  fall back to the default nameserver list, then the configured fallback list.
-- `fake-ip-filter` geosite entries are expanded the same way at engine
+  Each configured `geosite:CODE` entry is compiled into one compact matcher from
+  `GeoSite.dat`, including `@attribute` filters, while preserving policy order;
+  keyword, suffix, and exact entries map to the same matcher forms and regex
+  entries are skipped. Selected upstreams fall back to the default nameserver
+  list, then the configured fallback list.
+- `fake-ip-filter` geosite entries use the same compiled matcher at engine
   construction.
 - `direct-nameserver` is used for direct host resolution. With
   `direct-nameserver-follow-policy`, a matching policy rule is tried first;

@@ -26,11 +26,12 @@ use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError,
     Target, TargetHost, TrafficHandler, UdpCounters, UdpFlow, WsOptions as ProxyWsOptions, udp,
 };
-use xudao_rules::{Engine as RuleEngine, Flow, Network, Rule};
+use xudao_rules::{DomainMatcher, Engine as RuleEngine, Flow, Network, Rule};
 
 use crate::health::{
     DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_TOLERANCE_MS,
-    DEFAULT_HEALTH_URL, DEFAULT_MAX_FAILED_TIMES, HealthState, MAX_HEALTH_TIMEOUT_MS,
+    DEFAULT_HEALTH_URL, DEFAULT_MAX_FAILED_TIMES, HealthState, MAX_CONCURRENT_HEALTH_PROBES,
+    MAX_HEALTH_TIMEOUT_MS,
 };
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
@@ -80,6 +81,8 @@ pub struct Engine {
     dialer: Dialer,
     dns_dialer: Arc<EngineDnsDialer>,
     health: Arc<HealthState>,
+    /// One limit shared by all group health checks.
+    health_probes: Arc<Semaphore>,
     tracker: Arc<Tracker>,
 }
 
@@ -207,6 +210,7 @@ impl Engine {
             dialer,
             dns_dialer,
             health: Arc::new(HealthState::new()),
+            health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
         })
     }
@@ -944,7 +948,7 @@ impl Engine {
             return;
         }
 
-        let semaphore = Arc::new(Semaphore::new(16));
+        let semaphore = Arc::clone(&self.health_probes);
         let mut tasks = JoinSet::new();
         for target in targets {
             let Some((outbound_name, outbound)) = self.find_outbound(&target) else {
@@ -1280,17 +1284,14 @@ fn build_resolver(
         direct_nameservers: dns_server_values(&dns.direct_nameservers),
         direct_nameserver_follow_policy: dns.direct_nameserver_follow_policy,
         ipv6: dns.ipv6,
-        nameserver_policy: build_dns_policy(dns, geosites.as_ref())?,
+        nameserver_policy: build_dns_policy(dns),
+        geosites,
         fake_ip_range: dns.fake_ip_range,
         fake_ip_filter_mode: match dns.fake_ip_filter_mode {
             ConfigFakeIpFilterMode::Blacklist => xudao_dns::FakeIpFilterMode::Blacklist,
             ConfigFakeIpFilterMode::Whitelist => xudao_dns::FakeIpFilterMode::Whitelist,
         },
-        fake_ip_filter: expand_dns_patterns(
-            &dns.fake_ip_filter,
-            geosites.as_ref(),
-            "dns.fake-ip-filter",
-        )?,
+        fake_ip_filter: dns.fake_ip_filter.clone(),
         // mihomo's `hosts:` map is not modeled; `use-hosts` has nothing to
         // load, so it is a no-op rather than a warning.
         use_hosts: false,
@@ -1331,14 +1332,14 @@ fn dns_geosite_codes(dns: &DnsConfig) -> Vec<String> {
     for pattern in &dns.fake_ip_filter {
         if let Some(code) = pattern.strip_prefix("geosite:") {
             if !code.trim().is_empty() {
-                codes.push(code.trim().to_string());
+                codes.push(code.trim().to_ascii_lowercase());
             }
         }
     }
     for pattern in dns.nameserver_policy.keys() {
         if let Some(code) = pattern.strip_prefix("geosite:") {
             if !code.trim().is_empty() {
-                codes.push(code.trim().to_string());
+                codes.push(code.trim().to_ascii_lowercase());
             }
         }
     }
@@ -1347,97 +1348,41 @@ fn dns_geosite_codes(dns: &DnsConfig) -> Vec<String> {
     codes
 }
 
-fn load_dns_geosites(config: &Config) -> Result<Option<GeoSiteData>, CoreError> {
+fn load_dns_geosites(config: &Config) -> Result<HashMap<String, Arc<DomainMatcher>>, CoreError> {
     let codes = dns_geosite_codes(&config.dns);
     if codes.is_empty() {
-        return Ok(None);
+        return Ok(HashMap::new());
     }
     let Some(path) = &config.geosite_path else {
         tracing::warn!(
             codes = ?codes,
             "dns geosite entries are configured but geosite data is unavailable; they will be skipped"
         );
-        return Ok(None);
+        return Ok(HashMap::new());
     };
-    GeoSiteData::load(path).map(Some).map_err(|error| {
+    let data = GeoSiteData::load(path).map_err(|error| {
         CoreError::InvalidConfig(format!(
             "failed to load geosite data for DNS settings: {error}"
         ))
-    })
+    })?;
+    let mut compiled = HashMap::with_capacity(codes.len());
+    for code in codes {
+        let matcher = data
+            .matcher(&code)
+            .map_err(|error| CoreError::InvalidConfig(format!("dns geosite `{code}`: {error}")))?;
+        compiled.insert(code, matcher);
+    }
+    Ok(compiled)
 }
 
-fn expand_dns_patterns(
-    patterns: &[String],
-    geosites: Option<&GeoSiteData>,
-    field: &str,
-) -> Result<Vec<String>, CoreError> {
-    let mut expanded = Vec::with_capacity(patterns.len());
-    for pattern in patterns {
-        let Some(code) = pattern.strip_prefix("geosite:") else {
-            expanded.push(pattern.clone());
-            continue;
-        };
-        let Some(geosites) = geosites else {
-            tracing::warn!(
-                field,
-                %pattern,
-                "geosite data is unavailable; DNS pattern will be skipped"
-            );
-            expanded.push(pattern.clone());
-            continue;
-        };
-        let domains = geosites
-            .domains(code)
-            .map_err(|error| CoreError::InvalidConfig(format!("{field}: {error}")))?;
-        if domains.is_empty() {
-            tracing::warn!(
-                field,
-                %pattern,
-                "geosite entry matches no domains; DNS pattern will not match"
-            );
-        }
-        expanded.extend(domains);
-    }
-    Ok(expanded)
-}
-
-fn build_dns_policy(
-    dns: &DnsConfig,
-    geosites: Option<&GeoSiteData>,
-) -> Result<Vec<(String, Vec<String>)>, CoreError> {
-    let mut rules = Vec::new();
-    for (pattern, servers) in &dns.nameserver_policy {
-        let values = dns_server_values(servers);
-        if values.is_empty() {
-            continue;
-        }
-        let Some(code) = pattern.strip_prefix("geosite:") else {
-            rules.push((pattern.clone(), values));
-            continue;
-        };
-        let Some(geosites) = geosites else {
-            tracing::warn!(
-                %pattern,
-                "geosite data is unavailable; nameserver-policy entry will be skipped"
-            );
-            rules.push((pattern.clone(), values));
-            continue;
-        };
-        let domains = geosites
-            .domains(code)
-            .map_err(|error| CoreError::InvalidConfig(format!("dns.nameserver-policy: {error}")))?;
-        if domains.is_empty() {
-            tracing::warn!(
-                %pattern,
-                "nameserver-policy geosite entry matches no domains"
-            );
-            continue;
-        }
-        for domain in domains {
-            rules.push((domain, values.clone()));
-        }
-    }
-    Ok(rules)
+fn build_dns_policy(dns: &DnsConfig) -> Vec<(String, Vec<String>)> {
+    dns.nameserver_policy
+        .iter()
+        .filter_map(|(pattern, servers)| {
+            let values = dns_server_values(servers);
+            (!values.is_empty()).then(|| (pattern.clone(), values))
+        })
+        .collect()
 }
 
 fn group_max_failed_times(group: &ProxyGroup) -> u32 {
@@ -1575,6 +1520,8 @@ fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
@@ -1632,6 +1579,29 @@ mod tests {
     }
 
     #[test]
+    fn dns_geosite_policy_keeps_configured_entries() {
+        let mut config = Config::default();
+        config.dns.nameserver_policy.insert(
+            "geosite:cn".to_string(),
+            vec![DnsServerSpec::parse("1.1.1.1")],
+        );
+        let rules = build_dns_policy(&config.dns);
+        assert_eq!(
+            rules,
+            vec![("geosite:cn".to_string(), vec!["1.1.1.1".to_string()])]
+        );
+    }
+
+    #[test]
+    fn health_probe_limit_is_global() {
+        let engine = Engine::new(Config::default()).expect("engine");
+        assert_eq!(
+            engine.health_probes.available_permits(),
+            MAX_CONCURRENT_HEALTH_PROBES
+        );
+    }
+
+    #[test]
     fn initializes_select_group_from_default_selected() {
         let mut config = Config::default();
         let mut group = ProxyGroup::new(
@@ -1650,6 +1620,54 @@ mod tests {
         config.groups.insert("manual".to_string(), stale);
         let engine = Engine::new(config).expect("engine");
         assert_eq!(engine.group_now("manual").as_deref(), Some("DIRECT"));
+    }
+
+    #[tokio::test]
+    async fn health_probes_share_a_global_limit() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let address = slow_status_server(Arc::clone(&active), Arc::clone(&peak)).await;
+        let url = format!("http://{address}/status");
+        let mut config = Config::default();
+        for index in 0..32 {
+            config
+                .outbounds
+                .insert(format!("node{index}"), xudao_config::Outbound::Direct);
+        }
+        let first: Vec<String> = (0..16).map(|index| format!("node{index}")).collect();
+        let second: Vec<String> = (16..32).map(|index| format!("node{index}")).collect();
+        let mut group = ProxyGroup::new("first", GroupKind::Fallback, first);
+        group.url = Some(url.clone());
+        config.groups.insert("first".to_string(), group);
+        let mut group = ProxyGroup::new("second", GroupKind::Fallback, second);
+        group.url = Some(url.clone());
+        config.groups.insert("second".to_string(), group);
+        let engine = Engine::new(config).expect("engine");
+        let first = engine.groups.get("first").expect("first group");
+        let second = engine.groups.get("second").expect("second group");
+
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                engine.check_group("first", first, &url, 50, Duration::from_secs(2), Some(204)),
+                engine.check_group(
+                    "second",
+                    second,
+                    &url,
+                    50,
+                    Duration::from_secs(2),
+                    Some(204)
+                )
+            );
+        })
+        .await
+        .expect("test timed out");
+
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak >= 2, "probes did not overlap: peak={peak}");
+        assert!(
+            peak <= MAX_CONCURRENT_HEALTH_PROBES,
+            "global probe limit exceeded: peak={peak}"
+        );
     }
 
     #[tokio::test]
@@ -1755,6 +1773,34 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    async fn slow_status_server(active: Arc<AtomicUsize>, peak: Arc<AtomicUsize>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                tokio::spawn(async move {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        address
     }
 
     async fn status_server(status: u16) -> SocketAddr {

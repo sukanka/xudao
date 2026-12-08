@@ -11,6 +11,13 @@ pub const MAX_HEALTH_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_HEALTH_TOLERANCE_MS: u64 = 50;
 pub const DEFAULT_MAX_FAILED_TIMES: u32 = 1;
 pub const MAX_HEALTH_HISTORY: usize = 10;
+/// Maximum concurrent HTTP health probes across every proxy group.
+///
+/// Each probe can allocate TLS/HTTP buffers, so a per-group limit multiplied
+/// by dozens of groups lets startup retain far more memory than one group's
+/// worth of in-flight checks. Sixteen matches the previous per-group bound and
+/// keeps worst-case probe memory close to that bound.
+pub const MAX_CONCURRENT_HEALTH_PROBES: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
