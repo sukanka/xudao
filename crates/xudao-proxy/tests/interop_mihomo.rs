@@ -9,6 +9,9 @@ use xudao_proxy::{Outbound, Target, TargetHost, WsOptions};
 const VMESS_UUID: &str = "11111111-1111-4111-8111-111111111111";
 const VLESS_UUID: &str = "22222222-2222-4222-8222-222222222222";
 const TROJAN_PASSWORD: &str = "fixture-trojan";
+const SS_2022_128_KEY: &str = "AAECAwQFBgcICQoLDA0ODw==";
+const SS_2022_256_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+const SS_LEGACY_PASSWORD: &str = "fixture-ss-legacy";
 const SNI: &str = "example.invalid";
 
 fn enabled() -> bool {
@@ -56,6 +59,15 @@ fn trojan(port: u16, ws: Option<WsOptions>) -> Outbound {
         sni: Some(SNI.to_string()),
         skip_cert_verify: true,
         ws,
+    }
+}
+
+fn shadowsocks(port: u16, method: &str, password: &str) -> Outbound {
+    Outbound::Shadowsocks {
+        server: "127.0.0.1".to_string(),
+        port,
+        method: method.to_string(),
+        password: password.to_string(),
     }
 }
 
@@ -271,6 +283,30 @@ async fn mihomo_reference_interop() {
     ];
     for (name, outbound) in trojan_udp_cases {
         if let Err(error) = run_udp_case_limited(name, outbound, udp_target.clone(), 8192).await {
+            failures.push(error);
+        }
+    }
+
+    let ss_udp_cases = [
+        (
+            "ss2022-aes-128-udp",
+            shadowsocks(21008, "2022-blake3-aes-128-gcm", SS_2022_128_KEY),
+        ),
+        (
+            "ss2022-aes-256-udp",
+            shadowsocks(21009, "2022-blake3-aes-256-gcm", SS_2022_256_KEY),
+        ),
+        (
+            "ss2022-chacha-udp",
+            shadowsocks(21010, "2022-blake3-chacha20-poly1305", SS_2022_256_KEY),
+        ),
+        (
+            "ss-legacy-udp",
+            shadowsocks(21011, "aes-128-gcm", SS_LEGACY_PASSWORD),
+        ),
+    ];
+    for (name, outbound) in ss_udp_cases {
+        if let Err(error) = run_udp_case(name, outbound, udp_target.clone()).await {
             failures.push(error);
         }
     }

@@ -102,6 +102,34 @@ listeners:
     users:
       - username: fixture
         password: fixture-trojan
+  - name: ss2022-aes-128
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: 21008
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AAECAwQFBgcICQoLDA0ODw=="
+    udp: true
+  - name: ss2022-aes-256
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: 21009
+    cipher: 2022-blake3-aes-256-gcm
+    password: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    udp: true
+  - name: ss2022-chacha
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: 21010
+    cipher: 2022-blake3-chacha20-poly1305
+    password: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    udp: true
+  - name: ss-legacy-udp
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: 21011
+    cipher: aes-128-gcm
+    password: "fixture-ss-legacy"
+    udp: true
 EOF
 
 "$MIHOMO" -d "$TMP" -f "$TMP/config.yaml" >"$TMP/mihomo.log" 2>&1 &
@@ -115,7 +143,7 @@ for _ in $(seq 1 100); do
         exit 1
     fi
     ready=1
-    for port in 21001 21002 21003 21004 21005 21006 21007; do
+    for port in 21001 21002 21003 21004 21005 21006 21007 21008 21009 21010 21011; do
         if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
             ready=0
             break
