@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -85,9 +84,10 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     }
 
     let api_config = loaded.config.api.clone();
+    let mut configured_log_level = loaded.config.log_level;
     let engine = Arc::new(Engine::new(loaded.config).context("failed to build engine")?);
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
-    let server = Arc::clone(&engine)
+    let mut server = Arc::clone(&engine)
         .start_with_reload(ReloadNotifier::new(move || {
             let _ = reload_tx.try_send(());
         }))
@@ -97,7 +97,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     for (name, address) in server.addresses() {
         tracing::info!(inbound = %name, %address, "listening");
     }
-    let api = if let Some(config) = api_config {
+    let api = if let Some(config) = api_config.clone() {
         let api = xudao_api::start(Arc::clone(&engine), config)
             .await
             .context("failed to start API server")?;
@@ -122,21 +122,45 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
             Some(()) = reload_rx.recv() => ReloadCause::ProviderRefresh,
         };
         match load_from_path_with_base(&path, &base) {
-            Ok(_) => {
-                tracing::info!(
-                    cause = cause.as_str(),
-                    "configuration is valid; restarting for reload"
-                );
-                drop(api);
-                server.shutdown();
-                let executable =
-                    std::env::current_exe().context("failed to resolve current executable")?;
-                let args: Vec<_> = std::env::args_os().skip(1).collect();
-                let error = std::process::Command::new(executable).args(args).exec();
-                return Err(anyhow::Error::from(error).context("failed to exec for reload"));
+            Ok(loaded) => {
+                if loaded.config.api != api_config {
+                    tracing::error!(
+                        cause = cause.as_str(),
+                        "configuration reload failed; keeping current config: \
+                         API changes require a process restart"
+                    );
+                    continue;
+                }
+                for warning in &loaded.warnings {
+                    tracing::warn!("{warning}");
+                }
+                let next_log_level = loaded.config.log_level;
+                match server.reload(loaded.config) {
+                    Ok(()) => {
+                        tracing::info!(cause = cause.as_str(), "configuration reloaded");
+                        if next_log_level != configured_log_level {
+                            tracing::warn!(
+                                "log-level changes require a process restart; keeping the \
+                                 current filter"
+                            );
+                            configured_log_level = next_log_level;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            cause = cause.as_str(),
+                            %error,
+                            "configuration reload failed; keeping current config"
+                        );
+                    }
+                }
             }
             Err(error) => {
-                tracing::error!(%error, "configuration reload failed; keeping current config");
+                tracing::error!(
+                    cause = cause.as_str(),
+                    %error,
+                    "configuration reload failed; keeping current config"
+                );
             }
         }
     }

@@ -2,6 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use hickory_proto::op::{Message, OpCode};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -43,12 +44,21 @@ pub struct ListenerOptions {
 
 pub struct DnsService {
     listen: SocketAddr,
+    resolver: Arc<ArcSwap<Resolver>>,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl DnsService {
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// Replace the resolver used by subsequent UDP and TCP requests.
+    ///
+    /// Both listening sockets stay bound; requests already in flight keep the
+    /// resolver they started with. Returns the previous resolver.
+    pub fn replace_resolver(&self, resolver: Arc<Resolver>) -> Arc<Resolver> {
+        self.resolver.swap(resolver)
     }
 }
 
@@ -97,27 +107,26 @@ pub async fn start(options: Options, map: Arc<DomainMap>) -> Result<DnsService, 
 }
 
 pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService, DnsError> {
-    if options.listen.port() == 0 {
-        return Err(DnsError::ZeroPort);
-    }
-
     let udp = bind_udp(options.listen, options.mark)?;
     let udp = UdpSocket::from_std(udp)?;
-    let tcp = bind_tcp(options.listen, options.mark)?;
-    let tcp = TcpListener::from_std(tcp)?;
+    // A zero port asks the kernel for an ephemeral port; bind TCP to the same
+    // address the UDP socket selected so both protocols share one port.
     let listen = udp.local_addr()?;
+    let tcp = bind_tcp(listen, options.mark)?;
+    let tcp = TcpListener::from_std(tcp)?;
 
-    let resolver = options.resolver;
+    let resolver = Arc::new(ArcSwap::from(options.resolver));
     let semaphore = Arc::new(Semaphore::new(SEMAPHORE_PERMITS));
     let udp_handle = tokio::spawn(udp_loop(
         Arc::new(udp),
         Arc::clone(&resolver),
         Arc::clone(&semaphore),
     ));
-    let tcp_handle = tokio::spawn(tcp_loop(tcp, resolver, semaphore));
+    let tcp_handle = tokio::spawn(tcp_loop(tcp, Arc::clone(&resolver), semaphore));
 
     Ok(DnsService {
         listen,
+        resolver,
         handles: vec![udp_handle, tcp_handle],
     })
 }
@@ -153,7 +162,11 @@ fn bind_tcp(address: SocketAddr, mark: Option<u32>) -> Result<std::net::TcpListe
     Ok(socket.into())
 }
 
-async fn udp_loop(socket: Arc<UdpSocket>, resolver: Arc<Resolver>, semaphore: Arc<Semaphore>) {
+async fn udp_loop(
+    socket: Arc<UdpSocket>,
+    resolver: Arc<ArcSwap<Resolver>>,
+    semaphore: Arc<Semaphore>,
+) {
     let mut buffer = vec![0u8; 65_535];
     loop {
         let (length, peer) = match socket.recv_from(&mut buffer).await {
@@ -172,7 +185,9 @@ async fn udp_loop(socket: Arc<UdpSocket>, resolver: Arc<Resolver>, semaphore: Ar
             Err(_) => return,
         };
         let socket = Arc::clone(&socket);
-        let resolver = Arc::clone(&resolver);
+        // Load the resolver once per request so a concurrent reload either
+        // applies to the whole request or not at all.
+        let resolver = resolver.load_full();
         tokio::spawn(async move {
             let _permit = permit;
             let max_payload = max_udp_payload(&request);
@@ -199,7 +214,11 @@ async fn udp_loop(socket: Arc<UdpSocket>, resolver: Arc<Resolver>, semaphore: Ar
     }
 }
 
-async fn tcp_loop(listener: TcpListener, resolver: Arc<Resolver>, semaphore: Arc<Semaphore>) {
+async fn tcp_loop(
+    listener: TcpListener,
+    resolver: Arc<ArcSwap<Resolver>>,
+    semaphore: Arc<Semaphore>,
+) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(result) => result,
@@ -212,7 +231,9 @@ async fn tcp_loop(listener: TcpListener, resolver: Arc<Resolver>, semaphore: Arc
             Ok(permit) => permit,
             Err(_) => return,
         };
-        let resolver = Arc::clone(&resolver);
+        // Load the resolver when the connection is accepted; every query on
+        // this TCP connection uses the same snapshot.
+        let resolver = resolver.load_full();
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(error) = handle_tcp(stream, &resolver).await {

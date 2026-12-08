@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
 
@@ -88,6 +88,22 @@ impl HealthState {
 
     pub fn set_selected(&self, group: &str, member: &str) {
         write_lock(&self.selected).insert(group.to_string(), member.to_string());
+    }
+
+    /// Drop health history for removed outbounds and stale url-test selections.
+    pub(crate) fn retain(
+        &self,
+        outbounds: &BTreeSet<String>,
+        groups: &BTreeMap<String, Vec<String>>,
+    ) {
+        write_lock(&self.entries).retain(|name, _| outbounds.contains(name));
+        write_lock(&self.selected).retain(|group, member| {
+            groups.get(group).is_some_and(|members| {
+                members
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(member))
+            })
+        });
     }
 }
 

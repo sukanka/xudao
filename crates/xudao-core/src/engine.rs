@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
@@ -12,8 +13,8 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use xudao_config::{
     Config, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
-    FakeIpFilterMode as ConfigFakeIpFilterMode, GeoSiteData, GroupKind, InboundProtocols, Mode,
-    Outbound as ConfigOutbound, ProxyGroup, REJECT, TunConfig, WsOptions as ConfigWsOptions,
+    FakeIpFilterMode as ConfigFakeIpFilterMode, GeoSiteData, GroupKind, Inbound, InboundProtocols,
+    Mode, Outbound as ConfigOutbound, ProxyGroup, REJECT, TunConfig, WsOptions as ConfigWsOptions,
 };
 use xudao_datapath::tun::{DnsCapture, HybridOptions};
 use xudao_dns::{
@@ -63,30 +64,137 @@ pub enum CoreError {
     },
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    #[error("{0} changes require a process restart")]
+    RestartRequired(&'static str),
 }
 
+/// Stable handle to the running configuration.
+///
+/// The routing snapshot is replaced atomically on reload. Every accepted
+/// connection or UDP flow loads the current state once and keeps it for its
+/// lifetime, so in-flight traffic never observes a partially applied reload.
 pub struct Engine {
-    config: Config,
+    state: ArcSwap<EngineState>,
+    shared: Arc<SharedState>,
+}
+
+/// Immutable routing snapshot built from one validated configuration.
+struct EngineState {
+    config: Arc<Config>,
     rules: RuleEngine,
     outbounds: BTreeMap<String, ProxyOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
-    group_selection: RwLock<HashMap<String, String>>,
-    group_counters: RwLock<HashMap<String, AtomicU64>>,
     /// Lazy groups wait on this notification before their first health check.
     lazy_activations: BTreeMap<String, LazyActivation>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
     resolver: Arc<Resolver>,
-    domain_map: Arc<DomainMap>,
     sniffer: Option<SnifferSettings>,
     dialer: Dialer,
     dns_dialer: Arc<EngineDnsDialer>,
+    shared: Arc<SharedState>,
+}
+
+/// State that survives a reload and is shared by every snapshot.
+pub(crate) struct SharedState {
+    tracker: Arc<Tracker>,
     health: Arc<HealthState>,
     /// One limit shared by all group health checks.
     health_probes: Arc<Semaphore>,
+    domain_map: Arc<DomainMap>,
+    /// Runtime selector choices, keyed by the canonical group name.
+    group_selection: RwLock<HashMap<String, String>>,
+    /// Round-robin counters for load-balance groups.
+    group_counters: RwLock<HashMap<String, AtomicU64>>,
     #[cfg(test)]
     health_task_peak: std::sync::atomic::AtomicUsize,
-    tracker: Arc<Tracker>,
+}
+
+impl SharedState {
+    fn new() -> Self {
+        Self {
+            tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
+            health: Arc::new(HealthState::new()),
+            health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
+            domain_map: Arc::new(DomainMap::new()),
+            group_selection: RwLock::new(HashMap::new()),
+            group_counters: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            health_task_peak: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Seed selectors and load-balance counters for groups that do not have
+    /// runtime state yet. This is infallible; configuration validation happens
+    /// before it is called.
+    fn seed_groups(&self, groups: &BTreeMap<String, ProxyGroup>) {
+        let mut selection = match self.group_selection.write() {
+            Ok(selection) => selection,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut counters = match self.group_counters.write() {
+            Ok(counters) => counters,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (name, group) in groups {
+            match group.kind {
+                GroupKind::Select => {
+                    if let Some(selected) = group.default_selected.as_deref() {
+                        if let Some(member) = group
+                            .members
+                            .iter()
+                            .find(|member| member.eq_ignore_ascii_case(selected))
+                        {
+                            selection
+                                .entry(name.clone())
+                                .or_insert_with(|| member.clone());
+                        }
+                    }
+                }
+                GroupKind::LoadBalance => {
+                    counters
+                        .entry(name.clone())
+                        .or_insert_with(|| AtomicU64::new(0));
+                }
+                GroupKind::UrlTest | GroupKind::Fallback => {}
+            }
+        }
+    }
+
+    /// Drop selector/counter entries that no longer match the new group set.
+    fn retain_groups(&self, groups: &BTreeMap<String, ProxyGroup>) {
+        let mut selection = match self.group_selection.write() {
+            Ok(selection) => selection,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        selection.retain(|name, member| match groups.get(name) {
+            Some(group) if group.kind == GroupKind::Select => group
+                .members
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(member)),
+            _ => false,
+        });
+        let mut counters = match self.group_counters.write() {
+            Ok(counters) => counters,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        counters.retain(|name, _| {
+            groups
+                .get(name)
+                .is_some_and(|group| group.kind == GroupKind::LoadBalance)
+        });
+    }
+
+    /// Drop runtime health state for proxies and groups that no longer exist.
+    fn retain_health(&self, state: &EngineState) {
+        let outbounds: BTreeSet<String> = state.outbounds.keys().cloned().collect();
+        let groups: BTreeMap<String, Vec<String>> = state
+            .groups
+            .iter()
+            .map(|(name, group)| (name.clone(), group.members.clone()))
+            .collect();
+        self.health.retain(&outbounds, &groups);
+    }
 }
 
 struct Route<'a> {
@@ -101,12 +209,15 @@ struct LazyActivation {
 }
 
 pub struct RunningServer {
+    engine: Arc<Engine>,
     addresses: Vec<(String, SocketAddr)>,
     handles: Vec<JoinHandle<()>>,
+    health_handles: Vec<JoinHandle<()>>,
     _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
-    _dns: Option<DnsService>,
-    _refresh: Option<ProviderRefreshTask>,
+    dns: Option<DnsService>,
+    refresh: Option<ProviderRefreshTask>,
+    reload: Option<ReloadNotifier>,
 }
 
 impl RunningServer {
@@ -114,8 +225,60 @@ impl RunningServer {
         &self.addresses
     }
 
+    /// Apply a validated configuration without restarting the process.
+    ///
+    /// The new snapshot is built and validated before it is published. Changes
+    /// to listener or datapath topology are rejected with
+    /// [`CoreError::RestartRequired`] because they need new kernel state;
+    /// rules, outbounds, groups, DNS contents, sniffer settings, mode, and geo
+    /// data are applied in process. The DNS listening socket and the
+    /// TPROXY/TUN servers keep running and pick up the new snapshot through
+    /// the shared [`Engine`] handle.
+    pub fn reload(&mut self, config: Config) -> Result<(), CoreError> {
+        let current = self.engine.current();
+        validate_reload_topology(&current.config, &config)?;
+
+        // Build and validate everything fallible before touching any live
+        // state or swapping the snapshot.
+        let state = EngineState::build(config, Arc::clone(&self.engine.shared))?;
+
+        if let Some(dns) = &self.dns {
+            dns.replace_resolver(Arc::clone(&state.resolver));
+        }
+        self.engine.shared.seed_groups(&state.groups);
+        self.engine.shared.retain_groups(&state.groups);
+        self.engine.shared.retain_health(&state);
+        self.engine.state.store(Arc::clone(&state));
+
+        for handle in self.health_handles.drain(..) {
+            handle.abort();
+        }
+        self.health_handles = spawn_health_loops(&state);
+
+        // Rebuild the provider-refresh schedule from the new config; the
+        // task internals and the reload callback stay unchanged.
+        self.refresh = self.reload.as_ref().and_then(|reload| {
+            let specs = ProviderSpec::from_config(&state.config);
+            if specs.is_empty() {
+                None
+            } else {
+                Some(ProviderRefreshTask::spawn(specs, reload.clone()))
+            }
+        });
+
+        tracing::info!(
+            groups = state.groups.len(),
+            outbounds = state.outbounds.len(),
+            "configuration reloaded"
+        );
+        Ok(())
+    }
+
     pub fn shutdown(self) {
         for handle in &self.handles {
+            handle.abort();
+        }
+        for handle in &self.health_handles {
             handle.abort();
         }
     }
@@ -126,99 +289,97 @@ impl Drop for RunningServer {
         for handle in &self.handles {
             handle.abort();
         }
+        for handle in &self.health_handles {
+            handle.abort();
+        }
     }
 }
 
+fn spawn_health_loops(state: &Arc<EngineState>) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::new();
+    for (name, group) in &state.groups {
+        if matches!(
+            group.kind,
+            GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance
+        ) {
+            let state = Arc::clone(state);
+            let name = name.clone();
+            handles.push(tokio::spawn(async move {
+                state.run_health_loop(name).await;
+            }));
+        }
+    }
+    handles
+}
+
+/// Rule and DNS changes are applied in process; everything that touches kernel
+/// listeners, the TUN device, or socket marks needs a full restart.
+fn validate_reload_topology(current: &Config, next: &Config) -> Result<(), CoreError> {
+    if sorted_inbounds(current, false) != sorted_inbounds(next, false) {
+        return Err(CoreError::RestartRequired(
+            "non-transparent inbound listener",
+        ));
+    }
+    if sorted_inbounds(current, true) != sorted_inbounds(next, true) {
+        return Err(CoreError::RestartRequired("transparent inbound listener"));
+    }
+    if current.tun != next.tun {
+        return Err(CoreError::RestartRequired("TUN"));
+    }
+    if dns_listen_addr(&current.dns) != dns_listen_addr(&next.dns)
+        || current.dns.enable != next.dns.enable
+    {
+        return Err(CoreError::RestartRequired("DNS listener"));
+    }
+    if outbound_mark_for(current) != outbound_mark_for(next) {
+        return Err(CoreError::RestartRequired("outbound mark"));
+    }
+    Ok(())
+}
+
+fn sorted_inbounds(config: &Config, transparent: bool) -> Vec<&Inbound> {
+    let mut inbounds: Vec<&Inbound> = config
+        .inbounds
+        .iter()
+        .filter(|inbound| inbound.transparent == transparent)
+        .collect();
+    inbounds.sort_by(|left, right| left.name.cmp(&right.name));
+    inbounds
+}
+
+fn outbound_mark_for(config: &Config) -> Option<u32> {
+    (config.tun.as_ref().is_some_and(|tun| tun.enable)
+        || config.inbounds.iter().any(|inbound| inbound.transparent))
+    .then_some(xudao_datapath::OUTBOUND_MARK)
+}
+
+fn dns_listen_addr(dns: &DnsConfig) -> SocketAddr {
+    dns.listen
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 1053)))
+}
+
 impl Engine {
-    pub fn new(mut config: Config) -> Result<Self, CoreError> {
-        let mut outbounds = BTreeMap::new();
-        for (name, outbound) in &config.outbounds {
-            outbounds.insert(name.clone(), convert_outbound(outbound));
-        }
-        // The rule engine owns the rules. Keeping a second copy in `Config` was
-        // measurable before compiled rule sets made clones cheap.
-        let rules = RuleEngine::new(std::mem::take(&mut config.rules));
-        let groups = config.groups.clone();
-        let outbound_mark = (config.tun.as_ref().is_some_and(|tun| tun.enable)
-            || config.inbounds.iter().any(|inbound| inbound.transparent))
-        .then_some(xudao_datapath::OUTBOUND_MARK);
+    pub fn new(config: Config) -> Result<Self, CoreError> {
+        Self::with_shared(config, Arc::new(SharedState::new()))
+    }
 
-        for (name, group) in &groups {
-            if group.kind != GroupKind::Select {
-                let url = group.url.as_deref().unwrap_or(DEFAULT_HEALTH_URL);
-                probe::HttpUrl::parse(url).map_err(|error| {
-                    CoreError::InvalidConfig(format!(
-                        "proxy group `{name}` health check URL is invalid: {error}"
-                    ))
-                })?;
-            }
-        }
-        let mut group_counters = HashMap::new();
-        let mut group_selection = HashMap::new();
-        let mut lazy_activations = BTreeMap::new();
-        for (name, group) in &groups {
-            if group.kind == GroupKind::LoadBalance {
-                group_counters.insert(name.clone(), AtomicU64::new(0));
-            }
-            if group.kind == GroupKind::Select {
-                if let Some(selected) = group.default_selected.as_deref() {
-                    if let Some(member) = group
-                        .members
-                        .iter()
-                        .find(|member| member.eq_ignore_ascii_case(selected))
-                    {
-                        group_selection.insert(name.clone(), member.clone());
-                    }
-                }
-            } else if group.lazy == Some(true) {
-                lazy_activations.insert(
-                    name.clone(),
-                    LazyActivation {
-                        activated: AtomicBool::new(false),
-                        notify: Notify::new(),
-                    },
-                );
-            }
-        }
-
-        let initial_mode = config.mode;
-        let dns_dialer = Arc::new(EngineDnsDialer::new());
-        let domain_map = Arc::new(DomainMap::new());
-        let resolver = Arc::new(build_resolver(
-            &config,
-            outbound_mark,
-            Arc::clone(&dns_dialer) as Arc<dyn DnsDialer>,
-            Arc::clone(&domain_map),
-        )?);
-        let dialer = Dialer::new(
-            outbound_mark,
-            Some(Arc::new(EngineHostResolver {
-                resolver: Arc::clone(&resolver),
-            })),
-        );
-        let sniffer = SnifferSettings::from_config(&config.sniffer);
-        tracing::debug!(mark = ?outbound_mark, sniffer = ?sniffer.is_some(), "engine configured");
+    /// Build a handle over existing shared state.
+    ///
+    /// Reload and embedded users use this to preserve connection tracking and
+    /// health history across configuration changes.
+    pub(crate) fn with_shared(config: Config, shared: Arc<SharedState>) -> Result<Self, CoreError> {
+        let state = EngineState::build(config, Arc::clone(&shared))?;
+        // Seed after the snapshot is fully built so an invalid configuration
+        // cannot mutate runtime selector state.
+        shared.seed_groups(&state.groups);
         Ok(Self {
-            config,
-            rules,
-            outbounds,
-            groups,
-            group_selection: RwLock::new(group_selection),
-            group_counters: RwLock::new(group_counters),
-            lazy_activations,
-            mode: RwLock::new(initial_mode),
-            outbound_mark,
-            resolver,
-            domain_map,
-            sniffer,
-            dialer,
-            dns_dialer,
-            health: Arc::new(HealthState::new()),
-            health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
-            #[cfg(test)]
-            health_task_peak: std::sync::atomic::AtomicUsize::new(0),
-            tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
+            state: ArcSwap::from(state),
+            shared,
         })
+    }
+
+    fn current(&self) -> Arc<EngineState> {
+        self.state.load_full()
     }
 
     pub async fn start(self: Arc<Self>) -> Result<RunningServer, CoreError> {
@@ -241,29 +402,17 @@ impl Engine {
         self: Arc<Self>,
         reload: Option<ReloadNotifier>,
     ) -> Result<RunningServer, CoreError> {
-        self.dns_dialer.set_engine(Arc::downgrade(&self));
-        if self.config.inbounds.is_empty() {
+        let state = self.current();
+        if state.config.inbounds.is_empty() {
             return Err(CoreError::NoInbounds);
         }
-        if config_has_geo_rules(self.rules.rules()) {
-            return Err(CoreError::InvalidConfig(
-                "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
-                 set general.geoip_path/general.geosite_path or XUDAO_GEOIP_PATH/XUDAO_GEOSITE_PATH"
-                    .to_string(),
-            ));
-        }
 
-        let dns = if self.config.dns.enable {
-            let listen = self
-                .config
-                .dns
-                .listen
-                .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 1053)));
+        let dns = if state.config.dns.enable {
             Some(
                 start_with_resolver(ListenerOptions {
-                    listen,
-                    resolver: Arc::clone(&self.resolver),
-                    mark: self.outbound_mark,
+                    listen: dns_listen_addr(&state.config.dns),
+                    resolver: Arc::clone(&state.resolver),
+                    mark: state.outbound_mark,
                 })
                 .await
                 .map_err(|source| CoreError::Dns { source })?,
@@ -276,8 +425,8 @@ impl Engine {
             .map(DnsService::listen_addr)
             .map(|addr| addr.port());
 
-        let mut bound = Vec::with_capacity(self.config.inbounds.len());
-        for inbound in &self.config.inbounds {
+        let mut bound = Vec::with_capacity(state.config.inbounds.len());
+        for inbound in &state.config.inbounds {
             if inbound.transparent {
                 continue;
             }
@@ -297,14 +446,14 @@ impl Engine {
             bound.push((inbound.name.clone(), address, inbound.protocols, listener));
         }
 
-        let mut addresses = Vec::with_capacity(self.config.inbounds.len());
+        let mut addresses = Vec::with_capacity(state.config.inbounds.len());
         if let Some(service) = &dns {
             addresses.push(("dns".to_string(), service.listen_addr()));
         }
         let mut tproxy = Vec::new();
         let mut hybrid = None;
-        if let Some(tun) = self.config.tun.as_ref().filter(|tun| tun.enable) {
-            let transparent = self
+        if let Some(tun) = state.config.tun.as_ref().filter(|tun| tun.enable) {
+            let transparent = state
                 .config
                 .inbounds
                 .iter()
@@ -347,7 +496,7 @@ impl Engine {
             addresses.push((name, server.local_addr()));
             hybrid = Some(server);
         } else {
-            for inbound in &self.config.inbounds {
+            for inbound in &state.config.inbounds {
                 if !inbound.transparent {
                     continue;
                 }
@@ -389,21 +538,9 @@ impl Engine {
             }));
         }
 
-        for (name, group) in &self.groups {
-            if matches!(
-                group.kind,
-                GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance
-            ) {
-                let engine = Arc::clone(&self);
-                let name = name.clone();
-                handles.push(tokio::spawn(async move {
-                    engine.run_health_loop(name).await;
-                }));
-            }
-        }
-
-        let refresh = reload.and_then(|reload| {
-            let specs = ProviderSpec::from_config(&self.config);
+        let health_handles = spawn_health_loops(&state);
+        let refresh = reload.clone().and_then(|reload| {
+            let specs = ProviderSpec::from_config(&state.config);
             if specs.is_empty() {
                 None
             } else {
@@ -412,13 +549,96 @@ impl Engine {
         });
 
         Ok(RunningServer {
+            engine: Arc::clone(&self),
             addresses,
             handles,
+            health_handles,
             _tproxy: tproxy,
             _hybrid: hybrid,
-            _dns: dns,
-            _refresh: refresh,
+            dns,
+            refresh,
+            reload,
         })
+    }
+}
+
+impl EngineState {
+    /// Build and fully validate one immutable routing snapshot.
+    fn build(mut config: Config, shared: Arc<SharedState>) -> Result<Arc<Self>, CoreError> {
+        let mut outbounds = BTreeMap::new();
+        for (name, outbound) in &config.outbounds {
+            outbounds.insert(name.clone(), convert_outbound(outbound));
+        }
+        // The rule engine owns the rules. Keeping a second copy in `Config` was
+        // measurable before compiled rule sets made clones cheap.
+        let rules = RuleEngine::new(std::mem::take(&mut config.rules));
+        if config_has_geo_rules(rules.rules()) {
+            return Err(CoreError::InvalidConfig(
+                "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
+                 set general.geoip_path/general.geosite_path or XUDAO_GEOIP_PATH/XUDAO_GEOSITE_PATH"
+                    .to_string(),
+            ));
+        }
+        let groups = config.groups.clone();
+        let outbound_mark = outbound_mark_for(&config);
+
+        for (name, group) in &groups {
+            if group.kind != GroupKind::Select {
+                let url = group.url.as_deref().unwrap_or(DEFAULT_HEALTH_URL);
+                probe::HttpUrl::parse(url).map_err(|error| {
+                    CoreError::InvalidConfig(format!(
+                        "proxy group `{name}` health check URL is invalid: {error}"
+                    ))
+                })?;
+            }
+        }
+        let mut lazy_activations = BTreeMap::new();
+        for (name, group) in &groups {
+            if group.kind != GroupKind::Select && group.lazy == Some(true) {
+                lazy_activations.insert(
+                    name.clone(),
+                    LazyActivation {
+                        activated: AtomicBool::new(false),
+                        notify: Notify::new(),
+                    },
+                );
+            }
+        }
+
+        let initial_mode = config.mode;
+        let dns_dialer = Arc::new(EngineDnsDialer::new());
+        let resolver = Arc::new(build_resolver(
+            &config,
+            outbound_mark,
+            Arc::clone(&dns_dialer) as Arc<dyn DnsDialer>,
+            Arc::clone(&shared.domain_map),
+        )?);
+        let dialer = Dialer::new(
+            outbound_mark,
+            Some(Arc::new(EngineHostResolver {
+                resolver: Arc::clone(&resolver),
+            })),
+        );
+        let sniffer = SnifferSettings::from_config(&config.sniffer);
+        tracing::debug!(mark = ?outbound_mark, sniffer = ?sniffer.is_some(), "engine configured");
+        let state = Arc::new(Self {
+            config: Arc::new(config),
+            rules,
+            outbounds,
+            groups,
+            lazy_activations,
+            mode: RwLock::new(initial_mode),
+            outbound_mark,
+            resolver,
+            sniffer,
+            dialer,
+            dns_dialer,
+            shared,
+        });
+        // Attach the DNS dialer to its own snapshot so DNS upstream proxying
+        // keeps using the routes this resolver was built with.
+        state.dns_dialer.set_engine(Arc::downgrade(&state));
+        Ok(state)
     }
 
     fn select<'a>(
@@ -530,6 +750,7 @@ impl Engine {
         match group.kind {
             GroupKind::Select => {
                 let selected = self
+                    .shared
                     .group_selection
                     .read()
                     .ok()
@@ -537,7 +758,7 @@ impl Engine {
                 Some(selected.unwrap_or(first))
             }
             GroupKind::UrlTest => {
-                if let Some(selected) = self.health.selected(canonical) {
+                if let Some(selected) = self.shared.health.selected(canonical) {
                     if self.member_alive(&selected, 0, max_failed_times) {
                         return Some(selected);
                     }
@@ -576,6 +797,7 @@ impl Engine {
                     alive
                 };
                 let index = self
+                    .shared
                     .group_counters
                     .read()
                     .ok()
@@ -615,6 +837,7 @@ impl Engine {
         let max_failed_times = max_failed_times.max(1);
         if let Some((canonical, _)) = self.find_outbound(name) {
             return self
+                .shared
                 .health
                 .get(canonical)
                 .map(|entry| entry.consecutive_failures < max_failed_times)
@@ -636,13 +859,18 @@ impl Engine {
         }
         let max_failed_times = max_failed_times.max(1);
         if let Some((canonical, _)) = self.find_outbound(name) {
-            return self.health.get(canonical).and_then(|entry| entry.delay);
+            return self
+                .shared
+                .health
+                .get(canonical)
+                .and_then(|entry| entry.delay);
         }
         let (canonical, group) = self.find_group(name)?;
         self.activate_group(canonical);
         match group.kind {
             GroupKind::Select => {
                 let member = self
+                    .shared
                     .group_selection
                     .read()
                     .ok()
@@ -714,11 +942,11 @@ impl Engine {
             return Ok(None);
         };
         let Some(sniffer) = &self.sniffer else {
-            return Ok(self.domain_map.lookup(&address));
+            return Ok(self.shared.domain_map.lookup(&address));
         };
 
         if sniffer.force_dns_mapping() {
-            if let Some(domain) = self.domain_map.lookup(&address) {
+            if let Some(domain) = self.shared.domain_map.lookup(&address) {
                 return Ok(Some(domain));
             }
         }
@@ -743,7 +971,7 @@ impl Engine {
         if sniffer.force_dns_mapping() {
             Ok(None)
         } else {
-            Ok(self.domain_map.lookup(&address))
+            Ok(self.shared.domain_map.lookup(&address))
         }
     }
 
@@ -816,15 +1044,11 @@ impl Engine {
         }
     }
 
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    pub fn rules(&self) -> &[Rule] {
+    fn rules(&self) -> &[Rule] {
         self.rules.rules()
     }
 
-    pub fn mode(&self) -> Mode {
+    fn mode(&self) -> Mode {
         self.mode
             .read()
             .map(|mode| *mode)
@@ -832,7 +1056,7 @@ impl Engine {
     }
 
     /// Change the routing mode for new connections.
-    pub fn set_mode(&self, mode: Mode) -> Result<(), String> {
+    fn set_mode(&self, mode: Mode) -> Result<(), String> {
         let mut current = self
             .mode
             .write()
@@ -841,30 +1065,13 @@ impl Engine {
         Ok(())
     }
 
-    pub fn group_now(&self, name: &str) -> Option<String> {
+    fn group_now(&self, name: &str) -> Option<String> {
         let (canonical, group) = self.find_group(name)?;
         self.choose_member(canonical, group, false)
     }
 
-    pub fn health(&self) -> &HealthState {
-        &self.health
-    }
-
-    pub fn tracker(&self) -> &Tracker {
-        &self.tracker
-    }
-
-    /// Register a connection manually; primarily useful for tests and embedded
-    /// users that relay traffic outside the built-in inbounds.
-    pub fn track_connection(
-        &self,
-        info: ConnectionInfo,
-    ) -> Option<crate::tracker::TrackedConnection> {
-        self.tracker.track(info)
-    }
-
     /// Whether an outbound or group currently has a healthy route.
-    pub fn is_alive(&self, name: &str) -> bool {
+    fn is_alive(&self, name: &str) -> bool {
         let max_failed_times = self
             .find_group(name)
             .map(|(_, group)| group_max_failed_times(group))
@@ -873,7 +1080,7 @@ impl Engine {
     }
 
     /// Latest delay in milliseconds for an outbound or group.
-    pub fn delay(&self, name: &str) -> Option<u32> {
+    fn delay(&self, name: &str) -> Option<u32> {
         let max_failed_times = self
             .find_group(name)
             .map(|(_, group)| group_max_failed_times(group))
@@ -882,12 +1089,12 @@ impl Engine {
     }
 
     /// Whether an outbound or group with this name exists.
-    pub fn knows_proxy(&self, name: &str) -> bool {
+    fn knows_proxy(&self, name: &str) -> bool {
         self.find_outbound(name).is_some() || self.find_group(name).is_some()
     }
 
     /// Probe the current route for a proxy or group and record the result.
-    pub async fn probe_delay(&self, name: &str, url: &str) -> Result<u32, String> {
+    async fn probe_delay(&self, name: &str, url: &str) -> Result<u32, String> {
         let (outbound_name, outbound) = self
             .resolve_route(name, 0)
             .ok_or_else(|| format!("unknown proxy or group `{name}`"))?;
@@ -896,17 +1103,17 @@ impl Engine {
             .map_err(|error| error.to_string())?;
         let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
         let canonical = outbound_name.to_string();
-        self.health.record(&canonical, Some(millis));
+        self.shared.health.record(&canonical, Some(millis));
         Ok(millis)
     }
 
     /// Health entry for an outbound, including check history.
-    pub fn health_entry(&self, name: &str) -> Option<crate::health::MemberHealth> {
+    fn health_entry(&self, name: &str) -> Option<crate::health::MemberHealth> {
         let (canonical, _) = self.find_outbound(name)?;
-        self.health.get(canonical)
+        self.shared.health.get(canonical)
     }
 
-    pub fn select_group(&self, name: &str, member: &str) -> Result<(), String> {
+    fn select_group(&self, name: &str, member: &str) -> Result<(), String> {
         let (canonical, group) = self
             .find_group(name)
             .ok_or_else(|| format!("unknown proxy group `{name}`"))?;
@@ -921,6 +1128,7 @@ impl Engine {
             return Err(format!("proxy group `{name}` has no member `{member}`"));
         }
         let mut selected = self
+            .shared
             .group_selection
             .write()
             .map_err(|_| "proxy group state is poisoned".to_string())?;
@@ -983,7 +1191,7 @@ impl Engine {
             return;
         }
 
-        let semaphore = Arc::clone(&self.health_probes);
+        let semaphore = Arc::clone(&self.shared.health_probes);
         let mut targets = targets.into_iter();
         let mut tasks = JoinSet::new();
         loop {
@@ -1010,7 +1218,8 @@ impl Engine {
                     (outbound_name, result)
                 });
                 #[cfg(test)]
-                self.health_task_peak
+                self.shared
+                    .health_task_peak
                     .fetch_max(tasks.len(), Ordering::Relaxed);
             }
 
@@ -1025,11 +1234,11 @@ impl Engine {
                     let millis = u32::try_from(probe.delay.as_millis())
                         .unwrap_or(u32::MAX)
                         .max(1);
-                    self.health.record(&name, Some(millis));
+                    self.shared.health.record(&name, Some(millis));
                 }
                 Err(error) => {
                     tracing::debug!(group = %canonical, outbound = %name, %error, "health check failed");
-                    self.health.record(&name, None);
+                    self.shared.health.record(&name, None);
                 }
             }
         }
@@ -1078,6 +1287,7 @@ impl Engine {
         };
         let tolerance = u32::try_from(tolerance_ms).unwrap_or(u32::MAX);
         let chosen = self
+            .shared
             .health
             .selected(canonical)
             .and_then(|current| {
@@ -1090,12 +1300,85 @@ impl Engine {
                 (current_delay <= fastest_delay.saturating_add(tolerance)).then_some(current)
             })
             .unwrap_or(fastest_member);
-        self.health.set_selected(canonical, &chosen);
+        self.shared.health.set_selected(canonical, &chosen);
+    }
+}
+
+impl Engine {
+    /// Current validated configuration snapshot.
+    pub fn config(&self) -> Arc<Config> {
+        Arc::clone(&self.current().config)
+    }
+
+    /// Rules from the current compiled snapshot.
+    pub fn rules(&self) -> Vec<Rule> {
+        self.current().rules().to_vec()
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.current().mode()
+    }
+
+    /// Change the routing mode for new connections.
+    pub fn set_mode(&self, mode: Mode) -> Result<(), String> {
+        self.current().set_mode(mode)
+    }
+
+    pub fn group_now(&self, name: &str) -> Option<String> {
+        self.current().group_now(name)
+    }
+
+    pub fn health(&self) -> &HealthState {
+        &self.shared.health
+    }
+
+    pub fn tracker(&self) -> &Tracker {
+        &self.shared.tracker
+    }
+
+    /// Register a connection manually; primarily useful for tests and embedded
+    /// users that relay traffic outside the built-in inbounds.
+    pub fn track_connection(
+        &self,
+        info: ConnectionInfo,
+    ) -> Option<crate::tracker::TrackedConnection> {
+        self.shared.tracker.track(info)
+    }
+
+    /// Whether an outbound or group currently has a healthy route.
+    pub fn is_alive(&self, name: &str) -> bool {
+        self.current().is_alive(name)
+    }
+
+    /// Latest delay in milliseconds for an outbound or group.
+    pub fn delay(&self, name: &str) -> Option<u32> {
+        self.current().delay(name)
+    }
+
+    /// Whether an outbound or group with this name exists.
+    pub fn knows_proxy(&self, name: &str) -> bool {
+        self.current().knows_proxy(name)
+    }
+
+    /// Probe the current route for a proxy or group and record the result.
+    pub async fn probe_delay(&self, name: &str, url: &str) -> Result<u32, String> {
+        // Keep one snapshot for the whole probe so a concurrent reload cannot
+        // mix routes from two configurations.
+        self.current().probe_delay(name, url).await
+    }
+
+    /// Health entry for an outbound, including check history.
+    pub fn health_entry(&self, name: &str) -> Option<crate::health::MemberHealth> {
+        self.current().health_entry(name)
+    }
+
+    pub fn select_group(&self, name: &str, member: &str) -> Result<(), String> {
+        self.current().select_group(name, member)
     }
 }
 
 #[async_trait]
-impl TrafficHandler for Engine {
+impl TrafficHandler for EngineState {
     async fn handle_tcp(
         &self,
         target: Target,
@@ -1121,7 +1404,7 @@ impl TrafficHandler for Engine {
             outbound: route.outbound_name.to_string(),
             rule: route.rule.clone(),
         };
-        let tracked = self.tracker.track(info);
+        let tracked = self.shared.tracker.track(info);
         tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
         let remote = route.outbound.connect(&target, &self.dialer).await?;
         let (uplink, downlink) = match &tracked {
@@ -1159,7 +1442,7 @@ impl TrafficHandler for Engine {
         let domain = mapped_domain.or_else(|| {
             target
                 .ip()
-                .and_then(|address| self.domain_map.lookup(&address))
+                .and_then(|address| self.shared.domain_map.lookup(&address))
                 .or_else(|| target.domain().map(str::to_string))
         });
 
@@ -1183,6 +1466,7 @@ impl TrafficHandler for Engine {
             rule: route.rule.clone(),
         };
         let tracked = self
+            .shared
             .tracker
             .track_with_network(info, ConnectionNetwork::Udp);
         tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
@@ -1236,8 +1520,33 @@ impl TrafficHandler for Engine {
     }
 }
 
+#[async_trait]
+impl TrafficHandler for Engine {
+    async fn handle_tcp(
+        &self,
+        target: Target,
+        stream: TcpStream,
+        meta: ConnectionMeta,
+    ) -> xudao_proxy::Result<()> {
+        // Pin one immutable snapshot for the connection's whole lifetime.
+        let state = self.current();
+        state.handle_tcp(target, stream, meta).await
+    }
+
+    async fn handle_udp(
+        &self,
+        flow: UdpFlow,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Vec<u8>>,
+    ) -> xudao_proxy::Result<()> {
+        // A UDP flow also keeps the snapshot it started with.
+        let state = self.current();
+        state.handle_udp(flow, packets, replies).await
+    }
+}
+
 struct EngineDnsDialer {
-    engine: OnceLock<Weak<Engine>>,
+    engine: OnceLock<Weak<EngineState>>,
 }
 
 impl EngineDnsDialer {
@@ -1247,7 +1556,7 @@ impl EngineDnsDialer {
         }
     }
 
-    fn set_engine(&self, engine: Weak<Engine>) {
+    fn set_engine(&self, engine: Weak<EngineState>) {
         if self.engine.set(engine).is_err() {
             tracing::debug!("DNS dialer was already attached to an engine");
         }
@@ -1610,7 +1919,10 @@ mod tests {
             ..Config::default()
         };
         let engine = Engine::new(config).expect("engine");
-        assert_eq!(engine.outbound_mark, Some(xudao_datapath::OUTBOUND_MARK));
+        assert_eq!(
+            engine.current().outbound_mark,
+            Some(xudao_datapath::OUTBOUND_MARK)
+        );
 
         let mut config = Config::default();
         config.inbounds.push(Inbound {
@@ -1621,10 +1933,13 @@ mod tests {
             block_quic: false,
         });
         let engine = Engine::new(config).expect("engine");
-        assert_eq!(engine.outbound_mark, Some(xudao_datapath::OUTBOUND_MARK));
+        assert_eq!(
+            engine.current().outbound_mark,
+            Some(xudao_datapath::OUTBOUND_MARK)
+        );
 
         let engine = Engine::new(Config::default()).expect("engine");
-        assert_eq!(engine.outbound_mark, None);
+        assert_eq!(engine.current().outbound_mark, None);
     }
 
     #[test]
@@ -1645,7 +1960,7 @@ mod tests {
     fn health_probe_limit_is_global() {
         let engine = Engine::new(Config::default()).expect("engine");
         assert_eq!(
-            engine.health_probes.available_permits(),
+            engine.shared.health_probes.available_permits(),
             MAX_CONCURRENT_HEALTH_PROBES
         );
     }
@@ -1692,13 +2007,14 @@ mod tests {
         group.url = Some(url.clone());
         config.groups.insert("second".to_string(), group);
         let engine = Engine::new(config).expect("engine");
-        let first = engine.groups.get("first").expect("first group");
-        let second = engine.groups.get("second").expect("second group");
+        let state = engine.current();
+        let first = state.groups.get("first").expect("first group");
+        let second = state.groups.get("second").expect("second group");
 
         timeout(Duration::from_secs(10), async {
             tokio::join!(
-                engine.check_group("first", first, &url, 50, Duration::from_secs(2), Some(204)),
-                engine.check_group(
+                state.check_group("first", first, &url, 50, Duration::from_secs(2), Some(204)),
+                state.check_group(
                     "second",
                     second,
                     &url,
@@ -1718,7 +2034,7 @@ mod tests {
             "global probe limit exceeded: peak={peak}"
         );
         assert!(
-            engine.health_task_peak.load(Ordering::Relaxed) <= MAX_CONCURRENT_HEALTH_PROBES,
+            engine.shared.health_task_peak.load(Ordering::Relaxed) <= MAX_CONCURRENT_HEALTH_PROBES,
             "too many live probe tasks"
         );
     }
@@ -1733,16 +2049,17 @@ mod tests {
             group.url = Some(url.clone());
             config.groups.insert("auto".to_string(), group);
             let engine = Engine::new(config).expect("engine");
-            let group = engine.groups.get("auto").expect("group");
+            let state = engine.current();
+            let group = state.groups.get("auto").expect("group");
 
-            engine
+            state
                 .check_group("auto", group, &url, 50, Duration::from_secs(2), Some(204))
                 .await;
             let entry = engine.health_entry("DIRECT").expect("health entry");
             assert!(!entry.alive);
             assert_eq!(entry.consecutive_failures, 1);
 
-            engine
+            state
                 .check_group("auto", group, &url, 50, Duration::from_secs(2), Some(200))
                 .await;
             let entry = engine.health_entry("DIRECT").expect("health entry");
@@ -1771,13 +2088,13 @@ mod tests {
         config.groups.insert("auto".to_string(), group);
         let engine = Engine::new(config).expect("engine");
 
-        engine.health.record("a", None);
+        engine.health().record("a", None);
         assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
-        engine.health.record("a", None);
+        engine.health().record("a", None);
         assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
         assert!(!engine.is_alive("a"));
 
-        engine.health.record("a", Some(10));
+        engine.health().record("a", Some(10));
         assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
     }
 
@@ -1880,19 +2197,19 @@ mod tests {
     #[test]
     fn url_test_prefers_lowest_delay() {
         let engine = engine(GroupKind::UrlTest, &["DIRECT", "REJECT"]);
-        engine.health.record("DIRECT", Some(120));
-        engine.health.record("REJECT", Some(20));
+        engine.health().record("DIRECT", Some(120));
+        engine.health().record("REJECT", Some(20));
         assert_eq!(engine.group_now("auto").as_deref(), Some("REJECT"));
     }
 
     #[test]
     fn fallback_skips_dead_members() {
         let engine = engine(GroupKind::Fallback, &["DIRECT", "REJECT"]);
-        engine.health.record("DIRECT", None);
-        engine.health.record("REJECT", Some(30));
+        engine.health().record("DIRECT", None);
+        engine.health().record("REJECT", Some(30));
         assert_eq!(engine.group_now("auto").as_deref(), Some("REJECT"));
 
-        engine.health.record("REJECT", None);
+        engine.health().record("REJECT", None);
         assert_eq!(engine.group_now("auto").as_deref(), Some("DIRECT"));
         assert!(!engine.is_alive("auto"));
     }
@@ -1900,16 +2217,9 @@ mod tests {
     #[test]
     fn load_balance_rotates_members() {
         let engine = engine(GroupKind::LoadBalance, &["DIRECT", "REJECT"]);
-        let first = engine
-            .resolve_route("auto", 0)
-            .expect("route")
-            .0
-            .to_string();
-        let second = engine
-            .resolve_route("auto", 0)
-            .expect("route")
-            .0
-            .to_string();
+        let state = engine.current();
+        let first = state.resolve_route("auto", 0).expect("route").0.to_string();
+        let second = state.resolve_route("auto", 0).expect("route").0.to_string();
         assert_eq!(first, "DIRECT");
         assert_eq!(second, "REJECT");
     }
@@ -1917,17 +2227,18 @@ mod tests {
     #[test]
     fn url_test_tolerance_keeps_current_member() {
         let engine = engine(GroupKind::UrlTest, &["DIRECT", "REJECT"]);
-        engine.health.record("DIRECT", Some(100));
-        engine.health.record("REJECT", Some(130));
-        engine.health.set_selected("auto", "DIRECT");
-        let group = engine.groups.get("auto").expect("group");
+        engine.health().record("DIRECT", Some(100));
+        engine.health().record("REJECT", Some(130));
+        engine.health().set_selected("auto", "DIRECT");
+        let state = engine.current();
+        let group = state.groups.get("auto").expect("group");
 
-        engine.refresh_url_test("auto", group, 50);
-        assert_eq!(engine.health.selected("auto").as_deref(), Some("DIRECT"));
+        state.refresh_url_test("auto", group, 50);
+        assert_eq!(engine.health().selected("auto").as_deref(), Some("DIRECT"));
 
-        engine.health.record("REJECT", Some(10));
-        engine.refresh_url_test("auto", group, 50);
-        assert_eq!(engine.health.selected("auto").as_deref(), Some("REJECT"));
+        engine.health().record("REJECT", Some(10));
+        state.refresh_url_test("auto", group, 50);
+        assert_eq!(engine.health().selected("auto").as_deref(), Some("REJECT"));
     }
 
     #[test]
@@ -1941,6 +2252,7 @@ mod tests {
             ..Config::default()
         };
         let engine = Engine::new(config).expect("engine");
+        let state = engine.current();
         let target = Target::parse_authority("example.com:443").expect("target");
 
         let source_match = ConnectionMeta {
@@ -1949,7 +2261,7 @@ mod tests {
             source: "10.1.2.3:1234".parse().expect("source"),
         };
         assert_eq!(
-            engine
+            state
                 .select(&target, None, &source_match, Network::Tcp)
                 .expect("route")
                 .outbound_name,
@@ -1962,7 +2274,7 @@ mod tests {
             source: "192.0.2.1:1234".parse().expect("source"),
         };
         assert_eq!(
-            engine
+            state
                 .select(&target, None, &inbound_match, Network::Tcp)
                 .expect("route")
                 .outbound_name,
@@ -1991,17 +2303,19 @@ mod tests {
         let engine = Engine::new(config).expect("engine");
 
         let fake = engine
+            .current()
             .resolver
             .fake_ip_for("example.test")
             .expect("fake address");
         let target = Target::parse_authority(&format!("{fake}:443")).expect("target");
-        let (mapped, domain) = engine.map_target(target).expect("mapped target");
+        let state = engine.current();
+        let (mapped, domain) = state.map_target(target).expect("mapped target");
         assert_eq!(domain.as_deref(), Some("example.test"));
         assert_eq!(mapped.domain(), Some("example.test"));
         assert_eq!(mapped.port, 443);
 
         let unmapped = Target::parse_authority("198.18.0.254:443").expect("unmapped target");
-        let error = engine
+        let error = state
             .map_target(unmapped)
             .expect_err("unmapped fake IP must be rejected");
         assert!(error.to_string().contains("no domain mapping"), "{error}");
@@ -2051,7 +2365,8 @@ mod tests {
             Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
 
         let engine = sniffing_engine(address.port(), false, false);
-        let domain = engine
+        let state = engine.current();
+        let domain = state
             .resolve_domain(&mut target, None, &stream)
             .await
             .expect("domain");
@@ -2063,7 +2378,8 @@ mod tests {
         let mut target =
             Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
         let engine = sniffing_engine(address.port(), false, true);
-        let domain = engine
+        let state = engine.current();
+        let domain = state
             .resolve_domain(&mut target, None, &stream)
             .await
             .expect("domain");
@@ -2075,8 +2391,12 @@ mod tests {
         let mut target =
             Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
         let engine = sniffing_engine(address.port(), true, false);
-        engine.domain_map.insert(address.ip(), "mapped.test", 60);
-        let domain = engine
+        engine
+            .shared
+            .domain_map
+            .insert(address.ip(), "mapped.test", 60);
+        let state = engine.current();
+        let domain = state
             .resolve_domain(&mut target, None, &stream)
             .await
             .expect("domain");
@@ -2101,8 +2421,12 @@ mod tests {
             ..Config::default()
         };
         let engine = Engine::new(config).expect("engine");
-        engine.domain_map.insert(address.ip(), "mapped.test", 60);
-        let domain = engine
+        engine
+            .shared
+            .domain_map
+            .insert(address.ip(), "mapped.test", 60);
+        let state = engine.current();
+        let domain = state
             .resolve_domain(&mut target, None, &stream)
             .await
             .expect("domain");
@@ -2112,7 +2436,7 @@ mod tests {
     #[test]
     fn reports_outbound_health_entries() {
         let engine = engine(GroupKind::UrlTest, &["DIRECT"]);
-        engine.health.record("DIRECT", Some(42));
+        engine.health().record("DIRECT", Some(42));
         let entry = engine.health_entry("DIRECT").expect("health entry");
         assert!(entry.alive);
         assert_eq!(entry.delay, Some(42));
