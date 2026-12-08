@@ -6,11 +6,14 @@ use aes::cipher::BlockCipherDecrypt;
 use aes::cipher::{BlockCipherEncrypt, KeyInit as _};
 use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::{Aead, Payload};
+use async_trait::async_trait;
 use chacha20poly1305::ChaCha20Poly1305;
 use md5::{Digest as _, Md5};
 use rand::RngCore;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf, split};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
 
@@ -20,6 +23,7 @@ use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
 use crate::transport::connect_transport;
+use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpSession};
 use crate::ws::WsOptions;
 
 const DUPLEX_BUFFER: usize = 64 * 1024;
@@ -27,6 +31,14 @@ const MAX_WRITE_CHUNK: usize = 8 * 1024;
 const MAX_READ_CHUNK: usize = u16::MAX as usize;
 const MAX_RESPONSE_HEADER: usize = 1024;
 const HEADER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const VMESS_CHUNK_TAG_LEN: usize = 16;
+/// Packet mode carries one datagram per AEAD chunk. The 16-byte authentication
+/// tag is included in the 16-bit chunk length, so a datagram cannot exceed
+/// 65519 bytes even though `MAX_UDP_DATAGRAM` is slightly larger.
+const MAX_VMESS_UDP_PAYLOAD: usize = u16::MAX as usize - VMESS_CHUNK_TAG_LEN;
+const COMMAND_TCP: u8 = 0x01;
+const COMMAND_UDP: u8 = 0x02;
 const KDF_SALT: &[u8] = b"VMess AEAD KDF";
 const KDF_AUTH_ID: &[u8] = b"AES Auth ID Encryption";
 const KDF_HEADER_LEN_KEY: &[u8] = b"VMess Header AEAD Key_Length";
@@ -221,7 +233,7 @@ pub(crate) async fn connect(
     target: &Target,
     dialer: &Dialer,
 ) -> Result<BoxedStream> {
-    let (header, session) = build_request(uuid, cipher, target)?;
+    let (header, session) = build_request(uuid, cipher, target, COMMAND_TCP)?;
     let mut stream =
         connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
 
@@ -244,7 +256,165 @@ pub(crate) async fn connect(
     Ok(Box::new(plain))
 }
 
-fn build_request(uuid: &str, cipher: &str, target: &Target) -> Result<(Vec<u8>, Session)> {
+/// Open a VMess UDP session for one fixed target.
+///
+/// The request header uses command 0x02. VMess packet mode sends each datagram
+/// as exactly one AEAD chunk: the 2-byte chunk length is the ciphertext size
+/// (payload plus tag) and there is no separate plaintext length field. This
+/// matches v2ray-core's packet-mode `AuthenticationWriter` and sing-vmess,
+/// where the chunk boundary itself carries the datagram boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_udp(
+    server: &str,
+    port: u16,
+    uuid: &str,
+    cipher: &str,
+    tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    websocket: Option<&WsOptions>,
+    target: &Target,
+    dialer: &Dialer,
+) -> Result<Box<dyn UdpSession>> {
+    let (header, session) = build_request(uuid, cipher, target, COMMAND_UDP)?;
+    let mut stream =
+        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
+
+    match timeout(HEADER_WRITE_TIMEOUT, stream.write_all(&header)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_) => {
+            return Err(ProxyError::Connect(
+                "VMess UDP request header write timed out".to_string(),
+            ));
+        }
+    }
+
+    Ok(spawn_udp_session(stream, session))
+}
+
+fn spawn_udp_session(stream: BoxedStream, session: Session) -> Box<dyn UdpSession> {
+    let (reader, writer) = split(stream);
+    let (sender, incoming) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+    let task = tokio::spawn(read_udp_frames(reader, session.clone(), sender));
+    Box::new(VmessUdpSession {
+        writer,
+        session,
+        request_count: 0,
+        incoming,
+        task,
+    })
+}
+
+struct VmessUdpSession {
+    writer: WriteHalf<BoxedStream>,
+    session: Session,
+    request_count: u16,
+    incoming: mpsc::Receiver<Result<Vec<u8>>>,
+    task: JoinHandle<()>,
+}
+
+#[async_trait]
+impl UdpSession for VmessUdpSession {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        if payload.is_empty() {
+            return Err(protocol(
+                "VMess UDP cannot encode an empty datagram; an empty chunk ends the session",
+            ));
+        }
+        if payload.len() > MAX_VMESS_UDP_PAYLOAD {
+            return Err(protocol(format!(
+                "VMess UDP payload is {} bytes, maximum is {MAX_VMESS_UDP_PAYLOAD}",
+                payload.len()
+            )));
+        }
+
+        let nonce = self.session.request_chunk_nonce(self.request_count);
+        let write = write_chunk(
+            &mut self.writer,
+            self.session.security,
+            &self.session.request_key,
+            &nonce,
+            payload,
+        );
+        timeout(UDP_WRITE_TIMEOUT, write)
+            .await
+            .map_err(|_| ProxyError::Timeout("VMess UDP write timed out".to_string()))??;
+        self.request_count = self
+            .request_count
+            .checked_add(1)
+            .ok_or_else(|| protocol("VMess UDP request chunk counter exhausted"))?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        match self.incoming.recv().await {
+            Some(result) => result,
+            None => Err(protocol("VMess UDP session closed")),
+        }
+    }
+}
+
+impl Drop for VmessUdpSession {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_udp_frames<R>(mut reader: R, session: Session, sender: mpsc::Sender<Result<Vec<u8>>>)
+where
+    R: AsyncRead + Unpin,
+{
+    if let Err(error) = read_response_header(&mut reader, &session).await {
+        let _ = sender.send(Err(error)).await;
+        return;
+    }
+
+    let response_key = session.response_key();
+    let mut count = 0u16;
+    loop {
+        let nonce = session.response_chunk_nonce(count);
+        match read_chunk(&mut reader, session.security, &response_key, &nonce).await {
+            Ok(Some(payload)) => {
+                if payload.len() > MAX_UDP_DATAGRAM {
+                    let _ = sender
+                        .send(Err(protocol(format!(
+                            "VMess UDP reply is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
+                            payload.len()
+                        ))))
+                        .await;
+                    return;
+                }
+                if sender.send(Ok(payload)).await.is_err() {
+                    return;
+                }
+            }
+            // A zero-length chunk is the VMess stream terminator, not a
+            // zero-length datagram, which the protocol cannot represent.
+            Ok(None) => return,
+            Err(error) => {
+                let _ = sender.send(Err(error)).await;
+                return;
+            }
+        }
+        count = match count.checked_add(1) {
+            Some(count) => count,
+            None => {
+                let _ = sender
+                    .send(Err(protocol("VMess UDP response chunk counter exhausted")))
+                    .await;
+                return;
+            }
+        };
+    }
+}
+
+fn build_request(
+    uuid: &str,
+    cipher: &str,
+    target: &Target,
+    command: u8,
+) -> Result<(Vec<u8>, Session)> {
     let uuid =
         Uuid::parse_str(uuid).map_err(|error| protocol(format!("invalid VMess UUID: {error}")))?;
     let security = Security::parse(cipher)?;
@@ -268,7 +438,7 @@ fn build_request(uuid: &str, cipher: &str, target: &Target) -> Result<(Vec<u8>, 
     header.push(0x01); // standard chunked stream
     header.push(security.code()); // zero padding length in the high nibble
     header.push(0x00); // reserved
-    header.push(0x01); // TCP command
+    header.push(command);
     encode_port_then_addr(target, &mut header)?;
     let checksum = fnv1a(&header);
     header.extend_from_slice(&checksum.to_be_bytes());
@@ -618,13 +788,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn request_header_round_trips_with_reference_decoder() {
-        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
-        let target = sample_target();
-        let (sealed, session) = build_request(uuid, "auto", &target).expect("request");
-        let cmd_key = cmd_key(Uuid::parse_str(uuid).expect("uuid").as_bytes());
-
+    fn decode_request_header(sealed: &[u8], cmd_key: [u8; 16]) -> Vec<u8> {
         let mut auth_id = [0u8; 16];
         auth_id.copy_from_slice(&sealed[..16]);
         let auth_plain =
@@ -655,13 +819,45 @@ mod tests {
         )
         .expect("decrypt length");
         let header_len = u16::from_be_bytes([length[0], length[1]]) as usize;
-        let header = open_aes(
+        open_aes(
             &kdf16(&cmd_key, &[KDF_HEADER_KEY, &auth_id, &nonce]),
             &kdf12(&cmd_key, &[KDF_HEADER_NONCE, &auth_id, &nonce]),
             &auth_id,
             &sealed[42..42 + header_len + 16],
         )
-        .expect("decrypt header");
+        .expect("decrypt header")
+    }
+
+    fn encode_response_header(session: &Session, header: &[u8]) -> Vec<u8> {
+        let response_key = session.response_key();
+        let response_iv = session.response_iv();
+        let encrypted_header = seal_aes(
+            &kdf16(&response_key, &[KDF_RESPONSE_KEY]),
+            &kdf12(&response_iv, &[KDF_RESPONSE_NONCE]),
+            &[],
+            header,
+        )
+        .expect("header");
+        let encrypted_length = seal_aes(
+            &kdf16(&response_key, &[KDF_RESPONSE_LEN_KEY]),
+            &kdf12(&response_iv, &[KDF_RESPONSE_LEN_NONCE]),
+            &[],
+            &(header.len() as u16).to_be_bytes(),
+        )
+        .expect("length");
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&encrypted_length);
+        wire.extend_from_slice(&encrypted_header);
+        wire
+    }
+
+    #[test]
+    fn request_header_round_trips_with_reference_decoder() {
+        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let target = sample_target();
+        let (sealed, session) = build_request(uuid, "auto", &target, COMMAND_TCP).expect("request");
+        let cmd_key = cmd_key(Uuid::parse_str(uuid).expect("uuid").as_bytes());
+        let header = decode_request_header(&sealed, cmd_key);
 
         assert_eq!(header[0], 0x01);
         assert_eq!(&header[1..17], &session.request_iv);
@@ -670,7 +866,7 @@ mod tests {
         assert_eq!(header[34], 0x01);
         assert_eq!(header[35], Security::Aes128Gcm.code());
         assert_eq!(header[36], 0x00);
-        assert_eq!(header[37], 0x01);
+        assert_eq!(header[37], COMMAND_TCP);
         assert_eq!(&header[38..40], &443u16.to_be_bytes());
         assert_eq!(header[40], 0x02);
         assert_eq!(header[41], "example.invalid".len() as u8);
@@ -679,6 +875,220 @@ mod tests {
         let checksum =
             u32::from_be_bytes(header[checksum_at..].try_into().expect("checksum bytes"));
         assert_eq!(checksum, fnv1a(&header[..checksum_at]));
+    }
+
+    #[test]
+    fn udp_request_header_encodes_command_and_target() {
+        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let cmd_key = cmd_key(Uuid::parse_str(uuid).expect("uuid").as_bytes());
+        let targets = [
+            Target::new(TargetHost::Domain("example.invalid".to_string()), 443)
+                .expect("domain target"),
+            Target::new(
+                TargetHost::Ip("127.0.0.1".parse().expect("IPv4 address")),
+                53,
+            )
+            .expect("IPv4 target"),
+            Target::new(
+                TargetHost::Ip("2001:db8::1".parse().expect("IPv6 address")),
+                123,
+            )
+            .expect("IPv6 target"),
+        ];
+
+        for target in targets {
+            let (sealed, session) =
+                build_request(uuid, "chacha20-poly1305", &target, COMMAND_UDP).expect("request");
+            let header = decode_request_header(&sealed, cmd_key);
+
+            assert_eq!(header[0], 0x01);
+            assert_eq!(&header[1..17], &session.request_iv);
+            assert_eq!(&header[17..33], &session.request_key);
+            assert_eq!(header[33], session.response_auth);
+            assert_eq!(header[34], 0x01);
+            assert_eq!(header[35], Security::ChaCha20Poly1305.code());
+            assert_eq!(header[36], 0x00);
+            assert_eq!(header[37], COMMAND_UDP);
+            assert_eq!(&header[38..40], &target.port.to_be_bytes());
+
+            match &target.host {
+                TargetHost::Domain(domain) => {
+                    assert_eq!(header[40], 0x02);
+                    assert_eq!(header[41] as usize, domain.len());
+                    assert_eq!(&header[42..42 + domain.len()], domain.as_bytes());
+                    assert_eq!(header.len(), 42 + domain.len() + 4);
+                }
+                TargetHost::Ip(std::net::IpAddr::V4(ip)) => {
+                    assert_eq!(header[40], 0x01);
+                    assert_eq!(&header[41..45], &ip.octets());
+                    assert_eq!(header.len(), 41 + 4 + 4);
+                }
+                TargetHost::Ip(std::net::IpAddr::V6(ip)) => {
+                    assert_eq!(header[40], 0x03);
+                    assert_eq!(&header[41..57], &ip.octets());
+                    assert_eq!(header.len(), 41 + 16 + 4);
+                }
+            }
+
+            let checksum_at = header.len() - 4;
+            let checksum =
+                u32::from_be_bytes(header[checksum_at..].try_into().expect("checksum bytes"));
+            assert_eq!(checksum, fnv1a(&header[..checksum_at]));
+        }
+    }
+
+    #[test]
+    fn udp_packets_use_one_aead_chunk_per_datagram() {
+        for (name, security) in [
+            ("aes-128-gcm", Security::Aes128Gcm),
+            ("chacha20-poly1305", Security::ChaCha20Poly1305),
+        ] {
+            let (_, session) = build_request(
+                "00000000-0000-0000-0000-000000000001",
+                name,
+                &sample_target(),
+                COMMAND_UDP,
+            )
+            .expect("request");
+            let payload = b"vmess udp payload";
+            let nonce = session.request_chunk_nonce(0);
+            let ciphertext = session
+                .security
+                .seal(&session.request_key, &nonce, &[], payload)
+                .expect("seal");
+
+            // One datagram is one chunk: no extra plaintext length prefix.
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&(ciphertext.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&ciphertext);
+            assert_eq!(
+                u16::from_be_bytes([wire[0], wire[1]]) as usize,
+                payload.len() + VMESS_CHUNK_TAG_LEN
+            );
+            assert_eq!(wire.len(), 2 + payload.len() + VMESS_CHUNK_TAG_LEN);
+
+            let mut reader = wire.as_slice();
+            let decoded = tokio_test_read_chunk(&mut reader, security, &session, 0)
+                .expect("read")
+                .expect("payload");
+            assert_eq!(decoded, payload);
+            assert!(reader.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_session_sends_and_receives_datagrams() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let (_, session) = build_request(
+            "00000000-0000-0000-0000-000000000002",
+            "aes-128-gcm",
+            &sample_target(),
+            COMMAND_UDP,
+        )
+        .expect("request");
+        let server_session = session.clone();
+        let server_task = tokio::spawn(async move {
+            let header = [server_session.response_auth, 0x01, 0x00, 0x00];
+            server
+                .write_all(&encode_response_header(&server_session, &header))
+                .await
+                .expect("response header");
+
+            let payloads: [&[u8]; 3] = [b"one", b"two", b"three"];
+            for (count, payload) in payloads.into_iter().enumerate() {
+                let count = u16::try_from(count).expect("count");
+                let request = read_chunk(
+                    &mut server,
+                    server_session.security,
+                    &server_session.request_key,
+                    &server_session.request_chunk_nonce(count),
+                )
+                .await
+                .expect("read request")
+                .expect("request payload");
+                assert_eq!(request, payload);
+
+                write_chunk(
+                    &mut server,
+                    server_session.security,
+                    &server_session.response_key(),
+                    &server_session.response_chunk_nonce(count),
+                    &request,
+                )
+                .await
+                .expect("write response");
+            }
+        });
+
+        let mut session = spawn_udp_session(Box::new(client), session);
+        let payloads: [&[u8]; 3] = [b"one", b"two", b"three"];
+        for payload in payloads {
+            session.send(payload).await.expect("send");
+            let reply = timeout(Duration::from_secs(1), session.recv())
+                .await
+                .expect("recv timeout")
+                .expect("recv");
+            assert_eq!(reply, payload);
+        }
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn udp_session_rejects_empty_and_oversized_payloads() {
+        let (client, _server) = tokio::io::duplex(1024);
+        let (_, session) = build_request(
+            "00000000-0000-0000-0000-000000000003",
+            "aes-128-gcm",
+            &sample_target(),
+            COMMAND_UDP,
+        )
+        .expect("request");
+        let mut session = spawn_udp_session(Box::new(client), session);
+
+        let error = session.send(&[]).await.expect_err("empty datagram");
+        assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+
+        let oversized = vec![0u8; MAX_VMESS_UDP_PAYLOAD + 1];
+        let error = session
+            .send(&oversized)
+            .await
+            .expect_err("oversized datagram");
+        assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+        assert!(error.to_string().contains("maximum"));
+    }
+
+    #[test]
+    fn udp_frame_reads_reject_invalid_lengths() {
+        let (_, session) = build_request(
+            "00000000-0000-0000-0000-000000000004",
+            "aes-128-gcm",
+            &sample_target(),
+            COMMAND_UDP,
+        )
+        .expect("request");
+        let response_key = session.response_key();
+        let nonce = session.response_chunk_nonce(0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        runtime.block_on(async {
+            // A zero-length chunk terminates the packet stream.
+            let mut reader = [0u8, 0u8].as_slice();
+            let result = read_chunk(&mut reader, session.security, &response_key, &nonce).await;
+            assert!(matches!(result, Ok(None)), "{result:?}");
+
+            // A chunk shorter than the authentication tag is malformed.
+            let mut reader = [0u8, 15u8].as_slice();
+            let result = read_chunk(&mut reader, session.security, &response_key, &nonce).await;
+            assert!(matches!(result, Err(ProxyError::Protocol(_))), "{result:?}");
+
+            // Truncated ciphertext must fail without panicking.
+            let mut reader = [0xffu8, 0xffu8].as_slice();
+            let result = read_chunk(&mut reader, session.security, &response_key, &nonce).await;
+            assert!(matches!(result, Err(ProxyError::Io(_))), "{result:?}");
+        });
     }
 
     #[test]
@@ -691,6 +1101,7 @@ mod tests {
                 "00000000-0000-0000-0000-000000000001",
                 name,
                 &sample_target(),
+                COMMAND_TCP,
             )
             .expect("request");
             let mut wire = Vec::new();
@@ -717,26 +1128,7 @@ mod tests {
             request_iv: [9u8; 16],
             response_auth: 0x42,
         };
-        let response_key = session.response_key();
-        let response_iv = session.response_iv();
-        let header = [0x42u8, 0x01, 0x00, 0x00];
-        let encrypted_header = seal_aes(
-            &kdf16(&response_key, &[KDF_RESPONSE_KEY]),
-            &kdf12(&response_iv, &[KDF_RESPONSE_NONCE]),
-            &[],
-            &header,
-        )
-        .expect("header");
-        let encrypted_length = seal_aes(
-            &kdf16(&response_key, &[KDF_RESPONSE_LEN_KEY]),
-            &kdf12(&response_iv, &[KDF_RESPONSE_LEN_NONCE]),
-            &[],
-            &(header.len() as u16).to_be_bytes(),
-        )
-        .expect("length");
-        let mut wire = Vec::new();
-        wire.extend_from_slice(&encrypted_length);
-        wire.extend_from_slice(&encrypted_header);
+        let wire = encode_response_header(&session, &[0x42, 0x01, 0x00, 0x00]);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

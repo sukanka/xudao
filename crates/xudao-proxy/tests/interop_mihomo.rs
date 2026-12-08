@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
 use xudao_proxy::{Outbound, Target, TargetHost, WsOptions};
 
@@ -84,6 +84,23 @@ async fn start_echo() -> u16 {
     port
 }
 
+async fn start_udp_echo() -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp echo");
+    let port = socket.local_addr().expect("udp echo address").port();
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
+                return;
+            };
+            if socket.send_to(&buffer[..length], peer).await.is_err() {
+                return;
+            }
+        }
+    });
+    port
+}
+
 async fn run_case(name: &str, outbound: Outbound, target: Target) -> Result<(), String> {
     let payload: Vec<u8> = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
     let result = timeout(Duration::from_secs(20), async {
@@ -119,6 +136,52 @@ async fn run_case(name: &str, outbound: Outbound, target: Target) -> Result<(), 
     }
 }
 
+async fn run_udp_case(name: &str, outbound: Outbound, target: Target) -> Result<(), String> {
+    // Keep replies below sing-vmess's 15000-byte stream chunk size. Larger
+    // datagrams are a reference-implementation limitation, not a framing test.
+    let payloads: Vec<Vec<u8>> = vec![
+        b"ping".to_vec(),
+        vec![0u8],
+        vec![0x42; 16],
+        vec![0x55; 1200],
+        vec![0xaa; 8192],
+        vec![0x11; 12_000],
+    ];
+    let result = timeout(Duration::from_secs(20), async {
+        let mut session = outbound
+            .connect_udp(&target, &xudao_proxy::Dialer::default())
+            .await?;
+        for payload in &payloads {
+            session.send(payload).await?;
+            let reply = session.recv().await?;
+            if reply != *payload {
+                return Err(xudao_proxy::ProxyError::Protocol(format!(
+                    "{name}: UDP echo did not match ({} vs {} bytes)",
+                    reply.len(),
+                    payload.len()
+                )));
+            }
+        }
+        Ok::<(), xudao_proxy::ProxyError>(())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => {
+            eprintln!("interop {name}: PASS");
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            eprintln!("interop {name}: FAIL: {error}");
+            Err(format!("{name}: {error}"))
+        }
+        Err(_) => {
+            eprintln!("interop {name}: FAIL: timed out");
+            Err(format!("{name}: timed out"))
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mihomo_reference_interop() {
     if !enabled() {
@@ -127,11 +190,17 @@ async fn mihomo_reference_interop() {
     }
 
     let echo_port = start_echo().await;
+    let udp_echo_port = start_udp_echo().await;
     let target = Target::new(
         TargetHost::Ip("127.0.0.1".parse().expect("loopback")),
         echo_port,
     )
     .expect("target");
+    let udp_target = Target::new(
+        TargetHost::Ip("127.0.0.1".parse().expect("loopback")),
+        udp_echo_port,
+    )
+    .expect("udp target");
 
     let cases = [
         ("vmess-tcp", vmess(21001, false, "auto", None)),
@@ -153,6 +222,22 @@ async fn mihomo_reference_interop() {
             failures.push(error);
         }
     }
+
+    let udp_cases = [
+        ("vmess-udp", vmess(21001, false, "auto", None)),
+        ("vmess-tls-udp", vmess(21002, true, "auto", None)),
+        ("vmess-tls-ws-udp", vmess(21003, true, "auto", ws("/vmess"))),
+        (
+            "vmess-tls-ws-chacha-udp",
+            vmess(21003, true, "chacha20-poly1305", ws("/vmess")),
+        ),
+    ];
+    for (name, outbound) in udp_cases {
+        if let Err(error) = run_udp_case(name, outbound, udp_target.clone()).await {
+            failures.push(error);
+        }
+    }
+
     assert!(
         failures.is_empty(),
         "mihomo interop failures: {}",

@@ -311,15 +311,36 @@ impl Outbound {
                 )
                 .await
             }
+            Self::Vmess {
+                server,
+                port,
+                uuid,
+                cipher,
+                tls,
+                sni,
+                skip_cert_verify,
+                ws,
+            } => {
+                vmess::connect_udp(
+                    server,
+                    *port,
+                    uuid,
+                    cipher,
+                    *tls,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    ws.as_ref(),
+                    target,
+                    dialer,
+                )
+                .await
+            }
             Self::Hysteria2(settings) => settings.connect_udp(target).await,
             Self::Http { .. } => Err(ProxyError::Unsupported(
                 "HTTP outbound does not support UDP; use DIRECT or SOCKS5".to_string(),
             )),
             Self::Trojan { .. } => Err(ProxyError::Unsupported(
                 "Trojan UDP is not implemented".to_string(),
-            )),
-            Self::Vmess { .. } => Err(ProxyError::Unsupported(
-                "VMess UDP is not implemented".to_string(),
             )),
         }
     }
