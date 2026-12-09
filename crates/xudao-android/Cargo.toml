@@ -13,11 +13,11 @@ jni = ["dep:jni-sys"]
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
-rustix = { version = "1", features = ["event", "pipe"] }
+rustix = { version = "1", features = ["event", "fs", "pipe"] }
 thiserror.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni-sys = { version = "0.4", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["net"] }

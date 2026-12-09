@@ -94,19 +94,9 @@ impl FdTun {
     /// Waits without reading or modifying the packet fd. Cancellation takes
     /// precedence if poll reports both stop and device events in the same call.
     pub fn wait_readable(&mut self) -> Result<Readiness, DescriptorError> {
-        let mut fds = [
-            PollFd::new(&self.stop, PollFlags::IN),
-            PollFd::new(&self.packet, PollFlags::IN),
-        ];
-        retry_on_intr(|| poll(&mut fds, None)).map_err(|err| DescriptorError::Poll(err.into()))?;
-        let stop = fds[0].revents();
-        if stop.contains(PollFlags::HUP) {
+        let Some(packet) = self.poll_packet(PollFlags::IN)? else {
             return Ok(Readiness::Cancelled);
-        }
-        if !stop.is_empty() {
-            return Err(DescriptorError::StopFault);
-        }
-        let packet = fds[1].revents();
+        };
         if packet.intersects(PollFlags::ERR | PollFlags::NVAL) {
             Err(DescriptorError::DeviceFault)
         } else if packet.contains(PollFlags::HUP) {
@@ -116,6 +106,26 @@ impl FdTun {
         } else {
             Err(DescriptorError::DeviceFault)
         }
+    }
+
+    /// Polls the packet fd and returns `None` if stop takes precedence.
+    pub(super) fn poll_packet(
+        &self,
+        interest: PollFlags,
+    ) -> Result<Option<PollFlags>, DescriptorError> {
+        let mut fds = [
+            PollFd::new(&self.stop, PollFlags::IN),
+            PollFd::new(&self.packet, interest),
+        ];
+        retry_on_intr(|| poll(&mut fds, None)).map_err(|err| DescriptorError::Poll(err.into()))?;
+        let stop = fds[0].revents();
+        if stop.contains(PollFlags::HUP) {
+            return Ok(None);
+        }
+        if !stop.is_empty() {
+            return Err(DescriptorError::StopFault);
+        }
+        Ok(Some(fds[1].revents()))
     }
 }
 
