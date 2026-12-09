@@ -106,7 +106,7 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
-- DNS message sniffing and proxied DoQ upstreams.
+- DNS message sniffing.
   Hysteria2 server hostnames still use the system resolver.
 - Per-provider hot swaps and provider `proxy` fetch routing.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable

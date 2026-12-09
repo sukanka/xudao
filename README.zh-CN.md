@@ -92,7 +92,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- DNS 报文嗅探，以及通过代理访问 DoQ 上游。Hysteria2 服务端主机名仍使用系统解析器。
+- DNS 报文嗅探。Hysteria2 服务端主机名仍使用系统解析器。
 - 按 provider 热切换，以及 provider `proxy` 的抓取路由。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。

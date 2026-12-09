@@ -173,7 +173,7 @@ configured upstreams and records a TTL-bounded IP-to-domain map. In the hybrid
 datapath, IPv6 DNS is redirected or TUN-hijacked only when the DNS listener has
 an IPv6 socket; otherwise IPv6 DNS bypasses capture. Transparent-inbound-only
 mode never redirects IPv6 DNS. `nameservers` accepts bare IPs, `udp://`,
-`tcp://`, DoT (`tls://`), DoH (`https://`), and direct DoQ (`quic://`) endpoints.
+`tcp://`, DoT (`tls://`), DoH (`https://`), and DoQ (`quic://`) endpoints.
 Truncated UDP answers are retried over TCP. Fake-IP mode maps allocated addresses
 back to their domains before routing and dialing, so rules and outbounds see the
 domain.
@@ -905,9 +905,9 @@ using the configured TLS roots or the default webpki roots. Direct upstreams
 honor `mark` and 5-second connect/read timeouts.
 
 The last `#` selects a proxy, matching the mihomo frontend. Proxied UDP, TCP,
-DoT, and DoH upstreams resolve the selector like a rule target, including
+DoT, DoH, and DoQ upstreams resolve the selector like a rule target, including
 nested groups. `#DIRECT` dials directly. `REJECT` and unknown selectors fail
-the nameserver attempt. DoQ supports direct dialing and `#DIRECT`.
+the nameserver attempt.
 
 Plain UDP accepts both `192.0.2.53#proxy` and `udp://dns.example:5353#proxy`.
 A proxy can receive a hostname as the UDP destination. Direct plain UDP and
@@ -919,6 +919,16 @@ outbound, with a fresh timeout for each phase. HTTP outbounds return
 `E_DNS_UNSUPPORTED` for UDP. After a failed attempt, the resolver moves to the
 next configured nameserver in order. A direct attempt requires a separate
 direct entry or a selector that resolves to `DIRECT`.
+
+Use `quic://dns.example:853#proxy` to send DoQ through a UDP-capable outbound.
+The resolver bootstraps `dns.example` locally and passes the resulting IP to the
+outbound. TLS still verifies the certificate against `dns.example`. The proxy
+setup and QUIC handshake share a 5-second connect budget, and the DNS stream
+has a separate 5-second read budget. Each uncached query uses a new connection
+with one bidirectional stream. The resolver allows up to 64 concurrent proxied
+DoQ attempts. Address retries keep the same selected outbound. If the selected
+outbound fails or cannot carry UDP, the resolver moves to the next configured
+nameserver. See [ADR 0019](adr/0019-proxied-doq.md).
 
 Resolution behavior:
 
@@ -970,9 +980,6 @@ Resolution behavior:
 
 Known DNS deviations:
 
-- Proxied DoQ requires a QUIC-capable dialer. A `quic://` upstream with a proxy
-  selector other than `#DIRECT` emits a warning and fails resolver construction
-  with `E_DNS_UNSUPPORTED`.
 - Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
 - `respect-rules`, `cache-algorithm`, and `prefer-h3` remain
   configuration-only or unsupported.
