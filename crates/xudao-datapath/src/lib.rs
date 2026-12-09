@@ -23,6 +23,11 @@ pub const UDP_MARK: u32 = 0x2;
 /// capture rules; it must not have a policy-routing rule, so marked sockets
 /// keep using the main routing table and reach the real network.
 pub const OUTBOUND_MARK: u32 = 0x4;
+/// Mark requested by the eBPF fast path for a DIRECT flow. It only gates the
+/// unreachable nft `direct` chain; it must not overlap [`MARK`], [`UDP_MARK`],
+/// or [`OUTBOUND_MARK`] and must not have a policy-routing rule, so marked
+/// packets keep using the normal routing table.
+pub const DIRECT_MARK: u32 = 0x8;
 
 #[derive(Debug, Error)]
 pub enum DataPathError {
