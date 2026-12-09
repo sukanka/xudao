@@ -6,6 +6,7 @@ mod error;
 mod http;
 mod http2;
 mod http_camouflage;
+mod hysteria2;
 pub mod inbound;
 pub mod outbound;
 pub mod probe;

@@ -1,11 +1,10 @@
 use std::net::SocketAddr;
-use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use rsteria2::ReconnectableClient;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -14,6 +13,7 @@ use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::http;
+pub use crate::hysteria2::{Hysteria2HopConfig, Hysteria2Outbound};
 use crate::smux::{self, SmuxPool};
 use crate::target::{Target, TargetHost};
 use crate::transport::{ProxyTransport, StreamTransport};
@@ -77,111 +77,6 @@ pub enum Outbound {
     Hysteria2(Hysteria2Outbound),
 }
 
-#[derive(Clone)]
-pub struct Hysteria2Outbound {
-    client: Arc<ReconnectableClient>,
-}
-
-pub struct Hysteria2HopConfig {
-    pub ports: String,
-    pub interval_secs: RangeInclusive<u64>,
-}
-
-struct Hysteria2UdpSession {
-    session: rsteria2::UdpSession,
-    target: String,
-}
-
-#[async_trait]
-impl UdpSession for Hysteria2UdpSession {
-    async fn send(&mut self, payload: &[u8]) -> Result<()> {
-        self.session
-            .send(payload, &self.target)
-            .map_err(|error| ProxyError::Protocol(format!("hysteria2: {error}")))
-    }
-
-    async fn recv(&mut self) -> Result<Vec<u8>> {
-        self.session
-            .recv()
-            .await
-            .map(|(payload, _source)| payload)
-            .map_err(|error| ProxyError::Protocol(format!("hysteria2: {error}")))
-    }
-}
-
-impl Hysteria2Outbound {
-    pub fn new(
-        server: &str,
-        port: u16,
-        password: &str,
-        sni: Option<&str>,
-        skip_cert_verify: bool,
-        obfs_password: Option<&str>,
-    ) -> Self {
-        Self::new_with_hopping(
-            server,
-            port,
-            password,
-            sni,
-            skip_cert_verify,
-            obfs_password,
-            None,
-        )
-    }
-
-    pub fn new_with_hopping(
-        server: &str,
-        port: u16,
-        password: &str,
-        sni: Option<&str>,
-        skip_cert_verify: bool,
-        obfs_password: Option<&str>,
-        hopping: Option<Hysteria2HopConfig>,
-    ) -> Self {
-        let server_addr = if server.starts_with('[') || !server.contains(':') {
-            format!("{server}:{port}")
-        } else {
-            format!("[{server}]:{port}")
-        };
-        let mut config = rsteria2::Config {
-            server_addr,
-            server_name: sni.unwrap_or_default().to_string(),
-            auth: password.to_string(),
-            insecure: skip_cert_verify,
-            obfs_password: obfs_password.unwrap_or_default().to_string(),
-            ..Default::default()
-        };
-        if let Some(hopping) = hopping {
-            config.hop_ports = hopping.ports;
-            config.hop_interval_min_secs = *hopping.interval_secs.start();
-            config.hop_interval_max_secs = *hopping.interval_secs.end();
-        }
-        Self {
-            client: Arc::new(ReconnectableClient::new(config)),
-        }
-    }
-
-    async fn connect(&self, target: &Target) -> Result<BoxedStream> {
-        let stream = self
-            .client
-            .tcp_connect(&target.authority())
-            .await
-            .map_err(|error| ProxyError::Connect(format!("hysteria2: {error}")))?;
-        Ok(Box::new(stream))
-    }
-
-    async fn connect_udp(&self, target: &Target) -> Result<Box<dyn UdpSession>> {
-        let session = timeout(UDP_HANDSHAKE_TIMEOUT, self.client.udp())
-            .await
-            .map_err(|_| ProxyError::Connect("hysteria2: UDP session timed out".to_string()))?
-            .map_err(|error| ProxyError::Connect(format!("hysteria2: {error}")))?;
-        Ok(Box::new(Hysteria2UdpSession {
-            session,
-            target: target.authority(),
-        }))
-    }
-}
-
 impl Outbound {
     pub async fn connect(&self, target: &Target, dialer: &Dialer) -> Result<BoxedStream> {
         match self {
@@ -243,9 +138,7 @@ impl Outbound {
                     Ok(self.connect_stream(target, dialer, false).await?.io)
                 }
             }
-            // Hysteria2 (rsteria2) resolves its server through the system
-            // resolver. This is a documented limitation of the integration.
-            Self::Hysteria2(settings) => settings.connect(target).await,
+            Self::Hysteria2(settings) => settings.connect(target, dialer).await,
         }
     }
 
@@ -439,7 +332,7 @@ impl Outbound {
                 )
                 .await
             }
-            Self::Hysteria2(settings) => settings.connect_udp(target).await,
+            Self::Hysteria2(settings) => settings.connect_udp(target, dialer).await,
             Self::Http { .. } => Err(ProxyError::Unsupported(
                 "HTTP outbound does not support UDP; use DIRECT or SOCKS5".to_string(),
             )),
