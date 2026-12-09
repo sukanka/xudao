@@ -5,12 +5,24 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+ebpf = [
+    "dep:aya",
+    "dep:xudao-common",
+    "dep:xudao-ebpf",
+    "xudao-ebpf/userspace",
+]
+
 [dependencies]
 async-trait.workspace = true
+aya = { workspace = true, optional = true }
 ipnet.workspace = true
 libc.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+xudao-common = { path = "../xudao-common", optional = true }
+xudao-ebpf = { path = "../xudao-ebpf", optional = true }
 xudao-proxy = { path = "../xudao-proxy" }

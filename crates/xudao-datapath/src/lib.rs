@@ -11,6 +11,13 @@ pub mod process;
 pub mod tproxy;
 pub mod tun;
 
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+pub mod ebpf;
+
+#[cfg(test)]
+#[path = "build_support.rs"]
+mod build_support;
+
 use thiserror::Error;
 
 /// TPROXY delivery mark. Packets captured by the prerouting rule carry this
