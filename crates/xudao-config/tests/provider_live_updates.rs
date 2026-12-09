@@ -54,6 +54,20 @@ rules: ['RULE-SET,local,DIRECT', 'RULE-SET,other,REJECT', 'RULE-SET,local,REJECT
             content.lines().count()
         );
     }
+    fs::write(&local, "GEOIP,PRIVATE\n").expect("classical geo entry");
+    let prepared = config
+        .prepare_provider_update(&config.rules, ProviderSource::Rule, "local", None)
+        .expect("prepare shared geo matcher");
+    let updated = prepared.config.as_ref().expect("candidate");
+    match (&updated.rules[0], &updated.rules[2]) {
+        (
+            xudao_rules::Rule::GeoIpSet { matcher: first, .. },
+            xudao_rules::Rule::GeoIpSet {
+                matcher: second, ..
+            },
+        ) => assert!(std::sync::Arc::ptr_eq(first, second)),
+        _ => panic!("expected both uses to share a compiled GeoIP matcher"),
+    }
     fs::write(&local, "DOMAIN,prepared.example\n").expect("candidate");
     let prepared = config
         .prepare_provider_update(&config.rules, ProviderSource::Rule, "local", None)

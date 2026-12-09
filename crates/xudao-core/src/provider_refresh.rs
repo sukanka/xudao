@@ -129,12 +129,7 @@ impl Spec<'_> {
             .url
             .ok_or_else(|| ProviderRefreshError::new("invalid-url", "HTTP provider has no URL"))?;
         if let Some(selector) = self.selector {
-            let (outbound, dialer) = state.provider_route(selector).ok_or_else(|| {
-                ProviderRefreshError::new(
-                    "provider-route-unavailable",
-                    "download selector has no available outbound",
-                )
-            })?;
+            let (outbound, dialer) = state.provider_route(selector)?;
             let (url, headers) = routed_provider_request(kind, self.name, url, self.headers)?;
             return xudao_proxy::http_download::get(
                 outbound,

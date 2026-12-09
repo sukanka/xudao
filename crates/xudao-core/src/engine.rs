@@ -100,7 +100,7 @@ pub enum CoreError {
 /// lifetime, so in-flight traffic never observes a partially applied reload.
 pub struct Engine {
     state: ArcSwap<EngineState>,
-    running: RwLock<Weak<Mutex<RunningGeneration>>>,
+    running: RwLock<Option<RunningControl>>,
     shared: Arc<SharedState>,
 }
 
@@ -117,8 +117,8 @@ pub(crate) struct EngineState {
     group_health: BTreeMap<String, GroupHealthPlan>,
     provider_health: BTreeMap<String, ProviderHealthPlan>,
     provider_nodes: BTreeMap<String, String>,
-    /// Prevent a retired scheduler from publishing observations after reload.
-    scheduled_health_active: RwLock<bool>,
+    /// Fence provider route selection and health writes against generation retirement.
+    generation_active: RwLock<bool>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
     resolver: Arc<Resolver>,
@@ -329,6 +329,11 @@ pub struct RunningServer {
     generation: Arc<Mutex<RunningGeneration>>,
 }
 
+struct RunningControl {
+    generation: Weak<Mutex<RunningGeneration>>,
+    updates: ProviderUpdates,
+}
+
 /// Control-plane ownership of resources that follow a published snapshot.
 /// Traffic handlers never take this lock.
 pub(crate) struct RunningGeneration {
@@ -398,13 +403,9 @@ impl RunningServer {
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
         let resume = live.prepare_kernel(&state)?;
         let _publication = publish().inspect_err(|_| live.restore_kernel(&current, resume))?;
+        current.retire();
         live.install_state(&current, &state, resume);
-        live.refresh = Some(ProviderRefreshTask::spawn(
-            &state.config,
-            &live.engine,
-            Arc::downgrade(&self.generation),
-            live.observer.clone(),
-        ));
+        live.start_provider_updates(&state.config, Arc::downgrade(&self.generation));
         Ok(())
     }
 
@@ -428,6 +429,25 @@ impl RunningServer {
 }
 
 impl RunningGeneration {
+    fn start_provider_updates(&mut self, config: &Config, generation: Weak<Mutex<Self>>) {
+        let task = ProviderRefreshTask::spawn(
+            config,
+            &self.engine,
+            generation.clone(),
+            self.observer.clone(),
+        );
+        // Enqueueing a PUT must not block a Tokio thread on fsync or reload.
+        *self
+            .engine
+            .running
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunningControl {
+            generation,
+            updates: task.updates(),
+        });
+        self.refresh = Some(task);
+    }
+
     pub(crate) fn install_provider(
         &mut self,
         current: &Arc<EngineState>,
@@ -457,6 +477,7 @@ impl RunningGeneration {
             false
         };
         let result = prepared.publish(|| {
+            current.retire();
             // Preserve first-use activation across provider-only publications.
             for (name, previous) in &current.provider_health {
                 if previous
@@ -474,6 +495,16 @@ impl RunningGeneration {
                     .is_some_and(LazyActivation::is_active)
                 {
                     state.activate_group(name);
+                }
+                if let Some(plan) = state.group_health.get(name)
+                    && plan.settings == previous.settings
+                {
+                    plan.observations
+                        .inherit_entries(&previous.observations, |node| {
+                            plan.overrides.contains(node)
+                                && state.config.outbounds.get(node)
+                                    == current.config.outbounds.get(node)
+                        });
                 }
             }
             self.install_state(current, &state, resume);
@@ -524,7 +555,6 @@ impl RunningGeneration {
         if let Some(dns) = &self.dns {
             dns.replace_resolver(Arc::clone(&state.resolver));
         }
-        current.stop_health_checks();
         self.engine.shared.retain_groups(&state.groups);
         self.engine.shared.seed_groups(&state.groups);
         self.engine.shared.retain_health(state, current);
@@ -631,8 +661,19 @@ impl Drop for RunningServer {
             .generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut running = live
+            .engine
+            .running
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if running
+            .as_ref()
+            .is_some_and(|control| control.generation.ptr_eq(&Arc::downgrade(&self.generation)))
+        {
+            *running = None;
+        }
+        drop(running);
         live.refresh = None;
-        live.engine.current().stop_health_checks();
         for handle in &live.health_handles {
             handle.abort();
         }
@@ -1075,21 +1116,12 @@ impl Engine {
             _hybrid: hybrid,
             dns,
             refresh: None,
-            observer: observer.clone(),
+            observer,
         }));
         generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .refresh = Some(ProviderRefreshTask::spawn(
-            &state.config,
-            &self,
-            Arc::downgrade(&generation),
-            observer,
-        ));
-        *self
-            .running
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&generation);
+            .start_provider_updates(&state.config, Arc::downgrade(&generation));
         Ok(RunningServer {
             addresses,
             handles,
@@ -1169,7 +1201,7 @@ impl EngineState {
             group_health: BTreeMap::new(),
             provider_health: BTreeMap::new(),
             provider_nodes: BTreeMap::new(),
-            scheduled_health_active: RwLock::new(true),
+            generation_active: RwLock::new(true),
             mode: RwLock::new(initial_mode),
             outbound_mark,
             resolver,
@@ -1282,9 +1314,9 @@ impl EngineState {
         Ok(())
     }
 
-    fn stop_health_checks(&self) {
+    fn retire(&self) {
         *self
-            .scheduled_health_active
+            .generation_active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
@@ -1434,9 +1466,26 @@ impl EngineState {
         Ok((prepared, candidate))
     }
 
-    pub(crate) fn provider_route(&self, selector: &str) -> Option<(&ProxyOutbound, &Dialer)> {
+    pub(crate) fn provider_route(
+        &self,
+        selector: &str,
+    ) -> Result<(&ProxyOutbound, &Dialer), ProviderRefreshError> {
+        // Pin the selector choice before publication prunes shared group state.
+        let active = self
+            .generation_active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*active {
+            return Err(crate::provider_refresh::retired());
+        }
         self.resolve_route(selector, 0)
             .map(|(_, outbound)| (outbound, &self.dialer))
+            .ok_or_else(|| {
+                ProviderRefreshError::new(
+                    "provider-route-unavailable",
+                    "download selector has no available outbound",
+                )
+            })
     }
 
     fn resolve_route<'a>(
@@ -1904,7 +1953,7 @@ impl EngineState {
         let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
         let canonical = outbound_name.to_string();
         let active = self
-            .scheduled_health_active
+            .generation_active
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *active {
@@ -2034,7 +2083,7 @@ impl EngineState {
                 }
             };
             let active = self
-                .scheduled_health_active
+                .generation_active
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !*active {
@@ -2104,7 +2153,7 @@ impl EngineState {
             return;
         }
         let active = self
-            .scheduled_health_active
+            .generation_active
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !*active {
@@ -2145,7 +2194,8 @@ impl Engine {
         self.running
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upgrade()
+            .as_ref()
+            .and_then(|control| control.generation.upgrade())
     }
 
     /// Refresh a provider through the running server and await its commit.
@@ -2154,15 +2204,12 @@ impl Engine {
         source: ProviderSource,
         name: &str,
     ) -> Result<(), ProviderRefreshError> {
-        let updates: ProviderUpdates = self
-            .running()
-            .and_then(|live| {
-                live.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refresh
-                    .as_ref()
-                    .map(ProviderRefreshTask::updates)
-            })
+        let updates = self
+            .running
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|control| control.updates.clone())
             .ok_or_else(|| {
                 ProviderRefreshError::new(
                     "provider-refresh-unavailable",

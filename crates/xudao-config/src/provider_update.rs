@@ -240,13 +240,7 @@ impl crate::ProviderConfigSource {
             let start = rules.len();
             if binding.name == name {
                 used = true;
-                rules.extend(crate::geo::expand_geo_rules(
-                    provider.expand(name, &binding.target)?,
-                    config.geoip_path.as_deref(),
-                    config.geosite_path.as_deref(),
-                    self.base.as_deref(),
-                    warnings,
-                )?);
+                rules.extend(provider.expand(name, &binding.target)?);
             } else {
                 rules.extend_from_slice(active.get(binding.range.clone()).ok_or_else(invalid)?);
             }
@@ -258,7 +252,13 @@ impl crate::ProviderConfigSource {
             provider.validate_unused(name)?;
         }
         metadata.rule_count = if used { provider.len() } else { 0 };
-        config.rules = rules;
+        config.rules = crate::geo::expand_geo_rules(
+            rules,
+            config.geoip_path.as_deref(),
+            config.geosite_path.as_deref(),
+            self.base.as_deref(),
+            warnings,
+        )?;
         Ok(())
     }
 }
