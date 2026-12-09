@@ -1,13 +1,11 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Run the network-namespace harness for the eBPF DIRECT fast path.
+/// Run the ABI 2 fast path through a three-namespace forwarding topology.
 ///
-/// The harness builds a three-namespace topology, forwards real IPv4 and IPv6
-/// TCP/UDP traffic through the TC classifier, asserts the DIRECT and rule-punt
-/// counters, checks
-/// the published state map, exercises an in-process plan reload with an
-/// established direct connection, and verifies cleanup after SIGTERM.
+/// Checks IPv4/IPv6 DIRECT, guarded IPv4 UDP SOCKS delivery with the original
+/// reply tuple, ordinary TCP/DNS/QUIC punts, generation reloads and delayed
+/// marks, missing-TUN fallback, and owned-state cleanup after SIGTERM.
 ///
 /// This test is ignored because it needs root, Linux 6.18+ with BTF, bpftool,
 /// nftables, iproute2, python3, and network namespaces. The binary must embed
@@ -19,7 +17,7 @@ use std::process::Command;
 /// ```
 #[test]
 #[ignore = "requires root, eBPF, bpftool, nftables, iproute2, python3, and network namespaces"]
-fn ebpf_direct_netns() {
+fn ebpf_forwarded_netns() {
     if std::env::var_os("XUDAO_NETNS_E2E").is_none() {
         eprintln!("set XUDAO_NETNS_E2E=1 to run the network-namespace harness");
         return;

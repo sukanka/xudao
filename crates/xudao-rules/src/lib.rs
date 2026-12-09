@@ -5,6 +5,7 @@ mod rule;
 
 pub use fast_path::{
     FastPathCompileOutcome, FastPathPlanError, FastPathStopReason, compile_fast_path,
+    compile_fast_path_with_proxy_udp4,
 };
 pub use rule::{
     DomainMatcher, Engine, Flow, IpMatcher, MetadataRequirements, Network, Rule, RuleParseError,

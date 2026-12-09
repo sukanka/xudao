@@ -6,7 +6,8 @@
 
 use aya::maps::{Array, MapData, PerCpuArray};
 use xudao_ebpf::abi::{
-    FastPathState, STAT_DIRECT_V4, STAT_DIRECT_V6, STAT_RESERVED, STATS_MAX_ENTRIES,
+    FastPathState, STAT_DIRECT_V4, STAT_DIRECT_V6, STAT_PROXY_UDP4_REQUEST,
+    STAT_PUNT_GENERATION_MISMATCH, STAT_PUNT_PROXY_INELIGIBLE, STAT_RESERVED, STATS_MAX_ENTRIES,
 };
 
 use crate::ebpf::error::{EbpfError, map_update};
@@ -14,7 +15,7 @@ use crate::ebpf::error::{EbpfError, map_update};
 /// Kernel fast-path counters and published state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FastPathStats {
-    /// The published state value (`abi`, `enabled`, `active_gen`, `flags`).
+    /// Published generation, or zero while suspended.
     pub state: FastPathState,
     /// Per-CPU counters summed across CPUs, indexed by the ABI table.
     pub counters: [u64; STATS_MAX_ENTRIES as usize],
@@ -24,6 +25,12 @@ pub struct FastPathStats {
     pub direct_v6: u64,
     /// DIRECT IPv4 plus DIRECT IPv6 packets.
     pub direct_total: u64,
+    /// TC requests for guarded IPv4 UDP delivery.
+    pub proxy_udp4_requests: u64,
+    /// Requests committed to the TUN route by nftables.
+    pub proxy_udp4_commits: u64,
+    /// Requests sent through ordinary prerouting by the guard.
+    pub proxy_udp4_fallthroughs: u64,
     /// Every punt reason except the reserved slot.
     pub punt_total: u64,
     /// IPv4 entries in the installed plan.
@@ -64,7 +71,9 @@ pub(crate) fn from_counters(
     let punt_total = counters[2..STAT_RESERVED as usize]
         .iter()
         .copied()
-        .fold(0u64, u64::saturating_add);
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(counters[STAT_PUNT_PROXY_INELIGIBLE as usize])
+        .saturating_add(counters[STAT_PUNT_GENERATION_MISMATCH as usize]);
 
     FastPathStats {
         state,
@@ -72,6 +81,9 @@ pub(crate) fn from_counters(
         direct_v4,
         direct_v6,
         direct_total,
+        proxy_udp4_requests: counters[STAT_PROXY_UDP4_REQUEST as usize],
+        proxy_udp4_commits: 0,
+        proxy_udp4_fallthroughs: 0,
         punt_total,
         installed_v4_rules: 0,
         installed_v6_rules: 0,
@@ -80,18 +92,9 @@ pub(crate) fn from_counters(
 
 #[cfg(test)]
 mod tests {
-    use xudao_ebpf::abi::{ABI_VERSION, STAT_PUNT_DNS, STAT_PUNT_QUIC, STAT_PUNT_RULE};
+    use xudao_ebpf::abi::{STAT_PUNT_DNS, STAT_PUNT_QUIC, STAT_PUNT_RULE};
 
     use super::*;
-
-    fn state(enabled: u32, active_gen: u32) -> FastPathState {
-        FastPathState {
-            abi_version: ABI_VERSION,
-            enabled,
-            active_gen,
-            flags: 0,
-        }
-    }
 
     #[test]
     fn totals_cover_direct_and_punt_counters_only() {
@@ -103,14 +106,12 @@ mod tests {
         counters[STAT_PUNT_RULE as usize] = 3;
         counters[STAT_RESERVED as usize] = 999;
 
-        let stats = from_counters(state(1, 1), counters);
+        let stats = from_counters(1, counters);
         assert_eq!(stats.direct_v4, 4);
         assert_eq!(stats.direct_v6, 6);
         assert_eq!(stats.direct_total, 10);
         assert_eq!(stats.punt_total, 6);
-        assert_eq!(stats.state.enabled, 1);
-        assert_eq!(stats.state.active_gen, 1);
-        assert_eq!(stats.state.abi_version, ABI_VERSION);
+        assert_eq!(stats.state, 1);
         assert_eq!(stats.counters[STAT_RESERVED as usize], 999);
     }
 
@@ -120,7 +121,7 @@ mod tests {
         counters[STAT_DIRECT_V4 as usize] = u64::MAX;
         counters[STAT_DIRECT_V6 as usize] = 1;
 
-        let stats = from_counters(state(1, 0), counters);
+        let stats = from_counters(2, counters);
         assert_eq!(stats.direct_total, u64::MAX);
     }
 }

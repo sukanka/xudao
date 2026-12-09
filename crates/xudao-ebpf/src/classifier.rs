@@ -1,8 +1,5 @@
-//! TC ingress classifier for the DIRECT fast path.
-//!
-//! The program makes exactly one kernel decision: on a matching DIRECT rule
-//! it sets [`DIRECT_MARK`] on the skb and returns `TC_ACT_OK`; everything else
-//! punts by returning `TC_ACT_OK` without the mark. It never drops a packet.
+//! TC ingress classifier. Marks request DIRECT or guarded IPv4 UDP capture.
+//! All paths return `TC_ACT_OK`.
 
 use aya_ebpf::{
     EbpfContext,
@@ -14,12 +11,18 @@ use aya_ebpf::{
 };
 
 use crate::abi::{
-    ABI_VERSION, ACTION_DIRECT, AddrV4, AddrV6, DIRECT_MARK, FastPathState, MAX_RULES_HARD,
-    RULE_SLOTS, RuleValue, STAT_DIRECT_V4, STAT_DIRECT_V6, STAT_PUNT_DISABLED, STAT_PUNT_DNS,
-    STAT_PUNT_EXT_HEADER, STAT_PUNT_FRAGMENT, STAT_PUNT_MAPPED_V6, STAT_PUNT_NO_GENERATION,
-    STAT_PUNT_NO_RULE_V4, STAT_PUNT_NO_RULE_V6, STAT_PUNT_OTHER_PROTO, STAT_PUNT_PARSE,
-    STAT_PUNT_QUIC, STAT_PUNT_RULE, STAT_PUNT_VLAN, STATE_MAX_ENTRIES, STATS_MAX_ENTRIES,
+    ABI_VERSION, AddrV4, AddrV6, FastPathState, MAX_RULES_HARD, RULE_SLOTS, RuleValue,
+    STAT_DIRECT_V4, STAT_DIRECT_V6, STAT_PUNT_DISABLED, STAT_PUNT_DNS, STAT_PUNT_EXT_HEADER,
+    STAT_PUNT_FRAGMENT, STAT_PUNT_GENERATION_MISMATCH, STAT_PUNT_MAPPED_V6,
+    STAT_PUNT_NO_GENERATION, STAT_PUNT_NO_RULE_V4, STAT_PUNT_NO_RULE_V6, STAT_PUNT_OTHER_PROTO,
+    STAT_PUNT_PARSE, STAT_PUNT_QUIC, STAT_PUNT_VLAN, STATE_MAX_ENTRIES, STATS_MAX_ENTRIES,
+    generation_slot, ordinary_ipv4_udp, rule_decision,
 };
+
+#[used]
+#[unsafe(link_section = "xudao_abi")]
+#[unsafe(no_mangle)]
+static XUDAO_ABI_VERSION: [u8; 4] = ABI_VERSION.to_le_bytes();
 
 const ETH_HDR_LEN: usize = 14;
 const ETH_P_IP: u16 = 0x0800;
@@ -86,7 +89,6 @@ enum Punt {
     NoGeneration,
     NoRuleV4,
     NoRuleV6,
-    Rule,
 }
 
 impl Punt {
@@ -104,16 +106,8 @@ impl Punt {
             Self::NoGeneration => STAT_PUNT_NO_GENERATION,
             Self::NoRuleV4 => STAT_PUNT_NO_RULE_V4,
             Self::NoRuleV6 => STAT_PUNT_NO_RULE_V6,
-            Self::Rule => STAT_PUNT_RULE,
         }
     }
-}
-
-/// Final classifier decision.
-enum Decision {
-    DirectV4,
-    DirectV6,
-    Punt(Punt),
 }
 
 /// Destination address of a supported packet.
@@ -122,102 +116,93 @@ enum Address {
     V6(AddrV6),
 }
 
-/// Minimal packet description needed for a DIRECT decision.
+/// Minimal packet description for classification.
 struct Packet {
     address: Address,
     dst_port: u16,
     is_udp: bool,
+    proxy_udp4_eligible: bool,
 }
 
 /// TC ingress classifier entry point.
 #[classifier]
 pub fn xudao_classify(ctx: TcContext) -> i32 {
     match classify(&ctx) {
-        Decision::DirectV4 => {
-            bump(STAT_DIRECT_V4);
-            mark_direct(&ctx);
+        Ok((mark, stat)) => {
+            if mark != 0 {
+                set_mark(&ctx, mark);
+            }
+            bump(stat);
         }
-        Decision::DirectV6 => {
-            bump(STAT_DIRECT_V6);
-            mark_direct(&ctx);
-        }
-        Decision::Punt(reason) => bump(reason.stat_index()),
+        Err(reason) => bump(reason.stat_index()),
     }
-
     TC_ACT_OK
 }
 
-fn classify(ctx: &TcContext) -> Decision {
-    let Some(state) = XUDAO_STATE.get(0) else {
-        return Decision::Punt(Punt::Disabled);
-    };
-    if state.abi_version != ABI_VERSION || state.enabled != 1 {
-        return Decision::Punt(Punt::Disabled);
+#[inline(always)]
+fn classify(ctx: &TcContext) -> Result<(u32, u32), Punt> {
+    let generation = read_generation();
+    if generation == 0 {
+        return Err(Punt::Disabled);
     }
 
-    let generation = state.active_gen;
-    if generation >= RULE_SLOTS {
-        return Decision::Punt(Punt::NoGeneration);
+    // SAFETY: Aya supplies the kernel's verifier-checked TC context pointer.
+    let skb = unsafe { &*ctx.as_ptr().cast::<__sk_buff>() };
+    if skb.vlan_present != 0 {
+        return Err(Punt::Vlan);
+    }
+    if skb.mark != 0 || skb.pkt_type != 0 {
+        return Err(Punt::OtherProto);
     }
 
-    let packet = match parse_packet(ctx) {
-        Ok(packet) => packet,
-        Err(reason) => return Decision::Punt(reason),
-    };
-
+    let packet = parse_packet(ctx, skb.len as usize)?;
     if packet.dst_port == DNS_PORT {
-        return Decision::Punt(Punt::Dns);
+        return Err(Punt::Dns);
     }
     if packet.is_udp && packet.dst_port == QUIC_PORT {
-        return Decision::Punt(Punt::Quic);
+        return Err(Punt::Quic);
     }
 
-    match packet.address {
-        Address::V4(address) => lookup_v4(generation, &address),
-        Address::V6(address) => lookup_v6(generation, &address),
+    let slot = generation_slot(generation);
+    let (mark, stat) = match packet.address {
+        Address::V4(address) => {
+            let rules = XUDAO_RULES_V4.get(slot).ok_or(Punt::NoGeneration)?;
+            let rule = rules.get(&Key::new(32, address)).ok_or(Punt::NoRuleV4)?;
+            let ordinary = skb.gso_size == 0 && skb.gso_segs <= 1;
+            rule_decision(
+                rule,
+                generation,
+                STAT_DIRECT_V4,
+                packet.proxy_udp4_eligible && ordinary,
+            )
+        }
+        Address::V6(address) => {
+            let rules = XUDAO_RULES_V6.get(slot).ok_or(Punt::NoGeneration)?;
+            let rule = rules.get(&Key::new(128, address)).ok_or(Punt::NoRuleV6)?;
+            rule_decision(rule, generation, STAT_DIRECT_V6, false)
+        }
+    };
+    if mark != 0 && read_generation() != generation {
+        return Ok((0, STAT_PUNT_GENERATION_MISMATCH));
     }
+    Ok((mark, stat))
 }
 
 #[inline(always)]
-fn lookup_v4(generation: u32, address: &AddrV4) -> Decision {
-    let Some(rules) = XUDAO_RULES_V4.get(generation) else {
-        return Decision::Punt(Punt::NoGeneration);
-    };
-    let key = Key::new(32, *address);
-    let Some(rule) = rules.get(&key) else {
-        return Decision::Punt(Punt::NoRuleV4);
-    };
-
-    if rule.action == ACTION_DIRECT {
-        Decision::DirectV4
-    } else {
-        Decision::Punt(Punt::Rule)
-    }
+fn read_generation() -> u32 {
+    XUDAO_STATE.get_ptr(0).map_or(0, |value| {
+        // SAFETY: The array lookup returns an aligned u32 valid for this TC
+        // invocation. Volatile forces a fresh read across userspace updates.
+        unsafe { value.read_volatile() }
+    })
 }
 
 #[inline(always)]
-fn lookup_v6(generation: u32, address: &AddrV6) -> Decision {
-    let Some(rules) = XUDAO_RULES_V6.get(generation) else {
-        return Decision::Punt(Punt::NoGeneration);
-    };
-    let key = Key::new(128, *address);
-    let Some(rule) = rules.get(&key) else {
-        return Decision::Punt(Punt::NoRuleV6);
-    };
-
-    if rule.action == ACTION_DIRECT {
-        Decision::DirectV6
-    } else {
-        Decision::Punt(Punt::Rule)
-    }
-}
-
-#[inline(always)]
-fn parse_packet(ctx: &TcContext) -> Result<Packet, Punt> {
+fn parse_packet(ctx: &TcContext, frame_len: usize) -> Result<Packet, Punt> {
     let ether_type = u16::from_be(load::<u16>(ctx, 12)?);
     match ether_type {
-        ETH_P_IP => parse_ipv4(ctx),
-        ETH_P_IPV6 => parse_ipv6(ctx),
+        ETH_P_IP => parse_ipv4(ctx, frame_len),
+        ETH_P_IPV6 => parse_ipv6(ctx, frame_len),
         ETH_P_8021Q
         | ETH_P_8021AD
         | ETH_P_QINQ
@@ -230,7 +215,7 @@ fn parse_packet(ctx: &TcContext) -> Result<Packet, Punt> {
 }
 
 #[inline(always)]
-fn parse_ipv4(ctx: &TcContext) -> Result<Packet, Punt> {
+fn parse_ipv4(ctx: &TcContext, frame_len: usize) -> Result<Packet, Punt> {
     const IP_OFF: usize = ETH_HDR_LEN;
 
     let version_ihl = load::<u8>(ctx, IP_OFF)?;
@@ -245,7 +230,7 @@ fn parse_ipv4(ctx: &TcContext) -> Result<Packet, Punt> {
     let ip_header_len = ihl * 4;
 
     let total_len = usize::from(u16::from_be(load::<u16>(ctx, IP_OFF + 2)?));
-    if total_len < ip_header_len + MIN_L4_LEN {
+    if total_len < ip_header_len + MIN_L4_LEN || IP_OFF + total_len > frame_len {
         return Err(Punt::Parse);
     }
 
@@ -256,7 +241,7 @@ fn parse_ipv4(ctx: &TcContext) -> Result<Packet, Punt> {
 
     let protocol = load::<u8>(ctx, IP_OFF + 9)?;
     let l4_off = IP_OFF + ip_header_len;
-    if l4_off + MIN_L4_LEN > ctx.data_end() {
+    if l4_off + MIN_L4_LEN > frame_len {
         return Err(Punt::Parse);
     }
 
@@ -268,9 +253,7 @@ fn parse_ipv4(ctx: &TcContext) -> Result<Packet, Punt> {
                 return Err(Punt::Parse);
             }
             let tcp_header_len = data_offset * 4;
-            if ip_header_len + tcp_header_len > total_len
-                || l4_off + tcp_header_len > ctx.data_end()
-            {
+            if ip_header_len + tcp_header_len > total_len || l4_off + tcp_header_len > frame_len {
                 return Err(Punt::Parse);
             }
 
@@ -279,6 +262,7 @@ fn parse_ipv4(ctx: &TcContext) -> Result<Packet, Punt> {
                 address: Address::V4(address),
                 dst_port,
                 is_udp: false,
+                proxy_udp4_eligible: false,
             })
         }
         IPPROTO_UDP => {
@@ -287,11 +271,20 @@ fn parse_ipv4(ctx: &TcContext) -> Result<Packet, Punt> {
                 return Err(Punt::Parse);
             }
 
+            let src_port = u16::from_be(load::<u16>(ctx, l4_off)?);
             let dst_port = u16::from_be(load::<u16>(ctx, l4_off + 2)?);
             Ok(Packet {
                 address: Address::V4(address),
                 dst_port,
                 is_udp: true,
+                proxy_udp4_eligible: ordinary_ipv4_udp(
+                    ihl,
+                    fragment,
+                    total_len - ip_header_len,
+                    udp_len,
+                    [src_port, dst_port],
+                    address[0],
+                ),
             })
         }
         _ => Err(Punt::OtherProto),
@@ -299,7 +292,7 @@ fn parse_ipv4(ctx: &TcContext) -> Result<Packet, Punt> {
 }
 
 #[inline(always)]
-fn parse_ipv6(ctx: &TcContext) -> Result<Packet, Punt> {
+fn parse_ipv6(ctx: &TcContext, frame_len: usize) -> Result<Packet, Punt> {
     const IP_OFF: usize = ETH_HDR_LEN;
 
     let version = load::<u8>(ctx, IP_OFF)?;
@@ -308,7 +301,7 @@ fn parse_ipv6(ctx: &TcContext) -> Result<Packet, Punt> {
     }
 
     let payload_len = usize::from(u16::from_be(load::<u16>(ctx, IP_OFF + 4)?));
-    if payload_len < MIN_L4_LEN {
+    if payload_len < MIN_L4_LEN || IP_OFF + IPV6_HDR_LEN + payload_len > frame_len {
         return Err(Punt::Parse);
     }
 
@@ -319,7 +312,7 @@ fn parse_ipv6(ctx: &TcContext) -> Result<Packet, Punt> {
     }
 
     let l4_off = IP_OFF + IPV6_HDR_LEN;
-    if l4_off + MIN_L4_LEN > ctx.data_end() {
+    if l4_off + MIN_L4_LEN > frame_len {
         return Err(Punt::Parse);
     }
 
@@ -333,7 +326,7 @@ fn parse_ipv6(ctx: &TcContext) -> Result<Packet, Punt> {
                 return Err(Punt::Parse);
             }
             let tcp_header_len = data_offset * 4;
-            if tcp_header_len > payload_len || l4_off + tcp_header_len > ctx.data_end() {
+            if tcp_header_len > payload_len || l4_off + tcp_header_len > frame_len {
                 return Err(Punt::Parse);
             }
 
@@ -342,6 +335,7 @@ fn parse_ipv6(ctx: &TcContext) -> Result<Packet, Punt> {
                 address: Address::V6(address),
                 dst_port,
                 is_udp: false,
+                proxy_udp4_eligible: false,
             })
         }
         IPPROTO_UDP => {
@@ -355,6 +349,7 @@ fn parse_ipv6(ctx: &TcContext) -> Result<Packet, Punt> {
                 address: Address::V6(address),
                 dst_port,
                 is_udp: true,
+                proxy_udp4_eligible: false,
             })
         }
         IPV6_EXT_HOP_BY_HOP | IPV6_EXT_ROUTING | IPV6_EXT_FRAGMENT | IPV6_EXT_ESP | IPV6_EXT_AH
@@ -394,18 +389,9 @@ fn bump(index: u32) {
     }
 }
 
-/// ORs [`DIRECT_MARK`] into `skb->mark`, preserving all other bits.
 #[inline(always)]
-fn mark_direct(ctx: &TcContext) {
-    // SAFETY: `ctx` wraps the live `__sk_buff` supplied by the TC subsystem
-    // for this program invocation. `EbpfContext::as_ptr` returns that same
-    // non-null, properly aligned context pointer, which remains valid for the
-    // whole program and is not aliased by another mutable reference. `mark`
-    // is a writable `__sk_buff` field for `BPF_PROG_TYPE_SCHED_CLS`, and the
-    // read-modify-write preserves every bit except `DIRECT_MARK`.
-    unsafe {
-        let skb = ctx.as_ptr().cast::<__sk_buff>();
-        let mark = (*skb).mark;
-        (*skb).mark = mark | DIRECT_MARK;
-    }
+fn set_mark(ctx: &TcContext, mark: u32) {
+    // SAFETY: `ctx` is the live verifier-checked TC context and `mark` is
+    // writable by this program type. Classification requires a zero skb mark.
+    unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).mark = mark };
 }

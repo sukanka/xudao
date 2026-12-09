@@ -23,7 +23,7 @@ use std::process::{Command, Output, Stdio};
 
 use xudao_common::fast_path::{FastPathAction, FastPathPlan, FastPathPrefix, FastPathRule};
 use xudao_datapath::ebpf::EbpfServer;
-use xudao_ebpf::abi::{ABI_VERSION, MAX_RULES_HARD};
+use xudao_ebpf::abi::MAX_RULES_HARD;
 
 const CHILD_ENV: &str = "XUDAO_EBPF_NETNS_CHILD";
 const INTERFACE: &str = "xudao0";
@@ -70,9 +70,7 @@ fn child_lifecycle() {
         EbpfServer::start(&[INTERFACE.to_owned()], &initial).expect("start the eBPF server");
 
     let stats = server.stats().expect("initial stats");
-    assert_eq!(stats.state.abi_version, ABI_VERSION);
-    assert_eq!(stats.state.enabled, 1, "start must enable the fast path");
-    assert_eq!(stats.state.active_gen, 0);
+    assert_eq!(stats.state, 1, "start must publish generation 1");
     assert_eq!(stats.installed_v4_rules, 1);
     assert_eq!(stats.direct_total, 0);
 
@@ -83,26 +81,23 @@ fn child_lifecycle() {
     let updated = plan(&[[192, 0, 2, 0], [198, 51, 100, 0]], 0);
     server.update(&updated).expect("update the plan");
     let stats = server.stats().expect("stats after update");
-    assert_eq!(stats.state.enabled, 1);
-    assert_eq!(stats.state.active_gen, 1, "update must use the other slot");
+    assert_eq!(stats.state, 2, "update must use the other slot");
     assert_eq!(stats.installed_v4_rules, 2);
 
     // Exercise the barrier core uses around its userspace snapshot swap.
     server.suspend().expect("suspend");
     let stats = server.stats().expect("stats while suspended");
-    assert_eq!(stats.state.enabled, 0);
+    assert_eq!(stats.state, 0);
 
     let third = plan(&[[192, 0, 2, 0], [198, 51, 100, 0], [203, 0, 113, 0]], 0);
     server.install(&third).expect("install while suspended");
     let stats = server.stats().expect("stats after install");
-    assert_eq!(stats.state.enabled, 0, "install must not enable the path");
-    assert_eq!(stats.state.active_gen, 0, "install cycles back to slot 0");
+    assert_eq!(stats.state, 0, "install must not enable the path");
     assert_eq!(stats.installed_v4_rules, 3);
 
     server.resume().expect("resume");
     let stats = server.stats().expect("stats after resume");
-    assert_eq!(stats.state.enabled, 1);
-    assert_eq!(stats.state.active_gen, 0);
+    assert_eq!(stats.state, 3);
 
     // A rejected reload while enabled must leave the old generation enabled.
     let oversized = FastPathPlan::new(
@@ -119,10 +114,9 @@ fn child_lifecycle() {
     assert_eq!(error.code(), "ebpf.plan.unsupported");
     let stats = server.stats().expect("stats after a rejected install");
     assert_eq!(
-        stats.state.enabled, 1,
+        stats.state, 3,
         "a rejected install must keep the old path enabled"
     );
-    assert_eq!(stats.state.active_gen, 0);
     assert_eq!(stats.installed_v4_rules, 3);
 
     server.shutdown().expect("shutdown");
@@ -133,7 +127,8 @@ fn child_lifecycle() {
 
     // Simulate an abnormal exit: the server is forgotten, leaving the filter,
     // qdisc, program, maps, and nft jump behind. The next start must remove the
-    // stale xudao filter and the qdisc it left, then attach cleanly.
+    // stale xudao filter and attach cleanly. An empty qdisc without a live
+    // ownership record must stay in place.
     let stale = EbpfServer::start(&[INTERFACE.to_owned()], &initial)
         .expect("start a server that will be abandoned");
     std::mem::forget(stale);
@@ -148,7 +143,7 @@ fn child_lifecycle() {
     recovered.shutdown().expect("shutdown after reconciliation");
     assert_jump_present(false);
     assert_filter_present(false);
-    assert_clsact_present(false);
+    assert_clsact_present(true);
 }
 
 fn create_interface() {
@@ -215,6 +210,7 @@ impl NftGuard {
 add table inet xudao
 add chain inet xudao prerouting { type filter hook prerouting priority mangle; policy accept; }
 add chain inet xudao direct
+add chain inet xudao ebpf_admit
 ";
         let mut child = Command::new("nft")
             .args(["-f", "-"])

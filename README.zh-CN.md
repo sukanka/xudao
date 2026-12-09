@@ -214,6 +214,8 @@ UDP、TCP、DoT 和 DoH 上游支持代理选择器，DoQ 支持直连。UDP 应
 
 ## eBPF 快速路径（Linux）
 
+> 翻译待更新（translation pending）：ABI 2、IPv4 UDP PROXY 交付及重载行为，详见英文版。
+
 首个 eBPF 切片是面向转发入口的可选 DIRECT 加速器，不是替代数据面。它需要
 Linux 6.18+ 与 BTF、root 或 `CAP_BPF` + `CAP_NET_ADMIN`，以及现有的捕获路径
 （`tun.enable` 或透明入站）。用非默认的 `ebpf` 特性构建二进制（见[构建](#构建)）；

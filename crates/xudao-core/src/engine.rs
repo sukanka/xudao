@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
@@ -19,7 +19,7 @@ use xudao_config::{
     WsOptions as ConfigWsOptions,
 };
 #[cfg(feature = "ebpf")]
-use xudao_datapath::ebpf::EbpfServer;
+use xudao_datapath::ebpf::{EbpfError, EbpfServer};
 use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
 use xudao_datapath::tun::{DnsCapture, HybridOptions};
 use xudao_dns::{
@@ -35,7 +35,7 @@ use xudao_proxy::{
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, MetadataRequirements, Network, Rule,
-    compile_fast_path,
+    compile_fast_path_with_proxy_udp4,
 };
 
 use crate::health::{
@@ -102,7 +102,7 @@ pub struct Engine {
 struct EngineState {
     config: Arc<Config>,
     rules: RuleEngine,
-    /// Compiled DIRECT-only kernel plan. `None` when eBPF is disabled or the
+    /// Compiled kernel plan. `None` when eBPF is disabled or the
     /// rule set produced no attachable plan; a fast-path limitation never
     /// invalidates the userspace configuration.
     fast_path_plan: Option<FastPathPlan>,
@@ -309,64 +309,8 @@ impl RunningServer {
         // state or swapping the snapshot.
         let state = EngineState::build(config, Arc::clone(&self.engine.shared))?;
 
-        // The kernel must not keep applying decisions from the old rule map
-        // once the userspace snapshot changes. Every fallible eBPF operation
-        // happens before the store; `install` publishes complete maps with
-        // `enabled = 0` and `resume` is the publication fence after the swap.
         #[cfg(feature = "ebpf")]
-        let resume_fast_path = match self.ebpf.as_mut() {
-            Some(server) => match state.fast_path_plan.as_ref() {
-                Some(plan) if plan.should_attach() => {
-                    if let Err(error) = server.install(plan) {
-                        tracing::error!(
-                            code = error.code(),
-                            %error,
-                            "eBPF plan install failed; keeping the current configuration"
-                        );
-                        return Err(CoreError::Ebpf { source: error });
-                    }
-                    true
-                }
-                _ => {
-                    if state.config.ebpf.require {
-                        tracing::error!(
-                            code = "ebpf.plan.unsupported",
-                            "eBPF is required but the new rule set has no attachable DIRECT \
-                             plan; keeping the current configuration"
-                        );
-                        return Err(CoreError::EbpfUnavailable {
-                            reason: "the new rule set has no attachable DIRECT fast-path plan"
-                                .to_string(),
-                        });
-                    }
-                    // Keep the nft jump so existing direct conntrack entries
-                    // retain their decision, but stop new kernel decisions.
-                    if let Err(error) = server.suspend() {
-                        tracing::error!(
-                            code = error.code(),
-                            %error,
-                            "eBPF suspend failed; keeping the current configuration"
-                        );
-                        return Err(CoreError::Ebpf { source: error });
-                    }
-                    false
-                }
-            },
-            None => {
-                if state.config.ebpf.enable && state.config.ebpf.require {
-                    tracing::error!(
-                        code = "ebpf.unavailable.unsupported",
-                        "eBPF is required but no fast-path server is running; keeping the \
-                         current configuration"
-                    );
-                    return Err(CoreError::EbpfUnavailable {
-                        reason: "the eBPF fast path is required but no server is running"
-                            .to_string(),
-                    });
-                }
-                false
-            }
-        };
+        let resume_fast_path = self.prepare_fast_path_reload(&state)?;
 
         #[cfg(not(feature = "ebpf"))]
         if state.config.ebpf.enable && state.config.ebpf.require {
@@ -384,16 +328,14 @@ impl RunningServer {
         self.engine.state.store(Arc::clone(&state));
 
         #[cfg(feature = "ebpf")]
-        if resume_fast_path {
-            if let Some(server) = self.ebpf.as_mut() {
-                if let Err(error) = server.resume() {
-                    tracing::error!(
-                        code = "ebpf.reload.degraded",
-                        %error,
-                        "eBPF resume failed after the configuration swap; fast path stays \
-                         disabled"
-                    );
-                }
+        if resume_fast_path && let Some(server) = self.ebpf.as_mut() {
+            match server.resume() {
+                Ok(()) => tracing::debug!(
+                    generation = server.generation(),
+                    rules = state.fast_path_plan.as_ref().map_or(0, FastPathPlan::len),
+                    "published eBPF generation"
+                ),
+                Err(error) => log_degraded_reload(&error),
             }
         }
 
@@ -418,6 +360,88 @@ impl RunningServer {
             outbounds = state.outbounds.len(),
             "configuration reloaded"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn prepare_fast_path_reload(&mut self, state: &EngineState) -> Result<bool, CoreError> {
+        if !state.config.ebpf.enable {
+            return Ok(false);
+        }
+        let required = state.config.ebpf.require;
+        let error = match (self.ebpf.as_mut(), state.fast_path_plan.as_ref()) {
+            (Some(server), Some(plan)) => {
+                match server.install_with_hybrid(plan, self._hybrid.as_ref()) {
+                    Ok(()) => return Ok(true),
+                    Err(error) => error,
+                }
+            }
+            (None, Some(plan)) => match EbpfServer::start_paused(
+                &state.config.ebpf.interfaces,
+                plan,
+                self._hybrid.as_ref(),
+                false,
+            ) {
+                Ok(server) => {
+                    self.ebpf = Some(server);
+                    return Ok(true);
+                }
+                Err(error) => error,
+            },
+            (_, None) => EbpfError::PlanUnsupported {
+                message: "configuration has no usable DIRECT or PROXY_UDP4 plan".into(),
+            },
+        };
+        // A staging failure is a failed reload. Optional prerequisites may
+        // degrade to the hybrid and can recover on a subsequent reload.
+        let can_fallback = self.ebpf.is_none()
+            || matches!(
+                error,
+                EbpfError::PlanUnsupported { .. }
+                    | EbpfError::RedirectRoute { .. }
+                    | EbpfError::MarkConflict { .. }
+                    | EbpfError::AttachInterface { .. }
+            );
+        if required || !can_fallback {
+            tracing::error!(code = error.code(), %error, "eBPF reload rejected");
+            return Err(CoreError::Ebpf { source: error });
+        }
+        if let Some(server) = self.ebpf.as_mut() {
+            server
+                .degrade()
+                .map_err(|source| CoreError::Ebpf { source })?;
+        }
+        log_degraded_reload(&error);
+        Ok(false)
+    }
+
+    /// Whether the live fast path needs periodic delivery checks.
+    pub fn monitors_fast_path(&self) -> bool {
+        #[cfg(feature = "ebpf")]
+        return self.ebpf.as_ref().is_some_and(EbpfServer::redirect_active);
+        #[cfg(not(feature = "ebpf"))]
+        false
+    }
+
+    /// Suspend acceleration on loss of the request reservation or delivery path.
+    pub fn check_fast_path(&mut self) -> Result<(), CoreError> {
+        #[cfg(feature = "ebpf")]
+        if let Some(server) = self.ebpf.as_mut()
+            && server.redirect_active()
+            && let Err(error) = server.revalidate_redirect(self._hybrid.as_ref())
+        {
+            tracing::warn!(code = error.code(), %error, "eBPF delivery prerequisites changed");
+            server
+                .degrade()
+                .map_err(|source| CoreError::Ebpf { source })?;
+            if matches!(
+                error,
+                EbpfError::RedirectRoute { .. } | EbpfError::NftHook { .. }
+            ) || self.engine.current().config.ebpf.require
+            {
+                return Err(CoreError::Ebpf { source: error });
+            }
+        }
         Ok(())
     }
 
@@ -512,19 +536,62 @@ fn dns_listen_addr(dns: &DnsConfig) -> SocketAddr {
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 1053)))
 }
 
-/// Compile the DIRECT-only fast path from the validated rule list.
-///
-/// A fast-path limitation is not a configuration error: an unsupported or
-/// oversized plan logs and leaves the snapshot without a kernel plan, so the
-/// userspace rules remain authoritative.
-fn compile_fast_path_plan(rules: &RuleEngine, max_rules: u32) -> Option<FastPathPlan> {
-    match compile_fast_path(rules.rules(), max_rules) {
+/// Compile the subset whose decisions depend only on a literal destination.
+fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPathPlan> {
+    if config.mode != Mode::Rule
+        || config.sniffer.enable
+        || (config.dns.enable && config.dns.mode == ConfigDnsMode::FakeIp)
+    {
+        return None;
+    }
+
+    // Endpoint exclusion is part of the proof. A DNS name can change outside
+    // reload, so it prevents us from establishing a complete endpoint set.
+    let mut endpoints = BTreeSet::<Ipv4Addr>::new();
+    let mut targets = BTreeSet::new();
+    let mut endpoints_known = true;
+    for (name, outbound) in &config.outbounds {
+        let (server, udp) = match outbound {
+            ConfigOutbound::Direct | ConfigOutbound::Reject => continue,
+            ConfigOutbound::Socks5(settings) => (&settings.server, true),
+            ConfigOutbound::Shadowsocks(settings) => (&settings.server, true),
+            ConfigOutbound::Trojan(settings) => (&settings.server, true),
+            ConfigOutbound::Vless(settings) => (&settings.server, true),
+            ConfigOutbound::Vmess(settings) => (&settings.server, true),
+            ConfigOutbound::Hysteria2(settings) => (&settings.server, true),
+            ConfigOutbound::Http(settings) => (&settings.server, false),
+        };
+        match server
+            .parse::<IpAddr>()
+            .map(|address| address.to_canonical())
+        {
+            Ok(IpAddr::V4(address)) => {
+                endpoints.insert(address);
+            }
+            Ok(IpAddr::V6(_)) => {}
+            Err(_) => endpoints_known = false,
+        }
+        if udp {
+            targets.insert(name.to_ascii_lowercase());
+        }
+    }
+
+    let max_rules = config.ebpf.max_rules;
+    let eligible = |prefix: &ipnet::Ipv4Net, target: &str| {
+        endpoints_known
+            && targets.contains(&target.to_ascii_lowercase())
+            && endpoints
+                .range(prefix.network()..=prefix.broadcast())
+                .next()
+                .is_none()
+    };
+    match compile_fast_path_with_proxy_udp4(rules.rules(), max_rules, eligible) {
         Ok(outcome) if outcome.should_attach() => Some(outcome.into_plan()),
         Ok(outcome) => {
             tracing::debug!(
                 rules = outcome.plan().len(),
                 stop = ?outcome.stop(),
-                "eBPF fast path plan has no DIRECT decisions; not attaching"
+                "eBPF fast path plan has no actionable decisions"
             );
             None
         }
@@ -562,73 +629,48 @@ fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
 
 /// Start the eBPF fast path after the TPROXY/TUN server created its nft table.
 ///
-/// A `require = true` failure is returned before any packet task is spawned, so
-/// the caller can drop the bound listeners and datapath servers cleanly.
+/// A `require = true` failure drops the bound listeners and the hybrid owner,
+/// which stops its relay tasks and removes the capture state.
 #[cfg(feature = "ebpf")]
-fn start_fast_path(state: &EngineState) -> Result<Option<EbpfServer>, CoreError> {
+fn start_fast_path(
+    state: &EngineState,
+    hybrid: Option<&xudao_datapath::tun::HybridServer>,
+) -> Result<Option<EbpfServer>, CoreError> {
     let ebpf = &state.config.ebpf;
     if !ebpf.enable {
         return Ok(None);
     }
-    if !has_capture_path(&state.config) {
-        return fast_path_unavailable(
-            ebpf.require,
-            "ebpf.disabled",
-            "no TUN device or transparent inbound provides a capture path",
-        );
-    }
-    let Some(plan) = state
-        .fast_path_plan
-        .as_ref()
-        .filter(|plan| plan.should_attach())
-    else {
-        return fast_path_unavailable(
-            ebpf.require,
-            "ebpf.plan.unsupported",
-            "the rule set contains no attachable DIRECT fast-path plan",
-        );
-    };
-
-    match EbpfServer::start(&ebpf.interfaces, plan) {
-        Ok(server) => {
-            tracing::info!(
-                interfaces = ebpf.interfaces.len(),
-                rules = plan.len(),
-                "eBPF DIRECT fast path started"
-            );
-            Ok(Some(server))
+    let result = (|| {
+        let plan = state
+            .fast_path_plan
+            .as_ref()
+            .ok_or_else(|| EbpfError::PlanUnsupported {
+                message: "configuration has no usable DIRECT or PROXY_UDP4 plan".into(),
+            })?;
+        if !has_capture_path(&state.config) && !plan.has_proxy_udp4() {
+            return Err(EbpfError::Disabled);
         }
+        let mut server = EbpfServer::start_paused(&ebpf.interfaces, plan, hybrid, true)?;
+        server.resume()?;
+        tracing::info!(interfaces = ?ebpf.interfaces, generation = server.generation(), ipv4_rules = plan.v4_len(), ipv6_rules = plan.v6_len(), proxy_udp4 = plan.has_proxy_udp4(), "eBPF fast path started");
+        Ok(server)
+    })();
+    match result {
+        Ok(server) => Ok(Some(server)),
         Err(error) => {
+            tracing::warn!(code = error.code(), %error, required = ebpf.require, "eBPF fast path unavailable");
             if ebpf.require {
-                return Err(CoreError::Ebpf { source: error });
+                Err(CoreError::Ebpf { source: error })
+            } else {
+                Ok(None)
             }
-            tracing::error!(
-                code = error.code(),
-                %error,
-                "eBPF fast path unavailable; continuing on TPROXY/TUN"
-            );
-            Ok(None)
         }
     }
 }
 
 #[cfg(feature = "ebpf")]
-fn fast_path_unavailable(
-    require: bool,
-    code: &'static str,
-    reason: &str,
-) -> Result<Option<EbpfServer>, CoreError> {
-    if require {
-        return Err(CoreError::EbpfUnavailable {
-            reason: reason.to_string(),
-        });
-    }
-    tracing::warn!(
-        code,
-        reason,
-        "eBPF fast path not started; continuing on TPROXY/TUN"
-    );
-    Ok(None)
+fn log_degraded_reload(error: &EbpfError) {
+    tracing::warn!(code = "ebpf.reload.degraded", reason = error.code(), %error, "eBPF reload is using the userspace datapath");
 }
 
 impl Engine {
@@ -818,11 +860,10 @@ impl Engine {
             }
         }
 
-        // Start eBPF after the nft table exists and before spawning packet or
-        // health tasks. A required failure returns here, dropping the bound
-        // listeners and datapath servers without leaking spawned tasks.
+        // The hybrid relay and capture state must be ready before eBPF attaches.
+        // On a required failure the hybrid owner takes care of teardown.
         #[cfg(feature = "ebpf")]
-        let ebpf = start_fast_path(&state)?;
+        let ebpf = start_fast_path(&state, hybrid.as_ref())?;
 
         let mut handles = Vec::with_capacity(bound.len());
         for (name, address, protocols, listener, udp) in bound {
@@ -892,7 +933,7 @@ impl EngineState {
         // touched. A compiler limit is a fast-path-only failure: log it and
         // keep the userspace configuration authoritative.
         let fast_path_plan = if config.ebpf.enable {
-            compile_fast_path_plan(&rules, config.ebpf.max_rules)
+            compile_fast_path_plan(&rules, &config)
         } else {
             None
         };
@@ -1456,6 +1497,11 @@ impl EngineState {
             .mode
             .write()
             .map_err(|_| "routing mode state is poisoned".to_string())?;
+        if *current != mode && self.fast_path_plan.is_some() {
+            return Err(
+                "routing mode changes with an eBPF plan require configuration reload".to_string(),
+            );
+        }
         *current = mode;
         Ok(())
     }
@@ -2441,6 +2487,61 @@ mod tests {
             plan.v4_rules()
                 .iter()
                 .any(|rule| rule.prefix.is_default() && rule.action.is_direct())
+        );
+    }
+
+    #[test]
+    fn fast_path_requires_fixed_udp_proxy_and_provable_endpoint_exclusion() {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.push("lan0".into());
+        config.rules = ["IP-CIDR,198.51.100.0/24,fixed", "MATCH,REJECT"]
+            .iter()
+            .map(|rule| Rule::parse_mihomo(rule).expect("valid rule"))
+            .collect();
+        let socks = |server: &str| {
+            ConfigOutbound::Socks5(xudao_config::Socks5Outbound {
+                server: server.into(),
+                port: 1080,
+                username: None,
+                password: None,
+            })
+        };
+        config.outbounds.insert("fixed".into(), socks("192.0.2.1"));
+        let engine = Engine::new(config.clone()).expect("engine");
+        assert!(
+            engine
+                .current()
+                .fast_path_plan
+                .as_ref()
+                .is_some_and(FastPathPlan::has_proxy_udp4)
+        );
+        assert!(engine.set_mode(Mode::Global).is_err());
+
+        for server in ["example.org", "198.51.100.10", "::ffff:198.51.100.10"] {
+            config.outbounds.insert("fixed".into(), socks(server));
+            let engine = Engine::new(config.clone()).expect("engine");
+            assert!(engine.current().fast_path_plan.is_none());
+        }
+        config.outbounds.insert("fixed".into(), socks("192.0.2.1"));
+        for mode in [Mode::Direct, Mode::Global] {
+            config.mode = mode;
+            assert!(
+                Engine::new(config.clone())
+                    .expect("engine")
+                    .current()
+                    .fast_path_plan
+                    .is_none()
+            );
+        }
+        config.mode = Mode::Rule;
+        config.sniffer.enable = true;
+        assert!(
+            Engine::new(config)
+                .expect("engine")
+                .current()
+                .fast_path_plan
+                .is_none()
         );
     }
 

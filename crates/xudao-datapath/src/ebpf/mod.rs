@@ -1,72 +1,7 @@
-//! eBPF DIRECT fast path for forwarded ingress.
+//! Forwarded ingress DIRECT and IPv4 UDP request fast path.
 //!
-//! This module owns the embedded aya object, the TC classifier links, the
-//! versioned maps, the nft `jump direct`, and the record of which interfaces
-//! had a clsact qdisc created by this process. It is compiled only with the
-//! `ebpf` feature on Linux.
-//!
-//! # Lifecycle
-//!
-//! Startup runs in a fixed order:
-//!
-//! 1. validate and probe the configured interfaces in the current namespace;
-//! 2. probe the kernel version, BTF, capabilities, and embedded object;
-//! 3. load the object and verify the program and map ABI;
-//! 4. install the initial rule generation and write `enabled = 0`;
-//! 5. load the classifier once, reconcile stale filters, and attach ingress;
-//! 6. insert the nft `jump direct`;
-//! 7. write `enabled = 1`.
-//!
-//! Any failure after attach removes the links and qdiscs created by this
-//! attempt; the nft jump is inserted only after every attach succeeds. The
-//! existing TPROXY/TUN path is never modified, so an absence of the jump is a
-//! complete fallback.
-//!
-//! # Reload barrier
-//!
-//! Core performs its userspace snapshot swap between [`EbpfServer::suspend`]
-//! and [`EbpfServer::resume`], with [`EbpfServer::install`] in between:
-//!
-//! ```text
-//! server.suspend()?;          // STATE.enabled = 0
-//! // swap the userspace EngineState snapshot
-//! server.install(&plan)?;     // build + publish the inactive slot, still disabled
-//! server.resume()?;           // STATE.enabled = 1
-//! ```
-//!
-//! [`EbpfServer::install`] builds complete new inner maps while the old
-//! generation may still be live, then publishes them into the inactive outer
-//! slot and writes the new `active_gen` with `enabled = 0`. It never enables
-//! the fast path itself. On a failure while enabled it restores the previous
-//! generation and enabled state when possible; otherwise it leaves the fast
-//! path disabled. [`EbpfServer::update`] is a convenience wrapper for callers
-//! that do not need to interleave a userspace swap.
-//!
-//! # Cleanup
-//!
-//! [`EbpfServer::shutdown`] is idempotent: it disables the state map, removes
-//! the nft jump, detaches every link, deletes only qdiscs this server created,
-//! and then closes the aya object. [`Drop`] makes the same best-effort call.
-//! A crash can leave only a TC filter/qdisc behind; the next start removes a
-//! stale `xudao_classify` filter. An empty clsact qdisc is deleted only when a
-//! stale xudao filter was found on it and no other filters remain, so a
-//! pre-existing qdisc with other programs is preserved.
-//!
-//! # Known limitations
-//!
-//! - Qdisc creation, filter attach, and filter detach use aya's netlink API.
-//!   Qdisc deletion and reconciliation inspection use the `tc` utility from
-//!   iproute2. If `tc` is unavailable, links are still detached and the leftover
-//!   qdisc is inert without filters, but `shutdown` reports the cleanup error.
-//! - Ownership of an empty clsact qdisc cannot be proven after a crash. Such a
-//!   qdisc is deleted only when a stale xudao filter was found on it; an empty
-//!   qdisc with no xudao filter is left in place.
-//! - This first slice compiles only the supported IPv4/IPv6 DIRECT prefix
-//!   subset. Unsupported, oversized, wrong-family, or duplicate plans are
-//!   rejected with `ebpf.plan.unsupported`; they are never truncated.
-//! - Only one classifier instance and one fixed filter priority/handle are
-//!   supported per interface. A conflicting filter is an attach error, not a
-//!   silent replacement.
+//! The TC producer starts disabled. nftables owns the final admission decision
+//! and keeps existing DIRECT conntrack entries authoritative across publication.
 
 mod attach;
 mod embed;
@@ -81,249 +16,310 @@ pub use error::EbpfError;
 pub use stats::FastPathStats;
 
 use aya::Ebpf;
-use xudao_common::fast_path::FastPathPlan;
-use xudao_ebpf::abi::RULE_SLOTS;
+use xudao_common::FastPathPlan;
+use xudao_ebpf::abi::generation_slot;
 
-use crate::nft;
+use crate::{nft, tun::HybridServer};
 
-use attach::Attachment;
-
-/// One running DIRECT fast path.
+/// One running TC classifier and its generation and admission state.
 pub struct EbpfServer {
     bpf: Option<Ebpf>,
     maps: loader::Maps,
-    attachments: Vec<Attachment>,
-    jump_inserted: bool,
-    active_gen: u32,
+    attachments: Vec<attach::Attachment>,
+    hook: Option<nft::FastPathHook>,
+    interface_names: Vec<String>,
+    ingress: Vec<u32>,
+    program_id: u32,
+    generation: u32,
+    last_epoch: u32,
     enabled: bool,
-    installed_has_direct: bool,
-    plan_v4_rules: u32,
-    plan_v6_rules: u32,
+    allow_udp_direct: bool,
+    plan: FastPathPlan,
 }
 
 impl EbpfServer {
-    /// Load the embedded object and attach the DIRECT classifier.
-    ///
-    /// `interfaces` must be the configured, non-empty, unique set of
-    /// non-loopback interfaces. The initial plan is installed before attach;
-    /// a plan without any DIRECT entry is rejected with
-    /// `ebpf.plan.unsupported` because attaching it would only add cost.
-    pub fn start(interfaces: &[String], initial_plan: &FastPathPlan) -> Result<Self, EbpfError> {
+    /// Start with a DIRECT-only plan and an already installed capture table.
+    pub fn start(interfaces: &[String], plan: &FastPathPlan) -> Result<Self, EbpfError> {
+        let mut server = Self::start_paused(interfaces, plan, None, true)?;
+        server.resume()?;
+        Ok(server)
+    }
+
+    /// Attach and prepare a plan with both packet producers disabled.
+    /// `allow_udp_direct` applies only to initial daemon startup.
+    pub fn start_paused(
+        interfaces: &[String],
+        initial_plan: &FastPathPlan,
+        hybrid: Option<&HybridServer>,
+        allow_udp_direct: bool,
+    ) -> Result<Self, EbpfError> {
         interfaces::validate_and_probe(interfaces)?;
+        let ingress = nft::interface_indices(interfaces)?;
+        let generation = 1;
+        let compiled = plan::compile(initial_plan, generation)?;
+        check_usable(initial_plan)?;
+        if initial_plan.has_proxy_udp4() && hybrid.is_none() {
+            return Err(EbpfError::RedirectRoute {
+                message: "PROXY_UDP4 requires the IPv4 TUN relay".into(),
+            });
+        }
         probe::kernel_supported()?;
         probe::btf_available()?;
         probe::capabilities_available()?;
+        synchronize_network()?;
 
-        let object = embed::object();
-        if object.is_empty() {
-            return Err(EbpfError::UnavailableObject);
-        }
-
-        let compiled = plan::compile(initial_plan)?;
-        if !compiled.has_direct() {
-            return Err(EbpfError::PlanUnsupported {
-                message: "plan contains no DIRECT entries".to_owned(),
-            });
-        }
-        let plan_v4_rules = compiled.v4_len() as u32;
-        let plan_v6_rules = compiled.v6_len() as u32;
-
-        let (mut bpf, mut maps) = loader::load(object)?;
+        let (mut bpf, mut maps) = loader::load(embed::object())?;
         let v4 = loader::build_inner_v4(&compiled.v4.entries)?;
         let v6 = loader::build_inner_v6(&compiled.v6.entries)?;
-        loader::publish(&mut maps, 0, &v4, &v6)?;
-        loader::write_state(&mut maps, false, 0)?;
+        loader::publish(&mut maps, generation_slot(generation), &v4, &v6)?;
         loader::load_program(&mut bpf)?;
+        let program_id = loader::program_mut(&mut bpf)?
+            .info()
+            .map_err(|error| EbpfError::LoadVerifier {
+                message: error.to_string(),
+            })?
+            .id();
 
         for interface in interfaces {
             attach::reconcile(interface)?;
         }
-        let mut attachments = attach::attach_all(&mut bpf, interfaces)?;
-
-        if let Err(error) = nft::insert_direct_jump() {
-            drop(attach::detach_all(&mut bpf, &mut attachments));
-            return Err(nft_error(error));
+        if initial_plan.has_proxy_udp4() {
+            check_redirect(hybrid, interfaces, None)?;
         }
-        if let Err(error) = loader::write_state(&mut maps, true, 0) {
-            drop(nft::remove_direct_jump());
-            drop(attach::detach_all(&mut bpf, &mut attachments));
-            return Err(error);
-        }
-
-        Ok(Self {
+        let attachments = attach::attach_all(&mut bpf, interfaces)?;
+        let mut server = Self {
             bpf: Some(bpf),
             maps,
             attachments,
-            jump_inserted: true,
-            active_gen: 0,
-            enabled: true,
-            installed_has_direct: true,
-            plan_v4_rules,
-            plan_v6_rules,
-        })
-    }
-
-    /// Stop the kernel fast path before a userspace snapshot swap.
-    ///
-    /// Writes `STATE.enabled = 0` and is idempotent. The nft jump and links
-    /// remain in place so the path can be resumed without re-attaching.
-    pub fn suspend(&mut self) -> Result<(), EbpfError> {
-        self.ensure_running()?;
-        if !self.enabled {
-            return Ok(());
+            hook: None,
+            interface_names: interfaces.to_vec(),
+            ingress,
+            program_id,
+            generation,
+            last_epoch: generation,
+            enabled: false,
+            allow_udp_direct,
+            plan: initial_plan.clone(),
+        };
+        let request_ingress = initial_plan
+            .has_proxy_udp4()
+            .then_some(server.ingress.as_slice());
+        server.hook = Some(nft::FastPathHook::install(request_ingress)?);
+        if initial_plan.has_proxy_udp4() {
+            server.revalidate_redirect(hybrid)?;
+        } else {
+            server.hook()?.revalidate()?;
         }
-        loader::write_state(&mut self.maps, false, self.active_gen)?;
-        self.enabled = false;
-        Ok(())
+        Ok(server)
     }
 
-    /// Build and publish a complete new generation into the inactive slot.
-    ///
-    /// The new inner maps are fully populated before publication and the state
-    /// is left disabled. On failure the previous generation and enabled state
-    /// are restored when possible; otherwise the fast path stays disabled.
-    pub fn install(&mut self, plan: &FastPathPlan) -> Result<(), EbpfError> {
-        self.ensure_running()?;
-        let compiled = plan::compile(plan)?;
+    /// Close new DIRECT admissions and stop publishing TC decisions.
+    /// Pending IPv4 UDP requests can still reach the live userspace relay.
+    pub fn suspend(&mut self) -> Result<(), EbpfError> {
+        self.hook()?.suspend_admissions()?;
+        loader::write_state(&mut self.maps, 0)?;
+        self.enabled = false;
+        self.allow_udp_direct = false;
+        synchronize_network()
+    }
 
-        // Build while the old generation may still be serving traffic.
+    /// Stage and install an inactive DIRECT-only generation.
+    pub fn install(&mut self, plan: &FastPathPlan) -> Result<(), EbpfError> {
+        self.install_with_hybrid(plan, None)
+    }
+
+    /// Prepare a complete candidate. All fallible validation and map staging
+    /// happens while the old publication remains usable.
+    pub fn install_with_hybrid(
+        &mut self,
+        plan: &FastPathPlan,
+        hybrid: Option<&HybridServer>,
+    ) -> Result<(), EbpfError> {
+        check_usable(plan)?;
+        self.hook()?.revalidate()?;
+        interfaces::validate_and_probe(&self.interface_names)?;
+        if self.ingress != nft::interface_indices(&self.interface_names)? {
+            return Err(EbpfError::NftHook {
+                message: "ingress interface identity has changed".into(),
+            });
+        }
+        let Some(next) = next_generation(self.last_epoch, self.generation) else {
+            self.suspend()?;
+            return Err(EbpfError::MapUpdate {
+                message: "generation exhausted; restart the daemon".into(),
+            });
+        };
+        let compiled = plan::compile(plan, next)?;
+        if plan.has_proxy_udp4() {
+            check_redirect(hybrid, &self.interface_names, Some(self.program_id))?;
+            self.hook
+                .as_mut()
+                .ok_or(EbpfError::Shutdown)?
+                .install_request(&self.ingress)?;
+        }
+        self.hook()?.check_admissions(plan, &self.ingress)?;
         let v4 = loader::build_inner_v4(&compiled.v4.entries)?;
         let v6 = loader::build_inner_v6(&compiled.v6.entries)?;
-
-        let was_enabled = self.enabled;
-        if was_enabled {
-            loader::write_state(&mut self.maps, false, self.active_gen)?;
-            self.enabled = false;
-        }
-
-        let previous_gen = self.active_gen;
-        let next_gen = (previous_gen + 1) % RULE_SLOTS;
-        if let Err(error) = loader::publish(&mut self.maps, next_gen, &v4, &v6) {
-            self.restore_state(previous_gen, was_enabled);
-            return Err(error);
-        }
-        if let Err(error) = loader::write_state(&mut self.maps, false, next_gen) {
-            self.restore_state(previous_gen, was_enabled);
-            return Err(error);
-        }
-
-        self.active_gen = next_gen;
-        self.enabled = false;
-        self.installed_has_direct = compiled.has_direct();
-        self.plan_v4_rules = compiled.v4_len() as u32;
-        self.plan_v6_rules = compiled.v6_len() as u32;
+        self.last_epoch = next;
+        loader::publish(&mut self.maps, generation_slot(next), &v4, &v6)?;
+        self.suspend()?;
+        self.generation = next;
+        self.plan = plan.clone();
         Ok(())
     }
 
-    /// Enable the installed generation.
-    ///
-    /// Writes `STATE.enabled = 1` when the installed plan contains a DIRECT
-    /// entry. A plan that only punts stays disabled. Idempotent.
+    /// Enable the installed generation after userspace publishes its snapshot.
     pub fn resume(&mut self) -> Result<(), EbpfError> {
-        self.ensure_running()?;
-        if self.enabled || !self.installed_has_direct {
+        if self.enabled {
             return Ok(());
         }
-        loader::write_state(&mut self.maps, true, self.active_gen)?;
+        if !self.plan.has_proxy_udp4() {
+            self.hook
+                .as_mut()
+                .ok_or(EbpfError::Shutdown)?
+                .disable_redirect()?;
+        }
+        self.hook()?
+            .set_admissions(&self.plan, &self.ingress, self.allow_udp_direct)?;
+        if let Err(error) = loader::write_state(&mut self.maps, self.generation) {
+            if let Err(cleanup) = self.hook()?.suspend_admissions() {
+                tracing::error!(code = cleanup.code(), %cleanup, "could not close eBPF admissions");
+            }
+            return Err(error);
+        }
         self.enabled = true;
         Ok(())
     }
 
-    /// Replace the plan and preserve the previous enabled state.
-    ///
-    /// Equivalent to `suspend`, `install`, and `resume` when the fast path was
-    /// enabled; when it was disabled only the new generation is installed.
-    /// Callers that must wrap a userspace snapshot swap should use the three
-    /// explicit operations instead.
+    /// Replace the plan while preserving whether the classifier was enabled.
     pub fn update(&mut self, plan: &FastPathPlan) -> Result<(), EbpfError> {
-        self.ensure_running()?;
         let was_enabled = self.enabled;
         self.install(plan)?;
-        if was_enabled && self.installed_has_direct {
+        if was_enabled {
             self.resume()?;
         }
         Ok(())
     }
 
-    /// Read the published state and sum the per-CPU counters on demand.
+    /// Whether the active plan has a TC request producer to supervise.
+    pub fn redirect_active(&self) -> bool {
+        self.enabled && self.plan.has_proxy_udp4()
+    }
+
+    /// Recheck prerequisites after startup on the control path.
+    pub fn revalidate_redirect(&self, hybrid: Option<&HybridServer>) -> Result<(), EbpfError> {
+        check_redirect(hybrid, &self.interface_names, Some(self.program_id))?;
+        self.hook()?.revalidate()
+    }
+
+    /// Withdraw new kernel decisions while retaining conntrack and request clearing.
+    pub fn degrade(&mut self) -> Result<(), EbpfError> {
+        let disable = loader::write_state(&mut self.maps, 0);
+        self.enabled = false;
+        self.allow_udp_direct = false;
+        let hook = self.hook.as_mut().ok_or(EbpfError::Shutdown)?;
+        let admissions = hook.suspend_admissions();
+        let drained = synchronize_network();
+        let redirect = hook.disable_redirect();
+        disable.and(admissions).and(drained).and(redirect)
+    }
+
+    /// The userspace generation prepared for publication.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Scrape accumulated TC and nft counters for this instance.
     pub fn stats(&mut self) -> Result<FastPathStats, EbpfError> {
-        self.ensure_running()?;
         let mut stats = stats::scrape(&self.maps.state, &self.maps.stats)?;
-        stats.installed_v4_rules = self.plan_v4_rules;
-        stats.installed_v6_rules = self.plan_v6_rules;
+        stats.installed_v4_rules = self.plan.v4_len() as u32;
+        stats.installed_v6_rules = self.plan.v6_len() as u32;
+        (stats.proxy_udp4_commits, stats.proxy_udp4_fallthroughs) = self.hook()?.counters()?;
         Ok(stats)
     }
 
-    /// Disable the fast path and remove every artifact this process owns.
-    ///
-    /// Order: `enabled = 0`, remove the nft jump, detach links, delete only
-    /// created qdiscs, then close the aya object. Idempotent and panic-free;
-    /// the first cleanup error is returned after the remaining cleanup runs.
+    /// Stop producers before disabling the nft consumer's delivery rule.
     pub fn shutdown(&mut self) -> Result<(), EbpfError> {
-        let mut first_error = None;
-
-        if self.enabled {
-            if let Err(error) = loader::write_state(&mut self.maps, false, self.active_gen) {
-                first_error = Some(error);
-            }
-            self.enabled = false;
-        }
-
-        if self.jump_inserted {
-            match nft::remove_direct_jump() {
-                Ok(()) => self.jump_inserted = false,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(nft_error(error));
-                    }
-                }
-            }
-        }
-
-        if let Some(mut bpf) = self.bpf.take() {
-            if let Err(error) = attach::detach_all(&mut bpf, &mut self.attachments) {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-            // Dropping `bpf` closes the program and maps after the links were
-            // detached and the qdiscs we created were removed.
-        } else {
-            self.attachments.clear();
-        }
-
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        let Some(mut bpf) = self.bpf.take() else {
+            return Ok(());
+        };
+        let disable = loader::write_state(&mut self.maps, 0);
+        self.enabled = false;
+        let detach = attach::detach_all(&mut bpf, &mut self.attachments);
+        let drained = synchronize_network();
+        let producer_stopped = disable.is_ok() || detach.is_ok();
+        let cleanup = self.hook.take().map_or(Ok(()), |mut hook| {
+            hook.shutdown(producer_stopped && drained.is_ok())
+        });
+        disable.and(detach).and(drained).and(cleanup)
     }
 
-    fn ensure_running(&self) -> Result<(), EbpfError> {
-        if self.bpf.is_some() {
-            Ok(())
-        } else {
-            Err(EbpfError::Shutdown)
-        }
-    }
-
-    fn restore_state(&mut self, active_gen: u32, enabled: bool) {
-        match loader::write_state(&mut self.maps, enabled, active_gen) {
-            Ok(()) => self.enabled = enabled,
-            Err(_) => self.enabled = false,
-        }
+    fn hook(&self) -> Result<&nft::FastPathHook, EbpfError> {
+        self.hook.as_ref().ok_or(EbpfError::Shutdown)
     }
 }
 
 impl Drop for EbpfServer {
     fn drop(&mut self) {
-        drop(self.shutdown());
+        if let Err(error) = self.shutdown() {
+            tracing::warn!(code = error.code(), %error, "eBPF cleanup failed");
+        }
     }
 }
 
-fn nft_error(error: crate::DataPathError) -> EbpfError {
-    EbpfError::NftHook {
-        message: error.to_string(),
+fn next_generation(last: u32, previous: u32) -> Option<u32> {
+    let next = last.checked_add(1)?;
+    if generation_slot(next) == generation_slot(previous) {
+        next.checked_add(1)
+    } else {
+        Some(next)
     }
+}
+
+fn check_usable(plan: &FastPathPlan) -> Result<(), EbpfError> {
+    if plan.should_attach() {
+        Ok(())
+    } else {
+        Err(EbpfError::PlanUnsupported {
+            message: "plan contains no usable DIRECT or PROXY_UDP4 entry".into(),
+        })
+    }
+}
+
+fn check_redirect(
+    hybrid: Option<&HybridServer>,
+    interfaces: &[String],
+    program_id: Option<u32>,
+) -> Result<(), EbpfError> {
+    let hybrid = hybrid
+        .filter(|server| server.udp_relay_is_running())
+        .ok_or_else(|| EbpfError::RedirectRoute {
+            message: "PROXY_UDP4 requires a live IPv4 TUN relay".into(),
+        })?;
+    nft::validate_redirect(hybrid.device(), interfaces, program_id)
+}
+
+fn synchronize_network() -> Result<(), EbpfError> {
+    // Linux implements MEMBARRIER_CMD_GLOBAL with synchronize_rcu() on SMP.
+    // Wait for existing receive-path RCU readers, including ones evaluating
+    // the previous nft rule blob. Skbs arriving later see the new gate.
+    // SAFETY: the command uses only scalar arguments and takes no pointers.
+    let result = unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_GLOBAL, 0, 0) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(EbpfError::AdmissionBarrier {
+            message: std::io::Error::last_os_error().to_string(),
+        })
+    }
+}
+
+pub(crate) fn reconcile_stale(listing: &str) -> Result<(), EbpfError> {
+    if listing.contains("xudao eBPF") {
+        attach::reconcile_namespace()?;
+        synchronize_network()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -336,5 +332,14 @@ mod tests {
             Err(error) => assert_eq!(error.code(), "ebpf.disabled"),
             Ok(_) => panic!("start must reject an empty interface list"),
         }
+    }
+
+    #[test]
+    fn generations_never_recycle_and_skip_a_live_slot_after_failed_staging() {
+        assert_eq!(next_generation(1, 1), Some(2));
+        assert_eq!(next_generation(2, 1), Some(4));
+        assert_eq!(next_generation(3, 3), Some(4));
+        assert_eq!(next_generation(u32::MAX - 1, 1), None);
+        assert_eq!(next_generation(u32::MAX, u32::MAX), None);
     }
 }

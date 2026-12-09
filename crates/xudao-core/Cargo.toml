@@ -11,6 +11,7 @@ rust-version.workspace = true
 ebpf = ["xudao-datapath/ebpf"]
 
 [dependencies]
+ipnet.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true

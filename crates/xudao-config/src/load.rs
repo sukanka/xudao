@@ -388,7 +388,7 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
     let tun_device = config.tun.as_ref().and_then(|tun| tun.device.as_deref());
     let mut seen = BTreeSet::new();
     for interface in &ebpf.interfaces {
-        if !is_valid_linux_interface_name(interface) {
+        if !is_valid_linux_interface_name(interface) || matches!(interface.as_str(), "." | "..") {
             return Err(ConfigError::Invalid(format!(
                 "ebpf.interfaces entry `{interface}` is not a valid Linux interface name (1-15 characters: letters, digits, `_`, `-`, `.`)"
             )));

@@ -81,6 +81,14 @@ impl HybridServer {
         self.local_addr
     }
 
+    #[cfg(feature = "ebpf")]
+    pub(crate) fn udp_relay_is_running(&self) -> bool {
+        // Both the writer and reader are spawned before any TCP accept loops.
+        self.handles
+            .get(..2)
+            .is_some_and(|tasks| tasks.iter().all(|task| !task.is_finished()))
+    }
+
     pub fn device(&self) -> &str {
         &self.device
     }

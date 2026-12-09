@@ -6,19 +6,11 @@ harness also works with older bpftool releases that only print hex bytes.
 
 Usage:
     ebpf_map.py stats INDEX < stats.json
-    ebpf_map.py state FIELD < state.json
+    ebpf_map.py state < state.json
 """
 
 import json
 import sys
-
-STATE_OFFSETS = {
-    "abi_version": 0,
-    "enabled": 4,
-    "active_gen": 8,
-    "flags": 12,
-}
-
 
 def decode_little_endian(value):
     if isinstance(value, int):
@@ -45,16 +37,12 @@ def stats_total(entries, index):
     raise SystemExit(f"stats index {index} is missing")
 
 
-def state_field(entries, field):
-    if field not in STATE_OFFSETS:
-        raise SystemExit(f"unknown state field {field}")
+def state_generation(entries):
     entry = entries[0]
-    formatted = entry.get("formatted")
-    if formatted is not None and isinstance(formatted.get("value"), dict):
-        return formatted["value"][field]
-    raw = entry["value"]
-    offset = STATE_OFFSETS[field]
-    return decode_little_endian(raw[offset : offset + 4])
+    formatted = entry.get("formatted", {}).get("value")
+    if isinstance(formatted, int):
+        return formatted
+    return decode_little_endian(entry["value"])
 
 
 def main():
@@ -63,7 +51,7 @@ def main():
     if command == "stats":
         print(stats_total(entries, int(sys.argv[2])))
     elif command == "state":
-        print(state_field(entries, sys.argv[2]))
+        print(state_generation(entries))
     else:
         raise SystemExit(f"unknown command {command}")
 

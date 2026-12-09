@@ -89,44 +89,26 @@ flowchart LR
 
 ## 4. Linux fast path
 
-The fast path follows the dae pattern: classify at TC, redirect proxied flows into
-a dedicated TUN-style device, and keep direct flows in the kernel.
+The Linux fast path is opt-in on configured LAN `clsact` ingress interfaces.
+TC classifies a bounded leading CIDR plan, then requests one of the following
+actions. [ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md)
 
-Implementation status: the first Linux slice is implemented as an opt-in TC
-`cls_bpf` ingress classifier on explicitly configured LAN interfaces. It sets
-`DIRECT_MARK` (`0x8`) for forwarded IPv4/IPv6 TCP and UDP destinations covered
-by a leading non-overlapping `IP-CIDR`/`IP-CIDR6` run plus an optional terminal
-`MATCH`; the nftables `direct` chain uses `accept` to stop prerouting before
-TPROXY/TUN capture, and the jump is installed only after a successful attach.
-DNS and UDP 443 always punt, and local output and WAN ingress are not attached.
-TC redirect/`bpf_sk_assign`, flow and UDP NAT state, the full rule subset,
-Android GKI 6.1/root-helper support, and benchmarks remain
-([ADR 0010](adr/0010-ebpf-fast-path.md)).
+- **DIRECT** uses `0x8`. nftables admits new eligible flows and retains the
+  conntrack mark in both directions. The kernel forwards these flows.
+- **PROXY_UDP4** uses exact request mark `0x10`. nftables clears it at entry,
+  gives established DIRECT precedence, and verifies the ingress, tracked
+  original direction, untranslated tuple, bypass set and ordinary UDP ports.
+  An accepted request gets `0x2` and follows the standard IPv4 TUN route.
+- **PUNT** preserves the normal hybrid path and full rule evaluation.
 
-1. Attach TC programs to WAN egress and, when configured, LAN ingress/egress.
-2. Build a flow key from L3/L4 headers plus metadata: UID, process, interface,
-   mark, and DNS-derived domain-to-IP associations.
-3. Evaluate the compiled rule set in eBPF:
-   - **DIRECT:** let the packet continue (`TC_ACT_OK`, with a mark when required).
-     The kernel routes/forwards it with no userspace copy.
-   - **REJECT:** drop, or use a userspace path when a TCP reset is required.
-   - **PROXY:** preserve addresses/ports, redirect into the dedicated device, set
-     the policy mark, and deliver SYN/UDP packets to the transparent listener with
-     `bpf_sk_assign`.
-   - **PUNT:** redirect to userspace for a full decision when the kernel rule
-     subset cannot decide confidently.
-4. The userspace listener obtains the original destination, sniffs TLS/HTTP/QUIC
-   when configured, applies domain rules, and dials the outbound.
-5. Replies take the reverse path. Flow state and UDP NAT state use bounded
-   timeouts and garbage collection.
-6. Proxy outbound sockets are marked and excluded from capture. Proxy server
-   addresses are treated as `must_direct` unless the user explicitly accepts the
-   loop risk.
+ABI 2 tags both address families with one generation. A zero publication word
+suspends TC decisions during reload. nftables closes new DIRECT admissions
+before the snapshot swap and rechecks delayed marks against the current plan.
+Userspace retains existing relayed sessions and decides new sessions, including
+late IPv4 UDP requests. The existing relay owns bounded UDP flow state.
 
-**Punt, don't guess.** Domain rules cannot be fully evaluated in the kernel unless
-the domain-to-IP association is known from intercepted DNS or userspace sniffing.
-If a rule could match but the domain is unknown, punt to userspace. Document the
-behavior per backend and rule type.
+Local output, WAN ingress, raw TC redirect, TCP `bpf_sk_assign`, kernel UDP
+NAT, rooted Android support and performance benchmarks are future work.
 
 ## 5. Android paths
 
@@ -183,14 +165,10 @@ the performance path. Benchmark against gVisor before locking the choice.
 
 | Backend  | Platform              | Requires                                                      | Role                                                                                         |
 | -------- | --------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | current Linux DIRECT bypass slice; eventual primary performance path and rooted Android path |
+| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | Linux DIRECT bypass and guarded IPv4 UDP TUN delivery |
 | `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP path; UDP uses the TUN capture; fallback when eBPF is unavailable      |
 | `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback                   |
 | `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                                |
-
-The current Linux `ebpf` backend is the opt-in DIRECT bypass slice described in
-section 4. It does not yet redirect proxied flows, accelerate local output, or
-maintain per-flow UDP NAT state.
 
 All backends implement:
 
@@ -211,8 +189,8 @@ Original-destination fidelity is a hard requirement.
   `IP_ORIGDSTADDR`/`IPV6_RECVORIGDSTADDR` ancillary data.
 - TUN/netstack: destination from the IP header. The Linux UDP hybrid marks
   datagrams into a TUN device and rebuilds replies from the original destination.
-- eBPF redirect: preserve the IP packet and use transparent sockets; do not depend
-  on conntrack state that may be absent.
+- eBPF IPv4 UDP delivery keeps the IP and UDP headers intact through the
+  existing TUN route. The relay reads the destination directly from the packet.
 
 Hide the mechanism behind a small platform API; the proxy engine only sees a
 `SocketAddr`.
@@ -224,10 +202,10 @@ One canonical rule model lives in `xudao-rules`; it compiles to:
 - a userspace matcher for full evaluation;
 - an optional eBPF representation for the fast-path subset.
 
-The eBPF subset initially covers CIDR, ports, L4 protocol, IP version, UID,
-interface, mark, and domain-to-IP associations. Other rule types cause a punt. Test
-both representations against the same fixture corpus; never let them diverge
-silently.
+The eBPF subset compiles literal destination prefixes for DIRECT or fixed IPv4
+UDP proxy targets. Its punt entries preserve first-match exceptions. Modes that
+bypass rule evaluation and features that rewrite the target use the userspace
+matcher. Compiler tests compare kernel plans with userspace first match.
 
 ## 9. Configuration and compatibility
 
@@ -272,8 +250,8 @@ silently.
   process rules need it. Forwarded and container flows have no local socket in
   the proxy namespace and cannot match process/UID conditions; the connection
   continues. Android `VpnService` UID lookup and eBPF process attribution are
-  pending. The first eBPF DIRECT fast path is implemented; see
-  [ADR 0010](adr/0010-ebpf-fast-path.md) and
+  pending. The forwarded eBPF fast path is implemented; see
+  [ADR 0012](adr/0012-ebpf-proxied-redirect.md) and
   [ADR 0008](adr/0008-process-metadata.md).
 - Bound file size, nesting depth, and alias expansion.
 - See `docs/config.md`.
@@ -336,8 +314,8 @@ platform code contained.
 Plans are directional and may change. Current implementation status is
 summarized in `README.md`: process/UID matching is Linux-local today
 ([ADR 0008](adr/0008-process-metadata.md)), and the first Linux
-forwarded-ingress DIRECT eBPF slice is implemented
-([ADR 0010](adr/0010-ebpf-fast-path.md)). TC redirect, local output, the full
+forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices are implemented
+([ADR 0012](adr/0012-ebpf-proxied-redirect.md)). TC redirect, local output, the full
 rule subset, flow/NAT state, Android GKI 6.1/root-helper support, and
 benchmarks remain.
 

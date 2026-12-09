@@ -15,23 +15,15 @@ const UDP_ROUTE_TABLE: &str = "2024";
 const RULE_PRIORITY: &str = "100";
 const UDP_RULE_PRIORITY: &str = "110";
 
-/// Loader-owned jump inserted at the top of `prerouting`. It is deliberately
-/// absent from the generated table so a failed eBPF attach cannot leave stale
-/// conntrack marks effective.
-const INSERT_DIRECT_JUMP_ARGS: [&str; 7] = [
-    "insert",
-    "rule",
-    "inet",
-    TABLE_NAME,
-    PREROUTING_CHAIN,
-    "jump",
-    DIRECT_CHAIN,
-];
+const BYPASS4_SET: &str = "bypass4";
+const ADMISSION_CHAIN: &str = "ebpf_admit";
+const TABLE_OWNER: &str = "xudao-datapath";
+const ROUTE_PROTOCOL: &str = "242";
 
-/// Handle listing used to find and delete the exact jump rule. `-a` makes nft
-/// append `# handle N` to every rule in the chain.
-const LIST_PREROUTING_ARGS: [&str; 6] =
-    ["-a", "list", "chain", "inet", TABLE_NAME, PREROUTING_CHAIN];
+#[cfg(feature = "ebpf")]
+mod fast_path;
+#[cfg(feature = "ebpf")]
+pub(crate) use fast_path::{FastPathHook, interface_indices, validate_redirect};
 
 const BYPASS_V4: &[&str] = &[
     "0.0.0.0/8",
@@ -66,12 +58,178 @@ pub(crate) struct UdpCapture<'a> {
     pub route_exclude: &'a [IpNet],
 }
 
-pub(crate) struct Guard;
+pub(crate) struct Guard {
+    owner: String,
+    routes: Vec<PolicyRoute>,
+}
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        cleanup_quiet();
+        if table_listing().is_ok_and(|listing| {
+            listing.is_some_and(|text| {
+                text.lines()
+                    .any(|line| line.trim() == format!("comment \"{}\"", self.owner))
+            })
+        }) {
+            if let Err(error) = run_nft(&format!("delete table inet {TABLE_NAME}\n")) {
+                tracing::warn!(%error, "could not remove owned nftables table");
+            }
+        }
+        for route in self.routes.iter().rev() {
+            route.remove();
+        }
     }
+}
+
+struct PolicyRoute {
+    ipv6: bool,
+    udp: bool,
+    device: String,
+}
+
+impl PolicyRoute {
+    fn run(&self, args: &[&str]) -> Result<(), DataPathError> {
+        if self.ipv6 {
+            run_ip6(args)
+        } else {
+            run_ip(args)
+        }
+    }
+
+    fn route(&self, command: &str) -> Result<(), DataPathError> {
+        let (prefix, table) = if self.udp {
+            ("default", UDP_ROUTE_TABLE)
+        } else if self.ipv6 {
+            ("::/0", TCP_ROUTE_TABLE)
+        } else {
+            ("0.0.0.0/0", TCP_ROUTE_TABLE)
+        };
+        let mut args = vec!["route", command];
+        if !self.udp {
+            args.push("local");
+        }
+        args.extend([
+            prefix,
+            "dev",
+            &self.device,
+            "table",
+            table,
+            "proto",
+            ROUTE_PROTOCOL,
+        ]);
+        self.run(&args)
+    }
+
+    fn rule(&self, command: &str) -> Result<(), DataPathError> {
+        let (mark, table, priority) = if self.udp {
+            (UDP_MARK, UDP_ROUTE_TABLE, UDP_RULE_PRIORITY)
+        } else {
+            (MARK, TCP_ROUTE_TABLE, RULE_PRIORITY)
+        };
+        self.run(&[
+            "rule",
+            command,
+            "fwmark",
+            &format!("{mark:#x}/{mark:#x}"),
+            "table",
+            table,
+            "priority",
+            priority,
+            "protocol",
+            ROUTE_PROTOCOL,
+        ])
+    }
+
+    fn install(&self) -> Result<(), DataPathError> {
+        self.route("add")?;
+        if let Err(error) = self.rule("add") {
+            let _ = self.route("del");
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn remove(&self) {
+        for result in [self.rule("del"), self.route("del")] {
+            if let Err(error) = result {
+                let missing = matches!(&error, DataPathError::CommandFailed { stderr, .. }
+                    if is_missing_object(stderr) || stderr.contains("No such process") || stderr.contains("Cannot find device"));
+                if !missing {
+                    tracing::warn!(code = "datapath.route.cleanup", %error, "could not remove owned policy routing state");
+                }
+            }
+        }
+    }
+}
+
+fn table_listing() -> Result<Option<String>, DataPathError> {
+    let args = ["list", "table", "inet", TABLE_NAME];
+    let output = nft_command(&args)?;
+    if output.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if is_missing_object(&stderr) {
+        Ok(None)
+    } else {
+        Err(DataPathError::CommandFailed {
+            program: NFT_PROGRAM,
+            args: display_nft_args(&args),
+            stderr: stderr.into_owned(),
+        })
+    }
+}
+
+fn reconcile_table() -> Result<(), DataPathError> {
+    let Some(listing) = table_listing()? else {
+        return Ok(());
+    };
+    let owner = listing.lines().find_map(|line| {
+        let record = line
+            .trim()
+            .strip_prefix(&format!("comment \"{TABLE_OWNER} pid="))?
+            .strip_suffix('"')?;
+        let (pid, tun) = record.split_once(" tun=")?;
+        Some((pid.parse::<u32>().ok()?, tun))
+    });
+    let Some((pid, tun)) = owner else {
+        return Err(DataPathError::NftOwnership(
+            "inet xudao already exists without an ownership record".into(),
+        ));
+    };
+    if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return Err(DataPathError::NftOwnership(format!(
+            "inet xudao is owned by live PID {pid}"
+        )));
+    }
+    #[cfg(feature = "ebpf")]
+    crate::ebpf::reconcile_stale(&listing)
+        .map_err(|error| DataPathError::NftOwnership(error.to_string()))?;
+    #[cfg(not(feature = "ebpf"))]
+    if listing.contains("xudao eBPF") {
+        return Err(DataPathError::NftOwnership(
+            "a stale eBPF instance requires an eBPF build for reconciliation".into(),
+        ));
+    }
+    // Match the exact routes and routing protocol from the stale owner's
+    // record. Other routes in the reserved tables survive reconciliation.
+    for ipv6 in [false, true] {
+        PolicyRoute {
+            ipv6,
+            udp: false,
+            device: "lo".into(),
+        }
+        .remove();
+        if !tun.is_empty() {
+            PolicyRoute {
+                ipv6,
+                udp: true,
+                device: tun.into(),
+            }
+            .remove();
+        }
+    }
+    run_nft(&format!("delete table inet {TABLE_NAME}\n"))
 }
 
 pub(crate) fn apply(
@@ -85,105 +243,49 @@ pub(crate) fn apply(
         return Err(DataPathError::ZeroPort);
     }
 
-    cleanup_quiet();
+    reconcile_table()?;
+    let owner = table_owner(udp);
     run_nft(&script(port, dns, block_quic, ipv6_tcp, udp))?;
-    let guard = Guard;
-
-    // Install routes before rules so marked packets never hit an empty table.
-    run_ip(&[
-        "route",
-        "replace",
-        "local",
-        "0.0.0.0/0",
-        "dev",
-        "lo",
-        "table",
-        TCP_ROUTE_TABLE,
-    ])?;
-    run_ip(&[
-        "rule",
-        "add",
-        "fwmark",
-        &format!("{MARK:#x}/{MARK:#x}"),
-        "table",
-        TCP_ROUTE_TABLE,
-        "priority",
-        RULE_PRIORITY,
-    ])?;
-
-    if ipv6_tcp {
-        // An IPv6 listener exists, so forwarded TPROXY delivery requires the
-        // IPv6 policy route and rule. Fail closed rather than leave marked
-        // packets on the main table while claiming IPv6 capture.
-        run_ip6(&[
-            "route",
-            "replace",
-            "local",
-            "::/0",
-            "dev",
-            "lo",
-            "table",
-            TCP_ROUTE_TABLE,
-        ])?;
-        run_ip6(&[
-            "rule",
-            "add",
-            "fwmark",
-            &format!("{MARK:#x}/{MARK:#x}"),
-            "table",
-            TCP_ROUTE_TABLE,
-            "priority",
-            RULE_PRIORITY,
-        ])?;
-    } else {
-        tracing::debug!("IPv6 TCP capture is disabled; skipping its policy route and rule");
+    let mut guard = Guard {
+        owner,
+        routes: Vec::new(),
+    };
+    for ipv6 in [false, true] {
+        if ipv6 && !ipv6_tcp {
+            continue;
+        }
+        let route = PolicyRoute {
+            ipv6,
+            udp: false,
+            device: "lo".into(),
+        };
+        route.install()?;
+        guard.routes.push(route);
     }
-
     if let Some(udp) = udp {
-        run_ip(&[
-            "route",
-            "replace",
-            "default",
-            "dev",
-            udp.device,
-            "table",
-            UDP_ROUTE_TABLE,
-        ])?;
-        run_ip(&[
-            "rule",
-            "add",
-            "fwmark",
-            &format!("{UDP_MARK:#x}/{UDP_MARK:#x}"),
-            "table",
-            UDP_ROUTE_TABLE,
-            "priority",
-            UDP_RULE_PRIORITY,
-        ])?;
-
-        // IPv6 UDP is optional and keeps the pre-existing best-effort behavior:
-        // a host with IPv6 disabled must still start the IPv4 UDP datapath.
-        let _ = run_ip6(&[
-            "route",
-            "replace",
-            "default",
-            "dev",
-            udp.device,
-            "table",
-            UDP_ROUTE_TABLE,
-        ]);
-        let _ = run_ip6(&[
-            "rule",
-            "add",
-            "fwmark",
-            &format!("{UDP_MARK:#x}/{UDP_MARK:#x}"),
-            "table",
-            UDP_ROUTE_TABLE,
-            "priority",
-            UDP_RULE_PRIORITY,
-        ]);
+        for ipv6 in [false, true] {
+            let route = PolicyRoute {
+                ipv6,
+                udp: true,
+                device: udp.device.into(),
+            };
+            match route.install() {
+                Ok(()) => guard.routes.push(route),
+                // IPv6 UDP policy routing is best-effort.
+                Err(_) if ipv6 => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
-
     Ok(guard)
+}
+
+fn table_owner(udp: Option<UdpCapture<'_>>) -> String {
+    format!(
+        "{TABLE_OWNER} pid={} tun={}",
+        std::process::id(),
+        udp.map_or("", |capture| capture.device)
+    )
 }
 
 fn script(
@@ -198,6 +300,7 @@ fn script(
     let dns_prerouting = dns_prerouting_rules(dns, udp);
     let tproxy = tproxy_rules(port, ipv6_tcp);
     let direct = direct_rules();
+    let owner = table_owner(udp);
     let v6_nat_return = if ipv6_tcp {
         ""
     } else {
@@ -233,7 +336,17 @@ fn script(
     };
 
     format!(
-        r#"table inet {TABLE_NAME} {{
+        r#"create table inet {TABLE_NAME} {{
+    comment "{owner}"
+
+    set {BYPASS4_SET} {{
+        type ipv4_addr; flags interval; auto-merge;
+        elements = {{ {v4} }}
+    }}
+
+    chain {ADMISSION_CHAIN} {{
+    }}
+
     chain {DIRECT_CHAIN} {{
 {direct}    }}
 
@@ -241,7 +354,7 @@ fn script(
         type filter hook prerouting priority mangle; policy accept;
         meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{tun_return}        ip daddr {{ {v4} }} return
+{tun_return}        ip daddr @{BYPASS4_SET} return
         ip6 daddr {{ {v6} }} return
 {quic_prerouting}{udp_prerouting}{tproxy}    }}
 
@@ -260,22 +373,11 @@ fn script(
     )
 }
 
-/// ADR 0010 section 6. The chain is regular (no hook) and unreachable until
-/// the eBPF loader inserts `jump direct` at the top of `prerouting` after a
-/// successful attach. The first rule preserves an existing direct conntrack
-/// decision, including WAN-side replies; the second only activates DIRECT for
-/// a new flow so a map update cannot split an established proxied flow. A
-/// marked packet that is not `ct state new` falls through to the normal
-/// capture path and keeps the decision its flow started with.
-///
-/// The matching rules use the `accept` verdict, not `return`: `return` from a
-/// jumped regular chain only resumes the caller, so the packet would continue
-/// into the TPROXY and UDP/TUN capture rules below the jump. `accept` ends
-/// evaluation of the `prerouting` base chain, which is the documented "return
-/// before capture" behavior.
+/// Preserve established DIRECT in either direction before checking new
+/// admissions. An unadmitted mark is cleared before ordinary capture.
 fn direct_rules() -> String {
     format!(
-        "        ct mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} accept\n        meta mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} ct state new ct mark set ct mark | {DIRECT_MARK:#x} accept\n"
+        "        ct mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} accept\n        meta mark {DIRECT_MARK:#x} ct state new jump {ADMISSION_CHAIN}\n        meta mark {DIRECT_MARK:#x} meta mark set 0\n"
     )
 }
 
@@ -382,64 +484,20 @@ fn bypass_v6(udp: Option<UdpCapture<'_>>) -> String {
     set.join(", ")
 }
 
-fn cleanup_quiet() {
-    let _ = run_nft(&format!("delete table inet {TABLE_NAME}\n"));
-    let _ = run_ip(&[
-        "rule",
-        "del",
-        "fwmark",
-        &format!("{MARK:#x}/{MARK:#x}"),
-        "table",
-        TCP_ROUTE_TABLE,
-        "priority",
-        RULE_PRIORITY,
-    ]);
-    let _ = run_ip(&["route", "flush", "table", TCP_ROUTE_TABLE]);
-    let _ = run_ip6(&[
-        "rule",
-        "del",
-        "fwmark",
-        &format!("{MARK:#x}/{MARK:#x}"),
-        "table",
-        TCP_ROUTE_TABLE,
-        "priority",
-        RULE_PRIORITY,
-    ]);
-    let _ = run_ip6(&["route", "flush", "table", TCP_ROUTE_TABLE]);
-    let _ = run_ip(&[
-        "rule",
-        "del",
-        "fwmark",
-        &format!("{UDP_MARK:#x}/{UDP_MARK:#x}"),
-        "table",
-        UDP_ROUTE_TABLE,
-        "priority",
-        UDP_RULE_PRIORITY,
-    ]);
-    let _ = run_ip(&["route", "flush", "table", UDP_ROUTE_TABLE]);
-    let _ = run_ip6(&[
-        "rule",
-        "del",
-        "fwmark",
-        &format!("{UDP_MARK:#x}/{UDP_MARK:#x}"),
-        "table",
-        UDP_ROUTE_TABLE,
-        "priority",
-        UDP_RULE_PRIORITY,
-    ]);
-    let _ = run_ip6(&["route", "flush", "table", UDP_ROUTE_TABLE]);
+fn run_nft(script: &str) -> Result<(), DataPathError> {
+    run_nft_batch(&["-f", "-"], script)
 }
 
-fn run_nft(script: &str) -> Result<(), DataPathError> {
+fn run_nft_batch(args: &[&str], script: &str) -> Result<(), DataPathError> {
     let mut child = Command::new("nft")
-        .args(["-f", "-"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|source| DataPathError::Command {
             program: "nft",
-            args: "-f -".to_string(),
+            args: args.join(" "),
             source,
         })?;
 
@@ -450,82 +508,11 @@ fn run_nft(script: &str) -> Result<(), DataPathError> {
     if !output.status.success() {
         return Err(DataPathError::CommandFailed {
             program: "nft",
-            args: "-f -".to_string(),
+            args: args.join(" "),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
     Ok(())
-}
-
-/// Insert the eBPF-owned `jump direct` at the top of `prerouting`.
-///
-/// Call this only after the eBPF links attached and before enabling the map
-/// state. If the jump is already present, this succeeds without adding a
-/// duplicate. The rule is a fixed spec; no caller-provided text is involved.
-pub fn insert_direct_jump() -> Result<(), DataPathError> {
-    if !direct_jump_handles()?.is_empty() {
-        return Ok(());
-    }
-    run_nft_args(&INSERT_DIRECT_JUMP_ARGS)
-}
-
-/// Remove the eBPF `jump direct` from `prerouting`.
-///
-/// Rules are deleted by handle after matching the exact `jump direct` spec, so
-/// unrelated rules cannot be removed. A missing table, chain, or jump is
-/// success, which makes cleanup idempotent.
-pub fn remove_direct_jump() -> Result<(), DataPathError> {
-    for handle in direct_jump_handles()? {
-        let args = delete_direct_jump_args(handle);
-        match run_nft_args(&args) {
-            Ok(()) => {}
-            Err(DataPathError::CommandFailed { ref stderr, .. }) if is_missing_object(stderr) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn direct_jump_handles() -> Result<Vec<u64>, DataPathError> {
-    let output = nft_command(&LIST_PREROUTING_ARGS)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if is_missing_object(&stderr) {
-            return Ok(Vec::new());
-        }
-        return Err(DataPathError::CommandFailed {
-            program: NFT_PROGRAM,
-            args: display_nft_args(&LIST_PREROUTING_ARGS),
-            stderr,
-        });
-    }
-    Ok(parse_direct_jump_handles(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
-}
-
-fn parse_direct_jump_handles(output: &str) -> Vec<u64> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let rule = line.trim().strip_prefix("jump ")?;
-            let rule = rule.strip_prefix(DIRECT_CHAIN)?;
-            let handle = rule.trim().strip_prefix("# handle ")?;
-            handle.parse().ok()
-        })
-        .collect()
-}
-
-fn delete_direct_jump_args(handle: u64) -> [String; 7] {
-    [
-        "delete".to_string(),
-        "rule".to_string(),
-        "inet".to_string(),
-        TABLE_NAME.to_string(),
-        PREROUTING_CHAIN.to_string(),
-        "handle".to_string(),
-        handle.to_string(),
-    ]
 }
 
 /// nft reports missing tables or chains with this message. Under `LC_ALL=C` it
@@ -544,18 +531,6 @@ fn nft_command<S: AsRef<OsStr>>(args: &[S]) -> Result<Output, DataPathError> {
             args: display_nft_args(args),
             source,
         })
-}
-
-fn run_nft_args<S: AsRef<OsStr>>(args: &[S]) -> Result<(), DataPathError> {
-    let output = nft_command(args)?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(DataPathError::CommandFailed {
-        program: NFT_PROGRAM,
-        args: display_nft_args(args),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-    })
 }
 
 fn display_nft_args<S: AsRef<OsStr>>(args: &[S]) -> String {
@@ -579,6 +554,7 @@ fn run_ip6(args: &[&str]) -> Result<(), DataPathError> {
 
 fn run_ip_program(family: Option<&str>, args: &[&str]) -> Result<(), DataPathError> {
     let mut command = Command::new("ip");
+    command.env("LC_ALL", "C");
     if let Some(family) = family {
         command.arg(family);
     }
@@ -665,10 +641,10 @@ mod tests {
             .find("ct mark & 0x8 == 0x8 accept")
             .expect("existing direct conntrack bypass");
         let activation = direct
-            .find("meta mark & 0x8 == 0x8 ct state new ct mark set ct mark | 0x8 accept")
+            .find("meta mark 0x8 ct state new jump ebpf_admit")
             .expect("new-flow direct activation");
         assert!(existing < activation);
-        assert_eq!(direct.matches("ct mark set").count(), 1);
+        assert!(direct.contains("meta mark 0x8 meta mark set 0"));
         // `return` would only resume the caller chain and fall through to the
         // TPROXY/UDP capture rules after the jump.
         assert!(!direct.contains("return"));
@@ -699,105 +675,12 @@ mod tests {
     }
 
     #[test]
-    fn direct_jump_command_arguments_are_fixed() {
-        assert_eq!(
-            INSERT_DIRECT_JUMP_ARGS,
-            [
-                "insert",
-                "rule",
-                "inet",
-                "xudao",
-                "prerouting",
-                "jump",
-                "direct",
-            ]
-        );
-        assert_eq!(
-            LIST_PREROUTING_ARGS,
-            ["-a", "list", "chain", "inet", "xudao", "prerouting"]
-        );
-        assert_eq!(
-            delete_direct_jump_args(42),
-            [
-                "delete",
-                "rule",
-                "inet",
-                "xudao",
-                "prerouting",
-                "handle",
-                "42",
-            ]
-        );
-    }
-
-    #[test]
-    fn direct_jump_handles_are_parsed_exactly() {
-        let listing = "\
-table inet xudao {
-    chain prerouting {
-        type filter hook prerouting priority mangle; policy accept;
-        jump direct # handle 3
-        ip daddr 0.0.0.0/8 return
-        jump direct # handle 7
-    }
-}";
-        assert_eq!(parse_direct_jump_handles(listing), vec![3, 7]);
-        assert!(parse_direct_jump_handles("        meta mark 0x1 return # handle 1\n").is_empty());
-        assert!(parse_direct_jump_handles("        jump directly # handle 9\n").is_empty());
-        assert!(parse_direct_jump_handles("        jump direct0 # handle 9\n").is_empty());
-    }
-
-    #[test]
     fn missing_nft_tables_are_treated_as_absent() {
         assert!(is_missing_object(
             "Error: No such file or directory; did you mean table 'xudao' in family inet?"
         ));
         assert!(!is_missing_object("Error: Permission denied"));
         assert!(!is_missing_object(""));
-    }
-
-    /// Ignored by default: mutates nftables state and needs root. Run inside a
-    /// disposable network namespace, for example:
-    ///
-    /// `sudo ip netns exec xudao-nft-test <test-binary> nft::tests::direct_jump_round_trip --ignored --exact`
-    #[test]
-    #[ignore = "formats the datapath nft table; requires root and a disposable network namespace"]
-    fn direct_jump_round_trip() {
-        cleanup_quiet();
-        run_nft(&script(7891, None, false, false, None)).expect("install table");
-        insert_direct_jump().expect("insert jump");
-        insert_direct_jump().expect("second insert must not duplicate");
-        let handles = direct_jump_handles().expect("list jumps");
-        assert_eq!(handles.len(), 1, "insert must be idempotent");
-
-        let output = nft_command(&LIST_PREROUTING_ARGS).expect("list prerouting");
-        let listing = String::from_utf8_lossy(&output.stdout);
-        let first_rule = listing
-            .split_once("policy accept;")
-            .expect("prerouting hook")
-            .1
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .expect("first prerouting rule");
-        assert!(
-            first_rule.starts_with("jump direct"),
-            "jump must be inserted at the top of prerouting: {first_rule}"
-        );
-
-        remove_direct_jump().expect("remove jump");
-        assert!(
-            direct_jump_handles().expect("list after remove").is_empty(),
-            "remove must delete the jump"
-        );
-        remove_direct_jump().expect("second remove must be idempotent");
-        cleanup_quiet();
-        assert!(
-            direct_jump_handles()
-                .expect("list after cleanup")
-                .is_empty(),
-            "cleanup must remove the table"
-        );
     }
 
     #[test]

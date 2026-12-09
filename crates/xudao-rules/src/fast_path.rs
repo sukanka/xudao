@@ -7,7 +7,7 @@
 //!
 //! Compilation never validates or mutates the userspace rule set. A stop is a
 //! fast-path limitation, not a configuration error: callers keep the partial
-//! plan when it contains a DIRECT entry and continue to use TPROXY/TUN
+//! plan when it contains an actionable entry and continue to use TPROXY/TUN
 //! otherwise. Only unrepresentable plans (the configured rule limit is
 //! exceeded, or `max_rules` is above [`MAX_RULES_HARD`]) return an error, and
 //! those errors are also fast-path-only.
@@ -54,7 +54,7 @@ impl FastPathCompileOutcome {
         self.stop
     }
 
-    /// Whether the partial plan contains a DIRECT decision and can be attached.
+    /// Whether the partial plan contains an actionable decision and can be attached.
     pub fn should_attach(&self) -> bool {
         self.plan.should_attach()
     }
@@ -146,6 +146,16 @@ pub fn compile_fast_path(
     rules: &[Rule],
     max_rules: u32,
 ) -> Result<FastPathCompileOutcome, FastPathPlanError> {
+    compile_fast_path_with_proxy_udp4(rules, max_rules, |_, _| false)
+}
+
+/// Compile with an engine-supplied proof that a literal IPv4 prefix targets
+/// a fixed UDP-capable proxy and excludes its infrastructure endpoints.
+pub fn compile_fast_path_with_proxy_udp4(
+    rules: &[Rule],
+    max_rules: u32,
+    proxy_udp4: impl Fn(&ipnet::Ipv4Net, &str) -> bool,
+) -> Result<FastPathCompileOutcome, FastPathPlanError> {
     if max_rules > MAX_RULES_HARD {
         return Err(FastPathPlanError::LimitAboveHard {
             limit: max_rules,
@@ -190,6 +200,12 @@ pub fn compile_fast_path(
 
                 let action = if target.eq_ignore_ascii_case(DIRECT_TARGET) {
                     FastPathAction::Direct
+                } else if let ipnet::IpNet::V4(network) = value
+                    && !prefix.is_default()
+                    && !target.eq_ignore_ascii_case("REJECT")
+                    && proxy_udp4(network, target)
+                {
+                    FastPathAction::ProxyUdp4
                 } else {
                     FastPathAction::Punt
                 };
@@ -816,6 +832,59 @@ mod tests {
                 "plan and userspace disagree for {address}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_udp4_plan_respects_first_match_and_direct_default_exceptions() {
+        let rules = parse(&[
+            "IP-CIDR,198.51.100.0/24,fixed",
+            "IP-CIDR,192.0.2.0/25,group",
+            "IP-CIDR,192.0.2.128/25,REJECT",
+            "IP-CIDR6,2001:db8::/32,fixed",
+            "MATCH,DIRECT",
+        ]);
+        let engine = Engine::new(rules.clone());
+        let outcome =
+            compile_fast_path_with_proxy_udp4(&rules, MAX_RULES_DEFAULT, |_, name| name == "fixed")
+                .expect("representable plan");
+        for (literal, expected, action) in [
+            ("198.51.100.1", "fixed", FastPathAction::ProxyUdp4),
+            ("192.0.2.1", "group", FastPathAction::Punt),
+            ("192.0.2.129", "REJECT", FastPathAction::Punt),
+            ("2001:db8::1", "fixed", FastPathAction::Punt),
+            ("203.0.113.1", "DIRECT", FastPathAction::Direct),
+        ] {
+            let address = literal.parse().expect("test address");
+            let mut candidate = flow(address);
+            candidate.network = Network::Udp;
+            assert_eq!(engine.route(&candidate), Some(expected));
+            assert_eq!(plan_action(outcome.plan(), address), action);
+        }
+    }
+
+    #[test]
+    fn proxy_plan_stops_at_unsupported_predicates_and_overlaps() {
+        for stop in ["DOMAIN,example.org,DIRECT", "IP-CIDR,198.51.0.0/16,REJECT"] {
+            let rules = parse(&[
+                "IP-CIDR,198.51.100.0/24,fixed",
+                stop,
+                "IP-CIDR,203.0.113.0/24,fixed",
+                "MATCH,fixed",
+            ]);
+            let outcome = compile_fast_path_with_proxy_udp4(&rules, MAX_RULES_DEFAULT, |_, _| true)
+                .expect("representable plan");
+            assert!(outcome.should_attach());
+            assert!(outcome.stop().is_some());
+            assert_eq!(outcome.plan().v4_len(), 1);
+            assert_eq!(
+                plan_action(outcome.plan(), "203.0.113.1".parse().expect("test address")),
+                FastPathAction::Punt
+            );
+        }
+        let rules = parse(&["IP-CIDR,0.0.0.0/0,fixed", "MATCH,fixed"]);
+        let outcome = compile_fast_path_with_proxy_udp4(&rules, MAX_RULES_DEFAULT, |_, _| true)
+            .expect("representable plan");
+        assert!(!outcome.should_attach());
     }
 
     fn host_prefix(address: IpAddr) -> FastPathPrefix {

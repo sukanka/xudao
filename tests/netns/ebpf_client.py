@@ -78,6 +78,9 @@ def main():
         run_tcp(sys.argv[2], int(sys.argv[3]), sys.argv[4].encode())
     elif command == "udp":
         run_udp(sys.argv[2], int(sys.argv[3]), sys.argv[4].encode())
+    elif command == "send":
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.sendto(b"punt probe", (sys.argv[2], int(sys.argv[3])))
     elif command == "hold":
         run_hold(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])
     else:

@@ -1,6 +1,6 @@
 # xudao-ebpf
 
-Shared map ABI and the first TC classifier slice for the xudao fast path.
+Shared ABI 2 and TC ingress classifier for DIRECT and guarded IPv4 UDP delivery.
 The crate is host-buildable: non-BPF targets compile only `src/abi.rs`.
 The classifier and the `aya-ebpf` dependency are compiled only for
 `bpfel-unknown-none`.
@@ -14,7 +14,7 @@ cargo check -p xudao-ebpf --features userspace
 ```
 
 `userspace` enables the optional `aya` dependency and the `aya::Pod`
-implementations for `FastPathState` and `RuleValue`.
+implementation for `RuleValue`. The state map holds a single `u32` generation.
 
 ## eBPF object
 
@@ -50,6 +50,6 @@ llvm-readelf -S target/ebpf/xudao-ebpf.o
 bpftool btf dump file target/ebpf/xudao-ebpf.o format raw
 ```
 
-`llvm-readelf -S` must show `.BTF`, `.BTF.ext`, `.maps`, and `classifier`;
-`bpftool btf dump` must include `FastPathState`, `RuleValue`, and the four
-XUDAO map definitions.
+`llvm-readelf -S` must show `.BTF`, `.BTF.ext`, `.maps`, `classifier`, and
+`xudao_abi`. The loader checks the ABI version section, the four maps, and
+both LPM templates before loading the classifier.

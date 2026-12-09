@@ -10,14 +10,15 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use aya::maps::lpm_trie::Key;
 use xudao_common::fast_path::{FastPathAction, FastPathFamily, FastPathPlan, FastPathRule};
-use xudao_ebpf::abi::{ACTION_DIRECT, ACTION_PUNT, AddrV4, AddrV6, MAX_RULES_HARD, RuleValue};
+use xudao_ebpf::abi::{
+    ACTION_DIRECT, ACTION_PROXY_UDP4, ACTION_PUNT, AddrV4, AddrV6, MAX_RULES_HARD, RuleValue,
+};
 
 use crate::ebpf::error::EbpfError;
 
 /// One address family's validated rule entries.
 pub(crate) struct CompiledFamily<K> {
     pub(crate) entries: Vec<(Key<K>, RuleValue)>,
-    pub(crate) has_direct: bool,
 }
 
 /// A complete validated plan for both families.
@@ -26,45 +27,30 @@ pub(crate) struct CompiledPlan {
     pub(crate) v6: CompiledFamily<AddrV6>,
 }
 
-impl CompiledPlan {
-    /// Whether any entry selects the DIRECT action.
-    pub(crate) fn has_direct(&self) -> bool {
-        self.v4.has_direct || self.v6.has_direct
-    }
-
-    /// Number of IPv4 entries.
-    pub(crate) fn v4_len(&self) -> usize {
-        self.v4.entries.len()
-    }
-
-    /// Number of IPv6 entries.
-    pub(crate) fn v6_len(&self) -> usize {
-        self.v6.entries.len()
-    }
-}
-
 /// Validate and translate every entry in `plan`.
 ///
 /// The plan is rejected rather than truncated when it exceeds
 /// [`MAX_RULES_HARD`], contains an address family in the wrong vector, or
 /// repeats an exact prefix (which would make publication order-dependent).
-pub(crate) fn compile(plan: &FastPathPlan) -> Result<CompiledPlan, EbpfError> {
+pub(crate) fn compile(plan: &FastPathPlan, generation: u32) -> Result<CompiledPlan, EbpfError> {
     Ok(CompiledPlan {
-        v4: compile_v4(plan.v4_rules())?,
-        v6: compile_v6(plan.v6_rules())?,
+        v4: compile_v4(plan.v4_rules(), generation)?,
+        v6: compile_v6(plan.v6_rules(), generation)?,
     })
 }
 
 const RULE_LIMIT: usize = MAX_RULES_HARD as usize;
 
-fn compile_v4(rules: &[FastPathRule]) -> Result<CompiledFamily<AddrV4>, EbpfError> {
+fn compile_v4(
+    rules: &[FastPathRule],
+    generation: u32,
+) -> Result<CompiledFamily<AddrV4>, EbpfError> {
     if rules.len() > RULE_LIMIT {
         return Err(too_many(FastPathFamily::V4, rules.len()));
     }
 
     let mut entries = Vec::with_capacity(rules.len());
     let mut seen = HashSet::with_capacity(rules.len());
-    let mut has_direct = false;
 
     for rule in rules {
         if rule.prefix.family() != FastPathFamily::V4 {
@@ -77,30 +63,36 @@ fn compile_v4(rules: &[FastPathRule]) -> Result<CompiledFamily<AddrV4>, EbpfErro
             return Err(duplicate(FastPathFamily::V4, Ipv4Addr::from(address), rule));
         }
 
-        let action = action_value(rule.action, &mut has_direct);
+        if rule.action == FastPathAction::ProxyUdp4 && rule.prefix.is_default() {
+            return Err(EbpfError::PlanUnsupported {
+                message: "PROXY_UDP4 requires an explicit non-default prefix".into(),
+            });
+        }
+        let action = action_value(rule.action);
         entries.push((
             Key::new(u32::from(rule.prefix.prefix_len()), address),
             RuleValue {
                 action,
                 rule_id: rule.rule_id,
+                generation,
             },
         ));
     }
 
-    Ok(CompiledFamily {
-        entries,
-        has_direct,
-    })
+    check_overlaps(rules)?;
+    Ok(CompiledFamily { entries })
 }
 
-fn compile_v6(rules: &[FastPathRule]) -> Result<CompiledFamily<AddrV6>, EbpfError> {
+fn compile_v6(
+    rules: &[FastPathRule],
+    generation: u32,
+) -> Result<CompiledFamily<AddrV6>, EbpfError> {
     if rules.len() > RULE_LIMIT {
         return Err(too_many(FastPathFamily::V6, rules.len()));
     }
 
     let mut entries = Vec::with_capacity(rules.len());
     let mut seen = HashSet::with_capacity(rules.len());
-    let mut has_direct = false;
 
     for rule in rules {
         if rule.prefix.family() != FastPathFamily::V6 {
@@ -113,29 +105,56 @@ fn compile_v6(rules: &[FastPathRule]) -> Result<CompiledFamily<AddrV6>, EbpfErro
             return Err(duplicate(FastPathFamily::V6, Ipv6Addr::from(address), rule));
         }
 
-        let action = action_value(rule.action, &mut has_direct);
+        if rule.action == FastPathAction::ProxyUdp4 {
+            return Err(EbpfError::PlanUnsupported {
+                message: "PROXY_UDP4 is IPv4 only".into(),
+            });
+        }
+        let action = action_value(rule.action);
         entries.push((
             Key::new(u32::from(rule.prefix.prefix_len()), address),
             RuleValue {
                 action,
                 rule_id: rule.rule_id,
+                generation,
             },
         ));
     }
 
-    Ok(CompiledFamily {
-        entries,
-        has_direct,
-    })
+    check_overlaps(rules)?;
+    Ok(CompiledFamily { entries })
 }
 
-fn action_value(action: FastPathAction, has_direct: &mut bool) -> u32 {
+fn check_overlaps(rules: &[FastPathRule]) -> Result<(), EbpfError> {
+    let mut prefixes: Vec<_> = rules.iter().collect();
+    if prefixes
+        .last()
+        .is_some_and(|rule| rule.prefix.is_default() && rule.action.is_direct())
+    {
+        prefixes.pop();
+    }
+    prefixes.sort_unstable_by(|left, right| {
+        left.prefix
+            .bytes()
+            .cmp(right.prefix.bytes())
+            .then_with(|| left.prefix.prefix_len().cmp(&right.prefix.prefix_len()))
+    });
+    if prefixes
+        .windows(2)
+        .any(|pair| pair[0].prefix.overlaps(&pair[1].prefix))
+    {
+        return Err(EbpfError::PlanUnsupported {
+            message: "plan contains overlapping explicit prefixes".into(),
+        });
+    }
+    Ok(())
+}
+
+fn action_value(action: FastPathAction) -> u32 {
     match action {
+        FastPathAction::ProxyUdp4 => ACTION_PROXY_UDP4,
         FastPathAction::Punt => ACTION_PUNT,
-        FastPathAction::Direct => {
-            *has_direct = true;
-            ACTION_DIRECT
-        }
+        FastPathAction::Direct => ACTION_DIRECT,
     }
 }
 
@@ -207,16 +226,17 @@ mod tests {
             )],
         );
 
-        let compiled = compile(&plan).expect("compile plan");
-        assert_eq!(compiled.v4_len(), 2);
-        assert_eq!(compiled.v6_len(), 1);
-        assert!(compiled.has_direct());
+        let compiled = compile(&plan, 17).expect("compile plan");
+        assert_eq!(compiled.v4.entries.len(), 2);
+        assert_eq!(compiled.v6.entries.len(), 1);
+        assert!(plan.should_attach());
 
         let (key, value) = &compiled.v4.entries[0];
         assert_eq!(key.prefix_len(), 24);
         assert_eq!(key.data(), [192, 0, 2, 0]);
         assert_eq!(value.action, ACTION_DIRECT);
         assert_eq!(value.rule_id, 7);
+        assert_eq!(value.generation, 17);
 
         let (key, value) = &compiled.v4.entries[1];
         assert_eq!(key.prefix_len(), 24);
@@ -240,7 +260,7 @@ mod tests {
             vec![v6_rule([0; 16], 0, FastPathAction::Direct, 2)],
         );
 
-        let compiled = compile(&plan).expect("compile plan");
+        let compiled = compile(&plan, 17).expect("compile plan");
         assert_eq!(compiled.v4.entries[0].0.prefix_len(), 0);
         assert_eq!(compiled.v4.entries[0].0.data(), [0; 4]);
         assert_eq!(compiled.v6.entries[0].0.prefix_len(), 0);
@@ -253,14 +273,24 @@ mod tests {
             vec![v4_rule([192, 0, 2, 0], 24, FastPathAction::Punt, 1)],
             vec![],
         );
-        let compiled = compile(&plan).expect("compile plan");
-        assert!(!compiled.has_direct());
+        let compiled = compile(&plan, 17).expect("compile plan");
+        assert_eq!(compiled.v4.entries[0].1.action, ACTION_PUNT);
+        assert!(!plan.should_attach());
+    }
+
+    #[test]
+    fn nested_explicit_prefixes_are_rejected_before_admission() {
+        let broad = v4_rule([192, 0, 2, 0], 24, FastPathAction::Direct, 0);
+        let exception = v4_rule([192, 0, 2, 128], 25, FastPathAction::ProxyUdp4, 1);
+        let plan = FastPathPlan::new(vec![broad, exception], vec![]);
+        let error = compile(&plan, 2).err().expect("overlap must fail");
+        assert_eq!(error.code(), "ebpf.plan.unsupported");
     }
 
     #[test]
     fn wrong_family_is_rejected() {
         let plan = FastPathPlan::new(vec![v6_rule([0; 16], 0, FastPathAction::Direct, 1)], vec![]);
-        let error = match compile(&plan) {
+        let error = match compile(&plan, 17) {
             Err(error) => error,
             Ok(_) => panic!("wrong family must be rejected"),
         };
@@ -276,7 +306,7 @@ mod tests {
             ],
             vec![],
         );
-        let error = match compile(&plan) {
+        let error = match compile(&plan, 17) {
             Err(error) => error,
             Ok(_) => panic!("duplicate prefix must be rejected"),
         };
@@ -289,7 +319,7 @@ mod tests {
             .map(|id| v4_rule([192, 0, 2, 0], 24, FastPathAction::Direct, id))
             .collect();
         let plan = FastPathPlan::new(rules, vec![]);
-        let error = match compile(&plan) {
+        let error = match compile(&plan, 17) {
             Err(error) => error,
             Ok(_) => panic!("oversized plan must be rejected"),
         };

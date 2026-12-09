@@ -181,11 +181,20 @@ snapshots for configuration. Measure before optimizing.
   compile-only tests are insufficient.
 - On rooted Android, the root helper loads eBPF; the app process does not.
 
-The first Linux slice implements the object build, BTF/map load, TC ingress
-attach, mark/direct-chain fallback, map-generation reload, cleanup, and the e2e
-harness in section 12. GKI 6.1 device validation, the Android root helper,
-TC redirect/local-output acceleration, the full rule subset, and performance
-benchmarks remain pending.
+Linux uses ABI 2 for the TC ingress classifier. The loader checks ELF version
+metadata, BTF map shapes and inner templates before attaching. The single
+publication word selects a slot by parity. An entry tag and a second state read
+protect against slot reuse. Check stats index 16 for TC requests, 17 for proxy
+eligibility punts and 18 for generation mismatches. The nft `ebpf_udp4` chain
+reports committed deliveries and guard fallthroughs separately.
+
+During reload, prepare both maps, close new DIRECT admissions, suspend TC,
+wait for old nft readers with a Linux global `membarrier`, then publish the
+userspace snapshot and enable the candidate generation. Use the
+current CIDR plan to validate delayed DIRECT marks. Keep existing conntrack
+marks and the UDP request consumer reachable through the transition. See
+[ADR 0012](adr/0012-ebpf-proxied-redirect.md) for the benchmark gate, namespace
+prerequisites and cleanup order.
 
 ## 11. Android and JNI
 
@@ -215,10 +224,10 @@ benchmarks remain pending.
   ```
 
   It requires root, Linux 6.18+ with BTF, `bpftool`, nftables, iproute2,
-  python3, and network namespaces. It covers forwarded IPv4/IPv6 TCP/UDP DIRECT
-  bypass, proxied IPv4 TCP/UDP punts through SOCKS/TUN, an in-process plan
-  generation change with a held direct flow, cleanup, and a required
-  missing-interface failure.
+  python3, and network namespaces. It covers IPv4/IPv6 DIRECT, forwarded
+  IPv4 UDP delivery through the guarded TUN route, TCP/DNS/QUIC punts,
+  delayed marks across slot reuse, missing delivery prerequisites, and
+  cleanup of owned state.
 
 - **Android:** instrumentation tests for VPN lifecycle, per-app routing, socket
   protection.

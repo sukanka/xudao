@@ -1,8 +1,18 @@
 # 0012: Forwarded IPv4 UDP PROXY delivery through the existing TUN route
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-09
 - Deciders: xudao maintainers
+- Implementation: Linux ABI 2 TC ingress, guarded TUN delivery, and generation
+  reload are implemented. nftables closes new DIRECT admissions, an RCU grace
+  period drains old rule readers, and the resumed gate checks the current CIDR
+  plan. New UDP DIRECT admissions stay on the hybrid relay after the first
+  reload until restart. The live IPv4 relay and namespace reservation are
+  checked at startup, on reload, and periodically while the producer is active.
+  The root namespace fixture validates the handoff and delayed marks. Stale
+  filters use a reserved handle and priority. Empty qdiscs with unknown
+  ownership are preserved after abnormal termination. Benchmark
+  qualification and validation on the minimum Linux version remain pending.
 - Related: [0010](0010-ebpf-fast-path.md), [0002](0002-hybrid-linux-datapath.md), [0007](0007-zero-downtime-reload.md), [architecture, sections 4 and 6–8](../architecture.md)
 
 ## Context
@@ -35,7 +45,7 @@ The TUN reader obtains the client and original destination directly from the IP 
 
 ### ABI, state and reload
 
-Propose ABI **2** in the shared host/BPF module. Load a fresh, unpinned embedded object. Validate version, map names/types, flags, key/value widths, capacities and inner templates before attaching. Unknown actions, bad tags or disabled state punt. A v1 loader/object pair can be restored together on restart. [Shared ABI](../../crates/xudao-ebpf/src/abi.rs) · [Map loader](../../crates/xudao-datapath/src/ebpf/loader.rs)
+Use ABI **2** in the shared host/BPF module. Load a fresh, unpinned embedded object. Validate version, map names/types, flags, key/value widths, capacities and inner templates before attaching. Unknown actions, bad tags or disabled state punt. A v1 loader/object pair can be restored together on restart. [Shared ABI](../../crates/xudao-ebpf/src/abi.rs) · [Map loader](../../crates/xudao-datapath/src/ebpf/loader.rs)
 
 - Keep `XUDAO_RULES_V4` and `XUDAO_RULES_V6` as two-slot arrays of LPM tries. Keys remain native `u32` prefix length plus network-order address bytes (8/20 bytes total). Values are three native `u32` fields in order: action, diagnostic rule ID, generation. Actions 0/1 retain PUNT/DIRECT, 2 requests IPv4 UDP capture. Cap each family at 16,384 entries by default and 65,536 hard, including exceptions. Reject oversized plans as a unit. Inner tries use `BPF_F_NO_PREALLOC`.
 - Use a single aligned `u32` publication word at `XUDAO_STATE[0]` in ABI 2. Zero disables new decisions. A nonzero generation selects slot `generation & 1`. Verify ABI 2 from the embedded object's version metadata and the changed map layouts at load. Increment generations monotonically per object, never recycle an epoch on wrap (disable and restart). Read the word once, check the entry's generation, and recheck the word before setting either request mark. A slot index alone is ambiguous after two reloads. Map references and kernel RCU protect old readers. Serialize reloads and limit staging to one complete candidate generation.

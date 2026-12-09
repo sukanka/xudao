@@ -111,8 +111,15 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let mut terminate =
         signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
     let mut hangup = signal(SignalKind::hangup()).context("failed to install SIGHUP handler")?;
+    let period = std::time::Duration::from_secs(10);
+    let mut datapath_check = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    datapath_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let cause = tokio::select! {
+            _ = datapath_check.tick(), if server.monitors_fast_path() => {
+                server.check_fast_path().context("lost fast-path delivery prerequisites")?;
+                continue;
+            }
             result = tokio::signal::ctrl_c() => {
                 result.context("failed to wait for shutdown signal")?;
                 break;

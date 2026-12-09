@@ -3,13 +3,10 @@
 //! Attach uses the netlink backend with a fixed clsact ingress parent,
 //! priority, and handle. The loader records whether this attempt created the
 //! clsact qdisc so cleanup only removes qdiscs it owns. Before attaching, a
-//! stale `xudao_classify` filter from a crashed process is removed; a stale
-//! qdisc is deleted only when that stale filter was the last one on the
-//! interface. A pre-existing qdisc that still holds other filters is left
-//! untouched.
+//! stale `xudao_classify` filter is reconciled by its reserved priority and
+//! handle. Empty qdiscs from previous processes lack proven ownership.
 
 use std::ffi::CString;
-use std::io;
 use std::process::Command;
 
 use aya::Ebpf;
@@ -137,7 +134,7 @@ pub(crate) fn detach_all(
                 }
             }
         }
-        if attachment.created_qdisc {
+        if attachment.created_qdisc && no_filters_left(&attachment.interface) {
             if let Err(error) = delete_clsact(&attachment.interface) {
                 if first_error.is_none() {
                     first_error = Some(error);
@@ -152,45 +149,72 @@ pub(crate) fn detach_all(
     }
 }
 
-/// Remove a stale classifier left by a previous xudao process.
-///
-/// The xudao filter is always removed when present. The clsact qdisc is
-/// deleted only if the removed filter was the only remaining filter on both
-/// ingress and egress; otherwise a pre-existing qdisc and its filters stay.
-/// The exact original owner of an empty qdisc cannot be recovered after a
-/// crash, so an empty qdisc is treated as a leftover only when a stale xudao
-/// filter was found on it.
-pub(crate) fn reconcile(interface: &str) -> Result<(), EbpfError> {
-    let name = cstring(interface)?;
-    let removed =
-        match tc::qdisc_detach_program(name.as_c_str(), TcAttachType::Ingress.into(), PROGRAM_NAME)
+/// Reconcile filters from a confirmed stale owner, including interfaces
+/// omitted from the configuration of its replacement.
+pub(crate) fn reconcile_namespace() -> Result<(), EbpfError> {
+    let output = Command::new("ip")
+        .args(["-j", "link", "show"])
+        .output()
+        .map_err(|error| attach_error("namespace", error.to_string()))?;
+    if !output.status.success() {
+        return Err(attach_error(
+            "namespace",
+            "cannot enumerate ingress devices",
+        ));
+    }
+    let links: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+        .map_err(|error| attach_error("namespace", error.to_string()))?;
+    for name in links.iter().filter_map(|link| link["ifname"].as_str()) {
+        if let Some(filters) = tc_stdout(&["filter", "show", "dev", name, "ingress"])
+            && filters
+                .lines()
+                .any(|line| line.split_whitespace().any(|word| word == PROGRAM_NAME))
         {
-            Ok(()) => true,
-            Err(TcError::IoError(error)) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(TcError::NetlinkError(error)) if is_missing_object(error.raw_os_error()) => false,
-            Err(error) => {
-                return Err(attach_error(
-                    interface,
-                    format!("cannot remove a stale xudao classifier: {error}"),
-                ));
-            }
-        };
-
-    if !removed {
-        return Ok(());
+            reconcile(name)?;
+        }
     }
-    if !no_filters_left(interface) || !has_clsact(interface) {
-        return Ok(());
-    }
-    drop(delete_clsact(interface));
     Ok(())
 }
 
-fn is_missing_object(code: Option<i32>) -> bool {
-    matches!(
-        code,
-        Some(libc::ENOENT) | Some(libc::ENODEV) | Some(libc::EINVAL)
-    )
+/// Remove exactly the reserved classifier slot, preserving foreign filters
+/// including a similarly named program at a different priority or handle.
+pub(crate) fn reconcile(interface: &str) -> Result<(), EbpfError> {
+    let json = tc_stdout(&["-j", "filter", "show", "dev", interface, "ingress"])
+        .ok_or_else(|| attach_error(interface, "cannot inspect existing ingress filters"))?;
+    let filters: Vec<serde_json::Value> =
+        serde_json::from_str(&json).map_err(|error| attach_error(interface, error.to_string()))?;
+    let owned = filters.iter().any(|filter| {
+        let options = &filter["options"];
+        let name = options["bpf_name"]
+            .as_str()
+            .or_else(|| options["name"].as_str());
+        filter["kind"] == "bpf"
+            && filter["pref"] == TC_PRIORITY
+            && filter["chain"] == 0
+            && options["handle"] == "0x80000000"
+            && name == Some(PROGRAM_NAME)
+    });
+    if !owned {
+        return Ok(());
+    }
+    let priority = TC_PRIORITY.to_string();
+    match tc_stdout(&[
+        "filter",
+        "del",
+        "dev",
+        interface,
+        "ingress",
+        "protocol",
+        "all",
+        "pref",
+        &priority,
+        "handle",
+        "0x80000000",
+        "bpf",
+    ]) {
+        Some(_) => Ok(()),
+        None => Err(attach_error(interface, "cannot remove stale classifier")),
+    }
 }
 
 fn no_filters_left(interface: &str) -> bool {
@@ -201,11 +225,6 @@ fn no_filters_left(interface: &str) -> bool {
         return false;
     };
     parse_tc_filter_count(&ingress) == 0 && parse_tc_filter_count(&egress) == 0
-}
-
-fn has_clsact(interface: &str) -> bool {
-    tc_stdout(&["qdisc", "show", "dev", interface])
-        .is_some_and(|output| parse_tc_has_clsact(&output))
 }
 
 fn tc_stdout(args: &[&str]) -> Option<String> {
@@ -256,13 +275,6 @@ pub(crate) fn parse_tc_filter_count(output: &str) -> usize {
         .count()
 }
 
-/// Whether `tc qdisc show` lists a clsact qdisc.
-pub(crate) fn parse_tc_has_clsact(output: &str) -> bool {
-    output
-        .lines()
-        .any(|line| line.split_whitespace().any(|token| token == "clsact"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,26 +292,6 @@ xudao_classify direct-action not_in_hw id 1337 tag abc
             parse_tc_filter_count("qdisc clsact ffff: dev eth0 parent ffff:fff1\n"),
             0
         );
-    }
-
-    #[test]
-    fn qdisc_output_detects_clsact() {
-        assert!(parse_tc_has_clsact(
-            "qdisc clsact ffff: dev eth0 parent ffff:fff1\n"
-        ));
-        assert!(!parse_tc_has_clsact(
-            "qdisc noqueue 0: dev lo root refcnt 2\n"
-        ));
-        assert!(!parse_tc_has_clsact(""));
-    }
-
-    #[test]
-    fn missing_netlink_objects_are_ignored() {
-        assert!(is_missing_object(Some(libc::ENOENT)));
-        assert!(is_missing_object(Some(libc::ENODEV)));
-        assert!(is_missing_object(Some(libc::EINVAL)));
-        assert!(!is_missing_object(Some(libc::EPERM)));
-        assert!(!is_missing_object(None));
     }
 
     #[test]

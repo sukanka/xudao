@@ -65,6 +65,8 @@ pub enum FastPathAction {
     Punt,
     /// Apply the DIRECT bypass in the kernel.
     Direct,
+    /// Request guarded capture of forwarded IPv4 UDP for userspace proxying.
+    ProxyUdp4,
 }
 
 impl FastPathAction {
@@ -173,13 +175,10 @@ impl FastPathPrefix {
 fn clear_host_bits(bytes: &mut [u8], prefix_len: u8) {
     let whole = usize::from(prefix_len / 8);
     let remainder = prefix_len % 8;
-    for byte in &mut bytes[whole..] {
-        *byte = 0;
-    }
     if remainder != 0 {
-        // `whole` is in bounds because `remainder` implies a partial byte.
         bytes[whole] &= 0xffu8 << (8 - remainder);
     }
+    bytes[whole + usize::from(remainder != 0)..].fill(0);
 }
 
 /// One compiled fast-path entry.
@@ -255,14 +254,19 @@ impl FastPathPlan {
 
     /// Whether the plan can accelerate any traffic.
     ///
-    /// A plan with no [`FastPathAction::Direct`] entry (including a synthesized
-    /// `/0` default) would only punt; attaching it would add cost without
-    /// benefit. Callers must keep using the userspace datapath in that case.
     pub fn should_attach(&self) -> bool {
         self.v4
             .iter()
-            .chain(self.v6.iter())
+            .chain(&self.v6)
             .any(|rule| rule.action.is_direct())
+            || self.has_proxy_udp4()
+    }
+
+    /// Whether the plan requires the IPv4 UDP request consumer.
+    pub fn has_proxy_udp4(&self) -> bool {
+        self.v4
+            .iter()
+            .any(|rule| rule.action == FastPathAction::ProxyUdp4)
     }
 }
 
@@ -312,6 +316,16 @@ mod tests {
         let default = v6([0; 16], 0);
         assert!(default.is_default());
         assert_eq!(default.bytes(), &[0u8; 16]);
+    }
+
+    #[test]
+    fn canonicalization_preserves_significant_bits_in_partial_bytes() {
+        assert_eq!(v4([192, 0, 2, 255], 25).bytes(), &[192, 0, 2, 128]);
+        let mut address = [0xff; 16];
+        let prefix = v6(address, 9);
+        address[1] = 0x80;
+        address[2..].fill(0);
+        assert_eq!(prefix.bytes(), &address);
     }
 
     #[test]

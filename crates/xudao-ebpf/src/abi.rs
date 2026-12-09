@@ -9,15 +9,21 @@ use core::mem::{offset_of, size_of};
 ///
 /// The loader and classifier must agree on this value and on every layout,
 /// map name, and counter index in this module.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// Mark bit set on packets that the fast path forwards directly.
 pub const DIRECT_MARK: u32 = 0x8;
+/// Temporary skb request for guarded delivery to the IPv4 TUN relay.
+pub const PROXY_UDP4_MARK: u32 = 0x10;
+/// ELF section carrying the native object build’s ABI version.
+pub const ABI_SECTION: &str = "xudao_abi";
 
 /// Rule action: punt the packet to the userspace datapath.
 pub const ACTION_PUNT: u32 = 0;
 /// Rule action: forward the packet without userspace involvement.
 pub const ACTION_DIRECT: u32 = 1;
+/// Rule action: request guarded capture of ordinary forwarded IPv4 UDP.
+pub const ACTION_PROXY_UDP4: u32 = 2;
 
 /// Default maximum number of rules per address family.
 pub const MAX_RULES_DEFAULT: u32 = 16_384;
@@ -44,35 +50,26 @@ pub const MAP_RULES_V6: &str = "XUDAO_RULES_V6";
 /// Number of entries in the state array.
 pub const STATE_MAX_ENTRIES: u32 = 1;
 /// Number of per-CPU stats counters.
-pub const STATS_MAX_ENTRIES: u32 = 16;
+pub const STATS_MAX_ENTRIES: u32 = 19;
 
 /// Size of an IPv4 LPM trie key: `u32` prefix length plus the address.
 pub const LPM_KEY_V4_SIZE: usize = 8;
 /// Size of an IPv6 LPM trie key: `u32` prefix length plus the address.
 pub const LPM_KEY_V6_SIZE: usize = 20;
 
-/// State value stored at `XUDAO_STATE[0]`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FastPathState {
-    /// Must equal [`ABI_VERSION`].
-    pub abi_version: u32,
-    /// `1` while the fast path may mark packets, `0` otherwise.
-    pub enabled: u32,
-    /// Active generation slot: `0` or `1`.
-    pub active_gen: u32,
-    /// Reserved flags; zero in v1.
-    pub flags: u32,
-}
+/// Single publication word at `XUDAO_STATE[0]`. Zero suspends decisions.
+pub type FastPathState = u32;
 
 /// Value stored in the inner LPM tries.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleValue {
-    /// [`ACTION_PUNT`] or [`ACTION_DIRECT`].
+    /// The ABI action code.
     pub action: u32,
     /// Index in the validated userspace rule list; diagnostics only.
     pub rule_id: u32,
+    /// Publication generation that owns this entry.
+    pub generation: u32,
 }
 
 /// DIRECT IPv4 packets.
@@ -105,13 +102,69 @@ pub const STAT_PUNT_MAPPED_V6: u32 = 12;
 pub const STAT_PUNT_VLAN: u32 = 13;
 /// Punt: unsupported L3 or L4 protocol.
 pub const STAT_PUNT_OTHER_PROTO: u32 = 14;
-/// Reserved for future use; always zero in v1.
+/// Reserved for future use; always zero.
 pub const STAT_RESERVED: u32 = 15;
+/// TC requests for guarded IPv4 UDP TUN delivery.
+pub const STAT_PROXY_UDP4_REQUEST: u32 = 16;
+/// A PROXY_UDP4 prefix matched an ineligible packet.
+pub const STAT_PUNT_PROXY_INELIGIBLE: u32 = 17;
+/// The entry or the final publication word differed from the sampled generation.
+pub const STAT_PUNT_GENERATION_MISMATCH: u32 = 18;
+
+/// Outer-map slot for a published generation.
+#[inline(always)]
+pub const fn generation_slot(generation: u32) -> u32 {
+    generation & 1
+}
+
+/// Select the rule action, keeping both family and packet eligibility explicit.
+#[cfg(any(target_arch = "bpf", test))]
+#[inline(always)]
+pub(crate) fn rule_decision(
+    rule: &RuleValue,
+    generation: u32,
+    direct_stat: u32,
+    proxy_udp4_eligible: bool,
+) -> (u32, u32) {
+    if rule.generation != generation {
+        return (0, STAT_PUNT_GENERATION_MISMATCH);
+    }
+    match rule.action {
+        ACTION_DIRECT => (DIRECT_MARK, direct_stat),
+        ACTION_PROXY_UDP4 if proxy_udp4_eligible => (PROXY_UDP4_MARK, STAT_PROXY_UDP4_REQUEST),
+        ACTION_PROXY_UDP4 => (0, STAT_PUNT_PROXY_INELIGIBLE),
+        _ => (0, STAT_PUNT_RULE),
+    }
+}
+
+/// Reject uncertain IPv4 UDP shapes before asking nftables to commit delivery.
+#[cfg(any(target_arch = "bpf", test))]
+#[inline(always)]
+pub(crate) fn ordinary_ipv4_udp(
+    ihl: usize,
+    fragment: u16,
+    payload_len: usize,
+    udp_len: usize,
+    ports: [u16; 2],
+    first_destination_octet: u8,
+) -> bool {
+    ihl == 5
+        && fragment & 0xbfff == 0
+        && udp_len >= 8
+        && payload_len == udp_len
+        && ports[0] != 0
+        && ports[0] != 53
+        && ports[1] != 0
+        && ports[1] != 53
+        && ports[1] != 443
+        && first_destination_octet > 0
+        && first_destination_octet < 224
+}
 
 // The map ABI is a wire format shared with the kernel and userspace; keep the
 // layout and constants pinned at compile time.
 const _: () = {
-    assert!(ABI_VERSION == 1);
+    assert!(ABI_VERSION == 2);
     assert!(DIRECT_MARK == 0x8);
     assert!(ACTION_PUNT == 0);
     assert!(ACTION_DIRECT == 1);
@@ -119,15 +172,13 @@ const _: () = {
     assert!(MAX_RULES_HARD == 65_536);
     assert!(RULE_SLOTS == 2);
 
-    assert!(size_of::<FastPathState>() == 16);
-    assert!(offset_of!(FastPathState, abi_version) == 0);
-    assert!(offset_of!(FastPathState, enabled) == 4);
-    assert!(offset_of!(FastPathState, active_gen) == 8);
-    assert!(offset_of!(FastPathState, flags) == 12);
+    assert!(size_of::<FastPathState>() == 4);
+    assert!(core::mem::align_of::<FastPathState>() == 4);
 
-    assert!(size_of::<RuleValue>() == 8);
+    assert!(size_of::<RuleValue>() == 12);
     assert!(offset_of!(RuleValue, action) == 0);
     assert!(offset_of!(RuleValue, rule_id) == 4);
+    assert!(offset_of!(RuleValue, generation) == 8);
 
     assert!(size_of::<AddrV4>() == 4);
     assert!(size_of::<AddrV6>() == 16);
@@ -135,8 +186,8 @@ const _: () = {
     assert!(LPM_KEY_V6_SIZE == size_of::<u32>() + size_of::<AddrV6>());
 
     assert!(STATE_MAX_ENTRIES == 1);
-    assert!(STATS_MAX_ENTRIES == 16);
-    assert!(STAT_RESERVED + 1 == STATS_MAX_ENTRIES);
+    assert!(STATS_MAX_ENTRIES == 19);
+    assert!(STAT_PUNT_GENERATION_MISMATCH + 1 == STATS_MAX_ENTRIES);
 
     assert!(MAP_STATE.len() <= 15);
     assert!(MAP_STATS.len() <= 15);
@@ -155,13 +206,8 @@ const _: () = {
 };
 
 #[cfg(feature = "userspace")]
-// SAFETY: `FastPathState` is `#[repr(C)]`, contains only `u32` fields, has no
-// padding, and every bit pattern of its 16 bytes is a valid value.
-unsafe impl aya::Pod for FastPathState {}
-
-#[cfg(feature = "userspace")]
 // SAFETY: `RuleValue` is `#[repr(C)]`, contains only `u32` fields, has no
-// padding, and every bit pattern of its 8 bytes is a valid value.
+// padding, and every bit pattern of its 12 bytes is a valid value.
 unsafe impl aya::Pod for RuleValue {}
 
 #[cfg(test)]
@@ -170,18 +216,15 @@ mod tests {
 
     #[test]
     fn state_layout_is_stable() {
-        assert_eq!(size_of::<FastPathState>(), 16);
-        assert_eq!(offset_of!(FastPathState, abi_version), 0);
-        assert_eq!(offset_of!(FastPathState, enabled), 4);
-        assert_eq!(offset_of!(FastPathState, active_gen), 8);
-        assert_eq!(offset_of!(FastPathState, flags), 12);
+        assert_eq!(size_of::<FastPathState>(), 4);
     }
 
     #[test]
     fn rule_value_layout_is_stable() {
-        assert_eq!(size_of::<RuleValue>(), 8);
+        assert_eq!(size_of::<RuleValue>(), 12);
         assert_eq!(offset_of!(RuleValue, action), 0);
         assert_eq!(offset_of!(RuleValue, rule_id), 4);
+        assert_eq!(offset_of!(RuleValue, generation), 8);
     }
 
     #[test]
@@ -192,14 +235,16 @@ mod tests {
 
     #[test]
     fn constants_match_the_adr() {
-        assert_eq!(ABI_VERSION, 1);
+        assert_eq!(ABI_VERSION, 2);
         assert_eq!(DIRECT_MARK, 0x8);
         assert_eq!(ACTION_PUNT, 0);
         assert_eq!(ACTION_DIRECT, 1);
+        assert_eq!(ACTION_PROXY_UDP4, 2);
+        assert_eq!(PROXY_UDP4_MARK, 0x10);
         assert_eq!(MAX_RULES_DEFAULT, 16_384);
         assert_eq!(MAX_RULES_HARD, 65_536);
         assert_eq!(STATE_MAX_ENTRIES, 1);
-        assert_eq!(STATS_MAX_ENTRIES, 16);
+        assert_eq!(STATS_MAX_ENTRIES, 19);
         assert_eq!(RULE_SLOTS, 2);
     }
 
@@ -221,7 +266,53 @@ mod tests {
         assert_eq!(STAT_PUNT_VLAN, 13);
         assert_eq!(STAT_PUNT_OTHER_PROTO, 14);
         assert_eq!(STAT_RESERVED, 15);
-        assert_eq!(STAT_RESERVED + 1, STATS_MAX_ENTRIES);
+        assert_eq!(STAT_PROXY_UDP4_REQUEST, 16);
+        assert_eq!(STAT_PUNT_PROXY_INELIGIBLE, 17);
+        assert_eq!(STAT_PUNT_GENERATION_MISMATCH, 18);
+        assert_eq!(STAT_PUNT_GENERATION_MISMATCH + 1, STATS_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn classifier_rejects_unknown_actions_and_stale_generations() {
+        let mut rule = RuleValue {
+            action: ACTION_PROXY_UDP4,
+            rule_id: 0,
+            generation: 7,
+        };
+        assert_eq!(generation_slot(7), generation_slot(5));
+        assert_eq!(rule_decision(&rule, 5, STAT_DIRECT_V4, true), (0, 18));
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, true), (0x10, 16));
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, false), (0, 17));
+        rule.action = ACTION_DIRECT;
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, false), (0x8, 0));
+        rule.action = 99;
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, true), (0, 11));
+    }
+
+    #[test]
+    fn ordinary_udp_shape_is_deliberately_narrow() {
+        assert!(ordinary_ipv4_udp(5, 0x4000, 9, 9, [1024, 5000], 198));
+        for (ihl, fragment, payload_len, udp_len, ports, dst) in [
+            (6, 0, 9, 9, [1024, 5000], 198),
+            (5, 0x2000, 9, 9, [1024, 5000], 198),
+            (5, 1, 9, 9, [1024, 5000], 198),
+            (5, 0x8000, 9, 9, [1024, 5000], 198),
+            (5, 0, 9, 8, [1024, 5000], 198),
+            (5, 0, 7, 7, [1024, 5000], 198),
+            (5, 0, 9, 9, [53, 5000], 198),
+            (5, 0, 9, 9, [1024, 53], 198),
+            (5, 0, 9, 9, [1024, 443], 198),
+            (5, 0, 9, 9, [1024, 5000], 224),
+        ] {
+            assert!(!ordinary_ipv4_udp(
+                ihl,
+                fragment,
+                payload_len,
+                udp_len,
+                ports,
+                dst
+            ));
+        }
     }
 
     #[test]

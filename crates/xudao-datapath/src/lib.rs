@@ -38,6 +38,8 @@ pub const DIRECT_MARK: u32 = 0x8;
 
 #[derive(Debug, Error)]
 pub enum DataPathError {
+    #[error("nftables ownership conflict: {0}")]
+    NftOwnership(String),
     #[error("failed to run {program} {args}: {source}")]
     Command {
         program: &'static str,

@@ -6,8 +6,7 @@ xudao is a high-performance transparent proxy for Linux and Android, written in
 Rust.
 
 **Status: early development.** The userspace proxy pipeline, the Linux
-hybrid TCP-TPROXY/UDP-TUN datapath, and the first Linux eBPF DIRECT fast-path
-slice work; the Android app, the full eBPF datapath, and protocol breadth are
+hybrid TCP-TPROXY/UDP-TUN datapath, and the Linux eBPF forwarded-ingress fast path work; the Android app, the full eBPF datapath, and protocol breadth are
 still in progress.
 
 ## What works
@@ -21,17 +20,9 @@ still in progress.
   iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
   replies preserve the original destination. See
   [Transparent mode](#transparent-mode-linux).
-- Linux eBPF DIRECT fast path for forwarded traffic (opt-in, non-default
-  `ebpf` build feature): a TC `cls_bpf` ingress classifier on explicitly
-  configured LAN interfaces marks forwarded IPv4/IPv6 TCP and UDP destinations
-  covered by a leading non-overlapping `IP-CIDR`/`IP-CIDR6` run (plus an
-  optional terminal `MATCH`) as direct, so the kernel forwards them without
-  TPROXY/TUN or a userspace relay. DNS (port 53), QUIC (UDP 443), malformed
-  packets, and every unsupported rule shape punt to the existing datapath;
-  local output and WAN ingress are not attached. The nftables `direct` chain
-  uses `accept`,
-  and its jump is added only after a successful attach. See
-  [eBPF fast path](#ebpf-fast-path-linux).
+- Opt-in Linux eBPF fast path on configured LAN ingress. DIRECT traffic can
+  bypass capture. Eligible forwarded IPv4 UDP for a fixed proxy uses a guarded
+  shortcut to the existing TUN relay. See [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
   and direct DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
   real-IP-to-domain association for rules. UDP, TCP, DoT, and DoH nameservers
@@ -217,8 +208,7 @@ link-local/unique-local/multicast, and `tun.route-exclude-address` destinations
 bypass capture; the daemon's own outbound sockets are marked `0x4` so they skip
 capture without being policy-routed to loopback.
 
-An optional eBPF fast path can bypass capture for forwarded traffic that
-matches a small DIRECT rule subset; see [eBPF fast path](#ebpf-fast-path-linux).
+The optional eBPF fast path accelerates eligible forwarded traffic; see [eBPF fast path](#ebpf-fast-path-linux).
 
 When an IPv6 listener is present, the IPv6 `fwmark 0x1/0x1` policy rule and
 `local ::/0` route are required and verified during startup; if they cannot be
@@ -261,11 +251,9 @@ never enabled implicitly.
 
 ## eBPF fast path (Linux)
 
-The first eBPF slice is an opt-in DIRECT accelerator for forwarded ingress; it
-is not a replacement datapath. It needs Linux 6.18+ with BTF, root or
-`CAP_BPF` + `CAP_NET_ADMIN`, and an existing capture path (`tun.enable` or a
-transparent inbound). Build the binary with the non-default `ebpf` feature
-(see [Build](#build)); the default build has no `aya` dependency.
+The opt-in fast path requires Linux 6.18+ with BTF, root or `CAP_BPF` +
+`CAP_NET_ADMIN`, an existing capture path, and a binary built with the
+non-default `ebpf` feature. See [Build](#build).
 
 ```toml
 [ebpf]
@@ -292,35 +280,33 @@ The list must name the LAN-side ingress interfaces. WAN ingress, local output,
 and the TUN device are never attached. `max_rules` bounds each address
 family's compiled plan; 65,536 is the hard cap.
 
-The kernel plan is limited to a leading non-overlapping run of `IP-CIDR` or
-`IP-CIDR6` rules, optionally followed by a terminal `MATCH`. The first
-unsupported or overlapping rule ends the plan. A rule whose target is not the
-built-in `DIRECT` becomes an explicit punt for that prefix, so a terminal
-`MATCH,DIRECT` cannot bypass it. A matching `DIRECT` prefix sets mark `0x8`;
-the nftables `direct` chain consumes it with `accept` before the TPROXY and
-UDP/TUN capture rules. DNS (TCP/UDP 53) and QUIC (UDP 443) always punt, as do
-IPv4 fragments, IPv6 extension headers, VLAN/QinQ/MPLS/PPPoE, non-TCP/UDP
-traffic, malformed packets, and IPv4-mapped IPv6 destinations. Packets that do
-not match a compiled rule punt. A plan with no DIRECT entry is not attached at
-startup and stays disabled on reload.
+The kernel plan covers a leading non-overlapping run of `IP-CIDR` or `IP-CIDR6`
+rules in rule mode. A terminal `MATCH,DIRECT` adds a default while preserving
+explicit exceptions. Fixed UDP-capable outbounds with known IPv4 endpoint
+exclusions may qualify for `PROXY_UDP4` on an explicit IPv4 prefix. A group,
+REJECT, proxy default, IPv6 proxy prefix, or unsupported target punts. Sniffing
+and fake-IP DNS disable compilation.
 
-`enable`, `interfaces`, `require`, and `max_rules` are restart-only topology.
-The compiled rule maps reload in process: SIGHUP installs a complete new
-generation before the userspace snapshot swap and resumes it afterwards. If
-the new rules have no attachable plan, new kernel decisions stop while the
-userspace configuration is applied, unless `require = true` rejects the
-reload and keeps the old configuration. A map or install failure before the
-swap keeps the old configuration; a resume failure after the swap leaves the
-fast path disabled and keeps the new configuration. Existing direct conntrack
-marks keep their flow decision.
+DIRECT uses `0x8`. Eligible forwarded IPv4 UDP can request TUN delivery with
+`0x10`. nftables clears the request, preserves existing DIRECT conntrack
+entries, and checks ingress, conntrack, destination exclusions and ports before
+setting the existing TUN mark `0x2`. TCP on a proxy prefix, DNS, QUIC, VLAN,
+fragments and unsupported packet shapes follow normal capture rules. The proxy
+shortcut requires IPv4 forwarding, a live TUN relay and policy route, and
+exclusive use of the request bit in the network namespace.
 
-With `require = false` (the default), an unavailable kernel, BTF,
-capabilities, embedded object, interface, or capture path falls back to
-TPROXY/TUN and logs a stable `ebpf.*` code. With `require = true`, startup and
-reload fail instead. There is no redirect, address rewriting, or per-flow NAT
-state in this slice, and no performance benchmark has been published yet. The
-GKI object builds, but it has not been tested on a GKI 6.1 device; the Android
-root helper is not implemented.
+SIGHUP stages both address families, suspends new decisions, and publishes a
+single generation after installing the new userspace snapshot. Existing DIRECT
+conntrack entries and relayed sessions keep their decisions. New UDP DIRECT
+admissions use the hybrid relay after a reload until restart. Late capture
+requests use the live userspace policy for new sessions.
+
+Changes to `[ebpf]` require restart. With `require = false`, unsupported plans
+or unavailable prerequisites use the hybrid path and log a stable `ebpf.*`
+code. `require = true` rejects startup or reload when the candidate cannot be
+activated. A failure during final publication leaves the new userspace
+snapshot live and logs `ebpf.reload.degraded`. See [configuration](docs/config.md#41-ebpf-fast-path-opt-in)
+and [ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md).
 
 ## UDP support
 
@@ -553,14 +539,9 @@ real-IP-to-domain map, and selector choices. Fake-IP allocations are
 resolver-local, so clients that still use a pre-reload fake IP may need to
 re-resolve after a DNS-affecting reload.
 
-With the `ebpf` feature, the new rule-map generation is installed before the
-userspace snapshot swap and resumed after it. If the new rules have no
-attachable DIRECT plan, the kernel fast path is disabled while the new
-userspace configuration is applied, unless `ebpf.require = true` rejects the
-reload and keeps the old configuration. A map or install failure before the
-swap keeps the old configuration; a resume failure after the swap leaves the
-fast path disabled and keeps the new configuration. Existing direct conntrack
-marks keep their flow decision.
+With the `ebpf` feature, the reload stages a complete kernel generation and
+closes new admissions before publishing the userspace snapshot. The fast path
+section describes eligibility, degraded publication and flow retention.
 
 Invalid reloads keep the previous snapshot and log the error. Changes that need
 new kernel state are rejected with a restart-required error while the old

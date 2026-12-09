@@ -59,6 +59,15 @@ pub enum EbpfError {
         /// Details without packet data or secrets.
         message: String,
     },
+    /// The kernel could not synchronize in-flight admissions.
+    #[error("eBPF admission barrier failed: {message}")]
+    AdmissionBarrier { message: String },
+    /// IPv4 forwarding or the live TUN delivery path is unavailable.
+    #[error("eBPF IPv4 UDP delivery unavailable: {message}")]
+    RedirectRoute { message: String },
+    /// The namespace cannot reserve the request mark safely.
+    #[error("eBPF request mark reservation failed: {message}")]
+    MarkConflict { message: String },
     /// The plan cannot be represented by this fast-path slice.
     #[error("eBPF plan unsupported: {message}")]
     PlanUnsupported {
@@ -84,6 +93,9 @@ impl EbpfError {
             Self::MapUpdate { .. } => "ebpf.map.update",
             Self::AttachInterface { .. } => "ebpf.attach.interface",
             Self::NftHook { .. } => "ebpf.nft.hook",
+            Self::AdmissionBarrier { .. } => "ebpf.reload.barrier",
+            Self::RedirectRoute { .. } => "ebpf.redirect.route",
+            Self::MarkConflict { .. } => "ebpf.redirect.mark_conflict",
             Self::PlanUnsupported { .. } => "ebpf.plan.unsupported",
             Self::Shutdown => "ebpf.server.shutdown",
         }

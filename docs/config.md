@@ -183,14 +183,12 @@ browsers fall back to TCP instead of bypassing the proxy. Set it to false if
 QUIC should go direct. Hysteria2 uses UDP; when its server port is 443,
 `block_quic` must be false or config validation fails.
 
-### 4.1 eBPF DIRECT fast path (opt-in)
+### 4.1 eBPF fast path (opt-in)
 
-The eBPF fast path is opt-in and off by default, so existing configurations are
-unchanged. The first slice accelerates forwarded ingress on the listed
-interfaces with a TC `cls_bpf` classifier that can only set a mark for direct
-delivery; it does not redirect, rewrite addresses or ports, or maintain flow or
-NAT state. Everything else punts to the existing nftables/TUN path
-([ADR 0010](adr/0010-ebpf-fast-path.md)).
+The opt-in TC `cls_bpf` classifier accelerates forwarded ingress on explicit
+LAN interfaces. DIRECT uses mark `0x8`. The `PROXY_UDP4` action requests
+capture through the hybrid IPv4 TUN relay using temporary mark `0x10`.
+[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md)
 
 The `ebpf` cargo feature is non-default and only available in Linux builds; the
 default workspace build does not include `aya` or the loader. Build the object
@@ -228,54 +226,43 @@ ebpf:
   max_rules: 16384
 ```
 
-The first slice only compiles a leading, non-overlapping run of `IP-CIDR` and
-`IP-CIDR6` rules, optionally followed by a terminal `MATCH`. The first
-unsupported or overlapping rule, or the first non-IP-CIDR rule other than a
-terminal `MATCH`, ends the compiled plan; later rules are not trusted. An
-`IP-CIDR` rule whose target is not the built-in `DIRECT` becomes an explicit
-punt for that prefix, so a terminal `MATCH,DIRECT` cannot bypass it. A plan
-with no `DIRECT` entry is not attached at startup and stays disabled on reload.
+In rule mode, the plan compiles the leading non-overlapping CIDR rules. A
+terminal `MATCH,DIRECT` preserves the earlier exceptions. An unsupported or
+overlapping predicate ends compilation. Sniffing and fake-IP DNS suspend this
+subset. To change modes with a compiled plan, reload the configuration.
 
-On a match, the classifier sets `DIRECT_MARK` (`0x8`) and returns
-`TC_ACT_OK`. The nftables `direct` chain consumes the mark with `accept` before
-the TPROXY and UDP/TUN capture rules; the `jump direct` is inserted only after
-the classifier attaches successfully. DNS (TCP/UDP 53) and QUIC (UDP 443)
-always punt, as do IPv4 fragments, IPv6 extension headers, VLAN/QinQ/MPLS/PPPoE
-frames, non-TCP/UDP traffic, malformed packets, and IPv4-mapped IPv6
-destinations. Local output and WAN ingress are not attached; packets that do
-not match a compiled rule punt.
+A non-default IPv4 CIDR can use `PROXY_UDP4` when its target is a fixed
+UDP-capable outbound and the prefix excludes all configured proxy endpoints.
+A hostname endpoint prevents verification of this exclusion. Groups, REJECT,
+HTTP outbounds, IPv6 proxy prefixes and proxy defaults punt. The IPv4 UDP
+shortcut accepts ordinary unicast packets without IP options, fragments,
+VLAN tags or segmentation metadata. TCP on a proxy prefix, DNS (either UDP
+port 53) and destination UDP port 443 follow normal capture.
 
-- `interfaces` must be non-empty when `enable` is true. Entries must be valid
-  Linux interface names (1-15 characters: letters, digits, `_`, `-`, `.`);
-  duplicates and `lo` are rejected, as is the configured `tun.device`.
-- `require = false` (default) keeps the TPROXY/TUN fallback when the kernel,
-  BTF, capabilities, the embedded object, an interface, or the capture path is
-  unavailable. `require = true` makes startup fail instead.
-- `max_rules` bounds each address family's compiled fast-path plan (default
-  16384, hard cap 65536). The kernel map is sized for the hard cap, so raising
-  the plan limit does not require reloading the eBPF object.
-- `enable`, `interfaces`, `require`, and `max_rules` are topology: changing them
-  requires a process restart. The compiled rule maps reload in process.
-- On SIGHUP, a completed new generation is installed before the userspace
-  snapshot swap and resumed after it. If the new rules have no attachable plan,
-  the kernel fast path is disabled while the userspace configuration is
-  applied, unless `require = true` rejects the reload and keeps the old
-  configuration. A map or install failure before the swap keeps the old
-  configuration; a resume failure after the swap leaves eBPF disabled and keeps
-  the new configuration. Existing direct conntrack marks retain their flow
-  decision.
-- Config validation checks shape and conflicts only. Interface existence and
-  link state, kernel version, BTF, capabilities, object loading, and attach are
-  runtime loader concerns; with `require = false` they fall back instead of
-  failing the configuration. At runtime the host must provide Linux 6.18+,
-  BTF, a capture path (`tun.enable` or a transparent inbound), and root or
-  `CAP_BPF` + `CAP_NET_ADMIN`.
-- `enable = false` with a non-empty `interfaces` list is accepted with a warning
-  that the list is inert; `require = true` without `enable` also warns. Invalid
-  values (including `max_rules = 0` or above the hard cap) fail closed even
-  while disabled.
-- Unknown keys in `[ebpf]` warn; the mihomo frontend never enables eBPF
-  implicitly.
+- `interfaces` lists the LAN ingress devices. Names use 1–15 ASCII letters,
+  digits, `_`, `-`, or `.`. `lo`, `.`, `..`, the configured TUN device and
+  duplicate entries are rejected.
+- `max_rules` bounds entries per address family, including exceptions. The
+  default is 16,384 and the hard cap is 65,536.
+- DIRECT uses the existing TUN or transparent inbound. `PROXY_UDP4` needs a
+  live IPv4 TUN relay, IPv4 forwarding and policy rule 110 with table 2024.
+  The temporary request bit `0x10` must be reserved exclusively. Foreign
+  mark expressions, ingress programs, legacy xtables tables, and netfilter
+  ingress or concurrent/earlier prerouting hooks can prevent activation.
+  The nft guard uses original conntrack direction, rejects NAT and respects
+  the same IPv4 bypass set as ordinary capture. The kernel must support the
+  global `membarrier` command for admission and teardown synchronization.
+- `require = false` uses the hybrid path when acceleration is unavailable.
+  `require = true` rejects startup or a new reload candidate. Stable codes
+  include `ebpf.redirect.route` and `ebpf.redirect.mark_conflict`.
+- The `[ebpf]` settings require restart. SIGHUP stages complete maps and
+  suspends new admissions around publication. Existing DIRECT conntrack
+  decisions and relay sessions survive. New UDP DIRECT admissions stay in
+  the hybrid relay after the first barrier until restart. Failure during
+  final publication leaves the new userspace snapshot live and reports
+  `ebpf.reload.degraded`.
+- Disabled interface or requirement settings are inert and generate a
+  warning. Unknown keys warn, and invalid values fail validation.
 
 The GKI object builds with the `gki` feature but has not been tested on a GKI
 6.1 device; the rooted Android root helper is not implemented, and no eBPF
@@ -886,8 +873,8 @@ Limitations:
 
 - Transparent UDP capture is implemented on Linux through the hybrid TUN
   datapath (5.5). TPROXY-only UDP capture is not used because the output hook
-  cannot TPROXY local traffic. The eBPF DIRECT slice can bypass capture for
-  forwarded UDP that matches its narrow rule subset, but eBPF UDP redirect/NAT
+  cannot TPROXY local traffic. The eBPF fast path can bypass capture for
+  DIRECT or request guarded IPv4 TUN delivery for PROXY. Kernel UDP NAT
   is pending.
 - Transparent UDP fragments and IPv6 extension headers are dropped; oversized
   replies rely on kernel fragmentation. Strict rp_filter can drop forwarded
@@ -1054,14 +1041,9 @@ settings, mode, geo data, provider definitions, and the eBPF rule-map plan
 apply in process. Connection tracking, health history, the real-IP-to-domain
 map, and selector choices survive a reload.
 
-With the `ebpf` feature, a new rule-map generation is installed before the
-userspace snapshot swap and resumed after it. If the new rules have no
-attachable DIRECT plan, the kernel fast path is disabled while the new
-userspace configuration is applied, unless `ebpf.require = true` rejects the
-reload and keeps the old configuration. A map or install failure before the
-swap keeps the old configuration; a resume failure after the swap leaves eBPF
-disabled and keeps the new configuration. Existing direct conntrack marks keep
-their flow decision.
+With the `ebpf` feature, a new kernel generation is staged before the
+userspace snapshot swap and activated afterwards. See [section 4.1](#41-ebpf-fast-path-opt-in)
+for prerequisites, failure behavior and flow retention.
 
 An invalid reload keeps the previous snapshot and logs the error. The following
 changes need new kernel state and are rejected with a restart-required error

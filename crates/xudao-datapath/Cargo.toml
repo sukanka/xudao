@@ -9,6 +9,9 @@ rust-version.workspace = true
 default = []
 ebpf = [
     "dep:aya",
+    "dep:aya-obj",
+    "dep:object",
+    "dep:serde_json",
     "dep:xudao-common",
     "dep:xudao-ebpf",
     "xudao-ebpf/userspace",
@@ -17,6 +20,9 @@ ebpf = [
 [dependencies]
 async-trait.workspace = true
 aya = { workspace = true, optional = true }
+aya-obj = { version = "0.6", optional = true }
+object = { version = "0.40", default-features = false, features = ["read_core", "elf"], optional = true }
+serde_json = { workspace = true, optional = true }
 ipnet.workspace = true
 libc.workspace = true
 socket2.workspace = true

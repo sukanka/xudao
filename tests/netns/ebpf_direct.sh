@@ -1,20 +1,7 @@
 #!/bin/sh
-# Network-namespace end-to-end test for the eBPF DIRECT fast path.
-#
-# Proves, with real forwarded traffic, that:
-#
-# - the TC classifier attached to the forwarding ingress marks IPv4 and IPv6
-#   DIRECT prefixes in the kernel, so neither TPROXY nor the UDP/TUN capture
-#   handles them;
-# - a proxied prefix is punted to the existing TPROXY/TUN/userspace datapath
-#   even though the plan also carries a terminal MATCH,DIRECT default;
-# - XUDAO_STATE and XUDAO_STATS publish the expected ABI, generation, and
-#   per-packet counters;
-# - a rule-map reload swaps DIRECT to PROXY in process, and an established
-#   direct TCP flow keeps working through its conntrack mark;
-# - SIGTERM removes the filter, qdisc, maps, and nft direct jump;
-# - require = true turns a missing eBPF interface into a startup error that
-#   still cleans up the TUN and nftables state.
+# Network-namespace end-to-end test for the ABI 2 eBPF fast path.
+# Exercises IPv4/IPv6 DIRECT, the PROXY_UDP4 consumer, TCP/DNS/QUIC punts,
+# generation reloads with delayed marks, missing TUN fallback, and cleanup.
 #
 # Requires root, Linux 6.18+ with BTF, bpftool, nftables, iproute2 (tc, ss),
 # Python 3, and an eBPF object embedded in the binary. Build the object before
@@ -55,6 +42,7 @@ fail() {
         echo "--- xudao log ---" >&2
         tail -80 "$LOG" >&2 || true
     fi
+    ip netns exec "$NS" tc -j filter show dev veth-s ingress >&2 || true
     for log in "$TMP"/*.log; do
         [ "$log" = "$LOG" ] && continue
         echo "--- $(basename "$log") ---" >&2
@@ -117,8 +105,13 @@ stats_total() {
     map_json XUDAO_STATS | python3 "$ROOT/tests/netns/ebpf_map.py" stats "$1"
 }
 
-state_field() {
-    map_json XUDAO_STATE | python3 "$ROOT/tests/netns/ebpf_map.py" state "$1"
+generation() {
+    map_json XUDAO_STATE | python3 "$ROOT/tests/netns/ebpf_map.py" state
+}
+
+proxy_commits() {
+    ip netns exec "$NS" nft list chain inet xudao ebpf_udp4 |
+        awk '/xudao eBPF commit/ { for (i=1; i<NF; i++) if ($i == "packets") print $(i+1) }'
 }
 
 prerouting_first_rule() {
@@ -151,12 +144,6 @@ assert_flow() {
         fail "$marker for $target did not select outbound $outbound"
 }
 
-fast_path_ready() {
-    [ "$(state_field abi_version 2>/dev/null)" = "1" ] &&
-        [ "$(state_field enabled 2>/dev/null)" = "1" ] &&
-        [ "$(state_field active_gen 2>/dev/null)" = "0" ]
-}
-
 write_config() {
     direct_target=$1
     cat >"$TMP/config.yaml" <<YAML
@@ -183,8 +170,7 @@ dns:
   enable: true
   listen: 127.0.0.1:11053
   ipv6: false
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.0/15
+  enhanced-mode: redir-host
   nameserver:
     - 127.0.0.1:15353
 
@@ -307,6 +293,8 @@ ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_dns.py" >"$TMP/dns.log" 2>&1
 ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_socks5.py" >"$SOCKS_LOG" 2>&1 &
 sleep 1
 
+ip netns exec "$NS" ip -4 route add 198.51.100.250/32 dev veth-o table 2023
+ip netns exec "$NS" nft add table inet foreign_sentinel
 write_config DIRECT
 ip netns exec "$NS" "$BIN" run -f "$TMP/config.yaml" >"$LOG" 2>&1 &
 XUDAO_PID=$!
@@ -317,13 +305,13 @@ while [ "$attempt" -lt 200 ]; do
     if ! kill -0 "$XUDAO_PID" 2>/dev/null; then
         fail "xudao exited during startup"
     fi
-    if grep -q 'eBPF DIRECT fast path started' "$LOG" 2>/dev/null &&
+    if grep -q 'eBPF fast path started' "$LOG" 2>/dev/null &&
         ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1 &&
         ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1 &&
-        [ "$(prerouting_first_rule)" = "jump direct" ] &&
+        [ "$(prerouting_first_rule)" = 'meta mark 0x00000010 jump ebpf_udp4 comment "xudao eBPF request"' ] &&
         ip netns exec "$NS" bpftool -j prog show name xudao_classify 2>/dev/null | grep -q xudao_classify &&
         ip netns exec "$NS" tc filter show dev veth-s ingress 2>/dev/null | grep -q xudao_classify &&
-        fast_path_ready; then
+        [ "$(generation 2>/dev/null)" = "1" ]; then
         ready=1
         break
     fi
@@ -332,13 +320,15 @@ while [ "$attempt" -lt 200 ]; do
 done
 [ "$ready" -eq 1 ] || fail "xudao did not publish a started eBPF DIRECT fast path"
 
-echo "state: abi=1 enabled=1 active_gen=0"
-echo "nft: jump direct is the first prerouting rule"
+echo "state: ABI 2 generation 1"
+echo "nft: the request consumer precedes the normal DIRECT jump"
 echo "tc: xudao_classify attached to veth-s ingress"
 ip netns exec "$NS" bpftool -j prog show name xudao_classify >"$TMP/prog.json"
 
 direct_before=$(stats_total 0) || fail "cannot read XUDAO_STATS index 0"
-punt_before=$(stats_total 11) || fail "cannot read XUDAO_STATS index 11"
+punt_before=$(stats_total 17) || fail "cannot read XUDAO_STATS index 17"
+requests_before=$(stats_total 16)
+commits_before=$(proxy_commits)
 direct6_before=$(stats_total 1) || fail "cannot read XUDAO_STATS index 1"
 
 # 1. Forwarded TCP to the DIRECT prefix. Success alone is not enough: a
@@ -396,9 +386,7 @@ if grep -Fq "$DIRECT6_IP" "$SOCKS_LOG"; then
 fi
 echo "direct6: forwarded TCP/UDP echoed without a userspace flow (DIRECT IPv6 counter $direct6_before -> $direct6_after_udp)"
 
-# 3. Forwarded TCP to the PUNT prefix must take TPROXY into the userspace
-#    engine and the mock SOCKS outbound. The more specific PUNT entry is what
-#    overrides the terminal MATCH,DIRECT default.
+# 3. A PROXY_UDP4 prefix must punt TCP into TPROXY.
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
     tcp "$PROXIED_IP" "$TCP_PORT" proxied-tcp
 sleep 0.2
@@ -408,12 +396,13 @@ assert_flow connecting "$PROXIED_IP:$TCP_PORT" PROXY
 direct_after_proxy_tcp=$(stats_total 0) || fail "cannot read XUDAO_STATS index 0"
 [ "$direct_after_proxy_tcp" -eq "$direct_after_udp" ] ||
     fail "proxied TCP unexpectedly increased the DIRECT counter: $direct_after_udp -> $direct_after_proxy_tcp"
-punt_after_proxy_tcp=$(stats_total 11) || fail "cannot read XUDAO_STATS index 11"
+punt_after_proxy_tcp=$(stats_total 17) || fail "cannot read XUDAO_STATS index 17"
 [ "$punt_after_proxy_tcp" -gt "$punt_before" ] ||
-    fail "rule-punt counter (index 11) did not increase for proxied TCP: $punt_before -> $punt_after_proxy_tcp"
+    fail "ineligible proxy counter (index 17) did not increase for proxied TCP: $punt_before -> $punt_after_proxy_tcp"
 
-# 4. Forwarded UDP to the PUNT prefix must take the TUN capture and the
-#    userspace UDP relay; the mock SOCKS UDP association echoes it back.
+[ "$(stats_total 16)" -eq "$requests_before" ] || fail "TCP emitted a UDP delivery request"
+
+# 4. PROXY_UDP4 must commit the datagram to the existing TUN relay.
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
     udp "$PROXIED_IP" "$UDP_PORT" proxied-udp
 sleep 0.2
@@ -423,10 +412,26 @@ assert_flow "opening UDP flow" "$PROXIED_IP:$UDP_PORT" PROXY
 direct_after_proxy_udp=$(stats_total 0) || fail "cannot read XUDAO_STATS index 0"
 [ "$direct_after_proxy_udp" -eq "$direct_after_proxy_tcp" ] ||
     fail "proxied UDP unexpectedly increased the DIRECT counter: $direct_after_proxy_tcp -> $direct_after_proxy_udp"
-punt_after_proxy_udp=$(stats_total 11) || fail "cannot read XUDAO_STATS index 11"
-[ "$punt_after_proxy_udp" -gt "$punt_after_proxy_tcp" ] ||
-    fail "rule-punt counter (index 11) did not increase for proxied UDP: $punt_after_proxy_tcp -> $punt_after_proxy_udp"
-echo "punt: proxied TCP/UDP used userspace PROXY (rule-punt counter $punt_before -> $punt_after_proxy_udp)"
+[ "$(stats_total 16)" -gt "$requests_before" ] || fail "TC issued no UDP delivery request"
+[ "$(proxy_commits)" -gt "$commits_before" ] || fail "nft did not commit UDP delivery"
+echo "PROXY: forwarded TCP punted and UDP committed to the TUN with the original reply tuple"
+
+requests_before=$(stats_total 16)
+dns_before=$(stats_total 4)
+quic_before=$(stats_total 5)
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" send "$PROXIED_IP" 53
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" send "$PROXIED_IP" 443
+sleep 0.2
+[ "$(stats_total 4)" -gt "$dns_before" ] || fail "DNS did not punt"
+[ "$(stats_total 5)" -gt "$quic_before" ] || fail "QUIC did not punt"
+[ "$(stats_total 16)" -eq "$requests_before" ] || fail "DNS or QUIC emitted a delivery request"
+
+# An explicitly excluded tuple may issue a request but must not commit.
+requests_before=$(stats_total 16)
+commits_before=$(proxy_commits)
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" send 203.0.113.200 "$UDP_PORT"
+[ "$(stats_total 16)" -gt "$requests_before" ] || fail "excluded tuple did not exercise the guard"
+[ "$(proxy_commits)" -eq "$commits_before" ] || fail "guard committed a route-excluded tuple"
 
 # 5. Rule-map reload. An established kernel-direct TCP flow must keep working
 #    through its conntrack direct mark; a new flow to the same prefix must use
@@ -456,16 +461,15 @@ while [ "$attempt" -lt 200 ]; do
         fail "xudao exited during the reload"
     fi
     if grep -q 'configuration reloaded' "$LOG" 2>/dev/null &&
-        [ "$(state_field enabled 2>/dev/null)" = "1" ] &&
-        [ "$(state_field active_gen 2>/dev/null)" = "1" ]; then
+        [ "$(generation 2>/dev/null)" = "2" ]; then
         reloaded=1
         break
     fi
     attempt=$((attempt + 1))
     sleep 0.1
 done
-[ "$reloaded" -eq 1 ] || fail "the reload did not publish fast-path generation 1"
-echo "reload: same pid, new plan generation 1, fast path re-enabled"
+[ "$reloaded" -eq 1 ] || fail "the reload did not publish fast-path generation 2"
+echo "reload: same pid, new plan generation 2, fast path re-enabled"
 
 touch "$TMP/hold-go"
 if ! wait "$HOLD_PID"; then
@@ -475,6 +479,10 @@ HOLD_PID=
 grep -q 'held tcp ok' "$TMP/hold-client.log" ||
     fail "held direct TCP client did not complete after the reload"
 
+# Inject an old DIRECT mark at the consumer boundary to simulate an skb
+# delayed across publication. A fresh flow must still use the new policy.
+ip netns exec "$NS" nft insert rule inet xudao prerouting iifname veth-s \
+    ip daddr "$DIRECT_IP" tcp dport "$TCP_PORT" meta mark set 0x8 comment '"test delayed DIRECT mark"'
 # A new connection to the same prefix must now use the PROXY rule. The held
 # flow must not have produced a second CONNECT, so exactly one is expected.
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
@@ -486,12 +494,45 @@ connect_count=$(grep -c "socks connect $DIRECT_IP $TCP_PORT" "$SOCKS_LOG" || tru
 if ! grep -Eq "configuration reloaded" "$LOG"; then
     fail "reload completion was not logged"
 fi
-punt_after_reload=$(stats_total 11) || fail "cannot read XUDAO_STATS index 11"
-[ "$punt_after_reload" -gt "$punt_after_proxy_udp" ] ||
-    fail "rule-punt counter did not increase for the reloaded PROXY flow: $punt_after_proxy_udp -> $punt_after_reload"
-echo "reload: new flow used PROXY on generation 1 (rule-punt counter $punt_after_proxy_udp -> $punt_after_reload); held direct flow stayed direct"
+late_handle=$(ip netns exec "$NS" nft -a list chain inet xudao prerouting | awk '/test delayed DIRECT mark/ { print $NF }')
+ip netns exec "$NS" nft delete rule inet xudao prerouting handle "$late_handle"
+echo "reload: a late DIRECT mark could not bypass PROXY and the held DIRECT flow survived"
 
-# 6. Graceful shutdown must remove every kernel artifact this process created.
+# Return the first prefix to DIRECT. A new UDP flow still visits userspace
+# after the barrier so it cannot split an unanswered live relay session.
+write_config DIRECT
+kill -HUP "$XUDAO_PID"
+attempt=0
+while [ "$(generation 2>/dev/null)" != "3" ] && [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+[ "$(generation)" = "3" ] || fail "the second reload did not reuse the slot with a fresh generation"
+# Inject a late UDP capture request. The live snapshot chooses DIRECT.
+ip netns exec "$NS" nft insert rule inet xudao prerouting iifname veth-s \
+    ip daddr "$DIRECT_IP" udp dport "$UDP_PORT" meta mark set 0x10 comment '"test delayed UDP request"'
+commits_before=$(proxy_commits)
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" udp "$DIRECT_IP" "$UDP_PORT" reloaded-direct
+assert_flow "opening UDP flow" "$DIRECT_IP:$UDP_PORT" DIRECT
+[ "$(proxy_commits)" -gt "$commits_before" ] || fail "late UDP request missed the live relay"
+late_handle=$(ip netns exec "$NS" nft -a list chain inet xudao prerouting | awk '/test delayed UDP request/ { print $NF }')
+ip netns exec "$NS" nft delete rule inet xudao prerouting handle "$late_handle"
+
+# A reload may not activate a proxy plan without its actual TUN route.
+ip netns exec "$NS" ip -4 route del default dev "$TUN" table 2024 proto 242
+kill -HUP "$XUDAO_PID"
+attempt=0
+while ! grep -q 'ebpf.redirect.route' "$LOG" && [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+grep -q 'ebpf.redirect.route' "$LOG" || fail "missing TUN route was not reported"
+[ "$(generation)" = "3" ] || fail "required reload replaced the old generation despite a missing route"
+ip netns exec "$NS" ip -4 route add default dev "$TUN" table 2024 proto 242
+
+# 6. Graceful shutdown must preserve an administrator's egress filter,
+# even when the daemon created its clsact qdisc.
+ip netns exec "$NS" tc filter add dev veth-s egress pref 123 matchall action pass
 kill -TERM "$XUDAO_PID" 2>/dev/null || true
 attempt=0
 while [ "$attempt" -lt 150 ] && kill -0 "$XUDAO_PID" 2>/dev/null; do
@@ -511,9 +552,9 @@ fi
 if ip netns exec "$NS" tc filter show dev veth-s ingress 2>/dev/null | grep -q xudao_classify; then
     fail "xudao_classify filter still attached after shutdown"
 fi
-if ip netns exec "$NS" tc qdisc show dev veth-s 2>/dev/null | grep -q clsact; then
-    fail "clsact qdisc still present on veth-s after shutdown"
-fi
+ip netns exec "$NS" tc filter show dev veth-s egress | grep -q 'pref 123' ||
+    fail "cleanup removed a foreign egress filter"
+ip netns exec "$NS" tc qdisc del dev veth-s clsact
 if [ -n "$(ip netns exec "$NS" bpftool -j prog show name xudao_classify 2>/dev/null | grep -v '^\[\]$' || true)" ]; then
     fail "xudao_classify program still loaded after shutdown"
 fi
@@ -529,7 +570,9 @@ fi
 if ip netns exec "$NS" ss -H -ltn "sport = :$TRANSPARENT_PORT" | grep -q .; then
     fail "transparent listener on port $TRANSPARENT_PORT still exists after shutdown"
 fi
-echo "shutdown: filter, clsact, maps, nft jump, TUN, policy routes, and listener are gone"
+ip netns exec "$NS" ip -4 route show table 2023 | grep -q 198.51.100.250 || fail "cleanup removed a foreign route"
+ip netns exec "$NS" nft list table inet foreign_sentinel >/dev/null || fail "cleanup removed a foreign table"
+echo "shutdown: owned filters, maps, nft rules, TUN, and routes are gone; foreign state survived"
 
 # 7. require = true must turn a missing interface into a startup failure, and
 #    the already-started TUN/nftables state must still be cleaned up.
@@ -552,4 +595,81 @@ if ip netns exec "$NS" tc qdisc show dev veth-s 2>/dev/null | grep -q clsact; th
 fi
 echo "required: missing eBPF interface failed startup and cleaned up TUN/nftables"
 
-echo "PASS: eBPF DIRECT bypass and punt network-namespace e2e"
+# A TPROXY listener alone is usable fallback for TCP but cannot activate
+# the IPv4 UDP slice. Use a proxy-only plan to exercise this prerequisite.
+cat >"$TMP/no-tun.yaml" <<YAML
+mode: rule
+log-level: debug
+tproxy-port: $TRANSPARENT_PORT
+mixed-port: 17891
+ebpf:
+  enable: true
+  interfaces: [veth-s]
+  require: false
+proxies:
+  - name: PROXY
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+rules:
+  - IP-CIDR,203.0.113.0/24,PROXY
+  - MATCH,PROXY
+YAML
+ip netns exec "$NS" "$BIN" run -f "$TMP/no-tun.yaml" >"$TMP/no-tun.log" 2>&1 &
+XUDAO_PID=$!
+attempt=0
+while ! grep -q 'ebpf.redirect.route' "$TMP/no-tun.log" && [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+grep -q 'ebpf.redirect.route' "$TMP/no-tun.log" || fail "optional startup did not report missing delivery path"
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" tcp "$PROXIED_IP" "$TCP_PORT" missing-tun-fallback
+kill -TERM "$XUDAO_PID"
+wait "$XUDAO_PID"
+XUDAO_PID=
+
+# A foreign policy rule reserves 0x10. Optional activation must leave it
+# present and use ordinary hybrid TUN capture for UDP.
+write_config DIRECT
+sed 's/require: true/require: false/' "$TMP/config.yaml" >"$TMP/conflict.yaml"
+ip netns exec "$NS" ip -4 rule add fwmark 0x10/0x10 table 2023 priority 115
+ip netns exec "$NS" "$BIN" run -f "$TMP/conflict.yaml" >"$TMP/conflict.log" 2>&1 &
+XUDAO_PID=$!
+attempt=0
+while ! grep -q 'ebpf.redirect.mark_conflict' "$TMP/conflict.log" && [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+grep -q 'ebpf.redirect.mark_conflict' "$TMP/conflict.log" || fail "foreign request mark rule was not detected"
+if ip netns exec "$NS" nft list chain inet xudao ebpf_udp4 >/dev/null 2>&1; then
+    fail "mark conflict installed a request consumer"
+fi
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" udp "$PROXIED_IP" "$UDP_PORT" mark-conflict-fallback
+# Recover from the startup conflict via reload, then recreate the conflict
+# while the producer is live. The optional reload must close new decisions
+# and leave the request consumer in clear-only mode.
+ip netns exec "$NS" ip -4 rule del fwmark 0x10/0x10 table 2023 priority 115
+kill -HUP "$XUDAO_PID"
+attempt=0
+while [ "$(generation 2>/dev/null)" != "1" ] && [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+[ "$(generation)" = "1" ] || fail "optional reload did not recover after the reservation cleared"
+ip netns exec "$NS" ip -4 rule add fwmark 0x10/0x10 table 2023 priority 115
+kill -HUP "$XUDAO_PID"
+attempt=0
+while ! grep -q 'ebpf.reload.degraded' "$TMP/conflict.log" && [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+grep -q 'ebpf.reload.degraded' "$TMP/conflict.log" || fail "optional reload did not report degradation"
+[ "$(generation)" = "0" ] || fail "optional reload left its producer active"
+[ "$(proxy_commits)" = "" ] || fail "optional reload left the request delivery rule active"
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" udp "$PROXIED_IP" "$UDP_PORT" degraded-reload-fallback
+kill -TERM "$XUDAO_PID"
+wait "$XUDAO_PID"
+XUDAO_PID=
+ip netns exec "$NS" ip -4 rule show | grep -q 'fwmark 0x10/0x10' || fail "foreign policy rule was removed"
+
+echo "PASS: ABI 2 DIRECT and PROXY_UDP4 network-namespace e2e"

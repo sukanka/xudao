@@ -11,10 +11,11 @@ use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, ArrayOfMaps, Map, MapData, MapType, PerCpuArray};
 use aya::programs::{ProgramError, ProgramType, SchedClassifier};
 use aya::{Ebpf, EbpfError as AyaEbpfError, EbpfLoader};
+use object::{Object as _, ObjectSection as _};
 use xudao_ebpf::abi::{
-    ABI_VERSION, AddrV4, AddrV6, FastPathState, LPM_KEY_V4_SIZE, LPM_KEY_V6_SIZE, MAP_RULES_V4,
-    MAP_RULES_V6, MAP_STATE, MAP_STATS, MAX_RULES_HARD, RULE_SLOTS, RuleValue, STATE_MAX_ENTRIES,
-    STATS_MAX_ENTRIES,
+    ABI_SECTION, ABI_VERSION, AddrV4, AddrV6, FastPathState, LPM_KEY_V4_SIZE, LPM_KEY_V6_SIZE,
+    MAP_RULES_V4, MAP_RULES_V6, MAP_STATE, MAP_STATS, MAX_RULES_HARD, RULE_SLOTS, RuleValue,
+    STATE_MAX_ENTRIES, STATS_MAX_ENTRIES,
 };
 
 use crate::ebpf::error::{EbpfError, abi_mismatch, map_update};
@@ -49,6 +50,7 @@ pub(crate) fn load(object: &[u8]) -> Result<(Ebpf, Maps), EbpfError> {
         return Err(EbpfError::UnavailableObject);
     }
 
+    verify_object(object)?;
     let mut bpf = EbpfLoader::new()
         .load(object)
         .map_err(classify_load_error)?;
@@ -83,6 +85,90 @@ fn verify_program(bpf: &Ebpf) -> Result<(), EbpfError> {
         ))),
         None => Err(abi_mismatch(format!("missing program `{PROGRAM_NAME}`"))),
     }
+}
+
+fn verify_object(bytes: &[u8]) -> Result<(), EbpfError> {
+    let file = object::File::parse(bytes).map_err(|error| abi_mismatch(error.to_string()))?;
+    let version = file
+        .section_by_name(ABI_SECTION)
+        .and_then(|section| section.data().ok());
+    if version != Some(&ABI_VERSION.to_le_bytes()) {
+        return Err(abi_mismatch(format!(
+            "embedded object must declare ABI {ABI_VERSION}"
+        )));
+    }
+    let object = aya_obj::Object::parse(bytes).map_err(|error| abi_mismatch(error.to_string()))?;
+    if object.btf.is_none() || object.maps.len() != 4 {
+        return Err(abi_mismatch("expected BTF and exactly four ABI maps"));
+    }
+    for (name, map_type, value_size, capacity, inner_key_size) in [
+        (MAP_STATE, MapType::Array, 4, STATE_MAX_ENTRIES, None),
+        (MAP_STATS, MapType::PerCpuArray, 8, STATS_MAX_ENTRIES, None),
+        (
+            MAP_RULES_V4,
+            MapType::ArrayOfMaps,
+            4,
+            RULE_SLOTS,
+            Some(LPM_KEY_V4_SIZE),
+        ),
+        (
+            MAP_RULES_V6,
+            MapType::ArrayOfMaps,
+            4,
+            RULE_SLOTS,
+            Some(LPM_KEY_V6_SIZE),
+        ),
+    ] {
+        let map = object
+            .maps
+            .get(name)
+            .ok_or_else(|| abi_mismatch(format!("missing map `{name}`")))?;
+        verify_layout(map, name, (map_type as u32, 4, value_size, capacity, 0))?;
+        match (map.inner(), inner_key_size) {
+            (None, None) => {}
+            (Some(inner), Some(key_size)) => verify_layout(
+                &inner,
+                &format!("{name} inner template"),
+                (
+                    MapType::LpmTrie as u32,
+                    key_size as u32,
+                    size_of::<RuleValue>() as u32,
+                    MAX_RULES_HARD,
+                    BPF_F_NO_PREALLOC,
+                ),
+            )?,
+            _ => {
+                return Err(abi_mismatch(format!(
+                    "unexpected inner template for `{name}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_layout(
+    map: &aya_obj::Map,
+    name: &str,
+    expected: (u32, u32, u32, u32, u32),
+) -> Result<(), EbpfError> {
+    let actual = (
+        map.map_type(),
+        map.key_size(),
+        map.value_size(),
+        map.max_entries(),
+        map.map_flags(),
+    );
+    if !matches!(map, aya_obj::Map::Btf(_))
+        || actual != expected
+        || map.map_extra() != 0
+        || map.pinning() != aya_obj::maps::PinningType::None
+    {
+        return Err(abi_mismatch(format!(
+            "invalid layout for `{name}`: {actual:?}, expected {expected:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,20 +346,10 @@ pub(crate) fn publish(
 }
 
 /// Write the single state value.
-pub(crate) fn write_state(
-    maps: &mut Maps,
-    enabled: bool,
-    active_gen: u32,
-) -> Result<(), EbpfError> {
-    let state = FastPathState {
-        abi_version: ABI_VERSION,
-        enabled: u32::from(enabled),
-        active_gen,
-        flags: 0,
-    };
+pub(crate) fn write_state(maps: &mut Maps, generation: u32) -> Result<(), EbpfError> {
     maps.state
-        .set(0, &state, 0)
-        .map_err(|error| map_update("cannot write the fast-path state", error))
+        .set(0, &generation, 0)
+        .map_err(|error| map_update("cannot write the fast-path publication word", error))
 }
 
 fn classify_load_error(error: AyaEbpfError) -> EbpfError {
@@ -348,8 +424,32 @@ mod tests {
     fn lpm_key_layouts_match_the_abi() {
         assert_eq!(size_of::<Key<AddrV4>>(), LPM_KEY_V4_SIZE);
         assert_eq!(size_of::<Key<AddrV6>>(), LPM_KEY_V6_SIZE);
-        assert_eq!(size_of::<FastPathState>(), 16);
-        assert_eq!(size_of::<RuleValue>(), 8);
+        assert_eq!(size_of::<FastPathState>(), 4);
+        assert_eq!(size_of::<RuleValue>(), 12);
+    }
+
+    #[test]
+    fn embedded_elf_metadata_is_valid_without_kernel_access() {
+        let bytes = crate::ebpf::embed::object();
+        if !bytes.is_empty() {
+            verify_object(bytes).expect("embedded object's ABI");
+            let mut wrong = bytes.to_vec();
+            let file = object::File::parse(bytes).expect("embedded file");
+            let (offset, _) = file
+                .section_by_name(ABI_SECTION)
+                .expect("ABI section")
+                .file_range()
+                .expect("ABI data");
+            wrong[offset as usize] = 1;
+            assert_eq!(
+                verify_object(&wrong).unwrap_err().code(),
+                "ebpf.abi.mismatch"
+            );
+        }
+        assert_eq!(
+            verify_object(b"invalid ELF").unwrap_err().code(),
+            "ebpf.abi.mismatch"
+        );
     }
 
     #[test]
