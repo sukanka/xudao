@@ -380,6 +380,9 @@ with a v4-only DNS listener, and cleanup after SIGTERM and setup failure.
 - `examples/minimal.yaml` uses the mihomo-compatible YAML frontend.
 - `examples/tun.toml` starts the Linux hybrid datapath from native TOML.
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
+- The mihomo compatibility corpus lives in `tests/compat/mihomo/`. Run it with
+  `cargo xtask compat --suite mihomo`. Fixtures are self-contained (HTTP
+  provider caches are committed) and need no network, root, or eBPF support.
 
 Health-checked groups accept optional `url`, `interval` (seconds or a duration
 string such as `"5m"`), `timeout` (milliseconds), `expected-status`,
@@ -437,6 +440,10 @@ ports 21001-21011, then runs the Rust integration test with
 `XUDAO_MIHOMO_REFERENCE=1`. It is intentionally excluded from normal CI and
 always removes its temporary reference process and files. Override the binary
 with `MIHOMO_BIN=/path/to/mihomo` if needed.
+
+The configuration compatibility corpus is a separate, network-free check: it
+parses every committed fixture through the `xudao-config` loader and runs as the
+`compat` CI job (`cargo xtask compat --suite mihomo`).
 
 ## Geo data
 

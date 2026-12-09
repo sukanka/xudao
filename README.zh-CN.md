@@ -309,6 +309,8 @@ SIGTERM 和启动失败后的清理。
 
 ## 配置
 
+> 翻译待更新：英文 `README.md` 的兼容性测试语料说明（2026-12-09）尚未翻译。
+
 - `examples/minimal.toml` 使用原生 TOML。
 - `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
 - `examples/tun.toml` 使用原生 TOML 启动 Linux 混合数据面。

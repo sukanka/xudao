@@ -40,6 +40,12 @@ cargo nextest run --workspace
 cargo test --doc --workspace
 ```
 
+`cargo xtask compat --suite mihomo` loads every configuration under
+`tests/compat/mihomo/` through the `xudao-config` loader and fails on any
+semantic mismatch. The corpus is self-contained: HTTP provider caches are
+committed, so it needs no network, root, or eBPF support. CI runs it as the
+separate `compat` job.
+
 Do not run `--all-features` blindly: platform-specific and eBPF features are not
 compatible with every target. Use the CI feature matrix.
 
@@ -216,7 +222,11 @@ benchmarks remain pending.
 
 - **Android:** instrumentation tests for VPN lifecycle, per-app routing, socket
   protection.
-- **Compatibility:** mihomo config corpus and wire-level interop.
+- **Compatibility:** the self-contained mihomo configuration corpus in
+  `tests/compat/mihomo/` runs through `crates/xudao-config/tests/mihomo_corpus.rs`
+  with semantic assertions and no network, root, or eBPF requirements:
+  `cargo xtask compat --suite mihomo`. Wire-level interop against reference
+  peers stays a separate, env-gated harness.
 - **Fuzzing:** YAML/TOML, DNS, SOCKS5, SS, VMess, VLESS, Trojan, transport framing,
   and the netstack packet path.
 - **Allocation guard:** assert zero allocations after warm-up on the hot path.
@@ -229,8 +239,9 @@ benchmarks remain pending.
   instrumentation.
 - eBPF: build the generic and GKI objects; run the root netns load/attach tests
   on privileged Linux 6.18+ runners and with a GKI 6.1 VM/device where possible.
-- Compatibility: parse a mihomo config corpus; run selected configs against
-  reference peers in Docker.
+- Compatibility: the separate `compat` job runs
+  `cargo xtask compat --suite mihomo` on the committed corpus; reference-peer
+  interop remains outside the default CI matrix.
 - Fuzzing: nightly.
 - Performance: nightly on a fixed machine; regressions above 5% need justification.
 

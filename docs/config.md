@@ -407,8 +407,12 @@ VMess AEAD supports TCP and WebSocket, with optional TLS, and the `auto`,
 Reality, VLESS with a non-empty xtls `flow`, VMess with a nonzero `alterId`,
 non-AEAD VMess, authenticated transports, and plugin-based Shadowsocks are
 skipped with an aggregate warning; the warning names the node type and never
-includes credentials or node names. `skip-cert-verify` is honored for Trojan,
-VLESS, VMess, and Hysteria2 after an explicit warning; it stays off by default.
+includes credentials or node names. Nodes that enable `smux` multiplexing stay
+usable, with a warning that multiplexing is not implemented and that each
+connection uses a dedicated transport. HTTP outbounds that set `udp: true` stay
+usable with a warning that HTTP outbound UDP is not implemented.
+`skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 after an
+explicit warning; it stays off by default.
 Hysteria2 `ports`/`mport` keep the base `port` and warn that port hopping is
 pending. `ws-opts.path`, `ws-opts.headers`, legacy `ws-path`/`ws-headers`,
 `servername`/`sni`, `tls`, and `cipher` are parsed. The WebSocket `Host` header
@@ -644,7 +648,8 @@ Known deviations from mihomo in this package:
 
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
   authenticated transports, and plugin transports are not implemented; affected
-  nodes are skipped with warnings.
+  nodes are skipped with warnings. Multiplexing (`smux`) is accepted but
+  disabled with a warning.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   HTTP proxy and HTTP rule providers refresh on schedule (60-second minimum);
   file providers are read only during configuration load or reload.
@@ -655,7 +660,7 @@ Known deviations from mihomo in this package:
   the Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
-  explicit error.
+  explicit error, and the frontend warns when an HTTP node sets `udp: true`.
 - Process/UID rules match only where Linux-local attribution succeeds; forwarded
   or container traffic and SOCKS UDP have no metadata. Both frontends support
   `UID`/`PROCESS-*` rules and `find-process-mode`; Android UID lookup is not
@@ -1076,14 +1081,24 @@ errors. Startup and reload use the same validator.
 
 ## 8. Compatibility tests
 
-- A corpus of real mihomo configurations, including proxy groups, DNS, TUN, and
-  rule providers.
-- Golden canonical-model snapshots, not byte-for-byte YAML equality.
+- A self-contained mihomo corpus lives in `tests/compat/mihomo/`: one
+  directory per scenario with a `config.yaml` plus any provider files or
+  committed HTTP provider caches. It covers the documented inbound, outbound,
+  group, DNS, TUN, rule, rule-provider, proxy-provider, GEOIP/GEOSITE, and
+  eBPF subsets, plus fixtures for known deviations (VLESS Reality/xtls `flow`,
+  legacy VMess, multiplexing, Hysteria2 port hopping, HTTP outbound UDP, QUIC
+  sniffing, and `dns.hosts`) with their expected warnings or skips.
+- `cargo xtask compat --suite mihomo` (also a separate `compat` CI job) loads
+  every fixture through the public `xudao-config` loader and asserts semantic
+  outcomes: normalized fields, rule kinds and order, provider counts, and the
+  documented warnings. It is not byte-for-byte YAML equality and needs no
+  network, root, eBPF, or external services. Every fixture directory must have
+  a matching assertion test.
 - Negative tests: unsupported active features, duplicate keys, oversized input,
   alias bombs, invalid regex.
-- Wire-level interop tests against mihomo/sing-box peers for supported protocols.
-- `xudao config convert` round-trip tests: mihomo YAML -> canonical -> TOML ->
-  canonical must be semantically stable.
+- Still planned: wire-level interop tests against mihomo/sing-box peers for
+  supported protocols, and `xudao config convert` round-trip tests
+  (mihomo YAML -> canonical -> TOML -> canonical must be semantically stable).
 
 ## 9. Open questions
 
