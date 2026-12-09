@@ -212,7 +212,7 @@ pub async fn http_probe(
     let probe = async {
         let stream = outbound.connect(&target, dialer).await?;
         let mut stream: BoxedStream = if tls {
-            wrap_tls(&sni, stream, Some(&sni), false).await?
+            wrap_tls(&sni, stream, Some(&sni), false, false).await?
         } else {
             stream
         };

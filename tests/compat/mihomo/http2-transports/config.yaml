@@ -1,0 +1,66 @@
+mixed-port: 7890
+proxies:
+  - name: vmess-http
+    type: vmess
+    server: proxy.example.invalid
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000001
+    tls: true
+    servername: tls.example.invalid
+    network: http
+    http-opts:
+      method: POST
+      path: [/upload, /stream?node=1]
+      headers:
+        Host: web.example.invalid
+        X-Node: [first, second]
+      example-unknown: true
+  - name: vless-http
+    type: vless
+    server: proxy.example.invalid
+    port: 80
+    uuid: 00000000-0000-0000-0000-000000000002
+    network: http
+    http-opts:
+      path: /vless
+      host: front.example.invalid:80
+  - name: trojan-http
+    type: trojan
+    server: proxy.example.invalid
+    port: 443
+    password: fixture-trojan
+    network: http
+  - name: vmess-grpc
+    type: vmess
+    server: proxy.example.invalid
+    port: 80
+    uuid: 00000000-0000-0000-0000-000000000003
+    network: grpc
+  - name: vless-grpc
+    type: vless
+    server: proxy.example.invalid
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000004
+    tls: true
+    server-name: tls.example.invalid
+    allow_insecure: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: fixture.Service
+      grpc-user-agent: fixture-grpc
+      ping-interval: 10
+  - name: trojan-grpc
+    type: trojan
+    server: proxy.example.invalid
+    port: 443
+    password: fixture-trojan
+    sni: trojan.example.invalid
+    network: grpc
+    grpc-opts:
+      grpc-service-name: /custom/Method
+proxy-groups:
+  - name: transports
+    type: select
+    proxies: [vmess-http, vless-http, trojan-http, vmess-grpc, vless-grpc, trojan-grpc]
+rules:
+  - MATCH,transports

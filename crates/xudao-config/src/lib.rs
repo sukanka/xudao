@@ -13,6 +13,7 @@ mod native;
 mod providers;
 mod refresh;
 mod smux;
+mod stream_transport;
 
 pub use error::ConfigError;
 pub use geo::{GeoSiteData, geosite_domains};
@@ -27,8 +28,8 @@ pub use model::{
     GroupKind, HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
     LogLevel, Mode, Outbound, PortRange, ProfileConfig, ProxyGroup, ProxyProvider,
     ProxyProviderKind, REJECT, RuleProvider, RuleProviderCache, ShadowsocksOutbound, SnifferConfig,
-    SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
-    WsOptions,
+    SnifferProtocol, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
+    VmessOutbound, WsOptions,
 };
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,

@@ -15,8 +15,8 @@ use xudao_common::fast_path::FastPathPlan;
 use xudao_config::{
     Config, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
     FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GeoSiteData, GroupKind, Inbound,
-    InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup, REJECT, TunConfig,
-    WsOptions as ConfigWsOptions,
+    InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup, REJECT,
+    StreamTransport as ConfigTransport, TunConfig,
 };
 #[cfg(feature = "ebpf")]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer};
@@ -30,8 +30,8 @@ use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound,
-    Outbound as ProxyOutbound, ProxyError, SmuxPool, Target, TargetHost, TrafficHandler,
-    UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
+    Outbound as ProxyOutbound, ProxyError, SmuxPool, StreamTransport as ProxyTransport, Target,
+    TargetHost, TrafficHandler, UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, MetadataRequirements, Network, Rule,
@@ -2527,7 +2527,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             password: settings.password.clone(),
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
-            ws: convert_ws(settings.ws.as_ref()),
+            transport: convert_transport(&settings.transport),
             smux: settings.smux.map(convert_smux),
         },
         ConfigOutbound::Vless(settings) => ProxyOutbound::Vless {
@@ -2537,7 +2537,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             tls: settings.tls,
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
-            ws: convert_ws(settings.ws.as_ref()),
+            transport: convert_transport(&settings.transport),
             smux: settings.smux.map(convert_smux),
         },
         ConfigOutbound::Vmess(settings) => ProxyOutbound::Vmess {
@@ -2548,7 +2548,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             tls: settings.tls,
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
-            ws: convert_ws(settings.ws.as_ref()),
+            transport: convert_transport(&settings.transport),
             smux: settings.smux.map(convert_smux),
         },
         ConfigOutbound::Hysteria2(settings) => {
@@ -2577,12 +2577,16 @@ fn convert_smux(settings: xudao_config::SmuxConfig) -> Arc<SmuxPool> {
     ))
 }
 
-fn convert_ws(options: Option<&ConfigWsOptions>) -> Option<ProxyWsOptions> {
-    options.map(|options| ProxyWsOptions {
-        path: options.path.clone(),
-        host: options.host.clone(),
-        headers: options.headers.clone(),
-    })
+fn convert_transport(transport: &ConfigTransport) -> ProxyTransport {
+    match transport {
+        ConfigTransport::Tcp => ProxyTransport::Tcp,
+        ConfigTransport::WebSocket(options) => ProxyTransport::WebSocket(ProxyWsOptions {
+            path: options.path.clone(),
+            host: options.host.clone(),
+            headers: options.headers.clone(),
+        }),
+        ConfigTransport::Http2(options) => ProxyTransport::Http2(options.clone()),
+    }
 }
 
 fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {

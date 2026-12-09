@@ -15,39 +15,42 @@ use crate::{AsyncStream, BoxedStream};
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// TLS configurations are immutable after construction, so we build one per
-/// verification mode and share it across every connection. This avoids
-/// rebuilding the webpki root store, crypto provider, and client config for
-/// each outbound TLS session (notably one per VMess UDP association).
-static VERIFIED_CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, String>> = OnceLock::new();
-static SKIP_VERIFY_CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, String>> =
-    OnceLock::new();
+/// Cache immutable configurations by verification mode and ALPN.
+type CachedConfig = OnceLock<std::result::Result<Arc<ClientConfig>, String>>;
+static VERIFIED_CONFIG: CachedConfig = OnceLock::new();
+static SKIP_VERIFY_CONFIG: CachedConfig = OnceLock::new();
+static H2_VERIFIED_CONFIG: CachedConfig = OnceLock::new();
+static H2_SKIP_VERIFY_CONFIG: CachedConfig = OnceLock::new();
 
-fn client_config(skip_cert_verify: bool) -> Result<Arc<ClientConfig>> {
-    let cached = if skip_cert_verify {
-        &SKIP_VERIFY_CONFIG
-    } else {
-        &VERIFIED_CONFIG
+fn client_config(skip_cert_verify: bool, h2: bool) -> Result<Arc<ClientConfig>> {
+    let cached = match (skip_cert_verify, h2) {
+        (false, false) => &VERIFIED_CONFIG,
+        (true, false) => &SKIP_VERIFY_CONFIG,
+        (false, true) => &H2_VERIFIED_CONFIG,
+        (true, true) => &H2_SKIP_VERIFY_CONFIG,
     };
 
     // Construction failure is deterministic (the provider and protocol
     // versions are fixed), so caching the error keeps OnceLock semantics while
     // every caller still receives a contextual error.
     cached
-        .get_or_init(|| build_client_config(skip_cert_verify))
+        .get_or_init(|| build_client_config(skip_cert_verify, h2))
         .clone()
         .map_err(ProxyError::Protocol)
 }
 
 #[allow(deprecated)]
-fn build_client_config(skip_cert_verify: bool) -> std::result::Result<Arc<ClientConfig>, String> {
+fn build_client_config(
+    skip_cert_verify: bool,
+    h2: bool,
+) -> std::result::Result<Arc<ClientConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let supported_algorithms = provider.signature_verification_algorithms;
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("failed to build TLS config: {error}"))?;
 
-    let config = if skip_cert_verify {
+    let mut config = if skip_cert_verify {
         // The custom verifier never consults a trust anchor, so skip building
         // the unused webpki root store.
         builder
@@ -62,6 +65,9 @@ fn build_client_config(skip_cert_verify: bool) -> std::result::Result<Arc<Client
         builder.with_root_certificates(roots).with_no_client_auth()
     };
 
+    if h2 {
+        config.alpn_protocols.push(b"h2".to_vec());
+    }
     Ok(Arc::new(config))
 }
 
@@ -70,11 +76,12 @@ pub(crate) async fn wrap_tls<S>(
     stream: S,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    h2: bool,
 ) -> Result<BoxedStream>
 where
     S: AsyncStream + 'static,
 {
-    let config = client_config(skip_cert_verify)?;
+    let config = client_config(skip_cert_verify, h2)?;
 
     let name = sni.unwrap_or(server);
     let server_name = match name.parse::<IpAddr>() {
@@ -86,7 +93,14 @@ where
 
     let handshake = TlsConnector::from(Arc::clone(&config)).connect(server_name, stream);
     match timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
-        Ok(Ok(stream)) => Ok(Box::new(stream)),
+        Ok(Ok(stream)) => {
+            if h2 && stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(ProxyError::Connect(
+                    "TLS peer did not negotiate ALPN h2".to_string(),
+                ));
+            }
+            Ok(Box::new(stream))
+        }
         Ok(Err(error)) => Err(ProxyError::Connect(format!(
             "TLS handshake with {name} failed: {error}"
         ))),
@@ -152,17 +166,17 @@ mod tests {
 
     #[test]
     fn verified_config_is_cached() {
-        let first = client_config(false).expect("verified TLS config");
-        let second = client_config(false).expect("verified TLS config");
+        let first = client_config(false, false).expect("verified TLS config");
+        let second = client_config(false, false).expect("verified TLS config");
 
         assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
     fn skip_verify_config_is_cached_and_distinct_from_verified() {
-        let verified = client_config(false).expect("verified TLS config");
-        let first = client_config(true).expect("skip-verify TLS config");
-        let second = client_config(true).expect("skip-verify TLS config");
+        let verified = client_config(false, false).expect("verified TLS config");
+        let first = client_config(true, false).expect("skip-verify TLS config");
+        let second = client_config(true, false).expect("skip-verify TLS config");
 
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&verified, &first));

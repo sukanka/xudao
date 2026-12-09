@@ -15,11 +15,13 @@ use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
     FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
     LogLevel, Mode, Outbound, ProxyGroup, ProxyProviderKind, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
+    Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
+    WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
+use crate::stream_transport::{GrpcTransportOptions, HttpOptions};
 
 #[derive(Debug, Deserialize)]
 struct NativeConfig {
@@ -140,6 +142,13 @@ struct NativeOutbound {
 }
 
 #[derive(Debug, Deserialize)]
+struct NativeStreamTransport {
+    ws: Option<NativeWsOptions>,
+    http2: Option<HttpOptions>,
+    grpc: Option<GrpcTransportOptions>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum NativeOutboundKind {
     Direct,
@@ -170,12 +179,12 @@ enum NativeOutboundKind {
         server: String,
         port: u16,
         password: String,
-        #[serde(default)]
+        #[serde(default, alias = "server_name")]
         sni: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "allow_insecure")]
         skip_cert_verify: bool,
-        #[serde(default)]
-        ws: Option<NativeWsOptions>,
+        #[serde(flatten)]
+        transport: NativeStreamTransport,
     },
     Vless {
         server: String,
@@ -183,12 +192,12 @@ enum NativeOutboundKind {
         uuid: String,
         #[serde(default)]
         tls: bool,
-        #[serde(default)]
+        #[serde(default, alias = "server_name")]
         sni: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "allow_insecure")]
         skip_cert_verify: bool,
-        #[serde(default)]
-        ws: Option<NativeWsOptions>,
+        #[serde(flatten)]
+        transport: NativeStreamTransport,
     },
     Vmess {
         server: String,
@@ -200,12 +209,12 @@ enum NativeOutboundKind {
         cipher: Option<String>,
         #[serde(default)]
         tls: bool,
-        #[serde(default)]
+        #[serde(default, alias = "server_name")]
         sni: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "allow_insecure")]
         skip_cert_verify: bool,
-        #[serde(default)]
-        ws: Option<NativeWsOptions>,
+        #[serde(flatten)]
+        transport: NativeStreamTransport,
     },
     #[serde(rename = "hysteria2")]
     Hysteria2 {
@@ -527,6 +536,17 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             )));
         }
         let outbound = convert_outbound(outbound, &name, &mut warnings)?;
+        let insecure = match &outbound {
+            Outbound::Trojan(settings) => settings.skip_cert_verify,
+            Outbound::Vless(settings) => settings.skip_cert_verify,
+            Outbound::Vmess(settings) => settings.skip_cert_verify,
+            _ => false,
+        };
+        if insecure {
+            warnings.push(format!(
+                "outbound `{name}` enables skip_cert_verify and disables TLS certificate verification"
+            ));
+        }
         outbounds.insert(name, outbound);
     }
 
@@ -905,7 +925,7 @@ fn convert_outbound(
             password,
             sni,
             skip_cert_verify,
-            ws,
+            transport,
         } => {
             validate_remote(&server, port, "trojan")?;
             validate_nonempty(&password, "trojan password")?;
@@ -915,7 +935,7 @@ fn convert_outbound(
                 password,
                 sni,
                 skip_cert_verify,
-                ws: convert_ws_options(ws)?,
+                transport: transport.convert(name, warnings)?,
                 smux,
             }))
         }
@@ -926,7 +946,7 @@ fn convert_outbound(
             tls,
             sni,
             skip_cert_verify,
-            ws,
+            transport,
         } => {
             validate_remote(&server, port, "vless")?;
             validate_nonempty(&uuid, "vless uuid")?;
@@ -937,7 +957,7 @@ fn convert_outbound(
                 tls,
                 sni,
                 skip_cert_verify,
-                ws: convert_ws_options(ws)?,
+                transport: transport.convert(name, warnings)?,
                 smux,
             }))
         }
@@ -950,7 +970,7 @@ fn convert_outbound(
             tls,
             sni,
             skip_cert_verify,
-            ws,
+            transport,
         } => {
             validate_remote(&server, port, "vmess")?;
             validate_nonempty(&uuid, "vmess uuid")?;
@@ -978,7 +998,7 @@ fn convert_outbound(
                 tls,
                 sni,
                 skip_cert_verify,
-                ws: convert_ws_options(ws)?,
+                transport: transport.convert(name, warnings)?,
                 smux,
             }))
         }
@@ -1014,10 +1034,40 @@ fn convert_outbound(
     }
 }
 
-fn convert_ws_options(ws: Option<NativeWsOptions>) -> Result<Option<WsOptions>, ConfigError> {
-    let Some(ws) = ws else {
-        return Ok(None);
-    };
+impl NativeStreamTransport {
+    fn convert(
+        self,
+        name: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<StreamTransport, ConfigError> {
+        let options = match (self.ws, self.http2, self.grpc) {
+            (None, None, None) => return Ok(StreamTransport::Tcp),
+            (Some(ws), None, None) => {
+                return convert_ws_options(ws).map(StreamTransport::WebSocket);
+            }
+            (None, Some(http2), None) => {
+                for key in http2.extra.keys() {
+                    warnings.push(format!("unknown key `{key}` in outbounds.{name}.http2"));
+                }
+                http2.convert()
+            }
+            (None, None, Some(grpc)) => {
+                for key in grpc.extra.keys() {
+                    warnings.push(format!("unknown key `{key}` in outbounds.{name}.grpc"));
+                }
+                grpc.convert()
+            }
+            _ => {
+                return Err(ConfigError::Invalid(format!(
+                    "outbound `{name}` may only set one of ws, http2, and grpc"
+                )));
+            }
+        };
+        options.map(StreamTransport::Http2)
+    }
+}
+
+fn convert_ws_options(ws: NativeWsOptions) -> Result<WsOptions, ConfigError> {
     let path = match ws.path.unwrap_or_default() {
         value if value.is_empty() => "/".to_string(),
         value if value.starts_with('/') => value,
@@ -1042,7 +1092,7 @@ fn convert_ws_options(ws: Option<NativeWsOptions>) -> Result<Option<WsOptions>, 
     options
         .validate()
         .map_err(|error| ConfigError::Invalid(format!("WebSocket options are invalid: {error}")))?;
-    Ok(Some(options))
+    Ok(options)
 }
 
 fn validate_remote(server: &str, port: u16, kind: &str) -> Result<(), ConfigError> {
@@ -1555,7 +1605,9 @@ target = "ss"
                 assert_eq!(settings.cipher, "chacha20-poly1305");
                 assert!(settings.tls);
                 assert!(settings.skip_cert_verify);
-                let ws = settings.ws.as_ref().expect("ws options");
+                let StreamTransport::WebSocket(ws) = &settings.transport else {
+                    panic!("expected WebSocket options");
+                };
                 assert_eq!(ws.path, "/vm");
                 assert_eq!(ws.host.as_deref(), Some("example.com"));
                 assert_eq!(ws.headers["X-Test"], "fixture");

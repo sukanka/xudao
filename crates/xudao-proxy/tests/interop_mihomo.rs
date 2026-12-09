@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
-use xudao_proxy::{Outbound, SmuxPool, Target, TargetHost, WsOptions};
+use xudao_proxy::{Outbound, SmuxPool, StreamTransport, Target, TargetHost, WsOptions};
 
 const VMESS_UUID: &str = "11111111-1111-4111-8111-111111111111";
 const VLESS_UUID: &str = "22222222-2222-4222-8222-222222222222";
@@ -36,7 +36,7 @@ fn vmess(port: u16, tls: bool, cipher: &str, ws: Option<WsOptions>) -> Outbound 
         tls,
         sni: tls.then(|| SNI.to_string()),
         skip_cert_verify: true,
-        ws,
+        transport: ws.map_or(StreamTransport::Tcp, StreamTransport::WebSocket),
         smux: None,
     }
 }
@@ -49,7 +49,7 @@ fn vless(port: u16, ws: Option<WsOptions>) -> Outbound {
         tls: true,
         sni: Some(SNI.to_string()),
         skip_cert_verify: true,
-        ws,
+        transport: ws.map_or(StreamTransport::Tcp, StreamTransport::WebSocket),
         smux: None,
     }
 }
@@ -61,7 +61,7 @@ fn trojan(port: u16, ws: Option<WsOptions>) -> Outbound {
         password: TROJAN_PASSWORD.to_string(),
         sni: Some(SNI.to_string()),
         skip_cert_verify: true,
-        ws,
+        transport: ws.map_or(StreamTransport::Tcp, StreamTransport::WebSocket),
         smux: None,
     }
 }

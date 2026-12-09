@@ -12,9 +12,8 @@ use crate::address::encode_port_then_addr;
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
-use crate::transport::{ProxyTransport, connect_transport};
+use crate::transport::{ProxyTransport, StreamTransport, connect_transport};
 use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpSession};
-use crate::ws::WsOptions;
 
 const DUPLEX_BUFFER: usize = 64 * 1024;
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,7 +29,7 @@ pub(crate) async fn connect(
     tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
-    websocket: Option<&WsOptions>,
+    transport: &StreamTransport,
     target: &Target,
     dialer: &Dialer,
     pooled: bool,
@@ -42,7 +41,7 @@ pub(crate) async fn connect(
         tls,
         sni,
         skip_cert_verify,
-        websocket,
+        transport,
         dialer,
         pooled,
     )
@@ -82,7 +81,7 @@ pub(crate) async fn connect_udp(
     tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
-    websocket: Option<&WsOptions>,
+    transport: &StreamTransport,
     target: &Target,
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
@@ -93,7 +92,7 @@ pub(crate) async fn connect_udp(
         tls,
         sni,
         skip_cert_verify,
-        websocket,
+        transport,
         dialer,
         false,
     )

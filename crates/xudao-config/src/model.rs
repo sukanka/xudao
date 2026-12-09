@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use indexmap::IndexMap;
 
 use ipnet::IpNet;
+use xudao_common::http2::Http2Options;
 use xudao_rules::Rule;
 
 pub const DIRECT: &str = "DIRECT";
@@ -254,6 +255,14 @@ fn is_reserved_header(name: &str) -> bool {
     .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StreamTransport {
+    #[default]
+    Tcp,
+    WebSocket(WsOptions),
+    Http2(Http2Options),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrojanOutbound {
     pub server: String,
@@ -261,7 +270,7 @@ pub struct TrojanOutbound {
     pub password: String,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
-    pub ws: Option<WsOptions>,
+    pub transport: StreamTransport,
     pub smux: Option<crate::SmuxConfig>,
 }
 
@@ -273,7 +282,7 @@ pub struct VlessOutbound {
     pub tls: bool,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
-    pub ws: Option<WsOptions>,
+    pub transport: StreamTransport,
     pub smux: Option<crate::SmuxConfig>,
 }
 
@@ -287,7 +296,7 @@ pub struct VmessOutbound {
     pub tls: bool,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
-    pub ws: Option<WsOptions>,
+    pub transport: StreamTransport,
     pub smux: Option<crate::SmuxConfig>,
 }
 

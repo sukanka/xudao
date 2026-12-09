@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use xudao_config::{
     DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, LoadedConfig, LogLevel, Mode, Outbound,
-    ProxyProviderKind, SnifferProtocol, load_from_path_with_base,
+    ProxyProviderKind, SnifferProtocol, StreamTransport, load_from_path_with_base,
 };
 use xudao_rules::{Network, Rule, RuleSetBehavior, RuleSetMatcher};
 
@@ -150,13 +150,15 @@ fn proxies_fixture() {
             assert_eq!(settings.port, 443);
             assert_eq!(settings.sni.as_deref(), Some("trojan.example.invalid"));
             assert!(!settings.skip_cert_verify);
-            assert!(settings.ws.is_none());
+            assert_eq!(settings.transport, StreamTransport::Tcp);
         }
         other => panic!("expected Trojan, got {other:?}"),
     }
     match config.resolve_outbound("trojan-ws") {
         Some(Outbound::Trojan(settings)) => {
-            let ws = settings.ws.as_ref().expect("WebSocket options");
+            let StreamTransport::WebSocket(ws) = &settings.transport else {
+                panic!("expected WebSocket options");
+            };
             assert_eq!(ws.path, "/trojan");
             assert_eq!(ws.host.as_deref(), Some("cdn.example.invalid"));
         }
@@ -166,14 +168,16 @@ fn proxies_fixture() {
         Some(Outbound::Vless(settings)) => {
             assert!(settings.tls);
             assert_eq!(settings.sni.as_deref(), Some("vless.example.invalid"));
-            assert!(settings.ws.is_none());
+            assert_eq!(settings.transport, StreamTransport::Tcp);
         }
         other => panic!("expected VLESS, got {other:?}"),
     }
     match config.resolve_outbound("vless-ws") {
         Some(Outbound::Vless(settings)) => {
             assert!(settings.tls);
-            let ws = settings.ws.as_ref().expect("WebSocket options");
+            let StreamTransport::WebSocket(ws) = &settings.transport else {
+                panic!("expected WebSocket options");
+            };
             assert_eq!(ws.path, "/vless");
             assert_eq!(ws.host.as_deref(), Some("cdn.example.invalid"));
         }
@@ -191,7 +195,9 @@ fn proxies_fixture() {
     match config.resolve_outbound("vmess-ws") {
         Some(Outbound::Vmess(settings)) => {
             assert_eq!(settings.cipher, "chacha20-poly1305");
-            let ws = settings.ws.as_ref().expect("WebSocket options");
+            let StreamTransport::WebSocket(ws) = &settings.transport else {
+                panic!("expected WebSocket options");
+            };
             assert_eq!(ws.path, "/vmess");
             assert_eq!(ws.host.as_deref(), Some("cdn.example.invalid"));
             assert_eq!(ws.headers["X-Node"], "fixture");
@@ -1027,6 +1033,7 @@ fn corpus_inventory_is_fully_asserted() {
         "ebpf",
         "geo",
         "groups",
+        "http2-transports",
         "hysteria2-port-hopping",
         "inbounds",
         "multiplexing",
@@ -1041,4 +1048,92 @@ fn corpus_inventory_is_fully_asserted() {
         names, expected,
         "every corpus fixture needs a matching assertion test"
     );
+}
+
+#[test]
+fn http2_transports_fixture() {
+    use xudao_common::http2::Http2Options;
+
+    let loaded = load("http2-transports");
+    let config = &loaded.config;
+    let members = &config.groups["transports"].members;
+    assert_eq!(members.len(), 6);
+    for name in members {
+        let (transport, tls, sni, insecure) = match config.resolve_outbound(name) {
+            Some(Outbound::Vmess(settings)) if name.starts_with("vmess-") => (
+                &settings.transport,
+                settings.tls,
+                settings.sni.as_deref(),
+                settings.skip_cert_verify,
+            ),
+            Some(Outbound::Vless(settings)) if name.starts_with("vless-") => (
+                &settings.transport,
+                settings.tls,
+                settings.sni.as_deref(),
+                settings.skip_cert_verify,
+            ),
+            Some(Outbound::Trojan(settings)) if name.starts_with("trojan-") => (
+                &settings.transport,
+                true,
+                settings.sni.as_deref(),
+                settings.skip_cert_verify,
+            ),
+            other => panic!("unexpected {name} outbound: {other:?}"),
+        };
+        assert_eq!(tls, !matches!(name.as_str(), "vless-http" | "vmess-grpc"));
+        assert_eq!(insecure, name == "vless-grpc");
+        assert_eq!(
+            sni,
+            match name.as_str() {
+                "vless-grpc" | "vmess-http" => Some("tls.example.invalid"),
+                "trojan-grpc" => Some("trojan.example.invalid"),
+                _ => None,
+            }
+        );
+        match transport {
+            StreamTransport::Http2(Http2Options::Http(options)) if name.ends_with("-http") => {
+                let paths: Vec<_> = options.paths().iter().map(|path| path.as_str()).collect();
+                let host = options.authority().map(|authority| authority.as_str());
+                match name.as_str() {
+                    "vmess-http" => {
+                        assert_eq!(paths, ["/upload", "/stream?node=1"]);
+                        assert_eq!(host, Some("web.example.invalid"));
+                        let headers: Vec<_> = options.headers().get_all("x-node").iter().collect();
+                        assert_eq!(headers, ["first", "second"]);
+                    }
+                    "vless-http" => {
+                        assert_eq!(paths, ["/vless"]);
+                        assert_eq!(host, Some("front.example.invalid:80"));
+                    }
+                    _ => {
+                        assert_eq!(paths, ["/"]);
+                        assert_eq!(host, None);
+                    }
+                }
+            }
+            StreamTransport::Http2(Http2Options::Grpc(options)) if name.ends_with("-grpc") => {
+                assert_eq!(
+                    options.path().as_str(),
+                    match name.as_str() {
+                        "vmess-grpc" => "/GunService/Tun",
+                        "vless-grpc" => "/fixture.Service/Tun",
+                        _ => "/custom/Method",
+                    }
+                );
+                assert_eq!(
+                    options.user_agent(),
+                    if name == "vless-grpc" {
+                        "fixture-grpc"
+                    } else {
+                        "grpc-go/1.36.0"
+                    }
+                );
+            }
+            other => panic!("unexpected {name} transport: {other:?}"),
+        }
+    }
+    assert_no_warning(&loaded, "skipped");
+    assert_warning(&loaded, "http-opts.example-unknown");
+    assert_warning(&loaded, "grpc-opts.ping-interval");
+    assert_warning(&loaded, "TLS certificate verification is disabled");
 }

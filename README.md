@@ -44,14 +44,16 @@ still in progress.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat` when
   available.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
-  Trojan (TLS TCP and WebSocket), VLESS (TCP and WebSocket, optional TLS), VMess
-  AEAD (TCP and WebSocket, optional TLS; `auto`, `aes-128-gcm`, and
-  `chacha20-poly1305`), and Hysteria2 (QUIC). Hysteria2 supports destination
-  port hopping through `ports` or `mport` in both config formats.
-  `skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 with a
-  warning. VMess, VLESS, and Trojan can share transports across TCP flows
-  with [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing). See the
-  UDP support matrix below.
+  Trojan, VLESS, VMess AEAD, and Hysteria2 (QUIC). Trojan, VLESS, and VMess
+  support TCP, WebSocket, HTTP/2 POST, and gRPC transports. Trojan requires
+  TLS. VLESS and VMess also support cleartext. VMess supports `auto`,
+  `aes-128-gcm`, and `chacha20-poly1305`. Hysteria2 supports destination port
+  hopping through `ports` or `mport` in both config formats. `skip-cert-verify`
+  is honored for Trojan, VLESS, VMess, and Hysteria2 with a warning. TCP is the
+  default transport. See the [transport configuration](docs/config.md#stream-transports)
+  and the UDP support matrix below. VMess, VLESS, and Trojan can share
+  TCP and WebSocket transports across TCP flows with
+  [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing).
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
   SOCKS-enabled inbounds expose it to local applications through `UDP ASSOCIATE`,
@@ -338,14 +340,14 @@ do for any other UDP flow.
 | SOCKS5      | Yes: UDP ASSOCIATE, no-auth and username/password                                 |
 | Shadowsocks | Yes: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305); single base64 PSK |
 | Hysteria2   | Yes: QUIC datagrams via `rsteria2`                                                |
-| VLESS       | Yes: UDP command over the configured TCP/TLS/WebSocket transport                  |
+| VLESS       | Yes: UDP command over the configured stream transport                             |
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
-| Trojan      | Yes: command 0x03 over TLS/TCP or TLS/WS; SOCKS5-style frames, 8192-byte max      |
+| Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum        |
 | HTTP        | Unsupported; returns a clear error                                                |
 
-Trojan UDP opens an association over the existing TLS/TCP or TLS/WebSocket
-transport and sends one SOCKS5-addressed frame per datagram: address, big-endian
-length, CRLF, and payload. Frames are capped at 8192 bytes and are never split;
+Trojan UDP opens an association over the configured transport and sends one
+SOCKS5-addressed frame per datagram with its address, big-endian length, CRLF,
+and payload. Frames are capped at 8192 bytes and are never split;
 larger datagrams fail instead of being fragmented.
 
 Shadowsocks 2022 UDP supports `2022-blake3-aes-128-gcm`,
@@ -443,6 +445,10 @@ connection continues. See
 [`docs/config.md`](docs/config.md#56-process-and-uid-attribution-linux).
 
 ## Protocol interop tests
+
+Loopback tests use an HTTP/2 server with a self-signed TLS certificate to check
+ALPN, flow control, proxy byte relay, and gRPC framing and trailers. The mihomo
+config corpus covers HTTP/2 POST and gRPC transport options.
 
 The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths, sing-mux `smux` with
 and without padding, and UDP paths have an env-gated wire interop harness

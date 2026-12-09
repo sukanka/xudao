@@ -18,12 +18,13 @@ use crate::model::{
     ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig,
     HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
     PortRange, ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT,
-    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig,
-    VlessOutbound, VmessOutbound, WsOptions,
+    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, StreamTransport,
+    TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
+use crate::stream_transport::{GrpcTransportOptions, HttpOptions, StringOrList};
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
 
@@ -242,22 +243,6 @@ struct MihomoHealthCheck {
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum StringOrList {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl StringOrList {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
-        }
-    }
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct MihomoWsOpts {
@@ -304,10 +289,14 @@ struct MihomoProxy {
     tls: Option<bool>,
     #[serde(default)]
     sni: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "server-name", alias = "server_name")]
     servername: Option<String>,
     #[serde(default)]
     network: Option<String>,
+    #[serde(default)]
+    http_opts: Option<HttpOptions>,
+    #[serde(default)]
+    grpc_opts: Option<GrpcTransportOptions>,
     #[serde(default)]
     ws_opts: Option<MihomoWsOpts>,
     #[serde(default)]
@@ -326,7 +315,7 @@ struct MihomoProxy {
     obfs: Option<String>,
     #[serde(default)]
     obfs_password: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "allow-insecure", alias = "allow_insecure")]
     skip_cert_verify: Option<bool>,
     #[serde(default)]
     udp: Option<bool>,
@@ -974,12 +963,46 @@ fn convert_proxy(
         .network
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let unsupported_transport = network
-        .filter(|value| !value.eq_ignore_ascii_case("tcp") && !value.eq_ignore_ascii_case("ws"))
-        .map(str::to_string);
-    let ws_requested =
-        network.is_some_and(|value| value.eq_ignore_ascii_case("ws")) || uses_websocket;
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let network = network.as_deref();
+    let unsupported_transport =
+        network.filter(|value| !matches!(*value, "tcp" | "ws" | "http" | "grpc"));
+    if matches!(kind.as_str(), "trojan" | "vless" | "vmess") {
+        for (present, matches_network, option) in [
+            (
+                uses_websocket,
+                network.is_none() || network == Some("ws"),
+                "WebSocket options",
+            ),
+            (
+                proxy.http_opts.is_some(),
+                network == Some("http"),
+                "http-opts",
+            ),
+            (
+                proxy.grpc_opts.is_some(),
+                network == Some("grpc"),
+                "grpc-opts",
+            ),
+        ] {
+            if present && !matches_network {
+                return Err(ConfigError::Invalid(format!(
+                    "proxy `{name}` has {option} that conflict with network `{}`",
+                    network.unwrap_or("tcp")
+                )));
+            }
+        }
+    } else {
+        for (present, option) in [
+            (proxy.http_opts.is_some(), "http-opts"),
+            (proxy.grpc_opts.is_some(), "grpc-opts"),
+        ] {
+            if present {
+                stats.ignore(option);
+            }
+        }
+    }
     if proxy.client_fingerprint.is_some() {
         stats.ignore("client-fingerprint");
     }
@@ -1102,11 +1125,11 @@ fn convert_proxy(
                 stats.skip("`trojan` with Reality");
                 return Ok(None);
             }
-            if let Some(transport) = unsupported_transport.as_deref() {
+            if let Some(transport) = unsupported_transport {
                 stats.skip(format!("`trojan` with `{transport}` transport"));
                 return Ok(None);
             }
-            let websocket = take_ws_options(&mut proxy, ws_requested, stats)?;
+            let transport = take_stream_transport(&mut proxy, network, uses_websocket, stats)?;
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("trojan proxy `{name}` is missing server"))
             })?;
@@ -1127,7 +1150,7 @@ fn convert_proxy(
                 password,
                 sni,
                 skip_cert_verify,
-                ws: websocket,
+                transport,
                 smux,
             })))
         }
@@ -1136,7 +1159,7 @@ fn convert_proxy(
                 stats.skip("`vless` with Reality");
                 return Ok(None);
             }
-            if let Some(transport) = unsupported_transport.as_deref() {
+            if let Some(transport) = unsupported_transport {
                 stats.skip(format!("`vless` with `{transport}` transport"));
                 return Ok(None);
             }
@@ -1148,7 +1171,7 @@ fn convert_proxy(
                 stats.skip("`vless` with xtls flow");
                 return Ok(None);
             }
-            let websocket = take_ws_options(&mut proxy, ws_requested, stats)?;
+            let transport = take_stream_transport(&mut proxy, network, uses_websocket, stats)?;
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("vless proxy `{name}` is missing server"))
             })?;
@@ -1170,7 +1193,7 @@ fn convert_proxy(
                 tls: proxy.tls.unwrap_or(false),
                 sni,
                 skip_cert_verify,
-                ws: websocket,
+                transport,
                 smux,
             })))
         }
@@ -1179,7 +1202,7 @@ fn convert_proxy(
                 stats.skip("`vmess` with Reality");
                 return Ok(None);
             }
-            if let Some(transport) = unsupported_transport.as_deref() {
+            if let Some(transport) = unsupported_transport {
                 stats.skip(format!("`vmess` with `{transport}` transport"));
                 return Ok(None);
             }
@@ -1202,7 +1225,7 @@ fn convert_proxy(
                 stats.skip(format!("`vmess` with cipher `{cipher}`"));
                 return Ok(None);
             }
-            let websocket = take_ws_options(&mut proxy, ws_requested, stats)?;
+            let transport = take_stream_transport(&mut proxy, network, uses_websocket, stats)?;
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("vmess proxy `{name}` is missing server"))
             })?;
@@ -1226,7 +1249,7 @@ fn convert_proxy(
                 tls: proxy.tls.unwrap_or(false),
                 sni,
                 skip_cert_verify,
-                ws: websocket,
+                transport,
                 smux,
             })))
         }
@@ -1306,15 +1329,45 @@ fn hysteria2_scalar(
         .transpose()
 }
 
+fn take_stream_transport(
+    proxy: &mut MihomoProxy,
+    network: Option<&str>,
+    uses_websocket: bool,
+    stats: &mut ProxyStats,
+) -> Result<StreamTransport, ConfigError> {
+    let options = match network {
+        Some("http") => {
+            let options = proxy.http_opts.take().unwrap_or_default();
+            for key in options.extra.keys() {
+                stats.ignore(format!("http-opts.{key}"));
+            }
+            options.convert()
+        }
+        Some("grpc") => {
+            let options = proxy.grpc_opts.take().unwrap_or_default();
+            for key in options.extra.keys() {
+                stats.ignore(format!("grpc-opts.{key}"));
+            }
+            options.convert()
+        }
+        Some("ws") => return take_ws_options(proxy, stats).map(StreamTransport::WebSocket),
+        _ if uses_websocket => {
+            return take_ws_options(proxy, stats).map(StreamTransport::WebSocket);
+        }
+        _ => return Ok(StreamTransport::Tcp),
+    };
+    options.map(StreamTransport::Http2).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "proxy `{}` transport options are invalid: {error}",
+            proxy.name
+        ))
+    })
+}
+
 fn take_ws_options(
     proxy: &mut MihomoProxy,
-    enabled: bool,
     stats: &mut ProxyStats,
-) -> Result<Option<WsOptions>, ConfigError> {
-    if !enabled {
-        return Ok(None);
-    }
-
+) -> Result<WsOptions, ConfigError> {
     let mut path = None;
     let mut headers = BTreeMap::new();
     if let Some(ws) = proxy.ws_opts.take() {
@@ -1366,7 +1419,7 @@ fn take_ws_options(
             proxy.name
         ))
     })?;
-    Ok(Some(options))
+    Ok(options)
 }
 
 fn merge_ws_headers(
@@ -2723,7 +2776,9 @@ rules: ['MATCH,vm']
                 assert!(settings.tls);
                 assert_eq!(settings.sni.as_deref(), Some("example.invalid"));
                 assert!(settings.skip_cert_verify);
-                let ws = settings.ws.as_ref().expect("ws options");
+                let StreamTransport::WebSocket(ws) = &settings.transport else {
+                    panic!("expected WebSocket options");
+                };
                 assert_eq!(ws.path, "/vmess");
                 assert_eq!(ws.host.as_deref(), Some("cdn.example.invalid"));
                 assert_eq!(ws.headers["X-Test"], "fixture");

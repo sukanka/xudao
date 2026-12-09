@@ -300,7 +300,7 @@ async fn vless_outbound_clones_share_one_tcp_transport() {
             tls: false,
             sni: None,
             skip_cert_verify: false,
-            ws: None,
+            transport: crate::StreamTransport::Tcp,
             smux: Some(Arc::new(SmuxPool::new(1, 1, 4, false))),
         };
         let clone = outbound.clone();

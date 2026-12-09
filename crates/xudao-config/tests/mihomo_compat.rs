@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use xudao_config::{
     DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, Mode, Outbound, ProxyProviderKind,
-    SnifferProtocol, load_from_path_with_base,
+    SnifferProtocol, StreamTransport, load_from_path_with_base,
 };
 use xudao_rules::Rule;
 
@@ -126,7 +126,9 @@ fn loads_full_desktop_fixture() {
     ));
     match config.resolve_outbound("[primary]JP WS") {
         Some(Outbound::Vless(settings)) => {
-            let ws = settings.ws.as_ref().expect("VLESS WebSocket options");
+            let StreamTransport::WebSocket(ws) = &settings.transport else {
+                panic!("expected WebSocket options");
+            };
             assert_eq!(ws.path, "/ws");
             assert_eq!(ws.host.as_deref(), Some("example.invalid"));
             assert!(settings.tls);
@@ -139,13 +141,15 @@ fn loads_full_desktop_fixture() {
             assert_eq!(settings.alter_id, 0);
             assert!(settings.tls);
             assert_eq!(settings.sni.as_deref(), Some("example.invalid"));
-            assert!(settings.ws.is_none());
+            assert_eq!(settings.transport, StreamTransport::Tcp);
         }
         other => panic!("expected VMess, got {other:?}"),
     }
     match config.resolve_outbound("[primary]TR WS") {
         Some(Outbound::Trojan(settings)) => {
-            let ws = settings.ws.as_ref().expect("Trojan WebSocket options");
+            let StreamTransport::WebSocket(ws) = &settings.transport else {
+                panic!("expected WebSocket options");
+            };
             assert_eq!(ws.path, "/trojan");
             assert_eq!(ws.host.as_deref(), Some("example.invalid"));
             assert!(settings.skip_cert_verify);

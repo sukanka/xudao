@@ -4,6 +4,7 @@ mod address;
 mod dialer;
 mod error;
 mod http;
+mod http2;
 pub mod inbound;
 pub mod outbound;
 pub mod probe;
@@ -33,10 +34,12 @@ pub use outbound::{Hysteria2HopConfig, Hysteria2Outbound, Outbound};
 pub use smux::SmuxPool;
 pub use socks5_udp::MAX_UDP_FLOWS_PER_ASSOCIATION;
 pub use target::{Target, TargetHost};
+pub use transport::StreamTransport;
 pub use udp::{
     MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT, UdpCounters, UdpFlow, UdpSession,
 };
 pub use ws::WsOptions;
+pub use xudao_common::http2::{GrpcOptions, Http2Options, Http2RequestOptions};
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 

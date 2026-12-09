@@ -43,13 +43,14 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   select 组与模式切换、按需延迟探测，以及面向浏览器仪表盘的 CORS。
 - `GEOIP`/`GEOSITE` 规则，使用本地可用的 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
-  Trojan（TLS TCP 与 WebSocket）、VLESS（TCP 与 WebSocket，可选 TLS）、
-  VMess AEAD（TCP 与 WebSocket，可选 TLS；支持 `auto`、`aes-128-gcm` 和
-  `chacha20-poly1305`）、Hysteria2（QUIC）。两种配置格式都可以通过 `ports` 或
-  `mport` 启用 Hysteria2 的目标端口跳跃。Trojan、VLESS、VMess 和 Hysteria2 会遵循
-  `skip-cert-verify`，并给出警告。VMess、VLESS 和 Trojan 支持通过
-  [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing) 复用 TCP 传输。
-  UDP 支持见下方矩阵。
+  Trojan、VLESS、VMess AEAD 和 Hysteria2（QUIC）。Trojan、VLESS 和 VMess 支持
+  TCP、WebSocket、HTTP/2 POST 和 gRPC 传输。Trojan 始终使用 TLS，VLESS 和 VMess
+  也可使用明文传输。VMess 支持 `auto`、`aes-128-gcm` 和 `chacha20-poly1305`。
+  两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃。
+  Trojan、VLESS、VMess 和 Hysteria2 会遵循 `skip-cert-verify` 并给出警告。
+  TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
+  VMess、VLESS 和 Trojan 支持通过 [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing)
+  在 TCP 和 WebSocket 传输上复用 TCP 流。
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
   回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
   `UDP ASSOCIATE` 向本地应用开放该路径，Linux 混合数据面则通过 TUN 接入；
@@ -291,12 +292,12 @@ punt。启动时没有 DIRECT 条目的计划不会被挂载，重载时保持�
 | SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/password认证                               |
 | Shadowsocks | 支持：旧版 AEAD 与 2022（AES-128/256-GCM、ChaCha20-Poly1305）；单个 base64 PSK |
 | Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
-| VLESS       | 支持：在已配置的 TCP/TLS/WebSocket 传输上使用 UDP 命令                         |
+| VLESS       | 支持：在配置的流式传输上使用 UDP 命令                         |
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
-| Trojan      | 支持：在 TLS/TCP 或 TLS/WebSocket 上传送命令 0x03                              |
+| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                              |
 | HTTP        | 不支持；返回明确错误                                                           |
 
-Trojan UDP 在现有 TLS/TCP 或 TLS/WebSocket 传输上建立关联，每个数据报发送一个
+Trojan UDP 在配置的传输上建立关联，每个数据报发送一个
 SOCKS5 地址帧：地址、大端长度、CRLF 和载荷。单帧上限 8192 字节，不做拆分；
 超大数据报直接报错。
 
@@ -377,6 +378,9 @@ UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 
 详见 [`docs/config.md`](docs/config.md#56-process-and-uid-attribution-linux)。
 
 ## 协议互通测试
+
+回环测试使用带自签名 TLS 证书的 HTTP/2 服务端，验证 ALPN、流量控制、代理字节中继、
+gRPC 帧格式及尾部标头。mihomo 配置测试集覆盖 HTTP/2 POST 和 gRPC 传输选项。
 
 VMess/VLESS/Trojan 的 TCP、TLS 和 WebSocket 路径，以及 Trojan 与
 Shadowsocks UDP（旧版 AEAD 和 2022），提供环境变量控制的线级互通测试，

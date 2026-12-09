@@ -12,9 +12,8 @@ use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
-use crate::transport::{ProxyTransport, connect_transport};
+use crate::transport::{ProxyTransport, StreamTransport, connect_transport};
 use crate::udp::{UDP_CHANNEL_CAPACITY, UdpSession};
-use crate::ws::WsOptions;
 
 const COMMAND_CONNECT: u8 = 0x01;
 const COMMAND_UDP_ASSOCIATE: u8 = 0x03;
@@ -35,7 +34,7 @@ pub(crate) async fn connect(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
-    websocket: Option<&WsOptions>,
+    transport: &StreamTransport,
     target: &Target,
     dialer: &Dialer,
     keepalive: bool,
@@ -47,7 +46,7 @@ pub(crate) async fn connect(
         true,
         sni,
         skip_cert_verify,
-        websocket,
+        transport,
         dialer,
         keepalive,
     )
@@ -61,7 +60,7 @@ pub(crate) async fn connect(
 
 /// Open a Trojan UDP association for one fixed flow target.
 ///
-/// The association is carried over the same TLS/TCP or TLS/WebSocket transport
+/// The association is carried over the same configured transport
 /// as Trojan TCP. After the request header, each datagram uses the Trojan
 /// format: SOCKS5 address, big-endian payload length, CRLF, and payload.
 #[allow(clippy::too_many_arguments)]
@@ -71,7 +70,7 @@ pub(crate) async fn connect_udp(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
-    websocket: Option<&WsOptions>,
+    transport: &StreamTransport,
     target: &Target,
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
@@ -82,7 +81,7 @@ pub(crate) async fn connect_udp(
         true,
         sni,
         skip_cert_verify,
-        websocket,
+        transport,
         dialer,
         false,
     )

@@ -16,9 +16,8 @@ use crate::error::{ProxyError, Result};
 use crate::http;
 use crate::smux::{self, SmuxPool};
 use crate::target::{Target, TargetHost};
-use crate::transport::ProxyTransport;
+use crate::transport::{ProxyTransport, StreamTransport};
 use crate::udp::{MAX_UDP_DATAGRAM, UdpSession};
-use crate::ws::WsOptions as WebSocketOptions;
 use crate::{BoxedStream, shadowsocks, trojan, vless, vmess};
 
 const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,7 +50,7 @@ pub enum Outbound {
         password: String,
         sni: Option<String>,
         skip_cert_verify: bool,
-        ws: Option<WebSocketOptions>,
+        transport: StreamTransport,
         smux: Option<Arc<SmuxPool>>,
     },
     Vless {
@@ -61,7 +60,7 @@ pub enum Outbound {
         tls: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
-        ws: Option<WebSocketOptions>,
+        transport: StreamTransport,
         smux: Option<Arc<SmuxPool>>,
     },
     Vmess {
@@ -72,7 +71,7 @@ pub enum Outbound {
         tls: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
-        ws: Option<WebSocketOptions>,
+        transport: StreamTransport,
         smux: Option<Arc<SmuxPool>>,
     },
     Hysteria2(Hysteria2Outbound),
@@ -247,7 +246,7 @@ impl Outbound {
                 password,
                 sni,
                 skip_cert_verify,
-                ws,
+                transport,
                 ..
             } => {
                 trojan::connect(
@@ -256,7 +255,7 @@ impl Outbound {
                     password,
                     sni.as_deref(),
                     *skip_cert_verify,
-                    ws.as_ref(),
+                    transport,
                     target,
                     dialer,
                     keepalive,
@@ -270,7 +269,7 @@ impl Outbound {
                 tls,
                 sni,
                 skip_cert_verify,
-                ws,
+                transport,
                 ..
             } => {
                 vless::connect(
@@ -280,7 +279,7 @@ impl Outbound {
                     *tls,
                     sni.as_deref(),
                     *skip_cert_verify,
-                    ws.as_ref(),
+                    transport,
                     target,
                     dialer,
                     keepalive,
@@ -295,7 +294,7 @@ impl Outbound {
                 tls,
                 sni,
                 skip_cert_verify,
-                ws,
+                transport,
                 ..
             } => {
                 vmess::connect(
@@ -306,7 +305,7 @@ impl Outbound {
                     *tls,
                     sni.as_deref(),
                     *skip_cert_verify,
-                    ws.as_ref(),
+                    transport,
                     target,
                     dialer,
                     keepalive,
@@ -361,7 +360,7 @@ impl Outbound {
                 password,
                 sni,
                 skip_cert_verify,
-                ws,
+                transport,
                 ..
             } => {
                 trojan::connect_udp(
@@ -370,7 +369,7 @@ impl Outbound {
                     password,
                     sni.as_deref(),
                     *skip_cert_verify,
-                    ws.as_ref(),
+                    transport,
                     target,
                     dialer,
                 )
@@ -383,7 +382,7 @@ impl Outbound {
                 tls,
                 sni,
                 skip_cert_verify,
-                ws,
+                transport,
                 ..
             } => {
                 vless::connect_udp(
@@ -393,7 +392,7 @@ impl Outbound {
                     *tls,
                     sni.as_deref(),
                     *skip_cert_verify,
-                    ws.as_ref(),
+                    transport,
                     target,
                     dialer,
                 )
@@ -407,7 +406,7 @@ impl Outbound {
                 tls,
                 sni,
                 skip_cert_verify,
-                ws,
+                transport,
                 ..
             } => {
                 vmess::connect_udp(
@@ -418,7 +417,7 @@ impl Outbound {
                     *tls,
                     sni.as_deref(),
                     *skip_cert_verify,
-                    ws.as_ref(),
+                    transport,
                     target,
                     dialer,
                 )

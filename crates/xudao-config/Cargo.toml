@@ -16,6 +16,7 @@ serde_yaml_ng.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 ureq.workspace = true
+xudao-common = { path = "../xudao-common" }
 xudao-rules = { path = "../xudao-rules" }
 
 [dev-dependencies]
