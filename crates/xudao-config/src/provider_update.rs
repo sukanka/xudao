@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use xudao_rules::Rule;
 use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders, ProviderFiles};
 use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
 use crate::refresh::store_provider_cache;
-use crate::{Config, ConfigError, ProviderRefreshError, ProxyProviderKind};
+use crate::{Config, ConfigError, ProviderCacheStatus, ProviderRefreshError, ProxyProviderKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderSource {
@@ -30,6 +30,7 @@ impl ProviderSource {
 pub(crate) struct ProviderInputs {
     pub(crate) digests: BTreeMap<PathBuf, [u8; 32]>,
     uses: Vec<RuleSetUse>,
+    shared_paths: BTreeSet<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -40,6 +41,30 @@ struct RuleSetUse {
 }
 
 impl ProviderInputs {
+    pub(crate) fn identify_shared_paths(&mut self, config: &Config) {
+        let paths = config
+            .proxy_providers
+            .values()
+            .map(|p| &p.path)
+            .chain(config.rule_provider_caches.values().map(|p| &p.path));
+        let mut seen = BTreeMap::new();
+        for path in paths {
+            let canonical = path
+                .canonicalize()
+                .or_else(|_| {
+                    let parent = path.parent().unwrap_or(Path::new("."));
+                    parent
+                        .canonicalize()
+                        .map(|p| p.join(path.file_name().unwrap_or_default()))
+                })
+                .unwrap_or_else(|_| path.clone());
+            if let Some(other) = seen.insert(canonical, path) {
+                self.shared_paths.insert(other.clone());
+                self.shared_paths.insert(path.clone());
+            }
+        }
+    }
+
     pub(crate) fn record_use(&mut self, name: &str, target: &str, start: usize, len: usize) {
         self.uses.push(RuleSetUse {
             name: name.to_owned(),
@@ -61,16 +86,20 @@ pub struct PreparedProviderUpdate {
 impl PreparedProviderUpdate {
     /// Verify the local input, commit the cache and install the already built
     /// state under the same publication lock as a prepared reload.
-    pub fn publish(self, install: impl FnOnce()) -> Result<(), ProviderRefreshError> {
+    pub fn publish(
+        self,
+        install: impl FnOnce(),
+    ) -> Result<ProviderCacheStatus, ProviderRefreshError> {
         let _publication = CACHE_PUBLICATION
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.observed.verify().map_err(|_| conflict())?;
-        if let Some(bytes) = self.download {
-            store_provider_cache("provider", "", &self.path, &bytes)?;
-        }
+        let cache = match self.download {
+            Some(bytes) => store_provider_cache("provider", "", &self.path, &bytes)?,
+            None => ProviderCacheStatus::Unchanged,
+        };
         install();
-        Ok(())
+        Ok(cache)
     }
 }
 
@@ -117,12 +146,7 @@ impl Config {
         }
         // A single-path commit cannot independently update two registrations
         // backed by the same cache. Full reload can validate all uses together.
-        let paths = self
-            .proxy_providers
-            .values()
-            .map(|p| &p.path)
-            .chain(self.rule_provider_caches.values().map(|p| &p.path));
-        if paths.filter(|peer| *peer == path).nth(1).is_some() {
+        if original.inputs.shared_paths.contains(path) {
             return Err(ProviderRefreshError::new(
                 "provider-path-shared",
                 "providers sharing a path require a configuration reload",

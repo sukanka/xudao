@@ -74,6 +74,27 @@ pub struct ProviderCachePublication {
 }
 
 impl ProviderCachePublication {
+    /// Protect a previously loaded configuration from overwriting a more recent
+    /// provider commit when an embedder uses the plain configuration reload API.
+    pub fn for_loaded(source: Option<&ProviderConfigSource>) -> Result<Self, ConfigError> {
+        use sha2::{Digest, Sha256};
+        let lock = CACHE_PUBLICATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(source) = source {
+            for (path, digest) in &source.inputs.digests {
+                let bytes = crate::fetch::read_bounded("provider", "", path)?;
+                if <[u8; 32]>::from(Sha256::digest(bytes)) != *digest {
+                    return Err(ConfigError::Invalid(
+                        "provider file changed since configuration load [provider-cache-conflict]"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(Self { _lock: lock })
+    }
+
     /// Publish validated seeds without replacing a concurrently created cache.
     pub fn publish(&self, prepared: PreparedConfig) -> Result<LoadedConfig, ConfigError> {
         prepared.observed.verify()?;
@@ -183,8 +204,10 @@ impl ProviderConfigSource {
         if !loaded.config.proxy_providers.is_empty()
             || !loaded.config.rule_provider_caches.is_empty()
         {
+            let mut inputs = files.inputs.take();
+            inputs.identify_shared_paths(&loaded.config);
             loaded.config.provider_source = Some(Arc::new(Self {
-                inputs: files.inputs.take(),
+                inputs,
                 ..self.as_ref().clone()
             }));
         }

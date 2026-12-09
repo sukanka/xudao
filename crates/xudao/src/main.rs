@@ -6,9 +6,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
 use xudao_common::init_logging;
-use xudao_core::{Engine, ReloadNotifier, prepare_config};
+use xudao_core::{Engine, prepare_config};
 
 #[derive(Debug, Parser)]
 #[command(name = "xudao", version, about = "High-performance transparent proxy")]
@@ -58,21 +57,6 @@ fn base_directory(config: &Path, directory: Option<PathBuf>) -> PathBuf {
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ReloadCause {
-    Signal,
-    ProviderRefresh,
-}
-
-impl ReloadCause {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Signal => "signal",
-            Self::ProviderRefresh => "provider-refresh",
-        }
-    }
-}
-
 async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
     let prepared = prepare_config(path.clone(), base.clone())
@@ -90,11 +74,8 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     prepared
         .publish()
         .context("failed to publish provider seeds")?;
-    let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let mut server = Arc::clone(&engine)
-        .start_with_reload(ReloadNotifier::new(move || {
-            let _ = reload_tx.try_send(());
-        }))
+        .start()
         .await
         .context("failed to start listeners")?;
 
@@ -119,7 +100,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let mut datapath_check = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     datapath_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let cause = tokio::select! {
+        tokio::select! {
             _ = datapath_check.tick(), if server.monitors_fast_path() => {
                 server.check_fast_path().context("lost fast-path delivery prerequisites")?;
                 continue;
@@ -129,15 +110,14 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                 break;
             }
             _ = terminate.recv() => break,
-            _ = hangup.recv() => ReloadCause::Signal,
-            Some(()) = reload_rx.recv() => ReloadCause::ProviderRefresh,
+            _ = hangup.recv() => {},
         };
         match prepare_config(path.clone(), base.clone()).await {
             Ok(prepared) => {
                 let loaded = &prepared.loaded;
                 if loaded.config.api != api_config {
                     tracing::error!(
-                        cause = cause.as_str(),
+                        cause = "signal",
                         "configuration reload failed; keeping current config: \
                          API changes require a process restart"
                     );
@@ -149,7 +129,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                 let next_log_level = loaded.config.log_level;
                 match server.reload_prepared(prepared) {
                     Ok(()) => {
-                        tracing::info!(cause = cause.as_str(), "configuration reloaded");
+                        tracing::info!(cause = "signal", "configuration reloaded");
                         if next_log_level != configured_log_level {
                             tracing::warn!(
                                 "log-level changes require a process restart; keeping the \
@@ -160,7 +140,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                     }
                     Err(error) => {
                         tracing::error!(
-                            cause = cause.as_str(),
+                            cause = "signal",
                             %error,
                             "configuration reload failed; keeping current config"
                         );
@@ -169,7 +149,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
             }
             Err(error) => {
                 tracing::error!(
-                    cause = cause.as_str(),
+                    cause = "signal",
                     %error,
                     "configuration reload failed; keeping current config"
                 );

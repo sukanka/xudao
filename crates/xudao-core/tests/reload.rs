@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -118,7 +117,7 @@ fn serve_provider_once(body: &'static str) -> (String, std::thread::JoinHandle<(
 }
 
 #[tokio::test]
-async fn refreshed_rule_provider_cache_applies_on_reload_and_keeps_live_connection() {
+async fn rule_provider_update_routes_new_flows_and_keeps_live_connection() {
     timeout(Duration::from_secs(20), async {
         let echo = echo_server().await;
         let directory = tempfile::tempdir().expect("temp dir");
@@ -161,35 +160,18 @@ target = "DIRECT"
         let loaded = xudao_config::load_from_path_with_base(&config_path, directory.path())
             .expect("load config");
         let engine = Arc::new(Engine::new(loaded.config).expect("engine"));
-        let mut server = Arc::clone(&engine).start().await.expect("server");
+        let server = Arc::clone(&engine).start().await.expect("server");
         let proxy = mixed_address(&server);
 
         let mut live = socks5_connect(proxy, echo).await;
         roundtrip(&mut live, b"before").await;
 
-        let refresh_path = directory.path().join("rules.txt");
-        let source = engine.config().provider_source.clone().expect("source");
-        let status = tokio::task::spawn_blocking(move || {
-            let bytes = xudao_config::download_direct_provider(
-                "rule provider",
-                "switch",
-                &url,
-                &BTreeMap::new(),
-            )?;
-            source.publish_candidate(&refresh_path, bytes, |_| Ok(()))
-        })
-        .await
-        .expect("refresh task")
-        .expect("refresh cache");
-        assert_eq!(status, xudao_config::ProviderCacheStatus::Changed);
+        engine
+            .refresh_provider(xudao_core::ProviderSource::Rule, "switch")
+            .await
+            .expect("apply HTTP rule provider");
         provider_server.join().expect("provider server");
 
-        let refreshed = xudao_config::load_from_path_with_base(&config_path, directory.path())
-            .expect("reload config");
-        server.reload(refreshed.config).expect("reload");
-
-        // The connection that started before the reload keeps its original
-        // snapshot and keeps relaying.
         roundtrip(&mut live, b"after").await;
 
         // A new connection is routed by the refreshed rule set to `alt`.
