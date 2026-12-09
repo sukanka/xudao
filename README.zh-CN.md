@@ -44,8 +44,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - `GEOIP`/`GEOSITE` 规则，使用本地可用的 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan、VLESS、VMess AEAD 和 Hysteria2（QUIC）。Trojan、VLESS 和 VMess 支持
-  TCP、WebSocket、HTTP/2 POST 和 gRPC 传输。Trojan 始终使用 TLS，VLESS 和 VMess
-  也可使用明文传输。VMess 支持 `auto`、`aes-128-gcm` 和 `chacha20-poly1305`。
+  TCP、WebSocket 和 gRPC。VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
+  和 HTTP/2（`h2`）传输。Trojan 始终使用 TLS，VLESS 和 VMess 也可使用明文传输。
+  VMess 支持 `auto`、`aes-128-gcm` 和 `chacha20-poly1305`。
   两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃。
   Trojan、VLESS、VMess 和 Hysteria2 会遵循 `skip-cert-verify` 并给出警告。
   TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
@@ -379,8 +380,9 @@ UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 
 
 ## 协议互通测试
 
-回环测试使用带自签名 TLS 证书的 HTTP/2 服务端，验证 ALPN、流量控制、代理字节中继、
-gRPC 帧格式及尾部标头。mihomo 配置测试集覆盖 HTTP/2 POST 和 gRPC 传输选项。
+回环测试验证 VLESS 的 HTTP/1.1 GET 和 POST 伪装，包括首个请求体与后续原始字节流。
+带自签名 TLS 证书的 HTTP/2 服务端用于验证 ALPN、流量控制、HTTP/2 PUT、gRPC 帧格式
+及尾部标头。mihomo 配置测试集覆盖这三种传输。
 
 VMess/VLESS/Trojan 的 TCP、TLS 和 WebSocket 路径，以及 Trojan 与
 Shadowsocks UDP（旧版 AEAD 和 2022），提供环境变量控制的线级互通测试，

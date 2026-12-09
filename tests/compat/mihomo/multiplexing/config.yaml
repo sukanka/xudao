@@ -58,5 +58,44 @@ proxies:
       max-streams: 8
       only-tcp: false
 
+  - name: trojan-smux-ws
+    type: trojan
+    server: 192.0.2.56
+    port: 443
+    password: fixture-ws
+    network: ws
+    ws-opts:
+      path: /mux
+    smux:
+      enabled: true
+      protocol: smux
+  - name: vless-smux-http
+    type: vless
+    server: 192.0.2.57
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000057
+    network: http
+    smux:
+      enabled: true
+      protocol: smux
+  - name: vless-smux-h2
+    type: vless
+    server: 192.0.2.58
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000058
+    network: h2
+    smux:
+      enabled: true
+      protocol: smux
+  - name: trojan-smux-grpc
+    type: trojan
+    server: 192.0.2.59
+    port: 443
+    password: fixture-grpc
+    network: grpc
+    smux:
+      enabled: true
+      protocol: smux
+
 rules:
   - MATCH,vmess-smux

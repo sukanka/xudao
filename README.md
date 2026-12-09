@@ -45,8 +45,9 @@ still in progress.
   available.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
   Trojan, VLESS, VMess AEAD, and Hysteria2 (QUIC). Trojan, VLESS, and VMess
-  support TCP, WebSocket, HTTP/2 POST, and gRPC transports. Trojan requires
-  TLS. VLESS and VMess also support cleartext. VMess supports `auto`,
+  support TCP, WebSocket, and gRPC. VLESS and VMess also support mihomo's
+  HTTP/1.1 camouflage (`http`) and HTTP/2 (`h2`) transports. Trojan requires
+  TLS. VLESS and VMess can use cleartext. VMess supports `auto`,
   `aes-128-gcm`, and `chacha20-poly1305`. Hysteria2 supports destination port
   hopping through `ports` or `mport` in both config formats. `skip-cert-verify`
   is honored for Trojan, VLESS, VMess, and Hysteria2 with a warning. TCP is the
@@ -446,9 +447,10 @@ connection continues. See
 
 ## Protocol interop tests
 
-Loopback tests use an HTTP/2 server with a self-signed TLS certificate to check
-ALPN, flow control, proxy byte relay, and gRPC framing and trailers. The mihomo
-config corpus covers HTTP/2 POST and gRPC transport options.
+Loopback tests cover VLESS HTTP/1.1 camouflage with GET and POST, including the
+initial request body and subsequent raw traffic. An HTTP/2 server with a
+self-signed TLS certificate tests ALPN, flow control, HTTP/2 PUT, and gRPC
+framing and trailers. The mihomo config corpus covers all three transports.
 
 The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths, sing-mux `smux` with
 and without padding, and UDP paths have an env-gated wire interop harness

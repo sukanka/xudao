@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use h2::client::ResponseFuture;
 use h2::{RecvStream, SendStream};
-use http::header::{CONTENT_TYPE, HeaderMap, HeaderValue, TE, USER_AGENT};
+use http::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue, TE, USER_AGENT};
 use http::uri::Scheme;
 use http::{Method, Request, Response, StatusCode, Uri, Version};
 use rand::seq::SliceRandom;
@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Timeout, timeout};
-use xudao_common::http2::{Http2Options, MAX_HEADER_LIST_BYTES, parse_authority};
+use xudao_common::http_transport::{Http2Options, MAX_HEADER_LIST_BYTES, parse_authority};
 
 use crate::BoxedStream;
 use crate::error::{ProxyError, Result};
@@ -33,26 +33,27 @@ pub(crate) fn request(
     server: &str,
     port: u16,
     sni: Option<&str>,
-    tls: bool,
 ) -> Result<Request<()>> {
     let server = if server.contains(':') && !server.starts_with('[') {
         format!("[{server}]")
     } else {
         server.to_string()
     };
-    let (authority, path, headers) = match options {
-        Http2Options::Http(options) => {
-            let authority = match options.authority() {
-                Some(authority) => authority.clone(),
-                None => parse_authority(&server).map_err(ProxyError::Protocol)?,
-            };
-            let path = options
-                .paths()
+    let (method, authority, path, headers) = match options {
+        Http2Options::H2(options) => {
+            let authority = options
+                .hosts()
                 .choose(&mut rand::thread_rng())
-                .ok_or_else(|| {
-                    ProxyError::Protocol("HTTP/2 requires at least one path".to_string())
-                })?;
-            (authority, path.clone(), options.headers().clone())
+                .ok_or_else(|| ProxyError::Protocol("HTTP/2 requires at least one host".into()))?;
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+            headers.insert(USER_AGENT, HeaderValue::from_static("Go-http-client/2.0"));
+            (
+                Method::PUT,
+                authority.clone(),
+                options.path().clone(),
+                headers,
+            )
         }
         Http2Options::Grpc(options) => {
             let authority = if let Some(name) = sni {
@@ -69,17 +70,17 @@ pub(crate) fn request(
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
             headers.insert(TE, HeaderValue::from_static("trailers"));
             headers.insert(USER_AGENT, options.user_agent().clone());
-            (authority, options.path().clone(), headers)
+            (Method::POST, authority, options.path().clone(), headers)
         }
     };
     let uri = Uri::builder()
-        .scheme(if tls { Scheme::HTTPS } else { Scheme::HTTP })
+        .scheme(Scheme::HTTPS)
         .authority(authority)
         .path_and_query(path)
         .build()
         .map_err(|_| ProxyError::Protocol("invalid HTTP/2 request URI".into()))?;
     let mut request = Request::new(());
-    *request.method_mut() = Method::POST;
+    *request.method_mut() = method;
     *request.version_mut() = Version::HTTP_2;
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
@@ -298,7 +299,7 @@ fn copy_bytes(source: &mut Bytes, destination: &mut ReadBuf<'_>) {
 
 fn validate_response(response: Response<RecvStream>, grpc: bool) -> io::Result<ResponseState> {
     let (parts, body) = response.into_parts();
-    if !parts.status.is_success() || (grpc && parts.status != StatusCode::OK) {
+    if grpc && parts.status != StatusCode::OK {
         return Err(invalid_data(format!(
             "unexpected HTTP/2 response status {}",
             parts.status.as_u16()

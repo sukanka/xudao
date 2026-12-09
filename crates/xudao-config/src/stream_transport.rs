@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use xudao_common::http2::{GrpcOptions, Http2Options, Http2RequestOptions};
+use xudao_common::http_transport::{GrpcOptions, H2Options, Http2Options, HttpCamouflageOptions};
 
 use crate::error::ConfigError;
+use crate::model::StreamTransport;
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -25,7 +26,6 @@ impl StringOrList {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct HttpOptions {
     path: Option<StringOrList>,
-    host: Option<String>,
     method: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, StringOrList>,
@@ -34,17 +34,35 @@ pub(crate) struct HttpOptions {
 }
 
 impl HttpOptions {
-    pub(crate) fn convert(self) -> Result<Http2Options, ConfigError> {
-        Http2RequestOptions::new(
+    pub(crate) fn convert(self) -> Result<StreamTransport, ConfigError> {
+        HttpCamouflageOptions::new(
+            self.method.as_deref(),
             self.path.map(StringOrList::into_vec).unwrap_or_default(),
-            self.host,
             self.headers
                 .into_iter()
                 .map(|(name, values)| (name, values.into_vec()))
                 .collect(),
-            self.method.as_deref(),
         )
-        .map(Http2Options::Http)
+        .map(StreamTransport::HttpCamouflage)
+        .map_err(ConfigError::Invalid)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct H2TransportOptions {
+    host: Option<StringOrList>,
+    path: Option<String>,
+    #[serde(flatten)]
+    pub(crate) extra: BTreeMap<String, IgnoredAny>,
+}
+
+impl H2TransportOptions {
+    pub(crate) fn convert(self) -> Result<StreamTransport, ConfigError> {
+        H2Options::new(
+            self.host.map(StringOrList::into_vec).unwrap_or_default(),
+            self.path.as_deref(),
+        )
+        .map(|options| StreamTransport::Http2(Http2Options::H2(options)))
         .map_err(ConfigError::Invalid)
     }
 }
@@ -60,9 +78,9 @@ pub(crate) struct GrpcTransportOptions {
 }
 
 impl GrpcTransportOptions {
-    pub(crate) fn convert(self) -> Result<Http2Options, ConfigError> {
+    pub(crate) fn convert(self) -> Result<StreamTransport, ConfigError> {
         GrpcOptions::new(self.service_name.as_deref(), self.user_agent.as_deref())
-            .map(Http2Options::Grpc)
+            .map(|options| StreamTransport::Http2(Http2Options::Grpc(options)))
             .map_err(ConfigError::Invalid)
     }
 }

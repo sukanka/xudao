@@ -2585,6 +2585,7 @@ fn convert_transport(transport: &ConfigTransport) -> ProxyTransport {
             host: options.host.clone(),
             headers: options.headers.clone(),
         }),
+        ConfigTransport::HttpCamouflage(options) => ProxyTransport::HttpCamouflage(options.clone()),
         ConfigTransport::Http2(options) => ProxyTransport::Http2(options.clone()),
     }
 }

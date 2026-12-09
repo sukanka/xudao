@@ -247,6 +247,11 @@ smux:
 | Trojan | TLS/TCP, TLS/WebSocket | Dedicated Trojan UDP transport |
 | Other outbounds | Unsupported | Protocol's existing UDP behavior |
 
+Enabled `smux` requires TCP or WebSocket. HTTP/1.1 camouflage, HTTP/2, and
+gRPC use dedicated proxy sessions. Combining any of those transports with
+enabled `smux` fails native TOML validation. The YAML frontend skips the node
+with a warning. A disabled `smux` block is accepted.
+
 | Field (mihomo YAML) | Behavior |
 | --- | --- |
 | `enabled` | Defaults to `false`. |
@@ -373,42 +378,58 @@ Translation status: the `zh-CN` update for this section is pending.
 ### Stream transports
 
 For `vmess`, `vless`, and `trojan`, omit the transport table for TCP or set
-one of `ws`, `http2`, or `grpc` in the outbound table.
+one of `ws`, `http`, `h2`, or `grpc` in the outbound table. `http` and `h2`
+are available for VMess and VLESS. All three protocols support `ws` and `grpc`.
 
 ```toml
-# HTTP/2 POST tunnel
-http2 = { path = ["/stream", "/upload"], host = "cdn.example.com", headers = { "X-Node" = "primary" } }
+# HTTP/1.1 camouflage for VMess or VLESS
+http = { method = "GET", path = ["/", "/video"], headers = { Host = ["cdn.example.com"], Connection = ["keep-alive"] } }
 
-# gRPC Gun tunnel on another outbound
+# HTTP/2 on a different VMess or VLESS outbound
+# h2 = { host = ["cdn.example.com", "mirror.example.com"], path = "/stream" }
+
+# gRPC on another outbound
 # grpc = { service_name = "example.Service", user_agent = "grpc-go/1.36.0" }
 
 # WebSocket on another outbound
 # ws = { path = "/path", host = "cdn.example.com", headers = { "X-Node" = "primary" } }
 ```
 
-`tls` enables TLS for VMess and VLESS. Trojan always uses TLS. Both `http2`
-and `grpc` require ALPN `h2` over TLS and use prior-knowledge HTTP/2 with
+`tls` enables TLS for VMess and VLESS. Trojan always uses TLS. `h2` and
+`grpc` require ALPN `h2` over TLS and use prior-knowledge HTTP/2 with
 cleartext VMess or VLESS. `sni` (alias `server_name`) takes precedence for the
-TLS server name. WebSocket also uses its configured `Host` as a fallback.
-The other transports fall back to `server`. `skip_cert_verify` (alias
+TLS server name. WebSocket uses its configured `Host` as a fallback. The
+remaining transports fall back to `server`. `skip_cert_verify` (alias
 `allow_insecure`) explicitly disables certificate verification and emits a
 warning at load time.
 
-`http2.path` accepts a URI path with an optional query or a list of up to 32
-paths. The client picks one per connection and defaults to `/`. The method
-is `POST`. `http2.host` or a single `Host` entry in `http2.headers` supplies
-`:authority`, which defaults to `server`. Header values accept strings or
-lists. Connection-specific headers, HTTP framing headers, and custom
-pseudo-headers are rejected. The custom header limit is 32 entries and 8 KiB
-including HTTP/2 header accounting overhead.
+`http.method` accepts `GET` (default) and `POST`. `http.path` accepts a path or
+a list of paths and defaults to `/`. The client selects one path and one value
+for each configured header per connection. `http.headers.Host` defaults to the
+server host. The transport sets `Content-Length` to the length of the first
+proxy write and sends that write as the HTTP/1.1 request body. It strips the
+peer's response head and carries subsequent bytes directly in both directions.
+`Content-Length`, `Transfer-Encoding`, and `Trailer` are reserved request
+headers. The limits are 32 paths, 32 header names, 32 values per header, and
+8 KiB across custom header entries and values.
+
+`h2.host` accepts a host or a list of up to 32 hosts. The client chooses one
+per connection as `:authority`, defaulting to `www.example.com`. `h2.path` is
+a single path and defaults to `/`. The stream uses `PUT` with
+`Accept-Encoding: identity` and carries proxy bytes in both HTTP/2 bodies.
+The host setting controls HTTP routing. TLS still uses the configured server
+name or server host. Both `http` and `h2` treat these settings as URL paths,
+so characters such as `?` and `#` are percent-encoded.
 
 `grpc.service_name` sets `/<service>/Tun` and defaults to `/GunService/Tun`.
 A value starting with `/` supplies the complete request path. The gRPC
-authority uses the configured server name or the server endpoint.
-`grpc.user_agent` defaults to `grpc-go/1.36.0`. Each connection carries one
-uncompressed Gun stream that requires a successful `grpc-status` at end of
-stream. The inbound gRPC message limit is 1 MiB. Both transports cap inbound
-header lists at 16 KiB.
+authority uses the configured server name and falls back to the server
+endpoint for VMess and VLESS or the server host for Trojan. `grpc.user_agent`
+defaults to `grpc-go/1.36.0`. Each connection carries one uncompressed Gun
+stream that requires a successful `grpc-status` at end of stream. The inbound
+gRPC message limit is 1 MiB. All three HTTP transports cap inbound headers
+at 16 KiB. See [ADR 0016](adr/0016-http2-stream-transports.md) for the wire
+behavior and transport boundaries.
 
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
 `load-balance`. `url-test`, `fallback`, and `load-balance` groups run periodic
@@ -530,9 +551,10 @@ Compatibility rules:
 
 Supported proxy types are `DIRECT`, `REJECT`, `socks5`, `http`,
 `ss`/`shadowsocks`, `trojan`, `vless`, `vmess`, and `hysteria2`. Trojan, VLESS,
-and VMess AEAD support TCP, WebSocket, HTTP/2 POST, and gRPC. Trojan always
-uses TLS. VLESS and VMess support optional TLS. VMess AEAD supports the
-`auto`, `aes-128-gcm`, and `chacha20-poly1305` ciphers. Unknown proxy types, VLESS with
+and VMess AEAD support TCP, WebSocket, and gRPC. VMess and VLESS also support
+HTTP/1.1 camouflage and HTTP/2. Trojan always uses TLS. VLESS and VMess support
+optional TLS. VMess AEAD supports the `auto`, `aes-128-gcm`, and
+`chacha20-poly1305` ciphers. Unknown proxy types, VLESS with
 Reality, VLESS with a non-empty xtls `flow`, VMess with a nonzero `alterId`,
 non-AEAD VMess, authenticated transports, and plugin-based Shadowsocks are
 skipped with an aggregate warning; the warning names the node type and never
@@ -551,16 +573,18 @@ is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `skip-cert-verify`. `reality-opts`, `client-fingerprint`, and certificate
 `fingerprint` are accepted without failing. Reality nodes are skipped.
 
-| YAML network | Options | Wire behavior |
-| --- | --- | --- |
-| `http` | `http-opts.path`, `host`, `headers`, `method` | Raw proxy bytes in an HTTP/2 `POST` body. The [stream transport limits](#stream-transports) apply. |
-| `grpc` | `grpc-opts.grpc-service-name`, `grpc-user-agent` | HTTP/2 gRPC POST with a Gun protobuf bytes message per chunk. |
+| YAML network | Options | Outbounds | Wire behavior |
+| --- | --- | --- | --- |
+| `http` | `http-opts.method`, `path`, `headers` | VMess, VLESS | HTTP/1.1 GET or POST wrapping the first proxy write, followed by raw bytes. |
+| `h2` | `h2-opts.host`, `path` | VMess, VLESS | HTTP/2 PUT with `Accept-Encoding: identity` and raw proxy bytes in DATA frames. |
+| `grpc` | `grpc-opts.grpc-service-name`, `grpc-user-agent` | VMess, VLESS, Trojan | HTTP/2 POST with a Gun protobuf bytes message per gRPC frame. |
 
 The selected `network` must match its option block. `network: ws` accepts
 `ws-opts` and its legacy fields. WebSocket options alone still select WebSocket.
-HTTP/2 and gRPC options belong to their own networks and conflict with
-WebSocket settings. Unknown nested options warn, including gRPC pooling and
-keepalive settings.
+HTTP transport options conflict with WebSocket settings. Unknown nested
+options warn, including gRPC pooling and keepalive settings. Native TOML
+uses the corresponding `http`, `h2`, and `grpc` tables with the same
+[defaults and limits](#stream-transports).
 
 Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`,
 `IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`,
@@ -816,10 +840,9 @@ Known deviations from mihomo in this package:
   authenticated transports, and plugin transports are not implemented; affected
   nodes are skipped with warnings. Multiplexing supports the `smux` protocol
   for VMess AEAD, VLESS, and Trojan TCP flows.
-- Xudao's `network: http` uses an HTTP/2 POST stream. Mihomo uses HTTP/1.1
-  camouflage for `network: http` and has a separate `network: h2` configuration.
-  Xudao supports the documented HTTP path and header shapes for the POST subset.
-  gRPC uses a dedicated HTTP/2 connection for each proxy session.
+- The HTTP/1.1 camouflage transport supports `GET` and `POST`. gRPC uses a
+  dedicated HTTP/2 connection per proxy session. gRPC compression, pooling,
+  and keepalive tuning are outside the supported subset.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
@@ -1329,9 +1352,10 @@ errors. Startup and reload use the same validator.
   committed HTTP provider caches. It covers the documented inbound, outbound,
   group, DNS including top-level `hosts` maps, TUN, rule, rule-provider,
   proxy-provider, GEOIP/GEOSITE, eBPF, sniffer port mappings, Hysteria2 port
-  hopping, TCP `smux`, HTTP/2 POST, and gRPC. It also checks the expected warnings
-  or skips for known deviations (VLESS Reality/xtls `flow`, legacy VMess, `h2mux`,
-  and HTTP outbound UDP).
+  hopping, HTTP/1.1 camouflage, HTTP/2, gRPC, and outbound TCP `smux` over TCP
+  and WebSocket. It also checks that nodes combining `smux` with any HTTP
+  transport are skipped, along with warnings or skips for VLESS Reality and
+  xtls `flow`, legacy VMess, `h2mux`, and HTTP outbound UDP.
 - `cargo xtask compat --suite mihomo` (also a separate `compat` CI job) loads
   every fixture through the public `xudao-config` loader and asserts semantic
   outcomes: normalized fields, rule kinds and order, provider counts, and the

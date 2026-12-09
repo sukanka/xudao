@@ -887,6 +887,7 @@ fn multiplexing_fixture() {
 
     match config.resolve_outbound("vmess-smux") {
         Some(Outbound::Vmess(settings)) => {
+            assert_eq!(settings.transport, StreamTransport::Tcp);
             let smux = settings.smux.expect("smux settings");
             assert_eq!(smux.max_connections, 4);
             assert_eq!(smux.min_streams, 2);
@@ -899,6 +900,22 @@ fn multiplexing_fixture() {
         config.resolve_outbound("trojan-smux-disabled"),
         Some(Outbound::Trojan(settings)) if settings.smux.is_none()
     ));
+    assert!(matches!(
+        config.resolve_outbound("trojan-smux-ws"),
+        Some(Outbound::Trojan(settings)) if settings.smux.is_some()
+            && matches!(&settings.transport, StreamTransport::WebSocket(ws) if ws.path == "/mux")
+    ));
+    for (node, network) in [
+        ("vless-smux-http", "http"),
+        ("vless-smux-h2", "h2"),
+        ("trojan-smux-grpc", "grpc"),
+    ] {
+        assert!(config.resolve_outbound(node).is_none());
+        assert_warning(
+            &loaded,
+            &format!("smux with `{network}` transport requires TCP or WebSocket"),
+        );
+    }
     assert!(config.resolve_outbound("vmess-h2mux").is_none());
     assert!(config.resolve_outbound("smux-default-protocol").is_none());
     assert_warning(&loaded, "unsupported smux.protocol `h2mux`");
@@ -1033,7 +1050,6 @@ fn corpus_inventory_is_fully_asserted() {
         "ebpf",
         "geo",
         "groups",
-        "http2-transports",
         "hysteria2-port-hopping",
         "inbounds",
         "multiplexing",
@@ -1042,6 +1058,7 @@ fn corpus_inventory_is_fully_asserted() {
         "quic-sniffing",
         "rule-providers",
         "rules",
+        "stream-transports",
         "tun",
     ];
     assert_eq!(
@@ -1051,36 +1068,43 @@ fn corpus_inventory_is_fully_asserted() {
 }
 
 #[test]
-fn http2_transports_fixture() {
-    use xudao_common::http2::Http2Options;
+fn stream_transports_fixture() {
+    use xudao_common::http_transport::Http2Options;
 
-    let loaded = load("http2-transports");
+    let loaded = load("stream-transports");
     let config = &loaded.config;
     let members = &config.groups["transports"].members;
-    assert_eq!(members.len(), 6);
+    assert_eq!(members.len(), 7);
     for name in members {
-        let (transport, tls, sni, insecure) = match config.resolve_outbound(name) {
+        let (transport, tls, sni, insecure, smux) = match config.resolve_outbound(name) {
             Some(Outbound::Vmess(settings)) if name.starts_with("vmess-") => (
                 &settings.transport,
                 settings.tls,
                 settings.sni.as_deref(),
                 settings.skip_cert_verify,
+                settings.smux,
             ),
             Some(Outbound::Vless(settings)) if name.starts_with("vless-") => (
                 &settings.transport,
                 settings.tls,
                 settings.sni.as_deref(),
                 settings.skip_cert_verify,
+                settings.smux,
             ),
             Some(Outbound::Trojan(settings)) if name.starts_with("trojan-") => (
                 &settings.transport,
                 true,
                 settings.sni.as_deref(),
                 settings.skip_cert_verify,
+                settings.smux,
             ),
             other => panic!("unexpected {name} outbound: {other:?}"),
         };
-        assert_eq!(tls, !matches!(name.as_str(), "vless-http" | "vmess-grpc"));
+        assert!(smux.is_none());
+        assert_eq!(
+            tls,
+            !matches!(name.as_str(), "vless-http" | "vless-h2" | "vmess-grpc")
+        );
         assert_eq!(insecure, name == "vless-grpc");
         assert_eq!(
             sni,
@@ -1091,24 +1115,40 @@ fn http2_transports_fixture() {
             }
         );
         match transport {
-            StreamTransport::Http2(Http2Options::Http(options)) if name.ends_with("-http") => {
+            StreamTransport::HttpCamouflage(options) if name.ends_with("-http") => {
                 let paths: Vec<_> = options.paths().iter().map(|path| path.as_str()).collect();
-                let host = options.authority().map(|authority| authority.as_str());
-                match name.as_str() {
-                    "vmess-http" => {
-                        assert_eq!(paths, ["/upload", "/stream?node=1"]);
-                        assert_eq!(host, Some("web.example.invalid"));
-                        let headers: Vec<_> = options.headers().get_all("x-node").iter().collect();
-                        assert_eq!(headers, ["first", "second"]);
-                    }
-                    "vless-http" => {
-                        assert_eq!(paths, ["/vless"]);
-                        assert_eq!(host, Some("front.example.invalid:80"));
-                    }
-                    _ => {
-                        assert_eq!(paths, ["/"]);
-                        assert_eq!(host, None);
-                    }
+                let hosts: Vec<_> = options.hosts().iter().map(|host| host.as_str()).collect();
+                if name == "vmess-http" {
+                    assert_eq!(options.method().as_str(), "POST");
+                    assert_eq!(paths, ["/upload", "/stream%3Fnode=1"]);
+                    assert_eq!(hosts, ["web.example.invalid", "mirror.example.invalid"]);
+                    let (_, choices) = options
+                        .headers()
+                        .find(|(header, _)| *header == "x-node")
+                        .expect("X-Node");
+                    assert_eq!(choices, ["first", "second"]);
+                    let (_, choices) = options
+                        .headers()
+                        .find(|(header, _)| *header == "connection")
+                        .expect("Connection");
+                    assert_eq!(choices, ["keep-alive"]);
+                } else {
+                    assert_eq!(options.method().as_str(), "GET");
+                    assert_eq!(paths, ["/vless"]);
+                    assert!(hosts.is_empty());
+                }
+            }
+            StreamTransport::Http2(Http2Options::H2(options)) if name.ends_with("-h2") => {
+                let hosts: Vec<_> = options.hosts().iter().map(|host| host.as_str()).collect();
+                if name == "vmess-h2" {
+                    assert_eq!(
+                        hosts,
+                        ["h2.example.invalid", "alternate.example.invalid:8443"]
+                    );
+                    assert_eq!(options.path().as_str(), "/h2");
+                } else {
+                    assert_eq!(hosts, ["www.example.com"]);
+                    assert_eq!(options.path().as_str(), "/");
                 }
             }
             StreamTransport::Http2(Http2Options::Grpc(options)) if name.ends_with("-grpc") => {
@@ -1134,6 +1174,7 @@ fn http2_transports_fixture() {
     }
     assert_no_warning(&loaded, "skipped");
     assert_warning(&loaded, "http-opts.example-unknown");
+    assert_warning(&loaded, "h2-opts.example-unknown");
     assert_warning(&loaded, "grpc-opts.ping-interval");
     assert_warning(&loaded, "TLS certificate verification is disabled");
 }

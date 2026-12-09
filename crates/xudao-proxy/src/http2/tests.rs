@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::sync::Arc;
 
@@ -9,7 +8,7 @@ use tokio_rustls::TlsAcceptor;
 
 use super::*;
 use crate::transport::{StreamTransport, connect_transport};
-use crate::{Dialer, GrpcOptions, Http2RequestOptions, Outbound, Target, TargetHost};
+use crate::{Dialer, GrpcOptions, H2Options, Outbound, Target, TargetHost};
 
 const SNI: &str = "tls.example.invalid";
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,12 +85,12 @@ where
 
 async fn dial(port: u16, tls: bool, options: Http2Options) -> BoxedStream {
     connect_transport(
-        "127.0.0.1",
-        port,
+        ("127.0.0.1", port),
         tls,
         Some(SNI),
         true,
         &StreamTransport::Http2(options),
+        &[],
         &Dialer::default(),
         false,
     )
@@ -99,15 +98,13 @@ async fn dial(port: u16, tls: bool, options: Http2Options) -> BoxedStream {
     .expect("open HTTP/2 transport")
 }
 
-fn http_options() -> Http2Options {
-    Http2Options::Http(
-        Http2RequestOptions::new(
-            vec!["/stream?example=1".into()],
-            Some("web.example.invalid:8443".into()),
-            BTreeMap::from([("X-Node".into(), vec!["one".into(), "two".into()])]),
-            Some("POST"),
+fn h2_options() -> Http2Options {
+    Http2Options::H2(
+        H2Options::new(
+            vec!["web.example.invalid:8443".into()],
+            Some("/stream?example=1"),
         )
-        .expect("HTTP options"),
+        .expect("h2 options"),
     )
 }
 
@@ -133,13 +130,13 @@ fn grpc_trailers(status: &'static str) -> HeaderMap {
 async fn http_echoes_over_tls_with_flow_control_and_half_close() {
     timeout(TEST_TIMEOUT, async {
         let (port, server) = serve(true, 16 * 1024, |request, mut respond| async move {
-            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.method(), Method::PUT);
             assert_eq!(
                 request.uri(),
-                "https://web.example.invalid:8443/stream?example=1"
+                "https://web.example.invalid:8443/stream%3Fexample=1"
             );
-            let headers: Vec<_> = request.headers().get_all("x-node").iter().collect();
-            assert_eq!(headers, ["one", "two"]);
+            assert_eq!(request.headers()[ACCEPT_ENCODING], "identity");
+            assert_eq!(request.headers()[USER_AGENT], "Go-http-client/2.0");
             let mut body = request.into_body();
             let first = body
                 .data()
@@ -165,7 +162,7 @@ async fn http_echoes_over_tls_with_flow_control_and_half_close() {
                 .expect("reply after half-close");
         })
         .await;
-        let stream = dial(port, true, http_options()).await;
+        let stream = dial(port, true, h2_options()).await;
         let (mut reader, mut writer) = tokio::io::split(stream);
         let proxy_bytes: Vec<u8> = (0u8..=255).cycle().take(130_000).collect();
         let ((), output) = tokio::join!(
@@ -275,7 +272,7 @@ async fn grpc_echoes_trojan_bytes_over_tls_with_fragmented_messages() {
 async fn cleartext_grpc_works_with_small_send_windows() {
     timeout(TEST_TIMEOUT, async {
         let (port, server) = serve(false, 4, |request, mut respond| async move {
-            assert_eq!(request.uri().scheme_str(), Some("http"));
+            assert_eq!(request.uri().scheme_str(), Some("https"));
             let mut body = request.into_body();
             let mut wire = BytesMut::new();
             while let Some(data) = body.data().await {
@@ -466,12 +463,12 @@ async fn http2_requires_alpn_and_preserves_certificate_verification() {
                 let _ = TlsAcceptor::from(tls_config(alpn)).accept(tcp).await;
             });
             let connection = connect_transport(
-                "127.0.0.1",
-                port,
+                ("127.0.0.1", port),
                 true,
                 Some(SNI),
                 skip_verify,
-                &StreamTransport::Http2(http_options()),
+                &StreamTransport::Http2(h2_options()),
+                &[],
                 &Dialer::default(),
                 false,
             )
@@ -523,7 +520,7 @@ async fn http_can_send_after_peer_half_closes() {
             assert_eq!(&received[..], b"still writing");
         })
         .await;
-        let mut stream = dial(port, false, http_options()).await;
+        let mut stream = dial(port, false, h2_options()).await;
         assert_eq!(stream.read(&mut [0u8; 1]).await.expect("clean EOF"), 0);
         stream
             .write_all(b"still writing")

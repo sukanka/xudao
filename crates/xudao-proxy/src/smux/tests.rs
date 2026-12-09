@@ -322,3 +322,34 @@ async fn vless_outbound_clones_share_one_tcp_transport() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn outbound_smux_rejects_http_transports_before_dialing() {
+    use crate::{GrpcOptions, H2Options, Http2Options, HttpCamouflageOptions, StreamTransport};
+
+    for transport in [
+        StreamTransport::HttpCamouflage(
+            HttpCamouflageOptions::new(None, vec![], Default::default()).unwrap(),
+        ),
+        StreamTransport::Http2(Http2Options::H2(H2Options::new(vec![], None).unwrap())),
+        StreamTransport::Http2(Http2Options::Grpc(GrpcOptions::new(None, None).unwrap())),
+    ] {
+        let resolver = Arc::new(LoopbackResolver(AtomicUsize::new(0)));
+        let dialer = Dialer::new(None, Some(resolver.clone()));
+        let outbound = Outbound::Vless {
+            server: "proxy.example.invalid".to_string(),
+            port: 443,
+            uuid: uuid::Uuid::nil().to_string(),
+            tls: true,
+            sni: None,
+            skip_cert_verify: false,
+            transport,
+            smux: Some(Arc::new(SmuxPool::new(1, 1, 4, false))),
+        };
+        let result = outbound.connect(&target(), &dialer).await;
+        assert!(
+            matches!(result, Err(ProxyError::Unsupported(message)) if message.contains("smux requires TCP or WebSocket"))
+        );
+        assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
+    }
+}

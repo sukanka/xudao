@@ -216,8 +216,24 @@ impl Outbound {
                 method,
                 password,
             } => shadowsocks::connect(server, *port, method, password, target, dialer).await,
-            Self::Trojan { smux, .. } | Self::Vless { smux, .. } | Self::Vmess { smux, .. } => {
+            Self::Trojan {
+                smux, transport, ..
+            }
+            | Self::Vless {
+                smux, transport, ..
+            }
+            | Self::Vmess {
+                smux, transport, ..
+            } => {
                 if let Some(pool) = smux {
+                    if !matches!(
+                        transport,
+                        StreamTransport::Tcp | StreamTransport::WebSocket(_)
+                    ) {
+                        return Err(ProxyError::Unsupported(
+                            "smux requires TCP or WebSocket transport".into(),
+                        ));
+                    }
                     let destination = Target::parse_authority(smux::DESTINATION)?;
                     pool.connect(target, dialer, || {
                         self.connect_stream(&destination, dialer, true)

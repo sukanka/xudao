@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use indexmap::IndexMap;
 
 use ipnet::IpNet;
-use xudao_common::http2::Http2Options;
+use xudao_common::http_transport::{Http2Options, HttpCamouflageOptions};
 use xudao_rules::Rule;
 
 pub const DIRECT: &str = "DIRECT";
@@ -260,6 +260,7 @@ pub enum StreamTransport {
     #[default]
     Tcp,
     WebSocket(WsOptions),
+    HttpCamouflage(HttpCamouflageOptions),
     Http2(Http2Options),
 }
 

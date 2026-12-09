@@ -24,7 +24,9 @@ use crate::model::{
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
-use crate::stream_transport::{GrpcTransportOptions, HttpOptions, StringOrList};
+use crate::stream_transport::{
+    GrpcTransportOptions, H2TransportOptions, HttpOptions, StringOrList,
+};
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
 
@@ -295,6 +297,8 @@ struct MihomoProxy {
     network: Option<String>,
     #[serde(default)]
     http_opts: Option<HttpOptions>,
+    #[serde(default)]
+    h2_opts: Option<H2TransportOptions>,
     #[serde(default)]
     grpc_opts: Option<GrpcTransportOptions>,
     #[serde(default)]
@@ -967,7 +971,7 @@ fn convert_proxy(
         .map(str::to_ascii_lowercase);
     let network = network.as_deref();
     let unsupported_transport =
-        network.filter(|value| !matches!(*value, "tcp" | "ws" | "http" | "grpc"));
+        network.filter(|value| !matches!(*value, "tcp" | "ws" | "http" | "h2" | "grpc"));
     if matches!(kind.as_str(), "trojan" | "vless" | "vmess") {
         for (present, matches_network, option) in [
             (
@@ -980,6 +984,7 @@ fn convert_proxy(
                 network == Some("http"),
                 "http-opts",
             ),
+            (proxy.h2_opts.is_some(), network == Some("h2"), "h2-opts"),
             (
                 proxy.grpc_opts.is_some(),
                 network == Some("grpc"),
@@ -996,6 +1001,7 @@ fn convert_proxy(
     } else {
         for (present, option) in [
             (proxy.http_opts.is_some(), "http-opts"),
+            (proxy.h2_opts.is_some(), "h2-opts"),
             (proxy.grpc_opts.is_some(), "grpc-opts"),
         ] {
             if present {
@@ -1023,6 +1029,14 @@ fn convert_proxy(
         }
         Err(error) => return Err(error),
     };
+
+    if let Some(network) = network.filter(|value| smux.is_some() && !matches!(*value, "tcp" | "ws"))
+    {
+        stats.skip(format!(
+            "smux with `{network}` transport requires TCP or WebSocket"
+        ));
+        return Ok(None);
+    }
 
     match kind.as_str() {
         "socks5" => {
@@ -1125,7 +1139,9 @@ fn convert_proxy(
                 stats.skip("`trojan` with Reality");
                 return Ok(None);
             }
-            if let Some(transport) = unsupported_transport {
+            if let Some(transport) =
+                network.filter(|value| !matches!(*value, "tcp" | "ws" | "grpc"))
+            {
                 stats.skip(format!("`trojan` with `{transport}` transport"));
                 return Ok(None);
             }
@@ -1343,6 +1359,13 @@ fn take_stream_transport(
             }
             options.convert()
         }
+        Some("h2") => {
+            let options = proxy.h2_opts.take().unwrap_or_default();
+            for key in options.extra.keys() {
+                stats.ignore(format!("h2-opts.{key}"));
+            }
+            options.convert()
+        }
         Some("grpc") => {
             let options = proxy.grpc_opts.take().unwrap_or_default();
             for key in options.extra.keys() {
@@ -1356,7 +1379,7 @@ fn take_stream_transport(
         }
         _ => return Ok(StreamTransport::Tcp),
     };
-    options.map(StreamTransport::Http2).map_err(|error| {
+    options.map_err(|error| {
         ConfigError::Invalid(format!(
             "proxy `{}` transport options are invalid: {error}",
             proxy.name

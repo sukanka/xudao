@@ -5,6 +5,7 @@ mod dialer;
 mod error;
 mod http;
 mod http2;
+mod http_camouflage;
 pub mod inbound;
 pub mod outbound;
 pub mod probe;
@@ -39,7 +40,9 @@ pub use udp::{
     MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT, UdpCounters, UdpFlow, UdpSession,
 };
 pub use ws::WsOptions;
-pub use xudao_common::http2::{GrpcOptions, Http2Options, Http2RequestOptions};
+pub use xudao_common::http_transport::{
+    GrpcOptions, H2Options, Http2Options, HttpCamouflageOptions,
+};
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 

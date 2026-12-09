@@ -21,7 +21,7 @@ use crate::model::{
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
-use crate::stream_transport::{GrpcTransportOptions, HttpOptions};
+use crate::stream_transport::{GrpcTransportOptions, H2TransportOptions, HttpOptions};
 
 #[derive(Debug, Deserialize)]
 struct NativeConfig {
@@ -144,8 +144,11 @@ struct NativeOutbound {
 #[derive(Debug, Deserialize)]
 struct NativeStreamTransport {
     ws: Option<NativeWsOptions>,
-    http2: Option<HttpOptions>,
+    http: Option<HttpOptions>,
+    h2: Option<H2TransportOptions>,
     grpc: Option<GrpcTransportOptions>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -929,13 +932,18 @@ fn convert_outbound(
         } => {
             validate_remote(&server, port, "trojan")?;
             validate_nonempty(&password, "trojan password")?;
+            if transport.http.is_some() || transport.h2.is_some() {
+                return Err(ConfigError::Unsupported(format!(
+                    "Trojan outbound `{name}` does not support http or h2 transport"
+                )));
+            }
             Ok(Outbound::Trojan(TrojanOutbound {
                 server,
                 port,
                 password,
                 sni,
                 skip_cert_verify,
-                transport: transport.convert(name, warnings)?,
+                transport: transport.convert(name, warnings, smux.is_some())?,
                 smux,
             }))
         }
@@ -957,7 +965,7 @@ fn convert_outbound(
                 tls,
                 sni,
                 skip_cert_verify,
-                transport: transport.convert(name, warnings)?,
+                transport: transport.convert(name, warnings, smux.is_some())?,
                 smux,
             }))
         }
@@ -998,7 +1006,7 @@ fn convert_outbound(
                 tls,
                 sni,
                 skip_cert_verify,
-                transport: transport.convert(name, warnings)?,
+                transport: transport.convert(name, warnings, smux.is_some())?,
                 smux,
             }))
         }
@@ -1039,31 +1047,51 @@ impl NativeStreamTransport {
         self,
         name: &str,
         warnings: &mut Vec<String>,
+        smux: bool,
     ) -> Result<StreamTransport, ConfigError> {
-        let options = match (self.ws, self.http2, self.grpc) {
-            (None, None, None) => return Ok(StreamTransport::Tcp),
-            (Some(ws), None, None) => {
+        if self.extra.contains_key("http2") {
+            return Err(ConfigError::Invalid(format!(
+                "outbound `{name}` uses `http2`; use `h2` for mihomo HTTP/2"
+            )));
+        }
+        for key in self.extra.keys() {
+            warnings.push(format!("unknown key `{key}` in outbounds.{name}"));
+        }
+        let (outcome, table) = match (self.ws, self.http, self.h2, self.grpc) {
+            (None, None, None, None) => return Ok(StreamTransport::Tcp),
+            (Some(ws), None, None, None) => {
                 return convert_ws_options(ws).map(StreamTransport::WebSocket);
             }
-            (None, Some(http2), None) => {
-                for key in http2.extra.keys() {
-                    warnings.push(format!("unknown key `{key}` in outbounds.{name}.http2"));
+            (None, Some(http), None, None) => {
+                for key in http.extra.keys() {
+                    warnings.push(format!("unknown key `{key}` in outbounds.{name}.http"));
                 }
-                http2.convert()
+                (http.convert(), "http")
             }
-            (None, None, Some(grpc)) => {
+            (None, None, Some(h2), None) => {
+                for key in h2.extra.keys() {
+                    warnings.push(format!("unknown key `{key}` in outbounds.{name}.h2"));
+                }
+                (h2.convert(), "h2")
+            }
+            (None, None, None, Some(grpc)) => {
                 for key in grpc.extra.keys() {
                     warnings.push(format!("unknown key `{key}` in outbounds.{name}.grpc"));
                 }
-                grpc.convert()
+                (grpc.convert(), "grpc")
             }
             _ => {
                 return Err(ConfigError::Invalid(format!(
-                    "outbound `{name}` may only set one of ws, http2, and grpc"
+                    "outbound `{name}` may only set one of ws, http, h2, and grpc"
                 )));
             }
         };
-        options.map(StreamTransport::Http2)
+        if smux {
+            return Err(ConfigError::Unsupported(format!(
+                "outbound `{name}` enables smux with `{table}` transport. Smux requires TCP or WebSocket"
+            )));
+        }
+        outcome.map_err(|error| ConfigError::Invalid(format!("outbounds.{name}.{table}: {error}")))
     }
 }
 

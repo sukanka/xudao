@@ -7,13 +7,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::BoxedStream;
 use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
 use crate::transport::{ProxyTransport, StreamTransport, connect_transport};
 use crate::udp::{UDP_CHANNEL_CAPACITY, UdpSession};
+use crate::{BoxedStream, Http2Options};
 
 const COMMAND_CONNECT: u8 = 0x01;
 const COMMAND_UDP_ASSOCIATE: u8 = 0x03;
@@ -24,7 +24,6 @@ const CRLF: &[u8; 2] = b"\r\n";
 /// being split, because every frame is delivered as a separate datagram.
 const MAX_TROJAN_UDP_PAYLOAD: usize = 8192;
 const MAX_SOCKS_ADDR_LEN: usize = 1 + 1 + 255 + 2;
-const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[allow(clippy::too_many_arguments)]
@@ -40,18 +39,17 @@ pub(crate) async fn connect(
     keepalive: bool,
 ) -> Result<ProxyTransport> {
     let request = build_request(password, target, COMMAND_CONNECT)?;
-    let mut stream = connect_transport(
-        server,
-        port,
+    let stream = connect_transport(
+        (server, port),
         true,
-        sni,
+        transport_sni(server, sni, transport)?,
         skip_cert_verify,
         transport,
+        &request,
         dialer,
         keepalive,
     )
     .await?;
-    stream.write_all(&request).await?;
     Ok(ProxyTransport {
         io: stream,
         relay: None,
@@ -75,23 +73,35 @@ pub(crate) async fn connect_udp(
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
     let request = build_request(password, target, COMMAND_UDP_ASSOCIATE)?;
-    let mut stream = connect_transport(
-        server,
-        port,
+    let stream = connect_transport(
+        (server, port),
         true,
-        sni,
+        transport_sni(server, sni, transport)?,
         skip_cert_verify,
         transport,
+        &request,
         dialer,
         false,
     )
     .await?;
 
-    timeout(UDP_HANDSHAKE_TIMEOUT, stream.write_all(&request))
-        .await
-        .map_err(|_| ProxyError::Connect("Trojan UDP handshake timed out".to_string()))??;
-
     Ok(spawn_udp_session(stream, target.clone()))
+}
+
+fn transport_sni<'a>(
+    server: &'a str,
+    sni: Option<&'a str>,
+    transport: &StreamTransport,
+) -> Result<Option<&'a str>> {
+    match transport {
+        // Mihomo uses Trojan's SNI, which defaults to the node host, for both
+        // the TLS handshake and the gRPC authority.
+        StreamTransport::Http2(Http2Options::Grpc(_)) => Ok(sni.or(Some(server))),
+        StreamTransport::HttpCamouflage(_) | StreamTransport::Http2(Http2Options::H2(_)) => Err(
+            ProxyError::Unsupported("Trojan does not support http or h2 transport".into()),
+        ),
+        _ => Ok(sni),
+    }
 }
 
 fn spawn_udp_session(stream: BoxedStream, target: Target) -> Box<dyn UdpSession> {

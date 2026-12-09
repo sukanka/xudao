@@ -35,18 +35,17 @@ pub(crate) async fn connect(
     pooled: bool,
 ) -> Result<ProxyTransport> {
     let request = build_request(uuid, target, 0x01)?;
-    let mut stream = connect_transport(
-        server,
-        port,
+    let stream = connect_transport(
+        (server, port),
         tls,
         sni,
         skip_cert_verify,
         transport,
+        &request,
         dialer,
         pooled,
     )
     .await?;
-    stream.write_all(&request).await?;
 
     let (plain, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
     let relay = tokio::spawn(async move {
@@ -87,23 +86,20 @@ pub(crate) async fn connect_udp(
 ) -> Result<Box<dyn UdpSession>> {
     let request = build_request(uuid, target, 0x02)?;
     let mut stream = connect_transport(
-        server,
-        port,
+        (server, port),
         tls,
         sni,
         skip_cert_verify,
         transport,
+        &request,
         dialer,
         false,
     )
     .await?;
 
-    timeout(RESPONSE_HEADER_TIMEOUT, async {
-        stream.write_all(&request).await?;
-        read_response_header(&mut stream).await
-    })
-    .await
-    .map_err(|_| ProxyError::Connect("VLESS UDP handshake timed out".to_string()))??;
+    timeout(RESPONSE_HEADER_TIMEOUT, read_response_header(&mut stream))
+        .await
+        .map_err(|_| ProxyError::Connect("VLESS UDP handshake timed out".to_string()))??;
 
     let (reader, writer) = tokio::io::split(stream);
     let (sender, incoming) = mpsc::channel(UDP_CHANNEL_CAPACITY);

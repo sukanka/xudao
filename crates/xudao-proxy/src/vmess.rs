@@ -29,7 +29,6 @@ const DUPLEX_BUFFER: usize = 64 * 1024;
 const MAX_WRITE_CHUNK: usize = 8 * 1024;
 const MAX_READ_CHUNK: usize = u16::MAX as usize;
 const MAX_RESPONSE_HEADER: usize = 1024;
-const HEADER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const VMESS_CHUNK_TAG_LEN: usize = 16;
 /// Packet mode carries one datagram per AEAD chunk. The 16-byte authentication
@@ -234,27 +233,17 @@ pub(crate) async fn connect(
     keepalive: bool,
 ) -> Result<ProxyTransport> {
     let (header, session) = build_request(uuid, cipher, target, COMMAND_TCP)?;
-    let mut stream = connect_transport(
-        server,
-        port,
+    let stream = connect_transport(
+        (server, port),
         tls,
         sni,
         skip_cert_verify,
         transport,
+        &header,
         dialer,
         keepalive,
     )
     .await?;
-
-    match timeout(HEADER_WRITE_TIMEOUT, stream.write_all(&header)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(error.into()),
-        Err(_) => {
-            return Err(ProxyError::Connect(
-                "VMess request header write timed out".to_string(),
-            ));
-        }
-    }
 
     let (plain, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
     let relay = tokio::spawn(async move {
@@ -289,27 +278,17 @@ pub(crate) async fn connect_udp(
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
     let (header, session) = build_request(uuid, cipher, target, COMMAND_UDP)?;
-    let mut stream = connect_transport(
-        server,
-        port,
+    let stream = connect_transport(
+        (server, port),
         tls,
         sni,
         skip_cert_verify,
         transport,
+        &header,
         dialer,
         false,
     )
     .await?;
-
-    match timeout(HEADER_WRITE_TIMEOUT, stream.write_all(&header)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(error.into()),
-        Err(_) => {
-            return Err(ProxyError::Connect(
-                "VMess UDP request header write timed out".to_string(),
-            ));
-        }
-    }
 
     Ok(spawn_udp_session(stream, session))
 }

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod fast_path;
-pub mod http2;
+pub mod http_transport;
 pub mod log_bus;
 pub mod logging;
 

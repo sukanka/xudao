@@ -12,7 +12,8 @@ proxies:
       method: POST
       path: [/upload, /stream?node=1]
       headers:
-        Host: web.example.invalid
+        Host: [web.example.invalid, mirror.example.invalid]
+        Connection: [keep-alive]
         X-Node: [first, second]
       example-unknown: true
   - name: vless-http
@@ -23,13 +24,25 @@ proxies:
     network: http
     http-opts:
       path: /vless
-      host: front.example.invalid:80
-  - name: trojan-http
-    type: trojan
+  - name: vmess-h2
+    type: vmess
     server: proxy.example.invalid
     port: 443
-    password: fixture-trojan
-    network: http
+    uuid: 00000000-0000-0000-0000-000000000005
+    tls: true
+    network: h2
+    h2-opts:
+      host: [h2.example.invalid, alternate.example.invalid:8443]
+      path: /h2
+      example-unknown: true
+  - name: vless-h2
+    type: vless
+    server: proxy.example.invalid
+    port: 80
+    uuid: 00000000-0000-0000-0000-000000000006
+    network: h2
+    smux:
+      enabled: false
   - name: vmess-grpc
     type: vmess
     server: proxy.example.invalid
@@ -61,6 +74,6 @@ proxies:
 proxy-groups:
   - name: transports
     type: select
-    proxies: [vmess-http, vless-http, trojan-http, vmess-grpc, vless-grpc, trojan-grpc]
+    proxies: [vmess-http, vless-http, vmess-h2, vless-h2, vmess-grpc, vless-grpc, trojan-grpc]
 rules:
   - MATCH,transports

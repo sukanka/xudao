@@ -1,15 +1,19 @@
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
+use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use xudao_common::http_transport::{Http2Options, HttpCamouflageOptions};
 
 use crate::BoxedStream;
 use crate::dialer::Dialer;
-use crate::error::Result;
-use crate::http2;
+use crate::error::{ProxyError, Result};
 use crate::tls::wrap_tls;
 use crate::ws::{self, WsOptions};
-use xudao_common::http2::Http2Options;
+use crate::{http_camouflage, http2};
+
+const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A proxied TCP stream and, for protocols with a duplex codec, its relay.
 pub(crate) struct ProxyTransport {
@@ -22,24 +26,26 @@ pub enum StreamTransport {
     #[default]
     Tcp,
     WebSocket(WsOptions),
+    HttpCamouflage(HttpCamouflageOptions),
     Http2(Http2Options),
 }
 
-/// Build the transport stack for an outbound.
+/// Build the transport stack and send the first proxy write.
+/// HTTP camouflage puts that write in its HTTP/1.1 request body.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect_transport(
-    server: &str,
-    port: u16,
+    (server, port): (&str, u16),
     tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
     transport: &StreamTransport,
+    handshake: &[u8],
     dialer: &Dialer,
     keepalive: bool,
 ) -> Result<BoxedStream> {
     let request = match transport {
         StreamTransport::Http2(options) => Some((
-            http2::request(options, server, port, sni, tls)?,
+            http2::request(options, server, port, sni)?,
             matches!(options, Http2Options::Grpc(_)),
         )),
         _ => None,
@@ -65,12 +71,29 @@ pub(crate) async fn connect_transport(
     } else {
         Box::new(tcp)
     };
-
-    if let Some((request, grpc)) = request {
-        return http2::connect(stream, request, grpc).await;
-    }
-    if let StreamTransport::WebSocket(options) = transport {
-        return Ok(Box::new(ws::connect(stream, options, server).await?));
+    let mut stream: BoxedStream = match transport {
+        StreamTransport::HttpCamouflage(options) => {
+            return timeout(
+                HANDSHAKE_WRITE_TIMEOUT,
+                http_camouflage::connect(stream, options, server, handshake),
+            )
+            .await
+            .map_err(|_| {
+                ProxyError::Timeout("HTTP camouflage handshake write timed out".into())
+            })?;
+        }
+        StreamTransport::WebSocket(options) => {
+            Box::new(ws::connect(stream, options, server).await?)
+        }
+        _ => match request {
+            Some((request, grpc)) => http2::connect(stream, request, grpc).await?,
+            None => stream,
+        },
+    };
+    if !handshake.is_empty() {
+        timeout(HANDSHAKE_WRITE_TIMEOUT, stream.write_all(handshake))
+            .await
+            .map_err(|_| ProxyError::Timeout("proxy request header write timed out".into()))??;
     }
     Ok(stream)
 }
