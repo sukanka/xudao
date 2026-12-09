@@ -820,11 +820,6 @@ fn dns_queries_are_forwarded_to_the_loopback_service_with_the_original_tuple() {
 
 #[test]
 fn a_dns_factory_that_cannot_connect_fails_without_reply() {
-    let (original, peer) = packet_pair();
-    let runtime = Runtime::new().expect("runtime");
-    let recorder = Arc::new(Recorder::default());
-    let observer = Arc::new(Observer::default());
-
     struct FailingFactory;
 
     impl DnsSocketFactory for FailingFactory {
@@ -833,16 +828,57 @@ fn a_dns_factory_that_cannot_connect_fails_without_reply() {
         }
     }
 
-    // Bind a listener that never answers so the flow, not the listener, fails.
+    check_dns_factory_failure(Arc::new(FailingFactory));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dns_dispatch_obeys_callback_refusal_and_revocation() {
+    use xudao_android::protect::{ProtectorSlot, install_protect_fd};
+    use xudao_common::net::OutboundSockets;
+
+    struct ProtectedFactory(OutboundSockets);
+    impl DnsSocketFactory for ProtectedFactory {
+        fn connect(&self, target: SocketAddr) -> io::Result<std::net::UdpSocket> {
+            let fd = rustix::net::socket(AddressFamily::INET, SocketType::DGRAM, None)?;
+            self.0.protect(&fd, None).map_err(io::Error::other)?;
+            let socket = std::net::UdpSocket::from(fd);
+            socket.connect(target)?;
+            Ok(socket)
+        }
+    }
+
+    let slot = Arc::new(ProtectorSlot::default());
+    let calls = Arc::new(AtomicU64::new(0));
+    install_protect_fd(&slot, {
+        let calls = calls.clone();
+        move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    })
+    .expect("install callback");
+    let factory = Arc::new(ProtectedFactory(OutboundSockets::protected(slot.clone())));
+    check_dns_factory_failure(factory.clone());
+    slot.revoke();
+    check_dns_factory_failure(factory);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(slot.failures(), 2);
+}
+
+fn check_dns_factory_failure(factory: Arc<dyn DnsSocketFactory>) {
+    let (original, peer) = packet_pair();
+    let runtime = Runtime::new().expect("runtime");
+    let recorder = Arc::new(Recorder::default());
+    let observer = Arc::new(Observer::default());
     let listener = std::net::UdpSocket::bind("127.0.0.1:0").expect("listener");
     let listen = listener.local_addr().expect("listener address");
-    drop(listener);
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
 
     let mut options = engine_options(&runtime, echo(&recorder, b"-handler"));
-    options.dns = Some(DnsForwarding {
-        listen,
-        factory: Arc::new(FailingFactory),
-    });
+    options.dns = Some(DnsForwarding { listen, factory });
     options.observer = Some(Arc::clone(&observer) as Arc<dyn FailureObserver>);
     let engine = UdpPacketEngine::start(original.as_fd(), options).expect("engine");
 
@@ -854,6 +890,10 @@ fn a_dns_factory_that_cannot_connect_fails_without_reply() {
 
     assert!(wait_for(|| engine.stats().dns_errors == 1));
     assert_eq!(observer.failures(), vec![FlowFailure::Dns]);
+    assert_eq!(
+        listener.recv_from(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     assert_eq!(recorder.flows().len(), 0);
     runtime.block_on(engine.stop());
 }
