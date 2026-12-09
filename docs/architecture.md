@@ -92,6 +92,17 @@ flowchart LR
 The fast path follows the dae pattern: classify at TC, redirect proxied flows into
 a dedicated TUN-style device, and keep direct flows in the kernel.
 
+Implementation status: the first Linux slice is implemented as an opt-in TC
+`cls_bpf` ingress classifier on explicitly configured LAN interfaces. It sets
+`DIRECT_MARK` (`0x8`) for forwarded IPv4/IPv6 TCP and UDP destinations covered
+by a leading non-overlapping `IP-CIDR`/`IP-CIDR6` run plus an optional terminal
+`MATCH`; the nftables `direct` chain uses `accept` to stop prerouting before
+TPROXY/TUN capture, and the jump is installed only after a successful attach.
+DNS and UDP 443 always punt, and local output and WAN ingress are not attached.
+TC redirect/`bpf_sk_assign`, flow and UDP NAT state, the full rule subset,
+Android GKI 6.1/root-helper support, and benchmarks remain
+([ADR 0010](adr/0010-ebpf-fast-path.md)).
+
 1. Attach TC programs to WAN egress and, when configured, LAN ingress/egress.
 2. Build a flow key from L3/L4 headers plus metadata: UID, process, interface,
    mark, and DNS-derived domain-to-IP associations.
@@ -170,12 +181,16 @@ the performance path. Benchmark against gVisor before locking the choice.
 
 ## 6. Datapath backends
 
-| Backend  | Platform              | Requires                                                      | Role                                                                                    |
-| -------- | --------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | primary performance path; kernel direct bypass; primary rooted Android path             |
-| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP path; UDP uses the TUN capture; fallback when eBPF is unavailable |
-| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback              |
-| `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                           |
+| Backend  | Platform              | Requires                                                      | Role                                                                                         |
+| -------- | --------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | current Linux DIRECT bypass slice; eventual primary performance path and rooted Android path |
+| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP path; UDP uses the TUN capture; fallback when eBPF is unavailable      |
+| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback                   |
+| `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                                |
+
+The current Linux `ebpf` backend is the opt-in DIRECT bypass slice described in
+section 4. It does not yet redirect proxied flows, accelerate local output, or
+maintain per-flow UDP NAT state.
 
 All backends implement:
 
@@ -234,11 +249,12 @@ silently.
 - Changes that need new kernel state are rejected with an explicit
   restart-required error and the old snapshot stays live: the set, names,
   addresses, or protocols of non-transparent inbounds; the set, names, listen
-  addresses, or `block_quic` of transparent inbounds; any `tun` change; enabling
-  or disabling the DNS listener or changing its listen address; and changes to
-  the derived outbound socket mark. API listen-address/secret changes are
-  rejected before reload, and the tracing log-level filter is installed once and
-  changes only after a restart.
+  addresses, or `block_quic` of transparent inbounds; any `tun` change; any
+  `ebpf` topology change (`enable`, `interfaces`, `require`, `max_rules`);
+  enabling or disabling the DNS listener or changing its listen address; and
+  changes to the derived outbound socket mark. API listen-address/secret changes
+  are rejected before reload, and the tracing log-level filter is installed
+  once and changes only after a restart.
 - HTTP proxy-provider and HTTP rule-provider caches refresh on their configured
   positive interval; values below 60 seconds are clamped to 60, and missing or
   zero intervals are not scheduled. Fetches share the bounded loader: HTTP(S)
@@ -252,8 +268,9 @@ silently.
   flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
   process rules need it. Forwarded and container flows have no local socket in
   the proxy namespace and cannot match process/UID conditions; the connection
-  continues. Android `VpnService` UID lookup is pending, and eBPF remains the
-  proposed fast path in [ADR 0010](adr/0010-ebpf-fast-path.md). See
+  continues. Android `VpnService` UID lookup and eBPF process attribution are
+  pending. The first eBPF DIRECT fast path is implemented; see
+  [ADR 0010](adr/0010-ebpf-fast-path.md) and
   [ADR 0008](adr/0008-process-metadata.md).
 - Bound file size, nesting depth, and alias expansion.
 - See `docs/config.md`.
@@ -315,8 +332,11 @@ platform code contained.
 
 Plans are directional and may change. Current implementation status is
 summarized in `README.md`: process/UID matching is Linux-local today
-([ADR 0008](adr/0008-process-metadata.md)), and the first eBPF slice is proposed,
-not implemented ([ADR 0010](adr/0010-ebpf-fast-path.md)).
+([ADR 0008](adr/0008-process-metadata.md)), and the first Linux
+forwarded-ingress DIRECT eBPF slice is implemented
+([ADR 0010](adr/0010-ebpf-fast-path.md)). TC redirect, local output, the full
+rule subset, flow/NAT state, Android GKI 6.1/root-helper support, and
+benchmarks remain.
 
 ### Phase 0 — Bootstrap
 
@@ -332,7 +352,8 @@ config reload is atomic; CI is green.
 
 TPROXY and TUN backends on Linux, Android `VpnService` vertical slice, lwIP
 netstack, SS-2022 outbound, DNS interception/fake-IP, original-destination
-fidelity, UDP relay, basic rules and groups. eBPF spike with a documented result.
+fidelity, UDP relay, basic rules and groups. eBPF DIRECT slice with a documented
+result.
 
 Exit: LAN and local traffic are transparently proxied on a supported Linux kernel;
 Android proxies device traffic without root; netns e2e covers TCP, UDP, DNS, IPv6.

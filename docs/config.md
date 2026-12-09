@@ -178,19 +178,38 @@ browsers fall back to TCP instead of bypassing the proxy. Set it to false if
 QUIC should go direct. Hysteria2 uses UDP; when its server port is 443,
 `block_quic` must be false or config validation fails.
 
-### 4.1 eBPF fast path (opt-in)
+### 4.1 eBPF DIRECT fast path (opt-in)
 
 The eBPF fast path is opt-in and off by default, so existing configurations are
-unchanged. It accelerates forwarded TCP ingress on the listed interfaces with a
-classifier that can only mark a flow for direct delivery; everything else punts
-to the existing nftables/TUN path ([ADR 0010](adr/0010-ebpf-fast-path.md)):
+unchanged. The first slice accelerates forwarded ingress on the listed
+interfaces with a TC `cls_bpf` classifier that can only set a mark for direct
+delivery; it does not redirect, rewrite addresses or ports, or maintain flow or
+NAT state. Everything else punts to the existing nftables/TUN path
+([ADR 0010](adr/0010-ebpf-fast-path.md)).
+
+The `ebpf` cargo feature is non-default and only available in Linux builds; the
+default workspace build does not include `aya` or the loader. Build the object
+and then the binary:
+
+```sh
+cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
+cargo build --release -p xudao --features ebpf
+cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o (GKI 6.1)
+```
+
+The object build needs a nightly cargo/rustc with matching `rust-src` and
+`bpf-linker`; `rustup` is not required. `cargo xtask ebpf verify` checks the
+object and its `.BTF` section. `xudao-datapath` embeds `XUDAO_EBPF_OBJECT` or
+the conventional `target/ebpf/xudao-ebpf.o` only when the `ebpf` feature is
+enabled. Without an object, the binary still builds and reports
+`ebpf.unavailable.object` at runtime.
 
 ```toml
 [ebpf]
 enable = false                 # opt-in; default false
-interfaces = ["lan0", "eth0"]  # ingress interfaces for the classifier
+interfaces = ["lan0", "eth0"]  # explicit LAN ingress interfaces
 require = false                # false: fall back; true: fail startup
-max_rules = 16384              # plan limit; 1..=65536
+max_rules = 16384              # per-family plan limit; 1..=65536
 ```
 
 The mihomo YAML frontend accepts the same mapping as a documented xudao
@@ -204,27 +223,58 @@ ebpf:
   max_rules: 16384
 ```
 
+The first slice only compiles a leading, non-overlapping run of `IP-CIDR` and
+`IP-CIDR6` rules, optionally followed by a terminal `MATCH`. The first
+unsupported or overlapping rule, or the first non-IP-CIDR rule other than a
+terminal `MATCH`, ends the compiled plan; later rules are not trusted. An
+`IP-CIDR` rule whose target is not the built-in `DIRECT` becomes an explicit
+punt for that prefix, so a terminal `MATCH,DIRECT` cannot bypass it. A plan
+with no `DIRECT` entry is not attached at startup and stays disabled on reload.
+
+On a match, the classifier sets `DIRECT_MARK` (`0x8`) and returns
+`TC_ACT_OK`. The nftables `direct` chain consumes the mark with `accept` before
+the TPROXY and UDP/TUN capture rules; the `jump direct` is inserted only after
+the classifier attaches successfully. DNS (TCP/UDP 53) and QUIC (UDP 443)
+always punt, as do IPv4 fragments, IPv6 extension headers, VLAN/QinQ/MPLS/PPPoE
+frames, non-TCP/UDP traffic, malformed packets, and IPv4-mapped IPv6
+destinations. Local output and WAN ingress are not attached; packets that do
+not match a compiled rule punt.
+
 - `interfaces` must be non-empty when `enable` is true. Entries must be valid
   Linux interface names (1-15 characters: letters, digits, `_`, `-`, `.`);
   duplicates and `lo` are rejected, as is the configured `tun.device`.
 - `require = false` (default) keeps the TPROXY/TUN fallback when the kernel,
-  BTF, capabilities, or the embedded object are unavailable. `require = true`
-  makes startup fail instead.
-- `max_rules` bounds the compiled fast-path plan (default 16384, hard cap
-  65536). The kernel map is sized for the hard cap, so raising the plan limit
-  does not require reloading the eBPF object.
+  BTF, capabilities, the embedded object, an interface, or the capture path is
+  unavailable. `require = true` makes startup fail instead.
+- `max_rules` bounds each address family's compiled fast-path plan (default
+  16384, hard cap 65536). The kernel map is sized for the hard cap, so raising
+  the plan limit does not require reloading the eBPF object.
 - `enable`, `interfaces`, `require`, and `max_rules` are topology: changing them
-  requires a process restart. Only compiled rule-map contents reload in
-  process.
+  requires a process restart. The compiled rule maps reload in process.
+- On SIGHUP, a completed new generation is installed before the userspace
+  snapshot swap and resumed after it. If the new rules have no attachable plan,
+  the kernel fast path is disabled while the userspace configuration is
+  applied, unless `require = true` rejects the reload and keeps the old
+  configuration. A map or install failure before the swap keeps the old
+  configuration; a resume failure after the swap leaves eBPF disabled and keeps
+  the new configuration. Existing direct conntrack marks retain their flow
+  decision.
 - Config validation checks shape and conflicts only. Interface existence and
   link state, kernel version, BTF, capabilities, object loading, and attach are
   runtime loader concerns; with `require = false` they fall back instead of
-  failing the configuration.
+  failing the configuration. At runtime the host must provide Linux 6.18+,
+  BTF, a capture path (`tun.enable` or a transparent inbound), and root or
+  `CAP_BPF` + `CAP_NET_ADMIN`.
 - `enable = false` with a non-empty `interfaces` list is accepted with a warning
-  that the list is inert. Invalid values (including `max_rules = 0` or above the
-  hard cap) fail closed even while disabled.
+  that the list is inert; `require = true` without `enable` also warns. Invalid
+  values (including `max_rules = 0` or above the hard cap) fail closed even
+  while disabled.
 - Unknown keys in `[ebpf]` warn; the mihomo frontend never enables eBPF
   implicitly.
+
+The GKI object builds with the `gki` feature but has not been tested on a GKI
+6.1 device; the rooted Android root helper is not implemented, and no eBPF
+performance benchmark exists yet.
 
 Translation status: the `zh-CN` update for this section is pending.
 
@@ -769,7 +819,9 @@ Limitations:
 
 - Transparent UDP capture is implemented on Linux through the hybrid TUN
   datapath (5.5). TPROXY-only UDP capture is not used because the output hook
-  cannot TPROXY local traffic; eBPF UDP is pending.
+  cannot TPROXY local traffic. The eBPF DIRECT slice can bypass capture for
+  forwarded UDP that matches its narrow rule subset, but eBPF UDP redirect/NAT
+  is pending.
 - Transparent UDP fragments and IPv6 extension headers are dropped; oversized
   replies rely on kernel fragmentation. Strict rp_filter can drop forwarded
   replies (see 5.5).
@@ -917,9 +969,8 @@ identity. `PROCESS-NAME` is `comm`, truncated to 15 characters.
 `PROCESS-PATH` is the `/proc/<pid>/exe` target, including a ` (deleted)` suffix;
 scripts report their interpreter. Both are advisory and spoofable, not a
 security boundary. Android UID lookup through `getConnectionOwnerUid` is not
-implemented yet; eBPF attribution is proposed in
-[ADR 0010](adr/0010-ebpf-fast-path.md). See
-[ADR 0008](adr/0008-process-metadata.md) for the source evaluation.
+implemented yet; eBPF process attribution remains future work
+([ADR 0008](adr/0008-process-metadata.md)).
 
 Translation status: the `zh-CN` update for this section is pending.
 
@@ -931,9 +982,18 @@ validate a complete new `EngineState`, and publish it atomically
 process restart. New TCP connections and UDP flows use the new snapshot;
 established flows keep the snapshot they started with. Rules, outbounds, proxy
 groups, DNS nameservers and policies on the same listen address, sniffer
-settings, mode, geo data, and provider definitions apply in process. Connection
-tracking, health history, the real-IP-to-domain map, and selector choices survive
-a reload.
+settings, mode, geo data, provider definitions, and the eBPF rule-map plan
+apply in process. Connection tracking, health history, the real-IP-to-domain
+map, and selector choices survive a reload.
+
+With the `ebpf` feature, a new rule-map generation is installed before the
+userspace snapshot swap and resumed after it. If the new rules have no
+attachable DIRECT plan, the kernel fast path is disabled while the new
+userspace configuration is applied, unless `ebpf.require = true` rejects the
+reload and keeps the old configuration. A map or install failure before the
+swap keeps the old configuration; a resume failure after the swap leaves eBPF
+disabled and keeps the new configuration. Existing direct conntrack marks keep
+their flow decision.
 
 An invalid reload keeps the previous snapshot and logs the error. The following
 changes need new kernel state and are rejected with a restart-required error
@@ -942,6 +1002,7 @@ while the old configuration stays live:
 - the set, names, listen addresses, or protocols of non-transparent inbounds;
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
 - any `tun` change;
+- any `[ebpf]` change (`enable`, `interfaces`, `require`, or `max_rules`);
 - enabling or disabling the DNS listener or changing its listen address;
 - a change to the derived outbound socket mark.
 
@@ -974,8 +1035,9 @@ Translation status: the `zh-CN` update for this section is pending.
   userspace.
 - **Reload:** new flows use the atomically published snapshot; existing TCP
   connections and UDP flows keep the snapshot they started with. Listener,
-  TUN, DNS-listen, outbound-mark, API, and log-filter changes require a process
-  restart (5.7).
+  TUN, eBPF topology, DNS-listen, outbound-mark, API, and log-filter changes
+  require a process restart (5.7). With eBPF enabled, the compiled rule maps
+  reload in process; the `[ebpf]` topology itself does not.
 - **Runtime mode:** `PATCH /configs` changes `mode` for new connections through
   the control API. Existing connections keep their outbound selection, and the
   change is not written back to the configuration file.

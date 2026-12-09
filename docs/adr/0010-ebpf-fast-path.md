@@ -1,9 +1,11 @@
 # 0010: First eBPF fast-path slice — forwarded-ingress DIRECT bypass
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers
-- Implementation: not started
+- Implementation: first Linux forwarded-ingress DIRECT slice implemented
+  (2026-12-09); Android GKI 6.1 device validation, the root helper, and
+  benchmarks pending
 - Related: [0002](0002-hybrid-linux-datapath.md),
   [0005](0005-ipv6-tcp-transparent.md),
   [0007](0007-zero-downtime-reload.md),
@@ -165,11 +167,13 @@ error[E0463]: can't find crate for `core`
 exit=1
 ```
 
-The BPF target names are recognized, but the target's `core` is not installed
-and `rustup`, nightly, and `bpf-linker` are absent. `rust-src 1.100.1` is
-installed, and the distribution offers `bpf-linker 0.11.0-2`, but neither makes
-the repository's pinned Rust eBPF build reproducible by itself. This is an
-implementation bootstrap requirement, not a kernel limitation.
+At investigation time the BPF target names were recognized, but the target's
+`core` was not installed and `rustup`, nightly, and `bpf-linker` were absent.
+`rust-src 1.100.1` was installed, and the distribution offered
+`bpf-linker 0.11.0-2`, but neither made the repository's Rust eBPF build
+reproducible by itself. The implementation task later closed this gap with a
+non-rustup nightly toolchain (section 9); it was an implementation bootstrap
+requirement, not a kernel limitation.
 
 Aya crates are fetchable and their APIs were inspected:
 
@@ -286,7 +290,10 @@ udp dport 9999 counter packets 1 bytes 29 drop
 The second output shows the drop counter still at one packet: the marked
 datagram was returned by the direct rules and did not reach the drop. The
 57-byte `ct mark` counter includes a second traversal/related packet on
-loopback; it is not a byte-count benchmark.
+loopback; it is not a byte-count benchmark. This probe placed the expressions
+directly in the base `prerouting` chain, where `return` ends evaluation. The
+production `direct` chain is reached through `jump`, so it uses `accept`
+(section 6).
 
 ### Load, attach, and cleanup findings
 
@@ -310,14 +317,17 @@ list` was empty after each experiment. No host network state was touched.
 
 ### What this ADR does not establish
 
-- The `aya-ebpf` Rust object was not built here: the host lacks rustup, a
-  nightly toolchain, `bpf-linker`, and the `bpfel` target's `core`.
+- At investigation time, the `aya-ebpf` Rust object was not built: the host
+  lacked rustup, a nightly toolchain, `bpf-linker`, and the `bpfel` target's
+  `core`. The implementation task later built it with a non-rustup nightly
+  toolchain (section 9).
 - No packet was forwarded between real LAN/WAN namespaces with the eBPF
-  program attached; the nftables direct-mark path and the program's packet
-  parser were tested separately. The e2e test plan below closes that gap.
-- No Android GKI 6.1 device or VM was used. The chosen attach mechanism
-  (netlink `cls_bpf`) is deliberately older than TCX so that GKI 6.1 remains
-  viable, but it remains untested there.
+  program attached during the investigation; the nftables direct-mark path and
+  the program's packet parser were tested separately. The implemented netns
+  e2e now covers forwarded IPv4/IPv6 TCP/UDP DIRECT bypass and proxied punts
+  (section 11).
+- No Android GKI 6.1 device or VM was used. The GKI object now builds, but it
+  remains untested on GKI 6.1.
 - No end-to-end performance measurement exists. The expected wins below are
   hypotheses with a measurement plan, not results.
 
@@ -329,8 +339,9 @@ The first slice is a TC ingress classifier on explicitly configured forwarding
 ingress interfaces. It enforces exactly one kernel decision:
 
 - **DIRECT:** set a new `DIRECT_MARK` (`0x8`) on the skb and return
-  `TC_ACT_OK`. The existing nftables rules see the mark and return before
-  TPROXY/TUN capture, so the kernel routes or forwards the packet normally.
+  `TC_ACT_OK`. The existing nftables rules see the mark and leave prerouting
+  (via `accept` in the `direct` chain) before TPROXY/TUN capture, so the kernel
+  routes or forwards the packet normally.
 
 Everything else is **PUNT**: the program returns `TC_ACT_OK` without the mark,
 and the existing TPROXY/TUN/userspace path makes the decision exactly as it
@@ -381,10 +392,10 @@ options: NlOptions::default() }`). Do not use TCX: TCX requires Linux 6.6+
   targets and gives a deterministic parent/priority/handle for cleanup.
 - Interface selection: an explicit list in configuration (for example
   `ebpf.interfaces = ["lan0"]`). No auto-detection, no "all interfaces", and
-  no WAN ingress by default. Validation rejects `lo`, the configured TUN
-  device, duplicate names, empty lists when enabled, and names that do not
-  exist or are down. This avoids silently accelerating the wrong side of a
-  router.
+  no WAN ingress by default. Config validation rejects `lo`, the configured
+  TUN device, duplicate names, and empty lists when enabled; the loader rejects
+  names that do not exist or are down before creating kernel state. This avoids
+  silently accelerating the wrong side of a router.
 - Attach one program object to each configured interface. Attachment is
   all-or-nothing: if any interface fails, detach the links and remove the
   qdiscs created on the interfaces that succeeded, then fall back to TPROXY.
@@ -625,8 +636,8 @@ unchanged. The direct rules live in a dedicated regular chain, `direct`, with
 no hook of its own:
 
 ```text
-ct mark & 0x8 == 0x8 return
-meta mark & 0x8 == 0x8 ct state new ct mark set ct mark | 0x8 return
+ct mark & 0x8 == 0x8 accept
+meta mark & 0x8 == 0x8 ct state new ct mark set ct mark | 0x8 accept
 ```
 
 The main `inet xudao` prerouting chain reaches that chain through a
@@ -637,12 +648,20 @@ successful attach, and removes it before detach. The chain can be created with
 the nft table; an unused chain has no effect. This makes activation explicit:
 if attach fails, there is no jump, so a stale conntrack mark from a previous
 process cannot bypass capture. The nft probe above used the two expressions
-directly in prerouting; the production table reaches the same expressions
-through the jump.
+directly in the base prerouting chain; the production table reaches the same
+expressions through the jump.
+
+The matching rules use `accept`, not `return`. A `return` from a jumped regular
+chain only resumes evaluation in the caller, so the packet would continue into
+the TPROXY and UDP/TUN capture rules below the jump. `accept` ends evaluation
+of the `prerouting` base chain, which is the intended "leave prerouting before
+capture" behavior. The historical probe placed the expressions directly in the
+base chain, where `return` also ended evaluation; the jump-based production
+chain requires `accept`.
 
 The first rule preserves the direct decision of an existing conntrack entry.
 The mark is bidirectional, so WAN-side replies to a direct forwarded flow also
-return before the TCP/UDP capture rules; without this, a direct flow would be
+accept before the TCP/UDP capture rules; without this, a direct flow would be
 accepted as a new proxied connection in the reverse direction. The second rule
 activates direct only for a new flow: a rule-map change must not split an
 established proxied flow by suddenly marking its later packets. A packet that
@@ -653,11 +672,11 @@ even though nft keeps it on the old path; observability labels must describe
 this as "kernel requested DIRECT", not "flow became DIRECT". This is
 preferable to a misroute or a split TCP flow.
 
-The nft `ct mark` probe above used the exact expressions and confirmed that a
-marked datagram returns before the capture drop while the unmarked datagram
-hits it. The program punts DNS and QUIC before the rule lookup, so a DIRECT
-entry can never bypass those two special paths. IPv4 and IPv6 use the same
-`inet` rules.
+The nft `ct mark` probe above used the exact expressions in the base chain and
+confirmed that a marked datagram was accepted before the capture drop while the
+unmarked datagram hit it. The program punts DNS and QUIC before the rule lookup,
+so a DIRECT entry can never bypass those two special paths. IPv4 and IPv6 use
+the same `inet` rules.
 
 The eBPF accelerator is only started when the existing capture path is present
 (`tun.enable` or a transparent inbound). If neither exists, there is nothing
@@ -794,20 +813,24 @@ crates/xudao-datapath/src/ebpf/
 
 Build:
 
-- Host: stable Rust 1.100.1 (current) and the existing workspace profile.
-- eBPF: pinned nightly supporting `-Z build-std=core`, plus `rust-src`,
-  `bpf-linker 0.13.0`, and target `bpfel-unknown-none`. Build with
-  `-C linker=bpf-linker`, `panic=abort`, a release profile with optimization
-  and LTO, and no floating point. Use `bpfel` for x86_64 and aarch64 (both
-  little-endian); `bpfeb` is not a supported target for this slice.
+- Host: the implementation host used nightly cargo/rustc 1.102.0, a matching
+  `rust-src`, `bpf-linker` 0.11.0, `llvm-readelf`, and `bpftool`. `rustup` is
+  not required.
+- eBPF: nightly supporting `-Z build-std=core`, plus `rust-src`, `bpf-linker`,
+  and target `bpfel-unknown-none`. Build with `-C linker=bpf-linker`,
+  `panic=abort`, a release profile with optimization and LTO, and no floating
+  point. Use `bpfel` for x86_64 and aarch64 (both little-endian); `bpfeb` is not
+  a supported target for this slice.
 - Preserve `.BTF`/`.BTF.ext` and the BTF map definitions. Strip only
   `.debug_*` sections if size matters; verify the section list with
   `llvm-readelf -S` before embedding.
-- `cargo xtask ebpf build --release` emits `target/ebpf/xudao-ebpf.o` and a
-  separate `target/ebpf/xudao-ebpf-gki.o` built with the `gki` feature. The
-  GKI variant uses only features available on GKI 6.1 (no TCX, no netkit, no
+- `cargo xtask ebpf build` emits `target/ebpf/xudao-ebpf.o`; `cargo xtask ebpf
+build --gki` emits `target/ebpf/xudao-ebpf-gki.o` with the `gki` feature.
+  `cargo xtask ebpf verify` checks the object's `.BTF` section. The GKI variant
+  uses only features available on GKI 6.1 (no TCX, no netkit, no
   `bpf_redirect_peer`, no `bpf_loop` dependency) even if the first source
-  happens to be identical. The Android root helper selects the GKI artifact.
+  happens to be identical. The future Android root helper will select the GKI
+  artifact.
 - `xudao-datapath/build.rs` resolves `XUDAO_EBPF_OBJECT` or the conventional
   `target/ebpf/xudao-ebpf.o`, copies it into `OUT_DIR`, and generates the
   `include_bytes!` binding. If the object is absent, it generates an empty
@@ -818,11 +841,15 @@ Build:
   the host build with `--features ebpf`, and verifies the embedded object's
   BTF/map sections and the fallback path.
 
-The current investigation host cannot run this build: `rustup` and
-`bpf-linker` are missing and `bpfel` has no `core`. The first implementation
-task therefore includes a toolchain bootstrap (pinned nightly, `rust-src`,
-`bpf-linker`) and a CI image with `bpftool`; until then the ADR remains
-proposed and the runtime fallback remains the safety net.
+The implemented toolchain path was validated on this host: `cargo xtask ebpf
+build` produced `target/ebpf/xudao-ebpf.o` with `.BTF`, `.BTF.ext`, `.maps`,
+and `classifier` sections; `cargo xtask ebpf build --gki` produced the GKI-named
+object; `cargo xtask ebpf verify` accepted both; and a host build with
+`--features ebpf` embedded the classifier. The ignored root netns e2e was run
+for the first slice (section 11). The GKI object has not been tested on
+a GKI 6.1 device, the Android root helper is not implemented, and no benchmark
+exists yet. Fallback remains the safety net for unsupported or unavailable
+kernels.
 
 ### 10. Observability
 
@@ -863,6 +890,13 @@ Unit and property tests:
 
 Network-namespace e2e (reuse the topology of
 [tests/netns/udp_hybrid.sh](../../tests/netns/udp_hybrid.sh)):
+
+Implemented coverage (2026-12-09): `tests/netns/ebpf_direct.sh`, run through
+the ignored `xudao-core` `netns_ebpf` test, covers forwarded IPv4/IPv6 TCP/UDP
+DIRECT bypass, proxied IPv4 TCP/UDP punts through SOCKS/TUN, a SIGHUP plan
+generation change with a held direct flow, cleanup after SIGTERM, and a
+`require = true` missing-interface startup failure. The remaining cases below,
+the parser test-run/fuzz harness, GKI 6.1 hardware, and benchmarks are pending.
 
 1. Direct forwarded IPv4 TCP: LAN client to a WAN echo; a leading
    `IP-CIDR,...,DIRECT` rule; assert echo succeeds, the DIRECT counter
@@ -926,27 +960,30 @@ and tool versions):
 
 ### 12. Implementation checklist for the first task
 
-- [ ] Add `crates/xudao-ebpf` with the shared ABI, host stub, `#[classifier]`
+First-slice status (2026-12-09):
+
+- [x] Add `crates/xudao-ebpf` with the shared ABI, host stub, `#[classifier]`
       program, `gki` feature, and target-specific `aya-ebpf` dependency.
-- [ ] Add the pinned eBPF toolchain/xtask build, BTF-preserving strip, object
-      embedding in `xudao-datapath/build.rs`, and the empty-object fallback.
-- [ ] Add the pure `FastPathPlan` compiler for the leading non-overlapping
+- [x] Add the eBPF toolchain/xtask build, BTF-preserving link, object embedding
+      in `xudao-datapath/build.rs`, and the empty-object fallback.
+- [x] Add the pure `FastPathPlan` compiler for the leading non-overlapping
       `IP-CIDR` subset and its userspace-equivalence tests.
-- [ ] Add `xudao-datapath::ebpf` with probes, ABI/map validation, map-in-map
+- [x] Add `xudao-datapath::ebpf` with probes, ABI/map validation, map-in-map
       double buffering, `enabled` barrier, attach/detach, stats scrape, and
       startup reconciliation.
-- [ ] Add `DIRECT_MARK`/`ct mark` nft rules, mark constants, ordering tests,
+- [x] Add `DIRECT_MARK`/`ct mark` nft rules, mark constants, ordering tests,
       and the ownership-aware qdisc cleanup.
-- [ ] Wire `xudao-core`/`RunningServer` start, reload, and shutdown, plus the
-      opt-in `[ebpf]` config and mihomo YAML mapping or explicit deferral.
-- [ ] Add unit/property tests, the netns e2e cases above, fallback/reload/
-      cleanup tests, and the fuzz/test-run harness.
-- [ ] Add metrics/logs with the stable fallback codes and no per-packet logs.
-- [ ] Add the GKI 6.1 build/variant and root-helper interface; do not make
-      unrooted Android depend on eBPF.
-- [ ] Run `cargo fmt`, `cargo clippy -D warnings`, the relevant test suites,
-      the netns e2e, and benchmarks; update English docs and mark the zh-CN
-      translation pending.
+- [x] Wire `xudao-core`/`RunningServer` start, reload, and shutdown, plus the
+      opt-in `[ebpf]` config and mihomo YAML mapping.
+- [ ] Add the remaining tests: parser test-run/fuzz, DNS/QUIC punt counters,
+      crash reconciliation, and the full matrix in section 11. The plan/map,
+      netns e2e, fallback/reload, and cleanup tests exist.
+- [ ] Add metrics with the stable fallback codes; the stable codes and
+      per-event logs exist, but metric exposure does not.
+- [ ] Validate the GKI 6.1 object on a device/VM and add the Android root-helper
+      interface; do not make unrooted Android depend on eBPF.
+- [ ] Run and publish the benchmark matrix; the functional checks and netns e2e
+      pass, and the English docs plus the zh-CN README are updated.
 
 ## Consequences
 

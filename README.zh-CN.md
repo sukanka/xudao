@@ -4,8 +4,9 @@
 
 xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
-**状态：早期开发阶段。** 用户态代理链路和 Linux TCP-TPROXY/UDP-TUN 混合数据面
-（含 IPv6 TCP）已经可用；eBPF 与 Android 应用尚未实现，协议覆盖仍在扩展。
+**状态：早期开发阶段。** 用户态代理链路、Linux TCP-TPROXY/UDP-TUN 混合数据面
+（含 IPv6 TCP）以及首个 Linux eBPF DIRECT 快速路径切片已经可用；Android 应用、
+完整的 eBPF 数据面和更广的协议覆盖仍在进行中。
 
 ## 已实现
 
@@ -17,6 +18,14 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
   见 [Linux 透明模式](#linux-透明模式)。
+- Linux eBPF DIRECT 快速路径（可选，非默认的 `ebpf` 构建特性）：在显式配置的
+  LAN 接口上，TC `cls_bpf` 入口分类器把开头一段互不重叠的
+  `IP-CIDR`/`IP-CIDR6` 规则（以及可选的末尾 `MATCH`）覆盖的转发 IPv4/IPv6 TCP
+  与 UDP 目标标记为直连，内核因此无需 TPROXY/TUN 或用户态中转而直接转发。
+  DNS（53 端口）、QUIC（UDP 443）、畸形数据包以及所有不支持的规则形态都会打回
+  现有数据面；本机输出和 WAN 入口不会被挂载。nftables `direct` 链使用
+  `accept`，且仅在挂载成功后才插入跳转。见
+  [eBPF 快速路径](#ebpf-快速路径linux)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 上游、
   直连与 proxy-server 解析列表，并把真实 IP 关联回域名，供透明规则使用。所有
   出站主机名解析都使用该解析器；带代理的 DoH 上游通过配置的出站拨号。
@@ -54,8 +63,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   interval 定时刷新（最小 60 秒）；同一轮刷新的变化会触发一次校验后的进程内重载。
 - 收到 SIGHUP 或 provider 刷新时进行进程内重载：新配置先校验，再以不可变
   快照原子发布。新流使用新快照；已建立的 TCP 连接和 UDP 流继续使用启动时的
-  快照。监听器、TUN、DNS 监听、出站 mark、API 和日志过滤器变更仍需重启进程；
-  见[重载](#重载)。
+  快照。监听器、TUN、eBPF 拓扑、DNS 监听、出站 mark、API 和日志过滤器变更
+  仍需重启进程；见[重载](#重载)。
 - `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
   过滤，以及逻辑规则内递归展开。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
@@ -64,10 +73,12 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 ## 尚未实现
 
-- eBPF 数据面、本地 SOCKS5 UDP 入站，以及非 Linux 平台的透明捕获。Linux 已通过
-  混合 TUN 数据面捕获 UDP；首个“转发入口 DIRECT”切片在
-  [ADR 0010](docs/adr/0010-ebpf-fast-path.md) 中仍为提案，`xudao-ebpf` 及其
-  loader 尚不存在。
+- 完整的 eBPF 数据面：使用 `bpf_sk_assign` 重定向到 TUN 的 TC redirect、本机
+  输出加速、流与 UDP NAT 状态，以及完整规则子集（域名、端口、源地址、进程/
+  UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证、
+  rooted Android 的 root 辅助程序和 eBPF 性能基准也尚未完成。首个 Linux 转发
+  入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
+- 本地 SOCKS5 UDP 入站和非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现）、DoQ（`quic://`）
   上游、带代理的 UDP DNS，以及 `dns.hosts` 映射。Hysteria2 服务端主机名仍使用
@@ -86,6 +97,22 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 cargo build --workspace
 cargo test --workspace
 ```
+
+默认构建不包含 `aya` 和 eBPF loader。要构建带 DIRECT 快速路径的 release
+二进制，先构建对象，再启用非默认的 `ebpf` 特性：
+
+```sh
+cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
+cargo build --release -p xudao --features ebpf
+# Android GKI 6.1 对象变体：
+cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o
+```
+
+`crates/xudao-ebpf/build-ebpf.sh` 是构建通用对象的等效脚本。eBPF 对象构建
+需要 nightly cargo/rustc、匹配的 `rust-src` 和 `bpf-linker`；
+不需要 `rustup`。`cargo xtask ebpf verify` 会检查对象及其 `.BTF` 段。主机构建
+时可用 `XUDAO_EBPF_OBJECT` 覆盖嵌入对象路径。没有对象时，`--features ebpf`
+构建仍会成功，但运行时会报告 `ebpf.unavailable.object` 并回退到 TPROXY/TUN。
 
 ## 打包
 
@@ -177,6 +204,60 @@ TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规
 使用 UDP，如果服务端端口是 443，透明入站必须设置 `block_quic = false`；配置校验
 会强制这一点。`skip-cert-verify`
 会为 Trojan、VLESS、VMess 和 Hysteria2 显式生效并给出警告，绝不会隐式开启。
+
+可选的 eBPF 快速路径可以为匹配小型 DIRECT 规则子集的转发流量绕过捕获；见
+[eBPF 快速路径](#ebpf-快速路径linux)。
+
+## eBPF 快速路径（Linux）
+
+首个 eBPF 切片是面向转发入口的可选 DIRECT 加速器，不是替代数据面。它需要
+Linux 6.18+ 与 BTF、root 或 `CAP_BPF` + `CAP_NET_ADMIN`，以及现有的捕获路径
+（`tun.enable` 或透明入站）。用非默认的 `ebpf` 特性构建二进制（见[构建](#构建)）；
+默认构建不包含 `aya` 依赖。
+
+```toml
+[ebpf]
+enable = true
+interfaces = ["lan0", "eth1"]  # 显式的 LAN 入口接口
+require = false                # true：无法启用时启动失败，而不是回退
+max_rules = 16384              # 每个地址族的计划上限，1..=65536
+```
+
+mihomo YAML 前端把同样的设置作为已记录的 xudao 扩展接受：
+
+```yaml
+ebpf:
+  enable: true
+  interfaces: [lan0, eth1]
+  require: false
+  max_rules: 16384
+```
+
+启用时 `interfaces` 必须非空，条目必须是 1-15 个字符的 Linux 接口名，并且
+不能包含 `lo`、配置的 TUN 设备或重复项。列表必须指定 LAN 侧入口接口。WAN
+入口、本机输出和 TUN 设备永远不会被挂载。`max_rules` 限制每个地址族编译出的
+计划大小；硬上限是 65,536。
+
+内核计划只编译开头一段互不重叠的 `IP-CIDR` 或 `IP-CIDR6` 规则，后面可以跟
+一个末尾 `MATCH`。第一个不支持或重叠的规则会结束计划。目标不是内置 `DIRECT`
+的规则会成为该前缀的显式 punt，因此末尾的 `MATCH,DIRECT` 无法绕过它。匹配的
+`DIRECT` 前缀会设置 mark `0x8`；nftables `direct` 链在 TPROXY 与 UDP/TUN
+捕获规则之前用 `accept` 消费该 mark。DNS（TCP/UDP 53）和 QUIC（UDP 443）
+总是 punt；IPv4 分片、IPv6 扩展头、VLAN/QinQ/MPLS/PPPoE、非 TCP/UDP 流量、
+畸形数据包以及 IPv4 映射的 IPv6 目标也一样。未匹配任何已编译规则的数据包会
+punt。启动时没有 DIRECT 条目的计划不会被挂载，重载时保持禁用。
+
+`enable`、`interfaces`、`require` 和 `max_rules` 是仅重启生效的拓扑。编译出的
+规则映射会在进程内重载：SIGHUP 在用户态快照交换之前安装完整的新 generation，
+交换之后再恢复。如果新规则没有可挂载的计划，新的内核决策会停止，但用户态配置
+仍会应用；除非 `require = true`，此时重载被拒绝并保留旧配置。交换前的映射或
+安装失败会保留旧配置；交换后的恢复失败会让快速路径保持禁用并保留新配置。已有
+直连 conntrack mark 会保持其流决策。
+
+`require = false`（默认）时，内核、BTF、能力、嵌入对象、接口或捕获路径不可用
+会回退到 TPROXY/TUN，并记录稳定的 `ebpf.*` 错误码。`require = true` 时启动和重载会
+失败。此切片不做重定向、地址改写或逐流 NAT 状态，也还没有发布性能基准。GKI
+对象可以构建，但尚未在 GKI 6.1 设备上测试；Android root 辅助程序尚未实现。
 
 ## UDP 支持
 
@@ -349,10 +430,16 @@ kill -HUP "$(pidof xudao)"
 守护进程加载并校验新文件，构建并校验完整的新路由快照，然后原子发布；不会
 重新 exec，也不会重启进程。新的 TCP 连接和 UDP 流使用新快照；已建立的流继续
 使用其启动时的快照。规则、出站、代理组、同一监听地址上的 DNS nameserver 和
-策略、嗅探设置、模式、geo 数据和 provider 定义都在进程内生效。运行时状态会
-保留：连接跟踪、健康历史、真实 IP 到域名的映射和 select 组选择。fake-IP 分配
-属于解析器本地状态，因此受 DNS 影响的重载后，仍在使用旧 fake-IP 的客户端可能
-需要重新解析。
+策略、嗅探设置、模式、geo 数据、provider 定义以及 eBPF 规则映射计划都在进程
+内生效。运行时状态会保留：连接跟踪、健康历史、真实 IP 到域名的映射和 select
+组选择。fake-IP 分配属于解析器本地状态，因此受 DNS 影响的重载后，仍在使用旧
+fake-IP 的客户端可能需要重新解析。
+
+启用 `ebpf` 特性时，新的规则映射 generation 会在用户态快照交换之前安装，并在
+交换之后恢复。如果新规则没有可挂载的 DIRECT 计划，内核快速路径会在应用新用户
+态配置时禁用，除非 `ebpf.require = true` 拒绝重载并保留旧配置。交换前的映射或
+安装失败保留旧配置；交换后的恢复失败让快速路径保持禁用并保留新配置。已有直连
+conntrack mark 保持其流决策。
 
 无效重载会保留上一份快照并记录错误。以下变更需要新的内核状态，会被拒绝并返回
 需要重启的错误，同时旧配置继续运行：
@@ -360,6 +447,7 @@ kill -HUP "$(pidof xudao)"
 - 非透明入站的集合、名称、监听地址或协议；
 - 透明入站的集合、名称、监听地址或 `block_quic`；
 - 任意 `tun` 变更；
+- 任意 `[ebpf]` 变更（`enable`、`interfaces`、`require` 或 `max_rules`）；
 - 启用/禁用 DNS 监听器或修改其监听地址；
 - 派生出的出站套接字 mark 发生变化。
 

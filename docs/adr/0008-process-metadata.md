@@ -36,8 +36,9 @@ The metadata must be supplied without violating the project constraints:
 - **Correctness:** attribution failure must never fail the connection, and a
   guessed identity must never be presented as fact.
 - **Platforms:** Linux 6.18+; Android unrooted through `VpnService`; rooted
-  Android through eBPF later. eBPF is not implemented and must not be a
-  prerequisite.
+  Android through eBPF later. The first eBPF DIRECT slice exists
+  ([ADR 0010](0010-ebpf-fast-path.md)), but eBPF process metadata is not
+  implemented and must not be a prerequisite.
 
 ### Test environment
 
@@ -247,7 +248,8 @@ Process identity is advisory, not a security boundary:
 
 ### eBPF is the scalable future path, not a prerequisite
 
-`xudao-ebpf` is not implemented. The following are relevant for the later
+The first eBPF DIRECT slice is implemented ([ADR 0010](0010-ebpf-fast-path.md)),
+but eBPF process metadata is not. The following are relevant for the later
 stage, but none is assumed by this decision:
 
 - `bpf_get_current_pid_tgid()` and `bpf_get_current_uid_gid()` return the
@@ -271,8 +273,8 @@ stage, but none is assumed by this decision:
   process/UID rules.
 
 eBPF is the right long-term mechanism for high-rate local attribution and for
-rooted Android. It must not replace the SOCK_DIAG `/proc` fallback until it is
-implemented, validated, and has a no-BTF/no-privilege fallback.
+rooted Android. It must not replace the SOCK_DIAG `/proc` fallback until process
+attribution is implemented, validated, and has a no-BTF/no-privilege fallback.
 
 ### Android: per-connection UID without /proc
 
@@ -611,10 +613,10 @@ None, path: None }` and stop. No `/proc` access is needed.
   accepted, listening, and client sockets on Linux 7.3.7. It only works for
   `AF_UNIX`; keeping it for the control API is fine, but it cannot attribute
   TCP.
-- **eBPF first:** deferred. `xudao-ebpf` is not implemented, requires BTF and
-  privileges, does not solve forwarded traffic, and would delay correct UID
-  rules for local traffic. It remains the scalable future path and should
-  replace the `/proc` scan for local traffic once validated.
+- **eBPF first:** deferred. eBPF process attribution is not implemented,
+  requires BTF and privileges, does not solve forwarded traffic, and would delay
+  correct UID rules for local traffic. It remains the scalable future path and
+  should replace the `/proc` scan for local traffic once validated.
 - **`/proc` only, or parsing `/proc/net/tcp`:** rejected. A tuple maps to an
   inode via SOCK_DIAG directly, including UID; parsing text files is racier and
   still needs the inode-to-PID scan. `/proc` cannot map a tuple to an inode on

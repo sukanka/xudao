@@ -23,19 +23,22 @@ RestartSec=5s
 # connection tables.
 LimitNOFILE=65536
 
-# Ambient capabilities for the TPROXY/TUN datapath, run as an unprivileged
-# user:
+# Ambient capabilities for the TPROXY/TUN and optional eBPF datapaths, run as
+# an unprivileged user:
 # - CAP_NET_ADMIN: nftables tables/rules, policy routing, TUN creation and
-#   interface setup, socket marks, IP_TRANSPARENT, and the TUN rp_filter write.
+#   interface setup, socket marks, IP_TRANSPARENT, TC attachment, and the TUN
+#   rp_filter write.
 # - CAP_NET_RAW: transparent and raw socket setup for the TPROXY path
 #   (IP_TRANSPARENT and SO_MARK accept either CAP_NET_ADMIN or CAP_NET_RAW).
 # - CAP_NET_BIND_SERVICE: listeners on privileged ports such as DNS :53; remove
 #   it if every listener uses an unprivileged port.
-# Children such as nft(8) and ip(8) inherit the ambient set across execve.
-# The eBPF datapath is not implemented yet. It will need CAP_BPF (and other
-# capabilities depending on the final program types); they are not granted here.
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+# - CAP_BPF: load the embedded eBPF classifier and create/update its maps; only
+#   used when ebpf.enable = true. CAP_BPF requires Linux 5.8+ (the project
+#   baseline is 6.18) and is used together with CAP_NET_ADMIN.
+# Children such as nft(8), ip(8), and tc(8) inherit the ambient set across
+# execve.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
 
 # Provider caches and other persistent state. This is the only writable path
 # under ProtectSystem=strict; point HTTP provider `path` values at absolute

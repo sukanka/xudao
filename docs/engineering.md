@@ -1,20 +1,21 @@
 # Engineering
 
-Status: draft. Commands and targets here are plans until the workspace is
-bootstrapped. `AGENTS.md` contains the rules that must not change.
+Status: draft. Some commands and targets here are still plans; `AGENTS.md`
+contains the rules that must not change.
 
 ## 1. Toolchain and repository
 
 - Rust edition 2024.
 - Pin the stable toolchain in `rust-toolchain.toml`.
-- The eBPF crate may use a separate pinned nightly toolchain and is excluded from
-  MSRV checks.
+- The eBPF object build requires a nightly cargo/rustc with matching `rust-src`
+  and `bpf-linker`; it does not require `rustup`. The host `ebpf` feature needs
+  Rust 1.98+ (`aya` 0.16) and is excluded from the MSRV job.
 - Commit `Cargo.lock`; this is an application.
 - Keep generated code, binaries, secrets, and large geo databases out of Git.
 
 ## 2. Commands
 
-Until the workspace exists, use `cargo build`. The target workflow:
+The intended workflow is:
 
 ```sh
 cargo xtask fmt --check
@@ -22,7 +23,8 @@ cargo xtask lint
 cargo xtask test
 cargo xtask test-e2e --backend tproxy
 cargo xtask bench --baseline
-cargo xtask ebpf build --release
+cargo xtask ebpf build
+cargo xtask ebpf verify
 cargo xtask android build --release
 cargo xtask compat --suite mihomo
 cargo deny check
@@ -41,11 +43,34 @@ cargo test --doc --workspace
 Do not run `--all-features` blindly: platform-specific and eBPF features are not
 compatible with every target. Use the CI feature matrix.
 
-eBPF build (toolchain may be nightly):
+eBPF build and verification:
 
 ```sh
-cargo xtask ebpf build --release
+cargo xtask ebpf build        # target/ebpf/xudao-ebpf.o
+cargo xtask ebpf build --gki  # target/ebpf/xudao-ebpf-gki.o
+cargo xtask ebpf verify       # checks the object and its .BTF section
+cargo build --release -p xudao --features ebpf
 ```
+
+- The object build requires a nightly cargo/rustc with a matching `rust-src`
+  component, plus `bpf-linker`. `rustup` is not required: the xtask selects
+  `cargo`/`rustc` from `PATH`, `CARGO`, or `RUSTC`, and `bpf-linker` from
+  `CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER`, `PATH`, or `~/.cargo/bin`.
+  `crates/xudao-ebpf/build-ebpf.sh` is the equivalent script for the generic
+  object and also honors `BPF_LINKER`. `llvm-readelf` and `bpftool` are
+  optional diagnostics; `verify` checks the `.BTF` section and fails when it is
+  absent.
+- The build uses `bpfel-unknown-none`, `-Z build-std=core`, `panic=abort`,
+  `opt-level=3`, LTO, one codegen unit, and
+  `RUSTFLAGS=-C debuginfo=2 -C link-arg=--btf`. The output is a relocatable
+  object with `.BTF`, `.BTF.ext`, `.maps`, and the `classifier` section.
+- The object is not committed. `xudao-datapath/build.rs` embeds
+  `XUDAO_EBPF_OBJECT` when set, otherwise `target/ebpf/xudao-ebpf.o`, and only
+  when the `ebpf` feature is enabled. A missing conventional object produces a
+  zero-length fallback; an explicitly configured missing path fails the build.
+  The default workspace build excludes `aya` and the loader.
+- The embedded object is the only eBPF bytecode ever loaded. Use the `ebpf`
+  feature for the host binary; do not load objects from runtime paths.
 
 Android build:
 
@@ -150,6 +175,12 @@ snapshots for configuration. Measure before optimizing.
   compile-only tests are insufficient.
 - On rooted Android, the root helper loads eBPF; the app process does not.
 
+The first Linux slice implements the object build, BTF/map load, TC ingress
+attach, mark/direct-chain fallback, map-generation reload, cleanup, and the e2e
+harness in section 12. GKI 6.1 device validation, the Android root helper,
+TC redirect/local-output acceleration, the full rule subset, and performance
+benchmarks remain pending.
+
 ## 11. Android and JNI
 
 - Keep the JNI surface tiny: start, stop, update config, stats, event callbacks.
@@ -169,7 +200,20 @@ snapshots for configuration. Measure before optimizing.
 - **Property tests:** rule-compiler equivalence, DNS cache TTL, framing.
 - **Integration:** protocol peers over in-memory duplex streams.
 - **E2E:** network namespaces with TUN/TPROXY/eBPF; direct, proxied, rejected, DNS,
-  UDP, IPv6, reload.
+  UDP, IPv6, reload. The eBPF netns e2e is root-only and ignored:
+
+  ```sh
+  cargo xtask ebpf build
+  cargo build -p xudao --features ebpf
+  sudo env XUDAO_NETNS_E2E=1 cargo test -p xudao-core --test netns_ebpf -- --ignored
+  ```
+
+  It requires root, Linux 6.18+ with BTF, `bpftool`, nftables, iproute2,
+  python3, and network namespaces. It covers forwarded IPv4/IPv6 TCP/UDP DIRECT
+  bypass, proxied IPv4 TCP/UDP punts through SOCKS/TUN, an in-process plan
+  generation change with a held direct flow, cleanup, and a required
+  missing-interface failure.
+
 - **Android:** instrumentation tests for VPN lifecycle, per-app routing, socket
   protection.
 - **Compatibility:** mihomo config corpus and wire-level interop.
@@ -183,8 +227,8 @@ snapshots for configuration. Measure before optimizing.
 - Linux aarch64 and musl static cross-builds.
 - Android: arm64-v8a, armeabi-v7a, x86_64 cross-build; Kotlin tests; emulator
   instrumentation.
-- eBPF: build with the pinned toolchain; load/attach tests on privileged runners
-  with the supported Linux kernel and with a GKI 6.1 VM/device where possible.
+- eBPF: build the generic and GKI objects; run the root netns load/attach tests
+  on privileged Linux 6.18+ runners and with a GKI 6.1 VM/device where possible.
 - Compatibility: parse a mihomo config corpus; run selected configs against
   reference peers in Docker.
 - Fuzzing: nightly.

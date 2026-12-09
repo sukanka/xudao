@@ -69,6 +69,9 @@ configuration:
 - transparent inbound set, names, listen addresses, or `block_quic`;
 - enabling, disabling, or any setting of `tun` (device, MTU, stack, route
   exclusions, DNS hijack, and the ignored mihomo routing knobs);
+- the `[ebpf]` topology (`enable`, `interfaces`, `require`, `max_rules`), per
+  [ADR 0010](0010-ebpf-fast-path.md); the compiled rule maps still reload in
+  process;
 - enabling/disabling the DNS listener or changing its listen address;
 - changes that would change the derived outbound socket mark.
 

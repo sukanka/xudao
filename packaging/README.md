@@ -16,6 +16,10 @@ packaged separately and is not covered here.
   them to create and remove nftables state and policy routing. They are not
   optional for this mode.
 - A working `/dev/net/tun` for the hybrid TUN datapath.
+- For the optional eBPF DIRECT fast path, a kernel with BTF
+  (`/sys/kernel/btf/vmlinux`), `CAP_BPF` plus `CAP_NET_ADMIN`, and a binary
+  built with the `ebpf` feature. `tc` from iproute2 is used for qdisc cleanup
+  and startup reconciliation.
 - For non-transparent SOCKS/HTTP mode, no capabilities and no helper binaries
   are required: an unprivileged user can bind an unprivileged port and serve
   local clients.
@@ -25,6 +29,22 @@ packaged separately and is not covered here.
 ```sh
 cargo build --release -p xudao
 ```
+
+The default build excludes `aya` and the eBPF loader. To include the opt-in
+DIRECT fast path, build the object first and enable the non-default feature:
+
+```sh
+cargo xtask ebpf build
+cargo build --release -p xudao --features ebpf
+```
+
+`cargo xtask ebpf build --gki` produces `target/ebpf/xudao-ebpf-gki.o` for the
+Android GKI 6.1 object variant. Object builds need a nightly cargo/rustc with
+matching `rust-src` and `bpf-linker`; `rustup` is not required. `cargo xtask
+ebpf verify` checks the object and its `.BTF` section. `XUDAO_EBPF_OBJECT`
+overrides the embedded object path at build time. Without an object, an
+`ebpf` feature build still succeeds, but the runtime reports
+`ebpf.unavailable.object` and falls back to TPROXY/TUN.
 
 The binary is `target/release/xudao`. Run the workspace tests before installing
 a custom build:
@@ -112,6 +132,33 @@ firewall. For transparent capture, start from
 inbound or [`../examples/tun.toml`](../examples/tun.toml) for the hybrid
 TPROXY/TUN datapath. Both require the capabilities and kernel features below.
 
+### eBPF fast path
+
+The eBPF DIRECT fast path is opt-in and requires a binary built with the
+`ebpf` feature. It accelerates only forwarded ingress on the listed LAN
+interfaces; WAN ingress, loopback, and the TUN device are not attached.
+
+```toml
+[ebpf]
+enable = true
+interfaces = ["lan0"]
+require = false
+max_rules = 16384
+```
+
+`interfaces` must name existing, administratively up interfaces: 1-15
+characters, no duplicates, no `lo`, and no configured TUN device. `require =
+false` falls back to TPROXY/TUN when the kernel, BTF, capabilities, embedded
+object, an interface, or the capture path is unavailable; `require = true`
+fails startup.
+`max_rules` is the per-family plan limit (default 16384, hard cap 65536).
+`enable`, `interfaces`, `require`, and `max_rules` need a restart; only
+compiled rule maps reload in process. The first slice compiles only a leading
+non-overlapping `IP-CIDR`/`IP-CIDR6` run plus an optional terminal `MATCH`, and
+DNS and UDP 443 always punt. See
+[`../docs/config.md`](../docs/config.md#41-ebpf-direct-fast-path-opt-in) and
+[`../docs/adr/0010-ebpf-fast-path.md`](../docs/adr/0010-ebpf-fast-path.md).
+
 Geo databases are discovered in the `--directory` path (`/etc/xudao`) as
 `GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat`, unless
 `general.geoip_path` or `general.geosite_path` overrides them. They are
@@ -176,11 +223,12 @@ foreground and is supervised by systemd.
 The unit runs as the unprivileged `xudao` user and grants only these ambient
 capabilities:
 
-| Capability             | Needed for                                                                                                                                                  | Notes                                                           |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `CAP_NET_ADMIN`        | nftables tables/rules, policy routing tables `2023`/`2024`, TUN creation and interface setup, socket marks, `IP_TRANSPARENT`, and the TUN `rp_filter` write | Transparent/TUN mode                                            |
-| `CAP_NET_RAW`          | Transparent and raw socket setup for the TPROXY path (`IP_TRANSPARENT`, `SO_MARK`; either this or `CAP_NET_ADMIN` is sufficient)                            | Transparent/TUN mode                                            |
-| `CAP_NET_BIND_SERVICE` | Listeners on ports below 1024, such as DNS on `:53` or HTTP on `:80`/`:443`                                                                                 | Optional; remove it if every listener uses an unprivileged port |
+| Capability             | Needed for                                                                                                                                                                 | Notes                                                                   |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `CAP_NET_ADMIN`        | nftables tables/rules, policy routing tables `2023`/`2024`, TUN creation and interface setup, socket marks, `IP_TRANSPARENT`, TC attachment, and the TUN `rp_filter` write | Transparent/TUN and eBPF                                                |
+| `CAP_NET_RAW`          | Transparent and raw socket setup for the TPROXY path (`IP_TRANSPARENT`, `SO_MARK`; either this or `CAP_NET_ADMIN` is sufficient)                                           | Transparent/TUN mode                                                    |
+| `CAP_NET_BIND_SERVICE` | Listeners on ports below 1024, such as DNS on `:53` or HTTP on `:80`/`:443`                                                                                                | Optional; remove it if every listener uses an unprivileged port         |
+| `CAP_BPF`              | Load the embedded eBPF classifier and create/update its maps                                                                                                               | Only used when `ebpf.enable = true`; Linux 5.8+ (project baseline 6.18) |
 
 `AmbientCapabilities=` gives the capabilities to the non-root service, and
 `CapabilityBoundingSet=` prevents it from ever holding anything else. The
@@ -201,9 +249,11 @@ ProtectKernelTunables=yes
 Remove the drop-in (or restore the capability lines) before enabling
 transparent mode again.
 
-The eBPF datapath is still in progress. It will need `CAP_BPF` (and possibly
-other capabilities depending on the final program types); the unit
-intentionally does not grant unused capabilities today.
+The eBPF DIRECT fast path is opt-in. When `ebpf.enable = true`, it needs
+`CAP_BPF` in addition to `CAP_NET_ADMIN`; `CAP_BPF` requires Linux 5.8+ (the
+project requires 6.18). The unit grants it unconditionally so enabling eBPF
+needs only a configuration change; remove it with the same drop-in if the
+service will never use eBPF.
 
 ## Kernel features
 
@@ -219,9 +269,21 @@ Transparent mode requires:
 - IPv6 support (`CONFIG_IPV6`) if IPv6 capture is wanted. A host with IPv6
   disabled starts IPv4-only and logs a warning.
 
+The optional eBPF fast path also requires:
+
+- `CONFIG_BPF`, `CONFIG_BPF_SYSCALL`, `CONFIG_BPF_JIT`, and
+  `CONFIG_DEBUG_INFO_BTF`, plus the kernel BTF file at
+  `/sys/kernel/btf/vmlinux`.
+- TC classifier support: `CONFIG_NET_CLS_BPF`, `CONFIG_NET_SCH_INGRESS`, and
+  `CONFIG_NET_CLS_ACT`.
+- `CAP_BPF` + `CAP_NET_ADMIN` and an existing capture path (`tun.enable` or a
+  transparent inbound). No maps or links are pinned, so `/sys/fs/bpf` is not
+  required.
+
 Most distribution kernels ship these as modules and load them on demand. Do
 not blacklist `nft_tproxy`, `nft_nat`, `nft_redir`, or `tun`. The userspace
-`nft` and `ip` binaries must also be installed, as noted above.
+`nft` and `ip` binaries must also be installed, as noted above; the eBPF path
+also needs `tc`.
 
 For forwarded UDP, `net.ipv4.conf.all.rp_filter=1` (strict) can drop replies
 injected from the TUN. The daemon disables `rp_filter` on its own TUN interface
@@ -264,8 +326,9 @@ not forward UDP. Loose mode (`2`) or `0` is recommended. See
    `systemctl reload` runs `ExecReload=/bin/kill -HUP $MAINPID`. The daemon
    validates the file and swaps the routing snapshot in-process; an invalid
    reload keeps the old configuration. Changes to non-transparent inbounds,
-   transparent inbound sets or listen addresses, TUN settings, the DNS
-   listener, the API, or the derived socket mark require a restart instead.
+   transparent inbound sets or listen addresses, TUN settings, `[ebpf]`
+   topology, the DNS listener, the API, or the derived socket mark require a
+   restart instead.
    See [`../README.md#reload`](../README.md#reload).
 
 ## Uninstall
@@ -293,6 +356,8 @@ it up before deleting the directory. User and group deletion is optional.
 - SELinux and AppArmor policies are not included. A confined service may need
   allow rules for nftables netlink access, TUN ioctls,
   `/proc/sys/net/ipv4/conf/*/rp_filter` writes, and execution of `nft`/`ip`.
+  When eBPF is enabled, it also needs `bpf()` syscalls, TC netlink operations,
+  and execution of `tc`.
 - Process-name and process-path rules are best-effort and, with this
   unprivileged unit, only resolve processes owned by `xudao`. UID rules still
   work from `SOCK_DIAG`. Running the daemon as root would restore broader

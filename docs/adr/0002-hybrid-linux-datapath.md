@@ -119,5 +119,6 @@ No policy rule or route is installed for `0x4`.
   behaves identically for local and forwarded clients.
 - **Full TCP and UDP netstack over TUN:** deferred; the existing kernel TCP
   fast path is preserved and a userspace TCP stack is a larger change.
-- **eBPF redirect:** the target fast path, but not available yet and not
-  required to make UDP correct today.
+- **eBPF redirect:** the long-term fast path. The first DIRECT-only slice is
+  implemented ([ADR 0010](0010-ebpf-fast-path.md)), but redirect is not
+  available yet and is not required to make UDP correct today.

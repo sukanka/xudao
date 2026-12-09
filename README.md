@@ -5,9 +5,10 @@ English | [简体中文](README.zh-CN.md)
 xudao is a high-performance transparent proxy for Linux and Android, written in
 Rust.
 
-**Status: early development.** The userspace proxy pipeline and the Linux
-hybrid TCP-TPROXY/UDP-TUN datapath work; eBPF and the Android app are not
-implemented yet, and protocol breadth is still growing.
+**Status: early development.** The userspace proxy pipeline, the Linux
+hybrid TCP-TPROXY/UDP-TUN datapath, and the first Linux eBPF DIRECT fast-path
+slice work; the Android app, the full eBPF datapath, and protocol breadth are
+still in progress.
 
 ## What works
 
@@ -19,6 +20,17 @@ implemented yet, and protocol breadth is still growing.
   iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
   replies preserve the original destination. See
   [Transparent mode](#transparent-mode-linux).
+- Linux eBPF DIRECT fast path for forwarded traffic (opt-in, non-default
+  `ebpf` build feature): a TC `cls_bpf` ingress classifier on explicitly
+  configured LAN interfaces marks forwarded IPv4/IPv6 TCP and UDP destinations
+  covered by a leading non-overlapping `IP-CIDR`/`IP-CIDR6` run (plus an
+  optional terminal `MATCH`) as direct, so the kernel forwards them without
+  TPROXY/TUN or a userspace relay. DNS (port 53), QUIC (UDP 443), malformed
+  packets, and every unsupported rule shape punt to the existing datapath;
+  local output and WAN ingress are not attached. The nftables `direct` chain
+  uses `accept`,
+  and its jump is added only after a successful attach. See
+  [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH and
   DoT upstreams, direct/proxy-server resolver lists, and real-IP-to-domain
   association for rules. All outbound hostname resolution uses this resolver;
@@ -67,8 +79,8 @@ implemented yet, and protocol breadth is still growing.
 - In-process reload from SIGHUP or provider refresh: the new configuration is
   validated and published as an immutable snapshot. New flows use it;
   established TCP connections and UDP flows keep the snapshot they started
-  with. Listener, TUN, DNS-listen, outbound-mark, API, and log-filter changes
-  still require a process restart; see [Reload](#reload).
+  with. Listener, TUN, eBPF topology, DNS-listen, outbound-mark, API, and
+  log-filter changes still require a process restart; see [Reload](#reload).
 - Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
   `@attribute` filtering, and recursive logical-rule support.
 - Structured logging, configuration validation, and end-to-end tests for the
@@ -78,11 +90,14 @@ implemented yet, and protocol breadth is still growing.
 
 ## Not implemented yet
 
-- The eBPF datapath, the local SOCKS5 UDP inbound, and transparent capture on
-  non-Linux platforms. Linux captures UDP through the hybrid TUN datapath; the
-  first forwarded-ingress DIRECT slice is proposed in
-  [ADR 0010](docs/adr/0010-ebpf-fast-path.md), and neither `xudao-ebpf` nor its
-  loader exists yet.
+- The full eBPF datapath: TC redirect with `bpf_sk_assign` into a TUN device,
+  local output acceleration, flow and UDP NAT state, and the full rule subset
+  (domains, ports, source addresses, process/UID, logical rules,
+  GEOIP/GEOSITE, and rule sets). GKI 6.1 device validation, the rooted Android
+  root helper, and eBPF performance benchmarks are also pending. The first
+  Linux forwarded-ingress DIRECT slice is implemented; see
+  [ADR 0010](docs/adr/0010-ebpf-fast-path.md).
+- The local SOCKS5 UDP inbound and transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
@@ -106,6 +121,25 @@ implemented yet, and protocol breadth is still growing.
 cargo build --workspace
 cargo test --workspace
 ```
+
+The default build excludes `aya` and the eBPF loader. To build a release
+binary with the DIRECT fast path, build the object first and enable the
+non-default `ebpf` feature:
+
+```sh
+cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
+cargo build --release -p xudao --features ebpf
+# Android GKI 6.1 object variant:
+cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o
+```
+
+`crates/xudao-ebpf/build-ebpf.sh` is an equivalent script for the generic
+object. The eBPF object build needs a nightly cargo/rustc with matching
+`rust-src` and `bpf-linker`; `rustup` is not required. `cargo xtask ebpf
+verify` checks the object and its `.BTF` section. `XUDAO_EBPF_OBJECT`
+overrides the embedded object path at host build time. Without an object, an
+`--features ebpf` build still succeeds, but the runtime reports
+`ebpf.unavailable.object` and falls back to TPROXY/TUN.
 
 ## Packaging
 
@@ -179,6 +213,9 @@ link-local/unique-local/multicast, and `tun.route-exclude-address` destinations
 bypass capture; the daemon's own outbound sockets are marked `0x4` so they skip
 capture without being policy-routed to loopback.
 
+An optional eBPF fast path can bypass capture for forwarded traffic that
+matches a small DIRECT rule subset; see [eBPF fast path](#ebpf-fast-path-linux).
+
 When an IPv6 listener is present, the IPv6 `fwmark 0x1/0x1` policy rule and
 `local ::/0` route are required and verified during startup; if they cannot be
 installed, startup fails instead of leaving forwarded IPv6 TCP uncaptured. If
@@ -216,6 +253,69 @@ its server port is 443 the transparent inbound must set `block_quic = false`;
 config validation enforces this. `skip-cert-verify` is
 honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning; it is
 never enabled implicitly.
+
+## eBPF fast path (Linux)
+
+The first eBPF slice is an opt-in DIRECT accelerator for forwarded ingress; it
+is not a replacement datapath. It needs Linux 6.18+ with BTF, root or
+`CAP_BPF` + `CAP_NET_ADMIN`, and an existing capture path (`tun.enable` or a
+transparent inbound). Build the binary with the non-default `ebpf` feature
+(see [Build](#build)); the default build has no `aya` dependency.
+
+```toml
+[ebpf]
+enable = true
+interfaces = ["lan0", "eth1"]  # explicit LAN ingress interfaces
+require = false                # true: fail startup instead of falling back
+max_rules = 16384              # per-family plan limit, 1..=65536
+```
+
+The mihomo YAML frontend accepts the same settings as a documented xudao
+extension:
+
+```yaml
+ebpf:
+  enable: true
+  interfaces: [lan0, eth1]
+  require: false
+  max_rules: 16384
+```
+
+`interfaces` must be non-empty when enabled, contain 1-15 character Linux
+interface names, and exclude `lo`, the configured TUN device, and duplicates.
+The list must name the LAN-side ingress interfaces. WAN ingress, local output,
+and the TUN device are never attached. `max_rules` bounds each address
+family's compiled plan; 65,536 is the hard cap.
+
+The kernel plan is limited to a leading non-overlapping run of `IP-CIDR` or
+`IP-CIDR6` rules, optionally followed by a terminal `MATCH`. The first
+unsupported or overlapping rule ends the plan. A rule whose target is not the
+built-in `DIRECT` becomes an explicit punt for that prefix, so a terminal
+`MATCH,DIRECT` cannot bypass it. A matching `DIRECT` prefix sets mark `0x8`;
+the nftables `direct` chain consumes it with `accept` before the TPROXY and
+UDP/TUN capture rules. DNS (TCP/UDP 53) and QUIC (UDP 443) always punt, as do
+IPv4 fragments, IPv6 extension headers, VLAN/QinQ/MPLS/PPPoE, non-TCP/UDP
+traffic, malformed packets, and IPv4-mapped IPv6 destinations. Packets that do
+not match a compiled rule punt. A plan with no DIRECT entry is not attached at
+startup and stays disabled on reload.
+
+`enable`, `interfaces`, `require`, and `max_rules` are restart-only topology.
+The compiled rule maps reload in process: SIGHUP installs a complete new
+generation before the userspace snapshot swap and resumes it afterwards. If
+the new rules have no attachable plan, new kernel decisions stop while the
+userspace configuration is applied, unless `require = true` rejects the
+reload and keeps the old configuration. A map or install failure before the
+swap keeps the old configuration; a resume failure after the swap leaves the
+fast path disabled and keeps the new configuration. Existing direct conntrack
+marks keep their flow decision.
+
+With `require = false` (the default), an unavailable kernel, BTF,
+capabilities, embedded object, interface, or capture path falls back to
+TPROXY/TUN and logs a stable `ebpf.*` code. With `require = true`, startup and
+reload fail instead. There is no redirect, address rewriting, or per-flow NAT
+state in this slice, and no performance benchmark has been published yet. The
+GKI object builds, but it has not been tested on a GKI 6.1 device; the Android
+root helper is not implemented.
 
 ## UDP support
 
@@ -421,10 +521,20 @@ routing snapshot, and publishes it atomically without re-executing or restarting
 the process. New TCP connections and UDP flows use the new snapshot; established
 flows keep the snapshot they started with. Rules, outbounds, proxy groups, DNS
 nameservers and policies on the same listen address, sniffer settings, mode, geo
-data, and provider definitions apply in process. Runtime state survives:
-connection tracking, health history, the real-IP-to-domain map, and selector
-choices. Fake-IP allocations are resolver-local, so clients that still use a
-pre-reload fake IP may need to re-resolve after a DNS-affecting reload.
+data, provider definitions, and the eBPF rule-map plan apply in process.
+Runtime state survives: connection tracking, health history, the
+real-IP-to-domain map, and selector choices. Fake-IP allocations are
+resolver-local, so clients that still use a pre-reload fake IP may need to
+re-resolve after a DNS-affecting reload.
+
+With the `ebpf` feature, the new rule-map generation is installed before the
+userspace snapshot swap and resumed after it. If the new rules have no
+attachable DIRECT plan, the kernel fast path is disabled while the new
+userspace configuration is applied, unless `ebpf.require = true` rejects the
+reload and keeps the old configuration. A map or install failure before the
+swap keeps the old configuration; a resume failure after the swap leaves the
+fast path disabled and keeps the new configuration. Existing direct conntrack
+marks keep their flow decision.
 
 Invalid reloads keep the previous snapshot and log the error. Changes that need
 new kernel state are rejected with a restart-required error while the old
@@ -433,6 +543,7 @@ configuration stays live:
 - the set, names, listen addresses, or protocols of non-transparent inbounds;
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
 - any `tun` change;
+- any `[ebpf]` change (`enable`, `interfaces`, `require`, or `max_rules`);
 - enabling/disabling the DNS listener or changing its listen address;
 - a change to the derived outbound socket mark.
 
