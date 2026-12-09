@@ -1,36 +1,86 @@
-# Android native descriptor support
+# Android native TUN support
 
-`xudao-android` provides an `rlib` for Rust packet consumers and an optional
-Android JNI bridge that holds one descriptor in `libxudao_android.so`. It works without root.
+`xudao-android` provides an `rlib` for Rust consumers of an existing `VpnService`
+TUN descriptor and an optional Android JNI bridge that holds one descriptor in
+`libxudao_android.so`. A `VpnService` can supply its TUN descriptor without root.
 VPN startup, packet forwarding, and protected outbound sockets are pending.
 The design for those components is in [ADR 0011](adr/0011-android-vpnservice.md).
 
-## Rust descriptor lifecycle
+## Rust packet I/O
 
-1. Pass a `BorrowedFd` to `FdTun::attach`. It returns an `FdTun` and a
-   `StopHandle`. Rust uses `F_DUPFD_CLOEXEC` and owns the duplicate. The source
-   retains its owner, descriptor flags, and shared file status flags, including
-   `O_NONBLOCK`. Setup failures release any descriptors already acquired.
-2. Move `FdTun` to the packet consumer. `wait_readable(&mut self)` blocks in
-   `poll` on the duplicate and a self-pipe, retrying on `EINTR`. It allocates
-   nothing per wait and leaves every packet queued. On `Readable` the consumer
-   can read one packet through `AsFd` into its own buffer. An Android TUN read
-   yields raw IP without a packet-information header. Handle `EAGAIN` by waiting
-   again and EOF by ending the loop. `Hangup` can coincide with queued data.
-3. Keep `StopHandle` with the lifecycle owner. `cancel(self)` or dropping the
-   handle closes the sole writer of a `pipe2(O_NONBLOCK | O_CLOEXEC)` pipe.
-   That produces a persistent `POLLHUP` even if cancellation precedes the
-   first wait. This stop-only pipe needs no wake byte, drain, or queue. If both
-   descriptors are ready in one poll, `Cancelled` takes priority.
-4. On `Cancelled`, drop `FdTun` and return from the consumer. Its owner can
-   then join the thread and close the original `ParcelFileDescriptor`.
-   An early close of the original alone leaves the duplicate alive.
+Use `VpnService.Builder.setBlocking(false)` or keep the builder's nonblocking
+default. Pass a `BorrowedFd` to `FdTun::attach` while the source owner keeps it
+open. Rust owns a `F_DUPFD_CLOEXEC` duplicate and returns a `StopHandle` for the
+lifecycle owner. Call `FdTun::into_packet_io(mtu)` with the configured interface
+MTU to obtain one reader and one writer. This method requires `O_NONBLOCK` and
+checks it with `F_GETFL`. Duplicates share file status flags. The original owner
+and all aliases must keep `O_NONBLOCK` set for the duration of packet I/O and
+reserve packet reads and writes for the two Rust halves. Rust never changes
+those flags. The kernel TUN interface uses `read` and `write`, so there is no
+per-call nonblocking flag. An attachment or setup failure releases the
+descriptors it owns. Both halves share one duplicate and one stop pipe read
+end. Closing the original early leaves the Rust duplicate open.
 
-The component starts no thread of its own. The consumer must be the sole reader
-and coordinate any changes to shared status flags with the owner. Cancellation
-wakes `poll`. A consumer doing work or I/O after the wait must arrange its own
-bounded shutdown. The sequence-packet tests exercise this API on Linux.
-[Host tests](../crates/xudao-android/tests/fd_tun.rs)
+The following example uses caller-provided packet handling, drop accounting,
+and lifecycle signaling. The egress worker demonstrates one packet supplied by
+the consumer and can run while ingress is idle.
+
+```rust
+use xudao_android::{FdTun, PacketError, PacketRead};
+
+let (tun, stop) = FdTun::attach(vpn_fd)?;
+let (mut reader, mut writer) = tun.into_packet_io(mtu)?;
+let ingress = std::thread::spawn(move || -> Result<(), PacketError> {
+    loop {
+        match reader.read_packet()? {
+            PacketRead::Packet(packet) => on_packet(packet),
+            PacketRead::Oversized => record_oversize_drop(),
+            PacketRead::EndOfStream | PacketRead::Cancelled => return Ok(()),
+        }
+    }
+});
+let egress = std::thread::spawn(move || writer.write_packet(&outgoing_packet));
+
+wait_for_vpn_stop();
+stop.cancel();
+let ingress_result = ingress.join();
+let egress_result = egress.join();
+```
+
+The adapter accepts MTUs from 1 to `MAX_PACKET_MTU` (65,575 bytes). It treats
+each packet as raw IP bytes without a packet-information header. The reader
+allocates one `mtu + 1` byte buffer at setup. The extra byte detects truncation
+at the read boundary. An oversized packet is consumed and reported as
+`Oversized`, and the next call receives the next packet. A successful packet
+borrows the buffer until the next mutable use of the reader. The writer
+accepts one caller-owned slice of 1 to `mtu` bytes per call. It waits for
+writability under backpressure. A short write is an error and the writer
+never sends a suffix as another packet. The adapter starts no threads,
+allocates nothing per packet, and has zero userspace queue capacity in either
+direction. Kernel buffering still applies. IP validation, fragmentation,
+and forwarding belong to the consumer.
+
+Each operation polls its packet direction and the stop pipe before attempting
+I/O. Interruptions and would-block results return to polling. The reader can
+deliver final queued input at hangup and reports `EndOfStream` once input is
+exhausted. Packet descriptor faults are returned as `PacketError` with a
+stable numeric code and an English message.
+
+`StopHandle::cancel` and dropping the handle both close the pipe's sole
+writer. The resulting persistent hangup wakes both directions and takes
+priority when stop and packet readiness appear in the same poll. An I/O
+operation already proceeding from a readiness result may finish. Cancellation
+does not interrupt work in the consumer. Lifecycle code can signal stop, join
+both workers, handle their results, then close its own `ParcelFileDescriptor`.
+Dropped Rust halves release the Rust duplicate when the last half is gone.
+
+## Readiness-only attachment
+
+`FdTun::attach` also accepts blocking descriptors for readiness-only use.
+`wait_readable` polls without reading and leaves queued packets available
+through `AsFd`, including when it reports `Hangup`. Cancellation wakes the
+wait. A consumer doing its own reads, writes, or other work must arrange
+bounded shutdown for that work. [Readiness tests](../crates/xudao-android/tests/fd_tun.rs)
 
 ## JNI descriptor lifecycle
 
@@ -78,6 +128,17 @@ holds no VM references between calls.
 
 ## Build and verify
 
+Run the host tests with `cargo test --locked -p xudao-android`. The packet I/O
+suite uses `AF_UNIX/SOCK_SEQPACKET` for bidirectional I/O, backpressure, and
+stop behavior. The Linux integration test uses a real TUN interface and a
+kernel UDP socket in a disposable network namespace. To run it, use a Linux
+host with `/dev/net/tun`, user and network namespaces, `unshare`, `ip`, and
+`timeout`.
+
+```sh
+cargo test --locked -p xudao-android --test tun_netns -- --ignored --nocapture
+```
+
 The native build requires the Android NDK r27 or newer, `cargo-ndk`, and Rust
 standard libraries for the three target ABIs. With rustup and a Linux x86-64
 NDK host toolchain, run the following from the workspace root. Set
@@ -100,7 +161,7 @@ least one `PT_LOAD` segment and checks each segment's alignment and 16 KB
 file-offset/virtual-address congruence. APK entry alignment and loading on
 4 KB and 16 KB devices are separate packaging and device checks.
 
-### Worktree verification, 2026-12-10
+### Historical descriptor-only verification, 2026-12-10
 
 - Linux x86-64 had rustc `1.102.0-nightly (852931e6d)`, Cargo
   `1.102.0-nightly (39eba940b)`, LLVM tools `23.1.5`, and Rust standard-library
@@ -133,8 +194,8 @@ file-offset/virtual-address congruence. APK entry alignment and loading on
 
 ## Next dependency
 
-Connect a bounded packet consumer to `FdTun` and integrate an embedded engine
-with socket protection before exposing the service-level `NativeBridge.nativeStart`.
+Connect a packet consumer to `FdTun::into_packet_io` and integrate an embedded
+engine with socket protection before exposing `NativeBridge.nativeStart`.
 The UDP/DNS slice needs to preserve the original destination and protect every
 upstream socket before connect or send. TCP requires a userspace netstack.
 
