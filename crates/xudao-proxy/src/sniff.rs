@@ -1,14 +1,16 @@
-//! TCP protocol sniffing for HTTP/1.x and TLS ClientHello.
+//! Protocol sniffing for HTTP/1.x, TLS, and QUIC Initial packets.
 //!
-//! Sniffing is advisory: every parser is defensive, bounded, and returns
-//! `None` on malformed or truncated input. [`sniff_tcp`] only peeks at the
-//! socket, so the relay still receives every byte the client sent.
+//! Sniffing is advisory. [`sniff_tcp`] peeks at the socket and
+//! [`parse_quic_initial`] borrows the UDP datagram, preserving relay payloads.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
+
+mod quic;
+pub use quic::parse_quic_initial;
 
 /// Maximum bytes inspected for a TLS ClientHello.
 pub const MAX_TLS_SNIFF: usize = 16 * 1024;
@@ -85,7 +87,7 @@ impl SniffRule {
     }
 }
 
-/// Ports and skip patterns used when sniffing TCP payloads.
+/// Ports and skip patterns used when sniffing transport payloads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SniffConfig {
     rules: Vec<SniffRule>,
@@ -113,6 +115,13 @@ impl SniffConfig {
             .collect()
     }
 
+    /// Whether `protocol` is configured for the destination port.
+    pub fn matches(&self, protocol: SniffProtocol, port: u16) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.protocol == protocol && rule.matches_port(port))
+    }
+
     /// Whether `domain` matches any configured `skip-domain` pattern.
     pub fn is_skipped(&self, domain: &str) -> bool {
         let domain = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -122,7 +131,7 @@ impl SniffConfig {
     }
 }
 
-/// A domain recovered from a TLS or HTTP payload.
+/// A domain recovered from a TLS, HTTP, or QUIC payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sniffed {
     pub domain: String,
@@ -146,15 +155,17 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<Sniffed> {
     if record_len < 4 || data.len() < 5 + record_len {
         return None;
     }
-    let record = &data[5..5 + record_len];
+    parse_client_hello_handshake(&data[5..5 + record_len], SniffProtocol::Tls)
+}
 
-    let mut reader = Reader::new(record);
+fn parse_client_hello_handshake(data: &[u8], protocol: SniffProtocol) -> Option<Sniffed> {
+    let mut reader = Reader::new(data);
     if reader.u8()? != TLS_HANDSHAKE_CLIENT_HELLO {
         return None;
     }
     let handshake_len = reader.u24()? as usize;
     let handshake = reader.take(handshake_len)?;
-    parse_client_hello(handshake)
+    parse_client_hello(handshake, protocol)
 }
 
 /// Parse an HTTP/1.x request head and return its `Host` domain.
@@ -195,16 +206,6 @@ pub fn parse_http_host(data: &[u8]) -> Option<String> {
             return normalize_http_host(value);
         }
     }
-    None
-}
-
-/// QUIC Initial sniffing is pending.
-///
-/// Recovering a QUIC SNI requires decrypting the Initial packet with keys
-/// derived from the connection ID and the version salt. That is out of scope
-/// for now, so this deliberately returns `None` instead of guessing. A `QUIC`
-/// entry in the configuration is accepted and ignored.
-pub fn parse_quic_initial(_data: &[u8]) -> Option<Sniffed> {
     None
 }
 
@@ -314,9 +315,13 @@ fn find_head_end(data: &[u8]) -> Option<usize> {
         .map(|position| position + 4)
 }
 
-fn parse_client_hello(body: &[u8]) -> Option<Sniffed> {
+fn parse_client_hello(body: &[u8], protocol: SniffProtocol) -> Option<Sniffed> {
     let mut reader = Reader::new(body);
-    reader.take(2)?; // legacy_version
+    let quic = protocol == SniffProtocol::Quic;
+    let legacy_version = reader.u16()?;
+    if quic && legacy_version != 0x0303 {
+        return None;
+    }
     reader.take(32)?; // random
 
     let session_id_len = usize::from(reader.u8()?);
@@ -329,7 +334,10 @@ fn parse_client_hello(body: &[u8]) -> Option<Sniffed> {
     reader.take(cipher_suites_len)?;
 
     let compression_len = usize::from(reader.u8()?);
-    reader.take(compression_len)?;
+    let compression = reader.take(compression_len)?;
+    if quic && (session_id_len > 32 || cipher_suites_len == 0 || compression != [0]) {
+        return None;
+    }
 
     if reader.remaining() == 0 {
         return None;
@@ -349,23 +357,30 @@ fn parse_client_hello(body: &[u8]) -> Option<Sniffed> {
         let extension = extensions.take(extension_len)?;
         match extension_type {
             TLS_EXTENSION_SERVER_NAME if server_name.is_none() => {
-                server_name = parse_server_name(extension);
+                server_name = parse_server_name(extension, quic);
+                if quic && server_name.is_none() {
+                    return None;
+                }
             }
             TLS_EXTENSION_ALPN if alpn.is_none() => {
                 alpn = parse_alpn(extension);
+                if quic && alpn.is_none() {
+                    return None;
+                }
             }
+            TLS_EXTENSION_SERVER_NAME | TLS_EXTENSION_ALPN if quic => return None,
             _ => {}
         }
     }
 
     Some(Sniffed {
         domain: server_name?,
-        protocol: SniffProtocol::Tls,
+        protocol,
         alpn,
     })
 }
 
-fn parse_server_name(data: &[u8]) -> Option<String> {
+fn parse_server_name(data: &[u8], quic: bool) -> Option<String> {
     let mut reader = Reader::new(data);
     let list_len = usize::from(reader.u16()?);
     let list = reader.take(list_len)?;
@@ -377,6 +392,9 @@ fn parse_server_name(data: &[u8]) -> Option<String> {
         let name_type = list.u8()?;
         let name_len = usize::from(list.u16()?);
         let name = list.take(name_len)?;
+        if quic && (name_type != TLS_NAME_TYPE_HOST_NAME || list.remaining() != 0) {
+            return None;
+        }
         if name_type == TLS_NAME_TYPE_HOST_NAME {
             return normalize_domain(name);
         }
@@ -558,7 +576,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn client_hello(domain: Option<&str>, alpn: Option<&[&[u8]]>) -> Vec<u8> {
+    pub(super) fn client_hello(domain: Option<&str>, alpn: Option<&[&[u8]]>) -> Vec<u8> {
         let mut extensions = Vec::new();
         if let Some(domain) = domain {
             let name = domain.as_bytes();

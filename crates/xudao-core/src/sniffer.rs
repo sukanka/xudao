@@ -1,12 +1,12 @@
 use xudao_config::{SnifferConfig, SnifferProtocol as ConfigProtocol};
 use xudao_proxy::sniff::{PortRange, SniffConfig, SniffProtocol, SniffRule};
 
-/// Engine-side view of the configured TCP sniffer.
+/// Engine-side view of the configured protocol sniffer.
 ///
 /// The proxy crate owns payload parsing and port matching; this type maps the
 /// configuration model into that API and carries the routing flags.
 pub(crate) struct SnifferSettings {
-    tcp: SniffConfig,
+    config: SniffConfig,
     parse_pure_ip: bool,
     force_dns_mapping: bool,
     override_destination: bool,
@@ -34,7 +34,7 @@ impl SnifferSettings {
             .collect();
 
         Some(Self {
-            tcp: SniffConfig::new(rules, config.skip_domain.clone()),
+            config: SniffConfig::new(rules, config.skip_domain.clone()),
             parse_pure_ip: config.parse_pure_ip,
             force_dns_mapping: config.force_dns_mapping,
             override_destination: config.override_destination,
@@ -42,19 +42,20 @@ impl SnifferSettings {
     }
 
     /// TCP protocols configured for a destination port.
-    ///
-    /// QUIC uses UDP and is pending; it is accepted by the configuration but
-    /// never selected for a TCP sniff.
     pub(crate) fn protocols_for_port(&self, port: u16) -> Vec<SniffProtocol> {
-        self.tcp
+        self.config
             .protocols_for_port(port)
             .into_iter()
             .filter(|protocol| !matches!(protocol, SniffProtocol::Quic))
             .collect()
     }
 
+    pub(crate) fn sniffs_quic(&self, port: u16) -> bool {
+        self.parse_pure_ip && self.config.matches(SniffProtocol::Quic, port)
+    }
+
     pub(crate) fn is_skipped(&self, domain: &str) -> bool {
-        self.tcp.is_skipped(domain)
+        self.config.is_skipped(domain)
     }
 
     pub(crate) fn parse_pure_ip(&self) -> bool {
@@ -122,6 +123,8 @@ mod tests {
         assert_eq!(settings.protocols_for_port(8443), vec![SniffProtocol::Http]);
         assert_eq!(settings.protocols_for_port(443), vec![SniffProtocol::Tls]);
         assert!(settings.protocols_for_port(53).is_empty());
+        assert!(settings.sniffs_quic(443));
+        assert!(!settings.sniffs_quic(8443));
         assert!(settings.is_skipped("a.push.apple.com"));
         assert!(!settings.is_skipped("apple.com"));
     }

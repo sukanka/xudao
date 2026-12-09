@@ -313,6 +313,74 @@ async fn udp_direct_echo_roundtrip() {
 }
 
 #[tokio::test]
+async fn udp_quic_sni_routes_and_preserves_datagrams() {
+    timeout(Duration::from_secs(10), async {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("udp bind");
+        let address = socket.local_addr().expect("udp address");
+        let mut config = test_config();
+        config.groups.clear();
+        config.rules = vec![
+            Rule::parse_mihomo("DOMAIN,example.com,DIRECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,REJECT").expect("rule"),
+        ];
+        config.sniffer = SnifferConfig {
+            enable: true,
+            parse_pure_ip: true,
+            override_destination: true,
+            protocols: BTreeMap::from([(
+                SnifferProtocol::Quic,
+                vec![PortRange::new(address.port(), address.port()).expect("QUIC port")],
+            )]),
+            ..SnifferConfig::default()
+        };
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let (packets_tx, packets_rx) = mpsc::channel(4);
+        let (replies_tx, _replies_rx) = mpsc::channel(4);
+        let source = "127.0.0.1:45678".parse().expect("source");
+        let flow = UdpFlow {
+            target: Target::parse_authority(&address.to_string()).expect("target"),
+            client: source,
+            meta: ConnectionMeta {
+                inbound: Arc::from("tun"),
+                inbound_port: 7893,
+                source,
+                client_remote: Some(address),
+                process: None,
+            },
+        };
+        let initial = include_bytes!("../../../tests/fixtures/quic/rfc9001-client-initial.bin");
+        let followup = b"second datagram";
+        packets_tx.send(initial.to_vec()).await.expect("Initial");
+        packets_tx.send(followup.to_vec()).await.expect("follow-up");
+        let relay_engine = Arc::clone(&engine);
+        let relay =
+            tokio::spawn(
+                async move { relay_engine.handle_udp(flow, packets_rx, replies_tx).await },
+            );
+
+        let mut buffer = [0; 1500];
+        for expected in [initial.as_slice(), followup] {
+            let (len, _) = socket.recv_from(&mut buffer).await.expect("udp datagram");
+            assert_eq!(&buffer[..len], expected);
+        }
+        let tracked = engine.tracker().snapshot().connections;
+        let [connection] = tracked.as_slice() else {
+            panic!("expected one tracked UDP flow, got {tracked:?}");
+        };
+        assert_eq!(connection.host.as_deref(), Some("example.com"));
+        assert_eq!(connection.destination, address.to_string());
+        assert_eq!(connection.destination_ip, Some(address.ip()));
+        assert_eq!(connection.outbound, "DIRECT");
+        assert_eq!(connection.upload(), (initial.len() + followup.len()) as u64);
+
+        drop(packets_tx);
+        relay.await.expect("relay task").expect("UDP handling");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn udp_fake_ip_routes_back_to_the_domain() {
     timeout(Duration::from_secs(20), async {
         let echo = udp_echo_server().await;

@@ -927,7 +927,7 @@ fn http_udp_fixture() {
 
 #[test]
 fn quic_sniffing_fixture() {
-    let loaded = load("deviation-quic-sniffing");
+    let loaded = load("quic-sniffing");
     let config = &loaded.config;
 
     assert!(config.sniffer.enable);
@@ -946,7 +946,7 @@ fn quic_sniffing_fixture() {
             xudao_config::PortRange::new(8443, 8444).expect("range"),
         ]
     );
-    assert_warning(&loaded, "QUIC sniffing is not implemented yet");
+    assert_no_warning(&loaded, "QUIC sniffing");
 }
 
 #[test]
@@ -994,7 +994,6 @@ fn corpus_inventory_is_fully_asserted() {
         "deviation-http-udp",
         "deviation-hysteria2-port-hopping",
         "deviation-multiplexing",
-        "deviation-quic-sniffing",
         "deviation-vless-reality-flow",
         "deviation-vmess-legacy",
         "dns",
@@ -1005,6 +1004,7 @@ fn corpus_inventory_is_fully_asserted() {
         "inbounds",
         "proxies",
         "proxy-providers",
+        "quic-sniffing",
         "rule-providers",
         "rules",
         "tun",

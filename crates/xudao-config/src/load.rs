@@ -6,7 +6,7 @@ use crate::error::ConfigError;
 use crate::mihomo;
 use crate::model::{
     Config, DIRECT, EBPF_MAX_RULES_HARD, FindProcessMode, GroupKind, Mode, Outbound, ProxyGroup,
-    REJECT, SnifferProtocol,
+    REJECT,
 };
 use crate::native;
 
@@ -330,18 +330,7 @@ fn validate(
         }
     }
     validate_ebpf(config, warnings)?;
-    if config.sniffer.enable
-        && config
-            .sniffer
-            .protocols
-            .get(&SnifferProtocol::Quic)
-            .is_some_and(|ports| !ports.is_empty())
-    {
-        warnings.push(
-            "QUIC sniffing is not implemented yet; QUIC sniffer ports are accepted but ignored"
-                .to_string(),
-        );
-    }
+
     if config.find_process_mode == Some(FindProcessMode::Off)
         && config.rules.iter().any(rule_uses_process_metadata)
     {

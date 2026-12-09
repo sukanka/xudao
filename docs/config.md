@@ -381,8 +381,8 @@ covers:
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `require`,
   `max_rules`); it remains off unless explicitly enabled (4.1);
-- `sniffer` (enable, DNS mapping, HTTP/TLS TCP port ranges, skipped domains;
-  QUIC entries are accepted but pending);
+- `sniffer` (enable, DNS mapping, TCP HTTP/TLS and UDP QUIC port ranges, and
+  skipped domains);
 - `listeners` is not implemented and remains an error when non-empty.
 
 Compatibility rules:
@@ -614,10 +614,9 @@ described above.
 ### 5.1 Runtime-pending settings
 
 TUN settings are mapped to the Linux hybrid datapath (see 5.5). `check`
-validates the model; `run` starts the datapath when `tun.enable` is true. The TCP
-sniffer is wired (see 5.3); QUIC sniffer entries are accepted with a warning
-because QUIC Initial decryption is pending. Transparent UDP uses the TUN relay
-described in 5.4 and 5.5.
+validates the model. `run` starts the datapath when `tun.enable` is true.
+Sniffing applies to TCP HTTP/TLS and UDP QUIC (see 5.3). Transparent UDP uses
+the TUN relay described in 5.4 and 5.5.
 
 DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
@@ -655,8 +654,7 @@ Known deviations from mihomo in this package:
   HTTP proxy and HTTP rule providers refresh on schedule (60-second minimum);
   file providers are read only during configuration load or reload.
   Rule-provider `proxy` fetch routing is not implemented; fetches are direct.
-  Provider health checks only run through groups that adopt them. TCP HTTP/TLS
-  sniffing is implemented; QUIC sniffing is pending.
+  Provider health checks only run through groups that adopt them.
 - DNS deviations are listed in 5.2 (proxied DoQ and UDP DNS, wildcard hosts,
   and the Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
@@ -772,11 +770,11 @@ Known DNS deviations:
 Translation pending (2026-12-09) for this DNS section, including DoQ and the
 `hosts` map.
 
-### 5.3 TCP sniffing and plain HTTP forwarding
+### 5.3 Domain sniffing and plain HTTP forwarding
 
-TCP sniffing applies to bare-IP destinations such as transparent captures.
-SOCKS5, HTTP `CONNECT`, and absolute-form HTTP targets that already carry a
-domain are used as-is and never sniffed.
+TCP and UDP sniffing apply to bare-IP destinations such as transparent
+captures. Explicit domain targets and fake-IP mappings supply their own
+domains and bypass sniffing.
 
 - `sniffer.enable` turns sniffing on. `sniff.<protocol>.ports` accepts single
   ports and inclusive ranges such as `8080-8880`.
@@ -786,23 +784,26 @@ domain are used as-is and never sniffed.
   extracts the SNI hostname; ALPN identifiers are parsed but not routed on.
   Malformed, truncated, or non-TLS records never panic and never fail the
   connection.
-- `QUIC` is accepted by the configuration but pending: recovering QUIC SNI
-  requires decrypting the Initial packet, so no domain is guessed.
+- `QUIC` decrypts the leading client Initial packet in the first UDP datagram
+  for QUIC v1 and v2. It extracts SNI when the full ClientHello is present in
+  that packet, including when split across CRYPTO frames in the packet. The
+  inspection limit is 16 KiB. A partial ClientHello, unsupported version, or
+  parse failure falls back to normal routing.
 - `parse-pure-ip` gates sniffing for bare-IP targets. When disabled, only the
   real-IP-to-domain map can supply a domain.
 - `force-dns-mapping: true` gives a known real-IP-to-domain mapping precedence
   over sniffing; when no mapping exists the sniffer still runs. When false, the
   mapping is only used if sniffing produced no usable domain.
-- `override-destination: true` replaces the dial target with the sniffed domain.
-  The default keeps the original IP for dialing while still using the sniffed
-  domain for rule matching and connection tracking.
+- Sniffed domains feed rule matching and connection tracking.
+  `override-destination: true` replaces the TCP dial target with the sniffed
+  domain. QUIC keeps the original IP for dialing, since resolving the SNI can
+  select a different QUIC endpoint.
 - `skip-domain` supports exact names, `+.suffix` (suffix and the suffix root),
   `*.suffix`, and generic `*`/`?` wildcards. A skipped sniff result is ignored,
   exactly as if sniffing had found nothing.
-- Sniffing uses `TcpStream::peek` with an overall 500 ms budget. It does not
-  consume bytes, so the relay still forwards the ClientHello or HTTP request
-  unchanged; a timeout or parse failure leaves the connection on its original
-  route.
+- TCP sniffing uses `TcpStream::peek` with an overall 500 ms budget. The relay
+  forwards the ClientHello or HTTP request unchanged. A timeout or parse
+  failure falls back to normal routing.
 
 The mixed inbound also accepts plain HTTP forward-proxy requests in absolute
 form (`GET http://host[:port]/... HTTP/1.1`). The default port is 80. The
@@ -821,11 +822,13 @@ receiver of client payloads and a bounded reply sender; both channels use capaci
 seconds (`UDP_IDLE_TIMEOUT`) without traffic. The relay rejects datagrams larger
 than 65535 bytes and applies a 10-second send timeout.
 
-`Engine::handle_udp` applies the same fake-IP mapping as TCP, falls back to the
-real-IP-to-domain map, evaluates rules with `Network::Udp`, resolves DIRECT
-domains through the engine resolver, and records the flow in the tracker with
-network `udp`. Unsupported outbound UDP protocols return a clear error and send
-no reply; they never fall back to DIRECT.
+`Engine::handle_udp` applies the same fake-IP mapping and DNS precedence as
+TCP. When QUIC sniffing applies (5.3), it inspects the first datagram before
+selecting a route and passes the original bytes to the relay ahead of the
+queued datagrams. It evaluates rules with `Network::Udp`, resolves DIRECT
+domain targets through the engine resolver, and records the flow with network
+`udp`. Transparent `block_quic` still drops UDP/443 before sniffing. Unsupported
+UDP outbounds return an error and send no reply.
 
 UDP outbound support:
 
@@ -1093,10 +1096,10 @@ errors. Startup and reload use the same validator.
   directory per scenario with a `config.yaml` plus any provider files or
   committed HTTP provider caches. It covers the documented inbound, outbound,
   group, DNS including top-level `hosts` maps, TUN, rule, rule-provider,
-  proxy-provider, GEOIP/GEOSITE, and eBPF subsets, plus fixtures for known
-  deviations (VLESS Reality/xtls `flow`, legacy VMess, multiplexing, Hysteria2
-  port hopping, HTTP outbound UDP, and QUIC sniffing) with their expected
-  warnings or skips.
+  proxy-provider, GEOIP/GEOSITE, eBPF, and sniffer port mappings, plus fixtures
+  for known deviations (VLESS Reality/xtls `flow`, legacy VMess, multiplexing,
+  Hysteria2 port hopping, and HTTP outbound UDP) with their expected warnings
+  or skips.
 - `cargo xtask compat --suite mihomo` (also a separate `compat` CI job) loads
   every fixture through the public `xudao-config` loader and asserts semantic
   outcomes: normalized fields, rule kinds and order, provider counts, and the

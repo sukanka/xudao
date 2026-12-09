@@ -1769,19 +1769,43 @@ impl TrafficHandler for EngineState {
     async fn handle_udp(
         &self,
         flow: UdpFlow,
-        packets: mpsc::Receiver<Vec<u8>>,
+        mut packets: mpsc::Receiver<Vec<u8>>,
         replies: mpsc::Sender<Vec<u8>>,
     ) -> xudao_proxy::Result<()> {
         let original_ip = flow.target.ip();
-        let (target, mapped_domain) = self.map_target(flow.target)?;
-        // UDP has no stream to sniff, so rule matching uses the fake-IP mapping,
-        // the real-IP-to-domain map, or an explicit domain target.
-        let domain = mapped_domain.or_else(|| {
-            target
-                .ip()
-                .and_then(|address| self.shared.domain_map.lookup(&address))
-                .or_else(|| target.domain().map(str::to_string))
-        });
+        let (target, mut domain) = self.map_target(flow.target)?;
+        let idle = udp::UDP_IDLE_TIMEOUT;
+        let mut first_packet = None;
+        if let Some(address) = target.ip().filter(|_| domain.is_none()) {
+            let prefer_dns = self
+                .sniffer
+                .as_ref()
+                .is_some_and(SnifferSettings::force_dns_mapping);
+            if prefer_dns {
+                domain = self.shared.domain_map.lookup(&address);
+            }
+            if domain.is_none()
+                && let Some(sniffer) = self.sniffer.as_ref().filter(|s| s.sniffs_quic(target.port))
+            {
+                let packet = tokio::time::timeout(idle, packets.recv())
+                    .await
+                    .map_err(|_| {
+                        ProxyError::Timeout(format!("UDP flow idle for {}s", idle.as_secs()))
+                    })?;
+                let Some(packet) = packet else {
+                    return Ok(());
+                };
+                // A different address may reach a different QUIC endpoint.
+                // Use SNI for routing and tracking and dial the original IP.
+                domain = sniff::parse_quic_initial(&packet)
+                    .filter(|found| !sniffer.is_skipped(&found.domain))
+                    .map(|found| found.domain);
+                first_packet = Some(packet);
+            }
+            if domain.is_none() && !prefer_dns {
+                domain = self.shared.domain_map.lookup(&address);
+            }
+        }
 
         // The datapath reports the client separately; use it for source rules.
         let mut meta = ConnectionMeta {
@@ -1828,32 +1852,19 @@ impl TrafficHandler for EngineState {
             upload: connection.upload_counter(),
             download: connection.download_counter(),
         });
+        let relay =
+            udp::run_with_first_packet(session, packets, replies, idle, counters, first_packet);
         let result = match &tracked {
             Some(connection) => {
                 tokio::select! {
-                    result = udp::run(
-                        session,
-                        packets,
-                        replies,
-                        xudao_proxy::UDP_IDLE_TIMEOUT,
-                        counters,
-                    ) => result,
+                    result = relay => result,
                     _ = connection.closed() => {
                         tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed through the API");
                         Ok(())
                     }
                 }
             }
-            None => {
-                udp::run(
-                    session,
-                    packets,
-                    replies,
-                    xudao_proxy::UDP_IDLE_TIMEOUT,
-                    counters,
-                )
-                .await
-            }
+            None => relay.await,
         };
         drop(tracked);
         match &result {

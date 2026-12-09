@@ -1,5 +1,4 @@
-# Known deviation: QUIC sniffing entries are accepted but require QUIC Initial
-# decryption, which is not implemented.
+# HTTP, TLS, and QUIC sniffer port mappings.
 mixed-port: 7890
 
 sniffer:

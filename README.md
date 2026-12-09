@@ -40,7 +40,8 @@ still in progress.
   ClientHello SNI feed domain rules and connection tracking. `parse-pure-ip`,
   `force-dns-mapping`, `override-destination`, port ranges, and `skip-domain`
   are honored; sniffing uses a bounded peek and never consumes relay bytes.
-  QUIC sniffing is pending.
+  UDP sniffing extracts SNI from QUIC v1 and v2 Initial packets on configured
+  ports, preserving the original datagram and dial address.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks, `default-selected`, `timeout`, `expected-status`,
   `max-failed-times`, lazy activation, and selector switching through the API.
@@ -101,9 +102,8 @@ still in progress.
 - The local SOCKS5 UDP inbound and transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
-- DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
-  and proxied DoQ and UDP DNS. Hysteria2 server hostnames still use the system
-  resolver.
+- DNS message sniffing and proxied DNS upstreams over DoQ or plain UDP.
+  Hysteria2 server hostnames still use the system resolver.
 - Automatic refresh for file providers; they are read only at load or reload.
   Per-provider hot swaps and provider `proxy` fetch routing are also not
   implemented. Provider health checks still run only through groups that adopt
@@ -247,11 +247,11 @@ DoH (`https://`), and DoQ (`quic://`) endpoints. The last `#` selects a proxy.
 Proxied DoH upstreams dial through the engine's outbounds. DoQ supports direct
 dialing only. UDP answers with the truncated (TC) bit are retried over TCP.
 
-A transparent inbound with `block_quic = true` drops QUIC in both TCP and TUN
-modes. TUN-only mode does not block QUIC by default; QUIC sniffing is not
-implemented, so QUIC connections use IP/port rules. Hysteria2 uses UDP, so if
-its server port is 443 the transparent inbound must set `block_quic = false`;
-config validation enforces this. `skip-cert-verify` is
+A transparent inbound with `block_quic = true` drops UDP/443 before sniffing
+in both TCP and TUN modes. TUN-only mode allows QUIC by default. In mihomo
+YAML, configure `sniffer.sniff.QUIC.ports` to use Initial SNI for domain rules
+and tracking. Config validation requires `block_quic = false` on a transparent
+inbound when a Hysteria2 server uses UDP/443. `skip-cert-verify` is
 honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning; it is
 never enabled implicitly.
 
@@ -359,8 +359,7 @@ socket; all other UDP outbound sockets honor the mark.
 
 Transparent UDP limitations: IPv4 and IPv6 headers are parsed, but IP fragments
 and IPv6 extension headers are dropped, oversized replies rely on kernel
-fragmentation, and QUIC sniffing and the local SOCKS5 UDP inbound remain
-unimplemented. See
+fragmentation, and the local SOCKS5 UDP inbound remains unimplemented. See
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md).
 
 The datapath has a root-only network-namespace test:

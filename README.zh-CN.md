@@ -33,7 +33,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 纯 IP 连接的 TCP 域名嗅探：HTTP/1.x `Host` 和 TLS ClientHello SNI 会参与
   域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
   `override-destination`、端口范围和 `skip-domain`；嗅探使用有界 peek，不会
-  消耗转发字节。QUIC 嗅探尚未实现。
+  消耗转发字节。UDP 嗅探可在配置的端口上提取 QUIC v1 和 v2 Initial 包中的 SNI，
+  保留首个数据报的内容和原始拨号地址。
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查、
   `default-selected`、`timeout`、`expected-status`、`max-failed-times`、延迟启动
   检查，以及通过 API 切换 select 组。
@@ -81,8 +82,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
 - 本地 SOCKS5 UDP 入站和非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现），以及带代理的 DoQ 和
-  UDP DNS。Hysteria2 服务端主机名仍使用系统解析器。
+- DNS 报文嗅探，以及通过代理访问 DoQ 或明文 UDP DNS 上游。Hysteria2 服务端
+  主机名仍使用系统解析器。
 - 文件型 provider 的自动刷新（它们只在加载或重载时读取）、按 provider 热切换，
   以及 provider `proxy` 的抓取路由。provider 健康检查仍只通过采用其设置的组运行。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
@@ -200,10 +201,10 @@ TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规
 带代理的 DoH 上游通过引擎的出站拨号，DoQ 只支持直连。UDP 应答带截断（TC）位时
 会改用 TCP 重试。
 
-透明入站设置 `block_quic = true` 时，TCP 和 TUN 模式都会丢弃 QUIC；仅 TUN 模式
-默认不阻止 QUIC，且尚未实现 QUIC 嗅探，QUIC 连接按 IP/端口规则处理。Hysteria2
-使用 UDP，如果服务端端口是 443，透明入站必须设置 `block_quic = false`；配置校验
-会强制这一点。`skip-cert-verify`
+透明入站设置 `block_quic = true` 时，TCP 和 TUN 模式都会在嗅探前丢弃 UDP/443
+流量。仅 TUN 模式默认允许 QUIC。在 mihomo YAML 中配置 `sniffer.sniff.QUIC.ports`
+后，Initial 包的 SNI 可用于域名规则和连接跟踪。Hysteria2 服务端使用 UDP/443 时，
+配置校验要求透明入站设置 `block_quic = false`。`skip-cert-verify`
 会为 Trojan、VLESS、VMess 和 Hysteria2 显式生效并给出警告，绝不会隐式开启。
 
 可选的 eBPF 快速路径可以为匹配小型 DIRECT 规则子集的转发流量绕过捕获；见
@@ -294,7 +295,7 @@ SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 仍使用 `rsteria2` �
 处理，因此其 QUIC 套接字不会应用出站 mark；其他 UDP 出站套接字会应用 mark。
 
 透明 UDP 限制：会解析 IPv4/IPv6 头，但丢弃 IP 分片和 IPv6 扩展头；超大应答依赖
-内核分片；QUIC 嗅探和本地 SOCKS5 UDP 入站仍未实现。详见
+内核分片；本地 SOCKS5 UDP 入站仍未实现。详见
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md)。
 
 数据面提供仅限 root 的网络命名空间测试：

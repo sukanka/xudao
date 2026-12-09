@@ -66,18 +66,35 @@ pub trait UdpSession: Send {
 /// `idle` returns [`ProxyError::Timeout`]; the session is dropped in every exit
 /// path, which closes sockets and control connections.
 pub async fn run(
+    session: Box<dyn UdpSession>,
+    packets: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<Vec<u8>>,
+    idle: Duration,
+    counters: Option<UdpCounters<'_>>,
+) -> Result<()> {
+    run_with_first_packet(session, packets, replies, idle, counters, None).await
+}
+
+/// Relay datagrams, sending an inspected first packet ahead of the queue.
+pub async fn run_with_first_packet(
     mut session: Box<dyn UdpSession>,
     mut packets: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<Vec<u8>>,
     idle: Duration,
     counters: Option<UdpCounters<'_>>,
+    mut first_packet: Option<Vec<u8>>,
 ) -> Result<()> {
     loop {
         let idle_timer = sleep(idle);
         tokio::pin!(idle_timer);
 
         tokio::select! {
-            packet = packets.recv() => {
+            packet = async {
+                match first_packet.take() {
+                    Some(payload) => Some(payload),
+                    None => packets.recv().await,
+                }
+            } => {
                 let Some(payload) = packet else {
                     return Ok(());
                 };
