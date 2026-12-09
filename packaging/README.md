@@ -1,9 +1,11 @@
 # Packaging and installation
 
-This is the manual, systemd-based installation for the Linux daemon. It is not
-a distribution package; distribution packaging should reuse
-[`systemd/xudao.service`](systemd/xudao.service) and the paths below. Android is
-packaged separately and is not covered here.
+This is the manual, systemd-based installation for the Linux daemon. The
+distribution recipes under [`debian/`](debian/), [`arch/`](arch/), and
+[`rpm/`](rpm/) build from a release binary and reuse
+[`systemd/xudao.service`](systemd/xudao.service) and the paths below; see
+[`../docs/packaging-linux.md`](../docs/packaging-linux.md). Android is packaged
+separately and is not covered here.
 
 ## Requirements
 
@@ -367,9 +369,11 @@ it up before deleting the directory. User and group deletion is optional.
   `/proc/sys/net/ipv4/conf/<device>/rp_filter`. The unit also avoids a
   `SystemCallFilter` because `nft` and `ip` are executed at runtime; add one
   only after testing the datapath and its helpers.
-- No distro package metadata (deb, rpm, or Arch package) is provided; this is a
-  manual installation baseline. Non-FHS distributions such as NixOS need the
-  `/usr/bin/xudao` path, `PATH`, and helper locations adjusted.
-- Translation status: this file is English-only. [`../README.zh-CN.md`](../README.zh-CN.md)
-  has a short packaging section; a full Simplified Chinese translation is
-  pending.
+- Debian, Arch, and RPM recipes are provided under `packaging/`; see
+  [`../docs/packaging-linux.md`](../docs/packaging-linux.md). This manual
+  installation remains the baseline. Non-FHS distributions such as NixOS need
+  the `/usr/bin/xudao` path, `PATH`, and helper locations adjusted.
+- Translation status: this file and
+  [`../docs/packaging-linux.md`](../docs/packaging-linux.md) are English-only.
+  [`../README.zh-CN.md`](../README.zh-CN.md) has a short packaging section; a
+  full Simplified Chinese translation is pending.

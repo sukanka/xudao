@@ -1,18 +1,16 @@
 # Linux distribution packages
 
-Status: Debian `.deb` and Arch pacman recipes are available under
+Status: Debian `.deb`, Arch pacman, and RPM recipes are available under
 [`packaging/`](../packaging/). The manual, systemd-based installation remains
 [`packaging/README.md`](../packaging/README.md); this document covers the
-distribution package helpers. The two recipes consume an existing release
-binary and never install, enable, start, or publish a package.
+distribution package helpers. The recipes consume an existing release binary
+and never install, enable, start, or publish a package.
 
 The recipes deliberately do not ship a binary, package, or source archive in
-Git. Both builders require `target/release/xudao` (or `--binary PATH`) and write
-their output to `target/packages/`, which is already ignored by Git.
+Git. All three builders require `target/release/xudao` (or `--binary PATH`) and
+write their output to `target/packages/`, which is already ignored by Git.
 
-> `packaging/README.md` predates these recipes and still says that no distro
-> package metadata is provided. That note is superseded by this document; the
-> manual install layout and the systemd unit remain authoritative.
+The manual install layout and the systemd unit remain authoritative.
 
 ## 1. Requirements
 
@@ -27,6 +25,9 @@ Build host:
   `dpkg-deb`.
 - Arch package: `makepkg` and `bsdtar` (libarchive). `makepkg` refuses to run
   as root.
+- RPM package: `rpmbuild` and `rpm` (the `rpm-tools` package on Arch), plus
+  `rpm2cpio` and `cpio` for inspection. The builder uses a temporary `_topdir`
+  and a temporary RPM database.
 - Optional: `objdump`/`strip` from binutils (`objdump` is used to derive the
   glibc dependency floor; stripping is best-effort), `shellcheck`, `xz`, `gzip`,
   and `zstd`.
@@ -221,9 +222,100 @@ manual run, keeps mode `0600`, and restarts an already-running service.
 wanted. Back up `/etc/xudao/config.toml` first, because it may contain
 credentials.
 
-## 5. Service privileges
+## 5. RPM package
 
-Both packages install the existing
+### Build
+
+```sh
+packaging/rpm/build-rpm.sh --version 0.1.0
+```
+
+The wrapper stages the binary and support files as `Source*` entries in a
+temporary `_topdir`, substitutes the version, release, and changelog date,
+builds with `rpmbuild`, inspects the result, and writes:
+
+```
+target/packages/xudao-<version>-<release>.<arch>.rpm
+```
+
+On distributions that define `%{dist}`, RPM appends a distribution suffix to
+the release and filename. `packaging/rpm/xudao.spec` is a local source
+template; it does not download or build Rust code.
+
+Options:
+
+- `--binary`, `--config`, `--unit`, and `--output`.
+- `--version` and `--release` (default `1`).
+- `--maintainer TEXT`, or `XUDAO_RPM_MAINTAINER`. If neither is set, the
+  builder uses the git identity and fails if it cannot find one.
+
+RPM generates ELF dependencies from the binary, so build against the oldest
+glibc you intend to support.
+
+The payload path and mode layout matches the Arch package; RPM keeps the
+prebuilt binary unstripped:
+
+| Path                                    | Mode             | Purpose                  |
+| --------------------------------------- | ---------------- | ------------------------ |
+| `/usr/bin/xudao`                        | `0755 root:root` | daemon                   |
+| `/usr/lib/systemd/system/xudao.service` | `0644 root:root` | unit                     |
+| `/usr/lib/sysusers.d/xudao.conf`        | `0644 root:root` | service account          |
+| `/usr/lib/tmpfiles.d/xudao.conf`        | `0644 root:root` | config/state directories |
+| `/usr/share/xudao/config.toml.example`  | `0644 root:root` | sample config            |
+| `/usr/share/licenses/xudao/LICENSE`     | `0644 root:root` | GPL-3.0-only text        |
+
+`/etc/xudao` and `/var/lib/xudao` are not in the payload.
+
+### Scriptlet semantics
+
+- `%pre` creates the `xudao` group/user idempotently on install and upgrade.
+  `Requires(pre)` file dependencies provide `getent`, `groupadd`, and `useradd`.
+- `%post` runs sysusers/tmpfiles when available, creates `/etc/xudao` and
+  `/var/lib/xudao` mode `0700`, seeds `config.toml` as `xudao:xudao` mode `0600`
+  only when `$1` is 1 and the file is missing, repairs root ownership, reloads
+  systemd, and `try-restart`s an existing service only on upgrade (`$1 >= 2`).
+- `%preun` stops and disables the service only on final removal (`$1 == 0`);
+  upgrades leave it running.
+- `%postun` reloads systemd.
+- Erasing the package preserves `/etc/xudao` and `/var/lib/xudao`. Back up the
+  config before manual cleanup; it may contain credentials.
+
+`Recommends: nftables, iproute` cover transparent capture; the iproute package
+name varies by RPM distribution.
+
+### Inspect and validate
+
+`build-rpm.sh` validates before copying the artifact. It checks the RPM tags,
+`BUILDTIME`/`BUILDHOST`, payload list, modes and ownership, absence of `/etc`
+and `/var`, scriptlet semantics, and the packaged unit/sysusers/tmpfiles. To
+inspect it again on a non-RPM host, use a temporary RPM database:
+
+```sh
+db=$(mktemp -d)
+rpm --dbpath "$db" --initdb
+rpm --dbpath "$db" -qp --info target/packages/xudao-0.1.0-1.x86_64.rpm
+rpm --dbpath "$db" -qpl target/packages/xudao-0.1.0-1.x86_64.rpm
+rpm --dbpath "$db" -qp --scripts target/packages/xudao-0.1.0-1.x86_64.rpm
+rpm2cpio target/packages/xudao-0.1.0-1.x86_64.rpm | cpio -itv
+rm -rf "$db"
+```
+
+### Install, upgrade, and remove
+
+Documentation only; not run by the build or tests:
+
+```sh
+sudo dnf install ./target/packages/xudao-0.1.0-1.x86_64.rpm   # Fedora
+sudo rpm -Uvh ./target/packages/xudao-0.1.0-1.x86_64.rpm     # generic RPM
+sudo rpm -e xudao
+```
+
+A fresh install does not enable or start the service. Final removal stops and
+disables it and keeps configuration/state.
+
+## 6. Service privileges
+
+All three packages install the existing
 [`xudao.service`](../packaging/systemd/xudao.service) at
 `/usr/lib/systemd/system/xudao.service`. The unit:
 
@@ -240,20 +332,26 @@ For SOCKS/HTTP-only deployments, remove the capabilities with a systemd
 drop-in as described in [`packaging/README.md`](../packaging/README.md). The
 packages do not add SELinux or AppArmor policy.
 
-## 6. Reproducibility
+## 7. Reproducibility
 
-Both builders export a `SOURCE_DATE_EPOCH` (HEAD commit time by default) and a
-UTC/C locale. The Debian helper uses deterministic `tar`/`ar` ordering and
-root-owned modes in the fallback path, and `dpkg-deb --root-owner-group` plus
-`gzip -n` when `dpkg-deb` is available. The Arch helper lets `makepkg` clamp
-payload timestamps and build metadata to `SOURCE_DATE_EPOCH`.
+All three builders export a `SOURCE_DATE_EPOCH` (HEAD commit time by default)
+and a UTC/C locale. The Debian helper uses deterministic `tar`/`ar` ordering
+and root-owned modes in the fallback path, and `dpkg-deb --root-owner-group`
+plus `gzip -n` when `dpkg-deb` is available. The Arch helper lets `makepkg`
+clamp payload timestamps and build metadata to `SOURCE_DATE_EPOCH`.
+
+The RPM helper passes the epoch as both `BUILDTIME` and the payload mtime, sets
+`BUILDHOST=reproducible`, and disables RPM post-install rewriting because the
+payload is a prebuilt binary. With the same inputs, epoch, and tool versions,
+two RPM builds are byte-identical.
 
 Byte-identical Arch output also depends on the build directory and `PACKAGER`
 recorded in `.BUILDINFO`; use the same path, `PACKAGER`, tool versions, and
-`SOURCE_DATE_EPOCH` when comparing builds. The `.deb` producer can be compared
-with `sha256sum` when the same inputs, epoch, and `dpkg-deb` version are used.
+`SOURCE_DATE_EPOCH` when comparing builds. The `.deb` and RPM producers can be
+compared with `sha256sum` when the same inputs, epoch, and tool versions are
+used.
 
-## 7. Validation commands
+## 8. Validation commands
 
 The repository does not run packaging in CI yet. Locally:
 
@@ -261,11 +359,11 @@ The repository does not run packaging in CI yet. Locally:
 # Script syntax and lint.
 sh -n packaging/debian/DEBIAN/postinst \
   packaging/debian/DEBIAN/prerm packaging/debian/DEBIAN/postrm \
-  packaging/arch/xudao.install
+  packaging/arch/xudao.install packaging/rpm/build-rpm.sh
 shellcheck packaging/debian/build-deb.sh packaging/debian/validate-deb.sh \
   packaging/debian/DEBIAN/postinst packaging/debian/DEBIAN/prerm \
   packaging/debian/DEBIAN/postrm packaging/arch/build-arch.sh \
-  packaging/arch/xudao.install
+  packaging/arch/xudao.install packaging/rpm/build-rpm.sh
 
 # Unit syntax. The verifier may warn that /usr/bin/xudao is absent on the build
 # host; inspect the staged package for the real unit.
@@ -275,9 +373,10 @@ systemd-analyze verify packaging/systemd/xudao.service
 packaging/debian/build-deb.sh
 packaging/debian/validate-deb.sh target/packages/xudao_0.1.0-1_amd64.deb
 packaging/arch/build-arch.sh
+packaging/rpm/build-rpm.sh
 ```
 
-## 8. Translation status
+## 9. Translation status
 
 Simplified Chinese translation pending. English is canonical; see
 [`docs/i18n.md`](i18n.md) for the translation workflow.
