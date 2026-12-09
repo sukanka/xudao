@@ -443,7 +443,8 @@ where
         let this = self.get_mut();
 
         loop {
-            if this.read_pos < this.read_buf.len() {
+            // A pending frame may already have buffered a partial payload.
+            if this.frame.is_none() && this.read_pos < this.read_buf.len() {
                 let available = &this.read_buf[this.read_pos..];
                 let take = available.len().min(buf.remaining());
                 buf.put_slice(&available[..take]);
@@ -1020,6 +1021,29 @@ mod tests {
         client.read_exact(&mut done).await.expect("read done");
         assert_eq!(&done, b"done");
         server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn waits_for_the_rest_of_a_partially_received_frame() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut client = WebSocketStream::new(client);
+        server.write_all(b"\x82\x05he").await.unwrap();
+
+        let mut bytes = [0; 5];
+        let mut read = ReadBuf::new(&mut bytes);
+        std::future::poll_fn(|cx| {
+            assert!(Pin::new(&mut client).poll_read(cx, &mut read).is_pending());
+            assert!(Pin::new(&mut client).poll_read(cx, &mut read).is_pending());
+            assert!(read.filled().is_empty());
+            Poll::Ready(())
+        })
+        .await;
+
+        server.write_all(b"llo\x82\x03bye").await.unwrap();
+        client.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"hello");
+        client.read_exact(&mut bytes[..3]).await.unwrap();
+        assert_eq!(&bytes[..3], b"bye");
     }
 
     #[test]
