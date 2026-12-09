@@ -1,0 +1,60 @@
+#!/bin/sh
+set -e
+
+# Prefer the packaged sysusers definition; fall back to the traditional tools
+# for chroots and non-systemd installations.
+if ! getent passwd xudao >/dev/null 2>&1 && command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/xudao.conf >/dev/null 2>&1 || true
+fi
+
+if ! getent group xudao >/dev/null 2>&1 && command -v groupadd >/dev/null 2>&1; then
+    groupadd --system xudao
+fi
+
+if ! getent passwd xudao >/dev/null 2>&1; then
+    if command -v adduser >/dev/null 2>&1; then
+        adduser --system --ingroup xudao --home /var/lib/xudao \
+            --no-create-home --shell /usr/sbin/nologin xudao >/dev/null
+    elif command -v useradd >/dev/null 2>&1; then
+        useradd --system --gid xudao --home-dir /var/lib/xudao \
+            --shell /usr/sbin/nologin --no-create-home xudao
+    fi
+fi
+
+if ! getent passwd xudao >/dev/null 2>&1; then
+    echo "xudao: failed to create the xudao system user" >&2
+    exit 1
+fi
+
+# Neither directory is part of the package payload. Keep configuration and
+# provider caches private to the service account.
+install -d -o xudao -g xudao -m 0700 /etc/xudao /var/lib/xudao
+
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/xudao.conf >/dev/null 2>&1 || true
+fi
+
+# Seed the example configuration only on a fresh install. An upgrade must never
+# replace an existing config.toml, which may contain credentials.
+if [ "$1" = "configure" ] && [ -z "$2" ] && [ ! -e /etc/xudao/config.toml ]; then
+    install -o xudao -g xudao -m 0600 \
+        /usr/share/xudao/config.toml.example /etc/xudao/config.toml
+fi
+
+# Repair ownership left by a manual root run, but never rewrite content.
+if [ -f /etc/xudao/config.toml ] && [ ! -L /etc/xudao/config.toml ]; then
+    if [ "$(stat -c '%U' /etc/xudao/config.toml 2>/dev/null || echo '')" = "root" ]; then
+        chown xudao:xudao /etc/xudao/config.toml >/dev/null 2>&1 || true
+    fi
+    chmod 0600 /etc/xudao/config.toml >/dev/null 2>&1 || true
+fi
+
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$1" = "configure" ] && [ -n "$2" ] && [ -f /etc/xudao/config.toml ]; then
+        # Restart an already-running service; a fresh install stays disabled.
+        systemctl try-restart xudao.service >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0
