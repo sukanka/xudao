@@ -49,9 +49,11 @@ still in progress.
   HTTP/1.1 camouflage (`http`) and HTTP/2 (`h2`) transports. Trojan requires
   TLS. VLESS and VMess can use cleartext. VMess supports `auto`,
   `aes-128-gcm`, and `chacha20-poly1305`. Hysteria2 supports destination port
-  hopping through `ports` or `mport` in both config formats. `skip-cert-verify`
-  is honored for Trojan, VLESS, VMess, and Hysteria2 with a warning. TCP is the
-  default transport. See the [transport configuration](docs/config.md#stream-transports)
+  hopping through `ports` or `mport` in both config formats. Its server
+  hostname is resolved through the configured proxy-server resolver for TCP
+  streams and UDP sessions. `skip-cert-verify` is honored for Trojan, VLESS,
+  VMess, and Hysteria2 with a warning. TCP is the default transport. See the
+  [transport configuration](docs/config.md#stream-transports)
   and the UDP support matrix below. VMess, VLESS, and Trojan can share
   TCP and WebSocket transports across TCP flows with
   [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing).
@@ -107,7 +109,6 @@ still in progress.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
 - DNS message sniffing and proxied DoQ upstreams.
-  Hysteria2 server hostnames still use the system resolver.
 - Per-provider hot swaps and provider `proxy` fetch routing.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
@@ -448,23 +449,30 @@ connection continues. See
 ## Protocol interop tests
 
 Loopback tests cover VLESS HTTP/1.1 camouflage with GET and POST, including the
-initial request body and subsequent raw traffic. An HTTP/2 server with a
-self-signed TLS certificate tests ALPN, flow control, HTTP/2 PUT, and gRPC
-framing and trailers. The mihomo config corpus covers all three transports.
+initial request body and subsequent raw traffic. An in-process HTTP/2 server
+with a self-signed TLS certificate tests ALPN, flow control, HTTP/2 PUT, and
+gRPC framing and trailers. The mihomo config corpus covers all three transports.
+mihomo's inbound listeners expose WebSocket and gRPC (`grpc-service-name`)
+transports; its HTTP/2 PUT transport is client-only, so the reference harness
+skips H2 PUT and that path remains covered by the in-process server in
+`crates/xudao-proxy/src/http2/tests.rs`.
 
-The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths, sing-mux `smux` with
-and without padding, and UDP paths have an env-gated wire interop harness
-against reference mihomo listeners:
+The VMess/VLESS/Trojan TCP, TLS, WebSocket, and gRPC paths, sing-mux `smux`
+with and without padding, and UDP paths have an env-gated wire interop harness
+against real mihomo listeners:
 
 ```sh
 ./tests/interop/run-mihomo.sh
 ```
 
 The script starts `/usr/bin/mihomo` with a temporary `-d` directory and loopback
-ports 21001-21011, then runs the Rust integration test with
-`XUDAO_MIHOMO_REFERENCE=1`. It is intentionally excluded from normal CI and
-always removes its temporary reference process and files. Override the binary
-with `MIHOMO_BIN=/path/to/mihomo` if needed.
+ports 21001-21015, then runs the Rust integration test with
+`XUDAO_MIHOMO_REFERENCE=1`. The gRPC cases cover VMess (cleartext and TLS),
+VLESS (TLS), and Trojan (TLS) against mihomo's gun server on ports 21012-21015.
+The harness is intentionally excluded from normal CI and always removes its
+temporary reference process and files. `XUDAO_MIHOMO_REFERENCE_STRICT=1` also
+runs the ignored Trojan gRPC clean-close regression. Override the binary with
+`MIHOMO_BIN=/path/to/mihomo` if needed.
 
 The configuration compatibility corpus is a separate, network-free check: it
 parses every committed fixture through the `xudao-config` loader and runs as the
@@ -485,12 +493,19 @@ For mihomo YAML, place `GeoIP.dat` and `GeoSite.dat` (or lowercase
 `geoip.dat`/`geosite.dat`) in the `-d` data directory or the working directory,
 or set `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`. Explicit native TOML paths and
 environment variables take precedence over data-directory discovery.
-`GEOIP,LAN` and `GEOIP,PRIVATE` use built-in private ranges. Regex entries inside
-GEOSITE data are skipped with a warning, and `GEOSITE,code@attr` filters by entry
-attribute. Geo entries are compiled into one compact matcher per configured
-code, and rule-provider and geo matchers are shared with `Arc`. If geo data is
-unavailable, `check` reports a warning and keeps the rules unexpanded; `run`
-refuses to start rather than silently ignoring them.
+`GEOIP,LAN` and `GEOIP,PRIVATE` use built-in private ranges. GEOSITE supports
+exact, suffix, keyword, and regex entries; `GEOSITE,code@attr` filters entries
+by attribute before compilation. Regex entries use Rust regex syntax and are
+bounded per code and attribute selection (512 entries, 2 KiB per pattern,
+64 KiB combined). Invalid, unsupported, or oversized selections fail
+configuration validation with `E_GEOSITE_REGEX` and the affected code; a failed
+reload preserves the active snapshot. See the
+[configuration guide](docs/config.md) for the regex bounds and handling; the
+decision is recorded in ADR 0017. Geo entries are compiled
+into one compact matcher per configured code, and rule-provider and geo
+matchers are shared with `Arc`. If geo data is unavailable, loading warns and
+keeps rules unexpanded; both `check` and `run` then fail engine validation for
+unexpanded geo routing rules rather than silently ignoring them.
 
 ## Control API
 
