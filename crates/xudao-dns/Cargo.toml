@@ -20,6 +20,7 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
+xudao-common = { path = "../xudao-common" }
 xudao-rules = { path = "../xudao-rules" }
 
 [dev-dependencies]

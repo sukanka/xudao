@@ -11,3 +11,5 @@ mod boundary;
 
 #[cfg(all(target_os = "android", feature = "jni"))]
 mod jni;
+
+pub mod protect;

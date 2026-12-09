@@ -20,6 +20,15 @@ use crate::udp::UdpSession;
 const TCP_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn check_socket_policy(dialer: &Dialer) -> Result<()> {
+    if dialer.permits(xudao_common::net::SocketPath::Hysteria2) {
+        return Ok(());
+    }
+    Err(ProxyError::Unsupported(
+        "Hysteria2 cannot protect its library-owned UDP socket".into(),
+    ))
+}
+
 #[derive(Clone)]
 pub struct Hysteria2Outbound {
     shared: Arc<SharedClient>,
@@ -97,6 +106,7 @@ impl Hysteria2Outbound {
     }
 
     pub(crate) async fn connect(&self, target: &Target, dialer: &Dialer) -> Result<BoxedStream> {
+        check_socket_policy(dialer)?;
         timeout(TCP_OPEN_TIMEOUT, async {
             let authority = target.authority();
             let mut client = self.shared.client(dialer).await?;
@@ -122,6 +132,7 @@ impl Hysteria2Outbound {
         target: &Target,
         dialer: &Dialer,
     ) -> Result<Box<dyn UdpSession>> {
+        check_socket_policy(dialer)?;
         timeout(UDP_OPEN_TIMEOUT, async {
             let client = self.shared.client(dialer).await?;
             let session = client.udp().map_err(connect_error)?;

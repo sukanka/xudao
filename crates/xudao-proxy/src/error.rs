@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
+    #[error(transparent)]
+    Protect(#[from] xudao_common::net::ProtectError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("protocol error: {0}")]

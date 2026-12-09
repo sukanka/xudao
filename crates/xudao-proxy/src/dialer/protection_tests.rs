@@ -1,0 +1,200 @@
+use std::os::fd::BorrowedFd;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use socket2::SockRef;
+use xudao_common::net::{ProtectError, ProtectorSlot};
+
+use super::*;
+use crate::{Hysteria2Outbound, Outbound, Target};
+
+#[tokio::test]
+async fn tcp_and_udp_need_approval_before_bind_or_connect() {
+    let slot = Arc::new(ProtectorSlot::default());
+    let allow = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dialer = Dialer {
+        sockets: OutboundSockets::protected(slot.clone()),
+        ..Dialer::default()
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tcp = listener.local_addr().unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let udp = peer.local_addr().unwrap();
+    assert!(matches!(
+        dialer.connect_addr(tcp).await,
+        Err(ProxyError::Protect(_))
+    ));
+
+    slot.install({
+        let allow = allow.clone();
+        let calls = calls.clone();
+        move |fd: BorrowedFd<'_>| {
+            let socket = SockRef::from(&fd);
+            assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
+            assert!(socket.peer_addr().is_err());
+            calls.fetch_add(1, Ordering::Relaxed);
+            allow
+                .load(Ordering::Relaxed)
+                .then_some(())
+                .ok_or(ProtectError)
+        }
+    })
+    .unwrap();
+    assert!(matches!(
+        dialer.connect_proxy_server("127.0.0.1", tcp.port()).await,
+        Err(ProxyError::Protect(_))
+    ));
+    assert!(matches!(
+        dialer.connect_udp_direct("127.0.0.1", udp.port()).await,
+        Err(ProxyError::Protect(_))
+    ));
+    assert!(matches!(
+        dialer.bind_udp(udp).await,
+        Err(ProxyError::Protect(_))
+    ));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        peer.recv_from(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let peer = UdpSocket::from_std(peer).unwrap();
+    allow.store(true, Ordering::Relaxed);
+    let _stream = dialer
+        .connect_direct("127.0.0.1", tcp.port())
+        .await
+        .unwrap();
+    listener.accept().unwrap();
+    let connected = dialer
+        .connect_udp_proxy_server("127.0.0.1", udp.port())
+        .await
+        .unwrap();
+    connected.send(b"a").await.unwrap();
+    let unconnected = dialer.bind_udp(udp).await.unwrap();
+    unconnected.send_to(b"b", udp).await.unwrap();
+    for expected in *b"ab" {
+        let mut data = [0];
+        assert_eq!(peer.recv(&mut data).await.unwrap(), 1);
+        assert_eq!(data[0], expected);
+    }
+    slot.revoke();
+    assert!(matches!(
+        dialer.connect_addr(tcp).await,
+        Err(ProxyError::Protect(_))
+    ));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_proxy_socket_preserves_the_mark_or_kernel_error() {
+    let mark = 0x1234;
+    let reference = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    let dialer = Dialer::new(Some(mark), None);
+    let socket = dialer.bind_udp(([127, 0, 0, 1], 53).into()).await;
+    match reference.set_mark(mark) {
+        Ok(()) => assert_eq!(SockRef::from(&socket.unwrap()).mark().unwrap(), mark),
+        Err(expected) => assert!(
+            matches!(socket, Err(ProxyError::Io(error)) if error.raw_os_error() == expected.raw_os_error())
+        ),
+    }
+}
+
+struct StaticResolver {
+    protected: bool,
+}
+
+#[async_trait]
+impl HostResolver for StaticResolver {
+    fn supports_socket_protection(&self) -> bool {
+        self.protected
+    }
+
+    async fn resolve_proxy_server(&self, _: &str) -> Result<Vec<IpAddr>> {
+        assert!(self.protected);
+        Ok(vec![IpAddr::from([127, 0, 0, 1])])
+    }
+
+    async fn resolve_direct(&self, _: &str) -> Result<Vec<IpAddr>> {
+        assert!(self.protected);
+        Ok(vec![IpAddr::from([127, 0, 0, 2])])
+    }
+}
+
+#[tokio::test]
+async fn protected_hostname_resolution_keeps_proxy_server_and_direct_roles() {
+    let slot = Arc::new(ProtectorSlot::default());
+    slot.install(|_: BorrowedFd<'_>| Ok(())).unwrap();
+    let mut dialer = Dialer {
+        sockets: OutboundSockets::protected(slot.clone()),
+        resolver: Some(Arc::new(StaticResolver { protected: false })),
+        mark: None,
+    };
+    assert!(matches!(
+        dialer.resolve_direct_addresses("node.test", 443).await,
+        Err(ProxyError::Protect(_))
+    ));
+    dialer.resolver = Some(Arc::new(StaticResolver { protected: true }));
+    assert_eq!(
+        dialer
+            .resolve_proxy_addresses("node.test", 443)
+            .await
+            .unwrap(),
+        [SocketAddr::from(([127, 0, 0, 1], 443))]
+    );
+    assert_eq!(
+        dialer
+            .resolve_direct_addresses("node.test", 443)
+            .await
+            .unwrap(),
+        [SocketAddr::from(([127, 0, 0, 2], 443))]
+    );
+    slot.revoke();
+    assert!(matches!(
+        dialer.resolve_proxy_addresses("node.test", 443).await,
+        Err(ProxyError::Protect(_))
+    ));
+}
+
+#[tokio::test]
+async fn library_owned_sockets_are_blocked_even_with_an_active_service() {
+    let slot = Arc::new(ProtectorSlot::default());
+    slot.install(|_: BorrowedFd<'_>| panic!("library path attempted a dial"))
+        .unwrap();
+    let dialer = Dialer {
+        sockets: OutboundSockets::protected(slot),
+        ..Dialer::default()
+    };
+    assert!(matches!(
+        dialer.resolve_proxy_addresses("localhost", 53).await,
+        Err(ProxyError::Unsupported(_))
+    ));
+    assert!(matches!(
+        dialer.resolve_direct_addresses("localhost", 53).await,
+        Err(ProxyError::Unsupported(_))
+    ));
+    let hy2 = Outbound::Hysteria2(Hysteria2Outbound::new(
+        "localhost",
+        443,
+        "test",
+        None,
+        false,
+        None,
+    ));
+    let target = Target::parse_authority("127.0.0.1:53").unwrap();
+    assert!(
+        matches!(hy2.connect(&target, &dialer).await, Err(ProxyError::Unsupported(message)) if message.contains("Hysteria2"))
+    );
+    assert!(
+        matches!(hy2.connect_udp(&target, &dialer).await, Err(ProxyError::Unsupported(message)) if message.contains("Hysteria2"))
+    );
+}

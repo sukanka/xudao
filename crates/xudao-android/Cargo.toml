@@ -9,15 +9,16 @@ rust-version.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [features]
-jni = ["dep:jni-sys"]
+jni = ["dep:jni"]
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+xudao-common = { path = "../xudao-common" }
 libc.workspace = true
 rustix = { version = "1", features = ["event", "pipe"] }
 thiserror.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni-sys = { version = "0.4", optional = true }
+jni = { version = "0.22", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
 rustix = { version = "1", features = ["fs", "net"] }

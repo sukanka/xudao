@@ -21,6 +21,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use xudao_common::net::{OutboundSockets, SocketPath};
 use xudao_rules::DomainMatcher;
 
 use crate::cache::{CacheKey, ResponseCache};
@@ -75,6 +76,12 @@ pub trait DnsDatagramSession: Send {
 /// Opens a byte stream or datagram session to a DNS upstream.
 #[async_trait]
 pub trait DnsDialer: Send + Sync {
+    /// Opt in for a route only if its streams, datagrams and retries all enforce
+    /// socket protection and propagate refusal as `DnsError::Protect`.
+    fn supports_socket_protection(&self, _proxy: &str) -> bool {
+        false
+    }
+
     async fn dial(&self, proxy: Option<&str>, host: &str, port: u16) -> Result<BoxedIo, DnsError>;
 
     async fn dial_udp(
@@ -235,6 +242,7 @@ pub struct Resolver {
     system: SystemResolvers,
     bootstrap: Arc<NameserverSet>,
     bootstrap_cache: Mutex<BootstrapCache>,
+    sockets: OutboundSockets,
     mark: Option<u32>,
     connect_timeout: Duration,
     read_timeout: Duration,
@@ -331,6 +339,7 @@ impl Resolver {
             system,
             bootstrap,
             bootstrap_cache: Mutex::new(BootstrapCache::default()),
+            sockets: OutboundSockets::default(),
             mark: options.mark,
             connect_timeout: options.connect_timeout,
             read_timeout: options.read_timeout,
@@ -508,6 +517,7 @@ impl Resolver {
                             return Ok(addresses);
                         }
                     }
+                    Err(error @ DnsError::Protect(_)) => return Err(error),
                     Err(error) => last_error = Some(error),
                 }
             }
@@ -639,6 +649,7 @@ impl Resolver {
                 .await
             {
                 Ok(response) => return Ok(response),
+                Err(error @ DnsError::Protect(_)) => return Err(error),
                 Err(error) => last_error = Some(error),
             }
         }
@@ -746,6 +757,7 @@ impl Resolver {
                             last_error = Some(DnsError::Invalid(format!("{label}: {error}")));
                         }
                     },
+                    Ok(Err(error @ DnsError::Protect(_))) => return Err(error),
                     Ok(Err(error)) => last_error = Some(error),
                     Err(_) => {
                         last_error = Some(DnsError::Resolve(format!("timeout querying {label}")));
@@ -867,6 +879,12 @@ impl Resolver {
         label: &Nameserver,
         request: &[u8],
     ) -> Result<Vec<u8>, DnsError> {
+        if label.effective_proxy().is_none() && !self.sockets.permits(SocketPath::DirectDoq) {
+            // Quinn's native UDP backend binds additional sockets for GSO/GRO probes.
+            return Err(DnsError::Unsupported(
+                "direct DoQ cannot protect Quinn's UDP probe sockets".into(),
+            ));
+        }
         let config = self.quic_doq.as_ref().map_err(|error| {
             DnsError::Config(format!(
                 "TLS configuration for {label} cannot use QUIC: {error}"
@@ -896,6 +914,8 @@ impl Resolver {
             let open_endpoint = async {
                 if let Some((proxy, dialer)) = proxy_route {
                     let selector = pinned_proxy.as_deref().unwrap_or(proxy);
+                    self.sockets
+                        .check_delegate(|| dialer.supports_socket_protection(selector))?;
                     let session = dialer.dial_udp(selector, &ip.to_string(), port).await?;
                     if pinned_proxy.is_none() {
                         pinned_proxy = session.tcp_proxy().map(str::to_owned);
@@ -903,7 +923,7 @@ impl Resolver {
                     let (endpoint, relay) = Relay::endpoint(address, session)?;
                     return Ok((endpoint, Some(relay)));
                 }
-                let socket = bind_udp_socket(address, self.mark)?;
+                let socket = bind_udp_socket(address, self.mark, &self.sockets)?;
                 let endpoint = quinn::Endpoint::new(
                     quinn::EndpointConfig::default(),
                     None,
@@ -919,6 +939,7 @@ impl Resolver {
             let can_retry = proxy_route.is_none() || pinned_proxy.is_some();
             let (endpoint, relay) = match opened {
                 Ok(opened) => opened,
+                Err(error @ DnsError::Protect(_)) => return Err(error),
                 Err(error) if !can_retry => return Err(error),
                 Err(error) => {
                     last_error = Some(error);
@@ -1015,6 +1036,7 @@ impl Resolver {
                 .await
             {
                 Ok(stream) => return Ok(Box::new(stream)),
+                Err(error @ DnsError::Protect(_)) => return Err(error),
                 Err(error) => last_error = Some(error),
             }
         }
@@ -1035,11 +1057,14 @@ impl Resolver {
     }
 
     fn require_dialer(&self, proxy: &str, label: &Nameserver) -> Result<&dyn DnsDialer, DnsError> {
-        self.dialer.as_deref().ok_or_else(|| {
+        let dialer = self.dialer.as_deref().ok_or_else(|| {
             DnsError::Unsupported(format!(
                 "DNS upstream `{label}` requires proxy `{proxy}`, but no DNS dialer is configured"
             ))
-        })
+        })?;
+        self.sockets
+            .check_delegate(|| dialer.supports_socket_protection(proxy))?;
+        Ok(dialer)
     }
 
     async fn bootstrap_host(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
@@ -1098,6 +1123,7 @@ impl Resolver {
                             last_error = Some(DnsError::Invalid(format!("{server}: {error}")));
                         }
                     },
+                    Ok(Err(error @ DnsError::Protect(_))) => return Err(error),
                     Ok(Err(error)) => last_error = Some(error),
                     Err(_) => {
                         last_error = Some(DnsError::Resolve(format!("timeout querying {server}")));
@@ -1277,7 +1303,7 @@ impl Resolver {
     }
 
     async fn query_udp(&self, address: SocketAddr, request: &[u8]) -> Result<Vec<u8>, DnsError> {
-        let socket = bind_udp_socket(address, self.mark)?;
+        let socket = bind_udp_socket(address, self.mark, &self.sockets)?;
         socket.connect(&address.into())?;
         let socket = UdpSocket::from_std(socket.into())?;
 
@@ -1303,6 +1329,7 @@ impl Resolver {
                 Type::STREAM,
                 Some(Protocol::TCP),
             )?;
+            self.sockets.protect(&socket, mark)?;
             socket.set_nonblocking(true)?;
             if let Some(mark) = mark {
                 socket.set_mark(mark)?;
@@ -1362,12 +1389,17 @@ impl Resolver {
     }
 }
 
-fn bind_udp_socket(address: SocketAddr, mark: Option<u32>) -> io::Result<Socket> {
+fn bind_udp_socket(
+    address: SocketAddr,
+    mark: Option<u32>,
+    sockets: &OutboundSockets,
+) -> Result<Socket, DnsError> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
+    sockets.protect(&socket, mark)?;
     socket.set_nonblocking(true)?;
     if let Some(mark) = mark {
         socket.set_mark(mark)?;
@@ -1827,6 +1859,9 @@ where
         reader.consume(length);
     }
 }
+
+#[cfg(all(test, not(target_os = "android")))]
+mod protection_tests;
 
 #[cfg(test)]
 mod tests {
