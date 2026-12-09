@@ -26,9 +26,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   现有数据面；本机输出和 WAN 入口不会被挂载。nftables `direct` 链使用
   `accept`，且仅在挂载成功后才插入跳转。见
   [eBPF 快速路径](#ebpf-快速路径linux)。
-- DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和直连 DoQ 上游、
+- DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
-  规则使用。UDP、TCP、DoT 和 DoH 上游支持代理选择器。UDP 应答被截断时，
+  规则使用。UDP、TCP、DoT、DoH 和 DoQ 上游支持代理选择器。UDP 应答被截断时，
   会通过同一出站改用 TCP 重试。
 - 纯 IP 连接的 TCP 域名嗅探：HTTP/1.x `Host` 和 TLS ClientHello SNI 会参与
   域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
@@ -93,7 +93,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- DNS 报文嗅探，以及通过代理访问 DoQ 上游。
+- DNS 报文嗅探。
 - 按 provider 热切换，以及 provider `proxy` 的抓取路由。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。
@@ -207,7 +207,8 @@ UDP/53。转发的 TCP DNS 按普通 TCP 连接代理。真实应答会写入
 TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则；fake-IP 模式会在路由
 和拨号前把分配的地址映射回域名。上游支持裸 IP、`udp://`、`tcp://`、DoT
 （`tls://`）、DoH（`https://`）和 DoQ（`quic://`）。最后一个 `#` 选择代理。
-UDP、TCP、DoT 和 DoH 上游支持代理选择器，DoQ 支持直连。UDP 应答带截断（TC）位时，
+DoQ 可以直连，也可以通过支持 UDP 的出站传输 QUIC 数据报。TLS 仍校验 DoQ 服务端的主机名。
+UDP 应答带截断（TC）位时，
 会通过同一出站改用 TCP 重试。
 
 透明入站设置 `block_quic = true` 时，TCP 和 TUN 模式都会在嗅探前丢弃 UDP/443
@@ -294,9 +295,9 @@ punt。启动时没有 DIRECT 条目的计划不会被挂载，重载时保持�
 | SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/password认证                               |
 | Shadowsocks | 支持：旧版 AEAD 与 2022（AES-128/256-GCM、ChaCha20-Poly1305）；单个 base64 PSK |
 | Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
-| VLESS       | 支持：在配置的流式传输上使用 UDP 命令                         |
+| VLESS       | 支持：在配置的流式传输上使用 UDP 命令                                          |
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
-| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                              |
+| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                      |
 | HTTP        | 不支持；返回明确错误                                                           |
 
 Trojan UDP 在配置的传输上建立关联，每个数据报发送一个

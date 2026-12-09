@@ -3,6 +3,7 @@
 mod cache;
 mod domain_map;
 mod doq;
+mod doq_relay;
 mod error;
 mod fake_ip;
 mod hosts;

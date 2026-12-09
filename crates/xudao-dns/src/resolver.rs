@@ -18,6 +18,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use xudao_rules::DomainMatcher;
@@ -25,11 +26,12 @@ use xudao_rules::DomainMatcher;
 use crate::cache::{CacheKey, ResponseCache};
 use crate::domain_map::DomainMap;
 use crate::doq;
+use crate::doq_relay::Relay;
 use crate::error::DnsError;
 use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpAllocator, FakeIpFilterMode};
 use crate::hosts::HostsTable;
 use crate::policy::{DomainSet, PolicySet};
-use crate::upstream::{Nameserver, NameserverKind, NameserverSet};
+use crate::upstream::{Nameserver, NameserverKind, NameserverSet, parse_nameservers};
 
 const HOSTS_TTL: u32 = 60;
 const BOOTSTRAP_CACHE_CAPACITY: usize = 256;
@@ -41,6 +43,8 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_DNS_DATAGRAM_BYTES: usize = u16::MAX as usize;
 const MAX_DOH_BODY_BYTES: usize = 64 * 1024;
 const MAX_TRAILER_LINES: usize = 64;
+const MAX_CONCURRENT_PROXIED_DOQ: usize = 64;
+const DOQ_CLOSE_GRACE: Duration = Duration::from_millis(100);
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 
@@ -50,15 +54,19 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> DnsStream for T {}
 
 pub type BoxedIo = Box<dyn DnsStream>;
 
-/// A datagram session for one DNS upstream. Each call exchanges one complete
-/// message of at most [`MAX_DNS_DATAGRAM_BYTES`] bytes.
+/// A datagram session for one DNS upstream. Each call sends or receives one
+/// complete datagram of at most [`MAX_DNS_DATAGRAM_BYTES`] bytes. For DoQ, the
+/// datagrams contain QUIC packets and a pending `recv` may be cancelled to send
+/// a datagram. Implementations must preserve datagram framing across cancellation.
 #[async_trait]
 pub trait DnsDatagramSession: Send {
     async fn send(&mut self, message: &[u8]) -> Result<(), DnsError>;
     async fn recv(&mut self) -> Result<Vec<u8>, DnsError>;
 
-    /// The resolved proxy to use for a TCP retry. Returning `None` keeps the
-    /// original selector. Dialers that resolve groups can pin the chosen member.
+    /// The selected outbound for retrying a truncated UDP response over TCP
+    /// or opening a DoQ connection to another bootstrap address. Returning
+    /// `None` keeps the original selector for TCP and disables DoQ address
+    /// retries, since another dial could select a different group member.
     fn tcp_proxy(&self) -> Option<&str> {
         None
     }
@@ -233,6 +241,7 @@ pub struct Resolver {
     tls_dot: Arc<ClientConfig>,
     tls_doh: Arc<ClientConfig>,
     quic_doq: Result<quinn::ClientConfig, quinn::crypto::rustls::NoInitialCipherSuite>,
+    proxied_doq_slots: Arc<Semaphore>,
     dialer: Option<Arc<dyn DnsDialer>>,
     warnings: Vec<String>,
 }
@@ -241,15 +250,11 @@ impl Resolver {
     pub fn new(options: ResolverOptions) -> Result<Self, DnsError> {
         let mut warnings = Vec::new();
 
-        let nameservers = build_nameserver_set(&options.nameservers, "dns.nameservers")?;
-        let default_set =
-            build_nameserver_set(&options.default_nameservers, "dns.default-nameservers")?;
-        let proxy_servers = build_nameserver_set(
-            &options.proxy_server_nameservers,
-            "dns.proxy-server-nameservers",
-        )?;
-        let fallback = build_nameserver_set(&options.fallback, "dns.fallback")?;
-        let direct = build_nameserver_set(&options.direct_nameservers, "dns.direct-nameserver")?;
+        let nameservers = build_nameserver_set(&options.nameservers)?;
+        let default_set = build_nameserver_set(&options.default_nameservers)?;
+        let proxy_servers = build_nameserver_set(&options.proxy_server_nameservers)?;
+        let fallback = build_nameserver_set(&options.fallback)?;
+        let direct = build_nameserver_set(&options.direct_nameservers)?;
 
         let normal = nameservers
             .clone()
@@ -332,6 +337,7 @@ impl Resolver {
             tls_dot,
             tls_doh,
             quic_doq,
+            proxied_doq_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXIED_DOQ)),
             dialer: options.dialer,
             warnings,
         })
@@ -866,15 +872,37 @@ impl Resolver {
                 "TLS configuration for {label} cannot use QUIC: {error}"
             ))
         })?;
+        let (proxy_route, slot) = if let Some(proxy) = label.effective_proxy() {
+            let dialer = self.require_dialer(proxy, label)?;
+            let slot = Arc::clone(&self.proxied_doq_slots)
+                .try_acquire_owned()
+                .map_err(|_| DnsError::Resolve("too many concurrent proxied DoQ queries".into()))?;
+            (Some((proxy, dialer)), Some(slot))
+        } else {
+            (None, None)
+        };
         let addresses = match host.parse::<IpAddr>() {
             Ok(address) => vec![address],
             Err(_) => self.bootstrap_host(host).await?,
         };
 
         let mut last_error = None;
+        let mut pinned_proxy = None;
         for ip in addresses {
             let address = SocketAddr::new(ip, port);
-            let connect = async {
+            let started = tokio::time::Instant::now();
+            let connect_timeout =
+                || DnsError::Resolve(format!("timeout connecting to {label} at {address}"));
+            let open_endpoint = async {
+                if let Some((proxy, dialer)) = proxy_route {
+                    let selector = pinned_proxy.as_deref().unwrap_or(proxy);
+                    let session = dialer.dial_udp(selector, &ip.to_string(), port).await?;
+                    if pinned_proxy.is_none() {
+                        pinned_proxy = session.tcp_proxy().map(str::to_owned);
+                    }
+                    let (endpoint, relay) = Relay::endpoint(address, session)?;
+                    return Ok((endpoint, Some(relay)));
+                }
                 let socket = bind_udp_socket(address, self.mark)?;
                 let endpoint = quinn::Endpoint::new(
                     quinn::EndpointConfig::default(),
@@ -882,6 +910,22 @@ impl Resolver {
                     socket.into(),
                     Arc::new(quinn::TokioRuntime),
                 )?;
+                Ok((endpoint, None))
+            };
+            let opened = timeout(self.connect_timeout, open_endpoint)
+                .await
+                .map_err(|_| connect_timeout())
+                .and_then(|result| result);
+            let can_retry = proxy_route.is_none() || pinned_proxy.is_some();
+            let (endpoint, relay) = match opened {
+                Ok(opened) => opened,
+                Err(error) if !can_retry => return Err(error),
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            let attempt = async {
                 let connecting = endpoint
                     .connect_with(config.clone(), address, host)
                     .map_err(|error| {
@@ -889,39 +933,58 @@ impl Resolver {
                             "connecting to {label} at {address} failed: {error}"
                         ))
                     })?;
-                connecting.await.map_err(|error| {
-                    DnsError::Resolve(format!(
-                        "QUIC handshake with {label} at {address} failed: {error}"
-                    ))
-                })
+                let remaining = self.connect_timeout.saturating_sub(started.elapsed());
+                let connection = timeout(remaining, connecting)
+                    .await
+                    .map_err(|_| connect_timeout())?
+                    .map_err(|error| {
+                        DnsError::Resolve(format!(
+                            "QUIC handshake with {label} at {address} failed: {error}"
+                        ))
+                    })?;
+                // As with direct DoQ, only connection failures allow another address attempt.
+                let result = timeout(self.read_timeout, doq::exchange(&connection, request))
+                    .await
+                    .map_err(|_| {
+                        DnsError::Resolve(format!("timeout reading DoQ response from {label}"))
+                    })
+                    .and_then(|result| result);
+                let code = if matches!(result, Err(DnsError::Invalid(_))) {
+                    doq::PROTOCOL_ERROR
+                } else {
+                    doq::NO_ERROR
+                };
+                connection.close(code, b"");
+                Ok(result)
             };
-            let connection = match timeout(self.connect_timeout, connect).await {
-                Ok(Ok(connected)) => connected,
-                Ok(Err(error)) => {
-                    last_error = Some(error);
-                    continue;
+            let mut relay = relay.map(|relay| Box::pin(relay.run()));
+            let result = if let Some(relay) = &mut relay {
+                tokio::select! {
+                    biased;
+                    result = attempt => result,
+                    error = relay => return Err(error),
                 }
-                Err(_) => {
-                    last_error = Some(DnsError::Resolve(format!(
-                        "timeout connecting to {label} at {address}"
-                    )));
-                    continue;
-                }
-            };
-
-            let result = timeout(self.read_timeout, doq::exchange(&connection, request))
-                .await
-                .map_err(|_| {
-                    DnsError::Resolve(format!("timeout reading DoQ response from {label}"))
-                })
-                .and_then(|result| result);
-            let code = if matches!(result, Err(DnsError::Invalid(_))) {
-                doq::PROTOCOL_ERROR
             } else {
-                doq::NO_ERROR
+                attempt.await
             };
-            connection.close(code, b"");
-            return result;
+            match result {
+                Ok(result) => {
+                    if let Some(relay) = relay {
+                        // Keep the same relay future alive to send the QUIC close, even if a
+                        // proxy write is in progress. The grace period is outside the query budget.
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            tokio::select! {
+                                _ = relay => {},
+                                _ = timeout(DOQ_CLOSE_GRACE, endpoint.wait_idle()) => {},
+                            }
+                        });
+                    }
+                    return result;
+                }
+                Err(error) if !can_retry => return Err(error),
+                Err(error) => last_error = Some(error),
+            }
         }
         Err(last_error
             .unwrap_or_else(|| DnsError::Resolve(format!("no addresses available for {label}"))))
@@ -1318,28 +1381,9 @@ fn bind_udp_socket(address: SocketAddr, mark: Option<u32>) -> io::Result<Socket>
     Ok(socket)
 }
 
-fn build_nameserver_set(
-    values: &[String],
-    field: &str,
-) -> Result<Option<Arc<NameserverSet>>, DnsError> {
-    let mut servers = Vec::new();
-    for raw in values {
-        let server = Nameserver::parse(raw)?;
-        if matches!(&server.kind, NameserverKind::Quic { .. }) && server.effective_proxy().is_some()
-        {
-            let message = format!(
-                "{field}: proxied DoQ DNS upstream `{server}` requires a QUIC-capable dialer"
-            );
-            tracing::warn!(target: "xudao_dns", "{message}");
-            return Err(DnsError::Unsupported(message));
-        }
-        servers.push(server);
-    }
-    Ok(if servers.is_empty() {
-        None
-    } else {
-        Some(NameserverSet::new(servers))
-    })
+fn build_nameserver_set(values: &[String]) -> Result<Option<Arc<NameserverSet>>, DnsError> {
+    let servers = parse_nameservers(values)?;
+    Ok((!servers.is_empty()).then(|| NameserverSet::new(servers)))
 }
 
 fn public_nameserver_set() -> Arc<NameserverSet> {
@@ -1408,7 +1452,7 @@ fn build_policy(
         builder.define_geosite(code, Arc::clone(matcher));
     }
     for (pattern, values) in &options.nameserver_policy {
-        match build_nameserver_set(values, "dns.nameserver-policy")? {
+        match build_nameserver_set(values)? {
             Some(set) => {
                 builder.add_rule(pattern.clone(), set);
             }
@@ -2026,30 +2070,6 @@ mod tests {
             resolver.normal.servers()[0].to_string(),
             "udp://1.1.1.1:53#proxy"
         );
-    }
-
-    #[test]
-    fn rejects_proxied_doq_upstreams_during_construction() {
-        let upstream = "quic://localhost#proxy";
-        for options in [
-            ResolverOptions::new([upstream]),
-            ResolverOptions {
-                default_nameservers: vec![upstream.to_string()],
-                ..ResolverOptions::default()
-            },
-            ResolverOptions {
-                nameserver_policy: vec![("example.test".to_string(), vec![upstream.to_string()])],
-                ..ResolverOptions::default()
-            },
-        ] {
-            let Err(DnsError::Unsupported(message)) = Resolver::new(options) else {
-                panic!("proxied DoQ configuration must fail");
-            };
-            assert!(message.contains("proxied DoQ"));
-            assert!(message.contains("#proxy"));
-        }
-
-        assert!(Resolver::new(ResolverOptions::new(["quic://localhost#DIRECT"])).is_ok());
     }
 
     #[test]

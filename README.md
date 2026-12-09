@@ -24,8 +24,8 @@ still in progress.
   bypass capture. Eligible forwarded IPv4 UDP for a fixed proxy uses a guarded
   shortcut to the existing TUN relay. See [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
-  and direct DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
-  real-IP-to-domain association for rules. UDP, TCP, DoT, and DoH nameservers
+  and DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
+  real-IP-to-domain association for rules. UDP, TCP, DoT, DoH, and DoQ nameservers
   support proxy selectors. Truncated UDP responses retry over TCP through the
   same outbound.
 - TCP domain sniffing for bare-IP connections: HTTP/1.x `Host` and TLS
@@ -108,7 +108,7 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
-- DNS message sniffing and proxied DoQ upstreams.
+- DNS message sniffing.
 - Per-provider hot swaps and provider `proxy` fetch routing.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
@@ -245,7 +245,8 @@ real-IP-to-domain map so domain rules still work for transparent TCP, while
 fake-IP mode maps allocated addresses back to their domains before routing and
 dialing. Nameservers support bare IPs, `udp://`, `tcp://`, DoT (`tls://`),
 DoH (`https://`), and DoQ (`quic://`) endpoints. The last `#` selects a proxy.
-UDP, TCP, DoT, and DoH support proxy selectors. DoQ supports direct dialing.
+DoQ can dial directly or carry QUIC datagrams through a UDP-capable outbound.
+TLS still verifies the DoQ server's hostname.
 UDP answers with the truncated (TC) bit are retried over TCP through the same
 outbound.
 
@@ -344,7 +345,7 @@ do for any other UDP flow.
 | Hysteria2   | Yes: QUIC datagrams via `rsteria2`                                                |
 | VLESS       | Yes: UDP command over the configured stream transport                             |
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
-| Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum        |
+| Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum         |
 | HTTP        | Unsupported; returns a clear error                                                |
 
 Trojan UDP opens an association over the configured transport and sends one
