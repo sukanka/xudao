@@ -503,8 +503,13 @@ with `E_GEOSITE_REGEX` and the affected code. A failed reload preserves the
 active configuration. Go-specific constructs such as `\Q...\E` may need to
 be rewritten in Rust syntax. See [ADR 0017](adr/0017-bounded-geosite-regex.md).
 
-If geo data is missing, loading warns and keeps the rules unexpanded.
-`check` and `run` fail engine validation for unexpanded geo routing rules.
+`GEOIP,LAN` and `GEOIP,PRIVATE` use built-in ranges. When discovery finds no
+required database, the loader warns and leaves the affected routing rules
+unexpanded. Both `check` and `run` reject these rules during engine validation.
+If only DNS `geosite:CODE` patterns need the missing database, the resolver
+warns and skips those patterns in `nameserver-policy` and `fake-ip-filter`.
+An explicit config or environment path to an unreadable database fails
+validation when a routing rule or DNS pattern uses it.
 
 Native TOML supports file and HTTP rule providers. The mihomo frontend also
 supports proxy providers (see section 5). Providers with a
@@ -541,7 +546,7 @@ covers:
 - top-level `hosts` as an exact-domain static answer map (one IP string or a
   list of IP strings);
 - `dns` (nameservers, fake-IP, policy, fallback, `hosts` flags, DoH, DoT,
-  and direct DoQ upstreams);
+  and direct or proxied DoQ upstreams);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `require`,
@@ -660,9 +665,9 @@ target = "REJECT"
 `no-resolve`, and `GEOSITE` accepts an `@attribute` suffix such as
 `steam@cn`; the attribute filters the geo entries. `GEOIP`/`GEOSITE` and
 process conditions are allowed inside logical rules; geo conditions are
-compiled recursively into those rules. If geo data is unavailable, the rules
-are kept unexpanded with a warning and `check` still succeeds; starting the
-daemon refuses to run instead of silently misrouting those rules.
+compiled recursively into those rules. If a required geo database cannot be
+found, the loader warns. Both `check` and `run` reject unexpanded routing
+conditions, including those inside logical rules.
 `PROCESS-NAME`, `PROCESS-PATH`, and `UID` match when the Linux attribution
 path supplies metadata (see 5.6); native TOML spells them
 `type = "process-name"`, `type = "process-path"`, and `type = "uid"`. A
@@ -812,9 +817,9 @@ is first used. It then polls normally.
 The engine accepts up to 512 enabled provider checks covering up to 8192 nodes.
 These checks share the limit of 16 concurrent probes with group checks. Each
 provider owns the periodic `/proxies` and `/providers/proxies` results for its
-nodes. Group checks reuse those results where possible, as described in section
-4. Health schedules are rebuilt on a successful reload, and outbound histories
-are retained for nodes that remain in the configuration.
+nodes. Groups can reuse these results under the conditions in section 4.
+A successful reload rebuilds schedules and retains the history of nodes still
+present in the configuration.
 
 ### 5.1 Runtime-pending settings
 
@@ -863,15 +868,16 @@ Known deviations from mihomo in this package:
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
   changes. Provider `proxy` fetches use direct routing.
-- DNS deviations are listed in 5.2 (proxied DoQ and wildcard hosts).
+- `hosts` accepts exact names. Section 5.2 describes the supported DNS patterns
+  and upstream selectors.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error, and the frontend warns when an HTTP node sets `udp: true`.
 - Process/UID rules match only where Linux-local attribution succeeds; forwarded
   or container traffic and SOCKS UDP have no metadata. Both frontends support
   `UID`/`PROCESS-*` rules and `find-process-mode`; Android UID lookup is not
   implemented.
-- Missing geo data downgrades loading to a warning; `run` then refuses to start
-  rather than silently ignoring GEOIP/GEOSITE rules.
+- `check` and `run` reject unexpanded geo routing rules. DNS-only GeoSite
+  patterns with no discovered database are skipped with a warning.
 
 ### 5.2 DNS resolver and engine integration
 
@@ -1308,9 +1314,10 @@ probe timeout; mihomo's `timeout` and `expected` query parameters are ignored.
 same metadata as their list counterparts; the rule-provider detail route is an
 xudao read-only extension because mihomo only defines `PUT` for provider
 refresh. `GET /providers/proxies/<name>/healthcheck` performs an explicit
-on-demand check of every provider node and returns 204. Provider health checks
-are not scheduled independently; groups adopt their settings when they have no
-`url`.
+on-demand check of every provider node and returns 204. Enabled providers also
+probe their nodes on independent schedules, including nodes outside any group.
+Lazy schedules start on first use. A group can reuse compatible provider
+results as described in section 4.
 
 `GET /memory` returns a single bounded `{"inuse":<resident-bytes>,"oslimit":0}`
 snapshot from `/proc/self/status` on Linux and Android; it is not mihomo's
@@ -1385,9 +1392,11 @@ errors. Startup and reload use the same validator.
   a matching assertion test.
 - Negative tests: unsupported active features, duplicate keys, oversized input,
   alias bombs, invalid regex.
-- Still planned: wire-level interop tests against mihomo/sing-box peers for
-  supported protocols, and `xudao config convert` round-trip tests
-  (mihomo YAML -> canonical -> TOML -> canonical must be semantically stable).
+- `tests/interop/run-mihomo.sh` exercises live mihomo listeners for TCP, TLS,
+  WebSocket, gRPC, smux, and UDP. It includes Trojan gRPC clean close. The
+  in-process HTTP/2 tests cover H2 PUT because mihomo's PUT transport is
+  client-only. [Protocol interop tests](../README.md#protocol-interop-tests)
+- Sing-box peer tests and `xudao config convert` round-trip tests remain planned.
 
 ## 9. Open questions
 

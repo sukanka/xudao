@@ -91,10 +91,10 @@ packages: xudao, xudao-api, xudao-common, xudao-config,
 
 `clang` is the host system compiler, not an Android NDK toolchain: its target
 is `x86_64-pc-linux-gnu`, and there is no `ANDROID_HOME`, NDK, sysroot, or
-Android target installed. The workspace declares Rust 1.85 as its MSRV. This
-matters for dependency selection: `smoltcp` 0.12 declares Rust 1.80 and
-0BSD; 0.13 and 0.14 declare Rust 1.91 and cannot be used without raising the
-workspace MSRV. No Android app or crate was built, installed, or run.
+Android target installed. At the time of this survey the workspace MSRV was
+Rust 1.85. `smoltcp` 0.12 requires Rust 1.80 and uses the 0BSD license.
+Versions 0.13 and 0.14 require Rust 1.91. Subsequent host and cross-target
+checks are recorded in the [native descriptor build guide](../android-native.md#worktree-verification-2026-12-10).
 
 ### Prior art reviewed
 

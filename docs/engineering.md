@@ -5,45 +5,27 @@ contains the rules that must not change.
 
 ## 1. Toolchain and repository
 
-- Rust edition 2024; workspace `rust-version` is 1.88 (raised to select
-  RustSec-patched `time` and `ctutils` releases).
-- `clippy.toml` keeps Clippy's `msrv` at 1.85 so MSRV-sensitive lints do not
-  require a let-chain rewrite of existing `if let` code; move it to 1.88 with
-  that cleanup.
-- Pin the stable toolchain in `rust-toolchain.toml`.
-- The eBPF object build requires a nightly cargo/rustc with matching `rust-src`
-  and `bpf-linker`; it does not require `rustup`. The host `ebpf` feature needs
-  Rust 1.98+ (`aya` 0.16) and is excluded from the MSRV job.
+- The default-feature workspace uses Rust edition 2024 and requires Rust 1.88
+  for the patched dependencies in `Cargo.lock`. Clippy reads the same minimum
+  version from `Cargo.toml`. The `check` CI job uses stable Rust.
+- The eBPF object build requires nightly Cargo and rustc with matching
+  `rust-src` and `bpf-linker`. The host `ebpf` feature needs Rust 1.98+
+  for `aya` 0.16.
 - Commit `Cargo.lock`; this is an application.
 - Keep generated code, binaries, secrets, and large geo databases out of Git.
 
 ## 2. Commands
 
-The intended workflow is:
-
-```sh
-cargo xtask fmt --check
-cargo xtask lint
-cargo xtask test
-cargo xtask test-e2e --backend tproxy
-cargo xtask bench
-cargo xtask bench --no-run
-cargo xtask ebpf build
-cargo xtask ebpf verify
-cargo xtask android build --release
-cargo xtask compat --suite mihomo
-cargo deny check
-cargo audit
-```
-
-Raw equivalents:
+Run the workspace checks from the repository root.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run --workspace
-cargo test --doc --workspace
-cargo bench --workspace
+cargo test --workspace
+cargo bench --workspace --no-run
+cargo xtask compat --suite mihomo
+cargo deny check
+cargo audit
 ```
 
 `cargo xtask bench` runs `cargo bench --workspace` for the criterion
@@ -52,7 +34,8 @@ microbenchmarks under `crates/xudao-rules/benches/`,
 rule matching, fast-path compilation, native and mihomo configuration parsing,
 and the relay primitives. Setup is deterministic and the benchmarks need no
 network, root, or kernel features. `cargo xtask bench --no-run` compiles the
-benchmark targets without executing them; CI uses it to catch benchmark rot.
+benchmark targets without executing them. CI invokes the equivalent
+`cargo bench --workspace --no-run` directly.
 
 `cargo deny check` reads `deny.toml` and checks advisories, licenses, bans, and
 sources; `cargo audit` is the complementary RustSec scan. Both fetch the
@@ -71,9 +54,10 @@ compatible with every target. Use the CI feature matrix.
 eBPF build and verification:
 
 ```sh
-cargo xtask ebpf build        # target/ebpf/xudao-ebpf.o
-cargo xtask ebpf build --gki  # target/ebpf/xudao-ebpf-gki.o
-cargo xtask ebpf verify       # checks the object and its .BTF section
+cargo xtask ebpf build         # target/ebpf/xudao-ebpf.o
+cargo xtask ebpf verify        # checks the object and its .BTF section
+cargo xtask ebpf build --gki   # target/ebpf/xudao-ebpf-gki.o
+cargo xtask ebpf verify --gki
 cargo build --release -p xudao --features ebpf
 ```
 
@@ -97,15 +81,10 @@ cargo build --release -p xudao --features ebpf
 - The embedded object is the only eBPF bytecode ever loaded. Use the `ebpf`
   feature for the host binary; do not load objects from runtime paths.
 
-Android build:
-
-```sh
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
-  -o android/app/src/main/jniLibs build -p xudao-android --release
-./gradlew :app:assembleRelease
-```
-
-Verify 16 KB page alignment with the NDK's `llvm-readelf -l`.
+The Android native crate builds a JNI descriptor bridge with `cargo ndk` and
+`--features jni`. The build guide has the three ABI targets and the 16 KB
+`PT_LOAD` alignment check. Kotlin service and APK builds are pending.
+[Android native build and verification](android-native.md#build-and-verify)
 
 ## 3. Rust and `unsafe`
 
@@ -245,9 +224,8 @@ prerequisites and cleanup order.
   `crates/xudao-config/benches/`, and `crates/xudao-proxy/benches/` cover rule
   matching, fast-path compilation, configuration parsing, and relay buffering.
   Run `cargo xtask bench` (or `--no-run` to compile only). They are
-  deterministic, need no network or root, and CI compiles them on every run. A
-  network-namespace throughput/latency benchmark is not implemented; see
-  section 14.
+  deterministic, need no network or root, and CI compiles them on every run.
+  Section 14 covers the separate network-namespace datapath benchmark.
 - **Property tests:** rule-compiler equivalence, DNS cache TTL, framing.
 - **Integration:** protocol peers over in-memory duplex streams.
 - **E2E:** network namespaces with TUN/TPROXY/eBPF; direct, proxied, rejected, DNS,
@@ -266,16 +244,15 @@ prerequisites and cleanup order.
   delayed marks across slot reuse, missing delivery prerequisites, and
   cleanup of owned state.
 
-- **Android:** instrumentation tests for VPN lifecycle, per-app routing, socket
-  protection.
+- Android descriptor ownership, polling, and cancellation have Linux host tests.
+  Device and service instrumentation are pending. [Android native tests](android-native.md)
 - **Compatibility:** the self-contained mihomo configuration corpus in
   `tests/compat/mihomo/` runs through `crates/xudao-config/tests/mihomo_corpus.rs`
   with semantic assertions and no network, root, or eBPF requirements:
-  `cargo xtask compat --suite mihomo`. Wire-level interop against reference
-  peers stays a separate, env-gated harness. mihomo's inbound listeners expose
-  WebSocket and gRPC (`grpc-service-name`) transports; its HTTP/2 PUT transport
-  is client-only, so the harness skips H2 PUT and that path stays covered by the
-  in-process reference server in `crates/xudao-proxy/src/http2/tests.rs`.
+  `cargo xtask compat --suite mihomo`. Run `tests/interop/run-mihomo.sh` for
+  live wire coverage, including all four VMess/VLESS/Trojan gRPC configurations
+  and Trojan clean close. Mihomo implements HTTP/2 PUT only as a client.
+  `crates/xudao-proxy/src/http2/tests.rs` exercises PUT against an in-process peer.
 - **Fuzzing:** YAML/TOML, DNS, SOCKS5, SS, VMess, VLESS, Trojan, transport framing,
   and the netstack packet path.
 - **Allocation guard:** assert zero allocations after warm-up on the hot path.
@@ -303,9 +280,8 @@ The workflow lives in `.github/workflows/ci.yml`.
   the ignored `netns_ebpf` and `ebpf_netns` tests. GitHub-hosted runners are
   deliberately excluded.
 - Linux aarch64 and musl static cross-builds remain to be added.
-- Android: arm64-v8a, armeabi-v7a, x86_64 cross-build; Kotlin tests; emulator
-  instrumentation.
-- Fuzzing: nightly.
+- Android ABI builds, Kotlin tests, emulator instrumentation, and nightly
+  fuzzing are planned CI jobs.
 - Performance: criterion microbenchmarks are compile-checked in CI; nightly
   throughput runs on a fixed machine are still pending. Regressions above 5%
   need justification.
@@ -324,8 +300,8 @@ Microbenchmarks run through criterion with `cargo xtask bench`; record the CPU,
 toolchain, and filter alongside any numbers. They measure userspace components
 only and are not a substitute for a datapath throughput run.
 
-Tools: `iperf3`, `h2load`/`wrk`, `criterion`, `perf`, flamegraphs. Initial targets
-(to be refined after the harness exists):
+Measurement tools include `iperf3`, `h2load`/`wrk`, Criterion, `perf`, and
+flamegraphs. The project has the following performance targets.
 
 - direct forwarding within 5% of plain kernel routing at line rate on 10 Gbps, with
   no userspace packets;
@@ -333,13 +309,12 @@ Tools: `iperf3`, `h2load`/`wrk`, `criterion`, `perf`, flamegraphs. Initial targe
 - idle RSS under 64 MiB excluding geo databases;
 - no regression above 5% without an explicit note.
 
-Network-namespace eBPF benchmarking is not implemented yet. The existing
-`tests/netns/ebpf_direct.sh` harness asserts correctness and tears down its
-namespaces; it does not expose a reusable topology and does not report
-packets/s, CPU time, or p50/p99. A benchmark harness needs a setup helper that
-reuses the veth/TUN/nftables fixture plus a latency-aware client; until then,
-eBPF datapath throughput numbers remain pending and `cargo xtask bench` runs
-criterion microbenchmarks only.
+`tests/netns/ebpf_bench.py` compares hybrid TPROXY/TUN and ABI 2 eBPF on the
+same namespace topology. It can also run an ABI 1 reference binary. Use
+`python3 tests/netns/ebpf_bench.py --smoke` to check the harness locally.
+The privileged `--run` mode records packet rates, loss, latency, daemon CPU
+time, and path counters. The benchmark report documents the six-iteration
+comparison and the remaining forwarding CPU measurements. [Benchmark report](ebpf-benchmarks.md)
 
 ## 15. Security and privileges
 

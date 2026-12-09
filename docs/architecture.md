@@ -107,8 +107,9 @@ before the snapshot swap and rechecks delayed marks against the current plan.
 Userspace retains existing relayed sessions and decides new sessions, including
 late IPv4 UDP requests. The existing relay owns bounded UDP flow state.
 
-Local output, WAN ingress, raw TC redirect, TCP `bpf_sk_assign`, kernel UDP
-NAT, rooted Android support and performance benchmarks are future work.
+The namespace benchmark measures forwarded traffic on the hybrid and eBPF
+paths. Local output, WAN ingress, raw TC redirect, TCP `bpf_sk_assign`, kernel
+UDP NAT, and rooted Android support remain future work. [Benchmark results](ebpf-benchmarks.md)
 
 ## 5. Android paths
 
@@ -316,8 +317,8 @@ summarized in `README.md`: process/UID matching is Linux-local today
 ([ADR 0008](adr/0008-process-metadata.md)), and the first Linux
 forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices are implemented
 ([ADR 0012](adr/0012-ebpf-proxied-redirect.md)). TC redirect, local output, the full
-rule subset, flow/NAT state, Android GKI 6.1/root-helper support, and
-benchmarks remain.
+rule subset, flow/NAT state, Android GKI 6.1 device and root-helper support, and
+forwarding CPU qualification remain.
 
 ### Phase 0 — Bootstrap
 

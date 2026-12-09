@@ -3,9 +3,10 @@
 - Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers
-- Implementation: first Linux forwarded-ingress DIRECT slice implemented
-  (2026-12-09); Android GKI 6.1 device validation, the root helper, and
-  benchmarks pending
+- Linux forwarded-ingress DIRECT was implemented on 2026-12-09. The benchmark report
+  compares this slice with hybrid capture and ABI 2. Android GKI 6.1 device
+  validation, the root helper, and forwarding CPU qualification are pending.
+  [Datapath benchmarks](../ebpf-benchmarks.md)
 - Related: [0002](0002-hybrid-linux-datapath.md),
   [0005](0005-ipv6-tcp-transparent.md),
   [0007](0007-zero-downtime-reload.md),
@@ -790,11 +791,9 @@ crates/xudao-datapath/src/ebpf/
   does not try to build a BPF object. The eBPF build uses the target-specific
   dependencies.
 - `xudao-datapath` adds an optional `ebpf` feature with `aya 0.16` and
-  `xudao-ebpf` (with its `userspace` feature), Linux-only. The default build
-  and the workspace MSRV gate stay on the existing Rust 1.85 baseline. Aya
-  0.16 requires Rust 1.98; the `ebpf` feature is built by the release/xtask
-  toolchain, not by the MSRV job. This is the same exclusion principle as the
-  separate nightly for `xudao-ebpf`.
+  `xudao-ebpf` (with its `userspace` feature), Linux-only. Default builds use
+  the workspace MSRV. The host `ebpf` feature needs Rust 1.98 for Aya 0.16,
+  and classifier objects use a separate nightly build. [Toolchains](../engineering.md#1-toolchain-and-repository)
 - `nft.rs` gains the `direct` chain and helpers to insert/remove the
   `jump direct` and to report whether the jump is currently installed. The
   loader uses those helpers only after attach or before detach; the hot path
@@ -896,7 +895,9 @@ the ignored `xudao-core` `netns_ebpf` test, covers forwarded IPv4/IPv6 TCP/UDP
 DIRECT bypass, proxied IPv4 TCP/UDP punts through SOCKS/TUN, a SIGHUP plan
 generation change with a held direct flow, cleanup after SIGTERM, and a
 `require = true` missing-interface startup failure. The remaining cases below,
-the parser test-run/fuzz harness, GKI 6.1 hardware, and benchmarks are pending.
+the parser test-run/fuzz harness, and GKI 6.1 hardware validation are pending.
+The namespace benchmark records forwarding results and outstanding measurements.
+[Datapath benchmarks](../ebpf-benchmarks.md)
 
 1. Direct forwarded IPv4 TCP: LAN client to a WAN echo; a leading
    `IP-CIDR,...,DIRECT` rule; assert echo succeeds, the DIRECT counter
@@ -1030,9 +1031,8 @@ First-slice status (2026-12-09):
   not acquire them. Rooted Android needs the separate helper and SELinux
   validation.
 - The aya loader raises the eBPF feature's toolchain requirement to Rust 1.98;
-  the default workspace build stays on 1.85. Release builds must use the
-  pinned toolchain and the `ebpf` feature, and the eBPF object build needs
-  nightly + `bpf-linker`.
+  default builds follow the workspace MSRV. Release binaries that embed the
+  classifier enable `ebpf` and build the object with nightly and `bpf-linker`.
 - The `clsact` qdisc cleanup is error-prone; `bpf_tc_hook_destroy` was observed
   to leave the qdisc in place. The loader must track ownership and delete
   explicitly, and startup reconciliation must clean stale filters.

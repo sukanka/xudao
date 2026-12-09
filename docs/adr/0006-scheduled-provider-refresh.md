@@ -3,12 +3,9 @@
 - Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers
-- Status note: partially superseded by
-  [0007](0007-zero-downtime-reload.md) and
-  [0009](0009-scheduled-rule-provider-refresh.md). Changed caches now trigger an
-  in-process snapshot reload, and HTTP rule providers are scheduled too. The
-  refresh mechanics below still apply; the historical decision text is left
-  unchanged.
+- Later decisions added in-process reload, scheduled HTTP rule-provider refresh,
+  polling of file providers, and independent proxy-provider health checks.
+  [ADR 0007](0007-zero-downtime-reload.md) · [ADR 0009](0009-scheduled-rule-provider-refresh.md) · [ADR 0013](0013-file-provider-refresh.md) · [ADR 0014](0014-proxy-provider-health.md)
 
 ## Context
 
@@ -57,8 +54,8 @@ Refresh HTTP proxy-provider caches on a schedule:
   drops existing connections. If the refreshed cache is malformed, reload
   validation fails and the current process keeps running with the previous
   configuration.
-- **No independent provider health checks:** health checks still run only through
-  groups that adopt provider settings.
+- At the time of this decision, groups ran health checks using inherited
+  provider settings. Providers gained independent schedules in ADR 0014.
 
 ## Consequences
 

@@ -41,8 +41,8 @@ still in progress.
   groups (including per-name reads and group delay probes), providers, rules,
   connections, `/traffic` and `/logs` WebSockets, `/memory`, selector and mode
   switching, on-demand latency probes, and CORS for browser dashboards.
-- `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat` when
-  available.
+- `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
+  `GEOIP,PRIVATE` use built-in ranges. See [Geo data](#geo-data).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
   Trojan, VLESS, VMess AEAD, and Hysteria2 (QUIC). Trojan, VLESS, and VMess
   support TCP, WebSocket, and gRPC. VLESS and VMess also support mihomo's
@@ -91,6 +91,8 @@ still in progress.
   log-filter changes still require a process restart; see [Reload](#reload).
 - Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
   `@attribute` filtering, and recursive logical-rule support.
+- Android native TUN descriptor acquisition, cancellable polling, and release.
+  Kotlin retains ownership of the original descriptor. [Native descriptor support](docs/android-native.md)
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
   routing, resolver-based proxy-server dialing, the local SOCKS5 UDP inbound,
@@ -101,10 +103,8 @@ still in progress.
 - The full eBPF datapath: TC redirect with `bpf_sk_assign` into a TUN device,
   local output acceleration, flow and UDP NAT state, and the full rule subset
   (domains, ports, source addresses, process/UID, logical rules,
-  GEOIP/GEOSITE, and rule sets). GKI 6.1 device validation, the rooted Android
-  root helper, and eBPF datapath throughput benchmarks are also pending. The
-  first Linux forwarded-ingress DIRECT slice is implemented; see
-  [ADR 0010](docs/adr/0010-ebpf-fast-path.md).
+  GEOIP/GEOSITE, and rule sets). GKI 6.1 device validation and the rooted
+  Android helper are pending.
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
@@ -125,9 +125,9 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-The default build excludes `aya` and the eBPF loader. To build a release
-binary with the DIRECT fast path, build the object first and enable the
-non-default `ebpf` feature:
+The default build excludes `aya` and the eBPF loader. To include the
+forwarded-ingress fast path in a release binary, build the object first and
+enable the `ebpf` feature.
 
 ```sh
 cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
@@ -155,9 +155,11 @@ cargo xtask bench          # cargo bench --workspace
 cargo xtask bench --no-run # compile the benchmark targets only
 ```
 
-The network-namespace eBPF throughput and latency benchmark is not implemented
-yet; the assert-based harness under `tests/netns/` is not instrumented for
-packets/s, CPU, or p50/p99. See [`docs/engineering.md`](docs/engineering.md#14-performance-methodology).
+`tests/netns/ebpf_bench.py` measures forwarded traffic through hybrid TPROXY/TUN
+and eBPF in private Linux network namespaces. Run
+`python3 tests/netns/ebpf_bench.py --smoke` for an unprivileged harness check.
+The report includes the privileged run command, measured throughput and latency,
+and the remaining CPU qualification. [Linux eBPF datapath benchmarks](docs/ebpf-benchmarks.md)
 
 ## Packaging
 
@@ -360,7 +362,7 @@ do for any other UDP flow.
 | Hysteria2   | Yes: QUIC datagrams via `rsteria2`                                                |
 | VLESS       | Yes: UDP command over the configured stream transport                             |
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
-| Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum         |
+| Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum        |
 | HTTP        | Unsupported; returns a clear error                                                |
 
 Trojan UDP opens an association over the configured transport and sends one
@@ -467,11 +469,9 @@ connection continues. See
 Loopback tests cover VLESS HTTP/1.1 camouflage with GET and POST, including the
 initial request body and subsequent raw traffic. An in-process HTTP/2 server
 with a self-signed TLS certificate tests ALPN, flow control, HTTP/2 PUT, and
-gRPC framing and trailers. The mihomo config corpus covers all three transports.
-mihomo's inbound listeners expose WebSocket and gRPC (`grpc-service-name`)
-transports; its HTTP/2 PUT transport is client-only, so the reference harness
-skips H2 PUT and that path remains covered by the in-process server in
-`crates/xudao-proxy/src/http2/tests.rs`.
+gRPC framing and trailers. This server provides H2 PUT coverage because mihomo
+implements PUT only as a client. The mihomo config corpus covers all three
+transports. [In-process HTTP/2 tests](crates/xudao-proxy/src/http2/tests.rs)
 
 The VMess/VLESS/Trojan TCP, TLS, WebSocket, and gRPC paths, sing-mux `smux`
 with and without padding, and UDP paths have an env-gated wire interop harness
@@ -485,10 +485,9 @@ The script starts `/usr/bin/mihomo` with a temporary `-d` directory and loopback
 ports 21001-21015, then runs the Rust integration test with
 `XUDAO_MIHOMO_REFERENCE=1`. The gRPC cases cover VMess (cleartext and TLS),
 VLESS (TLS), and Trojan (TLS) against mihomo's gun server on ports 21012-21015.
-The harness is intentionally excluded from normal CI and always removes its
-temporary reference process and files. `XUDAO_MIHOMO_REFERENCE_STRICT=1` also
-runs the ignored Trojan gRPC clean-close regression. Override the binary with
-`MIHOMO_BIN=/path/to/mihomo` if needed.
+Every live run checks that a Trojan gRPC stream reaches EOF after a complete
+message when mihomo closes without status trailers. Set `MIHOMO_BIN` to use a
+different binary.
 
 The configuration compatibility corpus is a separate, network-free check: it
 parses every committed fixture through the `xudao-config` loader and runs as the
@@ -496,8 +495,8 @@ parses every committed fixture through the `xudao-config` loader and runs as the
 
 ## Geo data
 
-`GEOIP` and `GEOSITE` rules need the standard V2Ray `.dat` files. Native TOML can
-point at them explicitly:
+Native TOML can specify the standard V2Ray databases used by `GEOIP` and
+`GEOSITE` rules.
 
 ```toml
 [general]
@@ -515,13 +514,14 @@ by attribute before compilation. Regex entries use Rust regex syntax and are
 bounded per code and attribute selection (512 entries, 2 KiB per pattern,
 64 KiB combined). Invalid, unsupported, or oversized selections fail
 configuration validation with `E_GEOSITE_REGEX` and the affected code; a failed
-reload preserves the active snapshot. See the
-[configuration guide](docs/config.md) for the regex bounds and handling; the
-decision is recorded in ADR 0017. Geo entries are compiled
-into one compact matcher per configured code, and rule-provider and geo
-matchers are shared with `Arc`. If geo data is unavailable, loading warns and
-keeps rules unexpanded; both `check` and `run` then fail engine validation for
-unexpanded geo routing rules rather than silently ignoring them.
+reload preserves the active snapshot. Each configured code has a compact matcher
+shared across references. [Configuration guide](docs/config.md) · [ADR 0017](docs/adr/0017-bounded-geosite-regex.md)
+
+If discovery finds no database for a routing rule, the loader warns and leaves
+the rule unexpanded. Both `check` and `run` reject that configuration. If only
+DNS `nameserver-policy` or `fake-ip-filter` entries need the missing GeoSite
+database, the resolver warns, skips those entries, and keeps the other DNS
+patterns. An explicit path to an unreadable database fails validation when used.
 
 ## Control API
 
@@ -592,8 +592,9 @@ parameters are not supported.
 
 `GET /providers/proxies/<name>/healthcheck` probes every node in a proxy
 provider using the provider's health-check URL (or the default health URL) and
-returns 204 after the probes finish. Provider health checks are not run
-independently by the scheduler; this endpoint is an explicit on-demand check.
+returns 204 after the probes finish. This is an on-demand probe. Enabled
+providers also check all their nodes on an independent schedule. A lazy
+provider starts its schedule on first use.
 `GET /providers/rules/<name>` is an xudao read-only extension; mihomo only
 defines `PUT` for refreshing a rule provider.
 

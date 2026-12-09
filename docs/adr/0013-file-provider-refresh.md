@@ -26,8 +26,8 @@ Extend the provider refresher to watch file providers:
 - **Scope:** file proxy providers (`proxy_providers`, `type: file`) and file rule
   providers (`rule_provider_caches`, kind `File`) participate when their
   `interval` is positive. HTTP provider behavior is unchanged. Provider
-  `proxy` fetch routing, per-provider hot swaps, and independent health checks
-  remain out of scope.
+  `proxy` fetch routing and per-provider hot swaps remain out of scope.
+  Independent provider health checks have their own schedule. [ADR 0014](0014-proxy-provider-health.md)
 - **Intervals:** a missing or zero `interval` disables automatic refresh.
   Positive values below `MIN_PROVIDER_REFRESH_INTERVAL_SECS` (60 seconds) are
   clamped to the minimum, matching HTTP providers. Config parsing still stores

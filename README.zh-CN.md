@@ -5,8 +5,8 @@
 xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
 **状态：早期开发阶段。** 用户态代理链路、Linux TCP-TPROXY/UDP-TUN 混合数据面
-（含 IPv6 TCP）以及首个 Linux eBPF DIRECT 快速路径切片已经可用；Android 应用、
-完整的 eBPF 数据面和更广的协议覆盖仍在进行中。
+（含 IPv6 TCP）以及 Linux eBPF 转发入口快速路径已可用。Android 应用、完整的
+eBPF 数据面和更广的协议覆盖仍在开发中。
 
 ## 已实现
 
@@ -18,14 +18,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
   见 [Linux 透明模式](#linux-透明模式)。
-- Linux eBPF DIRECT 快速路径（可选，非默认的 `ebpf` 构建特性）：在显式配置的
-  LAN 接口上，TC `cls_bpf` 入口分类器把开头一段互不重叠的
-  `IP-CIDR`/`IP-CIDR6` 规则（以及可选的末尾 `MATCH`）覆盖的转发 IPv4/IPv6 TCP
-  与 UDP 目标标记为直连，内核因此无需 TPROXY/TUN 或用户态中转而直接转发。
-  DNS（53 端口）、QUIC（UDP 443）、畸形数据包以及所有不支持的规则形态都会打回
-  现有数据面；本机输出和 WAN 入口不会被挂载。nftables `direct` 链使用
-  `accept`，且仅在挂载成功后才插入跳转。见
-  [eBPF 快速路径](#ebpf-快速路径linux)。
+- 可选的 Linux eBPF 快速路径作用于指定的 LAN 入口。符合条件的 DIRECT 流量由
+  内核直接转发。发往固定代理的 IPv4 UDP 流量经 nftables 校验后可送入已有的
+  TUN 中继。见 [eBPF 快速路径](#ebpf-快速路径linux)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
   规则使用。UDP、TCP、DoT、DoH 和 DoQ 上游支持代理选择器。UDP 应答被截断时，
@@ -41,7 +36,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 面向仪表盘和工具的 Clash 兼容 API：代理与代理组（包括按名称读取和组延迟
   探测）、provider、规则、连接、`/traffic` 和 `/logs` WebSocket、`/memory`、
   select 组与模式切换、按需延迟探测，以及面向浏览器仪表盘的 CORS。
-- `GEOIP`/`GEOSITE` 规则，使用本地可用的 `geoip.dat`/`geosite.dat`。
+- `GEOIP` 和 `GEOSITE` 路由使用本地 V2Ray 数据库。`GEOIP,LAN` 和
+  `GEOIP,PRIVATE` 使用内置地址段。见 [GEO 数据](#geo-数据)。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan、VLESS、VMess AEAD 和 Hysteria2（QUIC）。Trojan、VLESS 和 VMess 支持
   TCP、WebSocket 和 gRPC。VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
@@ -78,8 +74,10 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   快照原子发布。新流使用新快照；已建立的 TCP 连接和 UDP 流继续使用启动时的
   快照。监听器、TUN、eBPF 拓扑、DNS 监听、出站 mark、API 和日志过滤器变更
   仍需重启进程；见[重载](#重载)。
-- `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
-  过滤，以及逻辑规则内递归展开。
+- `GEOIP` 和 `GEOSITE` 按代码编译成紧凑匹配器，支持 `GEOIP` 的 `no-resolve`、
+  `GEOSITE` 的 `@attribute` 过滤和逻辑规则嵌套。
+- Android 原生库支持获取 TUN 描述符、可取消的轮询和释放。Kotlin 保留原描述符的
+  所有权。见[原生描述符说明](docs/android-native.md)。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
   路由、fake-IP DNS 路由、基于解析器的 proxy-server 拨号、本地 SOCKS5 UDP
   入站，以及 DIRECT、fake-IP 和 SOCKS5 UDP 流的端到端测试。
@@ -88,9 +86,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 - 完整的 eBPF 数据面：使用 `bpf_sk_assign` 重定向到 TUN 的 TC redirect、本机
   输出加速、流与 UDP NAT 状态，以及完整规则子集（域名、端口、源地址、进程/
-  UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证、
-  rooted Android 的 root 辅助程序和 eBPF 数据面吞吐量基准也尚未完成。首个
-  Linux 转发入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
+  UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证和
+  rooted Android 的 root 辅助程序也仍待完成。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探。
@@ -108,8 +105,8 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-默认构建不包含 `aya` 和 eBPF loader。要构建带 DIRECT 快速路径的 release
-二进制，先构建对象，再启用非默认的 `ebpf` 特性：
+默认构建不包含 `aya` 和 eBPF loader。要在 release 二进制中启用转发入口快速路径，
+请先构建对象，再启用 `ebpf` 特性。
 
 ```sh
 cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
@@ -134,9 +131,10 @@ cargo xtask bench          # cargo bench --workspace
 cargo xtask bench --no-run # 仅编译基准目标
 ```
 
-网络命名空间中的 eBPF 吞吐量与延迟基准尚未实现；`tests/netns/` 下基于断言的
-测试框架不会报告 packets/s、CPU 或 p50/p99。详见英文
-[`docs/engineering.md`](docs/engineering.md#14-performance-methodology)。
+`tests/netns/ebpf_bench.py` 在独立的 Linux 网络命名空间中测量混合 TPROXY/TUN
+和 eBPF 的转发性能。运行 `python3 tests/netns/ebpf_bench.py --smoke` 可进行
+无特权自检。基准报告列出了特权测试命令、实测吞吐量和延迟，以及仍待验证的
+CPU 开销。见 [Linux eBPF 数据面基准](docs/ebpf-benchmarks.md)。
 
 > 翻译说明：CI 矩阵、依赖检查与基准测试方法目前仅在英文
 > `docs/engineering.md` 中维护。
@@ -312,9 +310,9 @@ punt。启动时没有 DIRECT 条目的计划不会被挂载，重载时保持�
 | SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/password认证                               |
 | Shadowsocks | 支持：旧版 AEAD 与 2022（AES-128/256-GCM、ChaCha20-Poly1305）；单个 base64 PSK |
 | Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
-| VLESS       | 支持：在配置的流式传输上使用 UDP 命令                                          |
+| VLESS       | 支持：在配置的流式传输上使用 UDP 命令                         |
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
-| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                      |
+| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                              |
 | HTTP        | 不支持；返回明确错误                                                           |
 
 Trojan UDP 在配置的传输上建立关联，每个数据报发送一个
@@ -401,10 +399,8 @@ UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 
 
 回环测试验证 VLESS 的 HTTP/1.1 GET 和 POST 伪装，包括首个请求体与后续原始字节流。
 进程内自签名 TLS HTTP/2 服务端用于验证 ALPN、流量控制、HTTP/2 PUT、gRPC 帧格式
-及尾部标头。mihomo 配置测试集覆盖这三种传输。mihomo 的入站监听器提供 WebSocket
-与 gRPC（`grpc-service-name`）传输；其 HTTP/2 PUT 传输仅用于客户端，因此参考
-互通测试跳过 H2 PUT，该路径仍由 `crates/xudao-proxy/src/http2/tests.rs` 中的
-进程内服务端覆盖。
+及尾部标头。mihomo 仅在客户端实现 H2 PUT，因此该路径由进程内服务端测试。
+mihomo 配置测试集覆盖这三种传输。见[进程内 HTTP/2 测试](crates/xudao-proxy/src/http2/tests.rs)。
 
 VMess/VLESS/Trojan 的 TCP、TLS、WebSocket 和 gRPC 路径，sing-mux `smux`
 （有无 padding），以及 Trojan 与 Shadowsocks UDP（旧版 AEAD 和 2022），
@@ -417,9 +413,8 @@ VMess/VLESS/Trojan 的 TCP、TLS、WebSocket 和 gRPC 路径，sing-mux `smux`
 脚本使用临时 `-d` 目录和回环端口 21001-21015 启动 `/usr/bin/mihomo`，然后以
 `XUDAO_MIHOMO_REFERENCE=1` 运行 Rust 集成测试。gRPC 用例覆盖 mihomo 的 gun 服务端
 上的 VMess（明文与 TLS）、VLESS（TLS）和 Trojan（TLS），端口为 21012-21015。
-该测试不进入普通 CI，脚本在任何退出路径都会清理参考进程和临时文件。
-`XUDAO_MIHOMO_REFERENCE_STRICT=1` 还会运行被忽略的 Trojan gRPC clean-close
-回归。可通过 `MIHOMO_BIN=/path/to/mihomo` 指定其他二进制。
+每次运行都会验证 Trojan gRPC 的正常关闭。mihomo 发送完整消息后，即使不附带
+状态尾部标头，客户端也能读到 EOF。可通过 `MIHOMO_BIN` 指定其他二进制。
 
 配置兼容性语料是一项独立的、无需网络的检查：它通过 `xudao-config` 加载器解析
 每个已提交的测试配置，并作为 `compat` CI 作业运行
@@ -427,7 +422,7 @@ VMess/VLESS/Trojan 的 TCP、TLS、WebSocket 和 gRPC 路径，sing-mux `smux`
 
 ## GEO 数据
 
-`GEOIP` 和 `GEOSITE` 规则需要标准 V2Ray `.dat` 文件。原生 TOML 可以显式指定：
+原生 TOML 可以显式指定 `GEOIP` 和 `GEOSITE` 规则使用的标准 V2Ray 数据库。
 
 ```toml
 [general]
@@ -442,11 +437,13 @@ mihomo YAML 可以把 `GeoIP.dat`、`GeoSite.dat`（或小写 `geoip.dat`、
 关键字和正则条目；`GEOSITE,code@attr` 会在编译前按条目属性过滤。正则条目使用
 Rust regex 语法，并按 code 与 attribute 组合限制为最多 512 条、每条 2 KiB、
 合计 64 KiB。无效、不支持或超限的选择会以 `E_GEOSITE_REGEX` 和受影响的 code
-使配置校验失败；失败的重载会保留当前快照。正则条目的尺寸上限与处理方式见
-[配置指南](docs/config.md)，相关决策记录在 ADR 0017 中。geo 条目会按配置的 code
-编译为一个紧凑匹配器，rule-provider 与 geo 匹配器通过 `Arc` 共享。geo 数据
-缺失时，加载会警告并保留未展开的规则；随后 `check` 与 `run` 都会因未展开的
-geo 路由规则而在引擎校验阶段失败，而不是静默忽略。
+使配置校验失败。重载失败时会保留当前快照。每个 code 的紧凑匹配器可在多处引用间共享。
+见[配置指南](docs/config.md)和 [ADR 0017](docs/adr/0017-bounded-geosite-regex.md)。
+
+自动查找未发现路由规则所需的数据库时，加载器会告警并保留未展开的规则，
+`check` 和 `run` 都会在引擎校验时拒绝该配置。如果只有 DNS `nameserver-policy`
+或 `fake-ip-filter` 条目依赖缺失的 GeoSite 数据库，解析器会告警并跳过这些条目，
+其余 DNS 模式继续生效。显式指定的数据库文件不可读时，引用该文件的配置校验失败。
 
 ## 控制 API
 
@@ -508,8 +505,8 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 五秒健康检查超时，不支持 mihomo 的 `timeout` 和 `expected` 查询参数。
 
 `GET /providers/proxies/<name>/healthcheck` 使用 provider 的健康检查 URL（未设置
-时使用默认健康 URL）探测 provider 中的每个节点，探测结束后返回 204。调度器不会
-独立运行 provider 健康检查；此端点是一次显式按需检查。
+时使用默认健康 URL）按需探测 provider 中的每个节点，探测结束后返回 204。
+启用健康检查的 provider 还会按自己的周期检查所有节点。启用 `lazy` 时，首次使用会启动该周期。
 `GET /providers/rules/<name>` 是 xudao 的只读扩展；mihomo 只为规则 provider
 定义了刷新的 `PUT`。
 
