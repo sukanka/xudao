@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use url::Url;
+
 use crate::error::ConfigError;
 
 /// Hard limit for a single provider file, cached or fetched.
-pub(crate) const MAX_PROVIDER_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_PROVIDER_BYTES: u64 = 8 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,57 +101,75 @@ pub(crate) fn read_text(kind: &str, name: &str, path: &Path) -> Result<String, C
     })
 }
 
-/// Make sure a cached file for an HTTP provider exists, fetching it when
-/// missing. `path` must already be resolved against the data directory.
-///
-/// A cache hit never touches the network. If a fetch is attempted and fails
-/// while a cache appeared concurrently, the cache is used with a warning.
-pub(crate) fn ensure_cached(
+pub(crate) fn routed_request(
     kind: &str,
     name: &str,
-    url: Option<&str>,
-    path: &Path,
+    url: &str,
     headers: &BTreeMap<String, Vec<String>>,
-    warnings: &mut Vec<String>,
-) -> Result<PathBuf, ConfigError> {
-    if path.exists() {
-        return Ok(path.to_path_buf());
-    }
+) -> Result<(Url, HeaderMap), ConfigError> {
+    let raw = url.trim();
+    validate_http_url(raw, kind, name)?;
+    let url = Url::parse(raw).ok().filter(|url| {
+        url.host().is_some() && url.port_or_known_default().is_some_and(|port| port != 0)
+    });
+    let authority = raw
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next());
+    let Some(url) = url.filter(|url| {
+        url.as_str().len() <= 8192
+            && authority.is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
+            && url[url::Position::BeforeUsername..url::Position::BeforeHost].is_empty()
+            && !raw.contains('\\')
+            && !raw
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    }) else {
+        return Err(ConfigError::Invalid(format!(
+            "{kind} `{name}` has an invalid routed HTTP URL [provider-route-url]"
+        )));
+    };
 
-    let url = url.ok_or_else(|| {
-        ConfigError::Invalid(format!(
-            "{kind} `{name}` has no cached file and does not define a url"
-        ))
-    })?;
-    validate_http_url(url, kind, name)?;
-    validate_headers(headers, kind, name)?;
-
-    match fetch(url, headers) {
-        Ok(bytes) => {
-            write_atomic(path, &bytes).map_err(|error| {
+    let mut result = HeaderMap::new();
+    let mut bytes = 0usize;
+    for (header, values) in headers {
+        let header = HeaderName::from_bytes(header.as_bytes()).map_err(|_| {
+            ConfigError::Invalid(format!("{kind} `{name}` has an invalid header name"))
+        })?;
+        if matches!(
+            header.as_str(),
+            "host"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "upgrade"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "trailer"
+                | "te"
+                | "expect"
+                | "keep-alive"
+                | "accept-encoding"
+        ) {
+            return Err(ConfigError::Invalid(format!(
+                "{kind} `{name}` sets reserved request header `{header}` [provider-route-header]"
+            )));
+        }
+        for value in values {
+            bytes = bytes.saturating_add(header.as_str().len() + value.len() + 4);
+            if bytes > 16 * 1024 || result.len() == 64 {
+                return Err(ConfigError::Invalid(format!(
+                    "{kind} `{name}` exceeds routed request header limits [provider-route-header]"
+                )));
+            }
+            let value = HeaderValue::from_str(value).map_err(|_| {
                 ConfigError::Invalid(format!(
-                    "{kind} `{name}` failed to write cache {}: {error}",
-                    path.display()
+                    "{kind} `{name}` has an invalid value for header `{header}`"
                 ))
             })?;
-            Ok(path.to_path_buf())
-        }
-        Err(reason) => {
-            if path.exists() {
-                warnings.push(format!(
-                    "{kind} `{name}` refresh from {} failed ({reason}); using cached file {}",
-                    redact_url(url),
-                    path.display()
-                ));
-                Ok(path.to_path_buf())
-            } else {
-                Err(ConfigError::Invalid(format!(
-                    "{kind} `{name}` failed to fetch {}: {reason}",
-                    redact_url(url)
-                )))
-            }
+            result.append(&header, value);
         }
     }
+    Ok((url, result))
 }
 
 pub(crate) fn validate_http_url(url: &str, kind: &str, name: &str) -> Result<(), ConfigError> {
@@ -238,6 +259,14 @@ pub(crate) fn fetch(
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_atomic(path, bytes, false)
+}
+
+pub(crate) fn seed_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_atomic(path, bytes, true)
+}
+
+fn publish_atomic(path: &Path, bytes: &[u8], seed: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -264,9 +293,24 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        if seed {
+            match fs::hard_link(&temp, path) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Concurrent initial loads may publish an identical seed.
+                    if read_bounded("provider", "seed", path).is_ok_and(|current| current == bytes)
+                    {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }
+                result => result,
+            }
+        } else {
+            fs::rename(&temp, path)
+        }
     })();
-    if result.is_err() {
+    if seed || result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result

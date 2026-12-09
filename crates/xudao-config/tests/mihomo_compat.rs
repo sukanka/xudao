@@ -98,6 +98,7 @@ fn loads_full_desktop_fixture() {
 
     let provider = &config.proxy_providers["primary"];
     assert_eq!(provider.kind, ProxyProviderKind::Http);
+    assert_eq!(provider.proxy.as_deref(), Some("DIRECT"));
     assert_eq!(
         provider.headers["User-Agent"],
         vec!["clashmeta".to_string()]

@@ -168,13 +168,15 @@ target = "DIRECT"
         roundtrip(&mut live, b"before").await;
 
         let refresh_path = directory.path().join("rules.txt");
+        let source = engine.config().provider_source.clone().expect("source");
         let status = tokio::task::spawn_blocking(move || {
-            xudao_config::refresh_rule_provider_cache(
+            let bytes = xudao_config::download_direct_provider(
+                "rule provider",
                 "switch",
                 &url,
-                &refresh_path,
                 &BTreeMap::new(),
-            )
+            )?;
+            source.publish_candidate(&refresh_path, bytes, |_| Ok(()))
         })
         .await
         .expect("refresh task")

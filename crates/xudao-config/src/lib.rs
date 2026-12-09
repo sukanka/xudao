@@ -10,6 +10,8 @@ mod load;
 mod mihomo;
 mod model;
 mod native;
+mod provider_files;
+mod provider_routes;
 mod providers;
 mod refresh;
 mod smux;
@@ -17,11 +19,13 @@ mod sniffer;
 mod stream_transport;
 
 pub use error::ConfigError;
+pub use fetch::MAX_PROVIDER_BYTES;
 pub use geo::{GeoSiteData, geosite_domains};
 pub use hysteria2::Hysteria2PortHopping;
 pub use load::{
-    ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, load_from_path, load_from_path_with_base,
-    parse_mihomo, parse_native,
+    ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, PreparedConfig, ProviderCachePublication,
+    ProviderConfigSource, load_from_path, load_from_path_with_base, parse_mihomo, parse_native,
+    prepare_from_path,
 };
 pub use model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
@@ -32,9 +36,10 @@ pub use model::{
     SnifferProtocol, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
     VmessOutbound, WsOptions,
 };
+pub use provider_files::DirectSeedFetcher;
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
-    refresh_provider_cache, refresh_rule_provider_cache,
+    download_direct_provider, routed_provider_request,
 };
 
 pub use smux::SmuxConfig;

@@ -540,10 +540,7 @@ fn proxy_providers_fixture() {
         "default-selected `[local] missing` is not a member",
     );
     assert_warning(&loaded, "adopting settings from proxy provider `local`");
-    assert_warning(
-        &loaded,
-        "proxy provider refresh proxy is ignored for 1 provider(s): remote",
-    );
+    assert_eq!(remote.proxy.as_deref(), Some("DIRECT"));
 }
 
 #[test]

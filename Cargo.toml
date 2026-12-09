@@ -40,6 +40,9 @@ h2 = "0.4"
 hex = "0.4"
 hickory-proto = "0.26"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 indexmap = { version = "2", features = ["serde"] }
 ipnet = "2"
 libc = "0.2"

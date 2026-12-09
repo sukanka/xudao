@@ -6,6 +6,7 @@ mod error;
 mod http;
 mod http2;
 mod http_camouflage;
+pub mod http_download;
 mod hysteria2;
 pub mod inbound;
 pub mod outbound;
@@ -29,8 +30,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub use dialer::{Dialer, HostResolver};
 pub use error::{ProxyError, Result};
 pub use inbound::{
-    ConnectionMeta, InboundOptions, ProcessMetadata, Protocols, TrafficHandler, serve,
-    serve_with_options,
+    serve, serve_with_options, ConnectionMeta, InboundOptions, ProcessMetadata, Protocols,
+    TrafficHandler,
 };
 pub use outbound::{Hysteria2HopConfig, Hysteria2Outbound, Outbound};
 pub use smux::SmuxPool;
@@ -38,7 +39,7 @@ pub use socks5_udp::MAX_UDP_FLOWS_PER_ASSOCIATION;
 pub use target::{Target, TargetHost};
 pub use transport::StreamTransport;
 pub use udp::{
-    MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT, UdpCounters, UdpFlow, UdpSession,
+    UdpCounters, UdpFlow, UdpSession, MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT,
 };
 pub use ws::WsOptions;
 pub use xudao_common::http_transport::{

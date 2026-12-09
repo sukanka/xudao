@@ -241,28 +241,28 @@ smux:
   only-tcp: true
 ```
 
-| Outbound | TCP flow transports with `smux` | UDP flows |
-| --- | --- | --- |
-| VMess AEAD | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VMess UDP transport |
-| VLESS | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VLESS UDP transport |
-| Trojan | TLS/TCP, TLS/WebSocket | Dedicated Trojan UDP transport |
-| Other outbounds | Unsupported | Protocol's existing UDP behavior |
+| Outbound        | TCP flow transports with `smux`        | UDP flows                        |
+| --------------- | -------------------------------------- | -------------------------------- |
+| VMess AEAD      | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VMess UDP transport    |
+| VLESS           | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VLESS UDP transport    |
+| Trojan          | TLS/TCP, TLS/WebSocket                 | Dedicated Trojan UDP transport   |
+| Other outbounds | Unsupported                            | Protocol's existing UDP behavior |
 
 Enabled `smux` requires TCP or WebSocket. HTTP/1.1 camouflage, HTTP/2, and
 gRPC use dedicated proxy sessions. Combining any of those transports with
 enabled `smux` fails native TOML validation. The YAML frontend skips the node
 with a warning. A disabled `smux` block is accepted.
 
-| Field (mihomo YAML) | Behavior |
-| --- | --- |
-| `enabled` | Defaults to `false`. |
-| `protocol` | Select `smux` for smux v1. Omitted or empty selects `h2mux` in Mihomo. `h2mux`, `yamux`, and other protocols are unsupported. |
-| `max-connections` | Physical connections per outbound, from 1 to 16. Omitted or 0 uses the xudao safety limit of 16. |
-| `min-streams` | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1, or the configured `max-streams` when `max-connections` is also omitted or 0. |
-| `max-streams` | Concurrent stream cap per connection, from 1 to 64. Omitted or 0 uses 64. It must be at least `min-streams`. |
-| `padding` | Defaults to `false` in both projects. Enables sing-mux session header padding and padding for the first 16 records in each direction. |
-| `only-tcp` | Mihomo defaults to `false` and multiplexes UDP too. Xudao always uses dedicated UDP transports and warns on explicit `false`. |
-| `statistic`, `brutal-opts` | `statistic` and `brutal-opts.enabled` default to `false` in both projects. Setting either to `true` requests unsupported physical transport tracking or TCP Brutal. |
+| Field (mihomo YAML)        | Behavior                                                                                                                                                                                                      |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                  | Defaults to `false`.                                                                                                                                                                                          |
+| `protocol`                 | Select `smux` for smux v1. Omitted or empty selects `h2mux` in Mihomo. `h2mux`, `yamux`, and other protocols are unsupported.                                                                                 |
+| `max-connections`          | Physical connections per outbound, from 1 to 16. Omitted or 0 uses the xudao safety limit of 16.                                                                                                              |
+| `min-streams`              | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1, or the configured `max-streams` when `max-connections` is also omitted or 0. |
+| `max-streams`              | Concurrent stream cap per connection, from 1 to 64. Omitted or 0 uses 64. It must be at least `min-streams`.                                                                                                  |
+| `padding`                  | Defaults to `false` in both projects. Enables sing-mux session header padding and padding for the first 16 records in each direction.                                                                         |
+| `only-tcp`                 | Mihomo defaults to `false` and multiplexes UDP too. Xudao always uses dedicated UDP transports and warns on explicit `false`.                                                                                 |
+| `statistic`, `brutal-opts` | `statistic` and `brutal-opts.enabled` default to `false` in both projects. Setting either to `true` requests unsupported physical transport tracking or TCP Brutal.                                           |
 
 Mihomo 1.19.34 applies no physical connection cap when `max-connections` is
 omitted or 0. In that mode `max-streams` is the scale-out threshold, and a
@@ -594,11 +594,11 @@ is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `skip-cert-verify`. `reality-opts`, `client-fingerprint`, and certificate
 `fingerprint` are accepted without failing. Reality nodes are skipped.
 
-| YAML network | Options | Outbounds | Wire behavior |
-| --- | --- | --- | --- |
-| `http` | `http-opts.method`, `path`, `headers` | VMess, VLESS | HTTP/1.1 GET or POST wrapping the first proxy write, followed by raw bytes. |
-| `h2` | `h2-opts.host`, `path` | VMess, VLESS | HTTP/2 PUT with `Accept-Encoding: identity` and raw proxy bytes in DATA frames. |
-| `grpc` | `grpc-opts.grpc-service-name`, `grpc-user-agent` | VMess, VLESS, Trojan | HTTP/2 POST with a Gun protobuf bytes message per gRPC frame. |
+| YAML network | Options                                          | Outbounds            | Wire behavior                                                                   |
+| ------------ | ------------------------------------------------ | -------------------- | ------------------------------------------------------------------------------- |
+| `http`       | `http-opts.method`, `path`, `headers`            | VMess, VLESS         | HTTP/1.1 GET or POST wrapping the first proxy write, followed by raw bytes.     |
+| `h2`         | `h2-opts.host`, `path`                           | VMess, VLESS         | HTTP/2 PUT with `Accept-Encoding: identity` and raw proxy bytes in DATA frames. |
+| `grpc`       | `grpc-opts.grpc-service-name`, `grpc-user-agent` | VMess, VLESS, Trojan | HTTP/2 POST with a Gun protobuf bytes message per gRPC frame.                   |
 
 The selected `network` must match its option block. `network: ws` accepts
 `ws-opts` and its legacy fields. WebSocket options alone still select WebSocket.
@@ -690,7 +690,7 @@ rule-providers:
     interval: 3600 # seconds; 0 or absent disables refresh
     header:
       User-Agent: [xudao]
-    # proxy: DIRECT               # accepted, but fetch routing is not implemented
+    # proxy: DIRECT    # optional HTTP download route
   local:
     type: file
     behavior: domain
@@ -733,21 +733,22 @@ and resolved against the data directory passed with `-d` (or the config file's
 parent when `-d` is omitted); for `type: http` it is the cache path. For
 `type: http`, an existing cache is read without touching the network; on a
 cache miss the URL is fetched with the configured headers, a 10-second
-connect/read timeout, redirects, and an 8 MiB limit, then written atomically
-with mode 0600. Fetch failures fall back to an existing cache with a warning;
-otherwise the error names the provider and a URL redacted to scheme and host. A
+connect/read timeout, redirects, and an 8 MiB limit. After configuration
+validation, the loader publishes new caches atomically with mode `0600`. Fetch
+errors name the provider and redact the URL to scheme and host. A
 positive `interval` schedules refresh; a missing or zero interval disables it,
 and values below 60 seconds are clamped to 60. HTTP providers fetch on that
 schedule. File providers poll the local file's modification time and length on
 that schedule; a changed file requests one validated in-process reload through
 the same callback as HTTP changes (5.7). A missing or unreadable file keeps the
 last good snapshot, and the scheduler never writes or rewrites provider files.
-The mihomo `proxy` field is stored but does not route fetches and warns. Limits
-are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. Native TOML
-supports both file and HTTP rule providers. The scheduler watches at most 512
-file providers and performs at most 64 file metadata checks per polling
-iteration; excess file providers are skipped with a warning. Changes from one
-round are coalesced into at most one reload.
+Both frontends accept `proxy` on HTTP rule providers to select a download
+route. [HTTP provider download routing](provider-fetch-routing.md)
+
+Limits are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. The
+scheduler watches at most 512 file providers and performs at most 64 file
+metadata checks per polling iteration. Excess file providers are skipped with
+a warning. Changes from one round are coalesced into at most one reload.
 
 Proxy providers inject their nodes into `outbounds` before group expansion:
 
@@ -799,8 +800,9 @@ keeps the last good cache. A file provider round polls metadata instead of
 fetching and requests the same validated reload when its file changes; an
 invalid changed file rejects that reload and keeps the running snapshot. Changed
 content or metadata triggers one validated in-process reload per round (5.7).
-Rule providers use the same refresh scheduler. The mihomo `proxy` field is
-stored and warns. Fetches use direct routing.
+Rule providers use the same refresh scheduler. Set `proxy` on an HTTP
+provider to select an outbound or group.
+[HTTP provider download routing](provider-fetch-routing.md)
 
 The `health-check` block runs HTTP(S) probes through every loaded node of a
 proxy provider, even when no group uses it. `enable` defaults to `true` when the
@@ -868,8 +870,9 @@ Known deviations from mihomo in this package:
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
-  changes. Provider `proxy` fetches use direct routing.
-- DNS deviations and the supported `hosts` syntax are listed in 5.2.
+  changes. A literal-IP `DIRECT` provider can bootstrap its cache. Other
+  explicit routes require a seed. [HTTP provider download routing](provider-fetch-routing.md)
+- Section 5.2 describes DNS deviations and the supported `hosts` syntax.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error, and the frontend warns when an HTTP node sets `udp: true`.
 - Process/UID rules match only where Linux-local attribution succeeds; forwarded
@@ -988,13 +991,13 @@ level) and native TOML (`[dns.hosts]`, enabled by `use_hosts`). Quote pattern
 keys in both formats. Names are ASCII case-insensitive and trailing dots are
 ignored.
 
-| Key | Matches |
-| --- | --- |
-| `example.com` | The exact name |
-| `*.example.com` | One label before `example.com`, such as `www.example.com` |
-| `edge.*.example.com` | One label between `edge` and `example.com` |
-| `.example.com` | Subdomains at any depth, excluding `example.com` itself |
-| `+.example.com` | `example.com` and subdomains at any depth |
+| Key                  | Matches                                                   |
+| -------------------- | --------------------------------------------------------- |
+| `example.com`        | The exact name                                            |
+| `*.example.com`      | One label before `example.com`, such as `www.example.com` |
+| `edge.*.example.com` | One label between `edge` and `example.com`                |
+| `.example.com`       | Subdomains at any depth, excluding `example.com` itself   |
+| `+.example.com`      | `example.com` and subdomains at any depth                 |
 
 `*` can occupy multiple whole labels, as in `*.*.example.com`, and can appear
 in suffix patterns such as `+.example.*`. Matching works from right to left
@@ -1117,7 +1120,7 @@ UDP outbound support:
 | Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
 | VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
 | VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
-| Trojan      | Implemented: command 0x03 over the configured stream transport             |
+| Trojan      | Implemented: command 0x03 over the configured stream transport           |
 | HTTP        | Not implemented: returns Unsupported                                     |
 
 Trojan UDP sends one SOCKS5-addressed frame per datagram (address, big-endian

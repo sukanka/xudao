@@ -570,7 +570,7 @@ pub struct ProxyProvider {
     pub exclude_filter: Option<String>,
     pub additional_prefix: Option<String>,
     pub health_check: HealthCheckConfig,
-    /// Proxy used by mihomo to refresh this provider.
+    /// Outbound or group selected for HTTP downloads.
     pub proxy: Option<String>,
     /// Proxy names contributed by this provider after filtering and prefixing.
     pub nodes: Vec<String>,
@@ -590,9 +590,7 @@ pub struct RuleProvider {
 ///
 /// This is kept separate from [`RuleProvider`] so the control API never sees
 /// provider URLs or request headers. The scheduled refresher consumes these
-/// specs: HTTP entries call [`crate::refresh_rule_provider_cache`], while file
-/// entries poll the resolved path's metadata and request a validated reload
-/// when it changes.
+/// specs to download HTTP updates or watch the resolved local path for changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleProviderCache {
     pub kind: ProxyProviderKind,
@@ -602,6 +600,8 @@ pub struct RuleProviderCache {
     pub path: PathBuf,
     pub interval_secs: Option<u64>,
     pub headers: BTreeMap<String, Vec<String>>,
+    /// Outbound or group selected for HTTP downloads.
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -814,6 +814,9 @@ pub struct Config {
     pub geox_url: BTreeMap<String, String>,
     pub interface_name: Option<String>,
     pub routing_mark: Option<u32>,
+    /// Original validated source used to replay provider updates without network I/O.
+    #[doc(hidden)]
+    pub provider_source: Option<std::sync::Arc<crate::ProviderConfigSource>>,
 }
 
 impl Default for Config {
@@ -852,6 +855,7 @@ impl Default for Config {
             geox_url: BTreeMap::new(),
             interface_name: None,
             routing_mark: None,
+            provider_source: None,
         };
         config.ensure_builtins();
         config
