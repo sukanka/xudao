@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod provider_update;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -86,13 +88,19 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/proxies/{name}/delay", get(proxy_delay))
         .route("/group/{name}/delay", get(group_delay))
         .route("/providers/proxies", get(provider_proxies))
-        .route("/providers/proxies/{name}", get(provider_proxy))
+        .route(
+            "/providers/proxies/{name}",
+            get(provider_proxy).put(provider_update::proxy),
+        )
         .route(
             "/providers/proxies/{name}/healthcheck",
             get(provider_healthcheck),
         )
         .route("/providers/rules", get(provider_rules))
-        .route("/providers/rules/{name}", get(provider_rule))
+        .route(
+            "/providers/rules/{name}",
+            get(provider_rule).put(provider_update::rule),
+        )
         .route("/rules", get(rules))
         .route("/connections", get(connections).delete(close_connections))
         .route("/connections/{id}", delete(close_connection))
@@ -428,16 +436,26 @@ fn find_group<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a ProxyG
 fn find_proxy_provider<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a ProxyProvider)> {
     config
         .proxy_providers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .get_key_value(name)
+        .or_else(|| {
+            config
+                .proxy_providers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        })
         .map(|(key, provider)| (key.as_str(), provider))
 }
 
 fn find_rule_provider<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a RuleProvider)> {
     config
         .rule_providers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .get_key_value(name)
+        .or_else(|| {
+            config
+                .rule_providers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        })
         .map(|(key, provider)| (key.as_str(), provider))
 }
 
