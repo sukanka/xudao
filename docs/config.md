@@ -506,7 +506,8 @@ If geo data is missing, loading warns and keeps the rules unexpanded.
 Native TOML supports file and HTTP rule providers. The mihomo frontend also
 supports proxy providers (see section 5). Providers with a
 positive `interval` refresh automatically: HTTP providers fetch their cache, and
-file providers poll local metadata for changes.
+file providers poll local metadata for changes. Both support on-demand PUT with
+a zero or missing interval. [Live provider updates](provider-live-updates.md)
 
 Rules:
 
@@ -728,19 +729,17 @@ cache miss the URL is fetched with the configured headers, a 10-second
 connect/read timeout, redirects, and an 8 MiB limit. After configuration
 validation, the loader publishes new caches atomically with mode `0600`. Fetch
 errors name the provider and redact the URL to scheme and host. A
-positive `interval` schedules refresh; a missing or zero interval disables it,
-and values below 60 seconds are clamped to 60. HTTP providers fetch on that
-schedule. File providers poll the local file's modification time and length on
-that schedule; a changed file requests one validated in-process reload through
-the same callback as HTTP changes (5.7). A missing or unreadable file keeps the
-last good snapshot, and the scheduler never writes or rewrites provider files.
-Both frontends accept `proxy` on HTTP rule providers to select a download
-route. [HTTP provider download routing](provider-fetch-routing.md)
+positive `interval` schedules a refresh with a 60-second minimum. An absent
+or zero interval leaves the provider available for on-demand updates. HTTP
+providers fetch the candidate and file providers poll local modification time
+and length. Both frontends accept `proxy` on HTTP rule providers to select a
+download route. [HTTP provider download routing](provider-fetch-routing.md)
 
 Limits are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. The
 scheduler watches at most 512 file providers and performs at most 64 file
 metadata checks per polling iteration. Excess file providers are skipped with
-a warning. Changes from one round are coalesced into at most one reload.
+a warning. Each provider commits independently.
+[Live provider updates](provider-live-updates.md)
 
 Proxy providers inject their nodes into `outbounds` before group expansion:
 
@@ -783,18 +782,11 @@ result is empty, `empty-fallback` supplies the single member (mihomo behavior);
 an empty group without a fallback is an error. An unknown `use` provider is an
 error. `default-selected` must be a member; otherwise it is warned about and
 ignored, and the group starts at its first member. Duplicate resulting node
-names are an error that names the provider. Proxy providers refresh on their
-positive `interval`. A missing or zero interval disables automatic refresh;
-positive values below 60 seconds are clamped to 60. An HTTP round fetches due
-providers through the same bounded loader as startup, skips rewriting unchanged
-content, and atomically replaces changed caches with mode 0600. A fetch failure
-keeps the last good cache. A file provider round polls metadata instead of
-fetching and requests the same validated reload when its file changes; an
-invalid changed file rejects that reload and keeps the running snapshot. Changed
-content or metadata triggers one validated in-process reload per round (5.7).
-Rule providers use the same refresh scheduler. Set `proxy` on an HTTP
-provider to select an outbound or group.
-[HTTP provider download routing](provider-fetch-routing.md)
+names are an error that names the provider. A positive `interval` schedules a
+refresh with a 60-second minimum. PUT refreshes the named subscription on
+demand. Both triggers validate the candidate against its active peers and
+apply the dependent groups and health plans. A rejected candidate leaves the
+previous snapshot and managed cache live. [Live provider updates](provider-live-updates.md)
 
 The `health-check` block runs HTTP(S) probes through every loaded node of a
 proxy provider, even when no group uses it. `enable` defaults to `true` when the
@@ -860,8 +852,8 @@ Known deviations from mihomo in this package:
   and keepalive tuning are outside the supported subset.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
-  minimum). File providers poll metadata and request a reload when the file
-  changes. A literal-IP `DIRECT` provider can bootstrap its cache. Other
+  minimum). File providers poll metadata and apply changes to the named
+  provider. A literal-IP `DIRECT` provider can bootstrap its cache. Other
   explicit routes require a seed.
   [HTTP provider download routing](provider-fetch-routing.md)
 - DNS deviations are listed in 5.2 (proxied DoQ, wildcard hosts,
@@ -1246,8 +1238,8 @@ Translation status: the `zh-CN` update for this section is pending.
 
 ### 5.7 In-process reload
 
-SIGHUP and provider-refresh notifications load and validate the file, build and
-validate a complete new `EngineState`, and publish it atomically
+SIGHUP loads and validates the configuration file, builds a complete new
+`EngineState`, and publishes it atomically
 ([ADR 0007](adr/0007-zero-downtime-reload.md)). There is no `exec` and no
 process restart. New TCP connections and UDP flows use the new snapshot;
 established flows keep the snapshot they started with. Rules, outbounds, proxy
@@ -1275,17 +1267,18 @@ API listen-address or secret changes are rejected before reload. The tracing
 log-level filter is installed once; a `log_level` change is reflected through
 the API but takes effect only after a process restart. Each snapshot owns its
 resolver and fake-IP allocator, so clients that still use a fake IP from before
-a DNS-affecting reload may need to re-resolve the name. Provider refresh, for
-both HTTP cache fetches and file metadata changes, uses the same path; changes
-from one round coalesce into one reload, and a malformed refreshed cache or
-provider file rejects that reload without disturbing the running snapshot.
+a DNS-affecting reload may need to re-resolve the name. Named provider
+updates use the same generation lock.
+They stage one provider against active peers and preserve listening sockets
+and provider polling deadlines. A changed payload rebuilds the snapshot's
+resolver and health loops. [Live provider updates](provider-live-updates.md)
 
 Translation status: the `zh-CN` update for this section is pending.
 
 ### 5.8 Control API compatibility
 
-The control API implements the read-only surface that Clash-compatible
-dashboards use. `GET /configs` reports `mode`, `log-level`, `port`,
+The control API supports dashboard reads, selector and mode changes, and
+provider updates. `GET /configs` reports `mode`, `log-level`, `port`,
 `http-port` (an xudao alias for the HTTP inbound), `socks-port`, `mixed-port`,
 `allow-lan`, `bind-address`, `ipv6`, `unified-delay`, `tcp-concurrent`,
 `find-process-mode`, `interface-name`, `routing-mark`, and `sniffing`.
@@ -1301,12 +1294,11 @@ concurrency bound as scheduled health checks and returns a name-to-delay map,
 reporting failed probes as `0`. Both delay endpoints use the fixed five-second
 probe timeout; mihomo's `timeout` and `expected` query parameters are ignored.
 `GET /providers/proxies/<name>` and `GET /providers/rules/<name>` return the
-same metadata as their list counterparts; the rule-provider detail route is an
-xudao read-only extension because mihomo only defines `PUT` for provider
-refresh. `GET /providers/proxies/<name>/healthcheck` performs an explicit
-on-demand check of every provider node and returns 204. Provider health checks
-are not scheduled independently; groups adopt their settings when they have no
-`url`.
+same metadata as the list endpoints. PUT on either URL waits for the named
+update to finish and returns 204 on success. The configured controller secret
+applies to both methods. `GET /providers/proxies/<name>/healthcheck` waits for
+an explicit check of the provider's nodes. Enabled provider health schedules
+also probe those nodes independently. [Live provider updates](provider-live-updates.md)
 
 `GET /memory` returns a single bounded `{"inuse":<resident-bytes>,"oslimit":0}`
 snapshot from `/proc/self/status` on Linux and Android; it is not mihomo's

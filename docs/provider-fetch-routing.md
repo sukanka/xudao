@@ -3,7 +3,7 @@
 [Chinese (Simplified)](i18n/zh-CN/provider-fetch-routing.md)
 
 Set `proxy` on an HTTP proxy provider or HTTP rule provider to choose the
-outbound or group used for scheduled downloads. mihomo YAML supports both
+outbound or group used for scheduled and on-demand downloads. mihomo YAML supports both
 provider types. Native TOML supports HTTP rule providers.
 
 ```yaml
@@ -89,19 +89,9 @@ such as `Authorization` and `User-Agent`. Supply credentials through headers
 or the configured outbound. Routed URLs reject user information, and the
 client owns authority, connection, request framing, and encoding headers.
 
-A changed download is first parsed as the configured provider. The scheduler
-replays the loaded configuration against the candidate bytes and the current
-provider files. This checks filters, group membership, rule expansion, and
-whether the engine can build the candidate snapshot. A rejected or interrupted
-candidate leaves the previous cache and active snapshot in place. The next due
-refresh can retry. The scheduler validates unused HTTP rule providers too.
-
-Each accepted response replaces its cache atomically with mode `0600`.
-Changes in one round request a single validated reload. In-process publishers
-serialize validation and publication, and a reload detects a provider file
-that changed while it was reading. Publication is atomic per cache file.
-Updates that require several providers to change together can be rejected
-until they validate against the other committed caches. Live listener or
-kernel operations still run through the normal reload path.
-
-[ADR 0020](adr/0020-provider-fetch-routing.md)
+The daemon validates a changed download against the active configuration and
+its peer providers. It applies the named update through the same transaction
+for schedules and controller PUT. A rejected download retains the previous
+cache and routing snapshot. A successful update atomically replaces changed
+cache bytes with mode `0600` and makes the new snapshot available to new flows.
+[Live provider updates](provider-live-updates.md) · [ADR 0020](adr/0020-provider-fetch-routing.md)

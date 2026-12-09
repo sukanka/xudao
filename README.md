@@ -40,7 +40,8 @@ still in progress.
 - Clash-compatible API endpoints for dashboards and tooling: proxies and
   groups (including per-name reads and group delay probes), providers, rules,
   connections, `/traffic` and `/logs` WebSockets, `/memory`, selector and mode
-  switching, on-demand latency probes, and CORS for browser dashboards.
+  switching, on-demand provider updates and latency probes, and CORS for
+  browser dashboards.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat` when
   available.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
@@ -73,17 +74,14 @@ still in progress.
   needs it. Attribution is best-effort and never fails a connection; SOCKS UDP
   has no attributable tuple.
 - File and HTTP rule providers with local caches, in-place compiled `RULE-SET`
-  matchers, and scheduled refresh for both kinds. File providers poll their
-  metadata at the configured interval and request a reload when the file
-  changes.
+  matchers, and scheduled and on-demand updates for both kinds.
 - Proxy providers (`http` and `file`) with group `use`, `filter`,
   `exclude-filter`, `empty-fallback`, and `default-selected` expansion. Enabled
   provider health checks cover every loaded node, including providers with no
   groups. HTTP provider caches are fetched and file providers are polled at
-  their configured interval (60-second minimum). Changes from one refresh
-  round trigger one validated in-process reload.
-- In-process reload from SIGHUP or provider refresh: the new configuration is
-  validated and published as an immutable snapshot. New flows use it;
+  their configured interval (60-second minimum). PUT updates an individual
+  provider and its dependent routes and groups. [Live provider updates](docs/provider-live-updates.md)
+- SIGHUP validates and publishes a complete configuration. New flows use it and
   established TCP connections and UDP flows keep the snapshot they started
   with. Listener, TUN, eBPF topology, DNS-listen, outbound-mark, API, and
   log-filter changes still require a process restart; see [Reload](#reload).
@@ -108,7 +106,6 @@ still in progress.
   falling back to DIRECT.
 - DNS message sniffing and proxied DoQ upstreams.
   Hysteria2 server hostnames still use the system resolver.
-- Per-provider hot swaps and provider `proxy` fetch routing.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
   attributable tuple.
@@ -415,18 +412,12 @@ expected status match and the provider schedule covers the group's cadence and
 activation. A group that needs a separate check uses its own result for routing.
 See [Configuration reference](docs/config.md#5-mihomo-yaml-frontend).
 
-Proxy and rule providers of both `http` and `file` kinds refresh on their
-configured positive `interval`; values below 60 seconds are clamped to 60, and a
-missing or zero interval disables scheduling. HTTP fetches are bounded to HTTP(S)
-with validated headers, 10-second timeouts, and an 8 MiB limit; unchanged
-content is not rewritten, and changed content is atomically replaced with mode
-`0600`. A
-failed fetch keeps the last good cache. File providers poll modification time
-and length instead of being rewritten; a changed file triggers the same reload,
-and an unreadable or invalid file keeps the last good snapshot. At most 512 file
-providers are watched and at most 64 file metadata checks run per polling
-iteration. Changes from one refresh round coalesce into one validated in-process
-reload. The mihomo provider `proxy` field is accepted but inert and warns.
+Proxy and rule providers refresh individually on a positive interval or through
+the controller. Both triggers validate against active peers. HTTP providers
+honor their configured download selector and atomically replace changed caches
+with mode `0600`. File providers poll modification time and length. A failed
+update keeps the active routes and the last accepted HTTP cache.
+[Live provider updates](docs/provider-live-updates.md) · [HTTP provider download routing](docs/provider-fetch-routing.md)
 
 Native TOML rule providers support `type = "http"` with `url`, `interval`
 (seconds or a duration such as `30s`, `5m`, or `1h`), and `header` (a string or a
@@ -511,6 +502,8 @@ curl http://127.0.0.1:9090/providers/proxies
 curl http://127.0.0.1:9090/providers/proxies/subscription
 curl http://127.0.0.1:9090/providers/rules
 curl http://127.0.0.1:9090/providers/rules/ads
+curl -X PUT http://127.0.0.1:9090/providers/proxies/subscription
+curl -X PUT http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl http://127.0.0.1:9090/memory
@@ -561,10 +554,10 @@ parameters are not supported.
 
 `GET /providers/proxies/<name>/healthcheck` probes every node in a proxy
 provider using the provider's health-check URL (or the default health URL) and
-returns 204 after the probes finish. Provider health checks are not run
-independently by the scheduler; this endpoint is an explicit on-demand check.
-`GET /providers/rules/<name>` is an xudao read-only extension; mihomo only
-defines `PUT` for refreshing a rule provider.
+returns 204 after the probes finish. Enabled provider health checks also run
+on their own schedule. `PUT /providers/proxies/<name>` and
+`PUT /providers/rules/<name>` refresh the named provider and return 204 after
+success. [Live provider updates](docs/provider-live-updates.md)
 
 `GET /memory` returns one bounded snapshot,
 `{"inuse":<resident-bytes>,"oslimit":0}`, read from `/proc/self/status` on
@@ -636,10 +629,8 @@ API listen-address or secret changes are rejected before reload; the tracing
 log-level filter is installed once, so a `log-level` change is reported through
 the API but takes effect only after a process restart.
 
-Scheduled HTTP proxy-provider and rule-provider refresh and file-provider
-metadata polling use the same path. Changes from one refresh round coalesce into
-one reload, and a malformed or invalid refreshed cache or provider file rejects
-that reload while the previous snapshot stays live.
+Provider updates serialize with SIGHUP. Each update uses the active provider
+definitions and validates its dependent routes and groups. [Live provider updates](docs/provider-live-updates.md)
 
 ## Documentation
 

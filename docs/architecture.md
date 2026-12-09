@@ -218,7 +218,8 @@ matcher. Compiler tests compare kernel plans with userspace first match.
 - Unknown keys warn; security-sensitive keys fail closed.
 - Validate before applying. Build and validate the complete new engine snapshot,
   then publish it atomically. An invalid reload keeps the old snapshot. SIGHUP
-  and provider-refresh notifications use the same path. Rules, outbounds,
+  reloads the configuration file. Named provider updates serialize with reload.
+  Rules, outbounds,
   groups, DNS nameservers and policies on the same listen address, sniffer
   settings, mode, geo data, and provider definitions apply in process. New flows
   use the new snapshot while established TCP connections and UDP flows keep the
@@ -233,23 +234,13 @@ matcher. Compiler tests compare kernel plans with userspace first match.
   changes to the derived outbound socket mark. API listen-address/secret changes
   are rejected before reload, and the tracing log-level filter is installed
   once and changes only after a restart.
-- HTTP provider caches and file providers refresh on their configured positive
-  interval; values below 60 seconds are clamped to 60, and missing or zero
-  intervals are not scheduled. HTTP(S) downloads validate headers and use
-  10-second timeouts, an 8 MiB limit, unchanged-content detection, and atomic
-  `0600` replacement. A failed fetch keeps the last good cache and does
-  not reload. File providers poll modification time and length; the scheduler
-  never rewrites them, bounds watched files and metadata checks per iteration,
-  and keeps the last good snapshot when a changed file fails validation. Changes
-  from one round coalesce into one reload. Explicit HTTP download selectors
-  use the engine's outbound transport. A literal-IP `DIRECT` origin can
-  bootstrap on a cache miss. Other explicit routes need a seed. HTTP updates
-  are staged and validated against the provider configuration and engine
-  snapshot before replacing a cache.
-  [ADR 0006](adr/0006-scheduled-provider-refresh.md),
-  [ADR 0009](adr/0009-scheduled-rule-provider-refresh.md),
-  [ADR 0013](adr/0013-file-provider-refresh.md),
-  [ADR 0020](adr/0020-provider-fetch-routing.md)
+- Scheduled and on-demand refresh share a per-provider transaction. A changed
+  file or HTTP response is staged against active providers. Group expansion,
+  rule-set uses, health plans and the engine snapshot are validated before
+  cache and generation publication. The daemon preserves listener sockets and
+  provider polling deadlines. An HTTP `proxy` selector uses the active engine's
+  outbound transport. [Live provider updates](provider-live-updates.md) ·
+  [ADR 0020](adr/0020-provider-fetch-routing.md) · [ADR 0025](adr/0025-provider-live-updates.md)
 - Process/UID metadata is attributed for Linux-local TCP connections and TUN UDP
   flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
   process rules need it. Forwarded and container flows have no local socket in
@@ -264,8 +255,8 @@ matcher. Compiler tests compare kernel plans with userspace first match.
 ### 9.2 Control API
 
 Target Clash-compatible endpoints first: `/version`, `/configs`, `/proxies`,
-`/rules`, `/connections`, `/traffic`, `/logs`. Mutating endpoints follow once the
-model is stable. WebSocket streams must work with existing dashboards. Document
+`/rules`, `/connections`, `/traffic`, `/logs`. PUT on either named provider
+endpoint waits for the update to commit. WebSocket streams must work with existing dashboards. Document
 deviations; do not claim compatibility without a test.
 
 ### 9.3 Protocols
