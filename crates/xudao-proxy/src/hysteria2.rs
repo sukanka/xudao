@@ -1,14 +1,14 @@
 use std::io;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use rsteria2::{Config, DuplexStream, HysteriaClient};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 use tokio::time::timeout;
 
 use crate::BoxedStream;
@@ -29,7 +29,30 @@ struct SharedClient {
     server: String,
     port: u16,
     config: Config,
-    current: Mutex<Option<(Dialer, Arc<HysteriaClient>)>>,
+    clients: Mutex<ClientCache>,
+}
+
+#[derive(Default)]
+struct ClientCache {
+    // Keep one authenticated connection idle. Opens, streams and UDP sessions
+    // own their slots, so other dialer contexts can be tracked weakly.
+    current: Option<Arc<ClientSlot>>,
+    slots: Vec<Weak<ClientSlot>>,
+}
+
+struct ClientSlot {
+    dialer: Dialer,
+    result: OnceCell<std::result::Result<HysteriaClient, ConnectFailure>>,
+}
+
+impl ClientSlot {
+    fn reusable(&self) -> bool {
+        match self.result.get() {
+            None => true,
+            Some(Ok(client)) => client.connection().close_reason().is_none(),
+            Some(Err(_)) => false,
+        }
+    }
 }
 
 pub struct Hysteria2HopConfig {
@@ -91,7 +114,7 @@ impl Hysteria2Outbound {
                 server: server.to_string(),
                 port,
                 config,
-                current: Mutex::new(None),
+                clients: Mutex::default(),
             }),
         }
     }
@@ -99,18 +122,23 @@ impl Hysteria2Outbound {
     pub(crate) async fn connect(&self, target: &Target, dialer: &Dialer) -> Result<BoxedStream> {
         timeout(TCP_OPEN_TIMEOUT, async {
             let authority = target.authority();
-            let mut client = self.shared.client(dialer).await?;
+            let mut slot = self.shared.slot(dialer);
+            let client = self.shared.client(&slot).await?;
             let stream = match client.tcp_connect(&authority).await {
                 Err(_) if client.connection().close_reason().is_some() => {
-                    client = self.shared.client(dialer).await?;
-                    client.tcp_connect(&authority).await
+                    slot = self.shared.slot(dialer);
+                    self.shared
+                        .client(&slot)
+                        .await?
+                        .tcp_connect(&authority)
+                        .await
                 }
                 result => result,
             }
             .map_err(connect_error)?;
             Ok(Box::new(TcpStream {
                 stream,
-                _client: client,
+                _slot: slot,
             }) as BoxedStream)
         })
         .await
@@ -123,12 +151,22 @@ impl Hysteria2Outbound {
         dialer: &Dialer,
     ) -> Result<Box<dyn UdpSession>> {
         timeout(UDP_OPEN_TIMEOUT, async {
-            let client = self.shared.client(dialer).await?;
+            let mut slot = self.shared.slot(dialer);
+            let mut client = self.shared.client(&slot).await?;
+            // A waiter can wake after its connection closed. rsteria2's udp()
+            // only checks the UDP capability negotiated during authentication.
+            if client.connection().close_reason().is_some() {
+                slot = self.shared.slot(dialer);
+                client = self.shared.client(&slot).await?;
+                if let Some(reason) = client.connection().close_reason() {
+                    return Err(connect_error(reason.into()));
+                }
+            }
             let session = client.udp().map_err(connect_error)?;
             Ok(Box::new(DatagramSession {
                 session,
                 target: target.authority(),
-                _client: client,
+                _slot: slot,
             }) as Box<dyn UdpSession>)
         })
         .await
@@ -137,20 +175,55 @@ impl Hysteria2Outbound {
 }
 
 impl SharedClient {
-    async fn client(&self, dialer: &Dialer) -> Result<Arc<HysteriaClient>> {
-        // Serialize establishment so concurrent TCP and UDP opens share the
-        // authenticated connection and a single DNS lookup.
-        let mut current = self.current.lock().await;
-        if let Some((_, client)) = current.as_ref().filter(|(context, client)| {
-            context.shares_context(dialer) && client.connection().close_reason().is_none()
-        }) {
-            return Ok(Arc::clone(client));
-        }
+    fn cache(&self) -> MutexGuard<'_, ClientCache> {
+        self.clients
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
 
-        let config = self.resolved_config(dialer).await?;
-        let client = Arc::new(rsteria2::connect(&config).await.map_err(connect_error)?);
-        *current = Some((dialer.clone(), Arc::clone(&client)));
-        Ok(client)
+    fn slot(&self, dialer: &Dialer) -> Arc<ClientSlot> {
+        let mut cache = self.cache();
+        cache.current.take_if(|slot| !slot.reusable());
+        if let Some(slot) = cache
+            .current
+            .as_ref()
+            .filter(|slot| slot.dialer.shares_context(dialer))
+        {
+            return Arc::clone(slot);
+        }
+        let mut matching = None;
+        cache.slots.retain(|entry| {
+            let Some(slot) = entry.upgrade().filter(|slot| slot.reusable()) else {
+                return false;
+            };
+            if slot.dialer.shares_context(dialer) {
+                matching = Some(slot);
+            }
+            true
+        });
+        matching.unwrap_or_else(|| {
+            let slot = Arc::new(ClientSlot {
+                dialer: dialer.clone(),
+                result: OnceCell::new(),
+            });
+            cache.slots.push(Arc::downgrade(&slot));
+            slot
+        })
+    }
+
+    async fn client<'a>(&self, slot: &'a Arc<ClientSlot>) -> Result<&'a HysteriaClient> {
+        // Publish errors to everyone already waiting on this attempt. A cancelled
+        // initializer leaves the cell empty so one surviving caller can take over.
+        slot.result
+            .get_or_init(|| async {
+                let config = self.resolved_config(&slot.dialer).await?;
+                let client = rsteria2::connect(&config).await.map_err(connect_error)?;
+                self.cache().current = Some(Arc::clone(slot));
+                Ok(client)
+            })
+            .await
+            .as_ref()
+            .map_err(ConnectFailure::to_proxy_error)
     }
 
     async fn resolved_config(&self, dialer: &Dialer) -> Result<Config> {
@@ -173,6 +246,40 @@ impl SharedClient {
     }
 }
 
+// Each waiter needs its own ProxyError. Preserve the variant and share any
+// I/O cause that cannot be reconstructed from an OS error code.
+enum ConnectFailure {
+    Io(Arc<io::Error>),
+    Message(fn(String) -> ProxyError, String),
+    Rejected,
+}
+
+impl From<ProxyError> for ConnectFailure {
+    fn from(error: ProxyError) -> Self {
+        match error {
+            ProxyError::Io(error) => Self::Io(Arc::new(error)),
+            ProxyError::Protocol(message) => Self::Message(ProxyError::Protocol, message),
+            ProxyError::Unsupported(message) => Self::Message(ProxyError::Unsupported, message),
+            ProxyError::Connect(message) => Self::Message(ProxyError::Connect, message),
+            ProxyError::Timeout(message) => Self::Message(ProxyError::Timeout, message),
+            ProxyError::Rejected => Self::Rejected,
+        }
+    }
+}
+
+impl ConnectFailure {
+    fn to_proxy_error(&self) -> ProxyError {
+        match self {
+            Self::Io(error) => ProxyError::Io(match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::new(error.kind(), Arc::clone(error)),
+            }),
+            Self::Message(kind, message) => kind(message.clone()),
+            Self::Rejected => ProxyError::Rejected,
+        }
+    }
+}
+
 fn connect_error(error: rsteria2::Error) -> ProxyError {
     ProxyError::Connect(format!("hysteria2: {error}"))
 }
@@ -181,7 +288,7 @@ fn connect_error(error: rsteria2::Error) -> ProxyError {
 // while a stream or session still uses it after a cache replacement.
 struct TcpStream {
     stream: DuplexStream,
-    _client: Arc<HysteriaClient>,
+    _slot: Arc<ClientSlot>,
 }
 
 impl AsyncRead for TcpStream {
@@ -215,7 +322,7 @@ impl AsyncWrite for TcpStream {
 struct DatagramSession {
     session: rsteria2::UdpSession,
     target: String,
-    _client: Arc<HysteriaClient>,
+    _slot: Arc<ClientSlot>,
 }
 
 #[async_trait]
@@ -241,6 +348,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
     use crate::{HostResolver, Outbound};
@@ -252,16 +360,18 @@ mod tests {
     type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
     type H3Connection = h3::server::Connection<h3_quinn::Connection, &'static [u8]>;
 
+    #[derive(Default)]
     struct ProxyResolver {
         lookups: AtomicUsize,
         answers: Vec<Vec<IpAddr>>,
+        blocked: bool,
     }
 
     impl ProxyResolver {
         fn new(answers: Vec<Vec<IpAddr>>) -> Arc<Self> {
             Arc::new(Self {
-                lookups: AtomicUsize::new(0),
                 answers,
+                ..Self::default()
             })
         }
     }
@@ -271,6 +381,9 @@ mod tests {
         async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>> {
             assert_eq!(host, SERVER);
             let index = self.lookups.fetch_add(1, Ordering::Relaxed);
+            if self.blocked {
+                return std::future::pending().await;
+            }
             self.answers
                 .get(index)
                 .cloned()
@@ -358,7 +471,14 @@ mod tests {
     }
 
     async fn accept(endpoint: &quinn::Endpoint) -> TestResult<(quinn::Connection, H3Connection)> {
-        let connection = endpoint.accept().await.ok_or("endpoint closed")?.await?;
+        authenticate(endpoint.accept().await.ok_or("endpoint closed")?, 233).await
+    }
+
+    async fn authenticate(
+        incoming: quinn::Incoming,
+        status: u16,
+    ) -> TestResult<(quinn::Connection, H3Connection)> {
+        let connection = incoming.await?;
         let handshake = connection
             .handshake_data()
             .ok_or("missing handshake data")?
@@ -378,7 +498,7 @@ mod tests {
         response
             .send_response(
                 http::Response::builder()
-                    .status(233)
+                    .status(status)
                     .header("Hysteria-UDP", "true")
                     .body(())?,
             )
@@ -386,6 +506,179 @@ mod tests {
         response.finish().await?;
         // Dropping the server-side H3 driver closes the shared QUIC connection.
         Ok((connection, h3))
+    }
+
+    fn loopback_outbound() -> TestResult<(quinn::Endpoint, Outbound, Target)> {
+        let endpoint = endpoint((Ipv4Addr::LOCALHOST, 0).into())?;
+        let port = endpoint.local_addr()?.port();
+        let outbound =
+            Outbound::Hysteria2(Hysteria2Outbound::new(SERVER, port, AUTH, None, true, None));
+        let target = Target::parse_authority("target.example.invalid:53")?;
+        Ok((endpoint, outbound, target))
+    }
+
+    fn loopback_dialer(lookups: usize) -> (Dialer, Arc<ProxyResolver>) {
+        let resolver = ProxyResolver::new(vec![vec![Ipv4Addr::LOCALHOST.into()]; lookups]);
+        (Dialer::new(None, Some(resolver.clone())), resolver)
+    }
+
+    async fn start_handshake(
+        endpoint: &quinn::Endpoint,
+        open: Pin<&mut impl Future>,
+    ) -> TestResult<quinn::Incoming> {
+        tokio::select! {
+            incoming = endpoint.accept() => incoming.ok_or_else(|| "endpoint closed".into()),
+            _ = open => Err("open completed before the QUIC handshake".into()),
+        }
+    }
+
+    async fn assert_pending(mut open: Pin<&mut impl Future>) {
+        let poll = std::future::poll_fn(|cx| Poll::Ready(open.as_mut().poll(cx))).await;
+        assert!(poll.is_pending());
+    }
+
+    #[tokio::test]
+    async fn other_dialer_opens_during_handshake_and_keeps_its_streams() -> TestResult {
+        let (endpoint, outbound, target) = loopback_outbound()?;
+        let (slow, slow_dns) = loopback_dialer(1);
+        let (fast, fast_dns) = loopback_dialer(1);
+        timeout(Duration::from_secs(5), async {
+            let mut tcp = Box::pin(outbound.connect(&target, &slow));
+            let slow_handshake = start_handshake(&endpoint, tcp.as_mut()).await?;
+            let (peer, session) =
+                tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &fast));
+            let (fast_peer, _h3) = peer?;
+            let mut fast_session = session?;
+
+            // Revisit the first context after the second has authenticated.
+            let opens = async { tokio::try_join!(tcp, outbound.connect_udp(&target, &slow)) };
+            let (peer, opens) = tokio::join!(authenticate(slow_handshake, 233), opens);
+            let _slow_peer = peer?;
+            let _slow_sessions = opens?;
+            fast_session.send(b"still connected").await?;
+            assert!(
+                fast_peer
+                    .read_datagram()
+                    .await?
+                    .ends_with(b"still connected")
+            );
+            let mut fast_tcp = outbound.connect(&target, &fast).await?;
+            drop(fast_session);
+            fast_tcp.write_all(b"still streaming").await?;
+            fast_tcp.shutdown().await?;
+            let (_send, mut recv) = fast_peer.accept_bi().await?;
+            assert!(recv.read_to_end(2048).await?.ends_with(b"still streaming"));
+            assert_eq!(slow_dns.lookups.load(Ordering::Relaxed), 1);
+            assert_eq!(fast_dns.lookups.load(Ordering::Relaxed), 1);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiters_keep_their_open_deadlines_and_abandoned_dns_is_retried() -> TestResult {
+        let resolver = Arc::new(ProxyResolver {
+            blocked: true,
+            ..Default::default()
+        });
+        let dialer = Dialer::new(None, Some(resolver.clone()));
+        let outbound =
+            Outbound::Hysteria2(Hysteria2Outbound::new(SERVER, 443, AUTH, None, true, None));
+        let target = Target::parse_authority("target.example.invalid:53")?;
+
+        // Leave each initializer suspended inside DNS while its waiter runs.
+        let mut tcp = Box::pin(outbound.connect(&target, &dialer));
+        assert_pending(tcp.as_mut()).await;
+        let started = tokio::time::Instant::now();
+        let udp = outbound.connect_udp(&target, &dialer).await;
+        assert!(
+            matches!(udp, Err(ProxyError::Connect(message)) if message.contains("UDP session timed out"))
+        );
+        assert_eq!(started.elapsed().as_secs(), 10);
+        assert_eq!(resolver.lookups.load(Ordering::Relaxed), 1);
+        drop(tcp);
+
+        let mut udp = Box::pin(outbound.connect_udp(&target, &dialer));
+        assert_pending(udp.as_mut()).await;
+        let started = tokio::time::Instant::now();
+        let tcp = outbound.connect(&target, &dialer).await;
+        assert!(
+            matches!(tcp, Err(ProxyError::Timeout(message)) if message.contains("TCP stream open timed out"))
+        );
+        assert_eq!(started.elapsed().as_secs(), 30);
+        assert_eq!(resolver.lookups.load(Ordering::Relaxed), 2);
+        drop(udp);
+        drop(dialer);
+        assert_eq!(Arc::strong_count(&resolver), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_handshake_allows_one_waiter_to_take_over() -> TestResult {
+        let (first, outbound, target) = loopback_outbound()?;
+        let next_ip = Ipv4Addr::new(127, 0, 0, 2);
+        let second = endpoint((next_ip, first.local_addr()?.port()).into())?;
+        let resolver =
+            ProxyResolver::new(vec![vec![Ipv4Addr::LOCALHOST.into()], vec![next_ip.into()]]);
+        let dialer = Dialer::new(None, Some(resolver.clone()));
+        timeout(Duration::from_secs(5), async {
+            let mut leader = Box::pin(outbound.connect_udp(&target, &dialer));
+            let cancelled = start_handshake(&first, leader.as_mut()).await?;
+            let mut waiter = Box::pin(outbound.connect(&target, &dialer));
+            assert_pending(waiter.as_mut()).await;
+            let mut tcp = Box::pin(outbound.connect(&target, &dialer));
+            assert_pending(tcp.as_mut()).await;
+            let mut udp = Box::pin(outbound.connect_udp(&target, &dialer));
+            assert_pending(udp.as_mut()).await;
+            drop(waiter);
+            assert_eq!(resolver.lookups.load(Ordering::Relaxed), 1);
+            drop(leader);
+            cancelled.refuse();
+
+            let (peer, sessions) =
+                tokio::join!(accept(&second), async { tokio::try_join!(tcp, udp) });
+            let _peer = peer?;
+            let _sessions = sessions?;
+            assert_eq!(resolver.lookups.load(Ordering::Relaxed), 2);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn failed_handshake_is_shared_and_late_waiters_leave_the_retry_intact() -> TestResult {
+        let (endpoint, outbound, target) = loopback_outbound()?;
+        let (dialer, resolver) = loopback_dialer(2);
+        timeout(Duration::from_secs(5), async {
+            let mut leader = Box::pin(outbound.connect(&target, &dialer));
+            let first = start_handshake(&endpoint, leader.as_mut()).await?;
+            let mut waiters = Vec::new();
+            for _ in 0..8 {
+                let mut open = Box::pin(outbound.connect_udp(&target, &dialer));
+                assert_pending(open.as_mut()).await;
+                waiters.push(open);
+            }
+            let (peer, denied) = tokio::join!(authenticate(first, 403), leader);
+            let _denied_peer = peer?;
+            let Err(ProxyError::Connect(denied)) = denied else {
+                return Err("expected an authentication failure".into());
+            };
+            assert!(denied.contains("403"));
+            assert_eq!(resolver.lookups.load(Ordering::Relaxed), 1);
+
+            let (peer, retry) = tokio::join!(accept(&endpoint), outbound.connect(&target, &dialer));
+            let _peer = peer?;
+            let _retry = retry?;
+            for waiter in waiters {
+                assert!(
+                    matches!(waiter.await, Err(ProxyError::Connect(message)) if message == denied)
+                );
+            }
+            let _session = outbound.connect_udp(&target, &dialer).await?;
+            assert_eq!(resolver.lookups.load(Ordering::Relaxed), 2);
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]
@@ -403,25 +696,33 @@ mod tests {
         let target = Target::parse_authority("target.example.invalid:53")?;
 
         timeout(Duration::from_secs(5), async {
-            let open = async {
+            let mut open = Box::pin(async {
                 tokio::try_join!(
                     outbound.connect(&target, &dialer),
                     clone.connect_udp(&target, &dialer)
                 )
-            };
-            let (peer, sessions) = tokio::join!(accept(&first), open);
+            });
+            let first_handshake = start_handshake(&first, open.as_mut()).await?;
+            let mut late_udp = Box::pin(clone.connect_udp(&target, &dialer));
+            assert_pending(late_udp.as_mut()).await;
+            let (peer, sessions) = tokio::join!(authenticate(first_handshake, 233), open);
             let (peer, _h3) = peer?;
             let _sessions = sessions?;
-            let client = hysteria.shared.client(&dialer).await?;
+            let slot = hysteria.shared.slot(&dialer);
+            let client = hysteria.shared.client(&slot).await?;
             assert_eq!(resolver.lookups.load(Ordering::Relaxed), 1);
 
             peer.close(0u32.into(), b"reconnect");
             client.connection().closed().await;
             let (peer, session) =
                 tokio::join!(accept(&second), clone.connect_udp(&target, &dialer));
-            let _peer = peer?;
+            let (new_peer, _new_h3) = peer?;
             let _session = session?;
-            let client = hysteria.shared.client(&dialer).await?;
+            // This waiter joined the first handshake and wakes after it closed.
+            late_udp.await?.send(b"reconnected").await?;
+            assert!(new_peer.read_datagram().await?.ends_with(b"reconnected"));
+            let slot = hysteria.shared.slot(&dialer);
+            let client = hysteria.shared.client(&slot).await?;
             assert_eq!(client.connection().remote_address().ip(), second_ip);
             assert_eq!(resolver.lookups.load(Ordering::Relaxed), 2);
             Ok::<_, Box<dyn std::error::Error>>(())
