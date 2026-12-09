@@ -3,8 +3,10 @@
 `xudao-android` provides an `rlib` for Rust consumers of an existing `VpnService`
 TUN descriptor and an optional Android JNI bridge that holds one descriptor in
 `libxudao_android.so`. A `VpnService` can supply its TUN descriptor without root.
-VPN startup, packet forwarding, and protected outbound sockets are pending.
-The design for those components is in [ADR 0011](adr/0011-android-vpnservice.md).
+The Rust UDP dispatcher accepts a nonblocking TUN descriptor and an injected
+traffic handler. The JNI socket protector registers the service callback used
+by eligible proxy and DNS sockets. The Kotlin service lifecycle, embedded-engine
+startup and TCP netstack are pending. [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
 
 ## Rust packet I/O
 
@@ -121,10 +123,11 @@ the current owner.
 The Rust API also returns `E_TUN_FD` for device/poll faults and `11` (`E_IO`)
 for stop-pipe failures. `DescriptorError` supplies an English message.
 `JNI_OnLoad` returns JNI 1.6 on success or `JNI_ERR` on failure. If the VM
-unloads the library with its class loader, `JNI_OnUnload` releases any held
-duplicate through the same idempotent operation and returns void. All four
-exports catch unwinds. The JNI feature requires `panic = "unwind"` and
-holds no VM references between calls.
+unloads the library, `JNI_OnUnload` revokes the socket protector and releases
+any held duplicate. The descriptor bridge retains only its duplicate. While
+registered, the protector retains the VM and a global class reference for the
+synchronous `protectFd(int)` callback. All seven exports catch unwinds. The
+JNI feature requires `panic = "unwind"`. [Callback lifecycle](android-socket-protection.md#register-the-service)
 
 ## Build and verify
 
@@ -136,12 +139,12 @@ host with `/dev/net/tun`, user and network namespaces, `unshare`, `ip`, and
 `timeout`.
 
 ```sh
-cargo test --locked -p xudao-android --test tun_netns -- --ignored --nocapture
+cargo test --locked -p xudao-android --test tun_netns --test udp_netns -- --ignored --nocapture
 ```
 
-The native build requires the Android NDK r27 or newer, `cargo-ndk`, and Rust
+The following build uses the Android NDK r27 or newer, `cargo-ndk`, and Rust
 standard libraries for the three target ABIs. With rustup and a Linux x86-64
-NDK host toolchain, run the following from the workspace root. Set
+NDK host toolchain, run it from the workspace root. Set
 `ANDROID_NDK_HOME` to the installed NDK directory first.
 
 ```sh
@@ -190,13 +193,15 @@ file-offset/virtual-address congruence. APK entry alignment and loading on
 - The ARM64 Android cdylib build reached linking and failed because
   `aarch64-linux-android24-clang` was missing. The verifier accepted a 16 KB
   host ELF fixture and rejected a 4 KB fixture and an object with no `PT_LOAD`.
-  Android shared-library alignment and device loading still require an NDK build.
+  That descriptor-only run verified alignment on the host ELF fixtures.
 
-## Next dependency
+## Integrated native library
 
-Connect a packet consumer to `FdTun::into_packet_io` and integrate an embedded
-engine with socket protection before exposing `NativeBridge.nativeStart`.
-The UDP/DNS slice needs to preserve the original destination and protect every
-upstream socket before connect or send. TCP requires a userspace netstack.
+The UDP dispatcher, descriptor bridge and socket-protector JNI exports build
+together. With NDK r27d at API 24, `cargo check` and `cargo build --release`
+with `--features jni -Zbuild-std` passed for all three targets. Each library
+exported the seven JNI symbols and passed the verifier for all four `PT_LOAD`
+segments. Kotlin service startup, APK entry alignment, callbacks on a device,
+and the TCP datapath require separate validation.
 
 Simplified Chinese translation pending.

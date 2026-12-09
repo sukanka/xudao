@@ -115,6 +115,11 @@ UDP NAT, and rooted Android support remain future work. [Benchmark results](ebpf
 
 ### 5.1 Unrooted: VpnService
 
+The native library implements cancellable TUN I/O, bounded UDP/DNS dispatch
+and a JNI callback for socket protection. The diagram and lifecycle below
+describe the planned service. Kotlin startup, TCP and device instrumentation
+are pending. [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
+
 ```mermaid
 flowchart LR
     APP[Android apps] --> VPN[VpnService TUN]
@@ -277,7 +282,10 @@ Implement from public specifications and validate against reference peers
 ## 10. Workspace and dependency direction
 
 Start with the minimum number of crates; split only for an independent API,
-feature set, or platform boundary.
+feature set, or platform boundary. The planned layout includes the Kotlin app
+and the TCP netstack. The `xudao-android` crate uses `xudao-common` for socket
+protection, `xudao-proxy` for the traffic-handler interface, and `xudao-dns`
+in host integration tests.
 
 ```text
 crates/
@@ -301,7 +309,7 @@ benches/            micro and end-to-end benchmarks
 xtask/              repository automation
 ```
 
-Dependency direction:
+Planned dependency direction for the full platform implementation
 
 ```text
 xudao (bin) -> xudao-core -> {config, rules, dns, proxy, datapath, api}
@@ -365,8 +373,11 @@ fallback to TPROXY is automatic and observable.
 
 ### Phase 4 — Breadth, performance, packaging
 
-Hysteria2, TUIC v5, WireGuard, SSH, Reality/uTLS, SS plugins; fuzzing and security
-review; Android productization; deb/rpm/Arch/APK packaging; final tuning.
+TUIC v5, WireGuard, SSH, Reality/uTLS, SS plugins, fuzzing, security review,
+Android productization, APK packaging, and final tuning remain on the roadmap.
+Hysteria2 is available, and Debian, Arch, and RPM recipes package a prebuilt
+Linux binary.
+[Linux distribution packages](packaging-linux.md)
 
 ## 12. Open decisions
 

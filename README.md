@@ -27,7 +27,8 @@ still in progress.
   and DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
   real-IP-to-domain association for rules. UDP, TCP, DoT, DoH, and DoQ nameservers
   support proxy selectors. Truncated UDP responses retry over TCP through the
-  same outbound.
+  same outbound. Hosts entries support exact names, whole-label wildcards,
+  suffixes, and domain aliases up to 16 hops. [DNS hosts](docs/config.md#dns-hosts)
 - TCP domain sniffing for bare-IP connections: HTTP/1.x `Host` and TLS
   ClientHello SNI feed domain rules and connection tracking. `parse-pure-ip`,
   `force-dns-mapping`, `override-destination`, port ranges, and `skip-domain`
@@ -52,9 +53,10 @@ still in progress.
   TLS. VLESS and VMess can use cleartext. VMess supports `auto`,
   `aes-128-gcm`, and `chacha20-poly1305`. Hysteria2 supports destination port
   hopping through `ports` or `mport` in both config formats. Its server
-  hostname is resolved through the configured proxy-server resolver for TCP
-  streams and UDP sessions. `skip-cert-verify` is honored for Trojan, VLESS,
-  VMess, and Hysteria2 with a warning. TCP is the default transport. See the
+  hostname is resolved through the configured proxy-server resolver. Concurrent
+  TCP and UDP opens with the same dialer share lookup and QUIC authentication.
+  Trojan, VLESS, VMess, and Hysteria2 honor `skip-cert-verify` with a warning.
+  TCP is the default transport. See the
   [transport configuration](docs/config.md#stream-transports)
   and the UDP support matrix below. VMess, VLESS, and Trojan can share
   TCP and WebSocket transports across TCP flows with
@@ -85,7 +87,8 @@ still in progress.
   provider health checks cover every loaded node, including providers with no
   groups. HTTP provider caches are fetched and file providers are polled at
   their configured interval (60-second minimum). Changes from one refresh
-  round trigger one validated in-process reload.
+  round trigger one validated in-process reload. HTTP proxy and rule providers
+  can select a download outbound or group. [Provider download routing](docs/provider-fetch-routing.md)
 - In-process reload from SIGHUP or provider refresh: the new configuration is
   validated and published as an immutable snapshot. New flows use it;
   established TCP connections and UDP flows keep the snapshot they started
@@ -93,8 +96,11 @@ still in progress.
   log-filter changes still require a process restart; see [Reload](#reload).
 - Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
   `@attribute` filtering, and recursive logical-rule support.
-- Android native TUN descriptor acquisition, cancellable polling, and release.
-  Kotlin retains ownership of the original descriptor. [Native descriptor support](docs/android-native.md)
+- Android native TUN reads and writes are cancellable. A bounded IPv4/IPv6 UDP
+  dispatcher supports loopback DNS forwarding and preserves the original reply
+  tuple. Kotlin owns the original descriptor. A JNI callback lets eligible DNS
+  and proxy dialers protect each socket before bind or connect. These paths
+  have Linux host tests. [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
   routing, resolver-based proxy-server dialing, the local SOCKS5 UDP inbound,
@@ -110,13 +116,15 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
-- Per-provider hot swaps and provider `proxy` fetch routing.
+- Independent hot swaps of individual providers.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
   attributable tuple.
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `h2mux`, `yamux`, and UDP
   multiplexing.
-- Android `VpnService` integration.
+- Kotlin `VpnService` startup and teardown, a TCP packet engine, APK packaging,
+  and device validation. Protected mode blocks Hysteria2, direct DoQ and remote
+  provider downloads. Proxied DNS needs a dialer eligible for the selected route.
 - Full Clash dashboard parity.
 
 ## Build
@@ -164,10 +172,10 @@ and the remaining CPU qualification. [Linux eBPF datapath benchmarks](docs/ebpf-
 
 ## Packaging
 
-Linux packaging and installation notes, including the systemd unit, required
-capabilities, provider cache permissions, upgrades, and uninstall steps, are in
-[`packaging/README.md`](packaging/README.md). The service unit is
-[`packaging/systemd/xudao.service`](packaging/systemd/xudao.service).
+The distribution helpers build Debian, Arch, and RPM packages from
+`target/release/xudao`. The manual installation guide covers systemd capabilities
+and provider cache permissions. [Package builders](docs/packaging-linux.md) ·
+[Manual installation](packaging/README.md) · [Service unit](packaging/systemd/xudao.service)
 
 ## Run
 
@@ -435,23 +443,27 @@ expected status match and the provider schedule covers the group's cadence and
 activation. A group that needs a separate check uses its own result for routing.
 See [Configuration reference](docs/config.md#5-mihomo-yaml-frontend).
 
-Proxy and rule providers of both `http` and `file` kinds refresh on their
-configured positive `interval`; values below 60 seconds are clamped to 60, and a
-missing or zero interval disables scheduling. HTTP fetches are bounded to HTTP(S)
-with validated headers, 10-second timeouts, and an 8 MiB limit; unchanged
-content is not rewritten, and changed content is atomically replaced with mode
-`0600`. A
-failed fetch keeps the last good cache. File providers poll modification time
-and length instead of being rewritten; a changed file triggers the same reload,
-and an unreadable or invalid file keeps the last good snapshot. At most 512 file
-providers are watched and at most 64 file metadata checks run per polling
-iteration. Changes from one refresh round coalesce into one validated in-process
-reload. The mihomo provider `proxy` field is accepted but inert and warns.
+HTTP and file providers refresh at their configured positive `interval`, with a
+60-second minimum. A missing or zero interval disables scheduling. HTTP fetches
+use validated headers, a 10-second timeout, and an 8 MiB limit. When content
+changes, the engine parses the provider, replays the configuration, and builds
+the candidate snapshot before atomically replacing the cache with mode `0600`.
+A failed fetch or validation preserves the last good cache.
+
+Set `proxy` to choose the download route. An explicit `DIRECT` route can
+bootstrap a missing cache for a literal-IP origin. Named routes and hostname
+origins with explicit `DIRECT` need a seed. A rejected route stops the download.
+[HTTP provider download routing](docs/provider-fetch-routing.md)
+
+File providers poll modification time and length. Unreadable or invalid files
+leave the last good snapshot active. The scheduler watches up to 512 files and
+checks at most 64 per polling iteration. Changes from one refresh round trigger
+one validated in-process reload.
 
 Native TOML rule providers support `type = "http"` with `url`, `interval`
-(seconds or a duration such as `30s`, `5m`, or `1h`), and `header` (a string or a
-list of strings), in addition to `type = "file"`. `path` is the cache path for
-HTTP providers.
+(seconds or a duration such as `30s`, `5m`, or `1h`), `proxy`, and `header`
+(a map of header names to strings or lists), in addition to `type = "file"`.
+`path` is the cache path for HTTP providers.
 
 `find-process-mode` is available in both frontends (`find-process-mode` or
 `find_process_mode` under `[general]` in native TOML): `off` disables
@@ -490,9 +502,10 @@ Every live run checks that a Trojan gRPC stream reaches EOF after a complete
 message when mihomo closes without status trailers. Set `MIHOMO_BIN` to use a
 different binary.
 
-The configuration compatibility corpus is a separate, network-free check: it
-parses every committed fixture through the `xudao-config` loader and runs as the
-`compat` CI job (`cargo xtask compat --suite mihomo`).
+The `compat` CI job runs `cargo xtask compat --suite mihomo` to load each
+scenario's `config.yaml` through `xudao-config` and check its behavior offline.
+The workspace suite also uses the GeoSite fixture to test a rejected reload
+and a subsequent successful retry.
 
 ## Geo data
 
@@ -516,7 +529,7 @@ bounded per code and attribute selection (512 entries, 2 KiB per pattern,
 64 KiB combined). Invalid, unsupported, or oversized selections fail
 configuration validation with `E_GEOSITE_REGEX` and the affected code; a failed
 reload preserves the active snapshot. Each configured code has a compact matcher
-shared across references. [Configuration guide](docs/config.md) · [ADR 0017](docs/adr/0017-bounded-geosite-regex.md)
+shared across references. [Geo data configuration](docs/config.md#geo-data) · [ADR 0017](docs/adr/0017-bounded-geosite-regex.md)
 
 If discovery finds no database for a routing rule, the loader warns and leaves
 the rule unexpanded. Both `check` and `run` reject that configuration. If only
@@ -671,8 +684,8 @@ the API but takes effect only after a process restart.
 
 Scheduled HTTP proxy-provider and rule-provider refresh and file-provider
 metadata polling use the same path. Changes from one refresh round coalesce into
-one reload, and a malformed or invalid refreshed cache or provider file rejects
-that reload while the previous snapshot stays live.
+one reload. A rejected HTTP candidate leaves the previous cache and snapshot
+live. An invalid edit to a file provider leaves the previous snapshot live.
 
 ## Documentation
 

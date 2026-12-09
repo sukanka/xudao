@@ -370,9 +370,10 @@ port 53) and destination UDP port 443 follow normal capture.
 - Disabled interface or requirement settings are inert and generate a
   warning. Unknown keys warn, and invalid values fail validation.
 
-The GKI object builds with the `gki` feature but has not been tested on a GKI
-6.1 device; the rooted Android root helper is not implemented, and no eBPF
-performance benchmark exists yet.
+The GKI object builds with the `gki` feature. Android GKI 6.1 device validation
+and the root helper are pending. The Linux benchmark measures forwarded traffic,
+path counters, and daemon CPU time. Full forwarding CPU qualification is pending.
+[Benchmark results and limits](ebpf-benchmarks.md)
 
 Translation status: the `zh-CN` update for this section is pending.
 
@@ -484,6 +485,8 @@ check records delay `0` and marks the node dead. The group failure threshold
 applies to group routing. Active connections are exposed through `/connections`.
 Rule counts are exposed through `/providers/rules`.
 
+### Geo data
+
 `GEOIP` and `GEOSITE` rules are compiled at load time from `geoip.dat` and
 `geosite.dat` into one compact matcher per configured code. Matchers are shared
 with `Arc` when a code appears more than once. Resolution order is: explicit
@@ -499,9 +502,10 @@ preserved. Each code and attribute selection allows up to 512 regex entries,
 2 KiB per pattern, and 64 KiB of combined pattern text. The regex engine uses
 a 1 MiB compiled size limit and a 512 KiB lazy DFA cache limit per set.
 An invalid, unsupported, or oversized selection fails configuration validation
-with `E_GEOSITE_REGEX` and the affected code. A failed reload preserves the
-active configuration. Go-specific constructs such as `\Q...\E` may need to
-be rewritten in Rust syntax. See [ADR 0017](adr/0017-bounded-geosite-regex.md).
+with `E_GEOSITE_REGEX` and the affected code. Routing rules compile during
+config loading. DNS patterns compile when the engine builds the resolver.
+A failure at either stage of reload preserves the active configuration. Go-specific constructs such as `\Q...\E` may need to
+be rewritten in Rust syntax. [ADR 0017](adr/0017-bounded-geosite-regex.md) · [Simplified Chinese guide](i18n/zh-CN/geosite.md)
 
 `GEOIP,LAN` and `GEOIP,PRIVATE` use built-in ranges. When discovery finds no
 required database, the loader warns and leaves the affected routing rules
@@ -511,12 +515,14 @@ warns and skips those patterns in `nameserver-policy` and `fake-ip-filter`.
 An explicit config or environment path to an unreadable database fails
 validation when a routing rule or DNS pattern uses it.
 
+### Provider refresh
+
 Native TOML supports file and HTTP rule providers. The mihomo frontend also
 supports proxy providers (see section 5). Providers with a
 positive `interval` refresh automatically: HTTP providers fetch their cache, and
-file providers poll local metadata for changes.
+file providers poll local metadata for changes. [Provider download routing](provider-fetch-routing.md)
 
-Rules:
+### General configuration rules
 
 - `version` is required for native configs; migrations are explicit.
 - `${VAR}` expands environment variables. Missing variables are errors unless the
@@ -1320,10 +1326,11 @@ API listen-address or secret changes are rejected before reload. The tracing
 log-level filter is installed once; a `log_level` change is reflected through
 the API but takes effect only after a process restart. Each snapshot owns its
 resolver and fake-IP allocator, so clients that still use a fake IP from before
-a DNS-affecting reload may need to re-resolve the name. Provider refresh, for
-both HTTP cache fetches and file metadata changes, uses the same path; changes
-from one round coalesce into one reload, and a malformed refreshed cache or
-provider file rejects that reload without disturbing the running snapshot.
+a DNS-affecting reload may need to re-resolve the name. HTTP provider refresh
+validates changed bytes against the configuration and engine snapshot before
+publishing the cache. A rejected candidate preserves the cache and active
+snapshot. File provider changes use the same reload path. Changes from one
+refresh round coalesce into one reload.
 
 Translation status: the `zh-CN` update for this section is pending.
 
@@ -1413,12 +1420,15 @@ errors. Startup and reload use the same validator.
 - A self-contained mihomo corpus lives in `tests/compat/mihomo/`: one
   directory per scenario with a `config.yaml` plus any provider files or
   committed HTTP provider caches. It covers the documented inbound, outbound,
-  group, DNS including top-level `hosts` maps, TUN, rule, rule-provider,
+  group, DNS hosts patterns and aliases, TUN, rule, rule-provider,
   proxy-provider, GEOIP/GEOSITE, eBPF, sniffer port mappings, Hysteria2 port
   hopping, HTTP/1.1 camouflage, HTTP/2, gRPC, and outbound TCP `smux` over TCP
   and WebSocket. It also checks that nodes combining `smux` with any HTTP
   transport are skipped, along with warnings or skips for VLESS Reality and
-  xtls `flow`, legacy VMess, `h2mux`, and HTTP outbound UDP.
+  xtls `flow`, legacy VMess, `h2mux`, and HTTP outbound UDP. The GeoSite
+  regex fixture ships its own database. Its companion reload test selects
+  an invalid DNS regex and checks the active rules and mixed listener.
+  [GeoSite fixture](../tests/compat/mihomo/geosite-regex/config.yaml)
 - `cargo xtask compat --suite mihomo` (also a separate `compat` CI job) loads
   every fixture through the public `xudao-config` loader and asserts semantic
   outcomes: normalized fields, rule kinds and order, provider counts, and the

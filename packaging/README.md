@@ -18,7 +18,7 @@ separately and is not covered here.
   them to create and remove nftables state and policy routing. They are not
   optional for this mode.
 - A working `/dev/net/tun` for the hybrid TUN datapath.
-- For the optional eBPF DIRECT fast path, a kernel with BTF
+- For the optional eBPF fast path, a kernel with BTF
   (`/sys/kernel/btf/vmlinux`), `CAP_BPF` plus `CAP_NET_ADMIN`, and a binary
   built with the `ebpf` feature. `tc` from iproute2 is used for qdisc cleanup
   and startup reconciliation.
@@ -33,7 +33,7 @@ cargo build --release -p xudao
 ```
 
 The default build excludes `aya` and the eBPF loader. To include the opt-in
-DIRECT fast path, build the object first and enable the non-default feature:
+forwarded-ingress fast path, build the object first and enable the non-default feature:
 
 ```sh
 cargo xtask ebpf build
@@ -136,9 +136,9 @@ TPROXY/TUN datapath. Both require the capabilities and kernel features below.
 
 ### eBPF fast path
 
-The eBPF DIRECT fast path is opt-in and requires a binary built with the
-`ebpf` feature. It accelerates only forwarded ingress on the listed LAN
-interfaces; WAN ingress, loopback, and the TUN device are not attached.
+The optional `ebpf` feature accelerates forwarded ingress on the listed LAN
+interfaces. It can bypass capture for DIRECT traffic and deliver eligible
+IPv4 proxy UDP traffic to the existing TUN relay.
 
 ```toml
 [ebpf]
@@ -154,12 +154,11 @@ false` falls back to TPROXY/TUN when the kernel, BTF, capabilities, embedded
 object, an interface, or the capture path is unavailable; `require = true`
 fails startup.
 `max_rules` is the per-family plan limit (default 16384, hard cap 65536).
-`enable`, `interfaces`, `require`, and `max_rules` need a restart; only
-compiled rule maps reload in process. The first slice compiles only a leading
-non-overlapping `IP-CIDR`/`IP-CIDR6` run plus an optional terminal `MATCH`, and
-DNS and UDP 443 always punt. See
-[`../docs/config.md`](../docs/config.md#41-ebpf-direct-fast-path-opt-in) and
-[`../docs/adr/0010-ebpf-fast-path.md`](../docs/adr/0010-ebpf-fast-path.md).
+`enable`, `interfaces`, `require`, and `max_rules` require a restart. Compiled
+rule maps reload in process. DNS and UDP 443 use normal capture. The config
+guide covers prefix eligibility and the additional TUN, routing, and mark
+requirements for IPv4 UDP delivery. [eBPF configuration](../docs/config.md#41-ebpf-fast-path-opt-in) ·
+[DIRECT behavior](../docs/adr/0010-ebpf-fast-path.md) · [UDP delivery](../docs/adr/0012-ebpf-proxied-redirect.md)
 
 Geo databases are discovered in the `--directory` path (`/etc/xudao`) as
 `GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat`, unless
@@ -193,9 +192,11 @@ the unit's `UMask=0077`, missing parent directories are created as `0700`, and
 cache files are replaced atomically with mode `0600`. File providers can stay
 under `/etc/xudao` and are only read during load or reload.
 
-Run configuration checks as the service user so that any provider cache
-created during validation is owned by `xudao`, not root. `check` fetches a
-missing HTTP cache, so the URL above must be reachable for a first run:
+Run configuration checks as the service user so it owns any newly created
+cache. The example above uses the default direct download path and needs a
+reachable origin on the first run. With an explicit `proxy`, pre-seed the cache
+unless the selector is `DIRECT` and the origin is an IP literal.
+[Provider download routing](../docs/provider-fetch-routing.md)
 
 ```sh
 sudo -u xudao /usr/bin/xudao check --directory /etc/xudao \

@@ -24,7 +24,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
   规则使用。UDP、TCP、DoT、DoH 和 DoQ 上游支持代理选择器。UDP 应答被截断时，
-  会通过同一出站改用 TCP 重试。
+  会通过同一出站改用 TCP 重试。`hosts` 支持精确域名、整段标签通配、后缀和最多
+  16 跳的域名别名。[DNS hosts 配置](docs/config.md#dns-hosts)
 - 纯 IP 连接的 TCP 域名嗅探：HTTP/1.x `Host` 和 TLS ClientHello SNI 会参与
   域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
   `override-destination`、端口范围和 `skip-domain`；嗅探使用有界 peek，不会
@@ -46,7 +47,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   和 HTTP/2（`h2`）传输。Trojan 始终使用 TLS，VLESS 和 VMess 也可使用明文传输。
   VMess 支持 `auto`、`aes-128-gcm` 和 `chacha20-poly1305`。
   两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃。
-  其服务端主机名对 TCP 流与 UDP 会话都通过配置的 proxy-server 解析器解析。
+  服务端主机名通过配置的 proxy-server 解析器解析。使用同一拨号上下文的并发 TCP
+  和 UDP 连接共享一次域名解析与 QUIC 认证。
   Trojan、VLESS、VMess 和 Hysteria2 会遵循 `skip-cert-verify` 并给出警告。
   TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
   VMess、VLESS 和 Trojan 支持通过 [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing)
@@ -71,15 +73,18 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   `empty-fallback` 和 `default-selected` 展开。启用健康检查后，即使没有组
   引用该 provider，也会检查其所有已加载节点。HTTP provider 缓存按配置的
   interval 抓取，文件型 provider 按 interval 轮询文件变化（最小 60 秒）；
-  同一轮刷新的变化会触发一次校验后的进程内重载。
+  同一轮刷新的变化会触发一次校验后的进程内重载。HTTP 代理和规则提供者均可指定
+  下载所用的出站或代理组。[提供者下载路由](docs/i18n/zh-CN/provider-fetch-routing.md)
 - 收到 SIGHUP 或 provider 刷新时进行进程内重载：新配置先校验，再以不可变
   快照原子发布。新流使用新快照；已建立的 TCP 连接和 UDP 流继续使用启动时的
   快照。监听器、TUN、eBPF 拓扑、DNS 监听、出站 mark、API 和日志过滤器变更
   仍需重启进程；见[重载](#重载)。
 - `GEOIP` 和 `GEOSITE` 按代码编译成紧凑匹配器，支持 `GEOIP` 的 `no-resolve`、
   `GEOSITE` 的 `@attribute` 过滤和逻辑规则嵌套。
-- Android 原生库支持获取 TUN 描述符、可取消的轮询和释放。Kotlin 保留原描述符的
-  所有权。见[原生描述符说明](docs/android-native.md)。
+- Android 原生库支持可取消的 TUN 读写。IPv4/IPv6 UDP 分发器限制流和队列数量，支持
+  环回 DNS 转发，应答保留原始地址和端口。Kotlin 持有原描述符。支持保护的 DNS 与代理
+  拨号器通过 JNI 回调，在绑定或连接前保护套接字。这些路径已在 Linux 主机上测试。
+  [TUN 描述符](docs/android-native.md) · [UDP 与 DNS](docs/android-udp.md) · [套接字保护及限制](docs/android-socket-protection.md)
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
   路由、fake-IP DNS 路由、基于解析器的 proxy-server 拨号、本地 SOCKS5 UDP
   入站，以及 DIRECT、fake-IP 和 SOCKS5 UDP 流的端到端测试。
@@ -92,11 +97,12 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   rooted Android 的 root 辅助程序也仍待完成。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- 按 provider 热切换，以及 provider `proxy` 的抓取路由。
+- 单独热切换某个 provider。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`h2mux`、`yamux` 和 UDP 多路复用。
-- Android `VpnService` 集成。
+- Kotlin `VpnService` 的启动与停止、TCP 数据包处理、APK 打包及真机验证。保护模式会
+  阻止 Hysteria2、直连 DoQ 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 
 ## 构建
@@ -142,9 +148,9 @@ CPU 开销。见 [Linux eBPF 数据面基准](docs/ebpf-benchmarks.md)。
 
 ## 打包
 
-Linux 打包与安装说明（包括 systemd 服务单元、所需能力（capability）、provider
-缓存权限、升级与卸载步骤）见 [`packaging/README.md`](packaging/README.md)，服务单元见
-[`packaging/systemd/xudao.service`](packaging/systemd/xudao.service)。
+使用 `target/release/xudao` 可生成 Debian、Arch 和 RPM 软件包，构建和检查步骤见
+[发行版打包指南](docs/packaging-linux.md)。手动安装 systemd 服务所需的权限、provider
+缓存设置及升级卸载步骤见[安装指南](packaging/README.md)和[服务单元](packaging/systemd/xudao.service)。
 
 ## 运行
 
@@ -239,9 +245,8 @@ VMess 和 Hysteria2 显式生效并给出警告。
 
 ## eBPF 快速路径（Linux）
 
-> 翻译待更新（translation pending）：ABI 2、IPv4 UDP PROXY 交付及重载行为，详见英文版。
-
-首个 eBPF 切片是面向转发入口的可选 DIRECT 加速器，不是替代数据面。它需要
+可选的 eBPF 快速路径加速转发入口上的 DIRECT 流量，并可将符合条件的 IPv4 UDP
+代理流量交给 TUN 中继。它需要
 Linux 6.18+ 与 BTF、root 或 `CAP_BPF` + `CAP_NET_ADMIN`，以及现有的捕获路径
 （`tun.enable` 或透明入站）。用非默认的 `ebpf` 特性构建二进制（见[构建](#构建)）；
 默认构建不包含 `aya` 依赖。
@@ -269,26 +274,27 @@ ebpf:
 入口、本机输出和 TUN 设备永远不会被挂载。`max_rules` 限制每个地址族编译出的
 计划大小；硬上限是 65,536。
 
-内核计划只编译开头一段互不重叠的 `IP-CIDR` 或 `IP-CIDR6` 规则，后面可以跟
-一个末尾 `MATCH`。第一个不支持或重叠的规则会结束计划。目标不是内置 `DIRECT`
-的规则会成为该前缀的显式 punt，因此末尾的 `MATCH,DIRECT` 无法绕过它。匹配的
-`DIRECT` 前缀会设置 mark `0x8`；nftables `direct` 链在 TPROXY 与 UDP/TUN
-捕获规则之前用 `accept` 消费该 mark。DNS（TCP/UDP 53）和 QUIC（UDP 443）
-总是 punt；IPv4 分片、IPv6 扩展头、VLAN/QinQ/MPLS/PPPoE、非 TCP/UDP 流量、
-畸形数据包以及 IPv4 映射的 IPv6 目标也一样。未匹配任何已编译规则的数据包会
-punt。启动时没有 DIRECT 条目的计划不会被挂载，重载时保持禁用。
+在 rule 模式下，内核计划编译开头一段互不重叠的 `IP-CIDR` 或 `IP-CIDR6` 规则。
+末尾的 `MATCH,DIRECT` 可以提供默认路由，同时保留显式例外。IPv4 前缀指向支持 UDP
+的固定出站，且能够排除所有代理端点时，才有资格使用 `PROXY_UDP4`。代理组、REJECT、
+默认代理路由、IPv6 代理前缀和不支持的目标均交回普通捕获路径。启用嗅探或 fake-IP
+DNS 会禁用快速路径规则编译。
 
-`enable`、`interfaces`、`require` 和 `max_rules` 是仅重启生效的拓扑。编译出的
-规则映射会在进程内重载：SIGHUP 在用户态快照交换之前安装完整的新 generation，
-交换之后再恢复。如果新规则没有可挂载的计划，新的内核决策会停止，但用户态配置
-仍会应用；除非 `require = true`，此时重载被拒绝并保留旧配置。交换前的映射或
-安装失败会保留旧配置；交换后的恢复失败会让快速路径保持禁用并保留新配置。已有
-直连 conntrack mark 会保持其流决策。
+DIRECT 使用 `0x8` 标记。符合条件的转发 IPv4 UDP 包通过 `0x10` 请求交给 TUN。
+nftables 清除请求标记，保留已有的 DIRECT conntrack 决策，检查入口、连接跟踪状态、
+目标地址和端口后才设置 TUN 标记 `0x2`。发往代理前缀的 TCP、DNS、QUIC、VLAN、
+分片等流量走普通捕获路径。代理快速路径要求已启用 IPv4 转发、TUN 中继和策略路由，
+且网络命名空间内的 `0x10` 请求位由 xudao 独占。
 
-`require = false`（默认）时，内核、BTF、能力、嵌入对象、接口或捕获路径不可用
-会回退到 TPROXY/TUN，并记录稳定的 `ebpf.*` 错误码。`require = true` 时启动和重载会
-失败。此切片不做重定向、地址改写或逐流 NAT 状态，也还没有发布性能基准。GKI
-对象可以构建，但尚未在 GKI 6.1 设备上测试；Android root 辅助程序尚未实现。
+SIGHUP 会准备两个地址族的规则映射，暂停接纳新流，并在新的用户态快照就绪后发布
+同一代规则。已有的 DIRECT conntrack 决策和中继会话继续生效。重载后，新的 UDP
+DIRECT 流在进程重启前走混合中继。延迟到达的捕获请求按当前用户态规则建立新会话。
+
+修改 `[ebpf]` 配置需要重启。`require = false` 时，计划或运行条件不满足会回退到
+混合路径并记录 `ebpf.*` 错误码。`require = true` 时，无法激活候选计划会导致启动
+或重载失败。若在最终发布阶段失败，新的用户态快照继续生效，并记录 `ebpf.reload.degraded`。
+Linux 基准已记录路径计数及守护进程 CPU 时间，完整转发路径的 CPU 开销仍待验证。
+[配置](docs/config.md#41-ebpf-fast-path-opt-in) · [ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md) · [基准结果与限制](docs/ebpf-benchmarks.md)
 
 ## UDP 支持
 
@@ -376,16 +382,21 @@ proxy provider 的 `health-check` 定时检查其所有节点。设置 `lazy: tr
 
 HTTP 和文件型的 proxy provider 与 rule provider 会按配置的正 `interval` 定时刷新；
 小于 60 秒的值会被提升到 60 秒，缺失或为零的 interval 不调度。HTTP 抓取限定为
-HTTP(S)，校验 header，使用 10 秒超时和 8 MiB 上限；内容未变化时不重写，变化时
-以 0600 权限原子替换。抓取失败保留上一份可用缓存。文件型 provider 轮询文件的
-修改时间与长度，不会写入或改写文件；文件变化时触发同样的重载，文件不可读或
-内容无效时保留上一份可用快照。最多监视 512 个文件型 provider，每轮轮询最多
-执行 64 次文件元数据检查。同一轮刷新的变化合并为一次校验后的进程内重载。
-mihomo 的 provider `proxy` 字段会被接受但不生效，并给出警告。
+HTTP(S)，校验 header，使用 10 秒超时和 8 MiB 上限。内容变化后先解析提供者数据、
+重新加载配置并校验引擎快照，通过后才以 `0600` 权限原子替换缓存。抓取或校验失败时，
+保留上一份可用缓存。
+
+用 `proxy` 选择下载出站或组。显式指定 `DIRECT` 且源站使用 IP 字面量时，可在缓存缺失时
+首次下载。命名出站、代理组以及显式 `DIRECT` 的域名源站都需要预置缓存。选定路由拒绝连接时，
+本次下载终止。[HTTP 提供者下载路由](docs/i18n/zh-CN/provider-fetch-routing.md)
+
+文件型 provider 轮询文件的修改时间与长度。文件不可读或内容无效时，保留上一份可用快照。
+最多监视 512 个文件型 provider，每轮轮询最多执行 64 次文件元数据检查。同一轮刷新的变化
+合并为一次校验后的进程内重载。
 
 原生 TOML rule provider 除 `type = "file"` 外，也支持 `type = "http"`，可设置
-`url`、`interval`（秒，或 `30s`、`5m`、`1h` 这类时长）和 `header`（字符串或
-字符串列表）。HTTP provider 的 `path` 是缓存路径。
+`url`、`interval`（秒，或 `30s`、`5m`、`1h` 这类时长）、`proxy` 和 `header`
+（头名称到字符串或字符串列表的映射）。HTTP provider 的 `path` 是缓存路径。
 
 `find-process-mode` 在两种前端中均可用（原生 TOML 使用 `[general]` 下的
 `find-process-mode` 或 `find_process_mode`）：`off` 关闭归属；`strict`（默认）
@@ -417,9 +428,9 @@ VMess/VLESS/Trojan 的 TCP、TLS、WebSocket 和 gRPC 路径，sing-mux `smux`
 每次运行都会验证 Trojan gRPC 的正常关闭。mihomo 发送完整消息后，即使不附带
 状态尾部标头，客户端也能读到 EOF。可通过 `MIHOMO_BIN` 指定其他二进制。
 
-配置兼容性语料是一项独立的、无需网络的检查：它通过 `xudao-config` 加载器解析
-每个已提交的测试配置，并作为 `compat` CI 作业运行
-（`cargo xtask compat --suite mihomo`）。
+CI 的 `compat` 作业运行 `cargo xtask compat --suite mihomo`，通过 `xudao-config`
+加载各场景的 `config.yaml`，离线校验其行为。工作区测试还使用 GeoSite 测试数据，验证
+无效重载被拒绝后可以再次成功重载。
 
 ## GEO 数据
 
@@ -439,7 +450,7 @@ mihomo YAML 可以把 `GeoIP.dat`、`GeoSite.dat`（或小写 `geoip.dat`、
 Rust regex 语法，并按 code 与 attribute 组合限制为最多 512 条、每条 2 KiB、
 合计 64 KiB。无效、不支持或超限的选择会以 `E_GEOSITE_REGEX` 和受影响的 code
 使配置校验失败。重载失败时会保留当前快照。每个 code 的紧凑匹配器可在多处引用间共享。
-见[配置指南](docs/config.md)和 [ADR 0017](docs/adr/0017-bounded-geosite-regex.md)。
+见 [GeoSite 匹配语义和限制](docs/i18n/zh-CN/geosite.md)和 [ADR 0017](docs/adr/0017-bounded-geosite-regex.md)。
 
 自动查找未发现路由规则所需的数据库时，加载器会告警并保留未展开的规则，
 `check` 和 `run` 都会在引擎校验时拒绝该配置。如果只有 DNS `nameserver-policy`
@@ -576,8 +587,8 @@ API 监听地址或 secret 变更会在重载前被拒绝；日志级别过滤�
 `log-level` 变更会通过 API 反映配置值，但要重启进程才会生效。
 
 HTTP proxy provider、rule provider 的定时刷新以及文件型 provider 的元数据轮询
-走同一路径。同一轮刷新中的变化合并为一次重载；刷新后的缓存或 provider 文件
-格式错误或校验失败时，该次重载被拒绝，上一份快照继续运行。
+走同一路径。同一轮刷新的变化合并为一次重载。HTTP 候选数据未通过校验时保留原缓存和
+快照。文件型 provider 的修改无效时，原快照继续运行。
 
 ## 文档
 

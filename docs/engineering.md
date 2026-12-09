@@ -42,11 +42,12 @@ sources; `cargo audit` is the complementary RustSec scan. Both fetch the
 advisory database on a cold cache and therefore need network access. They run
 as the separate `deny` and `audit` CI jobs.
 
-`cargo xtask compat --suite mihomo` loads every configuration under
-`tests/compat/mihomo/` through the `xudao-config` loader and fails on any
-semantic mismatch. The corpus is self-contained: HTTP provider caches are
-committed, so it needs no network, root, or eBPF support. CI runs it as the
-separate `compat` job.
+`cargo xtask compat --suite mihomo` loads each scenario's `config.yaml` through
+`xudao-config` and checks its normalized behavior. The fixtures include HTTP
+provider caches and a small GeoSite database. The core reload test uses the
+companion `reload-invalid.yaml` to check snapshot rejection. The corpus runs
+offline and unprivileged. CI runs it in the `compat` job and the reload test
+in the workspace suite.
 
 Do not run `--all-features` blindly: platform-specific and eBPF features are not
 compatible with every target. Use the CI feature matrix.
@@ -81,9 +82,10 @@ cargo build --release -p xudao --features ebpf
 - The embedded object is the only eBPF bytecode ever loaded. Use the `ebpf`
   feature for the host binary; do not load objects from runtime paths.
 
-The Android native crate builds a JNI descriptor bridge with `cargo ndk` and
-`--features jni`. The build guide has the three ABI targets and the 16 KB
-`PT_LOAD` alignment check. Kotlin service and APK builds are pending.
+The Android native crate builds the UDP dispatcher, JNI descriptor bridge and
+socket-protection callback with `cargo ndk` and `--features jni`. The build
+guide lists the three ABI targets and the 16 KB `PT_LOAD` alignment check.
+Kotlin service and APK builds are pending.
 [Android native build and verification](android-native.md#build-and-verify)
 
 ## 3. Rust and `unsafe`
@@ -244,8 +246,10 @@ prerequisites and cleanup order.
   delayed marks across slot reuse, missing delivery prerequisites, and
   cleanup of owned state.
 
-- Android descriptor ownership, polling, and cancellation have Linux host tests.
-  Device and service instrumentation are pending. [Android native tests](android-native.md)
+- Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
+  dispatch, and pre-bind socket approval and revocation. Explicitly run the
+  `tun_netns` and `udp_netns` tests for real Linux TUN coverage. Kotlin service
+  and device instrumentation are pending. [Android native tests](android-native.md#build-and-verify)
 - **Compatibility:** the self-contained mihomo configuration corpus in
   `tests/compat/mihomo/` runs through `crates/xudao-config/tests/mihomo_corpus.rs`
   with semantic assertions and no network, root, or eBPF requirements:

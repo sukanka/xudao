@@ -104,4 +104,8 @@ Updates that require several providers to change together can be rejected
 until they validate against the other committed caches. Live listener or
 kernel operations still run through the normal reload path.
 
+Android protected mode blocks remote provider downloads, including literal-IP
+`DIRECT` bootstrap and scheduled routed downloads. The planned VPN service
+accepts local file providers. [Android socket protection](android-socket-protection.md#socket-paths)
+
 [ADR 0020](adr/0020-provider-fetch-routing.md)

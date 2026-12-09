@@ -10,9 +10,10 @@ It takes the borrowed TUN descriptor from
 bounded flows to a [`TrafficHandler`](../crates/xudao-proxy/src/inbound.rs), and
 writes the reply back with the original destination as the source.
 
-There is no `nativeStart`, no Kotlin service, no JNI entry point, and no
-socket-protector change in this slice. Everything below runs on a Linux host
-with an injected handler; section 7 lists the remaining device prerequisites.
+Linux host tests drive the dispatcher through its Rust API with an injected
+handler. JNI exposes descriptor ownership and socket-protector registration.
+Kotlin service startup and the JNI entry point for packet dispatch are pending.
+[Native TUN support](android-native.md) · [Socket protection](android-socket-protection.md)
 
 ## 1. Modules
 
@@ -205,8 +206,6 @@ when present to turn off checksum offload.
 
 ## 7. Prerequisites to enable this on a device
 
-None of the following exists yet, and none of it is implied by the host tests:
-
 - **Embedded startup and engine exposure.** `RunningServer::addresses()`
   exists, but embedded engine startup, exposing the engine and its UDP datapath
   through the native surface, normalizing config into `UdpEngineOptions`, and
@@ -216,9 +215,10 @@ None of the following exists yet, and none of it is implied by the host tests:
   borrowed from `VpnService.Builder.establish()`, owned by Kotlin. The engine
   must be shut down before Kotlin closes the `ParcelFileDescriptor` or the
   runtime is shut down.
-- **Protect every outbound socket.** Proxy dials, DNS upstreams, and the
-  `DnsSocketFactory` must all be protected before bind, connect, or send. The
-  protector and its call sites are unmodified in this slice.
+- Eligible proxy and resolver sockets call the registered protector before
+  bind or connect. The embedding supplies a `DnsSocketFactory` with the same
+  guarantee for loopback DNS forwarding. In host tests, callback refusal or
+  revocation reports a DNS flow failure and sends no datagram. [Protection limits](android-socket-protection.md#socket-paths)
 - **Routing and MTU.** A VPN routes by selected apps and IP prefixes.
   `VpnService.Builder` must add the UDP routes for both IPv4 and IPv6 and
   advertise the same MTU given to `start`; a mismatch shows up as `TooLarge`
@@ -229,11 +229,7 @@ None of the following exists yet, and none of it is implied by the host tests:
   into this engine black-holes it, including pending TCP connections, so the
   device build must keep TCP out of the interface or fail closed rather than
   claim success.
-- **Remote provider fetch.** Provider fetches must be disabled for this
-  datapath until they are protected and integrated.
-- **Build and device checks.** Android cross-build, 16 KB page verification,
-  and emulator/device runs over `VpnService` are still unverified; see
-  [android-native.md](android-native.md) for the build commands.
-
-Verified on the host, not on a device: the datapath behavior above, on
-`cargo test -p xudao-android` plus the two ignored namespace tests.
+- Protected mode blocks remote provider downloads. Use local provider data.
+- The three API 24 shared libraries pass the 16 KB ELF check. APK packaging
+  and service instrumentation on 4 KB and 16 KB devices remain pending.
+  [Build and verification](android-native.md#build-and-verify)

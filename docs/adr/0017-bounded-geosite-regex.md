@@ -33,4 +33,4 @@ code performs one boolean set search when its other entries miss. Rust regex
 syntax covers the regex entries in the GeoSite data checked during development.
 Go-specific constructs such as `\Q...\E` can require rewriting for Rust syntax.
 
-The `zh-CN` configuration documentation update is pending.
+The configuration guide covers these limits in [English](../config.md#geo-data) and [Simplified Chinese](../i18n/zh-CN/geosite.md).

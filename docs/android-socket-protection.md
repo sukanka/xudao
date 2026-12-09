@@ -34,20 +34,22 @@ All other JNI IDs return `false`. Each listed constructor also returns `false` f
 | Hysteria2 TCP, UDP and port hopping | Blocked before DNS lookup, cached-client reuse or QUIC setup. `rsteria2` creates and binds its own UDP socket.                                                                                                               |
 | Direct DoQ, including `#DIRECT`     | Blocked before bootstrap. Quinn's native UDP backend binds additional GSO/GRO probe sockets internally.                                                                                                                      |
 | Proxied DNS, including proxied DoQ  | Requires a `DnsDialer` that opts in for the selected route. Proxied DoQ supplies Quinn with an abstract datagram socket. Its underlying session must protect every real socket, including retries through a pinned outbound. |
-| Remote provider downloads           | No protected capability. The Android embedding must reject remote provider URLs before provider loading or refresh.                                                                                                          |
+| Remote provider downloads           | The direct and routed downloaders return `E_PROTECT` before network I/O. The planned VPN embedding rejects remote provider URLs during config validation and accepts local file providers.                                   |
 
-Custom `HostResolver` and `DnsDialer` implementations default to ineligible in protected mode. Implement `supports_socket_protection` only for paths that enforce the same pre-use check on every socket and preserve protection refusals. Linux callers can continue using either trait with its default method. DNS clients keep their configured upstream order, bootstrap, caching and fallback policies. A typed `DnsError::Protect` terminates the query, including address and nameserver retries.
+`HostResolver` and `DnsDialer` default to ineligible in protected mode. The desktop engine adapters use that default. Implement `supports_socket_protection` only for paths that enforce the same pre-use check on every socket and preserve protection refusals. Linux callers can continue using either trait with its default method. DNS clients keep their configured upstream order, bootstrap, caching and fallback policies. A typed `DnsError::Protect` terminates the query, including address and nameserver retries.
 
 ## Platform integration
 
 Rust embedders can register a synchronous callback with `install_protect_fd(android_protector(), callback)` and revoke it through the same slot. Packet-dispatcher socket factories can call `OutboundSockets::default().protect(&socket, None)` immediately after creation. Link the bridge, resolver and dialer into the same native library so they share the process slot. Host tests can inject a local `ProtectorSlot` without changing other dialers in the process.
 
-The service implementation, packet-dispatcher wiring, embedded-engine configuration, and device verification remain integration work. Protected sockets use the system default network. Reconnection after network changes belongs to the flow owner.
+The Rust packet dispatcher accepts a caller-provided DNS socket factory. The Kotlin service, its wiring to the dispatcher, embedded-engine configuration, and device verification are pending. Protected sockets use the system default network. Reconnection after network changes belongs to the flow owner. [UDP and DNS packet path](android-udp.md)
 
 ## Verification
 
 `cargo test --locked -p xudao-proxy -p xudao-dns -p xudao-android --lib` runs the host tests. They inspect the borrowed fd before bind or connect, check loopback peers after refusal, and exercise a revoke and restart while a callback is in flight.
 
-The JNI release library was cross-linked with NDK r27d at API 24 for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The repository's ELF verifier confirmed 16 KB load-segment alignment for each ABI. Loading the library in an app and exercising the real service callback require Android instrumentation. [Native build and ELF verification](android-native.md#build-and-verify)
+`cargo test --locked -p xudao-android --test udp_engine` also drives a DNS packet through a factory using the protector. Refusal and revocation each leave the listener and the packet peer without a datagram.
+
+The integrated JNI release library was cross-linked with NDK r27d at API 24 for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The repository's ELF verifier confirmed 16 KB load-segment alignment for each ABI. Loading the library in an app and exercising the real service callback require Android instrumentation. [Native build and ELF verification](android-native.md#build-and-verify)
 
 Simplified Chinese translation pending.
