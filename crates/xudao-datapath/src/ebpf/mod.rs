@@ -53,6 +53,7 @@ impl EbpfServer {
         hybrid: Option<&HybridServer>,
         allow_udp_direct: bool,
     ) -> Result<Self, EbpfError> {
+        check_tcp_capture(initial_plan, hybrid)?;
         interfaces::validate_and_probe(interfaces)?;
         let ingress = nft::interface_indices(interfaces)?;
         let generation = 1;
@@ -83,9 +84,7 @@ impl EbpfServer {
         for interface in interfaces {
             attach::reconcile(interface)?;
         }
-        if initial_plan.has_proxy_udp4() {
-            check_redirect(hybrid, interfaces, None)?;
-        }
+        check_guarded_plan(initial_plan, hybrid, interfaces, None)?;
         let attachments = attach::attach_all(&mut bpf, interfaces)?;
         let mut server = Self {
             bpf: Some(bpf),
@@ -105,11 +104,7 @@ impl EbpfServer {
             .has_proxy_udp4()
             .then_some(server.ingress.as_slice());
         server.hook = Some(nft::FastPathHook::install(request_ingress)?);
-        if initial_plan.has_proxy_udp4() {
-            server.revalidate_redirect(hybrid)?;
-        } else {
-            server.hook()?.revalidate()?;
-        }
+        server.revalidate_guarded(hybrid)?;
         Ok(server)
     }
 
@@ -150,8 +145,8 @@ impl EbpfServer {
             });
         };
         let compiled = plan::compile(plan, next)?;
+        check_guarded_plan(plan, hybrid, &self.interface_names, Some(self.program_id))?;
         if plan.has_proxy_udp4() {
-            check_redirect(hybrid, &self.interface_names, Some(self.program_id))?;
             self.hook
                 .as_mut()
                 .ok_or(EbpfError::Shutdown)?
@@ -172,6 +167,9 @@ impl EbpfServer {
     pub fn resume(&mut self) -> Result<(), EbpfError> {
         if self.enabled {
             return Ok(());
+        }
+        if self.plan.tcp_direct().is_some() {
+            nft::validate_transport_admission(&self.interface_names, Some(self.program_id))?;
         }
         if !self.plan.has_proxy_udp4() {
             self.hook
@@ -206,9 +204,25 @@ impl EbpfServer {
         self.enabled && self.plan.has_proxy_udp4()
     }
 
+    /// Whether the active plan depends on a reserved ingress layout.
+    pub fn guarded_active(&self) -> bool {
+        self.enabled && (self.plan.has_proxy_udp4() || self.plan.tcp_direct().is_some())
+    }
+
     /// Recheck prerequisites after startup on the control path.
     pub fn revalidate_redirect(&self, hybrid: Option<&HybridServer>) -> Result<(), EbpfError> {
-        check_redirect(hybrid, &self.interface_names, Some(self.program_id))?;
+        check_redirect(hybrid, &self.interface_names, Some(self.program_id), false)?;
+        self.hook()?.revalidate()
+    }
+
+    /// Recheck the current plan's namespace reservation and dispatch.
+    pub fn revalidate_guarded(&self, hybrid: Option<&HybridServer>) -> Result<(), EbpfError> {
+        check_guarded_plan(
+            &self.plan,
+            hybrid,
+            &self.interface_names,
+            Some(self.program_id),
+        )?;
         self.hook()?.revalidate()
     }
 
@@ -290,13 +304,41 @@ fn check_redirect(
     hybrid: Option<&HybridServer>,
     interfaces: &[String],
     program_id: Option<u32>,
+    reserve_direct: bool,
 ) -> Result<(), EbpfError> {
     let hybrid = hybrid
         .filter(|server| server.udp_relay_is_running())
         .ok_or_else(|| EbpfError::RedirectRoute {
             message: "PROXY_UDP4 requires a live IPv4 TUN relay".into(),
         })?;
-    nft::validate_redirect(hybrid.device(), interfaces, program_id)
+    nft::validate_redirect(hybrid.device(), interfaces, program_id, reserve_direct)
+}
+
+fn check_guarded_plan(
+    plan: &FastPathPlan,
+    hybrid: Option<&HybridServer>,
+    interfaces: &[String],
+    program_id: Option<u32>,
+) -> Result<(), EbpfError> {
+    check_tcp_capture(plan, hybrid)?;
+    let reserve_direct = plan.tcp_direct().is_some();
+    if plan.has_proxy_udp4() {
+        check_redirect(hybrid, interfaces, program_id, reserve_direct)
+    } else if reserve_direct {
+        nft::validate_transport_admission(interfaces, program_id)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_tcp_capture(plan: &FastPathPlan, hybrid: Option<&HybridServer>) -> Result<(), EbpfError> {
+    if plan.tcp_direct().is_some() && !hybrid.is_some_and(HybridServer::ipv4_tcp_capture_is_running)
+    {
+        return Err(EbpfError::PlanUnsupported {
+            message: "TCP DIRECT requires live IPv4 hybrid TCP capture".into(),
+        });
+    }
+    Ok(())
 }
 
 fn synchronize_network() -> Result<(), EbpfError> {
@@ -324,6 +366,8 @@ pub(crate) fn reconcile_stale(listing: &str) -> Result<(), EbpfError> {
 
 #[cfg(test)]
 mod tests {
+    use xudao_common::{FastPathAction, FastPathPrefix, FastPathRule, FastPathTcp};
+
     use super::*;
 
     #[test]
@@ -332,6 +376,23 @@ mod tests {
             Err(error) => assert_eq!(error.code(), "ebpf.disabled"),
             Ok(_) => panic!("start must reject an empty interface list"),
         }
+    }
+
+    #[test]
+    fn standalone_start_rejects_tcp_fallback_without_live_capture() {
+        let plan = FastPathPlan::new(
+            vec![FastPathRule {
+                prefix: FastPathPrefix::v4([0; 4], 0).expect("default prefix"),
+                action: FastPathAction::DirectTcp4(FastPathTcp::AnyPort),
+                rule_id: 0,
+            }],
+            vec![],
+        )
+        .with_tcp_excluded_v4(vec![]);
+        let error = EbpfServer::start(&["lan0".into()], &plan)
+            .err()
+            .expect("capture is required");
+        assert_eq!(error.code(), "ebpf.plan.unsupported");
     }
 
     #[test]

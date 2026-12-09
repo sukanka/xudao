@@ -16,7 +16,7 @@ use crate::abi::{
     STAT_PUNT_FRAGMENT, STAT_PUNT_GENERATION_MISMATCH, STAT_PUNT_MAPPED_V6,
     STAT_PUNT_NO_GENERATION, STAT_PUNT_NO_RULE_V4, STAT_PUNT_NO_RULE_V6, STAT_PUNT_OTHER_PROTO,
     STAT_PUNT_PARSE, STAT_PUNT_QUIC, STAT_PUNT_VLAN, STATE_MAX_ENTRIES, STATS_MAX_ENTRIES,
-    generation_slot, ordinary_ipv4_udp, rule_decision,
+    Transport4, generation_slot, ordinary_ipv4_udp, rule_decision,
 };
 
 #[used]
@@ -121,7 +121,7 @@ struct Packet {
     address: Address,
     dst_port: u16,
     is_udp: bool,
-    proxy_udp4_eligible: bool,
+    ordinary_v4: bool,
 }
 
 /// TC ingress classifier entry point.
@@ -168,18 +168,20 @@ fn classify(ctx: &TcContext) -> Result<(u32, u32), Punt> {
         Address::V4(address) => {
             let rules = XUDAO_RULES_V4.get(slot).ok_or(Punt::NoGeneration)?;
             let rule = rules.get(&Key::new(32, address)).ok_or(Punt::NoRuleV4)?;
-            let ordinary = skb.gso_size == 0 && skb.gso_segs <= 1;
-            rule_decision(
-                rule,
-                generation,
-                STAT_DIRECT_V4,
-                packet.proxy_udp4_eligible && ordinary,
-            )
+            let mut transport = None;
+            if packet.ordinary_v4 && skb.gso_size == 0 && skb.gso_segs <= 1 {
+                transport = Some(if packet.is_udp {
+                    Transport4::Udp
+                } else {
+                    Transport4::Tcp(packet.dst_port)
+                });
+            }
+            rule_decision(rule, generation, STAT_DIRECT_V4, transport)
         }
         Address::V6(address) => {
             let rules = XUDAO_RULES_V6.get(slot).ok_or(Punt::NoGeneration)?;
             let rule = rules.get(&Key::new(128, address)).ok_or(Punt::NoRuleV6)?;
-            rule_decision(rule, generation, STAT_DIRECT_V6, false)
+            rule_decision(rule, generation, STAT_DIRECT_V6, None)
         }
     };
     if mark != 0 && read_generation() != generation {
@@ -246,6 +248,9 @@ fn parse_ipv4(ctx: &TcContext, frame_len: usize) -> Result<Packet, Punt> {
     }
 
     let address = load::<AddrV4>(ctx, IP_OFF + 16)?;
+    let [src_port, dst_port] = load::<[u16; 2]>(ctx, l4_off)?;
+    let src_port = u16::from_be(src_port);
+    let dst_port = u16::from_be(dst_port);
     match protocol {
         IPPROTO_TCP => {
             let data_offset = usize::from(load::<u8>(ctx, l4_off + 12)? >> 4);
@@ -257,12 +262,17 @@ fn parse_ipv4(ctx: &TcContext, frame_len: usize) -> Result<Packet, Punt> {
                 return Err(Punt::Parse);
             }
 
-            let dst_port = u16::from_be(load::<u16>(ctx, l4_off + 2)?);
             Ok(Packet {
                 address: Address::V4(address),
                 dst_port,
                 is_udp: false,
-                proxy_udp4_eligible: false,
+                ordinary_v4: ihl == IPV4_MIN_IHL
+                    && fragment & 0xbfff == 0
+                    && src_port != 0
+                    && src_port != DNS_PORT
+                    && dst_port != 0
+                    && address[0] > 0
+                    && address[0] < 224,
             })
         }
         IPPROTO_UDP => {
@@ -271,13 +281,11 @@ fn parse_ipv4(ctx: &TcContext, frame_len: usize) -> Result<Packet, Punt> {
                 return Err(Punt::Parse);
             }
 
-            let src_port = u16::from_be(load::<u16>(ctx, l4_off)?);
-            let dst_port = u16::from_be(load::<u16>(ctx, l4_off + 2)?);
             Ok(Packet {
                 address: Address::V4(address),
                 dst_port,
                 is_udp: true,
-                proxy_udp4_eligible: ordinary_ipv4_udp(
+                ordinary_v4: ordinary_ipv4_udp(
                     ihl,
                     fragment,
                     total_len - ip_header_len,
@@ -335,7 +343,7 @@ fn parse_ipv6(ctx: &TcContext, frame_len: usize) -> Result<Packet, Punt> {
                 address: Address::V6(address),
                 dst_port,
                 is_udp: false,
-                proxy_udp4_eligible: false,
+                ordinary_v4: false,
             })
         }
         IPPROTO_UDP => {
@@ -349,7 +357,7 @@ fn parse_ipv6(ctx: &TcContext, frame_len: usize) -> Result<Packet, Punt> {
                 address: Address::V6(address),
                 dst_port,
                 is_udp: true,
-                proxy_udp4_eligible: false,
+                ordinary_v4: false,
             })
         }
         IPV6_EXT_HOP_BY_HOP | IPV6_EXT_ROUTING | IPV6_EXT_FRAGMENT | IPV6_EXT_ESP | IPV6_EXT_AH

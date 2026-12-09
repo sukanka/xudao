@@ -124,22 +124,21 @@ pub(crate) fn detach_all(
     let mut first_error = None;
     let mut program = program_mut(bpf).ok();
     for attachment in attachments.drain(..) {
-        if let Some(program) = program.as_mut() {
-            if let Err(error) = program.detach(attachment.link_id) {
-                if first_error.is_none() {
-                    first_error = Some(attach_error(
-                        &attachment.interface,
-                        format!("cannot detach the classifier: {error}"),
-                    ));
-                }
-            }
+        if let Some(program) = program.as_mut()
+            && let Err(error) = program.detach(attachment.link_id)
+            && first_error.is_none()
+        {
+            first_error = Some(attach_error(
+                &attachment.interface,
+                format!("cannot detach the classifier: {error}"),
+            ));
         }
-        if attachment.created_qdisc && no_filters_left(&attachment.interface) {
-            if let Err(error) = delete_clsact(&attachment.interface) {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
+        if attachment.created_qdisc
+            && no_filters_left(&attachment.interface)
+            && let Err(error) = delete_clsact(&attachment.interface)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
     }
 

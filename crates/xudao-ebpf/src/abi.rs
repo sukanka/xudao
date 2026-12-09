@@ -9,7 +9,7 @@ use core::mem::{offset_of, size_of};
 ///
 /// The loader and classifier must agree on this value and on every layout,
 /// map name, and counter index in this module.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// Mark bit set on packets that the fast path forwards directly.
 pub const DIRECT_MARK: u32 = 0x8;
@@ -24,6 +24,11 @@ pub const ACTION_PUNT: u32 = 0;
 pub const ACTION_DIRECT: u32 = 1;
 /// Rule action: request guarded capture of ordinary forwarded IPv4 UDP.
 pub const ACTION_PROXY_UDP4: u32 = 2;
+/// Rule action: request DIRECT for an ordinary IPv4 TCP match.
+pub const ACTION_DIRECT_TCP4: u32 = 3;
+
+/// TCP wildcard condition. Values 1 through 65535 except 53 encode a port.
+pub const TCP4_ANY_PORT: u32 = 0x10000;
 
 /// Default maximum number of rules per address family.
 pub const MAX_RULES_DEFAULT: u32 = 16_384;
@@ -70,6 +75,8 @@ pub struct RuleValue {
     pub rule_id: u32,
     /// Publication generation that owns this entry.
     pub generation: u32,
+    /// Action operand. Zero for unconditional actions.
+    pub condition: u32,
 }
 
 /// DIRECT IPv4 packets.
@@ -117,6 +124,14 @@ pub const fn generation_slot(generation: u32) -> u32 {
     generation & 1
 }
 
+/// Parsed transport, supplied only for an ordinary IPv4 packet.
+#[cfg(any(target_arch = "bpf", test))]
+#[derive(Clone, Copy)]
+pub(crate) enum Transport4 {
+    Tcp(u16),
+    Udp,
+}
+
 /// Select the rule action, keeping both family and packet eligibility explicit.
 #[cfg(any(target_arch = "bpf", test))]
 #[inline(always)]
@@ -124,15 +139,27 @@ pub(crate) fn rule_decision(
     rule: &RuleValue,
     generation: u32,
     direct_stat: u32,
-    proxy_udp4_eligible: bool,
+    transport: Option<Transport4>,
 ) -> (u32, u32) {
-    if rule.generation != generation {
+    if generation == 0 || rule.generation != generation {
         return (0, STAT_PUNT_GENERATION_MISMATCH);
     }
-    match rule.action {
-        ACTION_DIRECT => (DIRECT_MARK, direct_stat),
-        ACTION_PROXY_UDP4 if proxy_udp4_eligible => (PROXY_UDP4_MARK, STAT_PROXY_UDP4_REQUEST),
-        ACTION_PROXY_UDP4 => (0, STAT_PUNT_PROXY_INELIGIBLE),
+    match (rule.action, rule.condition) {
+        (ACTION_DIRECT, 0) => (DIRECT_MARK, direct_stat),
+        (ACTION_PROXY_UDP4, 0)
+            if direct_stat == STAT_DIRECT_V4 && matches!(transport, Some(Transport4::Udp)) =>
+        {
+            (PROXY_UDP4_MARK, STAT_PROXY_UDP4_REQUEST)
+        }
+        (ACTION_PROXY_UDP4, 0) => (0, STAT_PUNT_PROXY_INELIGIBLE),
+        (ACTION_DIRECT_TCP4, condition)
+            if direct_stat == STAT_DIRECT_V4
+                && matches!(transport, Some(Transport4::Tcp(port))
+                    if port != 0 && port != 53
+                        && (condition == TCP4_ANY_PORT || condition == u32::from(port))) =>
+        {
+            (DIRECT_MARK, direct_stat)
+        }
         _ => (0, STAT_PUNT_RULE),
     }
 }
@@ -164,10 +191,12 @@ pub(crate) fn ordinary_ipv4_udp(
 // The map ABI is a wire format shared with the kernel and userspace; keep the
 // layout and constants pinned at compile time.
 const _: () = {
-    assert!(ABI_VERSION == 2);
+    assert!(ABI_VERSION == 3);
     assert!(DIRECT_MARK == 0x8);
     assert!(ACTION_PUNT == 0);
     assert!(ACTION_DIRECT == 1);
+    assert!(ACTION_PROXY_UDP4 == 2);
+    assert!(ACTION_DIRECT_TCP4 == 3);
     assert!(MAX_RULES_DEFAULT == 16_384);
     assert!(MAX_RULES_HARD == 65_536);
     assert!(RULE_SLOTS == 2);
@@ -175,10 +204,12 @@ const _: () = {
     assert!(size_of::<FastPathState>() == 4);
     assert!(core::mem::align_of::<FastPathState>() == 4);
 
-    assert!(size_of::<RuleValue>() == 12);
+    assert!(size_of::<RuleValue>() == 16);
+    assert!(core::mem::align_of::<RuleValue>() == 4);
     assert!(offset_of!(RuleValue, action) == 0);
     assert!(offset_of!(RuleValue, rule_id) == 4);
     assert!(offset_of!(RuleValue, generation) == 8);
+    assert!(offset_of!(RuleValue, condition) == 12);
 
     assert!(size_of::<AddrV4>() == 4);
     assert!(size_of::<AddrV6>() == 16);
@@ -207,7 +238,7 @@ const _: () = {
 
 #[cfg(feature = "userspace")]
 // SAFETY: `RuleValue` is `#[repr(C)]`, contains only `u32` fields, has no
-// padding, and every bit pattern of its 12 bytes is a valid value.
+// padding, and every bit pattern of its 16 bytes is a valid value.
 unsafe impl aya::Pod for RuleValue {}
 
 #[cfg(test)]
@@ -221,10 +252,11 @@ mod tests {
 
     #[test]
     fn rule_value_layout_is_stable() {
-        assert_eq!(size_of::<RuleValue>(), 12);
+        assert_eq!(size_of::<RuleValue>(), 16);
         assert_eq!(offset_of!(RuleValue, action), 0);
         assert_eq!(offset_of!(RuleValue, rule_id), 4);
         assert_eq!(offset_of!(RuleValue, generation), 8);
+        assert_eq!(offset_of!(RuleValue, condition), 12);
     }
 
     #[test]
@@ -235,11 +267,13 @@ mod tests {
 
     #[test]
     fn constants_match_the_adr() {
-        assert_eq!(ABI_VERSION, 2);
+        assert_eq!(ABI_VERSION, 3);
         assert_eq!(DIRECT_MARK, 0x8);
         assert_eq!(ACTION_PUNT, 0);
         assert_eq!(ACTION_DIRECT, 1);
         assert_eq!(ACTION_PROXY_UDP4, 2);
+        assert_eq!(ACTION_DIRECT_TCP4, 3);
+        assert_eq!(TCP4_ANY_PORT, 0x10000);
         assert_eq!(PROXY_UDP4_MARK, 0x10);
         assert_eq!(MAX_RULES_DEFAULT, 16_384);
         assert_eq!(MAX_RULES_HARD, 65_536);
@@ -278,15 +312,66 @@ mod tests {
             action: ACTION_PROXY_UDP4,
             rule_id: 0,
             generation: 7,
+            condition: 0,
         };
+        let udp = Some(Transport4::Udp);
         assert_eq!(generation_slot(7), generation_slot(5));
-        assert_eq!(rule_decision(&rule, 5, STAT_DIRECT_V4, true), (0, 18));
-        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, true), (0x10, 16));
-        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, false), (0, 17));
+        assert_eq!(rule_decision(&rule, 5, STAT_DIRECT_V4, udp), (0, 18));
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, udp), (0x10, 16));
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, None), (0, 17));
         rule.action = ACTION_DIRECT;
-        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, false), (0x8, 0));
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, None), (0x8, 0));
+        rule.condition = TCP4_ANY_PORT;
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, None), (0, 11));
         rule.action = 99;
-        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, true), (0, 11));
+        assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, udp), (0, 11));
+    }
+
+    #[test]
+    fn tcp_action_requires_an_ordinary_ipv4_tcp_packet_and_valid_operand() {
+        let mut rule = RuleValue {
+            action: ACTION_DIRECT_TCP4,
+            rule_id: 1,
+            generation: 7,
+            condition: 0,
+        };
+        for (condition, matches_tcp) in [
+            (9000, true),
+            (9001, false),
+            (TCP4_ANY_PORT, true),
+            (0, false),
+            (53, false),
+            (TCP4_ANY_PORT | 9000, false),
+            (0x20000, false),
+            (0x30000, false),
+            (u32::MAX, false),
+        ] {
+            rule.condition = condition;
+            for (packet, matched) in [
+                (Transport4::Tcp(9000), matches_tcp),
+                (Transport4::Udp, false),
+            ] {
+                let result = if matched { (0x8, 0) } else { (0, 11) };
+                assert_eq!(
+                    rule_decision(&rule, 7, STAT_DIRECT_V4, Some(packet)),
+                    result
+                );
+                assert_eq!(
+                    rule_decision(&rule, 5, STAT_DIRECT_V4, Some(packet)),
+                    (0, 18)
+                );
+                assert_eq!(
+                    rule_decision(&rule, 7, STAT_DIRECT_V6, Some(packet)),
+                    (0, 11)
+                );
+            }
+            assert_eq!(rule_decision(&rule, 7, STAT_DIRECT_V4, None), (0, 11));
+        }
+        rule.condition = 53;
+        assert_eq!(
+            rule_decision(&rule, 7, STAT_DIRECT_V4, Some(Transport4::Tcp(53))),
+            (0, 11)
+        );
     }
 
     #[test]

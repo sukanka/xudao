@@ -8,7 +8,7 @@ use std::io;
 use std::mem::size_of;
 
 use aya::maps::lpm_trie::{Key, LpmTrie};
-use aya::maps::{Array, ArrayOfMaps, Map, MapData, MapType, PerCpuArray};
+use aya::maps::{Array, ArrayOfMaps, IterableMap as _, Map, MapData, MapType, PerCpuArray};
 use aya::programs::{ProgramError, ProgramType, SchedClassifier};
 use aya::{Ebpf, EbpfError as AyaEbpfError, EbpfLoader};
 use object::{Object as _, ObjectSection as _};
@@ -237,14 +237,34 @@ fn verify_map(
             )));
         }
     };
-    let info = data
-        .info()
-        .map_err(|error| abi_mismatch(format!("cannot inspect map `{name}`: {error}")))?;
     let expected_type = match kind {
         MapKind::Array => MapType::Array,
         MapKind::PerCpuArray => MapType::PerCpuArray,
         MapKind::ArrayOfMaps => MapType::ArrayOfMaps,
     };
+    verify_kernel_layout(
+        data,
+        name,
+        expected_type,
+        key_size,
+        value_size,
+        max_entries,
+        0,
+    )
+}
+
+fn verify_kernel_layout(
+    data: &MapData,
+    name: &str,
+    expected_type: MapType,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    flags: u32,
+) -> Result<(), EbpfError> {
+    let info = data
+        .info()
+        .map_err(|error| abi_mismatch(format!("cannot inspect map `{name}`: {error}")))?;
     let actual_type = info
         .map_type()
         .map_err(|error| abi_mismatch(format!("cannot read map type of `{name}`: {error}")))?;
@@ -271,9 +291,9 @@ fn verify_map(
             info.max_entries()
         )));
     }
-    if info.map_flags() != 0 {
+    if info.map_flags() != flags {
         return Err(abi_mismatch(format!(
-            "map `{name}` has unexpected flags {:#x}",
+            "map `{name}` has flags {:#x}, expected {flags:#x}",
             info.map_flags()
         )));
     }
@@ -311,6 +331,7 @@ fn take(bpf: &mut Ebpf, name: &str) -> Result<Map, EbpfError> {
 pub(crate) fn build_inner_v4(entries: &[(Key<AddrV4>, RuleValue)]) -> Result<InnerV4, EbpfError> {
     let mut trie = InnerV4::create(MAX_RULES_HARD, BPF_F_NO_PREALLOC)
         .map_err(|error| map_update("cannot create the IPv4 rule map", error))?;
+    verify_inner(trie.map(), MAP_RULES_V4, LPM_KEY_V4_SIZE)?;
     for (key, value) in entries {
         trie.insert(key, value, 0)
             .map_err(|error| map_update("cannot insert an IPv4 rule", error))?;
@@ -322,11 +343,24 @@ pub(crate) fn build_inner_v4(entries: &[(Key<AddrV4>, RuleValue)]) -> Result<Inn
 pub(crate) fn build_inner_v6(entries: &[(Key<AddrV6>, RuleValue)]) -> Result<InnerV6, EbpfError> {
     let mut trie = InnerV6::create(MAX_RULES_HARD, BPF_F_NO_PREALLOC)
         .map_err(|error| map_update("cannot create the IPv6 rule map", error))?;
+    verify_inner(trie.map(), MAP_RULES_V6, LPM_KEY_V6_SIZE)?;
     for (key, value) in entries {
         trie.insert(key, value, 0)
             .map_err(|error| map_update("cannot insert an IPv6 rule", error))?;
     }
     Ok(trie)
+}
+
+fn verify_inner(data: &MapData, name: &str, key_size: usize) -> Result<(), EbpfError> {
+    verify_kernel_layout(
+        data,
+        name,
+        MapType::LpmTrie,
+        key_size as u32,
+        size_of::<RuleValue>() as u32,
+        MAX_RULES_HARD,
+        BPF_F_NO_PREALLOC,
+    )
 }
 
 /// Publish a complete generation into one inactive outer slot.
@@ -425,7 +459,7 @@ mod tests {
         assert_eq!(size_of::<Key<AddrV4>>(), LPM_KEY_V4_SIZE);
         assert_eq!(size_of::<Key<AddrV6>>(), LPM_KEY_V6_SIZE);
         assert_eq!(size_of::<FastPathState>(), 4);
-        assert_eq!(size_of::<RuleValue>(), 12);
+        assert_eq!(size_of::<RuleValue>(), 16);
     }
 
     #[test]
@@ -440,7 +474,7 @@ mod tests {
                 .expect("ABI section")
                 .file_range()
                 .expect("ABI data");
-            wrong[offset as usize] = 1;
+            wrong[offset as usize] = 2;
             assert_eq!(
                 verify_object(&wrong).unwrap_err().code(),
                 "ebpf.abi.mismatch"

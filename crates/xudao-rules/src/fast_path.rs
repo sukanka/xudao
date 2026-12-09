@@ -1,9 +1,10 @@
 //! Pure compiler for the first eBPF fast-path rule subset.
 //!
 //! The compiler implements section 4 of
-//! `docs/adr/0010-ebpf-fast-path.md`. It extracts a leading run of
-//! non-overlapping `IP-CIDR` rules, optionally applies a terminal `MATCH,DIRECT`
-//! default, and stops at the first rule the kernel cannot decide exactly.
+//! `docs/adr/0010-ebpf-fast-path.md` and ADR 0027. It extracts a leading run
+//! of non-overlapping `IP-CIDR` rules and optionally applies a terminal DIRECT
+//! fallback from `MATCH`, or a guarded TCP fallback from `DST-PORT` or
+//! `NETWORK,tcp` when the caller supplies endpoint proof.
 //!
 //! Compilation never validates or mutates the userspace rule set. A stop is a
 //! fast-path limitation, not a configuration error: callers keep the partial
@@ -12,14 +13,16 @@
 //! exceeded, or `max_rules` is above [`MAX_RULES_HARD`]) return an error, and
 //! those errors are also fast-path-only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 
 use thiserror::Error;
 use xudao_common::{
-    FastPathAction, FastPathFamily, FastPathPlan, FastPathPrefix, FastPathRule, MAX_RULES_HARD,
+    FastPathAction, FastPathFamily, FastPathPlan, FastPathPrefix, FastPathRule, FastPathTcp,
+    MAX_RULES_HARD,
 };
 
-use crate::Rule;
+use crate::{Network, Rule};
 
 /// The built-in target that the kernel may apply directly.
 const DIRECT_TARGET: &str = "DIRECT";
@@ -48,8 +51,8 @@ impl FastPathCompileOutcome {
 
     /// Why the compiler stopped before the end of the rule list.
     ///
-    /// `None` means the run ended naturally: the rules ran out, or a terminal
-    /// `MATCH` was applied (whether or not later rules exist).
+    /// `None` means the rules ran out or the compiler reached its terminal
+    /// `MATCH` or TCP DIRECT fallback.
     pub fn stop(&self) -> Option<FastPathStopReason> {
         self.stop
     }
@@ -70,8 +73,7 @@ impl FastPathCompileOutcome {
 /// remains valid and authoritative; the partial plan stays usable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastPathStopReason {
-    /// The first rule after the compiled run is neither `IP-CIDR` nor a
-    /// terminal `MATCH`. No default is synthesized.
+    /// The first rule after the compiled run cannot provide a fallback.
     Unsupported {
         /// Zero-based index of the stopping rule in the validated rule list.
         rule_id: u32,
@@ -123,18 +125,18 @@ pub enum FastPathPlanError {
 
 /// Compile the leading fast-path subset of `rules`.
 ///
-/// Procedure (ADR 0010 section 4):
+/// Procedure (ADRs 0010 and 0027):
 ///
 /// 1. Walk `rules` in order and collect `IP-CIDR` entries. `no-resolve` is
 ///    irrelevant here and accepted either way.
 /// 2. Stop at the first non-`IP-CIDR` rule. A terminal `MATCH,DIRECT` adds a
 ///    `/0` DIRECT default for each family that does not already have a `/0`
-///    entry; any other `MATCH` adds no default. Later rules are ignored. Any
-///    other rule stops the run with no default.
+///    entry; any other `MATCH` adds no default. Other rules stop the run
+///    with no default. Later rules are ignored.
 /// 3. Stop before an `IP-CIDR` rule that overlaps an earlier prefix of the
 ///    same family. Earlier entries remain.
-/// 4. A rule targeting the built-in `DIRECT` becomes [`FastPathAction::Direct`];
-///    every other target becomes [`FastPathAction::Punt`].
+/// 4. A CIDR targeting the built-in `DIRECT` becomes [`FastPathAction::Direct`].
+///    This entry point compiles other CIDR targets as [`FastPathAction::Punt`].
 ///
 /// `max_rules` is the per-family limit. It must not exceed
 /// [`MAX_RULES_HARD`], and a plan that would exceed it is rejected rather than
@@ -151,10 +153,25 @@ pub fn compile_fast_path(
 
 /// Compile with an engine-supplied proof that a literal IPv4 prefix targets
 /// a fixed UDP-capable proxy and excludes its infrastructure endpoints.
+/// Call [`compile_fast_path_with_endpoints`] to supply endpoint exclusions for
+/// the TCP fallback.
 pub fn compile_fast_path_with_proxy_udp4(
     rules: &[Rule],
     max_rules: u32,
     proxy_udp4: impl Fn(&ipnet::Ipv4Net, &str) -> bool,
+) -> Result<FastPathCompileOutcome, FastPathPlanError> {
+    compile_fast_path_with_endpoints(rules, max_rules, proxy_udp4, None)
+}
+
+/// Compile a forwarded plan with the engine's known IPv4 infrastructure
+/// destinations. With a complete set, a literal DIRECT `DST-PORT` or
+/// `NETWORK,tcp` rule can supply a conditional IPv4 TCP `/0`. Without it,
+/// either rule is a barrier.
+pub fn compile_fast_path_with_endpoints(
+    rules: &[Rule],
+    max_rules: u32,
+    proxy_udp4: impl Fn(&ipnet::Ipv4Net, &str) -> bool,
+    tcp_endpoints: Option<&BTreeSet<Ipv4Addr>>,
 ) -> Result<FastPathCompileOutcome, FastPathPlanError> {
     if max_rules > MAX_RULES_HARD {
         return Err(FastPathPlanError::LimitAboveHard {
@@ -223,12 +240,36 @@ pub fn compile_fast_path_with_proxy_udp4(
             }
             Rule::Match { target } => {
                 if target.eq_ignore_ascii_case(DIRECT_TARGET) {
-                    push_default(&mut v4, FastPathFamily::V4, rule_id, max_rules)?;
-                    push_default(&mut v6, FastPathFamily::V6, rule_id, max_rules)?;
+                    push_default(
+                        &mut v4,
+                        FastPathFamily::V4,
+                        rule_id,
+                        max_rules,
+                        FastPathAction::Direct,
+                    )?;
+                    push_default(
+                        &mut v6,
+                        FastPathFamily::V6,
+                        rule_id,
+                        max_rules,
+                        FastPathAction::Direct,
+                    )?;
                 }
                 return Ok(FastPathCompileOutcome::new(FastPathPlan::new(v4, v6), None));
             }
             _ => {
+                if let Some(condition) = tcp_condition(rule)
+                    && let Some(endpoints) = tcp_endpoints
+                    && endpoints.len() <= MAX_RULES_HARD as usize
+                {
+                    let action = FastPathAction::DirectTcp4(condition);
+                    push_default(&mut v4, FastPathFamily::V4, rule_id, max_rules, action)?;
+                    let mut plan = FastPathPlan::new(v4, v6);
+                    if plan.tcp_direct().is_some() {
+                        plan = plan.with_tcp_excluded_v4(endpoints.iter().copied().collect());
+                    }
+                    return Ok(FastPathCompileOutcome::new(plan, None));
+                }
                 return Ok(FastPathCompileOutcome::new(
                     FastPathPlan::new(v4, v6),
                     Some(FastPathStopReason::Unsupported {
@@ -241,6 +282,22 @@ pub fn compile_fast_path_with_proxy_udp4(
     }
 
     Ok(FastPathCompileOutcome::new(FastPathPlan::new(v4, v6), None))
+}
+
+fn tcp_condition(rule: &Rule) -> Option<FastPathTcp> {
+    if !rule.target().eq_ignore_ascii_case(DIRECT_TARGET) {
+        return None;
+    }
+    match rule {
+        Rule::DstPort { value, .. } if !matches!(value, 0 | 53) => {
+            Some(FastPathTcp::DstPort(*value))
+        }
+        Rule::Network {
+            value: Network::Tcp,
+            ..
+        } => Some(FastPathTcp::AnyPort),
+        _ => None,
+    }
 }
 
 fn rule_id_for_index(index: usize) -> u32 {
@@ -309,6 +366,7 @@ fn push_default(
     family: FastPathFamily,
     rule_id: u32,
     max_rules: u32,
+    action: FastPathAction,
 ) -> Result<(), FastPathPlanError> {
     if rules.iter().any(|rule| rule.prefix.is_default()) {
         return Ok(());
@@ -323,7 +381,7 @@ fn push_default(
     };
     rules.push(FastPathRule {
         prefix,
-        action: FastPathAction::Direct,
+        action,
         rule_id,
     });
     Ok(())
@@ -885,6 +943,187 @@ mod tests {
         let outcome = compile_fast_path_with_proxy_udp4(&rules, MAX_RULES_DEFAULT, |_, _| true)
             .expect("representable plan");
         assert!(!outcome.should_attach());
+    }
+
+    #[test]
+    fn transport_fallback_agrees_with_first_match_for_every_kernel_decision() {
+        for predicate in [
+            "DST-PORT,9000,dIrEcT",
+            "NETWORK,tcp,DIRECT",
+            "NETWORK,udp,DIRECT",
+        ] {
+            let rules = parse(&[
+                "IP-CIDR,198.51.100.0/25,fixed",
+                "IP-CIDR,198.51.100.128/25,REJECT",
+                "IP-CIDR,192.0.2.0/24,DIRECT",
+                "IP-CIDR6,2001:db8::/32,DIRECT",
+                predicate,
+                "IP-CIDR,203.0.113.0/24,later",
+                "MATCH,REJECT",
+            ]);
+            let engine = Engine::new(rules.clone());
+            let outcome = compile_fast_path_with_endpoints(
+                &rules,
+                4,
+                |_, name| name == "fixed",
+                Some(&BTreeSet::new()),
+            )
+            .expect("valid plan");
+            let plan = outcome.plan();
+            if predicate == "NETWORK,udp,DIRECT" {
+                assert_eq!(plan.v4_len(), 3);
+                assert_eq!(
+                    outcome.stop(),
+                    Some(FastPathStopReason::Unsupported {
+                        rule_id: 4,
+                        rule_kind: "Network",
+                    })
+                );
+            } else {
+                assert_eq!(plan.v4_len(), 4);
+                assert_eq!(plan.v4_rules()[3].rule_id, 4);
+            }
+            assert_eq!(plan.v6_len(), 1);
+            for (address, expectations) in [
+                ("198.51.100.1", [false, false, true, true]),
+                ("198.51.100.129", [false; 4]),
+                ("192.0.2.1", [true; 4]),
+                ("2001:db8::1", [true; 4]),
+                ("2001:db9::1", [false; 4]),
+                (
+                    "203.0.113.1",
+                    match predicate {
+                        "NETWORK,tcp,DIRECT" => [true, true, false, false],
+                        "NETWORK,udp,DIRECT" => [false; 4],
+                        _ => [true, false, false, false],
+                    },
+                ),
+            ] {
+                let address = address.parse().expect("test address");
+                let combinations = [
+                    (Network::Tcp, 9000),
+                    (Network::Tcp, 9001),
+                    (Network::Udp, 9000),
+                    (Network::Udp, 9001),
+                ];
+                for ((network, dst_port), accelerates) in combinations.into_iter().zip(expectations)
+                {
+                    let mut candidate = flow(address);
+                    candidate.network = network;
+                    candidate.dst_port = dst_port;
+                    let predicted = match plan_action(plan, address) {
+                        FastPathAction::Direct => Some(DIRECT_TARGET),
+                        FastPathAction::DirectTcp4(FastPathTcp::DstPort(port))
+                            if network == Network::Tcp && port == dst_port =>
+                        {
+                            Some(DIRECT_TARGET)
+                        }
+                        FastPathAction::DirectTcp4(FastPathTcp::AnyPort)
+                            if network == Network::Tcp =>
+                        {
+                            Some(DIRECT_TARGET)
+                        }
+                        FastPathAction::ProxyUdp4 if network == Network::Udp => Some("fixed"),
+                        _ => None,
+                    };
+                    assert_eq!(
+                        predicted.is_some(),
+                        accelerates,
+                        "{predicate} {candidate:?}"
+                    );
+                    let actual = engine.route(&candidate).expect("userspace first match");
+                    if let Some(target) = predicted {
+                        assert!(actual.eq_ignore_ascii_case(target));
+                    }
+                    if address == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)) {
+                        let direct = match predicate {
+                            "NETWORK,tcp,DIRECT" => network == Network::Tcp,
+                            "NETWORK,udp,DIRECT" => network == Network::Udp,
+                            _ => dst_port == 9000,
+                        };
+                        assert!(actual.eq_ignore_ascii_case(if direct {
+                            "DIRECT"
+                        } else {
+                            "later"
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tcp_fallback_obeys_barriers_defaults_and_the_ipv4_limit() {
+        let endpoints = BTreeSet::new();
+        let compile_proven = |rules: &[Rule], limit| {
+            compile_fast_path_with_endpoints(rules, limit, |_, _| false, Some(&endpoints))
+        };
+        for barrier in [
+            "DOMAIN,example.org,REJECT",
+            "IP-CIDR,192.0.2.128/25,REJECT",
+            "NETWORK,tcp,REJECT",
+            "NETWORK,udp,DIRECT",
+            "DST-PORT,9000,proxy",
+            "DST-PORT,53,DIRECT",
+        ] {
+            let outcome = compile_proven(
+                &parse(&[
+                    "IP-CIDR,192.0.2.0/24,DIRECT",
+                    barrier,
+                    "NETWORK,tcp,DIRECT",
+                    "MATCH,DIRECT",
+                ]),
+                1,
+            )
+            .expect("valid plan");
+            assert!(outcome.stop().is_some(), "{barrier}");
+            assert!(outcome.plan().tcp_direct().is_none());
+            assert_eq!(outcome.plan().v4_len(), 1);
+            assert_eq!(outcome.plan().v6_len(), 0);
+        }
+        for (target, action) in [
+            ("DIRECT", FastPathAction::Direct),
+            ("REJECT", FastPathAction::Punt),
+        ] {
+            let default = format!("IP-CIDR,0.0.0.0/0,{target}");
+            let rules = parse(&[&default, "NETWORK,tcp,DIRECT"]);
+            let plan = compile_proven(&rules, 1).expect("valid plan").into_plan();
+            assert_eq!(plan.v4_rules()[0].action, action);
+            assert_eq!(plan.v4_len(), 1);
+            assert_eq!(plan.v6_len(), 0);
+        }
+        let rules = parse(&["IP-CIDR,192.0.2.0/24,REJECT", "NETWORK,tcp,DIRECT"]);
+        assert_eq!(
+            compile_proven(&rules, 1),
+            Err(FastPathPlanError::TooManyRules {
+                family: FastPathFamily::V4,
+                limit: 1,
+            })
+        );
+        let plan = compile_proven(&rules, 2).expect("valid plan").into_plan();
+        assert!(plan.should_attach());
+        assert_eq!(plan.tcp_direct(), Some(FastPathTcp::AnyPort));
+        assert_eq!(plan.tcp_excluded_v4(), Some([].as_slice()));
+    }
+
+    #[test]
+    fn legacy_compiler_entry_points_stop_at_tcp_rules_without_endpoint_proof() {
+        for predicate in ["DST-PORT,9000,DIRECT", "NETWORK,tcp,DIRECT"] {
+            let rules = parse(&["IP-CIDR,192.0.2.0/24,DIRECT", predicate, "MATCH,DIRECT"]);
+            for outcome in [
+                compile_fast_path(&rules, 1),
+                compile_fast_path_with_proxy_udp4(&rules, 1, |_, _| true),
+                compile_fast_path_with_endpoints(&rules, 1, |_, _| true, None),
+            ] {
+                let outcome = outcome.expect("no TCP entry to count");
+                assert!(outcome.stop().is_some());
+                assert!(outcome.should_attach());
+                assert_eq!(outcome.plan().v4_len(), 1);
+                assert!(outcome.plan().v6_rules().is_empty());
+                assert_eq!(outcome.plan().tcp_direct(), None);
+                assert_eq!(outcome.plan().tcp_excluded_v4(), None);
+            }
+        }
     }
 
     fn host_prefix(address: IpAddr) -> FastPathPrefix {

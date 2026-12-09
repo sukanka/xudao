@@ -35,7 +35,7 @@ use xudao_proxy::{
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, MetadataRequirements, Network, Rule,
-    compile_fast_path_with_proxy_udp4,
+    compile_fast_path_with_endpoints,
 };
 
 use crate::health::{
@@ -463,20 +463,20 @@ impl RunningServer {
         Ok(false)
     }
 
-    /// Whether the live fast path needs periodic delivery checks.
+    /// Whether the live fast path needs periodic admission and delivery checks.
     pub fn monitors_fast_path(&self) -> bool {
         #[cfg(feature = "ebpf")]
-        return self.ebpf.as_ref().is_some_and(EbpfServer::redirect_active);
+        return self.ebpf.as_ref().is_some_and(EbpfServer::guarded_active);
         #[cfg(not(feature = "ebpf"))]
         false
     }
 
-    /// Suspend acceleration on loss of the request reservation or delivery path.
+    /// Suspend acceleration on loss of the namespace reservation or delivery path.
     pub fn check_fast_path(&mut self) -> Result<(), CoreError> {
         #[cfg(feature = "ebpf")]
         if let Some(server) = self.ebpf.as_mut()
-            && server.redirect_active()
-            && let Err(error) = server.revalidate_redirect(self._hybrid.as_ref())
+            && server.guarded_active()
+            && let Err(error) = server.revalidate_guarded(self._hybrid.as_ref())
         {
             tracing::warn!(code = error.code(), %error, "eBPF delivery prerequisites changed");
             server
@@ -592,11 +592,22 @@ fn dns_listen_addr(dns: &DnsConfig) -> SocketAddr {
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 1053)))
 }
 
-/// Compile the subset whose decisions depend only on a literal destination.
+/// Compile the subset whose decisions depend only on the forwarded tuple.
 fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPathPlan> {
     if config.mode != Mode::Rule
         || config.sniffer.enable
         || (config.dns.enable && config.dns.mode == ConfigDnsMode::FakeIp)
+    {
+        return None;
+    }
+    let linux_ebpf = cfg!(all(feature = "ebpf", target_os = "linux"));
+    if linux_ebpf
+        && (!matches!(
+            config.resolve_outbound(DIRECT),
+            Some(ConfigOutbound::Direct)
+        ) || config.outbounds.iter().any(|(name, outbound)| {
+            name.eq_ignore_ascii_case(DIRECT) && !matches!(outbound, ConfigOutbound::Direct)
+        }))
     {
         return None;
     }
@@ -641,7 +652,17 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
                 .next()
                 .is_none()
     };
-    match compile_fast_path_with_proxy_udp4(rules.rules(), max_rules, eligible) {
+    let tcp_endpoints = (linux_ebpf
+        && config.tun.as_ref().is_some_and(|tun| tun.enable)
+        && config
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.transparent)
+            .is_none_or(|inbound| inbound.listen.is_ipv4())
+        && endpoints_known
+        && config.proxy_providers.is_empty())
+    .then_some(&endpoints);
+    match compile_fast_path_with_endpoints(rules.rules(), max_rules, eligible, tcp_endpoints) {
         Ok(outcome) if outcome.should_attach() => Some(outcome.into_plan()),
         Ok(outcome) => {
             tracing::debug!(
@@ -2683,21 +2704,25 @@ mod tests {
         Engine::new(config).expect("engine")
     }
 
+    fn test_tun() -> TunConfig {
+        TunConfig {
+            enable: true,
+            device: None,
+            stack: None,
+            auto_route: None,
+            auto_redirect: None,
+            auto_detect_interface: None,
+            strict_route: None,
+            dns_hijack: Vec::new(),
+            route_exclude_address: Vec::new(),
+            mtu: None,
+        }
+    }
+
     #[test]
     fn transparent_datapath_uses_the_outbound_mark() {
         let config = Config {
-            tun: Some(TunConfig {
-                enable: true,
-                device: None,
-                stack: None,
-                auto_route: None,
-                auto_redirect: None,
-                auto_detect_interface: None,
-                strict_route: None,
-                dns_hijack: Vec::new(),
-                route_exclude_address: Vec::new(),
-                mtu: None,
-            }),
+            tun: Some(test_tun()),
             ..Config::default()
         };
         let engine = Engine::new(config).expect("engine");
@@ -2800,12 +2825,61 @@ mod tests {
         config.mode = Mode::Rule;
         config.sniffer.enable = true;
         assert!(
-            Engine::new(config)
+            Engine::new(config.clone())
                 .expect("engine")
                 .current()
                 .fast_path_plan
                 .is_none()
         );
+
+        #[cfg(all(feature = "ebpf", target_os = "linux"))]
+        {
+            config.sniffer.enable = false;
+            config.tun = Some(test_tun());
+            config
+                .rules
+                .insert(1, Rule::parse_mihomo("NETWORK,udp,DIRECT").expect("rule"));
+            let engine = Engine::new(config.clone()).expect("engine");
+            let state = engine.current();
+            let plan = state.fast_path_plan.as_ref().expect("CIDR plan");
+            assert!(plan.has_proxy_udp4());
+            assert_eq!(plan.tcp_direct(), None);
+            assert_eq!(plan.tcp_excluded_v4(), None);
+
+            config.rules[1] = Rule::parse_mihomo("NETWORK,tcp,DIRECT").expect("rule");
+            let engine = Engine::new(config.clone()).expect("engine");
+            let state = engine.current();
+            let plan = state.fast_path_plan.as_ref().expect("mixed plan");
+            assert!(plan.has_proxy_udp4());
+            assert!(plan.tcp_direct().is_some());
+            assert_eq!(
+                plan.tcp_excluded_v4(),
+                Some([Ipv4Addr::new(192, 0, 2, 1)].as_slice())
+            );
+            config.proxy_providers.insert(
+                "provider".into(),
+                proxy_provider(vec![], HealthCheckConfig::default()),
+            );
+            let engine = Engine::new(config.clone()).expect("engine");
+            let state = engine.current();
+            let plan = state
+                .fast_path_plan
+                .as_ref()
+                .expect("earlier UDP proxy plan");
+            assert!(plan.has_proxy_udp4());
+            assert_eq!(plan.tcp_direct(), None);
+            config.proxy_providers.clear();
+            config
+                .outbounds
+                .insert("fixed".into(), socks("example.org"));
+            assert!(
+                Engine::new(config)
+                    .expect("engine")
+                    .current()
+                    .fast_path_plan
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -2829,6 +2903,64 @@ mod tests {
 
         let engine = Engine::new(config).expect("engine");
         assert!(engine.current().fast_path_plan.is_none());
+    }
+
+    #[test]
+    fn fast_path_tcp_requires_linux_opt_in_capture_and_an_unrewritten_direct_target() {
+        use xudao_common::FastPathTcp;
+
+        let mut config = Config {
+            tun: Some(test_tun()),
+            ..Config::default()
+        };
+        config
+            .rules
+            .push(Rule::parse_mihomo("DST-PORT,9000,DIRECT").expect("rule"));
+        assert!(
+            Engine::new(config.clone())
+                .expect("engine")
+                .current()
+                .fast_path_plan
+                .is_none()
+        );
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.push("lan0".into());
+        let engine = Engine::new(config.clone()).expect("engine");
+        let fallback = engine
+            .current()
+            .fast_path_plan
+            .as_ref()
+            .and_then(FastPathPlan::tcp_direct);
+        if cfg!(all(feature = "ebpf", target_os = "linux")) {
+            assert_eq!(fallback, Some(FastPathTcp::DstPort(9000)));
+            assert!(engine.set_mode(Mode::Global).is_err());
+        } else {
+            assert_eq!(fallback, None);
+            assert!(engine.set_mode(Mode::Global).is_ok());
+        }
+
+        let mut fake_ip = config.clone();
+        fake_ip.dns.enable = true;
+        fake_ip.dns.mode = ConfigDnsMode::FakeIp;
+        let mut sniff = config.clone();
+        sniff.sniffer.enable = true;
+        let mut global = config.clone();
+        global.mode = Mode::Global;
+        let mut shadowed = config.clone();
+        shadowed
+            .outbounds
+            .insert(DIRECT.into(), ConfigOutbound::Reject);
+        let mut missing_capture = config;
+        missing_capture.tun = None;
+        for disabled in [fake_ip, sniff, global, shadowed, missing_capture] {
+            assert!(
+                Engine::new(disabled)
+                    .expect("engine")
+                    .current()
+                    .fast_path_plan
+                    .is_none()
+            );
+        }
     }
 
     #[test]

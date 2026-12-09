@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use aya::programs::tc::{SchedClassifier, TcAttachType};
 use serde_json::Value;
-use xudao_common::{FastPathPlan, FastPathRule};
+use xudao_common::{FastPathPlan, FastPathRule, FastPathTcp};
 use xudao_ebpf::abi::PROXY_UDP4_MARK;
 
 use super::*;
@@ -248,7 +248,60 @@ fn admission_rules(plan: &FastPathPlan, ingress: &[u32], allow_udp: bool) -> Str
             "add rule inet {TABLE_NAME} {ADMISSION_CHAIN} iif {{ {iif} }} {prefixes} {transport} ct direction original ct mark set ct mark | {DIRECT_MARK:#x} meta mark set 0 accept comment \"{ADMIT_RULE}\""
         );
     }
+    if let Some(selector) = plan.tcp_direct()
+        && let Some(endpoints) = plan.tcp_excluded_v4()
+        && let Some((_, cidrs)) = plan.v4_rules().split_last()
+    {
+        tcp_admission(&mut script, &iif, selector, endpoints, cidrs);
+    }
     script
+}
+
+fn tcp_admission(
+    script: &mut String,
+    iif: &str,
+    selector: FastPathTcp,
+    endpoints: &[Ipv4Addr],
+    cidrs: &[FastPathRule],
+) {
+    // Reservation protects the TC header checks through prerouting. A previously
+    // confirmed connection can already belong to the transparent listener.
+    let mut guard = format!(
+        "iif {{ {iif} }} meta nfproto ipv4 meta pkttype host ct state new \
+         ct direction original ct status & (confirmed | dnat | snat) == 0 \
+         ip version 4 ip hdrlength 5 ip frag-off & 0xbfff == 0 \
+         ip daddr != 224.0.0.0/3 ct original ip daddr != 224.0.0.0/3 \
+         fib daddr type unicast ip daddr != @{BYPASS4_SET} ct original ip daddr != @{BYPASS4_SET} \
+         meta l4proto tcp ct original protocol tcp ip length >= 40 tcp doff >= 5 \
+         tcp sport != {{ 0, 53 }} tcp dport != {{ 0, 53 }} \
+         ct original proto-src != {{ 0, 53 }} ct original proto-dst != {{ 0, 53 }} \
+         tcp flags & (fin | syn | rst | psh | ack | urg) == syn "
+    );
+    if !endpoints.is_empty() {
+        let endpoints = endpoints
+            .iter()
+            .map(Ipv4Addr::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(
+            guard,
+            "ip daddr != {{ {endpoints} }} ct original ip daddr != {{ {endpoints} }} "
+        );
+    }
+    if !cidrs.is_empty() {
+        let prefixes = cidrs.iter().map(prefix_text).collect::<Vec<_>>().join(", ");
+        let _ = write!(
+            guard,
+            "ip daddr != {{ {prefixes} }} ct original ip daddr != {{ {prefixes} }} "
+        );
+    }
+    if let FastPathTcp::DstPort(port) = selector {
+        let _ = write!(guard, "tcp dport {port} ct original proto-dst {port} ");
+    }
+    let _ = writeln!(
+        script,
+        "add rule inet {TABLE_NAME} {ADMISSION_CHAIN} {guard}ct mark set ct mark | {DIRECT_MARK:#x} meta mark set 0 accept comment \"{ADMIT_RULE}\""
+    );
 }
 
 fn prefix_text(rule: &FastPathRule) -> String {
@@ -318,6 +371,7 @@ pub(crate) fn validate_redirect(
     device: &str,
     interfaces: &[String],
     program_id: Option<u32>,
+    reserve_direct: bool,
 ) -> Result<(), EbpfError> {
     let routes = json_command(
         "ip",
@@ -349,6 +403,9 @@ pub(crate) fn validate_redirect(
     if v4.iter().chain(v6).any(request_in_policy) {
         return Err(mark_error("a policy rule uses request bit 0x10"));
     }
+    if reserve_direct {
+        validate_direct_policy(v4)?;
+    }
     if !valid_udp_policy(v4) {
         return Err(route_error(
             "the IPv4 UDP TUN policy rule is absent or can be shadowed",
@@ -371,6 +428,33 @@ pub(crate) fn validate_redirect(
                 "IPv4 forwarding is unavailable on `{interface}`"
             )));
         }
+    }
+    validate_reservation(interfaces, program_id, reserve_direct)
+}
+
+pub(crate) fn validate_transport_admission(
+    interfaces: &[String],
+    program_id: Option<u32>,
+) -> Result<(), EbpfError> {
+    if !forwarding("all") || interfaces.iter().any(|interface| !forwarding(interface)) {
+        return Err(mark_error(
+            "IPv4 forwarding is unavailable on the configured ingress",
+        ));
+    }
+    let policy = json_command("ip", &["-4", "-j", "rule", "show"]).map_err(mark_error)?;
+    let policy = policy
+        .as_array()
+        .ok_or_else(|| mark_error("invalid IPv4 policy rule output"))?;
+    validate_direct_policy(policy)?;
+    validate_reservation(interfaces, program_id, true)
+}
+
+fn validate_reservation(
+    interfaces: &[String],
+    program_id: Option<u32>,
+    reserve_direct: bool,
+) -> Result<(), EbpfError> {
+    for interface in interfaces {
         validate_ingress(interface, program_id)?;
     }
     for table_file in ["/proc/net/ip_tables_names", "/proc/net/ip6_tables_names"] {
@@ -384,7 +468,7 @@ pub(crate) fn validate_redirect(
         }
     }
     let nft = json_command("nft", &["-j", "list", "ruleset"]).map_err(mark_error)?;
-    validate_nft_reservation(&nft)
+    validate_nft_reservation(&nft, reserve_direct)
 }
 
 fn forwarding(interface: &str) -> bool {
@@ -461,8 +545,18 @@ fn mark_number(value: &Value) -> Option<u32> {
 }
 
 fn request_in_policy(rule: &Value) -> bool {
-    rule.get("fwmark").is_some()
-        && (mark_number(&rule["fwmask"]).unwrap_or(u32::MAX) & PROXY_UDP4_MARK != 0)
+    policy_uses_bit(rule, PROXY_UDP4_MARK)
+}
+
+fn policy_uses_bit(rule: &Value, bit: u32) -> bool {
+    rule.get("fwmark").is_some() && (mark_number(&rule["fwmask"]).unwrap_or(u32::MAX) & bit != 0)
+}
+
+fn validate_direct_policy(rules: &[Value]) -> Result<(), EbpfError> {
+    if rules.iter().any(|rule| policy_uses_bit(rule, DIRECT_MARK)) {
+        return Err(mark_error("an IPv4 policy rule uses DIRECT bit 0x8"));
+    }
+    Ok(())
 }
 
 fn valid_udp_policy(rules: &[Value]) -> bool {
@@ -503,7 +597,7 @@ fn valid_udp_policy(rules: &[Value]) -> bool {
     udp_rules == 1
 }
 
-fn validate_nft_reservation(nft: &Value) -> Result<(), EbpfError> {
+fn validate_nft_reservation(nft: &Value, reserve_direct: bool) -> Result<(), EbpfError> {
     let entries = nft["nftables"]
         .as_array()
         .ok_or_else(|| mark_error("invalid nft ruleset output"))?;
@@ -516,16 +610,18 @@ fn validate_nft_reservation(nft: &Value) -> Result<(), EbpfError> {
         }
         if let Some(chain) = entry.get("chain") {
             let hook = chain["hook"].as_str();
-            if owns(chain) {
-                if chain["name"] == PREROUTING_CHAIN {
-                    own_prerouting = hook == Some("prerouting") && chain["prio"] == -150i64;
-                }
-            } else if hook == Some("ingress")
-                || (hook == Some("prerouting") && chain["prio"].as_i64().is_none_or(|p| p <= -150))
+            if owns(chain) && chain["name"] == PREROUTING_CHAIN {
+                own_prerouting = hook == Some("prerouting") && chain["prio"] == -150i64;
+            } else if (!owns(chain) || reserve_direct)
+                && (hook == Some("ingress")
+                    || (hook == Some("prerouting")
+                        && (reserve_direct || chain["prio"].as_i64().is_none_or(|p| p <= -150))))
             {
-                return Err(mark_error(
-                    "an external netfilter hook can run before the request consumer",
-                ));
+                return Err(mark_error(if reserve_direct {
+                    "another netfilter hook can change the forwarded tuple before routing"
+                } else {
+                    "an external netfilter hook can run before the request consumer"
+                }));
             }
         }
         if let Some(rule) = entry.get("rule") {
@@ -628,12 +724,116 @@ mod tests {
         let later = json!({"chain": {"family": "inet", "table": "firewall", "hook": "prerouting", "prio": -100}});
         let early = json!({"chain": {"family": "inet", "table": "firewall", "hook": "prerouting", "prio": -150}});
         let mark = json!({"rule": {"family": "inet", "table": "firewall", "expr": [{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 16}}]}});
-        assert!(validate_nft_reservation(&json!({"nftables": [base, later]})).is_ok());
+        assert!(validate_nft_reservation(&json!({"nftables": [base, later]}), false).is_ok());
         for conflict in [early, mark] {
-            let error =
-                validate_nft_reservation(&json!({"nftables": [base, conflict]})).unwrap_err();
+            let error = validate_nft_reservation(&json!({"nftables": [base, conflict]}), false)
+                .unwrap_err();
             assert_eq!(error.code(), "ebpf.redirect.mark_conflict");
         }
+    }
+
+    #[test]
+    fn transport_reservation_rejects_even_later_prerouting_but_allows_forwarding_filters() {
+        let base = json!({"chain": {"family": "inet", "table": "xudao", "name": "prerouting", "hook": "prerouting", "prio": -150}});
+        let late_nat = json!({"chain": {"family": "ip", "table": "firewall", "hook": "prerouting", "prio": -100}});
+        let late_owned = json!({"chain": {"family": "inet", "table": "xudao", "name": "other", "hook": "prerouting", "prio": -50}});
+        let forward =
+            json!({"chain": {"family": "inet", "table": "firewall", "hook": "forward", "prio": 0}});
+        assert!(validate_nft_reservation(&json!({"nftables": [base, forward]}), true).is_ok());
+        for conflict in [late_nat, late_owned] {
+            let error =
+                validate_nft_reservation(&json!({"nftables": [base, conflict]}), true).unwrap_err();
+            assert_eq!(error.code(), "ebpf.redirect.mark_conflict");
+        }
+    }
+
+    #[test]
+    fn tcp_fallback_guards_both_tuples_and_preserves_legacy_cidr_admissions() {
+        use xudao_common::{FastPathAction, FastPathPrefix};
+
+        let rule = |octet, len, action, rule_id| FastPathRule {
+            prefix: FastPathPrefix::v4([octet, 0, 0, 0], len).expect("valid prefix"),
+            action,
+            rule_id,
+        };
+        let plan = FastPathPlan::new(
+            vec![
+                rule(20, 8, FastPathAction::Direct, 0),
+                rule(21, 8, FastPathAction::Punt, 1),
+                rule(22, 8, FastPathAction::ProxyUdp4, 2),
+                rule(
+                    0,
+                    0,
+                    FastPathAction::DirectTcp4(FastPathTcp::DstPort(9000)),
+                    3,
+                ),
+            ],
+            vec![],
+        )
+        .with_tcp_excluded_v4(vec![Ipv4Addr::new(192, 0, 2, 6)]);
+        let at_startup = admission_rules(&plan, &[3], true);
+        let after_reload = admission_rules(&plan, &[3], false);
+        let [legacy, tcp]: [&str; 2] = at_startup.lines().collect::<Vec<_>>().try_into().unwrap();
+        assert!(legacy.contains("ip daddr { 20.0.0.0/8 } meta l4proto { tcp, udp }"));
+        for check in [
+            "iif { 3 } meta nfproto ipv4 meta pkttype host ct state new",
+            "ct direction original ct status & (confirmed | dnat | snat) == 0",
+            "ip version 4 ip hdrlength 5 ip frag-off & 0xbfff == 0",
+            "fib daddr type unicast",
+            "ip daddr != @bypass4 ct original ip daddr != @bypass4",
+            "ip daddr != { 192.0.2.6 } ct original ip daddr != { 192.0.2.6 }",
+            "ip daddr != { 20.0.0.0/8, 21.0.0.0/8, 22.0.0.0/8 }",
+            "ct original ip daddr != { 20.0.0.0/8, 21.0.0.0/8, 22.0.0.0/8 }",
+            "meta l4proto tcp ct original protocol tcp ip length >= 40 tcp doff >= 5",
+            "tcp sport != { 0, 53 } tcp dport != { 0, 53 }",
+            "ct original proto-src != { 0, 53 } ct original proto-dst != { 0, 53 }",
+            "tcp flags & (fin | syn | rst | psh | ack | urg) == syn",
+            "tcp dport 9000 ct original proto-dst 9000",
+            "ct mark set ct mark | 0x8 meta mark set 0 accept",
+        ] {
+            assert!(tcp.contains(check), "missing {check}");
+        }
+        assert!(
+            after_reload
+                .lines()
+                .next()
+                .unwrap()
+                .contains("tcp flags & (syn | ack) == syn")
+        );
+        assert_eq!(after_reload.lines().nth(1), Some(tcp));
+    }
+
+    #[test]
+    fn reload_admits_delayed_tcp_marks_using_only_the_current_selector() {
+        use xudao_common::{FastPathAction, FastPathPrefix};
+
+        let plan = |selector| {
+            FastPathPlan::new(
+                vec![FastPathRule {
+                    prefix: FastPathPrefix::v4([0; 4], 0).expect("default prefix"),
+                    action: FastPathAction::DirectTcp4(selector),
+                    rule_id: 0,
+                }],
+                vec![],
+            )
+        };
+        let old = plan(FastPathTcp::DstPort(9000)).with_tcp_excluded_v4(vec![]);
+        let next = plan(FastPathTcp::DstPort(9001)).with_tcp_excluded_v4(vec![]);
+        assert!(
+            admission_rules(&old, &[3], false)
+                .contains("tcp dport 9000 ct original proto-dst 9000")
+        );
+        let current = admission_rules(&next, &[3], false);
+        assert!(current.contains("tcp dport 9001 ct original proto-dst 9001"));
+        assert!(!current.contains("9000"));
+        assert!(admission_rules(&FastPathPlan::default(), &[3], false).is_empty());
+
+        let wildcard = plan(FastPathTcp::AnyPort);
+        assert!(admission_rules(&wildcard, &[3], true).is_empty());
+        let current = admission_rules(&wildcard.with_tcp_excluded_v4(vec![]), &[3], true);
+        assert_eq!(current.lines().count(), 1);
+        assert!(current.contains("meta l4proto tcp ct original protocol tcp"));
+        assert!(!current.contains("udp"));
     }
 
     #[test]
@@ -652,5 +852,19 @@ mod tests {
         assert!(!request_in_policy(
             &json!({"fwmark": "0x2", "fwmask": "0x2"})
         ));
+    }
+
+    #[test]
+    fn a_guarded_tcp_plan_reserves_the_direct_mark_in_ipv4_policy_routing() {
+        assert!(validate_direct_policy(&[json!({"fwmark": "0x2", "fwmask": "0x2"})]).is_ok());
+        for policy in [
+            json!({"fwmark": "0", "fwmask": "0x8"}),
+            json!({"fwmark": 0}),
+        ] {
+            assert_eq!(
+                validate_direct_policy(&[policy]).unwrap_err().code(),
+                "ebpf.redirect.mark_conflict"
+            );
+        }
     }
 }
