@@ -19,7 +19,7 @@
 # table, route, or TUN device is touched.
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 BIN=${XUDAO_BIN:-"$ROOT/target/debug/xudao"}
 NS="xudao-ebpf-$$"
 CLIENT_NS="xudao-ebpf-$$-c"
@@ -125,6 +125,29 @@ generation() {
     map_json "$STATE_ID" | python3 "$ROOT/tests/netns/ebpf_map.py" state
 }
 
+install_late_mark() {
+    # The CIDR-only fixture can simulate a delayed mark in its own base
+    # chain after conntrack and just before the production prerouting hook.
+    ip netns exec "$NS" nft -f - <<EOF || fail "cannot install the simulated late $1 mark"
+add chain inet xudao test_late_mark { type filter hook prerouting priority -151; policy accept; }
+add rule inet xudao test_late_mark iifname "veth-s" ip saddr 10.99.0.2 ip daddr $DIRECT_IP $1 dport $2 ${4-} counter meta mark set $3
+EOF
+}
+
+remove_late_mark() {
+    late_listing=$(ip netns exec "$NS" nft list chain inet xudao test_late_mark) ||
+        fail "cannot read the simulated late mark chain"
+    late_packets=$(printf '%s\n' "$late_listing" |
+        awk '/counter packets/ { for (i=1; i<NF; i++) if ($i == "packets") print $(i+1) }')
+    case "$late_packets" in
+        ''|*[!0-9]*) fail "expected one packet counter in the simulated late mark chain" ;;
+    esac
+    ip netns exec "$NS" nft -f - <<'EOF' || fail "cannot remove the simulated late mark chain"
+flush chain inet xudao test_late_mark
+delete chain inet xudao test_late_mark
+EOF
+}
+
 proxy_commits() {
     ip netns exec "$NS" nft list chain inet xudao ebpf_udp4 |
         awk '/xudao eBPF commit/ { for (i=1; i<NF; i++) if ($i == "packets") print $(i+1) }'
@@ -162,6 +185,7 @@ assert_flow() {
 
 write_config() {
     direct_target=$1
+    proxied_target=${2:-PROXY}
     cat >"$TMP/config.yaml" <<YAML
 mode: rule
 log-level: debug
@@ -204,7 +228,7 @@ proxies:
 
 rules:
   - IP-CIDR,198.51.100.0/24,$direct_target
-  - IP-CIDR,203.0.113.0/24,PROXY
+  - IP-CIDR,203.0.113.0/24,$proxied_target
   - IP-CIDR6,2001:db8:2::/64,DIRECT
   - MATCH,DIRECT
 YAML
@@ -496,8 +520,7 @@ grep -q 'held tcp ok' "$TMP/hold-client.log" ||
 
 # Inject an old DIRECT mark at the consumer boundary to simulate an skb
 # delayed across publication. A fresh flow must still use the new policy.
-ip netns exec "$NS" nft insert rule inet xudao prerouting iifname veth-s \
-    ip daddr "$DIRECT_IP" tcp dport "$TCP_PORT" meta mark set 0x8 comment '"test delayed DIRECT mark"'
+install_late_mark tcp "$TCP_PORT" 0x8 'tcp flags & (syn | ack) == syn'
 # A new connection to the same prefix must now use the PROXY rule. The held
 # flow must not have produced a second CONNECT, so exactly one is expected.
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
@@ -509,8 +532,8 @@ connect_count=$(grep -c "socks connect $DIRECT_IP $TCP_PORT" "$SOCKS_LOG" || tru
 if ! grep -Eq "configuration reloaded" "$LOG"; then
     fail "reload completion was not logged"
 fi
-late_handle=$(ip netns exec "$NS" nft -a list chain inet xudao prerouting | awk '/test delayed DIRECT mark/ { print $NF }')
-ip netns exec "$NS" nft delete rule inet xudao prerouting handle "$late_handle"
+remove_late_mark
+[ "$late_packets" -ge 1 ] || fail "no initial TCP SYN received the simulated late DIRECT mark"
 echo "reload: a late DIRECT mark could not bypass PROXY and the held DIRECT flow survived"
 
 # Return the first prefix to DIRECT. A new UDP flow still visits userspace
@@ -525,26 +548,60 @@ done
 [ "$(generation)" = "3" ] || fail "the second reload did not reuse the slot with a fresh generation"
 assert_ids 3
 # Inject a late UDP capture request. The live snapshot chooses DIRECT.
-ip netns exec "$NS" nft insert rule inet xudao prerouting iifname veth-s \
-    ip daddr "$DIRECT_IP" udp dport "$UDP_PORT" meta mark set 0x10 comment '"test delayed UDP request"'
+install_late_mark udp "$UDP_PORT" 0x10
 commits_before=$(proxy_commits)
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" udp "$DIRECT_IP" "$UDP_PORT" reloaded-direct
 assert_flow "opening UDP flow" "$DIRECT_IP:$UDP_PORT" DIRECT
 [ "$(proxy_commits)" -gt "$commits_before" ] || fail "late UDP request missed the live relay"
-late_handle=$(ip netns exec "$NS" nft -a list chain inet xudao prerouting | awk '/test delayed UDP request/ { print $NF }')
-ip netns exec "$NS" nft delete rule inet xudao prerouting handle "$late_handle"
+remove_late_mark
+[ "$late_packets" -eq 1 ] || fail "expected one simulated late UDP request, saw $late_packets"
 
-# A reload may not activate a proxy plan without its actual TUN route.
-ip netns exec "$NS" ip -4 route del default dev "$TUN" table 2024 proto 242
-kill -HUP "$XUDAO_PID"
+# Publish a DIRECT-only plan before removing the route. Its retained request
+# chain clears old marks without committing new UDP deliveries.
+write_config DIRECT DIRECT
+kill -HUP "$XUDAO_PID" || fail "cannot publish a DIRECT-only plan before withdrawing the route"
 attempt=0
-while ! grep -q 'ebpf.redirect.route' "$LOG" && [ "$attempt" -lt 100 ]; do
+while [ "$(generation 2>/dev/null)" != "4" ] && [ "$attempt" -lt 100 ]; do
+    kill -0 "$XUDAO_PID" 2>/dev/null || fail "xudao exited during the DIRECT-only reload"
     attempt=$((attempt + 1))
     sleep 0.1
 done
-grep -q 'ebpf.redirect.route' "$LOG" || fail "missing TUN route was not reported"
-[ "$(generation)" = "3" ] || fail "required reload replaced the old generation despite a missing route"
+assert_ids 4
+request_chain=$(ip netns exec "$NS" nft list chain inet xudao ebpf_udp4) ||
+    fail "cannot verify the retained IPv4 UDP request chain"
+case "$request_chain" in
+    *'xudao eBPF commit'*) fail "DIRECT-only generation still has an active UDP redirect" ;;
+esac
+
+# Try to activate a candidate that requires the missing IPv4 TUN route.
+ip netns exec "$NS" ip -4 route del default dev "$TUN" table 2024 proto 242
+write_config PROXY
+reject_log_start=$(wc -l <"$LOG")
+kill -HUP "$XUDAO_PID" || fail "cannot attempt a PROXY reload with the TUN route missing"
+attempt=0
+rejected=0
+while [ "$attempt" -lt 100 ]; do
+    kill -0 "$XUDAO_PID" 2>/dev/null || fail "xudao exited during the missing-route reload"
+    if tail -n "+$((reject_log_start + 1))" "$LOG" |
+        grep -F 'eBPF reload rejected' | grep -q 'ebpf.redirect.route'; then
+        rejected=1
+        break
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+[ "$rejected" -eq 1 ] || fail "missing TUN route did not reject the candidate reload"
+assert_ids 4
+direct_before_rejection_probe=$(stats_total 0) || fail "cannot read DIRECT counter after rejected reload"
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
+    tcp "$DIRECT_IP" "$TCP_PORT" rejected-reload-direct
+[ "$(stats_total 0)" -gt "$direct_before_rejection_probe" ] ||
+    fail "old DIRECT publication did not classify TCP with the TUN route missing"
+[ "$(grep -c "socks connect $DIRECT_IP $TCP_PORT" "$SOCKS_LOG" || true)" -eq "$connect_count" ] ||
+    fail "the rejected PROXY candidate relayed the TCP probe"
+assert_ids 4
 ip netns exec "$NS" ip -4 route add default dev "$TUN" table 2024 proto 242
+echo "reload: missing TUN route rejected the PROXY plan and generation 4 still forwards TCP"
 
 # 6. Graceful shutdown must preserve an administrator's egress filter,
 # even when the daemon created its clsact qdisc.
