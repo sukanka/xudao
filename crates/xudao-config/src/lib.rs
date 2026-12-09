@@ -12,6 +12,7 @@ mod model;
 mod native;
 mod provider_files;
 mod provider_routes;
+mod provider_update;
 mod providers;
 mod refresh;
 mod smux;
@@ -36,6 +37,7 @@ pub use model::{
     VmessOutbound, WsOptions,
 };
 pub use provider_files::DirectSeedFetcher;
+pub use provider_update::{PreparedProviderUpdate, ProviderSource};
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
     download_direct_provider, routed_provider_request,

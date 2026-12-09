@@ -13,6 +13,7 @@ use crate::native;
 use crate::provider_files::{
     CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, ProviderFiles, publish_seeds,
 };
+use crate::provider_update::ProviderInputs;
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -127,6 +128,7 @@ pub fn prepare_from_path(
     })?;
 
     Arc::new(ProviderConfigSource {
+        inputs: ProviderInputs::default(),
         text: text.into(),
         format,
         base: Some(base.to_path_buf()),
@@ -144,6 +146,7 @@ pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
 
 fn parse_text(text: &str, format: ConfigFormat) -> Result<LoadedConfig, ConfigError> {
     Arc::new(ProviderConfigSource {
+        inputs: ProviderInputs::default(),
         text: text.into(),
         format,
         base: None,
@@ -153,11 +156,12 @@ fn parse_text(text: &str, format: ConfigFormat) -> Result<LoadedConfig, ConfigEr
 }
 
 /// Original source for repeatable validation of provider cache candidates.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderConfigSource {
-    text: Arc<str>,
-    format: ConfigFormat,
-    base: Option<PathBuf>,
+    pub(crate) text: Arc<str>,
+    pub(crate) format: ConfigFormat,
+    pub(crate) base: Option<PathBuf>,
+    pub(crate) inputs: ProviderInputs,
 }
 
 impl std::fmt::Debug for ProviderConfigSource {
@@ -179,7 +183,10 @@ impl ProviderConfigSource {
         if !loaded.config.proxy_providers.is_empty()
             || !loaded.config.rule_provider_caches.is_empty()
         {
-            loaded.config.provider_source = Some(Arc::clone(self));
+            loaded.config.provider_source = Some(Arc::new(Self {
+                inputs: files.inputs.take(),
+                ..self.as_ref().clone()
+            }));
         }
         Ok(loaded)
     }
@@ -278,7 +285,7 @@ fn finish(
     })
 }
 
-fn validate(
+pub(crate) fn validate(
     config: &Config,
     warnings: &mut Vec<String>,
     format: ConfigFormat,

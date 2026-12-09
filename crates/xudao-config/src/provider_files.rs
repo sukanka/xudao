@@ -6,6 +6,9 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use http::HeaderMap;
+use sha2::{Digest, Sha256};
+
+use crate::provider_update::ProviderInputs;
 use url::Url;
 
 use crate::fetch::{
@@ -60,7 +63,7 @@ impl FileIdentity {
 pub(crate) struct ObservedProviders(BTreeMap<PathBuf, Option<FileIdentity>>);
 
 impl ObservedProviders {
-    fn observe(&mut self, path: &Path) -> Result<(), ConfigError> {
+    pub(crate) fn observe(&mut self, path: &Path) -> Result<(), ConfigError> {
         if !self.0.contains_key(path) {
             self.0.insert(path.to_path_buf(), FileIdentity::at(path)?);
         }
@@ -90,6 +93,7 @@ pub(crate) struct ProviderFiles<'a> {
     capture: bool,
     staged_bytes: u64,
     observed: RefCell<ObservedProviders>,
+    pub(crate) inputs: RefCell<ProviderInputs>,
 }
 
 impl<'a> ProviderFiles<'a> {
@@ -100,6 +104,7 @@ impl<'a> ProviderFiles<'a> {
             bootstrap,
             capture: false,
             staged_bytes: 0,
+            inputs: RefCell::default(),
             observed: RefCell::default(),
         }
     }
@@ -113,6 +118,7 @@ impl<'a> ProviderFiles<'a> {
             bootstrap: None,
             capture: false,
             staged_bytes: 0,
+            inputs: RefCell::default(),
             observed: RefCell::new(observed),
         })
     }
@@ -201,16 +207,22 @@ impl<'a> ProviderFiles<'a> {
         name: &str,
         path: &Path,
     ) -> Result<String, ConfigError> {
-        if let Some(bytes) = self.staged.get(path) {
-            return std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| {
+        let text = if let Some(bytes) = self.staged.get(path) {
+            std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| {
                 ConfigError::Invalid(format!(
                     "{kind} `{name}` candidate at {} is not valid UTF-8",
                     path.display()
                 ))
-            });
-        }
-        self.observed.borrow_mut().observe(path)?;
-        read_text(kind, name, path)
+            })?
+        } else {
+            self.observed.borrow_mut().observe(path)?;
+            read_text(kind, name, path)?
+        };
+        self.inputs
+            .borrow_mut()
+            .digests
+            .insert(path.to_owned(), Sha256::digest(text.as_bytes()).into());
+        Ok(text)
     }
 }
 

@@ -661,7 +661,14 @@ pub(crate) fn parse_with_files(
             NativeRule::RuleSet { provider, target } => {
                 validate_nonempty(&provider, "rule-set provider")?;
                 validate_nonempty(&target, "rule target")?;
-                rules.extend(providers.expand_with_files(files, &provider, &target)?);
+                let expanded = providers.expand_with_files(files, &provider, &target)?;
+                files.inputs.borrow_mut().record_use(
+                    &provider,
+                    &target,
+                    rules.len(),
+                    expanded.len(),
+                );
+                rules.extend(expanded);
             }
             other => rules.push(convert_rule(other)?),
         }
