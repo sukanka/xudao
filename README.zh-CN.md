@@ -29,7 +29,9 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
   `override-destination`、端口范围和 `skip-domain`；嗅探使用有界 peek，不会
   消耗转发字节。UDP 嗅探可在配置的端口上提取 QUIC v1 和 v2 Initial 包中的 SNI，
-  保留首个数据报的内容和原始拨号地址。
+  保留首个数据报的内容和原始拨号地址。显式配置 DNS 嗅探端口后，首个明文 UDP 或
+  TCP 查询的域名可用于选路，并在活动连接中显示。出站仍连接客户端指定的 DNS
+  服务器。[DNS 报文嗅探](docs/sniff-dns.md)
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查、
   `default-selected`、`timeout`、`expected-status`、`max-failed-times`、延迟启动
   检查，以及通过 API 切换 select 组。
@@ -90,7 +92,6 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   rooted Android 的 root 辅助程序也仍待完成。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- DNS 报文嗅探。
 - 按 provider 热切换，以及 provider `proxy` 的抓取路由。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。

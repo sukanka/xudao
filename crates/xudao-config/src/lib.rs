@@ -13,6 +13,7 @@ mod native;
 mod providers;
 mod refresh;
 mod smux;
+mod sniffer;
 mod stream_transport;
 
 pub use error::ConfigError;
@@ -42,4 +43,17 @@ pub use smux::SmuxConfig;
 pub(crate) struct BuildResult {
     pub config: Config,
     pub warnings: Vec<String>,
+}
+
+fn warn_extra<V>(
+    warnings: &mut Vec<String>,
+    context: &str,
+    extra: &std::collections::BTreeMap<String, V>,
+) {
+    if !extra.is_empty() {
+        warnings.push(format!(
+            "{context} has unsupported keys: {}",
+            extra.keys().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
 }

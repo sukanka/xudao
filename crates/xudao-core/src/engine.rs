@@ -1521,18 +1521,14 @@ impl EngineState {
             return Ok(Some(domain));
         }
 
-        if sniffer.parse_pure_ip() {
-            let protocols = sniffer.protocols_for_port(target.port);
-            if !protocols.is_empty()
-                && let Some(found) =
-                    sniff::sniff_tcp(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
-                && !sniffer.is_skipped(&found.domain)
-            {
-                if sniffer.override_destination() {
-                    *target = Target::new(TargetHost::Domain(found.domain.clone()), target.port)?;
-                }
-                return Ok(Some(found.domain));
+        if let Some(protocols) = sniffer.protocols_for_port(target.port, Network::Tcp)
+            && let Some(found) = sniff::sniff_tcp(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
+            && !sniffer.is_skipped(&found.domain)
+        {
+            if sniffer.override_destination(found.protocol) {
+                *target = Target::new(TargetHost::Domain(found.domain.clone()), target.port)?;
             }
+            return Ok(Some(found.domain));
         }
 
         if sniffer.force_dns_mapping() {
@@ -2109,7 +2105,8 @@ impl TrafficHandler for EngineState {
                 domain = self.shared.domain_map.lookup(&address);
             }
             if domain.is_none()
-                && let Some(sniffer) = self.sniffer.as_ref().filter(|s| s.sniffs_quic(target.port))
+                && let Some(sniffer) = &self.sniffer
+                && let Some(protocols) = sniffer.protocols_for_port(target.port, Network::Udp)
             {
                 let packet = tokio::time::timeout(idle, packets.recv())
                     .await
@@ -2119,9 +2116,8 @@ impl TrafficHandler for EngineState {
                 let Some(packet) = packet else {
                     return Ok(());
                 };
-                // A different address may reach a different QUIC endpoint.
-                // Use SNI for routing and tracking and dial the original IP.
-                domain = sniff::parse_quic_initial(&packet)
+                // QUIC SNI and DNS questions describe the flow for routing only.
+                domain = sniff::sniff_udp(&packet, &protocols)
                     .filter(|found| !sniffer.is_skipped(&found.domain))
                     .map(|found| found.domain);
                 first_packet = Some(packet);

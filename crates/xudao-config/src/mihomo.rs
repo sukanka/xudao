@@ -7,7 +7,6 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use xudao_rules::Rule;
 
-use crate::BuildResult;
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
 use crate::fetch::{ensure_cached, read_text, resolve_path, validate_headers, validate_http_url};
@@ -17,16 +16,18 @@ use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
     ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig,
     HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
-    PortRange, ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT,
-    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, StreamTransport,
-    TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
+    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
+    Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
+    WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
+use crate::sniffer::{SnifferInput, convert_sniffer};
 use crate::stream_transport::{
     GrpcTransportOptions, H2TransportOptions, HttpOptions, StringOrList,
 };
+use crate::{BuildResult, warn_extra};
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
 
@@ -101,7 +102,7 @@ struct MihomoConfig {
     #[serde(default)]
     ebpf: Option<MihomoEbpf>,
     #[serde(default)]
-    sniffer: Option<MihomoSniffer>,
+    sniffer: Option<SnifferInput>,
     #[serde(default)]
     listeners: Vec<serde_yaml_ng::Value>,
     #[serde(flatten)]
@@ -448,55 +449,6 @@ struct MihomoEbpf {
     max_rules: Option<u32>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct MihomoSniffer {
-    #[serde(default)]
-    enable: bool,
-    #[serde(default)]
-    force_dns_mapping: Option<bool>,
-    #[serde(default)]
-    parse_pure_ip: Option<bool>,
-    #[serde(default)]
-    override_destination: Option<bool>,
-    #[serde(default)]
-    sniff: BTreeMap<String, MihomoSniffProtocol>,
-    #[serde(default)]
-    skip_domain: Vec<String>,
-    #[serde(flatten)]
-    extra: BTreeMap<String, serde_yaml_ng::Value>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct MihomoSniffProtocol {
-    #[serde(default)]
-    ports: Vec<PortSpecValue>,
-    #[serde(flatten)]
-    extra: BTreeMap<String, serde_yaml_ng::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum PortSpecValue {
-    Number(u16),
-    Text(String),
-}
-
-impl PortSpecValue {
-    fn into_range(self, context: &str) -> Result<PortRange, ConfigError> {
-        match self {
-            Self::Number(port) => PortRange::new(port, port).ok_or_else(|| {
-                ConfigError::Invalid(format!("{context}: port {port} is not a valid port number"))
-            }),
-            Self::Text(value) => PortRange::parse(&value).ok_or_else(|| {
-                ConfigError::Invalid(format!(
-                    "{context}: `{value}` is not a valid port or port range"
-                ))
-            }),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -867,19 +819,6 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     config.ensure_builtins();
 
     Ok(BuildResult { config, warnings })
-}
-
-fn warn_extra(
-    warnings: &mut Vec<String>,
-    context: &str,
-    extra: &BTreeMap<String, serde_yaml_ng::Value>,
-) {
-    if !extra.is_empty() {
-        warnings.push(format!(
-            "{context} has unsupported keys: {}",
-            extra.keys().cloned().collect::<Vec<_>>().join(", ")
-        ));
-    }
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -2030,44 +1969,6 @@ fn convert_ebpf(ebpf: Option<MihomoEbpf>, warnings: &mut Vec<String>) -> EbpfCon
         require: ebpf.require,
         max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
     }
-}
-
-fn convert_sniffer(
-    sniffer: Option<MihomoSniffer>,
-    warnings: &mut Vec<String>,
-) -> Result<SnifferConfig, ConfigError> {
-    let Some(sniffer) = sniffer else {
-        return Ok(SnifferConfig::default());
-    };
-    warn_extra(warnings, "sniffer", &sniffer.extra);
-    let mut protocols = BTreeMap::new();
-    for (protocol, spec) in sniffer.sniff {
-        let Some(protocol) = SnifferProtocol::parse(&protocol) else {
-            warnings.push(format!(
-                "sniffer protocol `{protocol}` is not supported; ignored"
-            ));
-            continue;
-        };
-        warn_extra(
-            warnings,
-            &format!("sniffer {}", protocol.as_str()),
-            &spec.extra,
-        );
-        let mut ports = Vec::with_capacity(spec.ports.len());
-        for port in spec.ports {
-            ports.push(port.into_range(&format!("sniffer {}", protocol.as_str()))?);
-        }
-        protocols.insert(protocol, ports);
-    }
-
-    Ok(SnifferConfig {
-        enable: sniffer.enable,
-        force_dns_mapping: sniffer.force_dns_mapping.unwrap_or(false),
-        parse_pure_ip: sniffer.parse_pure_ip.unwrap_or(false),
-        override_destination: sniffer.override_destination.unwrap_or(false),
-        protocols,
-        skip_domain: sniffer.skip_domain,
-    })
 }
 
 #[cfg(test)]

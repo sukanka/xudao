@@ -33,7 +33,9 @@ still in progress.
   `force-dns-mapping`, `override-destination`, port ranges, and `skip-domain`
   are honored; sniffing uses a bounded peek and never consumes relay bytes.
   UDP sniffing extracts SNI from QUIC v1 and v2 Initial packets on configured
-  ports, preserving the original datagram and dial address.
+  ports, preserving the original datagram and dial address. Explicit DNS ports
+  enable first-question routing for plaintext UDP and TCP flows while dialing
+  the original resolver. [DNS message sniffing](docs/sniff-dns.md)
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks, `default-selected`, `timeout`, `expected-status`,
   `max-failed-times`, lazy activation, and selector switching through the API.
@@ -108,7 +110,6 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
-- DNS message sniffing.
 - Per-provider hot swaps and provider `proxy` fetch routing.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no

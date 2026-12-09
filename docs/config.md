@@ -551,8 +551,8 @@ covers:
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `require`,
   `max_rules`); it remains off unless explicitly enabled (4.1);
-- `sniffer` (enable, DNS mapping, TCP HTTP/TLS and UDP QUIC port ranges, and
-  skipped domains);
+- `sniffer` (enable, DNS mapping, HTTP/TLS/QUIC port ranges, skipped domains
+  and the xudao DNS question extension in section 5.3);
 - `listeners` is not implemented and remains an error when non-empty.
 
 Compatibility rules:
@@ -825,8 +825,9 @@ present in the configuration.
 
 TUN settings are mapped to the Linux hybrid datapath (see 5.5). `check`
 validates the model. `run` starts the datapath when `tun.enable` is true.
-Sniffing applies to TCP HTTP/TLS and UDP QUIC (see 5.3). Transparent UDP uses
-the TUN relay described in 5.4 and 5.5.
+Sniffing supports HTTP/TLS over TCP, QUIC over UDP, and plaintext DNS on
+explicit TCP/UDP ports (see 5.3). Transparent UDP uses the TUN relay
+described in 5.4 and 5.5.
 
 DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
@@ -1016,15 +1017,19 @@ domains and bypass sniffing.
   that packet, including when split across CRYPTO frames in the packet. The
   inspection limit is 16 KiB. A partial ClientHello, unsupported version, or
   parse failure falls back to normal routing.
+- `DNS` is an opt-in xudao extension for one plaintext question in the first
+  UDP datagram or length-prefixed TCP frame. Its default port list is empty.
+  See the configuration examples, accepted wire forms and privacy behavior.
+  [DNS message sniffing](sniff-dns.md)
 - `parse-pure-ip` gates sniffing for bare-IP targets. When disabled, only the
   real-IP-to-domain map can supply a domain.
 - `force-dns-mapping: true` gives a known real-IP-to-domain mapping precedence
   over sniffing; when no mapping exists the sniffer still runs. When false, the
   mapping is only used if sniffing produced no usable domain.
 - Sniffed domains feed rule matching and connection tracking.
-  `override-destination: true` replaces the TCP dial target with the sniffed
-  domain. QUIC keeps the original IP for dialing, since resolving the SNI can
-  select a different QUIC endpoint.
+  `override-destination: true` replaces the HTTP or TLS dial target with the
+  sniffed domain. QUIC keeps the original IP for dialing. DNS preserves
+  the resolver IP and port on both transports.
 - `skip-domain` supports exact names, `+.suffix` (suffix and the suffix root),
   `*.suffix`, and generic `*`/`?` wildcards. A skipped sniff result is ignored,
   exactly as if sniffing had found nothing.
@@ -1050,7 +1055,7 @@ seconds (`UDP_IDLE_TIMEOUT`) without traffic. The relay rejects datagrams larger
 than 65535 bytes and applies a 10-second send timeout.
 
 `Engine::handle_udp` applies the same fake-IP mapping and DNS precedence as
-TCP. When QUIC sniffing applies (5.3), it inspects the first datagram before
+TCP. When QUIC or DNS sniffing applies (5.3), it inspects the first datagram before
 selecting a route and passes the original bytes to the relay ahead of the
 queued datagrams. It evaluates rules with `Network::Udp`, resolves DIRECT
 domain targets through the engine resolver, and records the flow with network
@@ -1071,7 +1076,7 @@ associations. Each association tracks at most 64 destination flows with the
 usual bounded channels, so one association can reach many destinations.
 Replies carry the destination address in the SOCKS5 UDP header, preserving the
 source the client sees, and the engine's rule, fake-IP, real-IP-to-domain
-mapping, and QUIC-sniffing paths run exactly as they do for datapath UDP flows.
+mapping, and UDP sniffing paths run exactly as they do for datapath UDP flows.
 SOCKS UDP has no client socket tuple, so process/UID attribution and
 source-address rules behave as described in 5.6.
 

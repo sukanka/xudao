@@ -19,6 +19,9 @@ use xudao_core::Engine;
 use xudao_proxy::{ConnectionMeta, ProxyError, Target, TrafficHandler, UdpFlow};
 use xudao_rules::Rule;
 
+#[path = "sniff/dns.rs"]
+mod dns_sniff;
+
 #[test]
 fn selects_proxy_group_member() {
     let mut config = test_config();

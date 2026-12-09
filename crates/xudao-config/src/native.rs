@@ -21,6 +21,7 @@ use crate::model::{
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
+use crate::sniffer::{SnifferInput, convert_sniffer};
 use crate::stream_transport::{GrpcTransportOptions, H2TransportOptions, HttpOptions};
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +45,8 @@ struct NativeConfig {
     tun: Option<NativeTun>,
     #[serde(default)]
     ebpf: Option<NativeEbpf>,
+    #[serde(default)]
+    sniffer: Option<SnifferInput>,
     #[serde(default, rename = "rule-providers")]
     rule_providers: BTreeMap<String, NativeRuleProvider>,
     #[serde(flatten)]
@@ -700,6 +703,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         rule_provider_caches,
         tun,
         ebpf,
+        sniffer: convert_sniffer(raw.sniffer, &mut warnings)?,
         find_process_mode,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,

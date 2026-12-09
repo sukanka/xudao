@@ -1,5 +1,6 @@
 use xudao_config::{SnifferConfig, SnifferProtocol as ConfigProtocol};
 use xudao_proxy::sniff::{PortRange, SniffConfig, SniffProtocol, SniffRule};
+use xudao_rules::Network;
 
 /// Engine-side view of the configured protocol sniffer.
 ///
@@ -25,6 +26,7 @@ impl SnifferSettings {
                     ConfigProtocol::Http => SniffProtocol::Http,
                     ConfigProtocol::Tls => SniffProtocol::Tls,
                     ConfigProtocol::Quic => SniffProtocol::Quic,
+                    ConfigProtocol::Dns => SniffProtocol::Dns,
                 },
                 ports: ports
                     .iter()
@@ -41,33 +43,36 @@ impl SnifferSettings {
         })
     }
 
-    /// TCP protocols configured for a destination port.
-    pub(crate) fn protocols_for_port(&self, port: u16) -> Vec<SniffProtocol> {
-        self.config
-            .protocols_for_port(port)
-            .into_iter()
-            .filter(|protocol| !matches!(protocol, SniffProtocol::Quic))
-            .collect()
-    }
-
-    pub(crate) fn sniffs_quic(&self, port: u16) -> bool {
-        self.parse_pure_ip && self.config.matches(SniffProtocol::Quic, port)
+    /// Only a configured protocol on this transport can trigger a first-payload read.
+    pub(crate) fn protocols_for_port(
+        &self,
+        port: u16,
+        network: Network,
+    ) -> Option<Vec<SniffProtocol>> {
+        if !self.parse_pure_ip {
+            return None;
+        }
+        let mut protocols = self.config.protocols_for_port(port);
+        protocols.retain(|protocol| match network {
+            Network::Tcp => matches!(
+                protocol,
+                SniffProtocol::Http | SniffProtocol::Tls | SniffProtocol::Dns
+            ),
+            Network::Udp => matches!(protocol, SniffProtocol::Quic | SniffProtocol::Dns),
+        });
+        (!protocols.is_empty()).then_some(protocols)
     }
 
     pub(crate) fn is_skipped(&self, domain: &str) -> bool {
         self.config.is_skipped(domain)
     }
 
-    pub(crate) fn parse_pure_ip(&self) -> bool {
-        self.parse_pure_ip
-    }
-
     pub(crate) fn force_dns_mapping(&self) -> bool {
         self.force_dns_mapping
     }
 
-    pub(crate) fn override_destination(&self) -> bool {
-        self.override_destination
+    pub(crate) fn override_destination(&self, protocol: SniffProtocol) -> bool {
+        self.override_destination && matches!(protocol, SniffProtocol::Http | SniffProtocol::Tls)
     }
 }
 
@@ -96,6 +101,10 @@ mod tests {
             ConfigProtocol::Quic,
             vec![ConfigPortRange::parse("443").expect("port")],
         );
+        protocols.insert(
+            ConfigProtocol::Dns,
+            vec![ConfigPortRange::parse("53").expect("port")],
+        );
         SnifferConfig {
             enable: true,
             force_dns_mapping: true,
@@ -116,15 +125,22 @@ mod tests {
     #[test]
     fn maps_protocols_ports_and_flags() {
         let settings = SnifferSettings::from_config(&config()).expect("settings");
-        assert!(settings.parse_pure_ip());
         assert!(settings.force_dns_mapping());
-        assert!(!settings.override_destination());
-        assert_eq!(settings.protocols_for_port(80), vec![SniffProtocol::Http]);
-        assert_eq!(settings.protocols_for_port(8443), vec![SniffProtocol::Http]);
-        assert_eq!(settings.protocols_for_port(443), vec![SniffProtocol::Tls]);
-        assert!(settings.protocols_for_port(53).is_empty());
-        assert!(settings.sniffs_quic(443));
-        assert!(!settings.sniffs_quic(8443));
+        assert!(!settings.override_destination(SniffProtocol::Http));
+        for (port, network, protocol) in [
+            (80, Network::Tcp, SniffProtocol::Http),
+            (8443, Network::Tcp, SniffProtocol::Http),
+            (443, Network::Tcp, SniffProtocol::Tls),
+            (443, Network::Udp, SniffProtocol::Quic),
+            (53, Network::Tcp, SniffProtocol::Dns),
+            (53, Network::Udp, SniffProtocol::Dns),
+        ] {
+            assert_eq!(
+                settings.protocols_for_port(port, network),
+                Some(vec![protocol])
+            );
+        }
+        assert!(settings.protocols_for_port(8443, Network::Udp).is_none());
         assert!(settings.is_skipped("a.push.apple.com"));
         assert!(!settings.is_skipped("apple.com"));
     }

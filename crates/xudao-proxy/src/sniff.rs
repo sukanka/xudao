@@ -1,7 +1,7 @@
-//! Protocol sniffing for HTTP/1.x, TLS, and QUIC Initial packets.
+//! Protocol sniffing for HTTP/1.x, TLS, QUIC Initial packets and plaintext DNS.
 //!
 //! Sniffing is advisory. [`sniff_tcp`] peeks at the socket and
-//! [`parse_quic_initial`] borrows the UDP datagram, preserving relay payloads.
+//! [`sniff_udp`] borrows the first datagram, preserving relay payloads.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 
+mod dns;
 mod quic;
 pub use quic::parse_quic_initial;
 
@@ -31,6 +32,7 @@ pub enum SniffProtocol {
     Http,
     Tls,
     Quic,
+    Dns,
 }
 
 impl SniffProtocol {
@@ -39,6 +41,7 @@ impl SniffProtocol {
             Self::Http => "http",
             Self::Tls => "tls",
             Self::Quic => "quic",
+            Self::Dns => "dns",
         }
     }
 }
@@ -131,7 +134,8 @@ impl SniffConfig {
     }
 }
 
-/// A domain recovered from a TLS, HTTP, or QUIC payload.
+/// A domain recovered from a configured protocol. A DNS question names the
+/// subject of the query, so it cannot be used as a dial target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sniffed {
     pub domain: String,
@@ -219,15 +223,17 @@ pub async fn sniff_tcp(
     protocols: &[SniffProtocol],
     timeout: Duration,
 ) -> Option<Sniffed> {
-    if !protocols
+    let limit = protocols
         .iter()
-        .any(|protocol| matches!(protocol, SniffProtocol::Http | SniffProtocol::Tls))
-    {
-        return None;
-    }
-
+        .filter_map(|protocol| match protocol {
+            SniffProtocol::Http => Some(MAX_HTTP_SNIFF),
+            SniffProtocol::Tls => Some(MAX_TLS_SNIFF),
+            SniffProtocol::Dns => Some(2 + dns::MAX_QUERY),
+            SniffProtocol::Quic => None,
+        })
+        .max()?;
     let deadline = Instant::now() + timeout;
-    let mut buffer = vec![0u8; MAX_TLS_SNIFF];
+    let mut buffer = vec![0u8; limit];
     loop {
         let peeked = match timeout_at(deadline, stream.peek(&mut buffer)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
@@ -235,22 +241,18 @@ pub async fn sniff_tcp(
         };
         let data = &buffer[..peeked];
         for protocol in protocols {
-            match protocol {
-                SniffProtocol::Tls => {
-                    if let Some(sniffed) = parse_tls_client_hello(data) {
-                        return Some(sniffed);
-                    }
-                }
-                SniffProtocol::Http => {
-                    if let Some(domain) = parse_http_host(data) {
-                        return Some(Sniffed {
-                            domain,
-                            protocol: SniffProtocol::Http,
-                            alpn: None,
-                        });
-                    }
-                }
-                SniffProtocol::Quic => {}
+            let found = match protocol {
+                SniffProtocol::Tls => parse_tls_client_hello(data),
+                SniffProtocol::Http => parse_http_host(data).map(|domain| Sniffed {
+                    domain,
+                    protocol: SniffProtocol::Http,
+                    alpn: None,
+                }),
+                SniffProtocol::Dns => dns::parse_tcp(data),
+                SniffProtocol::Quic => None,
+            };
+            if found.is_some() {
+                return found;
             }
         }
 
@@ -265,10 +267,20 @@ pub async fn sniff_tcp(
     }
 }
 
+/// Inspect the first client datagram of a flow, in configured protocol order.
+pub fn sniff_udp(data: &[u8], protocols: &[SniffProtocol]) -> Option<Sniffed> {
+    protocols.iter().find_map(|protocol| match protocol {
+        SniffProtocol::Quic => parse_quic_initial(data),
+        SniffProtocol::Dns => dns::parse_query(data),
+        SniffProtocol::Http | SniffProtocol::Tls => None,
+    })
+}
+
 fn may_reveal_more(protocols: &[SniffProtocol], data: &[u8]) -> bool {
     protocols.iter().any(|protocol| match protocol {
         SniffProtocol::Tls => tls_incomplete(data),
         SniffProtocol::Http => http_incomplete(data),
+        SniffProtocol::Dns => dns::tcp_incomplete(data),
         SniffProtocol::Quic => false,
     })
 }

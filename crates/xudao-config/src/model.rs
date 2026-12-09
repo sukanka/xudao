@@ -659,6 +659,7 @@ pub enum SnifferProtocol {
     Http,
     Tls,
     Quic,
+    Dns,
 }
 
 impl SnifferProtocol {
@@ -669,6 +670,8 @@ impl SnifferProtocol {
             Some(Self::Tls)
         } else if value.eq_ignore_ascii_case("quic") {
             Some(Self::Quic)
+        } else if value.eq_ignore_ascii_case("dns") {
+            Some(Self::Dns)
         } else {
             None
         }
@@ -679,6 +682,7 @@ impl SnifferProtocol {
             Self::Http => "http",
             Self::Tls => "tls",
             Self::Quic => "quic",
+            Self::Dns => "dns",
         }
     }
 }
