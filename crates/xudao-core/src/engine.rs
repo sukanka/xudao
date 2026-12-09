@@ -2385,6 +2385,11 @@ fn build_resolver(
             .iter()
             .map(|(name, addresses)| (name.clone(), addresses.clone()))
             .collect(),
+        host_aliases: dns
+            .host_aliases
+            .iter()
+            .map(|(name, target)| (name.clone(), target.clone()))
+            .collect(),
         use_hosts: dns.use_hosts,
         use_system_hosts: dns.use_system_hosts,
         system_hosts_file: dns.use_system_hosts.then(|| PathBuf::from("/etc/hosts")),
@@ -3657,24 +3662,57 @@ rules: ['MATCH,adopted']"
     }
 
     #[tokio::test]
-    async fn configured_dns_hosts_are_wired_into_the_resolver() {
-        let mut config = Config::default();
-        config.dns.enable = true;
-        config.dns.use_hosts = true;
-        config.dns.use_system_hosts = false;
-        config.dns.hosts.insert(
-            "Hosts.TEST.".to_string(),
-            vec!["192.0.2.10".parse().expect("ip")],
-        );
-        let engine = Engine::new(config).expect("engine");
-
-        let addresses = engine
-            .current()
-            .resolver
-            .resolve("hosts.test.", RecordType::A)
-            .await
-            .expect("hosts answer");
-        assert_eq!(addresses, vec!["192.0.2.10".parse::<IpAddr>().expect("ip")]);
+    async fn dns_hosts_patterns_from_both_frontends_reach_the_resolver() {
+        let native = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+use_hosts = true
+use_system_hosts = false
+[dns.hosts]
+"Router.Example.Invalid." = "192.0.2.1"
+"nas.example.invalid" = ["192.0.2.2", "2001:db8::2"]
+".example.invalid" = "192.0.2.3"
+"*.Example.Invalid." = "192.0.2.4"
+"leaf.*.example.invalid" = "192.0.2.5"
+".deep.example.invalid" = "192.0.2.6"
+"+.branch.invalid" = ["192.0.2.7", "2001:db8::7"]
+"office.example.invalid" = "Node.Branch.Invalid."
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let mihomo = include_str!("../../../tests/compat/mihomo/dns-hosts/config.yaml");
+        for config in [
+            xudao_config::parse_native(native),
+            xudao_config::parse_mihomo(mihomo),
+        ] {
+            let engine = Engine::new(config.expect("hosts config").config).expect("engine");
+            let snapshot = engine.current();
+            for (name, qtype, expected) in [
+                ("Router.Example.Invalid.", RecordType::A, "192.0.2.1"),
+                ("NAS.example.invalid.", RecordType::AAAA, "2001:db8::2"),
+                ("node.example.invalid", RecordType::A, "192.0.2.4"),
+                ("a.node.example.invalid", RecordType::A, "192.0.2.3"),
+                ("leaf.node.example.invalid", RecordType::A, "192.0.2.5"),
+                ("a.deep.example.invalid", RecordType::A, "192.0.2.6"),
+                ("branch.invalid", RecordType::A, "192.0.2.7"),
+                ("a.b.branch.invalid", RecordType::AAAA, "2001:db8::7"),
+                ("office.example.invalid", RecordType::AAAA, "2001:db8::7"),
+            ] {
+                assert_eq!(
+                    snapshot
+                        .resolver
+                        .resolve(name, qtype)
+                        .await
+                        .expect("hosts answer"),
+                    [expected.parse::<IpAddr>().expect("ip")],
+                    "{name} {qtype}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

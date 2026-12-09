@@ -1010,7 +1010,7 @@ fn dns_hosts_fixture() {
     assert!(config.dns.use_hosts);
     assert!(!config.dns.use_system_hosts);
 
-    assert_eq!(config.dns.hosts.len(), 2);
+    assert_eq!(config.dns.hosts.len(), 7);
     assert_eq!(
         config.dns.hosts["router.example.invalid"],
         ["192.0.2.1".parse::<IpAddr>().expect("IP address")]
@@ -1023,6 +1023,13 @@ fn dns_hosts_fixture() {
         ]
     );
 
+    assert!(config.dns.hosts.contains_key("*.example.invalid"));
+    assert!(config.dns.hosts.contains_key(".example.invalid"));
+    assert!(config.dns.hosts.contains_key("+.branch.invalid"));
+    assert_eq!(
+        config.dns.host_aliases["office.example.invalid"],
+        "node.branch.invalid"
+    );
     assert_no_warning(&loaded, "unsupported keys: hosts");
 }
 
