@@ -543,8 +543,8 @@ covers:
 - `proxy-groups` with `use`, `filter`, `exclude-filter`, `empty-fallback`,
   `default-selected`, and health-check settings;
 - `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
-- top-level `hosts` as an exact-domain static answer map (one IP string or a
-  list of IP strings);
+- top-level `hosts` with exact names, wildcard and suffix patterns, static
+  addresses, and domain aliases (5.2);
 - `dns` (nameservers, fake-IP, policy, fallback, `hosts` flags, DoH, DoT,
   and direct or proxied DoQ upstreams);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
@@ -869,8 +869,7 @@ Known deviations from mihomo in this package:
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
   changes. Provider `proxy` fetches use direct routing.
-- `hosts` accepts exact names. Section 5.2 describes the supported DNS patterns
-  and upstream selectors.
+- DNS deviations and the supported `hosts` syntax are listed in 5.2.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error, and the frontend warns when an HTTP node sets `udp: true`.
 - Process/UID rules match only where Linux-local attribution succeeds; forwarded
@@ -965,19 +964,6 @@ Resolution behavior:
   qtype, qclass, and upstream-list identity. Entries expire with the smallest
   answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
   answers are not cached.
-- `use-hosts` (native TOML `use_hosts`/`use-hosts`) enables the configured
-  `hosts` map: native TOML `[dns.hosts]` and the mihomo top-level `hosts:`.
-  Keys are exact domain names (case-insensitive; trailing dots are ignored) and
-  values are one IP string or a list of IP strings. Matching A and AAAA queries
-  return the configured addresses with a 60-second TTL before fake-IP allocation
-  or upstream queries, and the answers populate the real-IP-to-domain map.
-  `use-hosts: false` ignores the map. Configured entries take precedence over
-  `/etc/hosts` for the same name.
-- `use-system-hosts` (native TOML `use_system_hosts`/`use-system-hosts`) reads
-  `/etc/hosts` when enabled; names already supplied by `use-hosts` are not
-  overridden.
-- `hosts` accepts exact keys only: mihomo wildcard and suffix keys (`*.example`,
-  `.example`) are rejected as unsupported, and non-IP values fail validation.
 - `system` resolves `/etc/resolv.conf` at construction and ignores loopback and
   the listener's own address to avoid loops. An empty result is reported only
   when `system` is actually selected.
@@ -995,8 +981,49 @@ Known DNS deviations:
 - A direct DNS dialer only accepts an IP literal. If a hostname reaches that
   path it returns a clear error instead of recursively querying itself.
 
-Translation pending (2026-12-09) for this DNS section, including DoQ, proxied
-UDP upstreams, and the `hosts` map.
+#### DNS hosts
+
+`use-hosts` enables the configured map in mihomo YAML (`hosts` at the top
+level) and native TOML (`[dns.hosts]`, enabled by `use_hosts`). Quote pattern
+keys in both formats. Names are ASCII case-insensitive and trailing dots are
+ignored.
+
+| Key | Matches |
+| --- | --- |
+| `example.com` | The exact name |
+| `*.example.com` | One label before `example.com`, such as `www.example.com` |
+| `edge.*.example.com` | One label between `edge` and `example.com` |
+| `.example.com` | Subdomains at any depth, excluding `example.com` itself |
+| `+.example.com` | `example.com` and subdomains at any depth |
+
+`*` can occupy multiple whole labels, as in `*.*.example.com`, and can appear
+in suffix patterns such as `+.example.*`. Matching works from right to left
+and tries a literal label first, then a single-label `*`,
+then a suffix. An explicit apex entry or a leading-dot entry takes precedence
+over the corresponding part of a `+.` entry. Configured matches take precedence
+over exact entries from `/etc/hosts`, which `use-system-hosts` (`use_system_hosts`
+in TOML) enables independently.
+
+Values can be one IP address, a list of IP addresses, or a single dotted ASCII
+domain alias. A and AAAA answers use the addresses of the requested family,
+have a 60-second TTL, and populate the real-IP-to-domain map. If the winning
+entry lacks that family, normal resolution resumes without trying a broader
+hosts pattern. This preserves xudao's existing behavior. The DNS listener tries
+hosts before fake-IP allocation or upstream queries.
+
+Alias chains use the same pattern matching at each target. The resolver rejects
+cycles and chains longer than 16 hops. A CNAME query returns the first alias
+target. For A and AAAA, a chain that ends at a configured IP entry supplies
+addresses for the original name. If the chain ends at an unconfigured name, the
+listener resolves that name and includes a CNAME in its response.
+
+Partial-label globs, `?` and bracket globs, regexes, and `geosite:` or `rule-set:`
+selectors are unsupported as hosts patterns. Alias targets must be concrete
+domains. The special mihomo `lan` value and lists of aliases or mixed aliases
+and IP addresses are unsupported.
+
+Translation pending for the DNS section in `zh-CN`, including hosts patterns
+and aliases.
 
 ### 5.3 Domain sniffing and plain HTTP forwarding
 

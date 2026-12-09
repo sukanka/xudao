@@ -2,9 +2,13 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 
+use hickory_proto::rr::Name;
+
 use crate::error::DnsError;
 
 const MAX_HOSTS_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_HOST_NAME_BYTES: usize = 253;
+const MAX_ALIAS_HOPS: usize = 16;
 
 /// Parsed `/etc/hosts`-style entries. A name may map to multiple addresses.
 #[derive(Debug, Default, Clone)]
@@ -86,7 +90,9 @@ impl HostsTable {
     }
 
     pub fn lookup(&self, name: &str) -> Option<&[IpAddr]> {
-        self.entries.get(&normalize(name)).map(Vec::as_slice)
+        let mut buffer = [0; MAX_HOST_NAME_BYTES];
+        let name = lookup_name(name, &mut buffer)?;
+        self.entries.get(name).map(Vec::as_slice)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -98,9 +104,247 @@ fn normalize(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn lookup_name<'a>(name: &'a str, buffer: &'a mut [u8; MAX_HOST_NAME_BYTES]) -> Option<&'a str> {
+    let name = name.trim().trim_end_matches('.');
+    if name.is_empty() || name.len() > buffer.len() {
+        return None;
+    }
+    if !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Some(name);
+    }
+    let bytes = &mut buffer[..name.len()];
+    bytes.copy_from_slice(name.as_bytes());
+    bytes.make_ascii_lowercase();
+    std::str::from_utf8(bytes).ok()
+}
+
+pub(crate) struct ResolverHosts {
+    configured: HostNode,
+    files: HostsTable,
+}
+
+pub(crate) enum HostMatch<'a> {
+    Addresses(&'a [IpAddr]),
+    Alias(&'a str),
+}
+
+enum HostEntry {
+    Addresses(Vec<IpAddr>),
+    Alias(String),
+}
+
+#[derive(Default)]
+struct HostNode {
+    children: HashMap<String, HostNode>,
+    exact: Option<HostEntry>,
+    descendants: Option<HostEntry>,
+    inclusive: Option<HostEntry>,
+}
+
+impl HostNode {
+    fn insert(&mut self, pattern: &str, entry: HostEntry) -> Result<(), DnsError> {
+        let (domain, inclusive, descendants) = if let Some(domain) = pattern.strip_prefix("+.") {
+            (domain, true, false)
+        } else if let Some(domain) = pattern.strip_prefix('.') {
+            (domain, false, true)
+        } else {
+            (pattern, false, false)
+        };
+        if domain.len() > MAX_HOST_NAME_BYTES
+            || !domain.split('.').all(|label| {
+                label == "*"
+                    || (!label.is_empty()
+                        && label.len() <= 63
+                        && !label.contains(['*', '+', '?', '[', ']', ':', ','])
+                        && !label.chars().any(char::is_whitespace))
+            })
+        {
+            return Err(DnsError::Config(format!("invalid hosts key `{pattern}`")));
+        }
+        let mut node = self;
+        for label in domain.rsplit('.') {
+            node = node.children.entry(label.to_owned()).or_default();
+        }
+        let slot = if inclusive {
+            &mut node.inclusive
+        } else if descendants {
+            &mut node.descendants
+        } else {
+            &mut node.exact
+        };
+        match (slot, entry) {
+            (Some(HostEntry::Addresses(existing)), HostEntry::Addresses(addresses)) => {
+                for address in addresses {
+                    if !existing.contains(&address) {
+                        existing.push(address);
+                    }
+                }
+            }
+            (Some(HostEntry::Alias(existing)), HostEntry::Alias(target)) if *existing == target => {
+            }
+            (slot @ None, entry) => *slot = Some(entry),
+            _ => {
+                return Err(DnsError::Config(format!(
+                    "conflicting hosts entries for `{pattern}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn find(&self, name: &str) -> Option<&HostEntry> {
+        if name.is_empty() || name.len() > MAX_HOST_NAME_BYTES || name.split('.').any(str::is_empty)
+        {
+            return None;
+        }
+        self.search(name)
+    }
+
+    fn search(&self, name: &str) -> Option<&HostEntry> {
+        if name.is_empty() {
+            return self.exact.as_ref().or(self.inclusive.as_ref());
+        }
+        let (rest, label) = name.rsplit_once('.').unwrap_or(("", name));
+        if let Some(entry) = self
+            .children
+            .get(label)
+            .and_then(|child| child.search(rest))
+        {
+            return Some(entry);
+        }
+        if label != "*"
+            && let Some(entry) = self.children.get("*").and_then(|child| child.search(rest))
+        {
+            return Some(entry);
+        }
+        self.descendants.as_ref().or(self.inclusive.as_ref())
+    }
+
+    fn follow_alias<'a>(&'a self, mut target: &'a str) -> Result<HostMatch<'a>, &'static str> {
+        let mut seen = [""; MAX_ALIAS_HOPS];
+        for hop in 0..MAX_ALIAS_HOPS {
+            if seen[..hop].contains(&target) {
+                return Err("cycle in hosts aliases");
+            }
+            seen[hop] = target;
+            match self.find(target) {
+                Some(HostEntry::Addresses(addresses)) => {
+                    return Ok(HostMatch::Addresses(addresses));
+                }
+                Some(HostEntry::Alias(next)) => target = next,
+                None => return Ok(HostMatch::Alias(target)),
+            }
+        }
+        Err("hosts alias chain exceeds 16 hops")
+    }
+}
+
+impl ResolverHosts {
+    pub(crate) fn new(
+        addresses: &[(String, Vec<IpAddr>)],
+        aliases: &[(String, String)],
+        files: HostsTable,
+    ) -> Result<Self, DnsError> {
+        let mut configured = HostNode::default();
+        for (pattern, addresses) in addresses {
+            if !addresses.is_empty() {
+                let mut unique = Vec::new();
+                for &address in addresses {
+                    if !unique.contains(&address) {
+                        unique.push(address);
+                    }
+                }
+                configured.insert(&normalize(pattern), HostEntry::Addresses(unique))?;
+            }
+        }
+        for (pattern, target) in aliases {
+            let target = normalize(target);
+            if !target.contains('.')
+                || target.len() > MAX_HOST_NAME_BYTES
+                || !target.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+                || Name::from_ascii(&target).is_err()
+            {
+                return Err(DnsError::Config(format!(
+                    "invalid hosts alias target for `{pattern}`"
+                )));
+            }
+            configured.insert(&normalize(pattern), HostEntry::Alias(target))?;
+        }
+        // Each alias points to a fixed name. Checking those names against the
+        // complete trie also catches cycles reached through wildcard matches.
+        for (pattern, target) in aliases {
+            configured
+                .follow_alias(&normalize(target))
+                .map_err(|error| DnsError::Config(format!("hosts entry `{pattern}`: {error}")))?;
+        }
+        Ok(Self { configured, files })
+    }
+
+    pub(crate) fn lookup(&self, name: &str) -> Option<HostMatch<'_>> {
+        let mut buffer = [0; MAX_HOST_NAME_BYTES];
+        let name = lookup_name(name, &mut buffer)?;
+        match self.configured.find(name) {
+            Some(HostEntry::Addresses(addresses)) => Some(HostMatch::Addresses(addresses)),
+            Some(HostEntry::Alias(target)) => self.configured.follow_alias(target).ok(),
+            None => self
+                .files
+                .entries
+                .get(name)
+                .map(|addresses| HostMatch::Addresses(addresses)),
+        }
+    }
+
+    pub(crate) fn alias(&self, name: &str) -> Option<&str> {
+        let mut buffer = [0; MAX_HOST_NAME_BYTES];
+        match self.configured.find(lookup_name(name, &mut buffer)?)? {
+            HostEntry::Alias(target) => Some(target),
+            HostEntry::Addresses(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pattern_precedence_is_right_to_left_with_explicit_suffix_slots() {
+        let entries = [
+            ("+.test", 1),
+            ("zone.test", 2),
+            ("+.zone.test", 3),
+            (".zone.test", 4),
+            ("*.*.zone.test", 5),
+            ("left.*.zone.test", 6),
+            ("*.right.zone.test", 7),
+            ("+.stun.*.*", 8),
+        ]
+        .map(|(key, last)| (key.to_owned(), vec![IpAddr::from([192, 0, 2, last])]));
+        let table = ResolverHosts::new(&entries, &[], HostsTable::new()).expect("hosts");
+        for (name, last) in [
+            ("test.", 1),
+            ("Zone.Test.", 2),
+            ("x.zone.test", 4),
+            ("x.y.zone.test", 5),
+            ("left.y.zone.test", 6),
+            ("left.right.zone.test", 7),
+            ("stun.a.example", 8),
+            ("x.y.stun.a.example", 8),
+        ] {
+            let Some(HostMatch::Addresses(addresses)) = table.lookup(name) else {
+                panic!("missing {name}")
+            };
+            assert_eq!(addresses, [IpAddr::from([192, 0, 2, last])], "{name}");
+        }
+        assert!(table.lookup("not-test").is_none());
+        assert!(table.lookup("x..zone.test").is_none());
+    }
 
     #[test]
     fn parses_addresses_aliases_and_comments() {

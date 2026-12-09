@@ -1435,6 +1435,7 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         })
         .transpose()?;
 
+    let hosts = parse_hosts(dns.hosts, "dns.hosts")?;
     Ok(DnsConfig {
         enable: dns.enable,
         listen,
@@ -1442,7 +1443,8 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         nameservers: parse_servers(&dns.nameservers, "dns.nameservers")?,
         fallback: parse_servers(&dns.fallback, "dns.fallback")?,
         fake_ip_range,
-        hosts: parse_hosts(dns.hosts, "dns.hosts")?,
+        hosts: hosts.addresses,
+        host_aliases: hosts.aliases,
         use_hosts: dns.use_hosts.unwrap_or(true),
         use_system_hosts: dns.use_system_hosts.unwrap_or(true),
         ..DnsConfig::default()

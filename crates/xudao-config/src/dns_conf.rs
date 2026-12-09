@@ -27,7 +27,7 @@ pub(crate) fn parse_server(raw: &str, field: &str) -> Result<DnsServerSpec, Conf
     Ok(spec)
 }
 
-/// A `hosts` entry: one IP address or a list of IP addresses.
+/// A `hosts` entry: an IP address, a list of IP addresses, or a domain alias.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum HostsValue {
@@ -35,34 +35,53 @@ pub(crate) enum HostsValue {
     Many(Vec<String>),
 }
 
-impl HostsValue {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
-        }
-    }
+#[derive(Debug, Default)]
+pub(crate) struct ParsedHosts {
+    pub addresses: IndexMap<String, Vec<IpAddr>>,
+    pub aliases: IndexMap<String, String>,
 }
 
-/// Parse a `hosts` map into normalized domain keys and IP addresses.
-///
-/// Keys are exact domain names; matching is case-insensitive and ignores
-/// trailing dots. mihomo wildcard and suffix keys are not supported.
 pub(crate) fn parse_hosts(
     values: BTreeMap<String, HostsValue>,
     field: &str,
-) -> Result<IndexMap<String, Vec<IpAddr>>, ConfigError> {
-    let mut hosts: IndexMap<String, Vec<IpAddr>> = IndexMap::with_capacity(values.len());
+) -> Result<ParsedHosts, ConfigError> {
+    let mut hosts = ParsedHosts::default();
     for (raw_name, value) in values {
-        let name = normalize_host_name(&raw_name, field)?;
-        let raw_addresses = value.into_vec();
-        if raw_addresses.is_empty() {
+        let name = normalize_host_pattern(&raw_name, field)?;
+        let values = match value {
+            HostsValue::One(value) => vec![value],
+            HostsValue::Many(values) => values,
+        };
+        if values.is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "{field}: hosts entry `{raw_name}` must list at least one IP address"
             )));
         }
-        let mut addresses = Vec::with_capacity(raw_addresses.len());
-        for raw_address in raw_addresses {
+        if let [target] = values.as_slice()
+            && target.trim().parse::<IpAddr>().is_err()
+        {
+            let target = normalize_alias_target(target).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "{field}: hosts entry `{raw_name}` must specify an IP address or a dotted domain alias"
+                ))
+            })?;
+            if hosts.addresses.contains_key(&name)
+                || hosts
+                    .aliases
+                    .get(&name)
+                    .is_some_and(|existing| existing != &target)
+            {
+                return Err(conflicting_hosts_entry(field, &raw_name));
+            }
+            hosts.aliases.insert(name, target);
+            continue;
+        }
+
+        if hosts.aliases.contains_key(&name) {
+            return Err(conflicting_hosts_entry(field, &raw_name));
+        }
+        let addresses = hosts.addresses.entry(name).or_default();
+        for raw_address in values {
             let address = raw_address.trim().parse::<IpAddr>().map_err(|error| {
                 ConfigError::Invalid(format!(
                     "{field}: hosts entry `{raw_name}` has invalid IP address `{raw_address}`: {error}"
@@ -72,40 +91,50 @@ pub(crate) fn parse_hosts(
                 addresses.push(address);
             }
         }
-        let entry = hosts.entry(name).or_default();
-        for address in addresses {
-            if !entry.contains(&address) {
-                entry.push(address);
-            }
-        }
     }
     Ok(hosts)
 }
 
-fn normalize_host_name(raw: &str, field: &str) -> Result<String, ConfigError> {
-    let name = raw.trim();
-    if name.is_empty() {
+fn conflicting_hosts_entry(field: &str, name: &str) -> ConfigError {
+    ConfigError::Invalid(format!(
+        "{field}: conflicting hosts entries normalize to the same key as `{name}`"
+    ))
+}
+
+fn normalize_host_pattern(raw: &str, field: &str) -> Result<String, ConfigError> {
+    let pattern = raw.trim().trim_end_matches('.');
+    let domain = pattern
+        .strip_prefix("+.")
+        .or_else(|| pattern.strip_prefix('.'))
+        .unwrap_or(pattern);
+    if domain.len() > 253
+        || !domain.split('.').all(|label| {
+            label == "*"
+                || (!label.is_empty()
+                    && label.len() <= 63
+                    && !label.contains(['*', '+', '?', '[', ']', ':', ','])
+                    && !label.chars().any(char::is_whitespace))
+        })
+    {
         return Err(ConfigError::Invalid(format!(
-            "{field}: hosts key must not be empty"
+            "{field}: invalid hosts key `{raw}`; use a domain, a whole-label `*`, or a leading `.` or `+.` suffix pattern"
         )));
     }
-    if name.starts_with('.') || name.contains('*') {
-        return Err(ConfigError::Unsupported(format!(
-            "{field}: hosts wildcard `{raw}` is not supported; use an exact domain name"
-        )));
-    }
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    if name.is_empty() {
-        return Err(ConfigError::Invalid(format!(
-            "{field}: hosts key `{raw}` must not be empty"
-        )));
-    }
-    if name.chars().any(char::is_whitespace) {
-        return Err(ConfigError::Invalid(format!(
-            "{field}: hosts key `{raw}` must be a domain name without whitespace"
-        )));
-    }
-    Ok(name)
+    Ok(pattern.to_ascii_lowercase())
+}
+
+fn normalize_alias_target(raw: &str) -> Option<String> {
+    let domain = raw.trim().trim_end_matches('.');
+    (domain.contains('.')
+        && domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        }))
+    .then(|| domain.to_ascii_lowercase())
 }
 
 fn validate_value(value: &str, field: &str) -> Result<(), ConfigError> {
@@ -196,11 +225,11 @@ mod tests {
         ]);
         let hosts = parse_hosts(values, "dns.hosts").expect("hosts");
         assert_eq!(
-            hosts["example.com"],
+            hosts.addresses["example.com"],
             ["192.0.2.1".parse::<IpAddr>().expect("ip")]
         );
         assert_eq!(
-            hosts["dual.example"],
+            hosts.addresses["dual.example"],
             [
                 "192.0.2.2".parse::<IpAddr>().expect("ip"),
                 "2001:db8::2".parse::<IpAddr>().expect("ip")
@@ -221,11 +250,28 @@ mod tests {
         let error = parse_hosts(empty, "dns.hosts").expect_err("empty entry");
         assert!(error.to_string().contains("at least one"), "{error}");
 
-        let wildcard = BTreeMap::from([(
-            "*.example".to_string(),
-            HostsValue::One("192.0.2.1".to_string()),
+        for pattern in [
+            "bad*.example",
+            "a.+.example",
+            "+",
+            "..example",
+            "a..example",
+            "a?.example",
+            "rule-set:example",
+        ] {
+            let values = BTreeMap::from([(
+                pattern.to_string(),
+                HostsValue::One("192.0.2.1".to_string()),
+            )]);
+            let error = parse_hosts(values, "dns.hosts").expect_err("invalid pattern");
+            assert!(error.to_string().contains(pattern), "{error}");
+        }
+
+        let mixed_values = BTreeMap::from([(
+            "example.test".to_string(),
+            HostsValue::Many(vec!["192.0.2.1".to_string(), "alias.test".to_string()]),
         )]);
-        let error = parse_hosts(wildcard, "dns.hosts").expect_err("wildcard");
-        assert!(matches!(error, ConfigError::Unsupported(_)), "{error}");
+        let error = parse_hosts(mixed_values, "dns.hosts").expect_err("mixed alias and IP");
+        assert!(error.to_string().contains("invalid IP address"), "{error}");
     }
 }

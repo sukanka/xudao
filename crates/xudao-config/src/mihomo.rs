@@ -1833,7 +1833,8 @@ fn convert_dns(
     let hosts = parse_hosts(raw_hosts, "hosts")?;
     let Some(dns) = dns else {
         return Ok(DnsConfig {
-            hosts,
+            hosts: hosts.addresses,
+            host_aliases: hosts.aliases,
             ..DnsConfig::default()
         });
     };
@@ -1911,7 +1912,8 @@ fn convert_dns(
         fake_ip_range,
         fake_ip_filter_mode,
         fake_ip_filter: dns.fake_ip_filter,
-        hosts,
+        hosts: hosts.addresses,
+        host_aliases: hosts.aliases,
         use_hosts: dns.use_hosts.unwrap_or(true),
         use_system_hosts: dns.use_system_hosts.unwrap_or(true),
         respect_rules: dns.respect_rules.unwrap_or(false),

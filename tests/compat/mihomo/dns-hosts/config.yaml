@@ -1,7 +1,5 @@
-# Supported feature: the top-level `hosts` map supplies static A/AAAA answers
-# for exact domain names. `use-hosts` enables the map and `use-system-hosts`
-# controls /etc/hosts; this fixture disables /etc/hosts so only the configured
-# entries apply.
+# The top-level `hosts` map matches exact names, whole-label wildcards, and
+# suffixes. This fixture disables /etc/hosts to isolate configured matches.
 mixed-port: 7890
 
 hosts:
@@ -9,6 +7,12 @@ hosts:
   "nas.example.invalid":
     - 192.0.2.2
     - 2001:db8::2
+  '.example.invalid': 192.0.2.3
+  '*.example.invalid': 192.0.2.4
+  'leaf.*.example.invalid': 192.0.2.5
+  '.deep.example.invalid': 192.0.2.6
+  '+.branch.invalid': [192.0.2.7, '2001:db8::7']
+  'office.example.invalid': node.branch.invalid
 
 dns:
   enable: true

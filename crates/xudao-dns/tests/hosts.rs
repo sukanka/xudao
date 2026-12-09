@@ -3,7 +3,9 @@ mod support;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use hickory_proto::rr::RecordType;
+use hickory_proto::op::Message;
+use hickory_proto::rr::{RData, RecordType};
+use tokio::net::UdpSocket;
 use xudao_dns::{Resolver, ResolverOptions};
 
 #[tokio::test]
@@ -53,15 +55,21 @@ async fn configured_hosts_take_precedence_over_system_hosts() {
     let hosts_path = directory.path().join("hosts");
     std::fs::write(
         &hosts_path,
-        "192.0.2.99 hosts.test\n192.0.2.98 system-only.test\n",
+        "192.0.2.99 hosts.test\n192.0.2.98 system-only.test\n192.0.2.97 child.pattern.test\n",
     )
     .expect("write hosts");
 
     let options = ResolverOptions {
-        hosts: vec![(
-            "Hosts.TEST.".to_string(),
-            vec!["192.0.2.44".parse().expect("ip")],
-        )],
+        hosts: vec![
+            (
+                "Hosts.TEST.".to_string(),
+                vec!["192.0.2.44".parse().expect("ip")],
+            ),
+            (
+                ".pattern.test".to_string(),
+                vec!["192.0.2.45".parse().expect("ip")],
+            ),
+        ],
         use_hosts: true,
         use_system_hosts: true,
         system_hosts_file: Some(hosts_path),
@@ -88,6 +96,12 @@ async fn configured_hosts_take_precedence_over_system_hosts() {
     );
 
     let addresses = resolver
+        .resolve("child.pattern.test", RecordType::A)
+        .await
+        .expect("suffix answer over system entry");
+    assert_eq!(addresses, ["192.0.2.45".parse::<IpAddr>().expect("ip")]);
+
+    let addresses = resolver
         .resolve_direct("hosts.test.")
         .await
         .expect("direct configured answer");
@@ -95,4 +109,192 @@ async fn configured_hosts_take_precedence_over_system_hosts() {
         addresses,
         vec!["192.0.2.44".parse::<IpAddr>().expect("address")]
     );
+}
+
+#[tokio::test]
+async fn hosts_pattern_misses_and_family_mismatches_follow_normal_resolution() {
+    let (upstream, upstream_task) = support::udp_upstream([192, 0, 2, 77], 6).await;
+    let options = ResolverOptions {
+        hosts: vec![
+            (
+                "*.one.test".into(),
+                vec!["192.0.2.1".parse().expect("ipv4")],
+            ),
+            (".two.test".into(), vec!["192.0.2.2".parse().expect("ipv4")]),
+            (
+                "v6.one.test".into(),
+                vec!["2001:db8::1".parse().expect("ipv6")],
+            ),
+        ],
+        use_hosts: true,
+        connect_timeout: Duration::from_millis(500),
+        read_timeout: Duration::from_millis(500),
+        ..ResolverOptions::new([format!("udp://{upstream}")])
+    };
+    let resolver = Resolver::new(options).expect("resolver");
+    for name in [
+        "one.test",
+        "x.y.one.test",
+        "two.test",
+        "not-two.test",
+        "v6.one.test",
+    ] {
+        assert_eq!(
+            resolver
+                .resolve(name, RecordType::A)
+                .await
+                .expect("upstream answer"),
+            ["192.0.2.77".parse::<IpAddr>().expect("upstream ip")],
+            "{name}"
+        );
+    }
+    let resolver = Resolver::new(ResolverOptions {
+        use_hosts: false,
+        hosts: vec![(
+            "*.one.test".into(),
+            vec!["192.0.2.1".parse().expect("ipv4")],
+        )],
+        ..ResolverOptions::new([format!("udp://{upstream}")])
+    })
+    .expect("resolver");
+    assert_eq!(
+        resolver
+            .resolve("child.one.test", RecordType::A)
+            .await
+            .expect("upstream answer"),
+        ["192.0.2.77".parse::<IpAddr>().expect("upstream ip")]
+    );
+    upstream_task.await.expect("upstream task");
+}
+
+#[tokio::test]
+async fn hosts_aliases_follow_patterns_and_preserve_dns_question() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("mock upstream");
+    let upstream_addr = upstream.local_addr().expect("upstream address");
+    let upstream_task = tokio::spawn(async move {
+        let mut buffer = [0; 1500];
+        let (len, peer) = upstream
+            .recv_from(&mut buffer)
+            .await
+            .expect("alias request");
+        let request = Message::from_vec(&buffer[..len]).expect("decode alias request");
+        assert_eq!(request.queries[0].name().to_ascii(), "external.test.");
+        let answer = support::response_bytes(&buffer[..len], [192, 0, 2, 55]);
+        let mut answer = Message::from_vec(&answer).expect("mock response");
+        answer.metadata.authentic_data = true;
+        let answer = answer.to_vec().expect("encode mock response");
+        upstream
+            .send_to(&answer, peer)
+            .await
+            .expect("send alias response");
+    });
+    let ipv4 = "192.0.2.10".parse::<IpAddr>().expect("ipv4");
+    let resolver = Resolver::new(ResolverOptions {
+        hosts: vec![("*.target.test".into(), vec![ipv4])],
+        host_aliases: vec![
+            ("*.aliases.test".into(), "next.test".into()),
+            ("next.test".into(), "node.target.test".into()),
+            ("wire.test".into(), "next-external.test".into()),
+            ("next-external.test".into(), "external.test".into()),
+        ],
+        use_hosts: true,
+        connect_timeout: Duration::from_millis(500),
+        read_timeout: Duration::from_millis(500),
+        ..ResolverOptions::new([format!("udp://{upstream_addr}")])
+    })
+    .expect("resolver");
+    assert_eq!(
+        resolver
+            .resolve_direct("node.aliases.test")
+            .await
+            .expect("direct"),
+        [ipv4]
+    );
+    assert_eq!(
+        resolver
+            .resolve_proxy_server("node.aliases.test")
+            .await
+            .expect("proxy"),
+        [ipv4]
+    );
+
+    let response = resolver
+        .query(&support::query_bytes("wire.test.", RecordType::CNAME, 42))
+        .await
+        .expect("CNAME answer");
+    let response = Message::from_vec(&response).expect("parse CNAME response");
+    let RData::CNAME(target) = &response.answers[0].data else {
+        panic!("expected CNAME")
+    };
+    assert_eq!(target.0.to_ascii(), "next-external.test.");
+
+    let response = resolver
+        .query(&support::query_bytes("wire.test.", RecordType::A, 43))
+        .await
+        .expect("aliased upstream answer");
+    let response = Message::from_vec(&response).expect("parse A response");
+    assert_eq!(response.metadata.id, 43);
+    assert!(!response.metadata.authentic_data);
+    assert_eq!(response.queries[0].name().to_ascii(), "wire.test.");
+    assert_eq!(response.answers.len(), 2);
+    let RData::CNAME(target) = &response.answers[0].data else {
+        panic!("expected CNAME")
+    };
+    assert_eq!(target.0.to_ascii(), "external.test.");
+    assert_eq!(response.answers[0].name.to_ascii(), "wire.test.");
+    assert_eq!(response.answers[1].name.to_ascii(), "external.test.");
+    assert!(matches!(&response.answers[1].data, RData::A(ip) if ip.0.octets() == [192, 0, 2, 55]));
+    upstream_task.await.expect("upstream task");
+}
+
+#[test]
+fn resolver_bounds_alias_chains_and_detects_pattern_cycles() {
+    for (aliases, expected_error) in [
+        (vec![("loop.test".into(), "loop.test".into())], "cycle"),
+        (
+            vec![
+                ("a.test".into(), "b.test".into()),
+                ("b.test".into(), "a.test".into()),
+            ],
+            "cycle",
+        ),
+        (
+            vec![("+.loop.test".into(), "next.loop.test".into())],
+            "cycle",
+        ),
+        (
+            (0..17)
+                .map(|index| {
+                    (
+                        format!("node{index}.test"),
+                        format!("node{}.test", index + 1),
+                    )
+                })
+                .collect(),
+            "16 hops",
+        ),
+    ] {
+        let result = Resolver::new(ResolverOptions {
+            host_aliases: aliases,
+            use_hosts: true,
+            ..ResolverOptions::default()
+        });
+        let Err(error) = result else {
+            panic!("expected {expected_error}")
+        };
+        assert!(error.to_string().contains(expected_error), "{error}");
+    }
+    Resolver::new(ResolverOptions {
+        host_aliases: (0..16)
+            .map(|index| {
+                (
+                    format!("node{index}.test"),
+                    format!("node{}.test", index + 1),
+                )
+            })
+            .collect(),
+        use_hosts: true,
+        ..ResolverOptions::default()
+    })
+    .expect("16-hop chain is accepted");
 }

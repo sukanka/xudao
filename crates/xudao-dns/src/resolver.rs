@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::rdata::{A, AAAA};
+use hickory_proto::rr::rdata::{A, AAAA, CNAME};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use ipnet::IpNet;
 use rustls::pki_types::ServerName;
@@ -29,7 +29,7 @@ use crate::doq;
 use crate::doq_relay::Relay;
 use crate::error::DnsError;
 use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpAllocator, FakeIpFilterMode};
-use crate::hosts::HostsTable;
+use crate::hosts::{HostMatch, HostsTable, ResolverHosts};
 use crate::policy::{DomainSet, PolicySet};
 use crate::upstream::{Nameserver, NameserverKind, NameserverSet, parse_nameservers};
 
@@ -124,6 +124,8 @@ pub struct ResolverOptions {
     /// Static answers from the configured `hosts` map, consulted only when
     /// `use_hosts` is enabled.
     pub hosts: Vec<(String, Vec<IpAddr>)>,
+    /// Hosts patterns that alias a domain, consulted only with `use_hosts`.
+    pub host_aliases: Vec<(String, String)>,
     pub use_hosts: bool,
     pub use_system_hosts: bool,
     pub hosts_file: Option<PathBuf>,
@@ -177,6 +179,7 @@ impl Default for ResolverOptions {
             max_fake_ip_entries: 65_536,
             cache_size: 8192,
             hosts: Vec::new(),
+            host_aliases: Vec::new(),
             use_hosts: false,
             use_system_hosts: false,
             hosts_file: None,
@@ -231,7 +234,7 @@ pub struct Resolver {
     fake: Option<FakeIpState>,
     cache: ResponseCache,
     domain_map: Arc<DomainMap>,
-    hosts: HostsTable,
+    hosts: ResolverHosts,
     system: SystemResolvers,
     bootstrap: Arc<NameserverSet>,
     bootstrap_cache: Mutex<BootstrapCache>,
@@ -267,7 +270,7 @@ impl Resolver {
 
         let policy = build_policy(&options, &mut warnings)?;
 
-        let hosts = load_hosts(&options, &mut warnings);
+        let hosts = load_hosts(&options, &mut warnings)?;
 
         let fake = match options.mode {
             DnsMode::Normal => None,
@@ -363,33 +366,7 @@ impl Resolver {
             return Err(DnsError::Invalid("DNS request has no query".to_string()));
         }
 
-        if message.queries.len() == 1 && message.queries[0].query_class == DNSClass::IN {
-            let query = &message.queries[0];
-            let name = normalize_name(query.name());
-            if matches!(query.query_type, RecordType::A | RecordType::AAAA) {
-                if let Some(response) = self.hosts_response(&message, &name, query.query_type) {
-                    return encode_message(response);
-                }
-                if self.fake_eligible(&name) {
-                    if query.query_type == RecordType::A {
-                        if let Some(IpAddr::V4(address)) = self.fake_ip_for(&name) {
-                            let record = Record::from_rdata(
-                                query.name().clone(),
-                                self.fake_answer_ttl(),
-                                RData::A(A(address)),
-                            );
-                            return encode_message(synth_response(&message, Some(record)));
-                        }
-                    } else {
-                        // Documented deviation: fake-IP AAAA answers are
-                        // empty NOERROR responses (mihomo behavior).
-                        return encode_message(synth_response(&message, None));
-                    }
-                }
-            }
-        }
-
-        self.resolve_wire(&message, request).await
+        self.resolve_wire(&message, request, true).await
     }
 
     /// Resolve real addresses, never synthesizing a fake IP.
@@ -401,7 +378,7 @@ impl Resolver {
         }
         let request = build_query(domain, qtype)?;
         let bytes = encode_message_ref(&request)?;
-        let response = self.resolve_wire(&request, &bytes).await?;
+        let response = self.resolve_wire(&request, &bytes, false).await?;
         let message =
             Message::from_vec(&response).map_err(|error| DnsError::Invalid(error.to_string()))?;
         Ok(extract_addresses(&message, qtype))
@@ -420,7 +397,8 @@ impl Resolver {
             return Ok(vec![address]);
         }
 
-        self.resolve_from_sets(host, &self.proxy_resolution_sets, true)
+        let (host, addresses) = self.host_lookup(host);
+        self.resolve_from_sets(host, addresses, &self.proxy_resolution_sets, true)
             .await
     }
 
@@ -437,6 +415,7 @@ impl Resolver {
             return Ok(vec![address]);
         }
 
+        let (host, addresses) = self.host_lookup(host);
         let policy_match = self.policy.match_domain(host);
         let mut candidates: Vec<Arc<NameserverSet>> = Vec::new();
         if let Some(direct) = &self.direct {
@@ -457,7 +436,8 @@ impl Resolver {
             push_unique(&mut candidates, Arc::clone(fallback));
         }
 
-        self.resolve_from_sets(host, &candidates, false).await
+        self.resolve_from_sets(host, addresses, &candidates, false)
+            .await
     }
 
     fn query_types(&self) -> &'static [RecordType] {
@@ -468,31 +448,35 @@ impl Resolver {
         }
     }
 
-    fn hosts_addresses(&self, host: &str, qtype: RecordType) -> Option<Vec<IpAddr>> {
-        let addresses = self.hosts.lookup(host)?;
-        let matches: Vec<IpAddr> = addresses
-            .iter()
-            .copied()
-            .filter(|address| {
-                matches!(
-                    (qtype, address),
-                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
-                )
-            })
-            .collect();
-        (!matches.is_empty()).then_some(matches)
+    fn host_lookup<'a>(&'a self, host: &'a str) -> (&'a str, &'a [IpAddr]) {
+        match self.hosts.lookup(host) {
+            Some(HostMatch::Addresses(addresses)) => (host, addresses),
+            Some(HostMatch::Alias(target)) => (target, &[]),
+            None => (host, &[]),
+        }
     }
 
     async fn resolve_from_sets(
         &self,
         host: &str,
+        addresses: &[IpAddr],
         sets: &[Arc<NameserverSet>],
         direct_only: bool,
     ) -> Result<Vec<IpAddr>, DnsError> {
         let mut last_error = None;
         for qtype in self.query_types() {
-            if let Some(addresses) = self.hosts_addresses(host, *qtype) {
-                return Ok(addresses);
+            let matching: Vec<_> = addresses
+                .iter()
+                .copied()
+                .filter(|address| {
+                    matches!(
+                        (qtype, address),
+                        (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                    )
+                })
+                .collect();
+            if !matching.is_empty() {
+                return Ok(matching);
             }
             let request = build_query(host, *qtype)?;
             let bytes = encode_message_ref(&request)?;
@@ -568,57 +552,124 @@ impl Resolver {
         self.fake.as_ref().map(|fake| fake.answer_ttl).unwrap_or(1)
     }
 
-    fn hosts_response(&self, request: &Message, name: &str, qtype: RecordType) -> Option<Message> {
-        let addresses = self.hosts.lookup(name)?;
+    fn hosts_response(
+        &self,
+        request: &Message,
+        name: &str,
+        addresses: &[IpAddr],
+    ) -> Option<Message> {
         let query = request.queries.first()?;
-        let mut response = synth_response(request, None);
-        let mut matched = false;
-        for address in addresses {
-            match (qtype, address) {
-                (RecordType::A, IpAddr::V4(address)) => {
-                    response.add_answer(Record::from_rdata(
-                        query.name().clone(),
-                        HOSTS_TTL,
-                        RData::A(A(*address)),
-                    ));
-                    self.domain_map
-                        .insert(IpAddr::V4(*address), name, HOSTS_TTL);
-                    matched = true;
-                }
-                (RecordType::AAAA, IpAddr::V6(address)) => {
-                    response.add_answer(Record::from_rdata(
-                        query.name().clone(),
-                        HOSTS_TTL,
-                        RData::AAAA(AAAA(*address)),
-                    ));
-                    self.domain_map
-                        .insert(IpAddr::V6(*address), name, HOSTS_TTL);
-                    matched = true;
-                }
-                _ => {}
-            }
+        let mut response = None;
+        for &address in addresses {
+            let data = match (query.query_type, address) {
+                (RecordType::A, IpAddr::V4(address)) => RData::A(A(address)),
+                (RecordType::AAAA, IpAddr::V6(address)) => RData::AAAA(AAAA(address)),
+                _ => continue,
+            };
+            response
+                .get_or_insert_with(|| synth_response(request, None))
+                .add_answer(Record::from_rdata(query.name().clone(), HOSTS_TTL, data));
+            self.domain_map.insert(address, name, HOSTS_TTL);
         }
-        matched.then_some(response)
+        response
+    }
+
+    fn fake_response(&self, request: &Message, name: &str) -> Option<Message> {
+        let query = request.queries.first()?;
+        match query.query_type {
+            RecordType::A => {
+                let IpAddr::V4(address) = self.fake_ip_for(name)? else {
+                    return None;
+                };
+                let record = Record::from_rdata(
+                    query.name().clone(),
+                    self.fake_answer_ttl(),
+                    RData::A(A(address)),
+                );
+                Some(synth_response(request, Some(record)))
+            }
+            // Fake-IP mode returns an empty NOERROR AAAA answer.
+            RecordType::AAAA if self.fake_eligible(name) => Some(synth_response(request, None)),
+            _ => None,
+        }
     }
 
     async fn resolve_wire(
         &self,
         request: &Message,
         request_bytes: &[u8],
+        allow_fake: bool,
     ) -> Result<Vec<u8>, DnsError> {
         let query = request
             .queries
             .first()
             .ok_or_else(|| DnsError::Invalid("DNS request has no query".to_string()))?;
         let name = normalize_name(query.name());
+        let single_in = request.queries.len() == 1 && query.query_class == DNSClass::IN;
 
-        if matches!(query.query_type, RecordType::A | RecordType::AAAA)
-            && let Some(response) = self.hosts_response(request, &name, query.query_type)
+        if single_in
+            && query.query_type == RecordType::CNAME
+            && let Some(target) = self.hosts.alias(&name)
+        {
+            let cname = hosts_cname(query, alias_name(target)?);
+            return encode_message(synth_response(request, Some(cname)));
+        }
+        if matches!(query.query_type, RecordType::A | RecordType::AAAA) {
+            match self.hosts.lookup(&name) {
+                Some(HostMatch::Addresses(addresses)) => {
+                    if let Some(response) = self.hosts_response(request, &name, addresses) {
+                        return encode_message(response);
+                    }
+                }
+                Some(HostMatch::Alias(target)) if single_in => {
+                    return self.resolve_wire_alias(request, target, allow_fake).await;
+                }
+                _ => {}
+            }
+        }
+        if allow_fake
+            && single_in
+            && let Some(response) = self.fake_response(request, &name)
         {
             return encode_message(response);
         }
+        self.resolve_upstream(request, request_bytes, &name).await
+    }
 
-        let policy_match = self.policy.match_domain(&name);
+    async fn resolve_wire_alias(
+        &self,
+        request: &Message,
+        target: &str,
+        allow_fake: bool,
+    ) -> Result<Vec<u8>, DnsError> {
+        let mut rewritten = request.clone();
+        let target_name = alias_name(target)?;
+        let cname = hosts_cname(&request.queries[0], target_name.clone());
+        rewritten.queries[0].set_name(target_name);
+
+        let mut response = if let Some(response) = allow_fake
+            .then(|| self.fake_response(&rewritten, target))
+            .flatten()
+        {
+            response
+        } else {
+            let bytes = encode_message_ref(&rewritten)?;
+            let response = self.resolve_upstream(&rewritten, &bytes, target).await?;
+            Message::from_vec(&response).map_err(|error| DnsError::Invalid(error.to_string()))?
+        };
+        response.queries.clone_from(&request.queries);
+        response.metadata.authentic_data = false;
+        response.answers.insert(0, cname);
+        encode_message(response)
+    }
+
+    async fn resolve_upstream(
+        &self,
+        request: &Message,
+        request_bytes: &[u8],
+        name: &str,
+    ) -> Result<Vec<u8>, DnsError> {
+        let policy_match = self.policy.match_domain(name);
         let mut candidates: Vec<Arc<NameserverSet>> = Vec::new();
         match policy_match {
             Some(set) => {
@@ -1043,12 +1094,11 @@ impl Resolver {
     }
 
     async fn bootstrap_host(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        if let Some(addresses) = self.hosts.lookup(&host)
-            && !addresses.is_empty()
-        {
+        let (host, addresses) = self.host_lookup(host);
+        if !addresses.is_empty() {
             return Ok(addresses.to_vec());
         }
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
         if let Some(addresses) = self.bootstrap_cache_get(&host) {
             return Ok(addresses);
         }
@@ -1531,17 +1581,15 @@ fn load_system_resolvers(options: &ResolverOptions, warnings: &mut Vec<String>) 
     }
 }
 
-fn load_hosts(options: &ResolverOptions, warnings: &mut Vec<String>) -> HostsTable {
-    let mut hosts = HostsTable::new();
+fn load_hosts(
+    options: &ResolverOptions,
+    warnings: &mut Vec<String>,
+) -> Result<ResolverHosts, DnsError> {
+    let mut files = HostsTable::new();
     if options.use_hosts {
-        for (name, addresses) in &options.hosts {
-            for address in addresses {
-                hosts.insert(name, *address);
-            }
-        }
         if let Some(path) = &options.hosts_file {
             match HostsTable::load_file(path) {
-                Ok(table) => hosts.merge_missing(table),
+                Ok(table) => files.merge_missing(table),
                 Err(error) => warnings.push(format!(
                     "failed to load hosts from `{}`: {error}",
                     path.display()
@@ -1555,14 +1603,18 @@ fn load_hosts(options: &ResolverOptions, warnings: &mut Vec<String>) -> HostsTab
             .clone()
             .unwrap_or_else(|| PathBuf::from("/etc/hosts"));
         match HostsTable::load_file(&path) {
-            Ok(table) => hosts.merge_missing(table),
+            Ok(table) => files.merge_missing(table),
             Err(error) => warnings.push(format!(
                 "failed to load system hosts from `{}`: {error}",
                 path.display()
             )),
         }
     }
-    hosts
+    if options.use_hosts {
+        ResolverHosts::new(&options.hosts, &options.host_aliases, files)
+    } else {
+        ResolverHosts::new(&[], &[], files)
+    }
 }
 
 fn default_tls_config() -> Arc<ClientConfig> {
@@ -1615,6 +1667,17 @@ fn synth_response(request: &Message, answer: Option<Record>) -> Message {
         response.add_answer(answer);
     }
     response
+}
+
+fn alias_name(target: &str) -> Result<Name, DnsError> {
+    let mut name = Name::from_ascii(target)
+        .map_err(|error| DnsError::Invalid(format!("invalid hosts alias `{target}`: {error}")))?;
+    name.set_fqdn(true);
+    Ok(name)
+}
+
+fn hosts_cname(query: &Query, target: Name) -> Record {
+    Record::from_rdata(query.name().clone(), HOSTS_TTL, RData::CNAME(CNAME(target)))
 }
 
 fn normalize_name(name: &Name) -> String {
@@ -1953,11 +2016,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configured_hosts_answers_before_fake_ip() {
+    async fn configured_hosts_patterns_answer_before_fake_ip() {
         let mut options = fake_options();
         options.use_hosts = true;
         options.hosts = vec![(
-            "HOSTS.Example.".to_string(),
+            "*.Example.".to_string(),
             vec![
                 "192.0.2.44".parse().expect("ip"),
                 "2001:db8::44".parse().expect("ip"),
