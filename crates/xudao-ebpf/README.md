@@ -1,0 +1,55 @@
+# xudao-ebpf
+
+Shared map ABI and the first TC classifier slice for the xudao fast path.
+The crate is host-buildable: non-BPF targets compile only `src/abi.rs`.
+The classifier and the `aya-ebpf` dependency are compiled only for
+`bpfel-unknown-none`.
+
+## Host checks
+
+```sh
+cargo test -p xudao-ebpf
+cargo clippy -p xudao-ebpf --all-targets -- -D warnings
+cargo check -p xudao-ebpf --features userspace
+```
+
+`userspace` enables the optional `aya` dependency and the `aya::Pod`
+implementations for `FastPathState` and `RuleValue`.
+
+## eBPF object
+
+The object is not committed. Build it with a nightly toolchain that has
+`rust-src`, plus `bpf-linker` and preferably `bpftool`/LLVM:
+
+```sh
+crates/xudao-ebpf/build-ebpf.sh
+```
+
+The script uses `CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER`, then `BPF_LINKER`,
+then `bpf-linker` from `PATH`. The equivalent command is:
+
+```sh
+CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER=/usr/bin/bpf-linker \
+RUSTFLAGS='-C debuginfo=2 -C link-arg=--btf' \
+cargo build \
+    --manifest-path crates/xudao-ebpf/Cargo.toml \
+    --locked --release --target bpfel-unknown-none -Z build-std=core \
+    --config 'profile.release.panic="abort"' \
+    --config 'profile.release.opt-level=3' \
+    --config 'profile.release.lto=true' \
+    --config 'profile.release.codegen-units=1'
+cp target/bpfel-unknown-none/release/libxudao_ebpf.so \
+    target/ebpf/xudao-ebpf.o
+```
+
+The resulting object is a relocatable eBPF ELF. Verify the BTF map metadata
+before embedding it:
+
+```sh
+llvm-readelf -S target/ebpf/xudao-ebpf.o
+bpftool btf dump file target/ebpf/xudao-ebpf.o format raw
+```
+
+`llvm-readelf -S` must show `.BTF`, `.BTF.ext`, `.maps`, and `classifier`;
+`bpftool btf dump` must include `FastPathState`, `RuleValue`, and the four
+XUDAO map definitions.

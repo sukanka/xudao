@@ -6,6 +6,7 @@ members = [
     "crates/xudao-core",
     "crates/xudao-datapath",
     "crates/xudao-dns",
+    "crates/xudao-ebpf",
     "crates/xudao-api",
     "crates/xudao-proxy",
     "crates/xudao-rules",
@@ -24,6 +25,8 @@ arc-swap = "1"
 aes-gcm = "0.11"
 anyhow = "1"
 async-trait = "0.1"
+aya = "0.16"
+aya-ebpf = "0.3"
 axum = "0.8"
 base64 = "0.22"
 chacha20poly1305 = "0.11"
