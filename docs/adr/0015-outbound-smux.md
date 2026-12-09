@@ -19,10 +19,11 @@ AEAD, VLESS, and Trojan use the same authenticated transport stack to reach a
 sing-mux server. Each TCP flow opens a logical stream with its own destination. UDP continues to use each
 protocol's dedicated UDP path.
 
-The configuration frontends share validation and require an explicit `smux`
-protocol when multiplexing is enabled. An omitted protocol selects `h2mux`
-in mihomo, which xudao reports as unsupported. A finite connection cap and
-per-session stream and queue limits apply even with mihomo defaults.
+The configuration frontends share validation. An omitted protocol selects
+`h2mux` in Mihomo 1.19.34, which xudao reports as unsupported. With `smux`
+selected and the connection cap omitted or zero, xudao bounds Mihomo's
+uncapped allocation policy at 16 physical connections. Per-session stream and
+queue limits still apply.
 
 ## Consequences
 
@@ -33,6 +34,7 @@ backpressure, so a blocked reader can delay other streams sharing that session.
 
 ## References
 
-- [Mihomo sing-mux adapter](https://github.com/MetaCubeX/mihomo/blob/Meta/adapter/outbound/singmux.go)
+- [Mihomo sing-mux adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/singmux.go)
+- [Mihomo sing-mux client defaults](https://github.com/MetaCubeX/sing-mux/blob/v0.3.12/client.go)
 - [Mihomo sing-mux wire format](https://github.com/MetaCubeX/sing-mux/blob/v0.3.12/protocol.go)
 - [Go smux wire format](https://github.com/xtaci/smux/blob/master/frame.go)

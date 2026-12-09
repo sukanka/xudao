@@ -250,13 +250,22 @@ smux:
 | Field (mihomo YAML) | Behavior |
 | --- | --- |
 | `enabled` | Defaults to `false`. |
-| `protocol` | Enable with explicit `smux`. Mihomo's default `h2mux`, `yamux`, and other selections are unsupported. |
-| `max-connections` | Physical connections per outbound, from 1 to 16. Omitted or 0 uses 1. |
-| `min-streams` | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1. |
+| `protocol` | Select `smux` for smux v1. Omitted or empty selects `h2mux` in Mihomo. `h2mux`, `yamux`, and other protocols are unsupported. |
+| `max-connections` | Physical connections per outbound, from 1 to 16. Omitted or 0 uses the xudao safety limit of 16. |
+| `min-streams` | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1, or the configured `max-streams` when `max-connections` is also omitted or 0. |
 | `max-streams` | Concurrent stream cap per connection, from 1 to 64. Omitted or 0 uses 64. It must be at least `min-streams`. |
-| `padding` | Enables sing-mux session header padding and padding for the first 16 records in each direction. Defaults to `false`. |
-| `only-tcp` | All multiplexing is TCP-only. Explicit `false` warns that UDP flows use dedicated transports. |
-| `statistic`, `brutal-opts` | Statistics for the physical mux transport and TCP Brutal are unsupported. Use `statistic: false` and `brutal-opts.enabled: false` or omit them. |
+| `padding` | Defaults to `false` in both projects. Enables sing-mux session header padding and padding for the first 16 records in each direction. |
+| `only-tcp` | Mihomo defaults to `false` and multiplexes UDP too. Xudao always uses dedicated UDP transports and warns on explicit `false`. |
+| `statistic`, `brutal-opts` | `statistic` and `brutal-opts.enabled` default to `false` in both projects. Setting either to `true` requests unsupported physical transport tracking or TCP Brutal. |
+
+Mihomo 1.19.34 applies no physical connection cap when `max-connections` is
+omitted or 0. In that mode `max-streams` is the scale-out threshold, and a
+busy session triggers a new connection when `max-streams` is also omitted or 0.
+With a positive `max-connections`, Mihomo uses `min-streams` to decide when
+to grow the pool and ignores `max-streams`. Xudao enforces both configured
+caps and honors an explicit `min-streams` with either connection setting.
+See [Mihomo's adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/singmux.go)
+and the [sing-mux client](https://github.com/MetaCubeX/sing-mux/blob/v0.3.12/client.go).
 
 Native TOML also accepts underscores in these field names. An active
 unsupported setting fails TOML validation. The YAML frontend skips the

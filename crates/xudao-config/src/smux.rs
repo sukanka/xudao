@@ -4,6 +4,9 @@ use serde::{Deserialize, de::IgnoredAny};
 
 use crate::ConfigError;
 
+const MAX_CONNECTIONS: u8 = 16;
+const MAX_STREAMS: u8 = 64;
+
 /// Validated sing-mux settings for a TCP outbound using smux v1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmuxConfig {
@@ -70,7 +73,7 @@ impl SmuxInput {
             Some("smux") => {}
             None | Some("") => {
                 return Err(ConfigError::Unsupported(
-                    "smux.protocol defaults to unsupported `h2mux`; select `smux` explicitly"
+                    "smux.protocol defaults to unsupported `h2mux` in mihomo; set `smux` to use smux v1"
                         .to_string(),
                 ));
             }
@@ -80,30 +83,45 @@ impl SmuxInput {
                 )));
             }
         }
-        if self.statistic || self.brutal_opts.enabled {
+        if self.statistic {
             return Err(ConfigError::Unsupported(
-                "smux.statistic and smux.brutal-opts.enabled must be false".to_string(),
+                "smux.statistic=true requests unsupported physical transport statistics"
+                    .to_string(),
+            ));
+        }
+        if self.brutal_opts.enabled {
+            return Err(ConfigError::Unsupported(
+                "smux.brutal-opts.enabled=true requests unsupported TCP Brutal".to_string(),
             ));
         }
         if self.only_tcp == Some(false) {
             warn("smux.only-tcp=false requests unsupported UDP multiplexing; UDP uses dedicated transports".to_string());
         }
-        let max_connections = self.max_connections.max(1);
-        let min_streams = self.min_streams.max(1);
+        // Mihomo uses zero for an uncapped session count. Preserve its
+        // allocation preference within the pool's physical connection limit.
+        let max_connections = if self.max_connections == 0 {
+            MAX_CONNECTIONS
+        } else {
+            self.max_connections
+        };
+        let min_streams = match self.min_streams {
+            0 if self.max_connections == 0 => self.max_streams.max(1),
+            value => value.max(1),
+        };
         let max_streams = if self.max_streams == 0 {
-            64
+            MAX_STREAMS
         } else {
             self.max_streams
         };
-        if max_connections > 16 {
-            return Err(ConfigError::Invalid(
-                "smux.max-connections must be in 0..=16".to_string(),
-            ));
+        if max_connections > MAX_CONNECTIONS {
+            return Err(ConfigError::Invalid(format!(
+                "smux.max-connections must be in 0..={MAX_CONNECTIONS}"
+            )));
         }
-        if max_streams > 64 || min_streams > max_streams {
-            return Err(ConfigError::Invalid(
-                "smux stream limits require min-streams <= max-streams <= 64".to_string(),
-            ));
+        if max_streams > MAX_STREAMS || min_streams > max_streams {
+            return Err(ConfigError::Invalid(format!(
+                "smux stream limits require min-streams <= max-streams <= {MAX_STREAMS}"
+            )));
         }
         Ok(Some(SmuxConfig {
             max_connections,

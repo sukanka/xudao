@@ -1593,17 +1593,52 @@ target = "remote"
         assert_eq!(smux.max_streams, 8);
         assert!(smux.padding);
         assert!(load(&config.replace("enabled = true", "enabled = false")).is_none());
-        assert!(
-            load(&config.replace("max_connections = 4", "max_connections = 0"))
-                .is_some_and(|smux| smux.max_connections == 1)
+        let minimal = config.replace(
+            ", max_connections = 4, min_streams = 2, max_streams = 8, padding = true, only_tcp = true",
+            "",
         );
-        for invalid in [
-            config.replace("protocol = \"smux\"", "protocol = \"h2mux\""),
-            config.replace("protocol = \"smux\", ", ""),
+        let defaults = load(&minimal).expect("default smux settings");
+        assert_eq!(defaults.max_connections, 16);
+        assert_eq!(defaults.min_streams, 1);
+        assert_eq!(defaults.max_streams, 64);
+        assert!(!defaults.padding);
+        let zero_cap = minimal.replace(
+            "protocol = \"smux\"",
+            "protocol = \"smux\", max_connections = 0",
+        );
+        assert_eq!(load(&zero_cap), Some(defaults));
+
+        for (invalid, warning) in [
+            (
+                minimal.replace(", protocol = \"smux\"", ""),
+                "defaults to unsupported `h2mux`",
+            ),
+            (
+                minimal.replace("protocol = \"smux\"", "protocol = \"h2mux\""),
+                "unsupported smux.protocol `h2mux`",
+            ),
+            (
+                minimal.replace("protocol = \"smux\"", "protocol = \"yamux\""),
+                "unsupported smux.protocol `yamux`",
+            ),
+            (
+                minimal.replace(
+                    "protocol = \"smux\"",
+                    "protocol = \"smux\", statistic = true",
+                ),
+                "unsupported physical transport statistics",
+            ),
+            (
+                minimal.replace(
+                    "protocol = \"smux\"",
+                    "protocol = \"smux\", brutal_opts = { enabled = true }",
+                ),
+                "unsupported TCP Brutal",
+            ),
         ] {
-            let error = parse(&invalid).expect_err("unsupported h2mux");
+            let error = parse(&invalid).expect_err("unsupported smux setting");
             assert!(matches!(error, ConfigError::Unsupported(_)));
-            assert!(error.to_string().contains("h2mux"));
+            assert!(error.to_string().contains(warning), "{error}");
         }
         let invalid_cap = config.replace("max_connections = 4", "max_connections = 17");
         let error = parse(&invalid_cap).expect_err("invalid connection cap");

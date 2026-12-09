@@ -897,6 +897,26 @@ fn multiplexing_fixture() {
     assert!(config.resolve_outbound("smux-default-protocol").is_none());
     assert_warning(&loaded, "unsupported smux.protocol `h2mux`");
     assert_warning(&loaded, "smux.protocol defaults to unsupported `h2mux`");
+
+    for (name, threshold, limit) in [
+        ("vless-smux-default-limits", 1, 64),
+        ("vless-smux-stream-limit", 8, 8),
+    ] {
+        match config.resolve_outbound(name) {
+            Some(Outbound::Vless(settings)) => {
+                let smux = settings.smux.expect("smux settings");
+                assert_eq!(smux.max_connections, 16);
+                assert_eq!(smux.min_streams, threshold);
+                assert_eq!(smux.max_streams, limit);
+                assert!(!smux.padding);
+            }
+            other => panic!("expected VLESS with smux, got {other:?}"),
+        }
+    }
+    assert_warning(
+        &loaded,
+        "smux.only-tcp=false requests unsupported UDP multiplexing",
+    );
 }
 
 #[test]

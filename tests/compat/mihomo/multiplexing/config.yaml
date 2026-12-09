@@ -1,4 +1,4 @@
-# TCP sing-mux is supported with protocol smux. h2mux nodes are skipped.
+# TCP sing-mux supports smux v1. Mihomo's omitted protocol selects h2mux.
 mixed-port: 7890
 
 proxies:
@@ -39,6 +39,24 @@ proxies:
     uuid: 00000000-0000-0000-0000-000000000053
     smux:
       enabled: true
+  - name: vless-smux-default-limits
+    type: vless
+    server: 192.0.2.54
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000054
+    smux:
+      enabled: true
+      protocol: smux
+  - name: vless-smux-stream-limit
+    type: vless
+    server: 192.0.2.55
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000055
+    smux:
+      enabled: true
+      protocol: smux
+      max-streams: 8
+      only-tcp: false
 
 rules:
   - MATCH,vmess-smux
