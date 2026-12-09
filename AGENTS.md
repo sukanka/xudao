@@ -38,8 +38,12 @@ Rust.
    English docs are English. Use Conventional Commits, imperative subject, one
    logical change per commit. Commit at coherent, tested checkpoints; do not leave
    a large change uncommitted. Add a body when motivation, tradeoffs, compatibility,
-   or validation are not obvious. Chinese only in `README.zh-CN.md`,
-   `docs/i18n/zh-CN/`, and Android `values-zh-rCN/`.
+   or validation are not obvious. Every commit must end with an `Assisted-by:`
+   trailer naming the AI model used for the change, separated from the body by
+   one blank line, for example `Assisted-by: DeepSeek V4.1 Flash 1017`. Use the
+   exact model identifier reported by the runtime. Preserve or update the
+   trailer when amending, squashing, or rewriting history. Chinese only in
+   `README.zh-CN.md`, `docs/i18n/zh-CN/`, and Android `values-zh-rCN/`.
 2. **Quality gates.** `cargo fmt`, `cargo clippy -D warnings`, and relevant tests
    must pass. Datapath changes need a network-namespace e2e test.
 3. **Unsafe.** `#![forbid(unsafe_code)]` except `xudao-ebpf`, `xudao-datapath`,
@@ -94,4 +98,5 @@ Rust.
   that planned crates actually exist; write an ADR first for cross-cutting work.
 - **During:** keep changes focused, add tests with the code, respect platform gates.
 - **After:** run focused checks then the broader suite; update docs; report what
-  ran and what did not; use an English Conventional Commits message.
+  ran and what did not; use an English Conventional Commits message ending with
+  the `Assisted-by:` model trailer.
