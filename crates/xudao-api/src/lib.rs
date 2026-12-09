@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,12 +9,14 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
-    UPGRADE,
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONNECTION, ORIGIN,
+    SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE, VARY,
 };
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Json, Response};
-use axum::routing::{delete, get, put};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{delete, get};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -21,11 +24,23 @@ use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use xudao_common::{LogEvent, log_bus};
-use xudao_config::{ApiConfig, Mode, Outbound, ProxyProviderKind};
+use xudao_config::{
+    ApiConfig, Config, ExternalControllerCors, Mode, Outbound, ProxyGroup, ProxyProvider,
+    ProxyProviderKind, RuleProvider,
+};
 use xudao_core::Engine;
+use xudao_core::health::{DEFAULT_HEALTH_URL, MAX_CONCURRENT_HEALTH_PROBES};
 use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
+
+/// Bounded read for `/proc/self/status` on the control plane.
+const MAX_PROC_STATUS_BYTES: u64 = 64 * 1024;
+
+static ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-request-private-network");
+static ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-allow-private-network");
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -67,16 +82,25 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/version", get(version))
         .route("/configs", get(configs).patch(update_configs))
         .route("/proxies", get(proxies))
-        .route("/proxies/{name}", put(select_proxy))
+        .route("/proxies/{name}", get(proxy).put(select_proxy))
         .route("/proxies/{name}/delay", get(proxy_delay))
+        .route("/group/{name}/delay", get(group_delay))
         .route("/providers/proxies", get(provider_proxies))
+        .route("/providers/proxies/{name}", get(provider_proxy))
+        .route(
+            "/providers/proxies/{name}/healthcheck",
+            get(provider_healthcheck),
+        )
         .route("/providers/rules", get(provider_rules))
+        .route("/providers/rules/{name}", get(provider_rule))
         .route("/rules", get(rules))
         .route("/connections", get(connections).delete(close_connections))
         .route("/connections/{id}", delete(close_connection))
         .route("/traffic", get(traffic))
         .route("/logs", get(logs))
-        .with_state(state);
+        .route("/memory", get(memory))
+        .with_state(Arc::clone(&state))
+        .layer(middleware::from_fn_with_state(state, cors));
 
     let handle = tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
@@ -103,6 +127,90 @@ fn authorize(state: &ApiState, headers: &HeaderMap) -> Result<(), StatusCode> {
     }
 }
 
+/// Apply `external-controller-cors` to API responses.
+///
+/// Preflight requests are answered before authentication because browsers do
+/// not attach `Authorization` to them; they carry no data and mutate no state.
+/// The API never sets `Access-Control-Allow-Credentials`.
+async fn cors(State(state): State<Arc<ApiState>>, request: Request, next: Next) -> Response {
+    let Some(config) = state.engine.config().external_controller_cors.clone() else {
+        return next.run(request).await;
+    };
+    let Some(origin) = request
+        .headers()
+        .get(ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+    else {
+        return next.run(request).await;
+    };
+    let Some(allowed_origin) = allowed_cors_origin(&config, &origin) else {
+        return next.run(request).await;
+    };
+
+    let preflight = request.method() == Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(ACCESS_CONTROL_REQUEST_METHOD);
+    if preflight {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(&mut response, &allowed_origin);
+        response.headers_mut().insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, PUT, PATCH, DELETE"),
+        );
+        response.headers_mut().insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type"),
+        );
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("300"));
+        if config.allow_private_network
+            && request
+                .headers()
+                .get(&ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            response.headers_mut().insert(
+                ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK.clone(),
+                HeaderValue::from_static("true"),
+            );
+        }
+        return response;
+    }
+
+    let mut response = next.run(request).await;
+    apply_cors_headers(&mut response, &allowed_origin);
+    response
+}
+
+fn allowed_cors_origin(cors: &ExternalControllerCors, origin: &str) -> Option<String> {
+    cors.allow_origins.iter().find_map(|allowed| {
+        if allowed == "*" {
+            Some("*".to_string())
+        } else if allowed.eq_ignore_ascii_case(origin) {
+            Some(origin.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn apply_cors_headers(response: &mut Response, origin: &str) {
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    if origin != "*" {
+        response
+            .headers_mut()
+            .append(VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
 async fn version(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
@@ -112,6 +220,44 @@ async fn version(
         "version": env!("CARGO_PKG_VERSION"),
         "meta": true,
     })))
+}
+
+async fn memory(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&state, &headers)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let rss = tokio::task::spawn_blocking(read_rss_bytes)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|error| {
+                tracing::debug!(%error, "failed to read process memory");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        Ok(Json(json!({ "inuse": rss, "oslimit": 0 })))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        Err(StatusCode::NOT_IMPLEMENTED)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_rss_bytes() -> std::io::Result<u64> {
+    use std::io::Read;
+    let file = std::fs::File::open("/proc/self/status")?;
+    let mut status = String::new();
+    file.take(MAX_PROC_STATUS_BYTES)
+        .read_to_string(&mut status)?;
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.trim().strip_suffix("kB"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "VmRSS is missing"))?;
+    Ok(kib.saturating_mul(1024))
 }
 
 async fn configs(
@@ -141,7 +287,17 @@ async fn configs(
         "log-level": config.log_level.as_filter(),
         "mixed-port": mixed_port,
         "socks-port": socks_port,
+        "http-port": http_port,
         "port": http_port,
+        "allow-lan": config.allow_lan,
+        "bind-address": config.bind_address.clone().unwrap_or_else(|| "*".to_string()),
+        "ipv6": config.ipv6,
+        "unified-delay": config.unified_delay.unwrap_or(false),
+        "tcp-concurrent": config.tcp_concurrent.unwrap_or(false),
+        "find-process-mode": config.find_process_mode.unwrap_or_default().as_str(),
+        "interface-name": config.interface_name.clone().unwrap_or_default(),
+        "routing-mark": config.routing_mark.unwrap_or(0),
+        "sniffing": config.sniffer.enable,
     })))
 }
 
@@ -175,36 +331,109 @@ async fn proxies(
     let mut proxies = Map::new();
 
     for (name, outbound) in &config.outbounds {
-        let health = state.engine.health_entry(name);
-        proxies.insert(
-            name.clone(),
-            json!({
-                "name": name,
-                "type": outbound_type(outbound),
-                "alive": state.engine.is_alive(name),
-                "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
-                "history": history_json(health.as_ref()),
-            }),
-        );
+        proxies.insert(name.clone(), outbound_json(&state, name, outbound));
     }
     for (name, group) in &config.groups {
-        let now = state.engine.group_now(name).unwrap_or_default();
-        let mut value = json!({
-            "name": name,
-            "type": group.kind.clash_type(),
-            "now": now,
-            "all": group.members,
-            "alive": state.engine.is_alive(name),
-        });
-        if let Some(icon) = &group.icon {
-            if let Some(object) = value.as_object_mut() {
-                object.insert("icon".to_string(), json!(icon));
-            }
-        }
-        proxies.insert(name.clone(), value);
+        proxies.insert(name.clone(), group_json(&state, name, group));
     }
 
     Ok(Json(json!({ "proxies": proxies })))
+}
+
+async fn proxy(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    proxy_json(&state, &config, &name)
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+fn proxy_json(state: &ApiState, config: &Config, name: &str) -> Option<Value> {
+    if let Some((canonical, outbound)) = find_outbound(config, name) {
+        return Some(outbound_json(state, canonical, outbound));
+    }
+    let (canonical, group) = find_group(config, name)?;
+    Some(group_json(state, canonical, group))
+}
+
+fn outbound_json(state: &ApiState, name: &str, outbound: &Outbound) -> Value {
+    let health = state.engine.health_entry(name);
+    json!({
+        "name": name,
+        "type": outbound_type(outbound),
+        "alive": state.engine.is_alive(name),
+        "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
+        "history": history_json(health.as_ref()),
+    })
+}
+
+fn group_json(state: &ApiState, name: &str, group: &ProxyGroup) -> Value {
+    let now = state.engine.group_now(name).unwrap_or_default();
+    // The engine records health per outbound. A group's delay and history
+    // therefore reflect its currently selected member.
+    let (delay, history) = if now.is_empty() {
+        (state.engine.delay(name).unwrap_or(0), Vec::new())
+    } else {
+        let health = state.engine.health_entry(&now);
+        (
+            health
+                .as_ref()
+                .and_then(|entry| entry.delay)
+                .unwrap_or_else(|| state.engine.delay(name).unwrap_or(0)),
+            history_json(health.as_ref()),
+        )
+    };
+    let mut value = json!({
+        "name": name,
+        "type": group.kind.clash_type(),
+        "now": now,
+        "all": group.members,
+        "alive": state.engine.is_alive(name),
+        "delay": delay,
+        "history": history,
+    });
+    if let Some(icon) = &group.icon {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("icon".to_string(), json!(icon));
+        }
+    }
+    value
+}
+
+fn find_outbound<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a Outbound)> {
+    config
+        .outbounds
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(key, outbound)| (key.as_str(), outbound))
+}
+
+fn find_group<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a ProxyGroup)> {
+    config
+        .groups
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(key, group)| (key.as_str(), group))
+}
+
+fn find_proxy_provider<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a ProxyProvider)> {
+    config
+        .proxy_providers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(key, provider)| (key.as_str(), provider))
+}
+
+fn find_rule_provider<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a RuleProvider)> {
+    config
+        .rule_providers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(key, provider)| (key.as_str(), provider))
 }
 
 async fn provider_proxies(
@@ -215,33 +444,76 @@ async fn provider_proxies(
     let config = state.engine.config();
     let mut providers = Map::new();
     for (name, provider) in &config.proxy_providers {
-        let mut nodes = Vec::with_capacity(provider.nodes.len());
-        for node in &provider.nodes {
-            let health = state.engine.health_entry(node);
-            let proxy_type = config
-                .outbounds
-                .get(node)
-                .map(outbound_type)
-                .unwrap_or("Unknown");
-            nodes.push(json!({
-                "name": node,
-                "type": proxy_type,
-                "alive": state.engine.is_alive(node),
-                "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
-                "history": history_json(health.as_ref()),
-            }));
-        }
         providers.insert(
             name.clone(),
-            json!({
-                "name": name,
-                "type": "Proxy",
-                "vehicleType": provider_vehicle_type(provider.kind),
-                "proxies": nodes,
-            }),
+            proxy_provider_json(&state, &config, name, provider),
         );
     }
     Ok(Json(json!({ "providers": providers })))
+}
+
+async fn provider_proxy(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    let Some((canonical, provider)) = find_proxy_provider(&config, &name) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(proxy_provider_json(
+        &state, &config, canonical, provider,
+    )))
+}
+
+fn proxy_provider_json(
+    state: &ApiState,
+    config: &Config,
+    name: &str,
+    provider: &ProxyProvider,
+) -> Value {
+    let nodes: Vec<Value> = provider
+        .nodes
+        .iter()
+        .map(|node| {
+            let health = state.engine.health_entry(node);
+            json!({
+                "name": node,
+                "type": find_outbound(config, node)
+                    .map(|(_, outbound)| outbound_type(outbound))
+                    .unwrap_or("Unknown"),
+                "alive": state.engine.is_alive(node),
+                "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
+                "history": history_json(health.as_ref()),
+            })
+        })
+        .collect();
+    json!({
+        "name": name,
+        "type": "Proxy",
+        "vehicleType": provider_vehicle_type(provider.kind),
+        "proxies": nodes,
+    })
+}
+
+async fn provider_healthcheck(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    let Some((_, provider)) = find_proxy_provider(&config, &name) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let url = provider
+        .health_check
+        .url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
+    let _ = probe_members(&state.engine, &provider.nodes, &url).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn provider_rules(
@@ -252,19 +524,33 @@ async fn provider_rules(
     let config = state.engine.config();
     let mut providers = Map::new();
     for (name, provider) in &config.rule_providers {
-        providers.insert(
-            name.clone(),
-            json!({
-                "name": name,
-                "type": "Rule",
-                "vehicleType": provider_vehicle_type(provider.kind),
-                "behavior": provider.behavior,
-                "format": provider.format,
-                "ruleCount": provider.rule_count,
-            }),
-        );
+        providers.insert(name.clone(), rule_provider_json(name, provider));
     }
     Ok(Json(json!({ "providers": providers })))
+}
+
+async fn provider_rule(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    let Some((canonical, provider)) = find_rule_provider(&config, &name) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(rule_provider_json(canonical, provider)))
+}
+
+fn rule_provider_json(name: &str, provider: &RuleProvider) -> Value {
+    json!({
+        "name": name,
+        "type": "Rule",
+        "vehicleType": provider_vehicle_type(provider.kind),
+        "behavior": provider.behavior,
+        "format": provider.format,
+        "ruleCount": provider.rule_count,
+    })
 }
 
 fn history_json(health: Option<&xudao_core::health::MemberHealth>) -> Vec<Value> {
@@ -329,9 +615,7 @@ async fn proxy_delay(
     if !state.engine.knows_proxy(&name) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let url = query
-        .url
-        .unwrap_or_else(|| xudao_core::health::DEFAULT_HEALTH_URL.to_string());
+    let url = query.url.unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
     let delay = state
         .engine
         .probe_delay(&name, &url)
@@ -341,6 +625,57 @@ async fn proxy_delay(
             StatusCode::GATEWAY_TIMEOUT
         })?;
     Ok(Json(json!({ "delay": delay })))
+}
+
+async fn group_delay(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Query(query): Query<DelayQuery>,
+    headers: HeaderMap,
+) -> Result<Json<BTreeMap<String, u32>>, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    let Some((_, group)) = find_group(&config, &name) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let url = query.url.unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
+    Ok(Json(
+        probe_members(&state.engine, &group.members, &url).await,
+    ))
+}
+
+/// Probe every member concurrently with the same bound as engine health checks.
+///
+/// Failed probes are reported as `0`, matching the Clash group-delay shape.
+async fn probe_members(
+    engine: &Arc<Engine>,
+    members: &[String],
+    url: &str,
+) -> BTreeMap<String, u32> {
+    let mut delays = BTreeMap::new();
+    let mut members = members.iter();
+    let mut tasks = JoinSet::new();
+    loop {
+        while tasks.len() < MAX_CONCURRENT_HEALTH_PROBES {
+            let Some(member) = members.next() else {
+                break;
+            };
+            let engine = Arc::clone(engine);
+            let member = member.clone();
+            let url = url.to_string();
+            tasks.spawn(async move {
+                let delay = engine.probe_delay(&member, &url).await;
+                (member, delay)
+            });
+        }
+        let Some(joined) = tasks.join_next().await else {
+            break;
+        };
+        if let Ok((member, delay)) = joined {
+            delays.insert(member, delay.unwrap_or(0));
+        }
+    }
+    delays
 }
 
 async fn rules(
@@ -684,8 +1019,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use xudao_config::{
-        Config, GroupKind, HealthCheckConfig, Outbound, ProxyGroup, ProxyProvider,
-        ProxyProviderKind, RuleProvider,
+        Config, ExternalControllerCors, FindProcessMode, GroupKind, HealthCheckConfig, Inbound,
+        InboundProtocols, LogLevel, Outbound, ProxyGroup, ProxyProvider, ProxyProviderKind,
+        RuleProvider, SnifferConfig,
     };
     use xudao_core::tracker::ConnectionInfo;
     use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
@@ -890,6 +1226,534 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configs_reports_dashboard_fields() {
+        let config = Config {
+            log_level: LogLevel::Debug,
+            allow_lan: true,
+            bind_address: Some("0.0.0.0".to_string()),
+            ipv6: true,
+            unified_delay: Some(true),
+            tcp_concurrent: Some(true),
+            find_process_mode: Some(FindProcessMode::Always),
+            interface_name: Some("eth0".to_string()),
+            routing_mark: Some(100),
+            sniffer: SnifferConfig {
+                enable: true,
+                ..SnifferConfig::default()
+            },
+            inbounds: vec![
+                Inbound {
+                    name: "mixed".to_string(),
+                    listen: "127.0.0.1:7890".parse().expect("listen"),
+                    protocols: InboundProtocols::MIXED,
+                    transparent: false,
+                    block_quic: false,
+                },
+                Inbound {
+                    name: "http".to_string(),
+                    listen: "127.0.0.1:8080".parse().expect("listen"),
+                    protocols: InboundProtocols::HTTP,
+                    transparent: false,
+                    block_quic: false,
+                },
+                Inbound {
+                    name: "socks".to_string(),
+                    listen: "127.0.0.1:1080".parse().expect("listen"),
+                    protocols: InboundProtocols::SOCKS,
+                    transparent: false,
+                    block_quic: false,
+                },
+                Inbound {
+                    name: "tproxy".to_string(),
+                    listen: "127.0.0.1:7893".parse().expect("listen"),
+                    protocols: InboundProtocols::MIXED,
+                    transparent: true,
+                    block_quic: false,
+                },
+            ],
+            ..Config::default()
+        };
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let response = request(
+            server.address(),
+            "GET /configs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let value: Value = serde_json::from_str(response_body(&response)).expect("config JSON");
+        assert_eq!(value["mode"], "rule");
+        assert_eq!(value["log-level"], "debug");
+        assert_eq!(value["mixed-port"], 7890);
+        assert_eq!(value["socks-port"], 1080);
+        assert_eq!(value["http-port"], 8080);
+        assert_eq!(value["port"], 8080);
+        assert_eq!(value["allow-lan"], true);
+        assert_eq!(value["bind-address"], "0.0.0.0");
+        assert_eq!(value["ipv6"], true);
+        assert_eq!(value["unified-delay"], true);
+        assert_eq!(value["tcp-concurrent"], true);
+        assert_eq!(value["find-process-mode"], "always");
+        assert_eq!(value["interface-name"], "eth0");
+        assert_eq!(value["routing-mark"], 100);
+        assert_eq!(value["sniffing"], true);
+    }
+
+    #[tokio::test]
+    async fn proxy_endpoint_reports_single_proxy_and_group() {
+        let mut config = Config::default();
+        config
+            .outbounds
+            .insert("node".to_string(), Outbound::Direct);
+        let mut group = ProxyGroup::new("manual", GroupKind::Select, vec!["node".to_string()]);
+        group.icon = Some("https://example.invalid/manual.png".to_string());
+        config.groups.insert("manual".to_string(), group);
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        engine.health().record("node", Some(37));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let all = request(
+            server.address(),
+            "GET /proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(all.starts_with("HTTP/1.1 200"), "{all}");
+        let value: Value = serde_json::from_str(response_body(&all)).expect("proxies JSON");
+        let proxy = &value["proxies"]["node"];
+        assert_eq!(proxy["name"], "node");
+        assert_eq!(proxy["type"], "Direct");
+        assert_eq!(proxy["alive"], true);
+        assert_eq!(proxy["delay"], 37);
+        assert_eq!(proxy["history"].as_array().map(Vec::len), Some(1));
+        let group = &value["proxies"]["manual"];
+        assert_eq!(group["name"], "manual");
+        assert_eq!(group["type"], "Selector");
+        assert_eq!(group["now"], "node");
+        assert_eq!(group["all"], json!(["node"]));
+        assert_eq!(group["alive"], true);
+        assert_eq!(group["delay"], 37);
+        assert_eq!(group["history"].as_array().map(Vec::len), Some(1));
+        assert_eq!(group["icon"], "https://example.invalid/manual.png");
+
+        let single = request(
+            server.address(),
+            "GET /proxies/node HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(single.starts_with("HTTP/1.1 200"), "{single}");
+        let value: Value = serde_json::from_str(response_body(&single)).expect("proxy JSON");
+        assert_eq!(value["name"], "node");
+        assert_eq!(value["type"], "Direct");
+        assert_eq!(value["delay"], 37);
+
+        let group_single = request(
+            server.address(),
+            "GET /proxies/MANUAL HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(group_single.starts_with("HTTP/1.1 200"), "{group_single}");
+        let value: Value = serde_json::from_str(response_body(&group_single)).expect("group JSON");
+        assert_eq!(value["name"], "manual");
+        assert_eq!(value["type"], "Selector");
+
+        let missing = request(
+            server.address(),
+            "GET /proxies/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn select_proxy_still_works_with_get_route() {
+        let mut config = Config::default();
+        config
+            .outbounds
+            .insert("node".to_string(), Outbound::Direct);
+        config.groups.insert(
+            "manual".to_string(),
+            ProxyGroup::new(
+                "manual",
+                GroupKind::Select,
+                vec!["node".to_string(), "DIRECT".to_string()],
+            ),
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let body = r#"{"name":"DIRECT"}"#;
+        let response = request(
+            server.address(),
+            &format!(
+                "PUT /proxies/manual HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        let group = request(
+            server.address(),
+            "GET /proxies/manual HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(group.starts_with("HTTP/1.1 200"), "{group}");
+        let value: Value = serde_json::from_str(response_body(&group)).expect("group JSON");
+        assert_eq!(value["now"], "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn group_delay_probes_every_member() {
+        let health = health_server().await;
+        let mut config = Config::default();
+        config
+            .outbounds
+            .insert("fast".to_string(), Outbound::Direct);
+        config.groups.insert(
+            "manual".to_string(),
+            ProxyGroup::new(
+                "manual",
+                GroupKind::Select,
+                vec!["fast".to_string(), "DIRECT".to_string()],
+            ),
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let url = format!("http://{health}/generate_204");
+        let response = request(
+            server.address(),
+            &format!(
+                "GET /group/manual/delay?url={url} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let value: Value = serde_json::from_str(response_body(&response)).expect("delay JSON");
+        assert!(value["fast"].as_u64().unwrap_or(0) >= 1, "{response}");
+        assert!(value["DIRECT"].as_u64().unwrap_or(0) >= 1, "{response}");
+
+        let missing = request(
+            server.address(),
+            "GET /group/missing/delay HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn provider_healthcheck_probes_provider_nodes() {
+        let health = health_server().await;
+        let mut config = Config::default();
+        config
+            .outbounds
+            .insert("fast".to_string(), Outbound::Direct);
+        config.proxy_providers.insert(
+            "sub".to_string(),
+            ProxyProvider {
+                kind: ProxyProviderKind::File,
+                url: None,
+                path: PathBuf::from("sub.yaml"),
+                interval_secs: None,
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                health_check: HealthCheckConfig {
+                    enabled: true,
+                    url: Some(format!("http://{health}/generate_204")),
+                    ..HealthCheckConfig::default()
+                },
+                proxy: None,
+                nodes: vec!["fast".to_string()],
+            },
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let response = request(
+            server.address(),
+            "GET /providers/proxies/sub/healthcheck HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+        let proxy = request(
+            server.address(),
+            "GET /proxies/fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(proxy.starts_with("HTTP/1.1 200"), "{proxy}");
+        let value: Value = serde_json::from_str(response_body(&proxy)).expect("proxy JSON");
+        assert!(value["delay"].as_u64().unwrap_or(0) >= 1, "{proxy}");
+        assert_eq!(value["history"].as_array().map(Vec::len), Some(1));
+
+        let missing = request(
+            server.address(),
+            "GET /providers/proxies/missing/healthcheck HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn memory_endpoint_reports_resident_memory() {
+        let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let response = request(
+            server.address(),
+            "GET /memory HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let value: Value = serde_json::from_str(response_body(&response)).expect("memory JSON");
+        assert!(value["inuse"].as_u64().unwrap_or(0) >= 1, "{response}");
+        assert_eq!(value["oslimit"], 0);
+    }
+
+    #[tokio::test]
+    async fn cors_allows_configured_dashboard_origins_and_preflight() {
+        let config = Config {
+            external_controller_cors: Some(ExternalControllerCors {
+                allow_origins: vec!["*".to_string()],
+                allow_private_network: true,
+            }),
+            ..Config::default()
+        };
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: Some("test-secret".to_string()),
+            },
+        )
+        .await
+        .expect("API server");
+
+        let response = request(
+            server.address(),
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nOrigin: https://dashboard.example\r\nAuthorization: Bearer test-secret\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let lower = response.to_ascii_lowercase();
+        assert!(
+            lower.contains("access-control-allow-origin: *"),
+            "{response}"
+        );
+
+        let preflight = request(
+            server.address(),
+            "OPTIONS /configs HTTP/1.1\r\nHost: localhost\r\nOrigin: https://dashboard.example\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(preflight.starts_with("HTTP/1.1 204"), "{preflight}");
+        let lower = preflight.to_ascii_lowercase();
+        assert!(
+            lower.contains("access-control-allow-origin: *"),
+            "{preflight}"
+        );
+        assert!(
+            lower.contains("access-control-allow-methods: get, put, patch, delete"),
+            "{preflight}"
+        );
+        assert!(
+            lower.contains("access-control-allow-headers: authorization, content-type"),
+            "{preflight}"
+        );
+        assert!(
+            lower.contains("access-control-allow-private-network: true"),
+            "{preflight}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_reflects_allowed_origin_and_stays_off_by_default() {
+        let config = Config {
+            external_controller_cors: Some(ExternalControllerCors {
+                allow_origins: vec!["https://ok.example".to_string()],
+                allow_private_network: false,
+            }),
+            ..Config::default()
+        };
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let allowed = request(
+            server.address(),
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nOrigin: https://ok.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        let lower = allowed.to_ascii_lowercase();
+        assert!(
+            lower.contains("access-control-allow-origin: https://ok.example"),
+            "{allowed}"
+        );
+        assert!(lower.contains("vary: origin"), "{allowed}");
+
+        let denied = request(
+            server.address(),
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(denied.starts_with("HTTP/1.1 200"), "{denied}");
+        assert!(
+            !denied
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin"),
+            "{denied}"
+        );
+
+        let plain_engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+        let plain_server = start(
+            plain_engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+        let plain = request(
+            plain_server.address(),
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nOrigin: https://ok.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(plain.starts_with("HTTP/1.1 200"), "{plain}");
+        assert!(
+            !plain
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin"),
+            "{plain}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_endpoints_require_secret() {
+        let mut config = Config::default();
+        config.groups.insert(
+            "group".to_string(),
+            ProxyGroup::new("group", GroupKind::Select, vec!["DIRECT".to_string()]),
+        );
+        config.proxy_providers.insert(
+            "sub".to_string(),
+            ProxyProvider {
+                kind: ProxyProviderKind::File,
+                url: None,
+                path: PathBuf::from("sub.yaml"),
+                interval_secs: None,
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                health_check: HealthCheckConfig::default(),
+                proxy: None,
+                nodes: Vec::new(),
+            },
+        );
+        config.rule_providers.insert(
+            "ads".to_string(),
+            RuleProvider {
+                kind: ProxyProviderKind::File,
+                behavior: "domain".to_string(),
+                format: "yaml".to_string(),
+                rule_count: 1,
+            },
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: Some("test-secret".to_string()),
+            },
+        )
+        .await
+        .expect("API server");
+
+        for path in [
+            "/configs",
+            "/proxies/DIRECT",
+            "/group/group/delay",
+            "/providers/proxies",
+            "/providers/proxies/sub",
+            "/providers/proxies/sub/healthcheck",
+            "/providers/rules",
+            "/providers/rules/ads",
+            "/memory",
+        ] {
+            let response = request(
+                server.address(),
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 401"), "{path}: {response}");
+        }
+    }
+
+    #[tokio::test]
     async fn provider_endpoints_report_metadata_and_group_icons() {
         let mut config = Config::default();
         config
@@ -975,6 +1839,52 @@ mod tests {
         assert_eq!(provider["vehicleType"], "File");
         assert_eq!(provider["behavior"], "domain");
         assert_eq!(provider["ruleCount"], 2);
+
+        let provider_detail = request(
+            server.address(),
+            "GET /providers/proxies/sub HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            provider_detail.starts_with("HTTP/1.1 200"),
+            "{provider_detail}"
+        );
+        let value: Value =
+            serde_json::from_str(response_body(&provider_detail)).expect("provider detail JSON");
+        assert_eq!(value["name"], "sub");
+        assert_eq!(value["type"], "Proxy");
+        assert_eq!(value["vehicleType"], "File");
+        assert_eq!(value["proxies"][0]["name"], "node");
+
+        let missing_provider = request(
+            server.address(),
+            "GET /providers/proxies/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            missing_provider.starts_with("HTTP/1.1 404"),
+            "{missing_provider}"
+        );
+
+        let rule_detail = request(
+            server.address(),
+            "GET /providers/rules/ads HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(rule_detail.starts_with("HTTP/1.1 200"), "{rule_detail}");
+        let value: Value =
+            serde_json::from_str(response_body(&rule_detail)).expect("rule detail JSON");
+        assert_eq!(value["name"], "ads");
+        assert_eq!(value["type"], "Rule");
+        assert_eq!(value["behavior"], "domain");
+        assert_eq!(value["ruleCount"], 2);
+
+        let missing_rule = request(
+            server.address(),
+            "GET /providers/rules/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing_rule.starts_with("HTTP/1.1 404"), "{missing_rule}");
     }
 
     #[tokio::test]

@@ -38,8 +38,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查、
   `default-selected`、`timeout`、`expected-status`、`max-failed-times`、延迟启动
   检查，以及通过 API 切换 select 组。
-- Clash 兼容的 API、实时连接跟踪、`/traffic` 和 `/logs` WebSocket、select 组切换、
-  运行时模式切换，以及按需延迟探测。
+- 面向仪表盘和工具的 Clash 兼容 API：代理与代理组（包括按名称读取和组延迟
+  探测）、provider、规则、连接、`/traffic` 和 `/logs` WebSocket、`/memory`、
+  select 组与模式切换、按需延迟探测，以及面向浏览器仪表盘的 CORS。
 - `GEOIP`/`GEOSITE` 规则，使用本地可用的 `geoip.dat`/`geosite.dat`。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS TCP 与 WebSocket）、VLESS（TCP 与 WebSocket，可选 TLS）、
@@ -416,32 +417,84 @@ listen = "127.0.0.1:9090"
 
 ```sh
 curl http://127.0.0.1:9090/version
+curl http://127.0.0.1:9090/configs
 curl http://127.0.0.1:9090/proxies
+curl http://127.0.0.1:9090/proxies/auto
 curl http://127.0.0.1:9090/providers/proxies
+curl http://127.0.0.1:9090/providers/proxies/subscription
 curl http://127.0.0.1:9090/providers/rules
+curl http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
+curl http://127.0.0.1:9090/memory
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
 curl -X PATCH -H 'Content-Type: application/json' \
   -d '{"mode":"global"}' http://127.0.0.1:9090/configs
 curl 'http://127.0.0.1:9090/proxies/DIRECT/delay?url=http://www.gstatic.com/generate_204'
+curl 'http://127.0.0.1:9090/group/auto/delay?url=http://www.gstatic.com/generate_204'
+curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 ```
 
+`GET /configs` 返回仪表盘相关的通用设置：`mode`、`log-level`、`port`（HTTP
+入站）、与 `port` 相同的 xudao 扩展字段 `http-port`、`socks-port`、`mixed-port`、
+`allow-lan`、`bind-address`、`ipv6`、`unified-delay`、`tcp-concurrent`、
+`find-process-mode`、`interface-name`、`routing-mark` 和 `sniffing`。`secret`
+永远不会返回。`tun`、`redir-port` 和 `tproxy-port` 不返回，因为引擎不暴露
+运行时 TUN 状态，混合透明入站也无法区分 REDIRECT 和 TPROXY。
+
 `/proxies` 会为参与健康检查的出站返回 `alive`、`delay` 和最近的 `history`，
-并包含代理组配置的 `icon`。`/providers/proxies` 和 `/providers/rules` 提供
-Clash 兼容的 provider 元数据，包括每个节点的类型、存活状态、延迟、历史和规则
-数量。`/connections` 列出活动 TCP 连接的字节计数和路由信息，`DELETE /connections` 或
-`DELETE /connections/<id>` 可终止连接；`/traffic` 是 WebSocket，每秒发送一次
-Clash 风格的 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
+并包含代理组配置的 `icon`。代理组还包含 `type`、`now`、`all`、`alive`、
+`delay` 和 `history`；由于健康状态按出站记录，代理组的延迟和历史反映其当前
+选中的成员。`GET /proxies/<name>` 返回单个代理或组的同一对象，名称未知时返回
+404。`/providers/proxies`、`/providers/proxies/<name>`、`/providers/rules`
+和 `/providers/rules/<name>` 提供 Clash 兼容的 provider 元数据，包括每个节点
+的类型、存活状态、延迟、历史和规则数量。`/rules` 返回配置的规则而非展开后的
+provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，其 payload
+是 provider 名称或 geo 代码，与 mihomo 一致。`/connections` 列出活动 TCP
+连接的字节计数和路由信息，`DELETE /connections` 或 `DELETE /connections/<id>`
+可终止连接；`/traffic` 是 WebSocket，每秒发送一次 Clash 风格的
+`{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。
 
 `GET /proxies/<name>/delay?url=...` 会通过当前选中路由执行一次按需 HTTP(S)
 探测，记录结果并返回 `{"delay":<毫秒>}`；失败返回 504。
+`GET /group/<name>/delay?url=...` 会以与定时健康检查相同的并发上限探测组内
+所有成员，返回成员名称到延迟的映射；失败的探测报告为 `0`。两者都使用固定的
+五秒健康检查超时，不支持 mihomo 的 `timeout` 和 `expected` 查询参数。
+
+`GET /providers/proxies/<name>/healthcheck` 使用 provider 的健康检查 URL（未设置
+时使用默认健康 URL）探测 provider 中的每个节点，探测结束后返回 204。调度器不会
+独立运行 provider 健康检查；此端点是一次显式按需检查。
+`GET /providers/rules/<name>` 是 xudao 的只读扩展；mihomo 只为规则 provider
+定义了刷新的 `PUT`。
+
+`GET /memory` 返回一次有界快照 `{"inuse":<常驻字节>,"oslimit":0}`，在 Linux
+和 Android 上读取 `/proc/self/status`。`inuse` 是进程常驻内存，不是垃圾回收
+堆；`oslimit` 始终为 `0`，因为未跟踪软限制。与 mihomo 不同，该端点不会每秒
+持续推送新对象。
 
 `PATCH /configs` 可把路由模式切换为 `rule`、`global` 或 `direct`，仅影响新连接；
 已有连接保持原来的出站选择，切换结果不会写回配置文件。
+
+浏览器仪表盘可使用 mihomo YAML 的 `external-controller-cors` 配置块：
+
+```yaml
+external-controller-cors:
+  allow-origins:
+    - https://dashboard.example
+  allow-private-network: true
+```
+
+配置后，允许的来源会收到 `Access-Control-Allow-Origin` 和 `Vary: Origin`；
+预检请求无需 secret 即可得到响应，因为浏览器不会在预检中附带
+`Authorization`。未配置该块时 CORS 关闭，原生 TOML 暂不暴露此设置。API 永远
+不会设置 `Access-Control-Allow-Credentials`。在无 secret 的回环 API 上使用通配
+来源会让任意网页读取 API；应优先使用明确的来源列表。
+
+`POST /cache/fakeip/flush` 未实现：Fake-IP 分配由解析器持有，引擎未暴露安全的
+控制面刷新接口。
 
 设置 `secret` 后需要带 `Authorization: Bearer <secret>`。监听非回环地址时必须设置
 secret。

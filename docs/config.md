@@ -657,9 +657,10 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
 warning; native TOML keeps the fail-closed error. General settings such as
-`unified-delay`, `tcp-concurrent`, keep-alive values, CORS, profile persistence,
+`unified-delay`, `tcp-concurrent`, keep-alive values, profile persistence,
 geodata/geox URLs, `interface-name`, and `routing-mark` are stored for future
-runtimes. `find-process-mode` drives Linux-local attribution (5.6); it is
+runtimes. `external-controller-cors` is applied by the control API (5.8).
+`find-process-mode` drives Linux-local attribution (5.6); it is
 available as `find-process-mode` (or `find_process_mode`) under `[general]` in
 native TOML and as `find-process-mode` in the mihomo frontend.
 Geo databases are discovered in the `-d` data directory as
@@ -1099,6 +1100,45 @@ a DNS-affecting reload may need to re-resolve the name. Provider refresh, for
 both HTTP cache fetches and file metadata changes, uses the same path; changes
 from one round coalesce into one reload, and a malformed refreshed cache or
 provider file rejects that reload without disturbing the running snapshot.
+
+Translation status: the `zh-CN` update for this section is pending.
+
+### 5.8 Control API compatibility
+
+The control API implements the read-only surface that Clash-compatible
+dashboards use. `GET /configs` reports `mode`, `log-level`, `port`,
+`http-port` (an xudao alias for the HTTP inbound), `socks-port`, `mixed-port`,
+`allow-lan`, `bind-address`, `ipv6`, `unified-delay`, `tcp-concurrent`,
+`find-process-mode`, `interface-name`, `routing-mark`, and `sniffing`.
+`secret` is intentionally omitted. `tun`, `redir-port`, and `tproxy-port` are
+omitted because TUN runtime state is not exposed and the hybrid transparent
+inbound cannot distinguish REDIRECT from TPROXY.
+
+`GET /proxies/<name>` returns one proxy or group. Group objects include
+`type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
+history reflect the currently selected member because the engine stores health
+per outbound. `GET /group/<name>/delay` probes every member with the same
+concurrency bound as scheduled health checks and returns a name-to-delay map,
+reporting failed probes as `0`. Both delay endpoints use the fixed five-second
+probe timeout; mihomo's `timeout` and `expected` query parameters are ignored.
+`GET /providers/proxies/<name>` and `GET /providers/rules/<name>` return the
+same metadata as their list counterparts; the rule-provider detail route is an
+xudao read-only extension because mihomo only defines `PUT` for provider
+refresh. `GET /providers/proxies/<name>/healthcheck` performs an explicit
+on-demand check of every provider node and returns 204. Provider health checks
+are not scheduled independently; groups adopt their settings when they have no
+`url`.
+
+`GET /memory` returns a single bounded `{"inuse":<resident-bytes>,"oslimit":0}`
+snapshot from `/proc/self/status` on Linux and Android; it is not mihomo's
+once-per-second stream, and `inuse` is resident set size rather than heap use.
+`POST /cache/fakeip/flush` is not implemented because the resolver does not
+expose a safe control-plane flush.
+
+The mihomo frontend applies `external-controller-cors` (5.1) with reflected
+allowed origins, preflight handling that does not require the secret, and no
+`Access-Control-Allow-Credentials`. CORS is off when the block is absent.
+Native TOML does not expose CORS yet.
 
 Translation status: the `zh-CN` update for this section is pending.
 

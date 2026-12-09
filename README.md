@@ -37,9 +37,10 @@ still in progress.
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks, `default-selected`, `timeout`, `expected-status`,
   `max-failed-times`, lazy activation, and selector switching through the API.
-- Clash-compatible API endpoints, live connection tracking, `/traffic` and
-  `/logs` WebSockets, selector switching, runtime mode switching, and on-demand
-  latency probes.
+- Clash-compatible API endpoints for dashboards and tooling: proxies and
+  groups (including per-name reads and group delay probes), providers, rules,
+  connections, `/traffic` and `/logs` WebSockets, `/memory`, selector and mode
+  switching, on-demand latency probes, and CORS for browser dashboards.
 - `GEOIP` and `GEOSITE` rules backed by local `geoip.dat`/`geosite.dat` when
   available.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
@@ -485,39 +486,96 @@ listen = "127.0.0.1:9090"
 
 ```sh
 curl http://127.0.0.1:9090/version
+curl http://127.0.0.1:9090/configs
 curl http://127.0.0.1:9090/proxies
+curl http://127.0.0.1:9090/proxies/auto
 curl http://127.0.0.1:9090/providers/proxies
+curl http://127.0.0.1:9090/providers/proxies/subscription
 curl http://127.0.0.1:9090/providers/rules
+curl http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
+curl http://127.0.0.1:9090/memory
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
 curl -X PATCH -H 'Content-Type: application/json' \
   -d '{"mode":"global"}' http://127.0.0.1:9090/configs
 curl 'http://127.0.0.1:9090/proxies/DIRECT/delay?url=http://www.gstatic.com/generate_204'
+curl 'http://127.0.0.1:9090/group/auto/delay?url=http://www.gstatic.com/generate_204'
+curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 ```
+
+`GET /configs` reports the dashboard-relevant general settings: `mode`,
+`log-level`, `port` (the HTTP inbound), the xudao `http-port` alias for the same
+port, `socks-port`, `mixed-port`, `allow-lan`, `bind-address`, `ipv6`,
+`unified-delay`, `tcp-concurrent`, `find-process-mode`, `interface-name`,
+`routing-mark`, and `sniffing`. `secret` is never returned. `tun`,
+`redir-port`, and `tproxy-port` are not reported because the engine does not
+expose runtime TUN state and the hybrid transparent inbound cannot distinguish
+REDIRECT from TPROXY.
 
 The `/proxies` response includes `alive`, `delay`, and recent `history` entries
 for outbounds checked by group health checks, plus `icon` for groups that set
-one. `/providers/proxies` and `/providers/rules` expose Clash-compatible
-provider metadata, including per-node type, liveness, delay, history, and rule
-counts. `/rules` returns the configured rules, not their expanded provider
-entries: a `RULE-SET`, `GEOSITE`, or `GEOIP` entry is one rule whose payload is
-the provider name or geo code, matching mihomo. `/connections` lists active TCP
-connections with byte counters and routing metadata; `DELETE /connections` or
-`DELETE /connections/<id>` terminates them. `/traffic` is a WebSocket that
-sends Clash-style `{"up":<delta>,"down":<delta>}` messages once per second.
-`/logs` is a WebSocket that streams `{"type":"info","payload":"..."}` records
-from the daemon's tracing log.
+one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and `history`; a
+group's delay and history reflect its currently selected member because health
+is recorded per outbound. `GET /proxies/<name>` returns the same object for one
+proxy or group and 404s when the name is unknown. `/providers/proxies`,
+`/providers/proxies/<name>`, `/providers/rules`, and `/providers/rules/<name>`
+expose Clash-compatible provider metadata, including per-node type, liveness,
+delay, history, and rule counts. `/rules` returns the configured rules, not
+their expanded provider entries: a `RULE-SET`, `GEOSITE`, or `GEOIP` entry is one
+rule whose payload is the provider name or geo code, matching mihomo.
+`/connections` lists active TCP connections with byte counters and routing
+metadata; `DELETE /connections` or `DELETE /connections/<id>` terminates them.
+`/traffic` is a WebSocket that sends Clash-style
+`{"up":<delta>,"down":<delta>}` messages once per second. `/logs` is a
+WebSocket that streams `{"type":"info","payload":"..."}` records from the
+daemon's tracing log.
 
 `GET /proxies/<name>/delay?url=...` runs an on-demand HTTP(S) probe through the
 selected route, records the result, and returns `{"delay":<ms>}`. Failures
-return 504.
+return 504. `GET /group/<name>/delay?url=...` probes every member of a group
+with the same bounded concurrency as scheduled health checks and returns a map
+of member name to delay; failed probes are reported as `0`. Both use the fixed
+five-second health-check timeout; mihomo's `timeout` and `expected` query
+parameters are not supported.
+
+`GET /providers/proxies/<name>/healthcheck` probes every node in a proxy
+provider using the provider's health-check URL (or the default health URL) and
+returns 204 after the probes finish. Provider health checks are not run
+independently by the scheduler; this endpoint is an explicit on-demand check.
+`GET /providers/rules/<name>` is an xudao read-only extension; mihomo only
+defines `PUT` for refreshing a rule provider.
+
+`GET /memory` returns one bounded snapshot,
+`{"inuse":<resident-bytes>,"oslimit":0}`, read from `/proc/self/status` on
+Linux and Android. `inuse` is process resident set size, not a garbage-collected
+heap; `oslimit` is always `0` because no soft limit is tracked. Unlike mihomo,
+the endpoint does not stream a new object every second.
 
 `PATCH /configs` changes the routing mode (`rule`, `global`, or `direct`) for
 new connections. Existing connections keep their outbound selection, and the
 change is not written back to the config file.
+
+Browser dashboards can use the mihomo YAML `external-controller-cors` block:
+
+```yaml
+external-controller-cors:
+  allow-origins:
+    - https://dashboard.example
+  allow-private-network: true
+```
+
+When configured, allowed origins receive `Access-Control-Allow-Origin` and
+`Vary: Origin`, and preflight requests are answered without a secret because
+browsers do not attach `Authorization` to preflight. CORS is disabled when the
+block is absent, and native TOML does not expose it yet. The API never sets
+`Access-Control-Allow-Credentials`. A wildcard origin on a loopback API without
+a secret lets any web page read the API; prefer an explicit origin list.
+
+`POST /cache/fakeip/flush` is not implemented: Fake-IP allocation is owned by
+the resolver and the engine does not expose a safe control-plane flush.
 
 When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
 listeners require a secret.
