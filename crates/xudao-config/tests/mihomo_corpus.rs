@@ -6,6 +6,7 @@
 //! committed cache, so the corpus never touches the network and needs no
 //! privileges.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use xudao_config::{
@@ -950,14 +951,28 @@ fn quic_sniffing_fixture() {
 
 #[test]
 fn dns_hosts_fixture() {
-    let loaded = load("deviation-dns-hosts");
+    let loaded = load("dns-hosts");
     let config = &loaded.config;
 
     assert!(config.dns.enable);
     assert_eq!(config.dns.mode, DnsMode::RedirHost);
     assert!(config.dns.use_hosts);
-    assert_warning(&loaded, "dns has unsupported keys: hosts");
-    assert_no_warning(&loaded, "use-hosts");
+    assert!(!config.dns.use_system_hosts);
+
+    assert_eq!(config.dns.hosts.len(), 2);
+    assert_eq!(
+        config.dns.hosts["router.example.invalid"],
+        ["192.0.2.1".parse::<IpAddr>().expect("IP address")]
+    );
+    assert_eq!(
+        config.dns.hosts["nas.example.invalid"],
+        [
+            "192.0.2.2".parse::<IpAddr>().expect("IP address"),
+            "2001:db8::2".parse::<IpAddr>().expect("IP address"),
+        ]
+    );
+
+    assert_no_warning(&loaded, "unsupported keys: hosts");
 }
 
 #[test]
@@ -976,7 +991,6 @@ fn corpus_inventory_is_fully_asserted() {
     names.sort();
 
     let expected = [
-        "deviation-dns-hosts",
         "deviation-http-udp",
         "deviation-hysteria2-port-hopping",
         "deviation-multiplexing",
@@ -984,6 +998,7 @@ fn corpus_inventory_is_fully_asserted() {
         "deviation-vless-reality-flow",
         "deviation-vmess-legacy",
         "dns",
+        "dns-hosts",
         "ebpf",
         "geo",
         "groups",

@@ -1084,10 +1084,11 @@ errors. Startup and reload use the same validator.
 - A self-contained mihomo corpus lives in `tests/compat/mihomo/`: one
   directory per scenario with a `config.yaml` plus any provider files or
   committed HTTP provider caches. It covers the documented inbound, outbound,
-  group, DNS, TUN, rule, rule-provider, proxy-provider, GEOIP/GEOSITE, and
-  eBPF subsets, plus fixtures for known deviations (VLESS Reality/xtls `flow`,
-  legacy VMess, multiplexing, Hysteria2 port hopping, HTTP outbound UDP, QUIC
-  sniffing, and `dns.hosts`) with their expected warnings or skips.
+  group, DNS including top-level `hosts` maps, TUN, rule, rule-provider,
+  proxy-provider, GEOIP/GEOSITE, and eBPF subsets, plus fixtures for known
+  deviations (VLESS Reality/xtls `flow`, legacy VMess, multiplexing, Hysteria2
+  port hopping, HTTP outbound UDP, and QUIC sniffing) with their expected
+  warnings or skips.
 - `cargo xtask compat --suite mihomo` (also a separate `compat` CI job) loads
   every fixture through the public `xudao-config` loader and asserts semantic
   outcomes: normalized fields, rule kinds and order, provider counts, and the

@@ -380,7 +380,8 @@ with a v4-only DNS listener, and cleanup after SIGTERM and setup failure.
 - `examples/minimal.yaml` uses the mihomo-compatible YAML frontend.
 - `examples/tun.toml` starts the Linux hybrid datapath from native TOML.
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
-- The mihomo compatibility corpus lives in `tests/compat/mihomo/`. Run it with
+- The mihomo compatibility corpus lives in `tests/compat/mihomo/` and covers
+  the documented frontend subset, including `hosts` maps. Run it with
   `cargo xtask compat --suite mihomo`. Fixtures are self-contained (HTTP
   provider caches are committed) and need no network, root, or eBPF support.
 

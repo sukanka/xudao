@@ -1,0 +1,20 @@
+# Supported feature: the top-level `hosts` map supplies static A/AAAA answers
+# for exact domain names. `use-hosts` enables the map and `use-system-hosts`
+# controls /etc/hosts; this fixture disables /etc/hosts so only the configured
+# entries apply.
+mixed-port: 7890
+
+hosts:
+  "router.example.invalid": 192.0.2.1
+  "nas.example.invalid":
+    - 192.0.2.2
+    - 2001:db8::2
+
+dns:
+  enable: true
+  enhanced-mode: redir-host
+  use-hosts: true
+  use-system-hosts: false
+
+rules:
+  - MATCH,DIRECT

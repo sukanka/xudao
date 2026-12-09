@@ -309,12 +309,13 @@ SIGTERM 和启动失败后的清理。
 
 ## 配置
 
-> 翻译待更新：英文 `README.md` 的兼容性测试语料说明（2026-12-09）尚未翻译。
-
 - `examples/minimal.toml` 使用原生 TOML。
 - `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
 - `examples/tun.toml` 使用原生 TOML 启动 Linux 混合数据面。
 - 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
+- mihomo 兼容性语料位于 `tests/compat/mihomo/`，覆盖已记录的前端子集，包括
+  `hosts` 映射。使用 `cargo xtask compat --suite mihomo` 运行。语料自包含
+  （HTTP provider 缓存已提交），不需要网络、root 或 eBPF 支持。
 
 启用健康检查的代理组可设置 `url`、`interval`（秒，或 `"5m"` 这类时长字符串）、
 `timeout`（毫秒）、`expected-status`、`max-failed-times`、`lazy` 和 `tolerance`
@@ -361,6 +362,10 @@ Shadowsocks UDP（旧版 AEAD 和 2022），提供环境变量控制的线级互
 `XUDAO_MIHOMO_REFERENCE=1` 运行 Rust 集成测试。该测试不进入普通 CI，脚本在
 任何退出路径都会清理参考进程和临时文件。可通过 `MIHOMO_BIN=/path/to/mihomo`
 指定其他二进制。
+
+配置兼容性语料是一项独立的、无需网络的检查：它通过 `xudao-config` 加载器解析
+每个已提交的测试配置，并作为 `compat` CI 作业运行
+（`cargo xtask compat --suite mihomo`）。
 
 ## GEO 数据
 
