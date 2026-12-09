@@ -13,7 +13,7 @@ use xudao_config::{
     DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, LoadedConfig, LogLevel, Mode, Outbound,
     ProxyProviderKind, SnifferProtocol, StreamTransport, load_from_path_with_base,
 };
-use xudao_rules::{Network, Rule, RuleSetBehavior, RuleSetMatcher};
+use xudao_rules::{Engine, Flow, Network, Rule, RuleSetBehavior, RuleSetMatcher};
 
 fn corpus_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -819,6 +819,82 @@ fn geo_fixture() {
 }
 
 #[test]
+fn geosite_regex_fixture() {
+    let loaded = load("geosite-regex");
+    let config = &loaded.config;
+
+    // The committed data is discovered next to the configuration, and the
+    // invalid `GEOSITE-BAD` group stays dormant because no rule selects it.
+    assert_no_warning(&loaded, "geosite.dat was not found");
+    assert!(
+        config
+            .geosite_path
+            .as_ref()
+            .is_some_and(|path| path.ends_with("GeoSite.dat")),
+        "geosite path: {:?}",
+        config.geosite_path
+    );
+    assert_eq!(config.rules.len(), 4);
+
+    let Rule::GeoSiteSet {
+        code,
+        matcher,
+        target,
+    } = &config.rules[1]
+    else {
+        panic!("expected expanded GEOSITE, got {:?}", config.rules[1]);
+    };
+    assert!(code.eq_ignore_ascii_case("geosite-test@CN"), "code={code}");
+    assert_eq!(target, "proxy");
+    assert!(matcher.matches("images-7.gog-statics.com"));
+    assert!(matcher.matches("IMAGES-7.GOG-STATICS.COM."));
+    // Inline flags survive while the hostname is ASCII-lowercased.
+    assert!(matcher.matches("upper-insensitive.test"));
+    // The `@CN` attribute excludes the unattributed regex.
+    assert!(!matcher.matches("cdn12.downloads.test"));
+
+    let Rule::GeoSiteSet {
+        code,
+        matcher,
+        target,
+    } = &config.rules[2]
+    else {
+        panic!("expected expanded GEOSITE, got {:?}", config.rules[2]);
+    };
+    assert!(code.eq_ignore_ascii_case("GEOSITE-TEST"), "code={code}");
+    assert_eq!(target, "node");
+    assert!(matcher.matches("cdn12.downloads.test"));
+    assert!(matcher.matches("www.suffix.test"));
+    assert!(matcher.matches("exact.test"));
+    assert!(matcher.matches("www.keywordtest.test"));
+
+    // Configured rule order is preserved: the literal domain wins before the
+    // regex set, which wins before MATCH.
+    let engine = Engine::new(config.rules.clone());
+    for (host, expected) in [
+        ("images.gog-statics.com", "DIRECT"),
+        ("images-7.gog-statics.com", "proxy"),
+        ("cdn12.downloads.test", "node"),
+        ("unmatched.example", "DIRECT"),
+    ] {
+        let flow = Flow {
+            domain: Some(host),
+            dst_ip: None,
+            dst_port: 443,
+            src_ip: None,
+            src_port: 0,
+            inbound: None,
+            inbound_port: 0,
+            network: Network::Tcp,
+            process_name: None,
+            process_path: None,
+            uid: None,
+        };
+        assert_eq!(engine.route(&flow), Some(expected), "host {host}");
+    }
+}
+
+#[test]
 fn ebpf_fixture() {
     let loaded = load("ebpf");
     let config = &loaded.config;
@@ -1049,6 +1125,7 @@ fn corpus_inventory_is_fully_asserted() {
         "dns-hosts",
         "ebpf",
         "geo",
+        "geosite-regex",
         "groups",
         "hysteria2-port-hopping",
         "inbounds",
