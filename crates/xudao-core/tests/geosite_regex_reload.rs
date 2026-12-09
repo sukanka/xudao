@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use xudao_config::{Config, load_from_path_with_base};
+use xudao_config::{PreparedConfig, prepare_from_path};
 use xudao_core::Engine;
 use xudao_rules::Rule;
 
@@ -26,13 +26,13 @@ fn fixture_dir() -> PathBuf {
         .join("geosite-regex")
 }
 
-fn load(name: &str) -> Config {
+fn prepare(name: &str) -> PreparedConfig {
     let directory = fixture_dir();
-    let mut loaded = load_from_path_with_base(&directory.join(name), &directory)
+    let mut prepared = prepare_from_path(&directory.join(name), &directory, None)
         .unwrap_or_else(|error| panic!("fixture `{name}` should load: {error}"));
     // Keep the fixture topology but bind an ephemeral loopback port.
-    loaded.config.inbounds[0].listen = "127.0.0.1:0".parse().expect("listen address");
-    loaded.config
+    prepared.loaded.config.inbounds[0].listen = ([127, 0, 0, 1], 0).into();
+    prepared
 }
 
 fn has_regex_rule(rules: &[Rule]) -> bool {
@@ -49,7 +49,9 @@ fn has_regex_rule(rules: &[Rule]) -> bool {
 #[tokio::test]
 async fn invalid_geosite_regex_reload_keeps_the_active_snapshot() {
     timeout(Duration::from_secs(20), async {
-        let engine = Arc::new(Engine::new(load("config.yaml")).expect("initial engine"));
+        let initial = prepare("config.yaml");
+        let engine = Arc::new(Engine::new(initial.loaded.config.clone()).expect("initial engine"));
+        initial.publish().expect("publish initial config");
         let mut server = Arc::clone(&engine).start().await.expect("server");
         let address = server
             .addresses()
@@ -65,9 +67,9 @@ async fn invalid_geosite_regex_reload_keeps_the_active_snapshot() {
         );
 
         // Loading succeeds; snapshot construction rejects the invalid regex.
-        let invalid = load("reload-invalid.yaml");
+        let invalid = prepare("reload-invalid.yaml");
         let error = server
-            .reload(invalid)
+            .reload_prepared(invalid)
             .expect_err("invalid GEOSITE regex must reject the reload");
         let message = error.to_string();
         assert!(
@@ -103,6 +105,9 @@ async fn invalid_geosite_regex_reload_keeps_the_active_snapshot() {
         assert_eq!(greeting, [0x05, 0x00]);
         drop(client);
 
+        server
+            .reload_prepared(prepare("config.yaml"))
+            .expect("retry after rejected publication");
         server.shutdown();
     })
     .await

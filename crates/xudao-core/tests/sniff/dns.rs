@@ -169,6 +169,73 @@ async fn valid_question_selects_rule_and_preserves_resolver_and_bytes() {
 }
 
 #[tokio::test]
+async fn sniffed_dns_flow_keeps_its_resolver_while_hosts_reload() {
+    timeout(Duration::from_secs(5), async {
+        let dns = free_local_addr();
+        let mut config = sniff_config(dns, dns);
+        config.dns = DnsConfig {
+            enable: true,
+            listen: Some(dns),
+            use_hosts: true,
+            use_system_hosts: false,
+            ..Default::default()
+        };
+        config
+            .dns
+            .host_aliases
+            .insert("query.invalid".into(), "a.nodes.invalid".into());
+        let pattern = "*.nodes.invalid".to_string();
+        let initial = IpAddr::from([192, 0, 2, 10]);
+        let updated = IpAddr::from([192, 0, 2, 20]);
+        config.dns.hosts.insert(pattern.clone(), vec![initial]);
+        let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+        let mut server = engine.clone().start().await.expect("server");
+        let proxy = server
+            .addresses()
+            .iter()
+            .find(|(name, _)| name == "mixed")
+            .expect("mixed listener")
+            .1;
+        let (_control, relay) = associate(proxy).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("UDP client");
+        for expected in [initial, updated] {
+            if expected == updated {
+                config.dns.hosts.insert(pattern.clone(), vec![updated]);
+                server.reload(config.clone()).expect("reload hosts");
+            }
+            let request = query_bytes("query.invalid.", RecordType::A, 77);
+            client
+                .send_to(&socks5_udp_request(dns, &request), relay)
+                .await
+                .expect("DNS query");
+            let mut buf = [0; 512];
+            let (n, peer) = client.recv_from(&mut buf).await.expect("DNS reply");
+            assert_eq!(peer, relay);
+            let (source, wire) = parse_socks5_udp_reply(&buf[..n]);
+            assert_eq!(source, dns);
+            let reply = Message::from_vec(wire).expect("DNS answer");
+            assert_eq!(reply.metadata.id, 77);
+            assert!(
+                reply
+                    .answers
+                    .iter()
+                    .any(|rr| matches!(&rr.data, RData::A(a) if IpAddr::V4(a.0) == expected))
+            );
+            assert_route(
+                &engine,
+                "udp",
+                dns,
+                Some("query.invalid"),
+                "Domain,query.invalid",
+            );
+        }
+        server.shutdown();
+    })
+    .await
+    .expect("DNS reload timed out");
+}
+
+#[tokio::test]
 async fn ineligible_or_malformed_questions_relay_without_query_metadata() {
     timeout(Duration::from_secs(10), async {
         let tcp = echo_server().await;

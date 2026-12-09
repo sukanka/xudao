@@ -1639,6 +1639,55 @@ rules:
     }
 
     #[test]
+    fn provider_replay_rejects_an_invalid_dns_snapshot_before_publication() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let base = directory.path();
+        let config = base.join("config.yaml");
+        let cache = base.join("rules.txt");
+        let database = base.join("GeoSite.dat");
+        let valid_geo = include_bytes!("../../../tests/compat/mihomo/geosite-regex/GeoSite.dat");
+        fs::write(&database, valid_geo).expect("seed GeoSite");
+        fs::write(&cache, "old.test\n").expect("seed provider");
+        fs::write(&config, r#"
+mixed-port: 7890
+dns:
+  nameserver-policy: {'geosite:geosite-test@cn': ['127.0.0.1']}
+rule-providers:
+  remote: {type: http, behavior: domain, format: text, url: 'http://127.0.0.1:1/rules', proxy: DIRECT, path: rules.txt}
+rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+"#).expect("write config");
+        let loaded = load_from_path_with_base(&config, base).expect("load configuration");
+        let engine = crate::Engine::new(loaded.config).expect("build original snapshot");
+        let snapshot = engine.current();
+        let rules = engine.rules();
+
+        // Only DNS uses this database. Config parsing succeeds, and building the
+        // resolver during replay must veto otherwise valid provider bytes.
+        fs::write(&database, b"\xff").expect("invalidate GeoSite");
+        let error = snapshot
+            .publish_provider_candidate(
+                &cache,
+                b"new.test\n".to_vec(),
+                || -> Result<(), ProviderRefreshError> {
+                    panic!("engine validation must precede cache publication")
+                },
+            )
+            .expect_err("reject snapshot");
+        assert_eq!(error.code(), "provider-candidate-engine-invalid");
+        assert_eq!(fs::read(&cache).expect("old cache"), b"old.test\n");
+        assert_eq!(engine.rules(), rules);
+        assert!(Arc::ptr_eq(&snapshot, &engine.current()));
+
+        fs::write(database, valid_geo).expect("restore GeoSite");
+        let status = snapshot
+            .publish_provider_candidate(&cache, b"new.test\n".to_vec(), || Ok(()))
+            .expect("retry");
+        assert_eq!(status, ProviderCacheStatus::Changed);
+        assert_eq!(fs::read(cache).expect("new cache"), b"new.test\n");
+        assert!(Arc::ptr_eq(&snapshot, &engine.current()));
+    }
+
+    #[test]
     fn loader_resolves_relative_provider_cache_paths() {
         let server = MockServer::start();
         let directory = tempfile::tempdir().expect("temp dir");
