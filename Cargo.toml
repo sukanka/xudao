@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/xudao",
+    "crates/xudao-android",
     "crates/xudao-common",
     "crates/xudao-config",
     "crates/xudao-core",

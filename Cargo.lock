@@ -2771,6 +2771,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xudao-android"
+version = "0.1.0"
+dependencies = [
+ "jni-sys",
+ "libc",
+ "rustix",
+ "thiserror",
+]
+
+[[package]]
 name = "xudao-api"
 version = "0.1.0"
 dependencies = [
