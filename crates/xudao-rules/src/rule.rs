@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use ipnet::IpNet;
+use regex::{RegexSet, RegexSetBuilder};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,18 +24,70 @@ impl Network {
     }
 }
 
-/// A compact case-insensitive domain matcher.
+const MAX_DOMAIN_REGEXES: usize = 512;
+const MAX_DOMAIN_REGEX_BYTES: usize = 2 * 1024;
+const MAX_DOMAIN_REGEX_SET_BYTES: usize = 64 * 1024;
+const MAX_COMPILED_REGEX_BYTES: usize = 1024 * 1024;
+const REGEX_DFA_CACHE_BYTES: usize = 512 * 1024;
+const MAX_HOSTNAME_BYTES: usize = 253;
+
+#[derive(Debug, Error)]
+pub enum DomainRegexError {
+    #[error("more than {MAX_DOMAIN_REGEXES} regex entries")]
+    TooMany,
+    #[error("regex entry {index} exceeds {MAX_DOMAIN_REGEX_BYTES} bytes")]
+    PatternTooLarge { index: usize },
+    #[error("combined regex pattern text exceeds {MAX_DOMAIN_REGEX_SET_BYTES} bytes")]
+    PatternsTooLarge,
+    #[error("compiled regex set exceeds the {MAX_COMPILED_REGEX_BYTES}-byte limit")]
+    CompiledTooLarge,
+    #[error("regex set contains invalid or unsupported syntax")]
+    InvalidSyntax,
+}
+
+#[derive(Debug, Clone)]
+struct DomainRegexSet(RegexSet);
+
+impl PartialEq for DomainRegexSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.patterns() == other.0.patterns()
+    }
+}
+
+impl Eq for DomainRegexSet {}
+
+impl DomainRegexSet {
+    fn matches(&self, domain: &str) -> bool {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        if domain.is_empty() || domain.len() > MAX_HOSTNAME_BYTES {
+            return false;
+        }
+        if !domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return self.0.is_match(domain);
+        }
+
+        // Fold the hostname, leaving case-sensitive patterns and inline flags intact.
+        let mut buffer = [0; MAX_HOSTNAME_BYTES];
+        let normalized = &mut buffer[..domain.len()];
+        normalized.copy_from_slice(domain.as_bytes());
+        normalized.make_ascii_lowercase();
+        std::str::from_utf8(normalized).is_ok_and(|domain| self.0.is_match(domain))
+    }
+}
+
+/// A compact domain matcher.
 ///
 /// Exact and suffix values are sorted with an ASCII case-insensitive comparator
 /// and searched with binary search. Suffix matching checks only label
 /// boundaries, so `example.com` matches `www.example.com` but not
-/// `notexample.com`. Keyword values use a linear scan. None of the match paths
-/// lowercase or allocate.
+/// `notexample.com`. Keyword values use a linear scan. An optional regex set
+/// searches the ASCII-lowercase hostname after the indexed matches miss.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DomainMatcher {
     exact: Vec<Box<str>>,
     suffix: Vec<Box<str>>,
     keyword: Vec<Box<str>>,
+    regex: Option<DomainRegexSet>,
 }
 
 impl DomainMatcher {
@@ -62,16 +115,61 @@ impl DomainMatcher {
         self
     }
 
+    /// Compile the group's regex entries together and sort its literal indexes.
+    pub fn build_with_regexes<'a>(
+        mut self,
+        patterns: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, DomainRegexError> {
+        let mut bounded = Vec::new();
+        let mut total_bytes = 0;
+        for (index, pattern) in patterns.into_iter().enumerate() {
+            if index == MAX_DOMAIN_REGEXES {
+                return Err(DomainRegexError::TooMany);
+            }
+            if pattern.len() > MAX_DOMAIN_REGEX_BYTES {
+                return Err(DomainRegexError::PatternTooLarge { index: index + 1 });
+            }
+            total_bytes += pattern.len();
+            if total_bytes > MAX_DOMAIN_REGEX_SET_BYTES {
+                return Err(DomainRegexError::PatternsTooLarge);
+            }
+            bounded.push(pattern);
+        }
+
+        self.regex = if bounded.is_empty() {
+            None
+        } else {
+            bounded.sort_unstable();
+            bounded.dedup();
+            let set = RegexSetBuilder::new(bounded)
+                .size_limit(MAX_COMPILED_REGEX_BYTES)
+                .dfa_size_limit(REGEX_DFA_CACHE_BYTES)
+                .build()
+                .map_err(|error| match error {
+                    regex::Error::CompiledTooBig(_) => DomainRegexError::CompiledTooLarge,
+                    _ => DomainRegexError::InvalidSyntax,
+                })?;
+            Some(DomainRegexSet(set))
+        };
+        Ok(self.build())
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.suffix.is_empty() && self.keyword.is_empty()
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.exact.len() + self.suffix.len() + self.keyword.len()
+        self.exact.len()
+            + self.suffix.len()
+            + self.keyword.len()
+            + self.regex.as_ref().map_or(0, |set| set.0.len())
     }
 
     pub fn matches(&self, domain: &str) -> bool {
-        self.matches_exact(domain) || self.matches_suffix(domain) || self.matches_keyword(domain)
+        self.matches_exact(domain)
+            || self.matches_suffix(domain)
+            || self.matches_keyword(domain)
+            || self.regex.as_ref().is_some_and(|set| set.matches(domain))
     }
 
     fn matches_exact(&self, domain: &str) -> bool {
