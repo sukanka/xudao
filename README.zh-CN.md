@@ -29,8 +29,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和直连 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
   规则使用。UDP、TCP、DoT 和 DoH 上游支持代理选择器。UDP 应答被截断时，
-  会通过同一出站改用 TCP 重试。Hysteria2 服务端主机名对 TCP 流和 UDP 会话都
-  通过配置的 proxy-server 解析器解析。
+  会通过同一出站改用 TCP 重试。
 - 纯 IP 连接的 TCP 域名嗅探：HTTP/1.x `Host` 和 TLS ClientHello SNI 会参与
   域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
   `override-destination`、端口范围和 `skip-domain`；嗅探使用有界 peek，不会
@@ -48,8 +47,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   TCP、WebSocket 和 gRPC。VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
   和 HTTP/2（`h2`）传输。Trojan 始终使用 TLS，VLESS 和 VMess 也可使用明文传输。
   VMess 支持 `auto`、`aes-128-gcm` 和 `chacha20-poly1305`。
-  两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃，
-  其服务端主机名通过配置的 proxy-server 解析器解析。
+  两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃。
+  其服务端主机名对 TCP 流与 UDP 会话都通过配置的 proxy-server 解析器解析。
   Trojan、VLESS、VMess 和 Hysteria2 会遵循 `skip-cert-verify` 并给出警告。
   TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
   VMess、VLESS 和 Trojan 支持通过 [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing)
@@ -312,8 +311,7 @@ VMess UDP 使用命令 0x02，每个数据报对应一个 AEAD 分块。零长�
 （空分块会结束会话）；单个数据报上限为 65,519 字节；每个方向使用 16 位分块
 计数器，每个会话最多 65,536 个数据报。
 
-SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 对 TCP 流和 UDP 会话都通过
-配置的 proxy-server 解析器解析服务端主机名，然后使用 `rsteria2` 内部未打 mark
+SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 使用 `rsteria2` 内部未打 mark
 的 QUIC 套接字。端口跳跃会更改该套接字的目标端口，TCP 流与 UDP 会话共用同一个
 QUIC 连接。其他 UDP 出站套接字会应用出站 mark。
 配置方法见 [Hysteria2 端口跳跃](docs/config.md#hysteria2-port-hopping)。
@@ -384,21 +382,26 @@ UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 
 ## 协议互通测试
 
 回环测试验证 VLESS 的 HTTP/1.1 GET 和 POST 伪装，包括首个请求体与后续原始字节流。
-带自签名 TLS 证书的 HTTP/2 服务端用于验证 ALPN、流量控制、HTTP/2 PUT、gRPC 帧格式
-及尾部标头。mihomo 配置测试集覆盖这三种传输。
+进程内自签名 TLS HTTP/2 服务端用于验证 ALPN、流量控制、HTTP/2 PUT、gRPC 帧格式
+及尾部标头。mihomo 配置测试集覆盖这三种传输。mihomo 的入站监听器提供 WebSocket
+与 gRPC（`grpc-service-name`）传输；其 HTTP/2 PUT 传输仅用于客户端，因此参考
+互通测试跳过 H2 PUT，该路径仍由 `crates/xudao-proxy/src/http2/tests.rs` 中的
+进程内服务端覆盖。
 
-VMess/VLESS/Trojan 的 TCP、TLS 和 WebSocket 路径，以及 Trojan 与
-Shadowsocks UDP（旧版 AEAD 和 2022），提供环境变量控制的线级互通测试，
-对端为参考 mihomo 监听器：
+VMess/VLESS/Trojan 的 TCP、TLS、WebSocket 和 gRPC 路径，sing-mux `smux`
+（有无 padding），以及 Trojan 与 Shadowsocks UDP（旧版 AEAD 和 2022），
+提供环境变量控制的线级互通测试，对端为真实 mihomo 监听器：
 
 ```sh
 ./tests/interop/run-mihomo.sh
 ```
 
-脚本使用临时 `-d` 目录和回环端口 21001-21011 启动 `/usr/bin/mihomo`，然后以
-`XUDAO_MIHOMO_REFERENCE=1` 运行 Rust 集成测试。该测试不进入普通 CI，脚本在
-任何退出路径都会清理参考进程和临时文件。可通过 `MIHOMO_BIN=/path/to/mihomo`
-指定其他二进制。
+脚本使用临时 `-d` 目录和回环端口 21001-21015 启动 `/usr/bin/mihomo`，然后以
+`XUDAO_MIHOMO_REFERENCE=1` 运行 Rust 集成测试。gRPC 用例覆盖 mihomo 的 gun 服务端
+上的 VMess（明文与 TLS）、VLESS（TLS）和 Trojan（TLS），端口为 21012-21015。
+该测试不进入普通 CI，脚本在任何退出路径都会清理参考进程和临时文件。
+`XUDAO_MIHOMO_REFERENCE_STRICT=1` 还会运行被忽略的 Trojan gRPC clean-close
+回归。可通过 `MIHOMO_BIN=/path/to/mihomo` 指定其他二进制。
 
 配置兼容性语料是一项独立的、无需网络的检查：它通过 `xudao-config` 加载器解析
 每个已提交的测试配置，并作为 `compat` CI 作业运行
@@ -417,11 +420,15 @@ geosite_path = "/path/to/geosite.dat"
 mihomo YAML 可以把 `GeoIP.dat`、`GeoSite.dat`（或小写 `geoip.dat`、
 `geosite.dat`）放在 `-d` 数据目录或工作目录，也可以设置 `XUDAO_GEOIP_PATH` /
 `XUDAO_GEOSITE_PATH`。显式的原生 TOML 路径和环境变量优先于数据目录发现。
-`GEOIP,LAN` 和 `GEOIP,PRIVATE` 使用内置私有地址段；GEOSITE 数据中受支持且有效的
-正则条目会参与匹配，无法支持或无效的模式会跳过并给出警告，`GEOSITE,code@attr`
-会按条目属性过滤。正则条目的尺寸上限与处理方式见[配置指南](docs/config.md)。
-geo 数据缺失时，`check` 会警告并保留未展开的规则；`run` 会拒绝启动，而不是
-静默忽略这些规则。
+`GEOIP,LAN` 和 `GEOIP,PRIVATE` 使用内置私有地址段。GEOSITE 支持精确、后缀、
+关键字和正则条目；`GEOSITE,code@attr` 会在编译前按条目属性过滤。正则条目使用
+Rust regex 语法，并按 code 与 attribute 组合限制为最多 512 条、每条 2 KiB、
+合计 64 KiB。无效、不支持或超限的选择会以 `E_GEOSITE_REGEX` 和受影响的 code
+使配置校验失败；失败的重载会保留当前快照。正则条目的尺寸上限与处理方式见
+[配置指南](docs/config.md)，相关决策记录在 ADR 0017 中。geo 条目会按配置的 code
+编译为一个紧凑匹配器，rule-provider 与 geo 匹配器通过 `Arc` 共享。geo 数据
+缺失时，加载会警告并保留未展开的规则；随后 `check` 与 `run` 都会因未展开的
+geo 路由规则而在引擎校验阶段失败，而不是静默忽略。
 
 ## 控制 API
 
