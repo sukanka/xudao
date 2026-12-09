@@ -29,7 +29,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和直连 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
   规则使用。UDP、TCP、DoT 和 DoH 上游支持代理选择器。UDP 应答被截断时，
-  会通过同一出站改用 TCP 重试。
+  会通过同一出站改用 TCP 重试。Hysteria2 服务端主机名对 TCP 流和 UDP 会话都
+  通过配置的 proxy-server 解析器解析。
 - 纯 IP 连接的 TCP 域名嗅探：HTTP/1.x `Host` 和 TLS ClientHello SNI 会参与
   域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
   `override-destination`、端口范围和 `skip-domain`；嗅探使用有界 peek，不会
@@ -47,7 +48,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   TCP、WebSocket 和 gRPC。VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
   和 HTTP/2（`h2`）传输。Trojan 始终使用 TLS，VLESS 和 VMess 也可使用明文传输。
   VMess 支持 `auto`、`aes-128-gcm` 和 `chacha20-poly1305`。
-  两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃。
+  两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃，
+  其服务端主机名通过配置的 proxy-server 解析器解析。
   Trojan、VLESS、VMess 和 Hysteria2 会遵循 `skip-cert-verify` 并给出警告。
   TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
   VMess、VLESS 和 Trojan 支持通过 [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing)
@@ -92,7 +94,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- DNS 报文嗅探，以及通过代理访问 DoQ 上游。Hysteria2 服务端主机名仍使用系统解析器。
+- DNS 报文嗅探，以及通过代理访问 DoQ 上游。
 - 按 provider 热切换，以及 provider `proxy` 的抓取路由。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。
@@ -310,7 +312,8 @@ VMess UDP 使用命令 0x02，每个数据报对应一个 AEAD 分块。零长�
 （空分块会结束会话）；单个数据报上限为 65,519 字节；每个方向使用 16 位分块
 计数器，每个会话最多 65,536 个数据报。
 
-SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 使用 `rsteria2` 内部未打 mark
+SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 对 TCP 流和 UDP 会话都通过
+配置的 proxy-server 解析器解析服务端主机名，然后使用 `rsteria2` 内部未打 mark
 的 QUIC 套接字。端口跳跃会更改该套接字的目标端口，TCP 流与 UDP 会话共用同一个
 QUIC 连接。其他 UDP 出站套接字会应用出站 mark。
 配置方法见 [Hysteria2 端口跳跃](docs/config.md#hysteria2-port-hopping)。

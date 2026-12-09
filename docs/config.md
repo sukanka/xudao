@@ -214,8 +214,9 @@ connection and samples from the same set at each hop interval. It may select
 the current port again. An interval range is sampled anew between hops. The
 server must route each candidate port to the same Hysteria2 service. TCP
 streams, UDP sessions, and health probes share the authenticated QUIC connection.
-`rsteria2` resolves the server hostname through the system resolver and
-handles hopping on one unmarked UDP socket with a fixed source port.
+Hysteria2 resolves the server hostname through the configured proxy-server
+resolver before `rsteria2` opens the QUIC connection. `rsteria2` handles
+hopping on one unmarked UDP socket with a fixed source port.
 
 Translation pending (2026-12-09) for this configuration section.
 
@@ -847,8 +848,7 @@ Known deviations from mihomo in this package:
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
   changes. Provider `proxy` fetches use direct routing.
-- DNS deviations are listed in 5.2 (proxied DoQ, wildcard hosts,
-  and the Hysteria2 system-resolver caveat).
+- DNS deviations are listed in 5.2 (proxied DoQ and wildcard hosts).
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error, and the frontend warns when an HTTP node sets `udp: true`.
 - Process/UID rules match only where Linux-local attribution succeeds; forwarded
@@ -867,10 +867,10 @@ resolver is still built for proxy-server hostnames: configured nameservers are
 used when present, otherwise the system resolver with public fallback.
 
 All outbound dialing takes a `xudao-proxy::Dialer` carrying the socket mark and
-the engine resolver. Proxy server hostnames use `resolve_proxy_server`; DIRECT
-target domains use `resolve_direct`. TLS SNI and WebSocket `Host` continue to use
-the original hostnames. Protocol unit tests without an injected resolver fall
-back to `tokio::net::lookup_host`.
+the engine resolver. Proxy server hostnames, including Hysteria2 server names,
+use `resolve_proxy_server`; DIRECT target domains use `resolve_direct`. TLS SNI
+and WebSocket `Host` continue to use the original hostnames. Protocol unit tests
+without an injected resolver fall back to `tokio::net::lookup_host`.
 
 Fake-IP routing: when a destination IP belongs to the fake-IP range, the engine
 replaces the target host with the mapped domain (keeping the port) before rule
@@ -963,8 +963,6 @@ Known DNS deviations:
 - Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
 - `respect-rules`, `cache-algorithm`, and `prefer-h3` remain
   configuration-only or unsupported.
-- Hysteria2 is provided by `rsteria2`; its server hostname still uses the system
-  resolver rather than `HostResolver`.
 - A direct DNS dialer only accepts an IP literal. If a hostname reaches that
   path it returns a clear error instead of recursively querying itself.
 
@@ -1081,8 +1079,9 @@ Limitations:
 - A `UDP ASSOCIATE` request with port zero is matched by client IP. Only one
   such port-less association per client IP is unambiguous; additional port-less
   associations are ignored for datagram delivery until the first one closes.
-- Hysteria2 uses `rsteria2`'s internal QUIC socket; the outbound mark is not
-  applied there. Other UDP outbound sockets are marked.
+- Hysteria2 resolves its server hostname through the configured proxy-server
+  resolver, then uses `rsteria2`'s internal QUIC socket; the outbound mark is
+  not applied there. Other UDP outbound sockets are marked.
 - VMess UDP uses command 0x02 and one AEAD chunk per datagram. It cannot
   represent zero-length datagrams (an empty chunk terminates the session),
   caps payloads at 65,519 bytes, and its 16-bit chunk counter allows at most

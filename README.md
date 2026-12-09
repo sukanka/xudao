@@ -27,7 +27,8 @@ still in progress.
   and direct DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
   real-IP-to-domain association for rules. UDP, TCP, DoT, and DoH nameservers
   support proxy selectors. Truncated UDP responses retry over TCP through the
-  same outbound.
+  same outbound. Hysteria2 proxy-server hostnames use the configured
+  proxy-server resolver for both TCP streams and UDP sessions.
 - TCP domain sniffing for bare-IP connections: HTTP/1.x `Host` and TLS
   ClientHello SNI feed domain rules and connection tracking. `parse-pure-ip`,
   `force-dns-mapping`, `override-destination`, port ranges, and `skip-domain`
@@ -49,7 +50,8 @@ still in progress.
   HTTP/1.1 camouflage (`http`) and HTTP/2 (`h2`) transports. Trojan requires
   TLS. VLESS and VMess can use cleartext. VMess supports `auto`,
   `aes-128-gcm`, and `chacha20-poly1305`. Hysteria2 supports destination port
-  hopping through `ports` or `mport` in both config formats. `skip-cert-verify`
+  hopping through `ports` or `mport` in both config formats, and resolves its
+  server hostname through the configured proxy-server resolver. `skip-cert-verify`
   is honored for Trojan, VLESS, VMess, and Hysteria2 with a warning. TCP is the
   default transport. See the [transport configuration](docs/config.md#stream-transports)
   and the UDP support matrix below. VMess, VLESS, and Trojan can share
@@ -107,7 +109,6 @@ still in progress.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
 - DNS message sniffing and proxied DoQ upstreams.
-  Hysteria2 server hostnames still use the system resolver.
 - Per-provider hot swaps and provider `proxy` fetch routing.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
@@ -361,10 +362,12 @@ datagrams cannot be represented (an empty chunk ends the session), payloads are
 limited to 65,519 bytes, and the 16-bit chunk counter caps each direction at
 65,536 datagrams per session.
 
-SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 uses `rsteria2`'s
-internal, unmarked QUIC socket. Port hopping changes the destination port on
-that socket while TCP streams and UDP sessions share the QUIC connection.
-Other UDP outbound sockets honor the outbound mark.
+SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 resolves its
+server hostname through the configured proxy-server resolver for both TCP
+streams and UDP sessions, then uses `rsteria2`'s internal, unmarked QUIC
+socket. Port hopping changes the destination port on that socket while TCP
+streams and UDP sessions share the QUIC connection. Other UDP outbound sockets
+honor the outbound mark.
 See [the Hysteria2 configuration reference](docs/config.md#hysteria2-port-hopping).
 
 Transparent UDP limitations: IPv4 and IPv6 headers are parsed, but IP fragments
