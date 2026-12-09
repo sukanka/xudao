@@ -24,6 +24,7 @@ use xudao_rules::DomainMatcher;
 
 use crate::cache::{CacheKey, ResponseCache};
 use crate::domain_map::DomainMap;
+use crate::doq;
 use crate::error::DnsError;
 use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpAllocator, FakeIpFilterMode};
 use crate::hosts::HostsTable;
@@ -205,6 +206,7 @@ pub struct Resolver {
     read_timeout: Duration,
     tls_dot: Arc<ClientConfig>,
     tls_doh: Arc<ClientConfig>,
+    quic_doq: Result<quinn::ClientConfig, quinn::crypto::rustls::NoInitialCipherSuite>,
     dialer: Option<Arc<dyn DnsDialer>>,
     warnings: Vec<String>,
 }
@@ -285,6 +287,7 @@ impl Resolver {
         let base_tls = options.tls_config.unwrap_or_else(default_tls_config);
         let tls_dot = with_alpn(&base_tls, b"dot");
         let tls_doh = with_alpn(&base_tls, b"http/1.1");
+        let quic_doq = doq::client_config(with_alpn(&base_tls, b"doq"));
 
         for warning in &warnings {
             tracing::warn!(target: "xudao_dns", "{warning}");
@@ -311,6 +314,7 @@ impl Resolver {
             read_timeout: options.read_timeout,
             tls_dot,
             tls_doh,
+            quic_doq,
             dialer: options.dialer,
             warnings,
         })
@@ -627,17 +631,17 @@ impl Resolver {
         request_id: u16,
         set: &Arc<NameserverSet>,
     ) -> Result<Vec<u8>, DnsError> {
-        let query = request
-            .queries
-            .first()
-            .ok_or_else(|| DnsError::Invalid("DNS request has no query".to_string()))?;
-        let key = CacheKey {
-            name: normalize_name(query.name()),
-            qtype: u16::from(query.query_type),
-            qclass: u16::from(query.query_class),
-            set_id: set.id(),
+        // A cache key represents one question from a standard DNS query.
+        let key = match request.queries.as_slice() {
+            [query] if request.metadata.op_code == OpCode::Query => Some(CacheKey {
+                name: normalize_name(query.name()),
+                qtype: u16::from(query.query_type),
+                qclass: u16::from(query.query_class),
+                set_id: set.id(),
+            }),
+            _ => None,
         };
-        if let Some(mut cached) = self.cache.get(&key) {
+        if let Some(mut cached) = key.as_ref().and_then(|key| self.cache.get(key)) {
             if cached.len() >= 2 {
                 cached[0..2].copy_from_slice(&request_id.to_be_bytes());
             }
@@ -647,7 +651,9 @@ impl Resolver {
         let response = self
             .query_set(request_bytes, request_id, set, false)
             .await?;
-        self.cache.insert(key, &response);
+        if let Some(key) = key {
+            self.cache.insert(key, &response);
+        }
         self.record_answers(&response);
         Ok(response)
     }
@@ -805,7 +811,83 @@ impl Resolver {
                 self.exchange_https(&mut tls, host, *port, path, request)
                     .await
             }
+            NameserverKind::Quic { host, port } => {
+                self.query_doq(host, *port, nameserver, request).await
+            }
         }
+    }
+
+    async fn query_doq(
+        &self,
+        host: &str,
+        port: u16,
+        label: &Nameserver,
+        request: &[u8],
+    ) -> Result<Vec<u8>, DnsError> {
+        let config = self.quic_doq.as_ref().map_err(|error| {
+            DnsError::Config(format!(
+                "TLS configuration for {label} cannot use QUIC: {error}"
+            ))
+        })?;
+        let addresses = match host.parse::<IpAddr>() {
+            Ok(address) => vec![address],
+            Err(_) => self.bootstrap_host(host).await?,
+        };
+
+        let mut last_error = None;
+        for ip in addresses {
+            let address = SocketAddr::new(ip, port);
+            let connect = async {
+                let socket = bind_udp_socket(address, self.mark)?;
+                let endpoint = quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    socket.into(),
+                    Arc::new(quinn::TokioRuntime),
+                )?;
+                let connecting = endpoint
+                    .connect_with(config.clone(), address, host)
+                    .map_err(|error| {
+                        DnsError::Resolve(format!(
+                            "connecting to {label} at {address} failed: {error}"
+                        ))
+                    })?;
+                connecting.await.map_err(|error| {
+                    DnsError::Resolve(format!(
+                        "QUIC handshake with {label} at {address} failed: {error}"
+                    ))
+                })
+            };
+            let connection = match timeout(self.connect_timeout, connect).await {
+                Ok(Ok(connected)) => connected,
+                Ok(Err(error)) => {
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(_) => {
+                    last_error = Some(DnsError::Resolve(format!(
+                        "timeout connecting to {label} at {address}"
+                    )));
+                    continue;
+                }
+            };
+
+            let result = timeout(self.read_timeout, doq::exchange(&connection, request))
+                .await
+                .map_err(|_| {
+                    DnsError::Resolve(format!("timeout reading DoQ response from {label}"))
+                })
+                .and_then(|result| result);
+            let code = if matches!(result, Err(DnsError::Invalid(_))) {
+                doq::PROTOCOL_ERROR
+            } else {
+                doq::NO_ERROR
+            };
+            connection.close(code, b"");
+            return result;
+        }
+        Err(last_error
+            .unwrap_or_else(|| DnsError::Resolve(format!("no addresses available for {label}"))))
     }
 
     async fn connect_host(
@@ -1041,21 +1123,7 @@ impl Resolver {
     }
 
     async fn query_udp(&self, address: SocketAddr, request: &[u8]) -> Result<Vec<u8>, DnsError> {
-        let socket = Socket::new(
-            Domain::for_address(address),
-            Type::DGRAM,
-            Some(Protocol::UDP),
-        )?;
-        socket.set_nonblocking(true)?;
-        if let Some(mark) = self.mark {
-            socket.set_mark(mark)?;
-        }
-        let bind = if address.is_ipv4() {
-            SocketAddr::from(([0u8; 4], 0))
-        } else {
-            SocketAddr::from(([0u16; 8], 0))
-        };
-        socket.bind(&bind.into())?;
+        let socket = bind_udp_socket(address, self.mark)?;
         socket.connect(&address.into())?;
         let socket = UdpSocket::from_std(socket.into())?;
 
@@ -1140,6 +1208,25 @@ impl Resolver {
     }
 }
 
+fn bind_udp_socket(address: SocketAddr, mark: Option<u32>) -> io::Result<Socket> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    socket.set_nonblocking(true)?;
+    if let Some(mark) = mark {
+        socket.set_mark(mark)?;
+    }
+    let bind = if address.is_ipv4() {
+        SocketAddr::from(([0u8; 4], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    socket.bind(&bind.into())?;
+    Ok(socket)
+}
+
 fn build_nameserver_set(
     values: &[String],
     field: &str,
@@ -1148,6 +1235,13 @@ fn build_nameserver_set(
     let mut servers = Vec::new();
     for raw in values {
         let server = Nameserver::parse(raw)?;
+        if matches!(&server.kind, NameserverKind::Quic { .. }) && is_effectively_proxied(&server) {
+            let message = format!(
+                "{field}: proxied DoQ DNS upstream `{server}` requires a QUIC-capable dialer"
+            );
+            tracing::warn!(target: "xudao_dns", "{message}");
+            return Err(DnsError::Unsupported(message));
+        }
         if matches!(&server.kind, NameserverKind::Udp(_)) && is_effectively_proxied(&server) {
             warnings.push(format!(
                 "{field}: proxied UDP DNS server `{raw}` is not supported; skipping it"
@@ -1856,6 +1950,30 @@ mod tests {
             "warnings: {:?}",
             resolver.warnings()
         );
+    }
+
+    #[test]
+    fn rejects_proxied_doq_upstreams_during_construction() {
+        let upstream = "quic://localhost#proxy";
+        for options in [
+            ResolverOptions::new([upstream]),
+            ResolverOptions {
+                default_nameservers: vec![upstream.to_string()],
+                ..ResolverOptions::default()
+            },
+            ResolverOptions {
+                nameserver_policy: vec![("example.test".to_string(), vec![upstream.to_string()])],
+                ..ResolverOptions::default()
+            },
+        ] {
+            let Err(DnsError::Unsupported(message)) = Resolver::new(options) else {
+                panic!("proxied DoQ configuration must fail");
+            };
+            assert!(message.contains("proxied DoQ"));
+            assert!(message.contains("#proxy"));
+        }
+
+        assert!(Resolver::new(ResolverOptions::new(["quic://localhost#DIRECT"])).is_ok());
     }
 
     #[test]

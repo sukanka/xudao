@@ -1,8 +1,9 @@
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustls::pki_types::ServerName;
 use url::Url;
 
 use crate::error::DnsError;
@@ -31,6 +32,8 @@ pub enum NameserverKind {
         port: u16,
         path: String,
     },
+    /// DNS over QUIC (RFC 9250), default port 853.
+    Quic { host: String, port: u16 },
 }
 
 impl Nameserver {
@@ -66,21 +69,20 @@ impl Nameserver {
             NameserverKind::Tls { host, port }
         } else if value.starts_with("https://") {
             parse_https(value)?
-        } else if value.starts_with("quic://") {
-            return Err(DnsError::Unsupported(format!(
-                "DNS-over-QUIC upstream `{value}` is not supported yet"
-            )));
-        } else if let Some((scheme, _)) = value.split_once("://") {
-            return Err(DnsError::Unsupported(format!(
-                "unsupported DNS upstream scheme `{scheme}` in `{value}`"
-            )));
+        } else if let Some((scheme, rest)) = value.split_once("://") {
+            if !scheme.eq_ignore_ascii_case("quic") {
+                return Err(DnsError::Unsupported(format!(
+                    "unsupported DNS upstream scheme `{scheme}` in `{value}`"
+                )));
+            }
+            parse_quic(rest, value)?
         } else if let Ok(address) = value.parse::<SocketAddr>() {
             NameserverKind::Udp(address)
         } else if let Ok(ip) = value.parse::<IpAddr>() {
             NameserverKind::Udp(SocketAddr::new(ip, 53))
         } else {
             return Err(DnsError::Config(format!(
-                "DNS server `{value}` must be `system`, an IP address, or a udp://, tcp://, tls://, or https:// URL"
+                "DNS server `{value}` must be `system`, an IP address, or a udp://, tcp://, tls://, https://, or quic:// URL"
             )));
         };
 
@@ -93,7 +95,9 @@ impl Nameserver {
 
     pub fn host(&self) -> Option<&str> {
         match &self.kind {
-            NameserverKind::Tls { host, .. } | NameserverKind::Https { host, .. } => Some(host),
+            NameserverKind::Tls { host, .. }
+            | NameserverKind::Https { host, .. }
+            | NameserverKind::Quic { host, .. } => Some(host),
             NameserverKind::System | NameserverKind::Udp(_) | NameserverKind::Tcp(_) => None,
         }
     }
@@ -110,6 +114,10 @@ impl fmt::Display for Nameserver {
                 let path = path.split('?').next().unwrap_or("/");
                 write!(formatter, "https://{host}:{port}{path}")
             }
+            NameserverKind::Quic { host, port } => match host.parse::<IpAddr>() {
+                Ok(ip) => write!(formatter, "quic://{}", SocketAddr::new(ip, *port)),
+                Err(_) => write!(formatter, "quic://{host}:{port}"),
+            },
         }?;
         if let Some(proxy) = &self.proxy {
             write!(formatter, "#{proxy}")?;
@@ -119,7 +127,7 @@ impl fmt::Display for Nameserver {
 }
 
 /// Parse a plain UDP/TCP upstream. These transports require an IP address;
-/// hostnames are only resolvable for DoT/DoH with bootstrap DNS.
+/// hostnames are only resolvable for DoT, DoH, and DoQ with bootstrap DNS.
 fn parse_ip_socket(rest: &str, default_port: u16, original: &str) -> Result<SocketAddr, DnsError> {
     let rest = rest.trim();
     if rest.is_empty() {
@@ -143,7 +151,7 @@ fn parse_ip_socket(rest: &str, default_port: u16, original: &str) -> Result<Sock
         return Ok(SocketAddr::new(ip, default_port));
     }
     Err(DnsError::Unsupported(format!(
-        "plain DNS server `{original}` must use an IP address; use tls:// or https:// for hostnames"
+        "plain DNS server `{original}` must use an IP address; use tls://, https://, or quic:// for hostnames"
     )))
 }
 
@@ -227,6 +235,54 @@ fn parse_port(value: &str, original: &str) -> Result<u16, DnsError> {
         )));
     }
     Ok(port)
+}
+
+fn parse_quic(rest: &str, original: &str) -> Result<NameserverKind, DnsError> {
+    const DEFAULT_PORT: u16 = 853;
+
+    if rest.contains('@') {
+        return Err(DnsError::Config(
+            "quic:// DNS upstreams must not contain credentials".to_string(),
+        ));
+    }
+    let (host, suffix) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let (host, remainder) = bracketed.split_once(']').ok_or_else(|| {
+            DnsError::Config(format!(
+                "DNS server `{original}` has an unterminated IPv6 address"
+            ))
+        })?;
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(DnsError::Config(format!(
+                "DNS server `{original}` has an invalid IPv6 address"
+            )));
+        }
+        (host, remainder)
+    } else if rest.parse::<Ipv6Addr>().is_ok() {
+        (rest, "")
+    } else {
+        rest.split_at(rest.find(':').unwrap_or(rest.len()))
+    };
+    let port = if suffix.is_empty() {
+        DEFAULT_PORT
+    } else {
+        let port = suffix
+            .strip_prefix(':')
+            .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| {
+                DnsError::Config(format!("DNS server `{original}` has an invalid DoQ port"))
+            })?;
+        parse_port(port, original)?
+    };
+    if ServerName::try_from(host).is_err() {
+        return Err(DnsError::Config(format!(
+            "DNS server `{original}` has an invalid DoQ host"
+        )));
+    }
+    let host = match host.parse::<IpAddr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => host.trim_end_matches('.').to_ascii_lowercase(),
+    };
+    Ok(NameserverKind::Quic { host, port })
 }
 
 fn parse_https(value: &str) -> Result<NameserverKind, DnsError> {
@@ -368,6 +424,88 @@ mod tests {
     }
 
     #[test]
+    fn parses_doq_upstreams_and_displays_ipv6_with_brackets() {
+        for (raw, host, port, display) in [
+            (
+                "QUIC://DNS.example.",
+                "dns.example",
+                853,
+                "quic://dns.example:853",
+            ),
+            ("quic://192.0.2.1", "192.0.2.1", 853, "quic://192.0.2.1:853"),
+            (
+                "quic://192.0.2.1:8853",
+                "192.0.2.1",
+                8853,
+                "quic://192.0.2.1:8853",
+            ),
+            (
+                "quic://2001:db8::1",
+                "2001:db8::1",
+                853,
+                "quic://[2001:db8::1]:853",
+            ),
+            (
+                "quic://[2001:db8::1]",
+                "2001:db8::1",
+                853,
+                "quic://[2001:db8::1]:853",
+            ),
+            (
+                "quic://[2001:db8::1]:8853",
+                "2001:db8::1",
+                8853,
+                "quic://[2001:db8::1]:8853",
+            ),
+        ] {
+            let parsed = Nameserver::parse(raw).expect("DoQ upstream");
+            assert_eq!(parsed.host(), Some(host));
+            assert_eq!(
+                parsed.kind,
+                NameserverKind::Quic {
+                    host: host.to_string(),
+                    port
+                }
+            );
+            assert_eq!(parsed.to_string(), display);
+            assert!(!parsed.is_proxied());
+        }
+        let proxied = Nameserver::parse("quic://dns.example#proxy").expect("DoQ selector");
+        assert!(proxied.is_proxied());
+        assert_eq!(proxied.to_string(), "quic://dns.example:853#proxy");
+    }
+
+    #[test]
+    fn rejects_malformed_doq_authorities() {
+        for raw in [
+            "quic://",
+            "quic://:853",
+            "quic://dns.example:",
+            "quic://dns.example:0",
+            "quic://dns.example:65536",
+            "quic://dns.example:bad",
+            "quic://dns.example:+853",
+            "quic://dns.example/path",
+            "quic://dns.example?key=value",
+            "quic://name@dns.example",
+            "quic://dns. example",
+            "quic://dns.example..",
+            "quic://[dns.example]",
+            "quic://[::1",
+            "quic://[::1]extra",
+            "quic://[::1]:0",
+            "quic://[::1]:853:2",
+            "quic://[fe80::1%1]",
+            "quic:/dns.example",
+        ] {
+            assert!(
+                matches!(Nameserver::parse(raw), Err(DnsError::Config(_))),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn splits_proxy_at_last_hash() {
         let parsed = Nameserver::parse("https://1.1.1.1/dns-query#auto").expect("parse");
         assert_eq!(parsed.proxy.as_deref(), Some("auto"));
@@ -380,7 +518,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_and_invalid_upstreams() {
         assert!(matches!(
-            Nameserver::parse("quic://1.1.1.1"),
+            Nameserver::parse("doq://1.1.1.1"),
             Err(DnsError::Unsupported(_))
         ));
         assert!(matches!(

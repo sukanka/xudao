@@ -39,6 +39,7 @@ indexmap = { version = "2", features = ["serde"] }
 ipnet = "2"
 libc = "0.2"
 md-5 = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.8"
 rcgen = "0.13"
 regex = "1"

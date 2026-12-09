@@ -31,8 +31,8 @@ still in progress.
   uses `accept`,
   and its jump is added only after a successful attach. See
   [eBPF fast path](#ebpf-fast-path-linux).
-- DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH and
-  DoT upstreams, direct/proxy-server resolver lists, `hosts` maps, and
+- DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
+  and direct DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
   real-IP-to-domain association for rules. All outbound hostname resolution
   uses this resolver; proxied DoH upstreams dial through the configured
   outbounds.
@@ -102,8 +102,8 @@ still in progress.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
-  DoQ (`quic://`) upstreams, and proxied UDP DNS. Hysteria2 server hostnames
-  still use the system resolver.
+  and proxied DoQ and UDP DNS. Hysteria2 server hostnames still use the system
+  resolver.
 - Automatic refresh for file providers; they are read only at load or reload.
   Per-provider hot swaps and provider `proxy` fetch routing are also not
   implemented. Provider health checks still run only through groups that adopt
@@ -242,10 +242,10 @@ hijacked when the listener is IPv6-capable. Forwarded TCP DNS is proxied as a
 normal TCP connection. Real answers are recorded in a TTL-bounded
 real-IP-to-domain map so domain rules still work for transparent TCP, while
 fake-IP mode maps allocated addresses back to their domains before routing and
-dialing. Nameservers support bare IPs, `udp://`, `tcp://`, DoT (`tls://`), and
-DoH (`https://`) endpoints; the last `#` selects a proxy, so proxied DoH
-upstreams dial through the engine's outbounds. UDP answers with the truncated
-(TC) bit are retried over TCP.
+dialing. Nameservers support bare IPs, `udp://`, `tcp://`, DoT (`tls://`),
+DoH (`https://`), and DoQ (`quic://`) endpoints. The last `#` selects a proxy.
+Proxied DoH upstreams dial through the engine's outbounds. DoQ supports direct
+dialing only. UDP answers with the truncated (TC) bit are retried over TCP.
 
 A transparent inbound with `block_quic = true` drops QUIC in both TCP and TUN
 modes. TUN-only mode does not block QUIC by default; QUIC sniffing is not

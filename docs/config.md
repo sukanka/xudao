@@ -173,9 +173,10 @@ configured upstreams and records a TTL-bounded IP-to-domain map. In the hybrid
 datapath, IPv6 DNS is redirected or TUN-hijacked only when the DNS listener has
 an IPv6 socket; otherwise IPv6 DNS bypasses capture. Transparent-inbound-only
 mode never redirects IPv6 DNS. `nameservers` accepts bare IPs, `udp://`,
-`tcp://`, DoT (`tls://`), and DoH (`https://`) endpoints; truncated UDP answers
-are retried over TCP. Fake-IP mode maps allocated addresses back to their domains
-before routing and dialing, so rules and outbounds see the domain.
+`tcp://`, DoT (`tls://`), DoH (`https://`), and direct DoQ (`quic://`) endpoints.
+Truncated UDP answers are retried over TCP. Fake-IP mode maps allocated addresses
+back to their domains before routing and dialing, so rules and outbounds see the
+domain.
 
 `block_quic` defaults to true for transparent inbounds and drops UDP/443 so
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
@@ -374,8 +375,8 @@ covers:
 - `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
 - top-level `hosts` as an exact-domain static answer map (one IP string or a
   list of IP strings);
-- `dns` (nameservers, fake-IP, policy, fallback, `hosts` flags, DoH/DoT/QUIC
-  specs);
+- `dns` (nameservers, fake-IP, policy, fallback, `hosts` flags, DoH, DoT,
+  and direct DoQ upstreams);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `require`,
@@ -656,8 +657,8 @@ Known deviations from mihomo in this package:
   Rule-provider `proxy` fetch routing is not implemented; fetches are direct.
   Provider health checks only run through groups that adopt them. TCP HTTP/TLS
   sniffing is implemented; QUIC sniffing is pending.
-- DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, wildcard hosts, and
-  the Hysteria2 system-resolver caveat).
+- DNS deviations are listed in 5.2 (proxied DoQ and UDP DNS, wildcard hosts,
+  and the Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error, and the frontend warns when an HTTP node sets `udp: true`.
@@ -688,18 +689,23 @@ selection and dialing. An unmapped fake IP is rejected with a clear error and is
 never dialed. Real DNS answers still populate the IP-to-domain map, but the
 destination IP is kept for dialing.
 
-Supported upstream syntax: `system`, bare IPs, `udp://`, `tcp://`, `tls://`
-(DoT, default port 853), and `https://` (DoH, default port 443, URL path). The
-last `#` selects a proxy, matching the mihomo frontend. DoT uses rustls with
-webpki roots and ALPN `dot`; DoH uses HTTP/1.1 over TLS with ALPN `http/1.1`
-(HTTP/2 is deliberately not advertised), `application/dns-message` POST bodies,
-Content-Length and chunked responses, and a 64 KiB body cap. Direct upstreams
+Upstreams accept `system`, bare IPs, `udp://`, `tcp://`, `tls://` (DoT,
+default port 853), `https://` (DoH, default port 443, URL path), and
+`quic://host[:port]` (DoQ, default port 853). Bracket IPv6 literals when specifying
+a DoQ port, as in `quic://[2001:db8::53]:8853`. DoT uses ALPN `dot`. DoH
+advertises only ALPN `http/1.1` and uses `application/dns-message` POST bodies,
+Content-Length and chunked responses, and a 64 KiB body cap. DoQ uses ALPN `doq`
+and one bidirectional QUIC stream per query. Each stream carries a single query
+and response, each with a two-byte length prefix, a zero DNS message ID, and a
+65,535-byte message limit. The resolver restores the original ID before
+returning the response. All three transports verify certificates with rustls
+using the configured TLS roots or the default webpki roots. Direct upstreams
 honor `mark` and 5-second connect/read timeouts.
 
-Proxied TCP/DoT/DoH upstreams dial through the engine `DnsDialer`: the proxy
-selector resolves like a rule target, including nested groups. `#DIRECT` dials
-directly and `REJECT` or unknown selectors are errors. A proxied UDP upstream is
-still unsupported.
+The last `#` selects a proxy, matching the mihomo frontend. Proxied TCP/DoT/DoH
+upstreams dial through the engine `DnsDialer`, which resolves the selector like
+a rule target, including nested groups. `#DIRECT` dials directly and `REJECT`
+or unknown selectors are errors. DoQ supports direct dialing and `#DIRECT`.
 
 Resolution behavior:
 
@@ -743,15 +749,17 @@ Resolution behavior:
 - `system` resolves `/etc/resolv.conf` at construction and ignores loopback and
   the listener's own address to avoid loops. An empty result is reported only
   when `system` is actually selected.
-- DoH/DoT hostnames are bootstrapped through `default-nameservers` over plain,
-  direct UDP/TCP (falling back to 1.1.1.1 and 8.8.8.8). Bootstrap answers are
-  cached; DoH is never used for bootstrap to avoid recursion.
+- DoH, DoT, and DoQ hostnames are bootstrapped through `default-nameservers`
+  over plain, direct UDP/TCP (falling back to 1.1.1.1 and 8.8.8.8). Bootstrap
+  answers are cached. Limiting bootstrap to plain transports avoids recursion.
 - UDP listener responses are truncated to the request EDNS payload size (512
   bytes minimum) with TC set; TCP listener replies remain length-prefixed.
 
 Known DNS deviations:
 
-- DoQ (`quic://`) is not implemented; parsing returns a clear unsupported error.
+- Proxied DoQ requires a QUIC-capable dialer. A `quic://` upstream with a proxy
+  selector other than `#DIRECT` emits a warning and fails resolver construction
+  with `E_DNS_UNSUPPORTED`.
 - Proxied UDP DNS is unsupported: construction warns and skips those entries.
 - Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
 - `respect-rules`, `cache-algorithm`, and `prefer-h3` remain
@@ -761,8 +769,8 @@ Known DNS deviations:
 - A direct DNS dialer only accepts an IP literal. If a hostname reaches that
   path it returns a clear error instead of recursively querying itself.
 
-Translation status: the `zh-CN` update for this DNS section, including the
-`hosts` map, is pending.
+Translation pending (2026-12-09) for this DNS section, including DoQ and the
+`hosts` map.
 
 ### 5.3 TCP sniffing and plain HTTP forwarding
 

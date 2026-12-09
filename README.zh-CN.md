@@ -26,7 +26,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   现有数据面；本机输出和 WAN 入口不会被挂载。nftables `direct` 链使用
   `accept`，且仅在挂载成功后才插入跳转。见
   [eBPF 快速路径](#ebpf-快速路径linux)。
-- DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 上游、
+- DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和直连 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
   规则使用。所有出站主机名解析都使用该解析器；带代理的 DoH 上游通过配置的出站
   拨号。
@@ -81,8 +81,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
 - 本地 SOCKS5 UDP 入站和非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现）、DoQ（`quic://`）
-  上游，以及带代理的 UDP DNS。Hysteria2 服务端主机名仍使用系统解析器。
+- DNS 报文嗅探、QUIC 嗅探（QUIC Initial 解密尚未实现），以及带代理的 DoQ 和
+  UDP DNS。Hysteria2 服务端主机名仍使用系统解析器。
 - 文件型 provider 的自动刷新（它们只在加载或重载时读取）、按 provider 热切换，
   以及 provider `proxy` 的抓取路由。provider 健康检查仍只通过采用其设置的组运行。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
@@ -196,8 +196,9 @@ TUN 捕获并转发到同一监听器；只有监听器支持 IPv6 时才劫持�
 UDP/53。转发的 TCP DNS 按普通 TCP 连接代理。真实应答会写入
 TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则；fake-IP 模式会在路由
 和拨号前把分配的地址映射回域名。上游支持裸 IP、`udp://`、`tcp://`、DoT
-（`tls://`）和 DoH（`https://`）；最后一个 `#` 选择代理，因此带代理的 DoH 上游会
-通过引擎的出站拨号。UDP 应答带截断（TC）位时会改用 TCP 重试。
+（`tls://`）、DoH（`https://`）和 DoQ（`quic://`）。最后一个 `#` 选择代理。
+带代理的 DoH 上游通过引擎的出站拨号，DoQ 只支持直连。UDP 应答带截断（TC）位时
+会改用 TCP 重试。
 
 透明入站设置 `block_quic = true` 时，TCP 和 TUN 模式都会丢弃 QUIC；仅 TUN 模式
 默认不阻止 QUIC，且尚未实现 QUIC 嗅探，QUIC 连接按 IP/端口规则处理。Hysteria2
