@@ -253,6 +253,25 @@ prerequisites and cleanup order.
   live wire coverage, including all four VMess/VLESS/Trojan gRPC configurations
   and Trojan clean close. Mihomo implements HTTP/2 PUT only as a client.
   `crates/xudao-proxy/src/http2/tests.rs` exercises PUT against an in-process peer.
+
+### Independent HTTP/2 PUT reference peer
+
+`tests/interop/run-h2-go-peer.sh` builds `tests/interop/h2-go-peer`, a
+hand-written Go stdlib `net/http` HTTP/2 server, and runs
+`crates/xudao-proxy/tests/h2_go_peer.rs`. The fixture is deliberately
+independent: it is not xray, v2ray, mihomo, or another upstream proxy, and it
+does not cover mihomo's gRPC transport, which stays with `run-mihomo.sh`. It
+checks the wire this client emits for the PUT transport: TLS ALPN `h2`,
+`:method PUT`, the configured `:authority` and `:path`, the Go user agent and
+identity encoding, the exact plaintext VLESS request header, an authenticated
+VMess request header, first-write-before-response ordering, bidirectional
+relay, and client half-close followed by a closed response. The peer writes a
+line-oriented report that the Rust test asserts against. Both sides stay on
+loopback; the fixture binds `127.0.0.1:0` so it uses a bounded ephemeral port.
+The test skips unless the script sets `XUDAO_H2_GO_PEER=1`, keeping default
+`cargo test` hermetic. No genuine xray/v2ray H2 inbound was available, so this
+is an independent fixture, not an upstream-product cross-check.
+
 - **Fuzzing:** YAML/TOML, DNS, SOCKS5, SS, VMess, VLESS, Trojan, transport framing,
   and the netstack packet path.
 - **Allocation guard:** assert zero allocations after warm-up on the hot path.
