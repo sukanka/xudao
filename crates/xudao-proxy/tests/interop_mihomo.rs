@@ -450,18 +450,11 @@ async fn mihomo_reference_http2_interop() {
     );
 }
 
-/// Regression coverage for a clean gRPC stream close against mihomo's gun
-/// server. Trojan uses the HTTP/2 stream directly (no relay duplex), so a
-/// missing `grpc-status` trailer surfaces to the caller instead of being
-/// masked into EOF the way VMess/VLESS relays do.
-///
-/// Ignored until the transport tolerates a gun-style end-of-stream without
-/// trailers, matching mihomo's own client. Reproduce with
-/// `XUDAO_MIHOMO_REFERENCE_STRICT=1 tests/interop/run-mihomo.sh`.
-#[ignore = "mihomo gun server sends no grpc-status; Trojan gRPC clean close fails"]
+/// Trojan reads the Gun stream directly, so its final read observes the HTTP/2 close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mihomo_reference_grpc_clean_close_interop() {
     if !enabled() {
+        eprintln!("skipping mihomo Gun clean-close interop; set XUDAO_MIHOMO_REFERENCE=1");
         return;
     }
 
@@ -486,12 +479,10 @@ async fn mihomo_reference_grpc_clean_close_interop() {
             ));
         }
         stream.shutdown().await?;
-        let mut trailing = Vec::new();
-        let read = stream.read_to_end(&mut trailing).await?;
-        if read != 0 || !trailing.is_empty() {
-            return Err(xudao_proxy::ProxyError::Protocol(format!(
-                "unexpected {read} trailing bytes after half-close"
-            )));
+        if stream.read(&mut [0; 1]).await? != 0 {
+            return Err(xudao_proxy::ProxyError::Protocol(
+                "unexpected trailing data after half-close".into(),
+            ));
         }
         Ok::<(), xudao_proxy::ProxyError>(())
     })

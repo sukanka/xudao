@@ -296,9 +296,8 @@ async fn cleartext_grpc_works_with_small_send_windows() {
             let mut send = respond
                 .send_response(grpc_response().body(()).expect("response"), false)
                 .expect("headers");
-            send.send_data(encode_grpc_message(&decoded), false)
-                .expect("echo");
-            send.send_trailers(grpc_trailers("0")).expect("gRPC status");
+            send.send_data(encode_grpc_message(&decoded), true)
+                .expect("Gun echo and END_STREAM");
         })
         .await;
         let mut stream = dial(port, false, grpc_options()).await;
@@ -350,14 +349,14 @@ async fn grpc_rejects_invalid_responses() {
         },
         Case {
             response: valid_headers(),
-            data: b"\0\0",
-            status: Some("0"),
+            data: b"\0\0\0\0\x03\x0a\x01x\0\0",
+            status: None,
             error: "truncated gRPC message",
         },
         Case {
             response: valid_headers(),
             data: b"\0\0\0\0\x04\x0a\x02x",
-            status: Some("0"),
+            status: None,
             error: "truncated gRPC message",
         },
         Case {
@@ -386,7 +385,13 @@ async fn grpc_rejects_invalid_responses() {
         },
         Case {
             response: valid_headers(),
-            data: b"",
+            data: b"\0\0\0\0\x03\x0a\x01x",
+            status: Some("invalid"),
+            error: "invalid gRPC status",
+        },
+        Case {
+            response: valid_headers(),
+            data: b"\0\0\0\0\x03\x0a\x01x",
             status: Some("13"),
             error: "gRPC peer returned status 13",
         },
@@ -425,21 +430,58 @@ async fn grpc_rejects_invalid_responses() {
 }
 
 #[tokio::test]
-async fn grpc_accepts_trailers_only_success() {
+async fn grpc_validates_trailers_only_status() {
+    for (status, expected_error) in [("0", None), ("13", Some("gRPC peer returned status 13"))] {
+        timeout(TEST_TIMEOUT, async {
+            let (port, server) = serve(false, 65_535, move |_, mut respond| async move {
+                let response = grpc_response()
+                    .header("grpc-status", status)
+                    .body(())
+                    .expect("headers");
+                respond
+                    .send_response(response, true)
+                    .expect("trailers-only response");
+            })
+            .await;
+            let mut stream = dial(port, false, grpc_options()).await;
+            stream.shutdown().await.expect("end request");
+            let read = stream.read(&mut [0; 1]).await;
+            match expected_error {
+                Some(message) => assert_eq!(read.expect_err("peer error").to_string(), message),
+                None => assert_eq!(read.expect("clean EOF"), 0),
+            }
+            drop(stream);
+            server.await.expect("gRPC server");
+        })
+        .await
+        .expect("loopback timeout");
+    }
+}
+
+#[tokio::test]
+async fn grpc_propagates_reset_after_complete_message() {
     timeout(TEST_TIMEOUT, async {
+        let (received, wait) = oneshot::channel();
         let (port, server) = serve(false, 65_535, move |_, mut respond| async move {
-            let response = grpc_response()
-                .header("grpc-status", "0")
-                .body(())
+            let mut send = respond
+                .send_response(grpc_response().body(()).expect("response"), false)
                 .expect("headers");
-            respond
-                .send_response(response, true)
-                .expect("trailers-only response");
+            send.send_data(encode_grpc_message(b"x"), false)
+                .expect("DATA");
+            wait.await.expect("client read message");
+            send.send_reset(h2::Reason::INTERNAL_ERROR);
         })
         .await;
         let mut stream = dial(port, false, grpc_options()).await;
         stream.shutdown().await.expect("end request");
-        assert_eq!(stream.read(&mut [0u8; 1]).await.expect("clean EOF"), 0);
+        assert_eq!(stream.read_u8().await.expect("payload"), b'x');
+        received.send(()).expect("release server");
+        let err = stream.read(&mut [0; 1]).await.expect_err("reset");
+        let reset = err.get_ref().and_then(|e| e.downcast_ref::<h2::Error>());
+        assert_eq!(
+            reset.and_then(h2::Error::reason),
+            Some(h2::Reason::INTERNAL_ERROR)
+        );
         drop(stream);
         server.await.expect("gRPC server");
     })

@@ -426,10 +426,12 @@ A value starting with `/` supplies the complete request path. The gRPC
 authority uses the configured server name and falls back to the server
 endpoint for VMess and VLESS or the server host for Trojan. `grpc.user_agent`
 defaults to `grpc-go/1.36.0`. Each connection carries one uncompressed Gun
-stream that requires a successful `grpc-status` at end of stream. The inbound
+stream. A peer can finish with `grpc-status: 0` or, like mihomo, close the
+HTTP/2 stream without trailers after one or more complete Gun messages.
+A partial message or an explicit error status fails the read. The inbound
 gRPC message limit is 1 MiB. All three HTTP transports cap inbound headers
 at 16 KiB. See [ADR 0016](adr/0016-http2-stream-transports.md) for the wire
-behavior and transport boundaries.
+behavior and transport boundaries. The `zh-CN` update for Gun EOF is pending.
 
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
 `load-balance`. `url-test`, `fallback`, and `load-balance` groups run periodic

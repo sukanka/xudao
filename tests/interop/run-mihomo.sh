@@ -219,13 +219,7 @@ fi
 
 cd "$ROOT"
 status=0
-# The default run skips the known-failing clean-close regression. Set
-# XUDAO_MIHOMO_REFERENCE_STRICT=1 to include ignored tests and reproduce it.
-test_args=(--nocapture --test-threads=1)
-if [ "${XUDAO_MIHOMO_REFERENCE_STRICT:-0}" = "1" ]; then
-    test_args+=(--include-ignored)
-fi
-XUDAO_MIHOMO_REFERENCE=1 cargo test -p xudao-proxy --test interop_mihomo -- "${test_args[@]}" || status=$?
+XUDAO_MIHOMO_REFERENCE=1 cargo test -p xudao-proxy --test interop_mihomo -- --nocapture --test-threads=1 || status=$?
 if [ "$status" -ne 0 ]; then
     echo "--- reference mihomo log ---" >&2
     cat "$TMP/mihomo.log" >&2
