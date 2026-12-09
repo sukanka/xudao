@@ -830,6 +830,24 @@ domain targets through the engine resolver, and records the flow with network
 `udp`. Transparent `block_quic` still drops UDP/443 before sniffing. Unsupported
 UDP outbounds return an error and send no reply.
 
+SOCKS-enabled inbounds (mixed or SOCKS-only) also accept `UDP ASSOCIATE`
+(command 0x03). At startup every inbound that enables `socks` binds one UDP
+relay socket on the same listen address and port as its TCP listener; HTTP-only
+inbounds do not bind UDP and keep rejecting SOCKS handshakes. The TCP control
+connection stays open for the association lifetime and is closed with the
+association when it ends, when the client closes it, or after 60 seconds
+without a datagram in either direction. The relay parses the RFC 1928 UDP
+header (`RSV`, `FRAG`, `ATYP`, address, port) and drops fragmented datagrams
+(`FRAG != 0`), invalid reserved bytes, unsupported address types, and datagrams
+larger than 65535 bytes; malformed input never panics and never closes other
+associations. Each association tracks at most 64 destination flows with the
+usual bounded channels, so one association can reach many destinations.
+Replies carry the destination address in the SOCKS5 UDP header, preserving the
+source the client sees, and the engine's rule, fake-IP, real-IP-to-domain
+mapping, and QUIC-sniffing paths run exactly as they do for datapath UDP flows.
+SOCKS UDP has no client socket tuple, so process/UID attribution and
+source-address rules behave as described in 5.6.
+
 UDP outbound support:
 
 | Outbound    | Status                                                                   |
@@ -858,9 +876,10 @@ Limitations:
 - Transparent UDP fragments and IPv6 extension headers are dropped; oversized
   replies rely on kernel fragmentation. Strict rp_filter can drop forwarded
   replies (see 5.5).
-- There is no local SOCKS5 UDP inbound; the mixed listener still accepts only TCP
-  `CONNECT` and HTTP.
-- SOCKS5 UDP fragmentation (`FRAG != 0`) is rejected.
+- SOCKS5 UDP fragmentation (`FRAG != 0`) is rejected in both directions.
+- A `UDP ASSOCIATE` request with port zero is matched by client IP. Only one
+  such port-less association per client IP is unambiguous; additional port-less
+  associations are ignored for datagram delivery until the first one closes.
 - Hysteria2 uses `rsteria2`'s internal QUIC socket; the outbound mark is not
   applied there. Other UDP outbound sockets are marked.
 - VMess UDP uses command 0x02 and one AEAD chunk per datagram. It cannot

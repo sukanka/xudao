@@ -2,13 +2,13 @@ use std::net::IpAddr;
 
 use crate::error::{ProxyError, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TargetHost {
     Ip(IpAddr),
     Domain(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Target {
     pub host: TargetHost,
     pub port: u16,

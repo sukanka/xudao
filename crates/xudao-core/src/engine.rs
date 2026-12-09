@@ -8,7 +8,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use thiserror::Error;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use xudao_common::fast_path::FastPathPlan;
@@ -720,7 +720,29 @@ impl Engine {
                 addr: inbound.listen,
                 source,
             })?;
-            bound.push((inbound.name.clone(), address, inbound.protocols, listener));
+            // Every SOCKS-enabled inbound owns a UDP relay on the same address
+            // so UDP ASSOCIATE can advertise a stable relay endpoint. HTTP-only
+            // inbounds never bind UDP and reject SOCKS requests entirely.
+            let udp = if inbound.protocols.socks {
+                Some(
+                    UdpSocket::bind(address)
+                        .await
+                        .map_err(|source| CoreError::Bind {
+                            name: inbound.name.clone(),
+                            addr: address,
+                            source,
+                        })?,
+                )
+            } else {
+                None
+            };
+            bound.push((
+                inbound.name.clone(),
+                address,
+                inbound.protocols,
+                listener,
+                udp,
+            ));
         }
 
         let mut addresses = Vec::with_capacity(state.config.inbounds.len());
@@ -802,14 +824,15 @@ impl Engine {
         let ebpf = start_fast_path(&state)?;
 
         let mut handles = Vec::with_capacity(bound.len());
-        for (name, address, protocols, listener) in bound {
+        for (name, address, protocols, listener, udp) in bound {
             addresses.push((name.clone(), address));
             let handler: Arc<dyn TrafficHandler> = self.clone();
             handles.push(tokio::spawn(async move {
-                tracing::info!(inbound = %name, %address, "listening");
+                tracing::info!(inbound = %name, %address, udp = udp.is_some(), "listening");
                 let inbound_name: Arc<str> = Arc::from(name.as_str());
                 if let Err(error) = xudao_proxy::serve(
                     listener,
+                    udp,
                     inbound_name,
                     to_proxy_protocols(protocols),
                     handler,

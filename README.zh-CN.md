@@ -12,8 +12,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 
 - 原生 TOML 配置，以及已记录子集的 mihomo 兼容 YAML 前端，支持
   `-d/--directory` 数据目录解析。
-- 混合入站：SOCKS5 `CONNECT`、HTTP `CONNECT`，以及绝对形式 `http://`
-  请求的普通 HTTP 正向代理。
+- 混合入站：SOCKS5 `CONNECT` 与 `UDP ASSOCIATE`、HTTP `CONNECT`，以及绝对
+  形式 `http://` 请求的普通 HTTP 正向代理。
 - Linux 透明 TCP/UDP 混合数据面（需要 root、nftables 和 iproute2；混合 UDP
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
@@ -47,8 +47,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   `chacha20-poly1305`）、Hysteria2（QUIC）。Trojan、VLESS、VMess 和 Hysteria2
   会遵循 `skip-cert-verify`，并给出警告。TCP 仍是默认传输；UDP 支持见下方矩阵。
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
-  回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。Linux 混合数据面
-  已通过 TUN 接入该路径，见下方 UDP 支持矩阵。
+  回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
+  `UDP ASSOCIATE` 向本地应用开放该路径，Linux 混合数据面则通过 TUN 接入；
+  见下方 UDP 支持矩阵。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、
   `SRC-IP-CIDR`、`SRC-IP-CIDR6`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、
   `NETWORK`、`PROCESS-NAME`、`PROCESS-PATH`、`UID`、`MATCH`，以及逻辑
@@ -70,8 +71,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - `GEOIP`/`GEOSITE` 展开，支持 `no-resolve`、`GEOSITE` 的 `@attribute`
   过滤，以及逻辑规则内递归展开。
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
-  路由、fake-IP DNS 路由、基于解析器的 proxy-server 拨号，以及 DIRECT、fake-IP
-  和 SOCKS5 UDP 流的端到端测试。
+  路由、fake-IP DNS 路由、基于解析器的 proxy-server 拨号、本地 SOCKS5 UDP
+  入站，以及 DIRECT、fake-IP 和 SOCKS5 UDP 流的端到端测试。
 
 ## 尚未实现
 
@@ -80,7 +81,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证、
   rooted Android 的 root 辅助程序和 eBPF 性能基准也尚未完成。首个 Linux 转发
   入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
-- 本地 SOCKS5 UDP 入站和非 Linux 平台的透明捕获。
+- 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探，以及通过代理访问 DoQ 或明文 UDP DNS 上游。Hysteria2 服务端
   主机名仍使用系统解析器。
@@ -266,7 +267,15 @@ punt。启动时没有 DIRECT 条目的计划不会被挂载，重载时保持�
 用户态 UDP 核心由 `xudao_proxy::udp` 提供。数据面创建 `UdpFlow` 和两个有界通道
 （各 256 个数据报）；`Engine` 会应用 fake-IP 与真实 IP 到域名的映射，使用
 `Network::Udp` 评估规则，并打开所选出站的 UDP 会话。60 秒无数据或回复的流会被
-回收。Linux 混合数据面已通过 TUN 接入该路径；本地 SOCKS5 UDP 入站尚未接入。
+回收。Linux 混合数据面已通过 TUN 接入该路径。
+
+启用 SOCKS 的入站（混合或纯 SOCKS）还会在同一监听地址和端口上绑定一个 UDP
+中继，并接受 `UDP ASSOCIATE`（命令 0x03）。中继解析 RFC 1928 UDP 数据报，拒绝
+`FRAG != 0`、非法保留字节、不支持的地址类型以及超过 65535 字节的数据报，并把
+一个关联按目标解复用到最多 64 个带边界通道的 `UdpFlow` 会话。回复的 SOCKS5 UDP
+头携带目标地址，因此客户端看到的是远端来源；关联随 TCP 控制连接关闭，或在
+60 秒无流量后回收。仅 HTTP 的入站不会绑定 UDP，并继续拒绝 SOCKS 握手。引擎的
+规则、fake-IP、真实 IP 到域名映射及 QUIC 嗅探路径与其他 UDP 流一致。
 
 | 出站        | UDP 支持                                                                       |
 | ----------- | ------------------------------------------------------------------------------ |
@@ -295,7 +304,7 @@ SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 仍使用 `rsteria2` �
 处理，因此其 QUIC 套接字不会应用出站 mark；其他 UDP 出站套接字会应用 mark。
 
 透明 UDP 限制：会解析 IPv4/IPv6 头，但丢弃 IP 分片和 IPv6 扩展头；超大应答依赖
-内核分片；本地 SOCKS5 UDP 入站仍未实现。详见
+内核分片。详见
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md)。
 
 数据面提供仅限 root 的网络命名空间测试：

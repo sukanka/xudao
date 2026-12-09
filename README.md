@@ -14,8 +14,9 @@ still in progress.
 
 - Native TOML configuration and a mihomo-compatible YAML frontend for the
   documented subset, including `-d/--directory` data-directory resolution.
-- Mixed inbound listener with SOCKS5 `CONNECT`, HTTP `CONNECT`, and plain HTTP
-  forward proxying of absolute-form `http://` requests.
+- Mixed inbound listener with SOCKS5 `CONNECT` and `UDP ASSOCIATE`, HTTP
+  `CONNECT`, and plain HTTP forward proxying of absolute-form `http://`
+  requests.
 - Linux hybrid datapath for transparent TCP and UDP capture (root, nftables +
   iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
   replies preserve the original destination. See
@@ -58,7 +59,8 @@ still in progress.
   transport; UDP support is listed in the matrix below.
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
-  The Linux hybrid datapath feeds this path from a TUN device; see
+  SOCKS-enabled inbounds expose it to local applications through `UDP ASSOCIATE`,
+  and the Linux hybrid datapath feeds this path from a TUN device; see
   [UDP support](#udp-support).
 - Rules: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `IP-CIDR6`,
   `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`,
@@ -87,8 +89,8 @@ still in progress.
   `@attribute` filtering, and recursive logical-rule support.
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
-  routing, resolver-based proxy-server dialing, and DIRECT/fake-IP/SOCKS5 UDP
-  flows.
+  routing, resolver-based proxy-server dialing, the local SOCKS5 UDP inbound,
+  and DIRECT/fake-IP/SOCKS5 UDP flows.
 
 ## Not implemented yet
 
@@ -99,7 +101,7 @@ still in progress.
   root helper, and eBPF performance benchmarks are also pending. The first
   Linux forwarded-ingress DIRECT slice is implemented; see
   [ADR 0010](docs/adr/0010-ebpf-fast-path.md).
-- The local SOCKS5 UDP inbound and transparent capture on non-Linux platforms.
+- Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
 - DNS message sniffing and proxied DNS upstreams over DoQ or plain UDP.
@@ -324,8 +326,19 @@ The userspace UDP core is exposed by `xudao_proxy::udp`. A datapath creates a
 `UdpFlow` and two bounded channels (256 datagrams each); `Engine` applies fake-IP
 and real-IP-to-domain mapping, evaluates rules with `Network::Udp`, and opens the
 selected outbound's UDP session. Flows expire after 60 seconds without a datagram
-or reply. On Linux, the hybrid datapath feeds this path from the TUN device; the
-local SOCKS5 UDP inbound is not wired yet.
+or reply. On Linux, the hybrid datapath feeds this path from the TUN device.
+
+SOCKS-enabled inbounds (mixed or SOCKS-only) also bind a UDP relay on the same
+listen address and port as the TCP listener and accept `UDP ASSOCIATE` (command
+0x03). The relay parses RFC 1928 UDP datagrams, rejects `FRAG != 0`, invalid
+reserved bytes, unsupported address types, and datagrams larger than 65535
+bytes, and demultiplexes one association into at most 64 per-destination
+`UdpFlow` sessions with bounded channels. Replies carry the destination address
+in their SOCKS5 UDP header so the client sees the remote source; the association
+closes with its TCP control connection or after 60 seconds without traffic.
+HTTP-only inbounds never bind UDP and reject SOCKS handshakes. The engine's
+rule, fake-IP, real-IP-to-domain mapping, and QUIC-sniffing paths apply as they
+do for any other UDP flow.
 
 | Outbound    | UDP support                                                                       |
 | ----------- | --------------------------------------------------------------------------------- |
@@ -358,8 +371,8 @@ SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 still uses
 socket; all other UDP outbound sockets honor the mark.
 
 Transparent UDP limitations: IPv4 and IPv6 headers are parsed, but IP fragments
-and IPv6 extension headers are dropped, oversized replies rely on kernel
-fragmentation, and the local SOCKS5 UDP inbound remains unimplemented. See
+and IPv6 extension headers are dropped, and oversized replies rely on kernel
+fragmentation. See
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md).
 
 The datapath has a root-only network-namespace test:

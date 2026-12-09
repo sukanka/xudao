@@ -1,0 +1,838 @@
+//! Local SOCKS5 UDP relay (RFC 1928 `UDP ASSOCIATE`).
+//!
+//! A SOCKS-enabled inbound shares one UDP socket bound to the TCP listener's
+//! address. The relay demultiplexes client datagrams to associations by client
+//! source address, and each association demultiplexes by destination into
+//! per-target [`UdpFlow`] sessions handled by the engine.
+//!
+//! The relay never parses datagram payloads itself; it only forwards the raw
+//! bytes to the owning association so rule evaluation and fake-IP mapping stay
+//! in the engine's normal UDP path.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+use crate::address::{decode_socks_addr, encode_socks_addr};
+use crate::error::{ProxyError, Result};
+use crate::inbound::{ConnectionMeta, TrafficHandler};
+use crate::target::Target;
+use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpFlow};
+
+/// Maximum number of destination flows tracked by one association.
+///
+/// Each flow owns a `UdpFlow` session and two bounded channels, so the bound
+/// keeps per-association memory predictable. Datagrams for new destinations are
+/// dropped once the table is full.
+pub const MAX_UDP_FLOWS_PER_ASSOCIATION: usize = 64;
+
+/// Capacity of the relay-to-association datagram queue.
+const RELAY_QUEUE_CAPACITY: usize = 64;
+
+/// Capacity of the association event queue (reply activity and flow closes).
+const ASSOCIATION_EVENT_CAPACITY: usize = 128;
+
+/// Upper bound for queueing a relay registration or unregistration.
+const RELAY_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A parsed `UDP ASSOCIATE` request.
+///
+/// Only the client-declared source port is retained. The relay always binds the
+/// association to the TCP peer's IP address so a client cannot register another
+/// peer's datagrams by claiming their address.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UdpAssociateRequest {
+    /// Client-declared UDP source port, or zero when the client does not know
+    /// which port it will use yet.
+    pub port: u16,
+}
+
+/// Lookup key used by the shared relay to find the association that owns a
+/// client UDP source address.
+#[derive(Debug)]
+enum ClientKey {
+    /// Match any port from this client IP.
+    AnyPort(IpAddr),
+    /// Match this exact source address.
+    Exact(SocketAddr),
+}
+
+impl ClientKey {
+    fn ip(&self) -> IpAddr {
+        match self {
+            Self::AnyPort(ip) => *ip,
+            Self::Exact(address) => address.ip(),
+        }
+    }
+}
+
+/// A raw datagram received by the shared relay for one association.
+struct ClientDatagram {
+    source: SocketAddr,
+    payload: Vec<u8>,
+}
+
+struct RelayEntry {
+    key: ClientKey,
+    datagrams: mpsc::Sender<ClientDatagram>,
+}
+
+enum RelayCommand {
+    Register {
+        id: u64,
+        key: ClientKey,
+        datagrams: mpsc::Sender<ClientDatagram>,
+        registered: oneshot::Sender<()>,
+    },
+    Unregister {
+        id: u64,
+    },
+}
+
+enum RelayEvent {
+    Command(Option<RelayCommand>),
+    Datagram(io::Result<(usize, SocketAddr)>),
+}
+
+/// The shared per-inbound UDP relay.
+///
+/// One socket receives every client datagram for the inbound. Client source
+/// addresses are matched against registered associations; datagrams that do not
+/// belong to an association are dropped.
+pub(crate) struct Relay {
+    socket: Arc<UdpSocket>,
+    commands: mpsc::Receiver<RelayCommand>,
+    entries: HashMap<u64, RelayEntry>,
+    by_ip: HashMap<IpAddr, Vec<u64>>,
+    buffer: Vec<u8>,
+}
+
+/// Cloneable control handle for the shared relay.
+#[derive(Clone)]
+pub(crate) struct RelayHandle {
+    socket: Arc<UdpSocket>,
+    local_addr: SocketAddr,
+    commands: mpsc::Sender<RelayCommand>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl Relay {
+    /// Create the relay and its control handle.
+    pub(crate) fn new(socket: UdpSocket) -> Result<(Self, RelayHandle)> {
+        let local_addr = socket.local_addr()?;
+        let socket = Arc::new(socket);
+        let (commands, command_rx) = mpsc::channel(RELAY_QUEUE_CAPACITY);
+        let next_id = Arc::new(AtomicU64::new(1));
+        let handle = RelayHandle {
+            socket: Arc::clone(&socket),
+            local_addr,
+            commands,
+            next_id: Arc::clone(&next_id),
+        };
+        let relay = Self {
+            socket,
+            commands: command_rx,
+            entries: HashMap::new(),
+            by_ip: HashMap::new(),
+            buffer: vec![0u8; MAX_UDP_DATAGRAM],
+        };
+        Ok((relay, handle))
+    }
+
+    /// Run the receive loop until every [`RelayHandle`] is gone.
+    pub(crate) async fn run(mut self) -> Result<()> {
+        loop {
+            let event = {
+                let command = self.commands.recv();
+                tokio::pin!(command);
+                let received = self.socket.recv_from(&mut self.buffer);
+                tokio::pin!(received);
+                tokio::select! {
+                    command = &mut command => RelayEvent::Command(command),
+                    received = &mut received => RelayEvent::Datagram(received),
+                }
+            };
+
+            match event {
+                RelayEvent::Command(Some(RelayCommand::Register {
+                    id,
+                    key,
+                    datagrams,
+                    registered,
+                })) => self.register(id, key, datagrams, registered),
+                RelayEvent::Command(Some(RelayCommand::Unregister { id })) => {
+                    self.unregister(id);
+                }
+                RelayEvent::Command(None) => return Ok(()),
+                RelayEvent::Datagram(Ok((length, source))) => {
+                    if length > MAX_UDP_DATAGRAM {
+                        tracing::debug!(
+                            %source,
+                            length,
+                            "SOCKS5 UDP datagram exceeds the maximum size; dropping"
+                        );
+                        continue;
+                    }
+                    let payload = self.buffer[..length].to_vec();
+                    self.dispatch(source, &payload);
+                }
+                RelayEvent::Datagram(Err(error)) => {
+                    tracing::warn!(%error, "SOCKS5 UDP relay receive failed");
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn register(
+        &mut self,
+        id: u64,
+        key: ClientKey,
+        datagrams: mpsc::Sender<ClientDatagram>,
+        registered: oneshot::Sender<()>,
+    ) {
+        let ip = key.ip();
+        self.entries.insert(id, RelayEntry { key, datagrams });
+        self.by_ip.entry(ip).or_default().push(id);
+        let _ = registered.send(());
+    }
+
+    fn unregister(&mut self, id: u64) {
+        let Some(entry) = self.entries.remove(&id) else {
+            return;
+        };
+        let ip = entry.key.ip();
+        if let Some(ids) = self.by_ip.get_mut(&ip) {
+            ids.retain(|existing| *existing != id);
+            if ids.is_empty() {
+                self.by_ip.remove(&ip);
+            }
+        }
+    }
+
+    /// Find the association that owns `source`.
+    ///
+    /// An exact address registration always wins. A port-less registration is
+    /// only used when it is the sole match for the client IP; ambiguous
+    /// port-less associations are rejected instead of hijacking each other.
+    fn match_association(&self, source: SocketAddr) -> Option<u64> {
+        let ids = self.by_ip.get(&source.ip())?;
+        let mut fallback = None;
+        let mut fallback_count = 0usize;
+        for id in ids {
+            match self.entries.get(id).map(|entry| &entry.key) {
+                Some(ClientKey::Exact(address)) if *address == source => return Some(*id),
+                Some(ClientKey::AnyPort(_)) => {
+                    fallback = Some(*id);
+                    fallback_count += 1;
+                }
+                _ => {}
+            }
+        }
+        if fallback_count == 1 {
+            fallback
+        } else {
+            if fallback_count > 1 {
+                tracing::debug!(
+                    %source,
+                    "SOCKS5 UDP datagram matches multiple port-less associations; dropping"
+                );
+            }
+            None
+        }
+    }
+
+    fn dispatch(&mut self, source: SocketAddr, payload: &[u8]) {
+        let Some(id) = self.match_association(source) else {
+            return;
+        };
+        let datagram = ClientDatagram {
+            source,
+            payload: payload.to_vec(),
+        };
+        let outcome = self
+            .entries
+            .get(&id)
+            .map(|entry| entry.datagrams.try_send(datagram));
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                tracing::debug!(
+                    %source,
+                    "SOCKS5 UDP association queue is full; dropping datagram"
+                );
+            }
+            Some(Err(mpsc::error::TrySendError::Closed(_))) => {
+                self.unregister(id);
+            }
+            None => {}
+        }
+    }
+}
+
+impl RelayHandle {
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub(crate) fn socket(&self) -> Arc<UdpSocket> {
+        Arc::clone(&self.socket)
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn register(
+        &self,
+        id: u64,
+        key: ClientKey,
+        datagrams: mpsc::Sender<ClientDatagram>,
+    ) -> Result<()> {
+        let (registered, ack) = oneshot::channel();
+        timeout(
+            RELAY_COMMAND_TIMEOUT,
+            self.commands.send(RelayCommand::Register {
+                id,
+                key,
+                datagrams,
+                registered,
+            }),
+        )
+        .await
+        .map_err(|_| ProxyError::Timeout("SOCKS5 UDP relay registration timed out".to_string()))?
+        .map_err(|_| ProxyError::Unsupported("SOCKS5 UDP relay is not running".to_string()))?;
+        timeout(RELAY_COMMAND_TIMEOUT, ack)
+            .await
+            .map_err(|_| {
+                ProxyError::Timeout("SOCKS5 UDP relay registration timed out".to_string())
+            })?
+            .map_err(|_| {
+                ProxyError::Unsupported("SOCKS5 UDP relay stopped during registration".to_string())
+            })
+    }
+
+    async fn unregister(&self, id: u64) {
+        // The association is going away either way. Do not block teardown for
+        // long if the relay task is wedged; a stale entry is dropped on the next
+        // datagram when its channel is closed.
+        let _ = timeout(
+            RELAY_COMMAND_TIMEOUT,
+            self.commands.send(RelayCommand::Unregister { id }),
+        )
+        .await;
+    }
+}
+
+/// Parse one SOCKS5 UDP datagram: `RSV(2) FRAG(1) ATYP(1) ADDR PORT PAYLOAD`.
+///
+/// Fragment support is intentionally absent: RFC 1928 permits a server to drop
+/// fragments, and reassembly would require unbounded state.
+fn parse_datagram(datagram: &[u8]) -> Result<(Target, &[u8])> {
+    if datagram.len() > MAX_UDP_DATAGRAM {
+        return Err(ProxyError::Protocol(format!(
+            "SOCKS5 UDP datagram is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
+            datagram.len()
+        )));
+    }
+    if datagram.len() < 4 {
+        return Err(ProxyError::Protocol(
+            "truncated SOCKS5 UDP header".to_string(),
+        ));
+    }
+    if datagram[0] != 0 || datagram[1] != 0 {
+        return Err(ProxyError::Protocol(
+            "invalid SOCKS5 UDP reserved bytes".to_string(),
+        ));
+    }
+    if datagram[2] != 0 {
+        return Err(ProxyError::Unsupported(
+            "fragmented SOCKS5 UDP datagrams are not supported".to_string(),
+        ));
+    }
+    let (target, consumed) = decode_socks_addr(&datagram[3..])?;
+    let start = 3 + consumed;
+    Ok((target, &datagram[start..]))
+}
+
+/// Encode one SOCKS5 UDP datagram with the destination as its source header.
+fn encode_datagram(target: &Target, payload: &[u8]) -> Result<Vec<u8>> {
+    let mut datagram = Vec::with_capacity(3 + 1 + 255 + 2 + payload.len());
+    datagram.extend_from_slice(&[0x00, 0x00, 0x00]);
+    encode_socks_addr(target, &mut datagram)?;
+    datagram.extend_from_slice(payload);
+    if datagram.len() > MAX_UDP_DATAGRAM {
+        return Err(ProxyError::Protocol(format!(
+            "SOCKS5 UDP datagram is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
+            datagram.len()
+        )));
+    }
+    Ok(datagram)
+}
+
+/// Serve one `UDP ASSOCIATE` TCP control connection.
+///
+/// The caller has already completed the SOCKS5 greeting and command request.
+/// This function registers the association with the relay, replies with the
+/// relay address, and relays datagrams until the control connection closes or
+/// the association is idle for `idle`.
+pub(crate) async fn serve_association(
+    mut control: TcpStream,
+    meta: ConnectionMeta,
+    request: UdpAssociateRequest,
+    relay: RelayHandle,
+    handler: Arc<dyn TrafficHandler>,
+    idle: Duration,
+) -> Result<()> {
+    let key = if request.port == 0 {
+        ClientKey::AnyPort(meta.source.ip())
+    } else {
+        ClientKey::Exact(SocketAddr::new(meta.source.ip(), request.port))
+    };
+    let id = relay.next_id();
+    let (datagrams, datagram_rx) = mpsc::channel(RELAY_QUEUE_CAPACITY);
+    if let Err(error) = relay.register(id, key, datagrams).await {
+        write_reply_code(&mut control, 0x01).await;
+        return Err(error);
+    }
+
+    let result = async {
+        let local_ip = control.local_addr().map(|local| local.ip()).ok();
+        let relay_addr = relay.local_addr();
+        let bound = match local_ip {
+            Some(ip) if relay_addr.ip().is_unspecified() => SocketAddr::new(ip, relay_addr.port()),
+            _ => relay_addr,
+        };
+        write_udp_associate_reply(&mut control, bound).await?;
+        Association::new(control, meta, relay.socket(), handler, idle)
+            .run(datagram_rx)
+            .await
+    }
+    .await;
+
+    relay.unregister(id).await;
+    result
+}
+
+async fn write_udp_associate_reply(control: &mut TcpStream, address: SocketAddr) -> Result<()> {
+    let mut reply = Vec::with_capacity(22);
+    reply.extend_from_slice(&[0x05, 0x00, 0x00]);
+    encode_socket_addr(address, &mut reply);
+    control.write_all(&reply).await?;
+    Ok(())
+}
+
+async fn write_reply_code(control: &mut TcpStream, code: u8) {
+    let _ = control
+        .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await;
+}
+
+fn encode_socket_addr(address: SocketAddr, out: &mut Vec<u8>) {
+    match address {
+        SocketAddr::V4(v4) => {
+            out.push(0x01);
+            out.extend_from_slice(&v4.ip().octets());
+        }
+        SocketAddr::V6(v6) => {
+            out.push(0x04);
+            out.extend_from_slice(&v6.ip().octets());
+        }
+    }
+    out.extend_from_slice(&address.port().to_be_bytes());
+}
+
+enum AssociationEvent {
+    /// A reply was forwarded to the client.
+    Activity,
+    /// The flow with this id ended.
+    Closed(u64),
+}
+
+enum AssociationLoopEvent {
+    Datagram(Option<ClientDatagram>),
+    Event(Option<AssociationEvent>),
+    Control(io::Result<usize>),
+    Idle,
+}
+
+struct Association {
+    control: TcpStream,
+    handler: Arc<dyn TrafficHandler>,
+    socket: Arc<UdpSocket>,
+    meta: ConnectionMeta,
+    events_tx: mpsc::Sender<AssociationEvent>,
+    events_rx: mpsc::Receiver<AssociationEvent>,
+    flows: FlowTable,
+    next_flow_id: u64,
+    idle: Duration,
+}
+
+impl Association {
+    fn new(
+        control: TcpStream,
+        meta: ConnectionMeta,
+        socket: Arc<UdpSocket>,
+        handler: Arc<dyn TrafficHandler>,
+        idle: Duration,
+    ) -> Self {
+        let (events_tx, events_rx) = mpsc::channel(ASSOCIATION_EVENT_CAPACITY);
+        Self {
+            control,
+            handler,
+            socket,
+            meta,
+            events_tx,
+            events_rx,
+            flows: FlowTable::default(),
+            next_flow_id: 1,
+            idle,
+        }
+    }
+
+    async fn run(mut self, mut datagrams: mpsc::Receiver<ClientDatagram>) -> Result<()> {
+        let mut control_buffer = [0u8; 1];
+        loop {
+            let idle_timer = sleep(self.idle);
+            tokio::pin!(idle_timer);
+            let event = {
+                let datagram = datagrams.recv();
+                tokio::pin!(datagram);
+                let association_event = self.events_rx.recv();
+                tokio::pin!(association_event);
+                let control = self.control.read(&mut control_buffer);
+                tokio::pin!(control);
+                tokio::select! {
+                    datagram = &mut datagram => AssociationLoopEvent::Datagram(datagram),
+                    event = &mut association_event => AssociationLoopEvent::Event(event),
+                    read = &mut control => AssociationLoopEvent::Control(read),
+                    _ = &mut idle_timer => AssociationLoopEvent::Idle,
+                }
+            };
+
+            match event {
+                AssociationLoopEvent::Datagram(Some(datagram)) => {
+                    self.handle_datagram(datagram);
+                }
+                AssociationLoopEvent::Datagram(None) => {
+                    return Ok(());
+                }
+                AssociationLoopEvent::Event(Some(AssociationEvent::Activity)) => {}
+                AssociationLoopEvent::Event(Some(AssociationEvent::Closed(id))) => {
+                    self.flows.remove_by_id(id);
+                }
+                AssociationLoopEvent::Event(None) => {}
+                AssociationLoopEvent::Control(Ok(0)) => return Ok(()),
+                AssociationLoopEvent::Control(Ok(_)) => {}
+                AssociationLoopEvent::Control(Err(error)) => {
+                    return Err(ProxyError::Io(error));
+                }
+                AssociationLoopEvent::Idle => {
+                    return Err(ProxyError::Timeout(format!(
+                        "SOCKS5 UDP association idle for {}s",
+                        self.idle.as_secs()
+                    )));
+                }
+            }
+        }
+    }
+
+    fn handle_datagram(&mut self, datagram: ClientDatagram) {
+        let (target, payload) = match parse_datagram(&datagram.payload) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    source = %datagram.source,
+                    "dropping malformed SOCKS5 UDP datagram"
+                );
+                return;
+            }
+        };
+        let key = (target.clone(), datagram.source);
+
+        let mut discard = false;
+        if let Some(entry) = self.flows.get(&key) {
+            match entry.packets.try_send(payload.to_vec()) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::debug!(
+                        target = %key.0,
+                        client = %datagram.source,
+                        "SOCKS5 UDP flow queue is full; dropping datagram"
+                    );
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => discard = true,
+            }
+        }
+        if discard {
+            self.flows.remove(&key);
+        }
+
+        if self.flows.len() >= MAX_UDP_FLOWS_PER_ASSOCIATION {
+            self.flows.retain_alive();
+            if self.flows.len() >= MAX_UDP_FLOWS_PER_ASSOCIATION {
+                tracing::debug!(
+                    target = %key.0,
+                    client = %datagram.source,
+                    max = MAX_UDP_FLOWS_PER_ASSOCIATION,
+                    "SOCKS5 UDP association flow limit reached; dropping datagram"
+                );
+                return;
+            }
+        }
+
+        let entry = self.spawn_flow(target, datagram.source);
+        if let Err(error) = entry.packets.try_send(payload.to_vec()) {
+            tracing::debug!(
+                %error,
+                client = %datagram.source,
+                "failed to queue the first SOCKS5 UDP datagram for a new flow"
+            );
+        }
+        self.flows.insert(key, entry);
+    }
+
+    fn spawn_flow(&mut self, target: Target, client: SocketAddr) -> FlowEntry {
+        let id = self.next_flow_id;
+        self.next_flow_id = self.next_flow_id.wrapping_add(1);
+        let (packets, packets_rx) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+        let (replies, mut replies_rx) = mpsc::channel::<Vec<u8>>(UDP_CHANNEL_CAPACITY);
+        let flow = UdpFlow {
+            target: target.clone(),
+            client,
+            meta: ConnectionMeta {
+                source: client,
+                client_remote: None,
+                process: None,
+                ..self.meta.clone()
+            },
+        };
+        let handler = Arc::clone(&self.handler);
+        let socket = Arc::clone(&self.socket);
+        let events = self.events_tx.clone();
+        let reply_target = target.clone();
+        let task = tokio::spawn(async move {
+            let forward = async {
+                while let Some(payload) = replies_rx.recv().await {
+                    match encode_datagram(&reply_target, &payload) {
+                        Ok(datagram) => {
+                            if let Err(error) = socket.send_to(&datagram, client).await {
+                                tracing::debug!(
+                                    %error,
+                                    client = %client,
+                                    target = %reply_target,
+                                    "failed to send a SOCKS5 UDP reply"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                %error,
+                                target = %reply_target,
+                                "dropping an oversized SOCKS5 UDP reply"
+                            );
+                        }
+                    }
+                    let _ = events.try_send(AssociationEvent::Activity);
+                }
+            };
+            let handled = handler.handle_udp(flow, packets_rx, replies);
+            let (handled, ()) = tokio::join!(handled, forward);
+            if let Err(error) = handled {
+                tracing::debug!(
+                    %error,
+                    %client,
+                    target = %reply_target,
+                    "SOCKS5 UDP flow ended with an error"
+                );
+            }
+            let _ = events.send(AssociationEvent::Closed(id)).await;
+        });
+        FlowEntry { id, packets, task }
+    }
+}
+
+struct FlowEntry {
+    id: u64,
+    packets: mpsc::Sender<Vec<u8>>,
+    task: JoinHandle<()>,
+}
+
+/// Per-association destination flows.
+///
+/// Dropping the table aborts the flow tasks, which closes outbound sessions
+/// when the control connection ends or the association goes idle.
+#[derive(Default)]
+struct FlowTable {
+    entries: HashMap<(Target, SocketAddr), FlowEntry>,
+}
+
+impl FlowTable {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, key: &(Target, SocketAddr)) -> Option<&FlowEntry> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: (Target, SocketAddr), entry: FlowEntry) {
+        self.entries.insert(key, entry);
+    }
+
+    fn remove(&mut self, key: &(Target, SocketAddr)) {
+        self.entries.remove(key);
+    }
+
+    fn remove_by_id(&mut self, id: u64) {
+        self.entries.retain(|_, entry| entry.id != id);
+    }
+
+    /// Drop entries whose engine session has already ended.
+    fn retain_alive(&mut self) {
+        self.entries.retain(|_, entry| !entry.packets.is_closed());
+    }
+}
+
+impl Drop for FlowTable {
+    fn drop(&mut self) {
+        for entry in self.entries.values() {
+            entry.task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+    use crate::target::TargetHost;
+
+    fn ipv4_target() -> Target {
+        Target::new(TargetHost::Ip(Ipv4Addr::new(192, 0, 2, 7).into()), 5353).expect("target")
+    }
+
+    #[test]
+    fn parses_an_ipv4_datagram() {
+        let mut datagram = vec![0x00, 0x00, 0x00, 0x01, 192, 0, 2, 7, 0x14, 0xe9];
+        datagram.extend_from_slice(b"payload");
+        let (target, payload) = parse_datagram(&datagram).expect("parse");
+        assert_eq!(target, ipv4_target());
+        assert_eq!(payload, b"payload");
+    }
+
+    #[test]
+    fn parses_a_domain_datagram() {
+        let mut datagram = vec![0x00, 0x00, 0x00, 0x03, 11];
+        datagram.extend_from_slice(b"example.com");
+        datagram.extend_from_slice(&443u16.to_be_bytes());
+        datagram.extend_from_slice(b"dns");
+        let (target, payload) = parse_datagram(&datagram).expect("parse");
+        assert_eq!(target.domain(), Some("example.com"));
+        assert_eq!(target.port, 443);
+        assert_eq!(payload, b"dns");
+    }
+
+    #[test]
+    fn parses_an_ipv6_datagram() {
+        let address = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let mut datagram = vec![0x00, 0x00, 0x00, 0x04];
+        datagram.extend_from_slice(&address.octets());
+        datagram.extend_from_slice(&53u16.to_be_bytes());
+        let (target, payload) = parse_datagram(&datagram).expect("parse");
+        assert_eq!(
+            target.ip(),
+            Some(IpAddr::V6(address)),
+            "ipv6 target address"
+        );
+        assert_eq!(payload, b"");
+    }
+
+    #[test]
+    fn rejects_fragmented_datagrams() {
+        let datagram = [0x00, 0x00, 0x01, 0x01, 127, 0, 0, 1, 0, 53];
+        let error = parse_datagram(&datagram).expect_err("fragment");
+        assert!(matches!(error, ProxyError::Unsupported(_)), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_invalid_reserved_bytes() {
+        let datagram = [0x00, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 53];
+        let error = parse_datagram(&datagram).expect_err("reserved");
+        assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_unsupported_address_types() {
+        let datagram = [0x00, 0x00, 0x00, 0x7f, 0, 0];
+        let error = parse_datagram(&datagram).expect_err("atyp");
+        assert!(matches!(error, ProxyError::Unsupported(_)), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_truncated_datagrams() {
+        for datagram in [
+            Vec::new(),
+            vec![0x00],
+            vec![0x00, 0x00, 0x00],
+            vec![0x00, 0x00, 0x00, 0x01, 127],
+            vec![0x00, 0x00, 0x00, 0x03, 4, b'a'],
+        ] {
+            let error = parse_datagram(&datagram).expect_err("truncated");
+            assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_datagrams() {
+        let datagram = vec![0u8; MAX_UDP_DATAGRAM + 1];
+        let error = parse_datagram(&datagram).expect_err("oversized");
+        assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+    }
+
+    #[test]
+    fn encodes_ipv4_and_ipv6_replies() {
+        for target in [
+            ipv4_target(),
+            Target::new(
+                TargetHost::Ip(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).into()),
+                443,
+            )
+            .expect("target"),
+            Target::new(TargetHost::Domain("example.com".to_string()), 8443).expect("target"),
+        ] {
+            let datagram = encode_datagram(&target, b"reply").expect("encode");
+            let (decoded, payload) = parse_datagram(&datagram).expect("parse");
+            assert_eq!(decoded, target);
+            assert_eq!(payload, b"reply");
+        }
+    }
+
+    #[test]
+    fn encodes_a_zero_length_payload() {
+        let datagram = encode_datagram(&ipv4_target(), b"").expect("encode");
+        let (decoded, payload) = parse_datagram(&datagram).expect("parse");
+        assert_eq!(decoded, ipv4_target());
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn rejects_domains_that_do_not_fit_the_socks_header() {
+        let target = Target::new(TargetHost::Domain("a".repeat(256)), 80).expect("target");
+        let error = encode_datagram(&target, b"x").expect_err("domain");
+        assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+    }
+}

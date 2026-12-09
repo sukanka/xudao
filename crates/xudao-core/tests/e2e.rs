@@ -457,6 +457,88 @@ async fn udp_socks5_associate_roundtrip() {
 }
 
 #[tokio::test]
+async fn local_socks5_udp_associate_roundtrip() {
+    timeout(Duration::from_secs(10), async {
+        let echo = udp_echo_server().await;
+        let mut config = test_config();
+        config.groups.clear();
+        config.rules = vec![
+            Rule::parse_mihomo("NETWORK,UDP,DIRECT").expect("rule"),
+            Rule::parse_mihomo("MATCH,REJECT").expect("rule"),
+        ];
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let listen = server.addresses()[0].1;
+
+        let mut control = TcpStream::connect(listen).await.expect("control connect");
+        control
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .expect("SOCKS greeting");
+        let mut greeting = [0u8; 2];
+        control
+            .read_exact(&mut greeting)
+            .await
+            .expect("SOCKS method reply");
+        assert_eq!(greeting, [0x05, 0x00]);
+        control
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .expect("UDP ASSOCIATE request");
+        let relay = read_socks5_associate_reply(&mut control).await;
+        assert_eq!(relay.ip(), listen.ip());
+        assert_eq!(
+            relay.port(),
+            listen.port(),
+            "the UDP relay must use the inbound port"
+        );
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
+        let request = socks5_udp_request(echo, b"local-socks-udp");
+        client
+            .send_to(&request, relay)
+            .await
+            .expect("send datagram");
+
+        let mut buffer = vec![0u8; 65_535];
+        let (length, source) = timeout(Duration::from_secs(5), client.recv_from(&mut buffer))
+            .await
+            .expect("reply timeout")
+            .expect("reply");
+        assert_eq!(source, relay, "replies come from the inbound socket");
+        let (origin, payload) = parse_socks5_udp_reply(&buffer[..length]);
+        assert_eq!(origin, echo, "reply header carries the destination");
+        assert_eq!(payload, b"local-socks-udp");
+
+        drop(control);
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn http_only_inbound_does_not_bind_udp() {
+    timeout(Duration::from_secs(10), async {
+        let mut config = test_config();
+        config.inbounds[0].protocols = InboundProtocols::HTTP;
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let listen = server.addresses()[0].1;
+
+        // A SOCKS-enabled inbound would hold this UDP address. HTTP-only
+        // listeners must leave it free and reject SOCKS requests instead.
+        let probe = UdpSocket::bind(listen)
+            .await
+            .expect("HTTP-only inbounds must not bind UDP");
+        drop(probe);
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn udp_unsupported_outbound_returns_a_clear_error() {
     timeout(Duration::from_secs(10), async {
         let echo = udp_echo_server().await;
@@ -856,6 +938,78 @@ fn socks5_test_encode_addr(address: SocketAddr, out: &mut Vec<u8>) {
         }
     }
     out.extend_from_slice(&address.port().to_be_bytes());
+}
+
+async fn read_socks5_associate_reply(control: &mut TcpStream) -> SocketAddr {
+    let mut head = [0u8; 4];
+    control
+        .read_exact(&mut head)
+        .await
+        .expect("UDP ASSOCIATE reply");
+    assert_eq!(head[0], 0x05);
+    assert_eq!(head[1], 0x00, "UDP ASSOCIATE must succeed");
+    match head[3] {
+        0x01 => {
+            let mut address = [0u8; 6];
+            control
+                .read_exact(&mut address)
+                .await
+                .expect("relay address");
+            SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(
+                    address[0], address[1], address[2], address[3],
+                )),
+                u16::from_be_bytes([address[4], address[5]]),
+            )
+        }
+        0x04 => {
+            let mut address = [0u8; 18];
+            control
+                .read_exact(&mut address)
+                .await
+                .expect("relay address");
+            let octets: [u8; 16] = address[..16].try_into().expect("ipv6 octets");
+            SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::from(octets)),
+                u16::from_be_bytes([address[16], address[17]]),
+            )
+        }
+        other => panic!("unexpected BND.ATYP {other}"),
+    }
+}
+
+fn socks5_udp_request(target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut request = vec![0x00, 0x00, 0x00];
+    socks5_test_encode_addr(target, &mut request);
+    request.extend_from_slice(payload);
+    request
+}
+
+fn parse_socks5_udp_reply(datagram: &[u8]) -> (SocketAddr, &[u8]) {
+    assert!(datagram.len() >= 4, "short SOCKS5 UDP reply");
+    assert_eq!(datagram[0], 0);
+    assert_eq!(datagram[1], 0);
+    assert_eq!(datagram[2], 0);
+    let (target, consumed) = match datagram[3] {
+        0x01 => {
+            let octets: [u8; 4] = datagram[4..8].try_into().expect("ipv4 octets");
+            let port = u16::from_be_bytes([datagram[8], datagram[9]]);
+            (
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port),
+                10usize,
+            )
+        }
+        0x04 => {
+            let octets: [u8; 16] = datagram[4..20].try_into().expect("ipv6 octets");
+            let port = u16::from_be_bytes([datagram[20], datagram[21]]);
+            (
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::from(octets)), port),
+                22usize,
+            )
+        }
+        other => panic!("unexpected reply ATYP {other}"),
+    };
+    (target, &datagram[consumed..])
 }
 
 async fn http_origin_server() -> SocketAddr {

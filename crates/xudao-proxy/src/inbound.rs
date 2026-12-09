@@ -3,19 +3,36 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 
 use crate::error::{ProxyError, Result};
 use crate::http;
+use crate::socks5_udp::{self, Relay, RelayHandle, UdpAssociateRequest};
 use crate::target::{Target, TargetHost};
-use crate::udp::UdpFlow;
+use crate::udp::{UDP_IDLE_TIMEOUT, UdpFlow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Protocols {
     pub socks: bool,
     pub http: bool,
+}
+
+/// Runtime options for a local inbound listener.
+#[derive(Debug, Clone, Copy)]
+pub struct InboundOptions {
+    /// Idle timeout for a SOCKS5 UDP association. When it elapses, the control
+    /// connection is closed and all destination flows are torn down.
+    pub udp_idle: Duration,
+}
+
+impl Default for InboundOptions {
+    fn default() -> Self {
+        Self {
+            udp_idle: UDP_IDLE_TIMEOUT,
+        }
+    }
 }
 
 /// Process and UID attribution for the client socket.
@@ -79,17 +96,83 @@ pub trait TrafficHandler: Send + Sync {
     }
 }
 
+/// Serve a local inbound.
+///
+/// `udp` must be bound to the same address as `listener` when `protocols.socks`
+/// is enabled; the inbound ignores it otherwise. See [`serve_with_options`] to
+/// override the SOCKS5 UDP association idle timeout.
 pub async fn serve(
+    listener: TcpListener,
+    udp: Option<UdpSocket>,
+    inbound: Arc<str>,
+    protocols: Protocols,
+    handler: Arc<dyn TrafficHandler>,
+) -> Result<()> {
+    serve_with_options(
+        listener,
+        udp,
+        inbound,
+        protocols,
+        handler,
+        InboundOptions::default(),
+    )
+    .await
+}
+
+/// Serve a TCP listener and, for SOCKS-enabled inbounds, its shared UDP relay.
+///
+/// `udp` must be bound to the same address as `listener`; the relay replies with
+/// that address so clients know where to send datagrams. An inbound without
+/// SOCKS ignores a supplied UDP socket and never accepts `UDP ASSOCIATE`.
+pub async fn serve_with_options(
+    listener: TcpListener,
+    udp: Option<UdpSocket>,
+    inbound: Arc<str>,
+    protocols: Protocols,
+    handler: Arc<dyn TrafficHandler>,
+    options: InboundOptions,
+) -> Result<()> {
+    let (relay, relay_task) = match udp {
+        Some(socket) if protocols.socks => {
+            let (relay, handle) = Relay::new(socket)?;
+            (Some(handle), Some(relay))
+        }
+        Some(_) => {
+            tracing::warn!(
+                inbound = %inbound,
+                "UDP socket supplied for an inbound without SOCKS; ignoring it"
+            );
+            (None, None)
+        }
+        None => (None, None),
+    };
+
+    let accept = accept_loop(listener, inbound, protocols, handler, relay, options);
+    match relay_task {
+        Some(relay) => {
+            tokio::select! {
+                result = accept => result,
+                result = relay.run() => result,
+            }
+        }
+        None => accept.await,
+    }
+}
+
+async fn accept_loop(
     listener: TcpListener,
     inbound: Arc<str>,
     protocols: Protocols,
     handler: Arc<dyn TrafficHandler>,
+    relay: Option<RelayHandle>,
+    options: InboundOptions,
 ) -> Result<()> {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let handler = Arc::clone(&handler);
                 let inbound = Arc::clone(&inbound);
+                let relay = relay.clone();
                 tokio::spawn(async move {
                     let local = stream.local_addr().ok();
                     let meta = ConnectionMeta {
@@ -99,7 +182,9 @@ pub async fn serve(
                         client_remote: local,
                         process: None,
                     };
-                    if let Err(error) = handle_connection(stream, meta, protocols, handler).await {
+                    if let Err(error) =
+                        handle_connection(stream, meta, protocols, handler, relay, options).await
+                    {
                         tracing::debug!(%peer, %error, "connection closed with error");
                     }
                 });
@@ -117,6 +202,8 @@ async fn handle_connection(
     meta: ConnectionMeta,
     protocols: Protocols,
     handler: Arc<dyn TrafficHandler>,
+    relay: Option<RelayHandle>,
+    options: InboundOptions,
 ) -> Result<()> {
     let mut first = [0u8; 1];
     let read = stream.peek(&mut first).await?;
@@ -124,26 +211,42 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let target = if first[0] == 0x05 {
-        if !protocols.socks {
-            return Err(ProxyError::Unsupported(
-                "SOCKS is disabled on this inbound".to_string(),
-            ));
-        }
-        socks5_handshake(&mut stream).await?
-    } else {
+    if first[0] != 0x05 {
         if !protocols.http {
             return Err(ProxyError::Unsupported(
                 "HTTP is disabled on this inbound".to_string(),
             ));
         }
-        http_handshake(&mut stream).await?
-    };
+        let target = http_handshake(&mut stream).await?;
+        return handler.handle_tcp(target, stream, meta).await;
+    }
 
-    handler.handle_tcp(target, stream, meta).await
+    if !protocols.socks {
+        return Err(ProxyError::Unsupported(
+            "SOCKS is disabled on this inbound".to_string(),
+        ));
+    }
+    match socks5_handshake(&mut stream).await? {
+        Socks5Request::Connect(target) => handler.handle_tcp(target, stream, meta).await,
+        Socks5Request::UdpAssociate(request) => {
+            let Some(relay) = relay else {
+                socks5_reply(&mut stream, 0x07).await;
+                return Err(ProxyError::Unsupported(
+                    "SOCKS5 UDP ASSOCIATE is not available on this inbound".to_string(),
+                ));
+            };
+            socks5_udp::serve_association(stream, meta, request, relay, handler, options.udp_idle)
+                .await
+        }
+    }
 }
 
-async fn socks5_handshake(stream: &mut TcpStream) -> Result<Target> {
+enum Socks5Request {
+    Connect(Target),
+    UdpAssociate(UdpAssociateRequest),
+}
+
+async fn socks5_handshake(stream: &mut TcpStream) -> Result<Socks5Request> {
     let mut header = [0u8; 2];
     stream.read_exact(&mut header).await?;
     if header[0] != 0x05 {
@@ -176,19 +279,46 @@ async fn socks5_handshake(stream: &mut TcpStream) -> Result<Target> {
             "invalid SOCKS request version".to_string(),
         ));
     }
-    if request[1] != 0x01 {
-        socks5_reply(stream, 0x07).await;
-        return Err(ProxyError::Unsupported(
-            "only SOCKS CONNECT is supported".to_string(),
-        ));
-    }
     if request[2] != 0x00 {
         return Err(ProxyError::Protocol(
             "invalid SOCKS reserved byte".to_string(),
         ));
     }
 
-    let host = match request[3] {
+    let (host, port) = match read_socks_target(stream, request[3]).await {
+        Ok(target) => target,
+        Err(error) => {
+            socks5_reply(stream, 0x08).await;
+            return Err(error);
+        }
+    };
+
+    match request[1] {
+        0x01 => {
+            let target = match Target::new(host, port) {
+                Ok(target) => target,
+                Err(error) => {
+                    socks5_reply(stream, 0x08).await;
+                    return Err(error);
+                }
+            };
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
+            Ok(Socks5Request::Connect(target))
+        }
+        0x03 => Ok(Socks5Request::UdpAssociate(UdpAssociateRequest { port })),
+        other => {
+            socks5_reply(stream, 0x07).await;
+            Err(ProxyError::Unsupported(format!(
+                "unsupported SOCKS command {other}"
+            )))
+        }
+    }
+}
+
+async fn read_socks_target(stream: &mut TcpStream, atyp: u8) -> Result<(TargetHost, u16)> {
+    let host = match atyp {
         0x01 => {
             let mut address = [0u8; 4];
             stream.read_exact(&mut address).await?;
@@ -199,7 +329,6 @@ async fn socks5_handshake(stream: &mut TcpStream) -> Result<Target> {
             stream.read_exact(&mut length).await?;
             let length = length[0] as usize;
             if length == 0 {
-                socks5_reply(stream, 0x08).await;
                 return Err(ProxyError::Protocol("empty SOCKS domain name".to_string()));
             }
             let mut address = vec![0u8; length];
@@ -215,7 +344,6 @@ async fn socks5_handshake(stream: &mut TcpStream) -> Result<Target> {
             TargetHost::Ip(Ipv6Addr::from(address).into())
         }
         other => {
-            socks5_reply(stream, 0x08).await;
             return Err(ProxyError::Unsupported(format!(
                 "unsupported SOCKS address type {other}"
             )));
@@ -224,18 +352,7 @@ async fn socks5_handshake(stream: &mut TcpStream) -> Result<Target> {
 
     let mut port = [0u8; 2];
     stream.read_exact(&mut port).await?;
-    let target = match Target::new(host, u16::from_be_bytes(port)) {
-        Ok(target) => target,
-        Err(error) => {
-            socks5_reply(stream, 0x08).await;
-            return Err(error);
-        }
-    };
-
-    stream
-        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await?;
-    Ok(target)
+    Ok((host, u16::from_be_bytes(port)))
 }
 
 async fn socks5_reply(stream: &mut TcpStream, code: u8) {

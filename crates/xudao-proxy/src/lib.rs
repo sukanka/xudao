@@ -10,6 +10,7 @@ pub mod probe;
 pub mod relay;
 mod shadowsocks;
 pub mod sniff;
+mod socks5_udp;
 mod target;
 mod tls;
 mod transport;
@@ -23,8 +24,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use dialer::{Dialer, HostResolver};
 pub use error::{ProxyError, Result};
-pub use inbound::{ConnectionMeta, ProcessMetadata, Protocols, TrafficHandler, serve};
+pub use inbound::{
+    ConnectionMeta, InboundOptions, ProcessMetadata, Protocols, TrafficHandler, serve,
+    serve_with_options,
+};
 pub use outbound::{Hysteria2Outbound, Outbound};
+pub use socks5_udp::MAX_UDP_FLOWS_PER_ASSOCIATION;
 pub use target::{Target, TargetHost};
 pub use udp::{
     MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT, UdpCounters, UdpFlow, UdpSession,
