@@ -12,6 +12,7 @@ mod model;
 mod native;
 mod providers;
 mod refresh;
+mod smux;
 
 pub use error::ConfigError;
 pub use geo::{GeoSiteData, geosite_domains};
@@ -33,6 +34,8 @@ pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
     refresh_provider_cache, refresh_rule_provider_cache,
 };
+
+pub use smux::SmuxConfig;
 
 #[derive(Debug)]
 pub(crate) struct BuildResult {

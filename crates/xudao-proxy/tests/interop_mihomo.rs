@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
-use xudao_proxy::{Outbound, Target, TargetHost, WsOptions};
+use xudao_proxy::{Outbound, SmuxPool, Target, TargetHost, WsOptions};
 
 const VMESS_UUID: &str = "11111111-1111-4111-8111-111111111111";
 const VLESS_UUID: &str = "22222222-2222-4222-8222-222222222222";
@@ -36,6 +37,7 @@ fn vmess(port: u16, tls: bool, cipher: &str, ws: Option<WsOptions>) -> Outbound 
         sni: tls.then(|| SNI.to_string()),
         skip_cert_verify: true,
         ws,
+        smux: None,
     }
 }
 
@@ -48,6 +50,7 @@ fn vless(port: u16, ws: Option<WsOptions>) -> Outbound {
         sni: Some(SNI.to_string()),
         skip_cert_verify: true,
         ws,
+        smux: None,
     }
 }
 
@@ -59,6 +62,7 @@ fn trojan(port: u16, ws: Option<WsOptions>) -> Outbound {
         sni: Some(SNI.to_string()),
         skip_cert_verify: true,
         ws,
+        smux: None,
     }
 }
 
@@ -314,6 +318,48 @@ async fn mihomo_reference_interop() {
     assert!(
         failures.is_empty(),
         "mihomo interop failures: {}",
+        failures.join("; ")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mihomo_reference_smux_interop() {
+    if !enabled() {
+        return;
+    }
+    let target = Target::parse_authority(&format!("127.0.0.1:{}", start_echo().await)).unwrap();
+    let cases = [
+        ("vmess-tcp", vmess(21001, false, "auto", None)),
+        ("vmess-tls-tcp", vmess(21002, true, "auto", None)),
+        ("vmess-tls-ws", vmess(21003, true, "auto", ws("/vmess"))),
+        ("vless-tls-tcp", vless(21004, None)),
+        ("vless-tls-ws", vless(21005, ws("/vless"))),
+        ("trojan-tls-tcp", trojan(21006, None)),
+        ("trojan-tls-ws", trojan(21007, ws("/trojan"))),
+    ];
+    let mut failures = Vec::new();
+    for (name, outbound) in cases {
+        for padding in [false, true] {
+            let mut outbound = outbound.clone();
+            match &mut outbound {
+                Outbound::Vmess { smux, .. }
+                | Outbound::Vless { smux, .. }
+                | Outbound::Trojan { smux, .. } => {
+                    *smux = Some(Arc::new(SmuxPool::new(1, 1, 4, padding)));
+                }
+                _ => unreachable!("fixture requires a stream outbound"),
+            }
+            let name = format!("{name}-smux-padding-{padding}");
+            let (first, second) = tokio::join!(
+                run_case(&name, outbound.clone(), target.clone()),
+                run_case(&name, outbound, target.clone()),
+            );
+            failures.extend([first, second].into_iter().filter_map(Result::err));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "mihomo smux interop failures: {}",
         failures.join("; ")
     );
 }

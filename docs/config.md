@@ -219,6 +219,61 @@ handles hopping on one unmarked UDP socket with a fixed source port.
 
 Translation pending (2026-12-09) for this configuration section.
 
+### Outbound TCP multiplexing
+
+VMess AEAD, VLESS, and Trojan can multiplex TCP flows over one or more
+connections to a server that supports sing-mux with Go smux v1. The outer
+proxy request targets `sp.mux.sing-box.arpa:444`. Each logical stream carries
+its own destination. These examples enable it in a native outbound and a
+mihomo proxy node.
+
+```toml
+smux = { enabled = true, protocol = "smux", max_connections = 2, padding = true }
+```
+
+```yaml
+smux:
+  enabled: true
+  protocol: smux
+  max-connections: 2
+  padding: true
+  only-tcp: true
+```
+
+| Outbound | TCP flow transports with `smux` | UDP flows |
+| --- | --- | --- |
+| VMess AEAD | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VMess UDP transport |
+| VLESS | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VLESS UDP transport |
+| Trojan | TLS/TCP, TLS/WebSocket | Dedicated Trojan UDP transport |
+| Other outbounds | Unsupported | Protocol's existing UDP behavior |
+
+| Field (mihomo YAML) | Behavior |
+| --- | --- |
+| `enabled` | Defaults to `false`. |
+| `protocol` | Enable with explicit `smux`. Mihomo's default `h2mux`, `yamux`, and other selections are unsupported. |
+| `max-connections` | Physical connections per outbound, from 1 to 16. Omitted or 0 uses 1. |
+| `min-streams` | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1. |
+| `max-streams` | Concurrent stream cap per connection, from 1 to 64. Omitted or 0 uses 64. It must be at least `min-streams`. |
+| `padding` | Enables sing-mux session header padding and padding for the first 16 records in each direction. Defaults to `false`. |
+| `only-tcp` | All multiplexing is TCP-only. Explicit `false` warns that UDP flows use dedicated transports. |
+| `statistic`, `brutal-opts` | Statistics for the physical mux transport and TCP Brutal are unsupported. Use `statistic: false` and `brutal-opts.enabled: false` or omit them. |
+
+Native TOML also accepts underscores in these field names. An active
+unsupported setting fails TOML validation. The YAML frontend skips the
+affected proxy with a warning, including provider nodes. Invalid limits fail
+validation. The connection cap and per-session stream cap apply together.
+
+The pool prefers the least loaded session. A dial fails if both caps are
+reached. Sessions with no live logical streams expire after 60 seconds, checked
+every five seconds. Physical connections use TCP keepalive. Smux v1 applies
+backpressure across the session. A transport write or full receive queue that
+stays stalled for 30 seconds closes the session. Dead sessions are replaced on
+subsequent dials, with one retry for a failed stream open. Active streams on a
+failed session lose their connection. A VMess physical session also has the
+existing AEAD limit of 65,536 chunks per direction.
+
+The `zh-CN` config reference update is pending.
+
 ### 4.1 eBPF fast path (opt-in)
 
 The opt-in TC `cls_bpf` classifier accelerates forwarded ingress on explicit
@@ -438,9 +493,9 @@ VMess AEAD supports TCP and WebSocket, with optional TLS, and the `auto`,
 Reality, VLESS with a non-empty xtls `flow`, VMess with a nonzero `alterId`,
 non-AEAD VMess, authenticated transports, and plugin-based Shadowsocks are
 skipped with an aggregate warning; the warning names the node type and never
-includes credentials or node names. Nodes that enable `smux` multiplexing stay
-usable, with a warning that multiplexing is not implemented and that each
-connection uses a dedicated transport. HTTP outbounds that set `udp: true` stay
+includes credentials or node names. For the supported TCP subset and the
+options that cause a node to be skipped, see
+[outbound TCP multiplexing](#outbound-tcp-multiplexing). HTTP outbounds that set `udp: true` stay
 usable with a warning that HTTP outbound UDP is not implemented.
 `skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 after an
 explicit warning; it stays off by default.
@@ -703,8 +758,8 @@ Known deviations from mihomo in this package:
 
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
   authenticated transports, and plugin transports are not implemented; affected
-  nodes are skipped with warnings. Multiplexing (`smux`) is accepted but
-  disabled with a warning.
+  nodes are skipped with warnings. Multiplexing supports the `smux` protocol
+  for VMess AEAD, VLESS, and Trojan TCP flows.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
@@ -1214,9 +1269,8 @@ errors. Startup and reload use the same validator.
   committed HTTP provider caches. It covers the documented inbound, outbound,
   group, DNS including top-level `hosts` maps, TUN, rule, rule-provider,
   proxy-provider, GEOIP/GEOSITE, eBPF, sniffer port mappings, and Hysteria2 port
-  hopping, plus fixtures for known deviations (VLESS Reality/xtls `flow`,
-  legacy VMess, multiplexing, and HTTP outbound UDP) with their expected
-  warnings or skips.
+  hopping, TCP `smux`, and the expected warnings or skips for known deviations
+  (VLESS Reality/xtls `flow`, legacy VMess, `h2mux`, and HTTP outbound UDP).
 - `cargo xtask compat --suite mihomo` (also a separate `compat` CI job) loads
   every fixture through the public `xudao-config` loader and asserts semantic
   outcomes: normalized fields, rule kinds and order, provider counts, and the

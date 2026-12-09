@@ -876,19 +876,27 @@ fn vmess_legacy_fixture() {
 
 #[test]
 fn multiplexing_fixture() {
-    let loaded = load("deviation-multiplexing");
+    let loaded = load("multiplexing");
     let config = &loaded.config;
 
-    assert!(matches!(
-        config.resolve_outbound("vmess-smux"),
-        Some(Outbound::Vmess(_))
-    ));
+    match config.resolve_outbound("vmess-smux") {
+        Some(Outbound::Vmess(settings)) => {
+            let smux = settings.smux.expect("smux settings");
+            assert_eq!(smux.max_connections, 4);
+            assert_eq!(smux.min_streams, 2);
+            assert_eq!(smux.max_streams, 8);
+            assert!(smux.padding);
+        }
+        other => panic!("expected VMess with smux, got {other:?}"),
+    }
     assert!(matches!(
         config.resolve_outbound("trojan-smux-disabled"),
-        Some(Outbound::Trojan(_))
+        Some(Outbound::Trojan(settings)) if settings.smux.is_none()
     ));
-    assert_warning(&loaded, "1 proxy node(s) enable multiplexing (smux)");
-    assert_warning(&loaded, "multiplexing is not implemented");
+    assert!(config.resolve_outbound("vmess-h2mux").is_none());
+    assert!(config.resolve_outbound("smux-default-protocol").is_none());
+    assert_warning(&loaded, "unsupported smux.protocol `h2mux`");
+    assert_warning(&loaded, "smux.protocol defaults to unsupported `h2mux`");
 }
 
 #[test]
@@ -992,7 +1000,6 @@ fn corpus_inventory_is_fully_asserted() {
 
     let expected = [
         "deviation-http-udp",
-        "deviation-multiplexing",
         "deviation-vless-reality-flow",
         "deviation-vmess-legacy",
         "dns",
@@ -1002,6 +1009,7 @@ fn corpus_inventory_is_fully_asserted() {
         "groups",
         "hysteria2-port-hopping",
         "inbounds",
+        "multiplexing",
         "proxies",
         "proxy-providers",
         "quic-sniffing",

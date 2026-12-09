@@ -48,6 +48,15 @@ impl Dialer {
         self.mark
     }
 
+    pub(crate) fn shares_context(&self, other: &Self) -> bool {
+        self.mark == other.mark
+            && match (&self.resolver, &other.resolver) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     /// Connect to a proxy server address. Hostnames are resolved through
     /// [`HostResolver::resolve_proxy_server`].
     pub async fn connect_proxy_server(&self, host: &str, port: u16) -> Result<TcpStream> {

@@ -19,6 +19,7 @@ use crate::model::{
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
+use crate::smux::SmuxInput;
 
 #[derive(Debug, Deserialize)]
 struct NativeConfig {
@@ -132,8 +133,15 @@ struct NativeWsOptions {
 }
 
 #[derive(Debug, Deserialize)]
+struct NativeOutbound {
+    smux: Option<SmuxInput>,
+    #[serde(flatten)]
+    kind: NativeOutboundKind,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
-enum NativeOutbound {
+enum NativeOutboundKind {
     Direct,
     Reject,
     Socks5 {
@@ -518,7 +526,8 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
                 "outbound name `{name}` is reserved"
             )));
         }
-        outbounds.insert(name, convert_outbound(outbound)?);
+        let outbound = convert_outbound(outbound, &name, &mut warnings)?;
+        outbounds.insert(name, outbound);
     }
 
     let mut providers = ProviderSet::new(base);
@@ -819,11 +828,32 @@ fn parse_protocols(
     Ok(protocols)
 }
 
-fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
-    match outbound {
-        NativeOutbound::Direct => Ok(Outbound::Direct),
-        NativeOutbound::Reject => Ok(Outbound::Reject),
-        NativeOutbound::Socks5 {
+fn convert_outbound(
+    outbound: NativeOutbound,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Outbound, ConfigError> {
+    let kind = match &outbound.kind {
+        NativeOutboundKind::Trojan { .. } => "trojan",
+        NativeOutboundKind::Vless { .. } => "vless",
+        NativeOutboundKind::Vmess { .. } => "vmess",
+        NativeOutboundKind::Direct => "direct",
+        NativeOutboundKind::Reject => "reject",
+        NativeOutboundKind::Socks5 { .. } => "socks5",
+        NativeOutboundKind::Http { .. } => "http",
+        NativeOutboundKind::Shadowsocks { .. } => "shadowsocks",
+        NativeOutboundKind::Hysteria2 { .. } => "hysteria2",
+    };
+    let smux = outbound
+        .smux
+        .unwrap_or_default()
+        .validate(kind, |warning| {
+            warnings.push(format!("{warning} in outbounds.{name}"));
+        })?;
+    match outbound.kind {
+        NativeOutboundKind::Direct => Ok(Outbound::Direct),
+        NativeOutboundKind::Reject => Ok(Outbound::Reject),
+        NativeOutboundKind::Socks5 {
             server,
             port,
             username,
@@ -838,7 +868,7 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 password,
             }))
         }
-        NativeOutbound::Http {
+        NativeOutboundKind::Http {
             server,
             port,
             username,
@@ -853,7 +883,7 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 password,
             }))
         }
-        NativeOutbound::Shadowsocks {
+        NativeOutboundKind::Shadowsocks {
             server,
             port,
             method,
@@ -869,7 +899,7 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 password,
             }))
         }
-        NativeOutbound::Trojan {
+        NativeOutboundKind::Trojan {
             server,
             port,
             password,
@@ -886,9 +916,10 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 sni,
                 skip_cert_verify,
                 ws: convert_ws_options(ws)?,
+                smux,
             }))
         }
-        NativeOutbound::Vless {
+        NativeOutboundKind::Vless {
             server,
             port,
             uuid,
@@ -907,9 +938,10 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 sni,
                 skip_cert_verify,
                 ws: convert_ws_options(ws)?,
+                smux,
             }))
         }
-        NativeOutbound::Vmess {
+        NativeOutboundKind::Vmess {
             server,
             port,
             uuid,
@@ -947,9 +979,10 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
                 sni,
                 skip_cert_verify,
                 ws: convert_ws_options(ws)?,
+                smux,
             }))
         }
-        NativeOutbound::Hysteria2 {
+        NativeOutboundKind::Hysteria2 {
             server,
             port,
             ports,
@@ -1529,6 +1562,52 @@ target = "ss"
             }
             other => panic!("expected VMess, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_and_validates_smux() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[outbounds.remote]
+type = "vless"
+server = "127.0.0.1"
+port = 443
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+smux = { enabled = true, protocol = "smux", max_connections = 4, min_streams = 2, max_streams = 8, padding = true, only_tcp = true }
+[[rules]]
+type = "match"
+target = "remote"
+"#;
+        let load = |source: &str| {
+            let result = parse(source).expect("config should parse");
+            match result.config.resolve_outbound("remote") {
+                Some(Outbound::Vless(settings)) => settings.smux,
+                other => panic!("expected VLESS, got {other:?}"),
+            }
+        };
+        let smux = load(config).expect("smux settings");
+        assert_eq!(smux.max_connections, 4);
+        assert_eq!(smux.min_streams, 2);
+        assert_eq!(smux.max_streams, 8);
+        assert!(smux.padding);
+        assert!(load(&config.replace("enabled = true", "enabled = false")).is_none());
+        assert!(
+            load(&config.replace("max_connections = 4", "max_connections = 0"))
+                .is_some_and(|smux| smux.max_connections == 1)
+        );
+        for invalid in [
+            config.replace("protocol = \"smux\"", "protocol = \"h2mux\""),
+            config.replace("protocol = \"smux\", ", ""),
+        ] {
+            let error = parse(&invalid).expect_err("unsupported h2mux");
+            assert!(matches!(error, ConfigError::Unsupported(_)));
+            assert!(error.to_string().contains("h2mux"));
+        }
+        let invalid_cap = config.replace("max_connections = 4", "max_connections = 17");
+        let error = parse(&invalid_cap).expect_err("invalid connection cap");
+        assert!(error.to_string().contains("smux.max-connections"));
     }
 
     #[test]

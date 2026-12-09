@@ -30,8 +30,8 @@ use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound,
-    Outbound as ProxyOutbound, ProxyError, Target, TargetHost, TrafficHandler, UdpCounters,
-    UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
+    Outbound as ProxyOutbound, ProxyError, SmuxPool, Target, TargetHost, TrafficHandler,
+    UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, MetadataRequirements, Network, Rule,
@@ -2528,6 +2528,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
             ws: convert_ws(settings.ws.as_ref()),
+            smux: settings.smux.map(convert_smux),
         },
         ConfigOutbound::Vless(settings) => ProxyOutbound::Vless {
             server: settings.server.clone(),
@@ -2537,6 +2538,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
             ws: convert_ws(settings.ws.as_ref()),
+            smux: settings.smux.map(convert_smux),
         },
         ConfigOutbound::Vmess(settings) => ProxyOutbound::Vmess {
             server: settings.server.clone(),
@@ -2547,6 +2549,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
             ws: convert_ws(settings.ws.as_ref()),
+            smux: settings.smux.map(convert_smux),
         },
         ConfigOutbound::Hysteria2(settings) => {
             ProxyOutbound::Hysteria2(Hysteria2Outbound::new_with_hopping(
@@ -2563,6 +2566,15 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             ))
         }
     }
+}
+
+fn convert_smux(settings: xudao_config::SmuxConfig) -> Arc<SmuxPool> {
+    Arc::new(SmuxPool::new(
+        settings.max_connections,
+        settings.min_streams,
+        settings.max_streams,
+        settings.padding,
+    ))
 }
 
 fn convert_ws(options: Option<&ConfigWsOptions>) -> Option<ProxyWsOptions> {

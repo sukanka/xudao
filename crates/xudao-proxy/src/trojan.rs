@@ -12,7 +12,7 @@ use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
-use crate::transport::connect_transport;
+use crate::transport::{ProxyTransport, connect_transport};
 use crate::udp::{UDP_CHANNEL_CAPACITY, UdpSession};
 use crate::ws::WsOptions;
 
@@ -38,12 +38,25 @@ pub(crate) async fn connect(
     websocket: Option<&WsOptions>,
     target: &Target,
     dialer: &Dialer,
-) -> Result<BoxedStream> {
+    keepalive: bool,
+) -> Result<ProxyTransport> {
     let request = build_request(password, target, COMMAND_CONNECT)?;
-    let mut stream =
-        connect_transport(server, port, true, sni, skip_cert_verify, websocket, dialer).await?;
+    let mut stream = connect_transport(
+        server,
+        port,
+        true,
+        sni,
+        skip_cert_verify,
+        websocket,
+        dialer,
+        keepalive,
+    )
+    .await?;
     stream.write_all(&request).await?;
-    Ok(stream)
+    Ok(ProxyTransport {
+        io: stream,
+        relay: None,
+    })
 }
 
 /// Open a Trojan UDP association for one fixed flow target.
@@ -63,8 +76,17 @@ pub(crate) async fn connect_udp(
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
     let request = build_request(password, target, COMMAND_UDP_ASSOCIATE)?;
-    let mut stream =
-        connect_transport(server, port, true, sni, skip_cert_verify, websocket, dialer).await?;
+    let mut stream = connect_transport(
+        server,
+        port,
+        true,
+        sni,
+        skip_cert_verify,
+        websocket,
+        dialer,
+        false,
+    )
+    .await?;
 
     timeout(UDP_HANDSHAKE_TIMEOUT, stream.write_all(&request))
         .await

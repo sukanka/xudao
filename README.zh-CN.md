@@ -47,7 +47,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   VMess AEAD（TCP 与 WebSocket，可选 TLS；支持 `auto`、`aes-128-gcm` 和
   `chacha20-poly1305`）、Hysteria2（QUIC）。两种配置格式都可以通过 `ports` 或
   `mport` 启用 Hysteria2 的目标端口跳跃。Trojan、VLESS、VMess 和 Hysteria2 会遵循
-  `skip-cert-verify`，并给出警告。TCP 是默认传输，UDP 支持见下方矩阵。
+  `skip-cert-verify`，并给出警告。VMess、VLESS 和 Trojan 支持通过
+  [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing) 复用 TCP 传输。
+  UDP 支持见下方矩阵。
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
   回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
   `UDP ASSOCIATE` 向本地应用开放该路径，Linux 混合数据面则通过 TUN 接入；
@@ -92,7 +94,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 按 provider 热切换，以及 provider `proxy` 的抓取路由。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。
-- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess 和多路复用传输。
+- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`h2mux`、`yamux` 和 UDP 多路复用。
 - Android `VpnService` 集成。
 - 完整的 Clash 面板兼容。
 

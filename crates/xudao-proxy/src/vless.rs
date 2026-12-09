@@ -12,7 +12,7 @@ use crate::address::encode_port_then_addr;
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
-use crate::transport::connect_transport;
+use crate::transport::{ProxyTransport, connect_transport};
 use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpSession};
 use crate::ws::WsOptions;
 
@@ -33,19 +33,32 @@ pub(crate) async fn connect(
     websocket: Option<&WsOptions>,
     target: &Target,
     dialer: &Dialer,
-) -> Result<BoxedStream> {
+    pooled: bool,
+) -> Result<ProxyTransport> {
     let request = build_request(uuid, target, 0x01)?;
-    let mut stream =
-        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
+    let mut stream = connect_transport(
+        server,
+        port,
+        tls,
+        sni,
+        skip_cert_verify,
+        websocket,
+        dialer,
+        pooled,
+    )
+    .await?;
     stream.write_all(&request).await?;
 
     let (plain, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
-    tokio::spawn(async move {
-        if let Err(error) = relay(server_side, stream).await {
+    let relay = tokio::spawn(async move {
+        if let Err(error) = relay(server_side, stream, pooled).await {
             tracing::debug!(%error, "VLESS stream closed with error");
         }
     });
-    Ok(Box::new(plain))
+    Ok(ProxyTransport {
+        io: Box::new(plain),
+        relay: Some(relay),
+    })
 }
 
 fn build_request(uuid: &str, target: &Target, command: u8) -> Result<Vec<u8>> {
@@ -74,8 +87,17 @@ pub(crate) async fn connect_udp(
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
     let request = build_request(uuid, target, 0x02)?;
-    let mut stream =
-        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
+    let mut stream = connect_transport(
+        server,
+        port,
+        tls,
+        sni,
+        skip_cert_verify,
+        websocket,
+        dialer,
+        false,
+    )
+    .await?;
 
     timeout(RESPONSE_HEADER_TIMEOUT, async {
         stream.write_all(&request).await?;
@@ -186,7 +208,11 @@ where
     Ok(())
 }
 
-async fn relay(server_side: tokio::io::DuplexStream, stream: BoxedStream) -> Result<()> {
+async fn relay(
+    server_side: tokio::io::DuplexStream,
+    stream: BoxedStream,
+    pooled: bool,
+) -> Result<()> {
     let (mut plain_read, mut plain_write) = split(server_side);
     let (mut remote_read, mut remote_write) = split(stream);
 
@@ -197,12 +223,18 @@ async fn relay(server_side: tokio::io::DuplexStream, stream: BoxedStream) -> Res
     };
 
     let downlink = async {
-        timeout(
-            RESPONSE_HEADER_TIMEOUT,
-            read_response_header(&mut remote_read),
-        )
-        .await
-        .map_err(|_| ProxyError::Connect("VLESS response header timed out".to_string()))??;
+        let response = read_response_header(&mut remote_read);
+        if pooled {
+            // The first logical stream to receive data triggers the outer
+            // VLESS response, which can occur long after the pool is opened.
+            response.await?;
+        } else {
+            timeout(RESPONSE_HEADER_TIMEOUT, response)
+                .await
+                .map_err(|_| {
+                    ProxyError::Connect("VLESS response header timed out".to_string())
+                })??;
+        }
         tokio::io::copy(&mut remote_read, &mut plain_write).await?;
         plain_write.shutdown().await?;
         Ok::<(), ProxyError>(())
@@ -216,6 +248,21 @@ async fn relay(server_side: tokio::io::DuplexStream, stream: BoxedStream) -> Res
 mod tests {
     use super::*;
     use crate::TargetHost;
+
+    #[tokio::test(start_paused = true)]
+    async fn pooled_transport_accepts_a_delayed_response_header() {
+        let (mut client, client_relay) = tokio::io::duplex(64);
+        let (mut upstream, upstream_relay) = tokio::io::duplex(64);
+        let relay = tokio::spawn(relay(client_relay, Box::new(upstream_relay), true));
+
+        tokio::time::sleep(RESPONSE_HEADER_TIMEOUT + Duration::from_secs(1)).await;
+        upstream.write_all(b"\0\0reply").await.unwrap();
+        let mut bytes = [0; 5];
+        client.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"reply");
+        drop((client, upstream));
+        relay.await.unwrap().unwrap();
+    }
 
     #[test]
     fn encodes_vless_udp_request() {

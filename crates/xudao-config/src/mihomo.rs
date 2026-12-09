@@ -23,6 +23,7 @@ use crate::model::{
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
+use crate::smux::SmuxInput;
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
 
@@ -357,7 +358,7 @@ struct MihomoProxy {
     #[serde(default)]
     disable_mtu_discovery: Option<bool>,
     #[serde(default)]
-    smux: Option<serde_yaml_ng::Value>,
+    smux: Option<SmuxInput>,
     #[serde(default)]
     tfo: Option<bool>,
     #[serde(default)]
@@ -515,8 +516,8 @@ struct ProxyStats {
     skipped: BTreeMap<String, usize>,
     ignored_fields: BTreeMap<String, usize>,
     skip_cert_verify: usize,
-    multiplexing: usize,
     http_udp: usize,
+    smux_warnings: BTreeMap<String, usize>,
 }
 
 impl ProxyStats {
@@ -555,11 +556,8 @@ impl ProxyStats {
                 self.skip_cert_verify
             ));
         }
-        if self.multiplexing > 0 {
-            warnings.push(format!(
-                "{} proxy node(s) enable multiplexing (smux); multiplexing is not implemented and each connection uses a dedicated transport",
-                self.multiplexing
-            ));
+        for (warning, count) in self.smux_warnings {
+            warnings.push(format!("{warning} ({count} proxy node(s))"));
         }
         if self.http_udp > 0 {
             warnings.push(format!(
@@ -988,9 +986,20 @@ fn convert_proxy(
     if proxy.fingerprint.is_some() {
         stats.ignore("fingerprint");
     }
-    if proxy.smux.as_ref().is_some_and(smux_enabled) {
-        stats.multiplexing += 1;
-    }
+    let smux = match proxy
+        .smux
+        .take()
+        .unwrap_or_default()
+        .validate(&kind, |warning| {
+            *stats.smux_warnings.entry(warning).or_default() += 1;
+        }) {
+        Ok(smux) => smux,
+        Err(ConfigError::Unsupported(reason)) => {
+            stats.skip(reason);
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
 
     match kind.as_str() {
         "socks5" => {
@@ -1119,6 +1128,7 @@ fn convert_proxy(
                 sni,
                 skip_cert_verify,
                 ws: websocket,
+                smux,
             })))
         }
         "vless" => {
@@ -1161,6 +1171,7 @@ fn convert_proxy(
                 sni,
                 skip_cert_verify,
                 ws: websocket,
+                smux,
             })))
         }
         "vmess" => {
@@ -1216,6 +1227,7 @@ fn convert_proxy(
                 sni,
                 skip_cert_verify,
                 ws: websocket,
+                smux,
             })))
         }
         "hysteria2" => {
@@ -1365,20 +1377,6 @@ fn merge_ws_headers(
         target
             .entry(name)
             .or_insert_with(|| values.into_vec().join(", "));
-    }
-}
-
-/// `smux` may be a mapping with `enabled: false`; a bare mapping defaults to
-/// enabled, matching mihomo's opt-in object form.
-fn smux_enabled(value: &serde_yaml_ng::Value) -> bool {
-    match value {
-        serde_yaml_ng::Value::Null => false,
-        serde_yaml_ng::Value::Mapping(map) => map
-            .iter()
-            .find(|(key, _)| key.as_str() == Some("enabled"))
-            .and_then(|(_, value)| value.as_bool())
-            .unwrap_or(true),
-        _ => true,
     }
 }
 
@@ -2901,41 +2899,23 @@ rules: ['MATCH,hy']
     }
 
     #[test]
-    fn warns_when_multiplexing_is_enabled() {
+    fn rejects_invalid_smux_limits() {
         let config = r#"
 mixed-port: 7890
 proxies:
-  - name: vm-on
+  - name: vm
     type: vmess
     server: 192.0.2.40
     port: 443
     uuid: 00000000-0000-0000-0000-000000000040
     smux:
       enabled: true
-      protocol: h2mux
-      max-connections: 4
-  - name: vm-off
-    type: vmess
-    server: 192.0.2.41
-    port: 443
-    uuid: 00000000-0000-0000-0000-000000000041
-    smux:
-      enabled: false
-rules: ['MATCH,vm-on']
+      protocol: smux
+      max-connections: 17
+rules: ['MATCH,vm']
 "#;
-        let result = parse(config).expect("config should parse");
-        assert!(result.config.resolve_outbound("vm-on").is_some());
-        assert!(result.config.resolve_outbound("vm-off").is_some());
-        assert_eq!(
-            result
-                .warnings
-                .iter()
-                .filter(|warning| warning.contains("multiplexing"))
-                .count(),
-            1,
-            "{:?}",
-            result.warnings
-        );
+        let error = parse(config).expect_err("max-connections exceeds the supported cap");
+        assert!(error.to_string().contains("smux.max-connections"));
     }
 
     #[test]

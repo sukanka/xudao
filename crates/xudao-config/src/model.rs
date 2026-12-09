@@ -262,6 +262,7 @@ pub struct TrojanOutbound {
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     pub ws: Option<WsOptions>,
+    pub smux: Option<crate::SmuxConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +274,7 @@ pub struct VlessOutbound {
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     pub ws: Option<WsOptions>,
+    pub smux: Option<crate::SmuxConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +288,7 @@ pub struct VmessOutbound {
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     pub ws: Option<WsOptions>,
+    pub smux: Option<crate::SmuxConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

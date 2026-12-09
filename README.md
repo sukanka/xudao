@@ -49,7 +49,9 @@ still in progress.
   `chacha20-poly1305`), and Hysteria2 (QUIC). Hysteria2 supports destination
   port hopping through `ports` or `mport` in both config formats.
   `skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 with a
-  warning. TCP is the default transport. See the UDP support matrix below.
+  warning. VMess, VLESS, and Trojan can share transports across TCP flows
+  with [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing). See the
+  UDP support matrix below.
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
   SOCKS-enabled inbounds expose it to local applications through `UDP ASSOCIATE`,
@@ -107,7 +109,8 @@ still in progress.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
   attributable tuple.
-- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, and multiplexed transports.
+- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `h2mux`, `yamux`, and UDP
+  multiplexing.
 - Android `VpnService` integration.
 - Full Clash dashboard parity.
 
@@ -441,8 +444,8 @@ connection continues. See
 
 ## Protocol interop tests
 
-The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths, plus Trojan and
-Shadowsocks UDP (legacy AEAD and 2022), have an env-gated wire interop harness
+The VMess/VLESS/Trojan TCP, TLS, and WebSocket paths, sing-mux `smux` with
+and without padding, and UDP paths have an env-gated wire interop harness
 against reference mihomo listeners:
 
 ```sh

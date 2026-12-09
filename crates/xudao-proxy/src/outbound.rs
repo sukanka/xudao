@@ -14,7 +14,9 @@ use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::http;
+use crate::smux::{self, SmuxPool};
 use crate::target::{Target, TargetHost};
+use crate::transport::ProxyTransport;
 use crate::udp::{MAX_UDP_DATAGRAM, UdpSession};
 use crate::ws::WsOptions as WebSocketOptions;
 use crate::{BoxedStream, shadowsocks, trojan, vless, vmess};
@@ -50,6 +52,7 @@ pub enum Outbound {
         sni: Option<String>,
         skip_cert_verify: bool,
         ws: Option<WebSocketOptions>,
+        smux: Option<Arc<SmuxPool>>,
     },
     Vless {
         server: String,
@@ -59,6 +62,7 @@ pub enum Outbound {
         sni: Option<String>,
         skip_cert_verify: bool,
         ws: Option<WebSocketOptions>,
+        smux: Option<Arc<SmuxPool>>,
     },
     Vmess {
         server: String,
@@ -69,6 +73,7 @@ pub enum Outbound {
         sni: Option<String>,
         skip_cert_verify: bool,
         ws: Option<WebSocketOptions>,
+        smux: Option<Arc<SmuxPool>>,
     },
     Hysteria2(Hysteria2Outbound),
 }
@@ -212,6 +217,30 @@ impl Outbound {
                 method,
                 password,
             } => shadowsocks::connect(server, *port, method, password, target, dialer).await,
+            Self::Trojan { smux, .. } | Self::Vless { smux, .. } | Self::Vmess { smux, .. } => {
+                if let Some(pool) = smux {
+                    let destination = Target::parse_authority(smux::DESTINATION)?;
+                    pool.connect(target, dialer, || {
+                        self.connect_stream(&destination, dialer, true)
+                    })
+                    .await
+                } else {
+                    Ok(self.connect_stream(target, dialer, false).await?.io)
+                }
+            }
+            // Hysteria2 (rsteria2) resolves its server through the system
+            // resolver. This is a documented limitation of the integration.
+            Self::Hysteria2(settings) => settings.connect(target).await,
+        }
+    }
+
+    async fn connect_stream(
+        &self,
+        target: &Target,
+        dialer: &Dialer,
+        keepalive: bool,
+    ) -> Result<ProxyTransport> {
+        match self {
             Self::Trojan {
                 server,
                 port,
@@ -219,6 +248,7 @@ impl Outbound {
                 sni,
                 skip_cert_verify,
                 ws,
+                ..
             } => {
                 trojan::connect(
                     server,
@@ -229,6 +259,7 @@ impl Outbound {
                     ws.as_ref(),
                     target,
                     dialer,
+                    keepalive,
                 )
                 .await
             }
@@ -240,6 +271,7 @@ impl Outbound {
                 sni,
                 skip_cert_verify,
                 ws,
+                ..
             } => {
                 vless::connect(
                     server,
@@ -251,6 +283,7 @@ impl Outbound {
                     ws.as_ref(),
                     target,
                     dialer,
+                    keepalive,
                 )
                 .await
             }
@@ -263,6 +296,7 @@ impl Outbound {
                 sni,
                 skip_cert_verify,
                 ws,
+                ..
             } => {
                 vmess::connect(
                     server,
@@ -275,12 +309,13 @@ impl Outbound {
                     ws.as_ref(),
                     target,
                     dialer,
+                    keepalive,
                 )
                 .await
             }
-            // Hysteria2 (rsteria2) resolves its server through the system
-            // resolver. This is a documented limitation of the integration.
-            Self::Hysteria2(settings) => settings.connect(target).await,
+            _ => Err(ProxyError::Unsupported(
+                "outbound has no stream transport for smux".to_string(),
+            )),
         }
     }
 
@@ -327,6 +362,7 @@ impl Outbound {
                 sni,
                 skip_cert_verify,
                 ws,
+                ..
             } => {
                 trojan::connect_udp(
                     server,
@@ -348,6 +384,7 @@ impl Outbound {
                 sni,
                 skip_cert_verify,
                 ws,
+                ..
             } => {
                 vless::connect_udp(
                     server,
@@ -371,6 +408,7 @@ impl Outbound {
                 sni,
                 skip_cert_verify,
                 ws,
+                ..
             } => {
                 vmess::connect_udp(
                     server,

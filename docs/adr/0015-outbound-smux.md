@@ -1,0 +1,38 @@
+# 0015: Use sing-mux with smux v1 for outbound TCP multiplexing
+
+- Status: accepted
+- Date: 2026-12-09
+
+## Context
+
+Mihomo wraps an outbound TCP connection to `sp.mux.sing-box.arpa:444` in
+sing-mux. The selected `smux` protocol uses Go smux v1 for framing. The pool
+must preserve the existing proxy dial path and bound the resources shared
+between unrelated TCP flows.
+
+## Decision
+
+Implement the smux v1 framing and the sing-mux handshake in `xudao-proxy`,
+including optional sing-mux padding. The implementation is GPL-3.0-only and
+uses the MIT-licensed `tokio-util` for bounded channel sender polling. VMess
+AEAD, VLESS, and Trojan use the same authenticated transport stack to reach a
+sing-mux server. Each TCP flow opens a logical stream with its own destination. UDP continues to use each
+protocol's dedicated UDP path.
+
+The configuration frontends share validation and require an explicit `smux`
+protocol when multiplexing is enabled. An omitted protocol selects `h2mux`
+in mihomo, which xudao reports as unsupported. A finite connection cap and
+per-session stream and queue limits apply even with mihomo defaults.
+
+## Consequences
+
+The proxy server must understand the sing-mux destination and protocol. Session
+replacement happens on demand. In-flight streams fail when their session dies,
+and subsequent dials can open a replacement. Smux v1 has session-level
+backpressure, so a blocked reader can delay other streams sharing that session.
+
+## References
+
+- [Mihomo sing-mux adapter](https://github.com/MetaCubeX/mihomo/blob/Meta/adapter/outbound/singmux.go)
+- [Mihomo sing-mux wire format](https://github.com/MetaCubeX/sing-mux/blob/v0.3.12/protocol.go)
+- [Go smux wire format](https://github.com/xtaci/smux/blob/master/frame.go)

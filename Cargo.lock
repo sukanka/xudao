@@ -2890,6 +2890,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "uuid",
  "webpki-roots 1.0.12",

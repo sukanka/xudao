@@ -22,7 +22,7 @@ use crate::address::encode_port_then_addr;
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
-use crate::transport::connect_transport;
+use crate::transport::{ProxyTransport, connect_transport};
 use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpSession};
 use crate::ws::WsOptions;
 
@@ -232,10 +232,20 @@ pub(crate) async fn connect(
     websocket: Option<&WsOptions>,
     target: &Target,
     dialer: &Dialer,
-) -> Result<BoxedStream> {
+    keepalive: bool,
+) -> Result<ProxyTransport> {
     let (header, session) = build_request(uuid, cipher, target, COMMAND_TCP)?;
-    let mut stream =
-        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
+    let mut stream = connect_transport(
+        server,
+        port,
+        tls,
+        sni,
+        skip_cert_verify,
+        websocket,
+        dialer,
+        keepalive,
+    )
+    .await?;
 
     match timeout(HEADER_WRITE_TIMEOUT, stream.write_all(&header)).await {
         Ok(Ok(())) => {}
@@ -248,12 +258,15 @@ pub(crate) async fn connect(
     }
 
     let (plain, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
-    tokio::spawn(async move {
+    let relay = tokio::spawn(async move {
         if let Err(error) = relay(server_side, stream, session).await {
             tracing::debug!(%error, "VMess stream closed with error");
         }
     });
-    Ok(Box::new(plain))
+    Ok(ProxyTransport {
+        io: Box::new(plain),
+        relay: Some(relay),
+    })
 }
 
 /// Open a VMess UDP session for one fixed target.
@@ -277,8 +290,17 @@ pub(crate) async fn connect_udp(
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
     let (header, session) = build_request(uuid, cipher, target, COMMAND_UDP)?;
-    let mut stream =
-        connect_transport(server, port, tls, sni, skip_cert_verify, websocket, dialer).await?;
+    let mut stream = connect_transport(
+        server,
+        port,
+        tls,
+        sni,
+        skip_cert_verify,
+        websocket,
+        dialer,
+        false,
+    )
+    .await?;
 
     match timeout(HEADER_WRITE_TIMEOUT, stream.write_all(&header)).await {
         Ok(Ok(())) => {}

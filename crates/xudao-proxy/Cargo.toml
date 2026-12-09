@@ -24,6 +24,7 @@ socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-util = "0.7"
 tracing.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
@@ -34,3 +35,4 @@ h3-quinn = "0.0.10"
 http = "1"
 quinn.workspace = true
 rcgen.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
