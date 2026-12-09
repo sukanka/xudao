@@ -184,11 +184,12 @@ impl ProviderSet {
         files: &ProviderFiles<'_>,
     ) -> Result<(), ConfigError> {
         for (name, spec) in &self.specs {
-            if spec.kind == ProxyProviderKind::Http && !self.loaded.contains_key(name) {
-                if let ProviderRules::Classical(entries) = load_provider(files, name, spec)? {
-                    for (index, entry) in entries.iter().enumerate() {
-                        parse_classical_entry(name, index, entry, crate::DIRECT)?;
-                    }
+            if spec.kind == ProxyProviderKind::Http
+                && !self.loaded.contains_key(name)
+                && let ProviderRules::Classical(entries) = load_provider(files, name, spec)?
+            {
+                for (index, entry) in entries.iter().enumerate() {
+                    parse_classical_entry(name, index, entry, crate::DIRECT)?;
                 }
             }
         }

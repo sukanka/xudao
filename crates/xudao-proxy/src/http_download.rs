@@ -198,11 +198,11 @@ async fn request(
     }
     let transfer_encoding = response.headers().get_all(TRANSFER_ENCODING);
     let mut transfer_encoding = transfer_encoding.iter();
-    if let Some(value) = transfer_encoding.next() {
-        if !value.as_bytes().eq_ignore_ascii_case(b"chunked") || transfer_encoding.next().is_some()
-        {
-            return Err(DownloadError::Encoding);
-        }
+    if let Some(value) = transfer_encoding.next()
+        && (!value.as_bytes().eq_ignore_ascii_case(b"chunked")
+            || transfer_encoding.next().is_some())
+    {
+        return Err(DownloadError::Encoding);
     }
     let mut body = response.into_body();
     if body.size_hint().lower() > max_bytes {

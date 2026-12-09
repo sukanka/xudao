@@ -1618,15 +1618,15 @@ fn load_hosts(
     warnings: &mut Vec<String>,
 ) -> Result<ResolverHosts, DnsError> {
     let mut files = HostsTable::new();
-    if options.use_hosts {
-        if let Some(path) = &options.hosts_file {
-            match HostsTable::load_file(path) {
-                Ok(table) => files.merge_missing(table),
-                Err(error) => warnings.push(format!(
-                    "failed to load hosts from `{}`: {error}",
-                    path.display()
-                )),
-            }
+    if options.use_hosts
+        && let Some(path) = &options.hosts_file
+    {
+        match HostsTable::load_file(path) {
+            Ok(table) => files.merge_missing(table),
+            Err(error) => warnings.push(format!(
+                "failed to load hosts from `{}`: {error}",
+                path.display()
+            )),
         }
     }
     if options.use_system_hosts {

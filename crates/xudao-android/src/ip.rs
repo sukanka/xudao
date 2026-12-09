@@ -443,11 +443,11 @@ fn udp_checksum(source: IpAddr, destination: IpAddr, segment: &[u8]) -> u16 {
 }
 
 fn accumulate(sum: &mut u32, data: &[u8]) {
-    let mut words = data.chunks_exact(2);
-    for word in &mut words {
-        *sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+    let (words, remainder) = data.as_chunks::<2>();
+    for &word in words {
+        *sum += u32::from(u16::from_be_bytes(word));
     }
-    if let [last] = words.remainder() {
+    if let [last] = remainder {
         *sum += u32::from(*last) << 8;
     }
 }
