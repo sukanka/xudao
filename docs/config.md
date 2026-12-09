@@ -682,7 +682,7 @@ rule-providers:
     interval: 3600 # seconds; 0 or absent disables refresh
     header:
       User-Agent: [xudao]
-    # proxy: DIRECT               # accepted, but fetch routing is not implemented
+    # proxy: DIRECT    # optional HTTP download route; requires a seed cache
   local:
     type: file
     behavior: domain
@@ -734,12 +734,13 @@ schedule. File providers poll the local file's modification time and length on
 that schedule; a changed file requests one validated in-process reload through
 the same callback as HTTP changes (5.7). A missing or unreadable file keeps the
 last good snapshot, and the scheduler never writes or rewrites provider files.
-The mihomo `proxy` field is stored but does not route fetches and warns. Limits
-are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. Native TOML
-supports both file and HTTP rule providers. The scheduler watches at most 512
-file providers and performs at most 64 file metadata checks per polling
-iteration; excess file providers are skipped with a warning. Changes from one
-round are coalesced into at most one reload.
+Both frontends accept `proxy` on HTTP rule providers to select a download
+route. [HTTP provider download routing](provider-fetch-routing.md)
+
+Limits are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. The
+scheduler watches at most 512 file providers and performs at most 64 file
+metadata checks per polling iteration. Excess file providers are skipped with
+a warning. Changes from one round are coalesced into at most one reload.
 
 Proxy providers inject their nodes into `outbounds` before group expansion:
 
@@ -791,8 +792,9 @@ keeps the last good cache. A file provider round polls metadata instead of
 fetching and requests the same validated reload when its file changes; an
 invalid changed file rejects that reload and keeps the running snapshot. Changed
 content or metadata triggers one validated in-process reload per round (5.7).
-Rule providers use the same refresh scheduler. The mihomo `proxy` field is
-stored and warns. Fetches use direct routing.
+Rule providers use the same refresh scheduler. Set `proxy` on an HTTP
+provider to select an outbound or group and seed the cache before startup.
+[HTTP provider download routing](provider-fetch-routing.md)
 
 The `health-check` block runs HTTP(S) probes through every loaded node of a
 proxy provider, even when no group uses it. `enable` defaults to `true` when the
@@ -859,7 +861,8 @@ Known deviations from mihomo in this package:
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
-  changes. Provider `proxy` fetches use direct routing.
+  changes. Explicit HTTP download selectors require pre-seeded caches.
+  [HTTP provider download routing](provider-fetch-routing.md)
 - DNS deviations are listed in 5.2 (proxied DoQ, wildcard hosts,
   and the Hysteria2 system-resolver caveat).
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an

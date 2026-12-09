@@ -75,6 +75,7 @@ pub(crate) struct ProviderSpec {
     pub url: Option<String>,
     pub interval_secs: Option<u64>,
     pub headers: BTreeMap<String, Vec<String>>,
+    pub proxy: Option<String>,
     /// Local file path, or the cache path for HTTP providers. `ProviderSet::insert`
     /// resolves relative paths against the configuration base directory.
     pub path: PathBuf,
@@ -165,6 +166,7 @@ impl ProviderSet {
                         path: spec.path.clone(),
                         interval_secs: spec.interval_secs,
                         headers: spec.headers.clone(),
+                        proxy: spec.proxy.clone(),
                     },
                 )
             })
@@ -337,6 +339,7 @@ mod tests {
             url: None,
             interval_secs: None,
             headers: BTreeMap::new(),
+            proxy: None,
             path,
         }
     }
@@ -488,6 +491,7 @@ mod tests {
                     url: Some("https://example.invalid/rules.txt".to_string()),
                     interval_secs: Some(300),
                     headers,
+                    proxy: Some("DIRECT".to_string()),
                     path: PathBuf::from("rules.txt"),
                 },
             )

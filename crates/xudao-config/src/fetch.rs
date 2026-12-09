@@ -5,10 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use url::Url;
+
 use crate::error::ConfigError;
+use crate::model::ProxyProviderKind;
+use crate::provider_routes::validate_selector;
 
 /// Hard limit for a single provider file, cached or fetched.
-pub(crate) const MAX_PROVIDER_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_PROVIDER_BYTES: u64 = 8 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -149,6 +154,101 @@ pub(crate) fn ensure_cached(
             }
         }
     }
+}
+
+/// Check explicitly routed requests even when starting from an offline cache.
+pub(crate) fn ensure_routed_cache(
+    kind: &str,
+    name: &str,
+    selector: &str,
+    url: &str,
+    path: &Path,
+    headers: &BTreeMap<String, Vec<String>>,
+) -> Result<(), ConfigError> {
+    validate_selector(kind, name, ProxyProviderKind::Http, Some(selector))?;
+    routed_request(kind, name, url, headers)?;
+    match path.try_exists() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ConfigError::Invalid(format!(
+            "{kind} `{name}` uses download selector `{selector}` and needs a seed cache at {} [provider-route-cache-required]",
+            path.display()
+        ))),
+        Err(error) => Err(ConfigError::Invalid(format!(
+            "{kind} `{name}` could not check cache {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+pub(crate) fn routed_request(
+    kind: &str,
+    name: &str,
+    url: &str,
+    headers: &BTreeMap<String, Vec<String>>,
+) -> Result<(Url, HeaderMap), ConfigError> {
+    let raw = url.trim();
+    validate_http_url(raw, kind, name)?;
+    let url = Url::parse(raw).ok().filter(|url| {
+        url.host().is_some() && url.port_or_known_default().is_some_and(|port| port != 0)
+    });
+    let authority = raw
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next());
+    let Some(url) = url.filter(|url| {
+        url.as_str().len() <= 8192
+            && authority.is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
+            && url[url::Position::BeforeUsername..url::Position::BeforeHost].is_empty()
+            && !raw.contains('\\')
+            && !raw
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    }) else {
+        return Err(ConfigError::Invalid(format!(
+            "{kind} `{name}` has an invalid routed HTTP URL [provider-route-url]"
+        )));
+    };
+
+    let mut result = HeaderMap::new();
+    let mut bytes = 0usize;
+    for (header, values) in headers {
+        let header = HeaderName::from_bytes(header.as_bytes()).map_err(|_| {
+            ConfigError::Invalid(format!("{kind} `{name}` has an invalid header name"))
+        })?;
+        if matches!(
+            header.as_str(),
+            "host"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "upgrade"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "trailer"
+                | "te"
+                | "expect"
+                | "keep-alive"
+                | "accept-encoding"
+        ) {
+            return Err(ConfigError::Invalid(format!(
+                "{kind} `{name}` sets reserved request header `{header}` [provider-route-header]"
+            )));
+        }
+        for value in values {
+            bytes = bytes.saturating_add(header.as_str().len() + value.len() + 4);
+            if bytes > 16 * 1024 || result.len() == 64 {
+                return Err(ConfigError::Invalid(format!(
+                    "{kind} `{name}` exceeds routed request header limits [provider-route-header]"
+                )));
+            }
+            let value = HeaderValue::from_str(value).map_err(|_| {
+                ConfigError::Invalid(format!(
+                    "{kind} `{name}` has an invalid value for header `{header}`"
+                ))
+            })?;
+            result.append(&header, value);
+        }
+    }
+    Ok((url, result))
 }
 
 pub(crate) fn validate_http_url(url: &str, kind: &str, name: &str) -> Result<(), ConfigError> {

@@ -9,7 +9,9 @@ use xudao_rules::{Network, Rule};
 use crate::BuildResult;
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
-use crate::fetch::{ensure_cached, resolve_path, validate_headers, validate_http_url};
+use crate::fetch::{
+    ensure_cached, ensure_routed_cache, resolve_path, validate_headers, validate_http_url,
+};
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
@@ -277,6 +279,8 @@ struct NativeRuleProvider {
     format: Option<String>,
     #[serde(default)]
     header: BTreeMap<String, HeaderValue>,
+    #[serde(default)]
+    proxy: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -581,16 +585,26 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             })?;
             validate_http_url(url, "rule provider", &name)?;
             validate_headers(&headers, "rule provider", &name)?;
-            ensure_cached(
-                "rule provider",
-                &name,
-                Some(url),
-                &resolved,
-                &headers,
-                &mut warnings,
-            )?;
+            if let Some(proxy) = provider.proxy.as_deref() {
+                ensure_routed_cache("rule provider", &name, proxy, url, &resolved, &headers)?;
+            } else {
+                ensure_cached(
+                    "rule provider",
+                    &name,
+                    Some(url),
+                    &resolved,
+                    &headers,
+                    &mut warnings,
+                )?;
+            }
             ProxyProviderKind::Http
         } else if provider.kind.eq_ignore_ascii_case("file") {
+            crate::provider_routes::validate_selector(
+                "rule provider",
+                &name,
+                ProxyProviderKind::File,
+                provider.proxy.as_deref(),
+            )?;
             if provider.url.is_some() {
                 warnings.push(format!(
                     "rule provider `{name}` sets url on a file provider; url is ignored"
@@ -626,6 +640,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
                 url,
                 interval_secs,
                 headers,
+                proxy: provider.proxy,
                 path: PathBuf::from(provider.path),
             },
         )?;

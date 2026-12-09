@@ -27,4 +27,4 @@ xudao-rules = { path = "../xudao-rules" }
 [dev-dependencies]
 hickory-proto.workspace = true
 tempfile = "3"
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }

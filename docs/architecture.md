@@ -235,16 +235,18 @@ matcher. Compiler tests compare kernel plans with userspace first match.
   once and changes only after a restart.
 - HTTP provider caches and file providers refresh on their configured positive
   interval; values below 60 seconds are clamped to 60, and missing or zero
-  intervals are not scheduled. HTTP fetches share the bounded loader: HTTP(S) only, validated
-  headers, 10-second timeouts, an 8 MiB limit, unchanged-content detection, and
-  atomic `0600` replacement. A failed fetch keeps the last good cache and does
+  intervals are not scheduled. HTTP(S) downloads validate headers and use
+  10-second timeouts, an 8 MiB limit, unchanged-content detection, and atomic
+  `0600` replacement. A failed fetch keeps the last good cache and does
   not reload. File providers poll modification time and length; the scheduler
   never rewrites them, bounds watched files and metadata checks per iteration,
   and keeps the last good snapshot when a changed file fails validation. Changes
-  from one round coalesce into one reload. Provider `proxy` fetch routing is not
-  implemented. See [ADR 0006](adr/0006-scheduled-provider-refresh.md),
-  [ADR 0009](adr/0009-scheduled-rule-provider-refresh.md), and
-  [ADR 0013](adr/0013-file-provider-refresh.md).
+  from one round coalesce into one reload. Explicit HTTP download selectors
+  use the engine's outbound transport and require a seed cache on load.
+  [ADR 0006](adr/0006-scheduled-provider-refresh.md),
+  [ADR 0009](adr/0009-scheduled-rule-provider-refresh.md),
+  [ADR 0013](adr/0013-file-provider-refresh.md),
+  [ADR 0020](adr/0020-provider-fetch-routing.md)
 - Process/UID metadata is attributed for Linux-local TCP connections and TUN UDP
   flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
   process rules need it. Forwarded and container flows have no local socket in

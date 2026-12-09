@@ -2,7 +2,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use crate::fetch::{fetch, read_bounded, validate_headers, validate_http_url, write_atomic};
+use http::HeaderMap;
+use url::Url;
+
+use crate::fetch::{
+    MAX_PROVIDER_BYTES, fetch, read_bounded, routed_request, validate_headers, validate_http_url,
+    write_atomic,
+};
 
 /// Minimum delay between automatic HTTP provider refreshes.
 pub const MIN_PROVIDER_REFRESH_INTERVAL_SECS: u64 = 60;
@@ -84,21 +90,54 @@ fn refresh_cache(
     path: &Path,
     headers: &BTreeMap<String, Vec<String>>,
 ) -> Result<ProviderCacheStatus, ProviderRefreshError> {
+    let bytes = download_direct_provider(kind, name, url, headers)?;
+    store_provider_cache(kind, name, path, &bytes)
+}
+
+/// Validate and download a provider using the legacy direct HTTP client.
+pub fn download_direct_provider(
+    kind: &str,
+    name: &str,
+    url: &str,
+    headers: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<u8>, ProviderRefreshError> {
     validate_http_url(url, kind, name)
         .map_err(|error| ProviderRefreshError::new("invalid-url", error.to_string()))?;
     validate_headers(headers, kind, name)
         .map_err(|error| ProviderRefreshError::new("invalid-headers", error.to_string()))?;
 
-    let bytes = fetch(url, headers)
-        .map_err(|error| ProviderRefreshError::new(error.code(), error.to_string()))?;
+    fetch(url, headers).map_err(|error| ProviderRefreshError::new(error.code(), error.to_string()))
+}
 
-    if let Ok(current) = read_bounded(kind, name, path) {
-        if current == bytes {
-            return Ok(ProviderCacheStatus::Unchanged);
-        }
+/// Validate the origin and request headers before downloading through a selector.
+pub fn routed_provider_request(
+    kind: &str,
+    name: &str,
+    url: &str,
+    headers: &BTreeMap<String, Vec<String>>,
+) -> Result<(Url, HeaderMap), ProviderRefreshError> {
+    routed_request(kind, name, url, headers)
+        .map_err(|error| ProviderRefreshError::new("invalid-routed-request", error.to_string()))
+}
+
+/// Compare and atomically publish downloaded provider bytes.
+pub fn store_provider_cache(
+    kind: &str,
+    name: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<ProviderCacheStatus, ProviderRefreshError> {
+    if bytes.len() as u64 > MAX_PROVIDER_BYTES {
+        return Err(ProviderRefreshError::new(
+            "fetch-too-large",
+            "provider response exceeds the cache size limit",
+        ));
+    }
+    if read_bounded(kind, name, path).is_ok_and(|current| current == bytes) {
+        return Ok(ProviderCacheStatus::Unchanged);
     }
 
-    write_atomic(path, &bytes).map_err(|error| {
+    write_atomic(path, bytes).map_err(|error| {
         ProviderRefreshError::new(
             "cache-write",
             format!("failed to write cache {}: {error}", path.display()),

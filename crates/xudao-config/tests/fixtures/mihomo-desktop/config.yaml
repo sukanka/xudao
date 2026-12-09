@@ -112,7 +112,7 @@ proxy-providers:
         - clashmeta
     override:
       additional-prefix: '[primary]'
-    proxy: 自动选择
+    proxy: DIRECT
 
 rule-providers:
   ads:

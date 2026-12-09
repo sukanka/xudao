@@ -10,7 +10,10 @@ use xudao_rules::Rule;
 use crate::BuildResult;
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
-use crate::fetch::{ensure_cached, read_text, resolve_path, validate_headers, validate_http_url};
+use crate::fetch::{
+    ensure_cached, ensure_routed_cache, read_text, resolve_path, validate_headers,
+    validate_http_url,
+};
 use crate::filter::CompiledFilter;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
@@ -722,16 +725,26 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             })?;
             validate_http_url(url, "rule provider", &name)?;
             validate_headers(&headers, "rule provider", &name)?;
-            ensure_cached(
-                "rule provider",
-                &name,
-                Some(url),
-                &resolved,
-                &headers,
-                &mut warnings,
-            )?;
+            if let Some(proxy) = provider.proxy.as_deref() {
+                ensure_routed_cache("rule provider", &name, proxy, url, &resolved, &headers)?;
+            } else {
+                ensure_cached(
+                    "rule provider",
+                    &name,
+                    Some(url),
+                    &resolved,
+                    &headers,
+                    &mut warnings,
+                )?;
+            }
             ProxyProviderKind::Http
         } else if provider.kind.eq_ignore_ascii_case("file") {
+            crate::provider_routes::validate_selector(
+                "rule provider",
+                &name,
+                ProxyProviderKind::File,
+                provider.proxy.as_deref(),
+            )?;
             if provider.url.is_some() {
                 warnings.push(format!(
                     "rule provider `{name}` sets url on a file provider; url is ignored"
@@ -751,11 +764,6 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             ProxyProviderKind::File => (None, provider.interval, BTreeMap::new()),
         };
 
-        if provider.proxy.is_some() {
-            warnings.push(format!(
-                "rule provider `{name}` fetch proxy is ignored; the provider is fetched directly"
-            ));
-        }
         providers.insert(
             name,
             ProviderSpec {
@@ -765,6 +773,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
                 url,
                 interval_secs,
                 headers,
+                proxy: provider.proxy,
                 path: PathBuf::from(path),
             },
         )?;
@@ -1545,7 +1554,6 @@ fn convert_proxy_providers(
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, ProxyProvider>, ConfigError> {
     let mut providers = BTreeMap::new();
-    let mut providers_with_proxy = Vec::new();
 
     for (name, provider) in raw {
         require_proxy_name(&name, "proxy provider")?;
@@ -1565,6 +1573,12 @@ fn convert_proxy_providers(
                 provider.kind
             )));
         };
+        crate::provider_routes::validate_selector(
+            "proxy provider",
+            &name,
+            kind,
+            provider.proxy.as_deref(),
+        )?;
         let path = provider.path.as_deref().ok_or_else(|| {
             ConfigError::Invalid(format!("proxy provider `{name}` is missing path"))
         })?;
@@ -1626,14 +1640,18 @@ fn convert_proxy_providers(
                 let url = provider.url.as_deref().ok_or_else(|| {
                     ConfigError::Invalid(format!("proxy provider `{name}` is missing url"))
                 })?;
-                ensure_cached(
-                    "proxy provider",
-                    &name,
-                    Some(url),
-                    &resolved,
-                    &headers,
-                    warnings,
-                )?;
+                if let Some(proxy) = provider.proxy.as_deref() {
+                    ensure_routed_cache("proxy provider", &name, proxy, url, &resolved, &headers)?;
+                } else {
+                    ensure_cached(
+                        "proxy provider",
+                        &name,
+                        Some(url),
+                        &resolved,
+                        &headers,
+                        warnings,
+                    )?;
+                }
                 read_text("proxy provider", &name, &resolved)?
             }
             ProxyProviderKind::File => {
@@ -1658,10 +1676,6 @@ fn convert_proxy_providers(
             )));
         }
 
-        if let Some(proxy) = provider.proxy.as_deref() {
-            providers_with_proxy.push(name.clone());
-            let _ = proxy;
-        }
         warn_provider_interval("proxy provider", &name, provider.interval, warnings);
 
         let mut nodes = Vec::new();
@@ -1720,14 +1734,6 @@ fn convert_proxy_providers(
                 nodes,
             },
         );
-    }
-
-    if !providers_with_proxy.is_empty() {
-        warnings.push(format!(
-            "proxy provider refresh proxy is ignored for {} provider(s): {}",
-            providers_with_proxy.len(),
-            providers_with_proxy.join(", ")
-        ));
     }
 
     Ok(providers)

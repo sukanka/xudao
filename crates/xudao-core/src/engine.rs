@@ -99,7 +99,7 @@ pub struct Engine {
 }
 
 /// Immutable routing snapshot built from one validated configuration.
-struct EngineState {
+pub(crate) struct EngineState {
     config: Arc<Config>,
     rules: RuleEngine,
     /// Compiled kernel plan. `None` when eBPF is disabled or the
@@ -367,6 +367,7 @@ impl RunningServer {
             });
         }
 
+        self.refresh = None;
         if let Some(dns) = &self.dns {
             dns.replace_resolver(Arc::clone(&state.resolver));
         }
@@ -400,7 +401,11 @@ impl RunningServer {
             if specs.is_empty() {
                 None
             } else {
-                Some(ProviderRefreshTask::spawn(specs, reload.clone()))
+                Some(ProviderRefreshTask::spawn_with_routes(
+                    specs,
+                    reload.clone(),
+                    Arc::clone(&state),
+                ))
             }
         });
 
@@ -949,7 +954,11 @@ impl Engine {
             if specs.is_empty() {
                 None
             } else {
-                Some(ProviderRefreshTask::spawn(specs, reload))
+                Some(ProviderRefreshTask::spawn_with_routes(
+                    specs,
+                    reload,
+                    Arc::clone(&state),
+                ))
             }
         });
 
@@ -972,6 +981,9 @@ impl Engine {
 impl EngineState {
     /// Build and fully validate one immutable routing snapshot.
     fn build(mut config: Config, shared: Arc<SharedState>) -> Result<Arc<Self>, CoreError> {
+        config
+            .validate_provider_routes()
+            .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
         let mut outbounds = BTreeMap::new();
         for (name, outbound) in &config.outbounds {
             outbounds.insert(name.clone(), convert_outbound(outbound));
@@ -1263,6 +1275,11 @@ impl EngineState {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(key, group)| (key.as_str(), group))
+    }
+
+    pub(crate) fn provider_route(&self, selector: &str) -> Option<(&ProxyOutbound, &Dialer)> {
+        self.resolve_route(selector, 0)
+            .map(|(_, outbound)| (outbound, &self.dialer))
     }
 
     fn resolve_route<'a>(

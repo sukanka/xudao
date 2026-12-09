@@ -10,12 +10,14 @@ mod load;
 mod mihomo;
 mod model;
 mod native;
+mod provider_routes;
 mod providers;
 mod refresh;
 mod smux;
 mod stream_transport;
 
 pub use error::ConfigError;
+pub use fetch::MAX_PROVIDER_BYTES;
 pub use geo::{GeoSiteData, geosite_domains};
 pub use hysteria2::Hysteria2PortHopping;
 pub use load::{
@@ -33,7 +35,8 @@ pub use model::{
 };
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
-    refresh_provider_cache, refresh_rule_provider_cache,
+    download_direct_provider, refresh_provider_cache, refresh_rule_provider_cache,
+    routed_provider_request, store_provider_cache,
 };
 
 pub use smux::SmuxConfig;

@@ -220,6 +220,7 @@ fn validate(
         }
     }
     validate_groups(config)?;
+    config.validate_provider_routes()?;
 
     if config.mode == Mode::Rule && config.rules.is_empty() {
         warnings.push("mode is `rule` but no rules are configured".to_string());
