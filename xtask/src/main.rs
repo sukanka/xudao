@@ -24,6 +24,7 @@ Usage: cargo xtask <command>
 Commands:
     ebpf build [--release] [--gki]    Build the eBPF classifier object
     ebpf verify [--gki]               Verify a built object and its .BTF section
+    compat --suite <suite>            Run a configuration compatibility corpus
     help                              Show this help
 
 The eBPF build requires a nightly cargo/rustc with rust-src, and bpf-linker.
@@ -31,7 +32,10 @@ The eBPF build requires a nightly cargo/rustc with rust-src, and bpf-linker.
 release mode. --gki selects the Android GKI 6.1 variant.
 
 The linker is taken from CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER, then
-`bpf-linker` in PATH, then ~/.cargo/bin/bpf-linker.";
+`bpf-linker` in PATH, then ~/.cargo/bin/bpf-linker.
+
+Supported compatibility suites: mihomo. The corpus needs no network, root, or
+eBPF support.";
 
 const EBPF_USAGE: &str = "\
 Usage: cargo xtask ebpf <build|verify> [--release] [--gki]
@@ -42,6 +46,14 @@ Usage: cargo xtask ebpf <build|verify> [--release] [--gki]
 Options:
     --release  Accepted for compatibility; builds are always release
     --gki      Use the Android GKI 6.1 variant (xudao-ebpf-gki.o)";
+
+const COMPAT_USAGE: &str = "\
+Usage: cargo xtask compat --suite <suite>
+
+    --suite mihomo   Run the mihomo configuration compatibility corpus
+
+The corpus lives in tests/compat/mihomo and runs through the `xudao-config`
+integration test. It needs no network, root, or eBPF support.";
 
 const EBPF_MANIFEST: &str = "crates/xudao-ebpf/Cargo.toml";
 const EBPF_TARGET: &str = "bpfel-unknown-none";
@@ -56,11 +68,33 @@ struct EbpfOptions {
     gki: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompatSuite {
+    Mihomo,
+}
+
+impl CompatSuite {
+    fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("mihomo") {
+            Some(Self::Mihomo)
+        } else {
+            None
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mihomo => "mihomo",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help(&'static str),
     Build(EbpfOptions),
     Verify(EbpfOptions),
+    Compat(CompatSuite),
 }
 
 fn main() -> ExitCode {
@@ -75,6 +109,10 @@ fn main() -> ExitCode {
             Err(error) => fail(&error),
         },
         Ok(Action::Verify(options)) => match verify(options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(&error),
+        },
+        Ok(Action::Compat(suite)) => match run_compat(suite) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(&error),
         },
@@ -99,6 +137,7 @@ fn parse_args(args: &[OsString]) -> Result<Action, String> {
     match first.to_str() {
         Some("help" | "-h" | "--help") => Ok(Action::Help(USAGE)),
         Some("ebpf") => parse_ebpf(&args[1..]),
+        Some("compat") => parse_compat(&args[1..]),
         Some(other) => Err(format!("unknown command `{other}`")),
         None => Err(format!("unknown argument `{}`", first.to_string_lossy())),
     }
@@ -156,6 +195,60 @@ fn parse_ebpf_options(
     } else {
         Ok(Action::Verify(options))
     }
+}
+
+fn parse_compat(args: &[OsString]) -> Result<Action, String> {
+    let mut suite = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(Action::Help(COMPAT_USAGE)),
+            Some("--suite") => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "`--suite` requires a value; supported suites: mihomo".to_string()
+                })?;
+                let value = value.to_str().ok_or_else(|| {
+                    format!(
+                        "unknown `--suite` value `{}`; supported suites: mihomo",
+                        value.to_string_lossy()
+                    )
+                })?;
+                record_suite(&mut suite, value)?;
+                index += 2;
+                continue;
+            }
+            Some(value) if value.starts_with("--suite=") => {
+                record_suite(&mut suite, value.trim_start_matches("--suite="))?;
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unknown argument `{other}` for `cargo xtask compat`"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "unknown argument `{}` for `cargo xtask compat`",
+                    arg.to_string_lossy()
+                ));
+            }
+        }
+        index += 1;
+    }
+    let suite = suite.ok_or_else(|| {
+        "`cargo xtask compat` requires `--suite`; supported suites: mihomo".to_string()
+    })?;
+    Ok(Action::Compat(suite))
+}
+
+fn record_suite(suite: &mut Option<CompatSuite>, value: &str) -> Result<(), String> {
+    let parsed = CompatSuite::parse(value).ok_or_else(|| {
+        format!("unknown compatibility suite `{value}`; supported suites: mihomo")
+    })?;
+    if suite.replace(parsed).is_some() {
+        return Err("`--suite` was given more than once".to_string());
+    }
+    Ok(())
 }
 
 fn workspace_root() -> Result<PathBuf, String> {
@@ -597,6 +690,39 @@ fn verify(options: EbpfOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn run_compat(suite: CompatSuite) -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+    let cargo = detect_cargo()?;
+    println!(
+        "running {} compatibility corpus from {}",
+        suite.as_str(),
+        workspace_root.join("tests/compat/mihomo").display()
+    );
+    let status = Command::new(&cargo)
+        .current_dir(&workspace_root)
+        .arg("test")
+        .arg("--locked")
+        .arg("-p")
+        .arg("xudao-config")
+        .arg("--test")
+        .arg("mihomo_corpus")
+        .status()
+        .map_err(|error| {
+            format!(
+                "cannot execute `{}` for the compatibility corpus: {error}",
+                cargo.display()
+            )
+        })?;
+    if !status.success() {
+        return Err(format!(
+            "{} compatibility corpus failed ({status})",
+            suite.as_str()
+        ));
+    }
+    println!("{} compatibility corpus passed", suite.as_str());
+    Ok(())
+}
+
 fn verify_btf(path: &Path) -> Result<(), String> {
     if let Some(readelf) = find_in_path(OsStr::new("llvm-readelf")) {
         let output = Command::new(&readelf)
@@ -764,6 +890,37 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["ebpf", "build", "--help"])),
             Ok(Action::Help(EBPF_USAGE))
+        );
+    }
+
+    #[test]
+    fn compat_requires_a_supported_suite() {
+        assert_eq!(
+            parse_args(&args(&["compat", "--suite", "mihomo"])),
+            Ok(Action::Compat(CompatSuite::Mihomo))
+        );
+        assert_eq!(
+            parse_args(&args(&["compat", "--suite=mihomo"])),
+            Ok(Action::Compat(CompatSuite::Mihomo))
+        );
+
+        let error = parse_args(&args(&["compat"])).expect_err("suite is required");
+        assert!(error.contains("--suite"), "unexpected error: {error}");
+
+        let error = parse_args(&args(&["compat", "--suite", "sing-box"]))
+            .expect_err("unknown suite must be rejected");
+        assert!(error.contains("sing-box"), "unexpected error: {error}");
+
+        let error = parse_args(&args(&["compat", "--suite", "mihomo", "--suite", "mihomo"]))
+            .expect_err("duplicate suite must be rejected");
+        assert!(
+            error.contains("more than once"),
+            "unexpected error: {error}"
+        );
+
+        assert_eq!(
+            parse_args(&args(&["compat", "--help"])),
+            Ok(Action::Help(COMPAT_USAGE))
         );
     }
 
