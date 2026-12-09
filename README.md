@@ -488,12 +488,14 @@ For mihomo YAML, place `GeoIP.dat` and `GeoSite.dat` (or lowercase
 `geoip.dat`/`geosite.dat`) in the `-d` data directory or the working directory,
 or set `XUDAO_GEOIP_PATH` / `XUDAO_GEOSITE_PATH`. Explicit native TOML paths and
 environment variables take precedence over data-directory discovery.
-`GEOIP,LAN` and `GEOIP,PRIVATE` use built-in private ranges. Regex entries inside
-GEOSITE data are skipped with a warning, and `GEOSITE,code@attr` filters by entry
-attribute. Geo entries are compiled into one compact matcher per configured
-code, and rule-provider and geo matchers are shared with `Arc`. If geo data is
-unavailable, `check` reports a warning and keeps the rules unexpanded; `run`
-refuses to start rather than silently ignoring them.
+`GEOIP,LAN` and `GEOIP,PRIVATE` use built-in private ranges. Valid, supported
+regex entries inside GEOSITE data participate in matching; unsupported or
+invalid patterns are skipped with a warning, and `GEOSITE,code@attr` filters by
+entry attribute. The [configuration guide](docs/config.md) documents the regex
+bounds and handling. Geo entries are compiled into one compact matcher per
+configured code, and rule-provider and geo matchers are shared with `Arc`. If
+geo data is unavailable, `check` reports a warning and keeps the rules
+unexpanded; `run` refuses to start rather than silently ignoring them.
 
 ## Control API
 

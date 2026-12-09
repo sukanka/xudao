@@ -417,9 +417,11 @@ geosite_path = "/path/to/geosite.dat"
 mihomo YAML 可以把 `GeoIP.dat`、`GeoSite.dat`（或小写 `geoip.dat`、
 `geosite.dat`）放在 `-d` 数据目录或工作目录，也可以设置 `XUDAO_GEOIP_PATH` /
 `XUDAO_GEOSITE_PATH`。显式的原生 TOML 路径和环境变量优先于数据目录发现。
-`GEOIP,LAN` 和 `GEOIP,PRIVATE` 使用内置私有地址段；GEOSITE 数据中的正则条目
-会跳过并给出警告，`GEOSITE,code@attr` 会按条目属性过滤。geo 数据缺失时，`check`
-会警告并保留未展开的规则；`run` 会拒绝启动，而不是静默忽略这些规则。
+`GEOIP,LAN` 和 `GEOIP,PRIVATE` 使用内置私有地址段；GEOSITE 数据中受支持且有效的
+正则条目会参与匹配，无法支持或无效的模式会跳过并给出警告，`GEOSITE,code@attr`
+会按条目属性过滤。正则条目的尺寸上限与处理方式见[配置指南](docs/config.md)。
+geo 数据缺失时，`check` 会警告并保留未展开的规则；`run` 会拒绝启动，而不是
+静默忽略这些规则。
 
 ## 控制 API
 
