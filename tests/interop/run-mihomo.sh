@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
-# Start a reference mihomo with VMess/VLESS/Trojan TCP and WebSocket listeners
-# and run the env-gated wire interop test. This script is intentionally not
-# wired into normal CI; run it manually with network/loopback access.
+# Start a reference mihomo with VMess/VLESS/Trojan TCP, WebSocket, and gRPC
+# listeners and run the env-gated wire interop test. mihomo's inbound listeners
+# do not implement its client-only HTTP/2 PUT transport, so that case is
+# reported as skipped. This script is intentionally not wired into normal CI;
+# run it manually with network/loopback access.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 MIHOMO="${MIHOMO_BIN:-/usr/bin/mihomo}"
 TMP="$(mktemp -d)"
 PID=""
+PORTS="21001 21002 21003 21004 21005 21006 21007 21008 21009 21010 21011 21012 21013 21014 21015"
 
 cleanup() {
     if [ -n "$PID" ]; then
-        kill "$PID" 2>/dev/null || true
+        kill -TERM "$PID" 2>/dev/null || true
+        for _ in $(seq 1 50); do
+            kill -0 "$PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "$PID" 2>/dev/null || true
         wait "$PID" 2>/dev/null || true
     fi
     rm -rf "$TMP"
@@ -22,6 +30,15 @@ if [ ! -x "$MIHOMO" ]; then
     echo "mihomo reference binary not found at $MIHOMO" >&2
     exit 1
 fi
+
+# Reject collisions with an already-bound loopback port before starting the
+# reference peer so the fixed fixture ports stay deterministic.
+for port in $PORTS; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        echo "loopback port $port is already in use" >&2
+        exit 1
+    fi
+done
 
 openssl req -x509 -newkey rsa:2048 -sha256 -days 1 -nodes \
     -keyout "$TMP/key.pem" -out "$TMP/cert.pem" \
@@ -102,6 +119,46 @@ listeners:
     users:
       - username: fixture
         password: fixture-trojan
+  - name: vmess-grpc
+    type: vmess
+    listen: 127.0.0.1
+    port: 21012
+    grpc-service-name: fixture.Gun
+    users:
+      - username: fixture
+        uuid: 11111111-1111-4111-8111-111111111111
+        alterId: 0
+  - name: vmess-tls-grpc
+    type: vmess
+    listen: 127.0.0.1
+    port: 21013
+    certificate: $TMP/cert.pem
+    private-key: $TMP/key.pem
+    grpc-service-name: fixture.Gun
+    users:
+      - username: fixture
+        uuid: 11111111-1111-4111-8111-111111111111
+        alterId: 0
+  - name: vless-tls-grpc
+    type: vless
+    listen: 127.0.0.1
+    port: 21014
+    certificate: $TMP/cert.pem
+    private-key: $TMP/key.pem
+    grpc-service-name: fixture.Gun
+    users:
+      - username: fixture
+        uuid: 22222222-2222-4222-8222-222222222222
+  - name: trojan-tls-grpc
+    type: trojan
+    listen: 127.0.0.1
+    port: 21015
+    certificate: $TMP/cert.pem
+    private-key: $TMP/key.pem
+    grpc-service-name: fixture.Gun
+    users:
+      - username: fixture
+        password: fixture-trojan
   - name: ss2022-aes-128
     type: shadowsocks
     listen: 127.0.0.1
@@ -143,7 +200,7 @@ for _ in $(seq 1 100); do
         exit 1
     fi
     ready=1
-    for port in 21001 21002 21003 21004 21005 21006 21007 21008 21009 21010 21011; do
+    for port in $PORTS; do
         if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
             ready=0
             break

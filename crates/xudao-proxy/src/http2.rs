@@ -172,7 +172,10 @@ impl Http2Stream {
             if !self.data.is_empty() {
                 let previous_len = self.data.len();
                 if let Some(decoder) = &mut self.grpc {
-                    self.message = decoder.decode(&mut self.data)?.unwrap_or_default();
+                    if let Some(message) = decoder.decode(&mut self.data)? {
+                        decoder.received_message = true;
+                        self.message = message;
+                    }
                 } else {
                     copy_bytes(&mut self.data, buf);
                 }
@@ -197,8 +200,13 @@ impl Http2Stream {
                 }
             }
             let trailers = ready!(body.poll_trailers(cx)).map_err(io::Error::other)?;
-            if self.grpc.is_some() {
-                validate_grpc_status(trailers.as_ref())?;
+            if let Some(decoder) = &self.grpc {
+                if let Some(trailers) = trailers {
+                    validate_grpc_status(&trailers)?;
+                } else if !decoder.received_message {
+                    // Mihomo Gun can end a framed response without trailers.
+                    return Poll::Ready(Err(invalid_data("missing gRPC status")));
+                }
             }
             self.response = ResponseState::End;
             return Poll::Ready(Ok(()));
@@ -327,7 +335,7 @@ fn validate_response(response: Response<RecvStream>, grpc: bool) -> io::Result<R
             return Err(invalid_data("gRPC compression is unsupported"));
         }
         if parts.headers.contains_key("grpc-status") {
-            validate_grpc_status(Some(&parts.headers))?;
+            validate_grpc_status(&parts.headers)?;
             if !body.is_end_stream() {
                 return Err(invalid_data("gRPC status is only valid at end of stream"));
             }
@@ -337,10 +345,7 @@ fn validate_response(response: Response<RecvStream>, grpc: bool) -> io::Result<R
     Ok(ResponseState::Body(body))
 }
 
-fn validate_grpc_status(trailers: Option<&HeaderMap>) -> io::Result<()> {
-    let Some(trailers) = trailers else {
-        return Err(invalid_data("missing gRPC status"));
-    };
+fn validate_grpc_status(trailers: &HeaderMap) -> io::Result<()> {
     let mut values = trailers.get_all("grpc-status").iter();
     let status = values
         .next()
@@ -384,6 +389,7 @@ fn encode_grpc_message(data: &[u8]) -> Bytes {
 
 #[derive(Default)]
 struct GrpcDecoder {
+    received_message: bool,
     prefix: [u8; GRPC_PREFIX_LEN],
     prefix_len: usize,
     remaining: usize,
