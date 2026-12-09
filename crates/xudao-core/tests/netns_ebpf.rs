@@ -3,8 +3,9 @@ use std::process::Command;
 
 /// Run the network-namespace harness for the eBPF DIRECT fast path.
 ///
-/// The harness builds a three-namespace topology, forwards real TCP/UDP traffic
-/// through the TC classifier, asserts the DIRECT and rule-punt counters, checks
+/// The harness builds a three-namespace topology, forwards real IPv4 and IPv6
+/// TCP/UDP traffic through the TC classifier, asserts the DIRECT and rule-punt
+/// counters, checks
 /// the published state map, exercises an in-process plan reload with an
 /// established direct connection, and verifies cleanup after SIGTERM.
 ///

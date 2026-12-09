@@ -3,8 +3,9 @@
 #
 # Proves, with real forwarded traffic, that:
 #
-# - the TC classifier attached to the forwarding ingress marks a DIRECT prefix
-#   in the kernel, so neither TPROXY nor the UDP/TUN capture handles it;
+# - the TC classifier attached to the forwarding ingress marks IPv4 and IPv6
+#   DIRECT prefixes in the kernel, so neither TPROXY nor the UDP/TUN capture
+#   handles them;
 # - a proxied prefix is punted to the existing TPROXY/TUN/userspace datapath
 #   even though the plan also carries a terminal MATCH,DIRECT default;
 # - XUDAO_STATE and XUDAO_STATS publish the expected ABI, generation, and
@@ -43,6 +44,7 @@ UDP_PORT=19001
 TRANSPARENT_PORT=7893
 DIRECT_IP=198.51.100.2
 PROXIED_IP=203.0.113.2
+DIRECT6_IP=2001:db8:2::2
 TMP=$(mktemp -d /tmp/xudao-ebpf.XXXXXX)
 LOG="$TMP/xudao.log"
 SOCKS_LOG="$TMP/socks.log"
@@ -201,6 +203,7 @@ proxies:
 rules:
   - IP-CIDR,198.51.100.0/24,$direct_target
   - IP-CIDR,203.0.113.0/24,PROXY
+  - IP-CIDR6,2001:db8:2::/64,DIRECT
   - MATCH,DIRECT
 YAML
 }
@@ -235,7 +238,14 @@ done
 # dummy default route so the proxy namespace is not a dead end.
 ip netns add "$NS"
 ip netns exec "$NS" ip link set lo up
+# Disable IPv6 duplicate-address detection in the test namespaces. With DAD
+# enabled the first IPv6 SYN can race the address becoming usable, which looks
+# like a datapath failure.
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$NS" sysctl -qw net.ipv4.ip_forward=1
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.forwarding=1
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
 ip netns exec "$NS" ip link add dummy0 type dummy
@@ -245,22 +255,32 @@ ip netns exec "$NS" ip route add default dev dummy0
 
 ip netns add "$CLIENT_NS"
 ip netns exec "$CLIENT_NS" ip link set lo up
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
+ip netns exec "$CLIENT_NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$NS" ip link add veth-s type veth peer name veth-c
 ip netns exec "$NS" ip link set veth-c netns "$CLIENT_NS"
 ip netns exec "$NS" ip addr add 10.99.0.1/24 dev veth-s
+ip netns exec "$NS" ip -6 addr add 2001:db8:1::1/64 dev veth-s
 ip netns exec "$NS" ip link set veth-s up
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.veth-s.rp_filter=0
 ip netns exec "$CLIENT_NS" ip addr add 10.99.0.2/24 dev veth-c
+ip netns exec "$CLIENT_NS" ip -6 addr add 2001:db8:1::2/64 dev veth-c
 ip netns exec "$CLIENT_NS" ip link set veth-c up
 ip netns exec "$CLIENT_NS" ip route add default via 10.99.0.1 dev veth-c
+ip netns exec "$CLIENT_NS" ip -6 route add default via 2001:db8:1::1 dev veth-c
 
 ip netns add "$ECHO_NS"
 ip netns exec "$ECHO_NS" ip link set lo up
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
+ip netns exec "$ECHO_NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
 ip netns exec "$NS" ip link add veth-o type veth peer name veth-e
 ip netns exec "$NS" ip link set veth-e netns "$ECHO_NS"
 ip netns exec "$NS" ip addr add 198.51.100.1/24 dev veth-o
+ip netns exec "$NS" ip -6 addr add 2001:db8:2::1/64 dev veth-o
 ip netns exec "$NS" ip link set veth-o up
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.veth-o.rp_filter=0
 # The DIRECT prefix is on-link; the PROXIED prefix is routed toward the same
@@ -268,16 +288,21 @@ ip netns exec "$NS" sysctl -qw net.ipv4.conf.veth-o.rp_filter=0
 ip netns exec "$NS" ip route add 203.0.113.0/24 dev veth-o
 ip netns exec "$ECHO_NS" ip addr add 198.51.100.2/24 dev veth-e
 ip netns exec "$ECHO_NS" ip addr add 203.0.113.2/24 dev veth-e
+ip netns exec "$ECHO_NS" ip -6 addr add 2001:db8:2::2/64 dev veth-e
 ip netns exec "$ECHO_NS" ip link set veth-e up
 ip netns exec "$ECHO_NS" ip route add default via 198.51.100.1 dev veth-e
+ip netns exec "$ECHO_NS" ip -6 route add default via 2001:db8:2::1 dev veth-e
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.veth-e.rp_filter=0
 
-# Real echo servers on both prefixes: 198.51.100.2 must be reached by kernel
-# forwarding, 203.0.113.2 only matters to the userspace TUN/SOCKS path.
+# Real echo servers on all three prefixes: 198.51.100.2 and 2001:db8:2::2
+# must be reached by kernel forwarding, 203.0.113.2 only matters to the
+# userspace TUN/SOCKS path.
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" \
     "$DIRECT_IP" "$TCP_PORT" "$UDP_PORT" >"$TMP/echo-direct.log" 2>&1 &
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" \
     "$PROXIED_IP" "$TCP_PORT" "$UDP_PORT" >"$TMP/echo-proxied.log" 2>&1 &
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" \
+    "$DIRECT6_IP" "$TCP_PORT" "$UDP_PORT" >"$TMP/echo-direct6.log" 2>&1 &
 ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_dns.py" >"$TMP/dns.log" 2>&1 &
 ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_socks5.py" >"$SOCKS_LOG" 2>&1 &
 sleep 1
@@ -314,6 +339,7 @@ ip netns exec "$NS" bpftool -j prog show name xudao_classify >"$TMP/prog.json"
 
 direct_before=$(stats_total 0) || fail "cannot read XUDAO_STATS index 0"
 punt_before=$(stats_total 11) || fail "cannot read XUDAO_STATS index 11"
+direct6_before=$(stats_total 1) || fail "cannot read XUDAO_STATS index 1"
 
 # 1. Forwarded TCP to the DIRECT prefix. Success alone is not enough: a
 #    userspace DIRECT relay would also reach the echo, so also require that no
@@ -342,6 +368,33 @@ if grep -Fq "$DIRECT_IP" "$SOCKS_LOG"; then
     fail "direct UDP traffic reached the mock SOCKS server"
 fi
 echo "direct: forwarded TCP/UDP echoed without a userspace flow (DIRECT counter $direct_before -> $direct_after_udp)"
+
+# 2b. Forwarded IPv6 TCP/UDP to the explicit IP-CIDR6 DIRECT prefix. The
+#     DIRECT IPv6 counter proves the classifier parsed the IPv6 header and the
+#     userspace plan published the v6 prefix; the no-flow checks prove neither
+#     TPROXY nor the TUN capture accepted the traffic.
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
+    tcp "$DIRECT6_IP" "$TCP_PORT" direct6-tcp
+sleep 0.2
+direct6_after_tcp=$(stats_total 1) || fail "cannot read XUDAO_STATS index 1"
+[ "$direct6_after_tcp" -gt "$direct6_before" ] ||
+    fail "DIRECT IPv6 counter (index 1) did not increase for forwarded TCP: $direct6_before -> $direct6_after_tcp"
+assert_no_flow connecting "[$DIRECT6_IP]:$TCP_PORT"
+if grep -Fq "$DIRECT6_IP" "$SOCKS_LOG"; then
+    fail "direct IPv6 TCP traffic reached the mock SOCKS server"
+fi
+
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
+    udp "$DIRECT6_IP" "$UDP_PORT" direct6-udp
+sleep 0.2
+direct6_after_udp=$(stats_total 1) || fail "cannot read XUDAO_STATS index 1"
+[ "$direct6_after_udp" -gt "$direct6_after_tcp" ] ||
+    fail "DIRECT IPv6 counter (index 1) did not increase for forwarded UDP: $direct6_after_tcp -> $direct6_after_udp"
+assert_no_flow "opening UDP flow" "[$DIRECT6_IP]:$UDP_PORT"
+if grep -Fq "$DIRECT6_IP" "$SOCKS_LOG"; then
+    fail "direct IPv6 UDP traffic reached the mock SOCKS server"
+fi
+echo "direct6: forwarded TCP/UDP echoed without a userspace flow (DIRECT IPv6 counter $direct6_before -> $direct6_after_udp)"
 
 # 3. Forwarded TCP to the PUNT prefix must take TPROXY into the userspace
 #    engine and the mock SOCKS outbound. The more specific PUNT entry is what
