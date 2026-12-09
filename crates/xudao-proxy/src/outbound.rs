@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +78,11 @@ pub struct Hysteria2Outbound {
     client: Arc<ReconnectableClient>,
 }
 
+pub struct Hysteria2HopConfig {
+    pub ports: String,
+    pub interval_secs: RangeInclusive<u64>,
+}
+
 struct Hysteria2UdpSession {
     session: rsteria2::UdpSession,
     target: String,
@@ -108,12 +114,32 @@ impl Hysteria2Outbound {
         skip_cert_verify: bool,
         obfs_password: Option<&str>,
     ) -> Self {
+        Self::new_with_hopping(
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+            obfs_password,
+            None,
+        )
+    }
+
+    pub fn new_with_hopping(
+        server: &str,
+        port: u16,
+        password: &str,
+        sni: Option<&str>,
+        skip_cert_verify: bool,
+        obfs_password: Option<&str>,
+        hopping: Option<Hysteria2HopConfig>,
+    ) -> Self {
         let server_addr = if server.starts_with('[') || !server.contains(':') {
             format!("{server}:{port}")
         } else {
             format!("[{server}]:{port}")
         };
-        let config = rsteria2::Config {
+        let mut config = rsteria2::Config {
             server_addr,
             server_name: sni.unwrap_or_default().to_string(),
             auth: password.to_string(),
@@ -121,6 +147,11 @@ impl Hysteria2Outbound {
             obfs_password: obfs_password.unwrap_or_default().to_string(),
             ..Default::default()
         };
+        if let Some(hopping) = hopping {
+            config.hop_ports = hopping.ports;
+            config.hop_interval_min_secs = *hopping.interval_secs.start();
+            config.hop_interval_max_secs = *hopping.interval_secs.end();
+        }
         Self {
             client: Arc::new(ReconnectableClient::new(config)),
         }

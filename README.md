@@ -45,9 +45,10 @@ still in progress.
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
   Trojan (TLS TCP and WebSocket), VLESS (TCP and WebSocket, optional TLS), VMess
   AEAD (TCP and WebSocket, optional TLS; `auto`, `aes-128-gcm`, and
-  `chacha20-poly1305`), and Hysteria2 (QUIC). `skip-cert-verify` is honored for
-  Trojan, VLESS, VMess, and Hysteria2 with a warning. TCP remains the default
-  transport; UDP support is listed in the matrix below.
+  `chacha20-poly1305`), and Hysteria2 (QUIC). Hysteria2 supports destination
+  port hopping through `ports` or `mport` in both config formats.
+  `skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 with a
+  warning. TCP is the default transport. See the UDP support matrix below.
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
   SOCKS-enabled inbounds expose it to local applications through `UDP ASSOCIATE`,
@@ -105,8 +106,7 @@ still in progress.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
   attributable tuple.
-- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, Hysteria2 port hopping, and
-  multiplexed transports.
+- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, and multiplexed transports.
 - Android `VpnService` integration.
 - Full Clash dashboard parity.
 
@@ -245,9 +245,9 @@ A transparent inbound with `block_quic = true` drops UDP/443 before sniffing
 in both TCP and TUN modes. TUN-only mode allows QUIC by default. In mihomo
 YAML, configure `sniffer.sniff.QUIC.ports` to use Initial SNI for domain rules
 and tracking. Config validation requires `block_quic = false` on a transparent
-inbound when a Hysteria2 server uses UDP/443. `skip-cert-verify` is
-honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning; it is
-never enabled implicitly.
+inbound when a Hysteria2 server uses UDP/443, including when `443` is in its
+hop set. Certificate verification is on by default. `skip-cert-verify` is
+honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning.
 
 ## eBPF fast path (Linux)
 
@@ -354,9 +354,11 @@ datagrams cannot be represented (an empty chunk ends the session), payloads are
 limited to 65,519 bytes, and the 16-bit chunk counter caps each direction at
 65,536 datagrams per session.
 
-SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 still uses
-`rsteria2`'s own socket handling, so the outbound mark is not applied to its QUIC
-socket; all other UDP outbound sockets honor the mark.
+SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 uses `rsteria2`'s
+internal, unmarked QUIC socket. Port hopping changes the destination port on
+that socket while TCP streams and UDP sessions share the QUIC connection.
+Other UDP outbound sockets honor the outbound mark.
+See [the Hysteria2 configuration reference](docs/config.md#hysteria2-port-hopping).
 
 Transparent UDP limitations: IPv4 and IPv6 headers are parsed, but IP fragments
 and IPv6 extension headers are dropped, and oversized replies rely on kernel

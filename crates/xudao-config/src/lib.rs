@@ -5,6 +5,7 @@ mod error;
 mod fetch;
 mod filter;
 mod geo;
+mod hysteria2;
 mod load;
 mod mihomo;
 mod model;
@@ -14,6 +15,7 @@ mod refresh;
 
 pub use error::ConfigError;
 pub use geo::{GeoSiteData, geosite_domains};
+pub use hysteria2::Hysteria2PortHopping;
 pub use load::{
     ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, load_from_path, load_from_path_with_base,
     parse_mihomo, parse_native,

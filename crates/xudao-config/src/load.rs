@@ -344,7 +344,7 @@ fn validate(
         .iter()
         .any(|inbound| inbound.transparent && inbound.block_quic)
         && config.outbounds.values().any(
-            |outbound| matches!(outbound, Outbound::Hysteria2(settings) if settings.port == 443),
+            |outbound| matches!(outbound, Outbound::Hysteria2(settings) if settings.uses_server_port(443)),
         )
     {
         return Err(ConfigError::Invalid(

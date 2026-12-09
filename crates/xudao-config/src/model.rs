@@ -292,10 +292,19 @@ pub struct VmessOutbound {
 pub struct Hysteria2Outbound {
     pub server: String,
     pub port: u16,
+    pub hopping: Option<crate::Hysteria2PortHopping>,
     pub password: String,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     pub obfs_password: Option<String>,
+}
+
+impl Hysteria2Outbound {
+    pub(crate) fn uses_server_port(&self, port: u16) -> bool {
+        self.hopping
+            .as_ref()
+            .map_or(self.port == port, |hopping| hopping.contains(port))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -159,6 +159,12 @@ fn loads_full_desktop_fixture() {
         other => panic!("expected Hysteria2, got {other:?}"),
     };
     assert!(hk.skip_cert_verify);
+    let hopping = match config.resolve_outbound("[primary]HY ports") {
+        Some(Outbound::Hysteria2(settings)) => settings.hopping.as_ref().expect("hop set"),
+        other => panic!("expected Hysteria2, got {other:?}"),
+    };
+    assert_eq!(hopping.port_spec(), "60000-65530");
+    assert_eq!(hopping.interval_secs(), 30..=30);
 
     let auto = &config.groups["自动选择"];
     assert_eq!(auto.kind, GroupKind::UrlTest);
@@ -256,7 +262,7 @@ fn loads_full_desktop_fixture() {
             .any(|warning| warning.contains("`vless` with xtls flow"))
     );
     assert!(
-        loaded
+        !loaded
             .warnings
             .iter()
             .any(|warning| warning.contains("port hopping"))

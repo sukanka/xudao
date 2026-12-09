@@ -893,12 +893,15 @@ fn multiplexing_fixture() {
 
 #[test]
 fn hysteria2_port_hopping_fixture() {
-    let loaded = load("deviation-hysteria2-port-hopping");
+    let loaded = load("hysteria2-port-hopping");
     let config = &loaded.config;
 
     match config.resolve_outbound("hy2-hopping") {
         Some(Outbound::Hysteria2(settings)) => {
             assert_eq!(settings.port, 8443);
+            let hopping = settings.hopping.as_ref().expect("hop set");
+            assert_eq!(hopping.port_spec(), "1000-2000,3000");
+            assert_eq!(hopping.interval_secs(), 20..=20);
             assert_eq!(settings.sni.as_deref(), Some("hy2.example.invalid"));
             assert!(settings.skip_cert_verify);
             assert_eq!(settings.obfs_password.as_deref(), Some("fixture-obfs"));
@@ -906,10 +909,7 @@ fn hysteria2_port_hopping_fixture() {
         other => panic!("expected Hysteria2, got {other:?}"),
     }
 
-    assert_warning(
-        &loaded,
-        "port hopping is not implemented, using the base port",
-    );
+    assert_no_warning(&loaded, "port hopping");
     assert_warning(&loaded, "skip-cert-verify");
 }
 
@@ -992,7 +992,6 @@ fn corpus_inventory_is_fully_asserted() {
 
     let expected = [
         "deviation-http-udp",
-        "deviation-hysteria2-port-hopping",
         "deviation-multiplexing",
         "deviation-vless-reality-flow",
         "deviation-vmess-legacy",
@@ -1001,6 +1000,7 @@ fn corpus_inventory_is_fully_asserted() {
         "ebpf",
         "geo",
         "groups",
+        "hysteria2-port-hopping",
         "inbounds",
         "proxies",
         "proxy-providers",

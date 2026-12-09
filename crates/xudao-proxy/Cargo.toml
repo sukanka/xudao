@@ -27,3 +27,10 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
+
+[dev-dependencies]
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+quinn.workspace = true
+rcgen.workspace = true

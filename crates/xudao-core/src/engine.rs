@@ -29,9 +29,9 @@ use xudao_dns::{
 use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
-    ConnectionMeta, Dialer, HostResolver, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError,
-    Target, TargetHost, TrafficHandler, UdpCounters, UdpFlow, UdpSession,
-    WsOptions as ProxyWsOptions, udp,
+    ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound,
+    Outbound as ProxyOutbound, ProxyError, Target, TargetHost, TrafficHandler, UdpCounters,
+    UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, MetadataRequirements, Network, Rule,
@@ -2334,14 +2334,20 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             skip_cert_verify: settings.skip_cert_verify,
             ws: convert_ws(settings.ws.as_ref()),
         },
-        ConfigOutbound::Hysteria2(settings) => ProxyOutbound::Hysteria2(Hysteria2Outbound::new(
-            &settings.server,
-            settings.port,
-            &settings.password,
-            settings.sni.as_deref(),
-            settings.skip_cert_verify,
-            settings.obfs_password.as_deref(),
-        )),
+        ConfigOutbound::Hysteria2(settings) => {
+            ProxyOutbound::Hysteria2(Hysteria2Outbound::new_with_hopping(
+                &settings.server,
+                settings.port,
+                &settings.password,
+                settings.sni.as_deref(),
+                settings.skip_cert_verify,
+                settings.obfs_password.as_deref(),
+                settings.hopping.as_ref().map(|hopping| Hysteria2HopConfig {
+                    ports: hopping.port_spec(),
+                    interval_secs: hopping.interval_secs(),
+                }),
+            ))
+        }
     }
 }
 

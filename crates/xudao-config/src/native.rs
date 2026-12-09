@@ -10,6 +10,7 @@ use crate::BuildResult;
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
 use crate::fetch::{ensure_cached, resolve_path, validate_headers, validate_http_url};
+use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
     FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
@@ -201,7 +202,14 @@ enum NativeOutbound {
     #[serde(rename = "hysteria2")]
     Hysteria2 {
         server: String,
-        port: u16,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        ports: Option<Hysteria2Scalar>,
+        #[serde(default)]
+        mport: Option<Hysteria2Scalar>,
+        #[serde(default, alias = "hop-interval")]
+        hop_interval: Option<Hysteria2Scalar>,
         password: String,
         #[serde(default)]
         sni: Option<String>,
@@ -944,16 +952,26 @@ fn convert_outbound(outbound: NativeOutbound) -> Result<Outbound, ConfigError> {
         NativeOutbound::Hysteria2 {
             server,
             port,
+            ports,
+            mport,
+            hop_interval,
             password,
             sni,
             skip_cert_verify,
             obfs_password,
         } => {
+            let hopping = Hysteria2PortHopping::parse(ports, mport, hop_interval)?;
+            let port = port
+                .or_else(|| hopping.as_ref().and_then(Hysteria2PortHopping::first_port))
+                .ok_or_else(|| {
+                    ConfigError::Invalid("hysteria2 outbound is missing port".to_string())
+                })?;
             validate_remote(&server, port, "hysteria2")?;
             validate_nonempty(&password, "hysteria2 password")?;
             Ok(Outbound::Hysteria2(Hysteria2Outbound {
                 server,
                 port,
+                hopping,
                 password,
                 sni,
                 skip_cert_verify,

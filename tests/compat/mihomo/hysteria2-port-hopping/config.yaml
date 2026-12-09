@@ -1,5 +1,4 @@
-# Known deviation: Hysteria2 port hopping is not implemented; the base port is
-# kept. Quoted bandwidth hints are accepted but not modeled.
+# Quoted bandwidth hints are accepted but not modeled.
 mixed-port: 7890
 
 proxies:
@@ -7,7 +6,8 @@ proxies:
     type: hysteria2
     server: 192.0.2.60
     port: 8443
-    ports: "1000-2000"
+    ports: "1000-2000,3000"
+    hop-interval: 20
     password: fixture-password
     sni: hy2.example.invalid
     skip-cert-verify: true

@@ -180,8 +180,44 @@ domain.
 
 `block_quic` defaults to true for transparent inbounds and drops UDP/443 so
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
-QUIC should go direct. Hysteria2 uses UDP; when its server port is 443,
-`block_quic` must be false or config validation fails.
+QUIC should go direct. A Hysteria2 outbound that can use UDP/443 requires
+`block_quic = false`, whether 443 is its base port or a hop port.
+
+### Hysteria2 port hopping
+
+```toml
+[outbounds.hy2]
+type = "hysteria2"
+server = "hy2.example.com"
+port = 8443
+ports = "20000-20100,30000"
+hop_interval = "15s-30s"
+password = "${HY2_PASSWORD}"
+```
+
+In mihomo YAML, use the same `ports` field and spell the interval
+`hop-interval`. Both frontends accept a single integer port or a string with
+comma-separated ports and inclusive ascending ranges within 1–65535. `mport`
+is an alias. If both keys are present, they must describe the same set.
+A supplied hop set replaces `port`, which may then be omitted. A singleton
+set always uses that port. With both hop keys omitted, `port` is required and
+used for every session. Invalid hop fields fail config validation.
+
+The interval accepts integer seconds or a string such as `"30s"` or
+`"15s-1m"`. String endpoints accept `s`, `m`, and `h` suffixes. Omission or a
+fixed interval of `0` selects 30 seconds. Other intervals must be at least
+five seconds, with the range's upper endpoint at or above its lower endpoint.
+The interval applies to sets with multiple ports.
+
+`rsteria2` selects the initial destination port randomly for each new QUIC
+connection and samples from the same set at each hop interval. It may select
+the current port again. An interval range is sampled anew between hops. The
+server must route each candidate port to the same Hysteria2 service. TCP
+streams, UDP sessions, and health probes share the authenticated QUIC connection.
+`rsteria2` resolves the server hostname through the system resolver and
+handles hopping on one unmarked UDP socket with a fixed source port.
+
+Translation pending (2026-12-09) for this configuration section.
 
 ### 4.1 eBPF fast path (opt-in)
 
@@ -401,8 +437,8 @@ connection uses a dedicated transport. HTTP outbounds that set `udp: true` stay
 usable with a warning that HTTP outbound UDP is not implemented.
 `skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 after an
 explicit warning; it stays off by default.
-Hysteria2 `ports`/`mport` keep the base `port` and warn that port hopping is
-pending. `ws-opts.path`, `ws-opts.headers`, legacy `ws-path`/`ws-headers`,
+Hysteria2 supports [`ports`, `mport`, and `hop-interval`](#hysteria2-port-hopping).
+`ws-opts.path`, `ws-opts.headers`, legacy `ws-path`/`ws-headers`,
 `servername`/`sni`, `tls`, and `cipher` are parsed. The WebSocket `Host` header
 is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `servername`/`sni` is set. `reality-opts`, `client-fingerprint`, and certificate
@@ -650,7 +686,6 @@ Known deviations from mihomo in this package:
   checks only run through groups that adopt them.
 - DNS deviations are listed in 5.2 (proxied DoQ, wildcard hosts,
   and the Hysteria2 system-resolver caveat).
-- Hysteria2 port hopping is not implemented; only the base port is used.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error, and the frontend warns when an HTTP node sets `udp: true`.
 - Process/UID rules match only where Linux-local attribution succeeds; forwarded
@@ -1114,10 +1149,10 @@ errors. Startup and reload use the same validator.
   directory per scenario with a `config.yaml` plus any provider files or
   committed HTTP provider caches. It covers the documented inbound, outbound,
   group, DNS including top-level `hosts` maps, TUN, rule, rule-provider,
-  proxy-provider, GEOIP/GEOSITE, eBPF, and sniffer port mappings, plus fixtures
-  for known deviations (VLESS Reality/xtls `flow`, legacy VMess, multiplexing,
-  Hysteria2 port hopping, and HTTP outbound UDP) with their expected warnings
-  or skips.
+  proxy-provider, GEOIP/GEOSITE, eBPF, sniffer port mappings, and Hysteria2 port
+  hopping, plus fixtures for known deviations (VLESS Reality/xtls `flow`,
+  legacy VMess, multiplexing, and HTTP outbound UDP) with their expected
+  warnings or skips.
 - `cargo xtask compat --suite mihomo` (also a separate `compat` CI job) loads
   every fixture through the public `xudao-config` loader and asserts semantic
   outcomes: normalized fields, rule kinds and order, provider counts, and the

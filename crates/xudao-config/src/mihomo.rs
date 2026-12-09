@@ -12,6 +12,7 @@ use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
 use crate::fetch::{ensure_cached, read_text, resolve_path, validate_headers, validate_http_url};
 use crate::filter::CompiledFilter;
+use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
     ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig,
@@ -280,10 +281,12 @@ struct MihomoProxy {
     server: Option<String>,
     #[serde(default)]
     port: Option<u16>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_yaml_value")]
     ports: Option<serde_yaml_ng::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_yaml_value")]
     mport: Option<serde_yaml_ng::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_yaml_value")]
+    hop_interval: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
@@ -512,7 +515,6 @@ struct ProxyStats {
     skipped: BTreeMap<String, usize>,
     ignored_fields: BTreeMap<String, usize>,
     skip_cert_verify: usize,
-    port_hopping: usize,
     multiplexing: usize,
     http_udp: usize,
 }
@@ -551,12 +553,6 @@ impl ProxyStats {
             warnings.push(format!(
                 "{} proxy node(s) enable skip-cert-verify; TLS certificate verification is disabled for them",
                 self.skip_cert_verify
-            ));
-        }
-        if self.port_hopping > 0 {
-            warnings.push(format!(
-                "{} Hysteria2 node(s) use ports/mport; port hopping is not implemented, using the base port",
-                self.port_hopping
             ));
         }
         if self.multiplexing > 0 {
@@ -1223,15 +1219,20 @@ fn convert_proxy(
             })))
         }
         "hysteria2" => {
-            if proxy.ports.is_some() || proxy.mport.is_some() {
-                stats.port_hopping += 1;
-            }
+            let hopping = Hysteria2PortHopping::parse(
+                hysteria2_scalar(proxy.ports, &name, "ports")?,
+                hysteria2_scalar(proxy.mport, &name, "mport")?,
+                hysteria2_scalar(proxy.hop_interval, &name, "hop-interval")?,
+            )?;
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing server"))
             })?;
-            let port = proxy.port.ok_or_else(|| {
-                ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing port"))
-            })?;
+            let port = proxy
+                .port
+                .or_else(|| hopping.as_ref().and_then(Hysteria2PortHopping::first_port))
+                .ok_or_else(|| {
+                    ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing port"))
+                })?;
             validate_remote(&name, &server, port, "hysteria2")?;
             if skip_cert_verify {
                 stats.skip_cert_verify += 1;
@@ -1254,6 +1255,7 @@ fn convert_proxy(
             Ok(Some(Outbound::Hysteria2(Hysteria2Outbound {
                 server,
                 port,
+                hopping,
                 password,
                 sni,
                 skip_cert_verify,
@@ -1267,6 +1269,29 @@ fn convert_proxy(
             Ok(None)
         }
     }
+}
+
+// Keep an explicit null distinguishable from an absent hopping field.
+fn deserialize_present_yaml_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_yaml_ng::Value>, D::Error> {
+    serde_yaml_ng::Value::deserialize(deserializer).map(Some)
+}
+
+fn hysteria2_scalar(
+    value: Option<serde_yaml_ng::Value>,
+    name: &str,
+    field: &str,
+) -> Result<Option<Hysteria2Scalar>, ConfigError> {
+    value
+        .map(|value| {
+            serde_yaml_ng::from_value(value).map_err(|_| {
+                ConfigError::Invalid(format!(
+                    "hysteria2 proxy `{name}` {field} must be a non-negative integer or string"
+                ))
+            })
+        })
+        .transpose()
 }
 
 fn take_ws_options(

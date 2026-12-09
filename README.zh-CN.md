@@ -44,8 +44,9 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
   Trojan（TLS TCP 与 WebSocket）、VLESS（TCP 与 WebSocket，可选 TLS）、
   VMess AEAD（TCP 与 WebSocket，可选 TLS；支持 `auto`、`aes-128-gcm` 和
-  `chacha20-poly1305`）、Hysteria2（QUIC）。Trojan、VLESS、VMess 和 Hysteria2
-  会遵循 `skip-cert-verify`，并给出警告。TCP 仍是默认传输；UDP 支持见下方矩阵。
+  `chacha20-poly1305`）、Hysteria2（QUIC）。两种配置格式都可以通过 `ports` 或
+  `mport` 启用 Hysteria2 的目标端口跳跃。Trojan、VLESS、VMess 和 Hysteria2 会遵循
+  `skip-cert-verify`，并给出警告。TCP 是默认传输，UDP 支持见下方矩阵。
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
   回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
   `UDP ASSOCIATE` 向本地应用开放该路径，Linux 混合数据面则通过 TUN 接入；
@@ -90,7 +91,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   通过采用其设置的组运行。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。
-- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
+- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess 和多路复用传输。
 - Android `VpnService` 集成。
 - 完整的 Clash 面板兼容。
 
@@ -205,9 +206,10 @@ UDP、TCP、DoT 和 DoH 上游支持代理选择器，DoQ 支持直连。UDP 应
 
 透明入站设置 `block_quic = true` 时，TCP 和 TUN 模式都会在嗅探前丢弃 UDP/443
 流量。仅 TUN 模式默认允许 QUIC。在 mihomo YAML 中配置 `sniffer.sniff.QUIC.ports`
-后，Initial 包的 SNI 可用于域名规则和连接跟踪。Hysteria2 服务端使用 UDP/443 时，
-配置校验要求透明入站设置 `block_quic = false`。`skip-cert-verify`
-会为 Trojan、VLESS、VMess 和 Hysteria2 显式生效并给出警告，绝不会隐式开启。
+后，Initial 包的 SNI 可用于域名规则和连接跟踪。Hysteria2 服务端使用 UDP/443 时
+（包括跳跃端口集合包含 `443` 的情况），配置校验要求透明入站设置
+`block_quic = false`。默认启用证书校验。`skip-cert-verify` 会为 Trojan、VLESS、
+VMess 和 Hysteria2 显式生效并给出警告。
 
 可选的 eBPF 快速路径可以为匹配小型 DIRECT 规则子集的转发流量绕过捕获；见
 [eBPF 快速路径](#ebpf-快速路径linux)。
@@ -303,8 +305,10 @@ VMess UDP 使用命令 0x02，每个数据报对应一个 AEAD 分块。零长�
 （空分块会结束会话）；单个数据报上限为 65,519 字节；每个方向使用 16 位分块
 计数器，每个会话最多 65,536 个数据报。
 
-SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 仍使用 `rsteria2` 自己的套接字
-处理，因此其 QUIC 套接字不会应用出站 mark；其他 UDP 出站套接字会应用 mark。
+SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 使用 `rsteria2` 内部未打 mark
+的 QUIC 套接字。端口跳跃会更改该套接字的目标端口，TCP 流与 UDP 会话共用同一个
+QUIC 连接。其他 UDP 出站套接字会应用出站 mark。
+配置方法见 [Hysteria2 端口跳跃](docs/config.md#hysteria2-port-hopping)。
 
 透明 UDP 限制：会解析 IPv4/IPv6 头，但丢弃 IP 分片和 IPv6 扩展头；超大应答依赖
 内核分片。详见
