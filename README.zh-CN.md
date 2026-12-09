@@ -65,7 +65,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   都支持定时刷新。文件型 provider 按配置的 interval 轮询文件元数据，文件变化时
   请求重载。
 - 代理提供者（`http`/`file`），支持组的 `use`、`filter`、`exclude-filter`、
-  `empty-fallback` 和 `default-selected` 展开。HTTP provider 缓存按配置的
+  `empty-fallback` 和 `default-selected` 展开。启用健康检查后，即使没有组
+  引用该 provider，也会检查其所有已加载节点。HTTP provider 缓存按配置的
   interval 抓取，文件型 provider 按 interval 轮询文件变化（最小 60 秒）；
   同一轮刷新的变化会触发一次校验后的进程内重载。
 - 收到 SIGHUP 或 provider 刷新时进行进程内重载：新配置先校验，再以不可变
@@ -88,8 +89,7 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探，以及通过代理访问 DoQ 上游。Hysteria2 服务端主机名仍使用系统解析器。
-- 按 provider 热切换，以及 provider `proxy` 的抓取路由。provider 健康检查仍只
-  通过采用其设置的组运行。
+- 按 provider 热切换，以及 provider `proxy` 的抓取路由。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess 和多路复用传输。
@@ -347,6 +347,11 @@ SIGTERM 和启动失败后的清理。
 正常轮询。未设置 `url` 的组会采用 `use:` 列表中首个启用健康检查的 provider 设置，
 组级字段优先。
 
+proxy provider 的 `health-check` 定时检查其所有节点。设置 `lazy: true` 后，首次
+路由到该 provider 的节点、查询节点健康状态，或使用共享其检查结果的组时，才开始
+检查。若 URL、超时及预期状态相同，且 provider 的检查频率和启动时机满足组的要求，
+组就会复用 provider 的结果。需要单独检查的组使用自己的结果进行路由选择。
+
 HTTP 和文件型的 proxy provider 与 rule provider 会按配置的正 `interval` 定时刷新；
 小于 60 秒的值会被提升到 60 秒，缺失或为零的 interval 不调度。HTTP 抓取限定为
 HTTP(S)，校验 header，使用 10 秒超时和 8 MiB 上限；内容未变化时不重写，变化时
@@ -444,10 +449,10 @@ curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 永远不会返回。`tun`、`redir-port` 和 `tproxy-port` 不返回，因为引擎不暴露
 运行时 TUN 状态，混合透明入站也无法区分 REDIRECT 和 TPROXY。
 
-`/proxies` 会为参与健康检查的出站返回 `alive`、`delay` 和最近的 `history`，
-并包含代理组配置的 `icon`。代理组还包含 `type`、`now`、`all`、`alive`、
-`delay` 和 `history`；由于健康状态按出站记录，代理组的延迟和历史反映其当前
-选中的成员。`GET /proxies/<name>` 返回单个代理或组的同一对象，名称未知时返回
+`/proxies` 与 `/providers/proxies` 为同一 provider 节点返回相同的 `alive`、
+`delay` 和最近的 `history`。`/proxies` 也会返回代理组配置的 `icon`。代理组还包含
+`type`、`now`、`all`、`alive`、`delay` 和 `history`。由于健康状态按出站记录，代理组的
+延迟和历史反映其当前选中的成员。`GET /proxies/<name>` 返回单个代理或组的同一对象，名称未知时返回
 404。`/providers/proxies`、`/providers/proxies/<name>`、`/providers/rules`
 和 `/providers/rules/<name>` 提供 Clash 兼容的 provider 元数据，包括每个节点
 的类型、存活状态、延迟、历史和规则数量。`/rules` 返回配置的规则而非展开后的

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
 
+use xudao_config::HealthCheckConfig;
 use xudao_proxy::probe;
 
 pub const DEFAULT_HEALTH_URL: &str = probe::DEFAULT_HEALTH_URL;
@@ -11,13 +12,55 @@ pub const MAX_HEALTH_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_HEALTH_TOLERANCE_MS: u64 = 50;
 pub const DEFAULT_MAX_FAILED_TIMES: u32 = 1;
 pub const MAX_HEALTH_HISTORY: usize = 10;
-/// Maximum concurrent HTTP health probes across every proxy group.
-///
-/// Each probe can allocate TLS/HTTP buffers, so a per-group limit multiplied
-/// by dozens of groups lets startup retain far more memory than one group's
-/// worth of in-flight checks. Sixteen matches the previous per-group bound and
-/// keeps worst-case probe memory close to that bound.
+/// Maximum concurrent HTTP probes shared by group and provider schedules.
 pub const MAX_CONCURRENT_HEALTH_PROBES: usize = 16;
+pub(crate) const MAX_HEALTH_PROVIDERS: usize = 512;
+pub(crate) const MAX_PROVIDER_HEALTH_NODES: usize = 8192;
+const MAX_HEALTH_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
+
+pub(crate) struct ProbeSettings {
+    pub url: String,
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub expected_status: Option<u16>,
+    pub lazy: bool,
+}
+
+impl ProbeSettings {
+    pub fn new(config: &HealthCheckConfig) -> Self {
+        let interval = config
+            .interval_secs
+            .filter(|secs| *secs > 0)
+            .unwrap_or(DEFAULT_HEALTH_INTERVAL.as_secs())
+            .min(MAX_HEALTH_INTERVAL_SECS);
+        let timeout = config
+            .timeout_ms
+            .filter(|millis| *millis > 0)
+            .unwrap_or(DEFAULT_HEALTH_TIMEOUT_MS)
+            .min(MAX_HEALTH_TIMEOUT_MS);
+        Self {
+            url: config
+                .url
+                .as_deref()
+                .unwrap_or(DEFAULT_HEALTH_URL)
+                .trim()
+                .to_string(),
+            interval: Duration::from_secs(interval),
+            timeout: Duration::from_millis(timeout),
+            expected_status: config.expected_status,
+            lazy: config.lazy == Some(true),
+        }
+    }
+
+    /// Whether this schedule can supply another check's observations.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.url == other.url
+            && self.timeout == other.timeout
+            && self.expected_status == other.expected_status
+            && self.interval <= other.interval
+            && (!self.lazy || other.lazy)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
@@ -124,6 +167,33 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_probe_intervals_and_timeouts() {
+        let mut config = HealthCheckConfig {
+            interval_secs: Some(0),
+            timeout_ms: Some(0),
+            ..HealthCheckConfig::default()
+        };
+        let settings = ProbeSettings::new(&config);
+        assert_eq!(settings.interval, DEFAULT_HEALTH_INTERVAL);
+        assert_eq!(
+            settings.timeout,
+            Duration::from_millis(DEFAULT_HEALTH_TIMEOUT_MS)
+        );
+
+        config.interval_secs = Some(u64::MAX);
+        config.timeout_ms = Some(u64::MAX);
+        let settings = ProbeSettings::new(&config);
+        assert_eq!(
+            settings.interval,
+            Duration::from_secs(MAX_HEALTH_INTERVAL_SECS)
+        );
+        assert_eq!(
+            settings.timeout,
+            Duration::from_millis(MAX_HEALTH_TIMEOUT_MS)
+        );
+    }
 
     #[test]
     fn records_history_and_failures() {

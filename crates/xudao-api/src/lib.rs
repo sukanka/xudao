@@ -331,7 +331,7 @@ async fn proxies(
     let mut proxies = Map::new();
 
     for (name, outbound) in &config.outbounds {
-        proxies.insert(name.clone(), outbound_json(&state, name, outbound));
+        proxies.insert(name.clone(), outbound_json(&state, name, Some(outbound)));
     }
     for (name, group) in &config.groups {
         proxies.insert(name.clone(), group_json(&state, name, group));
@@ -354,18 +354,18 @@ async fn proxy(
 
 fn proxy_json(state: &ApiState, config: &Config, name: &str) -> Option<Value> {
     if let Some((canonical, outbound)) = find_outbound(config, name) {
-        return Some(outbound_json(state, canonical, outbound));
+        return Some(outbound_json(state, canonical, Some(outbound)));
     }
     let (canonical, group) = find_group(config, name)?;
     Some(group_json(state, canonical, group))
 }
 
-fn outbound_json(state: &ApiState, name: &str, outbound: &Outbound) -> Value {
+fn outbound_json(state: &ApiState, name: &str, outbound: Option<&Outbound>) -> Value {
     let health = state.engine.health_entry(name);
     json!({
         "name": name,
-        "type": outbound_type(outbound),
-        "alive": state.engine.is_alive(name),
+        "type": outbound.map(outbound_type).unwrap_or("Unknown"),
+        "alive": health.as_ref().map_or(outbound.is_some(), |entry| entry.alive),
         "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
         "history": history_json(health.as_ref()),
     })
@@ -407,8 +407,13 @@ fn group_json(state: &ApiState, name: &str, group: &ProxyGroup) -> Value {
 fn find_outbound<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a Outbound)> {
     config
         .outbounds
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .get_key_value(name)
+        .or_else(|| {
+            config
+                .outbounds
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        })
         .map(|(key, outbound)| (key.as_str(), outbound))
 }
 
@@ -477,16 +482,8 @@ fn proxy_provider_json(
         .nodes
         .iter()
         .map(|node| {
-            let health = state.engine.health_entry(node);
-            json!({
-                "name": node,
-                "type": find_outbound(config, node)
-                    .map(|(_, outbound)| outbound_type(outbound))
-                    .unwrap_or("Unknown"),
-                "alive": state.engine.is_alive(node),
-                "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
-                "history": history_json(health.as_ref()),
-            })
+            let outbound = find_outbound(config, node).map(|(_, outbound)| outbound);
+            outbound_json(state, node, outbound)
         })
         .collect();
     json!({
@@ -1885,6 +1882,120 @@ mod tests {
         )
         .await;
         assert!(missing_rule.starts_with("HTTP/1.1 404"), "{missing_rule}");
+    }
+
+    #[tokio::test]
+    async fn proxy_list_and_detail_endpoints_share_scheduled_provider_health() {
+        let health = health_server().await;
+        let mut config = Config::default();
+        config.inbounds.push(Inbound {
+            name: "mixed".to_string(),
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            protocols: InboundProtocols::MIXED,
+            transparent: false,
+            block_quic: false,
+        });
+        config
+            .outbounds
+            .insert("node".to_string(), Outbound::Direct);
+        config
+            .outbounds
+            .insert("broken".to_string(), Outbound::Reject);
+        config.proxy_providers.insert(
+            "sub".to_string(),
+            ProxyProvider {
+                kind: ProxyProviderKind::File,
+                url: None,
+                path: PathBuf::from("sub.yaml"),
+                interval_secs: None,
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                health_check: HealthCheckConfig {
+                    enabled: true,
+                    url: Some(format!("http://{health}/generate_204")),
+                    lazy: Some(true),
+                    ..HealthCheckConfig::default()
+                },
+                proxy: None,
+                nodes: vec!["node".to_string(), "broken".to_string()],
+            },
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let proxy = Arc::clone(&engine).start().await.expect("proxy server");
+        let api = start(
+            Arc::clone(&engine),
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+        assert!(engine.health().snapshot().is_empty());
+
+        let providers_request =
+            "GET /providers/proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let response = request(api.address(), providers_request).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.health().snapshot().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("provider query activates checks");
+
+        let providers = request(api.address(), providers_request).await;
+        let providers: Value =
+            serde_json::from_str(response_body(&providers)).expect("provider JSON");
+        let proxies = request(
+            api.address(),
+            "GET /proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let proxies: Value = serde_json::from_str(response_body(&proxies)).expect("proxy JSON");
+        let provider_detail = request(
+            api.address(),
+            "GET /providers/proxies/sub HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            provider_detail.starts_with("HTTP/1.1 200"),
+            "{provider_detail}"
+        );
+        let provider_detail: Value =
+            serde_json::from_str(response_body(&provider_detail)).expect("provider detail JSON");
+        assert_eq!(&provider_detail, &providers["providers"]["sub"]);
+        for (index, name, alive) in [(0, "node", true), (1, "broken", false)] {
+            let node = &providers["providers"]["sub"]["proxies"][index];
+            assert_eq!(node, &proxies["proxies"][name]);
+            let proxy_detail = request(
+                api.address(),
+                &format!(
+                    "GET /proxies/{name} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(proxy_detail.starts_with("HTTP/1.1 200"), "{proxy_detail}");
+            let proxy_detail: Value =
+                serde_json::from_str(response_body(&proxy_detail)).expect("proxy detail JSON");
+            assert_eq!(node, &proxy_detail);
+            assert_eq!(node["name"], name);
+            assert_eq!(node["alive"], alive);
+            let delay = node["delay"].as_u64().expect("numeric delay");
+            assert_eq!(delay > 0, alive);
+            let history = node["history"].as_array().expect("history array");
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0]["delay"], delay);
+            assert!(
+                history[0]["time"]
+                    .as_str()
+                    .is_some_and(|time| time.ends_with('Z'))
+            );
+        }
+        proxy.shutdown();
     }
 
     #[tokio::test]

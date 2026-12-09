@@ -39,9 +39,9 @@ use xudao_rules::{
 };
 
 use crate::health::{
-    DEFAULT_HEALTH_INTERVAL, DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_TOLERANCE_MS,
-    DEFAULT_HEALTH_URL, DEFAULT_MAX_FAILED_TIMES, HealthState, MAX_CONCURRENT_HEALTH_PROBES,
-    MAX_HEALTH_TIMEOUT_MS,
+    DEFAULT_HEALTH_TOLERANCE_MS, DEFAULT_MAX_FAILED_TIMES, HealthState,
+    MAX_CONCURRENT_HEALTH_PROBES, MAX_HEALTH_PROVIDERS, MAX_PROVIDER_HEALTH_NODES, MemberHealth,
+    ProbeSettings,
 };
 use crate::provider_refresh::{ProviderRefreshTask, ProviderSpec, ReloadNotifier};
 use crate::sniffer::SnifferSettings;
@@ -108,8 +108,11 @@ struct EngineState {
     fast_path_plan: Option<FastPathPlan>,
     outbounds: BTreeMap<String, ProxyOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
-    /// Lazy groups wait on this notification before their first health check.
-    lazy_activations: BTreeMap<String, LazyActivation>,
+    group_health: BTreeMap<String, GroupHealthPlan>,
+    provider_health: BTreeMap<String, ProviderHealthPlan>,
+    provider_nodes: BTreeMap<String, String>,
+    /// Prevent a retired scheduler from publishing observations after reload.
+    scheduled_health_active: RwLock<bool>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
     resolver: Arc<Resolver>,
@@ -151,7 +154,7 @@ impl ProcessResolution {
 pub(crate) struct SharedState {
     tracker: Arc<Tracker>,
     health: Arc<HealthState>,
-    /// One limit shared by all group health checks.
+    /// One limit shared by group and provider health checks.
     health_probes: Arc<Semaphore>,
     domain_map: Arc<DomainMap>,
     /// Process resolver shared across reloads so its caches survive.
@@ -263,6 +266,51 @@ struct LazyActivation {
     notify: Notify,
 }
 
+impl LazyActivation {
+    fn new(lazy: bool) -> Option<Self> {
+        lazy.then(|| Self {
+            activated: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    fn activate(&self) -> bool {
+        if self.is_active() || self.activated.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.notify.notify_one();
+        true
+    }
+
+    fn is_active(&self) -> bool {
+        self.activated.load(Ordering::Acquire)
+    }
+}
+
+struct GroupHealthPlan {
+    settings: ProbeSettings,
+    activation: Option<LazyActivation>,
+    targets: BTreeSet<String>,
+    shared_providers: BTreeSet<String>,
+    /// Provider-owned nodes that require a distinct check for this group.
+    overrides: BTreeSet<String>,
+    observations: HealthState,
+}
+
+#[derive(Clone, Copy)]
+struct HealthView<'a> {
+    group: Option<&'a GroupHealthPlan>,
+    max_failed_times: u32,
+    activate_nested_groups: bool,
+}
+
+struct ProviderHealthPlan {
+    settings: ProbeSettings,
+    activation: Option<LazyActivation>,
+    nodes: BTreeSet<String>,
+    url_test_groups: Vec<String>,
+}
+
 pub struct RunningServer {
     engine: Arc<Engine>,
     addresses: Vec<(String, SocketAddr)>,
@@ -324,6 +372,7 @@ impl RunningServer {
         }
         self.engine.shared.seed_groups(&state.groups);
         self.engine.shared.retain_groups(&state.groups);
+        current.stop_health_checks();
         self.engine.shared.retain_health(&state);
         self.engine.state.store(Arc::clone(&state));
 
@@ -468,17 +517,25 @@ impl Drop for RunningServer {
 
 fn spawn_health_loops(state: &Arc<EngineState>) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
-    for (name, group) in &state.groups {
-        if matches!(
-            group.kind,
-            GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance
-        ) {
-            let state = Arc::clone(state);
-            let name = name.clone();
-            handles.push(tokio::spawn(async move {
-                state.run_health_loop(name).await;
-            }));
+    for (name, plan) in &state.group_health {
+        if plan.targets.is_empty() {
+            continue;
         }
+        let state = Arc::clone(state);
+        let name = name.clone();
+        handles.push(tokio::spawn(async move {
+            state.run_group_health_loop(&name).await;
+        }));
+    }
+    for (name, plan) in &state.provider_health {
+        if plan.nodes.is_empty() {
+            continue;
+        }
+        let state = Arc::clone(state);
+        let name = name.clone();
+        handles.push(tokio::spawn(async move {
+            state.run_provider_health_loop(&name).await;
+        }));
     }
     handles
 }
@@ -942,29 +999,6 @@ impl EngineState {
         let groups = config.groups.clone();
         let outbound_mark = outbound_mark_for(&config);
 
-        for (name, group) in &groups {
-            if group.kind != GroupKind::Select {
-                let url = group.url.as_deref().unwrap_or(DEFAULT_HEALTH_URL);
-                probe::HttpUrl::parse(url).map_err(|error| {
-                    CoreError::InvalidConfig(format!(
-                        "proxy group `{name}` health check URL is invalid: {error}"
-                    ))
-                })?;
-            }
-        }
-        let mut lazy_activations = BTreeMap::new();
-        for (name, group) in &groups {
-            if group.kind != GroupKind::Select && group.lazy == Some(true) {
-                lazy_activations.insert(
-                    name.clone(),
-                    LazyActivation {
-                        activated: AtomicBool::new(false),
-                        notify: Notify::new(),
-                    },
-                );
-            }
-        }
-
         let initial_mode = config.mode;
         let dns_dialer = Arc::new(EngineDnsDialer::new());
         let resolver = Arc::new(build_resolver(
@@ -981,13 +1015,16 @@ impl EngineState {
         );
         let sniffer = SnifferSettings::from_config(&config.sniffer);
         tracing::debug!(mark = ?outbound_mark, sniffer = ?sniffer.is_some(), "engine configured");
-        let state = Arc::new(Self {
+        let mut state = Self {
             config: Arc::new(config),
             rules,
             fast_path_plan,
             outbounds,
             groups,
-            lazy_activations,
+            group_health: BTreeMap::new(),
+            provider_health: BTreeMap::new(),
+            provider_nodes: BTreeMap::new(),
+            scheduled_health_active: RwLock::new(true),
             mode: RwLock::new(initial_mode),
             outbound_mark,
             resolver,
@@ -997,11 +1034,114 @@ impl EngineState {
             dialer,
             dns_dialer,
             shared,
-        });
+        };
+        state.build_health_checks()?;
+        let state = Arc::new(state);
         // Attach the DNS dialer to its own snapshot so DNS upstream proxying
         // keeps using the routes this resolver was built with.
         state.dns_dialer.set_engine(Arc::downgrade(&state));
         Ok(state)
+    }
+
+    fn build_health_checks(&mut self) -> Result<(), CoreError> {
+        for (name, provider) in &self.config.proxy_providers {
+            if !provider.health_check.enabled {
+                continue;
+            }
+            if self.provider_health.len() == MAX_HEALTH_PROVIDERS {
+                return Err(CoreError::InvalidConfig(format!(
+                    "at most {MAX_HEALTH_PROVIDERS} proxy providers can enable health checks"
+                )));
+            }
+            let settings = ProbeSettings::new(&provider.health_check);
+            validate_probe_url("proxy provider", name, &settings)?;
+            let mut nodes = BTreeSet::new();
+            for node in &provider.nodes {
+                let (canonical, _) = self.find_outbound(node).ok_or_else(|| {
+                    CoreError::InvalidConfig(format!(
+                        "proxy provider `{name}` health check references unknown outbound `{node}`"
+                    ))
+                })?;
+                let canonical = canonical.to_string();
+                if !nodes.insert(canonical.clone()) {
+                    continue;
+                }
+                if self.provider_nodes.len() == MAX_PROVIDER_HEALTH_NODES {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "at most {MAX_PROVIDER_HEALTH_NODES} proxy provider nodes can enable health checks"
+                    )));
+                }
+                if self
+                    .provider_nodes
+                    .insert(canonical.clone(), name.clone())
+                    .is_some()
+                {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "outbound `{canonical}` has multiple proxy provider health checks"
+                    )));
+                }
+            }
+            self.provider_health.insert(
+                name.clone(),
+                ProviderHealthPlan {
+                    activation: LazyActivation::new(settings.lazy),
+                    settings,
+                    nodes,
+                    url_test_groups: Vec::new(),
+                },
+            );
+        }
+
+        for (name, group) in &self.groups {
+            if group.kind == GroupKind::Select {
+                continue;
+            }
+            let settings = ProbeSettings::new(&group.health_check());
+            validate_probe_url("proxy group", name, &settings)?;
+            let mut targets = BTreeSet::new();
+            let mut shared_providers = BTreeSet::new();
+            let mut overrides = BTreeSet::new();
+            for target in self.probe_targets(&group.members) {
+                if let Some(provider_name) = self.provider_nodes.get(&target) {
+                    if self
+                        .provider_health
+                        .get(provider_name)
+                        .is_some_and(|provider| provider.settings.covers(&settings))
+                    {
+                        shared_providers.insert(provider_name.clone());
+                        continue;
+                    }
+                    overrides.insert(target.clone());
+                }
+                targets.insert(target);
+            }
+            if group.kind == GroupKind::UrlTest {
+                for provider_name in &shared_providers {
+                    if let Some(provider) = self.provider_health.get_mut(provider_name) {
+                        provider.url_test_groups.push(name.clone());
+                    }
+                }
+            }
+            self.group_health.insert(
+                name.clone(),
+                GroupHealthPlan {
+                    activation: LazyActivation::new(settings.lazy),
+                    settings,
+                    targets,
+                    shared_providers,
+                    overrides,
+                    observations: HealthState::new(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn stop_health_checks(&self) {
+        *self
+            .scheduled_health_active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
 
     /// Resolve the client socket's process/UID metadata once.
@@ -1108,8 +1248,12 @@ impl EngineState {
 
     fn find_outbound<'a>(&'a self, name: &str) -> Option<(&'a str, &'a ProxyOutbound)> {
         self.outbounds
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .get_key_value(name)
+            .or_else(|| {
+                self.outbounds
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            })
             .map(|(key, value)| (key.as_str(), value))
     }
 
@@ -1129,6 +1273,7 @@ impl EngineState {
             return None;
         }
         if let Some(outbound) = self.find_outbound(name) {
+            self.activate_provider_node(outbound.0);
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
@@ -1138,7 +1283,7 @@ impl EngineState {
 
     fn choose_member(&self, canonical: &str, group: &ProxyGroup, advance: bool) -> Option<String> {
         let first = group.members.first()?.clone();
-        let max_failed_times = group_max_failed_times(group);
+        let health = self.group_health_view(canonical, group);
         self.activate_group(canonical);
         match group.kind {
             GroupKind::Select => {
@@ -1152,18 +1297,16 @@ impl EngineState {
             }
             GroupKind::UrlTest => {
                 if let Some(selected) = self.shared.health.selected(canonical) {
-                    if self.member_alive(&selected, 0, max_failed_times) {
+                    if self.member_alive(&selected, 0, health) {
                         return Some(selected);
                     }
                 }
                 let mut best: Option<(String, u32)> = None;
                 for member in &group.members {
-                    if !self.member_alive(member, 0, max_failed_times) {
+                    if !self.member_alive(member, 0, health) {
                         continue;
                     }
-                    let delay = self
-                        .member_delay(member, 0, max_failed_times)
-                        .unwrap_or(u32::MAX);
+                    let delay = self.member_delay(member, 0, health).unwrap_or(u32::MAX);
                     if best.as_ref().is_none_or(|(_, current)| delay < *current) {
                         best = Some((member.clone(), delay));
                     }
@@ -1174,7 +1317,7 @@ impl EngineState {
                 group
                     .members
                     .iter()
-                    .find(|member| self.member_alive(member, 0, max_failed_times))
+                    .find(|member| self.member_alive(member, 0, health))
                     .cloned()
                     .unwrap_or(first),
             ),
@@ -1182,7 +1325,7 @@ impl EngineState {
                 let alive: Vec<&String> = group
                     .members
                     .iter()
-                    .filter(|member| self.member_alive(member, 0, max_failed_times))
+                    .filter(|member| self.member_alive(member, 0, health))
                     .collect();
                 let members: Vec<&String> = if alive.is_empty() {
                     group.members.iter().collect()
@@ -1212,54 +1355,88 @@ impl EngineState {
         }
     }
 
-    /// Wake a lazy group's health loop on first use.
     fn activate_group(&self, canonical: &str) {
-        if let Some(activation) = self.lazy_activations.get(canonical) {
-            if !activation.activated.load(Ordering::Acquire)
-                && !activation.activated.swap(true, Ordering::AcqRel)
-            {
-                activation.notify.notify_one();
+        let Some(plan) = self.group_health.get(canonical) else {
+            return;
+        };
+        if plan
+            .activation
+            .as_ref()
+            .is_some_and(LazyActivation::activate)
+        {
+            for provider in &plan.shared_providers {
+                self.activate_provider(provider);
             }
         }
     }
 
-    fn member_alive(&self, name: &str, depth: usize, max_failed_times: u32) -> bool {
+    fn activate_provider_node(&self, canonical: &str) {
+        if let Some(provider) = self.provider_nodes.get(canonical) {
+            self.activate_provider(provider);
+        }
+    }
+
+    fn activate_provider(&self, name: &str) {
+        if let Some(activation) = self
+            .provider_health
+            .get(name)
+            .and_then(|plan| plan.activation.as_ref())
+        {
+            activation.activate();
+        }
+    }
+
+    fn group_health_view(&self, canonical: &str, group: &ProxyGroup) -> HealthView<'_> {
+        HealthView {
+            group: self.group_health.get(canonical),
+            max_failed_times: group_max_failed_times(group),
+            activate_nested_groups: true,
+        }
+    }
+
+    fn outbound_health(&self, canonical: &str, health: HealthView<'_>) -> Option<MemberHealth> {
+        if let Some(plan) = health
+            .group
+            .filter(|plan| plan.overrides.contains(canonical))
+        {
+            return plan.observations.get(canonical);
+        }
+        self.shared.health.get(canonical)
+    }
+
+    fn member_alive(&self, name: &str, depth: usize, health: HealthView<'_>) -> bool {
         if depth > 16 {
             return false;
         }
-        let max_failed_times = max_failed_times.max(1);
         if let Some((canonical, _)) = self.find_outbound(name) {
             return self
-                .shared
-                .health
-                .get(canonical)
-                .map(|entry| entry.consecutive_failures < max_failed_times)
-                .unwrap_or(true);
+                .outbound_health(canonical, health)
+                .is_none_or(|entry| entry.consecutive_failures < health.max_failed_times);
         }
-        if let Some((canonical, group)) = self.find_group(name) {
-            self.activate_group(canonical);
-            return group
+        self.find_group(name).is_some_and(|(canonical, group)| {
+            if health.activate_nested_groups {
+                self.activate_group(canonical);
+            }
+            group
                 .members
                 .iter()
-                .any(|member| self.member_alive(member, depth + 1, max_failed_times));
-        }
-        false
+                .any(|member| self.member_alive(member, depth + 1, health))
+        })
     }
 
-    fn member_delay(&self, name: &str, depth: usize, max_failed_times: u32) -> Option<u32> {
+    fn member_delay(&self, name: &str, depth: usize, health: HealthView<'_>) -> Option<u32> {
         if depth > 16 {
             return None;
         }
-        let max_failed_times = max_failed_times.max(1);
         if let Some((canonical, _)) = self.find_outbound(name) {
             return self
-                .shared
-                .health
-                .get(canonical)
+                .outbound_health(canonical, health)
                 .and_then(|entry| entry.delay);
         }
         let (canonical, group) = self.find_group(name)?;
-        self.activate_group(canonical);
+        if health.activate_nested_groups {
+            self.activate_group(canonical);
+        }
         match group.kind {
             GroupKind::Select => {
                 let member = self
@@ -1269,24 +1446,24 @@ impl EngineState {
                     .ok()
                     .and_then(|selection| selection.get(canonical).cloned())
                     .or_else(|| group.members.first().cloned())?;
-                self.member_delay(&member, depth + 1, max_failed_times)
+                self.member_delay(&member, depth + 1, health)
             }
             GroupKind::Fallback => group
                 .members
                 .iter()
-                .find(|member| self.member_alive(member, depth + 1, max_failed_times))
-                .and_then(|member| self.member_delay(member, depth + 1, max_failed_times))
+                .find(|member| self.member_alive(member, depth + 1, health))
+                .and_then(|member| self.member_delay(member, depth + 1, health))
                 .or_else(|| {
                     group
                         .members
                         .first()
-                        .and_then(|member| self.member_delay(member, depth + 1, max_failed_times))
+                        .and_then(|member| self.member_delay(member, depth + 1, health))
                 }),
             GroupKind::UrlTest | GroupKind::LoadBalance => group
                 .members
                 .iter()
-                .filter(|member| self.member_alive(member, depth + 1, max_failed_times))
-                .filter_map(|member| self.member_delay(member, depth + 1, max_failed_times))
+                .filter(|member| self.member_alive(member, depth + 1, health))
+                .filter_map(|member| self.member_delay(member, depth + 1, health))
                 .min(),
         }
     }
@@ -1511,22 +1688,29 @@ impl EngineState {
         self.choose_member(canonical, group, false)
     }
 
+    fn activate_health(&self, name: &str) -> HealthView<'_> {
+        if let Some((canonical, group)) = self.find_group(name) {
+            self.activate_group(canonical);
+            return self.group_health_view(canonical, group);
+        }
+        if let Some((canonical, _)) = self.find_outbound(name) {
+            self.activate_provider_node(canonical);
+        }
+        HealthView {
+            group: None,
+            max_failed_times: DEFAULT_MAX_FAILED_TIMES,
+            activate_nested_groups: true,
+        }
+    }
+
     /// Whether an outbound or group currently has a healthy route.
     fn is_alive(&self, name: &str) -> bool {
-        let max_failed_times = self
-            .find_group(name)
-            .map(|(_, group)| group_max_failed_times(group))
-            .unwrap_or(DEFAULT_MAX_FAILED_TIMES);
-        self.member_alive(name, 0, max_failed_times)
+        self.member_alive(name, 0, self.activate_health(name))
     }
 
     /// Latest delay in milliseconds for an outbound or group.
     fn delay(&self, name: &str) -> Option<u32> {
-        let max_failed_times = self
-            .find_group(name)
-            .map(|(_, group)| group_max_failed_times(group))
-            .unwrap_or(DEFAULT_MAX_FAILED_TIMES);
-        self.member_delay(name, 0, max_failed_times)
+        self.member_delay(name, 0, self.activate_health(name))
     }
 
     /// Whether an outbound or group with this name exists.
@@ -1551,6 +1735,7 @@ impl EngineState {
     /// Health entry for an outbound, including check history.
     fn health_entry(&self, name: &str) -> Option<crate::health::MemberHealth> {
         let (canonical, _) = self.find_outbound(name)?;
+        self.activate_provider_node(canonical);
         self.shared.health.get(canonical)
     }
 
@@ -1577,80 +1762,66 @@ impl EngineState {
         Ok(())
     }
 
-    async fn run_health_loop(self: Arc<Self>, name: String) {
-        let Some(canonical) = self
-            .find_group(&name)
-            .map(|(canonical, _)| canonical.to_string())
-        else {
+    async fn run_group_health_loop(&self, name: &str) {
+        let Some(plan) = self.group_health.get(name) else {
             return;
         };
-        if let Some(activation) = self.lazy_activations.get(&canonical) {
+        if let Some(activation) = &plan.activation {
             activation.notify.notified().await;
         }
         loop {
-            let Some((canonical, group)) = self
-                .find_group(&name)
-                .map(|(canonical, group)| (canonical.to_string(), group.clone()))
-            else {
-                return;
-            };
-            let url = group
-                .url
-                .clone()
-                .unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
-            let interval = Duration::from_secs(
-                group
-                    .interval_secs
-                    .unwrap_or(DEFAULT_HEALTH_INTERVAL.as_secs()),
-            );
-            let tolerance = group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS);
-            let timeout = health_timeout(&group);
-            self.check_group(
-                &canonical,
-                &group,
-                &url,
-                tolerance,
-                timeout,
-                group.expected_status,
-            )
-            .await;
-            tokio::time::sleep(interval).await;
+            self.check_targets(name, &plan.targets, &plan.settings, Some(plan))
+                .await;
+            self.refresh_url_test(name);
+            tokio::time::sleep(plan.settings.interval).await;
         }
     }
 
-    async fn check_group(
-        &self,
-        canonical: &str,
-        group: &ProxyGroup,
-        url: &str,
-        tolerance_ms: u64,
-        timeout: Duration,
-        expected_status: Option<u16>,
-    ) {
-        let targets = self.probe_targets(&group.members);
-        if targets.is_empty() {
+    async fn run_provider_health_loop(&self, name: &str) {
+        let Some(plan) = self.provider_health.get(name) else {
             return;
+        };
+        if let Some(activation) = &plan.activation {
+            activation.notify.notified().await;
         }
+        loop {
+            self.check_targets(name, &plan.nodes, &plan.settings, None)
+                .await;
+            for group in &plan.url_test_groups {
+                self.refresh_url_test(group);
+            }
+            tokio::time::sleep(plan.settings.interval).await;
+        }
+    }
 
-        let semaphore = Arc::clone(&self.shared.health_probes);
-        let mut targets = targets.into_iter();
+    async fn check_targets(
+        &self,
+        owner: &str,
+        targets: &BTreeSet<String>,
+        settings: &ProbeSettings,
+        group: Option<&GroupHealthPlan>,
+    ) {
+        let semaphore = &self.shared.health_probes;
+        let mut targets = targets.iter();
         let mut tasks = JoinSet::new();
         loop {
             while tasks.len() < MAX_CONCURRENT_HEALTH_PROBES {
                 let Some(target) = targets.next() else {
                     break;
                 };
-                let Some((outbound_name, outbound)) = self.find_outbound(&target) else {
+                let Some((outbound_name, outbound)) = self.find_outbound(target) else {
                     continue;
                 };
                 // Hold the permit before cloning the outbound and connection
                 // settings so queued targets cost nothing beyond their name.
-                let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                let Ok(permit) = Arc::clone(semaphore).acquire_owned().await else {
                     break;
                 };
                 let outbound = outbound.clone();
                 let outbound_name = outbound_name.to_string();
-                let url = url.to_string();
+                let url = settings.url.clone();
+                let timeout = settings.timeout;
+                let expected_status = settings.expected_status;
                 let dialer = self.dialer.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
@@ -1670,34 +1841,47 @@ impl EngineState {
             let Ok((name, result)) = joined else {
                 continue;
             };
-            match result {
-                Ok(probe) => {
-                    let millis = u32::try_from(probe.delay.as_millis())
+            let delay = match result {
+                Ok(probe) => Some(
+                    u32::try_from(probe.delay.as_millis())
                         .unwrap_or(u32::MAX)
-                        .max(1);
-                    self.shared.health.record(&name, Some(millis));
-                }
+                        .max(1),
+                ),
                 Err(error) => {
-                    tracing::debug!(group = %canonical, outbound = %name, %error, "health check failed");
-                    self.shared.health.record(&name, None);
+                    tracing::debug!(%owner, outbound = %name, %error, "health check failed");
+                    None
                 }
+            };
+            let active = self
+                .scheduled_health_active
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !*active {
+                return;
             }
-        }
-
-        if group.kind == GroupKind::UrlTest {
-            self.refresh_url_test(canonical, group, tolerance_ms);
+            let health = group
+                .filter(|plan| plan.overrides.contains(&name))
+                .map_or(&*self.shared.health, |plan| &plan.observations);
+            health.record(&name, delay);
         }
     }
 
     fn probe_targets(&self, members: &[String]) -> BTreeSet<String> {
         let mut targets = BTreeSet::new();
+        let mut visited_groups = BTreeMap::new();
         for member in members {
-            self.collect_probe_targets(member, 0, &mut targets);
+            self.collect_probe_targets(member, 0, &mut targets, &mut visited_groups);
         }
         targets
     }
 
-    fn collect_probe_targets(&self, name: &str, depth: usize, targets: &mut BTreeSet<String>) {
+    fn collect_probe_targets<'a>(
+        &'a self,
+        name: &str,
+        depth: usize,
+        targets: &mut BTreeSet<String>,
+        visited_groups: &mut BTreeMap<&'a str, usize>,
+    ) {
         if depth > 16 {
             return;
         }
@@ -1705,39 +1889,69 @@ impl EngineState {
             targets.insert(canonical.to_string());
             return;
         }
-        if let Some((_, group)) = self.find_group(name) {
+        if let Some((canonical, group)) = self.find_group(name) {
+            // A shorter path can reach more leaves within the depth limit.
+            let previous_depth = visited_groups.entry(canonical).or_insert(usize::MAX);
+            if depth >= *previous_depth {
+                return;
+            }
+            *previous_depth = depth;
             for member in &group.members {
-                self.collect_probe_targets(member, depth + 1, targets);
+                self.collect_probe_targets(member, depth + 1, targets, visited_groups);
             }
         }
     }
 
-    fn refresh_url_test(&self, canonical: &str, group: &ProxyGroup, tolerance_ms: u64) {
-        let max_failed_times = group_max_failed_times(group);
+    fn refresh_url_test(&self, canonical: &str) {
+        let Some(group) = self
+            .groups
+            .get(canonical)
+            .filter(|group| group.kind == GroupKind::UrlTest)
+        else {
+            return;
+        };
+        // Keep lazy nested groups idle during background selection updates.
+        let health = HealthView {
+            activate_nested_groups: false,
+            ..self.group_health_view(canonical, group)
+        };
+        if health
+            .group
+            .and_then(|plan| plan.activation.as_ref())
+            .is_some_and(|activation| !activation.is_active())
+        {
+            return;
+        }
+        let active = self
+            .scheduled_health_active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*active {
+            return;
+        }
         let fastest = group
             .members
             .iter()
-            .filter(|member| self.member_alive(member, 0, max_failed_times))
+            .filter(|member| self.member_alive(member, 0, health))
             .filter_map(|member| {
-                self.member_delay(member, 0, max_failed_times)
+                self.member_delay(member, 0, health)
                     .map(|delay| (member.clone(), delay))
             })
             .min_by_key(|(_, delay)| *delay);
         let Some((fastest_member, fastest_delay)) = fastest else {
             return;
         };
-        let tolerance = u32::try_from(tolerance_ms).unwrap_or(u32::MAX);
+        let tolerance = u32::try_from(group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS))
+            .unwrap_or(u32::MAX);
         let chosen = self
             .shared
             .health
             .selected(canonical)
             .and_then(|current| {
-                if !self.member_alive(&current, 0, max_failed_times) {
+                if !self.member_alive(&current, 0, health) {
                     return None;
                 }
-                let current_delay = self
-                    .member_delay(&current, 0, max_failed_times)
-                    .unwrap_or(u32::MAX);
+                let current_delay = self.member_delay(&current, 0, health).unwrap_or(u32::MAX);
                 (current_delay <= fastest_delay.saturating_add(tolerance)).then_some(current)
             })
             .unwrap_or(fastest_member);
@@ -2267,13 +2481,13 @@ fn group_max_failed_times(group: &ProxyGroup) -> u32 {
         .max(1)
 }
 
-fn health_timeout(group: &ProxyGroup) -> Duration {
-    let millis = group
-        .timeout_ms
-        .filter(|millis| *millis > 0)
-        .unwrap_or(DEFAULT_HEALTH_TIMEOUT_MS)
-        .min(MAX_HEALTH_TIMEOUT_MS);
-    Duration::from_millis(millis)
+fn validate_probe_url(owner: &str, name: &str, settings: &ProbeSettings) -> Result<(), CoreError> {
+    probe::HttpUrl::parse(&settings.url).map_err(|_| {
+        CoreError::InvalidConfig(format!(
+            "{owner} `{name}` health check URL is invalid; expected an HTTP or HTTPS URL"
+        ))
+    })?;
+    Ok(())
 }
 
 fn describe_rule(rule: &xudao_rules::Rule) -> String {
@@ -2408,7 +2622,10 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
-    use xudao_config::{Inbound, InboundProtocols, PortRange, SnifferConfig, SnifferProtocol};
+    use xudao_config::{
+        HealthCheckConfig, Inbound, InboundProtocols, PortRange, ProxyProvider, ProxyProviderKind,
+        SnifferConfig, SnifferProtocol, load_from_path,
+    };
     use xudao_proxy::ProcessMetadata;
 
     use super::*;
@@ -2689,25 +2906,26 @@ mod tests {
         let mut group = ProxyGroup::new("first", GroupKind::Fallback, first);
         group.url = Some(url.clone());
         config.groups.insert("first".to_string(), group);
-        let mut group = ProxyGroup::new("second", GroupKind::Fallback, second);
-        group.url = Some(url.clone());
-        config.groups.insert("second".to_string(), group);
+        config.proxy_providers.insert(
+            "second".to_string(),
+            proxy_provider(
+                second,
+                HealthCheckConfig {
+                    enabled: true,
+                    url: Some(url),
+                    ..HealthCheckConfig::default()
+                },
+            ),
+        );
         let engine = Engine::new(config).expect("engine");
         let state = engine.current();
-        let first = state.groups.get("first").expect("first group");
-        let second = state.groups.get("second").expect("second group");
+        let first = &state.group_health["first"];
+        let second = &state.provider_health["second"];
 
         timeout(Duration::from_secs(10), async {
             tokio::join!(
-                state.check_group("first", first, &url, 50, Duration::from_secs(2), Some(204)),
-                state.check_group(
-                    "second",
-                    second,
-                    &url,
-                    50,
-                    Duration::from_secs(2),
-                    Some(204)
-                )
+                state.check_targets("first", &first.targets, &first.settings, Some(first)),
+                state.check_targets("second", &second.nodes, &second.settings, None),
             );
         })
         .await
@@ -2736,17 +2954,19 @@ mod tests {
             config.groups.insert("auto".to_string(), group);
             let engine = Engine::new(config).expect("engine");
             let state = engine.current();
-            let group = state.groups.get("auto").expect("group");
-
+            let plan = &state.group_health["auto"];
+            let mut settings = ProbeSettings::new(&state.groups["auto"].health_check());
+            settings.expected_status = Some(204);
             state
-                .check_group("auto", group, &url, 50, Duration::from_secs(2), Some(204))
+                .check_targets("auto", &plan.targets, &settings, Some(plan))
                 .await;
             let entry = engine.health_entry("DIRECT").expect("health entry");
             assert!(!entry.alive);
             assert_eq!(entry.consecutive_failures, 1);
 
+            settings.expected_status = Some(200);
             state
-                .check_group("auto", group, &url, 50, Duration::from_secs(2), Some(200))
+                .check_targets("auto", &plan.targets, &settings, Some(plan))
                 .await;
             let entry = engine.health_entry("DIRECT").expect("health entry");
             assert!(entry.alive);
@@ -2831,6 +3051,337 @@ mod tests {
         .expect("test timed out");
     }
 
+    fn proxy_provider(nodes: Vec<String>, health_check: HealthCheckConfig) -> ProxyProvider {
+        ProxyProvider {
+            kind: ProxyProviderKind::File,
+            url: None,
+            path: PathBuf::from("provider.yaml"),
+            interval_secs: None,
+            headers: BTreeMap::new(),
+            filter: None,
+            exclude_filter: None,
+            additional_prefix: None,
+            health_check,
+            proxy: None,
+            nodes,
+        }
+    }
+
+    fn add_test_inbound(config: &mut Config) {
+        config.inbounds.push(Inbound {
+            name: "mixed".to_string(),
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            protocols: InboundProtocols::MIXED,
+            transparent: false,
+            block_quic: false,
+        });
+    }
+
+    async fn wait_for_health(engine: &Engine, node: &str, samples: usize) -> MemberHealth {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                // Read without activating the lazy provider.
+                if let Some(entry) = engine
+                    .health()
+                    .get(node)
+                    .filter(|entry| entry.history.len() >= samples)
+                {
+                    return entry;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scheduled health result")
+    }
+
+    #[tokio::test]
+    async fn standalone_provider_checks_outbounds_with_its_own_settings() {
+        let ok = status_server(200).await;
+        let unavailable = status_server(503).await;
+        let slow = TcpListener::bind("127.0.0.1:0").await.expect("slow server");
+        let slow_address = slow.local_addr().expect("slow address");
+        let slow_probe = tokio::spawn(async move {
+            let (mut stream, _) = slow.accept().await.expect("accept probe");
+            let mut bytes = Vec::new();
+            stream
+                .read_to_end(&mut bytes)
+                .await
+                .expect("timed-out client disconnected");
+            assert!(bytes.starts_with(b"GET "));
+        });
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        for (node, address, expected_status, timeout_ms) in [
+            ("healthy", ok, Some(200), None),
+            ("wrong-status", ok, Some(204), None),
+            ("failed", unavailable, None, None),
+            ("timed-out", slow_address, None, Some(150)),
+            ("rejected-outbound", ok, Some(200), None),
+        ] {
+            let outbound = if node == "rejected-outbound" {
+                ConfigOutbound::Reject
+            } else {
+                ConfigOutbound::Direct
+            };
+            config.outbounds.insert(node.to_string(), outbound);
+            config.proxy_providers.insert(
+                node.to_string(),
+                proxy_provider(
+                    vec![node.to_string()],
+                    HealthCheckConfig {
+                        enabled: true,
+                        url: Some(format!("http://{address}/status")),
+                        expected_status,
+                        timeout_ms,
+                        ..HealthCheckConfig::default()
+                    },
+                ),
+            );
+        }
+        config
+            .outbounds
+            .insert("disabled".to_string(), ConfigOutbound::Direct);
+        config.proxy_providers.insert(
+            "disabled".to_string(),
+            proxy_provider(
+                vec!["disabled".to_string()],
+                HealthCheckConfig {
+                    url: Some("unused invalid URL".to_string()),
+                    ..HealthCheckConfig::default()
+                },
+            ),
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+
+        let healthy = wait_for_health(&engine, "healthy", 1).await;
+        assert!(healthy.alive);
+        assert!(healthy.delay.is_some_and(|delay| delay > 0));
+        assert_eq!(healthy.history[0].delay, healthy.delay);
+        for node in ["wrong-status", "failed", "timed-out", "rejected-outbound"] {
+            let entry = wait_for_health(&engine, node, 1).await;
+            assert!(!entry.alive, "{node}");
+            assert_eq!(entry.consecutive_failures, 1);
+            assert_eq!(entry.delay, None);
+            assert_eq!(entry.history[0].delay, None);
+        }
+        timeout(Duration::from_secs(2), slow_probe)
+            .await
+            .expect("timeout applied")
+            .expect("slow request received");
+        assert!(engine.health_entry("disabled").is_none());
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lazy_provider_activates_on_route_use_and_polls_again() {
+        let address = status_server(204).await;
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        config
+            .outbounds
+            .insert("node".to_string(), ConfigOutbound::Direct);
+        config.proxy_providers.insert(
+            "sub".to_string(),
+            proxy_provider(
+                vec!["node".to_string()],
+                HealthCheckConfig {
+                    enabled: true,
+                    url: Some(format!("http://{address}/status")),
+                    interval_secs: Some(1),
+                    lazy: Some(true),
+                    ..HealthCheckConfig::default()
+                },
+            ),
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(engine.health().get("node").is_none());
+        assert_eq!(
+            engine
+                .current()
+                .resolve_route("node", 0)
+                .map(|route| route.0),
+            Some("node")
+        );
+        let entry = wait_for_health(&engine, "node", 2).await;
+        assert!(entry.alive);
+        assert!(
+            entry.history[1]
+                .time
+                .duration_since(entry.history[0].time)
+                .expect("ordered history")
+                >= Duration::from_millis(950)
+        );
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn adopted_groups_reuse_provider_probes_and_distinct_group_results_stay_local() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let address = counted_status_server(204, Arc::clone(&hits)).await;
+        let directory = tempfile::tempdir().expect("temp directory");
+        std::fs::write(
+            directory.path().join("provider.yaml"),
+            "proxies:
+  - {name: node, type: direct}
+  - {name: filtered, type: direct}
+",
+        )
+        .expect("write provider");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "mixed-port: 7890
+proxy-providers:
+  sub:
+    type: file
+    path: provider.yaml
+    health-check:
+      enable: true
+      url: http://{address}/status
+      expected-status: 204
+      lazy: true
+proxy-groups:
+  - name: adopted
+    type: url-test
+    use: [sub]
+    filter: '^node$'
+    proxies: [DIRECT]
+    interval: 600
+  - name: distinct
+    type: fallback
+    use: [sub]
+    filter: '^node$'
+    url: http://{address}/status
+    expected-status: 200
+rules: ['MATCH,adopted']"
+            ),
+        )
+        .expect("write config");
+        let mut config = load_from_path(&path).expect("load YAML").config;
+        config.inbounds.clear();
+        add_test_inbound(&mut config);
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+
+        assert!(engine.group_now("adopted").is_some());
+        wait_for_health(&engine, "DIRECT", 1).await;
+        assert!(wait_for_health(&engine, "node", 1).await.alive);
+        assert!(wait_for_health(&engine, "filtered", 1).await.alive);
+        timeout(Duration::from_secs(5), async {
+            while engine.is_alive("distinct") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("distinct group used its own expected status");
+        assert!(engine.is_alive("adopted"));
+        assert!(engine.is_alive("node"));
+        assert_eq!(
+            engine
+                .health_entry("node")
+                .expect("provider history")
+                .history
+                .len(),
+            1
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "two provider nodes, one ordinary group member, and one distinct group probe"
+        );
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn reload_validates_and_restarts_provider_health_schedules() {
+        let address = status_server(204).await;
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        config
+            .outbounds
+            .insert("node".to_string(), ConfigOutbound::Direct);
+        let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+        let mut server = Arc::clone(&engine).start().await.expect("server");
+        config.proxy_providers.insert(
+            "sub".to_string(),
+            proxy_provider(
+                vec!["node".to_string()],
+                HealthCheckConfig {
+                    enabled: true,
+                    url: Some("invalid URL".to_string()),
+                    ..HealthCheckConfig::default()
+                },
+            ),
+        );
+        assert!(
+            matches!(server.reload(config.clone()), Err(CoreError::InvalidConfig(message)) if message.contains("proxy provider `sub` health check URL"))
+        );
+        assert!(engine.config().proxy_providers.is_empty());
+        config
+            .proxy_providers
+            .get_mut("sub")
+            .expect("provider")
+            .health_check
+            .url = Some(format!("http://{address}/status"));
+        server.reload(config.clone()).expect("new health schedule");
+        assert!(wait_for_health(&engine, "node", 1).await.alive);
+        server
+            .reload(config.clone())
+            .expect("restart health schedule");
+        assert!(wait_for_health(&engine, "node", 2).await.alive);
+
+        config.proxy_providers.clear();
+        config.outbounds.remove("node");
+        server.reload(config).expect("remove provider");
+        assert!(engine.health().get("node").is_none());
+        server.shutdown();
+    }
+
+    #[test]
+    fn provider_schedule_limits_are_validated() {
+        let mut config = Config::default();
+        let health = HealthCheckConfig {
+            enabled: true,
+            ..HealthCheckConfig::default()
+        };
+        for index in 0..MAX_HEALTH_PROVIDERS {
+            config.proxy_providers.insert(
+                format!("provider-{index}"),
+                proxy_provider(Vec::new(), health.clone()),
+            );
+        }
+        assert!(Engine::new(config.clone()).is_ok());
+        config.proxy_providers.insert(
+            "extra".to_string(),
+            proxy_provider(Vec::new(), health.clone()),
+        );
+        assert!(
+            matches!(Engine::new(config), Err(CoreError::InvalidConfig(message)) if message.contains("proxy providers can enable health checks"))
+        );
+
+        let mut config = Config::default();
+        let nodes: Vec<String> = (0..=MAX_PROVIDER_HEALTH_NODES)
+            .map(|index| format!("node-{index}"))
+            .collect();
+        config.outbounds.extend(
+            nodes
+                .iter()
+                .cloned()
+                .map(|name| (name, ConfigOutbound::Direct)),
+        );
+        config
+            .proxy_providers
+            .insert("large".to_string(), proxy_provider(nodes, health));
+        assert!(
+            matches!(Engine::new(config), Err(CoreError::InvalidConfig(message)) if message.contains("proxy provider nodes can enable health checks"))
+        );
+    }
+
     async fn slow_status_server(active: Arc<AtomicUsize>, peak: Arc<AtomicUsize>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
@@ -2860,6 +3411,10 @@ mod tests {
     }
 
     async fn status_server(status: u16) -> SocketAddr {
+        counted_status_server(status, Arc::new(AtomicUsize::new(0))).await
+    }
+
+    async fn counted_status_server(status: u16, hits: Arc<AtomicUsize>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move {
@@ -2867,9 +3422,11 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                let hits = Arc::clone(&hits);
                 tokio::spawn(async move {
                     let mut request = [0u8; 1024];
                     let _ = stream.read(&mut request).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
                     let response = format!(
                         "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
@@ -2917,13 +3474,11 @@ mod tests {
         engine.health().record("REJECT", Some(130));
         engine.health().set_selected("auto", "DIRECT");
         let state = engine.current();
-        let group = state.groups.get("auto").expect("group");
-
-        state.refresh_url_test("auto", group, 50);
+        state.refresh_url_test("auto");
         assert_eq!(engine.health().selected("auto").as_deref(), Some("DIRECT"));
 
         engine.health().record("REJECT", Some(10));
-        state.refresh_url_test("auto", group, 50);
+        state.refresh_url_test("auto");
         assert_eq!(engine.health().selected("auto").as_deref(), Some("REJECT"));
     }
 

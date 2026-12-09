@@ -243,7 +243,7 @@ pub async fn http_probe(
         }),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(ProxyError::Connect(format!(
-            "health check for {url:?} timed out"
+            "health check timed out after {limit:?}"
         ))),
     }
 }

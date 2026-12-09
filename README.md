@@ -72,10 +72,11 @@ still in progress.
   metadata at the configured interval and request a reload when the file
   changes.
 - Proxy providers (`http` and `file`) with group `use`, `filter`,
-  `exclude-filter`, `empty-fallback`, and `default-selected` expansion. HTTP
-  provider caches are fetched and file providers are polled at their configured
-  interval (60-second minimum); changes from one refresh round trigger one
-  validated in-process reload.
+  `exclude-filter`, `empty-fallback`, and `default-selected` expansion. Enabled
+  provider health checks cover every loaded node, including providers with no
+  groups. HTTP provider caches are fetched and file providers are polled at
+  their configured interval (60-second minimum). Changes from one refresh
+  round trigger one validated in-process reload.
 - In-process reload from SIGHUP or provider refresh: the new configuration is
   validated and published as an immutable snapshot. New flows use it;
   established TCP connections and UDP flows keep the snapshot they started
@@ -102,8 +103,7 @@ still in progress.
   falling back to DIRECT.
 - DNS message sniffing and proxied DoQ upstreams.
   Hysteria2 server hostnames still use the system resolver.
-- Per-provider hot swaps and provider `proxy` fetch routing. Provider health
-  checks still run only through groups that adopt them.
+- Per-provider hot swaps and provider `proxy` fetch routing.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
   attributable tuple.
@@ -399,8 +399,15 @@ and 50 milliseconds.
 `fallback`, `url-test`, and `load-balance` skip members that reached the
 threshold. `lazy: true` approximates mihomo: the group stays idle until route
 resolution or an API query first uses it, then runs an immediate check and polls
-normally. A group without a `url` adopts the first health-checked provider in
-its `use:` list; group-level fields win.
+normally. A group without a `url` inherits unset health-check fields from the
+first enabled provider in its `use:` list.
+
+A proxy provider's `health-check` schedule applies to all its nodes. Lazy
+providers begin on first route or health query, including use of a group that
+shares their checks. Groups reuse provider results when the URL, timeout, and
+expected status match and the provider schedule covers the group's cadence and
+activation. A group that needs a separate check uses its own result for routing.
+See [Configuration reference](docs/config.md#5-mihomo-yaml-frontend).
 
 Proxy and rule providers of both `http` and `file` kinds refresh on their
 configured positive `interval`; values below 60 seconds are clamped to 60, and a
@@ -515,11 +522,11 @@ port, `socks-port`, `mixed-port`, `allow-lan`, `bind-address`, `ipv6`,
 expose runtime TUN state and the hybrid transparent inbound cannot distinguish
 REDIRECT from TPROXY.
 
-The `/proxies` response includes `alive`, `delay`, and recent `history` entries
-for outbounds checked by group health checks, plus `icon` for groups that set
-one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and `history`; a
-group's delay and history reflect its currently selected member because health
-is recorded per outbound. `GET /proxies/<name>` returns the same object for one
+`/proxies` and `/providers/proxies` report the same `alive`, `delay`, and
+recent `history` for each provider node. `/proxies` includes `icon` for groups
+that set one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and
+`history`. A group's delay and history reflect its currently selected member
+because health is recorded per outbound. `GET /proxies/<name>` returns the same object for one
 proxy or group and 404s when the name is unknown. `/providers/proxies`,
 `/providers/proxies/<name>`, `/providers/rules`, and `/providers/rules/<name>`
 expose Clash-compatible provider metadata, including per-node type, liveness,

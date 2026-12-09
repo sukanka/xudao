@@ -346,14 +346,21 @@ immediate check, after which the group polls normally.
 
 When a `url-test`, `fallback`, or `load-balance` group has no `url`, it adopts
 the health-check settings of the first health-checked provider in its `use:`
-list and logs a warning. Group-level settings win for fields that are set;
-provider health checks are not run independently.
+list and logs a warning. Explicit group fields take precedence for the group's
+checks. A group reuses a provider's checks for that provider's nodes when the
+URL, timeout, and expected status match and the provider's interval is no
+longer than the group's. An eager group can only reuse an eager provider. When
+a group needs a separate check for a provider-owned node, its result is used
+for group routing and liveness. Other nodes use the group's effective settings
+and the shared outbound history. Group probes expand nested groups to their
+unique leaf outbounds.
 
-Nested groups are probed through the outbound currently resolved for each
-member. Health results and recent history are exposed through `/proxies` and
-`/providers/proxies`; active connections are exposed through `/connections`.
-Provider metadata, including rule counts, is exposed through
-`/providers/proxies` and `/providers/rules`.
+`/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
+(milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
+unchecked node is initially alive with delay `0` and an empty history. A failed
+check records delay `0` and marks the node dead. The group failure threshold
+applies to group routing. Active connections are exposed through `/connections`.
+Rule counts are exposed through `/providers/rules`.
 
 `GEOIP` and `GEOSITE` rules are compiled at load time from `geoip.dat` and
 `geosite.dat` into one compact matcher per configured code. Matchers are shared
@@ -607,6 +614,7 @@ proxy-providers:
       interval: 300
       timeout: 5000
       expected-status: 204
+      lazy: false
 
 proxy-groups:
   - name: auto
@@ -635,10 +643,27 @@ keeps the last good cache. A file provider round polls metadata instead of
 fetching and requests the same validated reload when its file changes; an
 invalid changed file rejects that reload and keeps the running snapshot. Changed
 content or metadata triggers one validated in-process reload per round (5.7).
-Rule providers use the same scheduler. The mihomo `proxy` field is stored but
-does not affect fetching and warns. Provider health checks are not run
-independently; a group without a `url` adopts the first health-checked
-provider's settings as described above.
+Rule providers use the same refresh scheduler. The mihomo `proxy` field is
+stored and warns. Fetches use direct routing.
+
+The `health-check` block runs HTTP(S) probes through every loaded node of a
+proxy provider, even when no group uses it. `enable` defaults to `true` when the
+block is present. Defaults are `http://www.gstatic.com/generate_204`, an
+`interval` of 300 seconds, a `timeout` of 5000 milliseconds, any 2xx status, and
+`lazy: false`. `expected-status` accepts an exact HTTP status code. For provider
+checks, a zero interval or timeout uses the corresponding default. Health
+intervals are capped at 365 days and timeouts at 60 seconds. Each round waits
+for its probes to finish before sleeping for the configured interval. A lazy
+provider runs its first round when routing uses one of its nodes, an API health
+query reads a node, or a health-checked group that shares the provider's checks
+is first used. It then polls normally.
+
+The engine accepts up to 512 enabled provider checks covering up to 8192 nodes.
+These checks share the limit of 16 concurrent probes with group checks. Each
+provider owns the periodic `/proxies` and `/providers/proxies` results for its
+nodes. Group checks reuse those results where possible, as described in section
+4. Health schedules are rebuilt on a successful reload, and outbound histories
+are retained for nodes that remain in the configuration.
 
 ### 5.1 Runtime-pending settings
 
@@ -683,8 +708,7 @@ Known deviations from mihomo in this package:
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
-  changes. Rule-provider `proxy` fetches use direct routing. Provider health
-  checks only run through groups that adopt them.
+  changes. Provider `proxy` fetches use direct routing.
 - DNS deviations are listed in 5.2 (proxied DoQ, wildcard hosts,
   and the Hysteria2 system-resolver caveat).
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
