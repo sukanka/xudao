@@ -1,0 +1,18 @@
+Package: xudao
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Recommends: nftables, iproute2
+Section: net
+Priority: optional
+Homepage: https://github.com/sukanka/xudao
+Description: high-performance transparent proxy
+ xudao is a transparent proxy for Linux with a userspace proxy pipeline and a
+ hybrid TPROXY/TUN datapath. It supports SOCKS5, HTTP, Shadowsocks, Trojan,
+ VLESS, VMess, Hysteria2, DNS, rules, and proxy groups.
+ .
+ Transparent capture requires nftables and iproute2. The optional eBPF fast
+ path requires a binary built with the ebpf feature, a kernel with BTF at
+ /sys/kernel/btf/vmlinux, and CAP_BPF plus CAP_NET_ADMIN.

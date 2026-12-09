@@ -1,0 +1,5 @@
+# Configuration and state directories for the xudao service.
+# /etc/xudao is read-only inside the service because the unit uses
+# ProtectSystem=strict; the daemon only writes below /var/lib/xudao.
+d /etc/xudao 0700 xudao xudao -
+d /var/lib/xudao 0700 xudao xudao -

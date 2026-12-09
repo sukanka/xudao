@@ -1,0 +1,72 @@
+#!/bin/sh
+# Arch package hooks for xudao-bin.
+#
+# The package payload contains no /etc or /var files. The account and the
+# configuration/state directories are created here, and the example config is
+# seeded only on a fresh install so upgrades never replace a config.toml that
+# may contain credentials.
+
+post_install() {
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers /usr/lib/sysusers.d/xudao.conf >/dev/null 2>&1 || true
+    fi
+    if ! getent group xudao >/dev/null 2>&1; then
+        groupadd -r xudao >/dev/null 2>&1 || true
+    fi
+    if ! getent passwd xudao >/dev/null 2>&1; then
+        useradd -r -g xudao -d /var/lib/xudao -s /usr/sbin/nologin \
+            -c "xudao transparent proxy" xudao >/dev/null 2>&1 || true
+    fi
+    if ! getent passwd xudao >/dev/null 2>&1; then
+        echo "xudao: failed to create the xudao system user" >&2
+        return 1
+    fi
+
+    install -d -o xudao -g xudao -m 0700 /etc/xudao /var/lib/xudao || {
+        echo "xudao: failed to create configuration/state directories" >&2
+        return 1
+    }
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/xudao.conf >/dev/null 2>&1 || true
+    fi
+
+    if [ ! -e /etc/xudao/config.toml ]; then
+        install -o xudao -g xudao -m 0600 \
+            /usr/share/xudao/config.toml.example /etc/xudao/config.toml || {
+            echo "xudao: failed to seed /etc/xudao/config.toml" >&2
+            return 1
+        }
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+}
+
+post_upgrade() {
+    install -d -o xudao -g xudao -m 0700 /etc/xudao /var/lib/xudao
+    if [ -f /etc/xudao/config.toml ] && [ ! -L /etc/xudao/config.toml ]; then
+        if [ "$(stat -c '%U' /etc/xudao/config.toml 2>/dev/null || echo '')" = "root" ]; then
+            chown xudao:xudao /etc/xudao/config.toml >/dev/null 2>&1 || true
+        fi
+        chmod 0600 /etc/xudao/config.toml >/dev/null 2>&1 || true
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ -f /etc/xudao/config.toml ]; then
+            systemctl try-restart xudao.service >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+pre_remove() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --no-reload disable --now xudao.service >/dev/null 2>&1 || true
+    fi
+}
+
+post_remove() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+}

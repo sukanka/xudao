@@ -1,0 +1,4 @@
+# Create the unprivileged service account used by xudao.service.
+# The account owns the configuration and state directories, but the service
+# runs with only the ambient capabilities declared by the unit.
+u xudao - "xudao transparent proxy" /var/lib/xudao /usr/sbin/nologin

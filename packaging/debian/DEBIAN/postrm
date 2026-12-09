@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "purge" ]; then
+    # Remove only the unmodified example configuration. A modified config may
+    # contain credentials and is deliberately preserved.
+    if [ -f /etc/xudao/config.toml ] && [ ! -L /etc/xudao/config.toml ]; then
+        if [ "$(sha256sum /etc/xudao/config.toml | awk '{print $1}')" = "@CONFIG_SHA256@" ]; then
+            rm -f /etc/xudao/config.toml
+        else
+            echo "xudao: preserving modified /etc/xudao/config.toml" >&2
+        fi
+    fi
+    # Provider caches and other runtime state are reproducible.
+    rm -rf /var/lib/xudao
+    rmdir /etc/xudao 2>/dev/null || true
+fi
+
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0
