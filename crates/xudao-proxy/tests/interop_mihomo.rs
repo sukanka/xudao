@@ -5,7 +5,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
-use xudao_proxy::{Outbound, SmuxPool, StreamTransport, Target, TargetHost, WsOptions};
+use xudao_proxy::{
+    GrpcOptions, Http2Options, Outbound, SmuxPool, StreamTransport, Target, TargetHost, WsOptions,
+};
 
 const VMESS_UUID: &str = "11111111-1111-4111-8111-111111111111";
 const VLESS_UUID: &str = "22222222-2222-4222-8222-222222222222";
@@ -25,6 +27,30 @@ fn ws(path: &str) -> Option<WsOptions> {
         host: Some(SNI.to_string()),
         headers: BTreeMap::new(),
     })
+}
+
+fn grpc(service: &str) -> StreamTransport {
+    StreamTransport::Http2(Http2Options::Grpc(
+        GrpcOptions::new(Some(service), None).expect("gRPC options"),
+    ))
+}
+
+/// Replace a stream outbound's transport without disturbing the rest of the
+/// fixture, so existing TCP/WebSocket cases stay unchanged.
+fn with_transport(mut outbound: Outbound, transport: StreamTransport) -> Outbound {
+    match &mut outbound {
+        Outbound::Vmess {
+            transport: slot, ..
+        }
+        | Outbound::Vless {
+            transport: slot, ..
+        }
+        | Outbound::Trojan {
+            transport: slot, ..
+        } => *slot = transport,
+        _ => {}
+    }
+    outbound
 }
 
 fn vmess(port: u16, tls: bool, cipher: &str, ws: Option<WsOptions>) -> Outbound {
@@ -362,4 +388,118 @@ async fn mihomo_reference_smux_interop() {
         "mihomo smux interop failures: {}",
         failures.join("; ")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mihomo_reference_http2_interop() {
+    if !enabled() {
+        eprintln!("skipping mihomo HTTP/2 interop; set XUDAO_MIHOMO_REFERENCE=1");
+        return;
+    }
+
+    let echo_port = start_echo().await;
+    let target = Target::new(
+        TargetHost::Ip("127.0.0.1".parse().expect("loopback")),
+        echo_port,
+    )
+    .expect("target");
+
+    // mihomo's sing-vmess/sing-vless/sing-trojan inbound listeners expose the
+    // gRPC transport through `grpc-service-name` (POST /<service>/Tun). Exercise
+    // cleartext prior-knowledge HTTP/2 and TLS with ALPN `h2`.
+    let cases = [
+        (
+            "vmess-grpc",
+            with_transport(vmess(21012, false, "auto", None), grpc("fixture.Gun")),
+        ),
+        (
+            "vmess-tls-grpc",
+            with_transport(vmess(21013, true, "auto", None), grpc("fixture.Gun")),
+        ),
+        (
+            "vless-tls-grpc",
+            with_transport(vless(21014, None), grpc("fixture.Gun")),
+        ),
+        (
+            "trojan-tls-grpc",
+            with_transport(trojan(21015, None), grpc("fixture.Gun")),
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (name, outbound) in cases {
+        if let Err(error) = run_case(name, outbound, target.clone()).await {
+            failures.push(error);
+        }
+    }
+
+    // mihomo's HTTP/2 PUT transport (`network: h2`) is client-only: its inbound
+    // listeners expose WebSocket and gRPC, not a PUT server, and no other
+    // compatible reference binary is installed. H2 PUT stays covered by the
+    // in-process reference server in `src/http2/tests.rs`; report the gap
+    // explicitly instead of claiming a wire-level pass.
+    eprintln!(
+        "interop h2-put: SKIP: mihomo reference listeners expose WebSocket and \
+         gRPC only; no compatible HTTP/2 PUT reference peer is installed"
+    );
+
+    assert!(
+        failures.is_empty(),
+        "mihomo HTTP/2 interop failures: {}",
+        failures.join("; ")
+    );
+}
+
+/// Regression coverage for a clean gRPC stream close against mihomo's gun
+/// server. Trojan uses the HTTP/2 stream directly (no relay duplex), so a
+/// missing `grpc-status` trailer surfaces to the caller instead of being
+/// masked into EOF the way VMess/VLESS relays do.
+///
+/// Ignored until the transport tolerates a gun-style end-of-stream without
+/// trailers, matching mihomo's own client. Reproduce with
+/// `XUDAO_MIHOMO_REFERENCE_STRICT=1 tests/interop/run-mihomo.sh`.
+#[ignore = "mihomo gun server sends no grpc-status; Trojan gRPC clean close fails"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mihomo_reference_grpc_clean_close_interop() {
+    if !enabled() {
+        return;
+    }
+
+    let echo_port = start_echo().await;
+    let target = Target::new(
+        TargetHost::Ip("127.0.0.1".parse().expect("loopback")),
+        echo_port,
+    )
+    .expect("target");
+    let outbound = with_transport(trojan(21015, None), grpc("fixture.Gun"));
+
+    let result = timeout(Duration::from_secs(20), async {
+        let mut stream = outbound
+            .connect(&target, &xudao_proxy::Dialer::default())
+            .await?;
+        stream.write_all(b"clean-close").await?;
+        let mut echoed = vec![0u8; b"clean-close".len()];
+        stream.read_exact(&mut echoed).await?;
+        if echoed != b"clean-close" {
+            return Err(xudao_proxy::ProxyError::Protocol(
+                "clean-close echo did not match".into(),
+            ));
+        }
+        stream.shutdown().await?;
+        let mut trailing = Vec::new();
+        let read = stream.read_to_end(&mut trailing).await?;
+        if read != 0 || !trailing.is_empty() {
+            return Err(xudao_proxy::ProxyError::Protocol(format!(
+                "unexpected {read} trailing bytes after half-close"
+            )));
+        }
+        Ok::<(), xudao_proxy::ProxyError>(())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => eprintln!("interop trojan-tls-grpc-clean-close: PASS"),
+        Ok(Err(error)) => panic!("interop trojan-tls-grpc-clean-close: FAIL: {error}"),
+        Err(_) => panic!("interop trojan-tls-grpc-clean-close: FAIL: timed out"),
+    }
 }

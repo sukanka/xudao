@@ -235,7 +235,10 @@ prerequisites and cleanup order.
   `tests/compat/mihomo/` runs through `crates/xudao-config/tests/mihomo_corpus.rs`
   with semantic assertions and no network, root, or eBPF requirements:
   `cargo xtask compat --suite mihomo`. Wire-level interop against reference
-  peers stays a separate, env-gated harness.
+  peers stays a separate, env-gated harness. mihomo's inbound listeners expose
+  WebSocket and gRPC (`grpc-service-name`) transports; its HTTP/2 PUT transport
+  is client-only, so the harness skips H2 PUT and that path stays covered by the
+  in-process reference server in `crates/xudao-proxy/src/http2/tests.rs`.
 - **Fuzzing:** YAML/TOML, DNS, SOCKS5, SS, VMess, VLESS, Trojan, transport framing,
   and the netstack packet path.
 - **Allocation guard:** assert zero allocations after warm-up on the hot path.
