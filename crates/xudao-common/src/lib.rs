@@ -4,6 +4,8 @@ pub mod fast_path;
 pub mod http_transport;
 pub mod log_bus;
 pub mod logging;
+#[cfg(unix)]
+pub mod net;
 
 pub use fast_path::{
     FastPathAction, FastPathFamily, FastPathPlan, FastPathPrefix, FastPathRule, MAX_RULES_DEFAULT,

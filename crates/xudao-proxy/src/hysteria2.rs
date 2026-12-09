@@ -20,6 +20,15 @@ use crate::udp::UdpSession;
 const TCP_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn check_socket_policy(dialer: &Dialer) -> Result<()> {
+    if dialer.permits(xudao_common::net::SocketPath::Hysteria2) {
+        return Ok(());
+    }
+    Err(ProxyError::Unsupported(
+        "Hysteria2 cannot protect its library-owned UDP socket".into(),
+    ))
+}
+
 #[derive(Clone)]
 pub struct Hysteria2Outbound {
     shared: Arc<SharedClient>,
@@ -120,6 +129,7 @@ impl Hysteria2Outbound {
     }
 
     pub(crate) async fn connect(&self, target: &Target, dialer: &Dialer) -> Result<BoxedStream> {
+        check_socket_policy(dialer)?;
         timeout(TCP_OPEN_TIMEOUT, async {
             let authority = target.authority();
             let mut slot = self.shared.slot(dialer);
@@ -150,6 +160,7 @@ impl Hysteria2Outbound {
         target: &Target,
         dialer: &Dialer,
     ) -> Result<Box<dyn UdpSession>> {
+        check_socket_policy(dialer)?;
         timeout(UDP_OPEN_TIMEOUT, async {
             let mut slot = self.shared.slot(dialer);
             let mut client = self.shared.client(&slot).await?;
@@ -249,6 +260,7 @@ impl SharedClient {
 // Each waiter needs its own ProxyError. Preserve the variant and share any
 // I/O cause that cannot be reconstructed from an OS error code.
 enum ConnectFailure {
+    Protect(xudao_common::net::ProtectError),
     Io(Arc<io::Error>),
     Message(fn(String) -> ProxyError, String),
     Rejected,
@@ -257,6 +269,7 @@ enum ConnectFailure {
 impl From<ProxyError> for ConnectFailure {
     fn from(error: ProxyError) -> Self {
         match error {
+            ProxyError::Protect(error) => Self::Protect(error),
             ProxyError::Io(error) => Self::Io(Arc::new(error)),
             ProxyError::Protocol(message) => Self::Message(ProxyError::Protocol, message),
             ProxyError::Unsupported(message) => Self::Message(ProxyError::Unsupported, message),
@@ -270,6 +283,7 @@ impl From<ProxyError> for ConnectFailure {
 impl ConnectFailure {
     fn to_proxy_error(&self) -> ProxyError {
         match self {
+            Self::Protect(error) => ProxyError::Protect(*error),
             Self::Io(error) => ProxyError::Io(match error.raw_os_error() {
                 Some(code) => io::Error::from_raw_os_error(code),
                 None => io::Error::new(error.kind(), Arc::clone(error)),

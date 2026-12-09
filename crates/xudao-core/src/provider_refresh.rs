@@ -487,7 +487,6 @@ async fn run(
             continue;
         }
 
-
         let mut outcomes = Vec::with_capacity(due.len());
         for DueProvider {
             index,

@@ -2916,11 +2916,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "hickory-proto",
- "jni-sys",
+ "jni",
  "libc",
  "rustix",
  "thiserror",
  "tokio",
+ "xudao-common",
  "xudao-dns",
  "xudao-proxy",
 ]
@@ -3038,6 +3039,7 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots 1.0.12",
+ "xudao-common",
  "xudao-proxy",
  "xudao-rules",
 ]

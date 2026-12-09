@@ -23,6 +23,8 @@ const MAX_RESPONSE_HEAD_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DownloadError {
+    #[error("E_PROTECT: provider downloads cannot protect their sockets")]
+    Protect,
     #[error("invalid HTTP download URL or request")]
     Request,
     #[error("failed to connect through the selected outbound")]
@@ -46,6 +48,7 @@ pub enum DownloadError {
 impl DownloadError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Protect => "E_PROTECT",
             Self::Request => "invalid-routed-request",
             Self::Dial => "fetch-dial",
             Self::Tls => "fetch-tls",
@@ -68,6 +71,9 @@ pub async fn get(
     headers: &HeaderMap,
     max_bytes: u64,
 ) -> Result<Vec<u8>, DownloadError> {
+    if !dialer.permits(xudao_common::net::SocketPath::ProviderDownload) {
+        return Err(DownloadError::Protect);
+    }
     let origin = url.origin();
     let download = async {
         for hop in 0..=MAX_REDIRECTS {
@@ -135,7 +141,10 @@ async fn request(
     let stream = outbound
         .connect(&target, dialer)
         .await
-        .map_err(|_| DownloadError::Dial)?;
+        .map_err(|error| match error {
+            crate::ProxyError::Protect(_) => DownloadError::Protect,
+            _ => DownloadError::Dial,
+        })?;
     let stream = if url.scheme() == "https" {
         wrap_tls(
             url.host_str()

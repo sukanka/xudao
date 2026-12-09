@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum DnsError {
+    #[error(transparent)]
+    Protect(#[from] xudao_common::net::ProtectError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid DNS message: {0}")]
@@ -24,6 +26,7 @@ impl DnsError {
     /// Stable error code for logs and the control API.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Protect(_) => "E_PROTECT",
             Self::Io(_) => "E_DNS_IO",
             Self::Invalid(_) => "E_DNS_INVALID",
             Self::Resolve(_) => "E_DNS_RESOLVE",

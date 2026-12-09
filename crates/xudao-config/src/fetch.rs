@@ -21,6 +21,9 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum FetchError {
+    #[cfg(unix)]
+    #[error("E_PROTECT: provider downloads cannot protect their sockets")]
+    Protect,
     #[error("HTTP status {0}")]
     HttpStatus(u16),
     #[error("transport error: {0}")]
@@ -34,6 +37,8 @@ pub(crate) enum FetchError {
 impl FetchError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
+            #[cfg(unix)]
+            Self::Protect => "E_PROTECT",
             Self::HttpStatus(_) => "fetch-http-status",
             Self::Transport(_) => "fetch-transport",
             Self::TooLarge => "fetch-too-large",
@@ -218,6 +223,12 @@ pub(crate) fn fetch(
     url: &str,
     headers: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<u8>, FetchError> {
+    #[cfg(unix)]
+    if !xudao_common::net::OutboundSockets::default()
+        .permits(xudao_common::net::SocketPath::ProviderDownload)
+    {
+        return Err(FetchError::Protect);
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(READ_TIMEOUT)

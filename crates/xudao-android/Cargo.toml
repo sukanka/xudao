@@ -9,7 +9,7 @@ rust-version.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [features]
-jni = ["dep:jni-sys"]
+jni = ["dep:jni"]
 
 [dependencies]
 async-trait.workspace = true
@@ -18,11 +18,12 @@ tokio = { workspace = true, features = ["rt"] }
 xudao-proxy = { path = "../xudao-proxy" }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+xudao-common = { path = "../xudao-common" }
 libc.workspace = true
 rustix = { version = "1", features = ["event", "fs", "pipe"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni-sys = { version = "0.4", optional = true }
+jni = { version = "0.22", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
 hickory-proto.workspace = true

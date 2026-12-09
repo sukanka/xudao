@@ -1,0 +1,53 @@
+# Android outbound socket protection
+
+Android DNS and proxy dialers require the active `VpnService` to approve each new outbound socket. The callback runs synchronously after socket creation, while the fd is unbound and unconnected. A missing registration, a `false` result, an exception, or revocation during the callback returns `E_PROTECT`. The caller drops its new socket before it can bind, connect, or send. Protection requires no root privileges. [ADR 0011 §6](adr/0011-android-vpnservice.md#6-socket-protection)
+
+## Register the service
+
+With the `xudao-android` `jni` feature enabled, load `libxudao_android.so` and supply these static methods on `io.xudao.android.NativeBridge`.
+
+| Method                           | JNI signature | Contract                                                                                                                                                                                         |
+| -------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `nativeInstallSocketProtector()` | `()I`         | Register after the service is prepared and before starting outbound work. `0` means installed, `3` means already registered, `8` means callback setup failed, and `9` means an internal failure. |
+| `protectFd(fd)`                  | `(I)Z`        | Kotlin calls `protect(fd)` on the current service and returns its boolean result. Return `false` when the service is unavailable. The fd belongs to the Rust dialer for the entire call.         |
+| `nativeRevokeSocketProtector()`  | `()I`         | Call on stop or `onRevoke`. Revocation is idempotent and returns `0` on success.                                                                                                                 |
+| `nativeCanProtectSocket(path)`   | `(I)Z`        | Query whether the current registration can attempt protection for an unmarked socket created by the specified path.                                                                              |
+
+Installation caches the VM, a global reference to the declaring class and the static `protectFd` method ID. The dial thread attaches to the VM as needed. Java exceptions are cleared and reported as a refusal. The callback must finish its work before returning and must never retain, adopt or close the fd. `ProtectorSlot::failures()` counts socket protection failures without collecting addresses, query names, or payloads.
+
+Serialize service registration and teardown. Revoke before releasing the service and finish the old teardown before registering its successor. A dial whose callback returns after a revoke or replacement fails even if Java returned `true`. Revocation applies to new sockets and pending approvals. The service owner also stops existing flows and pooled connections during teardown.
+
+## Socket paths
+
+| Capability ID | Constructor      | Consumers                                                                                  |
+| ------------- | ---------------- | ------------------------------------------------------------------------------------------ |
+| `1`           | Proxy dialer TCP | DIRECT TCP, proxy-server TCP, stream transports and health probes using those outbounds    |
+| `2`           | Proxy dialer UDP | Connected DIRECT and proxy-server UDP, unconnected SOCKS5 relay sockets                    |
+| `3`           | Resolver TCP     | Plain TCP, UDP truncation retry, TCP bootstrap, direct DoT and DoH                         |
+| `4`           | Resolver UDP     | Plain upstream queries and UDP bootstrap, including IP nameservers read from `resolv.conf` |
+
+All other JNI IDs return `false`. Each listed constructor also returns `false` from the capability query while the slot is empty. The result is a snapshot. Every dial still calls `protectFd`. Leave the outbound mark unset on Android. An explicit mark, including zero, fails before `SO_MARK` could replace the service's routing mark. Linux retains its socket marks, resolver fallback and existing transports.
+
+| Path                                | Protected runtime behavior                                                                                                                                                                                                   |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Operating-system hostname lookup    | Blocked before `lookup_host`. Supply a protected `HostResolver` for names. Numeric destinations need no lookup. Proxy-server names and DIRECT targets retain separate resolution methods.                                    |
+| Hysteria2 TCP, UDP and port hopping | Blocked before DNS lookup, cached-client reuse or QUIC setup. `rsteria2` creates and binds its own UDP socket.                                                                                                               |
+| Direct DoQ, including `#DIRECT`     | Blocked before bootstrap. Quinn's native UDP backend binds additional GSO/GRO probe sockets internally.                                                                                                                      |
+| Proxied DNS, including proxied DoQ  | Requires a `DnsDialer` that opts in for the selected route. Proxied DoQ supplies Quinn with an abstract datagram socket. Its underlying session must protect every real socket, including retries through a pinned outbound. |
+| Remote provider downloads           | No protected capability. The Android embedding must reject remote provider URLs before provider loading or refresh.                                                                                                          |
+
+Custom `HostResolver` and `DnsDialer` implementations default to ineligible in protected mode. Implement `supports_socket_protection` only for paths that enforce the same pre-use check on every socket and preserve protection refusals. Linux callers can continue using either trait with its default method. DNS clients keep their configured upstream order, bootstrap, caching and fallback policies. A typed `DnsError::Protect` terminates the query, including address and nameserver retries.
+
+## Platform integration
+
+Rust embedders can register a synchronous callback with `install_protect_fd(android_protector(), callback)` and revoke it through the same slot. Packet-dispatcher socket factories can call `OutboundSockets::default().protect(&socket, None)` immediately after creation. Link the bridge, resolver and dialer into the same native library so they share the process slot. Host tests can inject a local `ProtectorSlot` without changing other dialers in the process.
+
+The service implementation, packet-dispatcher wiring, embedded-engine configuration, and device verification remain integration work. Protected sockets use the system default network. Reconnection after network changes belongs to the flow owner.
+
+## Verification
+
+`cargo test --locked -p xudao-proxy -p xudao-dns -p xudao-android --lib` runs the host tests. They inspect the borrowed fd before bind or connect, check loopback peers after refusal, and exercise a revoke and restart while a callback is in flight.
+
+The JNI release library was cross-linked with NDK r27d at API 24 for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The repository's ELF verifier confirmed 16 KB load-segment alignment for each ABI. Loading the library in an app and exercising the real service callback require Android instrumentation. [Native build and ELF verification](android-native.md#build-and-verify)
+
+Simplified Chinese translation pending.

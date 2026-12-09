@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
 use tokio::time::timeout;
+use xudao_common::net::{OutboundSockets, SocketPath};
 
 use crate::error::{ProxyError, Result};
 
@@ -19,6 +20,11 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// normal resolver policy.
 #[async_trait]
 pub trait HostResolver: Send + Sync {
+    /// Opt in only when both lookup methods protect every network socket they create.
+    fn supports_socket_protection(&self) -> bool {
+        false
+    }
+
     async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>>;
     async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>>;
 }
@@ -31,25 +37,34 @@ enum ResolveKind {
 
 /// Outbound dialing context: socket mark plus an optional host resolver.
 ///
-/// Without a resolver the dialer falls back to the operating system resolver,
-/// which keeps standalone protocol tests working.
+/// The operating system resolver is available when socket protection is optional.
 #[derive(Clone, Default)]
 pub struct Dialer {
     mark: Option<u32>,
     resolver: Option<Arc<dyn HostResolver>>,
+    sockets: OutboundSockets,
 }
 
 impl Dialer {
     pub fn new(mark: Option<u32>, resolver: Option<Arc<dyn HostResolver>>) -> Self {
-        Self { mark, resolver }
+        Self {
+            mark,
+            resolver,
+            sockets: OutboundSockets::default(),
+        }
     }
 
     pub fn mark(&self) -> Option<u32> {
         self.mark
     }
 
+    pub(crate) fn permits(&self, path: SocketPath) -> bool {
+        self.sockets.permits(path)
+    }
+
     pub(crate) fn shares_context(&self, other: &Self) -> bool {
         self.mark == other.mark
+            && self.sockets.shares_policy(&other.sockets)
             && match (&self.resolver, &other.resolver) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
@@ -72,7 +87,7 @@ impl Dialer {
 
     /// Connect to an already resolved socket address.
     pub async fn connect_addr(&self, address: SocketAddr) -> Result<TcpStream> {
-        connect_addr(address, self.mark).await
+        connect_addr(address, self.mark, &self.sockets).await
     }
 
     /// Resolve a DIRECT target to socket addresses, preserving address order.
@@ -102,13 +117,13 @@ impl Dialer {
 
     /// Bind a connected UDP socket for an already resolved remote address.
     pub async fn connect_udp_addr(&self, remote: SocketAddr) -> Result<UdpSocket> {
-        bind_udp(remote, self.mark, true).await
+        bind_udp(remote, self.mark, true, &self.sockets).await
     }
 
     /// Bind an unconnected UDP socket matching the address family of `remote`.
     /// The outbound mark is applied before use.
     pub async fn bind_udp(&self, remote: SocketAddr) -> Result<UdpSocket> {
-        bind_udp(remote, self.mark, false).await
+        bind_udp(remote, self.mark, false, &self.sockets).await
     }
 
     async fn connect_udp_host(
@@ -126,7 +141,7 @@ impl Dialer {
 
         let mut last_error = None;
         for address in addresses {
-            match bind_udp(address, self.mark, true).await {
+            match self.connect_udp_addr(address).await {
                 Ok(socket) => return Ok(socket),
                 Err(ProxyError::Io(error)) => last_error = Some(error.to_string()),
                 Err(ProxyError::Connect(error)) => last_error = Some(error),
@@ -214,6 +229,8 @@ impl Dialer {
     async fn resolve(&self, host: &str, port: u16, kind: ResolveKind) -> Result<Vec<IpAddr>> {
         match &self.resolver {
             Some(resolver) => {
+                self.sockets
+                    .check_delegate(|| resolver.supports_socket_protection())?;
                 let resolve = async {
                     match kind {
                         ResolveKind::ProxyServer => resolver.resolve_proxy_server(host).await,
@@ -224,6 +241,9 @@ impl Dialer {
                     .await
                     .map_err(|_| ProxyError::Connect(format!("timed out resolving `{host}`")))?
             }
+            None if !self.permits(SocketPath::SystemLookup) => Err(ProxyError::Unsupported(
+                "system hostname lookup cannot protect its sockets".into(),
+            )),
             None => {
                 let lookup = lookup_host((host, port));
                 let addresses = timeout(RESOLVE_TIMEOUT, lookup)
@@ -245,14 +265,19 @@ fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_string()
 }
 
-async fn connect_addr(address: SocketAddr, mark: Option<u32>) -> Result<TcpStream> {
-    tracing::debug!(%address, ?mark, "connecting outbound socket");
+async fn connect_addr(
+    address: SocketAddr,
+    mark: Option<u32>,
+    sockets: &OutboundSockets,
+) -> Result<TcpStream> {
     let future = async {
         let socket = Socket::new(
             Domain::for_address(address),
             Type::STREAM,
             Some(Protocol::TCP),
         )?;
+        sockets.protect(&socket, mark)?;
+        tracing::debug!(%address, ?mark, "connecting outbound socket");
         socket.set_nonblocking(true)?;
         if let Some(mark) = mark {
             socket.set_mark(mark)?;
@@ -282,14 +307,20 @@ async fn connect_addr(address: SocketAddr, mark: Option<u32>) -> Result<TcpStrea
     }
 }
 
-async fn bind_udp(remote: SocketAddr, mark: Option<u32>, connect: bool) -> Result<UdpSocket> {
-    tracing::debug!(%remote, ?mark, connect, "binding outbound UDP socket");
+async fn bind_udp(
+    remote: SocketAddr,
+    mark: Option<u32>,
+    connect: bool,
+    sockets: &OutboundSockets,
+) -> Result<UdpSocket> {
     let future = async {
         let socket = Socket::new(
             Domain::for_address(remote),
             Type::DGRAM,
             Some(Protocol::UDP),
         )?;
+        sockets.protect(&socket, mark)?;
+        tracing::debug!(%remote, ?mark, connect, "binding outbound UDP socket");
         socket.set_nonblocking(true)?;
         if let Some(mark) = mark {
             socket.set_mark(mark)?;
@@ -313,3 +344,6 @@ async fn bind_udp(remote: SocketAddr, mark: Option<u32>, connect: bool) -> Resul
         Err(_) => Err(ProxyError::Connect(format!("{remote}: UDP bind timed out"))),
     }
 }
+
+#[cfg(all(test, not(target_os = "android")))]
+mod protection_tests;

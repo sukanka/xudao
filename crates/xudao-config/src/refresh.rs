@@ -6,8 +6,8 @@ use http::HeaderMap;
 use url::Url;
 
 use crate::fetch::{
-    fetch, read_bounded, routed_request, validate_headers, validate_http_url, write_atomic,
-    MAX_PROVIDER_BYTES,
+    MAX_PROVIDER_BYTES, fetch, read_bounded, routed_request, validate_headers, validate_http_url,
+    write_atomic,
 };
 
 /// Minimum delay between automatic HTTP provider refreshes.
