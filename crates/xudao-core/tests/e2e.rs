@@ -1237,11 +1237,12 @@ async fn tracks_active_connection_bytes() {
         let mut tracked = None;
         for _ in 0..50 {
             let snapshot = engine.tracker().snapshot();
-            if let Some(record) = snapshot.connections.first() {
-                if record.upload() >= 5 && record.download() >= 5 {
-                    tracked = Some(Arc::clone(record));
-                    break;
-                }
+            if let Some(record) = snapshot.connections.first()
+                && record.upload() >= 5
+                && record.download() >= 5
+            {
+                tracked = Some(Arc::clone(record));
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

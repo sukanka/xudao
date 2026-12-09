@@ -422,10 +422,10 @@ async fn run(
         match tokio::task::spawn_blocking(move || refresh_round(due)).await {
             Ok(outcomes) => {
                 for outcome in &outcomes {
-                    if let Ok(ProviderRefreshResult::File { fingerprint, .. }) = &outcome.result {
-                        if let Some(item) = scheduled.get_mut(outcome.index) {
-                            item.fingerprint = Some(*fingerprint);
-                        }
+                    if let Ok(ProviderRefreshResult::File { fingerprint, .. }) = &outcome.result
+                        && let Some(item) = scheduled.get_mut(outcome.index)
+                    {
+                        item.fingerprint = Some(*fingerprint);
                     }
                 }
                 request_reload_if_changed(outcomes, &reload);
@@ -1081,10 +1081,10 @@ rules:
             let reload_task = tokio::spawn(async move {
                 while reload_rx.recv().await.is_some() {
                     task_attempts.fetch_add(1, Ordering::SeqCst);
-                    if let Ok(loaded) = load_from_path_with_base(&reload_config, &base) {
-                        if server.reload(loaded.config).is_ok() {
-                            task_applied.fetch_add(1, Ordering::SeqCst);
-                        }
+                    if let Ok(loaded) = load_from_path_with_base(&reload_config, &base)
+                        && server.reload(loaded.config).is_ok()
+                    {
+                        task_applied.fetch_add(1, Ordering::SeqCst);
                     }
                 }
                 server

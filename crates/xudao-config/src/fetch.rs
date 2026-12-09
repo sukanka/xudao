@@ -216,10 +216,9 @@ pub(crate) fn fetch(
             if let Some(length) = response
                 .header("Content-Length")
                 .and_then(|value| value.parse::<u64>().ok())
+                && length > MAX_PROVIDER_BYTES
             {
-                if length > MAX_PROVIDER_BYTES {
-                    return Err(FetchError::TooLarge);
-                }
+                return Err(FetchError::TooLarge);
             }
             let mut reader = response.into_reader().take(MAX_PROVIDER_BYTES + 1);
             let mut bytes = Vec::new();
@@ -239,10 +238,10 @@ pub(crate) fn fetch(
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
 
     let file_name = path

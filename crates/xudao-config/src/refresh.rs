@@ -92,10 +92,10 @@ fn refresh_cache(
     let bytes = fetch(url, headers)
         .map_err(|error| ProviderRefreshError::new(error.code(), error.to_string()))?;
 
-    if let Ok(current) = read_bounded(kind, name, path) {
-        if current == bytes {
-            return Ok(ProviderCacheStatus::Unchanged);
-        }
+    if let Ok(current) = read_bounded(kind, name, path)
+        && current == bytes
+    {
+        return Ok(ProviderCacheStatus::Unchanged);
     }
 
     write_atomic(path, &bytes).map_err(|error| {

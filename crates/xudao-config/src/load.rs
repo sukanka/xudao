@@ -231,76 +231,78 @@ fn validate(
         warnings
             .push("dns.listen is not set; using 127.0.0.1:1053 for the DNS service".to_string());
     }
-    if let Some(listen) = config.dns.listen {
-        if listen.port() == 0 {
-            return Err(ConfigError::Invalid(
-                "dns.listen must use a fixed non-zero port".to_string(),
-            ));
-        }
+    if let Some(listen) = config.dns.listen
+        && listen.port() == 0
+    {
+        return Err(ConfigError::Invalid(
+            "dns.listen must use a fixed non-zero port".to_string(),
+        ));
     }
 
-    if let Some(api) = &config.api {
-        if !api.listen.ip().is_loopback() && api.secret.is_none() {
-            if format == ConfigFormat::MihomoYaml {
-                warnings.push(format!(
+    if let Some(api) = &config.api
+        && !api.listen.ip().is_loopback()
+        && api.secret.is_none()
+    {
+        if format == ConfigFormat::MihomoYaml {
+            warnings.push(format!(
                     "external-controller listens on {} without a secret; the API is reachable from the network. Set `secret` or bind to loopback",
                     api.listen
                 ));
-            } else {
-                return Err(ConfigError::Invalid(
-                    "API must require a secret when listening off-loopback".to_string(),
-                ));
-            }
+        } else {
+            return Err(ConfigError::Invalid(
+                "API must require a secret when listening off-loopback".to_string(),
+            ));
         }
     }
-    if let Some(tun) = &config.tun {
-        if tun.enable {
-            if let Some(device) = &tun.device {
-                validate_tun_device(device)?;
-            }
-            if let Some(mtu) = tun.mtu
-                && mtu < 576
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "tun.mtu {mtu} is too small; the minimum is 576"
-                )));
-            }
-            if let Some(stack) = tun
-                .stack
-                .as_deref()
-                .filter(|stack| !stack.trim().is_empty())
-            {
-                warnings.push(format!(
-                    "tun.stack `{stack}` is ignored; the Linux hybrid datapath uses a raw L3 TUN device"
-                ));
-            }
-            if tun.auto_route == Some(false) {
-                warnings.push(
+    if let Some(tun) = &config.tun
+        && tun.enable
+    {
+        if let Some(device) = &tun.device {
+            validate_tun_device(device)?;
+        }
+        if let Some(mtu) = tun.mtu
+            && mtu < 576
+        {
+            return Err(ConfigError::Invalid(format!(
+                "tun.mtu {mtu} is too small; the minimum is 576"
+            )));
+        }
+        if let Some(stack) = tun
+            .stack
+            .as_deref()
+            .filter(|stack| !stack.trim().is_empty())
+        {
+            warnings.push(format!(
+                "tun.stack `{stack}` is ignored; the Linux hybrid datapath uses a raw L3 TUN device"
+            ));
+        }
+        if tun.auto_route == Some(false) {
+            warnings.push(
                     "tun.auto-route=false is approximated; the hybrid datapath still installs the policy routes required for UDP capture"
                         .to_string(),
                 );
-            }
-            if tun.auto_redirect == Some(false) {
-                warnings.push(
+        }
+        if tun.auto_redirect == Some(false) {
+            warnings.push(
                     "tun.auto-redirect=false is approximated; transparent TCP still uses nftables TPROXY"
                         .to_string(),
                 );
-            }
-            if tun.strict_route == Some(true) {
-                warnings.push(
+        }
+        if tun.strict_route == Some(true) {
+            warnings.push(
                     "tun.strict-route is not enforced by the hybrid datapath; traffic can still leave through other routes"
                         .to_string(),
                 );
-            }
-            if tun.auto_detect_interface.is_some() {
-                warnings.push(
+        }
+        if tun.auto_detect_interface.is_some() {
+            warnings.push(
                     "tun.auto-detect-interface is approximated; outbound sockets rely on the system route and the proxy mark"
                         .to_string(),
                 );
-            }
-            let mut forwards_tcp_dns = false;
-            for entry in &tun.dns_hijack {
-                match dns_hijack_entry(entry) {
+        }
+        let mut forwards_tcp_dns = false;
+        for entry in &tun.dns_hijack {
+            match dns_hijack_entry(entry) {
                     Some((tcp_only, port)) => {
                         if port != 53 {
                             warnings.push(format!(
@@ -320,13 +322,12 @@ fn validate(
                         "tun.dns-hijack entry `{entry}` is not understood; expected any:53, udp://any:53, or tcp://any:53"
                     )),
                 }
-            }
-            if forwards_tcp_dns {
-                warnings.push(
+        }
+        if forwards_tcp_dns {
+            warnings.push(
                     "forwarded TCP DNS hijack is approximated: TCP/53 is proxied as a normal TCP connection"
                         .to_string(),
                 );
-            }
         }
     }
     validate_ebpf(config, warnings)?;
@@ -501,18 +502,18 @@ fn validate_groups(config: &Config) -> Result<(), ConfigError> {
                 "proxy group `{name}` interval must be greater than zero"
             )));
         }
-        if group.kind != GroupKind::Select {
-            if let Some(url) = &group.url {
-                let url = url.trim();
-                if !(url.starts_with("http://")
-                    || url.starts_with("https://")
-                    || url.starts_with("HTTP://")
-                    || url.starts_with("HTTPS://"))
-                {
-                    return Err(ConfigError::Invalid(format!(
-                        "proxy group `{name}` health check URL must use http:// or https://"
-                    )));
-                }
+        if group.kind != GroupKind::Select
+            && let Some(url) = &group.url
+        {
+            let url = url.trim();
+            if !(url.starts_with("http://")
+                || url.starts_with("https://")
+                || url.starts_with("HTTP://")
+                || url.starts_with("HTTPS://"))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "proxy group `{name}` health check URL must use http:// or https://"
+                )));
             }
         }
     }

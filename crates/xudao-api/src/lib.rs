@@ -396,10 +396,10 @@ fn group_json(state: &ApiState, name: &str, group: &ProxyGroup) -> Value {
         "delay": delay,
         "history": history,
     });
-    if let Some(icon) = &group.icon {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("icon".to_string(), json!(icon));
-        }
+    if let Some(icon) = &group.icon
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("icon".to_string(), json!(icon));
     }
     value
 }

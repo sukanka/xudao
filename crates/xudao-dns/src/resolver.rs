@@ -440,10 +440,10 @@ impl Resolver {
         let policy_match = self.policy.match_domain(host);
         let mut candidates: Vec<Arc<NameserverSet>> = Vec::new();
         if let Some(direct) = &self.direct {
-            if self.direct_follow_policy {
-                if let Some(set) = policy_match {
-                    push_unique(&mut candidates, set);
-                }
+            if self.direct_follow_policy
+                && let Some(set) = policy_match
+            {
+                push_unique(&mut candidates, set);
             }
             push_unique(&mut candidates, Arc::clone(direct));
             push_unique(&mut candidates, Arc::clone(&self.normal));
@@ -612,10 +612,10 @@ impl Resolver {
             .ok_or_else(|| DnsError::Invalid("DNS request has no query".to_string()))?;
         let name = normalize_name(query.name());
 
-        if matches!(query.query_type, RecordType::A | RecordType::AAAA) {
-            if let Some(response) = self.hosts_response(request, &name, query.query_type) {
-                return encode_message(response);
-            }
+        if matches!(query.query_type, RecordType::A | RecordType::AAAA)
+            && let Some(response) = self.hosts_response(request, &name, query.query_type)
+        {
+            return encode_message(response);
         }
 
         let policy_match = self.policy.match_domain(&name);
@@ -1044,10 +1044,10 @@ impl Resolver {
 
     async fn bootstrap_host(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        if let Some(addresses) = self.hosts.lookup(&host) {
-            if !addresses.is_empty() {
-                return Ok(addresses.to_vec());
-            }
+        if let Some(addresses) = self.hosts.lookup(&host)
+            && !addresses.is_empty()
+        {
+            return Ok(addresses.to_vec());
         }
         if let Some(addresses) = self.bootstrap_cache_get(&host) {
             return Ok(addresses);
@@ -1132,10 +1132,10 @@ impl Resolver {
         if cache.entries.len() >= BOOTSTRAP_CACHE_CAPACITY {
             let now = Instant::now();
             cache.entries.retain(|_, entry| entry.expires > now);
-            if cache.entries.len() >= BOOTSTRAP_CACHE_CAPACITY {
-                if let Some(oldest) = cache.entries.keys().next().cloned() {
-                    cache.entries.remove(&oldest);
-                }
+            if cache.entries.len() >= BOOTSTRAP_CACHE_CAPACITY
+                && let Some(oldest) = cache.entries.keys().next().cloned()
+            {
+                cache.entries.remove(&oldest);
             }
         }
         cache.entries.insert(
@@ -1497,12 +1497,11 @@ fn load_system_resolvers(options: &ResolverOptions, warnings: &mut Vec<String>) 
                     if address.is_loopback() || address.is_unspecified() {
                         continue;
                     }
-                    if let Some(listen) = options.listen {
-                        if listen.ip() == address
-                            || (listen.port() == 53 && listen.ip().is_unspecified())
-                        {
-                            continue;
-                        }
+                    if let Some(listen) = options.listen
+                        && (listen.ip() == address
+                            || (listen.port() == 53 && listen.ip().is_unspecified()))
+                    {
+                        continue;
                     }
                     let server = Nameserver {
                         kind: NameserverKind::Udp(SocketAddr::new(address, 53)),

@@ -197,16 +197,15 @@ impl SharedState {
         for (name, group) in groups {
             match group.kind {
                 GroupKind::Select => {
-                    if let Some(selected) = group.default_selected.as_deref() {
-                        if let Some(member) = group
+                    if let Some(selected) = group.default_selected.as_deref()
+                        && let Some(member) = group
                             .members
                             .iter()
                             .find(|member| member.eq_ignore_ascii_case(selected))
-                        {
-                            selection
-                                .entry(name.clone())
-                                .or_insert_with(|| member.clone());
-                        }
+                    {
+                        selection
+                            .entry(name.clone())
+                            .or_insert_with(|| member.clone());
                     }
                 }
                 GroupKind::LoadBalance => {
@@ -1297,10 +1296,10 @@ impl EngineState {
                 Some(selected.unwrap_or(first))
             }
             GroupKind::UrlTest => {
-                if let Some(selected) = self.shared.health.selected(canonical) {
-                    if self.member_alive(&selected, 0, health) {
-                        return Some(selected);
-                    }
+                if let Some(selected) = self.shared.health.selected(canonical)
+                    && self.member_alive(&selected, 0, health)
+                {
+                    return Some(selected);
                 }
                 let mut best: Option<(String, u32)> = None;
                 for member in &group.members {
@@ -1516,26 +1515,23 @@ impl EngineState {
             return Ok(self.shared.domain_map.lookup(&address));
         };
 
-        if sniffer.force_dns_mapping() {
-            if let Some(domain) = self.shared.domain_map.lookup(&address) {
-                return Ok(Some(domain));
-            }
+        if sniffer.force_dns_mapping()
+            && let Some(domain) = self.shared.domain_map.lookup(&address)
+        {
+            return Ok(Some(domain));
         }
 
         if sniffer.parse_pure_ip() {
             let protocols = sniffer.protocols_for_port(target.port);
-            if !protocols.is_empty() {
-                if let Some(found) =
+            if !protocols.is_empty()
+                && let Some(found) =
                     sniff::sniff_tcp(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
-                {
-                    if !sniffer.is_skipped(&found.domain) {
-                        if sniffer.override_destination() {
-                            *target =
-                                Target::new(TargetHost::Domain(found.domain.clone()), target.port)?;
-                        }
-                        return Ok(Some(found.domain));
-                    }
+                && !sniffer.is_skipped(&found.domain)
+            {
+                if sniffer.override_destination() {
+                    *target = Target::new(TargetHost::Domain(found.domain.clone()), target.port)?;
                 }
+                return Ok(Some(found.domain));
             }
         }
 
@@ -2421,17 +2417,17 @@ fn is_system_server(value: &str) -> bool {
 fn dns_geosite_codes(dns: &DnsConfig) -> Vec<String> {
     let mut codes = Vec::new();
     for pattern in &dns.fake_ip_filter {
-        if let Some(code) = pattern.trim().strip_prefix("geosite:") {
-            if !code.trim().is_empty() {
-                codes.push(code.trim().to_ascii_lowercase());
-            }
+        if let Some(code) = pattern.trim().strip_prefix("geosite:")
+            && !code.trim().is_empty()
+        {
+            codes.push(code.trim().to_ascii_lowercase());
         }
     }
     for pattern in dns.nameserver_policy.keys() {
-        if let Some(code) = pattern.trim().strip_prefix("geosite:") {
-            if !code.trim().is_empty() {
-                codes.push(code.trim().to_ascii_lowercase());
-            }
+        if let Some(code) = pattern.trim().strip_prefix("geosite:")
+            && !code.trim().is_empty()
+        {
+            codes.push(code.trim().to_ascii_lowercase());
         }
     }
     codes.sort();

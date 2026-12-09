@@ -272,15 +272,15 @@ impl Ss2022UdpCodec {
     }
 
     fn remote_cipher(&self, session_id: u64) -> Option<&UdpCipher> {
-        if let Some(current) = &self.remote.current {
-            if current.id == session_id {
-                return current.cipher.as_ref();
-            }
+        if let Some(current) = &self.remote.current
+            && current.id == session_id
+        {
+            return current.cipher.as_ref();
         }
-        if let Some(last) = &self.remote.last {
-            if last.id == session_id {
-                return last.cipher.as_ref();
-            }
+        if let Some(last) = &self.remote.last
+            && last.id == session_id
+        {
+            return last.cipher.as_ref();
         }
         None
     }
@@ -405,29 +405,29 @@ impl Ss2022UdpCodec {
         now: u64,
         new_cipher: Option<UdpCipher>,
     ) -> Result<()> {
-        if let Some(current) = self.remote.current.as_mut() {
-            if current.id == session_id {
-                if !current.window.check(packet_id) {
-                    return Err(ProxyError::Protocol(
-                        "shadowsocks 2022 UDP packet id was replayed".to_string(),
-                    ));
-                }
-                current.window.add(packet_id);
-                return Ok(());
+        if let Some(current) = self.remote.current.as_mut()
+            && current.id == session_id
+        {
+            if !current.window.check(packet_id) {
+                return Err(ProxyError::Protocol(
+                    "shadowsocks 2022 UDP packet id was replayed".to_string(),
+                ));
             }
+            current.window.add(packet_id);
+            return Ok(());
         }
 
-        if let Some(last) = self.remote.last.as_mut() {
-            if last.id == session_id {
-                if !last.window.check(packet_id) {
-                    return Err(ProxyError::Protocol(
-                        "shadowsocks 2022 UDP packet id was replayed".to_string(),
-                    ));
-                }
-                last.window.add(packet_id);
-                self.remote.last_remote_seen = now;
-                return Ok(());
+        if let Some(last) = self.remote.last.as_mut()
+            && last.id == session_id
+        {
+            if !last.window.check(packet_id) {
+                return Err(ProxyError::Protocol(
+                    "shadowsocks 2022 UDP packet id was replayed".to_string(),
+                ));
             }
+            last.window.add(packet_id);
+            self.remote.last_remote_seen = now;
+            return Ok(());
         }
 
         if self.remote.current.is_some() {

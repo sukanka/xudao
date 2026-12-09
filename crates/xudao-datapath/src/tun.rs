@@ -728,11 +728,11 @@ fn pseudo_v6(source: Ipv6Addr, destination: Ipv6Addr, length: u32, protocol: u8)
 fn checksum_parts(parts: &[&[u8]]) -> u16 {
     let mut sum = 0u32;
     for part in parts {
-        let mut chunks = part.chunks_exact(2);
-        for chunk in &mut chunks {
-            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        let (words, remainder) = part.as_chunks::<2>();
+        for &word in words {
+            sum += u32::from(u16::from_be_bytes(word));
         }
-        if let [last] = chunks.remainder() {
+        if let [last] = remainder {
             sum += u32::from(*last) << 8;
         }
     }

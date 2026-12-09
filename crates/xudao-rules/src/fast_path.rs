@@ -276,15 +276,15 @@ fn prefix_range(prefix: &FastPathPrefix) -> (u128, u128) {
 }
 
 fn find_overlap(ranges: &BTreeMap<u128, (u128, u32)>, start: u128, end: u128) -> Option<u32> {
-    if let Some((_, &(other_end, other_rule_id))) = ranges.range(..=start).next_back() {
-        if other_end >= start {
-            return Some(other_rule_id);
-        }
+    if let Some((_, &(other_end, other_rule_id))) = ranges.range(..=start).next_back()
+        && other_end >= start
+    {
+        return Some(other_rule_id);
     }
-    if let Some((&other_start, &(_, other_rule_id))) = ranges.range(start..).next() {
-        if other_start <= end {
-            return Some(other_rule_id);
-        }
+    if let Some((&other_start, &(_, other_rule_id))) = ranges.range(start..).next()
+        && other_start <= end
+    {
+        return Some(other_rule_id);
     }
     None
 }

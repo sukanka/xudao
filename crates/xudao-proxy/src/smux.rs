@@ -100,10 +100,10 @@ impl SmuxPool {
             .map(|session| (session, session.state.routes().streams.len()))
             .filter(|(_, active)| *active < self.max_streams)
             .min_by_key(|(_, active)| *active);
-        if let Some((session, active)) = least_busy {
-            if active < self.min_streams || sessions.len() == self.max_connections {
-                return session.reserve();
-            }
+        if let Some((session, active)) = least_busy
+            && (active < self.min_streams || sessions.len() == self.max_connections)
+        {
+            return session.reserve();
         }
         if sessions.len() == self.max_connections {
             return Err(ProxyError::Connect(

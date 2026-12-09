@@ -44,16 +44,16 @@ fn run() -> Result<(), String> {
         println!("cargo:rerun-if-changed={}", conventional.display());
 
         let explicit = env::var_os(OBJECT_ENV);
-        if let Some(value) = explicit.as_deref() {
-            if !value.is_empty() {
-                let path = Path::new(value);
-                let path = if path.is_relative() {
-                    workspace_root.join(path)
-                } else {
-                    path.to_path_buf()
-                };
-                println!("cargo:rerun-if-changed={}", path.display());
-            }
+        if let Some(value) = explicit.as_deref()
+            && !value.is_empty()
+        {
+            let path = Path::new(value);
+            let path = if path.is_relative() {
+                workspace_root.join(path)
+            } else {
+                path.to_path_buf()
+            };
+            println!("cargo:rerun-if-changed={}", path.display());
         }
 
         select_object(explicit.as_deref(), &workspace_root)?

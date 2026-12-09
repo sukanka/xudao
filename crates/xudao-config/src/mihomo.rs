@@ -1292,11 +1292,11 @@ fn convert_proxy(
                 ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing password"))
             })?;
             require_nonempty(&name, &password, "password")?;
-            if let Some(obfs) = proxy.obfs.as_deref() {
-                if !obfs.eq_ignore_ascii_case("salamander") {
-                    stats.skip(format!("`hysteria2` with obfs `{obfs}`"));
-                    return Ok(None);
-                }
+            if let Some(obfs) = proxy.obfs.as_deref()
+                && !obfs.eq_ignore_ascii_case("salamander")
+            {
+                stats.skip(format!("`hysteria2` with obfs `{obfs}`"));
+                return Ok(None);
             }
             if proxy.obfs_password.is_some() && proxy.obfs.is_none() {
                 return Err(ConfigError::Invalid(format!(
@@ -1668,15 +1668,15 @@ fn convert_proxy_providers(
         for mut proxy in document.proxies {
             let source_name = proxy.name.clone();
             require_proxy_name(&source_name, &format!("proxy provider `{name}` proxy"))?;
-            if let Some(filter) = &include {
-                if !filter.is_match(&source_name, &context)? {
-                    continue;
-                }
+            if let Some(filter) = &include
+                && !filter.is_match(&source_name, &context)?
+            {
+                continue;
             }
-            if let Some(filter) = &exclude {
-                if filter.is_match(&source_name, &context)? {
-                    continue;
-                }
+            if let Some(filter) = &exclude
+                && filter.is_match(&source_name, &context)?
+            {
+                continue;
             }
 
             let final_name = match additional_prefix.as_deref() {
@@ -1791,15 +1791,15 @@ fn expand_group(
 
     let mut derived = Vec::new();
     for node in provider_nodes {
-        if let Some(filter) = &include {
-            if !filter.is_match(&node, &context)? {
-                continue;
-            }
+        if let Some(filter) = &include
+            && !filter.is_match(&node, &context)?
+        {
+            continue;
         }
-        if let Some(filter) = &exclude {
-            if filter.is_match(&node, &context)? {
-                continue;
-            }
+        if let Some(filter) = &exclude
+            && filter.is_match(&node, &context)?
+        {
+            continue;
         }
         derived.push(node);
     }
@@ -1840,35 +1840,33 @@ fn expand_group(
         kind,
         GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance
     ) && url.is_none()
-    {
-        if let Some((provider_name, health)) = group.providers.iter().find_map(|provider_name| {
+        && let Some((provider_name, health)) = group.providers.iter().find_map(|provider_name| {
             providers
                 .get(provider_name)
                 .filter(|provider| provider.health_check.enabled)
                 .map(|provider| (provider_name, provider.health_check.clone()))
-        }) {
-            warnings.push(format!(
+        })
+    {
+        warnings.push(format!(
                 "proxy group `{name}` has no health-check URL; adopting settings from proxy provider `{provider_name}`"
             ));
-            url = health.url;
-            interval_secs = interval_secs.or(health.interval_secs);
-            timeout_ms = timeout_ms.or(health.timeout_ms);
-            lazy = lazy.or(health.lazy);
-            expected_status = expected_status.or(health.expected_status);
-        }
+        url = health.url;
+        interval_secs = interval_secs.or(health.interval_secs);
+        timeout_ms = timeout_ms.or(health.timeout_ms);
+        lazy = lazy.or(health.lazy);
+        expected_status = expected_status.or(health.expected_status);
     }
 
     let mut default_selected = group.default_selected;
-    if let Some(selected) = default_selected.as_deref() {
-        if !members
+    if let Some(selected) = default_selected.as_deref()
+        && !members
             .iter()
             .any(|member| member.eq_ignore_ascii_case(selected))
-        {
-            warnings.push(format!(
-                "proxy group `{name}` default-selected `{selected}` is not a member; ignored"
-            ));
-            default_selected = None;
-        }
+    {
+        warnings.push(format!(
+            "proxy group `{name}` default-selected `{selected}` is not a member; ignored"
+        ));
+        default_selected = None;
     }
 
     let mut parsed = ProxyGroup::new(name, kind, members);

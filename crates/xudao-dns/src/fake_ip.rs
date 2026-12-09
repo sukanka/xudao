@@ -124,15 +124,14 @@ impl FakeIpAllocator {
 
         if self.forward.len() >= self.max_entries {
             self.evict(now);
-            if self.forward.len() >= self.max_entries {
-                if let Some(oldest) = self
+            if self.forward.len() >= self.max_entries
+                && let Some(oldest) = self
                     .forward
                     .iter()
                     .min_by_key(|(_, entry)| (entry.last_used, entry.sequence))
                     .map(|(domain, _)| domain.clone())
-                {
-                    self.remove_domain(&oldest);
-                }
+            {
+                self.remove_domain(&oldest);
             }
         }
 

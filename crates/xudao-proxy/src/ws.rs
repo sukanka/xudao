@@ -96,12 +96,12 @@ fn strip_port(host: &str) -> &str {
         }
         return host;
     }
-    if host.matches(':').count() == 1 {
-        if let Some((name, port)) = host.rsplit_once(':') {
-            if !name.is_empty() && port.parse::<u16>().is_ok() {
-                return name;
-            }
-        }
+    if host.matches(':').count() == 1
+        && let Some((name, port)) = host.rsplit_once(':')
+        && !name.is_empty()
+        && port.parse::<u16>().is_ok()
+    {
+        return name;
     }
     host
 }

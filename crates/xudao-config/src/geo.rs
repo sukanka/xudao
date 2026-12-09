@@ -151,14 +151,13 @@ impl GeoSiteData {
 
         let mut patterns = Vec::new();
         for domain in &entry.domain {
-            if let Some(attribute) = attribute {
-                if !domain
+            if let Some(attribute) = attribute
+                && !domain
                     .attribute
                     .iter()
                     .any(|candidate| candidate.key.eq_ignore_ascii_case(attribute))
-                {
-                    continue;
-                }
+            {
+                continue;
             }
             let value = domain.value.trim();
             if value.is_empty() {

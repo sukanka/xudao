@@ -70,10 +70,9 @@ impl Drop for Guard {
                 text.lines()
                     .any(|line| line.trim() == format!("comment \"{}\"", self.owner))
             })
-        }) {
-            if let Err(error) = run_nft(&format!("delete table inet {TABLE_NAME}\n")) {
-                tracing::warn!(%error, "could not remove owned nftables table");
-            }
+        }) && let Err(error) = run_nft(&format!("delete table inet {TABLE_NAME}\n"))
+        {
+            tracing::warn!(%error, "could not remove owned nftables table");
         }
         for route in self.routes.iter().rev() {
             route.remove();

@@ -191,13 +191,13 @@ impl Http2Stream {
                 self.data = data.map_err(io::Error::other)?;
                 continue;
             }
-            if let Some(decoder) = &self.grpc {
-                if !decoder.is_idle() {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated gRPC message",
-                    )));
-                }
+            if let Some(decoder) = &self.grpc
+                && !decoder.is_idle()
+            {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated gRPC message",
+                )));
             }
             let trailers = ready!(body.poll_trailers(cx)).map_err(io::Error::other)?;
             if let Some(decoder) = &self.grpc {
