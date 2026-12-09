@@ -332,10 +332,16 @@ ebpf:
   max_rules: 16384
 ```
 
-In rule mode, the plan compiles the leading non-overlapping CIDR rules. A
-terminal `MATCH,DIRECT` preserves the earlier exceptions. An unsupported or
-overlapping predicate ends compilation. Sniffing and fake-IP DNS suspend this
-subset. To change modes with a compiled plan, reload the configuration.
+In rule mode, the plan compiles the leading non-overlapping CIDR rules. The
+first rule after that run can add a guarded fallback for ordinary forwarded
+IPv4 TCP when an exact `DST-PORT` or `NETWORK,tcp` selects built-in `DIRECT`.
+CIDR DIRECT keeps its TCP and UDP behavior. UDP that reaches the fallback
+uses hybrid capture, and `NETWORK,udp` ends compilation.
+[IPv4 TCP rules](ebpf-port-rules.md)
+
+A terminal `MATCH,DIRECT` preserves the earlier exceptions. An unsupported or
+overlapping predicate ends compilation. Sniffing and fake-IP DNS suspend
+this subset. To change modes with a compiled plan, reload the configuration.
 
 A non-default IPv4 CIDR can use `PROXY_UDP4` when its target is a fixed
 UDP-capable outbound and the prefix excludes all configured proxy endpoints.

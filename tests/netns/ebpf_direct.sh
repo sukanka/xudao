@@ -1,5 +1,5 @@
 #!/bin/sh
-# Network-namespace end-to-end test for the ABI 2 eBPF fast path.
+# Network-namespace end-to-end test for ABI 3 CIDR DIRECT and IPv4 UDP delivery.
 # Exercises IPv4/IPv6 DIRECT, the PROXY_UDP4 consumer, TCP/DNS/QUIC punts,
 # generation reloads with delayed marks, missing TUN fallback, and cleanup.
 #
@@ -97,16 +97,32 @@ if [ "$kernel_major" -lt 6 ] || { [ "$kernel_major" -eq 6 ] && [ "$kernel_minor"
     fail "kernel $(uname -r) is below the supported eBPF baseline (6.18)"
 fi
 
+scan_ids() {
+    ip netns exec "$NS" python3 -B "$ROOT/tests/netns/ebpf_map.py" scope-abi3 veth-s "$1"
+}
+
+store_ids() {
+    read -r PROG_ID STATE_ID STATS_ID <<EOF
+$1
+EOF
+}
+
+assert_ids() {
+    current_ids=$(scan_ids "$1") || fail "cannot validate the ABI 3 classifier at generation $1"
+    [ "$current_ids" = "$PROG_ID $STATE_ID $STATS_ID" ] ||
+        fail "LAN ingress program or its state and stats maps changed on reload"
+}
+
 map_json() {
-    ip netns exec "$NS" bpftool -j map dump name "$1" 2>/dev/null
+    ip netns exec "$NS" bpftool -j map dump id "$1" 2>/dev/null
 }
 
 stats_total() {
-    map_json XUDAO_STATS | python3 "$ROOT/tests/netns/ebpf_map.py" stats "$1"
+    map_json "$STATS_ID" | python3 "$ROOT/tests/netns/ebpf_map.py" stats "$1"
 }
 
 generation() {
-    map_json XUDAO_STATE | python3 "$ROOT/tests/netns/ebpf_map.py" state
+    map_json "$STATE_ID" | python3 "$ROOT/tests/netns/ebpf_map.py" state
 }
 
 proxy_commits() {
@@ -308,10 +324,7 @@ while [ "$attempt" -lt 200 ]; do
     if grep -q 'eBPF fast path started' "$LOG" 2>/dev/null &&
         ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1 &&
         ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1 &&
-        [ "$(prerouting_first_rule)" = 'meta mark 0x00000010 jump ebpf_udp4 comment "xudao eBPF request"' ] &&
-        ip netns exec "$NS" bpftool -j prog show name xudao_classify 2>/dev/null | grep -q xudao_classify &&
-        ip netns exec "$NS" tc filter show dev veth-s ingress 2>/dev/null | grep -q xudao_classify &&
-        [ "$(generation 2>/dev/null)" = "1" ]; then
+        [ "$(prerouting_first_rule)" = 'meta mark 0x00000010 jump ebpf_udp4 comment "xudao eBPF request"' ]; then
         ready=1
         break
     fi
@@ -319,11 +332,12 @@ while [ "$attempt" -lt 200 ]; do
     sleep 0.1
 done
 [ "$ready" -eq 1 ] || fail "xudao did not publish a started eBPF DIRECT fast path"
+ids=$(scan_ids 1) || fail "LAN ingress did not publish ABI 3 generation 1"
+store_ids "$ids"
 
-echo "state: ABI 2 generation 1"
+echo "state: ABI 3 generation 1 with verified active IPv4 and IPv6 LPM maps"
 echo "nft: the request consumer precedes the normal DIRECT jump"
-echo "tc: xudao_classify attached to veth-s ingress"
-ip netns exec "$NS" bpftool -j prog show name xudao_classify >"$TMP/prog.json"
+echo "tc: xudao_classify program $PROG_ID attached to veth-s ingress"
 
 direct_before=$(stats_total 0) || fail "cannot read XUDAO_STATS index 0"
 punt_before=$(stats_total 17) || fail "cannot read XUDAO_STATS index 17"
@@ -469,6 +483,7 @@ while [ "$attempt" -lt 200 ]; do
     sleep 0.1
 done
 [ "$reloaded" -eq 1 ] || fail "the reload did not publish fast-path generation 2"
+assert_ids 2
 echo "reload: same pid, new plan generation 2, fast path re-enabled"
 
 touch "$TMP/hold-go"
@@ -508,6 +523,7 @@ while [ "$(generation 2>/dev/null)" != "3" ] && [ "$attempt" -lt 100 ]; do
     sleep 0.1
 done
 [ "$(generation)" = "3" ] || fail "the second reload did not reuse the slot with a fresh generation"
+assert_ids 3
 # Inject a late UDP capture request. The live snapshot chooses DIRECT.
 ip netns exec "$NS" nft insert rule inet xudao prerouting iifname veth-s \
     ip daddr "$DIRECT_IP" udp dport "$UDP_PORT" meta mark set 0x10 comment '"test delayed UDP request"'
@@ -555,12 +571,14 @@ fi
 ip netns exec "$NS" tc filter show dev veth-s egress | grep -q 'pref 123' ||
     fail "cleanup removed a foreign egress filter"
 ip netns exec "$NS" tc qdisc del dev veth-s clsact
-if [ -n "$(ip netns exec "$NS" bpftool -j prog show name xudao_classify 2>/dev/null | grep -v '^\[\]$' || true)" ]; then
-    fail "xudao_classify program still loaded after shutdown"
+if ip netns exec "$NS" bpftool -j prog show id "$PROG_ID" >/dev/null 2>&1; then
+    fail "xudao_classify program $PROG_ID still loaded after shutdown"
 fi
-if ip netns exec "$NS" bpftool -j map dump name XUDAO_STATE 2>/dev/null | grep -q .; then
-    fail "XUDAO_STATE map still present after shutdown"
-fi
+for map_id in "$STATE_ID" "$STATS_ID"; do
+    if ip netns exec "$NS" bpftool -j map show id "$map_id" >/dev/null 2>&1; then
+        fail "xudao_classify map $map_id still present after shutdown"
+    fi
+done
 if ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1; then
     fail "TUN device $TUN still exists after shutdown"
 fi
@@ -651,11 +669,17 @@ ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" udp "$PROX
 ip netns exec "$NS" ip -4 rule del fwmark 0x10/0x10 table 2023 priority 115
 kill -HUP "$XUDAO_PID"
 attempt=0
-while [ "$(generation 2>/dev/null)" != "1" ] && [ "$attempt" -lt 100 ]; do
+while [ "$attempt" -lt 100 ]; do
+    if ids=$(scan_ids 1 2>/dev/null); then
+        break
+    fi
     attempt=$((attempt + 1))
     sleep 0.1
 done
-[ "$(generation)" = "1" ] || fail "optional reload did not recover after the reservation cleared"
+if [ "$attempt" -eq 100 ]; then
+    ids=$(scan_ids 1) || fail "optional reload did not recover after the reservation cleared"
+fi
+store_ids "$ids"
 ip netns exec "$NS" ip -4 rule add fwmark 0x10/0x10 table 2023 priority 115
 kill -HUP "$XUDAO_PID"
 attempt=0
@@ -672,4 +696,4 @@ wait "$XUDAO_PID"
 XUDAO_PID=
 ip netns exec "$NS" ip -4 rule show | grep -q 'fwmark 0x10/0x10' || fail "foreign policy rule was removed"
 
-echo "PASS: ABI 2 DIRECT and PROXY_UDP4 network-namespace e2e"
+echo "PASS: ABI 3 CIDR DIRECT and PROXY_UDP4 network-namespace e2e"

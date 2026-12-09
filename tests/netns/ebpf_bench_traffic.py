@@ -16,10 +16,13 @@ DIRECT4 = "198.51.100.2"
 DIRECT6 = "2001:db8:2::2"
 PROXY4 = "203.0.113.2"
 PROXY6 = "2001:db8:3::2"
+TRANSPORT4 = "192.0.2.2"
+TRANSPORT6 = "2001:db8:4::2"
 SOCKS_IP = "10.98.0.2"
 SOCKS_PORT = 11080
 UDP_PORT = 19001
 TCP_PORT = 19000
+OPTIONS_PROBES = (b"transport-options-first", b"transport-options-second")
 HEADER = struct.Struct("!QQ")
 NSEC = 1_000_000_000
 
@@ -56,6 +59,8 @@ class EchoDatagrams(asyncio.DatagramProtocol):
             key = peer_key("socks_udp", host, port)
         else:
             key = peer_key("wan_udp", self.host, self.port, peer[0])
+            if self.host == TRANSPORT4 and data in OPTIONS_PROBES:
+                self.counter[peer_key("udp_options", data.decode(), peer[1])] += 1
         self.counter[key] += 1
         self.transport.sendto(data, peer)
 
@@ -66,7 +71,7 @@ async def echo_stream(reader, writer):
         await writer.drain()
 
 
-async def run_peer(control_path, socks_ip, socks_port, wan):
+async def run_peer(control_path, socks_ip, socks_port, wan, transport_rules=False):
     """Echo SOCKS payloads and count target tuples without per-packet logging."""
     counter = Counter()
     loop = asyncio.get_running_loop()
@@ -111,11 +116,11 @@ async def run_peer(control_path, socks_ip, socks_port, wan):
         finally:
             writer.close()
 
-    def wan_stream(host):
+    def wan_stream(host, port):
         async def handle(reader, writer):
             try:
                 source = writer.get_extra_info("peername")[0]
-                counter[peer_key("wan_tcp", host, TCP_PORT, source)] += 1
+                counter[peer_key("wan_tcp", host, port, source)] += 1
                 await echo_stream(reader, writer)
             except ConnectionError:
                 pass
@@ -134,9 +139,21 @@ async def run_peer(control_path, socks_ip, socks_port, wan):
         server = await listen(asyncio.start_server(socks, socks_ip, socks_port))
         await listen(asyncio.start_unix_server(snapshot, path=control_path))
         if wan:
-            for host in (DIRECT4, PROXY4, DIRECT6, PROXY6):
-                await listen(asyncio.start_server(wan_stream(host), host, TCP_PORT))
-                for port in (UDP_PORT, 443) if host == PROXY4 else (UDP_PORT,):
+            hosts = (DIRECT4, PROXY4, DIRECT6, PROXY6)
+            if transport_rules:
+                hosts += (TRANSPORT4, TRANSPORT6)
+            for host in hosts:
+                tcp_ports = (TCP_PORT, UDP_PORT) if transport_rules else (TCP_PORT,)
+                for port in tcp_ports:
+                    await listen(asyncio.start_server(wan_stream(host, port), host, port))
+                udp_ports = (UDP_PORT,)
+                if host in (PROXY4, TRANSPORT4):
+                    udp_ports += (443,)
+                if host == TRANSPORT4:
+                    udp_ports += (TCP_PORT,)
+                elif host == TRANSPORT6:
+                    udp_ports += (53,)
+                for port in udp_ports:
                     transport, _ = await loop.create_datagram_endpoint(
                         lambda: EchoDatagrams(counter, host, port), local_addr=(host, port)
                     )
@@ -336,8 +353,9 @@ if __name__ == "__main__":
         control, host, port = arguments
         asyncio.run(run_peer(control, host, int(port), wan=False))
     elif command == "peer":
-        (control,) = arguments
-        asyncio.run(run_peer(control, SOCKS_IP, SOCKS_PORT, wan=True))
+        control, *options = arguments
+        asyncio.run(run_peer(control, SOCKS_IP, SOCKS_PORT, wan=True,
+                             transport_rules=options == ["transport-rules"]))
     elif command == "loopback-echo":
         asyncio.run(loopback_echo())
     elif command == "client":

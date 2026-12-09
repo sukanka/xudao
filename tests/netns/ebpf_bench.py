@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 
 from ebpf_bench_traffic import (
     DIRECT4, DIRECT6, PROXY4, PROXY6, SOCKS_IP, SOCKS_PORT, UDP_PORT, TCP_PORT,
+    TRANSPORT4, TRANSPORT6,
     peer_key, peer_snapshot, udp_sustained,
 )
 from ebpf_map import state_generation, stats_total
@@ -48,8 +49,11 @@ ENV = dict(os.environ, LC_ALL="C", RUST_LOG="info", TOKIO_WORKER_THREADS="1")
 TC_STATS = {
     "direct4": 0,
     "direct6": 1,
+    "punt_no_rule4": 2,
+    "punt_no_rule6": 3,
     "punt_dns": 4,
     "punt_quic": 5,
+    "punt_fragment": 6,
     "punt_rule": 11,
     "request": 16,
     "punt_proxy_ineligible": 17,
@@ -97,7 +101,6 @@ rules:
   - IP-CIDR6,2001:db8:2::/64,DIRECT
   - IP-CIDR,203.0.113.0/24,BENCH-SOCKS
   - IP-CIDR6,2001:db8:3::/64,BENCH-SOCKS
-  - MATCH,DIRECT
 """
 
 
@@ -117,6 +120,7 @@ class Case:
     port: int
     size: int
     proxied: bool
+    transport_rule: bool = False
 
 
 def cases_for(sizes):
@@ -132,6 +136,10 @@ def cases_for(sizes):
         ("proxy4-tcp", "tcp-short", PROXY4, TCP_PORT, True),
     ):
         yield Case(name, kind, host, port, 512, proxied)
+
+
+PORT_CASE = Case("port-direct4-tcp", "tcp-short", TRANSPORT4, UDP_PORT, 512, False,
+                 transport_rule=True)
 
 
 def emit(record, **data):
@@ -258,7 +266,7 @@ def fix_offloads(namespace, name):
     return features
 
 
-def setup_network(router, client, peer):
+def setup_network(router, client, peer, transport_rules=False):
     for namespace in (router, client, peer):
         namespace.run("sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0",
                       "net.ipv4.conf.default.rp_filter=0", "net.ipv6.conf.all.disable_ipv6=0",
@@ -285,7 +293,10 @@ def setup_network(router, client, peer):
     for namespace, name, *_ in links:
         offloads[name] = fix_offloads(namespace, name)
 
-    for target in (DIRECT4, PROXY4, DIRECT6, PROXY6):
+    targets = (DIRECT4, PROXY4, DIRECT6, PROXY6)
+    if transport_rules:
+        targets += (TRANSPORT4, TRANSPORT6)
+    for target in targets:
         v6 = ":" in target
         family = "-6" if v6 else "-4"
         network = f"{target.rsplit('::', 1)[0]}::/64" if v6 else f"{target.rsplit('.', 1)[0]}.0/24"
@@ -331,8 +342,8 @@ def ingress_program_ids(filters):
     return attached
 
 
-def scoped_maps(router, abi):
-    filters = router.read_json("tc", "-j", "filter", "show", "dev", LAN, "ingress")
+def scoped_maps(router, abi, generation=1, *, interface=LAN):
+    filters = router.read_json("tc", "-j", "filter", "show", "dev", interface, "ingress")
     attached = ingress_program_ids(filters)
     if abi == 0:
         if attached:
@@ -347,24 +358,46 @@ def scoped_maps(router, abi):
     for map_id in program.get("map_ids", []):
         mapping = one_record(router.read_json("bpftool", "-j", "map", "show", "id", str(map_id)))
         maps[mapping["name"]] = mapping
-    state = maps["XUDAO_STATE"]
-    stats = maps["XUDAO_STATS"]
-    if (state["bytes_value"], stats["max_entries"]) != ((16, 16) if abi == 1 else (4, 19)):
+    state, stats = maps["XUDAO_STATE"], maps["XUDAO_STATS"]
+    fields = ("type", "bytes_key", "bytes_value", "max_entries")
+    state_layout = ("array", 4, 16 if abi == 1 else 4, 1)
+    stats_layout = ("percpu_array", 4, 8, 16 if abi == 1 else 19)
+    if (tuple(state[field] for field in fields) != state_layout
+            or tuple(stats[field] for field in fields) != stats_layout):
         raise BenchmarkError(f"classifier {attached[0]} has unexpected ABI {abi} map layouts")
-    return {"program": attached[0], "state": state["id"], "stats": stats["id"]}
+    scoped = {"program": attached[0], "state": state["id"], "stats": stats["id"]}
+    active = active_state(router, scoped, abi, generation)
+    key = [f"{byte:02x}" for byte in (active & 1).to_bytes(4, sys.byteorder)]
+    for family, key_width in ((4, 8), (6, 20)):
+        outer = maps[f"XUDAO_RULES_V{family}"]
+        if tuple(outer[field] for field in fields) != ("array_of_maps", 4, 4, 2):
+            raise BenchmarkError(f"invalid IPv{family} generation map: {outer}")
+        entry = one_record(router.read_json(
+            "bpftool", "-j", "map", "lookup", "id", str(outer["id"]), "key", "hex", *key
+        ))
+        inner_id = entry.get("inner_map_id")
+        if inner_id is None:  # Older bpftool emits only the native map ID bytes.
+            inner_id = int.from_bytes(bytes(int(byte, 16) for byte in entry["value"]), sys.byteorder)
+        inner = one_record(router.read_json("bpftool", "-j", "map", "show", "id", str(inner_id)))
+        layout = (inner["type"], inner["bytes_key"], inner["bytes_value"])
+        expected = ("lpm_trie", key_width, {1: 8, 2: 12, 3: 16}[abi])
+        if layout != expected:
+            raise BenchmarkError(
+                f"classifier {attached[0]} active IPv{family} inner map has layout "
+                f"{layout}, expected ABI {abi} {expected}"
+            )
+        scoped[f"rules_v{family}"] = inner_id
+    return scoped
 
 
 def map_dump(router, map_id):
     return router.read_json("bpftool", "-j", "map", "dump", "id", str(map_id))
 
 
-def active_state(router, maps, abi):
+def publication(router, maps, abi):
     entries = map_dump(router, maps["state"])
-    if abi == 2:
-        generation = state_generation(entries)
-        if generation != 1:
-            raise BenchmarkError(f"ABI 2 initial generation is inactive or changed: {generation}")
-        return generation
+    if abi >= 2:
+        return state_generation(entries)
     entry = entries[0]
     state = entry.get("formatted", {}).get("value")
     if isinstance(state, dict):
@@ -379,6 +412,13 @@ def active_state(router, maps, abi):
     return generation
 
 
+def active_state(router, maps, abi, generation=1):
+    active = publication(router, maps, abi)
+    if abi >= 2 and active != generation:
+        raise BenchmarkError(f"ABI {abi} generation is {active}, expected {generation}")
+    return active
+
+
 def nft_stats(entries, abi):
     counters = dict.fromkeys(NFT_STATS, 0)
     comments = {}
@@ -389,26 +429,26 @@ def nft_stats(entries, abi):
             if comment in comments:
                 raise BenchmarkError(f"duplicate nftables request rule {comment}")
             comments[comment] = rule.get("expr", [])
-    if abi != 2:
+    if abi < 2:
         if comments:
-            raise BenchmarkError("non-candidate unexpectedly has an nftables request chain")
+            raise BenchmarkError(f"ABI {abi} unexpectedly has an nftables request chain")
         return counters
     for name, comment in NFT_STATS.items():
         values = [part["counter"]["packets"] for part in comments.get(comment, []) if "counter" in part]
         if len(values) != 1:
-            raise BenchmarkError(f"ABI 2 is missing the nftables counter {comment}")
+            raise BenchmarkError(f"ABI {abi} is missing the nftables counter {comment}")
         counters[name] = values[0]
     return counters
 
 
-def snapshot(router, maps, abi, control):
+def snapshot(router, maps, abi, control, generation=1):
     tc = dict.fromkeys(TC_STATS, 0)
     if maps:
-        active_state(router, maps, abi)
+        active_state(router, maps, abi, generation)
         stats = map_dump(router, maps["stats"])
         tc.update({
             name: stats_total(stats, index)
-            for name, index in TC_STATS.items() if abi == 2 or index < 16
+            for name, index in TC_STATS.items() if abi >= 2 or index < 16
         })
     nft = nft_stats(router.read_json("nft", "-j", "list", "table", "inet", "xudao")["nftables"], abi)
     link = router.read_json("ip", "-j", "-s", "link", "show", "dev", TUN)[0]
@@ -429,14 +469,17 @@ def validate_path(case, abi, result, delta):
     sent, delivered = result["sent"], result["completed"]
     udp = case.kind != "tcp-short"
     v6 = ":" in case.host
-    wants_request = abi == 2 and udp and case.proxied and not v6 and case.port != 443
+    kernel_direct = abi and not case.proxied and (not case.transport_rule or abi == 3)
+    wants_request = abi >= 2 and udp and case.proxied and not v6 and case.port != 443
     expected_tc = None
     if abi:
         if case.port == 443:
             expected_tc = "punt_quic"
-        elif not case.proxied:
+        elif kernel_direct:
             expected_tc = "direct6" if v6 else "direct4"
-        elif abi == 2 and not v6:
+        elif case.transport_rule:
+            expected_tc = "punt_no_rule4"
+        elif abi >= 2 and not v6:
             expected_tc = "request" if udp else "punt_proxy_ineligible"
         else:
             expected_tc = "punt_rule"
@@ -464,14 +507,15 @@ def validate_path(case, abi, result, delta):
         require(delta["nft_commit"] == 0, "unexpected nftables request commit")
     require(delta["nft_fallthrough"] == 0, "unexpected nftables request fallthrough")
 
-    expects_tun = udp and (case.proxied or abi == 0)
+    expects_tun = udp and not kernel_direct
     if expects_tun:
         require(all(delivered <= delta[key] <= sent for key in ("tun_tx", "tun_rx")),
                 "TUN counters do not match relayed datagrams")
         if wants_request:
             require(delta["tun_tx"] <= delta["nft_commit"], "TUN transmitted uncommitted datagrams")
     else:
-        require(delta["tun_tx"] == delta["tun_rx"] == 0, "unexpected TUN traffic")
+        require(all(delta[key] == 0 for key in ("tun_tx", "tun_rx", "tun_tx_dropped", "tun_rx_dropped")),
+                "unexpected TUN traffic")
 
     transport = "udp" if udp else "tcp"
     if case.proxied:
@@ -482,7 +526,7 @@ def validate_path(case, abi, result, delta):
         only_peer("wan_")
     else:
         only_peer("socks_")
-        source = (CLIENT6 if v6 else CLIENT4) if abi else (ROUTER_WAN6 if v6 else ROUTER_WAN4)
+        source = (CLIENT6 if v6 else CLIENT4) if kernel_direct else (ROUTER_WAN6 if v6 else ROUTER_WAN4)
         hits = only_peer("wan_", peer_key(f"wan_{transport}", case.host, case.port, source))
         require(delivered <= hits <= (sent if udp else result["attempted"]),
                 "missing or duplicate WAN traffic from the expected source")
@@ -603,9 +647,10 @@ def run_case(case, args, client, router, daemon, maps, abi, control, stack):
     return {"case": case.name, "traffic": result, "warmup": warm, "path_delta": delta, "daemon_cpu": cpu}
 
 
-def config_for(abi):
+def config_for(abi, tail=("MATCH,DIRECT",)):
     enabled = str(bool(abi)).lower()
-    return CONFIG + f"""
+    rules = "".join(f"  - {rule}\n" for rule in tail)
+    return CONFIG + rules + f"""
 ebpf:
   enable: {enabled}
   require: {enabled}
@@ -627,23 +672,37 @@ def ebpf_unavailable(log):
     return None
 
 
-def run_trial(args, selected_cases, mode, binary, abi, iteration, reference):
-    print(f"iteration {iteration} {mode}", file=sys.stderr, flush=True)
+@dataclass
+class Fixture:
+    router: Netns
+    client: Netns
+    peer: Netns
+    daemon: subprocess.Popen
+    config: Path
+    log: Path
+    control: Path
+    offloads: dict
+
+
+@contextmanager
+def fixture(args, mode, binary, abi, config_text, transport_rules=False):
     with tempfile.TemporaryDirectory(prefix="xdbench-") as directory, ExitStack() as stack:
         scratch = Path(directory)
         router, client, peer = (Netns(stack) for _ in range(3))
         private_prerequisites(router)
-        offloads = setup_network(router, client, peer)
+        offloads = setup_network(router, client, peer, transport_rules)
         control = scratch / "peer.sock"
+        options = ("transport-rules",) if transport_rules else ()
         daemon_peer = stack.enter_context(child(
-            exe_in(peer, args.cpus[2], sys.executable, "-B", str(TRAFFIC), "peer", str(control)),
+            exe_in(peer, args.cpus[2], sys.executable, "-B", str(TRAFFIC), "peer", str(control),
+                   *options),
             stdout=subprocess.PIPE,
         ))
         if read_line(daemon_peer, 8) != str(SOCKS_PORT):
             raise BenchmarkError("benchmark peer did not start on the expected port")
 
         config = scratch / "xudao.yaml"
-        config.write_text(config_for(abi))
+        config.write_text(config_text)
         log = scratch / "daemon.log"
         with log.open("w") as output:
             daemon = stack.enter_context(child(
@@ -660,27 +719,42 @@ def run_trial(args, selected_cases, mode, binary, abi, iteration, reference):
                 raise
             if not Path(f"/proc/{daemon.pid}/exe").samefile(binary):
                 raise BenchmarkError(f"PID {daemon.pid} is not the selected xudao daemon")
-            setup = setup_snapshot(router, client, peer, offloads)
-            emit("topology", mode=mode, iteration=iteration, abi=abi, **setup)
-            validate_setup(router, setup)
-            maps = scoped_maps(router, abi)
-            forwarding = forwarding_topology(setup)
-            if reference is not None and forwarding != reference:
-                changes = {key: value for key, value in forwarding.items() if value != reference[key]}
-                raise BenchmarkError(f"{mode} routes or offloads differ from the first trial: {changes}")
-            samples = []
-            for case in selected_cases:
-                with ExitStack() as sample_stack:
-                    sample = run_case(case, args, client, router, daemon, maps, abi, control, sample_stack)
-                if daemon.poll() is not None:
-                    raise BenchmarkError("xudao exited during a trial")
-                sample.update(mode=mode, iteration=iteration, abi=abi, ids=maps)
-                emit("sample", **sample)
-                samples.append(sample)
-            return samples, forwarding
+            yield Fixture(router, client, peer, daemon, config, log, control, offloads)
         except (Skip, BenchmarkError, OSError, subprocess.SubprocessError, KeyError, SystemExit):
             print(f"{mode} xudao log:\n{log.read_text()[-8192:]}", file=sys.stderr)
             raise
+
+
+def benchmark_config(abi, transport_rules):
+    if transport_rules:
+        return config_for(abi, (f"DST-PORT,{UDP_PORT},DIRECT", "MATCH,DIRECT"))
+    return config_for(abi)
+
+
+def run_trial(args, selected_cases, mode, binary, abi, iteration, reference):
+    print(f"iteration {iteration} {mode}", file=sys.stderr, flush=True)
+    transport_rules = any(case.transport_rule for case in selected_cases)
+    config = benchmark_config(abi, transport_rules)
+    with fixture(args, mode, binary, abi, config, transport_rules) as trial:
+        setup = setup_snapshot(trial.router, trial.client, trial.peer, trial.offloads)
+        emit("topology", mode=mode, iteration=iteration, abi=abi, **setup)
+        validate_setup(trial.router, setup)
+        maps = scoped_maps(trial.router, abi)
+        forwarding = forwarding_topology(setup)
+        if reference is not None and forwarding != reference:
+            changes = {key: value for key, value in forwarding.items() if value != reference[key]}
+            raise BenchmarkError(f"{mode} routes or offloads differ from the first trial: {changes}")
+        samples = []
+        for case in selected_cases:
+            with ExitStack() as sample_stack:
+                sample = run_case(case, args, trial.client, trial.router, trial.daemon, maps, abi,
+                                  trial.control, sample_stack)
+            if trial.daemon.poll() is not None:
+                raise BenchmarkError("xudao exited during a trial")
+            sample.update(mode=mode, iteration=iteration, abi=abi, ids=maps)
+            emit("sample", **sample)
+            samples.append(sample)
+        return samples, forwarding
 
 
 def distribution(values):
@@ -724,8 +798,8 @@ def summarize(samples, modes, selected_cases):
             trials = by_mode[mode]
             spread = {metric: distribution([trial[metric] for trial in trials.values()]) for metric in metrics}
             baselines = [] if mode == "hybrid" else ["hybrid"]
-            if mode == "candidate" and "abi1" in by_mode:
-                baselines.append("abi1")
+            if mode == "candidate":
+                baselines.extend(name for name in ("abi1", "abi2") if name in by_mode)
             relative = {name: paired_changes(trials, by_mode[name], metrics) for name in baselines}
             emit("summary", mode=mode, case=case.name, samples=len(trials), metrics=spread,
                  paired_change_by_baseline=relative)
@@ -759,7 +833,7 @@ def available(args):
     for path in ("/sys/kernel/btf/vmlinux", "/dev/net/tun"):
         if not os.access(path, os.R_OK):
             raise Skip(f"{path} is required")
-    for binary in (args.bin, args.abi1_bin):
+    for binary in (args.bin, args.abi1_bin, args.abi2_bin):
         if binary is not None and (not binary.is_file() or not os.access(binary, os.X_OK)):
             raise Skip(f"executable xudao binary required at {binary}")
     available_cpus = sorted(os.sched_getaffinity(0))
@@ -774,7 +848,9 @@ def available(args):
 def benchmark(args, selected_cases):
     available(args)
     args.clock_ticks_per_second = os.sysconf("SC_CLK_TCK")
-    modes = [("hybrid", args.bin, 0), ("candidate", args.bin, 2)]
+    modes = [("hybrid", args.bin, 0), ("candidate", args.bin, args.candidate_abi)]
+    if args.abi2_bin is not None:
+        modes.insert(1, ("abi2", args.abi2_bin, 2))
     if args.abi1_bin is not None:
         modes.insert(1, ("abi1", args.abi1_bin, 1))
     pending = list(PENDING)
@@ -795,13 +871,14 @@ def benchmark(args, selected_cases):
     )}
     cpuinfo = Path("/proc/cpuinfo").read_text()
     model = re.search(r"^(?:model name|Hardware)\s*:\s*(.+)$", cpuinfo, re.MULTILINE)
-    emit("metadata", schema=2, kernel=platform.release(), architecture=platform.machine(),
+    transport_rules = any(case.transport_rule for case in selected_cases)
+    emit("metadata", schema=3, kernel=platform.release(), architecture=platform.machine(),
          cpu_model=model[1] if model else None, python=platform.python_version(),
          cpus=dict(zip(("client", "router", "peer"), args.cpus)), mtu=MTU, tools=tools,
          clock_ticks_per_second=args.clock_ticks_per_second,
          binaries={mode: {"path": str(binary), "sha256": hashes[mode], "abi": abi}
                    for mode, binary, abi in modes},
-         xudao_config={mode: config_for(abi) for mode, _, abi in modes},
+         xudao_config={mode: benchmark_config(abi, transport_rules) for mode, _, abi in modes},
          tokio_worker_threads=1, cases=[asdict(case) for case in selected_cases],
          settings={name: getattr(args, name) for name in
                    ("seconds", "warmup", "pps", "short_requests", "drain", "timeout")},
@@ -863,6 +940,56 @@ def smoke_loopback():
                 raise BenchmarkError(f"smoke {kind} workload failed: {result}")
 
 
+def smoke_map_layouts():
+    class MockRouter:
+        def __init__(self, abi):
+            state_size = 16 if abi == 1 else 4
+            value_size = {1: 8, 2: 12, 3: 16}[abi]
+            self.maps = {
+                41: {"name": "XUDAO_STATE", "type": "array", "bytes_key": 4,
+                     "bytes_value": state_size, "max_entries": 1},
+                42: {"name": "XUDAO_STATS", "type": "percpu_array", "bytes_key": 4,
+                     "bytes_value": 8, "max_entries": 16 if abi == 1 else 19},
+                43: {"name": "XUDAO_RULES_V4", "type": "array_of_maps",
+                     "bytes_key": 4, "bytes_value": 4, "max_entries": 2},
+                44: {"name": "XUDAO_RULES_V6", "type": "array_of_maps",
+                     "bytes_key": 4, "bytes_value": 4, "max_entries": 2},
+                53: {"type": "lpm_trie", "bytes_key": 8, "bytes_value": value_size},
+                54: {"type": "lpm_trie", "bytes_key": 20, "bytes_value": value_size},
+            }
+            self.state = {"abi_version": 1, "enabled": 1, "active_gen": 1} if abi == 1 else 1
+
+        def read_json(self, command, json_flag, object_type, action, *arguments):
+            if command == "tc":
+                return [{"kind": "bpf", "options": {"prog": {"id": 40}}}]
+            if object_type == "prog" and arguments == ("id", "40"):
+                return {"name": "xudao_classify", "map_ids": [41, 42, 43, 44]}
+            map_id = int(arguments[1])
+            if action == "show":
+                return {"id": map_id, **self.maps[map_id]}
+            if action == "dump" and map_id == 41:
+                return [{"formatted": {"value": self.state}}]
+            if action == "lookup" and map_id in (43, 44):
+                key = bytes.fromhex(" ".join(arguments[4:]))
+                if int.from_bytes(key, sys.byteorder) == 1:
+                    if map_id == 43:
+                        return {"inner_map_id": 53}
+                    return {"value": [f"0x{byte:02x}" for byte in (54).to_bytes(4, sys.byteorder)]}
+            raise BenchmarkError("smoke used an unexpected BPF map query")
+
+    for abi in (1, 2, 3):
+        maps = scoped_maps(MockRouter(abi), abi)
+        if (maps["program"], maps["rules_v4"], maps["rules_v6"]) != (40, 53, 54):
+            raise BenchmarkError(f"smoke did not resolve the live ABI {abi} inner maps")
+    try:
+        scoped_maps(MockRouter(2), 3)
+    except BenchmarkError as error:
+        if "expected ABI 3" not in str(error):
+            raise
+    else:
+        raise BenchmarkError("smoke accepted the ABI 2 layout as ABI 3")
+
+
 def smoke():
     class ConnectedDatagrams:
         # Exercise datagram boundaries in sandboxes that permit socketpairs
@@ -908,7 +1035,8 @@ def smoke():
     case = Case("smoke", "udp", PROXY4, UDP_PORT, 64, True)
     count = 8
     result = {"sent": count, "completed": count, "duplicate_replies": 0, "late_warmup_replies": 0}
-    before = dict.fromkeys((*TC_STATS, *NFT_STATS, "tun_rx", "tun_tx"), 0)
+    before = dict.fromkeys((*TC_STATS, *NFT_STATS, "tun_rx", "tun_tx",
+                            "tun_rx_dropped", "tun_tx_dropped"), 0)
     after = dict(before, request=count, nft_commit=count, tun_rx=count, tun_tx=count,
                  **{peer_key("socks_udp", PROXY4, UDP_PORT): count})
     validate_path(case, 2, result, counter_delta(before, after))
@@ -919,6 +1047,14 @@ def smoke():
         pass
     else:
         raise BenchmarkError("smoke accepted a TC request without an nftables commit")
+    for abi in (0, 1, 2, 3):
+        if abi == 3:
+            after = dict(before, direct4=count, **{peer_key("wan_tcp", TRANSPORT4, UDP_PORT, CLIENT4): count})
+        else:
+            after = dict(before, punt_no_rule4=count if abi else 0,
+                         **{peer_key("wan_tcp", TRANSPORT4, UDP_PORT, ROUTER_WAN4): count})
+        validate_path(PORT_CASE, abi, dict(result, attempted=count), counter_delta(before, after))
+    smoke_map_layouts()
     emit("smoke", status="passed", loopback=loopback)
 
 
@@ -933,8 +1069,12 @@ def main():
     action.add_argument("--run", action="store_true", help="opt in to the privileged benchmark")
     action.add_argument("--smoke", action="store_true", help="run lightweight unprivileged loopback checks")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/xudao",
-                        help="ABI 2 xudao binary, also used with eBPF disabled for hybrid")
-    parser.add_argument("--abi1-bin", type=Path, help="optional historical ABI 1 xudao binary")
+                        help="candidate xudao binary, also used with eBPF disabled for hybrid")
+    parser.add_argument("--candidate-abi", type=int, choices=(2, 3), default=3,
+                        help="expected live ABI of the candidate (default: 3)")
+    historical = parser.add_mutually_exclusive_group()
+    historical.add_argument("--abi1-bin", type=Path, help="optional historical ABI 1 xudao binary")
+    historical.add_argument("--abi2-bin", type=Path, help="optional historical ABI 2 xudao binary")
     parser.add_argument("--cpus", nargs=3, type=int, metavar=("CLIENT", "ROUTER", "PEER"))
     parser.add_argument("--iterations", type=int, default=6, help="number of interleaved repetitions")
     parser.add_argument("--sizes", nargs="+", type=int, default=[64, 512, 1400], metavar="BYTES")
@@ -959,15 +1099,23 @@ def main():
         parser.error("a sustained phase may offer at most 1,000,000 datagrams")
     selected_cases = list(cases_for(args.sizes))
     if args.case:
+        selected_cases.append(PORT_CASE)
         unknown = set(args.case) - {case.name for case in selected_cases}
         if unknown:
             parser.error(f"unknown case(s) {', '.join(sorted(unknown))}")
         selected_cases = [case for case in selected_cases if case.name in args.case]
     args.bin = args.bin.resolve()
-    if args.abi1_bin is not None:
-        args.abi1_bin = args.abi1_bin.resolve()
-        if args.abi1_bin == args.bin:
-            parser.error("--abi1-bin must be a distinct historical ABI 1 binary")
+    for option in ("abi1_bin", "abi2_bin"):
+        binary = getattr(args, option)
+        if binary is not None:
+            setattr(args, option, binary.resolve())
+    binaries = [binary for binary in (args.bin, args.abi1_bin, args.abi2_bin) if binary is not None]
+    if len(set(binaries)) != len(binaries):
+        parser.error("candidate and historical modes require distinct executable paths")
+    if args.abi2_bin is not None and args.candidate_abi != 3:
+        parser.error("--abi2-bin requires an ABI 3 candidate")
+    if PORT_CASE in selected_cases and args.candidate_abi != 3:
+        parser.error(f"{PORT_CASE.name} requires an ABI 3 candidate")
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupt)
     try:

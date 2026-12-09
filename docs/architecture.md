@@ -90,18 +90,20 @@ flowchart LR
 ## 4. Linux fast path
 
 The Linux fast path is opt-in on configured LAN `clsact` ingress interfaces.
-TC classifies a bounded leading CIDR plan, then requests one of the following
-actions. [ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md)
+TC classifies a bounded leading CIDR plan with an optional IPv4 TCP fallback,
+then requests one of the following actions.
+[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)
 
 - **DIRECT** uses `0x8`. nftables admits new eligible flows and retains the
-  conntrack mark in both directions. The kernel forwards these flows.
+  conntrack mark in both directions. The conditional fallback admits only
+  ordinary IPv4 TCP based on the initial SYN. Earlier CIDRs keep precedence.
 - **PROXY_UDP4** uses exact request mark `0x10`. nftables clears it at entry,
   gives established DIRECT precedence, and verifies the ingress, tracked
   original direction, untranslated tuple, bypass set and ordinary UDP ports.
   An accepted request gets `0x2` and follows the standard IPv4 TUN route.
 - **PUNT** preserves the normal hybrid path and full rule evaluation.
 
-ABI 2 tags both address families with one generation. A zero publication word
+ABI 3 tags both address families with one generation. A zero publication word
 suspends TC decisions during reload. nftables closes new DIRECT admissions
 before the snapshot swap and rechecks delayed marks against the current plan.
 Userspace retains existing relayed sessions and decides new sessions, including
@@ -204,9 +206,11 @@ One canonical rule model lives in `xudao-rules`; it compiles to:
 - an optional eBPF representation for the fast-path subset.
 
 The eBPF subset compiles literal destination prefixes for DIRECT or fixed IPv4
-UDP proxy targets. Its punt entries preserve first-match exceptions. Modes that
-bypass rule evaluation and features that rewrite the target use the userspace
-matcher. Compiler tests compare kernel plans with userspace first match.
+UDP proxy targets. The first rule after those prefixes can supply a single
+IPv4 TCP fallback when `DST-PORT` or `NETWORK,tcp` selects built-in DIRECT.
+Punt entries preserve first-match exceptions. Modes that bypass rule evaluation
+and features that rewrite the target use the userspace matcher. Compiler tests
+compare kernel plans with userspace first match.
 
 ## 9. Configuration and compatibility
 
@@ -315,10 +319,11 @@ platform code contained.
 Plans are directional and may change. Current implementation status is
 summarized in `README.md`: process/UID matching is Linux-local today
 ([ADR 0008](adr/0008-process-metadata.md)), and the first Linux
-forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices are implemented
-([ADR 0012](adr/0012-ebpf-proxied-redirect.md)). TC redirect, local output, the full
-rule subset, flow/NAT state, Android GKI 6.1 device and root-helper support, and
-forwarding CPU qualification remain.
+forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices are implemented,
+with a conditional IPv4 TCP fallback for DIRECT. TC redirect, local output,
+the full rule subset, flow/NAT state, Android GKI 6.1 device and root-helper
+support, and forwarding CPU qualification remain.
+[ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)
 
 ### Phase 0 — Bootstrap
 

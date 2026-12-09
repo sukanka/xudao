@@ -1,6 +1,7 @@
 # xudao-ebpf
 
-Shared ABI 2 and TC ingress classifier for DIRECT and guarded IPv4 UDP delivery.
+Shared ABI 3 and TC ingress classifier for CIDR DIRECT, conditional IPv4 TCP
+DIRECT, and guarded IPv4 UDP delivery.
 The crate is host-buildable: non-BPF targets compile only `src/abi.rs`.
 The classifier and the `aya-ebpf` dependency are compiled only for
 `bpfel-unknown-none`.
@@ -14,7 +15,9 @@ cargo check -p xudao-ebpf --features userspace
 ```
 
 `userspace` enables the optional `aya` dependency and the `aya::Pod`
-implementation for `RuleValue`. The state map holds a single `u32` generation.
+implementation for the 16-byte `RuleValue`. The state map holds a single
+`u32` generation. Both inner LPM tries store the action, rule ID, generation,
+and operand in that order. [ADR 0027](../../docs/adr/0027-ebpf-port-rules.md)
 
 ## eBPF object
 

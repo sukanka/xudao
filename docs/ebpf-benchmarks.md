@@ -1,13 +1,15 @@
 # Linux eBPF datapath benchmarks
 
 The opt-in benchmark exercises the Linux capture path in private network
-namespaces. It compares the current binary in hybrid TPROXY/TUN mode and
-required ABI 2 eBPF mode. A third mode accepts a real ABI 1 binary with its own
-embedded object and requires its DIRECT classifier to activate. The workload
-and path evidence advance the [ADR 0010 DIRECT gate](adr/0010-ebpf-fast-path.md#11-test-and-benchmark-plan)
+namespaces. It compares the candidate binary in hybrid TPROXY/TUN mode and
+required eBPF mode. The runner defaults to ABI 3 and accepts historical ABI 1
+and ABI 2 binaries for comparison. The workload and path evidence advance
+the [ADR 0010 DIRECT gate](adr/0010-ebpf-fast-path.md#11-test-and-benchmark-plan)
 and the [ADR 0012 PROXY gate](adr/0012-ebpf-proxied-redirect.md#benchmark-gate).
 The [privileged e2e test](../tests/netns/ebpf_direct.sh) covers datapath
-correctness and lifecycle cases beyond the measured workloads.
+correctness and lifecycle cases beyond the measured workloads. See
+[IPv4 transport rules](ebpf-port-rules.md) for the ABI 3 differential test
+and opt-in transport workload.
 
 ## Run
 
@@ -41,13 +43,14 @@ and path-counter checks without privilege. Where local socket binds are
 available it also runs the SOCKS mock and all three client workloads on
 loopback. The smoke result explicitly reports whether that portion ran.
 
-For the three-mode comparison, add `--abi1-bin /absolute/path/to/xudao-abi1`.
-A suitable source revision is `a139339`, immediately before the ABI 2
-implementation. Build and embed the object from that revision in its own
-checkout and target directory. The benchmark verifies the live program's map
-layout and active state. Record both source revisions and build profiles
-alongside the JSON. A comparison to a historical binary includes any other
-code changes between revisions.
+Use `--candidate-abi 2` for a historical ABI 2 candidate. Add
+`--abi1-bin /absolute/path/to/xudao-abi1` for the ABI 1 comparator, or
+`--abi2-bin /absolute/path/to/xudao-abi2` to compare ABI 2 with an ABI 3
+candidate. Suitable revisions are `a139339` for ABI 1 and `c2679de` for ABI 2.
+Build each binary with its own revision's embedded object, checkout, and
+target directory. Record source revisions and build profiles alongside the
+JSON. A historical comparison includes any other code changes between
+revisions.
 
 For a short privileged check, use one iteration and a few selected cases.
 
@@ -110,8 +113,10 @@ the onset of loss.
 
 The runner takes before/after counter snapshots around each measured case.
 It obtains the program ID from the router's LAN ingress TC filter and
-resolves the stats and state maps from that program's map IDs. This works
-with both the flat and the nested program ID in iproute2's TC JSON. ABI 2
+resolves the stats, state, and generation arrays from that program's map IDs.
+It follows the active slot to both live LPM tries and verifies their key and
+value widths. This works with both the flat and the nested program ID in
+iproute2's TC JSON. ABI 2 and ABI 3
 PROXY IPv4 UDP must gain TC requests with matching nftables commits, TUN
 packets in both directions, and mock SOCKS traffic for the exact target.
 TUN TX counts packets going from the kernel toward the daemon. TUN RX
@@ -119,8 +124,8 @@ counts packets injected back into the kernel. The samples report these
 interface counters and drops alongside the client results.
 
 Hybrid and ABI 1 proxied UDP must still traverse TUN and SOCKS, with no
-request commits. ABI 1 and ABI 2 DIRECT UDP require TC DIRECT hits and zero
-TUN movement. The WAN peer's observed source distinguishes kernel DIRECT
+request commits. eBPF CIDR DIRECT UDP requires TC DIRECT hits and zero TUN
+movement. The WAN peer's observed source distinguishes kernel DIRECT
 forwarding from a userspace DIRECT relay for both UDP and TCP. The punt
 controls must show their expected TC action where TC is enabled, and zero
 request commits. Proxied cases require SOCKS evidence and zero arrivals at
@@ -153,8 +158,8 @@ work that runs outside the daemon. Full forwarding CPU cycles are pending.
 
 Summaries report the median, median absolute deviation, minimum, and maximum
 of each per-trial metric, including daemon CPU time. `paired_change_by_baseline`
-compares each enabled mode to hybrid and also compares ABI 2 directly to
-ABI 1 when supplied. Each pair uses samples from the same iteration. Loss
+compares each enabled mode to hybrid and compares the candidate to each
+supplied historical ABI. Each pair uses samples from the same iteration. Loss
 differences use percentage points. The other metrics use percent and omit
 pairs with a zero baseline. A single-iteration check cannot show run-to-run
 dispersion.
@@ -175,7 +180,7 @@ Python 3.14.10, iproute2 7.3.0 for `ip` and `tc`, libbpf 1.8.0, nftables
 1.1.7, bpftool 7.8.0, ethtool 7.2, and util-linux 2.42.4.
 
 ```sh
-sudo python3 tests/netns/ebpf_bench.py --run --bin target/release/xudao \
+sudo python3 tests/netns/ebpf_bench.py --run --candidate-abi 2 --bin target/release/xudao \
   --abi1-bin /path/to/abi1/xudao --cpus 4 8 12 --iterations 6 \
   --sizes 64 512 1400 --seconds 1 --warmup .25 --drain .1 \
   --pps 5000 --short-requests 32 --timeout .5

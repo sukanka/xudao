@@ -5,12 +5,14 @@ the objects xudao builds). Fall back to decoding raw little-endian bytes so the
 harness also works with older bpftool releases that only print hex bytes.
 
 Usage:
+    ebpf_map.py scope-abi3 INTERFACE GENERATION
     ebpf_map.py stats INDEX < stats.json
     ebpf_map.py state < state.json
 """
 
 import json
 import sys
+
 
 def decode_little_endian(value):
     if isinstance(value, int):
@@ -45,8 +47,27 @@ def state_generation(entries):
     return decode_little_endian(entry["value"])
 
 
+def scoped_ids(interface, generation):
+    # The shell harness enters its router namespace before invoking this mode.
+    from ebpf_bench import BenchmarkError, checked, scoped_maps
+
+    class CurrentNamespace:
+        @staticmethod
+        def read_json(*command):
+            return json.loads(checked(*command))
+
+    try:
+        ids = scoped_maps(CurrentNamespace(), 3, generation, interface=interface)
+    except (BenchmarkError, KeyError, ValueError) as error:
+        raise SystemExit(f"cannot validate ABI 3 on {interface} ingress: {error}") from None
+    print(ids["program"], ids["state"], ids["stats"])
+
+
 def main():
     command = sys.argv[1]
+    if command == "scope-abi3":
+        scoped_ids(sys.argv[2], int(sys.argv[3]))
+        return
     entries = json.load(sys.stdin)
     if command == "stats":
         print(stats_total(entries, int(sys.argv[2])))

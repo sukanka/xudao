@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Run the ABI 2 fast path through a three-namespace forwarding topology.
+/// Run the ABI 3 CIDR fast path through a three-namespace forwarding topology.
 ///
 /// Checks IPv4/IPv6 DIRECT, guarded IPv4 UDP SOCKS delivery with the original
 /// reply tuple, ordinary TCP/DNS/QUIC punts, generation reloads and delayed
@@ -18,13 +18,35 @@ use std::process::Command;
 #[test]
 #[ignore = "requires root, eBPF, bpftool, nftables, iproute2, python3, and network namespaces"]
 fn ebpf_forwarded_netns() {
+    run_netns("ebpf_direct.sh", |script, binary| {
+        let mut command = Command::new("sh");
+        command.arg(script).env("XUDAO_BIN", binary);
+        command
+    });
+}
+
+/// Compare hybrid capture and ABI 3 forwarding for conditional IPv4 TCP rules.
+///
+/// Checks rule precedence, same-tuple UDP relay behavior, fragments, a real SYN
+/// held across reload with NFQUEUE, and cleanup in private namespaces.
+#[test]
+#[ignore = "requires root, eBPF, NFQUEUE, bpftool, nftables, iproute2, python3, and network namespaces"]
+fn ebpf_port_rules_netns() {
+    run_netns("ebpf_port_rules.py", |script, binary| {
+        let mut command = Command::new("python3");
+        command.arg(script).arg("--run").arg("--bin").arg(binary);
+        command
+    });
+}
+
+fn run_netns(harness: &str, command: impl FnOnce(&Path, &Path) -> Command) {
     if std::env::var_os("XUDAO_NETNS_E2E").is_none() {
         eprintln!("set XUDAO_NETNS_E2E=1 to run the network-namespace harness");
         return;
     }
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let script = root.join("tests/netns/ebpf_direct.sh");
+    let script = root.join("tests/netns").join(harness);
     assert!(script.is_file(), "missing harness {}", script.display());
 
     let binary = std::env::var_os("XUDAO_BIN")
@@ -37,10 +59,11 @@ fn ebpf_forwarded_netns() {
         binary.display()
     );
 
-    let status = Command::new("sh")
-        .arg(&script)
-        .env("XUDAO_BIN", &binary)
+    let status = command(&script, &binary)
         .status()
-        .expect("failed to run the netns harness");
-    assert!(status.success(), "network-namespace e2e failed: {status}");
+        .unwrap_or_else(|error| panic!("failed to run {harness}: {error}"));
+    assert!(
+        status.success(),
+        "{harness} did not complete successfully: {status}"
+    );
 }
