@@ -7,5 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 ipnet.workspace = true
+regex.workspace = true
 thiserror.workspace = true
 xudao-common = { path = "../xudao-common" }

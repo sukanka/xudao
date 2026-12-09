@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use geosite_rs::domain::Type as DomainType;
 use geosite_rs::{GeoIpList, GeoSiteList, decode_geoip, decode_geosite};
 use ipnet::IpNet;
 use xudao_rules::{DomainMatcher, IpMatcher, Rule};
@@ -53,12 +54,7 @@ pub(crate) fn expand_geo_rules(
             base,
             &["GeoSite.dat", "geosite.dat"],
         ) {
-            Some(path) => Some(decode_geosite(&read_file(&path)?).map_err(|error| {
-                ConfigError::Invalid(format!(
-                    "failed to parse geosite data {}: {error}",
-                    path.display()
-                ))
-            })?),
+            Some(path) => Some(GeoSiteData::load(&path)?),
             None => {
                 let count = count_geosite(&rules);
                 warnings.push(format!(
@@ -74,7 +70,7 @@ pub(crate) fn expand_geo_rules(
     let mut geosite_sets = BTreeMap::new();
     if let Some(list) = geosite.as_ref() {
         for code in collect_geosite_codes(&rules) {
-            let matcher = compile_geosite(list, &code, warnings)?;
+            let matcher = list.matcher_with_warnings(&code, warnings)?;
             geosite_sets.insert(code, matcher);
         }
     }
@@ -99,11 +95,7 @@ pub(crate) fn expand_geo_rules(
     Ok(expanded)
 }
 
-/// A decoded `GeoSite.dat`, reusable for DNS-side domain expansion.
-///
-/// Loading is bounded by [`MAX_GEO_FILE_BYTES`] and shared across all codes so
-/// expanding several `nameserver-policy` or `fake-ip-filter` entries decodes
-/// the database only once.
+/// A decoded `GeoSite.dat` that can compile multiple routing or DNS matchers.
 pub struct GeoSiteData {
     list: GeoSiteList,
 }
@@ -122,21 +114,26 @@ impl GeoSiteData {
 
     /// Compile `code` into the same compact matcher used by rules.
     ///
-    /// The DNS layer uses this for `nameserver-policy` and `fake-ip-filter`
-    /// entries so a geosite code remains one policy rule instead of expanding
-    /// tens of thousands of domains. Regex entries are skipped, consistent with
-    /// [`Self::domains`].
+    /// The DNS layer uses this for `nameserver-policy` and `fake-ip-filter`.
+    /// Invalid, unsupported, and over-budget regex entries return an error.
     pub fn matcher(&self, code: &str) -> Result<Arc<DomainMatcher>, ConfigError> {
-        let mut warnings = Vec::new();
-        compile_geosite(&self.list, code, &mut warnings)
+        self.matcher_with_warnings(code, &mut Vec::new())
+    }
+
+    fn matcher_with_warnings(
+        &self,
+        code: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<Arc<DomainMatcher>, ConfigError> {
+        compile_geosite(&self.list, code, warnings)
     }
 
     /// Return DNS match patterns for `code`.
     ///
     /// `code` may carry an `@attribute` suffix, which filters entries exactly
     /// like `GEOSITE` rule expansion. Keyword entries become `*value*` globs,
-    /// suffix entries become `+.value`, exact entries stay literal, and regex
-    /// entries are skipped because the DNS matcher has no regex support.
+    /// suffix entries become `+.value`, and exact entries stay literal. This
+    /// string format omits regex entries. Use [`Self::matcher`] for all types.
     pub fn domains(&self, code: &str) -> Result<Vec<String>, ConfigError> {
         let (base_code, attribute) = split_attribute(code);
         let base_code = base_code.trim();
@@ -186,7 +183,7 @@ impl GeoSiteData {
 
 /// Decode a `GeoSite.dat` and return the DNS match patterns for `code`.
 ///
-/// Prefer [`GeoSiteData`] when expanding more than one code.
+/// Use [`GeoSiteData::matcher`] to include GeoSite regex entries.
 pub fn geosite_domains(path: &Path, code: &str) -> Result<Vec<String>, ConfigError> {
     GeoSiteData::load(path)?.domains(code)
 }
@@ -281,42 +278,39 @@ fn compile_geosite(
         .find(|entry| entry.country_code.eq_ignore_ascii_case(base_code))
         .ok_or_else(|| ConfigError::Invalid(format!("unknown GEOSITE code `{base_code}`")))?;
 
-    let mut matcher = DomainMatcher::new();
-    let mut skipped_regex = 0;
-    let mut matched = 0;
-    for domain in &entry.domain {
-        if let Some(attribute) = attribute {
-            if !domain
+    let domains = entry.domain.iter().filter(|domain| {
+        attribute.is_none_or(|attribute| {
+            domain
                 .attribute
                 .iter()
                 .any(|candidate| candidate.key.eq_ignore_ascii_case(attribute))
-            {
-                continue;
-            }
-        }
-        if domain.value.trim().is_empty() {
+        })
+    });
+    let mut matcher = DomainMatcher::new();
+    for domain in domains.clone() {
+        let value = domain.value.as_str();
+        if value.trim().is_empty() {
             continue;
         }
-        matched += 1;
-        match domain.r#type {
-            0 => matcher.push_keyword(domain.value.as_str()),
-            1 => skipped_regex += 1,
-            2 => matcher.push_suffix(domain.value.as_str()),
-            3 => matcher.push_exact(domain.value.as_str()),
+        match DomainType::try_from(domain.r#type) {
+            Ok(DomainType::Plain) => matcher.push_keyword(value),
+            Ok(DomainType::Domain) => matcher.push_suffix(value),
+            Ok(DomainType::Full) => matcher.push_exact(value),
             _ => {}
         }
     }
-    if skipped_regex > 0 {
-        warnings.push(format!(
-            "GEOSITE `{base_code}` skipped {skipped_regex} regex entries"
-        ));
-    }
-    if attribute.is_some() && matched == 0 {
+    let regexes = domains
+        .filter(|domain| domain.r#type == DomainType::Regex as i32)
+        .map(|domain| domain.value.as_str());
+    let matcher = matcher.build_with_regexes(regexes).map_err(|error| {
+        ConfigError::Invalid(format!("E_GEOSITE_REGEX: GEOSITE `{code}`: {error}"))
+    })?;
+    if attribute.is_some() && matcher.is_empty() {
         warnings.push(format!(
             "GEOSITE code `{code}` matches no domains; the rule will not match"
         ));
     }
-    Ok(Arc::new(matcher.build()))
+    Ok(Arc::new(matcher))
 }
 
 fn compile_geoip(list: &GeoIpList, code: &str) -> Result<Arc<IpMatcher>, ConfigError> {
@@ -582,6 +576,20 @@ mod tests {
     use geosite_rs::domain::Attribute;
     use geosite_rs::{Cidr, Domain, GeoIp, GeoSite};
 
+    fn regex_domain(value: &str, attribute: Option<&str>) -> Domain {
+        Domain {
+            r#type: DomainType::Regex as i32,
+            value: value.to_string(),
+            attribute: attribute
+                .into_iter()
+                .map(|key| Attribute {
+                    key: key.to_string(),
+                    typed_value: None,
+                })
+                .collect(),
+        }
+    }
+
     fn write_geo_files(directory: &tempfile::TempDir) -> (PathBuf, PathBuf) {
         let geoip_path = directory.path().join("geoip.dat");
         let geosite_path = directory.path().join("geosite.dat");
@@ -622,6 +630,8 @@ mod tests {
                         value: "full.example.com".to_string(),
                         attribute: Vec::new(),
                     },
+                    regex_domain(r"^images(-\d)?\.gog-statics\.com$", Some("cn")),
+                    regex_domain(r"cdn[0-9]+\.downloads\.test$", None),
                 ],
             }],
         };
@@ -681,6 +691,9 @@ mod tests {
                 assert!(matcher.matches("www.example.com"));
                 assert!(matcher.matches("global.example"));
                 assert!(matcher.matches("full.example.com"));
+                assert!(matcher.matches("IMAGES-7.GOG-STATICS.COM."));
+                assert!(matcher.matches("edge.cdn12.downloads.test"));
+                assert!(!matcher.matches("sub.images-7.gog-statics.com"));
                 assert!(!matcher.matches("other.test"));
             }
             other => panic!("expected compiled GEOSITE set, got {other:?}"),
@@ -714,10 +727,105 @@ mod tests {
                 assert_eq!(code, "TEST@CN");
                 assert_eq!(target, "DIRECT");
                 assert!(matcher.matches("www.example.com"));
+                assert!(matcher.matches("images-7.gog-statics.com"));
+                assert!(!matcher.matches("cdn12.downloads.test"));
                 assert!(!matcher.matches("global.example"));
                 assert!(!matcher.matches("full.other.example"));
             }
             other => panic!("expected compiled GEOSITE set, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn geosite_regex_preserves_routing_order() {
+        use xudao_rules::{Engine, Flow, Network};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (_, geosite_path) = write_geo_files(&directory);
+        let rules = [
+            "DOMAIN,images.gog-statics.com,First",
+            "GEOSITE,TEST@CN,Geo",
+            "DOMAIN,images-7.gog-statics.com,Later",
+            "MATCH,Fallback",
+        ]
+        .into_iter()
+        .map(|rule| Rule::parse_mihomo(rule).expect("parse rule"))
+        .collect();
+        let mut warnings = Vec::new();
+        let rules = expand_geo_rules(rules, None, Some(&geosite_path), None, &mut warnings)
+            .expect("compile geosite rules");
+        assert!(warnings.is_empty());
+        let engine = Engine::new(rules);
+        for (host, target) in [
+            ("images.gog-statics.com", "First"),
+            ("IMAGES-7.GOG-STATICS.COM", "Geo"),
+            ("images-a.gog-statics.com", "Fallback"),
+        ] {
+            let flow = Flow {
+                domain: Some(host),
+                dst_ip: None,
+                dst_port: 443,
+                src_ip: None,
+                src_port: 0,
+                inbound: None,
+                inbound_port: 0,
+                network: Network::Tcp,
+                process_name: None,
+                process_path: None,
+                uid: None,
+            };
+            assert_eq!(engine.route(&flow), Some(target));
+        }
+    }
+
+    #[test]
+    fn rejects_selected_invalid_or_over_budget_geosite_regexes() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("GeoSite.dat");
+        for (domains, reason) in [
+            (
+                vec![regex_domain("[", None)],
+                "invalid or unsupported syntax",
+            ),
+            (
+                vec![regex_domain("(?=test)", None)],
+                "invalid or unsupported syntax",
+            ),
+            (
+                vec![regex_domain(&"a".repeat(2049), None)],
+                "exceeds 2048 bytes",
+            ),
+            (
+                vec![regex_domain("test", None); 513],
+                "more than 512 regex entries",
+            ),
+            (
+                vec![regex_domain(&"a".repeat(2048), None); 33],
+                "combined regex pattern text exceeds",
+            ),
+            (
+                vec![regex_domain(r"\w{1000}", None)],
+                "compiled regex set exceeds",
+            ),
+        ] {
+            let geosite = GeoSiteList {
+                entry: vec![GeoSite {
+                    country_code: "TEST".to_string(),
+                    domain: [domains, vec![regex_domain(r"^valid\.test$", Some("ok"))]].concat(),
+                }],
+            };
+            std::fs::write(&path, geosite_rs::encode_geosite(geosite)).expect("write geosite");
+            let data = GeoSiteData::load(&path).expect("decode geosite");
+            let error = data
+                .matcher("TEST")
+                .expect_err("invalid geo data")
+                .to_string();
+            assert!(error.contains("E_GEOSITE_REGEX: GEOSITE `TEST`"), "{error}");
+            assert!(error.contains(reason), "{error}");
+
+            let filtered = data.matcher("test@OK").expect("compile filtered geosite");
+            assert_eq!(filtered.len(), 1);
+            assert!(filtered.matches("valid.test"));
         }
     }
 

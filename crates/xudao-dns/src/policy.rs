@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -5,8 +6,21 @@ use xudao_rules::DomainMatcher;
 
 use crate::upstream::NameserverSet;
 
-fn normalize(domain: &str) -> String {
-    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+const MAX_HOSTNAME_BYTES: usize = 253;
+
+fn normalize<'a>(domain: &'a str, buffer: &'a mut [u8; MAX_HOSTNAME_BYTES]) -> Cow<'a, str> {
+    let domain = domain.trim().trim_end_matches('.');
+    if !domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Cow::Borrowed(domain);
+    }
+    if let Some(buffer) = buffer.get_mut(..domain.len()) {
+        buffer.copy_from_slice(domain.as_bytes());
+        buffer.make_ascii_lowercase();
+        if let Ok(normalized) = std::str::from_utf8(buffer) {
+            return Cow::Borrowed(normalized);
+        }
+    }
+    Cow::Owned(domain.to_ascii_lowercase())
 }
 
 fn normalize_pattern(domain: &str) -> String {
@@ -48,16 +62,17 @@ impl DomainSet {
     }
 
     pub fn matches(&self, domain: &str) -> bool {
-        let domain = normalize(domain);
+        let mut buffer = [0; MAX_HOSTNAME_BYTES];
+        let domain = normalize(domain, &mut buffer);
         if domain.is_empty() {
             return false;
         }
-        if self.exact.contains(&domain) {
+        if self.exact.contains(domain.as_ref()) {
             return true;
         }
 
         // `+.example.com` matches example.com and every subdomain.
-        let mut suffix = domain.as_str();
+        let mut suffix = domain.as_ref();
         loop {
             if self.suffix.contains(suffix) {
                 return true;
@@ -69,7 +84,7 @@ impl DomainSet {
         }
 
         // `*.example.com` matches subdomains but not example.com itself.
-        let mut wildcard = domain.as_str();
+        let mut wildcard = domain.as_ref();
         while let Some((_, rest)) = wildcard.split_once('.') {
             if self.wildcard.contains(rest) {
                 return true;
@@ -207,17 +222,18 @@ impl PolicySet {
     }
 
     pub fn match_domain(&self, domain: &str) -> Option<Arc<NameserverSet>> {
-        let domain = normalize(domain);
+        let mut buffer = [0; MAX_HOSTNAME_BYTES];
+        let domain = normalize(domain, &mut buffer);
         if domain.is_empty() {
             return None;
         }
         let mut best: Option<MatchedServers> = None;
 
-        if let Some((index, servers)) = self.exact.get(&domain) {
+        if let Some((index, servers)) = self.exact.get(domain.as_ref()) {
             update_best(&mut best, *index, servers);
         }
 
-        let mut suffix = domain.as_str();
+        let mut suffix = domain.as_ref();
         loop {
             if let Some((index, servers)) = self.suffix.get(suffix) {
                 update_best(&mut best, *index, servers);
@@ -228,7 +244,7 @@ impl PolicySet {
             }
         }
 
-        let mut wildcard = domain.as_str();
+        let mut wildcard = domain.as_ref();
         while let Some((_, rest)) = wildcard.split_once('.') {
             if let Some((index, servers)) = self.wildcard.get(rest) {
                 update_best(&mut best, *index, servers);
@@ -242,9 +258,16 @@ impl PolicySet {
             }
         }
 
+        // These candidates are stored in configured order.
         for (index, matcher, servers) in &self.geosites {
+            if best
+                .as_ref()
+                .is_some_and(|(best_index, _)| best_index <= index)
+            {
+                break;
+            }
             if matcher.matches(&domain) {
-                update_best(&mut best, *index, servers);
+                return Some(Arc::clone(servers));
             }
         }
 
@@ -568,8 +591,12 @@ mod tests {
         let geosite = servers([192, 0, 2, 4]);
         let exact = servers([192, 0, 2, 2]);
 
+        let matcher = DomainMatcher::new()
+            .build_with_regexes([r"^www\.example\.com$"])
+            .expect("compile regex-only geosite");
+        let matcher = Arc::new(matcher);
         let mut builder = PolicySet::builder();
-        builder.define_geosite("cn", suffix_matcher(&["example.com"]));
+        builder.define_geosite("cn", Arc::clone(&matcher));
         builder.add_rule("geosite:cn", Arc::clone(&geosite));
         builder.add_rule("www.example.com", Arc::clone(&exact));
         let policy = builder.build();
@@ -582,7 +609,7 @@ mod tests {
         );
 
         let mut builder = PolicySet::builder();
-        builder.define_geosite("cn", suffix_matcher(&["example.com"]));
+        builder.define_geosite("cn", Arc::clone(&matcher));
         builder.add_rule("www.example.com", Arc::clone(&exact));
         builder.add_rule("geosite:cn", geosite);
         let policy = builder.build();

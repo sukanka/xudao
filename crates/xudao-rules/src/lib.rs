@@ -8,6 +8,6 @@ pub use fast_path::{
     compile_fast_path_with_proxy_udp4,
 };
 pub use rule::{
-    DomainMatcher, Engine, Flow, IpMatcher, MetadataRequirements, Network, Rule, RuleParseError,
-    RuleSetBehavior, RuleSetMatcher,
+    DomainMatcher, DomainRegexError, Engine, Flow, IpMatcher, MetadataRequirements, Network, Rule,
+    RuleParseError, RuleSetBehavior, RuleSetMatcher,
 };

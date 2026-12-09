@@ -5,6 +5,8 @@
 - Deciders: xudao maintainers
 - Related: [0003](0003-compiled-rule-sets.md)
 
+[ADR 0017](0017-bounded-geosite-regex.md) updates the GeoSite regex behavior.
+
 ## Context
 
 Compiled rule sets removed the main rule-expansion memory cost, but a live

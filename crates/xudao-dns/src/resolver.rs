@@ -1862,18 +1862,20 @@ mod tests {
     async fn fake_ip_filter_uses_compiled_geosite_matcher() {
         let mut options = fake_options();
         options.fake_ip_filter = vec!["geosite:private".to_string()];
-        let mut matcher = DomainMatcher::new();
-        matcher.push_suffix("lan");
+        let matcher = DomainMatcher::new()
+            .build_with_regexes([r"^printer[0-9]+\.lan$"])
+            .expect("compile regex-only geosite");
         options
             .geosites
-            .insert("private".to_string(), Arc::new(matcher.build()));
+            .insert("private".to_string(), Arc::new(matcher));
         let mut unrelated = DomainMatcher::new();
         unrelated.push_suffix("example.com");
         options
             .geosites
             .insert("unrelated".to_string(), Arc::new(unrelated.build()));
         let resolver = Resolver::new(options).expect("resolver");
-        assert!(resolver.fake_ip_for("printer.lan").is_none());
+        assert!(resolver.fake_ip_for("PRINTER12.LAN.").is_none());
+        assert!(resolver.fake_ip_for("printer.lan").is_some());
         assert!(resolver.fake_ip_for("example.com").is_some());
     }
 

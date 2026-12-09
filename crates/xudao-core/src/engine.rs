@@ -1003,6 +1003,7 @@ impl EngineState {
         let dns_dialer = Arc::new(EngineDnsDialer::new());
         let resolver = Arc::new(build_resolver(
             &config,
+            rules.rules(),
             outbound_mark,
             Arc::clone(&dns_dialer) as Arc<dyn DnsDialer>,
             Arc::clone(&shared.domain_map),
@@ -2329,12 +2330,13 @@ impl HostResolver for EngineHostResolver {
 
 fn build_resolver(
     config: &Config,
+    rules: &[Rule],
     mark: Option<u32>,
     dialer: Arc<dyn DnsDialer>,
     domain_map: Arc<DomainMap>,
 ) -> Result<Resolver, CoreError> {
     let dns = &config.dns;
-    let geosites = load_dns_geosites(config)?;
+    let geosites = load_dns_geosites(config, rules)?;
 
     let mut nameservers = dns_server_values(&dns.nameservers);
     let mut proxy_server_nameservers = dns_server_values(&dns.proxy_server_nameservers);
@@ -2419,14 +2421,14 @@ fn is_system_server(value: &str) -> bool {
 fn dns_geosite_codes(dns: &DnsConfig) -> Vec<String> {
     let mut codes = Vec::new();
     for pattern in &dns.fake_ip_filter {
-        if let Some(code) = pattern.strip_prefix("geosite:") {
+        if let Some(code) = pattern.trim().strip_prefix("geosite:") {
             if !code.trim().is_empty() {
                 codes.push(code.trim().to_ascii_lowercase());
             }
         }
     }
     for pattern in dns.nameserver_policy.keys() {
-        if let Some(code) = pattern.strip_prefix("geosite:") {
+        if let Some(code) = pattern.trim().strip_prefix("geosite:") {
             if !code.trim().is_empty() {
                 codes.push(code.trim().to_ascii_lowercase());
             }
@@ -2437,7 +2439,10 @@ fn dns_geosite_codes(dns: &DnsConfig) -> Vec<String> {
     codes
 }
 
-fn load_dns_geosites(config: &Config) -> Result<HashMap<String, Arc<DomainMatcher>>, CoreError> {
+fn load_dns_geosites(
+    config: &Config,
+    rules: &[Rule],
+) -> Result<HashMap<String, Arc<DomainMatcher>>, CoreError> {
     let codes = dns_geosite_codes(&config.dns);
     if codes.is_empty() {
         return Ok(HashMap::new());
@@ -2449,19 +2454,41 @@ fn load_dns_geosites(config: &Config) -> Result<HashMap<String, Arc<DomainMatche
         );
         return Ok(HashMap::new());
     };
-    let data = GeoSiteData::load(path).map_err(|error| {
-        CoreError::InvalidConfig(format!(
-            "failed to load geosite data for DNS settings: {error}"
-        ))
-    })?;
+    let mut data = None;
     let mut compiled = HashMap::with_capacity(codes.len());
     for code in codes {
-        let matcher = data
-            .matcher(&code)
-            .map_err(|error| CoreError::InvalidConfig(format!("dns geosite `{code}`: {error}")))?;
+        let matcher = if let Some(matcher) = routing_geosite_matcher(rules, &code) {
+            Arc::clone(matcher)
+        } else {
+            let data = match &mut data {
+                Some(data) => data,
+                empty => empty.insert(GeoSiteData::load(path).map_err(|error| {
+                    CoreError::InvalidConfig(format!(
+                        "failed to load geosite data for DNS settings: {error}"
+                    ))
+                })?),
+            };
+            data.matcher(&code).map_err(|error| {
+                CoreError::InvalidConfig(format!("dns geosite `{code}`: {error}"))
+            })?
+        };
         compiled.insert(code, matcher);
     }
     Ok(compiled)
+}
+
+fn routing_geosite_matcher<'a>(rules: &'a [Rule], code: &str) -> Option<&'a Arc<DomainMatcher>> {
+    rules.iter().find_map(|rule| match rule {
+        Rule::GeoSiteSet {
+            code: rule_code,
+            matcher,
+            ..
+        } if rule_code.eq_ignore_ascii_case(code) => Some(matcher),
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+            routing_geosite_matcher(rules, code)
+        }
+        _ => None,
+    })
 }
 
 fn build_dns_policy(dns: &DnsConfig) -> Vec<(String, Vec<String>)> {
@@ -2860,6 +2887,37 @@ mod tests {
                 .contains("without the `ebpf` cargo feature"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn dns_geosite_reuses_the_routing_matcher_for_the_same_attribute() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut config = Config {
+            geosite_path: Some(directory.path().join("GeoSite.dat")),
+            ..Config::default()
+        };
+        config.dns.fake_ip_filter = vec!["geosite:TEST@CN".to_string()];
+        config.dns.nameserver_policy.insert(
+            "geosite:test@cn".to_string(),
+            vec![DnsServerSpec::parse("192.0.2.1")],
+        );
+        let matcher = Arc::new(
+            DomainMatcher::new()
+                .build_with_regexes([r"^cdn[0-9]+\.example$"])
+                .expect("compile geosite"),
+        );
+        let rules = [Rule::Not {
+            rules: vec![Rule::GeoSiteSet {
+                code: "TEST@CN".to_string(),
+                matcher: Arc::clone(&matcher),
+                target: String::new(),
+            }],
+            target: DIRECT.to_string(),
+        }];
+        let compiled = load_dns_geosites(&config, &rules).expect("reuse routing geosite");
+        assert_eq!(compiled.len(), 1);
+        assert!(Arc::ptr_eq(&compiled["test@cn"], &matcher));
+        assert!(compiled["test@cn"].matches("CDN12.EXAMPLE"));
     }
 
     #[test]

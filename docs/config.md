@@ -487,11 +487,24 @@ with `Arc` when a code appears more than once. Resolution order is: explicit
 `general.geoip_path` / `general.geosite_path`; `XUDAO_GEOIP_PATH` /
 `XUDAO_GEOSITE_PATH`; a data directory passed with `-d`, trying `GeoIP.dat` then
 `geoip.dat` and `GeoSite.dat` then `geosite.dat`; and finally the working
-directory. Regex GEOSITE entries are skipped with a warning, and
-`GEOSITE,code@attr` filters by entry attribute. If geo data is missing, loading
-warns and keeps the rules unexpanded; `check` still succeeds and `run` refuses
-to start. Native TOML supports file and HTTP rule providers; the mihomo
-frontend also supports proxy providers (see section 5). Providers with a
+directory. GeoSite supports exact, suffix, keyword, and regex entries.
+`GEOSITE,code@attr` filters entries by attribute before compilation.
+
+Regex entries use Rust `regex` syntax and search the ASCII-lowercased hostname
+without its final root dot, up to 253 bytes. Pattern case and inline flags are
+preserved. Each code and attribute selection allows up to 512 regex entries,
+2 KiB per pattern, and 64 KiB of combined pattern text. The regex engine uses
+a 1 MiB compiled size limit and a 512 KiB lazy DFA cache limit per set.
+An invalid, unsupported, or oversized selection fails configuration validation
+with `E_GEOSITE_REGEX` and the affected code. A failed reload preserves the
+active configuration. Go-specific constructs such as `\Q...\E` may need to
+be rewritten in Rust syntax. See [ADR 0017](adr/0017-bounded-geosite-regex.md).
+
+If geo data is missing, loading warns and keeps the rules unexpanded.
+`check` and `run` fail engine validation for unexpanded geo routing rules.
+
+Native TOML supports file and HTTP rule providers. The mihomo frontend also
+supports proxy providers (see section 5). Providers with a
 positive `interval` refresh automatically: HTTP providers fetch their cache, and
 file providers poll local metadata for changes.
 
@@ -912,12 +925,12 @@ Resolution behavior:
 - `nameserver-policy` is ordered first-match-wins with exact, `+.suffix`,
   `*.suffix`, middle `*` globs (`time.*.com`), and `geosite:CODE` patterns.
   Each configured `geosite:CODE` entry is compiled into one compact matcher from
-  `GeoSite.dat`, including `@attribute` filters, while preserving policy order;
-  keyword, suffix, and exact entries map to the same matcher forms and regex
-  entries are skipped. Selected upstreams fall back to the default nameserver
-  list, then the configured fallback list.
-- `fake-ip-filter` geosite entries use the same compiled matcher at engine
-  construction.
+  `GeoSite.dat`, including `@attribute` filters, while preserving policy order.
+  Selected upstreams fall back to the default nameserver list, then the
+  configured fallback list.
+- `fake-ip-filter` and `nameserver-policy` share a matcher for the same GeoSite
+  code and attribute with each other and with routing. Both support the same
+  exact, suffix, keyword, and bounded regex entries.
 - `direct-nameserver` is used for direct host resolution. With
   `direct-nameserver-follow-policy`, a matching policy rule is tried first;
   normal nameservers and the fallback list remain final fallbacks.

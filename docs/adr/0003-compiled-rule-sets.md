@@ -4,6 +4,8 @@
 - Date: 2026-12-08
 - Deciders: xudao maintainers
 
+[ADR 0017](0017-bounded-geosite-regex.md) updates the GeoSite regex behavior.
+
 ## Context
 
 The mihomo-compatible loader expanded every rule-provider domain, GEOSITE
