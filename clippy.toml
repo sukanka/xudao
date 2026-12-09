@@ -1,0 +1,8 @@
+# Keep Clippy's MSRV-sensitive lints at the pre-let-chain baseline.
+#
+# The workspace builds with Rust 1.88 so the lockfile can use RustSec-patched
+# `time` and `ctutils` releases. Let chains stabilized in 1.88, and Clippy's
+# `collapsible_if` would otherwise ask for a broad rewrite of existing nested
+# `if let` code. Keep the lint baseline at 1.85 until that cleanup is done in a
+# dedicated change.
+msrv = "1.85"

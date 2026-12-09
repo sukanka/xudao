@@ -14,14 +14,14 @@ Status: project license is **GPL-3.0-only**. The full text is in `LICENSE`.
 
 ## 2. Reference projects
 
-| Project | License | Policy |
-| --- | --- | --- |
-| mihomo | GPL-3.0 | Behavioral reference; code may be adapted only with attribution and full GPL-3.0 compliance |
-| sing-box | GPL-3.0 | Same as mihomo |
-| dae | AGPL-3.0 | Behavioral reference only; do not copy code unless the project relicenses to AGPL-3.0 |
-| lwIP | BSD-3-Clause | Vendored C dependency; retain copyright and license notice |
-| gVisor | Apache-2.0 | Evaluation candidate; retain notices if used |
-| smoltcp | 0BSD | Bring-up/test dependency; verify version license before use |
+| Project  | License      | Policy                                                                                      |
+| -------- | ------------ | ------------------------------------------------------------------------------------------- |
+| mihomo   | GPL-3.0      | Behavioral reference; code may be adapted only with attribution and full GPL-3.0 compliance |
+| sing-box | GPL-3.0      | Same as mihomo                                                                              |
+| dae      | AGPL-3.0     | Behavioral reference only; do not copy code unless the project relicenses to AGPL-3.0       |
+| lwIP     | BSD-3-Clause | Vendored C dependency; retain copyright and license notice                                  |
+| gVisor   | Apache-2.0   | Evaluation candidate; retain notices if used                                                |
+| smoltcp  | 0BSD         | Bring-up/test dependency; verify version license before use                                 |
 
 Protocol behavior and wire formats are facts, not copyrightable expression.
 Implement from public specifications and RFCs. When an algorithm or quirk comes
@@ -29,13 +29,15 @@ from a reference implementation, document the source without copying prose.
 
 ## 3. Dependency policy
 
-`cargo-deny` is the source of truth. The allowlist should include at least:
+`cargo-deny` is the source of truth; the machine-readable policy is
+`deny.toml` at the repository root. The allowlist should include at least:
 
 - GPL-3.0-only, GPL-3.0-or-later;
 - LGPL-3.0-only, LGPL-3.0-or-later;
 - Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD;
 - MPL-2.0 with review;
-- Unicode-3.0 and similar data licenses with review.
+- Unicode-3.0, CDLA-Permissive-2.0 (the `webpki-roots` CA bundle), and similar
+  data licenses with review.
 
 Rejected by default:
 
@@ -63,7 +65,11 @@ If a dependency's license is unclear, do not add it. Ask for an ADR.
 
 ## 6. Compliance checks
 
-- `cargo deny check` runs in CI.
+- `cargo deny check` runs in CI using `deny.toml`; it checks advisories,
+  licenses, bans, and sources for the complete graph, including optional eBPF
+  dependencies.
+- `cargo audit` runs as a separate CI job and fails on vulnerabilities.
+  Unmaintained-crate warnings are reported but do not fail the job.
 - Release artifacts include `LICENSE` and third-party notices.
 - Container images and Android APKs include the license texts in an accessible
   location.

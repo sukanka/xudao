@@ -1,0 +1,60 @@
+# Dependency policy for xudao.
+#
+# The project is GPL-3.0-only (see LICENSE and docs/licensing.md). AGPL,
+# SSPL, Commons Clause, field-of-use restrictions, GPL-2.0-only, and unknown
+# licenses are not accepted. Adding a license here is a policy change and
+# needs review.
+#
+# Run from the repository root:
+#
+#   cargo deny check
+#   cargo deny check licenses
+#   cargo deny check advisories
+#
+# The full graph is checked, including optional eBPF dependencies, so a crate
+# cannot escape review by hiding behind a feature flag.
+
+[graph]
+all-features = true
+
+[advisories]
+# Advisories come from the RustSec advisory database and require network
+# access on first fetch. CI runs this as a dedicated `deny` job.
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "warn"
+ignore = []
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    # webpki-roots ships Mozilla's CA bundle under a permissive data license.
+    "CDLA-Permissive-2.0",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "ISC",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+# Workspace members depend on each other through versionless path
+# dependencies, which cargo-deny reports as wildcards. External wildcard
+# requirements remain visible as warnings.
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

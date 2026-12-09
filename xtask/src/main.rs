@@ -25,6 +25,7 @@ Commands:
     ebpf build [--release] [--gki]    Build the eBPF classifier object
     ebpf verify [--gki]               Verify a built object and its .BTF section
     compat --suite <suite>            Run a configuration compatibility corpus
+    bench [--no-run]                  Run or compile the criterion microbenchmarks
     help                              Show this help
 
 The eBPF build requires a nightly cargo/rustc with rust-src, and bpf-linker.
@@ -35,7 +36,8 @@ The linker is taken from CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER, then
 `bpf-linker` in PATH, then ~/.cargo/bin/bpf-linker.
 
 Supported compatibility suites: mihomo. The corpus needs no network, root, or
-eBPF support.";
+eBPF support. The benchmark command needs no network, root, or kernel features;
+--no-run compiles the benchmark targets without executing them.";
 
 const EBPF_USAGE: &str = "\
 Usage: cargo xtask ebpf <build|verify> [--release] [--gki]
@@ -54,6 +56,15 @@ Usage: cargo xtask compat --suite <suite>
 
 The corpus lives in tests/compat/mihomo and runs through the `xudao-config`
 integration test. It needs no network, root, or eBPF support.";
+
+const BENCH_USAGE: &str = "\
+Usage: cargo xtask bench [--no-run]
+
+    --no-run   Compile the benchmark targets without running them
+
+Runs the criterion microbenchmarks for rule matching, fast-path compilation,
+configuration parsing, and relay primitives (`cargo bench --workspace`). The
+benchmarks are deterministic and need no network, root, or eBPF support.";
 
 const EBPF_MANIFEST: &str = "crates/xudao-ebpf/Cargo.toml";
 const EBPF_TARGET: &str = "bpfel-unknown-none";
@@ -89,12 +100,18 @@ impl CompatSuite {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BenchOptions {
+    no_run: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help(&'static str),
     Build(EbpfOptions),
     Verify(EbpfOptions),
     Compat(CompatSuite),
+    Bench(BenchOptions),
 }
 
 fn main() -> ExitCode {
@@ -113,6 +130,10 @@ fn main() -> ExitCode {
             Err(error) => fail(&error),
         },
         Ok(Action::Compat(suite)) => match run_compat(suite) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(&error),
+        },
+        Ok(Action::Bench(options)) => match run_bench(options) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(&error),
         },
@@ -138,6 +159,7 @@ fn parse_args(args: &[OsString]) -> Result<Action, String> {
         Some("help" | "-h" | "--help") => Ok(Action::Help(USAGE)),
         Some("ebpf") => parse_ebpf(&args[1..]),
         Some("compat") => parse_compat(&args[1..]),
+        Some("bench") => parse_bench(&args[1..]),
         Some(other) => Err(format!("unknown command `{other}`")),
         None => Err(format!("unknown argument `{}`", first.to_string_lossy())),
     }
@@ -249,6 +271,28 @@ fn record_suite(suite: &mut Option<CompatSuite>, value: &str) -> Result<(), Stri
         return Err("`--suite` was given more than once".to_string());
     }
     Ok(())
+}
+
+fn parse_bench(args: &[OsString]) -> Result<Action, String> {
+    let mut no_run = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--no-run") => no_run = true,
+            Some("-h" | "--help") => return Ok(Action::Help(BENCH_USAGE)),
+            Some(other) => {
+                return Err(format!(
+                    "unknown argument `{other}` for `cargo xtask bench`"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "unknown argument `{}` for `cargo xtask bench`",
+                    arg.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(Action::Bench(BenchOptions { no_run }))
 }
 
 fn workspace_root() -> Result<PathBuf, String> {
@@ -723,6 +767,44 @@ fn run_compat(suite: CompatSuite) -> Result<(), String> {
     Ok(())
 }
 
+fn run_bench(options: BenchOptions) -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+    let cargo = detect_cargo()?;
+    println!(
+        "{} criterion microbenchmarks from {}",
+        if options.no_run {
+            "compiling"
+        } else {
+            "running"
+        },
+        workspace_root.display()
+    );
+    let mut command = Command::new(&cargo);
+    command
+        .current_dir(&workspace_root)
+        .arg("bench")
+        .arg("--workspace")
+        .arg("--locked");
+    if options.no_run {
+        command.arg("--no-run");
+    }
+    let status = command.status().map_err(|error| {
+        format!(
+            "cannot execute `{}` for the benchmark suite: {error}",
+            cargo.display()
+        )
+    })?;
+    if !status.success() {
+        return Err(format!("benchmark suite failed ({status})"));
+    }
+    if options.no_run {
+        println!("benchmark targets compiled");
+    } else {
+        println!("criterion microbenchmarks passed");
+    }
+    Ok(())
+}
+
 fn verify_btf(path: &Path) -> Result<(), String> {
     if let Some(readelf) = find_in_path(OsStr::new("llvm-readelf")) {
         let output = Command::new(&readelf)
@@ -922,6 +1004,30 @@ mod tests {
             parse_args(&args(&["compat", "--help"])),
             Ok(Action::Help(COMPAT_USAGE))
         );
+    }
+
+    #[test]
+    fn bench_defaults_to_running_the_workspace_suite() {
+        assert_eq!(
+            parse_args(&args(&["bench"])),
+            Ok(Action::Bench(BenchOptions { no_run: false }))
+        );
+    }
+
+    #[test]
+    fn bench_accepts_no_run_and_rejects_unknown_arguments() {
+        assert_eq!(
+            parse_args(&args(&["bench", "--no-run"])),
+            Ok(Action::Bench(BenchOptions { no_run: true }))
+        );
+        assert_eq!(
+            parse_args(&args(&["bench", "--help"])),
+            Ok(Action::Help(BENCH_USAGE))
+        );
+
+        let error =
+            parse_args(&args(&["bench", "--bogus"])).expect_err("unknown flag must be rejected");
+        assert!(error.contains("--bogus"), "unexpected error: {error}");
     }
 
     #[test]

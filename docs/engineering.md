@@ -5,7 +5,11 @@ contains the rules that must not change.
 
 ## 1. Toolchain and repository
 
-- Rust edition 2024.
+- Rust edition 2024; workspace `rust-version` is 1.88 (raised to select
+  RustSec-patched `time` and `ctutils` releases).
+- `clippy.toml` keeps Clippy's `msrv` at 1.85 so MSRV-sensitive lints do not
+  require a let-chain rewrite of existing `if let` code; move it to 1.88 with
+  that cleanup.
 - Pin the stable toolchain in `rust-toolchain.toml`.
 - The eBPF object build requires a nightly cargo/rustc with matching `rust-src`
   and `bpf-linker`; it does not require `rustup`. The host `ebpf` feature needs
@@ -22,7 +26,8 @@ cargo xtask fmt --check
 cargo xtask lint
 cargo xtask test
 cargo xtask test-e2e --backend tproxy
-cargo xtask bench --baseline
+cargo xtask bench
+cargo xtask bench --no-run
 cargo xtask ebpf build
 cargo xtask ebpf verify
 cargo xtask android build --release
@@ -38,7 +43,21 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run --workspace
 cargo test --doc --workspace
+cargo bench --workspace
 ```
+
+`cargo xtask bench` runs `cargo bench --workspace` for the criterion
+microbenchmarks under `crates/xudao-rules/benches/`,
+`crates/xudao-config/benches/`, and `crates/xudao-proxy/benches/`. They cover
+rule matching, fast-path compilation, native and mihomo configuration parsing,
+and the relay primitives. Setup is deterministic and the benchmarks need no
+network, root, or kernel features. `cargo xtask bench --no-run` compiles the
+benchmark targets without executing them; CI uses it to catch benchmark rot.
+
+`cargo deny check` reads `deny.toml` and checks advisories, licenses, bans, and
+sources; `cargo audit` is the complementary RustSec scan. Both fetch the
+advisory database on a cold cache and therefore need network access. They run
+as the separate `deny` and `audit` CI jobs.
 
 `cargo xtask compat --suite mihomo` loads every configuration under
 `tests/compat/mihomo/` through the `xudao-config` loader and fails on any
@@ -154,7 +173,17 @@ snapshots for configuration. Measure before optimizing.
 
 ## 9. Dependencies and features
 
-- `cargo-deny` enforces licenses and advisories.
+- `cargo-deny` enforces licenses, advisories, bans, and sources through
+  `deny.toml`.
+- `cargo-audit` is a second advisory check in CI. It fails on vulnerabilities
+  and reports unmaintained crates as warnings.
+- The `deny.toml` allowlist covers GPL-3.0-only, the permissive licenses listed
+  in `docs/licensing.md`, and the permissive CDLA data license used by
+  `webpki-roots`. AGPL, SSPL, Commons Clause, GPL-2.0-only, and unknown or
+  missing licenses are rejected.
+- Internal workspace dependencies are versionless path dependencies, which
+  cargo-deny reports as wildcard warnings. External wildcard requirements are
+  also reported as warnings.
 - Avoid OpenSSL; use `rustls` with `aws-lc-rs` or `ring`.
 - License policy is in `docs/licensing.md`; GPL-3.0-only project, no AGPL.
 - Feature flags are additive and must not silently change wire behavior.
@@ -212,10 +241,18 @@ prerequisites and cleanup order.
 ## 12. Testing
 
 - **Unit:** rule matching, config validation, address parsing, buffers.
+- **Benchmarks:** criterion microbenchmarks in `crates/xudao-rules/benches/`,
+  `crates/xudao-config/benches/`, and `crates/xudao-proxy/benches/` cover rule
+  matching, fast-path compilation, configuration parsing, and relay buffering.
+  Run `cargo xtask bench` (or `--no-run` to compile only). They are
+  deterministic, need no network or root, and CI compiles them on every run. A
+  network-namespace throughput/latency benchmark is not implemented; see
+  section 14.
 - **Property tests:** rule-compiler equivalence, DNS cache TTL, framing.
 - **Integration:** protocol peers over in-memory duplex streams.
 - **E2E:** network namespaces with TUN/TPROXY/eBPF; direct, proxied, rejected, DNS,
-  UDP, IPv6, reload. The eBPF netns e2e is root-only and ignored:
+  UDP, IPv6, reload. The eBPF netns e2e is root-only and ignored; CI runs it
+  only in the manual self-hosted `netns` job:
 
   ```sh
   cargo xtask ebpf build
@@ -242,17 +279,33 @@ prerequisites and cleanup order.
 
 ## 13. CI matrix
 
-- Linux x86_64: fmt, clippy, unit tests, doctests, `cargo-deny`.
-- Linux aarch64 and musl static cross-builds.
-- Android: arm64-v8a, armeabi-v7a, x86_64 cross-build; Kotlin tests; emulator
-  instrumentation.
-- eBPF: build the generic and GKI objects; run the root netns load/attach tests
-  on privileged Linux 6.18+ runners and with a GKI 6.1 VM/device where possible.
-- Compatibility: the separate `compat` job runs
+The workflow lives in `.github/workflows/ci.yml`.
+
+- `check` (GitHub-hosted): `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, and `cargo bench --workspace --no-run`.
+  It must never require root or a 6.18 kernel.
+- `compat`: the separate `compat` job runs
   `cargo xtask compat --suite mihomo` on the committed corpus; reference-peer
   interop remains outside the default CI matrix.
+- `deny`: `cargo deny check` using `deny.toml` (advisories, licenses, bans,
+  sources). It needs network access for the advisory database.
+- `audit`: `cargo audit`; vulnerabilities fail the job, unmaintained-crate
+  warnings are reported without failing.
+- `ebpf` (GitHub-hosted, nightly): installs `rust-src` and `bpf-linker`, then
+  runs `cargo xtask ebpf build`/`verify` and the `--gki` variants.
+- `netns` (manual): only runs on `workflow_dispatch` with the `netns` input and
+  a self-hosted runner labelled `xudao-netns`. It requires root or passwordless
+  sudo, Linux 6.18+ with BTF, nftables, iproute2, bpftool, and python3. It runs
+  the ignored `netns_ebpf` and `ebpf_netns` tests. GitHub-hosted runners are
+  deliberately excluded.
+- Linux aarch64 and musl static cross-builds remain to be added.
+- Android: arm64-v8a, armeabi-v7a, x86_64 cross-build; Kotlin tests; emulator
+  instrumentation.
 - Fuzzing: nightly.
-- Performance: nightly on a fixed machine; regressions above 5% need justification.
+- Performance: criterion microbenchmarks are compile-checked in CI; nightly
+  throughput runs on a fixed machine are still pending. Regressions above 5%
+  need justification.
 
 ## 14. Performance methodology
 
@@ -264,6 +317,10 @@ Record hardware, kernel, config, MTU, and tool versions. Measure:
 - idle RSS and memory per 10k connections;
 - syscall and allocation behavior on the hot path.
 
+Microbenchmarks run through criterion with `cargo xtask bench`; record the CPU,
+toolchain, and filter alongside any numbers. They measure userspace components
+only and are not a substitute for a datapath throughput run.
+
 Tools: `iperf3`, `h2load`/`wrk`, `criterion`, `perf`, flamegraphs. Initial targets
 (to be refined after the harness exists):
 
@@ -272,6 +329,14 @@ Tools: `iperf3`, `h2load`/`wrk`, `criterion`, `perf`, flamegraphs. Initial targe
 - proxied AEAD throughput at least 5 Gbps per modern x86 core;
 - idle RSS under 64 MiB excluding geo databases;
 - no regression above 5% without an explicit note.
+
+Network-namespace eBPF benchmarking is not implemented yet. The existing
+`tests/netns/ebpf_direct.sh` harness asserts correctness and tears down its
+namespaces; it does not expose a reusable topology and does not report
+packets/s, CPU time, or p50/p99. A benchmark harness needs a setup helper that
+reuses the veth/TUN/nftables fixture plus a latency-aware client; until then,
+eBPF datapath throughput numbers remain pending and `cargo xtask bench` runs
+criterion microbenchmarks only.
 
 ## 15. Security and privileges
 

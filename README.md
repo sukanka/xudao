@@ -95,8 +95,8 @@ still in progress.
   local output acceleration, flow and UDP NAT state, and the full rule subset
   (domains, ports, source addresses, process/UID, logical rules,
   GEOIP/GEOSITE, and rule sets). GKI 6.1 device validation, the rooted Android
-  root helper, and eBPF performance benchmarks are also pending. The first
-  Linux forwarded-ingress DIRECT slice is implemented; see
+  root helper, and eBPF datapath throughput benchmarks are also pending. The
+  first Linux forwarded-ingress DIRECT slice is implemented; see
   [ADR 0010](docs/adr/0010-ebpf-fast-path.md).
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
@@ -136,6 +136,21 @@ verify` checks the object and its `.BTF` section. `XUDAO_EBPF_OBJECT`
 overrides the embedded object path at host build time. Without an object, an
 `--features ebpf` build still succeeds, but the runtime reports
 `ebpf.unavailable.object` and falls back to TPROXY/TUN.
+
+## Benchmarks
+
+Criterion microbenchmarks cover rule matching, fast-path compilation, native
+TOML and mihomo YAML parsing, and the relay primitives. They are deterministic
+and need no network, root, or kernel features:
+
+```sh
+cargo xtask bench          # cargo bench --workspace
+cargo xtask bench --no-run # compile the benchmark targets only
+```
+
+The network-namespace eBPF throughput and latency benchmark is not implemented
+yet; the assert-based harness under `tests/netns/` is not instrumented for
+packets/s, CPU, or p50/p99. See [`docs/engineering.md`](docs/engineering.md#14-performance-methodology).
 
 ## Packaging
 
