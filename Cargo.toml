@@ -10,6 +10,7 @@ members = [
     "crates/xudao-api",
     "crates/xudao-proxy",
     "crates/xudao-rules",
+    "xtask",
 ]
 resolver = "3"
 

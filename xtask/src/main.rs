@@ -1,0 +1,789 @@
+//! Repository automation for xudao.
+//!
+//! The eBPF object is not committed, so it is built by this tool with the
+//! same flags as `crates/xudao-ebpf/build-ebpf.sh`:
+//!
+//! ```sh
+//! cargo xtask ebpf build
+//! cargo xtask ebpf build --gki
+//! ```
+//!
+//! The CLI uses only `std` and parses arguments by hand.
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Output, Stdio};
+
+const USAGE: &str = "\
+Usage: cargo xtask <command>
+
+Commands:
+    ebpf build [--release] [--gki]    Build the eBPF classifier object
+    ebpf verify [--gki]               Verify a built object and its .BTF section
+    help                              Show this help
+
+The eBPF build requires a nightly cargo/rustc with rust-src, and bpf-linker.
+--release is accepted for compatibility; eBPF objects are always built in
+release mode. --gki selects the Android GKI 6.1 variant.
+
+The linker is taken from CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER, then
+`bpf-linker` in PATH, then ~/.cargo/bin/bpf-linker.";
+
+const EBPF_USAGE: &str = "\
+Usage: cargo xtask ebpf <build|verify> [--release] [--gki]
+
+    build    Build the eBPF object with -Z build-std=core
+    verify   Check that a previously built object exists and contains .BTF
+
+Options:
+    --release  Accepted for compatibility; builds are always release
+    --gki      Use the Android GKI 6.1 variant (xudao-ebpf-gki.o)";
+
+const EBPF_MANIFEST: &str = "crates/xudao-ebpf/Cargo.toml";
+const EBPF_TARGET: &str = "bpfel-unknown-none";
+const EBPF_ARTIFACT: &str = "libxudao_ebpf.so";
+const EBPF_OUTPUT_DIR: &str = "target/ebpf";
+const GENERIC_OBJECT: &str = "xudao-ebpf.o";
+const GKI_OBJECT: &str = "xudao-ebpf-gki.o";
+const LINKER_ENV: &str = "CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EbpfOptions {
+    gki: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Help(&'static str),
+    Build(EbpfOptions),
+    Verify(EbpfOptions),
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    match parse_args(&args) {
+        Ok(Action::Help(text)) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Ok(Action::Build(options)) => match build(options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(&error),
+        },
+        Ok(Action::Verify(options)) => match verify(options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(&error),
+        },
+        Err(error) => {
+            eprintln!("error: {error}");
+            eprintln!();
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn fail(error: &str) -> ExitCode {
+    eprintln!("error: {error}");
+    ExitCode::FAILURE
+}
+
+fn parse_args(args: &[OsString]) -> Result<Action, String> {
+    let Some(first) = args.first() else {
+        return Err("missing command".to_string());
+    };
+    match first.to_str() {
+        Some("help" | "-h" | "--help") => Ok(Action::Help(USAGE)),
+        Some("ebpf") => parse_ebpf(&args[1..]),
+        Some(other) => Err(format!("unknown command `{other}`")),
+        None => Err(format!("unknown argument `{}`", first.to_string_lossy())),
+    }
+}
+
+fn parse_ebpf(args: &[OsString]) -> Result<Action, String> {
+    let Some(command) = args.first() else {
+        return Err("missing `ebpf` subcommand".to_string());
+    };
+    match command.to_str() {
+        Some("help" | "-h" | "--help") => Ok(Action::Help(EBPF_USAGE)),
+        Some("build") => parse_ebpf_options(&args[1..], true, "build"),
+        Some("verify") => parse_ebpf_options(&args[1..], false, "verify"),
+        Some(other) => Err(format!("unknown `ebpf` subcommand `{other}`")),
+        None => Err(format!(
+            "unknown `ebpf` argument `{}`",
+            command.to_string_lossy()
+        )),
+    }
+}
+
+fn parse_ebpf_options(
+    args: &[OsString],
+    allow_release: bool,
+    command: &str,
+) -> Result<Action, String> {
+    let mut gki = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--gki") => gki = true,
+            Some("--release") if allow_release => {}
+            Some("--release") => {
+                return Err(format!(
+                    "`--release` is not accepted by `ebpf {command}`; \
+                     objects are always built in release mode"
+                ));
+            }
+            Some("-h" | "--help") => return Ok(Action::Help(EBPF_USAGE)),
+            Some(other) => {
+                return Err(format!(
+                    "unknown argument `{other}` for `cargo xtask ebpf {command}`"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "unknown argument `{}` for `cargo xtask ebpf {command}`",
+                    arg.to_string_lossy()
+                ));
+            }
+        }
+    }
+    let options = EbpfOptions { gki };
+    if command == "build" {
+        Ok(Action::Build(options))
+    } else {
+        Ok(Action::Verify(options))
+    }
+}
+
+fn workspace_root() -> Result<PathBuf, String> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir.parent().map(Path::to_path_buf).ok_or_else(|| {
+        format!(
+            "cannot determine the workspace root from `{}`",
+            manifest_dir.display()
+        )
+    })
+}
+
+fn object_path(workspace_root: &Path, gki: bool) -> PathBuf {
+    workspace_root
+        .join(EBPF_OUTPUT_DIR)
+        .join(if gki { GKI_OBJECT } else { GENERIC_OBJECT })
+}
+
+#[derive(Debug)]
+struct Toolchain {
+    cargo: PathBuf,
+    cargo_version: String,
+    rustc: PathBuf,
+    rustc_version: String,
+    rust_src: PathBuf,
+    bpf_linker: PathBuf,
+    bpf_linker_version: String,
+}
+
+fn detect_toolchain(workspace_root: &Path) -> Result<Toolchain, String> {
+    let mut problems = Vec::new();
+
+    let cargo = match detect_cargo() {
+        Ok(path) => match inspect_cargo(&path) {
+            Ok(version) => Some((path, version)),
+            Err(error) => {
+                problems.push(error);
+                None
+            }
+        },
+        Err(error) => {
+            problems.push(error);
+            None
+        }
+    };
+
+    let rustc = match cargo.as_ref() {
+        Some((cargo, _)) => detect_rustc(cargo),
+        None => detect_rustc_from_path(),
+    };
+    let rustc = match rustc {
+        Ok(path) => match inspect_rustc(&path) {
+            Ok((version, rust_src)) => Some((path, version, rust_src)),
+            Err(error) => {
+                problems.push(error);
+                None
+            }
+        },
+        Err(error) => {
+            problems.push(error);
+            None
+        }
+    };
+
+    let bpf_linker = match detect_bpf_linker(workspace_root) {
+        Ok(path) => match inspect_bpf_linker(&path) {
+            Ok(version) => Some((path, version)),
+            Err(error) => {
+                problems.push(error);
+                None
+            }
+        },
+        Err(error) => {
+            problems.push(error);
+            None
+        }
+    };
+
+    if !problems.is_empty() {
+        return Err(format!(
+            "eBPF toolchain is incomplete:\n  - {}",
+            problems.join("\n  - ")
+        ));
+    }
+
+    let (
+        Some((cargo, cargo_version)),
+        Some((rustc, rustc_version, rust_src)),
+        Some((bpf_linker, bpf_linker_version)),
+    ) = (cargo, rustc, bpf_linker)
+    else {
+        return Err("eBPF toolchain is incomplete".to_string());
+    };
+
+    Ok(Toolchain {
+        cargo,
+        cargo_version,
+        rustc,
+        rustc_version,
+        rust_src,
+        bpf_linker,
+        bpf_linker_version,
+    })
+}
+
+fn detect_cargo() -> Result<PathBuf, String> {
+    if let Some(value) = env::var_os("CARGO").filter(|value| !value.is_empty()) {
+        let candidate = PathBuf::from(value);
+        if is_bare_name(&candidate) {
+            return find_in_path(candidate.as_os_str()).ok_or_else(|| {
+                format!(
+                    "cargo: `{}` from CARGO was not found in PATH",
+                    candidate.display()
+                )
+            });
+        }
+        return Ok(candidate);
+    }
+    find_in_path(OsStr::new("cargo"))
+        .ok_or_else(|| "cargo: not found in PATH and CARGO is unset".to_string())
+}
+
+fn detect_rustc(cargo: &Path) -> Result<PathBuf, String> {
+    // A sibling rustc belongs to the same toolchain as the selected cargo.
+    if let Some(parent) = cargo.parent() {
+        let sibling = parent.join("rustc");
+        if is_executable(&sibling) {
+            return Ok(sibling);
+        }
+    }
+    detect_rustc_from_path()
+}
+
+fn detect_rustc_from_path() -> Result<PathBuf, String> {
+    if let Some(value) = env::var_os("RUSTC").filter(|value| !value.is_empty()) {
+        let candidate = PathBuf::from(value);
+        if is_bare_name(&candidate) {
+            return find_in_path(candidate.as_os_str()).ok_or_else(|| {
+                format!(
+                    "rustc: `{}` from RUSTC was not found in PATH",
+                    candidate.display()
+                )
+            });
+        }
+        return Ok(candidate);
+    }
+    find_in_path(OsStr::new("rustc"))
+        .ok_or_else(|| "rustc: not found next to cargo or in PATH".to_string())
+}
+
+fn inspect_cargo(cargo: &Path) -> Result<String, String> {
+    let output = capture(
+        Command::new(cargo).arg("--version"),
+        &format!("`{} --version`", cargo.display()),
+    )?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !version.contains("nightly") {
+        return Err(format!(
+            "cargo: `{}` is not nightly (`{version}`); `-Z build-std` requires nightly",
+            cargo.display()
+        ));
+    }
+
+    let output = capture(
+        Command::new(cargo).args(["-Z", "help"]),
+        &format!("`{} -Z help`", cargo.display()),
+    )?;
+    let mut help = String::from_utf8_lossy(&output.stdout).into_owned();
+    help.push_str(&String::from_utf8_lossy(&output.stderr));
+    if !help.contains("build-std") {
+        return Err(format!(
+            "cargo: `{}` does not advertise `-Z build-std`",
+            cargo.display()
+        ));
+    }
+    Ok(version)
+}
+
+fn inspect_rustc(rustc: &Path) -> Result<(String, PathBuf), String> {
+    let output = capture(
+        Command::new(rustc).arg("-vV"),
+        &format!("`{} -vV`", rustc.display()),
+    )?;
+    let verbose = String::from_utf8_lossy(&output.stdout);
+    let release = verbose
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .filter(|release| !release.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "rustc: `{} -vV` did not report a release version",
+                rustc.display()
+            )
+        })?
+        .to_string();
+    if !release.contains("nightly") {
+        return Err(format!(
+            "rustc: `{}` is not nightly ({release}); `-Z build-std` requires nightly",
+            rustc.display()
+        ));
+    }
+
+    let output = capture(
+        Command::new(rustc).args(["--print", "sysroot"]),
+        &format!("`{} --print sysroot`", rustc.display()),
+    )?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if sysroot.as_os_str().is_empty() {
+        return Err(format!(
+            "rustc: `{} --print sysroot` returned an empty path",
+            rustc.display()
+        ));
+    }
+
+    // `-Z build-std` resolves the library sources from the selected rustc's
+    // sysroot, so checking here also validates that rust-src matches the
+    // toolchain that will run the build.
+    let rust_src = sysroot.join("lib/rustlib/src/rust");
+    let core_manifest = rust_src.join("library/core/Cargo.toml");
+    if !core_manifest.is_file() {
+        return Err(format!(
+            "rust-src: `{}` is missing (looked for `{}`); install the rust-src \
+             component for the selected nightly",
+            rust_src.display(),
+            core_manifest.display()
+        ));
+    }
+    Ok((release, rust_src))
+}
+
+fn detect_bpf_linker(workspace_root: &Path) -> Result<PathBuf, String> {
+    if let Some(value) = env::var_os(LINKER_ENV).filter(|value| !value.is_empty()) {
+        let candidate = PathBuf::from(value);
+        if is_bare_name(&candidate) {
+            return find_in_path(candidate.as_os_str()).ok_or_else(|| {
+                format!(
+                    "bpf-linker: `{}` from {LINKER_ENV} was not found in PATH",
+                    candidate.display()
+                )
+            });
+        }
+        let candidate = if candidate.is_absolute() {
+            candidate
+        } else {
+            workspace_root.join(candidate)
+        };
+        return Ok(candidate);
+    }
+
+    if let Some(path) = find_in_path(OsStr::new("bpf-linker")) {
+        return Ok(path);
+    }
+
+    if let Some(home) = home_dir() {
+        let candidate = home.join(".cargo").join("bin").join("bpf-linker");
+        if is_executable(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    Err(format!(
+        "bpf-linker: not found; set {LINKER_ENV} to a bpf-linker binary, add \
+         `bpf-linker` to PATH, or install it at ~/.cargo/bin/bpf-linker"
+    ))
+}
+
+fn inspect_bpf_linker(linker: &Path) -> Result<String, String> {
+    if !is_executable(linker) {
+        return Err(format!(
+            "bpf-linker: `{}` is not an executable file",
+            linker.display()
+        ));
+    }
+    let output = capture(
+        Command::new(linker).arg("--version"),
+        &format!("`{} --version`", linker.display()),
+    )?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if version.is_empty() {
+        return Err(format!(
+            "bpf-linker: `{} --version` produced no output",
+            linker.display()
+        ));
+    }
+    Ok(version)
+}
+
+fn build(options: EbpfOptions) -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+    let toolchain = detect_toolchain(&workspace_root)?;
+    println!(
+        "eBPF toolchain: {}; rustc {}; {}",
+        toolchain.cargo_version, toolchain.rustc_version, toolchain.bpf_linker_version
+    );
+    println!("rust-src: {}", toolchain.rust_src.display());
+
+    let manifest = workspace_root.join(EBPF_MANIFEST);
+    if !manifest.is_file() {
+        return Err(format!(
+            "cargo manifest `{}` does not exist",
+            manifest.display()
+        ));
+    }
+
+    let output_dir = workspace_root.join(EBPF_OUTPUT_DIR);
+    fs::create_dir_all(&output_dir)
+        .map_err(|error| format!("cannot create `{}`: {error}", output_dir.display()))?;
+
+    let target_dir = workspace_root.join("target");
+    let mut command = Command::new(&toolchain.cargo);
+    command
+        .current_dir(&workspace_root)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--locked")
+        .arg("--release")
+        .arg("--target")
+        .arg(EBPF_TARGET)
+        .arg("-Z")
+        .arg("build-std=core")
+        .arg("--config")
+        .arg("profile.release.panic=\"abort\"")
+        .arg("--config")
+        .arg("profile.release.opt-level=3")
+        .arg("--config")
+        .arg("profile.release.lto=true")
+        .arg("--config")
+        .arg("profile.release.codegen-units=1")
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .env(LINKER_ENV, &toolchain.bpf_linker)
+        .env("RUSTC", &toolchain.rustc)
+        .env("RUSTFLAGS", "-C debuginfo=2 -C link-arg=--btf")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    if options.gki {
+        command.arg("--features").arg("gki");
+    }
+
+    let status = command.status().map_err(|error| {
+        format!(
+            "cannot execute `{}` for the eBPF build: {error}",
+            toolchain.cargo.display()
+        )
+    })?;
+    if !status.success() {
+        return Err(format!(
+            "eBPF build failed ({status}); see the cargo output above"
+        ));
+    }
+
+    let artifact = target_dir
+        .join(EBPF_TARGET)
+        .join("release")
+        .join(EBPF_ARTIFACT);
+    let output = object_path(&workspace_root, options.gki);
+    let size = install_object(&artifact, &output)?;
+    println!("wrote {} ({} bytes, .BTF present)", output.display(), size);
+    Ok(())
+}
+
+fn install_object(artifact: &Path, output: &Path) -> Result<u64, String> {
+    let metadata = fs::metadata(artifact).map_err(|error| {
+        format!(
+            "cannot inspect eBPF artifact `{}`: {error}",
+            artifact.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "eBPF artifact `{}` is not a regular file",
+            artifact.display()
+        ));
+    }
+    if metadata.len() == 0 {
+        return Err(format!("eBPF artifact `{}` is empty", artifact.display()));
+    }
+
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create `{}`: {error}", parent.display()))?;
+    }
+    fs::copy(artifact, output).map_err(|error| {
+        format!(
+            "cannot copy `{}` to `{}`: {error}",
+            artifact.display(),
+            output.display()
+        )
+    })?;
+
+    let copied = fs::metadata(output)
+        .map_err(|error| format!("cannot inspect `{}`: {error}", output.display()))?;
+    if !copied.is_file() {
+        return Err(format!("`{}` is not a regular file", output.display()));
+    }
+    if copied.len() == 0 {
+        return Err(format!("`{}` is empty", output.display()));
+    }
+    if copied.len() != metadata.len() {
+        return Err(format!(
+            "`{}` is {} bytes but the artifact is {} bytes",
+            output.display(),
+            copied.len(),
+            metadata.len()
+        ));
+    }
+
+    verify_btf(output)?;
+    Ok(copied.len())
+}
+
+fn verify(options: EbpfOptions) -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+    let output = object_path(&workspace_root, options.gki);
+    let metadata = fs::metadata(&output).map_err(|error| {
+        format!(
+            "cannot inspect `{}`: {error}; run `{}` first",
+            output.display(),
+            if options.gki {
+                "cargo xtask ebpf build --gki"
+            } else {
+                "cargo xtask ebpf build"
+            }
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!("`{}` is not a regular file", output.display()));
+    }
+    if metadata.len() == 0 {
+        return Err(format!("`{}` is empty", output.display()));
+    }
+
+    verify_btf(&output)?;
+    println!(
+        "verified {} ({} bytes, .BTF present)",
+        output.display(),
+        metadata.len()
+    );
+    Ok(())
+}
+
+fn verify_btf(path: &Path) -> Result<(), String> {
+    if let Some(readelf) = find_in_path(OsStr::new("llvm-readelf")) {
+        let output = Command::new(&readelf)
+            .arg("-S")
+            .arg(path)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("cannot run `{} -S`: {error}", readelf.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "`{} -S {}` failed ({}): {}",
+                readelf.display(),
+                path.display(),
+                output.status,
+                output_text(&output)
+            ));
+        }
+        let sections = String::from_utf8_lossy(&output.stdout);
+        if !sections.split_whitespace().any(|token| token == ".BTF") {
+            return Err(format!(
+                "`{}` has no `.BTF` section; rebuild with `-C link-arg=--btf`",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+
+    // Fall back to the section-name string table when llvm-readelf is absent.
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
+    if !bytes.windows(5).any(|window| window == b".BTF\0") {
+        return Err(format!(
+            "`{}` has no `.BTF` section and llvm-readelf is unavailable; \
+             rebuild with `-C link-arg=--btf`",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn capture(command: &mut Command, description: &str) -> Result<Output, String> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run {description}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{description} failed ({}): {}",
+            output.status,
+            output_text(&output)
+        ));
+    }
+    Ok(output)
+}
+
+fn output_text(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    text.trim().to_string()
+}
+
+fn find_in_path(name: &OsStr) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    for directory in env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if is_executable(&candidate) {
+            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
+    None
+}
+
+fn is_bare_name(path: &Path) -> bool {
+    path.parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty())
+}
+
+fn home_dir() -> Option<PathBuf> {
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn build_defaults_to_the_generic_object() {
+        assert_eq!(
+            parse_args(&args(&["ebpf", "build"])),
+            Ok(Action::Build(EbpfOptions { gki: false }))
+        );
+    }
+
+    #[test]
+    fn build_accepts_release_and_gki() {
+        assert_eq!(
+            parse_args(&args(&["ebpf", "build", "--release", "--gki"])),
+            Ok(Action::Build(EbpfOptions { gki: true }))
+        );
+    }
+
+    #[test]
+    fn verify_selects_the_gki_object() {
+        assert_eq!(
+            parse_args(&args(&["ebpf", "verify", "--gki"])),
+            Ok(Action::Verify(EbpfOptions { gki: true }))
+        );
+    }
+
+    #[test]
+    fn verify_rejects_release() {
+        let error = parse_args(&args(&["ebpf", "verify", "--release"]))
+            .expect_err("verify must reject --release");
+        assert!(error.contains("--release"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn unknown_arguments_are_rejected() {
+        let error = parse_args(&args(&["ebpf", "build", "--bogus"]))
+            .expect_err("unknown flag must be rejected");
+        assert!(error.contains("--bogus"), "unexpected error: {error}");
+
+        let error =
+            parse_args(&args(&["frobnicate"])).expect_err("unknown command must be rejected");
+        assert!(error.contains("frobnicate"), "unexpected error: {error}");
+
+        let error = parse_args(&args(&["ebpf", "deploy"]))
+            .expect_err("unknown subcommand must be rejected");
+        assert!(error.contains("deploy"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn help_is_available_at_each_level() {
+        assert_eq!(parse_args(&args(&["--help"])), Ok(Action::Help(USAGE)));
+        assert_eq!(
+            parse_args(&args(&["ebpf", "--help"])),
+            Ok(Action::Help(EBPF_USAGE))
+        );
+        assert_eq!(
+            parse_args(&args(&["ebpf", "build", "--help"])),
+            Ok(Action::Help(EBPF_USAGE))
+        );
+    }
+
+    #[test]
+    fn object_names_distinguish_the_gki_variant() {
+        let root = Path::new("/workspace");
+        assert_eq!(
+            object_path(root, false),
+            root.join("target/ebpf/xudao-ebpf.o")
+        );
+        assert_eq!(
+            object_path(root, true),
+            root.join("target/ebpf/xudao-ebpf-gki.o")
+        );
+    }
+
+    #[test]
+    fn bare_program_names_are_resolved_through_path() {
+        assert!(is_bare_name(Path::new("cargo")));
+        assert!(!is_bare_name(Path::new("/usr/bin/cargo")));
+        assert!(!is_bare_name(Path::new("./cargo")));
+    }
+}
