@@ -59,11 +59,13 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
   `NETLINK_SOCK_DIAG` 查询获取套接字 UID；仅当已加载规则需要时，才进行有界
   `/proc` 扫描以获取 `PROCESS-NAME`/`PROCESS-PATH`。归属是尽力而为，绝不会因
   归属失败而断开连接；SOCKS UDP 没有可归属的元组。
-- 文件型与 HTTP rule provider，带本地缓存、就地编译的 `RULE-SET` 匹配器，
-  HTTP provider 支持定时刷新。
+- 文件型与 HTTP rule provider，带本地缓存、就地编译的 `RULE-SET` 匹配器，两者
+  都支持定时刷新。文件型 provider 按配置的 interval 轮询文件元数据，文件变化时
+  请求重载。
 - 代理提供者（`http`/`file`），支持组的 `use`、`filter`、`exclude-filter`、
   `empty-fallback` 和 `default-selected` 展开。HTTP provider 缓存按配置的
-  interval 定时刷新（最小 60 秒）；同一轮刷新的变化会触发一次校验后的进程内重载。
+  interval 抓取，文件型 provider 按 interval 轮询文件变化（最小 60 秒）；
+  同一轮刷新的变化会触发一次校验后的进程内重载。
 - 收到 SIGHUP 或 provider 刷新时进行进程内重载：新配置先校验，再以不可变
   快照原子发布。新流使用新快照；已建立的 TCP 连接和 UDP 流继续使用启动时的
   快照。监听器、TUN、eBPF 拓扑、DNS 监听、出站 mark、API 和日志过滤器变更
@@ -85,8 +87,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探，以及通过代理访问 DoQ 或明文 UDP DNS 上游。Hysteria2 服务端
   主机名仍使用系统解析器。
-- 文件型 provider 的自动刷新（它们只在加载或重载时读取）、按 provider 热切换，
-  以及 provider `proxy` 的抓取路由。provider 健康检查仍只通过采用其设置的组运行。
+- 按 provider 热切换，以及 provider `proxy` 的抓取路由。provider 健康检查仍只
+  通过采用其设置的组运行。
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、Hysteria2 端口跳跃和多路复用传输。
@@ -339,12 +341,14 @@ SIGTERM 和启动失败后的清理。
 正常轮询。未设置 `url` 的组会采用 `use:` 列表中首个启用健康检查的 provider 设置，
 组级字段优先。
 
-HTTP proxy provider 和 HTTP rule provider 会按配置的正 `interval` 定时刷新缓存；
-小于 60 秒的值会被提升到 60 秒，缺失或为零的 interval 不调度。抓取限定为
+HTTP 和文件型的 proxy provider 与 rule provider 会按配置的正 `interval` 定时刷新；
+小于 60 秒的值会被提升到 60 秒，缺失或为零的 interval 不调度。HTTP 抓取限定为
 HTTP(S)，校验 header，使用 10 秒超时和 8 MiB 上限；内容未变化时不重写，变化时
-以 0600 权限原子替换。抓取失败保留上一份可用缓存。同一轮刷新的变化合并为一次
-校验后的进程内重载。文件型 provider 只在加载或重载时读取；mihomo 的 provider
-`proxy` 字段会被接受但不生效，并给出警告。
+以 0600 权限原子替换。抓取失败保留上一份可用缓存。文件型 provider 轮询文件的
+修改时间与长度，不会写入或改写文件；文件变化时触发同样的重载，文件不可读或
+内容无效时保留上一份可用快照。最多监视 512 个文件型 provider，每轮轮询最多
+执行 64 次文件元数据检查。同一轮刷新的变化合并为一次校验后的进程内重载。
+mihomo 的 provider `proxy` 字段会被接受但不生效，并给出警告。
 
 原生 TOML rule provider 除 `type = "file"` 外，也支持 `type = "http"`，可设置
 `url`、`interval`（秒，或 `30s`、`5m`、`1h` 这类时长）和 `header`（字符串或
@@ -472,9 +476,9 @@ conntrack mark 保持其流决策。
 API 监听地址或 secret 变更会在重载前被拒绝；日志级别过滤器只安装一次，因此
 `log-level` 变更会通过 API 反映配置值，但要重启进程才会生效。
 
-HTTP proxy provider 和 HTTP rule provider 的定时刷新走同一路径。同一轮刷新中的
-变化合并为一次重载；刷新后的缓存格式错误或校验失败时，该次重载被拒绝，上一份
-快照继续运行。文件型 provider 只在加载或重载时读取。
+HTTP proxy provider、rule provider 的定时刷新以及文件型 provider 的元数据轮询
+走同一路径。同一轮刷新中的变化合并为一次重载；刷新后的缓存或 provider 文件
+格式错误或校验失败时，该次重载被拒绝，上一份快照继续运行。
 
 ## 文档
 

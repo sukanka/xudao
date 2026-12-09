@@ -342,9 +342,9 @@ directory. Regex GEOSITE entries are skipped with a warning, and
 `GEOSITE,code@attr` filters by entry attribute. If geo data is missing, loading
 warns and keeps the rules unexpanded; `check` still succeeds and `run` refuses
 to start. Native TOML supports file and HTTP rule providers; the mihomo
-frontend also supports proxy providers (see section 5). HTTP rule providers
-refresh on their configured interval; file providers are read only during
-configuration load or reload.
+frontend also supports proxy providers (see section 5). Providers with a
+positive `interval` refresh automatically: HTTP providers fetch their cache, and
+file providers poll local metadata for changes.
 
 Rules:
 
@@ -510,6 +510,7 @@ rule-providers:
     behavior: domain
     format: yaml
     path: ./rules/local.yaml
+    interval: 3600 # seconds; 0 or absent disables metadata polling
 rules:
   - RULE-SET,ads,REJECT
 ```
@@ -528,6 +529,7 @@ header = { "User-Agent" = ["xudao"] }
 type = "file"
 behavior = "domain"
 path = "./rules/local.yaml"
+interval = "1h"                    # poll metadata; 0 or absent disables polling
 
 [[rules]]
 type = "rule-set"
@@ -549,13 +551,17 @@ connect/read timeout, redirects, and an 8 MiB limit, then written atomically
 with mode 0600. Fetch failures fall back to an existing cache with a warning;
 otherwise the error names the provider and a URL redacted to scheme and host. A
 positive `interval` schedules refresh; a missing or zero interval disables it,
-and values below 60 seconds are clamped to 60. The mihomo `proxy` field is
-stored but does not route fetches and warns. File providers are read only during
-configuration load or reload; an `interval` on a file provider warns and is
-ignored. Limits are 8 MiB per file, 500,000 entries, and 4096 bytes per entry.
-Native TOML supports both file and HTTP rule providers. Changed HTTP content
-triggers the in-process reload described in 5.7 after validation; changes from
-one round are coalesced.
+and values below 60 seconds are clamped to 60. HTTP providers fetch on that
+schedule. File providers poll the local file's modification time and length on
+that schedule; a changed file requests one validated in-process reload through
+the same callback as HTTP changes (5.7). A missing or unreadable file keeps the
+last good snapshot, and the scheduler never writes or rewrites provider files.
+The mihomo `proxy` field is stored but does not route fetches and warns. Limits
+are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. Native TOML
+supports both file and HTTP rule providers. The scheduler watches at most 512
+file providers and performs at most 64 file metadata checks per polling
+iteration; excess file providers are skipped with a warning. Changes from one
+round are coalesced into at most one reload.
 
 Proxy providers inject their nodes into `outbounds` before group expansion:
 
@@ -597,19 +603,19 @@ result is empty, `empty-fallback` supplies the single member (mihomo behavior);
 an empty group without a fallback is an error. An unknown `use` provider is an
 error. `default-selected` must be a member; otherwise it is warned about and
 ignored, and the group starts at its first member. Duplicate resulting node
-names are an error that names the provider. HTTP proxy providers refresh their
-cache at `interval` seconds. A missing or zero interval disables automatic
-refresh; positive values below 60 seconds are clamped to 60. A round fetches due
+names are an error that names the provider. Proxy providers refresh on their
+positive `interval`. A missing or zero interval disables automatic refresh;
+positive values below 60 seconds are clamped to 60. An HTTP round fetches due
 providers through the same bounded loader as startup, skips rewriting unchanged
 content, and atomically replaces changed caches with mode 0600. A fetch failure
-keeps the last good cache. Changed content triggers one validated in-process
-reload per round (5.7); if the refreshed cache no longer validates, the reload is
-rejected and the running snapshot stays live. HTTP rule providers use the same
-scheduler; file proxy providers and file rule providers are read only during
-configuration load or reload. The mihomo `proxy` field is stored but does not
-affect fetching and warns. Provider health checks are not run independently; a
-group without a `url` adopts the first health-checked provider's settings as
-described above.
+keeps the last good cache. A file provider round polls metadata instead of
+fetching and requests the same validated reload when its file changes; an
+invalid changed file rejects that reload and keeps the running snapshot. Changed
+content or metadata triggers one validated in-process reload per round (5.7).
+Rule providers use the same scheduler. The mihomo `proxy` field is stored but
+does not affect fetching and warns. Provider health checks are not run
+independently; a group without a `url` adopts the first health-checked
+provider's settings as described above.
 
 ### 5.1 Runtime-pending settings
 
@@ -651,10 +657,10 @@ Known deviations from mihomo in this package:
   nodes are skipped with warnings. Multiplexing (`smux`) is accepted but
   disabled with a warning.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
-  HTTP proxy and HTTP rule providers refresh on schedule (60-second minimum);
-  file providers are read only during configuration load or reload.
-  Rule-provider `proxy` fetch routing is not implemented; fetches are direct.
-  Provider health checks only run through groups that adopt them.
+  `http` and `file` providers of both classes refresh on schedule (60-second
+  minimum); file providers poll metadata and request a reload when the file
+  changes. Rule-provider `proxy` fetch routing is not implemented; fetches are
+  direct. Provider health checks only run through groups that adopt them.
 - DNS deviations are listed in 5.2 (proxied DoQ and UDP DNS, wildcard hosts,
   and the Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
@@ -1062,9 +1068,10 @@ API listen-address or secret changes are rejected before reload. The tracing
 log-level filter is installed once; a `log_level` change is reflected through
 the API but takes effect only after a process restart. Each snapshot owns its
 resolver and fake-IP allocator, so clients that still use a fake IP from before
-a DNS-affecting reload may need to re-resolve the name. Provider refresh uses
-the same path; changes from one round coalesce into one reload, and a malformed
-refreshed cache rejects that reload without disturbing the running snapshot.
+a DNS-affecting reload may need to re-resolve the name. Provider refresh, for
+both HTTP cache fetches and file metadata changes, uses the same path; changes
+from one round coalesce into one reload, and a malformed refreshed cache or
+provider file rejects that reload without disturbing the running snapshot.
 
 Translation status: the `zh-CN` update for this section is pending.
 

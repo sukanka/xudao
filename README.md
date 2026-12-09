@@ -75,11 +75,14 @@ still in progress.
   needs it. Attribution is best-effort and never fails a connection; SOCKS UDP
   has no attributable tuple.
 - File and HTTP rule providers with local caches, in-place compiled `RULE-SET`
-  matchers, and scheduled refresh for HTTP providers.
+  matchers, and scheduled refresh for both kinds. File providers poll their
+  metadata at the configured interval and request a reload when the file
+  changes.
 - Proxy providers (`http` and `file`) with group `use`, `filter`,
   `exclude-filter`, `empty-fallback`, and `default-selected` expansion. HTTP
-  provider caches refresh at their configured interval (60-second minimum);
-  changes from one refresh round trigger one validated in-process reload.
+  provider caches are fetched and file providers are polled at their configured
+  interval (60-second minimum); changes from one refresh round trigger one
+  validated in-process reload.
 - In-process reload from SIGHUP or provider refresh: the new configuration is
   validated and published as an immutable snapshot. New flows use it;
   established TCP connections and UDP flows keep the snapshot they started
@@ -106,10 +109,8 @@ still in progress.
   falling back to DIRECT.
 - DNS message sniffing and proxied DNS upstreams over DoQ or plain UDP.
   Hysteria2 server hostnames still use the system resolver.
-- Automatic refresh for file providers; they are read only at load or reload.
-  Per-provider hot swaps and provider `proxy` fetch routing are also not
-  implemented. Provider health checks still run only through groups that adopt
-  them.
+- Per-provider hot swaps and provider `proxy` fetch routing. Provider health
+  checks still run only through groups that adopt them.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
   attributable tuple.
@@ -411,15 +412,18 @@ resolution or an API query first uses it, then runs an immediate check and polls
 normally. A group without a `url` adopts the first health-checked provider in
 its `use:` list; group-level fields win.
 
-HTTP proxy providers and HTTP rule providers refresh their caches on their
+Proxy and rule providers of both `http` and `file` kinds refresh on their
 configured positive `interval`; values below 60 seconds are clamped to 60, and a
-missing or zero interval disables scheduling. Fetches are bounded to HTTP(S)
+missing or zero interval disables scheduling. HTTP fetches are bounded to HTTP(S)
 with validated headers, 10-second timeouts, and an 8 MiB limit; unchanged
 content is not rewritten, and changed content is atomically replaced with mode
-`0600`. A failed fetch keeps the last good cache. Changes from one refresh round
-coalesce into one validated in-process reload. File providers are read only at
-load or reload, and the mihomo provider `proxy` field is accepted but inert and
-warns.
+`0600`. A
+failed fetch keeps the last good cache. File providers poll modification time
+and length instead of being rewritten; a changed file triggers the same reload,
+and an unreadable or invalid file keeps the last good snapshot. At most 512 file
+providers are watched and at most 64 file metadata checks run per polling
+iteration. Changes from one refresh round coalesce into one validated in-process
+reload. The mihomo provider `proxy` field is accepted but inert and warns.
 
 Native TOML rule providers support `type = "http"` with `url`, `interval`
 (seconds or a duration such as `30s`, `5m`, or `1h`), and `header` (a string or a
@@ -572,10 +576,10 @@ API listen-address or secret changes are rejected before reload; the tracing
 log-level filter is installed once, so a `log-level` change is reported through
 the API but takes effect only after a process restart.
 
-Scheduled HTTP proxy-provider and HTTP rule-provider refresh uses the same path.
-Changes from one refresh round coalesce into one reload, and a malformed or
-invalid refreshed cache rejects that reload while the previous snapshot stays
-live. File providers are read only during load or reload.
+Scheduled HTTP proxy-provider and rule-provider refresh and file-provider
+metadata polling use the same path. Changes from one refresh round coalesce into
+one reload, and a malformed or invalid refreshed cache or provider file rejects
+that reload while the previous snapshot stays live.
 
 ## Documentation
 

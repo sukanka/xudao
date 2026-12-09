@@ -758,31 +758,10 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             )));
         };
 
+        warn_provider_interval("rule provider", &name, provider.interval, &mut warnings);
         let (url, interval_secs, headers) = match kind {
-            ProxyProviderKind::Http => {
-                match provider.interval {
-                    Some(0) => warnings.push(format!(
-                        "rule provider `{name}` interval is zero; automatic refresh is disabled"
-                    )),
-                    Some(interval) if interval < MIN_PROVIDER_REFRESH_INTERVAL_SECS => {
-                        warnings.push(format!(
-                            "rule provider `{name}` interval {interval}s is below the minimum of \
-                             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s; automatic refresh uses \
-                             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s"
-                        ));
-                    }
-                    _ => {}
-                }
-                (provider.url, provider.interval, headers)
-            }
-            ProxyProviderKind::File => {
-                if provider.interval.is_some() {
-                    warnings.push(format!(
-                        "rule provider `{name}` interval is ignored; providers are loaded once"
-                    ));
-                }
-                (None, None, BTreeMap::new())
-            }
+            ProxyProviderKind::Http => (provider.url, provider.interval, headers),
+            ProxyProviderKind::File => (None, provider.interval, BTreeMap::new()),
         };
 
         if provider.proxy.is_some() {
@@ -1440,6 +1419,25 @@ fn normalize_headers(headers: BTreeMap<String, StringOrList>) -> BTreeMap<String
         .collect()
 }
 
+fn warn_provider_interval(
+    kind: &str,
+    name: &str,
+    interval: Option<u64>,
+    warnings: &mut Vec<String>,
+) {
+    match interval {
+        Some(0) => warnings.push(format!(
+            "{kind} `{name}` interval is zero; automatic refresh is disabled"
+        )),
+        Some(interval) if interval < MIN_PROVIDER_REFRESH_INTERVAL_SECS => warnings.push(format!(
+            "{kind} `{name}` interval {interval}s is below the minimum of \
+             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s; automatic refresh uses \
+             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s"
+        )),
+        _ => {}
+    }
+}
+
 fn convert_proxy_providers(
     raw: BTreeMap<String, MihomoProxyProvider>,
     base: Option<&Path>,
@@ -1565,23 +1563,7 @@ fn convert_proxy_providers(
             providers_with_proxy.push(name.clone());
             let _ = proxy;
         }
-        if let Some(interval) = provider.interval {
-            if kind == ProxyProviderKind::File {
-                warnings.push(format!(
-                    "proxy provider `{name}` interval is ignored for file providers"
-                ));
-            } else if interval == 0 {
-                warnings.push(format!(
-                    "proxy provider `{name}` interval is zero; automatic refresh is disabled"
-                ));
-            } else if interval < MIN_PROVIDER_REFRESH_INTERVAL_SECS {
-                warnings.push(format!(
-                    "proxy provider `{name}` interval {interval}s is below the minimum of \
-                     {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s; automatic refresh uses \
-                     {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s"
-                ));
-            }
-        }
+        warn_provider_interval("proxy provider", &name, provider.interval, warnings);
 
         let mut nodes = Vec::new();
         for mut proxy in document.proxies {
@@ -2385,7 +2367,7 @@ rules: ['MATCH,DIRECT']
     }
 
     #[test]
-    fn warns_when_file_rule_provider_sets_url_and_interval() {
+    fn honors_file_rule_provider_interval_and_warns_when_url_is_set() {
         let directory = tempfile::tempdir().expect("temp dir");
         std::fs::write(
             directory.path().join("local.yaml"),
@@ -2417,19 +2399,165 @@ rules:
                 .any(|warning| warning.contains("sets url on a file provider; url is ignored"))
         );
         assert!(
-            result
+            !result
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("interval is ignored; providers are loaded once"))
+                .any(|warning| warning.contains("interval is ignored"))
         );
 
         let cache = &result.config.rule_provider_caches["local"];
         assert_eq!(cache.kind, ProxyProviderKind::File);
         assert_eq!(cache.url, None);
-        assert_eq!(cache.interval_secs, None);
+        assert_eq!(cache.interval_secs, Some(300));
         assert!(cache.headers.is_empty());
         assert_eq!(cache.path, directory.path().join("local.yaml"));
         assert_eq!(result.config.rule_providers["local"].rule_count, 1);
+    }
+
+    #[test]
+    fn validates_file_rule_provider_intervals() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        for name in ["zero", "short", "valid"] {
+            std::fs::write(
+                directory.path().join(format!("{name}.yaml")),
+                "payload:\n  - example.com\n",
+            )
+            .expect("write provider");
+        }
+
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  disabled:
+    type: file
+    behavior: domain
+    path: zero.yaml
+  zero:
+    type: file
+    behavior: domain
+    path: zero.yaml
+    interval: 0
+  short:
+    type: file
+    behavior: domain
+    path: short.yaml
+    interval: 5
+  valid:
+    type: file
+    behavior: domain
+    path: valid.yaml
+    interval: 300
+rules: ['MATCH,DIRECT']
+"#;
+
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(
+            result.config.rule_provider_caches["disabled"].interval_secs,
+            None
+        );
+        assert_eq!(
+            result.config.rule_provider_caches["zero"].interval_secs,
+            Some(0)
+        );
+        assert_eq!(
+            result.config.rule_provider_caches["short"].interval_secs,
+            Some(5)
+        );
+        assert_eq!(
+            result.config.rule_provider_caches["valid"].interval_secs,
+            Some(300)
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("`zero` interval is zero"))
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| { warning.contains("`short` interval 5s is below the minimum") })
+        );
+        assert!(
+            !result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("interval is ignored"))
+        );
+    }
+
+    #[test]
+    fn validates_file_proxy_provider_intervals() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("provider.yaml"),
+            "proxies:\n  - { name: node, type: direct }\n",
+        )
+        .expect("write provider");
+
+        let config = r#"
+mixed-port: 7890
+proxy-providers:
+  disabled:
+    type: file
+    path: provider.yaml
+    override: { additional-prefix: '[disabled]' }
+  zero:
+    type: file
+    path: provider.yaml
+    interval: 0
+    override: { additional-prefix: '[zero]' }
+  short:
+    type: file
+    path: provider.yaml
+    interval: 5
+    override: { additional-prefix: '[short]' }
+  valid:
+    type: file
+    path: provider.yaml
+    interval: 300
+    override: { additional-prefix: '[valid]' }
+proxy-groups:
+  - name: all
+    type: select
+    use: [disabled, zero, short, valid]
+    empty-fallback: REJECT
+rules: ['MATCH,all']
+"#;
+
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(
+            result.config.proxy_providers["disabled"].interval_secs,
+            None
+        );
+        assert_eq!(result.config.proxy_providers["zero"].interval_secs, Some(0));
+        assert_eq!(
+            result.config.proxy_providers["short"].interval_secs,
+            Some(5)
+        );
+        assert_eq!(
+            result.config.proxy_providers["valid"].interval_secs,
+            Some(300)
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("`zero` interval is zero"))
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| { warning.contains("`short` interval 5s is below the minimum") })
+        );
+        assert!(
+            !result
+                .warnings
+                .iter()
+                .any(|warning| { warning.contains("interval is ignored for file providers") })
+        );
     }
 
     #[test]

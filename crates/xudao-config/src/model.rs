@@ -561,11 +561,13 @@ pub struct RuleProvider {
     pub rule_count: usize,
 }
 
-/// Refresh metadata for a rule-provider cache.
+/// Refresh metadata for a rule provider.
 ///
 /// This is kept separate from [`RuleProvider`] so the control API never sees
 /// provider URLs or request headers. The scheduled refresher consumes these
-/// specs and calls [`crate::refresh_rule_provider_cache`].
+/// specs: HTTP entries call [`crate::refresh_rule_provider_cache`], while file
+/// entries poll the resolved path's metadata and request a validated reload
+/// when it changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleProviderCache {
     pub kind: ProxyProviderKind,

@@ -147,11 +147,12 @@ impl ProviderSet {
             .collect()
     }
 
-    /// Refresh specs for scheduled HTTP cache updates.
+    /// Refresh specs for scheduled provider updates.
     ///
-    /// Unlike [`Self::metadata`], these retain the URL and headers and are not
-    /// exposed through the control API. Paths are resolved against the
-    /// configuration base directory.
+    /// HTTP providers retain the URL and headers; file providers retain the
+    /// resolved local path. Unlike [`Self::metadata`], these are not exposed
+    /// through the control API. Paths are resolved against the configuration
+    /// base directory.
     pub fn refresh_specs(&self) -> BTreeMap<String, RuleProviderCache> {
         self.specs
             .iter()

@@ -4,6 +4,9 @@
 - Date: 2026-12-08
 - Deciders: xudao maintainers
 - Related: [0006](0006-scheduled-provider-refresh.md), [0007](0007-zero-downtime-reload.md)
+- Status note: the exclusion of file providers is superseded by
+  [0013](0013-file-provider-refresh.md). The HTTP scheduling decision below
+  still applies; the historical text is left unchanged.
 
 ## Context
 

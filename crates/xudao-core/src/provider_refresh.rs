@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -13,6 +13,12 @@ use xudao_config::{
 };
 
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(MIN_PROVIDER_REFRESH_INTERVAL_SECS);
+
+/// Upper bound on file providers watched by one refresh task.
+const MAX_FILE_PROVIDER_WATCHES: usize = 512;
+
+/// Upper bound on file metadata checks in one scheduler iteration.
+const MAX_FILE_CHECKS_PER_TICK: usize = 64;
 
 /// Callback used by the daemon to request a validated configuration reload.
 ///
@@ -41,7 +47,7 @@ impl ReloadNotifier {
     }
 }
 
-/// Where a scheduled provider cache comes from.
+/// Where a scheduled provider comes from.
 ///
 /// Proxy and rule providers are separate configuration namespaces, so the same
 /// provider name may exist in both. Structured logs and tests therefore report
@@ -61,11 +67,18 @@ impl ProviderSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    Http,
+    File,
+}
+
 #[derive(Clone)]
 pub(crate) struct ProviderSpec {
     source: ProviderSource,
+    kind: ProviderKind,
     name: String,
-    url: String,
+    url: Option<String>,
     path: PathBuf,
     headers: BTreeMap<String, Vec<String>>,
     interval: Duration,
@@ -113,22 +126,35 @@ impl ProviderSpec {
         interval_secs: Option<u64>,
         headers: BTreeMap<String, Vec<String>>,
     ) -> Option<Self> {
-        if kind != ProxyProviderKind::Http {
-            return None;
-        }
         let interval_secs = interval_secs.filter(|secs| *secs > 0)?;
-        let url = url?.trim();
-        if url.is_empty() {
-            return None;
-        }
+        let (kind, url) = match kind {
+            ProxyProviderKind::Http => {
+                let url = url?.trim();
+                if url.is_empty() {
+                    return None;
+                }
+                (ProviderKind::Http, Some(url.to_string()))
+            }
+            ProxyProviderKind::File => (ProviderKind::File, None),
+        };
+        let headers = if kind == ProviderKind::Http {
+            headers
+        } else {
+            BTreeMap::new()
+        };
         Some(Self {
             source,
+            kind,
             name: name.to_string(),
-            url: url.to_string(),
+            url,
             path,
             headers,
             interval: Duration::from_secs(interval_secs).max(MIN_REFRESH_INTERVAL),
         })
+    }
+
+    fn is_file(&self) -> bool {
+        self.kind == ProviderKind::File
     }
 
     fn source(&self) -> ProviderSource {
@@ -143,14 +169,103 @@ impl ProviderSpec {
         self.interval
     }
 
-    fn refresh(&self) -> Result<ProviderCacheStatus, ProviderRefreshError> {
-        match self.source {
-            ProviderSource::Proxy => {
-                refresh_provider_cache(&self.name, &self.url, &self.path, &self.headers)
+    fn refresh(
+        &self,
+        previous: Option<FileFingerprint>,
+    ) -> Result<ProviderRefreshResult, ProviderRefreshFailure> {
+        match self.kind {
+            ProviderKind::Http => {
+                let url = self.url.as_deref().map_or("", |url| url);
+                let result = match self.source {
+                    ProviderSource::Proxy => {
+                        refresh_provider_cache(&self.name, url, &self.path, &self.headers)
+                    }
+                    ProviderSource::Rule => {
+                        refresh_rule_provider_cache(&self.name, url, &self.path, &self.headers)
+                    }
+                };
+                result
+                    .map(ProviderRefreshResult::Cache)
+                    .map_err(ProviderRefreshFailure::Http)
             }
-            ProviderSource::Rule => {
-                refresh_rule_provider_cache(&self.name, &self.url, &self.path, &self.headers)
+            ProviderKind::File => {
+                let metadata = std::fs::metadata(&self.path).map_err(|error| {
+                    ProviderRefreshFailure::File {
+                        path: self.path.clone(),
+                        error,
+                    }
+                })?;
+                let fingerprint = FileFingerprint::from_metadata(&metadata);
+                Ok(ProviderRefreshResult::File {
+                    changed: previous != Some(fingerprint),
+                    fingerprint,
+                })
             }
+        }
+    }
+}
+
+/// Last observed metadata for a file provider.
+///
+/// The modification time and length together catch rewrites and atomic
+/// replacements. A read error leaves the previous fingerprint untouched so the
+/// next round retries instead of treating the file as changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| FileFingerprint::from_metadata(&metadata))
+}
+
+enum ProviderRefreshResult {
+    Cache(ProviderCacheStatus),
+    File {
+        changed: bool,
+        fingerprint: FileFingerprint,
+    },
+}
+
+#[derive(Debug)]
+enum ProviderRefreshFailure {
+    Http(ProviderRefreshError),
+    File {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+}
+
+impl ProviderRefreshFailure {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Http(error) => error.code(),
+            Self::File { .. } => "file-metadata",
+        }
+    }
+}
+
+impl fmt::Display for ProviderRefreshFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(error) => error.fmt(formatter),
+            Self::File { path, error } => write!(
+                formatter,
+                "failed to read metadata for {}: {error}",
+                path.display()
+            ),
         }
     }
 }
@@ -160,6 +275,7 @@ impl fmt::Debug for ProviderSpec {
         formatter
             .debug_struct("ProviderSpec")
             .field("source", &self.source)
+            .field("kind", &self.kind)
             .field("name", &self.name)
             .field("path", &self.path)
             .field("interval", &self.interval)
@@ -170,6 +286,8 @@ impl fmt::Debug for ProviderSpec {
 struct ScheduledProvider {
     spec: ProviderSpec,
     next_due: Option<Instant>,
+    /// Last observed metadata, only for file providers.
+    fingerprint: Option<FileFingerprint>,
 }
 
 pub(crate) struct ProviderRefreshTask {
@@ -179,10 +297,37 @@ pub(crate) struct ProviderRefreshTask {
 
 impl ProviderRefreshTask {
     pub(crate) fn spawn(specs: Vec<ProviderSpec>, reload: ReloadNotifier) -> Self {
+        let (bounded, skipped_files) = bound_provider_specs(specs);
+        if skipped_files > 0 {
+            tracing::warn!(
+                watched = MAX_FILE_PROVIDER_WATCHES,
+                skipped = skipped_files,
+                "file provider watch limit reached; excess providers will not refresh automatically"
+            );
+        }
         let (shutdown, receiver) = watch::channel(false);
-        let handle = tokio::spawn(run(specs, reload, receiver));
+        let handle = tokio::spawn(run(bounded, reload, receiver));
         Self { shutdown, handle }
     }
+}
+
+/// Cap the number of watched file providers while retaining every HTTP
+/// provider; returns the retained specs and the number of skipped files.
+fn bound_provider_specs(specs: Vec<ProviderSpec>) -> (Vec<ProviderSpec>, usize) {
+    let mut watched_files = 0usize;
+    let mut skipped_files = 0usize;
+    let mut bounded = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if spec.is_file() {
+            if watched_files >= MAX_FILE_PROVIDER_WATCHES {
+                skipped_files += 1;
+                continue;
+            }
+            watched_files += 1;
+        }
+        bounded.push(spec);
+    }
+    (bounded, skipped_files)
 }
 
 impl Drop for ProviderRefreshTask {
@@ -209,7 +354,16 @@ async fn run(
                     "provider refresh interval is too large; automatic refresh is disabled"
                 );
             }
-            ScheduledProvider { spec, next_due }
+            let fingerprint = if spec.is_file() {
+                file_fingerprint(&spec.path)
+            } else {
+                None
+            };
+            ScheduledProvider {
+                spec,
+                next_due,
+                fingerprint,
+            }
         })
         .collect();
 
@@ -231,20 +385,34 @@ async fn run(
 
         let now = Instant::now();
         let mut due = Vec::new();
-        for item in &mut scheduled {
+        let mut file_budget = MAX_FILE_CHECKS_PER_TICK;
+        for (index, item) in scheduled.iter_mut().enumerate() {
             let Some(next_due) = item.next_due else {
                 continue;
             };
-            if next_due <= now {
-                due.push(item.spec.clone());
-                item.next_due = now.checked_add(item.spec.interval());
-                if item.next_due.is_none() {
-                    tracing::warn!(
-                        source = item.spec.source().as_str(),
-                        provider = %item.spec.name(),
-                        "provider refresh interval is too large; automatic refresh is disabled"
-                    );
+            if next_due > now {
+                continue;
+            }
+            if item.spec.is_file() {
+                if file_budget == 0 {
+                    // Leave the provider due; the next iteration checks the
+                    // remaining files after this bounded batch.
+                    continue;
                 }
+                file_budget -= 1;
+            }
+            due.push(DueProvider {
+                index,
+                spec: item.spec.clone(),
+                fingerprint: item.fingerprint,
+            });
+            item.next_due = now.checked_add(item.spec.interval());
+            if item.next_due.is_none() {
+                tracing::warn!(
+                    source = item.spec.source().as_str(),
+                    provider = %item.spec.name(),
+                    "provider refresh interval is too large; automatic refresh is disabled"
+                );
             }
         }
         if due.is_empty() {
@@ -252,27 +420,49 @@ async fn run(
         }
 
         match tokio::task::spawn_blocking(move || refresh_round(due)).await {
-            Ok(outcomes) => request_reload_if_changed(outcomes, &reload),
+            Ok(outcomes) => {
+                for outcome in &outcomes {
+                    if let Ok(ProviderRefreshResult::File { fingerprint, .. }) = &outcome.result {
+                        if let Some(item) = scheduled.get_mut(outcome.index) {
+                            item.fingerprint = Some(*fingerprint);
+                        }
+                    }
+                }
+                request_reload_if_changed(outcomes, &reload);
+            }
             Err(error) => tracing::error!(%error, "provider refresh round failed"),
         }
     }
     tracing::debug!("provider refresh task stopped");
 }
 
-struct RefreshOutcome {
-    source: ProviderSource,
-    name: String,
-    result: Result<ProviderCacheStatus, ProviderRefreshError>,
+struct DueProvider {
+    index: usize,
+    spec: ProviderSpec,
+    fingerprint: Option<FileFingerprint>,
 }
 
-fn refresh_round(specs: Vec<ProviderSpec>) -> Vec<RefreshOutcome> {
-    specs
-        .into_iter()
-        .map(|spec| RefreshOutcome {
-            source: spec.source(),
-            name: spec.name().to_string(),
-            result: spec.refresh(),
-        })
+struct RefreshOutcome {
+    index: usize,
+    source: ProviderSource,
+    name: String,
+    result: Result<ProviderRefreshResult, ProviderRefreshFailure>,
+}
+
+fn refresh_round(due: Vec<DueProvider>) -> Vec<RefreshOutcome> {
+    due.into_iter()
+        .map(
+            |DueProvider {
+                 index,
+                 spec,
+                 fingerprint,
+             }| RefreshOutcome {
+                index,
+                source: spec.source(),
+                name: spec.name().to_string(),
+                result: spec.refresh(fingerprint),
+            },
+        )
         .collect()
 }
 
@@ -283,10 +473,11 @@ fn request_reload_if_changed(outcomes: Vec<RefreshOutcome>, reload: &ReloadNotif
             source,
             name,
             result,
+            ..
         } = outcome;
         let source = source.as_str();
         match result {
-            Ok(ProviderCacheStatus::Changed) => {
+            Ok(ProviderRefreshResult::Cache(ProviderCacheStatus::Changed)) => {
                 changed += 1;
                 tracing::info!(
                     source = %source,
@@ -295,7 +486,7 @@ fn request_reload_if_changed(outcomes: Vec<RefreshOutcome>, reload: &ReloadNotif
                     "provider cache refreshed"
                 );
             }
-            Ok(ProviderCacheStatus::Unchanged) => {
+            Ok(ProviderRefreshResult::Cache(ProviderCacheStatus::Unchanged)) => {
                 tracing::debug!(
                     source = %source,
                     provider = %name,
@@ -303,21 +494,53 @@ fn request_reload_if_changed(outcomes: Vec<RefreshOutcome>, reload: &ReloadNotif
                     "provider cache unchanged"
                 );
             }
-            Err(error) => {
-                tracing::warn!(
+            Ok(ProviderRefreshResult::File { changed: true, .. }) => {
+                changed += 1;
+                tracing::info!(
                     source = %source,
                     provider = %name,
-                    error_code = error.code(),
-                    error = %error,
-                    "provider cache refresh failed; keeping cached data"
+                    changed = true,
+                    "provider file changed"
                 );
+            }
+            Ok(ProviderRefreshResult::File { changed: false, .. }) => {
+                tracing::debug!(
+                    source = %source,
+                    provider = %name,
+                    changed = false,
+                    "provider file unchanged"
+                );
+            }
+            Err(error) => {
+                let missing_file = matches!(
+                    &error,
+                    ProviderRefreshFailure::File { error, .. }
+                        if error.kind() == std::io::ErrorKind::NotFound
+                );
+                if missing_file {
+                    tracing::debug!(
+                        source = %source,
+                        provider = %name,
+                        error_code = error.code(),
+                        error = %error,
+                        "provider file is missing; keeping the last good snapshot"
+                    );
+                } else {
+                    tracing::warn!(
+                        source = %source,
+                        provider = %name,
+                        error_code = error.code(),
+                        error = %error,
+                        "provider refresh failed; keeping the last good snapshot"
+                    );
+                }
             }
         }
     }
     if changed > 0 {
         tracing::info!(
             changed = %changed,
-            "provider caches changed; requesting configuration reload"
+            "provider sources changed; requesting configuration reload"
         );
         reload.request();
     }
@@ -334,7 +557,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::{self, JoinHandle};
 
-    use xudao_config::{HealthCheckConfig, ProxyProvider, RuleProviderCache};
+    use xudao_config::{
+        HealthCheckConfig, ProxyProvider, RuleProviderCache, load_from_path_with_base,
+    };
 
     use super::*;
 
@@ -436,8 +661,26 @@ mod tests {
     ) -> ProviderSpec {
         ProviderSpec {
             source,
+            kind: ProviderKind::Http,
             name: name.to_string(),
-            url: server.url(&format!("/{name}")),
+            url: Some(server.url(&format!("/{name}"))),
+            path,
+            headers: BTreeMap::new(),
+            interval,
+        }
+    }
+
+    fn file_spec(
+        source: ProviderSource,
+        name: &str,
+        path: PathBuf,
+        interval: Duration,
+    ) -> ProviderSpec {
+        ProviderSpec {
+            source,
+            kind: ProviderKind::File,
+            name: name.to_string(),
+            url: None,
             path,
             headers: BTreeMap::new(),
             interval,
@@ -481,6 +724,15 @@ mod tests {
         }
     }
 
+    fn free_port() -> u16 {
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("probe tcp bind");
+        let address = tcp.local_addr().expect("probe address");
+        let udp = std::net::UdpSocket::bind(address).expect("probe udp bind");
+        drop(udp);
+        drop(tcp);
+        address.port()
+    }
+
     async fn wait_for(mut condition: impl FnMut() -> bool) {
         for _ in 0..300 {
             if condition() {
@@ -516,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_file_providers_and_invalid_intervals() {
+    fn includes_file_providers_and_skips_invalid_intervals() {
         let mut config = Config::default();
         config
             .proxy_providers
@@ -560,7 +812,16 @@ mod tests {
             .rule_provider_caches
             .insert("rule-empty-url".to_string(), rule_empty_url);
 
-        assert!(ProviderSpec::from_config(&config).is_empty());
+        let specs = ProviderSpec::from_config(&config);
+        assert_eq!(specs.len(), 2);
+        for (source, name) in [
+            (ProviderSource::Proxy, "file"),
+            (ProviderSource::Rule, "rule-file"),
+        ] {
+            let spec = find_spec(&specs, source, name);
+            assert!(spec.is_file());
+            assert_eq!(spec.interval(), Duration::from_secs(300));
+        }
 
         config
             .proxy_providers
@@ -569,7 +830,7 @@ mod tests {
             .rule_provider_caches
             .insert("rule-short".to_string(), rule_cache(Some(5)));
         let specs = ProviderSpec::from_config(&config);
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 4);
         assert_eq!(
             find_spec(&specs, ProviderSource::Proxy, "short").interval(),
             MIN_REFRESH_INTERVAL
@@ -583,6 +844,7 @@ mod tests {
             .proxy_providers
             .insert("huge".to_string(), provider(Some(u64::MAX)));
         let specs = ProviderSpec::from_config(&config);
+        assert_eq!(specs.len(), 5);
         assert_eq!(
             find_spec(&specs, ProviderSource::Proxy, "huge").interval(),
             Duration::from_secs(u64::MAX)
@@ -608,6 +870,264 @@ mod tests {
         let rule = find_spec(&specs, ProviderSource::Rule, "shared");
         assert_eq!(rule.interval(), Duration::from_secs(120));
         assert!(matches!(rule.source(), ProviderSource::Rule));
+    }
+
+    #[test]
+    fn file_provider_watch_limit_is_bounded() {
+        let mut specs = Vec::new();
+        for index in 0..(MAX_FILE_PROVIDER_WATCHES + 3) {
+            specs.push(file_spec(
+                ProviderSource::Rule,
+                &format!("file-{index}"),
+                PathBuf::from(format!("file-{index}.yaml")),
+                Duration::from_secs(60),
+            ));
+        }
+        specs.push(ProviderSpec {
+            source: ProviderSource::Proxy,
+            kind: ProviderKind::Http,
+            name: "http".to_string(),
+            url: Some("http://127.0.0.1:9/provider".to_string()),
+            path: PathBuf::from("provider.yaml"),
+            headers: BTreeMap::new(),
+            interval: Duration::from_secs(60),
+        });
+
+        let (bounded, skipped) = bound_provider_specs(specs);
+        assert_eq!(skipped, 3);
+        assert_eq!(
+            bounded.iter().filter(|spec| spec.is_file()).count(),
+            MAX_FILE_PROVIDER_WATCHES
+        );
+        assert_eq!(bounded.iter().filter(|spec| !spec.is_file()).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn unchanged_file_providers_do_not_request_a_reload() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let rule_path = directory.path().join("rules.yaml");
+        let proxy_path = directory.path().join("provider.yaml");
+        fs::write(&rule_path, "payload:\n  - stable.example\n").expect("write rule provider");
+        fs::write(
+            &proxy_path,
+            "proxies:\n  - { name: stable, type: direct }\n",
+        )
+        .expect("write proxy provider");
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reloads);
+        let task = ProviderRefreshTask::spawn(
+            vec![
+                file_spec(
+                    ProviderSource::Rule,
+                    "rules",
+                    rule_path,
+                    Duration::from_millis(20),
+                ),
+                file_spec(
+                    ProviderSource::Proxy,
+                    "provider",
+                    proxy_path,
+                    Duration::from_millis(20),
+                ),
+            ],
+            ReloadNotifier::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn file_provider_changes_request_one_coalesced_reload_and_leave_files_untouched() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let rule_path = directory.path().join("rules.yaml");
+        let proxy_path = directory.path().join("provider.yaml");
+        fs::write(&rule_path, "payload:\n  - old.example\n").expect("write rule provider");
+        fs::write(&proxy_path, "proxies:\n  - { name: old, type: direct }\n")
+            .expect("write proxy provider");
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reloads);
+        let task = ProviderRefreshTask::spawn(
+            vec![
+                file_spec(
+                    ProviderSource::Rule,
+                    "rules",
+                    rule_path.clone(),
+                    Duration::from_millis(100),
+                ),
+                file_spec(
+                    ProviderSource::Proxy,
+                    "provider",
+                    proxy_path.clone(),
+                    Duration::from_millis(100),
+                ),
+            ],
+            ReloadNotifier::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        // Let the task observe the initial metadata before changing anything.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+
+        let new_rule = "payload:\n  - new.example\n  - extra.example\n";
+        let new_proxy =
+            "proxies:\n  - { name: new, type: direct }\n  - { name: extra, type: direct }\n";
+        fs::write(&rule_path, new_rule).expect("update rule provider");
+        fs::write(&proxy_path, new_proxy).expect("update proxy provider");
+
+        wait_for(|| reloads.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read_to_string(&rule_path).expect("rule provider"),
+            new_rule
+        );
+        assert_eq!(
+            fs::read_to_string(&proxy_path).expect("proxy provider"),
+            new_proxy
+        );
+        drop(task);
+    }
+
+    fn rule_set_contains(rules: &[xudao_rules::Rule], address: &str) -> bool {
+        let address = address.parse::<std::net::IpAddr>().expect("test address");
+        rules.iter().any(|rule| match rule {
+            xudao_rules::Rule::RuleSet {
+                matcher: xudao_rules::RuleSetMatcher::Ip(matcher),
+                ..
+            } => matcher.contains(address),
+            _ => false,
+        })
+    }
+
+    #[tokio::test]
+    async fn invalid_file_provider_content_keeps_the_old_snapshot() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let rule_path = directory.path().join("rules.txt");
+            let proxy_path = directory.path().join("proxies.yaml");
+            fs::write(&rule_path, "10.0.0.0/8\n").expect("initial rule provider");
+            fs::write(
+                &proxy_path,
+                "proxies:\n  - { name: old-node, type: direct }\n",
+            )
+            .expect("initial proxy provider");
+
+            let config_path = directory.path().join("config.yaml");
+            let port = free_port();
+            fs::write(
+                &config_path,
+                format!(
+                    r#"mixed-port: {port}
+rule-providers:
+  local:
+    type: file
+    behavior: ipcidr
+    format: text
+    path: rules.txt
+    interval: 60
+proxy-providers:
+  local:
+    type: file
+    path: proxies.yaml
+    interval: 60
+rules:
+  - RULE-SET,local,REJECT
+  - MATCH,DIRECT
+"#
+                ),
+            )
+            .expect("config file");
+
+            let loaded =
+                load_from_path_with_base(&config_path, directory.path()).expect("load config");
+            let engine = Arc::new(crate::Engine::new(loaded.config).expect("engine"));
+            let mut server = Arc::clone(&engine).start().await.expect("server");
+            assert!(rule_set_contains(&engine.rules(), "10.1.2.3"));
+            assert_eq!(engine.config().proxy_providers["local"].nodes, ["old-node"]);
+
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let applied = Arc::new(AtomicUsize::new(0));
+            let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel(1);
+            let refresh = ProviderRefreshTask::spawn(
+                vec![
+                    file_spec(
+                        ProviderSource::Rule,
+                        "local",
+                        rule_path.clone(),
+                        Duration::from_millis(50),
+                    ),
+                    file_spec(
+                        ProviderSource::Proxy,
+                        "local",
+                        proxy_path.clone(),
+                        Duration::from_millis(50),
+                    ),
+                ],
+                ReloadNotifier::new(move || {
+                    let _ = reload_tx.try_send(());
+                }),
+            );
+
+            let task_attempts = Arc::clone(&attempts);
+            let task_applied = Arc::clone(&applied);
+            let base = directory.path().to_path_buf();
+            let reload_config = config_path.clone();
+            let reload_task = tokio::spawn(async move {
+                while reload_rx.recv().await.is_some() {
+                    task_attempts.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(loaded) = load_from_path_with_base(&reload_config, &base) {
+                        if server.reload(loaded.config).is_ok() {
+                            task_applied.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                server
+            });
+
+            // Let the refresher take its baseline before changing the files.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            fs::write(&rule_path, "192.168.0.0/16\n").expect("valid rule change");
+            fs::write(
+                &proxy_path,
+                "proxies:\n  - { name: new-node, type: direct }\n",
+            )
+            .expect("valid proxy change");
+            wait_for(|| applied.load(Ordering::SeqCst) == 1).await;
+            assert!(rule_set_contains(&engine.rules(), "192.168.1.1"));
+            assert!(!rule_set_contains(&engine.rules(), "10.1.2.3"));
+            let current = engine.config();
+            assert_eq!(current.proxy_providers["local"].nodes, ["new-node"]);
+            assert!(current.resolve_outbound("new-node").is_some());
+            assert!(current.resolve_outbound("old-node").is_none());
+
+            fs::write(&rule_path, "not-a-cidr-entry\n").expect("invalid rule change");
+            wait_for(|| attempts.load(Ordering::SeqCst) >= 2).await;
+            assert_eq!(applied.load(Ordering::SeqCst), 1);
+            assert!(rule_set_contains(&engine.rules(), "192.168.1.1"));
+            assert!(!rule_set_contains(&engine.rules(), "10.1.2.3"));
+            assert_eq!(engine.config().proxy_providers["local"].nodes, ["new-node"]);
+
+            fs::write(&proxy_path, "proxies:\n  - { name: broken\n").expect("invalid proxy change");
+            wait_for(|| attempts.load(Ordering::SeqCst) >= 3).await;
+            assert_eq!(applied.load(Ordering::SeqCst), 1);
+            assert_eq!(engine.config().proxy_providers["local"].nodes, ["new-node"]);
+            assert!(rule_set_contains(&engine.rules(), "192.168.1.1"));
+
+            drop(refresh);
+            let server = tokio::time::timeout(Duration::from_secs(2), reload_task)
+                .await
+                .expect("reload task stopped")
+                .expect("reload task joined");
+            server.shutdown();
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[tokio::test]
@@ -938,8 +1458,9 @@ mod tests {
         let handle = tokio::spawn(run(
             vec![ProviderSpec {
                 source: ProviderSource::Proxy,
+                kind: ProviderKind::Http,
                 name: "primary".to_string(),
-                url: "http://127.0.0.1:9/provider".to_string(),
+                url: Some("http://127.0.0.1:9/provider".to_string()),
                 path: directory.path().join("provider.yaml"),
                 headers: BTreeMap::new(),
                 interval: Duration::from_secs(u64::MAX),
@@ -961,8 +1482,9 @@ mod tests {
         let handle = tokio::spawn(run(
             vec![ProviderSpec {
                 source: ProviderSource::Proxy,
+                kind: ProviderKind::Http,
                 name: "primary".to_string(),
-                url: "http://127.0.0.1:9/provider".to_string(),
+                url: Some("http://127.0.0.1:9/provider".to_string()),
                 path: directory.path().join("provider.yaml"),
                 headers: BTreeMap::new(),
                 interval: Duration::from_secs(3600),

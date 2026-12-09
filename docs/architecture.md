@@ -255,15 +255,18 @@ silently.
   changes to the derived outbound socket mark. API listen-address/secret changes
   are rejected before reload, and the tracing log-level filter is installed
   once and changes only after a restart.
-- HTTP proxy-provider and HTTP rule-provider caches refresh on their configured
-  positive interval; values below 60 seconds are clamped to 60, and missing or
-  zero intervals are not scheduled. Fetches share the bounded loader: HTTP(S)
-  only, validated headers, 10-second timeouts, an 8 MiB limit, unchanged-content
-  detection, and atomic `0600` replacement. A failure keeps the last good cache
-  and does not reload. Changes from one round coalesce into one reload. File
-  providers are read only at load or reload, and provider `proxy` fetch routing
-  is not implemented. See [ADR 0006](adr/0006-scheduled-provider-refresh.md) and
-  [ADR 0009](adr/0009-scheduled-rule-provider-refresh.md).
+- HTTP provider caches and file providers refresh on their configured positive
+  interval; values below 60 seconds are clamped to 60, and missing or zero
+  intervals are not scheduled. HTTP fetches share the bounded loader: HTTP(S) only, validated
+  headers, 10-second timeouts, an 8 MiB limit, unchanged-content detection, and
+  atomic `0600` replacement. A failed fetch keeps the last good cache and does
+  not reload. File providers poll modification time and length; the scheduler
+  never rewrites them, bounds watched files and metadata checks per iteration,
+  and keeps the last good snapshot when a changed file fails validation. Changes
+  from one round coalesce into one reload. Provider `proxy` fetch routing is not
+  implemented. See [ADR 0006](adr/0006-scheduled-provider-refresh.md),
+  [ADR 0009](adr/0009-scheduled-rule-provider-refresh.md), and
+  [ADR 0013](adr/0013-file-provider-refresh.md).
 - Process/UID metadata is attributed for Linux-local TCP connections and TUN UDP
   flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
   process rules need it. Forwarded and container flows have no local socket in
