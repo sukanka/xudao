@@ -1,0 +1,13 @@
+# Known deviation: HTTP outbound UDP is not implemented. The node loads and is
+# usable for TCP; loading warns.
+mixed-port: 7890
+
+proxies:
+  - name: http-udp
+    type: http
+    server: 192.0.2.70
+    port: 8080
+    udp: true
+
+rules:
+  - MATCH,http-udp

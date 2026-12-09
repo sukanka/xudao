@@ -1,0 +1,10 @@
+# GEOIP/GEOSITE definitions without downloaded geo data. Loading succeeds;
+# unavailable codes stay unexpanded and warn. GEOIP,PRIVATE uses the built-in
+# private ranges and expands without geo data.
+mixed-port: 7890
+
+rules:
+  - GEOIP,CN,DIRECT,no-resolve
+  - GEOSITE,geolocation-!cn,DIRECT
+  - GEOIP,PRIVATE,DIRECT
+  - MATCH,DIRECT

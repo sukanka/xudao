@@ -1,0 +1,20 @@
+# Known deviation: Hysteria2 port hopping is not implemented; the base port is
+# kept. Quoted bandwidth hints are accepted but not modeled.
+mixed-port: 7890
+
+proxies:
+  - name: hy2-hopping
+    type: hysteria2
+    server: 192.0.2.60
+    port: 8443
+    ports: "1000-2000"
+    password: fixture-password
+    sni: hy2.example.invalid
+    skip-cert-verify: true
+    obfs: salamander
+    obfs-password: fixture-obfs
+    up: "50 Mbps"
+    down: "100 Mbps"
+
+rules:
+  - MATCH,hy2-hopping

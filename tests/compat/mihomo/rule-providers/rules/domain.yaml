@@ -1,0 +1,4 @@
+payload:
+  - '+.ads.example.invalid'
+  - tracker.example.invalid
+  - '.wild.example.invalid'

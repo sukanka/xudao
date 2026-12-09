@@ -1,0 +1,1001 @@
+//! mihomo compatibility corpus.
+//!
+//! Every fixture under `tests/compat/mihomo/<name>/config.yaml` is loaded
+//! through the public `xudao-config` loader and checked against semantic
+//! expectations. The fixtures are self-contained: HTTP providers ship a
+//! committed cache, so the corpus never touches the network and needs no
+//! privileges.
+
+use std::path::{Path, PathBuf};
+
+use xudao_config::{
+    DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, LoadedConfig, LogLevel, Mode, Outbound,
+    ProxyProviderKind, SnifferProtocol, load_from_path_with_base,
+};
+use xudao_rules::{Network, Rule, RuleSetBehavior, RuleSetMatcher};
+
+fn corpus_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("tests")
+        .join("compat")
+        .join("mihomo")
+}
+
+fn load(fixture: &str) -> LoadedConfig {
+    let directory = corpus_root().join(fixture);
+    let path = directory.join("config.yaml");
+    load_from_path_with_base(&path, &directory)
+        .unwrap_or_else(|error| panic!("fixture `{fixture}` should load: {error}"))
+}
+
+fn has_warning(loaded: &LoadedConfig, needle: &str) -> bool {
+    loaded
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(needle))
+}
+
+fn assert_warning(loaded: &LoadedConfig, needle: &str) {
+    assert!(
+        has_warning(loaded, needle),
+        "missing warning `{needle}`; warnings: {:#?}",
+        loaded.warnings
+    );
+}
+
+fn assert_no_warning(loaded: &LoadedConfig, needle: &str) {
+    assert!(
+        !has_warning(loaded, needle),
+        "unexpected warning `{needle}`; warnings: {:#?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn inbounds_fixture() {
+    let loaded = load("inbounds");
+    let config = &loaded.config;
+
+    assert_eq!(config.mode, Mode::Rule);
+    assert_eq!(config.log_level, LogLevel::Warn);
+    assert!(config.ipv6);
+    assert!(config.allow_lan);
+    assert_eq!(config.bind_address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(config.interface_name.as_deref(), Some("eth0"));
+    assert_eq!(config.routing_mark, Some(100));
+    assert_eq!(config.keep_alive_idle_secs, Some(30));
+    assert_eq!(config.keep_alive_interval_secs, Some(15));
+    assert_eq!(config.unified_delay, Some(true));
+    assert_eq!(config.tcp_concurrent, Some(true));
+    assert_eq!(config.find_process_mode, Some(FindProcessMode::Strict));
+
+    let api = config.api.as_ref().expect("external-controller");
+    assert_eq!(api.listen, "127.0.0.1:9090".parse().expect("address"));
+    assert_eq!(api.secret.as_deref(), Some("fixture-secret"));
+
+    assert_eq!(config.inbounds.len(), 3);
+    let mixed = config
+        .inbounds
+        .iter()
+        .find(|inbound| inbound.name == "mixed")
+        .expect("mixed inbound");
+    assert_eq!(mixed.listen, "127.0.0.1:7890".parse().expect("address"));
+    assert!(mixed.protocols.socks);
+    assert!(mixed.protocols.http);
+    assert!(!mixed.transparent);
+
+    let http = config
+        .inbounds
+        .iter()
+        .find(|inbound| inbound.name == "http")
+        .expect("http inbound");
+    assert_eq!(http.listen, "127.0.0.1:7891".parse().expect("address"));
+    assert!(!http.protocols.socks);
+    assert!(http.protocols.http);
+
+    let socks = config
+        .inbounds
+        .iter()
+        .find(|inbound| inbound.name == "socks")
+        .expect("socks inbound");
+    assert_eq!(socks.listen, "127.0.0.1:7892".parse().expect("address"));
+    assert!(socks.protocols.socks);
+    assert!(!socks.protocols.http);
+}
+
+#[test]
+fn proxies_fixture() {
+    let loaded = load("proxies");
+    let config = &loaded.config;
+
+    // DIRECT and REJECT plus the eleven configured nodes.
+    assert_eq!(config.outbounds.len(), 13);
+
+    match config.resolve_outbound("socks-basic") {
+        Some(Outbound::Socks5(settings)) => {
+            assert_eq!(settings.server, "192.0.2.10");
+            assert_eq!(settings.port, 1080);
+            assert_eq!(settings.username.as_deref(), Some("fixture-user"));
+            assert_eq!(settings.password.as_deref(), Some("fixture-password"));
+        }
+        other => panic!("expected SOCKS5, got {other:?}"),
+    }
+    match config.resolve_outbound("http-basic") {
+        Some(Outbound::Http(settings)) => {
+            assert_eq!(settings.server, "192.0.2.11");
+            assert_eq!(settings.port, 8080);
+            assert_eq!(settings.username.as_deref(), Some("fixture-user"));
+        }
+        other => panic!("expected HTTP, got {other:?}"),
+    }
+    match config.resolve_outbound("ss-legacy") {
+        Some(Outbound::Shadowsocks(settings)) => {
+            assert_eq!(settings.method, "chacha20-poly1305");
+            assert_eq!(settings.server, "192.0.2.12");
+            assert_eq!(settings.port, 8388);
+        }
+        other => panic!("expected Shadowsocks, got {other:?}"),
+    }
+    match config.resolve_outbound("ss-2022") {
+        Some(Outbound::Shadowsocks(settings)) => {
+            assert_eq!(settings.method, "2022-blake3-aes-256-gcm");
+            assert_eq!(settings.password, "fixture-ss2022-psk");
+        }
+        other => panic!("expected Shadowsocks 2022, got {other:?}"),
+    }
+    match config.resolve_outbound("trojan-tcp") {
+        Some(Outbound::Trojan(settings)) => {
+            assert_eq!(settings.port, 443);
+            assert_eq!(settings.sni.as_deref(), Some("trojan.example.invalid"));
+            assert!(!settings.skip_cert_verify);
+            assert!(settings.ws.is_none());
+        }
+        other => panic!("expected Trojan, got {other:?}"),
+    }
+    match config.resolve_outbound("trojan-ws") {
+        Some(Outbound::Trojan(settings)) => {
+            let ws = settings.ws.as_ref().expect("WebSocket options");
+            assert_eq!(ws.path, "/trojan");
+            assert_eq!(ws.host.as_deref(), Some("cdn.example.invalid"));
+        }
+        other => panic!("expected Trojan WebSocket, got {other:?}"),
+    }
+    match config.resolve_outbound("vless-tcp") {
+        Some(Outbound::Vless(settings)) => {
+            assert!(settings.tls);
+            assert_eq!(settings.sni.as_deref(), Some("vless.example.invalid"));
+            assert!(settings.ws.is_none());
+        }
+        other => panic!("expected VLESS, got {other:?}"),
+    }
+    match config.resolve_outbound("vless-ws") {
+        Some(Outbound::Vless(settings)) => {
+            assert!(settings.tls);
+            let ws = settings.ws.as_ref().expect("WebSocket options");
+            assert_eq!(ws.path, "/vless");
+            assert_eq!(ws.host.as_deref(), Some("cdn.example.invalid"));
+        }
+        other => panic!("expected VLESS WebSocket, got {other:?}"),
+    }
+    match config.resolve_outbound("vmess-tcp") {
+        Some(Outbound::Vmess(settings)) => {
+            assert_eq!(settings.cipher, "aes-128-gcm");
+            assert_eq!(settings.alter_id, 0);
+            assert!(settings.tls);
+            assert_eq!(settings.sni.as_deref(), Some("vmess.example.invalid"));
+        }
+        other => panic!("expected VMess, got {other:?}"),
+    }
+    match config.resolve_outbound("vmess-ws") {
+        Some(Outbound::Vmess(settings)) => {
+            assert_eq!(settings.cipher, "chacha20-poly1305");
+            let ws = settings.ws.as_ref().expect("WebSocket options");
+            assert_eq!(ws.path, "/vmess");
+            assert_eq!(ws.host.as_deref(), Some("cdn.example.invalid"));
+            assert_eq!(ws.headers["X-Node"], "fixture");
+        }
+        other => panic!("expected VMess WebSocket, got {other:?}"),
+    }
+    match config.resolve_outbound("hysteria2") {
+        Some(Outbound::Hysteria2(settings)) => {
+            assert_eq!(settings.port, 8443);
+            assert_eq!(settings.sni.as_deref(), Some("hy2.example.invalid"));
+            assert_eq!(settings.obfs_password.as_deref(), Some("fixture-obfs"));
+        }
+        other => panic!("expected Hysteria2, got {other:?}"),
+    }
+
+    assert_no_warning(&loaded, "skipped");
+    assert_no_warning(&loaded, "ignored unsupported proxy fields");
+    assert_no_warning(&loaded, "port hopping");
+}
+
+#[test]
+fn groups_fixture() {
+    let loaded = load("groups");
+    let config = &loaded.config;
+
+    assert_eq!(config.groups.len(), 5);
+
+    let manual = &config.groups["manual"];
+    assert_eq!(manual.kind, GroupKind::Select);
+    assert_eq!(manual.members, ["node-a", "node-b"]);
+    assert_eq!(manual.default_selected.as_deref(), Some("node-b"));
+    assert_eq!(
+        manual.icon.as_deref(),
+        Some("https://example.invalid/icons/manual.png")
+    );
+
+    let fastest = &config.groups["fastest"];
+    assert_eq!(fastest.kind, GroupKind::UrlTest);
+    assert_eq!(fastest.members, ["node-a", "node-b", "node-c"]);
+    assert_eq!(
+        fastest.url.as_deref(),
+        Some("https://example.invalid/generate_204")
+    );
+    assert_eq!(fastest.interval_secs, Some(120));
+    assert_eq!(fastest.tolerance_ms, Some(50));
+    assert_eq!(fastest.expected_status, Some(204));
+    assert_eq!(fastest.max_failed_times, Some(3));
+    assert_eq!(fastest.timeout_ms, Some(4000));
+    assert_eq!(fastest.lazy, Some(true));
+
+    let failover = &config.groups["failover"];
+    assert_eq!(failover.kind, GroupKind::Fallback);
+    assert_eq!(failover.members, ["node-a", "node-c"]);
+    assert_eq!(
+        failover.url.as_deref(),
+        Some("http://example.invalid/generate_204")
+    );
+    assert_eq!(failover.interval_secs, Some(60));
+
+    let balanced = &config.groups["balanced"];
+    assert_eq!(balanced.kind, GroupKind::LoadBalance);
+    assert_eq!(balanced.members, ["node-a", "node-b"]);
+
+    let empty = &config.groups["empty"];
+    assert_eq!(empty.kind, GroupKind::Select);
+    assert_eq!(empty.members, ["REJECT"]);
+    assert_eq!(empty.empty_fallback.as_deref(), Some("REJECT"));
+}
+
+#[test]
+fn dns_fixture() {
+    let loaded = load("dns");
+    let config = &loaded.config;
+
+    assert!(config.ipv6);
+    let dns = &config.dns;
+    assert!(dns.enable);
+    assert_eq!(dns.listen, Some("127.0.0.1:1053".parse().expect("address")));
+    assert_eq!(dns.mode, DnsMode::FakeIp);
+    assert!(dns.ipv6);
+    assert_eq!(
+        dns.fake_ip_range.expect("fake-IP range").to_string(),
+        "198.18.0.1/16"
+    );
+    assert_eq!(dns.fake_ip_filter_mode, FakeIpFilterMode::Whitelist);
+    assert_eq!(
+        dns.fake_ip_filter,
+        ["geosite:private", "+.lan", "time.*.example.invalid"]
+    );
+    assert!(!dns.use_hosts);
+    assert!(!dns.use_system_hosts);
+    assert!(!dns.respect_rules);
+
+    assert_eq!(dns.nameservers.len(), 4);
+    assert_eq!(dns.nameservers[0].value, "https://1.1.1.1/dns-query");
+    assert_eq!(dns.nameservers[0].proxy.as_deref(), Some("proxy"));
+    assert_eq!(dns.nameservers[1].value, "tls://dns.example.invalid:853");
+    assert_eq!(dns.nameservers[1].proxy, None);
+    assert_eq!(dns.nameservers[2].value, "udp://223.5.5.5");
+    assert_eq!(dns.nameservers[3].value, "system");
+
+    assert_eq!(dns.fallback.len(), 1);
+    assert_eq!(dns.fallback[0].value, "tcp://9.9.9.9:53");
+    assert_eq!(dns.default_nameservers.len(), 2);
+    assert_eq!(dns.default_nameservers[0].value, "223.5.5.5");
+    assert_eq!(dns.proxy_server_nameservers.len(), 1);
+    assert_eq!(
+        dns.proxy_server_nameservers[0].value,
+        "https://dns.example.invalid/dns-query"
+    );
+    assert_eq!(
+        dns.proxy_server_nameservers[0].proxy.as_deref(),
+        Some("DIRECT")
+    );
+
+    assert_eq!(
+        dns.nameserver_policy.keys().collect::<Vec<_>>(),
+        [
+            "+.example.invalid",
+            "geosite:private",
+            "time.*.example.invalid"
+        ]
+    );
+    assert_eq!(dns.nameserver_policy["geosite:private"][0].value, "system");
+    assert_eq!(
+        dns.nameserver_policy["time.*.example.invalid"][0].value,
+        "223.5.5.5"
+    );
+
+    assert_eq!(dns.direct_nameservers.len(), 1);
+    assert_eq!(
+        dns.direct_nameservers[0].value,
+        "https://223.5.5.5/dns-query"
+    );
+    assert!(dns.direct_nameserver_follow_policy);
+    assert_eq!(dns.prefer_h3, Some(false));
+}
+
+#[test]
+fn tun_fixture() {
+    let loaded = load("tun");
+    let config = &loaded.config;
+
+    let tun = config.tun.as_ref().expect("tun");
+    assert!(tun.enable);
+    assert_eq!(tun.device.as_deref(), Some("xudao-test"));
+    assert_eq!(tun.stack.as_deref(), Some("system"));
+    assert_eq!(tun.auto_route, Some(true));
+    assert_eq!(tun.auto_redirect, Some(false));
+    assert_eq!(tun.auto_detect_interface, Some(false));
+    assert_eq!(tun.strict_route, Some(true));
+    assert_eq!(tun.dns_hijack, ["any:53", "tcp://any:53"]);
+    assert_eq!(
+        tun.route_exclude_address
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["10.0.0.0/8", "2001:db8::/32"]
+    );
+    assert_eq!(tun.mtu, Some(9000));
+
+    assert_warning(&loaded, "tun.stack `system` is ignored");
+    assert_warning(&loaded, "tun.auto-redirect=false is approximated");
+    assert_warning(&loaded, "tun.strict-route is not enforced");
+    assert_warning(&loaded, "tun.auto-detect-interface is approximated");
+    assert_warning(&loaded, "forwarded TCP DNS hijack is approximated");
+}
+
+#[test]
+fn rule_providers_fixture() {
+    let loaded = load("rule-providers");
+    let config = &loaded.config;
+
+    assert_eq!(config.rules.len(), 7);
+    match &config.rules[0] {
+        Rule::RuleSet {
+            name,
+            behavior,
+            matcher,
+            target,
+        } => {
+            assert_eq!(name, "local-domain");
+            assert_eq!(*behavior, RuleSetBehavior::Domain);
+            assert!(matches!(matcher, RuleSetMatcher::Domain(_)));
+            assert_eq!(target, "REJECT");
+        }
+        other => panic!("expected domain rule set, got {other:?}"),
+    }
+    match &config.rules[1] {
+        Rule::RuleSet {
+            name,
+            behavior,
+            matcher,
+            target,
+        } => {
+            assert_eq!(name, "local-ip");
+            assert_eq!(*behavior, RuleSetBehavior::IpCidr);
+            assert!(matches!(matcher, RuleSetMatcher::Ip(_)));
+            assert_eq!(target, "DIRECT");
+        }
+        other => panic!("expected IP rule set, got {other:?}"),
+    }
+    assert_eq!(
+        config.rules[2],
+        Rule::DomainSuffix {
+            value: "classical.example.invalid".to_string(),
+            target: "REJECT".to_string(),
+        }
+    );
+    match &config.rules[3] {
+        Rule::IpCidr {
+            value,
+            target,
+            no_resolve,
+        } => {
+            assert_eq!(value.to_string(), "198.51.100.0/24");
+            assert_eq!(target, "REJECT");
+            assert!(no_resolve);
+        }
+        other => panic!("expected expanded classical IP rule, got {other:?}"),
+    }
+    match &config.rules[4] {
+        Rule::RuleSet { name, target, .. } => {
+            assert_eq!(name, "remote-domain");
+            assert_eq!(target, "REJECT");
+        }
+        other => panic!("expected cached HTTP rule set, got {other:?}"),
+    }
+    match &config.rules[5] {
+        Rule::RuleSet { name, target, .. } => {
+            assert_eq!(name, "local-text");
+            assert_eq!(target, "DIRECT");
+        }
+        other => panic!("expected text rule set, got {other:?}"),
+    }
+    assert_eq!(
+        config.rules[6],
+        Rule::Match {
+            target: "DIRECT".to_string(),
+        }
+    );
+
+    assert_eq!(config.rule_providers["local-domain"].rule_count, 3);
+    assert_eq!(config.rule_providers["local-domain"].behavior, "domain");
+    assert_eq!(
+        config.rule_providers["local-domain"].kind,
+        ProxyProviderKind::File
+    );
+    assert_eq!(config.rule_providers["local-ip"].rule_count, 2);
+    assert_eq!(config.rule_providers["local-ip"].behavior, "ipcidr");
+    assert_eq!(config.rule_providers["local-classical"].rule_count, 2);
+    assert_eq!(config.rule_providers["local-text"].rule_count, 2);
+    assert_eq!(config.rule_providers["local-text"].format, "text");
+
+    assert_eq!(config.rule_providers["remote-domain"].rule_count, 2);
+    assert_eq!(
+        config.rule_providers["remote-domain"].kind,
+        ProxyProviderKind::Http
+    );
+    let cache = &config.rule_provider_caches["remote-domain"];
+    assert_eq!(
+        cache.url.as_deref(),
+        Some("https://example.invalid/rules/remote.yaml")
+    );
+    assert_eq!(cache.interval_secs, Some(300));
+    assert_eq!(
+        cache.path,
+        corpus_root().join("rule-providers/rules/http-cache.yaml")
+    );
+    assert_eq!(cache.headers["User-Agent"], ["xudao-test"]);
+    assert_no_warning(&loaded, "failed to");
+}
+
+#[test]
+fn proxy_providers_fixture() {
+    let loaded = load("proxy-providers");
+    let config = &loaded.config;
+
+    let local = &config.proxy_providers["local"];
+    assert_eq!(local.kind, ProxyProviderKind::File);
+    assert_eq!(
+        local.nodes,
+        ["[local] HK 01", "[local] JP 01", "[local] US 01"]
+    );
+    assert_eq!(local.additional_prefix.as_deref(), Some("[local] "));
+    assert_eq!(local.filter.as_deref(), Some("^(?!.*backup)"));
+    assert!(local.health_check.enabled);
+    assert_eq!(local.health_check.expected_status, Some(204));
+    assert_eq!(local.health_check.timeout_ms, Some(5000));
+
+    let remote = &config.proxy_providers["remote"];
+    assert_eq!(remote.kind, ProxyProviderKind::Http);
+    assert_eq!(remote.nodes, ["[remote] SG 01"]);
+    assert_eq!(remote.interval_secs, Some(3600));
+    assert_eq!(
+        remote.url.as_deref(),
+        Some("https://example.invalid/subscription")
+    );
+    assert_eq!(remote.proxy.as_deref(), Some("DIRECT"));
+    assert_eq!(
+        remote.path,
+        corpus_root().join("proxy-providers/providers/http.yaml")
+    );
+
+    assert!(matches!(
+        config.resolve_outbound("[local] JP 01"),
+        Some(Outbound::Shadowsocks(_))
+    ));
+    assert!(matches!(
+        config.resolve_outbound("[remote] SG 01"),
+        Some(Outbound::Trojan(_))
+    ));
+
+    let all = &config.groups["all"];
+    assert_eq!(
+        all.members,
+        [
+            "[local] HK 01",
+            "[local] JP 01",
+            "[local] US 01",
+            "[remote] SG 01"
+        ]
+    );
+
+    let fastest = &config.groups["fastest"];
+    assert_eq!(fastest.members, ["[local] HK 01"]);
+    assert_eq!(
+        fastest.url.as_deref(),
+        Some("https://example.invalid/generate_204")
+    );
+    assert_eq!(fastest.interval_secs, Some(300));
+    assert_eq!(fastest.timeout_ms, Some(5000));
+    assert_eq!(fastest.expected_status, Some(204));
+
+    assert_eq!(config.groups["rejected"].members, ["REJECT"]);
+    assert!(config.groups["manual"].default_selected.is_none());
+
+    assert_warning(
+        &loaded,
+        "default-selected `[local] missing` is not a member",
+    );
+    assert_warning(&loaded, "adopting settings from proxy provider `local`");
+    assert_warning(
+        &loaded,
+        "proxy provider refresh proxy is ignored for 1 provider(s): remote",
+    );
+}
+
+#[test]
+fn rules_fixture() {
+    let loaded = load("rules");
+    let config = &loaded.config;
+
+    assert_eq!(config.find_process_mode, Some(FindProcessMode::Strict));
+    let kinds: Vec<&str> = config.rules.iter().map(Rule::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "Domain",
+            "DomainSuffix",
+            "DomainKeyword",
+            "IPCIDR",
+            "IPCIDR",
+            "SrcIPCIDR",
+            "SrcIPCIDR",
+            "DstPort",
+            "SrcPort",
+            "InPort",
+            "InName",
+            "Network",
+            "ProcessName",
+            "ProcessPath",
+            "Uid",
+            "And",
+            "Or",
+            "Not",
+            "GeoIP",
+            "GeoIP",
+            "GeoSite",
+            "Match",
+        ]
+    );
+
+    assert_eq!(
+        config.rules[0],
+        Rule::Domain {
+            value: "exact.example.invalid".to_string(),
+            target: "DIRECT".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[1],
+        Rule::DomainSuffix {
+            value: "suffix.example.invalid".to_string(),
+            target: "proxy".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[2],
+        Rule::DomainKeyword {
+            value: "keyword".to_string(),
+            target: "proxy".to_string(),
+        }
+    );
+    match &config.rules[3] {
+        Rule::IpCidr {
+            value,
+            target,
+            no_resolve,
+        } => {
+            assert_eq!(value.to_string(), "192.0.2.0/24");
+            assert_eq!(target, "DIRECT");
+            assert!(no_resolve);
+        }
+        other => panic!("expected IPv4 CIDR, got {other:?}"),
+    }
+    match &config.rules[4] {
+        Rule::IpCidr { value, .. } => assert_eq!(value.to_string(), "2001:db8::/32"),
+        other => panic!("expected IPv6 CIDR, got {other:?}"),
+    }
+    match &config.rules[5] {
+        Rule::SrcIpCidr { value, target } => {
+            assert_eq!(value.to_string(), "198.51.100.0/24");
+            assert_eq!(target, "proxy");
+        }
+        other => panic!("expected source IPv4 CIDR, got {other:?}"),
+    }
+    match &config.rules[6] {
+        Rule::SrcIpCidr { value, target } => {
+            assert_eq!(value.to_string(), "2001:db8:1::/48");
+            assert_eq!(target, "proxy");
+        }
+        other => panic!("expected source IPv6 CIDR, got {other:?}"),
+    }
+    assert_eq!(
+        config.rules[7],
+        Rule::DstPort {
+            value: 443,
+            target: "proxy".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[8],
+        Rule::SrcPort {
+            value: 1024,
+            target: "proxy".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[9],
+        Rule::InPort {
+            value: 7890,
+            target: "proxy".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[10],
+        Rule::InName {
+            value: "mixed".to_string(),
+            target: "proxy".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[11],
+        Rule::Network {
+            value: Network::Udp,
+            target: "DIRECT".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[12],
+        Rule::ProcessName {
+            value: "curl".to_string(),
+            target: "proxy".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[13],
+        Rule::ProcessPath {
+            value: "/usr/bin/curl".to_string(),
+            target: "REJECT".to_string(),
+        }
+    );
+    assert_eq!(
+        config.rules[14],
+        Rule::Uid {
+            value: 1000,
+            target: "REJECT".to_string(),
+        }
+    );
+    match &config.rules[15] {
+        Rule::And { rules, target } => {
+            assert_eq!(target, "proxy");
+            assert_eq!(rules.len(), 2);
+            assert!(matches!(rules[0], Rule::DomainSuffix { .. }));
+            assert!(matches!(rules[1], Rule::DstPort { value: 443, .. }));
+        }
+        other => panic!("expected AND rule, got {other:?}"),
+    }
+    match &config.rules[16] {
+        Rule::Or { rules, target } => {
+            assert_eq!(target, "DIRECT");
+            assert_eq!(rules.len(), 2);
+            assert!(matches!(rules[0], Rule::Network { .. }));
+            assert!(matches!(rules[1], Rule::ProcessName { .. }));
+        }
+        other => panic!("expected OR rule, got {other:?}"),
+    }
+    match &config.rules[17] {
+        Rule::Not { rules, target } => {
+            assert_eq!(target, "media");
+            assert_eq!(rules.len(), 1);
+            assert!(matches!(rules[0], Rule::InName { .. }));
+        }
+        other => panic!("expected NOT rule, got {other:?}"),
+    }
+    match &config.rules[18] {
+        Rule::GeoIpSet {
+            code, no_resolve, ..
+        } => {
+            assert_eq!(code, "PRIVATE");
+            assert!(!no_resolve);
+        }
+        other => panic!("GEOIP,PRIVATE should use built-in private ranges, got {other:?}"),
+    }
+    match &config.rules[19] {
+        Rule::GeoIp {
+            code,
+            no_resolve,
+            target,
+        } => {
+            assert_eq!(code, "CN");
+            assert!(*no_resolve);
+            assert_eq!(target, "DIRECT");
+            assert_warning(&loaded, "geoip.dat was not found");
+        }
+        Rule::GeoIpSet { code, .. } => {
+            assert_eq!(code, "CN");
+            assert_no_warning(&loaded, "geoip.dat was not found");
+        }
+        other => panic!("expected GEOIP, got {other:?}"),
+    }
+    match &config.rules[20] {
+        Rule::GeoSite { code, target } => {
+            assert_eq!(code, "PRIVATE@CN");
+            assert_eq!(target, "DIRECT");
+            assert_warning(&loaded, "geosite.dat was not found");
+        }
+        Rule::GeoSiteSet { code, .. } => {
+            assert_eq!(code, "PRIVATE@CN");
+            assert_no_warning(&loaded, "geosite.dat was not found");
+        }
+        other => panic!("expected GEOSITE, got {other:?}"),
+    }
+    assert_eq!(
+        config.rules[21],
+        Rule::Match {
+            target: "proxy".to_string(),
+        }
+    );
+}
+
+#[test]
+fn geo_fixture() {
+    let loaded = load("geo");
+    let config = &loaded.config;
+
+    assert_eq!(config.rules.len(), 4);
+    let geoip_missing = has_warning(&loaded, "geoip.dat was not found");
+    match &config.rules[0] {
+        Rule::GeoIp {
+            code,
+            no_resolve,
+            target,
+        } => {
+            assert!(geoip_missing, "unexpanded GEOIP should warn");
+            assert_eq!(code, "CN");
+            assert!(*no_resolve);
+            assert_eq!(target, "DIRECT");
+        }
+        Rule::GeoIpSet { code, .. } => {
+            assert!(!geoip_missing, "expanded GEOIP should not warn");
+            assert_eq!(code, "CN");
+        }
+        other => panic!("expected GEOIP, got {other:?}"),
+    }
+
+    let geosite_missing = has_warning(&loaded, "geosite.dat was not found");
+    match &config.rules[1] {
+        Rule::GeoSite { code, target } => {
+            assert!(geosite_missing, "unexpanded GEOSITE should warn");
+            assert_eq!(code, "GEOLOCATION-!CN");
+            assert_eq!(target, "DIRECT");
+        }
+        Rule::GeoSiteSet { code, .. } => {
+            assert!(!geosite_missing, "expanded GEOSITE should not warn");
+            assert_eq!(code, "GEOLOCATION-!CN");
+        }
+        other => panic!("expected GEOSITE, got {other:?}"),
+    }
+
+    match &config.rules[2] {
+        Rule::GeoIpSet { code, .. } => assert_eq!(code, "PRIVATE"),
+        other => panic!("GEOIP,PRIVATE should use built-in private ranges, got {other:?}"),
+    }
+    assert_eq!(
+        config.rules[3],
+        Rule::Match {
+            target: "DIRECT".to_string(),
+        }
+    );
+
+    if geoip_missing {
+        assert_warning(&loaded, "1 GEOIP rule(s) are kept unexpanded");
+    }
+    if geosite_missing {
+        assert_warning(&loaded, "1 GEOSITE rule(s) are kept unexpanded");
+    }
+}
+
+#[test]
+fn ebpf_fixture() {
+    let loaded = load("ebpf");
+    let config = &loaded.config;
+
+    assert!(config.ebpf.enable);
+    assert_eq!(config.ebpf.interfaces, ["lan0", "eth1.100"]);
+    assert!(config.ebpf.require);
+    assert_eq!(config.ebpf.max_rules, 4096);
+    assert_eq!(
+        config.tun.as_ref().and_then(|tun| tun.device.as_deref()),
+        Some("xudao0")
+    );
+    assert_no_warning(&loaded, "inert");
+}
+
+#[test]
+fn vless_reality_and_flow_fixture() {
+    let loaded = load("deviation-vless-reality-flow");
+    let config = &loaded.config;
+
+    assert!(config.resolve_outbound("vless-reality").is_none());
+    assert!(config.resolve_outbound("vless-vision").is_none());
+    match config.resolve_outbound("vless-plain") {
+        Some(Outbound::Vless(settings)) => {
+            assert!(settings.tls);
+            assert_eq!(settings.sni.as_deref(), Some("example.invalid"));
+        }
+        other => panic!("expected plain VLESS, got {other:?}"),
+    }
+
+    assert_warning(&loaded, "`vless` with Reality");
+    assert_warning(&loaded, "`vless` with xtls flow");
+    assert_warning(
+        &loaded,
+        "ignored unsupported proxy fields: client-fingerprint (2), fingerprint (1)",
+    );
+    for warning in &loaded.warnings {
+        assert!(!warning.contains("00000000-0000"));
+        assert!(!warning.contains("fixture-"));
+    }
+}
+
+#[test]
+fn vmess_legacy_fixture() {
+    let loaded = load("deviation-vmess-legacy");
+    let config = &loaded.config;
+
+    assert!(config.resolve_outbound("vmess-legacy").is_none());
+    assert!(config.resolve_outbound("vmess-bad-cipher").is_none());
+    match config.resolve_outbound("vmess-aead") {
+        Some(Outbound::Vmess(settings)) => {
+            assert_eq!(settings.alter_id, 0);
+            assert_eq!(settings.cipher, "aes-128-gcm");
+        }
+        other => panic!("expected VMess AEAD, got {other:?}"),
+    }
+
+    assert_warning(&loaded, "`vmess` with nonzero alterId");
+    assert_warning(&loaded, "`vmess` with cipher `zero`");
+}
+
+#[test]
+fn multiplexing_fixture() {
+    let loaded = load("deviation-multiplexing");
+    let config = &loaded.config;
+
+    assert!(matches!(
+        config.resolve_outbound("vmess-smux"),
+        Some(Outbound::Vmess(_))
+    ));
+    assert!(matches!(
+        config.resolve_outbound("trojan-smux-disabled"),
+        Some(Outbound::Trojan(_))
+    ));
+    assert_warning(&loaded, "1 proxy node(s) enable multiplexing (smux)");
+    assert_warning(&loaded, "multiplexing is not implemented");
+}
+
+#[test]
+fn hysteria2_port_hopping_fixture() {
+    let loaded = load("deviation-hysteria2-port-hopping");
+    let config = &loaded.config;
+
+    match config.resolve_outbound("hy2-hopping") {
+        Some(Outbound::Hysteria2(settings)) => {
+            assert_eq!(settings.port, 8443);
+            assert_eq!(settings.sni.as_deref(), Some("hy2.example.invalid"));
+            assert!(settings.skip_cert_verify);
+            assert_eq!(settings.obfs_password.as_deref(), Some("fixture-obfs"));
+        }
+        other => panic!("expected Hysteria2, got {other:?}"),
+    }
+
+    assert_warning(
+        &loaded,
+        "port hopping is not implemented, using the base port",
+    );
+    assert_warning(&loaded, "skip-cert-verify");
+}
+
+#[test]
+fn http_udp_fixture() {
+    let loaded = load("deviation-http-udp");
+    let config = &loaded.config;
+
+    assert!(matches!(
+        config.resolve_outbound("http-udp"),
+        Some(Outbound::Http(_))
+    ));
+    assert_warning(&loaded, "HTTP outbound UDP is not implemented");
+}
+
+#[test]
+fn quic_sniffing_fixture() {
+    let loaded = load("deviation-quic-sniffing");
+    let config = &loaded.config;
+
+    assert!(config.sniffer.enable);
+    assert_eq!(
+        config.sniffer.protocols[&SnifferProtocol::Http],
+        vec![xudao_config::PortRange::new(80, 80).expect("port")]
+    );
+    assert_eq!(
+        config.sniffer.protocols[&SnifferProtocol::Tls],
+        vec![xudao_config::PortRange::new(443, 443).expect("port")]
+    );
+    assert_eq!(
+        config.sniffer.protocols[&SnifferProtocol::Quic],
+        vec![
+            xudao_config::PortRange::new(443, 443).expect("port"),
+            xudao_config::PortRange::new(8443, 8444).expect("range"),
+        ]
+    );
+    assert_warning(&loaded, "QUIC sniffing is not implemented yet");
+}
+
+#[test]
+fn dns_hosts_fixture() {
+    let loaded = load("deviation-dns-hosts");
+    let config = &loaded.config;
+
+    assert!(config.dns.enable);
+    assert_eq!(config.dns.mode, DnsMode::RedirHost);
+    assert!(config.dns.use_hosts);
+    assert_warning(&loaded, "dns has unsupported keys: hosts");
+    assert_no_warning(&loaded, "use-hosts");
+}
+
+#[test]
+fn corpus_inventory_is_fully_asserted() {
+    let mut names: Vec<String> = std::fs::read_dir(corpus_root())
+        .expect("corpus directory")
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            entry.path().join("config.yaml").is_file().then_some(name)
+        })
+        .collect();
+    names.sort();
+
+    let expected = [
+        "deviation-dns-hosts",
+        "deviation-http-udp",
+        "deviation-hysteria2-port-hopping",
+        "deviation-multiplexing",
+        "deviation-quic-sniffing",
+        "deviation-vless-reality-flow",
+        "deviation-vmess-legacy",
+        "dns",
+        "ebpf",
+        "geo",
+        "groups",
+        "inbounds",
+        "proxies",
+        "proxy-providers",
+        "rule-providers",
+        "rules",
+        "tun",
+    ];
+    assert_eq!(
+        names, expected,
+        "every corpus fixture needs a matching assertion test"
+    );
+}

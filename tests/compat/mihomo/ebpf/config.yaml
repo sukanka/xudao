@@ -1,0 +1,16 @@
+# Documented xudao eBPF extension. Interfaces are fictional and no kernel
+# state is touched during configuration loading.
+mixed-port: 7890
+
+tun:
+  enable: true
+  device: xudao0
+
+ebpf:
+  enable: true
+  interfaces: [lan0, eth1.100]
+  require: true
+  max_rules: 4096
+
+rules:
+  - MATCH,DIRECT

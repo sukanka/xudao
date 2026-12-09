@@ -1,0 +1,39 @@
+# All supported rule types, including logical groups and process/UID rules.
+# GEOIP/GEOSITE entries are defined without downloaded geo data.
+mixed-port: 7890
+find-process-mode: strict
+
+proxies:
+  - { name: node, type: direct }
+
+proxy-groups:
+  - name: proxy
+    type: select
+    proxies: [node, DIRECT]
+  - name: media
+    type: select
+    proxies: [node, DIRECT]
+
+rules:
+  - DOMAIN,exact.example.invalid,DIRECT
+  - DOMAIN-SUFFIX,suffix.example.invalid,proxy
+  - DOMAIN-KEYWORD,keyword,proxy
+  - IP-CIDR,192.0.2.0/24,DIRECT,no-resolve
+  - IP-CIDR6,2001:db8::/32,DIRECT,no-resolve
+  - SRC-IP-CIDR,198.51.100.0/24,proxy
+  - SRC-IP-CIDR6,2001:db8:1::/48,proxy
+  - DST-PORT,443,proxy
+  - SRC-PORT,1024,proxy
+  - IN-PORT,7890,proxy
+  - IN-NAME,mixed,proxy
+  - NETWORK,udp,DIRECT
+  - PROCESS-NAME,curl,proxy
+  - PROCESS-PATH,/usr/bin/curl,REJECT
+  - UID,1000,REJECT
+  - AND,((DOMAIN-SUFFIX,example.invalid),(DST-PORT,443)),proxy
+  - OR,((NETWORK,udp),(PROCESS-NAME,curl)),DIRECT
+  - NOT,((IN-NAME,lan)),media
+  - GEOIP,PRIVATE,DIRECT
+  - GEOIP,CN,DIRECT,no-resolve
+  - GEOSITE,private@cn,DIRECT
+  - MATCH,proxy

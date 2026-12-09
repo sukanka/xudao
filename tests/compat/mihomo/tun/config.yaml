@@ -1,0 +1,27 @@
+# TUN settings mapped onto the Linux hybrid datapath.
+mixed-port: 7890
+
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver:
+    - 223.5.5.5
+
+tun:
+  enable: true
+  device: xudao-test
+  stack: system
+  auto-route: true
+  auto-redirect: false
+  auto-detect-interface: false
+  strict-route: true
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+  route-exclude-address:
+    - 10.0.0.0/8
+    - 2001:db8::/32
+  mtu: 9000
+
+rules:
+  - MATCH,DIRECT

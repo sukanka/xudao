@@ -1,0 +1,16 @@
+# Known deviation: dns.hosts is not modeled. The map is reported as an
+# unsupported key and use-hosts remains a no-op.
+mixed-port: 7890
+
+dns:
+  enable: true
+  enhanced-mode: redir-host
+  use-hosts: true
+  hosts:
+    'router.example.invalid': 192.0.2.1
+    'nas.example.invalid':
+      - 192.0.2.2
+      - 2001:db8::2
+
+rules:
+  - MATCH,DIRECT

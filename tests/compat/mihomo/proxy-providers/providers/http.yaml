@@ -1,0 +1,8 @@
+proxies:
+  - name: 'SG 01'
+    type: trojan
+    server: 192.0.2.70
+    port: 443
+    password: fixture-password
+  - name: 'SG backup'
+    type: direct

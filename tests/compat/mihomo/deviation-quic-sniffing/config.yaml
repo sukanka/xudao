@@ -1,0 +1,16 @@
+# Known deviation: QUIC sniffing entries are accepted but require QUIC Initial
+# decryption, which is not implemented.
+mixed-port: 7890
+
+sniffer:
+  enable: true
+  sniff:
+    HTTP:
+      ports: [80]
+    TLS:
+      ports: [443]
+    QUIC:
+      ports: [443, '8443-8444']
+
+rules:
+  - MATCH,DIRECT

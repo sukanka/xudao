@@ -1,0 +1,49 @@
+# File and HTTP proxy providers with prefix, filters, and health checks.
+# The HTTP provider uses a committed cache, so loading never touches the
+# network.
+mixed-port: 7890
+
+proxy-providers:
+  local:
+    type: file
+    path: ./providers/file.yaml
+    filter: '^(?!.*backup)'
+    override:
+      additional-prefix: '[local] '
+    health-check:
+      enable: true
+      url: https://example.invalid/generate_204
+      interval: 300
+      timeout: 5000
+      expected-status: 204
+  remote:
+    type: http
+    url: https://example.invalid/subscription
+    path: ./providers/http.yaml
+    interval: 3600
+    exclude-filter: 'backup'
+    override:
+      additional-prefix: '[remote] '
+    proxy: DIRECT
+
+proxy-groups:
+  - name: all
+    type: select
+    use: [local, remote]
+  - name: fastest
+    type: url-test
+    use: [local, remote]
+    filter: '^\[local\] HK'
+    empty-fallback: REJECT
+  - name: rejected
+    type: fallback
+    use: [local]
+    filter: '^\[local\] NOPE'
+    empty-fallback: REJECT
+  - name: manual
+    type: select
+    use: [local]
+    default-selected: '[local] missing'
+
+rules:
+  - MATCH,all

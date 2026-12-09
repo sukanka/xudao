@@ -1,0 +1,97 @@
+# Every supported outbound type and transport. All endpoints, UUIDs, and
+# credentials are fictional.
+mixed-port: 7890
+
+proxies:
+  - name: socks-basic
+    type: socks5
+    server: 192.0.2.10
+    port: 1080
+    username: fixture-user
+    password: fixture-password
+  - name: http-basic
+    type: http
+    server: 192.0.2.11
+    port: 8080
+    username: fixture-user
+    password: fixture-password
+  - name: ss-legacy
+    type: ss
+    server: 192.0.2.12
+    port: 8388
+    cipher: chacha20-poly1305
+    password: fixture-password
+  - name: ss-2022
+    type: shadowsocks
+    server: 192.0.2.13
+    port: 8389
+    cipher: 2022-blake3-aes-256-gcm
+    password: "fixture-ss2022-psk"
+  - name: trojan-tcp
+    type: trojan
+    server: trojan.example.invalid
+    port: 443
+    password: fixture-password
+    sni: trojan.example.invalid
+    skip-cert-verify: false
+  - name: trojan-ws
+    type: trojan
+    server: trojan-ws.example.invalid
+    port: 443
+    password: fixture-password
+    sni: cdn.example.invalid
+    network: ws
+    ws-opts:
+      path: /trojan
+      headers:
+        Host: cdn.example.invalid
+  - name: vless-tcp
+    type: vless
+    server: vless.example.invalid
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000010
+    tls: true
+    servername: vless.example.invalid
+  - name: vless-ws
+    type: vless
+    server: vless-ws.example.invalid
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000011
+    tls: true
+    network: ws
+    ws-path: /vless
+    ws-headers:
+      Host: cdn.example.invalid
+  - name: vmess-tcp
+    type: vmess
+    server: vmess.example.invalid
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000012
+    alterId: 0
+    cipher: aes-128-gcm
+    tls: true
+    servername: vmess.example.invalid
+  - name: vmess-ws
+    type: vmess
+    server: vmess-ws.example.invalid
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000013
+    alterId: 0
+    cipher: chacha20-poly1305
+    network: ws
+    ws-opts:
+      path: /vmess
+      headers:
+        Host: cdn.example.invalid
+        X-Node: fixture
+  - name: hysteria2
+    type: hysteria2
+    server: hy2.example.invalid
+    port: 8443
+    password: fixture-password
+    sni: hy2.example.invalid
+    obfs: salamander
+    obfs-password: fixture-obfs
+
+rules:
+  - MATCH,hysteria2

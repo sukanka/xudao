@@ -1,0 +1,28 @@
+# Known deviation: legacy VMess (nonzero alterId) and unsupported ciphers are
+# skipped; a VMess AEAD node remains usable.
+mixed-port: 7890
+
+proxies:
+  - name: vmess-legacy
+    type: vmess
+    server: 192.0.2.40
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000040
+    alterId: 16
+  - name: vmess-bad-cipher
+    type: vmess
+    server: 192.0.2.41
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000041
+    alterId: 0
+    cipher: zero
+  - name: vmess-aead
+    type: vmess
+    server: 192.0.2.42
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000042
+    alterId: 0
+    cipher: aes-128-gcm
+
+rules:
+  - MATCH,vmess-aead

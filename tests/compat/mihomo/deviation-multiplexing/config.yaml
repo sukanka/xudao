@@ -1,0 +1,25 @@
+# Known deviation: multiplexing (smux) is not implemented. Nodes stay usable
+# with dedicated connections and loading warns.
+mixed-port: 7890
+
+proxies:
+  - name: vmess-smux
+    type: vmess
+    server: 192.0.2.50
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000050
+    alterId: 0
+    smux:
+      enabled: true
+      protocol: h2mux
+      max-connections: 4
+  - name: trojan-smux-disabled
+    type: trojan
+    server: 192.0.2.51
+    port: 443
+    password: fixture-password
+    smux:
+      enabled: false
+
+rules:
+  - MATCH,vmess-smux

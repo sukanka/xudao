@@ -1,0 +1,3 @@
+payload:
+  - '+.remote.example.invalid'
+  - remote.example.invalid

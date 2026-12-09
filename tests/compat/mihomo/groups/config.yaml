@@ -1,0 +1,39 @@
+# Select, url-test, fallback, and load-balance groups.
+mixed-port: 7890
+
+proxies:
+  - { name: node-a, type: direct }
+  - { name: node-b, type: direct }
+  - { name: node-c, type: direct }
+
+proxy-groups:
+  - name: manual
+    type: select
+    proxies: [node-a, node-b]
+    default-selected: node-b
+    icon: https://example.invalid/icons/manual.png
+  - name: fastest
+    type: url-test
+    proxies: [node-a, node-b, node-c]
+    url: https://example.invalid/generate_204
+    interval: 120
+    tolerance: 50
+    expected-status: 204
+    max-failed-times: 3
+    timeout: 4000
+    lazy: true
+  - name: failover
+    type: fallback
+    proxies: [node-a, node-c]
+    url: http://example.invalid/generate_204
+    interval: 60
+  - name: balanced
+    type: load-balance
+    proxies: [node-a, node-b]
+    url: https://example.invalid/generate_204
+  - name: empty
+    type: select
+    empty-fallback: REJECT
+
+rules:
+  - MATCH,manual

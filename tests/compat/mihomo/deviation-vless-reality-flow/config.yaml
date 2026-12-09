@@ -1,0 +1,34 @@
+# Known deviation: VLESS Reality and xtls flow nodes are skipped. The plain
+# VLESS node stays usable and its client-fingerprint is ignored.
+mixed-port: 7890
+
+proxies:
+  - name: vless-reality
+    type: vless
+    server: 192.0.2.30
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000030
+    tls: true
+    servername: example.invalid
+    reality-opts:
+      public-key: fixture-public-key
+      short-id: abcd
+    client-fingerprint: chrome
+  - name: vless-vision
+    type: vless
+    server: 192.0.2.31
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000031
+    flow: xtls-rprx-vision
+  - name: vless-plain
+    type: vless
+    server: 192.0.2.32
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000032
+    tls: true
+    servername: example.invalid
+    client-fingerprint: chrome
+    fingerprint: fixture-certificate-fingerprint
+
+rules:
+  - MATCH,vless-plain

@@ -1,0 +1,3 @@
+# Text-format domain provider.
+text-one.example.invalid
++.text-two.example.invalid

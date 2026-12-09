@@ -1,0 +1,42 @@
+# File and HTTP rule providers. The HTTP provider uses a committed cache, so
+# loading never touches the network.
+mixed-port: 7890
+
+rule-providers:
+  local-domain:
+    type: file
+    behavior: domain
+    format: yaml
+    path: ./rules/domain.yaml
+  local-ip:
+    type: file
+    behavior: ipcidr
+    format: yaml
+    path: ./rules/ipcidr.yaml
+  local-classical:
+    type: file
+    behavior: classical
+    format: yaml
+    path: ./rules/classical.yaml
+  local-text:
+    type: file
+    behavior: domain
+    format: text
+    path: ./rules/text.txt
+  remote-domain:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://example.invalid/rules/remote.yaml
+    path: ./rules/http-cache.yaml
+    interval: 300
+    header:
+      User-Agent: [xudao-test]
+
+rules:
+  - RULE-SET,local-domain,REJECT
+  - RULE-SET,local-ip,DIRECT
+  - RULE-SET,local-classical,REJECT
+  - RULE-SET,remote-domain,REJECT
+  - RULE-SET,local-text,DIRECT
+  - MATCH,DIRECT
