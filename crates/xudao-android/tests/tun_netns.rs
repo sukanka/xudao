@@ -1,16 +1,13 @@
 #![cfg(target_os = "linux")]
 
-use std::fs::{File, OpenOptions};
-use std::io;
+mod support;
+
 use std::net::{Ipv4Addr, UdpSocket};
-use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::process::Command;
+use std::os::fd::AsFd;
 use std::time::Duration;
 
 use xudao_android::{FdTun, PacketRead, PacketWrite};
 
-const PARENT_NETNS: &str = "XUDAO_ANDROID_TUN_PARENT_NETNS";
 const NAME: &str = "xudao-test";
 const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -20,40 +17,13 @@ const PAYLOAD: &[u8] = b"tun packet round trip";
 #[test]
 #[ignore = "requires /dev/net/tun, unshare, iproute2, and timeout"]
 fn bidirectional_tun_in_netns() {
-    let netns = std::fs::read_link("/proc/self/ns/net").unwrap();
-    if let Some(parent_netns) = std::env::var_os(PARENT_NETNS) {
-        assert_ne!(
-            netns.as_os_str(),
-            parent_netns,
-            "test needs a separate network namespace"
-        );
-    } else {
-        let status = Command::new("timeout")
-            .args([
-                "--kill-after=1s",
-                "10s",
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--net",
-            ])
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "bidirectional_tun_in_netns",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(PARENT_NETNS, netns)
-            .status()
-            .expect("start the test in a disposable network namespace");
-        assert!(status.success(), "TUN namespace test failed: {status}");
+    if !support::enter_netns("bidirectional_tun_in_netns") {
         return;
     }
 
-    let original = open_tun().expect("open and configure /dev/net/tun");
-    ip(&["link", "set", "dev", NAME, "mtu", &MTU.to_string(), "up"]);
-    ip(&["address", "add", &format!("{LOCAL}/24"), "dev", NAME]);
+    let original = support::open_tun(NAME).expect("open and configure /dev/net/tun");
+    support::ip(&["link", "set", "dev", NAME, "mtu", &MTU.to_string(), "up"]);
+    support::ip(&["address", "add", &format!("{LOCAL}/24"), "dev", NAME]);
     let (tun, stop) = FdTun::attach(original.as_fd()).unwrap();
     let (mut reader, mut writer) = tun.into_packet_io(MTU).unwrap();
     drop(original);
@@ -101,34 +71,4 @@ fn bidirectional_tun_in_netns() {
     assert_eq!(&received[..len], PAYLOAD);
     stop.cancel();
     assert_eq!(reader.read_packet().unwrap(), PacketRead::Cancelled);
-}
-
-fn open_tun() -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open("/dev/net/tun")?;
-    // SAFETY: zero is a valid initial representation of the C ifreq fields.
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (slot, byte) in request.ifr_name.iter_mut().zip(NAME.bytes()) {
-        *slot = byte as libc::c_char;
-    }
-    request.ifr_ifru.ifru_flags =
-        (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
-    // SAFETY: file owns the TUN fd and request is a writable ifreq with a
-    // NUL-terminated name and initialized flags for TUNSETIFF.
-    if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(file)
-}
-
-fn ip(args: &[&str]) {
-    let output = Command::new("ip").args(args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "ip {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }

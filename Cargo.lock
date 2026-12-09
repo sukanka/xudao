@@ -2774,10 +2774,15 @@ dependencies = [
 name = "xudao-android"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "hickory-proto",
  "jni-sys",
  "libc",
  "rustix",
  "thiserror",
+ "tokio",
+ "xudao-dns",
+ "xudao-proxy",
 ]
 
 [[package]]

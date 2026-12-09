@@ -11,13 +11,20 @@ crate-type = ["rlib", "cdylib"]
 [features]
 jni = ["dep:jni-sys"]
 
+[dependencies]
+async-trait.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+xudao-proxy = { path = "../xudao-proxy" }
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
 rustix = { version = "1", features = ["event", "fs", "pipe"] }
-thiserror.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni-sys = { version = "0.4", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+hickory-proto.workspace = true
 rustix = { version = "1", features = ["net"] }
+xudao-dns = { path = "../xudao-dns" }
