@@ -15,7 +15,10 @@ pub use domain_map::DomainMap;
 pub use fake_ip::FakeIpFilterMode;
 pub use hosts::HostsTable;
 pub use policy::{DomainSet, DomainSetBuilder, PolicySet, PolicySetBuilder};
-pub use resolver::{BoxedIo, DnsDialer, DnsMode, DnsStream, Resolver, ResolverOptions};
+pub use resolver::{
+    BoxedIo, DnsDatagramSession, DnsDialer, DnsMode, DnsStream, MAX_DNS_DATAGRAM_BYTES, Resolver,
+    ResolverOptions,
+};
 pub use server::{
     DnsError, DnsService, ListenerOptions, Options, Upstream, max_udp_payload, parse_upstreams,
     start, start_with_resolver, truncate_udp_response,

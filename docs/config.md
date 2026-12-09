@@ -658,10 +658,10 @@ Known deviations from mihomo in this package:
   disabled with a warning.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
-  minimum); file providers poll metadata and request a reload when the file
-  changes. Rule-provider `proxy` fetch routing is not implemented; fetches are
-  direct. Provider health checks only run through groups that adopt them.
-- DNS deviations are listed in 5.2 (proxied DoQ and UDP DNS, wildcard hosts,
+  minimum). File providers poll metadata and request a reload when the file
+  changes. Rule-provider `proxy` fetches use direct routing. Provider health
+  checks only run through groups that adopt them.
+- DNS deviations are listed in 5.2 (proxied DoQ, wildcard hosts,
   and the Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
@@ -706,10 +706,21 @@ returning the response. All three transports verify certificates with rustls
 using the configured TLS roots or the default webpki roots. Direct upstreams
 honor `mark` and 5-second connect/read timeouts.
 
-The last `#` selects a proxy, matching the mihomo frontend. Proxied TCP/DoT/DoH
-upstreams dial through the engine `DnsDialer`, which resolves the selector like
-a rule target, including nested groups. `#DIRECT` dials directly and `REJECT`
-or unknown selectors are errors. DoQ supports direct dialing and `#DIRECT`.
+The last `#` selects a proxy, matching the mihomo frontend. Proxied UDP, TCP,
+DoT, and DoH upstreams resolve the selector like a rule target, including
+nested groups. `#DIRECT` dials directly. `REJECT` and unknown selectors fail
+the nameserver attempt. DoQ supports direct dialing and `#DIRECT`.
+
+Plain UDP accepts both `192.0.2.53#proxy` and `udp://dns.example:5353#proxy`.
+A proxy can receive a hostname as the UDP destination. Direct plain UDP and
+plain TCP nameserver entries require IP literals. A proxied UDP exchange uses
+the selected outbound's UDP support (see 5.4), caps DNS messages at 65,535
+bytes, and applies connect and exchange timeouts. If a UDP response sets TC,
+the resolver retries the same destination over TCP through the selected
+outbound, with a fresh timeout for each phase. HTTP outbounds return
+`E_DNS_UNSUPPORTED` for UDP. After a failed attempt, the resolver moves to the
+next configured nameserver in order. A direct attempt requires a separate
+direct entry or a selector that resolves to `DIRECT`.
 
 Resolution behavior:
 
@@ -764,7 +775,6 @@ Known DNS deviations:
 - Proxied DoQ requires a QUIC-capable dialer. A `quic://` upstream with a proxy
   selector other than `#DIRECT` emits a warning and fails resolver construction
   with `E_DNS_UNSUPPORTED`.
-- Proxied UDP DNS is unsupported: construction warns and skips those entries.
 - Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
 - `respect-rules`, `cache-algorithm`, and `prefer-h3` remain
   configuration-only or unsupported.
@@ -773,8 +783,8 @@ Known DNS deviations:
 - A direct DNS dialer only accepts an IP literal. If a hostname reaches that
   path it returns a clear error instead of recursively querying itself.
 
-Translation pending (2026-12-09) for this DNS section, including DoQ and the
-`hosts` map.
+Translation pending (2026-12-09) for this DNS section, including DoQ, proxied
+UDP upstreams, and the `hosts` map.
 
 ### 5.3 Domain sniffing and plain HTTP forwarding
 

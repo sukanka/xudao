@@ -23,14 +23,15 @@ use xudao_datapath::ebpf::EbpfServer;
 use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
 use xudao_datapath::tun::{DnsCapture, HybridOptions};
 use xudao_dns::{
-    BoxedIo, DnsDialer, DnsError, DnsMode, DnsService, DomainMap, ListenerOptions, Resolver,
-    ResolverOptions, start_with_resolver,
+    BoxedIo, DnsDatagramSession, DnsDialer, DnsError, DnsMode, DnsService, DomainMap,
+    ListenerOptions, Resolver, ResolverOptions, start_with_resolver,
 };
 use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2Outbound, Outbound as ProxyOutbound, ProxyError,
-    Target, TargetHost, TrafficHandler, UdpCounters, UdpFlow, WsOptions as ProxyWsOptions, udp,
+    Target, TargetHost, TrafficHandler, UdpCounters, UdpFlow, UdpSession,
+    WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, MetadataRequirements, Network, Rule,
@@ -1366,33 +1367,76 @@ impl EngineState {
                 Ok(Box::new(stream))
             }
             Some(proxy) => {
-                let (_, outbound) = self.resolve_route(proxy, 0).ok_or_else(|| {
-                    DnsError::Resolve(format!("DNS upstream proxy `{proxy}` is unknown"))
-                })?;
-                if matches!(outbound, ProxyOutbound::Reject) {
-                    return Err(DnsError::Resolve(format!(
-                        "DNS upstream proxy `{proxy}` resolves to REJECT"
-                    )));
-                }
-                let label = format!("{host}:{port}");
-                let host = match host.parse::<IpAddr>() {
-                    Ok(address) => TargetHost::Ip(address),
-                    Err(_) => TargetHost::Domain(host.to_string()),
-                };
-                let target = Target::new(host, port).map_err(|error| {
-                    DnsError::Resolve(format!("invalid DNS upstream target `{label}`: {error}"))
-                })?;
+                let (_, outbound, target) = self.dns_proxy_route(proxy, host, port)?;
                 let stream = outbound
                     .connect(&target, &self.dialer)
                     .await
                     .map_err(|error| {
                         DnsError::Resolve(format!(
-                            "DNS upstream `{label}` via `{proxy}` failed: {error}"
+                            "DNS upstream `{target}` via `{proxy}` failed: {error}"
                         ))
                     })?;
                 Ok(Box::new(stream))
             }
         }
+    }
+
+    async fn dial_dns_udp_upstream(
+        &self,
+        proxy: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Box<dyn DnsDatagramSession>, DnsError> {
+        let (outbound_name, outbound, target) = self.dns_proxy_route(proxy, host, port)?;
+        let system_dialer;
+        let dialer = if matches!(outbound, ProxyOutbound::Direct) && target.domain().is_some() {
+            // Use the same bootstrap as an explicit TCP #DIRECT dial to avoid recursion.
+            system_dialer = Dialer::new(self.outbound_mark, None);
+            &system_dialer
+        } else {
+            &self.dialer
+        };
+        let session = outbound
+            .connect_udp(&target, dialer)
+            .await
+            .map_err(|error| {
+                let message =
+                    format!("UDP DNS upstream `{target}` via `{outbound_name}` failed: {error}");
+                match error {
+                    ProxyError::Unsupported(_) => DnsError::Unsupported(message),
+                    _ => DnsError::Resolve(message),
+                }
+            })?;
+        Ok(Box::new(EngineDnsDatagramSession {
+            session,
+            outbound_name: outbound_name.to_owned(),
+        }))
+    }
+
+    fn dns_proxy_route(
+        &self,
+        proxy: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<(&str, &ProxyOutbound, Target), DnsError> {
+        let (name, outbound) = self
+            .resolve_route(proxy, 0)
+            .ok_or_else(|| DnsError::Resolve(format!("DNS upstream proxy `{proxy}` is unknown")))?;
+        if matches!(outbound, ProxyOutbound::Reject) {
+            return Err(DnsError::Resolve(format!(
+                "DNS upstream proxy `{proxy}` resolves to REJECT"
+            )));
+        }
+        let target_host = match host.parse::<IpAddr>() {
+            Ok(address) => TargetHost::Ip(address),
+            Err(_) => TargetHost::Domain(host.to_string()),
+        };
+        let target = Target::new(target_host, port).map_err(|error| {
+            DnsError::Resolve(format!(
+                "invalid DNS upstream target `{host}:{port}`: {error}"
+            ))
+        })?;
+        Ok((name, outbound, target))
     }
 
     fn rules(&self) -> &[Rule] {
@@ -1941,15 +1985,59 @@ impl EngineDnsDialer {
             tracing::debug!("DNS dialer was already attached to an engine");
         }
     }
+
+    fn engine(&self) -> Result<Arc<EngineState>, DnsError> {
+        self.engine.get().and_then(Weak::upgrade).ok_or_else(|| {
+            DnsError::Resolve("DNS dialer is not attached to a running engine".to_string())
+        })
+    }
 }
 
 #[async_trait]
 impl DnsDialer for EngineDnsDialer {
     async fn dial(&self, proxy: Option<&str>, host: &str, port: u16) -> Result<BoxedIo, DnsError> {
-        let engine = self.engine.get().and_then(Weak::upgrade).ok_or_else(|| {
-            DnsError::Resolve("DNS dialer is not attached to a running engine".to_string())
-        })?;
-        engine.dial_dns_upstream(proxy, host, port).await
+        self.engine()?.dial_dns_upstream(proxy, host, port).await
+    }
+
+    async fn dial_udp(
+        &self,
+        proxy: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Box<dyn DnsDatagramSession>, DnsError> {
+        self.engine()?
+            .dial_dns_udp_upstream(proxy, host, port)
+            .await
+    }
+}
+
+struct EngineDnsDatagramSession {
+    session: Box<dyn UdpSession>,
+    outbound_name: String,
+}
+
+#[async_trait]
+impl DnsDatagramSession for EngineDnsDatagramSession {
+    async fn send(&mut self, message: &[u8]) -> Result<(), DnsError> {
+        self.session.send(message).await.map_err(|error| {
+            DnsError::Resolve(format!(
+                "sending UDP DNS via `{}` failed: {error}",
+                self.outbound_name
+            ))
+        })
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>, DnsError> {
+        self.session.recv().await.map_err(|error| {
+            DnsError::Resolve(format!(
+                "receiving UDP DNS via `{}` failed: {error}",
+                self.outbound_name
+            ))
+        })
+    }
+
+    fn tcp_proxy(&self) -> Option<&str> {
+        Some(&self.outbound_name)
     }
 }
 
@@ -2850,6 +2938,40 @@ mod tests {
             .await
             .expect("hosts answer");
         assert_eq!(addresses, vec!["192.0.2.10".parse::<IpAddr>().expect("ip")]);
+    }
+
+    #[tokio::test]
+    async fn udp_dns_dialer_reports_unsupported_reject_and_unknown_selectors() {
+        let mut config = Config::default();
+        config.outbounds.insert(
+            "http".to_owned(),
+            ConfigOutbound::Http(xudao_config::HttpOutbound {
+                server: "127.0.0.1".to_owned(),
+                port: 1,
+                username: None,
+                password: None,
+            }),
+        );
+        let engine = Engine::new(config).expect("engine");
+        let state = engine.current();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("upstream bind");
+        let port = upstream.local_addr().expect("upstream address").port();
+        let dialer = &state.dns_dialer;
+        assert!(matches!(
+            dialer.dial_udp("http", "127.0.0.1", port).await,
+            Err(DnsError::Unsupported(message)) if message.contains("HTTP outbound")
+        ));
+        for (proxy, reason) in [("REJECT", "resolves to REJECT"), ("missing", "is unknown")] {
+            assert!(matches!(
+                dialer.dial_udp(proxy, "127.0.0.1", port).await,
+                Err(DnsError::Resolve(message)) if message.contains(reason)
+            ));
+        }
+        let session = dialer
+            .dial_udp("direct", "127.0.0.1", port)
+            .await
+            .expect("DIRECT session");
+        assert_eq!(session.tcp_proxy(), Some("DIRECT"));
     }
 
     #[test]

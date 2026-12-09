@@ -457,6 +457,94 @@ async fn udp_socks5_associate_roundtrip() {
 }
 
 #[tokio::test]
+async fn proxied_udp_dns_dials_a_socks5_group_with_the_upstream_hostname() {
+    timeout(Duration::from_secs(10), async {
+        let socks = TcpListener::bind("127.0.0.1:0").await.expect("SOCKS5 bind");
+        let socks_addr = socks.local_addr().expect("SOCKS5 address");
+        let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay bind");
+        let relay_port = relay.local_addr().expect("relay address").port();
+        let peer = tokio::spawn(async move {
+            let (mut control, _) = socks.accept().await.expect("SOCKS5 accept");
+            let mut greeting = [0u8; 3];
+            control
+                .read_exact(&mut greeting)
+                .await
+                .expect("SOCKS5 greeting");
+            assert_eq!(greeting, [5, 1, 0]);
+            control
+                .write_all(&[5, 0])
+                .await
+                .expect("SOCKS5 authentication reply");
+            let mut associate = [0u8; 10];
+            control
+                .read_exact(&mut associate)
+                .await
+                .expect("UDP ASSOCIATE");
+            assert_eq!(associate, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let mut bound = vec![5, 0, 0, 1, 127, 0, 0, 1];
+            bound.extend_from_slice(&relay_port.to_be_bytes());
+            control
+                .write_all(&bound)
+                .await
+                .expect("UDP ASSOCIATE reply");
+
+            let mut datagram = [0u8; 1500];
+            let (length, client) = relay.recv_from(&mut datagram).await.expect("DNS datagram");
+            let mut header = b"\0\0\0\x03\x08dns.test".to_vec();
+            header.extend_from_slice(&5300u16.to_be_bytes());
+            let request = datagram[..length]
+                .strip_prefix(&*header)
+                .expect("SOCKS5 domain target");
+            let response = a_response(request, [192, 0, 2, 48]).expect("DNS response");
+            header.extend_from_slice(&response);
+            relay
+                .send_to(&header, client)
+                .await
+                .expect("relay DNS answer");
+        });
+
+        let mut config = test_config();
+        config.dns = DnsConfig {
+            enable: true,
+            listen: Some(free_local_addr()),
+            nameservers: vec![DnsServerSpec::parse("udp://dns.test:5300#outer")],
+            use_hosts: false,
+            use_system_hosts: false,
+            ..DnsConfig::default()
+        };
+        config.outbounds.insert(
+            "socks-dns".to_string(),
+            ConfigOutbound::Socks5(Socks5Outbound {
+                server: socks_addr.ip().to_string(),
+                port: socks_addr.port(),
+                username: None,
+                password: None,
+            }),
+        );
+        for (group, member) in [("outer", "inner"), ("inner", "socks-dns")] {
+            config.groups.insert(
+                group.to_owned(),
+                ProxyGroup::new(group, GroupKind::Select, vec![member.to_owned()]),
+            );
+        }
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = engine.start().await.expect("server");
+        let dns = server
+            .addresses()
+            .iter()
+            .find(|(name, _)| name == "dns")
+            .expect("DNS listener")
+            .1;
+        let (answer, peer) = tokio::join!(query_a(dns, "example.test."), peer);
+        peer.expect("SOCKS5 peer");
+        assert_eq!(answer, IpAddr::from([192, 0, 2, 48]));
+        server.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn local_socks5_udp_associate_roundtrip() {
     timeout(Duration::from_secs(10), async {
         let echo = udp_echo_server().await;

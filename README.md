@@ -34,9 +34,9 @@ still in progress.
   [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
   and direct DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
-  real-IP-to-domain association for rules. All outbound hostname resolution
-  uses this resolver; proxied DoH upstreams dial through the configured
-  outbounds.
+  real-IP-to-domain association for rules. UDP, TCP, DoT, and DoH nameservers
+  support proxy selectors. Truncated UDP responses retry over TCP through the
+  same outbound.
 - TCP domain sniffing for bare-IP connections: HTTP/1.x `Host` and TLS
   ClientHello SNI feed domain rules and connection tracking. `parse-pure-ip`,
   `force-dns-mapping`, `override-destination`, port ranges, and `skip-domain`
@@ -107,7 +107,7 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
-- DNS message sniffing and proxied DNS upstreams over DoQ or plain UDP.
+- DNS message sniffing and proxied DoQ upstreams.
   Hysteria2 server hostnames still use the system resolver.
 - Per-provider hot swaps and provider `proxy` fetch routing. Provider health
   checks still run only through groups that adopt them.
@@ -247,8 +247,9 @@ real-IP-to-domain map so domain rules still work for transparent TCP, while
 fake-IP mode maps allocated addresses back to their domains before routing and
 dialing. Nameservers support bare IPs, `udp://`, `tcp://`, DoT (`tls://`),
 DoH (`https://`), and DoQ (`quic://`) endpoints. The last `#` selects a proxy.
-Proxied DoH upstreams dial through the engine's outbounds. DoQ supports direct
-dialing only. UDP answers with the truncated (TC) bit are retried over TCP.
+UDP, TCP, DoT, and DoH support proxy selectors. DoQ supports direct dialing.
+UDP answers with the truncated (TC) bit are retried over TCP through the same
+outbound.
 
 A transparent inbound with `block_quic = true` drops UDP/443 before sniffing
 in both TCP and TUN modes. TUN-only mode allows QUIC by default. In mihomo

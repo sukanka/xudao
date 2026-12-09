@@ -37,6 +37,8 @@ const BOOTSTRAP_DEFAULT_TTL: u32 = 300;
 const BOOTSTRAP_MIN_TTL: u32 = 30;
 const BOOTSTRAP_MAX_TTL: u32 = 3600;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum DNS datagram message size.
+pub const MAX_DNS_DATAGRAM_BYTES: usize = u16::MAX as usize;
 const MAX_DOH_BODY_BYTES: usize = 64 * 1024;
 const MAX_TRAILER_LINES: usize = 64;
 
@@ -48,11 +50,35 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> DnsStream for T {}
 
 pub type BoxedIo = Box<dyn DnsStream>;
 
-/// Opens a transport to a proxied DNS upstream. The engine implements this in
-/// the next integration step; the resolver only needs the resulting stream.
+/// A datagram session for one DNS upstream. Each call exchanges one complete
+/// message of at most [`MAX_DNS_DATAGRAM_BYTES`] bytes.
+#[async_trait]
+pub trait DnsDatagramSession: Send {
+    async fn send(&mut self, message: &[u8]) -> Result<(), DnsError>;
+    async fn recv(&mut self) -> Result<Vec<u8>, DnsError>;
+
+    /// The resolved proxy to use for a TCP retry. Returning `None` keeps the
+    /// original selector. Dialers that resolve groups can pin the chosen member.
+    fn tcp_proxy(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Opens a byte stream or datagram session to a DNS upstream.
 #[async_trait]
 pub trait DnsDialer: Send + Sync {
     async fn dial(&self, proxy: Option<&str>, host: &str, port: u16) -> Result<BoxedIo, DnsError>;
+
+    async fn dial_udp(
+        &self,
+        proxy: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Box<dyn DnsDatagramSession>, DnsError> {
+        Err(DnsError::Unsupported(format!(
+            "DNS dialer does not support UDP to `{host}:{port}` via `{proxy}`"
+        )))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -215,24 +241,15 @@ impl Resolver {
     pub fn new(options: ResolverOptions) -> Result<Self, DnsError> {
         let mut warnings = Vec::new();
 
-        let nameservers =
-            build_nameserver_set(&options.nameservers, "dns.nameservers", &mut warnings)?;
-        let default_set = build_nameserver_set(
-            &options.default_nameservers,
-            "dns.default-nameservers",
-            &mut warnings,
-        )?;
+        let nameservers = build_nameserver_set(&options.nameservers, "dns.nameservers")?;
+        let default_set =
+            build_nameserver_set(&options.default_nameservers, "dns.default-nameservers")?;
         let proxy_servers = build_nameserver_set(
             &options.proxy_server_nameservers,
             "dns.proxy-server-nameservers",
-            &mut warnings,
         )?;
-        let fallback = build_nameserver_set(&options.fallback, "dns.fallback", &mut warnings)?;
-        let direct = build_nameserver_set(
-            &options.direct_nameservers,
-            "dns.direct-nameserver",
-            &mut warnings,
-        )?;
+        let fallback = build_nameserver_set(&options.fallback, "dns.fallback")?;
+        let direct = build_nameserver_set(&options.direct_nameservers, "dns.direct-nameserver")?;
 
         let normal = nameservers
             .clone()
@@ -669,7 +686,7 @@ impl Resolver {
         let mut attempted = false;
 
         for server in set.servers() {
-            if direct_only && is_effectively_proxied(server) {
+            if direct_only && server.effective_proxy().is_some() {
                 continue;
             }
             let servers: Vec<Nameserver> = match &server.kind {
@@ -683,16 +700,21 @@ impl Resolver {
                 _ => vec![server.clone()],
             };
             for nameserver in &servers {
-                if direct_only && is_effectively_proxied(nameserver) {
+                if direct_only && nameserver.effective_proxy().is_some() {
                     continue;
                 }
                 attempted = true;
                 let label = nameserver.to_string();
-                let result = timeout(
-                    self.connect_timeout + self.read_timeout,
-                    self.query_nameserver(nameserver, request),
-                )
-                .await;
+                let mut budget = self.connect_timeout + self.read_timeout;
+                if matches!(
+                    nameserver.kind,
+                    NameserverKind::Udp(_) | NameserverKind::UdpHost { .. }
+                ) && nameserver.effective_proxy().is_some()
+                {
+                    // Allow a fresh connect and exchange if UDP needs a TCP retry.
+                    budget = budget.saturating_mul(2);
+                }
+                let result = timeout(budget, self.query_nameserver(nameserver, request)).await;
                 match result {
                     Ok(Ok(response)) => match Message::from_vec(&response) {
                         Ok(message)
@@ -765,10 +787,16 @@ impl Resolver {
                 "system resolver was not expanded".to_string(),
             )),
             NameserverKind::Udp(address) => {
-                if is_effectively_proxied(nameserver) {
-                    return Err(DnsError::Unsupported(format!(
-                        "proxied UDP DNS upstream `{nameserver}` is not supported"
-                    )));
+                if let Some(proxy) = nameserver.effective_proxy() {
+                    return self
+                        .query_udp_proxied(
+                            proxy,
+                            &address.ip().to_string(),
+                            address.port(),
+                            nameserver,
+                            request,
+                        )
+                        .await;
                 }
                 let response = self.query_udp(*address, request).await?;
                 if is_truncated(&response) {
@@ -776,6 +804,15 @@ impl Resolver {
                 } else {
                     Ok(response)
                 }
+            }
+            NameserverKind::UdpHost { host, port } => {
+                let proxy = nameserver.effective_proxy().ok_or_else(|| {
+                    DnsError::Unsupported(format!(
+                        "UDP DNS upstream `{nameserver}` requires a proxy"
+                    ))
+                })?;
+                self.query_udp_proxied(proxy, host, *port, nameserver, request)
+                    .await
             }
             NameserverKind::Tcp(address) => {
                 let mut stream = match nameserver.proxy.as_deref() {
@@ -929,12 +966,17 @@ impl Resolver {
         port: u16,
         label: &Nameserver,
     ) -> Result<BoxedIo, DnsError> {
-        let Some(dialer) = &self.dialer else {
-            return Err(DnsError::Unsupported(format!(
+        self.require_dialer(proxy, label)?
+            .dial(Some(proxy), host, port)
+            .await
+    }
+
+    fn require_dialer(&self, proxy: &str, label: &Nameserver) -> Result<&dyn DnsDialer, DnsError> {
+        self.dialer.as_deref().ok_or_else(|| {
+            DnsError::Unsupported(format!(
                 "DNS upstream `{label}` requires proxy `{proxy}`, but no DNS dialer is configured"
-            )));
-        };
-        dialer.dial(Some(proxy), host, port).await
+            ))
+        })
     }
 
     async fn bootstrap_host(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
@@ -1122,6 +1164,55 @@ impl Resolver {
             .map_err(|_| DnsError::Resolve("timeout reading DoH response".to_string()))?
     }
 
+    async fn query_udp_proxied(
+        &self,
+        proxy: &str,
+        host: &str,
+        port: u16,
+        label: &Nameserver,
+        request: &[u8],
+    ) -> Result<Vec<u8>, DnsError> {
+        if request.len() > MAX_DNS_DATAGRAM_BYTES {
+            return Err(DnsError::Invalid(format!(
+                "DNS datagram request exceeds {MAX_DNS_DATAGRAM_BYTES} bytes"
+            )));
+        }
+        let dialer = self.require_dialer(proxy, label)?;
+        let mut session = timeout(self.connect_timeout, dialer.dial_udp(proxy, host, port))
+            .await
+            .map_err(|_| DnsError::Resolve(format!("timeout connecting to {label} over UDP")))??;
+        let response = timeout(self.read_timeout, async {
+            session.send(request).await?;
+            session.recv().await
+        })
+        .await
+        .map_err(|_| DnsError::Resolve(format!("timeout exchanging UDP DNS with {label}")))??;
+        if response.len() > MAX_DNS_DATAGRAM_BYTES {
+            return Err(DnsError::Invalid(format!(
+                "DNS datagram response from {label} exceeds {MAX_DNS_DATAGRAM_BYTES} bytes"
+            )));
+        }
+        if !is_truncated(&response) {
+            return Ok(response);
+        }
+        // A truncated body may not be parseable, so validate the header before retrying.
+        if response.len() < 12 || response[2] & 0x80 == 0 || response.get(..2) != request.get(..2) {
+            return Err(DnsError::Invalid(format!(
+                "invalid truncated UDP DNS response from {label}"
+            )));
+        }
+
+        let proxy = session.tcp_proxy().unwrap_or(proxy).to_owned();
+        drop(session);
+        let mut stream = timeout(
+            self.connect_timeout,
+            self.dial_proxied(&proxy, host, port, label),
+        )
+        .await
+        .map_err(|_| DnsError::Resolve(format!("timeout connecting to {label} for TCP retry")))??;
+        self.exchange_stream(&mut stream, request).await
+    }
+
     async fn query_udp(&self, address: SocketAddr, request: &[u8]) -> Result<Vec<u8>, DnsError> {
         let socket = bind_udp_socket(address, self.mark)?;
         socket.connect(&address.into())?;
@@ -1130,7 +1221,7 @@ impl Resolver {
         timeout(self.read_timeout, socket.send(request))
             .await
             .map_err(|_| DnsError::Resolve(format!("timeout sending to {address}")))??;
-        let mut buffer = vec![0u8; 65_535];
+        let mut buffer = vec![0u8; MAX_DNS_DATAGRAM_BYTES];
         let length = timeout(self.read_timeout, socket.recv(&mut buffer))
             .await
             .map_err(|_| DnsError::Resolve(format!("timeout querying {address}")))??;
@@ -1230,23 +1321,17 @@ fn bind_udp_socket(address: SocketAddr, mark: Option<u32>) -> io::Result<Socket>
 fn build_nameserver_set(
     values: &[String],
     field: &str,
-    warnings: &mut Vec<String>,
 ) -> Result<Option<Arc<NameserverSet>>, DnsError> {
     let mut servers = Vec::new();
     for raw in values {
         let server = Nameserver::parse(raw)?;
-        if matches!(&server.kind, NameserverKind::Quic { .. }) && is_effectively_proxied(&server) {
+        if matches!(&server.kind, NameserverKind::Quic { .. }) && server.effective_proxy().is_some()
+        {
             let message = format!(
                 "{field}: proxied DoQ DNS upstream `{server}` requires a QUIC-capable dialer"
             );
             tracing::warn!(target: "xudao_dns", "{message}");
             return Err(DnsError::Unsupported(message));
-        }
-        if matches!(&server.kind, NameserverKind::Udp(_)) && is_effectively_proxied(&server) {
-            warnings.push(format!(
-                "{field}: proxied UDP DNS server `{raw}` is not supported; skipping it"
-            ));
-            continue;
         }
         servers.push(server);
     }
@@ -1292,14 +1377,6 @@ fn push_unique(sets: &mut Vec<Arc<NameserverSet>>, set: Arc<NameserverSet>) {
     }
 }
 
-/// `#DIRECT` is an explicit direct transport, not a proxy hop.
-fn is_effectively_proxied(server: &Nameserver) -> bool {
-    server
-        .proxy
-        .as_deref()
-        .is_some_and(|proxy| !proxy.eq_ignore_ascii_case("DIRECT"))
-}
-
 fn build_bootstrap(default_set: Option<&Arc<NameserverSet>>) -> Arc<NameserverSet> {
     let mut servers = Vec::new();
     if let Some(set) = default_set {
@@ -1331,7 +1408,7 @@ fn build_policy(
         builder.define_geosite(code, Arc::clone(matcher));
     }
     for (pattern, values) in &options.nameserver_policy {
-        match build_nameserver_set(values, "dns.nameserver-policy", warnings)? {
+        match build_nameserver_set(values, "dns.nameserver-policy")? {
             Some(set) => {
                 builder.add_rule(pattern.clone(), set);
             }
@@ -1939,16 +2016,13 @@ mod tests {
     }
 
     #[test]
-    fn proxied_udp_upstreams_are_skipped_with_a_warning() {
-        let options = ResolverOptions::new(["udp://1.1.1.1#proxy".to_string()]);
-        let resolver = Resolver::new(options).expect("resolver");
-        assert!(
-            resolver
-                .warnings()
-                .iter()
-                .any(|warning| warning.contains("proxied UDP")),
-            "warnings: {:?}",
-            resolver.warnings()
+    fn proxied_udp_upstreams_are_retained() {
+        let resolver =
+            Resolver::new(ResolverOptions::new(["udp://1.1.1.1#proxy"])).expect("resolver");
+        assert_eq!(resolver.normal.servers().len(), 1);
+        assert_eq!(
+            resolver.normal.servers()[0].to_string(),
+            "udp://1.1.1.1:53#proxy"
         );
     }
 

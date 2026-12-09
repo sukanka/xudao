@@ -22,6 +22,8 @@ pub enum NameserverKind {
     System,
     /// Plain DNS over UDP.
     Udp(SocketAddr),
+    /// Plain DNS over UDP to a hostname carried by a proxy.
+    UdpHost { host: String, port: u16 },
     /// Plain DNS over TCP.
     Tcp(SocketAddr),
     /// DNS over TLS (RFC 7858), default port 853.
@@ -61,7 +63,21 @@ impl Nameserver {
         let kind = if value.eq_ignore_ascii_case("system") {
             NameserverKind::System
         } else if let Some(rest) = value.strip_prefix("udp://") {
-            NameserverKind::Udp(parse_ip_socket(rest, 53, value)?)
+            match parse_ip_socket(rest, 53, value) {
+                Ok(address) => NameserverKind::Udp(address),
+                Err(DnsError::Unsupported(_)) if effective_proxy(proxy.as_deref()).is_some() => {
+                    let (host, port) = parse_host_port(rest, 53, value)?;
+                    if rest.trim_start().starts_with('[')
+                        || ServerName::try_from(host.as_str()).is_err()
+                    {
+                        return Err(DnsError::Config(format!(
+                            "DNS server `{value}` has an invalid UDP host"
+                        )));
+                    }
+                    NameserverKind::UdpHost { host, port }
+                }
+                Err(error) => return Err(error),
+            }
         } else if let Some(rest) = value.strip_prefix("tcp://") {
             NameserverKind::Tcp(parse_ip_socket(rest, 53, value)?)
         } else if let Some(rest) = value.strip_prefix("tls://") {
@@ -93,9 +109,14 @@ impl Nameserver {
         self.proxy.is_some()
     }
 
+    pub(crate) fn effective_proxy(&self) -> Option<&str> {
+        effective_proxy(self.proxy.as_deref())
+    }
+
     pub fn host(&self) -> Option<&str> {
         match &self.kind {
-            NameserverKind::Tls { host, .. }
+            NameserverKind::UdpHost { host, .. }
+            | NameserverKind::Tls { host, .. }
             | NameserverKind::Https { host, .. }
             | NameserverKind::Quic { host, .. } => Some(host),
             NameserverKind::System | NameserverKind::Udp(_) | NameserverKind::Tcp(_) => None,
@@ -108,6 +129,7 @@ impl fmt::Display for Nameserver {
         match &self.kind {
             NameserverKind::System => write!(formatter, "system"),
             NameserverKind::Udp(address) => write!(formatter, "udp://{address}"),
+            NameserverKind::UdpHost { host, port } => write!(formatter, "udp://{host}:{port}"),
             NameserverKind::Tcp(address) => write!(formatter, "tcp://{address}"),
             NameserverKind::Tls { host, port } => write!(formatter, "tls://{host}:{port}"),
             NameserverKind::Https { host, port, path } => {
@@ -126,8 +148,11 @@ impl fmt::Display for Nameserver {
     }
 }
 
-/// Parse a plain UDP/TCP upstream. These transports require an IP address;
-/// hostnames are only resolvable for DoT, DoH, and DoQ with bootstrap DNS.
+fn effective_proxy(proxy: Option<&str>) -> Option<&str> {
+    proxy.filter(|proxy| !proxy.eq_ignore_ascii_case("DIRECT"))
+}
+
+/// Parse an IP literal with an optional port for a plain DNS upstream.
 fn parse_ip_socket(rest: &str, default_port: u16, original: &str) -> Result<SocketAddr, DnsError> {
     let rest = rest.trim();
     if rest.is_empty() {
@@ -151,7 +176,7 @@ fn parse_ip_socket(rest: &str, default_port: u16, original: &str) -> Result<Sock
         return Ok(SocketAddr::new(ip, default_port));
     }
     Err(DnsError::Unsupported(format!(
-        "plain DNS server `{original}` must use an IP address; use tls://, https://, or quic:// for hostnames"
+        "plain DNS server `{original}` must use an IP address"
     )))
 }
 
