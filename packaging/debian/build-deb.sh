@@ -240,9 +240,13 @@ chmod 0755 "$pkgroot/DEBIAN/postrm"
         LC_ALL=C sort -z | xargs -0 md5sum
 ) >"$pkgroot/DEBIAN/md5sums"
 
-mkdir -p "$output_dir"
-output_dir=$(CDPATH='' cd -- "$output_dir" && pwd)
-deb="$output_dir/xudao_${version}-${revision}_${arch}.deb"
+case "$version-$revision-$arch" in
+*/*)
+    echo 'error: package filename fields must not contain a slash' >&2
+    exit 1
+    ;;
+esac
+deb="$workdir/xudao_${version}-${revision}_${arch}.deb"
 
 build_deb_fallback() {
     root=$1
@@ -277,4 +281,4 @@ else
     echo "note: dpkg-deb not found; used ar/tar fallback" >&2
 fi
 
-printf 'Built %s\n' "$deb"
+sh "$script_dir/../common/publish-package.sh" "$deb" "$output_dir"

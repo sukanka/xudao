@@ -36,9 +36,11 @@ fi
 
 # Seed the example configuration only on a fresh install. An upgrade must never
 # replace an existing config.toml, which may contain credentials.
-if [ "$1" = "configure" ] && [ -z "$2" ] && [ ! -e /etc/xudao/config.toml ]; then
-    install -o xudao -g xudao -m 0600 \
-        /usr/share/xudao/config.toml.example /etc/xudao/config.toml
+if [ "$1" = "configure" ] && [ -z "$2" ] && [ ! -e /etc/xudao/config.toml ] && [ ! -L /etc/xudao/config.toml ]; then
+    (
+        umask 077
+        cp -nT /usr/share/xudao/config.toml.example /etc/xudao/config.toml
+    )
 fi
 
 # Repair ownership left by a manual root run, but never rewrite content.

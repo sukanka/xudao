@@ -323,9 +323,4 @@ for expected in \
         fail "tmpfiles missing: $expected"
 done
 
-mkdir -p "$output_dir"
-output_dir=$(CDPATH='' cd -- "$output_dir" && pwd)
-dest="$output_dir/$(basename "$rpm_file")"
-cp "$rpm_file" "$dest"
-
-printf 'Built %s\n' "$dest"
+sh "$script_dir/../common/publish-package.sh" "$rpm_file" "$output_dir"

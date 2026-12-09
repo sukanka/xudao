@@ -11,8 +11,8 @@ if [ "$1" = "purge" ]; then
             echo "xudao: preserving modified /etc/xudao/config.toml" >&2
         fi
     fi
-    # Provider caches and other runtime state are reproducible.
-    rm -rf /var/lib/xudao
+    # Named download routes can require an operator-provided seed for restart.
+    rmdir /var/lib/xudao 2>/dev/null || true
     rmdir /etc/xudao 2>/dev/null || true
 fi
 

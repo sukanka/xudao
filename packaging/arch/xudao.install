@@ -30,12 +30,12 @@ post_install() {
         systemd-tmpfiles --create /usr/lib/tmpfiles.d/xudao.conf >/dev/null 2>&1 || true
     fi
 
-    if [ ! -e /etc/xudao/config.toml ]; then
-        install -o xudao -g xudao -m 0600 \
-            /usr/share/xudao/config.toml.example /etc/xudao/config.toml || {
-            echo "xudao: failed to seed /etc/xudao/config.toml" >&2
-            return 1
-        }
+    if [ ! -e /etc/xudao/config.toml ] && [ ! -L /etc/xudao/config.toml ]; then
+        (
+            umask 077
+            cp -nT /usr/share/xudao/config.toml.example /etc/xudao/config.toml
+        ) || return 1
+        chown -h xudao:xudao /etc/xudao/config.toml || return 1
     fi
 
     if command -v systemctl >/dev/null 2>&1; then

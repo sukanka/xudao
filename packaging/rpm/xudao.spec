@@ -82,9 +82,8 @@ if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create %{_tmpfilesdir}/xudao.conf >/dev/null 2>&1 || :
 fi
 install -d -o xudao -g xudao -m 0700 /etc/xudao /var/lib/xudao || exit 1
-if [ "${1:-0}" -eq 1 ] && [ ! -e /etc/xudao/config.toml ]; then
-    install -o xudao -g xudao -m 0600 \
-        %{_datadir}/xudao/config.toml.example /etc/xudao/config.toml || exit 1
+if [ "${1:-0}" -eq 1 ] && [ ! -e /etc/xudao/config.toml ] && [ ! -L /etc/xudao/config.toml ]; then
+    (umask 077; cp -nT %{_datadir}/xudao/config.toml.example /etc/xudao/config.toml) || exit 1
 fi
 if [ -f /etc/xudao/config.toml ] && [ ! -L /etc/xudao/config.toml ]; then
     if [ "$(stat -c '%U' /etc/xudao/config.toml 2>/dev/null || echo '')" = "root" ]; then

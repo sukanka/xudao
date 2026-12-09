@@ -1,16 +1,15 @@
 # Linux distribution packages
 
-Status: Debian `.deb`, Arch pacman, and RPM recipes are available under
-[`packaging/`](../packaging/). The manual, systemd-based installation remains
-[`packaging/README.md`](../packaging/README.md); this document covers the
-distribution package helpers. The recipes consume an existing release binary
-and never install, enable, start, or publish a package.
+The Debian, Arch, and RPM recipes build local artifacts from an existing
+release binary. All three take `target/release/xudao` (or `--binary PATH`)
+and write the completed package to `target/packages/`. The output filesystem
+must support hard links. The builder links the complete artifact into place in
+one operation. An existing destination, including a symlink, causes the build
+to fail and preserves that destination. Use a new `--output DIR` to rebuild
+the same version. [Package recipes](../packaging/)
 
-The recipes deliberately do not ship a binary, package, or source archive in
-Git. All three builders require `target/release/xudao` (or `--binary PATH`) and
-write their output to `target/packages/`, which is already ignored by Git.
-
-The manual install layout and the systemd unit remain authoritative.
+The manual installation guide covers the service layout, systemd unit, and
+permissions. [Manual systemd installation](../packaging/README.md)
 
 ## 1. Requirements
 
@@ -58,7 +57,7 @@ cargo xtask ebpf build
 cargo build --release -p xudao --features ebpf
 ```
 
-Both builders default to `target/release/xudao`. Use `--binary PATH` to package
+All three builders default to `target/release/xudao`. Use `--binary PATH` to package
 a binary from another location, for example a cross-compiled or previously
 built release.
 
@@ -145,8 +144,8 @@ sudo apt install ./target/packages/xudao_0.1.0-1_amd64.deb
 # Remove the package and stop the service; keep configuration and state.
 sudo apt remove xudao
 
-# Purge. Unmodified seeded configuration and /var/lib/xudao are removed; a
-# modified /etc/xudao/config.toml is preserved and reported.
+# Purge removes an unmodified example and empty directories. A modified
+# configuration and nonempty state, including provider seeds, are preserved.
 sudo apt purge xudao
 ```
 
@@ -164,8 +163,9 @@ configuration exists.
 packaging/arch/build-arch.sh
 ```
 
-The script copies the binary and support files into a temporary `makepkg`
-staging directory, replaces `pkgver` and `sha256sums`, and writes:
+The script copies the binary and support files into a private temporary
+`makepkg` directory, sets build, source, log and package destinations there,
+and substitutes `pkgver` and `sha256sums`. The resulting package is published at
 
 ```
 target/packages/xudao-bin-<version>-<pkgrel>-<arch>.pkg.tar.zst

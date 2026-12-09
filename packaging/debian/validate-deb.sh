@@ -129,8 +129,8 @@ printf '%s\n' "$postinst" | grep -qF 'try-restart xudao.service' ||
 postrm=$(dpkg-deb --ctrl-tarfile "$deb" | tar -xOf - ./postrm)
 printf '%s\n' "$postrm" | grep -qF 'preserving modified /etc/xudao/config.toml' ||
     fail "postrm must preserve a modified config on purge"
-printf '%s\n' "$postrm" | grep -qF 'rm -rf /var/lib/xudao' ||
-    fail "postrm must remove the state directory on purge"
+printf '%s\n' "$postrm" | grep -qF 'rmdir /var/lib/xudao' ||
+    fail "postrm must preserve nonempty state on purge"
 if printf '%s\n' "$postrm" | grep -qF '@CONFIG_SHA256@'; then
     fail "postrm contains an unsubstituted config hash"
 fi

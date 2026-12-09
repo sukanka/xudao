@@ -156,7 +156,8 @@ rm -f "$stage/PKGBUILD.bak"
 
 (
     cd "$stage"
-    makepkg --nodeps --nocheck --noconfirm --nosign
+    PKGDEST="$PWD" SRCDEST="$PWD" BUILDDIR="$PWD" LOGDEST="$PWD" SRCPKGDEST="$PWD" \
+        makepkg --nodeps --nocheck --noconfirm --nosign
 )
 
 pkg_file=$(find "$stage" -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit)
@@ -258,9 +259,4 @@ printf '%s\n' "$install_text" | grep -qF 'post_upgrade' ||
 printf '%s\n' "$install_text" | grep -qF 'try-restart xudao.service' ||
     fail ".INSTALL must restart an existing service on upgrade"
 
-mkdir -p "$output_dir"
-output_dir=$(CDPATH='' cd -- "$output_dir" && pwd)
-dest="$output_dir/$(basename "$pkg_file")"
-cp "$pkg_file" "$dest"
-
-printf 'Built %s\n' "$dest"
+sh "$script_dir/../common/publish-package.sh" "$pkg_file" "$output_dir"
