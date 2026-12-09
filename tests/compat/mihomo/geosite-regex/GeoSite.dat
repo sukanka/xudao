@@ -1,0 +1,8 @@
+
+´
+GEOSITE-TESTkeywordtestsuffix.test
+exact.test* ^images(-\d)?\.gog-statics\.com$
+cn'(?i)^UPPER-INSENSITIVE\.test$
+cncdn[0-9]+\.downloads\.test$
+
+GEOSITE-BAD[

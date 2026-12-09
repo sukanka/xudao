@@ -1,0 +1,31 @@
+# GEOSITE regex regression fixture.
+#
+# `GeoSite.dat` in this directory is committed test data. It contains a valid
+# group with exact, suffix, keyword, and bounded regex entries, plus an invalid
+# regex group that is only selected by `reload-invalid.yaml`. Selecting a code
+# compiles only that code, so this configuration loads and routes while the
+# invalid group stays dormant.
+#
+# Rule 2 uses a lowercase code with an uppercase attribute and rule 3 uses an
+# uppercase code, both of which must match the mixed-case GeoSite data.
+mixed-port: 7890
+
+proxies:
+  - { name: node, type: direct }
+
+proxy-groups:
+  - name: proxy
+    type: select
+    proxies: [node, DIRECT]
+
+dns:
+  enable: false
+  nameserver-policy:
+    'geosite:geosite-test@CN':
+      - system
+
+rules:
+  - DOMAIN,images.gog-statics.com,DIRECT
+  - GEOSITE,geosite-test@CN,proxy
+  - GEOSITE,GEOSITE-TEST,node
+  - MATCH,DIRECT

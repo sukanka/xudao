@@ -1,0 +1,23 @@
+# Loads successfully: routing selects only the valid `GEOSITE-TEST` group, and
+# the DNS `geosite:geosite-bad` policy is compiled later when the engine builds a
+# snapshot. Selecting the invalid regex group must reject the reload before the
+# live snapshot is swapped.
+mixed-port: 7890
+
+proxies:
+  - { name: node, type: direct }
+
+proxy-groups:
+  - name: proxy
+    type: select
+    proxies: [node, DIRECT]
+
+dns:
+  enable: false
+  nameserver-policy:
+    'geosite:geosite-bad':
+      - system
+
+rules:
+  - GEOSITE,geosite-test@CN,proxy
+  - MATCH,DIRECT
