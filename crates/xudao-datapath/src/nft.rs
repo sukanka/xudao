@@ -267,9 +267,15 @@ fn script(
 /// a new flow so a map update cannot split an established proxied flow. A
 /// marked packet that is not `ct state new` falls through to the normal
 /// capture path and keeps the decision its flow started with.
+///
+/// The matching rules use the `accept` verdict, not `return`: `return` from a
+/// jumped regular chain only resumes the caller, so the packet would continue
+/// into the TPROXY and UDP/TUN capture rules below the jump. `accept` ends
+/// evaluation of the `prerouting` base chain, which is the documented "return
+/// before capture" behavior.
 fn direct_rules() -> String {
     format!(
-        "        ct mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} return\n        meta mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} ct state new ct mark set ct mark | {DIRECT_MARK:#x} return\n"
+        "        ct mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} accept\n        meta mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} ct state new ct mark set ct mark | {DIRECT_MARK:#x} accept\n"
     )
 }
 
@@ -656,13 +662,16 @@ mod tests {
         let direct = chain_body(&script, "direct");
 
         let existing = direct
-            .find("ct mark & 0x8 == 0x8 return")
+            .find("ct mark & 0x8 == 0x8 accept")
             .expect("existing direct conntrack bypass");
         let activation = direct
-            .find("meta mark & 0x8 == 0x8 ct state new ct mark set ct mark | 0x8 return")
+            .find("meta mark & 0x8 == 0x8 ct state new ct mark set ct mark | 0x8 accept")
             .expect("new-flow direct activation");
         assert!(existing < activation);
         assert_eq!(direct.matches("ct mark set").count(), 1);
+        // `return` would only resume the caller chain and fall through to the
+        // TPROXY/UDP capture rules after the jump.
+        assert!(!direct.contains("return"));
 
         // The loader owns activation: the generated table must not jump to
         // the direct chain before eBPF attached successfully.

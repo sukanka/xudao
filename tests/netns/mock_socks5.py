@@ -17,14 +17,36 @@ def read_exact(connection, count):
 
 def read_address(connection, atyp):
     if atyp == 0x01:
-        read_exact(connection, 6)
+        host = socket.inet_ntoa(read_exact(connection, 4))
     elif atyp == 0x03:
         length = read_exact(connection, 1)[0]
-        read_exact(connection, length + 2)
+        host = read_exact(connection, length).decode()
     elif atyp == 0x04:
-        read_exact(connection, 18)
+        host = socket.inet_ntop(socket.AF_INET6, read_exact(connection, 16))
     else:
         raise ValueError("unsupported address type")
+    port = struct.unpack("!H", read_exact(connection, 2))[0]
+    return host, port
+
+
+def udp_target(datagram):
+    if len(datagram) < 4:
+        return None
+    atyp = datagram[3]
+    if atyp == 0x01 and len(datagram) >= 10:
+        return socket.inet_ntoa(datagram[4:8]), struct.unpack("!H", datagram[8:10])[0]
+    if atyp == 0x03 and len(datagram) >= 5:
+        length = datagram[4]
+        end = 5 + length + 2
+        if len(datagram) >= end:
+            return datagram[5 : 5 + length].decode(), struct.unpack(
+                "!H", datagram[5 + length : end]
+            )[0]
+    if atyp == 0x04 and len(datagram) >= 22:
+        return socket.inet_ntop(socket.AF_INET6, datagram[4:20]), struct.unpack(
+            "!H", datagram[20:22]
+        )[0]
+    return None
 
 
 def echo_tcp(connection):
@@ -45,7 +67,7 @@ def udp_associate(connection):
     relay.settimeout(30)
     while True:
         data, peer = relay.recvfrom(65535)
-        print("socks udp", peer, len(data), flush=True)
+        print("socks udp", udp_target(data), len(data), flush=True)
         relay.sendto(data, peer)
 
 
@@ -57,8 +79,9 @@ def handle(connection):
         request = read_exact(connection, 4)
         if request[0] != 0x05:
             return
-        read_address(connection, request[3])
+        host, port = read_address(connection, request[3])
         if request[1] == 0x01:
+            print("socks connect", host, port, flush=True)
             connection.sendall(b"\x05\x00\x00\x01" + b"\x00" * 6)
             echo_tcp(connection)
         elif request[1] == 0x03:

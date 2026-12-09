@@ -2,8 +2,8 @@ import socket
 import sys
 import threading
 
-UDP_PORT = 19001
-TCP_PORT = 19003
+UDP_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 19001
+TCP_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 19003
 HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
 FAMILY = socket.AF_INET6 if ":" in HOST else socket.AF_INET
 
