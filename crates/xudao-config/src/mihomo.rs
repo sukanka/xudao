@@ -13,11 +13,12 @@ use crate::error::ConfigError;
 use crate::fetch::{ensure_cached, read_text, resolve_path, validate_headers, validate_http_url};
 use crate::filter::CompiledFilter;
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, ExternalControllerCors, FakeIpFilterMode,
-    FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound,
-    InboundProtocols, LogLevel, Mode, Outbound, PortRange, ProfileConfig, ProxyGroup,
-    ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound, SnifferConfig, SnifferProtocol,
-    Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
+    ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig,
+    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
+    PortRange, ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT,
+    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig,
+    VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
@@ -89,6 +90,9 @@ struct MihomoConfig {
     dns: Option<MihomoDns>,
     #[serde(default)]
     tun: Option<MihomoTun>,
+    /// Documented xudao extension; eBPF stays off unless explicitly enabled.
+    #[serde(default)]
+    ebpf: Option<MihomoEbpf>,
     #[serde(default)]
     sniffer: Option<MihomoSniffer>,
     #[serde(default)]
@@ -428,6 +432,20 @@ struct MihomoTun {
     route_exclude_address: Vec<String>,
     #[serde(default)]
     mtu: Option<u16>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MihomoEbpf {
+    #[serde(default)]
+    enable: bool,
+    #[serde(default)]
+    interfaces: Vec<String>,
+    #[serde(default)]
+    require: bool,
+    #[serde(default, alias = "max-rules")]
+    max_rules: Option<u32>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -811,6 +829,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     let rule_provider_caches = providers.refresh_specs();
     let dns = convert_dns(raw.dns, &mut warnings)?;
     let tun = convert_tun(raw.tun, &mut warnings)?;
+    let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
     let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
 
     let api = match raw.external_controller.as_deref() {
@@ -841,6 +860,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         rule_providers,
         rule_provider_caches,
         tun,
+        ebpf,
         sniffer,
         ipv6: raw.ipv6.unwrap_or(false),
         unified_delay: raw.unified_delay,
@@ -1877,6 +1897,19 @@ fn convert_tun(
     }))
 }
 
+fn convert_ebpf(ebpf: Option<MihomoEbpf>, warnings: &mut Vec<String>) -> EbpfConfig {
+    let Some(ebpf) = ebpf else {
+        return EbpfConfig::default();
+    };
+    warn_extra(warnings, "ebpf", &ebpf.extra);
+    EbpfConfig {
+        enable: ebpf.enable,
+        interfaces: ebpf.interfaces,
+        require: ebpf.require,
+        max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
+    }
+}
+
 fn convert_sniffer(
     sniffer: Option<MihomoSniffer>,
     warnings: &mut Vec<String>,
@@ -2343,7 +2376,8 @@ rules: ['MATCH,all']
         assert!(
             result.config.groups["all"]
                 .members
-                .contains(&"cached".to_string())
+                .iter()
+                .any(|member| member == "cached")
         );
     }
 
@@ -2466,6 +2500,143 @@ rules: ['MATCH,vm']
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("nonzero alterId"))
+        );
+    }
+
+    fn ebpf_yaml(ebpf: &str) -> String {
+        format!(
+            r#"mixed-port: 7890
+{ebpf}
+rules: ['MATCH,DIRECT']
+"#
+        )
+    }
+
+    fn parse_ebpf_error(ebpf: &str) -> String {
+        crate::parse_mihomo(&ebpf_yaml(ebpf))
+            .expect_err("config should be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn ebpf_extension_defaults_to_disabled() {
+        let loaded = crate::parse_mihomo("mixed-port: 7890\nrules: ['MATCH,DIRECT']\n")
+            .expect("config should load");
+        assert_eq!(loaded.config.ebpf, EbpfConfig::default());
+        assert!(!loaded.config.ebpf.enable);
+        assert_eq!(loaded.config.ebpf.max_rules, EBPF_MAX_RULES_DEFAULT);
+    }
+
+    #[test]
+    fn parses_ebpf_extension() {
+        let loaded = crate::parse_mihomo(&ebpf_yaml(
+            "ebpf:\n  enable: true\n  interfaces: [lan0, eth0.100]\n  require: true\n  max_rules: 4096",
+        ))
+        .expect("config should load");
+        let ebpf = &loaded.config.ebpf;
+        assert!(ebpf.enable);
+        assert_eq!(ebpf.interfaces, ["lan0", "eth0.100"]);
+        assert!(ebpf.require);
+        assert_eq!(ebpf.max_rules, 4096);
+    }
+
+    #[test]
+    fn rejects_enabled_ebpf_without_interfaces() {
+        let error = parse_ebpf_error("ebpf:\n  enable: true");
+        assert!(error.contains("ebpf.interfaces is empty"), "{error}");
+    }
+
+    #[test]
+    fn rejects_loopback_ebpf_interface() {
+        let error = parse_ebpf_error("ebpf:\n  enable: true\n  interfaces: [lo]");
+        assert!(error.contains("`lo`"), "{error}");
+    }
+
+    #[test]
+    fn rejects_duplicate_ebpf_interfaces() {
+        let error = parse_ebpf_error("ebpf:\n  enable: true\n  interfaces: [lan0, lan0]");
+        assert!(error.contains("duplicate interface"), "{error}");
+    }
+
+    #[test]
+    fn rejects_tun_device_as_ebpf_interface() {
+        let config = "mixed-port: 7890\ntun:\n  enable: true\n  device: xudao0\nebpf:\n  enable: true\n  interfaces: [xudao0]\nrules: ['MATCH,DIRECT']\n";
+        let error = crate::parse_mihomo(config)
+            .expect_err("config should be rejected")
+            .to_string();
+        assert!(error.contains("configured TUN device"), "{error}");
+    }
+
+    #[test]
+    fn rejects_invalid_ebpf_interface_names() {
+        for (name, reason) in [("bad name", "space"), ("abcdefghijklmnop", "too long")] {
+            let ebpf = format!("ebpf:\n  enable: true\n  interfaces: ['{name}']");
+            let error = parse_ebpf_error(&ebpf);
+            assert!(
+                error.contains("not a valid Linux interface name"),
+                "{reason}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_ebpf_max_rules_bounds() {
+        let error = parse_ebpf_error("ebpf:\n  max_rules: 0");
+        assert!(error.contains("greater than zero"), "{error}");
+
+        let error = parse_ebpf_error("ebpf:\n  max_rules: 65537");
+        assert!(error.contains("hard limit of 65536"), "{error}");
+
+        let config = ebpf_yaml("ebpf:\n  max_rules: 65536");
+        assert!(crate::parse_mihomo(&config).is_ok());
+    }
+
+    #[test]
+    fn warns_about_unknown_ebpf_keys_and_preserves_top_level_extras() {
+        let loaded = crate::parse_mihomo(&format!(
+            "mixed-port: 7890\nfrobnicate: true\n{}\nrules: ['MATCH,DIRECT']\n",
+            "ebpf:\n  frobnicate: true"
+        ))
+        .expect("config should load");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ebpf has unsupported keys: frobnicate")),
+            "{:?}",
+            loaded.warnings
+        );
+        assert!(
+            loaded.warnings.iter().any(|warning| warning
+                .contains("top-level mihomo config has unsupported keys")
+                && warning.contains("frobnicate")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn warns_when_disabled_ebpf_has_interfaces() {
+        let loaded =
+            crate::parse_mihomo(&ebpf_yaml("ebpf:\n  interfaces: [lan0]\n  require: true"))
+                .expect("config should load");
+        assert!(!loaded.config.ebpf.enable);
+        assert_eq!(loaded.config.ebpf.interfaces, ["lan0"]);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("interface list is inert")),
+            "{:?}",
+            loaded.warnings
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("requirement is inert")),
+            "{:?}",
+            loaded.warnings
         );
     }
 }

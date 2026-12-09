@@ -11,10 +11,10 @@ use crate::dns_conf::parse_servers;
 use crate::error::ConfigError;
 use crate::fetch::{ensure_cached, resolve_path, validate_headers, validate_http_url};
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, FindProcessMode, GroupKind, HttpOutbound,
-    Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, ProxyGroup,
-    ProxyProviderKind, REJECT, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, TunConfig,
-    VlessOutbound, VmessOutbound, WsOptions,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
+    FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
+    LogLevel, Mode, Outbound, ProxyGroup, ProxyProviderKind, REJECT, ShadowsocksOutbound,
+    Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
@@ -38,6 +38,8 @@ struct NativeConfig {
     dns: NativeDns,
     #[serde(default)]
     tun: Option<NativeTun>,
+    #[serde(default)]
+    ebpf: Option<NativeEbpf>,
     #[serde(default, rename = "rule-providers")]
     rule_providers: BTreeMap<String, NativeRuleProvider>,
     #[serde(flatten)]
@@ -87,6 +89,20 @@ struct NativeTun {
     route_exclude_address: Vec<String>,
     #[serde(default)]
     mtu: Option<u16>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NativeEbpf {
+    #[serde(default)]
+    enable: bool,
+    #[serde(default)]
+    interfaces: Vec<String>,
+    #[serde(default)]
+    require: bool,
+    #[serde(default)]
+    max_rules: Option<u32>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -645,6 +661,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     let rule_provider_caches = providers.refresh_specs();
     let dns = convert_dns(raw.dns)?;
     let tun = convert_tun(raw.tun, &mut warnings)?;
+    let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
     let mut config = Config {
         mode,
         log_level,
@@ -657,6 +674,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         rule_providers,
         rule_provider_caches,
         tun,
+        ebpf,
         find_process_mode,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,
@@ -698,6 +716,21 @@ fn convert_tun(
         route_exclude_address,
         mtu: tun.mtu,
     }))
+}
+
+fn convert_ebpf(ebpf: Option<NativeEbpf>, warnings: &mut Vec<String>) -> EbpfConfig {
+    let Some(ebpf) = ebpf else {
+        return EbpfConfig::default();
+    };
+    for key in ebpf.extra.keys() {
+        warnings.push(format!("unknown key `{key}` in ebpf"));
+    }
+    EbpfConfig {
+        enable: ebpf.enable,
+        interfaces: ebpf.interfaces,
+        require: ebpf.require,
+        max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
+    }
 }
 
 fn parse_interval(value: &IntervalValue, field: &str) -> Result<u64, ConfigError> {
@@ -2018,5 +2051,154 @@ value = -1
 target = "REJECT"
 "#;
         assert!(parse(config).is_err());
+    }
+
+    fn ebpf_toml(ebpf: &str) -> String {
+        format!(
+            r#"version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+{ebpf}
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+        )
+    }
+
+    fn parse_ebpf_error(ebpf: &str) -> String {
+        crate::parse_native(&ebpf_toml(ebpf))
+            .expect_err("config should be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn ebpf_defaults_to_disabled() {
+        let result = crate::parse_native(MINIMAL).expect("config should load");
+        assert!(!result.config.ebpf.enable);
+        assert!(!result.config.ebpf.require);
+        assert!(result.config.ebpf.interfaces.is_empty());
+        assert_eq!(result.config.ebpf.max_rules, EBPF_MAX_RULES_DEFAULT);
+        assert_eq!(result.config.ebpf, EbpfConfig::default());
+    }
+
+    #[test]
+    fn parses_ebpf_settings() {
+        let config = ebpf_toml(
+            r#"[ebpf]
+enable = true
+interfaces = ["lan0", "eth0.100"]
+require = true
+max_rules = 4096"#,
+        );
+        let result = crate::parse_native(&config).expect("config should load");
+        let ebpf = &result.config.ebpf;
+        assert!(ebpf.enable);
+        assert_eq!(ebpf.interfaces, ["lan0", "eth0.100"]);
+        assert!(ebpf.require);
+        assert_eq!(ebpf.max_rules, 4096);
+    }
+
+    #[test]
+    fn rejects_enabled_ebpf_without_interfaces() {
+        let error = parse_ebpf_error("[ebpf]\nenable = true");
+        assert!(error.contains("ebpf.interfaces is empty"), "{error}");
+    }
+
+    #[test]
+    fn rejects_loopback_ebpf_interface() {
+        let error = parse_ebpf_error("[ebpf]\nenable = true\ninterfaces = [\"lo\"]");
+        assert!(error.contains("`lo`"), "{error}");
+    }
+
+    #[test]
+    fn rejects_duplicate_ebpf_interfaces() {
+        let error = parse_ebpf_error("[ebpf]\nenable = true\ninterfaces = [\"lan0\", \"lan0\"]");
+        assert!(error.contains("duplicate interface"), "{error}");
+    }
+
+    #[test]
+    fn rejects_tun_device_as_ebpf_interface() {
+        let config = r#"version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[tun]
+enable = true
+device = "xudao0"
+[ebpf]
+enable = true
+interfaces = ["xudao0"]
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let error = crate::parse_native(config)
+            .expect_err("config should be rejected")
+            .to_string();
+        assert!(error.contains("configured TUN device"), "{error}");
+    }
+
+    #[test]
+    fn rejects_invalid_ebpf_interface_names() {
+        for (name, reason) in [("bad name", "space"), ("abcdefghijklmnop", "too long")] {
+            let ebpf = format!("[ebpf]\nenable = true\ninterfaces = [\"{name}\"]");
+            let error = parse_ebpf_error(&ebpf);
+            assert!(
+                error.contains("not a valid Linux interface name"),
+                "{reason}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_ebpf_max_rules_bounds() {
+        let error = parse_ebpf_error("[ebpf]\nmax_rules = 0");
+        assert!(error.contains("greater than zero"), "{error}");
+
+        let error = parse_ebpf_error("[ebpf]\nmax_rules = 65537");
+        assert!(error.contains("hard limit of 65536"), "{error}");
+
+        let config = ebpf_toml("[ebpf]\nmax_rules = 65536");
+        assert!(crate::parse_native(&config).is_ok());
+    }
+
+    #[test]
+    fn warns_about_unknown_ebpf_keys() {
+        let result = crate::parse_native(&ebpf_toml("[ebpf]\nfrobnicate = true"))
+            .expect("config should load");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unknown key `frobnicate` in ebpf")),
+            "{:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn warns_when_disabled_ebpf_has_interfaces_or_require() {
+        let result = crate::parse_native(&ebpf_toml(
+            "[ebpf]\ninterfaces = [\"lan0\"]\nrequire = true",
+        ))
+        .expect("config should load");
+        assert!(!result.config.ebpf.enable);
+        assert_eq!(result.config.ebpf.interfaces, ["lan0"]);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("interface list is inert")),
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("requirement is inert")),
+            "{:?}",
+            result.warnings
+        );
     }
 }

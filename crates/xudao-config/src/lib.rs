@@ -19,12 +19,13 @@ pub use load::{
     parse_mihomo, parse_native,
 };
 pub use model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, ExternalControllerCors,
-    FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound,
-    Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, PortRange,
-    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, RuleProvider,
-    RuleProviderCache, ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound,
-    TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
+    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
+    EBPF_MAX_RULES_HARD, EbpfConfig, ExternalControllerCors, FakeIpFilterMode, FindProcessMode,
+    GroupKind, HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
+    LogLevel, Mode, Outbound, PortRange, ProfileConfig, ProxyGroup, ProxyProvider,
+    ProxyProviderKind, REJECT, RuleProvider, RuleProviderCache, ShadowsocksOutbound, SnifferConfig,
+    SnifferProtocol, Socks5Outbound, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
+    WsOptions,
 };
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,

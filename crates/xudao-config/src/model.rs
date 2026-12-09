@@ -588,6 +588,44 @@ pub struct TunConfig {
     pub mtu: Option<u16>,
 }
 
+/// Default number of compiled fast-path rules.
+///
+/// This is a plan limit, not the size of the kernel map
+/// ([`EBPF_MAX_RULES_HARD`]); see ADR 0010.
+pub const EBPF_MAX_RULES_DEFAULT: u32 = 16_384;
+
+/// Hard upper bound on the number of compiled fast-path rules.
+pub const EBPF_MAX_RULES_HARD: u32 = 65_536;
+
+/// Opt-in eBPF fast-path settings (ADR 0010).
+///
+/// All fields are topology: changing them requires a process restart. Only the
+/// compiled rule maps reload in process. The runtime loader owns kernel, BTF,
+/// capability, and interface existence checks; the config layer validates only
+/// shape and conflicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EbpfConfig {
+    pub enable: bool,
+    /// Ingress interfaces the classifier attaches to. Required when enabled.
+    pub interfaces: Vec<String>,
+    /// Fail startup instead of falling back to TPROXY/TUN when eBPF is
+    /// unavailable.
+    pub require: bool,
+    /// Maximum compiled rules accepted for the fast-path plan.
+    pub max_rules: u32,
+}
+
+impl Default for EbpfConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            interfaces: Vec::new(),
+            require: false,
+            max_rules: EBPF_MAX_RULES_DEFAULT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SnifferProtocol {
     Http,
@@ -722,6 +760,7 @@ pub struct Config {
     /// HTTP rule-provider cache refresh metadata, keyed by provider name.
     pub rule_provider_caches: BTreeMap<String, RuleProviderCache>,
     pub tun: Option<TunConfig>,
+    pub ebpf: EbpfConfig,
     pub sniffer: SnifferConfig,
     pub ipv6: bool,
     pub unified_delay: Option<bool>,
@@ -759,6 +798,7 @@ impl Default for Config {
             rule_providers: BTreeMap::new(),
             rule_provider_caches: BTreeMap::new(),
             tun: None,
+            ebpf: EbpfConfig::default(),
             sniffer: SnifferConfig::default(),
             ipv6: false,
             unified_delay: None,

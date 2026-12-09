@@ -178,6 +178,56 @@ browsers fall back to TCP instead of bypassing the proxy. Set it to false if
 QUIC should go direct. Hysteria2 uses UDP; when its server port is 443,
 `block_quic` must be false or config validation fails.
 
+### 4.1 eBPF fast path (opt-in)
+
+The eBPF fast path is opt-in and off by default, so existing configurations are
+unchanged. It accelerates forwarded TCP ingress on the listed interfaces with a
+classifier that can only mark a flow for direct delivery; everything else punts
+to the existing nftables/TUN path ([ADR 0010](adr/0010-ebpf-fast-path.md)):
+
+```toml
+[ebpf]
+enable = false                 # opt-in; default false
+interfaces = ["lan0", "eth0"]  # ingress interfaces for the classifier
+require = false                # false: fall back; true: fail startup
+max_rules = 16384              # plan limit; 1..=65536
+```
+
+The mihomo YAML frontend accepts the same mapping as a documented xudao
+extension; eBPF stays off unless `enable: true` is set explicitly:
+
+```yaml
+ebpf:
+  enable: true
+  interfaces: [lan0, eth0]
+  require: false
+  max_rules: 16384
+```
+
+- `interfaces` must be non-empty when `enable` is true. Entries must be valid
+  Linux interface names (1-15 characters: letters, digits, `_`, `-`, `.`);
+  duplicates and `lo` are rejected, as is the configured `tun.device`.
+- `require = false` (default) keeps the TPROXY/TUN fallback when the kernel,
+  BTF, capabilities, or the embedded object are unavailable. `require = true`
+  makes startup fail instead.
+- `max_rules` bounds the compiled fast-path plan (default 16384, hard cap
+  65536). The kernel map is sized for the hard cap, so raising the plan limit
+  does not require reloading the eBPF object.
+- `enable`, `interfaces`, `require`, and `max_rules` are topology: changing them
+  requires a process restart. Only compiled rule-map contents reload in
+  process.
+- Config validation checks shape and conflicts only. Interface existence and
+  link state, kernel version, BTF, capabilities, object loading, and attach are
+  runtime loader concerns; with `require = false` they fall back instead of
+  failing the configuration.
+- `enable = false` with a non-empty `interfaces` list is accepted with a warning
+  that the list is inert. Invalid values (including `max_rules = 0` or above the
+  hard cap) fail closed even while disabled.
+- Unknown keys in `[ebpf]` warn; the mihomo frontend never enables eBPF
+  implicitly.
+
+Translation status: the `zh-CN` update for this section is pending.
+
 For `vmess`, `vless`, and `trojan` outbounds, omit `ws` for plain TCP or set
 `ws = { path = "/path", host = "cdn.example.com", headers = { ... } }` to
 select WebSocket. `tls` enables TLS for VMess and VLESS; Trojan is always TLS.
@@ -272,6 +322,8 @@ covers:
   specs);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
+- `ebpf` as a documented xudao extension (`enable`, `interfaces`, `require`,
+  `max_rules`); it remains off unless explicitly enabled (4.1);
 - `sniffer` (enable, DNS mapping, HTTP/TLS TCP port ranges, skipped domains;
   QUIC entries are accepted but pending);
 - `listeners` is not implemented and remains an error when non-empty.
@@ -914,6 +966,9 @@ Translation status: the `zh-CN` update for this section is pending.
 - **Sniffing:** sniffing is advisory. A failed or skipped sniff falls back to
   the configured DNS mapping behavior and never discards or blocks traffic.
 - **TUN:** missing privileges fail at validation/startup, not mid-traffic.
+- **eBPF:** opt-in and best-effort by default; invalid topology fails closed,
+  and unavailable kernel support falls back to the userspace/nftables path
+  unless `ebpf.require` is true.
 - **Transparent capture:** when the configured backend cannot preserve the
   original destination or cannot evaluate a rule type, the flow punts to
   userspace.

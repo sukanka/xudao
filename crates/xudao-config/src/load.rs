@@ -5,7 +5,8 @@ use crate::BuildResult;
 use crate::error::ConfigError;
 use crate::mihomo;
 use crate::model::{
-    Config, DIRECT, FindProcessMode, GroupKind, Mode, Outbound, ProxyGroup, REJECT, SnifferProtocol,
+    Config, DIRECT, EBPF_MAX_RULES_HARD, FindProcessMode, GroupKind, Mode, Outbound, ProxyGroup,
+    REJECT, SnifferProtocol,
 };
 use crate::native;
 
@@ -328,6 +329,7 @@ fn validate(
             }
         }
     }
+    validate_ebpf(config, warnings)?;
     if config.sniffer.enable
         && config
             .sniffer
@@ -374,13 +376,79 @@ fn validate(
     Ok(())
 }
 
-fn validate_tun_device(device: &str) -> Result<(), ConfigError> {
-    let valid = !device.is_empty()
-        && device.len() < 16
-        && device
+fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+    let ebpf = &config.ebpf;
+    if ebpf.max_rules == 0 {
+        return Err(ConfigError::Invalid(
+            "ebpf.max_rules must be greater than zero".to_string(),
+        ));
+    }
+    if ebpf.max_rules > EBPF_MAX_RULES_HARD {
+        return Err(ConfigError::Invalid(format!(
+            "ebpf.max_rules {} exceeds the hard limit of {EBPF_MAX_RULES_HARD}",
+            ebpf.max_rules
+        )));
+    }
+    if ebpf.enable && ebpf.interfaces.is_empty() {
+        return Err(ConfigError::Invalid(
+            "ebpf.enable is true but ebpf.interfaces is empty; list at least one ingress interface"
+                .to_string(),
+        ));
+    }
+
+    let tun_device = config.tun.as_ref().and_then(|tun| tun.device.as_deref());
+    let mut seen = BTreeSet::new();
+    for interface in &ebpf.interfaces {
+        if !is_valid_linux_interface_name(interface) {
+            return Err(ConfigError::Invalid(format!(
+                "ebpf.interfaces entry `{interface}` is not a valid Linux interface name (1-15 characters: letters, digits, `_`, `-`, `.`)"
+            )));
+        }
+        if interface == "lo" {
+            return Err(ConfigError::Invalid(
+                "ebpf.interfaces must not include `lo`; loopback traffic uses the userspace path"
+                    .to_string(),
+            ));
+        }
+        if tun_device == Some(interface.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "ebpf.interfaces must not include the configured TUN device `{interface}`"
+            )));
+        }
+        if !seen.insert(interface.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "ebpf.interfaces contains duplicate interface `{interface}`"
+            )));
+        }
+    }
+
+    if !ebpf.enable {
+        if !ebpf.interfaces.is_empty() {
+            warnings.push(
+                "ebpf.interfaces is set but ebpf.enable is false; the interface list is inert"
+                    .to_string(),
+            );
+        }
+        if ebpf.require {
+            warnings.push(
+                "ebpf.require is true but ebpf.enable is false; the requirement is inert"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_linux_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
-    if valid {
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn validate_tun_device(device: &str) -> Result<(), ConfigError> {
+    if is_valid_linux_interface_name(device) {
         Ok(())
     } else {
         Err(ConfigError::Invalid(format!(
