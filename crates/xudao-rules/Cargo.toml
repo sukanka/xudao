@@ -10,3 +10,10 @@ ipnet.workspace = true
 regex.workspace = true
 thiserror.workspace = true
 xudao-common = { path = "../xudao-common" }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "rules"
+harness = false

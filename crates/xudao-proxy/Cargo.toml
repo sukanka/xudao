@@ -34,8 +34,13 @@ webpki-roots.workspace = true
 xudao-common = { path = "../xudao-common" }
 
 [dev-dependencies]
+criterion.workspace = true
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 quinn.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "relay"
+harness = false

@@ -89,8 +89,8 @@ xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux �
 - 完整的 eBPF 数据面：使用 `bpf_sk_assign` 重定向到 TUN 的 TC redirect、本机
   输出加速、流与 UDP NAT 状态，以及完整规则子集（域名、端口、源地址、进程/
   UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证、
-  rooted Android 的 root 辅助程序和 eBPF 性能基准也尚未完成。首个 Linux 转发
-  入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
+  rooted Android 的 root 辅助程序和 eBPF 数据面吞吐量基准也尚未完成。首个
+  Linux 转发入口 DIRECT 切片已实现；见 [ADR 0010](docs/adr/0010-ebpf-fast-path.md)。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
 - DNS 报文嗅探。
@@ -123,6 +123,23 @@ cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o
 不需要 `rustup`。`cargo xtask ebpf verify` 会检查对象及其 `.BTF` 段。主机构建
 时可用 `XUDAO_EBPF_OBJECT` 覆盖嵌入对象路径。没有对象时，`--features ebpf`
 构建仍会成功，但运行时会报告 `ebpf.unavailable.object` 并回退到 TPROXY/TUN。
+
+## 基准测试
+
+Criterion 微基准覆盖规则匹配、快速路径编译、原生 TOML 与 mihomo YAML 解析，
+以及中继原语。测试是确定性的，不需要网络、root 或内核特性：
+
+```sh
+cargo xtask bench          # cargo bench --workspace
+cargo xtask bench --no-run # 仅编译基准目标
+```
+
+网络命名空间中的 eBPF 吞吐量与延迟基准尚未实现；`tests/netns/` 下基于断言的
+测试框架不会报告 packets/s、CPU 或 p50/p99。详见英文
+[`docs/engineering.md`](docs/engineering.md#14-performance-methodology)。
+
+> 翻译说明：CI 矩阵、依赖检查与基准测试方法目前仅在英文
+> `docs/engineering.md` 中维护。
 
 ## 打包
 

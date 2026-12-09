@@ -19,7 +19,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 aes = "0.9"
@@ -34,6 +34,7 @@ base64 = "0.22"
 bytes = "1"
 chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive"] }
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 fancy-regex = "0.21"
 h2 = "0.4"
 hex = "0.4"

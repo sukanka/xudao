@@ -20,4 +20,9 @@ xudao-common = { path = "../xudao-common" }
 xudao-rules = { path = "../xudao-rules" }
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile = "3"
+
+[[bench]]
+name = "config"
+harness = false
