@@ -334,10 +334,11 @@ struct MihomoProxy {
     auth: Option<String>,
     #[serde(default)]
     auth_str: Option<String>,
+    // Bandwidth hints such as `50 Mbps` are accepted for compatibility.
     #[serde(default)]
-    up: Option<u64>,
+    up: Option<serde_yaml_ng::Value>,
     #[serde(default)]
-    down: Option<u64>,
+    down: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     protocol: Option<String>,
     #[serde(default)]
@@ -512,6 +513,8 @@ struct ProxyStats {
     ignored_fields: BTreeMap<String, usize>,
     skip_cert_verify: usize,
     port_hopping: usize,
+    multiplexing: usize,
+    http_udp: usize,
 }
 
 impl ProxyStats {
@@ -554,6 +557,18 @@ impl ProxyStats {
             warnings.push(format!(
                 "{} Hysteria2 node(s) use ports/mport; port hopping is not implemented, using the base port",
                 self.port_hopping
+            ));
+        }
+        if self.multiplexing > 0 {
+            warnings.push(format!(
+                "{} proxy node(s) enable multiplexing (smux); multiplexing is not implemented and each connection uses a dedicated transport",
+                self.multiplexing
+            ));
+        }
+        if self.http_udp > 0 {
+            warnings.push(format!(
+                "{} HTTP proxy node(s) set udp: true; HTTP outbound UDP is not implemented and UDP flows through them will fail",
+                self.http_udp
             ));
         }
     }
@@ -998,6 +1013,9 @@ fn convert_proxy(
     if proxy.fingerprint.is_some() {
         stats.ignore("fingerprint");
     }
+    if proxy.smux.as_ref().is_some_and(smux_enabled) {
+        stats.multiplexing += 1;
+    }
 
     match kind.as_str() {
         "socks5" => {
@@ -1047,6 +1065,9 @@ fn convert_proxy(
             })?;
             validate_remote(&name, &server, port, "http")?;
             validate_credentials(&name, &proxy.username, &proxy.password, "http")?;
+            if proxy.udp == Some(true) {
+                stats.http_udp += 1;
+            }
             Ok(Some(Outbound::Http(HttpOutbound {
                 server,
                 port,
@@ -1340,6 +1361,20 @@ fn merge_ws_headers(
         target
             .entry(name)
             .or_insert_with(|| values.into_vec().join(", "));
+    }
+}
+
+/// `smux` may be a mapping with `enabled: false`; a bare mapping defaults to
+/// enabled, matching mihomo's opt-in object form.
+fn smux_enabled(value: &serde_yaml_ng::Value) -> bool {
+    match value {
+        serde_yaml_ng::Value::Null => false,
+        serde_yaml_ng::Value::Mapping(map) => map
+            .iter()
+            .find(|(key, _)| key.as_str() == Some("enabled"))
+            .and_then(|(_, value)| value.as_bool())
+            .unwrap_or(true),
+        _ => true,
     }
 }
 
@@ -2687,6 +2722,93 @@ rules: ['MATCH,DIRECT']
                 .any(|warning| warning.contains("requirement is inert")),
             "{:?}",
             loaded.warnings
+        );
+    }
+
+    #[test]
+    fn accepts_quoted_hysteria2_bandwidth_hints() {
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - name: hy
+    type: hysteria2
+    server: 192.0.2.30
+    port: 8443
+    password: fixture
+    up: "50 Mbps"
+    down: "100 Mbps"
+    disable-mtu-discovery: true
+rules: ['MATCH,hy']
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(matches!(
+            result.config.resolve_outbound("hy"),
+            Some(Outbound::Hysteria2(_))
+        ));
+    }
+
+    #[test]
+    fn warns_when_multiplexing_is_enabled() {
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - name: vm-on
+    type: vmess
+    server: 192.0.2.40
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000040
+    smux:
+      enabled: true
+      protocol: h2mux
+      max-connections: 4
+  - name: vm-off
+    type: vmess
+    server: 192.0.2.41
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000041
+    smux:
+      enabled: false
+rules: ['MATCH,vm-on']
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(result.config.resolve_outbound("vm-on").is_some());
+        assert!(result.config.resolve_outbound("vm-off").is_some());
+        assert_eq!(
+            result
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("multiplexing"))
+                .count(),
+            1,
+            "{:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn warns_when_http_udp_is_requested() {
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - name: web
+    type: http
+    server: 192.0.2.50
+    port: 8080
+    udp: true
+rules: ['MATCH,web']
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(matches!(
+            result.config.resolve_outbound("web"),
+            Some(Outbound::Http(_))
+        ));
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("HTTP outbound UDP")),
+            "{:?}",
+            result.warnings
         );
     }
 }
