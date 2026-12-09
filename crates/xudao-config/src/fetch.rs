@@ -9,8 +9,6 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 use url::Url;
 
 use crate::error::ConfigError;
-use crate::model::ProxyProviderKind;
-use crate::provider_routes::validate_selector;
 
 /// Hard limit for a single provider file, cached or fetched.
 pub const MAX_PROVIDER_BYTES: u64 = 8 * 1024 * 1024;
@@ -101,83 +99,6 @@ pub(crate) fn read_text(kind: &str, name: &str, path: &Path) -> Result<String, C
             path.display()
         ))
     })
-}
-
-/// Make sure a cached file for an HTTP provider exists, fetching it when
-/// missing. `path` must already be resolved against the data directory.
-///
-/// A cache hit never touches the network. If a fetch is attempted and fails
-/// while a cache appeared concurrently, the cache is used with a warning.
-pub(crate) fn ensure_cached(
-    kind: &str,
-    name: &str,
-    url: Option<&str>,
-    path: &Path,
-    headers: &BTreeMap<String, Vec<String>>,
-    warnings: &mut Vec<String>,
-) -> Result<PathBuf, ConfigError> {
-    if path.exists() {
-        return Ok(path.to_path_buf());
-    }
-
-    let url = url.ok_or_else(|| {
-        ConfigError::Invalid(format!(
-            "{kind} `{name}` has no cached file and does not define a url"
-        ))
-    })?;
-    validate_http_url(url, kind, name)?;
-    validate_headers(headers, kind, name)?;
-
-    match fetch(url, headers) {
-        Ok(bytes) => {
-            write_atomic(path, &bytes).map_err(|error| {
-                ConfigError::Invalid(format!(
-                    "{kind} `{name}` failed to write cache {}: {error}",
-                    path.display()
-                ))
-            })?;
-            Ok(path.to_path_buf())
-        }
-        Err(reason) => {
-            if path.exists() {
-                warnings.push(format!(
-                    "{kind} `{name}` refresh from {} failed ({reason}); using cached file {}",
-                    redact_url(url),
-                    path.display()
-                ));
-                Ok(path.to_path_buf())
-            } else {
-                Err(ConfigError::Invalid(format!(
-                    "{kind} `{name}` failed to fetch {}: {reason}",
-                    redact_url(url)
-                )))
-            }
-        }
-    }
-}
-
-/// Check explicitly routed requests even when starting from an offline cache.
-pub(crate) fn ensure_routed_cache(
-    kind: &str,
-    name: &str,
-    selector: &str,
-    url: &str,
-    path: &Path,
-    headers: &BTreeMap<String, Vec<String>>,
-) -> Result<(), ConfigError> {
-    validate_selector(kind, name, ProxyProviderKind::Http, Some(selector))?;
-    routed_request(kind, name, url, headers)?;
-    match path.try_exists() {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(ConfigError::Invalid(format!(
-            "{kind} `{name}` uses download selector `{selector}` and needs a seed cache at {} [provider-route-cache-required]",
-            path.display()
-        ))),
-        Err(error) => Err(ConfigError::Invalid(format!(
-            "{kind} `{name}` could not check cache {}: {error}",
-            path.display()
-        ))),
-    }
 }
 
 pub(crate) fn routed_request(
@@ -339,6 +260,14 @@ pub(crate) fn fetch(
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_atomic(path, bytes, false)
+}
+
+pub(crate) fn seed_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_atomic(path, bytes, true)
+}
+
+fn publish_atomic(path: &Path, bytes: &[u8], seed: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -365,9 +294,24 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        if seed {
+            match fs::hard_link(&temp, path) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Concurrent initial loads may publish an identical seed.
+                    if read_bounded("provider", "seed", path).is_ok_and(|current| current == bytes)
+                    {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }
+                result => result,
+            }
+        } else {
+            fs::rename(&temp, path)
+        }
     })();
-    if result.is_err() {
+    if seed || result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result

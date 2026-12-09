@@ -21,12 +21,13 @@ depends on its supplying provider. Reject unknown selectors and dependency
 cycles, including cycles involving nested groups or several proxy providers.
 File providers have no download selector.
 
-Require an existing cache for every explicitly routed HTTP provider during
-configuration load, including providers using `DIRECT`. The loader reports
-which cache and selector need bootstrapping. This permits offline startup and
-keeps config checks and reloads cache-first. Seed the configured cache through
-a trusted route before the first load. Providers without a selector retain the
-existing direct cache-miss and scheduled download path.
+The CLI may bootstrap a missing cache when the selector is explicitly
+`DIRECT` and the origin is an IP literal. The transport applies the derived
+socket mark and uses the same HTTP(S) policy as scheduled routed downloads.
+A hostname requires the engine's direct DNS policy, which can use routes or
+rules supplied by providers. Those origins and named proxies or groups need a
+seed cache. The loader uses an existing cache offline. Providers without a
+selector retain their existing direct download path.
 
 The scheduler resolves the selector in the snapshot that created the schedule.
 It uses the existing group selection and outbound transport, including its
@@ -43,20 +44,28 @@ original origin. The HTTP client owns request framing and rejects conflicting
 configured headers. Fetch diagnostics omit credentials, paths, queries, and
 header values.
 
-Preserve atomic cache replacement, unchanged detection, and coalesced reloads.
-A retired schedule cannot publish a cache update after its replacement starts.
-Downloaded data still goes through the existing configuration validation and
-snapshot swap. A malformed body can replace a cache and fail reload validation,
-leaving the running snapshot live as in ADR 0009.
+Cache-miss downloads stay staged until the config parses and validates. The
+CLI also builds the engine snapshot before publishing new seeds. Seed
+publication leaves existing cache files intact.
+
+For scheduled refreshes, replay the loaded source with one staged provider
+body and existing peer files. Use the normal provider parsers, group expansion,
+rule validation, and engine snapshot construction. Replay cannot fetch missing
+peers. Serialize in-process validation and publication, and check for provider
+files changing during validation or a prepared reload. A rejected candidate
+leaves the cache and snapshot in place. A retired schedule cannot publish an
+in-flight response. Atomic cache replacement applies per file, and accepted
+updates in one round request one validated reload.
 
 ## Consequences
 
 Operators can route both provider downloads through existing outbounds and
-switch select groups while the server is running. New routed deployments need
-a seed cache, including deployments whose selector could otherwise resolve from
-static outbounds. Cross-origin redirects and encoded response bodies are
-unsupported on the routed path. Proxy-provider definitions remain a mihomo
-frontend feature. Both frontends accept the rule-provider selector.
+switch select groups while the server is running. Named selectors and
+hostname-based DIRECT deployments need a seed cache. When several providers
+must change together, an intermediate candidate may be rejected. The live
+reload still performs platform operations such as eBPF publication. Proxy
+providers remain a mihomo frontend feature. Both frontends accept the
+rule-provider selector.
 
 ## Alternatives
 

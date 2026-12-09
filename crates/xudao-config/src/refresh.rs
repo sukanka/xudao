@@ -33,7 +33,7 @@ pub struct ProviderRefreshError {
 }
 
 impl ProviderRefreshError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -53,46 +53,6 @@ impl fmt::Display for ProviderRefreshError {
 }
 
 impl std::error::Error for ProviderRefreshError {}
-
-/// Fetch an HTTP provider and atomically replace its cache when content changed.
-///
-/// The existing cache is left untouched on any failure, so the last good copy
-/// always survives. Headers, redirects, timeouts, the size limit, and the
-/// `0600` cache mode are shared with startup loading.
-pub fn refresh_provider_cache(
-    name: &str,
-    url: &str,
-    path: &Path,
-    headers: &BTreeMap<String, Vec<String>>,
-) -> Result<ProviderCacheStatus, ProviderRefreshError> {
-    refresh_cache("provider", name, url, path, headers)
-}
-
-/// Fetch an HTTP rule provider and atomically replace its cache when content
-/// changed.
-///
-/// This shares the fetch validation and atomic write behavior of
-/// [`refresh_provider_cache`], including leaving the last good cache in place on
-/// any failure and keeping URL credentials out of error messages.
-pub fn refresh_rule_provider_cache(
-    name: &str,
-    url: &str,
-    path: &Path,
-    headers: &BTreeMap<String, Vec<String>>,
-) -> Result<ProviderCacheStatus, ProviderRefreshError> {
-    refresh_cache("rule provider", name, url, path, headers)
-}
-
-fn refresh_cache(
-    kind: &str,
-    name: &str,
-    url: &str,
-    path: &Path,
-    headers: &BTreeMap<String, Vec<String>>,
-) -> Result<ProviderCacheStatus, ProviderRefreshError> {
-    let bytes = download_direct_provider(kind, name, url, headers)?;
-    store_provider_cache(kind, name, path, &bytes)
-}
 
 /// Validate and download a provider using the legacy direct HTTP client.
 pub fn download_direct_provider(
@@ -121,7 +81,7 @@ pub fn routed_provider_request(
 }
 
 /// Compare and atomically publish downloaded provider bytes.
-pub fn store_provider_cache(
+pub(crate) fn store_provider_cache(
     kind: &str,
     name: &str,
     path: &Path,
@@ -154,6 +114,17 @@ mod tests {
     use std::thread::JoinHandle;
 
     use super::*;
+
+    fn fetch_and_store(
+        kind: &str,
+        name: &str,
+        url: &str,
+        path: &Path,
+        headers: &BTreeMap<String, Vec<String>>,
+    ) -> Result<ProviderCacheStatus, ProviderRefreshError> {
+        let bytes = download_direct_provider(kind, name, url, headers)?;
+        store_provider_cache(kind, name, path, &bytes)
+    }
 
     /// Serve one HTTP response, then close the connection.
     fn serve(status: u16, body: &'static [u8]) -> (String, JoinHandle<()>) {
@@ -194,8 +165,14 @@ mod tests {
         let path = directory.path().join("provider.yaml");
         fs::write(&path, b"old").expect("write cache");
 
-        let error = refresh_provider_cache("test", "file:///tmp/provider", &path, &BTreeMap::new())
-            .expect_err("file URL must be rejected");
+        let error = fetch_and_store(
+            "proxy provider",
+            "test",
+            "file:///tmp/provider",
+            &path,
+            &BTreeMap::new(),
+        )
+        .expect_err("file URL must be rejected");
 
         assert_eq!(error.code(), "invalid-url");
         assert_eq!(fs::read(&path).expect("read cache"), b"old");
@@ -212,8 +189,14 @@ mod tests {
             vec!["ok\r\nInjected: yes".to_string()],
         );
 
-        let error = refresh_provider_cache("test", "http://127.0.0.1:1/provider", &path, &headers)
-            .expect_err("line breaks must be rejected");
+        let error = fetch_and_store(
+            "proxy provider",
+            "test",
+            "http://127.0.0.1:1/provider",
+            &path,
+            &headers,
+        )
+        .expect_err("line breaks must be rejected");
 
         assert_eq!(error.code(), "invalid-headers");
         assert_eq!(fs::read(&path).expect("read cache"), b"old");
@@ -231,7 +214,7 @@ mod tests {
         }
 
         let (url, server) = serve(200, b"new\n");
-        let status = refresh_rule_provider_cache("rules", &url, &path, &BTreeMap::new())
+        let status = fetch_and_store("rule provider", "rules", &url, &path, &BTreeMap::new())
             .expect("refresh cache");
         server.join().expect("mock server");
 
@@ -252,7 +235,7 @@ mod tests {
         fs::write(&path, b"same\n").expect("write cache");
 
         let (url, server) = serve(200, b"same\n");
-        let status = refresh_rule_provider_cache("rules", &url, &path, &BTreeMap::new())
+        let status = fetch_and_store("rule provider", "rules", &url, &path, &BTreeMap::new())
             .expect("refresh cache");
         server.join().expect("mock server");
 
@@ -267,7 +250,7 @@ mod tests {
         fs::write(&path, b"old\n").expect("write cache");
 
         let (url, server) = serve(500, b"failure");
-        let error = refresh_rule_provider_cache("rules", &url, &path, &BTreeMap::new())
+        let error = fetch_and_store("rule provider", "rules", &url, &path, &BTreeMap::new())
             .expect_err("status must fail the refresh");
         server.join().expect("mock server");
 
@@ -281,9 +264,14 @@ mod tests {
         let path = directory.path().join("rules.yaml");
         fs::write(&path, b"old").expect("write cache");
 
-        let error =
-            refresh_rule_provider_cache("rules", "file:///tmp/rules", &path, &BTreeMap::new())
-                .expect_err("file URL must be rejected");
+        let error = fetch_and_store(
+            "rule provider",
+            "rules",
+            "file:///tmp/rules",
+            &path,
+            &BTreeMap::new(),
+        )
+        .expect_err("file URL must be rejected");
 
         assert_eq!(error.code(), "invalid-url");
         assert!(error.to_string().contains("rule provider `rules`"));
@@ -301,9 +289,14 @@ mod tests {
             vec!["ok\r\nInjected: yes".to_string()],
         );
 
-        let error =
-            refresh_rule_provider_cache("rules", "http://127.0.0.1:1/rules", &path, &headers)
-                .expect_err("line breaks must be rejected");
+        let error = fetch_and_store(
+            "rule provider",
+            "rules",
+            "http://127.0.0.1:1/rules",
+            &path,
+            &headers,
+        )
+        .expect_err("line breaks must be rejected");
 
         assert_eq!(error.code(), "invalid-headers");
         assert_eq!(fs::read(&path).expect("read cache"), b"old");
@@ -318,7 +311,7 @@ mod tests {
         let token = "fixture-credential";
         let (url, server) = serve_disconnect();
         let url = url.replacen("http://", &format!("http://user:{}@", token), 1);
-        let error = refresh_rule_provider_cache("rules", &url, &path, &BTreeMap::new())
+        let error = fetch_and_store("rule provider", "rules", &url, &path, &BTreeMap::new())
             .expect_err("closed connection must fail the refresh");
         server.join().expect("mock server");
 

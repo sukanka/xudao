@@ -242,7 +242,10 @@ matcher. Compiler tests compare kernel plans with userspace first match.
   never rewrites them, bounds watched files and metadata checks per iteration,
   and keeps the last good snapshot when a changed file fails validation. Changes
   from one round coalesce into one reload. Explicit HTTP download selectors
-  use the engine's outbound transport and require a seed cache on load.
+  use the engine's outbound transport. A literal-IP `DIRECT` origin can
+  bootstrap on a cache miss. Other explicit routes need a seed. HTTP updates
+  are staged and validated against the provider configuration and engine
+  snapshot before replacing a cache.
   [ADR 0006](adr/0006-scheduled-provider-refresh.md),
   [ADR 0009](adr/0009-scheduled-rule-provider-refresh.md),
   [ADR 0013](adr/0013-file-provider-refresh.md),

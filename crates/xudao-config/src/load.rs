@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, MutexGuard};
 
 use crate::BuildResult;
 use crate::error::ConfigError;
@@ -9,6 +10,10 @@ use crate::model::{
     REJECT,
 };
 use crate::native;
+use crate::provider_files::{
+    CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, ProviderFiles, publish_seeds,
+};
+use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -52,6 +57,51 @@ pub fn load_from_path(path: &Path) -> Result<LoadedConfig, ConfigError> {
 /// mihomo resolves provider paths against its `-d` data directory, which may
 /// differ from the configuration file's parent directory.
 pub fn load_from_path_with_base(path: &Path, base: &Path) -> Result<LoadedConfig, ConfigError> {
+    prepare_from_path(path, base, None)?.publish()
+}
+
+/// Configuration and validated, unpublished cache-miss downloads.
+pub struct PreparedConfig {
+    pub loaded: LoadedConfig,
+    seeds: BTreeMap<PathBuf, Vec<u8>>,
+    observed: ObservedProviders,
+}
+
+/// Keeps in-process refresh publication out of a prepared configuration's commit.
+pub struct ProviderCachePublication {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ProviderCachePublication {
+    /// Publish validated seeds without replacing a concurrently created cache.
+    pub fn publish(&self, prepared: PreparedConfig) -> Result<LoadedConfig, ConfigError> {
+        prepared.observed.verify()?;
+        publish_seeds(prepared.seeds)?;
+        Ok(prepared.loaded)
+    }
+}
+
+impl PreparedConfig {
+    /// Check that the provider caches are current and prevent concurrent publication.
+    pub fn begin_publication(&self) -> Result<ProviderCachePublication, ConfigError> {
+        let lock = CACHE_PUBLICATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.observed.verify()?;
+        Ok(ProviderCachePublication { _lock: lock })
+    }
+
+    pub fn publish(self) -> Result<LoadedConfig, ConfigError> {
+        self.begin_publication()?.publish(self)
+    }
+}
+
+/// Parse using the normal provider parsers, holding downloads until publication.
+pub fn prepare_from_path(
+    path: &Path,
+    base: &Path,
+    bootstrap: Option<&DirectSeedFetcher<'_>>,
+) -> Result<PreparedConfig, ConfigError> {
     let metadata = std::fs::metadata(path).map_err(|source| ConfigError::Read {
         path: path.to_path_buf(),
         source,
@@ -76,26 +126,131 @@ pub fn load_from_path_with_base(path: &Path, base: &Path) -> Result<LoadedConfig
         ))
     })?;
 
-    match format {
-        ConfigFormat::Toml => finish(
-            native::parse_at(&text, Some(base))?,
-            ConfigFormat::Toml,
-            Some(base),
-        ),
-        ConfigFormat::MihomoYaml => finish(
-            mihomo::parse_at(&text, Some(base))?,
-            ConfigFormat::MihomoYaml,
-            Some(base),
-        ),
-    }
+    Arc::new(ProviderConfigSource {
+        text: text.into(),
+        format,
+        base: Some(base.to_path_buf()),
+    })
+    .prepare(bootstrap)
 }
 
 pub fn parse_native(text: &str) -> Result<LoadedConfig, ConfigError> {
-    finish(native::parse(text)?, ConfigFormat::Toml, None)
+    parse_text(text, ConfigFormat::Toml)
 }
 
 pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
-    finish(mihomo::parse(text)?, ConfigFormat::MihomoYaml, None)
+    parse_text(text, ConfigFormat::MihomoYaml)
+}
+
+fn parse_text(text: &str, format: ConfigFormat) -> Result<LoadedConfig, ConfigError> {
+    Arc::new(ProviderConfigSource {
+        text: text.into(),
+        format,
+        base: None,
+    })
+    .prepare(None)?
+    .publish()
+}
+
+/// Original source for repeatable validation of provider cache candidates.
+#[derive(PartialEq, Eq)]
+pub struct ProviderConfigSource {
+    text: Arc<str>,
+    format: ConfigFormat,
+    base: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for ProviderConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfigSource")
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProviderConfigSource {
+    fn load(self: &Arc<Self>, files: &mut ProviderFiles<'_>) -> Result<LoadedConfig, ConfigError> {
+        let base = self.base.as_deref();
+        let result = match self.format {
+            ConfigFormat::Toml => native::parse_with_files(&self.text, base, files)?,
+            ConfigFormat::MihomoYaml => mihomo::parse_with_files(&self.text, base, files)?,
+        };
+        let mut loaded = finish(result, self.format, base)?;
+        if !loaded.config.proxy_providers.is_empty()
+            || !loaded.config.rule_provider_caches.is_empty()
+        {
+            loaded.config.provider_source = Some(Arc::clone(self));
+        }
+        Ok(loaded)
+    }
+
+    fn prepare(
+        self: &Arc<Self>,
+        bootstrap: Option<&DirectSeedFetcher<'_>>,
+    ) -> Result<PreparedConfig, ConfigError> {
+        let mut files = ProviderFiles::load(bootstrap);
+        let loaded = self.load(&mut files)?;
+        let (seeds, observed) = files.into_staging();
+        Ok(PreparedConfig {
+            loaded,
+            seeds,
+            observed,
+        })
+    }
+
+    /// Replay the loaded configuration with a staged body, then allow the engine
+    /// to validate the candidate snapshot before publishing the cache.
+    pub fn publish_candidate<G>(
+        self: &Arc<Self>,
+        path: &Path,
+        bytes: Vec<u8>,
+        verify: impl FnOnce(Config) -> Result<G, ProviderRefreshError>,
+    ) -> Result<ProviderCacheStatus, ProviderRefreshError> {
+        if bytes.len() as u64 > crate::MAX_PROVIDER_BYTES {
+            return Err(ProviderRefreshError::new(
+                "fetch-too-large",
+                "provider response exceeds the cache size limit",
+            ));
+        }
+        let _publication = CACHE_PUBLICATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if crate::fetch::read_bounded("provider", "", path).is_ok_and(|current| current == bytes) {
+            return Ok(ProviderCacheStatus::Unchanged);
+        }
+        let conflict = |_| {
+            ProviderRefreshError::new(
+                "provider-cache-conflict",
+                "provider file changed or became unavailable during validation",
+            )
+        };
+        let mut files = ProviderFiles::candidate(path, bytes).map_err(conflict)?;
+        let loaded = self.load(&mut files).map_err(|_| {
+            ProviderRefreshError::new(
+                "provider-candidate-invalid",
+                "download rejected by provider or configuration validation",
+            )
+        })?;
+        let config = loaded.config;
+        let matches_provider = config.proxy_providers.values().any(|provider| {
+            provider.kind == crate::ProxyProviderKind::Http && provider.path == path
+        }) || config.rule_provider_caches.values().any(|provider| {
+            provider.kind == crate::ProxyProviderKind::Http && provider.path == path
+        });
+        if !matches_provider {
+            return Err(ProviderRefreshError::new(
+                "provider-cache-unregistered",
+                "cache is outside the loaded provider configuration",
+            ));
+        }
+        let _verified = verify(config)?;
+        let (seeds, observed) = files.into_staging();
+        observed.verify().map_err(conflict)?;
+        let bytes = seeds.get(path).ok_or_else(|| {
+            ProviderRefreshError::new("provider-cache-missing", "no staged provider payload")
+        })?;
+        store_provider_cache("provider", "", path, bytes)
+    }
 }
 
 fn finish(

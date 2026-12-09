@@ -13,10 +13,10 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use xudao_common::fast_path::FastPathPlan;
 use xudao_config::{
-    Config, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
+    Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
     FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GeoSiteData, GroupKind, Inbound,
-    InboundProtocols, Mode, Outbound as ConfigOutbound, ProxyGroup, REJECT,
-    StreamTransport as ConfigTransport, TunConfig,
+    InboundProtocols, Mode, Outbound as ConfigOutbound, PreparedConfig, ProviderRefreshError,
+    ProxyGroup, REJECT, StreamTransport as ConfigTransport, TunConfig,
 };
 #[cfg(feature = "ebpf")]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer};
@@ -52,6 +52,10 @@ const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Error)]
 pub enum CoreError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("configuration loader failed: {0}")]
+    ConfigWorker(tokio::task::JoinError),
     #[error("failed to bind inbound `{name}` on {addr}: {source}")]
     Bind {
         name: String,
@@ -350,12 +354,29 @@ impl RunningServer {
     /// new snapshot with eBPF disabled. DNS, group, health, and provider-refresh
     /// updates only run after every fallible barrier decision has succeeded.
     pub fn reload(&mut self, config: Config) -> Result<(), CoreError> {
+        self.reload_with(config, || Ok(()))
+    }
+
+    /// Apply a configuration load whose missing provider caches are staged.
+    pub fn reload_prepared(&mut self, prepared: PreparedConfig) -> Result<(), CoreError> {
+        let publication = prepared.begin_publication()?;
+        self.reload_with(prepared.loaded.config.clone(), || {
+            publication.publish(prepared).map(|_| ())
+        })
+    }
+
+    fn reload_with(
+        &mut self,
+        config: Config,
+        publish_seeds: impl FnOnce() -> Result<(), ConfigError>,
+    ) -> Result<(), CoreError> {
         let current = self.engine.current();
         validate_reload_topology(&current.config, &config)?;
 
         // Build and validate everything fallible before touching any live
         // state or swapping the snapshot.
         let state = EngineState::build(config, Arc::clone(&self.engine.shared))?;
+        publish_seeds()?;
 
         #[cfg(feature = "ebpf")]
         let resume_fast_path = self.prepare_fast_path_reload(&state)?;
@@ -755,7 +776,7 @@ impl Engine {
         })
     }
 
-    fn current(&self) -> Arc<EngineState> {
+    pub(crate) fn current(&self) -> Arc<EngineState> {
         self.state.load_full()
     }
 
@@ -1275,6 +1296,37 @@ impl EngineState {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(key, group)| (key.as_str(), group))
+    }
+
+    pub(crate) fn publish_provider_candidate<G>(
+        &self,
+        path: &std::path::Path,
+        bytes: Vec<u8>,
+        begin_publication: impl FnOnce() -> Result<G, ProviderRefreshError>,
+    ) -> Result<xudao_config::ProviderCacheStatus, ProviderRefreshError> {
+        let source = self.config.provider_source.as_ref().ok_or_else(|| {
+            ProviderRefreshError::new(
+                "provider-validation-source-required",
+                "HTTP refresh needs a loaded configuration source",
+            )
+        })?;
+        source.publish_candidate(path, bytes, |config| {
+            let invalid = || {
+                ProviderRefreshError::new(
+                    "provider-candidate-engine-invalid",
+                    "download rejected by engine snapshot validation",
+                )
+            };
+            let candidate =
+                EngineState::build(config, Arc::clone(&self.shared)).map_err(|_| invalid())?;
+            if candidate.config.ebpf.enable
+                && candidate.config.ebpf.require
+                && candidate.fast_path_plan.is_none()
+            {
+                return Err(invalid());
+            }
+            begin_publication()
+        })
     }
 
     pub(crate) fn provider_route(&self, selector: &str) -> Option<(&ProxyOutbound, &Dialer)> {

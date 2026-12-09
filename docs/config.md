@@ -682,7 +682,7 @@ rule-providers:
     interval: 3600 # seconds; 0 or absent disables refresh
     header:
       User-Agent: [xudao]
-    # proxy: DIRECT    # optional HTTP download route; requires a seed cache
+    # proxy: DIRECT    # optional HTTP download route
   local:
     type: file
     behavior: domain
@@ -725,9 +725,9 @@ and resolved against the data directory passed with `-d` (or the config file's
 parent when `-d` is omitted); for `type: http` it is the cache path. For
 `type: http`, an existing cache is read without touching the network; on a
 cache miss the URL is fetched with the configured headers, a 10-second
-connect/read timeout, redirects, and an 8 MiB limit, then written atomically
-with mode 0600. Fetch failures fall back to an existing cache with a warning;
-otherwise the error names the provider and a URL redacted to scheme and host. A
+connect/read timeout, redirects, and an 8 MiB limit. After configuration
+validation, the loader publishes new caches atomically with mode `0600`. Fetch
+errors name the provider and redact the URL to scheme and host. A
 positive `interval` schedules refresh; a missing or zero interval disables it,
 and values below 60 seconds are clamped to 60. HTTP providers fetch on that
 schedule. File providers poll the local file's modification time and length on
@@ -793,7 +793,7 @@ fetching and requests the same validated reload when its file changes; an
 invalid changed file rejects that reload and keeps the running snapshot. Changed
 content or metadata triggers one validated in-process reload per round (5.7).
 Rule providers use the same refresh scheduler. Set `proxy` on an HTTP
-provider to select an outbound or group and seed the cache before startup.
+provider to select an outbound or group.
 [HTTP provider download routing](provider-fetch-routing.md)
 
 The `health-check` block runs HTTP(S) probes through every loaded node of a
@@ -861,7 +861,8 @@ Known deviations from mihomo in this package:
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and request a reload when the file
-  changes. Explicit HTTP download selectors require pre-seeded caches.
+  changes. A literal-IP `DIRECT` provider can bootstrap its cache. Other
+  explicit routes require a seed.
   [HTTP provider download routing](provider-fetch-routing.md)
 - DNS deviations are listed in 5.2 (proxied DoQ, wildcard hosts,
   and the Hysteria2 system-resolver caveat).

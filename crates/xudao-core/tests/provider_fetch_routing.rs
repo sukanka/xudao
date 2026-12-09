@@ -301,3 +301,217 @@ rules: ['RULE-SET,blocked,REJECT', 'MATCH,DIRECT']
     }
     assert_eq!(fs::read_to_string(cache).expect("cache retained"), cached);
 }
+
+async fn serve_body(mut stream: TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .expect("send body");
+}
+
+#[tokio::test]
+async fn missing_literal_direct_caches_are_validated_together_before_publication() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let proxy_cache = directory.path().join("proxy.yaml");
+    let rule_cache = directory.path().join("rule.txt");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let address = origin.local_addr().expect("origin address");
+    fs::write(&config, format!(r#"
+mixed-port: 7890
+proxy-providers:
+  proxies: {{type: http, url: 'http://{address}/proxies', path: proxy.yaml, proxy: DIRECT}}
+rule-providers:
+  rules: {{type: http, url: 'http://{address}/rules', path: rule.txt, proxy: direct, behavior: ipcidr, format: text}}
+proxy-groups:
+  - {{name: exit, type: select, use: [proxies]}}
+rules: ['RULE-SET,rules,exit', 'MATCH,DIRECT']
+"#)).expect("write config");
+    let peer = tokio::spawn(async move {
+        for rules in ["<html>login required</html>", "198.51.100.0/24\n"] {
+            let (mut stream, _) = origin.accept().await.expect("accept proxy provider GET");
+            assert!(
+                read_head(&mut stream)
+                    .await
+                    .starts_with("GET /proxies HTTP/1.1\r\n")
+            );
+            serve_body(stream, PROXY_BODY).await;
+            let (mut stream, _) = origin.accept().await.expect("accept rule provider GET");
+            assert!(
+                read_head(&mut stream)
+                    .await
+                    .starts_with("GET /rules HTTP/1.1\r\n")
+            );
+            serve_body(stream, rules).await;
+        }
+    });
+    let prepare = || xudao_core::prepare_config(config.clone(), directory.path().to_path_buf());
+    let error = match prepare().await {
+        Ok(_) => panic!("invalid rule provider accepted"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("is not a CIDR"), "{error}");
+    assert!(!proxy_cache.exists());
+    assert!(!rule_cache.exists());
+
+    let prepared = prepare().await.expect("prepare valid downloads");
+    assert!(!proxy_cache.exists());
+    assert!(!rule_cache.exists());
+    let engine = Engine::new(prepared.loaded.config.clone()).expect("runtime validation");
+    assert!(engine.knows_proxy("downloaded"));
+    prepared.publish().expect("publish validated seeds");
+    peer.await.expect("origin task");
+    assert_eq!(
+        fs::read_to_string(&proxy_cache).expect("proxy cache"),
+        PROXY_BODY
+    );
+    assert_eq!(
+        fs::read_to_string(&rule_cache).expect("rule cache"),
+        "198.51.100.0/24\n"
+    );
+    Engine::new(
+        prepare()
+            .await
+            .expect("offline restart")
+            .publish()
+            .expect("use seeds")
+            .config,
+    )
+    .expect("restart engine");
+}
+
+#[tokio::test]
+async fn invalid_downloads_keep_both_caches_and_the_running_snapshot_across_retries() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let proxy_cache = directory.path().join("proxy.yaml");
+    let rule_cache = directory.path().join("rule.yaml");
+    fs::write(&proxy_cache, PROXY_BODY).expect("seed proxies");
+    let initial_rules = "payload: [198.51.100.0/24]\n";
+    fs::write(&rule_cache, initial_rules).expect("seed rules");
+    let peer = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let port = peer.local_addr().expect("proxy address").port();
+    fs::write(&config, format!(r#"
+mixed-port: 7890
+proxies:
+  - {{name: transport, type: http, server: 127.0.0.1, port: {port}}}
+proxy-providers:
+  remote: {{type: http, url: 'http://proxy.invalid/proxies', path: proxy.yaml, proxy: transport, interval: 60}}
+rule-providers:
+  remote: {{type: http, behavior: ipcidr, url: 'http://rule.invalid/rules', path: rule.yaml, proxy: transport, interval: 60}}
+proxy-groups:
+  - {{name: exit, type: select, use: [remote]}}
+rules: ['RULE-SET,remote,exit', 'MATCH,DIRECT']
+"#)).expect("write config");
+    let (engine, server, mut events) = start(&config).await;
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let responses = tokio::spawn(async move {
+        for (proxy, rule) in [
+            ("<html>login required</html>", "<html>login required</html>"),
+            ("proxies: [\n", "payload: [\n"),
+            (
+                "proxies: [{name: invalid, type: http, server: 127.0.0.1, port: 0}]\n",
+                "payload: [wrong-entry]\n",
+            ),
+            ("proxies: []\n", "payload: [not-a-cidr]\n"),
+            ("proxies: []\n", "payload: [not-a-cidr]\n"),
+        ] {
+            let (stream, _) = accept_tunnel(&peer, "proxy.invalid:80").await;
+            serve_body(stream, proxy).await;
+            let (stream, _) = accept_tunnel(&peer, "rule.invalid:80").await;
+            serve_body(stream, rule).await;
+            sent.send(()).expect("report round");
+        }
+    });
+    for attempt in 0..5 {
+        if attempt != 0 {
+            pause();
+        }
+        advance_to_refresh().await;
+        assert_eq!(
+            timeout(Duration::from_secs(3), received.recv())
+                .await
+                .expect("round sent"),
+            Some(())
+        );
+        assert!(
+            timeout(Duration::from_millis(40), events.recv())
+                .await
+                .is_err(),
+            "invalid round triggered reload"
+        );
+        assert_eq!(
+            fs::read_to_string(&proxy_cache).expect("proxy cache"),
+            PROXY_BODY
+        );
+        assert_eq!(
+            fs::read_to_string(&rule_cache).expect("rule cache"),
+            initial_rules
+        );
+        assert_eq!(engine.group_now("exit").as_deref(), Some("downloaded"));
+    }
+    responses.await.expect("proxy task");
+    server.shutdown();
+    let restart =
+        Engine::new(load_for_test(&config)).expect("offline restart from original caches");
+    assert!(restart.knows_proxy("downloaded"));
+    assert_eq!(restart.config().rule_providers["remote"].rule_count, 1);
+}
+
+#[tokio::test]
+async fn reloading_during_a_partial_download_keeps_the_previous_cache() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let cache = directory.path().join("proxy.yaml");
+    fs::write(&cache, "proxies: []\n").expect("seed proxies");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let address = origin.local_addr().expect("origin address");
+    fs::write(&config, format!(r#"
+mixed-port: 7890
+proxy-providers:
+  remote: {{type: http, url: 'http://{address}/proxies', path: proxy.yaml, proxy: DIRECT, interval: 60}}
+rules: ['MATCH,DIRECT']
+"#)).expect("write config");
+    let (engine, mut server, mut events) = start(&config).await;
+    advance_to_refresh().await;
+    let (mut stream, _) = timeout(Duration::from_secs(3), origin.accept())
+        .await
+        .expect("refresh request")
+        .expect("connect");
+    read_head(&mut stream).await;
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\nproxies:",
+                PROXY_BODY.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send partial body");
+    let mut prepared = xudao_core::prepare_config(config.clone(), directory.path().to_path_buf())
+        .await
+        .expect("prepare reload from last good cache");
+    prepared.loaded.config.inbounds[0].listen.set_port(0);
+    server
+        .reload_prepared(prepared)
+        .expect("retire old schedule");
+    let mut buf = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .expect("old fetch closed")
+            .expect("read EOF"),
+        0
+    );
+    assert!(events.try_recv().is_err());
+    assert_eq!(
+        fs::read_to_string(cache).expect("old cache"),
+        "proxies: []\n"
+    );
+    assert!(!engine.knows_proxy("downloaded"));
+}

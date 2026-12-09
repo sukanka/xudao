@@ -8,8 +8,7 @@ use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use xudao_common::init_logging;
-use xudao_config::load_from_path_with_base;
-use xudao_core::{Engine, ReloadNotifier};
+use xudao_core::{Engine, ReloadNotifier, prepare_config};
 
 #[derive(Debug, Parser)]
 #[command(name = "xudao", version, about = "High-performance transparent proxy")]
@@ -45,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Run { directory, config } => run(config, directory).await,
-        Command::Check { directory, config } => check(config, directory),
+        Command::Check { directory, config } => check(config, directory).await,
     }
 }
 
@@ -76,8 +75,10 @@ impl ReloadCause {
 
 async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
-    let loaded = load_from_path_with_base(&path, &base)
+    let prepared = prepare_config(path.clone(), base.clone())
+        .await
         .with_context(|| format!("failed to load config {}", path.display()))?;
+    let loaded = &prepared.loaded;
     init_logging(loaded.config.log_level.as_filter()).context("failed to initialize logging")?;
     for warning in &loaded.warnings {
         tracing::warn!("{warning}");
@@ -85,7 +86,10 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
 
     let api_config = loaded.config.api.clone();
     let mut configured_log_level = loaded.config.log_level;
-    let engine = Arc::new(Engine::new(loaded.config).context("failed to build engine")?);
+    let engine = Arc::new(Engine::new(loaded.config.clone()).context("failed to build engine")?);
+    prepared
+        .publish()
+        .context("failed to publish provider seeds")?;
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let mut server = Arc::clone(&engine)
         .start_with_reload(ReloadNotifier::new(move || {
@@ -128,8 +132,9 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
             _ = hangup.recv() => ReloadCause::Signal,
             Some(()) = reload_rx.recv() => ReloadCause::ProviderRefresh,
         };
-        match load_from_path_with_base(&path, &base) {
-            Ok(loaded) => {
+        match prepare_config(path.clone(), base.clone()).await {
+            Ok(prepared) => {
+                let loaded = &prepared.loaded;
                 if loaded.config.api != api_config {
                     tracing::error!(
                         cause = cause.as_str(),
@@ -142,7 +147,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                     tracing::warn!("{warning}");
                 }
                 let next_log_level = loaded.config.log_level;
-                match server.reload(loaded.config) {
+                match server.reload_prepared(prepared) {
                     Ok(()) => {
                         tracing::info!(cause = cause.as_str(), "configuration reloaded");
                         if next_log_level != configured_log_level {
@@ -177,15 +182,20 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
+async fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
-    let loaded = load_from_path_with_base(&path, &base)
+    let prepared = prepare_config(path.clone(), base)
+        .await
         .with_context(|| format!("failed to load config {}", path.display()))?;
+    let loaded = &prepared.loaded;
     init_logging(loaded.config.log_level.as_filter()).context("failed to initialize logging")?;
     for warning in &loaded.warnings {
         tracing::warn!("{warning}");
     }
-    Engine::new(loaded.config).context("failed to validate engine configuration")?;
+    Engine::new(loaded.config.clone()).context("failed to validate engine configuration")?;
+    prepared
+        .publish()
+        .context("failed to publish provider seeds")?;
     println!("configuration is valid");
     Ok(())
 }

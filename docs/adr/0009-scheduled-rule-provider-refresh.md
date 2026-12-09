@@ -6,7 +6,9 @@
 - Related: [0006](0006-scheduled-provider-refresh.md), [0007](0007-zero-downtime-reload.md)
 - Status note: the exclusion of file providers is superseded by
   [0013](0013-file-provider-refresh.md). The HTTP scheduling decision below
-  still applies; the historical text is left unchanged.
+  still applies. [0020](0020-provider-fetch-routing.md) adds download routing
+  and candidate validation before cache publication. The historical text
+  below describes the original behavior.
 
 ## Context
 

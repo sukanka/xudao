@@ -188,3 +188,105 @@ target = 'REJECT'
         }
     }
 }
+
+#[test]
+fn candidate_validation_serializes_writers_and_rejects_a_stale_prepared_load() {
+    let directory = tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let a = directory.path().join("a.yaml");
+    let b = directory.path().join("b.yaml");
+    let seed = "proxies: []\n";
+    fs::write(&a, seed).expect("seed a");
+    fs::write(&b, seed).expect("seed b");
+    fs::write(
+        &config,
+        r#"
+mixed-port: 7890
+proxy-providers:
+  a: {type: http, url: 'http://127.0.0.1:1/a', path: a.yaml, proxy: DIRECT}
+  b: {type: http, url: 'http://127.0.0.1:1/b', path: b.yaml, proxy: DIRECT}
+rules: ['MATCH,DIRECT']
+"#,
+    )
+    .expect("write config");
+    let staged =
+        xudao_config::prepare_from_path(&config, directory.path(), None).expect("prepare load");
+    let source = staged
+        .loaded
+        .config
+        .provider_source
+        .clone()
+        .expect("source");
+    let bytes = b"proxies: [{name: duplicate, type: http, server: 127.0.0.1, port: 80}]\n";
+    let barrier = std::sync::Barrier::new(2);
+    let update = |path: &std::path::Path| {
+        barrier.wait();
+        source.publish_candidate(path, bytes.to_vec(), |_| Ok(()))
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| update(&a));
+        let second = update(&b);
+        let first = first.join().expect("first writer");
+        let failure = match (first, second) {
+            (Ok(xudao_config::ProviderCacheStatus::Changed), Err(error)) => error,
+            (Err(error), Ok(xudao_config::ProviderCacheStatus::Changed)) => error,
+            result => panic!("one publication must fail: {result:?}"),
+        };
+        assert_eq!(failure.code(), "provider-candidate-invalid");
+    });
+    assert_eq!(
+        [a, b]
+            .into_iter()
+            .filter(|path| fs::read(path).expect("read cache") == bytes)
+            .count(),
+        1
+    );
+    let conflict = staged.publish().expect_err("reject stale load");
+    assert!(conflict.to_string().contains("provider-cache-conflict"));
+    assert!(
+        load_from_path(&config)
+            .expect("restart from consistent caches")
+            .config
+            .resolve_outbound("duplicate")
+            .is_some()
+    );
+}
+
+#[test]
+fn seed_publication_leaves_a_concurrently_created_cache_intact() {
+    let directory = tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let proxy_cache = directory.path().join("proxy.yaml");
+    let rule_cache = directory.path().join("rule.yaml");
+    fs::write(
+        &config,
+        r#"
+mixed-port: 7890
+proxy-providers:
+  remote: {type: http, url: 'http://127.0.0.1:1/proxy', path: proxy.yaml, proxy: DIRECT}
+rule-providers:
+  remote: {type: http, behavior: domain, url: 'http://127.0.0.1:1/rule', path: rule.yaml, proxy: DIRECT}
+rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+"#,
+    )
+    .expect("write config");
+    let fetch = |url: url::Url, _, _| match url.path() {
+        "/proxy" => Ok(b"proxies: []\n".to_vec()),
+        "/rule" => Ok(b"payload: [candidate.example]\n".to_vec()),
+        _ => panic!("unexpected provider URL"),
+    };
+    let staged = xudao_config::prepare_from_path(&config, directory.path(), Some(&fetch))
+        .expect("prepare both seeds");
+    assert!(!proxy_cache.exists() && !rule_cache.exists());
+    let concurrent = "payload: [concurrent.example]\n";
+    fs::write(&rule_cache, concurrent).expect("create winner's cache");
+    let error = staged
+        .publish()
+        .expect_err("seed conflicts with the existing cache");
+    assert!(error.to_string().contains("provider-cache-conflict"));
+    assert!(!proxy_cache.exists());
+    assert_eq!(
+        fs::read_to_string(rule_cache).expect("winner's cache"),
+        concurrent
+    );
+}

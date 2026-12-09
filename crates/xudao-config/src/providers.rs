@@ -7,8 +7,9 @@ use serde::Deserialize;
 use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
 
 use crate::error::ConfigError;
-use crate::fetch::{read_text, resolve_path};
+use crate::fetch::resolve_path;
 use crate::model::{ProxyProviderKind, RuleProvider, RuleProviderCache};
+use crate::provider_files::ProviderFiles;
 
 const MAX_PROVIDER_ENTRIES: usize = 500_000;
 const MAX_ENTRY_BYTES: usize = 4096;
@@ -173,7 +174,33 @@ impl ProviderSet {
             .collect()
     }
 
-    pub fn expand(&mut self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
+    #[cfg(test)]
+    fn expand(&mut self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
+        self.expand_with_files(&ProviderFiles::load(None), name, target)
+    }
+
+    pub(crate) fn validate_unused_http(
+        &self,
+        files: &ProviderFiles<'_>,
+    ) -> Result<(), ConfigError> {
+        for (name, spec) in &self.specs {
+            if spec.kind == ProxyProviderKind::Http && !self.loaded.contains_key(name) {
+                if let ProviderRules::Classical(entries) = load_provider(files, name, spec)? {
+                    for (index, entry) in entries.iter().enumerate() {
+                        parse_classical_entry(name, index, entry, crate::DIRECT)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn expand_with_files(
+        &mut self,
+        files: &ProviderFiles<'_>,
+        name: &str,
+        target: &str,
+    ) -> Result<Vec<Rule>, ConfigError> {
         if target.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "rule-set target must not be empty".to_string(),
@@ -183,7 +210,7 @@ impl ProviderSet {
             let spec = self.specs.get(name).cloned().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
             })?;
-            let rules = load_provider(name, &spec)?;
+            let rules = load_provider(files, name, &spec)?;
             self.loaded.insert(name.to_string(), rules);
         }
         let rules = self.loaded.get(name).ok_or_else(|| {
@@ -206,23 +233,7 @@ impl ProviderSet {
             ProviderRules::Classical(entries) => {
                 let mut rules = Vec::with_capacity(entries.len());
                 for (index, entry) in entries.iter().enumerate() {
-                    let input = if let Some(prefix) = entry.strip_suffix(",no-resolve") {
-                        format!("{prefix},{target},no-resolve")
-                    } else {
-                        format!("{entry},{target}")
-                    };
-                    let rule = Rule::parse_mihomo(&input).map_err(|error| {
-                        ConfigError::Invalid(format!(
-                            "rule provider `{name}` entry {} (`{entry}`): {error}",
-                            index + 1
-                        ))
-                    })?;
-                    if matches!(rule, Rule::Match { .. }) {
-                        return Err(ConfigError::Unsupported(format!(
-                            "rule provider `{name}` must not contain MATCH"
-                        )));
-                    }
-                    rules.push(rule);
+                    rules.push(parse_classical_entry(name, index, entry, target)?);
                 }
                 Ok(rules)
             }
@@ -230,8 +241,37 @@ impl ProviderSet {
     }
 }
 
-fn load_provider(name: &str, spec: &ProviderSpec) -> Result<ProviderRules, ConfigError> {
-    let text = read_text("rule provider", name, &spec.path)?;
+fn parse_classical_entry(
+    name: &str,
+    index: usize,
+    entry: &str,
+    target: &str,
+) -> Result<Rule, ConfigError> {
+    let input = if let Some(prefix) = entry.strip_suffix(",no-resolve") {
+        format!("{prefix},{target},no-resolve")
+    } else {
+        format!("{entry},{target}")
+    };
+    let rule = Rule::parse_mihomo(&input).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "rule provider `{name}` entry {} (`{entry}`): {error}",
+            index + 1
+        ))
+    })?;
+    if matches!(rule, Rule::Match { .. }) {
+        return Err(ConfigError::Unsupported(format!(
+            "rule provider `{name}` must not contain MATCH"
+        )));
+    }
+    Ok(rule)
+}
+
+fn load_provider(
+    files: &ProviderFiles<'_>,
+    name: &str,
+    spec: &ProviderSpec,
+) -> Result<ProviderRules, ConfigError> {
+    let text = files.read_text("rule provider", name, &spec.path)?;
 
     let entries = match spec.format {
         ProviderFormat::Yaml => parse_yaml(name, &spec.path, &text)?,
@@ -315,10 +355,11 @@ fn normalize_domain(name: &str, index: usize, entry: &str) -> Result<String, Con
             index + 1
         )));
     }
-    if entry
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '*' | '?' | '/'))
-    {
+    if entry.chars().any(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '*' | '?' | '/' | '<' | '>' | '&' | '=' | '\'' | '"')
+    }) {
         return Err(ConfigError::Unsupported(format!(
             "rule provider `{name}` entry {} (`{entry}`) uses an unsupported domain form",
             index + 1

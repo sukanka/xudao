@@ -10,10 +10,7 @@ use xudao_rules::Rule;
 use crate::BuildResult;
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
-use crate::fetch::{
-    ensure_cached, ensure_routed_cache, read_text, resolve_path, validate_headers,
-    validate_http_url,
-};
+use crate::fetch::resolve_path;
 use crate::filter::CompiledFilter;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
@@ -24,6 +21,7 @@ use crate::model::{
     ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, StreamTransport,
     TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
+use crate::provider_files::ProviderFiles;
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
@@ -564,11 +562,21 @@ impl ProxyStats {
     }
 }
 
-pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
+#[cfg(test)]
+fn parse(text: &str) -> Result<BuildResult, ConfigError> {
     parse_at(text, None)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, ConfigError> {
+    parse_with_files(text, base, &mut ProviderFiles::load(None))
+}
+
+pub(crate) fn parse_with_files(
+    text: &str,
+    base: Option<&Path>,
+    files: &mut ProviderFiles<'_>,
+) -> Result<BuildResult, ConfigError> {
     let raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
     let mut warnings = Vec::new();
 
@@ -642,6 +650,12 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         ));
     }
 
+    let tun = convert_tun(raw.tun, &mut warnings)?;
+    files.set_capture(
+        tun.as_ref().is_some_and(|tun| tun.enable)
+            || inbounds.iter().any(|inbound| inbound.transparent),
+    );
+
     let mut stats = ProxyStats::default();
     let mut outbounds: BTreeMap<String, Outbound> = BTreeMap::new();
     for proxy in raw.proxies {
@@ -668,6 +682,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     let proxy_providers = convert_proxy_providers(
         raw.proxy_providers,
         base,
+        files,
         &mut outbounds,
         &mut stats,
         &mut warnings,
@@ -723,20 +738,14 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             let url = provider.url.as_deref().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
             })?;
-            validate_http_url(url, "rule provider", &name)?;
-            validate_headers(&headers, "rule provider", &name)?;
-            if let Some(proxy) = provider.proxy.as_deref() {
-                ensure_routed_cache("rule provider", &name, proxy, url, &resolved, &headers)?;
-            } else {
-                ensure_cached(
-                    "rule provider",
-                    &name,
-                    Some(url),
-                    &resolved,
-                    &headers,
-                    &mut warnings,
-                )?;
-            }
+            files.open_http(
+                "rule provider",
+                &name,
+                provider.proxy.as_deref(),
+                url,
+                &resolved,
+                &headers,
+            )?;
             ProxyProviderKind::Http
         } else if provider.kind.eq_ignore_ascii_case("file") {
             crate::provider_routes::validate_selector(
@@ -798,9 +807,11 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
                     index + 1
                 )));
             }
-            let expanded = providers.expand(fields[1], fields[2]).map_err(|error| {
-                ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
-            })?;
+            let expanded = providers
+                .expand_with_files(files, fields[1], fields[2])
+                .map_err(|error| {
+                    ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
+                })?;
             rules.extend(expanded);
             continue;
         }
@@ -817,10 +828,10 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
     }
 
+    providers.validate_unused_http(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
     let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
-    let tun = convert_tun(raw.tun, &mut warnings)?;
     let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
     let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
 
@@ -1549,6 +1560,7 @@ fn warn_provider_interval(
 fn convert_proxy_providers(
     raw: BTreeMap<String, MihomoProxyProvider>,
     base: Option<&Path>,
+    files: &mut ProviderFiles<'_>,
     outbounds: &mut BTreeMap<String, Outbound>,
     stats: &mut ProxyStats,
     warnings: &mut Vec<String>,
@@ -1640,19 +1652,15 @@ fn convert_proxy_providers(
                 let url = provider.url.as_deref().ok_or_else(|| {
                     ConfigError::Invalid(format!("proxy provider `{name}` is missing url"))
                 })?;
-                if let Some(proxy) = provider.proxy.as_deref() {
-                    ensure_routed_cache("proxy provider", &name, proxy, url, &resolved, &headers)?;
-                } else {
-                    ensure_cached(
-                        "proxy provider",
-                        &name,
-                        Some(url),
-                        &resolved,
-                        &headers,
-                        warnings,
-                    )?;
-                }
-                read_text("proxy provider", &name, &resolved)?
+                files.open_http(
+                    "proxy provider",
+                    &name,
+                    provider.proxy.as_deref(),
+                    url,
+                    &resolved,
+                    &headers,
+                )?;
+                files.read_text("proxy provider", &name, &resolved)?
             }
             ProxyProviderKind::File => {
                 if provider.url.is_some() {
@@ -1660,7 +1668,7 @@ fn convert_proxy_providers(
                         "proxy provider `{name}` sets url on a file provider; url is ignored"
                     ));
                 }
-                read_text("proxy provider", &name, &resolved)?
+                files.read_text("proxy provider", &name, &resolved)?
             }
         };
 

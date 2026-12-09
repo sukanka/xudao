@@ -9,9 +9,7 @@ use xudao_rules::{Network, Rule};
 use crate::BuildResult;
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
-use crate::fetch::{
-    ensure_cached, ensure_routed_cache, resolve_path, validate_headers, validate_http_url,
-};
+use crate::fetch::resolve_path;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
@@ -20,6 +18,7 @@ use crate::model::{
     Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
     WsOptions,
 };
+use crate::provider_files::ProviderFiles;
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
@@ -474,11 +473,21 @@ struct NativeDns {
     hosts: BTreeMap<String, HostsValue>,
 }
 
-pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
+#[cfg(test)]
+fn parse(text: &str) -> Result<BuildResult, ConfigError> {
     parse_at(text, None)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, ConfigError> {
+    parse_with_files(text, base, &mut ProviderFiles::load(None))
+}
+
+pub(crate) fn parse_with_files(
+    text: &str,
+    base: Option<&Path>,
+    files: &mut ProviderFiles<'_>,
+) -> Result<BuildResult, ConfigError> {
     let raw: NativeConfig = toml::from_str(text)?;
     if raw.version != 1 {
         return Err(ConfigError::Unsupported(format!(
@@ -535,6 +544,12 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         });
     }
 
+    let tun = convert_tun(raw.tun, &mut warnings)?;
+    files.set_capture(
+        tun.as_ref().is_some_and(|tun| tun.enable)
+            || inbounds.iter().any(|inbound| inbound.transparent),
+    );
+
     let mut outbounds = BTreeMap::new();
     for (name, outbound) in raw.outbounds {
         if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
@@ -583,20 +598,14 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             let url = provider.url.as_deref().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
             })?;
-            validate_http_url(url, "rule provider", &name)?;
-            validate_headers(&headers, "rule provider", &name)?;
-            if let Some(proxy) = provider.proxy.as_deref() {
-                ensure_routed_cache("rule provider", &name, proxy, url, &resolved, &headers)?;
-            } else {
-                ensure_cached(
-                    "rule provider",
-                    &name,
-                    Some(url),
-                    &resolved,
-                    &headers,
-                    &mut warnings,
-                )?;
-            }
+            files.open_http(
+                "rule provider",
+                &name,
+                provider.proxy.as_deref(),
+                url,
+                &resolved,
+                &headers,
+            )?;
             ProxyProviderKind::Http
         } else if provider.kind.eq_ignore_ascii_case("file") {
             crate::provider_routes::validate_selector(
@@ -652,7 +661,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
             NativeRule::RuleSet { provider, target } => {
                 validate_nonempty(&provider, "rule-set provider")?;
                 validate_nonempty(&target, "rule target")?;
-                rules.extend(providers.expand(&provider, &target)?);
+                rules.extend(providers.expand_with_files(files, &provider, &target)?);
             }
             other => rules.push(convert_rule(other)?),
         }
@@ -697,10 +706,10 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
         groups.insert(name, parsed_group);
     }
 
+    providers.validate_unused_http(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
     let dns = convert_dns(raw.dns)?;
-    let tun = convert_tun(raw.tun, &mut warnings)?;
     let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
     let mut config = Config {
         mode,
