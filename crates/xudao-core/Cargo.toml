@@ -5,12 +5,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# The eBPF DIRECT fast path. Aya requires a newer toolchain than the workspace
+# MSRV, so this feature is off by default and release builds opt in.
+ebpf = ["xudao-datapath/ebpf"]
+
 [dependencies]
 arc-swap.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+xudao-common = { path = "../xudao-common" }
 xudao-config = { path = "../xudao-config" }
 xudao-datapath = { path = "../xudao-datapath" }
 xudao-dns = { path = "../xudao-dns" }

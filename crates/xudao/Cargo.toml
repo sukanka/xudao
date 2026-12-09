@@ -10,6 +10,11 @@ description = "High-performance transparent proxy for Linux and Android"
 name = "xudao"
 path = "src/main.rs"
 
+[features]
+# Opt-in eBPF DIRECT fast path. Kept out of the default feature set because
+# aya requires a newer toolchain than the workspace MSRV.
+ebpf = ["xudao-core/ebpf"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

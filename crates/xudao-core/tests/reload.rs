@@ -330,6 +330,24 @@ async fn topology_changes_require_a_restart() {
             "unexpected error: {error}"
         );
 
+        let ebpf_changes: [fn(&mut Config); 4] = [
+            |config| config.ebpf.enable = true,
+            |config| config.ebpf.interfaces.push("lan0".to_string()),
+            |config| config.ebpf.require = true,
+            |config| config.ebpf.max_rules = config.ebpf.max_rules.saturating_sub(1),
+        ];
+        for change in ebpf_changes {
+            let mut next = test_config();
+            change(&mut next);
+            let error = server
+                .reload(next)
+                .expect_err("eBPF topology changes must be rejected");
+            assert!(
+                error.to_string().contains("eBPF topology"),
+                "unexpected error: {error}"
+            );
+        }
+
         // None of the rejected reloads changed the live listener.
         assert_eq!(mixed_address(&server), proxy);
         let mut client = TcpStream::connect(proxy).await.expect("old listener");
