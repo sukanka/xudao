@@ -86,6 +86,9 @@ pub struct ResolverOptions {
     pub fake_ip_mapping_ttl: u64,
     pub max_fake_ip_entries: usize,
     pub cache_size: usize,
+    /// Static answers from the configured `hosts` map, consulted only when
+    /// `use_hosts` is enabled.
+    pub hosts: Vec<(String, Vec<IpAddr>)>,
     pub use_hosts: bool,
     pub use_system_hosts: bool,
     pub hosts_file: Option<PathBuf>,
@@ -138,6 +141,7 @@ impl Default for ResolverOptions {
             fake_ip_mapping_ttl: 3600,
             max_fake_ip_entries: 65_536,
             cache_size: 8192,
+            hosts: Vec::new(),
             use_hosts: false,
             use_system_hosts: false,
             hosts_file: None,
@@ -437,6 +441,21 @@ impl Resolver {
         }
     }
 
+    fn hosts_addresses(&self, host: &str, qtype: RecordType) -> Option<Vec<IpAddr>> {
+        let addresses = self.hosts.lookup(host)?;
+        let matches: Vec<IpAddr> = addresses
+            .iter()
+            .copied()
+            .filter(|address| {
+                matches!(
+                    (qtype, address),
+                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                )
+            })
+            .collect();
+        (!matches.is_empty()).then_some(matches)
+    }
+
     async fn resolve_from_sets(
         &self,
         host: &str,
@@ -445,6 +464,9 @@ impl Resolver {
     ) -> Result<Vec<IpAddr>, DnsError> {
         let mut last_error = None;
         for qtype in self.query_types() {
+            if let Some(addresses) = self.hosts_addresses(host, *qtype) {
+                return Ok(addresses);
+            }
             let request = build_query(host, *qtype)?;
             let bytes = encode_message_ref(&request)?;
             let request_id = request.metadata.id;
@@ -1297,31 +1319,33 @@ fn load_system_resolvers(options: &ResolverOptions, warnings: &mut Vec<String>) 
 
 fn load_hosts(options: &ResolverOptions, warnings: &mut Vec<String>) -> HostsTable {
     let mut hosts = HostsTable::new();
+    if options.use_hosts {
+        for (name, addresses) in &options.hosts {
+            for address in addresses {
+                hosts.insert(name, *address);
+            }
+        }
+        if let Some(path) = &options.hosts_file {
+            match HostsTable::load_file(path) {
+                Ok(table) => hosts.merge_missing(table),
+                Err(error) => warnings.push(format!(
+                    "failed to load hosts from `{}`: {error}",
+                    path.display()
+                )),
+            }
+        }
+    }
     if options.use_system_hosts {
         let path = options
             .system_hosts_file
             .clone()
             .unwrap_or_else(|| PathBuf::from("/etc/hosts"));
         match HostsTable::load_file(&path) {
-            Ok(table) => hosts.merge(table),
+            Ok(table) => hosts.merge_missing(table),
             Err(error) => warnings.push(format!(
                 "failed to load system hosts from `{}`: {error}",
                 path.display()
             )),
-        }
-    }
-    if options.use_hosts {
-        match &options.hosts_file {
-            Some(path) => match HostsTable::load_file(path) {
-                Ok(table) => hosts.merge(table),
-                Err(error) => warnings.push(format!(
-                    "failed to load hosts from `{}`: {error}",
-                    path.display()
-                )),
-            },
-            None => {
-                warnings.push("dns.use-hosts is enabled but no hosts file was supplied".to_string())
-            }
         }
     }
     hosts
@@ -1593,7 +1617,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use hickory_proto::rr::rdata::A;
 
@@ -1710,6 +1734,94 @@ mod tests {
             Some("hosts.example")
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn configured_hosts_answers_before_fake_ip() {
+        let mut options = fake_options();
+        options.use_hosts = true;
+        options.hosts = vec![(
+            "HOSTS.Example.".to_string(),
+            vec![
+                "192.0.2.44".parse().expect("ip"),
+                "2001:db8::44".parse().expect("ip"),
+            ],
+        )];
+        let resolver = Resolver::new(options).expect("resolver");
+
+        let response = resolver
+            .query(&query_bytes("hosts.example.", RecordType::A))
+            .await
+            .expect("A answer");
+        let message = Message::from_vec(&response).expect("parse");
+        assert_eq!(message.answers.len(), 1);
+        assert_eq!(message.answers[0].ttl, HOSTS_TTL);
+        let RData::A(A(address)) = message.answers[0].data else {
+            panic!("expected A answer");
+        };
+        assert_eq!(address, Ipv4Addr::new(192, 0, 2, 44));
+        let address = IpAddr::V4(address);
+        assert!(!resolver.is_fake_ip(address));
+        assert_eq!(
+            resolver.domain_map().lookup(&address).as_deref(),
+            Some("hosts.example")
+        );
+
+        let response = resolver
+            .query(&query_bytes("hosts.example.", RecordType::AAAA))
+            .await
+            .expect("AAAA answer");
+        let message = Message::from_vec(&response).expect("parse");
+        assert_eq!(message.answers.len(), 1);
+        assert_eq!(message.answers[0].ttl, HOSTS_TTL);
+        let RData::AAAA(AAAA(address)) = message.answers[0].data else {
+            panic!("expected AAAA answer");
+        };
+        assert_eq!(address, Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x44));
+    }
+
+    #[tokio::test]
+    async fn configured_hosts_are_ignored_when_use_hosts_is_false() {
+        let mut options = fake_options();
+        options.use_hosts = false;
+        options.hosts = vec![(
+            "example.com".to_string(),
+            vec!["192.0.2.44".parse().expect("ip")],
+        )];
+        let resolver = Resolver::new(options).expect("resolver");
+
+        let response = resolver
+            .query(&query_bytes("example.com.", RecordType::A))
+            .await
+            .expect("fake answer");
+        let message = Message::from_vec(&response).expect("parse");
+        let RData::A(A(address)) = message.answers[0].data else {
+            panic!("expected A answer");
+        };
+        assert!(resolver.is_fake_ip(IpAddr::V4(address)));
+    }
+
+    #[tokio::test]
+    async fn configured_hosts_answer_fake_ip_filtered_names() {
+        let mut options = fake_options();
+        options.use_hosts = true;
+        options.fake_ip_filter = vec!["+.lan".to_string()];
+        options.hosts = vec![(
+            "printer.lan".to_string(),
+            vec!["192.0.2.50".parse().expect("ip")],
+        )];
+        let resolver = Resolver::new(options).expect("resolver");
+
+        let response = resolver
+            .query(&query_bytes("printer.lan.", RecordType::A))
+            .await
+            .expect("hosts answer");
+        let message = Message::from_vec(&response).expect("parse");
+        let RData::A(A(address)) = message.answers[0].data else {
+            panic!("expected A answer");
+        };
+        assert_eq!(address, Ipv4Addr::new(192, 0, 2, 50));
+        assert!(!resolver.is_fake_ip(IpAddr::V4(address)));
     }
 
     #[test]

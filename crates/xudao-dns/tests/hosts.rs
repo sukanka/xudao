@@ -46,3 +46,53 @@ async fn system_hosts_file_is_used_only_when_enabled() {
     );
     upstream_task.await.expect("upstream task");
 }
+
+#[tokio::test]
+async fn configured_hosts_take_precedence_over_system_hosts() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let hosts_path = directory.path().join("hosts");
+    std::fs::write(
+        &hosts_path,
+        "192.0.2.99 hosts.test\n192.0.2.98 system-only.test\n",
+    )
+    .expect("write hosts");
+
+    let options = ResolverOptions {
+        hosts: vec![(
+            "Hosts.TEST.".to_string(),
+            vec!["192.0.2.44".parse().expect("ip")],
+        )],
+        use_hosts: true,
+        use_system_hosts: true,
+        system_hosts_file: Some(hosts_path),
+        ..ResolverOptions::default()
+    };
+    let resolver = Resolver::new(options).expect("resolver");
+
+    let addresses = resolver
+        .resolve("hosts.test.", RecordType::A)
+        .await
+        .expect("configured answer");
+    assert_eq!(
+        addresses,
+        vec!["192.0.2.44".parse::<IpAddr>().expect("address")]
+    );
+
+    let addresses = resolver
+        .resolve("system-only.test.", RecordType::A)
+        .await
+        .expect("system answer");
+    assert_eq!(
+        addresses,
+        vec!["192.0.2.98".parse::<IpAddr>().expect("address")]
+    );
+
+    let addresses = resolver
+        .resolve_direct("hosts.test.")
+        .await
+        .expect("direct configured answer");
+    assert_eq!(
+        addresses,
+        vec!["192.0.2.44".parse::<IpAddr>().expect("address")]
+    );
+}

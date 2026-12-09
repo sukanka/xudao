@@ -77,6 +77,14 @@ impl HostsTable {
         }
     }
 
+    /// Merge entries for names that are not already present. Existing answers
+    /// take precedence.
+    pub fn merge_missing(&mut self, other: HostsTable) {
+        for (name, addresses) in other.entries {
+            self.entries.entry(name).or_insert(addresses);
+        }
+    }
+
     pub fn lookup(&self, name: &str) -> Option<&[IpAddr]> {
         self.entries.get(&normalize(name)).map(Vec::as_slice)
     }
@@ -118,5 +126,20 @@ mod tests {
         let extra = HostsTable::parse("192.0.2.1 example.com\n192.0.2.2 example.com\n");
         table.merge(extra);
         assert_eq!(table.lookup("example.com").expect("entry").len(), 2);
+    }
+
+    #[test]
+    fn merge_missing_preserves_existing_names() {
+        let mut table = HostsTable::parse("192.0.2.1 example.com\n");
+        let extra = HostsTable::parse("192.0.2.9 example.com\n192.0.2.2 other.example\n");
+        table.merge_missing(extra);
+        assert_eq!(
+            table.lookup("example.com").expect("entry"),
+            ["192.0.2.1".parse::<IpAddr>().expect("ip")]
+        );
+        assert_eq!(
+            table.lookup("other.example").expect("entry"),
+            ["192.0.2.2".parse::<IpAddr>().expect("ip")]
+        );
     }
 }

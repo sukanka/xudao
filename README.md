@@ -32,9 +32,10 @@ still in progress.
   and its jump is added only after a successful attach. See
   [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH and
-  DoT upstreams, direct/proxy-server resolver lists, and real-IP-to-domain
-  association for rules. All outbound hostname resolution uses this resolver;
-  proxied DoH upstreams dial through the configured outbounds.
+  DoT upstreams, direct/proxy-server resolver lists, `hosts` maps, and
+  real-IP-to-domain association for rules. All outbound hostname resolution
+  uses this resolver; proxied DoH upstreams dial through the configured
+  outbounds.
 - TCP domain sniffing for bare-IP connections: HTTP/1.x `Host` and TLS
   ClientHello SNI feed domain rules and connection tracking. `parse-pure-ip`,
   `force-dns-mapping`, `override-destination`, port ranges, and `skip-domain`
@@ -101,8 +102,8 @@ still in progress.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
 - DNS message sniffing, QUIC sniffing (QUIC Initial decryption is pending),
-  DoQ (`quic://`) upstreams, proxied UDP DNS, and `dns.hosts` maps. Hysteria2
-  server hostnames still use the system resolver.
+  DoQ (`quic://`) upstreams, and proxied UDP DNS. Hysteria2 server hostnames
+  still use the system resolver.
 - Automatic refresh for file providers; they are read only at load or reload.
   Per-provider hot swaps and provider `proxy` fetch routing are also not
   implemented. Provider health checks still run only through groups that adopt

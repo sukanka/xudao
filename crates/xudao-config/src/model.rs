@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use indexmap::IndexMap;
@@ -367,6 +367,9 @@ pub struct DnsConfig {
     pub fake_ip_range: Option<IpNet>,
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_filter: Vec<String>,
+    /// Static answers keyed by normalized exact domain name. Entries are
+    /// consulted only when `use_hosts` is true.
+    pub hosts: IndexMap<String, Vec<IpAddr>>,
     pub use_hosts: bool,
     pub use_system_hosts: bool,
     pub respect_rules: bool,
@@ -390,6 +393,7 @@ impl Default for DnsConfig {
             fake_ip_range: None,
             fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
             fake_ip_filter: Vec::new(),
+            hosts: IndexMap::new(),
             use_hosts: true,
             use_system_hosts: true,
             respect_rules: false,

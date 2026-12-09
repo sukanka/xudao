@@ -7,7 +7,7 @@ use serde::Deserialize;
 use xudao_rules::{Network, Rule};
 
 use crate::BuildResult;
-use crate::dns_conf::parse_servers;
+use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
 use crate::fetch::{ensure_cached, resolve_path, validate_headers, validate_http_url};
 use crate::model::{
@@ -434,6 +434,12 @@ struct NativeDns {
     fallback: Vec<String>,
     #[serde(default, alias = "fake-ip-range")]
     fake_ip_range: Option<String>,
+    #[serde(default, alias = "use-hosts")]
+    use_hosts: Option<bool>,
+    #[serde(default, alias = "use-system-hosts")]
+    use_system_hosts: Option<bool>,
+    #[serde(default)]
+    hosts: BTreeMap<String, HostsValue>,
 }
 
 pub(crate) fn parse(text: &str) -> Result<BuildResult, ConfigError> {
@@ -1310,6 +1316,9 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         nameservers: parse_servers(&dns.nameservers, "dns.nameservers")?,
         fallback: parse_servers(&dns.fallback, "dns.fallback")?,
         fake_ip_range,
+        hosts: parse_hosts(dns.hosts, "dns.hosts")?,
+        use_hosts: dns.use_hosts.unwrap_or(true),
+        use_system_hosts: dns.use_system_hosts.unwrap_or(true),
         ..DnsConfig::default()
     })
 }
@@ -1350,6 +1359,56 @@ target = "DIRECT"
         assert_eq!(result.config.inbounds.len(), 1);
         assert_eq!(result.config.rules.len(), 1);
         assert!(result.config.resolve_outbound("direct").is_some());
+    }
+
+    #[test]
+    fn parses_dns_hosts_map() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+use_hosts = true
+use_system_hosts = false
+[dns.hosts]
+"Example.COM." = "192.0.2.10"
+"dual.example" = ["192.0.2.11", "2001:db8::11"]
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(result.config.dns.use_hosts);
+        assert!(!result.config.dns.use_system_hosts);
+        assert_eq!(
+            result.config.dns.hosts["example.com"],
+            ["192.0.2.10".parse::<std::net::IpAddr>().expect("ip")]
+        );
+        assert_eq!(
+            result.config.dns.hosts["dual.example"],
+            [
+                "192.0.2.11".parse::<std::net::IpAddr>().expect("ip"),
+                "2001:db8::11".parse::<std::net::IpAddr>().expect("ip")
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_dns_hosts_entries() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns.hosts]
+"bad.example" = "not-an-ip"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let error = parse(config).expect_err("invalid hosts entry");
+        assert!(error.to_string().contains("dns.hosts"), "{error}");
+        assert!(error.to_string().contains("bad.example"), "{error}");
     }
 
     #[test]

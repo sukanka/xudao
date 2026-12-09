@@ -156,6 +156,10 @@ enable = true
 listen = "127.0.0.1:1053"
 mode = "redir-host"
 nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
+
+[dns.hosts]
+"printer.lan" = "192.0.2.10"
+"dual.example" = ["192.0.2.11", "2001:db8::11"]
 ```
 
 `inbounds.tproxy` is Linux-only. It requires root (or the required
@@ -368,7 +372,9 @@ covers:
 - `proxy-groups` with `use`, `filter`, `exclude-filter`, `empty-fallback`,
   `default-selected`, and health-check settings;
 - `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
-- `dns` (nameservers, fake-IP, policy, fallback, hosts flags, DoH/DoT/QUIC
+- top-level `hosts` as an exact-domain static answer map (one IP string or a
+  list of IP strings);
+- `dns` (nameservers, fake-IP, policy, fallback, `hosts` flags, DoH/DoT/QUIC
   specs);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
@@ -611,9 +617,9 @@ described in 5.4 and 5.5.
 DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
 options, including compiled geosite matching for policies and fake-IP filters,
-without binding listeners. `system` is accepted as a DNS server value. `dns.hosts`
-maps are not modeled, so `use-hosts` is a no-op (and does not warn).
-`use-system-hosts` reads `/etc/hosts` when enabled.
+without binding listeners. `system` is accepted as a DNS server value. The
+`[dns.hosts]` map supplies static answers that `use-hosts` consults before
+upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
@@ -645,8 +651,8 @@ Known deviations from mihomo in this package:
   Rule-provider `proxy` fetch routing is not implemented; fetches are direct.
   Provider health checks only run through groups that adopt them. TCP HTTP/TLS
   sniffing is implemented; QUIC sniffing is pending.
-- DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, hosts maps, and the
-  Hysteria2 system-resolver caveat).
+- DNS deviations are listed in 5.2 (DoQ, proxied UDP DNS, wildcard hosts, and
+  the Hysteria2 system-resolver caveat).
 - Hysteria2 port hopping is not implemented; only the base port is used.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error.
@@ -716,9 +722,19 @@ Resolution behavior:
   qtype, qclass, and upstream-list identity. Entries expire with the smallest
   answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
   answers are not cached.
-- `use-system-hosts` reads `/etc/hosts`. `use-hosts` controls mihomo's
-  `hosts:` map, which the current configuration model does not implement, so it
-  is a no-op.
+- `use-hosts` (native TOML `use_hosts`/`use-hosts`) enables the configured
+  `hosts` map: native TOML `[dns.hosts]` and the mihomo top-level `hosts:`.
+  Keys are exact domain names (case-insensitive; trailing dots are ignored) and
+  values are one IP string or a list of IP strings. Matching A and AAAA queries
+  return the configured addresses with a 60-second TTL before fake-IP allocation
+  or upstream queries, and the answers populate the real-IP-to-domain map.
+  `use-hosts: false` ignores the map. Configured entries take precedence over
+  `/etc/hosts` for the same name.
+- `use-system-hosts` (native TOML `use_system_hosts`/`use-system-hosts`) reads
+  `/etc/hosts` when enabled; names already supplied by `use-hosts` are not
+  overridden.
+- `hosts` accepts exact keys only: mihomo wildcard and suffix keys (`*.example`,
+  `.example`) are rejected as unsupported, and non-IP values fail validation.
 - `system` resolves `/etc/resolv.conf` at construction and ignores loopback and
   the listener's own address to avoid loops. An empty result is reported only
   when `system` is actually selected.
@@ -733,14 +749,15 @@ Known DNS deviations:
 - DoQ (`quic://`) is not implemented; parsing returns a clear unsupported error.
 - Proxied UDP DNS is unsupported: construction warns and skips those entries.
 - Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
-- `respect-rules`, `cache-algorithm`, `prefer-h3`, and a `hosts` map remain
+- `respect-rules`, `cache-algorithm`, and `prefer-h3` remain
   configuration-only or unsupported.
 - Hysteria2 is provided by `rsteria2`; its server hostname still uses the system
   resolver rather than `HostResolver`.
 - A direct DNS dialer only accepts an IP literal. If a hostname reaches that
   path it returns a clear error instead of recursively querying itself.
 
-Translation status: the `zh-CN` update for this DNS section is pending.
+Translation status: the `zh-CN` update for this DNS section, including the
+`hosts` map, is pending.
 
 ### 5.3 TCP sniffing and plain HTTP forwarding
 

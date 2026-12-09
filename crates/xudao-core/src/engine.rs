@@ -1996,9 +1996,12 @@ fn build_resolver(
             ConfigFakeIpFilterMode::Whitelist => xudao_dns::FakeIpFilterMode::Whitelist,
         },
         fake_ip_filter: dns.fake_ip_filter.clone(),
-        // mihomo's `hosts:` map is not modeled; `use-hosts` has nothing to
-        // load, so it is a no-op rather than a warning.
-        use_hosts: false,
+        hosts: dns
+            .hosts
+            .iter()
+            .map(|(name, addresses)| (name.clone(), addresses.clone()))
+            .collect(),
+        use_hosts: dns.use_hosts,
         use_system_hosts: dns.use_system_hosts,
         system_hosts_file: dns.use_system_hosts.then(|| PathBuf::from("/etc/hosts")),
         listen: dns.enable.then(|| {
@@ -2226,6 +2229,7 @@ fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use hickory_proto::rr::RecordType;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
@@ -2791,6 +2795,27 @@ mod tests {
         assert_eq!(engine.mode(), Mode::Global);
         engine.set_mode(Mode::Direct).expect("set mode");
         assert_eq!(engine.mode(), Mode::Direct);
+    }
+
+    #[tokio::test]
+    async fn configured_dns_hosts_are_wired_into_the_resolver() {
+        let mut config = Config::default();
+        config.dns.enable = true;
+        config.dns.use_hosts = true;
+        config.dns.use_system_hosts = false;
+        config.dns.hosts.insert(
+            "Hosts.TEST.".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let engine = Engine::new(config).expect("engine");
+
+        let addresses = engine
+            .current()
+            .resolver
+            .resolve("hosts.test.", RecordType::A)
+            .await
+            .expect("hosts answer");
+        assert_eq!(addresses, vec!["192.0.2.10".parse::<IpAddr>().expect("ip")]);
     }
 
     #[test]

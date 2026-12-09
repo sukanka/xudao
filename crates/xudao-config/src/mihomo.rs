@@ -8,7 +8,7 @@ use serde::Deserialize;
 use xudao_rules::Rule;
 
 use crate::BuildResult;
-use crate::dns_conf::parse_servers;
+use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
 use crate::fetch::{ensure_cached, read_text, resolve_path, validate_headers, validate_http_url};
 use crate::filter::CompiledFilter;
@@ -88,6 +88,8 @@ struct MihomoConfig {
     rule_providers: BTreeMap<String, MihomoRuleProvider>,
     #[serde(default)]
     dns: Option<MihomoDns>,
+    #[serde(default)]
+    hosts: BTreeMap<String, HostsValue>,
     #[serde(default)]
     tun: Option<MihomoTun>,
     /// Documented xudao extension; eBPF stays off unless explicitly enabled.
@@ -827,7 +829,7 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
 
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
-    let dns = convert_dns(raw.dns, &mut warnings)?;
+    let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
     let tun = convert_tun(raw.tun, &mut warnings)?;
     let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
     let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
@@ -1772,10 +1774,15 @@ fn expand_group(
 
 fn convert_dns(
     dns: Option<MihomoDns>,
+    raw_hosts: BTreeMap<String, HostsValue>,
     warnings: &mut Vec<String>,
 ) -> Result<DnsConfig, ConfigError> {
+    let hosts = parse_hosts(raw_hosts, "hosts")?;
     let Some(dns) = dns else {
-        return Ok(DnsConfig::default());
+        return Ok(DnsConfig {
+            hosts,
+            ..DnsConfig::default()
+        });
     };
     warn_extra(warnings, "dns", &dns.extra);
     let listen = dns
@@ -1851,6 +1858,7 @@ fn convert_dns(
         fake_ip_range,
         fake_ip_filter_mode,
         fake_ip_filter: dns.fake_ip_filter,
+        hosts,
         use_hosts: dns.use_hosts.unwrap_or(true),
         use_system_hosts: dns.use_system_hosts.unwrap_or(true),
         respect_rules: dns.respect_rules.unwrap_or(false),
@@ -1976,6 +1984,48 @@ rules: ['MATCH,DIRECT']
                 .iter()
                 .any(|warning| warning.contains("without a secret"))
         );
+    }
+
+    #[test]
+    fn parses_top_level_hosts_map() {
+        let loaded = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+hosts:
+  'Example.COM.': 192.0.2.20
+  dual.example:
+    - 192.0.2.21
+    - '2001:db8::21'
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("config should parse");
+        assert_eq!(
+            loaded.config.dns.hosts["example.com"],
+            ["192.0.2.20".parse::<IpAddr>().expect("ip")]
+        );
+        assert_eq!(
+            loaded.config.dns.hosts["dual.example"],
+            [
+                "192.0.2.21".parse::<IpAddr>().expect("ip"),
+                "2001:db8::21".parse::<IpAddr>().expect("ip")
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_top_level_hosts_values() {
+        let error = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+hosts:
+  'bad.example': 'not-an-ip'
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect_err("invalid hosts entry");
+        assert!(error.to_string().contains("hosts"), "{error}");
+        assert!(error.to_string().contains("bad.example"), "{error}");
     }
 
     #[test]
