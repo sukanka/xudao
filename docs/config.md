@@ -1340,7 +1340,7 @@ Translation status: the `zh-CN` update for this section is pending.
 ### 5.8 Control API compatibility
 
 The control API supports dashboard reads, selector and mode changes, provider
-updates, and fake-IP flush. `GET /configs` reports `mode`, `log-level`, `port`,
+updates, DNS queries, and DNS and fake-IP cache flushes. `GET /configs` reports `mode`, `log-level`, `port`,
 `http-port` (an xudao alias for the HTTP inbound), `socks-port`, `mixed-port`,
 `allow-lan`, `bind-address`, `ipv6`, `unified-delay`, `tcp-concurrent`,
 `find-process-mode`, `interface-name`, `routing-mark`, and `sniffing`.
@@ -1348,7 +1348,8 @@ updates, and fake-IP flush. `GET /configs` reports `mode`, `log-level`, `port`,
 omitted because TUN runtime state is not exposed and the hybrid transparent
 inbound cannot distinguish REDIRECT from TPROXY.
 
-`GET /proxies/<name>` returns one proxy or group. Group objects include
+`GET /group` and `GET /group/` return `{"proxies":[...]}` with one object per
+configured group. `GET /proxies/<name>` returns one proxy or group. Group objects include
 `type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
 history reflect the currently selected member because the engine stores health
 per outbound. `GET /proxies/<name>/delay` probes the selected route and returns
@@ -1377,6 +1378,32 @@ reuse compatible provider results as described in section 4. [Live provider upda
 `GET /memory` returns a single bounded `{"inuse":<resident-bytes>,"oslimit":0}`
 snapshot from `/proc/self/status` on Linux and Android; it is not mihomo's
 once-per-second stream, and `inuse` is resident set size rather than heap use.
+
+`GET /dns/query?name=example.org&type=AAAA` exchanges an Internet-class question
+through the current resolver's upstream policy, fallback and cache. The
+listener handles hosts and fake-IP synthesis separately. Use a case-sensitive DNS
+type mnemonic such as `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` or `TXT`.
+An omitted or empty `type` selects `A`. An omitted or empty `name` selects
+the DNS root. Names accept ASCII labels up to 63 bytes each and 253 bytes in
+total excluding an optional final dot. Use Punycode for international names.
+The raw query string is limited to 1 KiB. Invalid input returns 400. Each
+controller admits up to 16 concurrent exchanges and returns 429 when busy.
+DNS disabled, an exchange error or a five-second timeout returns 500 with
+`code` and `message`. A configured bearer secret is required for all reads
+and flushes. [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/hub/route/dns.go)
+
+A completed exchange returns HTTP 200. `Status` is the numeric DNS response
+code, including 3 for `NXDOMAIN`. `TC`, `RD`, `RA`, `AD` and `CD` are booleans.
+`Question` contains `Name`, `Qtype` and `Qclass`. Nonempty `Answer`, `Authority`
+and `Additional` arrays carry `name`, numeric `type`, `TTL` in seconds and
+textual `data` for each record. Opaque RDATA uses RFC 3597 length and hex
+notation.
+
+`POST /cache/dns/flush` clears the current resolver's ordinary cached responses
+and returns an empty 204, including with DNS disabled. Fake-IP mappings, the
+quarantine deadline of flushed addresses and learned routing associations
+survive. Both cache flush endpoints check the origin of a cross-origin browser
+POST to a secretless controller. [ADR 0028](adr/0028-dashboard-dns.md)
 
 `POST /cache/fakeip/flush` takes an empty request and uses the controller’s
 configured bearer secret. With a secretless controller, a browser POST from

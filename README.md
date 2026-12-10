@@ -43,7 +43,7 @@ still in progress.
 - Clash-compatible API endpoints for dashboards and tooling: proxies and
   groups (including per-name reads and group delay probes), providers, rules,
   connections, `/traffic` and `/logs` WebSockets, `/memory`, selector and mode
-  switching, on-demand provider updates and latency probes, and CORS for dashboards.
+  switching, provider updates, latency probes, DNS queries, cache flushes, and CORS.
 - `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
   `GEOIP,PRIVATE` use built-in ranges. See [Geo data](#geo-data).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
@@ -556,6 +556,7 @@ listen = "127.0.0.1:9090"
 curl http://127.0.0.1:9090/version
 curl http://127.0.0.1:9090/configs
 curl http://127.0.0.1:9090/proxies
+curl http://127.0.0.1:9090/group
 curl http://127.0.0.1:9090/proxies/auto
 curl http://127.0.0.1:9090/providers/proxies
 curl http://127.0.0.1:9090/providers/proxies/subscription
@@ -566,6 +567,8 @@ curl -X PUT http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl http://127.0.0.1:9090/memory
+curl 'http://127.0.0.1:9090/dns/query?name=example.org&type=AAAA'
+curl -X POST http://127.0.0.1:9090/cache/dns/flush
 curl -X POST http://127.0.0.1:9090/cache/fakeip/flush
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
@@ -586,6 +589,7 @@ port, `socks-port`, `mixed-port`, `allow-lan`, `bind-address`, `ipv6`,
 expose runtime TUN state and the hybrid transparent inbound cannot distinguish
 REDIRECT from TPROXY.
 
+`GET /group` lists the configured proxy groups in a `proxies` array.
 `/proxies` and `/providers/proxies` report the same `alive`, `delay`, and
 recent `history` for each provider node. `/proxies` includes `icon` for groups
 that set one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and
@@ -648,6 +652,18 @@ browsers do not attach `Authorization` to preflight. CORS is disabled when the
 block is absent, and native TOML does not expose it yet. The API never sets
 `Access-Control-Allow-Credentials`. A wildcard origin on a loopback API without
 a secret lets any web page read the API; prefer an explicit origin list.
+
+`GET /dns/query?name=example.org&type=A` returns real DNS records from the
+current resolver, including its nameserver policy and cache. `type` defaults
+to `A`. A DNS reply such as `NXDOMAIN` returns HTTP 200 with the numeric DNS
+`Status`. A disabled resolver or failed exchange returns 500. Each controller
+admits 16 concurrent queries with a five-second deadline. Invalid input
+returns 400 and a full controller returns 429.
+
+`POST /cache/dns/flush` clears ordinary DNS answers and returns an empty 204,
+including when DNS is disabled. Live fake-IP mappings and the reservations
+from an earlier fake-IP flush survive. Both flush endpoints use the same
+bearer and browser-origin checks. [DNS and group API](docs/config.md#58-control-api-compatibility)
 
 `POST /cache/fakeip/flush` clears the current resolver’s domain-to-fake-IP and
 reverse mappings and returns `204 No Content`. Established TCP connections and

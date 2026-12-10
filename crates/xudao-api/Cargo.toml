@@ -6,12 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dev-dependencies]
-hickory-proto.workspace = true
 xudao-rules = { path = "../xudao-rules" }
 
 [dependencies]
 axum.workspace = true
 base64.workspace = true
+hickory-proto.workspace = true
 hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 serde.workspace = true

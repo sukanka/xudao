@@ -2269,6 +2269,16 @@ impl Engine {
         Arc::clone(&self.current().config)
     }
 
+    /// Pin the configured DNS resolver and its enable flag to one published snapshot.
+    pub fn enabled_dns_resolver(&self) -> Option<Arc<Resolver>> {
+        let state = self.current();
+        state.config.dns.enable.then(|| Arc::clone(&state.resolver))
+    }
+
+    pub fn flush_dns_cache(&self) -> Result<(), DnsError> {
+        self.current().resolver.flush_cache()
+    }
+
     /// Flush the fake-IP mappings owned by the snapshot current at this call.
     pub fn flush_fake_ip(&self) -> Result<(), DnsError> {
         self.current().resolver.flush_fake_ip()

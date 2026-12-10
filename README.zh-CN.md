@@ -38,7 +38,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   检查，以及通过 API 切换 select 组。
 - 面向仪表盘和工具的 Clash 兼容 API：代理与代理组（包括按名称读取和组延迟
   探测）、provider、规则、连接、`/traffic` 和 `/logs` WebSocket、`/memory`、
-  select 组与模式切换、按需更新提供者与延迟探测，以及面向浏览器仪表盘的 CORS。
+  select 组与模式切换、提供者更新、延迟探测、DNS 查询与缓存清理，以及浏览器仪表盘的 CORS。
 - `GEOIP` 和 `GEOSITE` 路由使用本地 V2Ray 数据库。`GEOIP,LAN` 和
   `GEOIP,PRIVATE` 使用内置地址段。见 [GEO 数据](#geo-数据)。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
@@ -475,6 +475,7 @@ listen = "127.0.0.1:9090"
 curl http://127.0.0.1:9090/version
 curl http://127.0.0.1:9090/configs
 curl http://127.0.0.1:9090/proxies
+curl http://127.0.0.1:9090/group
 curl http://127.0.0.1:9090/proxies/auto
 curl http://127.0.0.1:9090/providers/proxies
 curl http://127.0.0.1:9090/providers/proxies/subscription
@@ -485,6 +486,8 @@ curl -X PUT http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl http://127.0.0.1:9090/memory
+curl 'http://127.0.0.1:9090/dns/query?name=example.org&type=AAAA'
+curl -X POST http://127.0.0.1:9090/cache/dns/flush
 curl -X POST http://127.0.0.1:9090/cache/fakeip/flush
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
@@ -503,6 +506,7 @@ curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 永远不会返回。`tun`、`redir-port` 和 `tproxy-port` 不返回，因为引擎不暴露
 运行时 TUN 状态，混合透明入站也无法区分 REDIRECT 和 TPROXY。
 
+`GET /group` 的 `proxies` 数组列出当前配置的代理组。
 `/proxies` 与 `/providers/proxies` 为同一 provider 节点返回相同的 `alive`、
 `delay` 和最近的 `history`。`/proxies` 也会返回代理组配置的 `icon`。代理组还包含
 `type`、`now`、`all`、`alive`、`delay` 和 `history`。由于健康状态按出站记录，代理组的
@@ -555,6 +559,18 @@ external-controller-cors:
 `Authorization`。未配置该块时 CORS 关闭，原生 TOML 暂不暴露此设置。API 永远
 不会设置 `Access-Control-Allow-Credentials`。在无 secret 的回环 API 上使用通配
 来源会让任意网页读取 API；应优先使用明确的来源列表。
+
+`GET /dns/query?name=example.org&type=A` 通过当前解析器的上游策略和缓存查询真实 DNS
+记录。类型助记符区分大小写，默认 `A`。省略名称或传空名称会查询根域 `.`。域名使用 ASCII，
+每个标签至多 63 字节，去掉末尾点后总长至多 253 字节，原始查询串上限为 1 KiB。
+应答包含数值型 `Status`、`Question` 及 `TC`、`RD`、`RA`、`AD`、`CD` 标志。
+有记录时返回 `Answer`、`Authority` 或 `Additional`。`NXDOMAIN` 对应 HTTP 200 和
+`Status` 3。参数无效返回 400，DNS 已禁用、上游交换失败或超过 5 秒时限均返回 500。
+每个控制器最多同时处理 16 个查询，超出时返回 429。
+
+`POST /cache/dns/flush` 清除普通 DNS 应答缓存，返回无正文的 204，DNS 已禁用时也如此。
+已有 Fake-IP 映射和之前清理映射时设置的地址保留期限继续有效。两个清理端点都检查配置的
+Bearer 密钥，并对无密钥控制器上的浏览器跨源请求检查来源。
 
 `POST /cache/fakeip/flush` 清除当前解析器中域名与 Fake-IP 的双向映射，返回
 `204 No Content`。已建立的 TCP 连接和 UDP 流可以继续传输。客户端若要使用已清除

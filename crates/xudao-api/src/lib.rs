@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod dns;
 mod provider_update;
 
 use std::collections::BTreeMap;
@@ -26,7 +27,7 @@ use serde_json::{Map, Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use xudao_common::{LogEvent, log_bus};
@@ -58,6 +59,7 @@ pub enum ApiError {
 struct ApiState {
     engine: Arc<Engine>,
     secret: Option<String>,
+    dns_queries: Semaphore,
 }
 
 pub struct ApiServer {
@@ -83,15 +85,20 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
     let state = Arc::new(ApiState {
         engine,
         secret: config.secret,
+        dns_queries: Semaphore::new(dns::MAX_CONCURRENT_QUERIES),
     });
 
     let app = Router::new()
         .route("/version", get(version))
         .route("/configs", get(configs).patch(update_configs))
+        .route("/dns/query", get(dns::query))
+        .route("/cache/dns/flush", post(dns::flush))
         .route("/cache/fakeip/flush", post(flush_fake_ip))
         .route("/proxies", get(proxies))
         .route("/proxies/{name}", get(proxy).put(select_proxy))
         .route("/proxies/{name}/delay", get(proxy_delay))
+        .route("/group", get(groups))
+        .route("/group/", get(groups))
         .route("/group/{name}/delay", get(group_delay))
         .route("/providers/proxies", get(provider_proxies))
         .route(
@@ -236,11 +243,8 @@ async fn version(
     })))
 }
 
-async fn flush_fake_ip(
-    State(state): State<Arc<ApiState>>,
-    headers: HeaderMap,
-) -> Result<StatusCode, StatusCode> {
-    authorize(&state, &headers)?;
+fn authorize_flush(state: &ApiState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    authorize(state, headers)?;
     // Browsers can send a bodyless cross-origin POST without a CORS preflight.
     if state.secret.is_none()
         && let Some(origin) = headers.get(ORIGIN)
@@ -265,6 +269,14 @@ async fn flush_fake_ip(
             return Err(StatusCode::FORBIDDEN);
         }
     }
+    Ok(())
+}
+
+async fn flush_fake_ip(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorize_flush(&state, &headers)?;
     state.engine.flush_fake_ip().map_err(|error| {
         tracing::error!(code = error.code(), %error, "fake-IP cache flush failed");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -388,6 +400,20 @@ async fn proxies(
     }
 
     Ok(Json(json!({ "proxies": proxies })))
+}
+
+async fn groups(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    let groups: Vec<_> = config
+        .groups
+        .iter()
+        .map(|(name, group)| group_json(&state, name, group))
+        .collect();
+    Ok(Json(json!({ "proxies": groups })))
 }
 
 async fn proxy(

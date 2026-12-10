@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use hickory_proto::op::Message;
 
+use crate::DnsError;
+
 const MAX_CACHE_TTL_SECS: u32 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -36,6 +38,19 @@ impl ResponseCache {
             capacity: capacity.max(1),
             inner: Mutex::new(CacheInner::default()),
         }
+    }
+
+    pub(crate) fn clear(&self) -> Result<(), DnsError> {
+        // Retire the entries and their eviction order together. Free the wire
+        // responses after releasing the mutex used by ongoing lookups.
+        let retired = {
+            let mut inner = self.inner.lock().map_err(|_| {
+                DnsError::Resolve("DNS response cache lock is poisoned".to_string())
+            })?;
+            std::mem::take(&mut *inner)
+        };
+        drop(retired);
+        Ok(())
     }
 
     pub(crate) fn get(&self, key: &CacheKey) -> Option<Vec<u8>> {

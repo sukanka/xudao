@@ -406,6 +406,20 @@ impl Resolver {
         self.resolve_wire(&message, request, true).await
     }
 
+    /// Exchange one real DNS question through the active nameserver policy and cache.
+    pub async fn exchange(&self, name: Name, qtype: RecordType) -> Result<Message, DnsError> {
+        let domain = normalize_name(&name);
+        let request = recursive_query(name, qtype);
+        let bytes = encode_message_ref(&request)?;
+        let response = self.resolve_upstream(&request, &bytes, &domain).await?;
+        Message::from_vec(&response).map_err(|error| DnsError::Invalid(error.to_string()))
+    }
+
+    /// Clear ordinary answers for all nameserver sets sharing this resolver.
+    pub fn flush_cache(&self) -> Result<(), DnsError> {
+        self.cache.clear()
+    }
+
     /// Resolve real addresses, never synthesizing a fake IP.
     pub async fn resolve(&self, domain: &str, qtype: RecordType) -> Result<Vec<IpAddr>, DnsError> {
         if !matches!(qtype, RecordType::A | RecordType::AAAA) {
@@ -1716,15 +1730,18 @@ fn with_alpn(base: &ClientConfig, alpn: &[u8]) -> Arc<ClientConfig> {
 fn build_query(domain: &str, qtype: RecordType) -> Result<Message, DnsError> {
     let name = Name::from_ascii(domain)
         .map_err(|error| DnsError::Invalid(format!("invalid domain `{domain}`: {error}")))?;
-    let mut message = Message::new(next_id(), MessageType::Query, OpCode::Query);
-    message.metadata.recursion_desired = true;
-    let mut query = Query::query(name, qtype);
-    query.query_class = DNSClass::IN;
-    message.add_query(query);
+    let mut message = recursive_query(name, qtype);
     let mut edns = Edns::new();
     edns.set_max_payload(1232);
     message.set_edns(edns);
     Ok(message)
+}
+
+fn recursive_query(name: Name, qtype: RecordType) -> Message {
+    let mut message = Message::new(next_id(), MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(name, qtype));
+    message
 }
 
 fn next_id() -> u16 {
