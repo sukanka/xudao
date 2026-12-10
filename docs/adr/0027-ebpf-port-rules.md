@@ -1,6 +1,6 @@
 # 0027. Guarded forwarded IPv4 TCP rules
 
-- Status: proposed
+- Status: proposed. The opt-in ABI 3 implementation is experimental. Its 5% performance regression gate remains open. [Measurements and outstanding qualification](../ebpf-port-rules.md#historical-smoke-and-remaining-qualification)
 - Date: 2026-12-10
 - Deciders: xudao maintainers
 - Related: [0002](0002-hybrid-linux-datapath.md), [0007](0007-zero-downtime-reload.md), [0010](0010-ebpf-fast-path.md), [0012](0012-ebpf-proxied-redirect.md)

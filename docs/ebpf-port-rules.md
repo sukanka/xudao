@@ -1,5 +1,9 @@
 # Forwarded IPv4 TCP rules
 
+ABI 3 is experimental. The 5% performance regression gate remains open pending
+dedicated-host measurements, forwarding CPU counters and physical NIC tests.
+[Measurements and remaining qualification](#historical-smoke-and-remaining-qualification)
+
 On Linux, an opt-in eBPF plan can use one conditional IPv4 fallback after
 the leading disjoint destination CIDRs. The first rule after those prefixes
 can be a literal `DST-PORT` or `NETWORK,tcp` targeting built-in `DIRECT`. The

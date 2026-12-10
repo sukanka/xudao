@@ -112,6 +112,10 @@ class BenchmarkError(Exception):
     pass
 
 
+class InnerLayoutMismatch(BenchmarkError):
+    """The attached classifier's active trie has a different layout."""
+
+
 @dataclass(frozen=True)
 class Case:
     name: str
@@ -382,7 +386,7 @@ def scoped_maps(router, abi, generation=1, *, interface=LAN):
         layout = (inner["type"], inner["bytes_key"], inner["bytes_value"])
         expected = ("lpm_trie", key_width, {1: 8, 2: 12, 3: 16}[abi])
         if layout != expected:
-            raise BenchmarkError(
+            raise InnerLayoutMismatch(
                 f"classifier {attached[0]} active IPv{family} inner map has layout "
                 f"{layout}, expected ABI {abi} {expected}"
             )
@@ -845,8 +849,22 @@ def available(args):
         raise BenchmarkError(f"--cpus must select three distinct allowed CPUs from {available_cpus}")
 
 
+def detect_candidate_abi(router):
+    # ABI 2 and 3 publish the same state word. Verify both active tries before
+    # labeling a binary, including the ABI 2 binaries used by the original CLI.
+    try:
+        scoped_maps(router, 3)
+    except InnerLayoutMismatch:
+        scoped_maps(router, 2)
+        return 2
+    return 3
+
+
 def benchmark(args, selected_cases):
     available(args)
+    if args.candidate_abi is None:
+        with fixture(args, "ABI detection", args.bin, 3, config_for(3)) as trial:
+            args.candidate_abi = detect_candidate_abi(trial.router)
     args.clock_ticks_per_second = os.sysconf("SC_CLK_TCK")
     modes = [("hybrid", args.bin, 0), ("candidate", args.bin, args.candidate_abi)]
     if args.abi2_bin is not None:
@@ -981,6 +999,17 @@ def smoke_map_layouts():
         maps = scoped_maps(MockRouter(abi), abi)
         if (maps["program"], maps["rules_v4"], maps["rules_v6"]) != (40, 53, 54):
             raise BenchmarkError(f"smoke did not resolve the live ABI {abi} inner maps")
+    for abi in (2, 3):
+        if detect_candidate_abi(MockRouter(abi)) != abi:
+            raise BenchmarkError(f"smoke misidentified an ABI {abi} candidate")
+    mixed = MockRouter(3)
+    mixed.maps[53]["bytes_value"] = 12
+    try:
+        detect_candidate_abi(mixed)
+    except InnerLayoutMismatch:
+        pass
+    else:
+        raise BenchmarkError("smoke accepted inconsistent IPv4 and IPv6 map layouts")
     try:
         scoped_maps(MockRouter(2), 3)
     except BenchmarkError as error:
@@ -1070,8 +1099,8 @@ def main():
     action.add_argument("--smoke", action="store_true", help="run lightweight unprivileged loopback checks")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/xudao",
                         help="candidate xudao binary, also used with eBPF disabled for hybrid")
-    parser.add_argument("--candidate-abi", type=int, choices=(2, 3), default=3,
-                        help="expected live ABI of the candidate (default: 3)")
+    parser.add_argument("--candidate-abi", type=int, choices=(2, 3),
+                        help="require this live candidate ABI (default: detect ABI 2 or 3)")
     historical = parser.add_mutually_exclusive_group()
     historical.add_argument("--abi1-bin", type=Path, help="optional historical ABI 1 xudao binary")
     historical.add_argument("--abi2-bin", type=Path, help="optional historical ABI 2 xudao binary")
@@ -1112,10 +1141,10 @@ def main():
     binaries = [binary for binary in (args.bin, args.abi1_bin, args.abi2_bin) if binary is not None]
     if len(set(binaries)) != len(binaries):
         parser.error("candidate and historical modes require distinct executable paths")
-    if args.abi2_bin is not None and args.candidate_abi != 3:
-        parser.error("--abi2-bin requires an ABI 3 candidate")
-    if PORT_CASE in selected_cases and args.candidate_abi != 3:
-        parser.error(f"{PORT_CASE.name} requires an ABI 3 candidate")
+    if args.abi2_bin is not None or PORT_CASE in selected_cases:
+        if args.candidate_abi == 2:
+            parser.error(f"--abi2-bin and {PORT_CASE.name} each require an ABI 3 candidate")
+        args.candidate_abi = 3
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupt)
     try:

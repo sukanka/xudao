@@ -2,8 +2,9 @@
 
 The opt-in benchmark exercises the Linux capture path in private network
 namespaces. It compares the candidate binary in hybrid TPROXY/TUN mode and
-required eBPF mode. The runner defaults to ABI 3 and accepts historical ABI 1
-and ABI 2 binaries for comparison. The workload and path evidence advance
+required eBPF mode. ABI 3 is experimental and its performance gate remains
+open. The runner supports ABI 2 and ABI 3 candidates and an optional ABI 1
+or ABI 2 reference. The workload and path evidence advance
 the [ADR 0010 DIRECT gate](adr/0010-ebpf-fast-path.md#11-test-and-benchmark-plan)
 and the [ADR 0012 PROXY gate](adr/0012-ebpf-proxied-redirect.md#benchmark-gate).
 The [privileged e2e test](../tests/netns/ebpf_direct.sh) covers datapath
@@ -33,7 +34,7 @@ cargo build --release -p xudao --features ebpf
 
 python3 tests/netns/ebpf_bench.py --smoke
 
-sudo python3 tests/netns/ebpf_bench.py --run --cpus 2 4 6 \
+sudo python3 tests/netns/ebpf_bench.py --run --candidate-abi 3 --cpus 2 4 6 \
   --iterations 6 --sizes 64 512 1400 --seconds 2 --pps 10000 \
   > ebpf-bench.jsonl
 ```
@@ -43,10 +44,13 @@ and path-counter checks without privilege. Where local socket binds are
 available it also runs the SOCKS mock and all three client workloads on
 loopback. The smoke result explicitly reports whether that portion ran.
 
-Use `--candidate-abi 2` for a historical ABI 2 candidate. Add
-`--abi1-bin /absolute/path/to/xudao-abi1` for the ABI 1 comparator, or
-`--abi2-bin /absolute/path/to/xudao-abi2` to compare ABI 2 with an ABI 3
-candidate. Suitable revisions are `a139339` for ABI 1 and `c2679de` for ABI 2.
+The original `--bin` and `--abi1-bin` invocation works with historical
+binaries. By default a short, unmeasured attachment identifies the candidate
+from both active trie layouts. Use `--candidate-abi 2` or `--candidate-abi 3`
+to require that ABI in every measured trial. `--abi1-bin` adds an ABI 1
+reference. `--abi2-bin` adds an ABI 2 reference and requires an ABI 3
+candidate, as does selecting `port-direct4-tcp`. Suitable historical revisions
+are `a139339` for ABI 1 and `623f6ab` or `c2679de` for ABI 2.
 Build each binary with its own revision's embedded object, checkout, and
 target directory. Record source revisions and build profiles alongside the
 JSON. A historical comparison includes any other code changes between
@@ -180,7 +184,7 @@ Python 3.14.10, iproute2 7.3.0 for `ip` and `tc`, libbpf 1.8.0, nftables
 1.1.7, bpftool 7.8.0, ethtool 7.2, and util-linux 2.42.4.
 
 ```sh
-sudo python3 tests/netns/ebpf_bench.py --run --candidate-abi 2 --bin target/release/xudao \
+sudo python3 tests/netns/ebpf_bench.py --run --bin /path/to/abi2/xudao \
   --abi1-bin /path/to/abi1/xudao --cpus 4 8 12 --iterations 6 \
   --sizes 64 512 1400 --seconds 1 --warmup .25 --drain .1 \
   --pps 5000 --short-requests 32 --timeout .5
