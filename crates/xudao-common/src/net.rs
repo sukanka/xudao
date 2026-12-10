@@ -75,7 +75,11 @@ impl ProtectorSlot {
     pub fn can_protect(&self, path: SocketPath) -> bool {
         matches!(
             path,
-            SocketPath::DialerTcp | SocketPath::DialerUdp | SocketPath::DnsTcp | SocketPath::DnsUdp
+            SocketPath::DialerTcp
+                | SocketPath::DialerUdp
+                | SocketPath::DnsTcp
+                | SocketPath::DnsUdp
+                | SocketPath::DirectDoq
         ) && self.active()
     }
 
@@ -139,6 +143,11 @@ impl OutboundSockets {
     #[cfg(not(target_os = "android"))]
     pub fn protected(slot: Arc<ProtectorSlot>) -> Self {
         Self(Some(slot))
+    }
+
+    /// Whether sockets require approval, even while no service is registered.
+    pub fn requires_protection(&self) -> bool {
+        self.0.is_some()
     }
 
     pub fn permits(&self, path: SocketPath) -> bool {

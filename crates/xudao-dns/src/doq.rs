@@ -1,9 +1,15 @@
-use std::io;
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use hickory_proto::op::{Message, MessageType};
 use quinn::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime, UdpPoller};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::net::UdpSocket;
 
 use crate::error::DnsError;
 
@@ -27,6 +33,70 @@ pub(crate) fn client_config(
         .datagram_receive_buffer_size(None);
     config.transport_config(Arc::new(transport));
     Ok(config)
+}
+
+pub(crate) fn protected_endpoint(socket: std::net::UdpSocket) -> io::Result<Endpoint> {
+    // Quinn's native backend binds separate GSO/GRO probe sockets. Use only the
+    // already protected and bound socket, with single-datagram I/O.
+    let socket = Arc::new(ProtectedUdpSocket {
+        io: UdpSocket::from_std(socket)?,
+    });
+    Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(TokioRuntime),
+    )
+}
+
+#[derive(Debug)]
+struct ProtectedUdpSocket {
+    io: UdpSocket,
+}
+
+impl AsyncUdpSocket for ProtectedUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(ProtectedUdpPoller(self))
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        self.io
+            .try_send_to(transmit.contents, transmit.destination)
+            .map(|_| ())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut buf = ReadBuf::new(&mut bufs[0]);
+        let addr = ready!(self.io.poll_recv_from(cx, &mut buf))?;
+        let len = buf.filled().len();
+        meta[0] = RecvMeta {
+            addr,
+            len,
+            stride: len,
+            ecn: None,
+            dst_ip: None,
+        };
+        Poll::Ready(Ok(1))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.io.local_addr()
+    }
+}
+
+#[derive(Debug)]
+struct ProtectedUdpPoller(Arc<ProtectedUdpSocket>);
+
+impl UdpPoller for ProtectedUdpPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Each client endpoint opens one connection, so only one writer waits.
+        self.0.io.poll_send_ready(cx)
+    }
 }
 
 pub(crate) async fn exchange(

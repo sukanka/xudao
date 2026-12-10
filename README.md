@@ -126,8 +126,8 @@ still in progress.
   multiplexing.
 - Android service-to-engine forwarding, a TCP packet engine with socket owner
   attribution, APK packaging, and device validation. Protected mode blocks
-  Hysteria2, direct DoQ and remote provider downloads. Proxied DNS needs a
-  dialer eligible for the selected route.
+  Hysteria2 and remote provider downloads. Proxied DNS needs a dialer eligible
+  for the selected route.
 - Full Clash dashboard parity.
 
 ## Build
