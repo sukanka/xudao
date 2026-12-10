@@ -10,6 +10,29 @@ const MIN_INTERVAL_SECS: u64 = 5;
 // rsteria2 samples the interval in milliseconds using a u64.
 const MAX_INTERVAL_SECS: u64 = u64::MAX / 1000;
 
+/// A present non-string is invalid. Mihomo treats only the empty string as an omitted pin.
+pub(crate) fn parse_fingerprint(
+    text: Option<&str>,
+    has_name_override: bool,
+) -> Result<Option<[u8; 32]>, ConfigError> {
+    const INVALID: &str =
+        "hysteria2 fingerprint must be a hexadecimal SHA-256 digest [hy2-fingerprint]";
+    let invalid = || ConfigError::Invalid(INVALID.into());
+    let text = text.ok_or_else(invalid)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let normalized = text.replace(':', "");
+    let mut digest = [0; 32];
+    hex::decode_to_slice(normalized.trim(), &mut digest).map_err(|_| invalid())?;
+    if has_name_override {
+        return Err(ConfigError::Unsupported(
+            "hysteria2 fingerprint with name-cert-verify [hy2-fingerprint-name]".into(),
+        ));
+    }
+    Ok(Some(digest))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Hysteria2Scalar {

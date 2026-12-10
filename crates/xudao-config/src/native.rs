@@ -238,6 +238,10 @@ enum NativeOutboundKind {
     Hysteria2 {
         server: String,
         #[serde(default)]
+        fingerprint: Option<toml::Value>,
+        #[serde(default, alias = "name-cert-verify")]
+        name_cert_verify: Option<toml::Value>,
+        #[serde(default)]
         port: Option<u16>,
         #[serde(default)]
         ports: Option<Hysteria2Scalar>,
@@ -1176,6 +1180,8 @@ fn convert_outbound(
         }
         NativeOutboundKind::Hysteria2 {
             server,
+            fingerprint,
+            name_cert_verify,
             port,
             ports,
             mport,
@@ -1194,6 +1200,14 @@ fn convert_outbound(
             validate_remote(&server, port, "hysteria2")?;
             validate_nonempty(&password, "hysteria2 password")?;
             Ok(Outbound::Hysteria2(Hysteria2Outbound {
+                fingerprint: fingerprint.as_ref().map_or(Ok(None), |value| {
+                    crate::hysteria2::parse_fingerprint(
+                        value.as_str(),
+                        name_cert_verify
+                            .as_ref()
+                            .is_some_and(|name| name.as_str() != Some("")),
+                    )
+                })?,
                 server,
                 port,
                 hopping,

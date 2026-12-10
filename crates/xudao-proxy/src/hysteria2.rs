@@ -1,3 +1,5 @@
+mod certificate;
+
 use std::io;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
@@ -64,6 +66,13 @@ impl ClientSlot {
     }
 }
 
+#[derive(Default)]
+pub struct Hysteria2Tls<'a> {
+    pub sni: Option<&'a str>,
+    pub skip_cert_verify: bool,
+    pub fingerprint: Option<[u8; 32]>,
+}
+
 pub struct Hysteria2HopConfig {
     pub ports: String,
     pub interval_secs: RangeInclusive<u64>,
@@ -98,18 +107,42 @@ impl Hysteria2Outbound {
         obfs_password: Option<&str>,
         hopping: Option<Hysteria2HopConfig>,
     ) -> Self {
+        Self::new_with_tls(
+            server,
+            port,
+            password,
+            Hysteria2Tls {
+                sni,
+                skip_cert_verify,
+                fingerprint: None,
+            },
+            obfs_password,
+            hopping,
+        )
+    }
+
+    pub fn new_with_tls(
+        server: &str,
+        port: u16,
+        password: &str,
+        tls: Hysteria2Tls<'_>,
+        obfs_password: Option<&str>,
+        hopping: Option<Hysteria2HopConfig>,
+    ) -> Self {
         let server = server.trim();
         let server = server
             .strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'))
             .unwrap_or(server);
         let mut config = Config {
-            server_name: sni
+            server_name: tls
+                .sni
                 .filter(|name| !name.is_empty())
                 .unwrap_or(server)
                 .to_string(),
             auth: password.to_string(),
-            insecure: skip_cert_verify,
+            insecure: tls.skip_cert_verify,
+            server_cert_verifier: certificate::verifier(tls.fingerprint, tls.skip_cert_verify),
             obfs_password: obfs_password.unwrap_or_default().to_string(),
             ..Default::default()
         };
@@ -358,6 +391,8 @@ impl UdpSession for DatagramSession {
 
 #[cfg(test)]
 mod tests {
+    mod pins;
+
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -473,12 +508,17 @@ mod tests {
 
     fn endpoint(address: SocketAddr) -> TestResult<quinn::Endpoint> {
         let cert = rcgen::generate_simple_self_signed(vec![SERVER.to_string()])?;
+        endpoint_with_chain(address, vec![cert.cert.der().clone()], &cert.key_pair)
+    }
+
+    fn endpoint_with_chain(
+        address: SocketAddr,
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: &rcgen::KeyPair,
+    ) -> TestResult<quinn::Endpoint> {
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                cert.key_pair.serialize_der().try_into()?,
-            )?;
+            .with_single_cert(chain, key.serialize_der().try_into()?)?;
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
         Ok(quinn::Endpoint::server(config, address)?)

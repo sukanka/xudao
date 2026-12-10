@@ -11,6 +11,7 @@ ssh = ["dep:libc", "dep:russh"]
 [dependencies]
 fancy-regex.workspace = true
 geosite-rs = "0.1"
+hex.workspace = true
 http.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true

@@ -59,7 +59,8 @@ still in progress.
   hopping through `ports` or `mport` in both config formats. Its server
   hostname is resolved through the configured proxy-server resolver. Concurrent
   TCP and UDP opens with the same dialer share lookup and QUIC authentication.
-  Trojan, VLESS, VMess, and Hysteria2 honor `skip-cert-verify` with a warning.
+  Hysteria2 enforces a configured SHA-256 certificate pin for TCP and UDP even
+  with `skip-cert-verify` enabled. [Certificate pinning](docs/config.md#hysteria2-certificate-pinning)
   TCP is the default transport. See the
   [transport configuration](docs/config.md#stream-transports)
   and the UDP support matrix below. VMess AEAD, VLESS, and Trojan can share
@@ -300,8 +301,8 @@ in both TCP and TUN modes. TUN-only mode allows QUIC by default. In mihomo
 YAML, configure `sniffer.sniff.QUIC.ports` to use Initial SNI for domain rules
 and tracking. Config validation requires `block_quic = false` on a transparent
 inbound when a Hysteria2 server uses UDP/443, including when `443` is in its
-hop set. Certificate verification is on by default. `skip-cert-verify` is
-honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning.
+hop set. Certificate verification is on by default. Enabling `skip-cert-verify`
+on Trojan, VLESS, VMess or an unpinned Hysteria2 node emits a warning.
 
 ## eBPF fast path (Linux)
 

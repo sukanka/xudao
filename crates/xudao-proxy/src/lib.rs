@@ -36,6 +36,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use dialer::{Dialer, HostResolver, KeepAliveOptions, TcpOptions};
 pub use error::{ProxyError, Result};
+pub use hysteria2::Hysteria2Tls;
 pub use inbound::{
     ConnectionMeta, InboundOptions, ProcessMetadata, Protocols, TrafficHandler, serve,
     serve_with_options,

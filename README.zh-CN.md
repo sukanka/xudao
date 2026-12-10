@@ -52,7 +52,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃。
   服务端主机名通过配置的 proxy-server 解析器解析。使用同一拨号上下文的并发 TCP
   和 UDP 连接共享一次域名解析与 QUIC 认证。
-  Trojan、VLESS、VMess 和 Hysteria2 会遵循 `skip-cert-verify` 并给出警告。
+  配置 SHA-256 证书指纹后，Hysteria2 的 TCP 和 UDP 连接即使启用 `skip-cert-verify` 也必须通过指纹校验。
+  [Hysteria2 证书固定](docs/i18n/zh-CN/config.md#hysteria2-证书固定)
   TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
   VMess AEAD、VLESS 和 Trojan 支持通过 sing-mux 在 TCP 和 WebSocket 传输上复用 TCP 流。
   在原生 TOML 和 Mihomo YAML 中，启用 `smux` 后，省略 `protocol` 或将其设为空字符串时，
@@ -251,8 +252,8 @@ UDP 应答带截断（TC）位时，
 流量。仅 TUN 模式默认允许 QUIC。在 mihomo YAML 中配置 `sniffer.sniff.QUIC.ports`
 后，Initial 包的 SNI 可用于域名规则和连接跟踪。Hysteria2 服务端使用 UDP/443 时
 （包括跳跃端口集合包含 `443` 的情况），配置校验要求透明入站设置
-`block_quic = false`。默认启用证书校验。`skip-cert-verify` 会为 Trojan、VLESS、
-VMess 和 Hysteria2 显式生效并给出警告。
+`block_quic = false`。默认启用证书校验。Trojan、VLESS、VMess 和未固定证书的 Hysteria2 节点
+启用 `skip-cert-verify` 时会给出警告。
 
 可选的 eBPF 快速路径可以为匹配小型 DIRECT 规则子集的转发流量绕过捕获；见
 [eBPF 快速路径](#ebpf-快速路径linux)。

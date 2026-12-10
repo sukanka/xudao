@@ -37,6 +37,131 @@ fn outbound(loaded: &LoadedConfig) -> &Hysteria2Outbound {
 }
 
 #[test]
+fn fingerprint_is_decoded_once_in_both_frontends() {
+    let plain = "aB".repeat(32);
+    let separated = ["Ab"; 32].join(":");
+    let yaml = parse_mihomo(&mihomo(&format!(
+        "    port: 8443\n    skip-cert-verify: true\n    fingerprint: ' {separated} '\n    client-fingerprint: chrome"
+    ))).expect("YAML certificate pin");
+    let native = parse_native(&native(&format!(
+        "port = 8443\nskip_cert_verify = true\nfingerprint = '{plain}'"
+    )))
+    .expect("TOML certificate pin");
+    assert_eq!(outbound(&yaml), outbound(&native));
+    assert_eq!(outbound(&yaml).fingerprint, Some([0xab; 32]));
+    assert!(outbound(&yaml).skip_cert_verify);
+    let debug = format!("{:?}", outbound(&yaml));
+    assert!(!debug.contains("hy2.example.invalid") && !debug.contains("fixture"));
+    assert!(!debug.contains(&format!("{:?}", [0xab_u8; 32])));
+    let warnings = yaml.warnings.join("\n");
+    assert!(warnings.contains("client-fingerprint (1)"));
+    assert!(
+        !warnings.contains(" fingerprint (1)") && !warnings.contains("verification is disabled")
+    );
+    for field in ["", "    fingerprint: ''"] {
+        let yaml = parse_mihomo(&mihomo(&format!(
+            "    port: 8443\n    skip-cert-verify: true\n{field}"
+        )))
+        .expect("unpinned node");
+        assert_eq!(outbound(&yaml).fingerprint, None);
+        assert!(
+            yaml.warnings
+                .iter()
+                .any(|w| w.contains("verification is disabled"))
+        );
+    }
+}
+
+#[test]
+fn invalid_fingerprints_fail_closed_without_echoing_the_value() {
+    for text in [
+        "chrome",
+        "private-invalid-value",
+        "   ",
+        "::",
+        &"1".repeat(63),
+        &"e".repeat(65),
+        &"gg".repeat(32),
+        &"é".repeat(32),
+        &format!("{} {}", "ef".repeat(16), "ef".repeat(16)),
+    ] {
+        let yaml = parse_mihomo(&mihomo(&format!(
+            "    port: 8443\n    skip-cert-verify: true\n    fingerprint: '{text}'"
+        )))
+        .unwrap_err();
+        let native = parse_native(&native(&format!(
+            "port = 8443\nskip_cert_verify = true\nfingerprint = '{text}'"
+        )))
+        .unwrap_err();
+        assert_eq!(yaml.to_string(), native.to_string());
+        assert!(yaml.to_string().contains("[hy2-fingerprint]"));
+        assert!(!yaml.to_string().contains(text));
+    }
+    let pin = "ea".repeat(32);
+    let yaml = parse_mihomo(&mihomo(&format!(
+        "    port: 8443\n    fingerprint: '{pin}'\n    name-cert-verify: other.invalid"
+    )))
+    .unwrap_err();
+    let native_error = parse_native(&native(&format!(
+        "port = 8443\nfingerprint = '{pin}'\nname_cert_verify = 'other.invalid'"
+    )))
+    .unwrap_err();
+    assert_eq!(yaml.to_string(), native_error.to_string());
+    assert!(yaml.to_string().contains("[hy2-fingerprint-name]"));
+    for value in [
+        "null",
+        "false",
+        "42",
+        "[private-invalid-value]",
+        "{key: private-invalid-value}",
+    ] {
+        let err = parse_mihomo(&mihomo(&format!(
+            "    port: 8443\n    fingerprint: {value}"
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("[hy2-fingerprint]"));
+    }
+    let err = parse_native(&native(
+        "port = 8443\nfingerprint = ['private-invalid-value']",
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("[hy2-fingerprint]"));
+}
+
+#[test]
+fn file_provider_uses_the_same_pin_validation() {
+    use std::fs;
+    let dir = tempfile::tempdir().expect("temp directory");
+    let config = dir.path().join("config.yaml");
+    let provider = dir.path().join("provider.yaml");
+    fs::write(
+        &config,
+        r#"mixed-port: 7890
+proxy-providers:
+  file: {type: file, path: provider.yaml}
+proxy-groups:
+  - {name: group, type: select, use: [file]}
+rules: ['MATCH,group']
+"#,
+    )
+    .expect("write config");
+    let write_node = |pin: &str| {
+        fs::write(
+            &provider,
+            mihomo(&format!("    port: 8443\n    fingerprint: '{pin}'")),
+        )
+    };
+    write_node(&"c2".repeat(32)).expect("write provider");
+    let loaded = xudao_config::load_from_path(&config).expect("valid provider");
+    assert_eq!(outbound(&loaded).fingerprint, Some([0xc2; 32]));
+    write_node("private-invalid-value").expect("replace provider");
+    let err = xudao_config::load_from_path(&config)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[hy2-fingerprint]") && !err.contains("private-invalid-value"));
+}
+
+#[test]
 fn both_frontends_normalize_the_same_hop_set() {
     let toml = parse_native(&native(
         r#"

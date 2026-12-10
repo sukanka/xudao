@@ -228,6 +228,18 @@ hopping on one unmarked UDP socket with a fixed source port.
 
 Translation pending (2026-12-09) for this configuration section.
 
+### Hysteria2 certificate pinning
+
+Set `fingerprint` in the native TOML outbound, mihomo YAML proxy, or proxy-provider node to the SHA-256 digest of the **complete DER-encoded certificate**. For a local PEM certificate, `openssl x509 -in peer.pem -noout -fingerprint -sha256` prints the digest. Copy just the hexadecimal bytes. Both frontends accept 64 hexadecimal digits in either case, optional colons and surrounding whitespace. An omitted field or empty string selects the ordinary TLS policy. Other malformed values fail configuration validation with `[hy2-fingerprint]`. Mihomo uses the separate `client-fingerprint` field for ClientHello profiles. [Mihomo Hysteria2 outbound](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/hysteria2.go) · [Fingerprint parser and verifier](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/fingerprint.go)
+
+| Configuration                                 | QUIC handshake requirement                                                                                                                                                                                                      |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pin omitted, `skip-cert-verify` off (default) | The leaf must pass normal CA and name verification.                                                                                                                                                                             |
+| Pin omitted, `skip-cert-verify` on            | The peer must prove possession of its leaf private key. The certificate chain and name are unchecked.                                                                                                                           |
+| Pin present, either flag setting              | The pin is the trust decision. An exact leaf match authenticates that certificate directly, including a self-signed certificate. A matching issuer must be sent by the peer and validate the leaf's server-auth chain and name. |
+
+Native TOML spells the flag `skip_cert_verify`. Every mode verifies the TLS handshake signature. A mismatch or invalid pinned chain stops the handshake before the Hysteria2 authentication request, including for TCP, UDP and health checks. Issuer pins check the configured TLS identity, including an IP SAN for an IP identity. Combining a pin with a separate `name-cert-verify` override fails configuration validation with `[hy2-fingerprint-name]`. Rotate the pin when the pinned certificate changes. [Mihomo TLS selection](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/config.go) · [中文](i18n/zh-CN/config.md#hysteria2-证书固定)
+
 ### SSH outbound
 
 Build the CLI with Rust 1.89 or newer and `cargo build --locked --release -p xudao --features ssh`.
@@ -747,17 +759,16 @@ TCP and rejects UDP flows. Mihomo has a separate `type: masque` outbound.
 MASQUE defines CONNECT-UDP for datagrams. The v1.19.34 adapter's IP mode
 carries UDP over CONNECT-IP, and its L4 mode accepts TCP only. [HTTP adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/http.go) · [MASQUE adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [RFC 9298](https://www.rfc-editor.org/rfc/rfc9298)
 
-`skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 after an
-explicit warning; it stays off by default.
-Hysteria2 supports [`ports`, `mport`, and `hop-interval`](#hysteria2-port-hopping).
+`skip-cert-verify` defaults to off. Enabling it on an unpinned Hysteria2 node or on Trojan, VLESS or VMess emits a warning. Hysteria2 also supports port hopping and certificate pins. [Port hopping](#hysteria2-port-hopping) · [Certificate pinning](#hysteria2-certificate-pinning)
 [SSH](#ssh-outbound) requires explicit host-key pins in both frontends.
 `ws-opts.path`, `ws-opts.headers`, legacy `ws-path`/`ws-headers`,
 `servername`/`sni`, `tls`, and `cipher` are parsed. The WebSocket `Host` header
 is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `servername`/`sni` is set. The `server-name` and `server_name` aliases map to
 `servername`. The `allow-insecure` and `allow_insecure` aliases map to
-`skip-cert-verify`. `reality-opts`, `client-fingerprint`, and certificate
-`fingerprint` are accepted without failing. Reality nodes are skipped.
+`skip-cert-verify`. Trojan, VLESS and VMess accept `client-fingerprint` and
+certificate `fingerprint` as compatibility fields. Nodes that request Reality
+are skipped. Hysteria2 ignores `client-fingerprint` and enforces `fingerprint`.
 
 | YAML network | Options                                          | Outbounds            | Wire behavior                                                                   |
 | ------------ | ------------------------------------------------ | -------------------- | ------------------------------------------------------------------------------- |

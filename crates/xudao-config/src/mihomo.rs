@@ -306,8 +306,8 @@ struct MihomoProxy {
     flow: Option<String>,
     #[serde(default)]
     client_fingerprint: Option<String>,
-    #[serde(default)]
-    fingerprint: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_yaml_value")]
+    fingerprint: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     obfs: Option<String>,
     #[serde(default)]
@@ -975,6 +975,24 @@ fn convert_proxy(
     stats: &mut ProxyStats,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Outbound>, ConfigError> {
+    let fingerprint = if proxy.kind.eq_ignore_ascii_case("hysteria2") {
+        proxy.fingerprint.take().map_or(Ok(None), |value| {
+            crate::hysteria2::parse_fingerprint(
+                value.as_str(),
+                proxy
+                    .extra
+                    .get("name-cert-verify")
+                    .is_some_and(|name| name.as_str() != Some("")),
+            )
+        })?
+    } else {
+        // Other adapters retain their optional string field and its existing validation.
+        if let Some(value) = proxy.fingerprint.take() {
+            proxy.fingerprint =
+                Option::<String>::deserialize(value)?.map(serde_yaml_ng::Value::String);
+        }
+        None
+    };
     if proxy.kind.eq_ignore_ascii_case("tuic") {
         return convert_tuic(proxy, stats).map(|node| Some(Outbound::Tuic(node)));
     }
@@ -1321,7 +1339,7 @@ fn convert_proxy(
                     ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing port"))
                 })?;
             validate_remote(&name, &server, port, "hysteria2")?;
-            if skip_cert_verify {
+            if skip_cert_verify && fingerprint.is_none() {
                 stats.skip_cert_verify += 1;
             }
             let password = proxy.password.ok_or_else(|| {
@@ -1340,6 +1358,7 @@ fn convert_proxy(
                 )));
             }
             Ok(Some(Outbound::Hysteria2(Hysteria2Outbound {
+                fingerprint,
                 server,
                 port,
                 hopping,
@@ -1374,7 +1393,6 @@ fn convert_tuic(
         ("sni", proxy.sni),
         ("servername", proxy.servername),
         ("network", proxy.network),
-        ("fingerprint", proxy.fingerprint),
         ("client-fingerprint", proxy.client_fingerprint),
         ("ip-version", proxy.ip_version),
         ("obfs", proxy.obfs),
@@ -1411,6 +1429,7 @@ fn convert_tuic(
     }
     for (key, value) in [
         ("port", proxy.port.map(Value::from)),
+        ("fingerprint", proxy.fingerprint),
         ("alpn", proxy.alpn),
         ("smux", proxy.smux),
         ("ports", proxy.ports),
@@ -1527,7 +1546,7 @@ fn convert_ssh(
     input.convert(&proxy.name, key_file_base, |warning| warnings.push(warning))
 }
 
-// Keep an explicit null distinguishable from an absent hopping field.
+// Security-sensitive fields validate explicit nulls separately from omitted values.
 fn deserialize_present_yaml_value<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<serde_yaml_ng::Value>, D::Error> {

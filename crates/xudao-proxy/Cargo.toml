@@ -39,7 +39,9 @@ tokio-util = { version = "0.7", features = ["compat"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+webpki = { package = "rustls-webpki", version = "0.103" }
 webpki-roots.workspace = true
+x509-parser = { version = "0.18", default-features = false }
 xudao-common = { path = "../xudao-common" }
 yamux = "0.14.1"
 
