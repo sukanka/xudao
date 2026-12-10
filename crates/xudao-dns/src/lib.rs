@@ -13,7 +13,7 @@ mod server;
 mod upstream;
 
 pub use domain_map::DomainMap;
-pub use fake_ip::FakeIpFilterMode;
+pub use fake_ip::{FakeIpFilterMode, FakeIpSnapshot};
 pub use hosts::HostsTable;
 pub use policy::{DomainSet, DomainSetBuilder, PolicySet, PolicySetBuilder};
 pub use resolver::{

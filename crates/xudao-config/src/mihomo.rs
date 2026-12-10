@@ -16,7 +16,7 @@ use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
     ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig,
     HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
-    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
+    ProfileInput, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
     Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
     WsOptions,
 };
@@ -74,7 +74,7 @@ struct MihomoConfig {
     #[serde(default)]
     external_controller_cors: Option<MihomoCors>,
     #[serde(default)]
-    profile: Option<MihomoProfile>,
+    profile: Option<ProfileInput>,
     #[serde(default)]
     geodata_mode: Option<bool>,
     #[serde(default)]
@@ -119,17 +119,6 @@ struct MihomoCors {
     allow_origins: Vec<String>,
     #[serde(default)]
     allow_private_network: bool,
-    #[serde(flatten)]
-    extra: BTreeMap<String, serde_yaml_ng::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct MihomoProfile {
-    #[serde(default)]
-    store_selected: bool,
-    #[serde(default)]
-    store_fake_ip: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -598,16 +587,8 @@ pub(crate) fn parse_with_files(
             allow_private_network: cors.allow_private_network,
         }
     });
-    let profile = match raw.profile {
-        Some(profile) => {
-            warn_extra(&mut warnings, "profile", &profile.extra);
-            ProfileConfig {
-                store_selected: profile.store_selected,
-                store_fake_ip: profile.store_fake_ip,
-            }
-        }
-        None => ProfileConfig::default(),
-    };
+    let profile = raw.profile.unwrap_or_default().finish(&mut warnings);
+    files.load_selections(profile.store_selected, &mut warnings);
     if raw
         .geox_url
         .keys()
@@ -685,6 +666,7 @@ pub(crate) fn parse_with_files(
                     group.default_selected.as_deref(),
                     !group.providers.is_empty(),
                     group.empty_fallback.as_deref(),
+                    files.selections.as_ref(),
                 )?;
                 Some((group.name.clone(), projected))
             })

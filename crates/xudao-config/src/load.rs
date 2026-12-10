@@ -15,7 +15,7 @@ use crate::model::{
 use crate::native;
 use crate::provider_files::{
     CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, ProviderFiles, ProviderSeedFetcher,
-    SeedFetcher, publish_seeds,
+    SeedFetcher, SelectionLoader, publish_seeds,
 };
 use crate::provider_update::ProviderInputs;
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
@@ -89,6 +89,8 @@ pub fn load_from_path_with_base(path: &Path, base: &Path) -> Result<LoadedConfig
 /// Configuration and validated, unpublished cache-miss downloads.
 pub struct PreparedConfig {
     pub loaded: LoadedConfig,
+    /// The same choices that governed cold provider bootstrap, checked against expanded groups by the CLI.
+    pub selections: BTreeMap<String, String>,
     seeds: BTreeMap<PathBuf, Vec<u8>>,
     observed: ObservedProviders,
     #[cfg(target_os = "linux")]
@@ -191,8 +193,22 @@ pub fn prepare_daemon_config_with_routes(
     bootstrap: &ProviderSeedFetcher<'_>,
     geo_fetch: &GeoFetcher<'_>,
 ) -> Result<PreparedConfig, ConfigError> {
-    source_from_path(path, base, ConfigLoadOptions::default())?
-        .prepare_file(Some(SeedFetcher::Routed(bootstrap)), Some(geo_fetch))
+    prepare_daemon_config_with_profile(path, base, bootstrap, None, geo_fetch)
+}
+
+/// Use the same selector snapshot for cold provider bootstrap and the final engine.
+#[cfg(target_os = "linux")]
+pub fn prepare_daemon_config_with_profile(
+    path: &Path,
+    base: &Path,
+    bootstrap: &ProviderSeedFetcher<'_>,
+    selections: Option<&SelectionLoader<'_>>,
+    geo_fetch: &GeoFetcher<'_>,
+) -> Result<PreparedConfig, ConfigError> {
+    source_from_path(path, base, ConfigLoadOptions::default())?.prepare_file(
+        Some(SeedFetcher::Routed(bootstrap, selections)),
+        Some(geo_fetch),
+    )
 }
 
 /// Apply the provider network policy before cache lookup or bootstrap in either frontend.
@@ -216,10 +232,20 @@ pub fn prepare_from_path_with_routes(
     base: &Path,
     bootstrap: &ProviderSeedFetcher<'_>,
 ) -> Result<PreparedConfig, ConfigError> {
+    prepare_from_path_with_profile(path, base, bootstrap, None)
+}
+
+/// Prepare routed seeds and the final configuration from a single selector snapshot.
+pub fn prepare_from_path_with_profile(
+    path: &Path,
+    base: &Path,
+    bootstrap: &ProviderSeedFetcher<'_>,
+    selections: Option<&SelectionLoader<'_>>,
+) -> Result<PreparedConfig, ConfigError> {
     prepare_path(
         path,
         base,
-        Some(SeedFetcher::Routed(bootstrap)),
+        Some(SeedFetcher::Routed(bootstrap, selections)),
         ConfigLoadOptions::default(),
     )
 }
@@ -429,9 +455,11 @@ impl ProviderConfigSource {
     ) -> Result<PreparedConfig, ConfigError> {
         let mut files = self.files(bootstrap);
         let loaded = self.load(&mut files, |source, config, _| prepare_geo(source, config))?;
+        let selections = files.selections.take().unwrap_or_default();
         let (seeds, observed) = files.into_staging();
         Ok(PreparedConfig {
             loaded,
+            selections,
             seeds,
             observed,
             #[cfg(target_os = "linux")]

@@ -8,6 +8,8 @@ mod provider_refresh;
 mod sniffer;
 pub mod tracker;
 
+#[cfg(target_os = "linux")]
+pub use engine::profile::{ProfileStore, ProfileWriter};
 pub use engine::{CoreError, Engine, RunningServer};
 pub use provider_refresh::ReloadNotifier;
 pub use xudao_config::ProviderSource;
@@ -76,7 +78,14 @@ async fn prepare_config_inner(
         };
         with_geo_fetcher(|geo_fetch| {
             if cold_start {
-                xudao_config::prepare_daemon_config_with_routes(&path, &base, &routed, geo_fetch)
+                let store = ProfileStore::new(&base);
+                xudao_config::prepare_daemon_config_with_profile(
+                    &path,
+                    &base,
+                    &routed,
+                    Some(&|| store.load_selections()),
+                    geo_fetch,
+                )
             } else {
                 xudao_config::prepare_daemon_config(&path, &base, Some(&literal_direct), geo_fetch)
             }

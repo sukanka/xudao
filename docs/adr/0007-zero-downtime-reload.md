@@ -95,7 +95,7 @@ through a proxy keeps the routes belonging to that resolver. The DNS service
 loads the current resolver once per request; requests already in flight finish
 with the previous resolver. Full configuration reload rebuilds the fake-IP
 allocator, so a client with a cached fake IP may need to resolve its name
-again. Established connections keep their mapped destinations.
+again. The Linux CLI transfers eligible mappings and reservations when either generation enables fake-IP persistence. Established connections keep their mapped destinations. [CLI profile persistence](0034-cli-profile-persistence.md)
 
 Named provider updates share the generation lock with full reload. They
 rebuild the resolver with a dialer for the new routes and retain the active

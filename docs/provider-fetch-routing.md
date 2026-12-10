@@ -48,20 +48,20 @@ subscription or rule set when seeding a cache, and give each provider its own
 cache path. [Provider cache paths](config.md#5-mihomo-yaml-frontend)
 
 On a cold `check` or `run`, a missing cache can be downloaded through a built-in
-or static outbound, including through nested `select` groups. Each group uses
+or static outbound, including through nested `select` groups. A saved selection takes precedence. A group without a saved choice uses
 its configured `default-selected` if it matches an explicit member, or its
 first member. For example, a `select` group with `[DIRECT, auto, default]`
 starts on DIRECT when no default is configured. The `auto` and `default`
 branches can still use the subscriptions being downloaded.
 
-A group needs a seed when its first member or configured default depends on
+A group needs a seed when its saved choice, first member or configured default depends on
 provider expansion, or when selection depends on health or load balancing.
 A provider-derived outbound also needs a seed. The error
 `provider-route-cache-required` identifies the cache path. A selected proxy
 uses the runtime proxy transport and a failed route fails the download.
 DIRECT origins can use hostnames and the configured direct DNS policy, with
 static routes available for DNS upstreams. Providers without `proxy` keep the
-existing direct download path.
+existing direct download path. [CLI profile persistence](cli-profile.md)
 
 The loader holds cache-miss downloads in memory until it has validated the
 complete configuration. The CLI also validates the engine snapshot before

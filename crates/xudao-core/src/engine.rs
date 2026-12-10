@@ -62,6 +62,9 @@ use crate::provider_refresh::{ProviderRefreshTask, ProviderUpdates, ReloadNotifi
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
+#[cfg(target_os = "linux")]
+pub mod profile;
+
 /// Upper bound for one blocking process/UID attribution call.
 const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
 const EMBEDDED_DNS_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -120,6 +123,8 @@ pub enum CoreError {
 pub struct Engine {
     state: ArcSwap<EngineState>,
     running: RwLock<Option<RunningControl>>,
+    #[cfg(target_os = "linux")]
+    profile: Option<Arc<profile::ProfileRuntime>>,
     shared: Arc<SharedState>,
     start_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -176,6 +181,17 @@ impl ProcessResolution {
     }
 }
 
+struct SelectorChoice {
+    member: String,
+    explicit: bool,
+}
+
+#[derive(Default)]
+struct Selections {
+    groups: HashMap<String, SelectorChoice>,
+    revision: u64,
+}
+
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
     sockets: OutboundSockets,
@@ -187,7 +203,7 @@ pub(crate) struct SharedState {
     /// Process resolver shared across reloads so its caches survive.
     process_resolver: Arc<dyn ProcessResolver>,
     /// Runtime selector choices, keyed by the canonical group name.
-    group_selection: RwLock<HashMap<String, String>>,
+    group_selection: RwLock<Selections>,
     /// Round-robin counters for load-balance groups.
     group_counters: RwLock<HashMap<String, AtomicU64>>,
     #[cfg(test)]
@@ -203,7 +219,7 @@ impl SharedState {
             health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
             domain_map: Arc::new(DomainMap::new()),
             process_resolver: xudao_datapath::process::platform_process_resolver(),
-            group_selection: RwLock::new(HashMap::new()),
+            group_selection: RwLock::default(),
             group_counters: RwLock::new(HashMap::new()),
             #[cfg(test)]
             health_task_peak: std::sync::atomic::AtomicUsize::new(0),
@@ -227,8 +243,12 @@ impl SharedState {
                 GroupKind::Select => {
                     if let Some(member) = group.default_member() {
                         selection
+                            .groups
                             .entry(name.clone())
-                            .or_insert_with(|| member.clone());
+                            .or_insert_with(|| SelectorChoice {
+                                member: member.clone(),
+                                explicit: false,
+                            });
                     }
                 }
                 GroupKind::LoadBalance => {
@@ -247,13 +267,24 @@ impl SharedState {
             Ok(selection) => selection,
             Err(poisoned) => poisoned.into_inner(),
         };
-        selection.retain(|name, member| match groups.get(name) {
-            Some(group) if group.kind == GroupKind::Select => group
-                .members
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(member)),
-            _ => false,
-        });
+        let mut previous: HashMap<_, _> = selection
+            .groups
+            .drain()
+            .filter(|(_, choice)| choice.explicit)
+            .map(|(name, choice)| (name.to_ascii_lowercase(), choice))
+            .collect();
+        for (name, group) in groups {
+            if group.kind == GroupKind::Select
+                && let Some(mut choice) = previous.remove(&name.to_ascii_lowercase())
+                && let Some(member) = group
+                    .members
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(&choice.member))
+            {
+                choice.member.clone_from(member);
+                selection.groups.insert(name.clone(), choice);
+            }
+        }
         let mut counters = match self.group_counters.write() {
             Ok(counters) => counters,
             Err(poisoned) => poisoned.into_inner(),
@@ -460,6 +491,12 @@ impl RunningServer {
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
         let resume = live.prepare_kernel(&state)?;
         let _publication = publish().inspect_err(|_| live.restore_kernel(&current, resume))?;
+        #[cfg(target_os = "linux")]
+        if live.engine.profile.is_some()
+            && (state.config.profile.store_fake_ip || current.config.profile.store_fake_ip)
+        {
+            state.resolver.inherit_fake_ip(&current.resolver);
+        }
         current.retire();
         live.install_state(&current, &state, resume);
         live.start_updates(&state.config, Arc::downgrade(&self.generation));
@@ -1157,6 +1194,8 @@ impl Engine {
         Ok(Self {
             state: ArcSwap::from(state),
             running: RwLock::default(),
+            #[cfg(target_os = "linux")]
+            profile: None,
             shared,
             start_lock: Arc::default(),
         })
@@ -1813,7 +1852,12 @@ impl EngineState {
                     .group_selection
                     .read()
                     .ok()
-                    .and_then(|selection| selection.get(canonical).cloned());
+                    .and_then(|selection| {
+                        selection
+                            .groups
+                            .get(canonical)
+                            .map(|choice| choice.member.clone())
+                    });
                 Some(selected.unwrap_or(first))
             }
             GroupKind::UrlTest => {
@@ -1965,7 +2009,12 @@ impl EngineState {
                     .group_selection
                     .read()
                     .ok()
-                    .and_then(|selection| selection.get(canonical).cloned())
+                    .and_then(|selection| {
+                        selection
+                            .groups
+                            .get(canonical)
+                            .map(|choice| choice.member.clone())
+                    })
                     .or_else(|| group.members.first().cloned())?;
                 self.member_delay(&member, depth + 1, health)
             }
@@ -2298,19 +2347,31 @@ impl EngineState {
         if group.kind != GroupKind::Select {
             return Err(format!("proxy group `{name}` is not a selector"));
         }
-        if !group
+        let member = group
             .members
             .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(member))
-        {
-            return Err(format!("proxy group `{name}` has no member `{member}`"));
-        }
+            .find(|candidate| candidate.eq_ignore_ascii_case(member))
+            .ok_or_else(|| format!("proxy group `{name}` has no member `{member}`"))?;
         let mut selected = self
             .shared
             .group_selection
             .write()
             .map_err(|_| "proxy group state is poisoned".to_string())?;
-        selected.insert(canonical.to_string(), member.to_string());
+        if selected
+            .groups
+            .get(canonical)
+            .is_some_and(|choice| choice.explicit && choice.member == *member)
+        {
+            return Ok(());
+        }
+        selected.groups.insert(
+            canonical.to_owned(),
+            SelectorChoice {
+                member: member.clone(),
+                explicit: true,
+            },
+        );
+        selected.revision = selected.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -2558,7 +2619,24 @@ impl Engine {
 
     /// Flush the fake-IP mappings owned by the snapshot current at this call.
     pub fn flush_fake_ip(&self) -> Result<(), DnsError> {
-        self.current().resolver.flush_fake_ip()
+        // Fence a flush against the transfer of assignments during full reload.
+        let live = self.running();
+        let generation = live.as_ref().map(|live| {
+            live.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let state = self.current();
+        state.resolver.flush_fake_ip()?;
+        drop(generation);
+        #[cfg(target_os = "linux")]
+        if state.config.profile.store_fake_ip
+            && let Some(profile) = &self.profile
+        {
+            profile.save_flush(self).map_err(|_| {
+                DnsError::Resolve("cannot save flushed mappings [profile-flush-failed]".into())
+            })?;
+        }
+        Ok(())
     }
 
     /// Rules from the current compiled snapshot.

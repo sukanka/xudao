@@ -156,10 +156,14 @@ pub type DirectSeedFetcher<'a> =
 pub type ProviderSeedFetcher<'a> =
     dyn Fn(&Config, &str, Url, HeaderMap) -> Result<Vec<u8>, ProviderRefreshError> + 'a;
 
+/// Load saved select members keyed by ASCII-lowercase group name before routed bootstrap.
+/// Errors must be safe to include in configuration warnings.
+pub type SelectionLoader<'a> = dyn Fn() -> Result<BTreeMap<String, String>, &'static str> + 'a;
+
 #[derive(Clone, Copy)]
 pub(crate) enum SeedFetcher<'a> {
     LiteralDirect(&'a DirectSeedFetcher<'a>),
-    Routed(&'a ProviderSeedFetcher<'a>),
+    Routed(&'a ProviderSeedFetcher<'a>, Option<&'a SelectionLoader<'a>>),
 }
 
 pub(crate) struct ProviderFiles<'a> {
@@ -169,6 +173,7 @@ pub(crate) struct ProviderFiles<'a> {
     embedded: bool,
     bootstrap: Option<SeedFetcher<'a>>,
     bootstrap_config: Option<Config>,
+    pub(crate) selections: Option<BTreeMap<String, String>>,
     capture: bool,
     staged_bytes: Cell<u64>,
     observed: RefCell<ObservedProviders>,
@@ -197,6 +202,7 @@ impl<'a> ProviderFiles<'a> {
             embedded: private.is_some(),
             bootstrap,
             bootstrap_config: None,
+            selections: Some(BTreeMap::new()),
             capture: false,
             staged_bytes: Cell::new(0),
             inputs: RefCell::default(),
@@ -232,8 +238,16 @@ impl<'a> ProviderFiles<'a> {
         self.capture = capture;
     }
 
+    pub(crate) fn load_selections(&mut self, enabled: bool, warnings: &mut Vec<String>) {
+        if enabled && let Some(SeedFetcher::Routed(_, Some(load))) = self.bootstrap {
+            self.selections = load()
+                .inspect_err(|error| warnings.push((*error).into()))
+                .ok();
+        }
+    }
+
     pub(crate) fn uses_routed_bootstrap(&self) -> bool {
-        self.allow_download && matches!(self.bootstrap, Some(SeedFetcher::Routed(_)))
+        self.allow_download && matches!(self.bootstrap, Some(SeedFetcher::Routed(..)))
     }
 
     pub(crate) fn set_bootstrap_config(&mut self, mut config: Config, base: Option<&Path>) {
@@ -277,13 +291,18 @@ impl<'a> ProviderFiles<'a> {
 
         let bytes = if let Some(((url, headers), selector)) = routed.zip(selector) {
             let cache_required = || {
+                let reason = if self.selections.is_none() {
+                    " (saved choices unavailable [profile-selected-invalid])"
+                } else {
+                    ""
+                };
                 ConfigError::Invalid(format!(
-                    "{kind} `{name}` uses download selector `{selector}` and needs a seed cache at {} [provider-route-cache-required]",
+                    "{kind} `{name}` uses download selector `{selector}` and needs a seed cache at {}{reason} [provider-route-cache-required]",
                     path.display()
                 ))
             };
             let (outbound, result) = match self.bootstrap.filter(|_| self.allow_download) {
-                Some(SeedFetcher::Routed(fetcher)) => {
+                Some(SeedFetcher::Routed(fetcher, _)) => {
                     let config = self.bootstrap_config.as_ref().ok_or_else(cache_required)?;
                     let outbound =
                         bootstrap_outbound(config, selector)?.ok_or_else(cache_required)?;

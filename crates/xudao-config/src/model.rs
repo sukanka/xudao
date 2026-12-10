@@ -798,6 +798,27 @@ pub struct ExternalControllerCors {
     pub allow_private_network: bool,
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct ProfileInput {
+    #[serde(alias = "store_selected")]
+    store_selected: bool,
+    #[serde(alias = "store_fake_ip")]
+    store_fake_ip: bool,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+impl ProfileInput {
+    pub(crate) fn finish(self, warnings: &mut Vec<String>) -> ProfileConfig {
+        crate::warn_extra(warnings, "profile", &self.extra);
+        ProfileConfig {
+            store_selected: self.store_selected,
+            store_fake_ip: self.store_fake_ip,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProfileConfig {
     pub store_selected: bool,

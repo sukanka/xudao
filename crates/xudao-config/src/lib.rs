@@ -32,34 +32,38 @@ pub use error::ConfigError;
 pub use fetch::MAX_PROVIDER_BYTES;
 #[cfg(target_os = "linux")]
 pub use geo::MAX_GEO_FILE_BYTES;
-pub use geo::{GeoSiteData, geosite_domains};
+pub use geo::{geosite_domains, GeoSiteData};
 pub use hysteria2::Hysteria2PortHopping;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub use load::load_private_config;
 pub use load::{
-    ConfigFormat, ConfigLoadOptions, LoadedConfig, MAX_CONFIG_BYTES, PreparedConfig,
-    ProviderCachePublication, ProviderConfigSource, load_from_path, load_from_path_with_base,
-    parse_mihomo, parse_native, prepare_from_path, prepare_from_path_with_options,
-    prepare_from_path_with_routes,
+    load_from_path, load_from_path_with_base, parse_mihomo, parse_native, prepare_from_path,
+    prepare_from_path_with_options, prepare_from_path_with_profile, prepare_from_path_with_routes,
+    ConfigFormat, ConfigLoadOptions, LoadedConfig, PreparedConfig, ProviderCachePublication,
+    ProviderConfigSource, MAX_CONFIG_BYTES,
 };
 #[cfg(target_os = "linux")]
-pub use load::{prepare_daemon_config, prepare_daemon_config_with_routes};
+pub use load::{
+    prepare_daemon_config, prepare_daemon_config_with_profile, prepare_daemon_config_with_routes,
+};
 #[cfg(target_os = "linux")]
 pub use managed_geo::{GeoFetcher, PreparedGeoUpdate};
 pub use model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
-    EBPF_MAX_RULES_HARD, EbpfConfig, ExternalControllerCors, FakeIpFilterMode, FindProcessMode,
-    GroupKind, HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, PortRange, ProfileConfig, ProxyGroup, ProxyProvider,
-    ProxyProviderKind, REJECT, RuleProvider, RuleProviderCache, ShadowsocksOutbound, SnifferConfig,
-    SnifferProtocol, Socks5Outbound, StreamTransport, TrojanOutbound, TuicOutbound, TunConfig,
-    VlessOutbound, VmessOutbound, WsOptions,
+    ApiConfig, Config, DnsConfig, DnsMode, DnsServerSpec, EbpfConfig, ExternalControllerCors,
+    FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound,
+    Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, PortRange,
+    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, RuleProvider, RuleProviderCache,
+    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, StreamTransport,
+    TrojanOutbound, TuicOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions, DIRECT,
+    EBPF_MAX_RULES_DEFAULT, EBPF_MAX_RULES_HARD, REJECT,
 };
-pub use provider_files::{DirectSeedFetcher, ProviderFileIdentity, ProviderSeedFetcher};
+pub use provider_files::{
+    DirectSeedFetcher, ProviderFileIdentity, ProviderSeedFetcher, SelectionLoader,
+};
 pub use provider_update::{PreparedProviderUpdate, ProviderSource};
 pub use refresh::{
-    MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
-    download_direct_provider, routed_provider_request,
+    download_direct_provider, routed_provider_request, ProviderCacheStatus, ProviderRefreshError,
+    MIN_PROVIDER_REFRESH_INTERVAL_SECS,
 };
 
 pub use smux::{SmuxConfig, SmuxProtocol};

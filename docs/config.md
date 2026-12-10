@@ -332,7 +332,7 @@ with a warning. A disabled `smux` block is accepted.
 | Field (mihomo YAML)        | Behavior                                                                                                                                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`                  | Defaults to `false`.                                                                                                                                                                                          |
-| `protocol`                 | Omitted or empty selects `h2mux` in both formats. Explicit options are `h2mux`, `smux` (smux v1), and `yamux`.                                                                                                 |
+| `protocol`                 | Omitted or empty selects `h2mux` in both formats. Explicit options are `h2mux`, `smux` (smux v1), and `yamux`.                                                                                                |
 | `max-connections`          | Physical connections per outbound, from 1 to 16. Omitted or 0 uses the xudao safety limit of 16.                                                                                                              |
 | `min-streams`              | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1, or the configured `max-streams` when `max-connections` is also omitted or 0. |
 | `max-streams`              | Concurrent stream cap per connection, from 1 to 64. Omitted or 0 uses 64. It must be at least `min-streams`.                                                                                                  |
@@ -1006,7 +1006,7 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
 warning; native TOML keeps the fail-closed error. General settings such as
-`unified-delay`, `tcp-concurrent`, keep-alive values, profile persistence,
+`unified-delay`, `tcp-concurrent`, keep-alive values,
 `interface-name`, and `routing-mark` are stored for future runtimes.
 `external-controller-cors` is applied by the control API (5.8).
 `find-process-mode` drives Linux-local attribution (5.6); it is
@@ -1017,6 +1017,8 @@ Geo databases are discovered in the `-d` data directory as
 path or environment variable takes precedence. See
 [automatic acquisition on Linux](#automatic-acquisition-on-linux) for the
 supported geo update settings.
+
+The Linux CLI implements `profile.store-selected` and `profile.store-fake-ip` in both frontends. Both flags default to `false`. [CLI profile persistence](cli-profile.md)
 
 Use `-d/--directory` to set the data directory and `-f/--config` for the config
 path:
@@ -1286,18 +1288,18 @@ source-address rules behave as described in 5.6.
 
 UDP outbound support:
 
-| Outbound    | Status                                                                   |
-| ----------- | ------------------------------------------------------------------------ |
-| `DIRECT`    | Implemented: ephemeral marked socket, resolver-ordered targets           |
-| SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password |
-| Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)   |
-| Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
+| Outbound    | Status                                                                                     |
+| ----------- | ------------------------------------------------------------------------------------------ |
+| `DIRECT`    | Implemented: ephemeral marked socket, resolver-ordered targets                             |
+| SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password                   |
+| Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)                     |
+| Hysteria2   | Implemented through `rsteria2` QUIC datagrams                                              |
 | TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Configuration and wire test](tuic-v5.md) |
-| VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
-| VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
-| Trojan      | Implemented: command 0x03 over the configured stream transport           |
-| HTTP        | TCP CONNECT only. UDP returns `Unsupported`                              |
-| SSH         | TCP `direct-tcpip` only. UDP returns `Unsupported`                        |
+| VLESS       | Implemented: command 0x02 with 2-byte length framing                                       |
+| VMess       | Implemented: command 0x02, one AEAD chunk per datagram                                     |
+| Trojan      | Implemented: command 0x03 over the configured stream transport                             |
+| HTTP        | TCP CONNECT only. UDP returns `Unsupported`                                                |
+| SSH         | TCP `direct-tcpip` only. UDP returns `Unsupported`                                         |
 
 Trojan UDP sends one SOCKS5-addressed frame per datagram (address, big-endian
 length, CRLF, payload). Frames are capped at 8192 bytes and never split; larger
@@ -1499,8 +1501,7 @@ while the old configuration stays live:
 API listen-address or secret changes are rejected before reload. The tracing
 log-level filter is installed once; a `log_level` change is reflected through
 the API but takes effect only after a process restart. A full configuration
-reload creates a fresh resolver and fake-IP allocator. Clients with cached
-fake IPs may need to resolve their names again.
+reload creates a fresh resolver. When `store-fake-ip` is enabled before or after reload, the CLI transfers eligible assignments and flush reservations in the same pool. Other clients with cached fake IPs may need to resolve their names again. [CLI profile persistence](cli-profile.md)
 
 A named provider update takes the same generation lock. It preserves listeners
 and peer polling deadlines. A changed payload rebuilds DNS policy, dialers
@@ -1522,8 +1523,7 @@ inbound cannot distinguish REDIRECT from TPROXY.
 
 `GET /group` and `GET /group/` return `{"proxies":[...]}` with one object per
 configured group. `GET /group/<name>` and `GET /group/<name>/` return the same
-group object by its exact name. A missing group or a standalone outbound returns
-404. Mihomo v1.19.34 also creates an implicit `GLOBAL` selector. xudao exposes
+group object by its exact name. A missing group or a standalone outbound returns 404. Mihomo v1.19.34 also creates an implicit `GLOBAL` selector. xudao exposes
 `GLOBAL` when explicitly configured. `GET /proxies/<name>` returns one proxy
 or group. Group objects include
 `type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
@@ -1677,5 +1677,4 @@ errors. Startup and reload use the same validator.
    explicit `name` fields.
 3. Exact mihomo compatibility level per release; publish a support matrix.
 4. Environment-variable expansion syntax and secret-file precedence.
-5. Whether YAML `profile` store/merge behavior is supported or rejected.
-6. Whether the API can rewrite config or only reload it.
+5. Whether the API can rewrite config or only reload it.

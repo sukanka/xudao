@@ -6,6 +6,9 @@ use ipnet::IpNet;
 
 use crate::error::DnsError;
 
+mod snapshot;
+pub use snapshot::FakeIpSnapshot;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeIpFilterMode {
     /// Domains matching the filter are resolved normally; everything else is
@@ -19,6 +22,7 @@ pub(crate) const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.0/15";
 const MAX_ENTRIES_LIMIT: usize = 65_536;
 const MAX_MAPPING_TTL_SECS: u64 = 86_400;
 
+#[derive(Clone)]
 struct ForwardEntry {
     address: Ipv4Addr,
     expires: Instant,
@@ -31,6 +35,7 @@ struct ReverseEntry {
     expires: Instant,
 }
 
+#[derive(Clone)]
 struct FlushedAddresses {
     reuse_after: Instant,
     // None reserves the whole pool if overlapping flushes exceed max_entries.
@@ -48,6 +53,8 @@ pub struct FakeIpAllocator {
     max_entries: usize,
     mapping_ttl: Duration,
     next_sequence: u64,
+    pub(crate) revision: u64,
+    retired: bool,
     forward: HashMap<String, ForwardEntry>,
     reverse: HashMap<Ipv4Addr, ReverseEntry>,
     flushed: Option<FlushedAddresses>,
@@ -82,6 +89,8 @@ impl FakeIpAllocator {
             max_entries,
             mapping_ttl: Duration::from_secs(mapping_ttl_secs.clamp(1, MAX_MAPPING_TTL_SECS)),
             next_sequence: 0,
+            revision: 0,
+            retired: false,
             forward: HashMap::new(),
             reverse: HashMap::new(),
             flushed: None,
@@ -107,6 +116,7 @@ impl FakeIpAllocator {
         if self.reverse.is_empty() {
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         let previous = self.flushed.take().filter(|set| now < set.reuse_after);
         let mut addresses = previous.map_or_else(|| Some(HashSet::new()), |set| set.addresses);
         if let Some(set) = &mut addresses {
@@ -134,6 +144,11 @@ impl FakeIpAllocator {
     }
 
     pub(crate) fn allocate_at(&mut self, domain: &str, now: Instant) -> Result<Ipv4Addr, DnsError> {
+        if self.retired {
+            return Err(DnsError::Resolve(
+                "fake-IP resolver has been replaced".into(),
+            ));
+        }
         let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if domain.is_empty() {
             return Err(DnsError::Config(
@@ -141,6 +156,8 @@ impl FakeIpAllocator {
             ));
         }
 
+        // A repeated answer extends the lifetime of an existing assignment.
+        self.revision = self.revision.wrapping_add(1);
         let expires = now + self.mapping_ttl;
         if let Some(entry) = self.forward.get_mut(&domain) {
             if entry.expires > now {

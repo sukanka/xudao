@@ -1,0 +1,31 @@
+# CLI profile persistence
+
+[Chinese](i18n/zh-CN/cli-profile.md)
+
+The Linux CLI can remember controller selections and the domain behind each synthesized IPv4 address across restarts. Both settings default to `false` and work independently. Use the `profile` section in mihomo YAML or `[profile]` in native TOML. The TOML keys also accept underscores.
+
+```yaml
+profile:
+  store-selected: true
+  store-fake-ip: true
+```
+
+## Select groups
+
+`PUT /proxies/{group}` records an explicit choice. At startup the CLI matches saved group and member names ignoring ASCII case. The group must still be a `select` and the member must occur in its current expanded membership. Removed choices fall back to `default-selected` or the first member. Other group types continue to use their own selection policy.
+
+`check` and `run` read the same choice table before downloading provider seeds. A static saved choice takes precedence at every level of a nested group, including groups used by the startup DNS dialer. If a saved choice could come from a provider, seed the cache before starting. An unreadable selector snapshot also requires a seed for a group-routed download. Refreshes use the live selection. [Provider routing](provider-fetch-routing.md)
+
+## Fake-IP
+
+Restoring an assignment rebuilds both directions of the mapping. The CLI checks the IPv4 pool, usable host addresses, domain names, hosts overrides, fake-IP filters, expiration and capacity. Absolute deadlines include time spent offline. An ambiguous mapping, a future snapshot timestamp or an unsupported version invalidates the fake-IP snapshot. Expired mappings and obsolete domains are skipped. A changed pool starts fresh. Outstanding flush reservations and the allocation cursor survive a restart in the same pool.
+
+The CLI transfers live assignments at full reload if either configuration enables `store-fake-ip`. Outstanding queries on the retired resolver can no longer allocate an address. Established flows keep their original snapshot. `POST /cache/fakeip/flush` clears live mappings and checkpoints the reservations before acknowledging success. A failed write reports an error and the periodic writer retries. `POST /cache/dns/flush` operates on the separate response cache. [Fake-IP flush](adr/0023-fake-ip-cache-flush.md)
+
+## Storage and shutdown
+
+The effective data directory comes from `-d` or the config file's parent. For `/etc/xudao`, the CLI uses `/var/lib/xudao/profile/`. For other data directories it uses `profile/` directly beneath the directory. One data directory corresponds to one profile. Separate daemons with independent choices need distinct data directories.
+
+The CLI creates `profile/` with mode `0700` and writes `selected.json` and `fake-ip.json` with mode `0600`. It checks ownership and permissions on reads. Snapshots use xudao's versioned JSON format. Selector storage allows 16,384 choices with names up to 4,096 bytes and an 8 MiB file limit. Fake-IP storage allows up to 65,536 mappings and a 32 MiB file limit. The resolver's configured capacity can be lower.
+
+The daemon coalesces changes every five seconds, checkpoints after an accepted configuration reload, and joins the writer on orderly shutdown. Each write synchronizes a temporary file, renames it within the private directory and synchronizes the directory. A crash can lose changes made after the last successful checkpoint. Enabling a section during reload checkpoints current memory. Disabling a previously enabled section during reload removes its file. `check` reads enabled profile sections and leaves profile files untouched. The Android embedded engine keeps its existing in-memory behavior. [Design decision](adr/0034-cli-profile-persistence.md)
