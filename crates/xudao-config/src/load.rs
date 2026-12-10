@@ -553,11 +553,16 @@ pub(crate) fn validate(
     }
     if let Some(listen) = config.dns.listen
         && listen.port() == 0
-        && !(embedded && listen.ip().is_loopback())
     {
-        return Err(ConfigError::Invalid(
-            "dns.listen must use a fixed non-zero port".to_string(),
-        ));
+        let linux_capture = cfg!(target_os = "linux")
+            && !embedded
+            && (config.inbounds.iter().any(|inbound| inbound.transparent)
+                || config.tun.as_ref().is_some_and(|tun| tun.enable));
+        if !(linux_capture || embedded && listen.ip().is_loopback()) {
+            return Err(ConfigError::Invalid(
+                "dns.listen must use a fixed non-zero port".to_string(),
+            ));
+        }
     }
 
     if let Some(api) = &config.api

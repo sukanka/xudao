@@ -77,10 +77,11 @@ Userspace:
 - Replies are rebuilt with correct IPv4/IPv6 and UDP checksums, TTL/hop limit
   64, source address/port equal to the original destination, and destination
   equal to the client. They are written back to the TUN.
-- Local DNS keeps the output REDIRECT to the xudao DNS listener. Forwarded
-  UDP/53 is captured by the TUN when `tun.dns-hijack` requests UDP and relayed
-  to the same listener. `tcp://` hijack entries are approximated by normal TCP
-  proxying.
+- Local DNS uses output REDIRECT in the families where the bound DNS sockets
+  accept the loopback destination. Forwarded UDP/53 is captured by the TUN
+  when `tun.dns-hijack` requests UDP and the relay has a bound listener address
+  for the query family. `tcp://` hijack entries are approximated by normal TCP
+  proxying. [ADR 0005](0005-ipv6-tcp-transparent.md)
 
 Cleanup removes the nft table, both policy rules/routes (`0x1`/2023 and
 `0x2`/2024), and the TUN device on normal shutdown, `SIGTERM`, and setup failure.

@@ -269,15 +269,15 @@ The datapath disables `rp_filter` on its TUN interface; if
 dropped, so use loose mode (`2`) or disable it. UDP fragments and IPv6 extension
 headers are dropped, and oversized replies rely on kernel fragmentation.
 
-When `[dns]` is enabled, local IPv4 DNS on port 53 is redirected to the xudao
-DNS service. IPv6 DNS is redirected only when the DNS listener has an IPv6
-socket; with a v4-only listener, IPv6 TCP and UDP DNS bypass capture so
-resolution keeps working. When TUN mode is disabled, the datapath receives only
-the DNS port, not the listener family, so IPv6 DNS redirect is conservatively
-disabled. Forwarded UDP/53 is captured by the TUN when `tun.dns-hijack` includes
-a UDP/53 entry and relayed to the same listener; forwarded IPv6 UDP/53 is only
-hijacked when the listener is IPv6-capable. Forwarded TCP DNS is proxied as a
-normal TCP connection. Real answers are recorded in a TTL-bounded
+When `[dns]` is enabled, both standalone and hybrid transparent inbounds
+redirect local TCP and UDP port 53 to the xudao DNS service in each family
+whose socket accepts the kernel's loopback destination (`127.0.0.1` or `::1`).
+A `[::]` listener also accepts IPv4 when its socket is dual-stack. Traffic in
+an unsupported family goes to the originally requested DNS server. A listen
+port of `0` uses the kernel-assigned port for both TCP and UDP. With a
+UDP/53 entry in `tun.dns-hijack`, TUN also relays forwarded UDP/53 when the DNS
+listener can receive that family. Forwarded TCP DNS is proxied as a normal TCP
+connection. Real answers are recorded in a TTL-bounded
 real-IP-to-domain map so domain rules still work for transparent TCP, while
 fake-IP mode maps allocated addresses back to their domains before routing and
 dialing. Nameservers support bare IPs, `udp://`, `tcp://`, DoT (`tls://`),
@@ -418,16 +418,20 @@ and IPv6 extension headers are dropped, and oversized replies rely on kernel
 fragmentation. See
 [`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md).
 
-The datapath has a root-only network-namespace test:
+Run the root-only network-namespace tests after building xudao.
 
 ```sh
 cargo build -p xudao
 sudo tests/netns/udp_hybrid.sh
+sudo tests/netns/tproxy_dns.py
 ```
 
-It covers DNS hijack, DIRECT and SOCKS5 UDP through fake-IP, mixed-inbound TCP,
-IPv4 and IPv6 local and forwarded transparent TCP, IPv6 UDP, IPv6 DNS bypass
-with a v4-only DNS listener, and cleanup after SIGTERM and setup failure.
+The hybrid test covers DNS hijack, DIRECT and SOCKS5 UDP through fake-IP,
+mixed-inbound TCP, local and forwarded IPv4 and IPv6 transparent TCP, IPv6 UDP,
+IPv6 DNS bypass with a v4-only DNS listener, and cleanup after SIGTERM and setup
+failure.
+The standalone test checks IPv4 and IPv6 DNS redirect and bypass over TCP and
+UDP with TUN disabled, including ephemeral ports and shutdown cleanup.
 
 ## Configuration
 

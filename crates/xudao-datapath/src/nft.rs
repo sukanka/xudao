@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::process::{Command, Output, Stdio};
 
 use ipnet::IpNet;
@@ -38,15 +39,126 @@ const BYPASS_V4: &[&str] = &[
 ];
 const BYPASS_V6: &[&str] = &["::1/128", "fc00::/7", "fe80::/10", "ff00::/8"];
 
-/// DNS listener that receives local output REDIRECTs. Forwarded UDP/53 is
-/// relayed through the TUN when `UdpCapture::dns_hijack_udp` is set.
+/// The bound TCP and UDP DNS listener endpoints usable by the Linux datapath.
+#[derive(Debug, Clone, Copy)]
+pub struct DnsListener {
+    port: u16,
+    tcp: DnsTargets,
+    udp: DnsTargets,
+}
+
+impl DnsListener {
+    /// Use the actual bound address and the TCP and UDP IPV6_V6ONLY values.
+    pub fn new(listen: SocketAddr, (tcp_ipv6_only, udp_ipv6_only): (bool, bool)) -> Self {
+        let mut tcp = DnsTargets::from_bound_addr(listen, tcp_ipv6_only);
+        let mut udp = DnsTargets::from_bound_addr(listen, udp_ipv6_only);
+        // Wildcard sockets can bind even with IPv6 disabled on loopback.
+        // Check the actual REDIRECT destinations before installing NAT rules.
+        for localhost in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            if [tcp, udp].iter().any(|targets| targets.covers(localhost))
+                && !loopback_reachable(localhost)
+            {
+                tcp.remove_loopback(localhost);
+                udp.remove_loopback(localhost);
+            }
+        }
+        Self {
+            port: listen.port(),
+            tcp,
+            udp,
+        }
+    }
+
+    pub(crate) fn redirect(self) -> DnsRedirect {
+        DnsRedirect {
+            port: self.port,
+            tcp_v4: self.tcp.covers(Ipv4Addr::LOCALHOST.into()),
+            tcp_v6: self.tcp.covers(Ipv6Addr::LOCALHOST.into()),
+            udp_v4: self.udp.covers(Ipv4Addr::LOCALHOST.into()),
+            udp_v6: self.udp.covers(Ipv6Addr::LOCALHOST.into()),
+        }
+    }
+
+    pub(crate) fn udp_targets(self) -> DnsTargets {
+        self.udp
+    }
+}
+
+fn loopback_reachable(localhost: IpAddr) -> bool {
+    UdpSocket::bind((localhost, 0))
+        .and_then(|socket| socket.connect(socket.local_addr()?))
+        .is_ok()
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DnsTargets {
+    pub ipv4: Option<SocketAddr>,
+    pub ipv6: Option<SocketAddr>,
+}
+
+impl DnsTargets {
+    fn from_bound_addr(listen: SocketAddr, ipv6_only: bool) -> Self {
+        let port = listen.port();
+        match listen.ip() {
+            IpAddr::V4(ip) => Self::ipv4(ip, port),
+            IpAddr::V6(ip) if ip.is_unspecified() => Self {
+                ipv4: (!ipv6_only).then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+                ipv6: Some(SocketAddr::from((Ipv6Addr::LOCALHOST, port))),
+            },
+            IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+                Some(ip) if !ipv6_only => Self::ipv4(ip, port),
+                Some(_) => Self::default(),
+                None => Self {
+                    ipv4: None,
+                    ipv6: Some(listen),
+                },
+            },
+        }
+    }
+
+    fn ipv4(ip: Ipv4Addr, port: u16) -> Self {
+        let ip = if ip.is_unspecified() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            ip
+        };
+        Self {
+            ipv4: Some(SocketAddr::from((ip, port))),
+            ipv6: None,
+        }
+    }
+
+    pub(crate) fn for_family(self, ipv6: bool) -> Option<SocketAddr> {
+        if ipv6 { self.ipv6 } else { self.ipv4 }
+    }
+
+    fn covers(self, address: IpAddr) -> bool {
+        self.for_family(address.is_ipv6())
+            .is_some_and(|target| target.ip() == address)
+    }
+
+    fn remove_loopback(&mut self, address: IpAddr) {
+        if self.covers(address) {
+            if address.is_ipv6() {
+                self.ipv6 = None;
+            } else {
+                self.ipv4 = None;
+            }
+        }
+    }
+}
+
+/// DNS destinations eligible for local output REDIRECT, by protocol and family.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DnsRedirect {
     pub port: u16,
-    /// The listener has an IPv6 socket and can answer IPv6 clients. When false,
-    /// IPv6 DNS is left alone instead of being redirected to a family-mismatched
-    /// listener.
-    pub ipv6: bool,
+    pub tcp_v4: bool,
+    pub tcp_v6: bool,
+    pub udp_v4: bool,
+    pub udp_v6: bool,
 }
 
 /// Extra capture settings for the hybrid TCP-TPROXY plus UDP-TUN datapath.
@@ -54,8 +166,8 @@ pub(crate) struct DnsRedirect {
 pub(crate) struct UdpCapture<'a> {
     /// TUN device used as the policy-routing next hop.
     pub device: &'a str,
-    /// Capture forwarded UDP/53 into the TUN instead of letting it bypass.
-    pub dns_hijack_udp: bool,
+    /// DNS targets for forwarded UDP/53, when hijack is enabled.
+    pub dns_targets: DnsTargets,
     /// Destinations that must not be captured.
     pub route_exclude: &'a [IpNet],
 }
@@ -298,7 +410,7 @@ fn script(
 ) -> String {
     let dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
-    let dns_prerouting = dns_prerouting_rules(dns, udp);
+    let dns_prerouting = udp.map_or_else(String::new, |udp| dns_prerouting_rules(udp.dns_targets));
     let tproxy = tproxy_rules(port, ipv6_tcp);
     let direct = direct_rules();
     let owner = table_owner(udp);
@@ -382,67 +494,51 @@ fn direct_rules() -> String {
     )
 }
 
-/// Local DNS redirects. IPv6 DNS is only redirected when the DNS listener has
-/// an IPv6 socket; otherwise it is explicitly bypassed before the IPv6 TCP
-/// redirect so a v4-only listener cannot break IPv6 resolution.
+/// DNS needs a terminal action before the generic local TCP redirect.
 fn dns_nat_rules(dns: Option<DnsRedirect>) -> String {
     let Some(dns) = dns else {
         return "        meta l4proto tcp th dport 53 return\n".to_string();
     };
 
-    let port = dns.port;
-    let mut rules = format!(
-        "        meta nfproto ipv4 meta l4proto udp th dport 53 redirect to :{port}\n        meta nfproto ipv4 meta l4proto tcp th dport 53 redirect to :{port}\n"
-    );
-    if dns.ipv6 {
+    let redirect = format!("redirect to :{}", dns.port);
+    let mut rules = String::new();
+    for (family, protocol, eligible) in [
+        ("ipv4", "udp", dns.udp_v4),
+        ("ipv4", "tcp", dns.tcp_v4),
+        ("ipv6", "udp", dns.udp_v6),
+        ("ipv6", "tcp", dns.tcp_v6),
+    ] {
+        let action = if eligible { &redirect } else { "return" };
         rules.push_str(&format!(
-            "        meta nfproto ipv6 meta l4proto udp th dport 53 redirect to :{port}\n        meta nfproto ipv6 meta l4proto tcp th dport 53 redirect to :{port}\n"
+            "        meta nfproto {family} meta l4proto {protocol} th dport 53 {action}\n"
         ));
-    } else {
-        rules.push_str(
-            "        meta nfproto ipv6 meta l4proto udp th dport 53 return\n        meta nfproto ipv6 meta l4proto tcp th dport 53 return\n",
-        );
     }
     rules
 }
 
 /// Local UDP/53 must leave the route-output chain before the generic UDP mark
-/// so the output NAT redirect (or the direct path) can handle it. IPv6 DNS is
-/// never marked into the TUN when the DNS listener is IPv4-only, and local
-/// IPv6 DNS replies are left on the main route.
+/// so output NAT or the main route can handle it. DNS replies also use the
+/// main route.
 fn dns_udp_bypass(dns: Option<DnsRedirect>) -> String {
     match dns {
         Some(dns) => format!(
-            "        meta nfproto ipv4 meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n        meta l4proto udp udp dport {dns_port} return\n        meta nfproto ipv6 meta l4proto udp udp sport 53 return\n",
+            "        meta nfproto ipv4 meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n        meta l4proto udp udp dport {dns_port} return\n        meta l4proto udp udp sport 53 return\n",
             dns_port = dns.port
         ),
-        None => "        meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp sport 53 return\n".to_string(),
+        None => "        meta l4proto udp udp dport 53 return\n        meta l4proto udp udp sport 53 return\n".to_string(),
     }
 }
 
-/// Forwarded UDP/53 handling. With an IPv6-capable DNS listener, IPv6 queries
-/// join the IPv4 TUN hijack path; otherwise they bypass capture. IPv6 UDP/53
-/// replies always bypass, otherwise the generic UDP mark below would capture
-/// them into the TUN and the client would never receive them.
-fn dns_prerouting_rules(dns: Option<DnsRedirect>, udp: Option<UdpCapture<'_>>) -> String {
-    let Some(udp) = udp else {
-        return String::new();
-    };
-    let mut rules = "        meta nfproto ipv6 meta l4proto udp udp sport 53 return\n".to_string();
-    let Some(dns) = dns.filter(|_| udp.dns_hijack_udp) else {
-        rules.push_str("        meta l4proto udp udp dport 53 return\n");
-        return rules;
-    };
-
-    rules.push_str(&format!(
-        "        meta nfproto ipv4 meta l4proto udp udp dport 53 meta mark set {UDP_MARK:#x} accept\n"
-    ));
-    if dns.ipv6 {
+/// Only divert forwarded UDP queries when the relay has an endpoint for the
+/// query family. Replies to queries on the main route also bypass capture.
+fn dns_prerouting_rules(targets: DnsTargets) -> String {
+    let mut rules = "        meta l4proto udp udp sport 53 return\n".to_string();
+    let capture = format!("meta mark set {UDP_MARK:#x} accept");
+    for (family, target) in [("ipv4", targets.ipv4), ("ipv6", targets.ipv6)] {
+        let action = if target.is_some() { &capture } else { "return" };
         rules.push_str(&format!(
-            "        meta nfproto ipv6 meta l4proto udp udp dport 53 meta mark set {UDP_MARK:#x} accept\n"
+            "        meta nfproto {family} meta l4proto udp udp dport 53 {action}\n"
         ));
-    } else {
-        rules.push_str("        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n");
     }
     rules
 }
@@ -595,13 +691,19 @@ mod tests {
     fn capture() -> UdpCapture<'static> {
         UdpCapture {
             device: "xudao0",
-            dns_hijack_udp: true,
+            dns_targets: DnsTargets::from_bound_addr("127.0.0.1:1053".parse().expect("DNS"), false),
             route_exclude: &[],
         }
     }
 
     fn dns(port: u16, ipv6: bool) -> DnsRedirect {
-        DnsRedirect { port, ipv6 }
+        DnsRedirect {
+            port,
+            tcp_v4: true,
+            udp_v4: true,
+            tcp_v6: ipv6,
+            udp_v6: ipv6,
+        }
     }
 
     fn chain_body<'a>(script: &'a str, chain: &str) -> &'a str {
@@ -789,7 +891,7 @@ mod tests {
             .find("meta l4proto udp meta mark set 0x2")
             .expect("UDP mark");
         assert!(dns_bypass < udp_mark);
-        assert!(prerouting.contains("meta nfproto ipv6 meta l4proto udp udp sport 53 return"));
+        assert!(prerouting.contains("meta l4proto udp udp sport 53 return"));
 
         let dns_bypass = output_udp
             .find("meta nfproto ipv6 meta l4proto udp udp dport 53 return")
@@ -802,7 +904,11 @@ mod tests {
 
     #[test]
     fn ipv6_dns_is_redirected_only_with_an_ipv6_listener() {
-        let script = script(7891, Some(dns(1053, true)), false, true, Some(capture()));
+        let capture = UdpCapture {
+            dns_targets: DnsTargets::from_bound_addr("[::]:1053".parse().expect("DNS"), false),
+            ..capture()
+        };
+        let script = script(7891, Some(dns(1053, true)), false, true, Some(capture));
         let output_nat = chain_body(&script, "output_nat");
         let prerouting = chain_body(&script, "prerouting");
 
@@ -818,6 +924,96 @@ mod tests {
             )
         );
         assert!(!prerouting.contains("meta nfproto ipv6 meta l4proto udp udp dport 53 return"));
+    }
+
+    #[test]
+    fn dns_targets_follow_bound_address_and_socket_mode() {
+        for (listen, ipv6_only, v4, v6) in [
+            ("0.0.0.0:1053", false, Some("127.0.0.1:1053"), None),
+            ("127.0.0.2:1053", false, Some("127.0.0.2:1053"), None),
+            ("[::1]:1053", false, None, Some("[::1]:1053")),
+            ("[::]:1053", true, None, Some("[::1]:1053")),
+            (
+                "[::]:1053",
+                false,
+                Some("127.0.0.1:1053"),
+                Some("[::1]:1053"),
+            ),
+            (
+                "[::ffff:127.0.0.1]:1053",
+                false,
+                Some("127.0.0.1:1053"),
+                None,
+            ),
+            (
+                "[2001:db8::1]:1053",
+                false,
+                None,
+                Some("[2001:db8::1]:1053"),
+            ),
+        ] {
+            let targets = DnsTargets::from_bound_addr(listen.parse().expect("listener"), ipv6_only);
+            assert_eq!(
+                targets.ipv4,
+                v4.map(|addr| addr.parse().expect("v4")),
+                "{listen}"
+            );
+            assert_eq!(
+                targets.ipv6,
+                v6.map(|addr| addr.parse().expect("v6")),
+                "{listen}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_dns_uses_each_transport_and_precedes_generic_tcp_capture() {
+        let dns = DnsRedirect {
+            port: 43210,
+            tcp_v4: false,
+            tcp_v6: true,
+            udp_v4: true,
+            udp_v6: false,
+        };
+        let script = script(7891, Some(dns), false, false, None);
+        let output_nat = chain_body(&script, "output_nat");
+        let delivery_bypass = output_nat
+            .find("meta mark 0x1 return")
+            .expect("delivery mark bypass");
+        let outbound_bypass = output_nat
+            .find("meta mark 0x4 return")
+            .expect("outbound mark bypass");
+        let generic = output_nat
+            .find("meta nfproto ipv6 return")
+            .expect("generic IPv6 bypass");
+        for rule in [
+            "meta nfproto ipv4 meta l4proto tcp th dport 53 return",
+            "meta nfproto ipv4 meta l4proto udp th dport 53 redirect to :43210",
+            "meta nfproto ipv6 meta l4proto tcp th dport 53 redirect to :43210",
+            "meta nfproto ipv6 meta l4proto udp th dport 53 return",
+        ] {
+            let pos = output_nat.find(rule).expect(rule);
+            assert!(delivery_bypass < pos && outbound_bypass < pos && pos < generic);
+        }
+    }
+
+    #[test]
+    fn hybrid_hijack_accepts_specific_binds_without_local_redirect() {
+        let listener = DnsListener::new("[2001:db8::1]:1053".parse().expect("DNS"), (false, false));
+        let capture = UdpCapture {
+            dns_targets: listener.udp_targets(),
+            ..capture()
+        };
+        let script = script(7891, Some(listener.redirect()), false, true, Some(capture));
+        let output_nat = chain_body(&script, "output_nat");
+        assert!(!output_nat.contains("redirect to :1053"));
+        let prerouting = chain_body(&script, "prerouting");
+        assert!(
+            prerouting.contains(
+                "meta nfproto ipv6 meta l4proto udp udp dport 53 meta mark set 0x2 accept"
+            )
+        );
+        assert!(prerouting.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 return"));
     }
 
     #[test]
@@ -855,13 +1051,13 @@ mod tests {
         ];
         let udp = UdpCapture {
             device: "xudao0",
-            dns_hijack_udp: false,
+            dns_targets: DnsTargets::default(),
             route_exclude: &excludes,
         };
         let script = script(7891, Some(dns(1053, false)), false, true, Some(udp));
         assert!(script.contains("203.0.113.0/24"));
         assert!(script.contains("2001:db8::/32"));
-        assert!(script.contains("meta l4proto udp udp dport 53 return"));
+        assert!(script.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 return"));
     }
 
     #[test]

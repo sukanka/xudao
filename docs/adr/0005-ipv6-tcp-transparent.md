@@ -97,14 +97,20 @@ Capture IPv6 TCP only when the datapath actually binds an IPv6 listener.
 
 ### DNS and other IPv6 traffic
 
-- In hybrid mode the datapath knows the DNS listener address. IPv6 TCP/UDP DNS
-  is redirected or TUN-hijacked only when that listener has an IPv6 socket.
-- With a v4-only DNS listener, local IPv6 TCP and UDP DNS bypass the capture
-  rules, and forwarded IPv6 UDP/53 bypasses the TUN hijack. IPv6 UDP/53 replies
-  also bypass in prerouting so a bypassed query can complete.
-- In transparent-inbound-only mode (no TUN), only the DNS port is passed to the
-  datapath, not the listener address family. IPv6 DNS redirect is therefore
-  conservatively disabled in that mode rather than risking a family mismatch.
+- Standalone and hybrid inbounds derive local TCP and UDP DNS redirects from
+  the bound DNS sockets, using the actual port even for a `:0` configuration.
+  Linux OUTPUT REDIRECT targets `127.0.0.1` or `::1`. A socket must cover that
+  loopback address for its family and protocol. An IPv6 wildcard covers IPv4
+  only when its socket has `IPV6_V6ONLY=0`. Wildcard UDP sockets use packet
+  info to reply from the translated address so conntrack restores the
+  destination originally queried by the client.
+- Local port 53 traffic without an eligible socket bypasses DNS capture and
+  the generic TCP redirect or UDP TUN route. Marked resolver traffic bypasses
+  capture before DNS redirect rules.
+- Hybrid forwarded UDP/53 is independent of OUTPUT REDIRECT eligibility. With
+  UDP DNS hijack enabled, the TUN relay uses a reachable bound listener
+  address for the query family, including specific non-loopback addresses.
+  Queries in unsupported families bypass the relay.
 - Non-DNS IPv6 UDP capture is unchanged.
 
 ### Cleanup
@@ -129,9 +135,8 @@ failure leaves no nft, policy, or listener state behind.
   rule cannot be installed, avoiding a silent forwarded-IPv6 regression.
 - Local IPv6 REDIRECT depends on IPv6 conntrack and `IP6T_SO_ORIGINAL_DST`.
   Verified by `tests/netns/udp_hybrid.sh` on Linux 7.3.
-- IPv6 DNS is not redirected to a v4-only listener. Operators who want IPv6 DNS
-  hijack must bind the DNS listener to an IPv6 or dual-stack address in hybrid
-  mode.
+- IPv6 DNS redirects work in standalone and hybrid mode with a DNS socket that
+  accepts `::1`. IPv4 DNS redirects require a socket that accepts `127.0.0.1`.
 
 ## Limitations
 
@@ -142,8 +147,6 @@ failure leaves no nft, policy, or listener state behind.
   datapath installs the route and rule but does not change forwarding sysctls.
 - Link-local, unique-local, multicast, loopback, and configured exclude ranges
   bypass IPv6 capture. There is no NAT64/464XLAT translation.
-- Transparent-inbound-only mode cannot infer whether the DNS listener is
-  IPv6-capable, so it never redirects IPv6 DNS.
 - Per-interface listener selection, Android `VpnService` IPv6 handling, and a
   userspace TCP stack over TUN remain separate work.
 

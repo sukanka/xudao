@@ -166,14 +166,19 @@ nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
 capabilities), `nft`, and `iproute2`; the hybrid datapath started by
 `tun.enable` also needs `/dev/net/tun`. The hybrid datapath captures TCP with
 nftables TPROXY for forwarded traffic and output REDIRECT for locally generated
-connections, for IPv4 and IPv6, and captures UDP through a TUN device. Without
-TUN, a transparent inbound captures TCP only. When `dns.enable` is set, IPv4 DNS
-on port 53 is redirected to the xudao DNS service, which forwards to the
-configured upstreams and records a TTL-bounded IP-to-domain map. In the hybrid
-datapath, IPv6 DNS is redirected or TUN-hijacked only when the DNS listener has
-an IPv6 socket; otherwise IPv6 DNS bypasses capture. Transparent-inbound-only
-mode never redirects IPv6 DNS. `nameservers` accepts bare IPs, `udp://`,
-`tcp://`, DoT (`tls://`), DoH (`https://`), and DoQ (`quic://`) endpoints.
+connections, for IPv4 and IPv6, and captures UDP through a TUN device. A
+standalone transparent inbound captures TCP and eligible local UDP DNS.
+When `dns.enable` is set, both modes redirect local TCP/53 and UDP/53 for each
+family whose DNS socket accepts the corresponding loopback destination.
+Use `127.0.0.1` or `0.0.0.0` for IPv4, and `::1` or `::` for IPv6. A `[::]`
+wildcard accepts IPv4 REDIRECT as well when the bound socket has
+`IPV6_V6ONLY=0`. A specific address other than the redirect destination or an
+unavailable loopback family leaves that traffic on its original path. With
+Linux transparent capture, `dns.listen` can specify port `0`. The service binds
+TCP and UDP to the same kernel-assigned port and uses it in the redirect rules.
+The resolver records a TTL-bounded IP-to-domain map. `nameservers` accepts bare
+IPs, `udp://`, `tcp://`, DoT (`tls://`), DoH (`https://`), and DoQ (`quic://`)
+endpoints.
 Truncated UDP answers are retried over TCP. Fake-IP mode maps allocated addresses
 back to their domains before routing and dialing, so rules and outbounds see the
 domain.
@@ -1282,12 +1287,11 @@ Mapping and deviations:
 - `auto-detect-interface` is ignored; outbound sockets use the system route and
   the `0x4` mark.
 - `strict-route` is not enforced.
-- `dns-hijack` entries with UDP/53 capture forwarded DNS into the TUN; local IPv4
-  DNS keeps the output redirect. Local IPv6 TCP/UDP DNS is redirected only when
-  the DNS listener has an IPv6 socket; otherwise it bypasses capture. Forwarded
-  IPv6 UDP/53 is hijacked only when the DNS listener has an IPv6 socket;
-  otherwise it bypasses capture. `tcp://` entries are approximated by proxying
-  TCP DNS as a normal connection.
+- `dns-hijack` entries with UDP/53 relay forwarded DNS through the TUN when
+  the listener provides a usable address for the query family. Forwarded UDP
+  can use a specific non-loopback listener address. Local DNS follows the
+  loopback redirect eligibility above. `tcp://` entries are approximated by
+  proxying TCP DNS as a normal connection.
 - `route-exclude-address` CIDRs bypass TCP and UDP capture in both families.
 - If no transparent inbound exists, an implicit transparent TCP listener starts
   at `0.0.0.0:7893` (up to ten consecutive ports are tried). It also binds a
@@ -1308,9 +1312,6 @@ Mapping and deviations:
 - IPv6 UDP policy routing remains best-effort, matching the pre-existing TUN
   behavior; IPv6 TCP policy routing is mandatory whenever an IPv6 listener is
   bound.
-- When TUN mode is disabled and only a transparent inbound is used, the datapath
-  receives the DNS port but not the DNS listener's address family, so IPv6 DNS
-  redirect is conservatively disabled.
 - QUIC blocking follows a configured transparent inbound's `block_quic`; with no
   transparent inbound, TUN mode does not block QUIC.
 - Reply forwarding to LAN clients requires `net.ipv4.conf.all.rp_filter` to be
@@ -1320,6 +1321,8 @@ Mapping and deviations:
 The root-only e2e harness is `tests/netns/udp_hybrid.sh`; see the README. It
 covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, IPv6 DNS bypass with a
 v4-only DNS listener, and cleanup after SIGTERM and setup failure.
+`tests/netns/tproxy_dns.py` exercises local IPv4 and IPv6 DNS over TCP and UDP
+with TUN disabled, including mismatched binds, `bindv6only`, and ephemeral ports.
 
 Translation status: the `zh-CN` update for this section is pending.
 

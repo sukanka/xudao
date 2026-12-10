@@ -31,10 +31,47 @@ impl Drop for TproxyServer {
     }
 }
 
+/// Start with the legacy IPv4 DNS port assumption. Call
+/// [`start_with_dns_listener`] when the bound socket modes are available.
 pub async fn start(
     inbound: String,
     listen: SocketAddr,
     dns_port: Option<u16>,
+    block_quic: bool,
+    handler: Arc<dyn TrafficHandler>,
+) -> Result<TproxyServer, DataPathError> {
+    let dns = dns_port.map(|port| nft::DnsRedirect {
+        port,
+        tcp_v4: true,
+        tcp_v6: false,
+        udp_v4: true,
+        udp_v6: false,
+    });
+    start_inner(inbound, listen, dns, block_quic, handler).await
+}
+
+/// Start using the actual bound DNS sockets to select local redirects.
+pub async fn start_with_dns_listener(
+    inbound: String,
+    listen: SocketAddr,
+    dns: Option<nft::DnsListener>,
+    block_quic: bool,
+    handler: Arc<dyn TrafficHandler>,
+) -> Result<TproxyServer, DataPathError> {
+    start_inner(
+        inbound,
+        listen,
+        dns.map(nft::DnsListener::redirect),
+        block_quic,
+        handler,
+    )
+    .await
+}
+
+async fn start_inner(
+    inbound: String,
+    listen: SocketAddr,
+    dns: Option<nft::DnsRedirect>,
     block_quic: bool,
     handler: Arc<dyn TrafficHandler>,
 ) -> Result<TproxyServer, DataPathError> {
@@ -48,9 +85,6 @@ pub async fn start(
     let local_addr = listener.local_addr()?;
     let proxy_port = local_addr.port();
     let ipv6_tcp = listener_v6.is_some() || local_addr.is_ipv6();
-    // `tproxy::start` only receives the DNS port, so it cannot prove that the
-    // DNS listener has an IPv6 socket. Never redirect IPv6 DNS in this mode.
-    let dns = dns_port.map(|port| nft::DnsRedirect { port, ipv6: false });
     let guard = nft::apply(proxy_port, dns, block_quic, ipv6_tcp, None)?;
     let inbound: Arc<str> = Arc::from(inbound);
     let mut handles = Vec::with_capacity(2);

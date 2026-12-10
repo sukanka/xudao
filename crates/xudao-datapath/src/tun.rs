@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -113,6 +113,15 @@ impl Drop for HybridServer {
 /// The TCP listener is transparent and is wired to TPROXY by the nftables
 /// rules. UDP is captured by the same rules and read from the TUN device.
 pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError> {
+    // An address alone cannot establish IPv4 coverage for an IPv6 socket.
+    start_with_dns_socket_modes(options, (true, true)).await
+}
+
+/// Start with the bound DNS sockets' TCP and UDP IPV6_V6ONLY settings.
+pub async fn start_with_dns_socket_modes(
+    options: HybridOptions,
+    ipv6_only: (bool, bool),
+) -> Result<HybridServer, DataPathError> {
     let mut tun = TunDevice::create(
         options.tun_device.as_deref(),
         options.tun_mtu.unwrap_or(DEFAULT_MTU),
@@ -129,16 +138,14 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
     // explicit IPv6 listener is also treated as IPv6-capable.
     let ipv6_tcp = listener_v6.is_some() || local_addr.is_ipv6();
 
-    let dns_redirect = options.dns.map(|dns| nft::DnsRedirect {
-        port: dns.listen.port(),
-        ipv6: dns.listen.is_ipv6(),
-    });
-    let dns_hijack_udp = options.dns.as_ref().is_some_and(|dns| dns.hijack_udp);
-    let dns_target = options
+    let dns_listener = options
         .dns
-        .as_ref()
-        .filter(|dns| dns.hijack_udp)
-        .map(|dns| dns.listen);
+        .map(|dns| nft::DnsListener::new(dns.listen, ipv6_only));
+    let dns_redirect = dns_listener.map(nft::DnsListener::redirect);
+    let dns_targets = dns_listener
+        .filter(|_| options.dns.is_some_and(|dns| dns.hijack_udp))
+        .map(nft::DnsListener::udp_targets)
+        .unwrap_or_default();
 
     let kernel = nft::apply(
         tcp_port,
@@ -147,7 +154,7 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
         ipv6_tcp,
         Some(UdpCapture {
             device: &tun.name,
-            dns_hijack_udp,
+            dns_targets,
             route_exclude: &options.route_exclude,
         }),
     )?;
@@ -174,7 +181,7 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
         Arc::clone(&table),
         Arc::clone(&inbound),
         tcp_port,
-        dns_target,
+        dns_targets,
         Arc::clone(&options.handler),
         writer_tx,
     )));
@@ -198,7 +205,7 @@ pub async fn start(options: HybridOptions) -> Result<HybridServer, DataPathError
         tcp_port,
         ipv6_tcp,
         local_addr_v6 = ?local_addr_v6,
-        dns_hijack_udp,
+        dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
         "hybrid TPROXY/TUN datapath started"
     );
 
@@ -272,7 +279,7 @@ async fn reader_loop(
     table: Arc<Mutex<FlowTable>>,
     inbound: Arc<str>,
     tcp_port: u16,
-    dns_target: Option<SocketAddr>,
+    dns_targets: nft::DnsTargets,
     handler: Arc<dyn TrafficHandler>,
     writer: mpsc::Sender<Vec<u8>>,
 ) {
@@ -301,7 +308,7 @@ async fn reader_loop(
                     &table,
                     &inbound,
                     tcp_port,
-                    dns_target,
+                    dns_targets,
                     &handler,
                     &writer,
                 );
@@ -327,7 +334,7 @@ fn dispatch(
     table: &Arc<Mutex<FlowTable>>,
     inbound: &Arc<str>,
     tcp_port: u16,
-    dns_target: Option<SocketAddr>,
+    dns_targets: nft::DnsTargets,
     handler: &Arc<dyn TrafficHandler>,
     writer: &mpsc::Sender<Vec<u8>>,
 ) {
@@ -372,7 +379,9 @@ fn dispatch(
     if let Some(receiver) = new_flow {
         spawn_flow(
             key,
-            dns_target.filter(|_| key.target.port() == 53),
+            dns_targets
+                .for_family(key.target.is_ipv6())
+                .filter(|_| key.target.port() == 53),
             Arc::clone(inbound),
             tcp_port,
             Arc::clone(handler),
@@ -487,8 +496,7 @@ struct DnsForwardSession {
 }
 
 impl DnsForwardSession {
-    fn connect(listen: SocketAddr) -> std::io::Result<Self> {
-        let target = forward_address(listen);
+    fn connect(target: SocketAddr) -> std::io::Result<Self> {
         let domain = if target.is_ipv4() {
             Domain::IPV4
         } else {
@@ -505,16 +513,6 @@ impl DnsForwardSession {
             socket,
             buffer: vec![0u8; READ_BUFFER],
         })
-    }
-}
-
-fn forward_address(listen: SocketAddr) -> SocketAddr {
-    if !listen.ip().is_unspecified() {
-        return listen;
-    }
-    match listen.ip() {
-        IpAddr::V4(_) => SocketAddr::from((Ipv4Addr::LOCALHOST, listen.port())),
-        IpAddr::V6(_) => SocketAddr::from((Ipv6Addr::LOCALHOST, listen.port())),
     }
 }
 
@@ -1008,17 +1006,5 @@ mod tests {
         assert!(validate_device_name("").is_err());
         assert!(validate_device_name("bad/name").is_err());
         assert!(validate_device_name("abcdefghijklmnop").is_err());
-    }
-
-    #[test]
-    fn forwards_wildcard_dns_to_loopback() {
-        assert_eq!(
-            forward_address("0.0.0.0:1053".parse().expect("addr")),
-            "127.0.0.1:1053".parse::<SocketAddr>().expect("loopback")
-        );
-        assert_eq!(
-            forward_address("[::]:1053".parse().expect("addr")),
-            "[::1]:1053".parse::<SocketAddr>().expect("loopback")
-        );
     }
 }

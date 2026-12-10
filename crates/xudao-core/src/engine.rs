@@ -29,6 +29,8 @@ use xudao_config::{
 use xudao_config::{InboundProtocols, TunConfig};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer};
+#[cfg(target_os = "linux")]
+use xudao_datapath::nft::DnsListener;
 use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
 #[cfg(target_os = "linux")]
 use xudao_datapath::tun::{DnsCapture, HybridOptions};
@@ -1196,10 +1198,6 @@ impl Engine {
         reject_unsupported_fast_path(&state)?;
 
         let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
-        let dns_port = dns
-            .as_ref()
-            .map(DnsService::listen_addr)
-            .map(|addr| addr.port());
 
         let mut bound = Vec::with_capacity(state.config.inbounds.len());
         for inbound in &state.config.inbounds {
@@ -1247,17 +1245,20 @@ impl Engine {
                 hijack_udp: dns_hijack_udp(tun, service.listen_addr()),
             });
             let handler: Arc<dyn TrafficHandler> = self.clone();
-            let server = xudao_datapath::tun::start(HybridOptions {
-                inbound: name.clone(),
-                tcp_listen: listen,
-                tcp_port_fallback: fallback,
-                tun_device: tun.device.clone(),
-                tun_mtu: tun.mtu,
-                dns: dns_capture,
-                block_quic,
-                route_exclude: tun.route_exclude_address.clone(),
-                handler,
-            })
+            let server = xudao_datapath::tun::start_with_dns_socket_modes(
+                HybridOptions {
+                    inbound: name.clone(),
+                    tcp_listen: listen,
+                    tcp_port_fallback: fallback,
+                    tun_device: tun.device.clone(),
+                    tun_mtu: tun.mtu,
+                    dns: dns_capture,
+                    block_quic,
+                    route_exclude: tun.route_exclude_address.clone(),
+                    handler,
+                },
+                dns.as_ref().map(DnsService::ipv6_only).unwrap_or_default(),
+            )
             .await
             .map_err(|source| CoreError::DataPath {
                 name: name.clone(),
@@ -1266,15 +1267,18 @@ impl Engine {
             addresses.push((name, server.local_addr()));
             hybrid = Some(server);
         } else {
+            let dns_listener = dns
+                .as_ref()
+                .map(|service| DnsListener::new(service.listen_addr(), service.ipv6_only()));
             for inbound in &state.config.inbounds {
                 if !inbound.transparent {
                     continue;
                 }
                 let handler: Arc<dyn TrafficHandler> = self.clone();
-                let server = xudao_datapath::tproxy::start(
+                let server = xudao_datapath::tproxy::start_with_dns_listener(
                     inbound.name.clone(),
                     inbound.listen,
-                    dns_port,
+                    dns_listener,
                     inbound.block_quic,
                     handler,
                 )

@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use hickory_proto::op::{Message, OpCode};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
@@ -15,6 +15,8 @@ use crate::domain_map::DomainMap;
 use crate::resolver::{Resolver, ResolverOptions};
 
 pub use crate::error::DnsError;
+
+mod udp;
 
 const SEMAPHORE_PERMITS: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,6 +46,8 @@ pub struct ListenerOptions {
 
 pub struct DnsService {
     listen: SocketAddr,
+    #[cfg(target_os = "linux")]
+    ipv6_only: (bool, bool),
     resolver: Arc<ArcSwap<Resolver>>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -51,6 +55,13 @@ pub struct DnsService {
 impl DnsService {
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// Whether the bound TCP and UDP sockets, respectively, have IPV6_V6ONLY
+    /// set. Both values are false for IPv4 sockets.
+    #[cfg(target_os = "linux")]
+    pub fn ipv6_only(&self) -> (bool, bool) {
+        self.ipv6_only
     }
 
     /// Replace the resolver used by subsequent UDP and TCP requests.
@@ -108,11 +119,20 @@ pub async fn start(options: Options, map: Arc<DomainMap>) -> Result<DnsService, 
 
 pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService, DnsError> {
     let udp = bind_udp(options.listen, options.mark)?;
-    let udp = UdpSocket::from_std(udp)?;
     // A zero port asks the kernel for an ephemeral port; bind TCP to the same
     // address the UDP socket selected so both protocols share one port.
     let listen = udp.local_addr()?;
     let tcp = bind_tcp(listen, options.mark)?;
+    #[cfg(target_os = "linux")]
+    let ipv6_only = if listen.is_ipv6() {
+        (
+            socket2::SockRef::from(&tcp).only_v6()?,
+            socket2::SockRef::from(&udp).only_v6()?,
+        )
+    } else {
+        (false, false)
+    };
+    let udp = udp::Listener::new(udp)?;
     let tcp = TcpListener::from_std(tcp)?;
 
     let resolver = Arc::new(ArcSwap::from(options.resolver));
@@ -126,6 +146,8 @@ pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService,
 
     Ok(DnsService {
         listen,
+        #[cfg(target_os = "linux")]
+        ipv6_only,
         resolver,
         handles: vec![udp_handle, tcp_handle],
     })
@@ -163,7 +185,7 @@ fn bind_tcp(address: SocketAddr, mark: Option<u32>) -> Result<std::net::TcpListe
 }
 
 async fn udp_loop(
-    socket: Arc<UdpSocket>,
+    socket: Arc<udp::Listener>,
     resolver: Arc<ArcSwap<Resolver>>,
     semaphore: Arc<Semaphore>,
 ) {
@@ -173,9 +195,9 @@ async fn udp_loop(
         let received = tokio::select! {
             biased;
             _ = requests.join_next(), if !requests.is_empty() => continue,
-            received = socket.recv_from(&mut buffer) => received,
+            received = socket.recv(&mut buffer) => received,
         };
-        let (length, peer) = match received {
+        let (length, peer, source) = match received {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(%error, "DNS UDP receive failed");
@@ -200,7 +222,7 @@ async fn udp_loop(
             match timeout(REQUEST_TIMEOUT, resolver.query(&request)).await {
                 Ok(Ok(response)) => {
                     let response = truncate_udp_response(&request, &response, max_payload);
-                    if let Err(error) = socket.send_to(&response, peer).await {
+                    if let Err(error) = socket.reply(&response, peer, source).await {
                         tracing::debug!(%peer, %error, "DNS UDP send failed");
                     }
                 }
@@ -419,6 +441,7 @@ mod tests {
     use hickory_proto::op::{MessageType, OpCode, Query};
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use tokio::net::UdpSocket;
 
     fn request() -> Vec<u8> {
         let mut query = Message::new(1234, MessageType::Query, OpCode::Query);

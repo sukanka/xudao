@@ -228,13 +228,12 @@ IPv6。本机产生的 IPv6 连接通过 `SOL_IPV6` 上的 `IP6T_SO_ORIGINAL_DST
 客户端的应答可能被丢弃，应使用松散模式（`2`）或关闭。UDP 分片和 IPv6 扩展头会
 被丢弃，超大应答依赖内核分片。
 
-启用 `[dns]` 后，本机 IPv4 DNS 会被重定向到 xudao DNS 服务；只有 DNS
-监听器具有 IPv6 套接字时，本机 IPv6 TCP/UDP DNS 才会被重定向或由 TUN
-劫持；v4-only 监听器下 IPv6 DNS 绕过捕获，以保持解析可用。仅使用透明入站
-（未启用 TUN）时，数据面只知道 DNS 端口、不知道监听器协议族，因此保守地禁用
-IPv6 DNS 重定向。`tun.dns-hijack` 包含 UDP/53 条目时，转发的 UDP/53 会被
-TUN 捕获并转发到同一监听器；只有监听器支持 IPv6 时才劫持转发的 IPv6
-UDP/53。转发的 TCP DNS 按普通 TCP 连接代理。真实应答会写入
+启用 `[dns]` 后，独立透明入站和混合数据面都会将本机的 TCP/53 与 UDP/53
+重定向到 xudao DNS 服务，前提是相应套接字能接收发往内核环回地址（`127.0.0.1`
+或 `::1`）的流量。`[::]` 监听套接字在双栈模式下也能接收 IPv4。监听器不支持的
+协议族仍访问客户端指定的 DNS 服务器。监听端口设为 `0` 时，TCP 和 UDP 共用内核
+分配的端口。`tun.dns-hijack` 含 UDP/53 条目时，TUN 还会将监听器支持的协议族的
+转发 UDP/53 流量中继到 DNS 服务。转发的 TCP DNS 按普通 TCP 连接代理。真实应答会写入
 TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则；fake-IP 模式会在路由
 和拨号前把分配的地址映射回域名。上游支持裸 IP、`udp://`、`tcp://`、DoT
 （`tls://`）、DoH（`https://`）和 DoQ（`quic://`）。最后一个 `#` 选择代理。
@@ -362,11 +361,13 @@ QUIC 连接。其他 UDP 出站套接字会应用出站 mark。
 ```sh
 cargo build -p xudao
 sudo tests/netns/udp_hybrid.sh
+sudo tests/netns/tproxy_dns.py
 ```
 
-覆盖 DNS 劫持、fake-IP 下的 DIRECT 与 SOCKS5 UDP、混合入站 TCP、本机与转发
+混合数据面测试覆盖 DNS 劫持、fake-IP 下的 DIRECT 与 SOCKS5 UDP、混合入站 TCP、本机与转发
 的 IPv4/IPv6 透明 TCP、IPv6 UDP、v4-only DNS 监听器下的 IPv6 DNS 绕过，以及
-SIGTERM 和启动失败后的清理。
+SIGTERM 和启动失败后的清理。独立透明入站测试在关闭 TUN 时检查 IPv4/IPv6
+TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口和退出清理。
 
 ## 配置
 
