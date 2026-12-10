@@ -559,6 +559,7 @@ curl http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl http://127.0.0.1:9090/memory
+curl -X POST http://127.0.0.1:9090/cache/fakeip/flush
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
@@ -638,8 +639,12 @@ block is absent, and native TOML does not expose it yet. The API never sets
 `Access-Control-Allow-Credentials`. A wildcard origin on a loopback API without
 a secret lets any web page read the API; prefer an explicit origin list.
 
-`POST /cache/fakeip/flush` is not implemented: Fake-IP allocation is owned by
-the resolver and the engine does not expose a safe control-plane flush.
+`POST /cache/fakeip/flush` clears the current resolver’s domain-to-fake-IP and
+reverse mappings and returns `204 No Content`. Established TCP connections and
+UDP flows continue. Clients opening a new connection to a flushed address must
+resolve the name again. The resolver reserves flushed addresses for one DNS
+answer TTL. On a secretless controller, a cross-origin browser flush requires
+an allowed CORS origin. [ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
 When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
 listeners require a secret.

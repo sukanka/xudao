@@ -2038,6 +2038,11 @@ impl Engine {
         Arc::clone(&self.current().config)
     }
 
+    /// Flush the fake-IP mappings owned by the snapshot current at this call.
+    pub fn flush_fake_ip(&self) -> Result<(), DnsError> {
+        self.current().resolver.flush_fake_ip()
+    }
+
     /// Rules from the current compiled snapshot.
     pub fn rules(&self) -> Vec<Rule> {
         self.current().rules().to_vec()
@@ -3911,6 +3916,37 @@ target = "DIRECT"
             .map_target(unmapped)
             .expect_err("unmapped fake IP must be rejected");
         assert!(error.to_string().contains("no domain mapping"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn flush_after_reload_only_invalidates_the_published_snapshot() {
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        config.dns.enable = true;
+        config.dns.mode = ConfigDnsMode::FakeIp;
+        config.dns.listen = Some("127.0.0.1:0".parse().expect("listen"));
+        let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+        let mut server = Arc::clone(&engine).start().await.expect("server");
+        let old = engine.current();
+        let old_ip = old.resolver.fake_ip_for("old.test").expect("old mapping");
+
+        config.dns.fake_ip_range = Some("192.0.2.0/24".parse().expect("new range"));
+        server.reload(config.clone()).expect("reload");
+        let current = engine.current();
+        let live_ip = current
+            .resolver
+            .fake_ip_for("live.test")
+            .expect("current mapping");
+        config.dns.fake_ip_range = Some("2001:db8::/64".parse().expect("IPv6 range"));
+        assert!(server.reload(config).is_err());
+        assert!(Arc::ptr_eq(&current, &engine.current()));
+
+        engine.flush_fake_ip().expect("flush current snapshot");
+        assert!(current.resolver.domain_for_ip(live_ip).is_none());
+        assert_eq!(
+            old.resolver.domain_for_ip(old_ip).as_deref(),
+            Some("old.test")
+        );
     }
 
     fn sniffing_engine(port: u16, force_dns_mapping: bool, override_destination: bool) -> Engine {
