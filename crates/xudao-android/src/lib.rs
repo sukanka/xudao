@@ -1,5 +1,5 @@
-//! Descriptor ownership, cancellable packet I/O, and bounded UDP dispatch for a
-//! `VpnService` consumer.
+//! Descriptor ownership, cancellable packet I/O, and bounded TCP/UDP dispatch
+//! for a `VpnService` consumer.
 
 #![cfg(any(target_os = "android", target_os = "linux"))]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -20,6 +20,9 @@ mod packet;
 pub use packet::{
     MAX_PACKET_MTU, PacketError, PacketRead, PacketReader, PacketWrite, PacketWriter,
 };
+
+mod tcp;
+pub use tcp::{TcpAdapter, TcpConfigError, TcpLimits, TcpPacketDisposition, TcpStats};
 
 mod udp;
 pub use udp::{

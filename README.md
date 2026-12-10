@@ -97,9 +97,10 @@ still in progress.
   dispatcher supports loopback DNS forwarding and preserves the original reply
   tuple. Kotlin owns the original descriptor. A JNI callback lets eligible DNS
   and proxy dialers protect each socket before bind or connect. These paths
-  have Linux host tests. [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
-- On Android API 29+, the native UDP dispatcher can attach a UID to an admitted
-  handler flow from an assigned VPN address. It queries the app's original
+  have Linux host tests. The userspace TCP adapter is available for packet pump
+  integration. [TCP bring-up](docs/android-tcp.md) · [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
+- On Android API 29+, the native TCP and UDP adapters can attach a UID to an
+  admitted handler flow from an assigned VPN address. It queries the app's original
   socket tuple once per flow. An unavailable UID leaves ordinary routing in
   effect. [Android connection owner UID](docs/android-owner-uid.md)
 - Android host apps can use the Kotlin `:vpn` service library for consent,
@@ -123,8 +124,8 @@ still in progress.
   falling back to DIRECT.
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `h2mux`, `yamux`, and UDP
   multiplexing.
-- Android service-to-engine forwarding, a TCP packet engine with socket owner
-  attribution, APK packaging, and device validation. Protected mode blocks
+- Android service-to-engine forwarding, protected TCP DNS interception, APK
+  packaging, and device validation. Protected mode blocks
   Hysteria2, direct DoQ and remote provider downloads. Proxied DNS needs a
   dialer eligible for the selected route.
 - Full Clash dashboard parity.

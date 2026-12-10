@@ -1,0 +1,54 @@
+# Android userspace TCP bring-up
+
+`xudao-netstack` uses smoltcp 0.12 to terminate IPv4 and IPv6 TCP from raw IP
+packets. The Android `TcpAdapter` delivers established connections to
+`TrafficHandler::handle_tcp`. The target and `client_remote` are the original
+destination, `source` is the client endpoint, and the inbound is `vpn`.
+Smoltcp generates replies with the original destination as their source. The
+stream supports non-consuming TCP sniffing and independent read and write
+shutdown. Android's service-scoped UID resolver can look up the exact tuple
+once per established connection. [ADR 0011 §3.2](adr/0011-android-vpnservice.md#32-tcp) · [UID lookup](android-owner-uid.md)
+
+## Packet pump integration
+
+A shared pump owns the TUN descriptor and routes raw TCP packets to
+`TcpAdapter::receive`. Drive `poll` after input, after a `ready` wake, and
+after draining egress. Send `packet()` through the shared writer and call
+`consume_packet()` only after the writer accepts it. If `receive` reports
+`Backpressured`, retain that input in the pump's bounded storage and retry it
+after draining egress. Continue polling the adapter for timers and stream
+activity when the packet writer has space. On stop, stop ingress, cancel and
+join the pump's descriptor workers, and await `TcpAdapter::stop` to join
+remaining handler tasks. [Descriptor ownership](android-native.md)
+
+By default, one adapter allows 256 socket rows and 128 admissions in a rolling
+second. Half-open rows expire after 10 seconds and established sockets expire
+after 120 seconds without peer activity. Each socket has 16 KiB receive and
+transmit buffers. Each stream bridge has 16 KiB per direction and a 16 KiB
+receive reserve for draining on close. The egress queue holds 32 MTU-sized
+packets. Congestion in the handler's receive direction leaves bytes in the
+TCP receive buffer, so smoltcp advertises the available window. TCP checksums,
+IPv4 header checksums and exact packet lengths are verified. Fragments, IPv6
+extension headers, and unsupported transports are dropped. Valid unmatched
+TCP input follows smoltcp reset handling, including rejection at the flow and
+admission caps. A task error resets its connection. Stop cancels local flows
+and discards remaining egress.
+
+The adapter is available for host and pump integration. Production service
+startup, TCP/53 interception through a protected DNS socket, and Android
+on-device validation are pending. The adapter currently uses ordinary handler
+routing for all TCP destination ports.
+
+## Validation
+
+Run these commands serially from the workspace root. The ignored fixture
+requires Linux with `/dev/net/tun`, user and network namespaces, `unshare`,
+`ip`, and `timeout`. It uses kernel TCP clients over a dual-stack TUN to
+check the handshake, original tuple, UID, sniffing, half-close, and stop.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked -p xudao-netstack -p xudao-android --all-targets -- -D warnings
+cargo test --locked -p xudao-netstack -p xudao-android -- --test-threads=1
+cargo test --locked -p xudao-android --test tcp_netns -- --ignored --test-threads=1
+```

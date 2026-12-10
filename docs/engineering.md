@@ -256,7 +256,7 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
 
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the
-  `tun_netns` and `udp_netns` tests for real Linux TUN coverage. Kotlin JVM
+  `tun_netns`, `udp_netns`, and `tcp_netns` tests for real Linux TUN coverage. Kotlin JVM
   tests cover per-app routing and service lifecycle. Forwarding through a real
   Android VPN requires device instrumentation. [Service tests](android-service.md#build-and-validation) · [Native tests](android-native.md#build-and-verify)
 - **Compatibility:** the self-contained mihomo configuration corpus in

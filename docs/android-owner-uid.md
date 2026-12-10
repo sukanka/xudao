@@ -1,10 +1,10 @@
 # Android connection owner UID
 
-The UDP dispatcher can supply a socket owner's UID in `UdpFlow.meta.process` before `TrafficHandler::handle_udp` selects a route. The Kotlin service still gates production startup with `E_ENGINE_UNAVAILABLE`. Device validation and the TCP consumer are pending. [ADR 0011 §4.2](adr/0011-android-vpnservice.md#42-function-surface)
+The UDP dispatcher and TCP adapter can supply a socket owner's UID in `ConnectionMeta.process` before the traffic handler selects a route. The Kotlin service still gates production startup with `E_ENGINE_UNAVAILABLE`. Device validation is pending. [ADR 0011 §4.2](adr/0011-android-vpnservice.md#42-function-surface)
 
 ## Which flows qualify
 
-On API 29 and later, the service registers the exact IPv4 and IPv6 host addresses it passed to `VpnService.Builder.addAddress`. A UDP handler flow qualifies after admission when the packet source matches one of those addresses. The worker passes the transport number, app source address and port, and original destination address and port to `ConnectivityManager.getConnectionOwnerUid`. Android parses numeric addresses without DNS. The resolver also accepts TCP protocol number 6 for a future connection dispatcher.
+On API 29 and later, the service registers the exact IPv4 and IPv6 host addresses it passed to `VpnService.Builder.addAddress`. A UDP handler flow qualifies after admission and a TCP connection qualifies after the handshake, when the client address matches one of those addresses. The worker passes the transport number, app source address and port, and original destination address and port to `ConnectivityManager.getConnectionOwnerUid`. Android parses numeric addresses without DNS.
 
 UID `0` is valid. API 24–28, forwarded sources, permission denial, a negative Android result, a full queue, a timeout or revocation leave `process` empty and the flow follows ordinary routing. A successful lookup supplies only `ProcessMetadata.uid`. The handler receives the original target and `client_remote` in either case. Captured UDP/53 goes directly to the loopback DNS service. Replies use the original packet destination as their source. [UDP dispatch](android-udp.md)
 

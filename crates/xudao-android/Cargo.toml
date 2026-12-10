@@ -19,6 +19,7 @@ xudao-proxy = { path = "../xudao-proxy" }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 xudao-common = { path = "../xudao-common" }
+xudao-netstack = { path = "../xudao-netstack" }
 libc.workspace = true
 rustix = { version = "1", features = ["event", "fs", "pipe"] }
 
