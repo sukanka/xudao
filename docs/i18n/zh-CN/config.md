@@ -118,8 +118,15 @@ tun:
 
 Linux 使用内核 TCP 协议栈和 nftables 处理透明 TCP，并通过三层 TUN 处理 UDP。
 `stack: mips` 可以载入，xudao 会提示忽略协议栈选择。混合数据路径会安装所需的
-nftables 规则和策略路由。`auto-detect-interface` 由系统路由和出站套接字的
-`0x4` 标记替代。`strict-route` 不会强制执行。
+nftables 规则和策略路由。`strict-route` 不会强制执行。
+
+`auto-detect-interface` 作为兼容选项载入。对于带标记的代理和 DNS 套接字，Linux 内核按
+xudao 所在网络命名空间的当前路由和策略规则选择出站接口。`0x4` 标记使流量绕过 xudao 的捕获，
+仍可使用直连局域网、回环和显式路由。启用的地址族共用同一默认出口且使用普通直连路由时，
+接口选择与 mihomo 一致。mihomo 可以把套接字绑定到其监测到的单一默认接口，因此 IPv4 和 IPv6
+使用不同默认出口、多出口或策略路由时，两者可能选择不同接口。路由变更后，新连接使用更新后的路由，
+无需重启。TUN 的 `device` 是捕获接口。应确保带标记的出站流量路由到预期的出口。
+[Linux 混合数据路径](../../adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 
 启用 `dns.enable` 后，`any:53` 和 `udp://any:53` 匹配转发的 UDP/53，
 `tcp://any:53` 匹配转发的 TCP/53。其他选择器会产生警告。转发的 UDP DNS 通过

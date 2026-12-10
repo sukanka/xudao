@@ -912,12 +912,6 @@ pub(crate) fn validate(
                         .to_string(),
                 );
         }
-        if tun.auto_detect_interface.is_some() {
-            warnings.push(
-                    "tun.auto-detect-interface is approximated; outbound sockets rely on the system route and the proxy mark"
-                        .to_string(),
-                );
-        }
         let mut requests_dns = false;
         for entry in &tun.dns_hijack {
             match dns_hijack_entry(entry) {

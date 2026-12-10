@@ -58,6 +58,15 @@ fn loads_full_desktop_fixture() {
     assert!(tun.enable);
     assert_eq!(tun.device.as_deref(), Some("Meta"));
     assert_eq!(tun.stack.as_deref(), Some("mips"));
+    assert_eq!(tun.auto_detect_interface, Some(true));
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("tun.auto-detect-interface")),
+        "unexpected TUN interface detection warning: {:?}",
+        loaded.warnings
+    );
     assert_eq!(tun.dns_hijack, ["any:53", "tcp://any:53"]);
     assert_eq!(tun.route_exclude_address.len(), 2);
     assert_eq!(tun.mtu, None);

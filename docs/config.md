@@ -1458,7 +1458,7 @@ Mark allocation:
 | ----- | ---------------------------------------------------------------------- | --------------------------------------------------------------- |
 | `0x1` | TPROXY delivery                                                        | `fwmark 0x1/0x1 lookup 2023` with a local default route on `lo` |
 | `0x2` | UDP captured into the TUN device                                       | `fwmark 0x2/0x2 lookup 2024` with a default route via the TUN   |
-| `0x4` | Accepted transparent TCP sockets and proxy-originated outbound sockets | None; the main table is used                                    |
+| `0x4` | Accepted transparent TCP sockets and marked proxy-originated outbound sockets | Linux policy routing, including the main table by default |
 
 `0x1` must not be applied to outbound or accepted sockets: its policy rule would
 route their traffic to loopback. The listening socket is unmarked; accepted
@@ -1474,10 +1474,19 @@ Mapping and deviations:
 - `stack` accepts strings such as `mips` and warns that the selection is
   ignored. The Linux hybrid uses the kernel TCP stack and a raw L3 TUN for UDP.
 - The hybrid always installs the nftables and policy routes it needs, including
-  with `auto-route: true` and `auto-redirect: true`. Outbound sockets use the
-  system route and the `0x4` mark for interface selection. Setting
-  `auto-detect-interface` leaves that behavior in place. The hybrid does not
-  enforce `strict-route`.
+  with `auto-route: true` and `auto-redirect: true`. The hybrid does not enforce
+  `strict-route`.
+- `auto-detect-interface` is accepted for compatibility. For marked proxy and
+  DNS sockets, the Linux kernel selects egress from the current routes and
+  policy rules in xudao's network namespace. The `0x4` mark bypasses xudao's
+  capture and leaves connected LAN, loopback, and explicit routes available.
+  With a shared default uplink for the enabled IP families and ordinary
+  connected routes, this selects the same interfaces as mihomo. Mihomo can
+  bind a socket to a single monitored default device, so egress can differ
+  with split IPv4/IPv6 defaults, multiple uplinks, or policy routing. Fresh
+  connections follow route changes without a restart. The TUN `device` is
+  the capture interface. Keep routes for marked outbound traffic pointed at
+  their intended egress. [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 - Forwarded `dns-hijack` requires `dns.enable`. `any:53` and `udp://any:53`
   select UDP/53. `tcp://any:53` selects TCP/53. Other selectors produce a warning.
   Forwarded UDP uses the TUN and requires a DNS socket reachable in the query

@@ -116,10 +116,33 @@ No policy rule or route is installed for `0x4`.
   replies forwarded to LAN clients. The datapath disables rp_filter on its own
   TUN interface and warns when the global setting is strict; deployments should
   use loose mode or disable it.
-- `tun.stack`, `auto-route`, `auto-redirect`, `auto-detect-interface`, and
-  `strict-route` are approximated rather than implemented as separate stacks.
+- `tun.stack`, `auto-route`, `auto-redirect`, and `strict-route` are
+  approximated by the hybrid datapath.
 - QUIC sniffing, HTTP UDP outbounds, and the local SOCKS5 UDP inbound remain
   out of scope for this decision.
+
+## Outbound interface selection
+
+In mihomo v1.19.34, `tun.auto-detect-interface` installs a dialer interface
+finder. Without an explicit dialer or global interface, the finder checks
+local interface addresses and their longest matching prefix, then falls back
+to a default-interface monitor. On Linux, sing-tun v0.4.29 refreshes that
+monitor after route or link notifications and selects the first default in
+its main-table route listing across both families. Mihomo binds eligible
+sockets with `SO_BINDTODEVICE` and rejects a detected device matching its TUN.
+[Mihomo TUN finder](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/listener/sing_tun/server.go) · [Mihomo Linux socket binding](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/dialer/bind_linux.go) · [sing-tun Linux monitor](https://github.com/metacubex/sing-tun/blob/v0.4.29/monitor_linux_default.go)
+
+The hybrid puts its capture routes in tables selected by marks `0x1` and
+`0x2`. The proxy dialer and DNS resolver set `0x4` before connecting or sending.
+That mark matches neither capture route and causes the nftables capture chains
+to return. With a shared default uplink and ordinary connected routes, Linux
+therefore selects the same interfaces for these sockets. Per-family routing,
+more-specific routes, and administrator policy rules still apply. Retaining
+kernel route selection makes new connections follow route and link updates in
+their own namespace without an interface monitor or per-flow lookup. An
+administrator rule that explicitly routes `0x4` traffic into a capture device
+can break this arrangement. The option does not supply marks to transports
+that open their own unmarked sockets.
 
 ## Alternatives
 
