@@ -13,12 +13,12 @@ use crate::fetch::{resolve_http_cache_path, resolve_path};
 use crate::filter::CompiledFilter;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
-    ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
-    ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig,
-    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
-    ProfileInput, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
-    WsOptions,
+    ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
+    EbpfConfig, ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind,
+    HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode,
+    Outbound, ProfileInput, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT,
+    ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
+    VmessOutbound, WsOptions,
 };
 use crate::provider_files::ProviderFiles;
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
@@ -2359,7 +2359,8 @@ rules: ['MATCH,DIRECT']
                 .any(|warning| warning.contains("cache-algorithm"))
         );
 
-        let loaded = crate::parse_mihomo("rules: ['MATCH,DIRECT']\n").expect("config should parse");
+        let loaded = crate::parse_mihomo("mixed-port: 7890\nrules: ['MATCH,DIRECT']\n")
+            .expect("config should parse");
         assert_eq!(loaded.config.dns.cache_algorithm, CacheAlgorithm::Lru);
     }
 
@@ -2367,7 +2368,7 @@ rules: ['MATCH,DIRECT']
     fn dns_cache_algorithm_is_case_insensitive() {
         for (value, expected) in [("lru", CacheAlgorithm::Lru), ("ARC", CacheAlgorithm::Arc)] {
             let loaded = crate::parse_mihomo(&format!(
-                "dns: {{enable: true, cache-algorithm: '{value}'}}\nrules: ['MATCH,DIRECT']\n"
+                "mixed-port: 7890\ndns: {{enable: true, cache-algorithm: '{value}'}}\nrules: ['MATCH,DIRECT']\n"
             ))
             .expect("config should parse");
             assert_eq!(loaded.config.dns.cache_algorithm, expected, "{value}");
@@ -2377,7 +2378,7 @@ rules: ['MATCH,DIRECT']
     #[test]
     fn rejects_unknown_dns_cache_algorithm() {
         let error = crate::parse_mihomo(
-            "dns: {enable: true, cache-algorithm: slru}\nrules: ['MATCH,DIRECT']\n",
+            "mixed-port: 7890\ndns: {enable: true, cache-algorithm: slru}\nrules: ['MATCH,DIRECT']\n",
         )
         .expect_err("unknown algorithm");
         assert!(error.to_string().contains("cache-algorithm"), "{error}");

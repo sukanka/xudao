@@ -12,11 +12,11 @@ use crate::error::ConfigError;
 use crate::fetch::{resolve_http_cache_path, resolve_path};
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
-    ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
-    FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, ProxyProviderKind, REJECT,
-    ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
-    VmessOutbound, WsOptions,
+    ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
+    EbpfConfig, FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound,
+    InboundProtocols, LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, ProxyProviderKind,
+    REJECT, ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig,
+    VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::provider_files::ProviderFiles;
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};

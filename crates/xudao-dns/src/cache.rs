@@ -372,14 +372,14 @@ impl ArcCache {
 
 enum CacheInner {
     Lru(LruCache),
-    Arc(ArcCache),
+    Arc(Box<ArcCache>),
 }
 
 impl CacheInner {
     fn new(capacity: usize, algorithm: CacheAlgorithm) -> Self {
         match algorithm {
             CacheAlgorithm::Lru => Self::Lru(LruCache::new(capacity)),
-            CacheAlgorithm::Arc => Self::Arc(ArcCache::new(capacity)),
+            CacheAlgorithm::Arc => Self::Arc(Box::new(ArcCache::new(capacity))),
         }
     }
 

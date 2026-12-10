@@ -76,7 +76,10 @@ fn loads_full_desktop_fixture() {
     assert_eq!(config.sniffer.skip_domain.len(), 1);
 
     assert_eq!(config.dns.mode, DnsMode::FakeIp);
-    assert_eq!(config.dns.cache_algorithm, xudao_config::CacheAlgorithm::Arc);
+    assert_eq!(
+        config.dns.cache_algorithm,
+        xudao_config::CacheAlgorithm::Arc
+    );
     assert_eq!(config.dns.fake_ip_filter_mode, FakeIpFilterMode::Blacklist);
     assert_eq!(
         config.dns.fake_ip_range.map(|range| range.to_string()),
