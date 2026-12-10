@@ -48,7 +48,7 @@ pub(crate) async fn connect_profile(
     timeout(TLS_HANDSHAKE_TIMEOUT, stream.handshake())
         .await
         .map_err(|_| ProxyError::Timeout("VLESS TLS handshake timed out".into()))?
-        .map_err(|error| ProxyError::Connect(format!("VLESS TLS handshake failed: {error}")))?;
+        .map_err(|error| ProxyError::Tls("VLESS TLS handshake failed".into(), Arc::new(error)))?;
 
     let connection = stream.connection();
     if let Some(proof) = proof

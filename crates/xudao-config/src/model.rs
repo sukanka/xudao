@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -942,6 +942,9 @@ pub struct Config {
     pub geox_url: BTreeMap<String, String>,
     pub interface_name: Option<String>,
     pub routing_mark: Option<u32>,
+    /// Case-folded group names omitted from cold provider DNS routing.
+    #[doc(hidden)]
+    pub startup_pending_dns_groups: BTreeSet<String>,
     /// Original validated source used to replay provider updates without network I/O.
     #[doc(hidden)]
     pub provider_source: Option<std::sync::Arc<crate::ProviderConfigSource>>,
@@ -983,6 +986,7 @@ impl Default for Config {
             geox_url: BTreeMap::new(),
             interface_name: None,
             routing_mark: None,
+            startup_pending_dns_groups: BTreeSet::new(),
             provider_source: None,
         };
         config.ensure_builtins();

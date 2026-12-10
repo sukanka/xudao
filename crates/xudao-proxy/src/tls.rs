@@ -108,10 +108,11 @@ where
             }
             Ok(Box::new(stream))
         }
-        Ok(Err(error)) => Err(ProxyError::Connect(format!(
-            "TLS handshake with {name} failed: {error}"
-        ))),
-        Err(_) => Err(ProxyError::Connect(format!(
+        Ok(Err(error)) => Err(ProxyError::Tls(
+            format!("TLS handshake with {name} failed"),
+            Arc::new(error),
+        )),
+        Err(_) => Err(ProxyError::Timeout(format!(
             "TLS handshake with {name} timed out"
         ))),
     }

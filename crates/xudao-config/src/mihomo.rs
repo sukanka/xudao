@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
@@ -680,7 +680,7 @@ pub(crate) fn parse_with_files(
     }
 
     let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
-    if files.uses_routed_bootstrap()
+    if files.needs_routed_bootstrap_config()
         && (raw
             .proxy_providers
             .values()
@@ -690,27 +690,18 @@ pub(crate) fn parse_with_files(
                 .values()
                 .any(|provider| provider.proxy.is_some()))
     {
-        let groups = raw
-            .proxy_groups
-            .iter()
-            .filter_map(|group| {
-                let projected = crate::provider_routes::bootstrap_select_group(
-                    &group.name,
-                    GroupKind::parse(&group.kind)?,
-                    &group.proxies,
-                    group.default_selected.as_deref(),
-                    !group.providers.is_empty(),
-                    group.empty_fallback.as_deref(),
-                    files.selections.as_ref(),
-                )?;
-                Some((group.name.clone(), projected))
-            })
-            .collect();
+        let (groups, startup_pending_dns_groups) = bootstrap_groups(
+            &raw.proxy_groups,
+            &raw.proxy_providers,
+            &outbounds,
+            files.selections.as_ref(),
+        );
         files.set_bootstrap_config(
             Config {
                 inbounds: inbounds.clone(),
                 outbounds: outbounds.clone(),
                 groups,
+                startup_pending_dns_groups,
                 dns: dns.clone(),
                 tun: tun.clone(),
                 tcp_concurrent: raw.tcp_concurrent,
@@ -939,6 +930,98 @@ pub(crate) fn parse_with_files(
 
 fn is_reserved(name: &str) -> bool {
     name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT)
+}
+
+fn bootstrap_groups(
+    groups: &[MihomoGroup],
+    providers: &BTreeMap<String, MihomoProxyProvider>,
+    outbounds: &BTreeMap<String, Outbound>,
+    selections: Option<&BTreeMap<String, String>>,
+) -> (BTreeMap<String, ProxyGroup>, BTreeSet<String>) {
+    let outbounds: BTreeMap<_, _> = outbounds
+        .iter()
+        .map(|(name, outbound)| (name.to_ascii_lowercase(), outbound))
+        .collect();
+    let outbound = |name: &str| outbounds.get(&name.to_ascii_lowercase()).copied();
+    let rejects = |name: &str| {
+        name.eq_ignore_ascii_case(REJECT) || matches!(outbound(name), Some(Outbound::Reject))
+    };
+    let mut projected = BTreeMap::new();
+    let mut parents = BTreeMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for group in groups {
+        let Some(kind) = GroupKind::parse(&group.kind) else {
+            continue;
+        };
+        let projection = crate::provider_routes::bootstrap_select_group(
+            &group.name,
+            kind,
+            &group.proxies,
+            group.default_selected.as_deref(),
+            !group.providers.is_empty(),
+            group.empty_fallback.as_deref(),
+            selections,
+        );
+        let name = group.name.to_ascii_lowercase();
+        if !group.name.trim().is_empty()
+            && !is_reserved(&group.name)
+            && !outbounds.contains_key(&name)
+            && group
+                .empty_fallback
+                .as_deref()
+                .is_none_or(|fallback| is_reserved(fallback) || outbound(fallback).is_some())
+            && group
+                .providers
+                .iter()
+                .all(|name| providers.contains_key(name))
+        {
+            let members = match &projection {
+                Some(group) => group.members.as_slice(),
+                None if kind != GroupKind::Select => group.proxies.as_slice(),
+                None => &[],
+            };
+            for member in members {
+                parents
+                    .entry(member.to_ascii_lowercase())
+                    .or_default()
+                    .push(name.clone());
+            }
+            let can_wait = kind != GroupKind::Select
+                || group.proxies.is_empty()
+                    && selections.is_some_and(|choices| {
+                        !group.default_selected.as_deref().is_some_and(rejects)
+                            && !choices.get(&name).map(String::as_str).is_some_and(rejects)
+                    });
+            if projection.is_none()
+                && can_wait
+                && group.providers.iter().any(|name| {
+                    providers
+                        .get(name)
+                        .is_some_and(|provider| provider.kind.eq_ignore_ascii_case("http"))
+                })
+            {
+                pending.push(name);
+            }
+        }
+        if let Some(group) = projection {
+            projected.insert(group.name.clone(), group);
+        }
+    }
+
+    // Follow each dependency edge at most once, even if the source has a cycle.
+    // Projected selects pass through only their chosen branch. Empty fallbacks
+    // are applied by live expansion, so they contribute no cold dependency.
+    let mut reachable = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if let Some(groups) = parents.remove(&name) {
+            pending.extend(groups);
+        }
+        reachable.insert(name);
+    }
+    for name in projected.keys() {
+        reachable.remove(&name.to_ascii_lowercase());
+    }
+    (projected, reachable)
 }
 
 fn require_proxy_name(name: &str, context: &str) -> Result<(), ConfigError> {

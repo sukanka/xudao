@@ -3,9 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_proto::op::{Message, OpCode};
+use hickory_proto::op::{Message, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::A;
-use hickory_proto::rr::{RData, Record};
+use hickory_proto::rr::{RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{advance, pause, resume, timeout};
@@ -642,6 +642,331 @@ target = 'REJECT'
     );
     Engine::new(prepared.loaded.config.clone()).expect("validate engine");
     prepared.publish().expect("publish rules");
+}
+
+#[tokio::test]
+async fn cold_direct_https_combines_address_absence_and_temporary_failure() {
+    use tokio::net::TcpSocket;
+
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("local DNS");
+    let dns_addr = upstream.local_addr().expect("DNS address");
+    // Reserve the port without listening, so the A address refuses TCP.
+    let refused = TcpSocket::new_v4().expect("TCP socket");
+    refused
+        .bind("127.0.0.1:0".parse().expect("loopback"))
+        .expect("reserve port");
+    let port = refused.local_addr().expect("reserved address").port();
+    fs::write(&config, format!(r#"
+mixed-port: 7890
+dns:
+  enable: true
+  ipv6: true
+  use-hosts: false
+  use-system-hosts: false
+  nameserver: ['udp://{dns_addr}']
+rule-providers:
+  r: {{type: http, url: 'https://origin.test:{port}/rules', path: rules.yaml, proxy: DIRECT, behavior: domain}}
+rules: ['RULE-SET,r,REJECT', 'MATCH,DIRECT']
+"#)).expect("write config");
+
+    for (a, aaaa, deferred) in [
+        (None, ResponseCode::NoError, true),
+        (Some(ResponseCode::ServFail), ResponseCode::NoError, true),
+        (Some(ResponseCode::Refused), ResponseCode::ServFail, false),
+        (Some(ResponseCode::NXDomain), ResponseCode::ServFail, false),
+    ] {
+        let serve_dns = async {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let mut buffer = [0; 1500];
+                let (size, peer) = upstream.recv_from(&mut buffer).await.expect("DNS query");
+                let request = Message::from_vec(&buffer[..size]).expect("decode query");
+                let question = &request.queries[0];
+                assert_eq!(question.name().to_ascii(), "origin.test.");
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.add_query(question.clone());
+                let code = match question.query_type() {
+                    RecordType::A => a,
+                    RecordType::AAAA => Some(aaaa),
+                    ty => panic!("unexpected query type {ty}"),
+                };
+                if let Some(code) = code {
+                    response.metadata.response_code = code;
+                } else {
+                    response.add_answer(Record::from_rdata(
+                        question.name().clone(),
+                        60,
+                        RData::A(A::new(127, 0, 0, 1)),
+                    ));
+                }
+                upstream
+                    .send_to(&response.to_vec().expect("encode answer"), peer)
+                    .await
+                    .expect("send reply");
+                seen.push(question.query_type());
+            }
+            assert!(seen.contains(&RecordType::A) && seen.contains(&RecordType::AAAA));
+        };
+        let prepare = xudao_core::prepare_config(config.clone(), directory.path().to_owned());
+        let (prepared, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(prepare, serve_dns)
+        })
+        .await
+        .expect("both DNS lookups and cold preparation finished");
+        if deferred {
+            let prepared = prepared.expect("temporary outage defers the uncached provider");
+            assert_eq!(prepared.loaded.config.rule_providers["r"].rule_count, 0);
+            assert!(
+                prepared
+                    .loaded
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("fetch-transport"))
+            );
+        } else {
+            let error = prepared
+                .err()
+                .expect("a hard DNS result fails the cold load");
+            assert!(error.to_string().contains("[fetch-dial]"), "{error}");
+        }
+        assert!(!directory.path().join("rules.yaml").exists());
+    }
+}
+
+#[tokio::test]
+async fn cold_provider_dns_can_wait_for_an_omitted_subscription_group() {
+    use tokio::net::TcpSocket;
+
+    let directory = tempfile::tempdir().expect("data directory");
+    let base = directory.path();
+    let config = base.join("config.yaml");
+    fs::write(
+        base.join("local.yaml"),
+        "proxies: [{name: local-direct, type: direct}]\n",
+    )
+    .expect("seed the local proxy provider");
+
+    let subscription = TcpSocket::new_v4().expect("subscription TCP socket");
+    subscription
+        .bind("127.0.0.1:0".parse().expect("loopback"))
+        .expect("reserve a port that refuses subscription requests");
+    let subscription_addr = subscription.local_addr().expect("subscription address");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin trap");
+    let origin_port = origin.local_addr().expect("origin port").port();
+    let dns_trap = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("routed DNS trap");
+    let trap_addr = dns_trap.local_addr().expect("routed DNS address");
+    let alternate = UdpSocket::bind("127.0.0.1:0").await.expect("alternate DNS");
+    let alternate_addr = alternate.local_addr().expect("alternate address");
+
+    for (selector, answer, download_route, fallback, deferred) in [
+        (
+            "PrOxY-DnS",
+            Some(ResponseCode::NoError),
+            "DIRECT",
+            None,
+            true,
+        ),
+        (
+            "proxy-dns",
+            Some(ResponseCode::NoError),
+            "DIRECT",
+            Some("REJECT"),
+            true,
+        ),
+        (
+            "dns-chain",
+            Some(ResponseCode::Refused),
+            "resumed",
+            Some("REJECT"),
+            true,
+        ),
+        ("proxy-dns", None, "DIRECT", Some("DIRECT"), true),
+        (
+            "unknown",
+            Some(ResponseCode::NoError),
+            "DIRECT",
+            None,
+            false,
+        ),
+        ("REJECT", Some(ResponseCode::NoError), "DIRECT", None, false),
+        (
+            "selected-reject",
+            Some(ResponseCode::NoError),
+            "DIRECT",
+            Some("REJECT"),
+            false,
+        ),
+        (
+            "reject-only",
+            Some(ResponseCode::NoError),
+            "DIRECT",
+            Some("REJECT"),
+            false,
+        ),
+    ] {
+        let fallback_key =
+            fallback.map_or(String::new(), |name| format!(", empty-fallback: {name}"));
+        let subscriptions = "nodes, peer-1, peer-2, peer-3";
+        fs::write(
+            &config,
+            format!(
+                r#"
+mixed-port: 7890
+dns:
+  enable: true
+  ipv6: true
+  use-hosts: false
+  use-system-hosts: false
+  nameserver: ['udp://{trap_addr}#{selector}', 'udp://{alternate_addr}']
+  default-nameserver: ['udp://{alternate_addr}']
+proxy-providers:
+  nodes: {{type: http, url: 'http://{subscription_addr}/subscription', path: nodes.yaml, proxy: DIRECT}}
+  peer-1: {{type: http, url: 'http://{subscription_addr}/subscription', path: peer-1.yaml, proxy: DIRECT}}
+  peer-2: {{type: http, url: 'http://{subscription_addr}/subscription', path: peer-2.yaml, proxy: DIRECT}}
+  peer-3: {{type: http, url: 'http://{subscription_addr}/subscription', path: peer-3.yaml, proxy: DIRECT}}
+  local: {{type: file, path: local.yaml}}
+proxy-groups:
+  - {{name: proxy-dns, type: url-test, use: [{subscriptions}]{fallback_key}}}
+  - {{name: dns-chain, type: select, proxies: [dns-fallback, DIRECT]}}
+  - {{name: dns-fallback, type: fallback, proxies: [dns-first, dns-second, dns-third]}}
+  - {{name: dns-first, type: fallback, use: [{subscriptions}], empty-fallback: REJECT}}
+  - {{name: dns-second, type: fallback, use: [{subscriptions}], empty-fallback: REJECT}}
+  - {{name: dns-third, type: fallback, use: [{subscriptions}], empty-fallback: REJECT}}
+  - {{name: selected-reject, type: select, proxies: [proxy-dns, REJECT], default-selected: REJECT}}
+  - {{name: reject-only, type: fallback, proxies: [selected-reject, REJECT]}}
+  - {{name: resumed, type: select, use: [local]}}
+rule-providers:
+  r: {{type: http, url: 'https://origin.test:{origin_port}/rules', path: rules.yaml, proxy: {download_route}, behavior: domain}}
+rules: ['RULE-SET,r,REJECT', 'MATCH,DIRECT']
+"#
+            ),
+        )
+        .expect("write config");
+
+        let mut queries = Vec::new();
+        let mut trapped = [0; 1500];
+        let serve_dns = async {
+            loop {
+                let mut buffer = [0; 1500];
+                let (size, peer) = alternate.recv_from(&mut buffer).await.expect("DNS query");
+                let request = Message::from_vec(&buffer[..size]).expect("decode query");
+                let question = &request.queries[0];
+                assert_eq!(question.name().to_ascii(), "origin.test.");
+                queries.push(question.query_type());
+                let code = match question.query_type() {
+                    RecordType::A => answer,
+                    RecordType::AAAA => Some(ResponseCode::NoError),
+                    ty => panic!("unexpected query type {ty}"),
+                };
+                if let Some(code) = code {
+                    let mut response = Message::response(request.metadata.id, OpCode::Query);
+                    response.add_query(question.clone());
+                    response.metadata.response_code = code;
+                    alternate
+                        .send_to(&response.to_vec().expect("encode reply"), peer)
+                        .await
+                        .expect("send reply");
+                }
+            }
+        };
+        let prepared = timeout(Duration::from_secs(9), async {
+            tokio::select! {
+                () = serve_dns => unreachable!(),
+                _ = dns_trap.recv_from(&mut trapped) => panic!("cold DNS dialed the group fallback"),
+                _ = origin.accept() => panic!("cold provider dialed the origin"),
+                result = xudao_core::prepare_config(config.clone(), base.to_owned()) => result,
+            }
+        })
+        .await
+        .expect("cold preparation finished");
+        assert!(
+            queries.contains(&RecordType::A) && queries.contains(&RecordType::AAAA),
+            "selector {selector}: {queries:?}"
+        );
+        if deferred {
+            let prepared = prepared.expect("startup DNS outage defers the rule provider");
+            let config = &prepared.loaded.config;
+            let source = config.provider_source.as_ref().expect("provider source");
+            assert_eq!(
+                source.provider_initial_failure(ProviderSource::Rule, "r"),
+                Some("fetch-transport")
+            );
+            assert!(config.startup_pending_dns_groups.is_empty());
+            let engine = Engine::new(config.clone()).expect("build live engine");
+            assert_eq!(
+                engine.group_now("proxy-dns").as_deref(),
+                Some(fallback.unwrap_or("REJECT"))
+            );
+            for name in ["dns-first", "dns-second", "dns-third"] {
+                assert_eq!(engine.group_now(name).as_deref(), Some("REJECT"));
+            }
+        } else {
+            let error = prepared
+                .err()
+                .expect("hard DNS selector must fail the load");
+            assert!(error.to_string().contains("[fetch-dial]"), "{error}");
+        }
+        assert!(!base.join("rules.yaml").exists());
+    }
+}
+
+#[tokio::test]
+async fn cold_proxy_endpoint_dns_failure_defers_without_contacting_origin() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin trap");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let dns = UdpSocket::bind("127.0.0.1:0").await.expect("local DNS");
+    let dns_addr = dns.local_addr().expect("DNS address");
+    fs::write(&config, format!(r#"
+mixed-port: 7890
+dns:
+  enable: true
+  nameserver: ['udp://{dns_addr}']
+  proxy-server-nameserver: ['udp://{dns_addr}']
+proxies:
+  - {{name: transport, type: http, server: proxy.test, port: 8080}}
+rule-providers:
+  r: {{type: http, url: 'http://{origin_addr}/rules', path: rules.yaml, proxy: transport, behavior: domain}}
+rules: ['RULE-SET,r,REJECT', 'MATCH,DIRECT']
+"#)).expect("write config");
+    let serve_dns = async {
+        loop {
+            let mut buffer = [0; 1500];
+            let (size, peer) = dns.recv_from(&mut buffer).await.expect("DNS query");
+            let request = Message::from_vec(&buffer[..size]).expect("decode query");
+            assert_eq!(request.queries[0].name().to_ascii(), "proxy.test.");
+            let mut response = Message::response(request.metadata.id, OpCode::Query);
+            response.add_query(request.queries[0].clone());
+            response.metadata.response_code = ResponseCode::ServFail;
+            dns.send_to(&response.to_vec().expect("encode answer"), peer)
+                .await
+                .expect("send reply");
+        }
+    };
+    let prepared = timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            result = xudao_core::prepare_config(config, directory.path().to_owned()) => result,
+            _ = serve_dns => unreachable!(),
+            _ = origin.accept() => panic!("the selected proxy fell back to DIRECT"),
+        }
+    })
+    .await
+    .expect("cold preparation finished")
+    .expect("proxy DNS outage deferred the provider");
+    assert_eq!(prepared.loaded.config.rule_providers["r"].rule_count, 0);
+    assert!(
+        prepared
+            .loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("fetch-transport"))
+    );
+    assert!(!directory.path().join("rules.yaml").exists());
 }
 
 #[tokio::test]

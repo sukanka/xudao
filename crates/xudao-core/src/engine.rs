@@ -2240,14 +2240,6 @@ impl EngineState {
         host: &str,
         port: u16,
     ) -> Result<(&str, &ProxyOutbound, Target), DnsError> {
-        let (name, outbound) = self
-            .resolve_route(proxy, 0)
-            .ok_or_else(|| DnsError::Resolve(format!("DNS upstream proxy `{proxy}` is unknown")))?;
-        if matches!(outbound, ProxyOutbound::Reject) {
-            return Err(DnsError::Resolve(format!(
-                "DNS upstream proxy `{proxy}` resolves to REJECT"
-            )));
-        }
         let target_host = match host.parse::<IpAddr>() {
             Ok(address) => TargetHost::Ip(address),
             Err(_) => TargetHost::Domain(host.to_string()),
@@ -2257,6 +2249,18 @@ impl EngineState {
                 "invalid DNS upstream target `{host}:{port}`: {error}"
             ))
         })?;
+        let (name, outbound) = self.resolve_route(proxy, 0).ok_or_else(|| {
+            if self.config.startup_dns_route_pending(proxy) {
+                DnsError::StartupRoutePending(proxy.to_owned())
+            } else {
+                DnsError::Resolve(format!("DNS upstream proxy `{proxy}` is unknown"))
+            }
+        })?;
+        if matches!(outbound, ProxyOutbound::Reject) {
+            return Err(DnsError::Resolve(format!(
+                "DNS upstream proxy `{proxy}` resolves to REJECT"
+            )));
+        }
         Ok((name, outbound, target))
     }
 
@@ -3098,15 +3102,18 @@ impl HostResolver for EngineHostResolver {
         host: &str,
         family: IpFamily,
     ) -> xudao_proxy::Result<Vec<IpAddr>> {
-        self.resolver
+        match self
+            .resolver
             .resolve_direct_family(host, Some(family))
             .await
-            .map_err(|error| {
-                proxy_dns_error(
-                    error,
-                    format_args!("direct DNS resolution for `{host}` failed"),
-                )
-            })
+        {
+            Err(DnsError::NoAddresses(_)) => Ok(Vec::new()),
+            Err(error) => Err(proxy_dns_error(
+                error,
+                format_args!("direct DNS resolution for `{host}` failed"),
+            )),
+            Ok(addresses) => Ok(addresses),
+        }
     }
 }
 
@@ -3131,7 +3138,16 @@ impl HostResolver for EngineBootstrapResolver {
 fn dns_proxy_error(error: ProxyError, context: std::fmt::Arguments<'_>) -> DnsError {
     match error {
         ProxyError::Protect(error) => DnsError::Protect(error),
+        ProxyError::SocketMark(error) => DnsError::SocketMark(error),
         ProxyError::Unsupported(_) => DnsError::Unsupported(format!("{context}: {error}")),
+        ProxyError::Io(_)
+        | ProxyError::Tls(..)
+        | ProxyError::Dns { .. }
+        | ProxyError::Timeout(_) => DnsError::Upstream {
+            context: context.to_string(),
+            temporary: error.is_transient_transport(),
+            source: Box::new(error),
+        },
         error => DnsError::Resolve(format!("{context}: {error}")),
     }
 }
@@ -3139,7 +3155,12 @@ fn dns_proxy_error(error: ProxyError, context: std::fmt::Arguments<'_>) -> DnsEr
 fn proxy_dns_error(error: DnsError, context: std::fmt::Arguments<'_>) -> ProxyError {
     match error {
         DnsError::Protect(error) => ProxyError::Protect(error),
-        error => ProxyError::Connect(format!("{context}: {error}")),
+        DnsError::SocketMark(error) => ProxyError::SocketMark(error),
+        error => ProxyError::Dns {
+            context: context.to_string(),
+            temporary: error.is_temporary(),
+            source: Arc::new(error),
+        },
     }
 }
 
@@ -4771,7 +4792,7 @@ proxy-groups:
             };
             assert!(matches!(
                 result,
-                Err(DnsError::Resolve(message)) if message.contains("TLS handshake with")
+                Err(DnsError::Upstream { context, temporary: true, .. }) if context.contains("TLS handshake with")
             ));
 
             engine.select_group("dns-route", "REJECT").expect("reject DNS route");

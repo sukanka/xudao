@@ -301,12 +301,16 @@ fn retryable_handshake(failure: &quinn::ConnectionError) -> bool {
 }
 
 fn handshake_error(address: SocketAddr, failure: quinn::ConnectionError) -> ProxyError {
+    if matches!(failure, quinn::ConnectionError::TimedOut) {
+        return ProxyError::Timeout(format!("TUIC QUIC handshake with {address}"));
+    }
+    if matches!(failure, quinn::ConnectionError::Reset) {
+        return std::io::Error::new(std::io::ErrorKind::ConnectionReset, failure).into();
+    }
     // QUIC close reasons may contain arbitrary peer-supplied text.
     let reason = match failure {
         quinn::ConnectionError::TransportError(error) => format!("transport error {}", error.code),
         quinn::ConnectionError::VersionMismatch => "QUIC version mismatch".into(),
-        quinn::ConnectionError::Reset => "peer reset the connection".into(),
-        quinn::ConnectionError::TimedOut => "peer timed out".into(),
         _ => "connection closed during handshake".into(),
     };
     ProxyError::Connect(format!(

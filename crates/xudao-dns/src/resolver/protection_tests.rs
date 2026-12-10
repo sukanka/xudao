@@ -29,7 +29,7 @@ fn linux_upstream_socket_preserves_the_mark_or_kernel_error() {
     match reference.set_mark(mark) {
         Ok(()) => assert_eq!(bound.unwrap().mark().unwrap(), mark),
         Err(expected) => assert!(
-            matches!(bound, Err(DnsError::Io(error)) if error.raw_os_error() == expected.raw_os_error())
+            matches!(bound, Err(DnsError::SocketMark(error)) if error.raw_os_error() == expected.raw_os_error())
         ),
     }
 }
@@ -271,7 +271,14 @@ async fn protected_doq_rejects_a_trusted_certificate_for_only_the_bootstrap_ip()
             endpoint.accept().await.unwrap().await
         }),
     );
-    assert!(matches!(reply, Err(DnsError::Resolve(message)) if message.contains("QUIC handshake")));
+    assert!(matches!(
+        reply,
+        Err(DnsError::Upstream {
+            context,
+            temporary: false,
+            ..
+        }) if context.contains("QUIC handshake")
+    ));
     assert!(handshake.unwrap().is_err());
 }
 

@@ -16,6 +16,12 @@ error, a read timeout, or HTTP 408, 429, 502, 503 or 504,
 xudao can start after validating the configuration and all available provider
 bodies. Startup warnings identify the provider type, name and error
 code. The missing body has no cache file until a valid update commits.
+For explicitly routed downloads, `fetch-transport` includes classified
+temporary DNS and connection failures through the selected route. It can also
+mean cold startup could not use a configured DNS upstream whose proxy group
+requires subscription members. The download worker keeps the original
+provider selector on retry.
+[HTTP provider download routing](provider-fetch-routing.md#routing-and-http-limits)
 
 A routed cold load can also defer a provider when its valid download
 selector needs live group selection or missing subscription members.

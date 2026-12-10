@@ -279,6 +279,16 @@ pub(crate) fn validate_selector(
 }
 
 impl Config {
+    /// Whether a cold DNS selector follows the startup projection to an omitted group.
+    #[doc(hidden)]
+    pub fn startup_dns_route_pending(&self, selector: &str) -> bool {
+        !self.startup_pending_dns_groups.is_empty()
+            && matches!(
+                bootstrap_route(self, selector),
+                Ok(BootstrapRoute::PendingDnsGroup)
+            )
+    }
+
     /// Validate download routes after expanding proxy providers and groups.
     pub fn validate_provider_routes(&self) -> Result<(), ConfigError> {
         let specs = self
@@ -548,6 +558,22 @@ pub(crate) fn bootstrap_outbound<'a>(
     config: &'a Config,
     selector: &str,
 ) -> Result<Option<&'a str>, ConfigError> {
+    match bootstrap_route(config, selector)? {
+        BootstrapRoute::Outbound(name) => Ok(Some(name)),
+        BootstrapRoute::PendingDnsGroup | BootstrapRoute::Unavailable => Ok(None),
+    }
+}
+
+enum BootstrapRoute<'a> {
+    Outbound(&'a str),
+    PendingDnsGroup,
+    Unavailable,
+}
+
+fn bootstrap_route<'a>(
+    config: &'a Config,
+    selector: &str,
+) -> Result<BootstrapRoute<'a>, ConfigError> {
     let mut current = selector;
     let mut visited = BTreeSet::new();
     for _ in 0..=16 {
@@ -556,14 +582,20 @@ pub(crate) fn bootstrap_outbound<'a>(
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(current))
         {
-            return Ok(Some(name));
+            return Ok(BootstrapRoute::Outbound(name));
         }
         let Some((name, group)) = config
             .groups
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(current))
         else {
-            return Ok(None);
+            if config
+                .startup_pending_dns_groups
+                .contains(&current.to_ascii_lowercase())
+            {
+                return Ok(BootstrapRoute::PendingDnsGroup);
+            }
+            return Ok(BootstrapRoute::Unavailable);
         };
         if !visited.insert(name) {
             return Err(ConfigError::Invalid(format!(
@@ -571,9 +603,9 @@ pub(crate) fn bootstrap_outbound<'a>(
             )));
         }
         let Some(member) = group.members.first() else {
-            return Ok(None);
+            return Ok(BootstrapRoute::Unavailable);
         };
         current = member;
     }
-    Ok(None)
+    Ok(BootstrapRoute::Unavailable)
 }

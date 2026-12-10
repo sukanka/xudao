@@ -549,7 +549,7 @@ async fn socks5_udp_associate(
         socks5_request(&mut stream, 0x03, None).await
     })
     .await
-    .map_err(|_| ProxyError::Connect("SOCKS5 UDP ASSOCIATE timed out".to_string()))??;
+    .map_err(|_| ProxyError::Timeout("SOCKS5 UDP ASSOCIATE".to_string()))??;
 
     if bound.port == 0 {
         return Err(ProxyError::Protocol(

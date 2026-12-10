@@ -105,7 +105,7 @@ async fn linux_proxy_socket_preserves_the_mark_or_kernel_error() {
     match reference.set_mark(mark) {
         Ok(()) => assert_eq!(SockRef::from(&socket.unwrap()).mark().unwrap(), mark),
         Err(expected) => assert!(
-            matches!(socket, Err(ProxyError::Io(error)) if error.raw_os_error() == expected.raw_os_error())
+            matches!(socket, Err(ProxyError::SocketMark(error)) if error.raw_os_error() == expected.raw_os_error())
         ),
     }
 }

@@ -696,7 +696,7 @@ pub(crate) fn parse_with_files(
     }
 
     let dns = convert_dns(raw.dns)?;
-    if files.uses_routed_bootstrap()
+    if files.needs_routed_bootstrap_config()
         && raw
             .rule_providers
             .values()

@@ -15,21 +15,6 @@ use crate::error::{ProxyError, Result};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(crate) fn is_transient_connection_error(kind: io::ErrorKind) -> bool {
-    use io::ErrorKind::*;
-    matches!(
-        kind,
-        ConnectionRefused
-            | ConnectionReset
-            | ConnectionAborted
-            | NetworkUnreachable
-            | HostUnreachable
-            | NetworkDown
-            | TimedOut
-            | BrokenPipe
-    )
-}
-
 /// Resolves hostnames for outbound connections.
 ///
 /// Proxy server names must use the proxy-server resolver so they cannot be
@@ -227,15 +212,15 @@ impl Dialer {
         for address in addresses {
             match self.connect_udp_addr(address).await {
                 Ok(socket) => return Ok(socket),
-                Err(ProxyError::Io(error)) => last_error = Some(error.to_string()),
-                Err(ProxyError::Connect(error)) => last_error = Some(error),
+                Err(error @ (ProxyError::Io(_) | ProxyError::Timeout(_))) => {
+                    remember_dial_error(&mut last_error, error);
+                }
                 Err(error) => return Err(error),
             }
         }
 
-        Err(ProxyError::Connect(match last_error {
-            Some(error) => format!("{host}:{port}: {error}"),
-            None => format!("{host}:{port}: no UDP socket could be bound"),
+        Err(last_error.unwrap_or_else(|| {
+            ProxyError::Connect(format!("{host}:{port}: no UDP socket could be bound"))
         }))
     }
 
@@ -331,9 +316,7 @@ impl Dialer {
                 .await
             }
         };
-        result
-            .map(Some)
-            .map_err(|error| host_error(&host, port, error))
+        result.map(Some)
     }
 
     async fn resolve(&self, host: &str, port: u16, kind: ResolveKind) -> Result<Vec<IpAddr>> {
@@ -352,7 +335,7 @@ impl Dialer {
                 };
                 timeout(RESOLVE_TIMEOUT, resolve)
                     .await
-                    .map_err(|_| ProxyError::Connect(format!("timed out resolving `{host}`")))?
+                    .map_err(|_| ProxyError::Timeout(format!("resolving `{host}`")))?
             }
             None if !self.permits(SocketPath::SystemLookup) => Err(ProxyError::Unsupported(
                 "system hostname lookup cannot protect its sockets".into(),
@@ -361,8 +344,7 @@ impl Dialer {
                 let lookup = lookup_host((host, port));
                 let addresses = timeout(RESOLVE_TIMEOUT, lookup)
                     .await
-                    .map_err(|_| ProxyError::Connect(format!("timed out resolving `{host}`")))?
-                    .map_err(|error| ProxyError::Connect(format!("{host}:{port}: {error}")))?;
+                    .map_err(|_| ProxyError::Timeout(format!("resolving `{host}`")))??;
                 let addresses = addresses.map(|address| address.ip());
                 Ok(match kind {
                     ResolveKind::DirectFamily(family) => {
@@ -401,7 +383,9 @@ async fn connect_addr_until(
         tracing::debug!(%address, ?mark, "connecting outbound socket");
         socket.set_nonblocking(true)?;
         if let Some(mark) = mark {
-            socket.set_mark(mark)?;
+            socket
+                .set_mark(mark)
+                .map_err(|error| ProxyError::SocketMark(Arc::new(error)))?;
         }
         apply_tcp_options(&socket, tcp)?;
         match socket.connect(&address.into()) {
@@ -456,14 +440,11 @@ fn apply_tcp_options(socket: &Socket, tcp: TcpOptions) -> std::io::Result<()> {
     Ok(())
 }
 
-fn host_error(host: &str, port: u16, error: ProxyError) -> ProxyError {
-    match error {
-        ProxyError::Io(error) if is_transient_connection_error(error.kind()) => {
-            io::Error::new(error.kind(), format!("{host}:{port}: {error}")).into()
-        }
-        ProxyError::Io(error) => ProxyError::Connect(format!("{host}:{port}: {error}")),
-        ProxyError::Connect(error) => ProxyError::Connect(format!("{host}:{port}: {error}")),
-        error => error,
+fn remember_dial_error(last: &mut Option<ProxyError>, error: ProxyError) {
+    if !error.is_transient_transport()
+        || last.as_ref().is_none_or(ProxyError::is_transient_transport)
+    {
+        *last = Some(error);
     }
 }
 
@@ -476,22 +457,18 @@ async fn dial_sequential(
     deadline: Instant,
 ) -> Result<TcpStream> {
     let mut last_error = None;
-    let mut non_transient = None;
     for address in addresses {
         let address = SocketAddr::new(*address, port);
         let remaining = deadline.saturating_duration_since(Instant::now());
         match connect_addr_until(address, mark, sockets, tcp, remaining).await {
             Ok(stream) => return Ok(stream),
-            Err(ProxyError::Io(error)) if !is_transient_connection_error(error.kind()) => {
-                non_transient = Some(ProxyError::Io(error));
-            }
-            Err(error @ ProxyError::Io(_)) | Err(error @ ProxyError::Connect(_)) => {
-                last_error = Some(error);
+            Err(error @ ProxyError::Io(_)) => {
+                remember_dial_error(&mut last_error, error);
             }
             Err(error) => return Err(error),
         }
     }
-    Err(non_transient.or(last_error).unwrap_or_else(|| {
+    Err(last_error.unwrap_or_else(|| {
         ProxyError::Connect("no connection attempt had time remaining".to_string())
     }))
 }
@@ -550,41 +527,27 @@ async fn dial_dual_stack(
 }
 
 async fn collect_first(mut tasks: JoinSet<Result<TcpStream>>) -> Result<TcpStream> {
-    let mut errors = Vec::new();
-    let mut fatal = None;
-    let mut transient_kind = None;
-    let mut only_transient = true;
+    let mut last_error = None;
     while let Some(result) = tasks.join_next().await {
         match result {
             Ok(Ok(stream)) => {
                 tasks.abort_all();
                 return Ok(stream);
             }
-            Ok(Err(error @ (ProxyError::Protect(_) | ProxyError::Unsupported(_)))) => {
-                fatal = Some(error);
+            Ok(Err(
+                error @ (ProxyError::Protect(_)
+                | ProxyError::SocketMark(_)
+                | ProxyError::Unsupported(_)),
+            )) => {
+                return Err(error);
             }
-            Ok(Err(ProxyError::Io(error))) if is_transient_connection_error(error.kind()) => {
-                transient_kind = Some(error.kind());
-                errors.push(error.to_string());
-            }
-            Ok(Err(error)) => {
-                only_transient = false;
-                errors.push(error.to_string());
-            }
+            Ok(Err(error)) => remember_dial_error(&mut last_error, error),
             Err(error) => {
-                only_transient = false;
-                errors.push(error.to_string());
+                remember_dial_error(&mut last_error, ProxyError::Connect(error.to_string()))
             }
         }
     }
-    if let Some(error) = fatal {
-        return Err(error);
-    }
-    let message = errors.join("; ");
-    if only_transient && let Some(kind) = transient_kind {
-        return Err(io::Error::new(kind, message).into());
-    }
-    Err(ProxyError::Connect(message))
+    Err(last_error.unwrap_or_else(|| ProxyError::Connect("no connection attempts".into())))
 }
 
 async fn bind_udp(
@@ -603,7 +566,9 @@ async fn bind_udp(
         tracing::debug!(%remote, ?mark, connect, "binding outbound UDP socket");
         socket.set_nonblocking(true)?;
         if let Some(mark) = mark {
-            socket.set_mark(mark)?;
+            socket
+                .set_mark(mark)
+                .map_err(|error| ProxyError::SocketMark(Arc::new(error)))?;
         }
         let local = if remote.is_ipv4() {
             SocketAddr::from(([0, 0, 0, 0], 0))
@@ -621,7 +586,7 @@ async fn bind_udp(
     match timeout(CONNECT_TIMEOUT, future).await {
         Ok(Ok(socket)) => Ok(socket),
         Ok(Err(error)) => Err(error),
-        Err(_) => Err(ProxyError::Connect(format!("{remote}: UDP bind timed out"))),
+        Err(_) => Err(ProxyError::Timeout(format!("binding UDP for {remote}"))),
     }
 }
 

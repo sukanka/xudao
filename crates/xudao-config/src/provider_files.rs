@@ -268,8 +268,11 @@ impl<'a> ProviderFiles<'a> {
         inputs.deferred = deferred;
     }
 
-    pub(crate) fn uses_routed_bootstrap(&self) -> bool {
-        self.allow_download && matches!(self.bootstrap, Some(SeedFetcher::Routed(..)))
+    pub(crate) fn needs_routed_bootstrap_config(&self) -> bool {
+        // Keep the original declarations when a replay injects an empty-group REJECT.
+        self.bootstrap_config.is_none()
+            && self.allow_download
+            && matches!(self.bootstrap, Some(SeedFetcher::Routed(..)))
     }
 
     pub(crate) fn set_bootstrap_config(&mut self, mut config: Config, base: Option<&Path>) {

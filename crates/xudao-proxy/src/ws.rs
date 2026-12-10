@@ -140,7 +140,7 @@ where
     match timeout(HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(stream)) => Ok(WebSocketStream::new(stream)),
         Ok(Err(error)) => Err(error),
-        Err(_) => Err(ProxyError::Connect(
+        Err(_) => Err(ProxyError::Timeout(
             "WebSocket handshake timed out".to_string(),
         )),
     }

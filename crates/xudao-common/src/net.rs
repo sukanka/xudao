@@ -1,5 +1,6 @@
 //! Socket creation policy shared by the DNS resolver and proxy dialer.
 
+use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -7,6 +8,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use thiserror::Error;
+
+/// I/O failures that indicate a temporary loss of connectivity.
+pub fn is_transient_connection_error(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | NetworkUnreachable
+            | HostUnreachable
+            | NetworkDown
+            | TimedOut
+            | BrokenPipe
+    )
+}
+
+/// Identify a peer close during a TLS handshake without a protocol error.
+pub fn is_tls_handshake_eof(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::UnexpectedEof
+        && error.get_ref().is_none_or(|cause| {
+            // tokio-rustls attaches this message when EOF leaves the session handshaking.
+            cause.to_string() == "tls handshake eof"
+        })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpFamily {

@@ -168,7 +168,9 @@ async fn rejects_untrusted_certificates_wrong_names_and_wrong_alpn() {
             .resolve("example.test.", RecordType::A)
             .await
             .expect_err("handshake must fail");
-        assert!(matches!(error, DnsError::Resolve(message) if message.contains("QUIC handshake")));
+        assert!(
+            matches!(error, DnsError::Upstream { context, temporary: false, .. } if context.contains("QUIC handshake"))
+        );
         join(server_task).await;
     }
 }
@@ -215,7 +217,9 @@ async fn times_out_if_the_peer_never_finishes_connecting() {
         .resolve("example.test.", RecordType::A)
         .await
         .expect_err("QUIC connect timeout");
-    assert!(matches!(error, DnsError::Resolve(message) if message.contains("timeout connecting")));
+    assert!(
+        matches!(error, DnsError::Unavailable(message) if message.contains("timeout connecting"))
+    );
 }
 
 #[tokio::test]
@@ -239,7 +243,7 @@ async fn times_out_if_the_response_stream_has_no_fin() {
         .await
         .expect_err("response FIN timeout");
     assert!(
-        matches!(error, DnsError::Resolve(message) if message.contains("timeout reading DoQ response"))
+        matches!(error, DnsError::Unavailable(message) if message.contains("timeout reading DoQ response"))
     );
     join(server_task).await;
 }
@@ -525,7 +529,7 @@ async fn proxied_doq_drops_the_relay_on_handshake_timeout_and_cancellation() {
                 .expect("query task")
                 .expect_err("stalled proxy");
             assert!(
-                matches!(error, DnsError::Resolve(message) if message.contains("timeout connecting"))
+                matches!(error, DnsError::Unavailable(message) if message.contains("timeout connecting"))
             );
         }
         timeout(Duration::from_secs(2), dialer.dropped.notified())
@@ -553,7 +557,7 @@ async fn proxied_doq_retries_bootstrap_addresses_only_through_the_pinned_member(
             .await
             .expect_err("stalled peer");
         assert!(
-            matches!(error, DnsError::Resolve(message) if message.contains("timeout connecting"))
+            matches!(error, DnsError::Unavailable(message) if message.contains("timeout connecting"))
         );
         let mut expected = vec![(PROXY_NAME.to_owned(), PROXY_TARGET)];
         if let Some(selected) = selected {
@@ -588,7 +592,7 @@ async fn proxied_doq_times_out_an_unfinished_stream() {
         .await
         .expect_err("response FIN timeout");
     assert!(
-        matches!(error, DnsError::Resolve(message) if message.contains("timeout reading DoQ response"))
+        matches!(error, DnsError::Unavailable(message) if message.contains("timeout reading DoQ response"))
     );
     join(server_task).await;
     proxy.abort();

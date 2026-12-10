@@ -220,7 +220,7 @@ async fn proxied_udp_times_out_during_connect_send_and_receive() {
     ] {
         let nameserver = format!("192.0.2.1#{proxy}");
         let (result, log) = resolve_udp([&nameserver]).await;
-        let Err(DnsError::Resolve(message)) = result else {
+        let Err(DnsError::Unavailable(message)) = result else {
             panic!("expected a DNS timeout, got {result:?}");
         };
         assert!(message.contains(phase), "{message}");

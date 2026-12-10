@@ -21,7 +21,9 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use xudao_common::net::{IpFamily, OutboundSockets};
+use xudao_common::net::{
+    IpFamily, OutboundSockets, is_tls_handshake_eof, is_transient_connection_error,
+};
 use xudao_rules::DomainMatcher;
 
 use crate::cache::{CacheAlgorithm, CacheKey, ResponseCache};
@@ -569,24 +571,22 @@ impl Resolver {
             let bytes = encode_message_ref(&request)?;
             let request_id = request.metadata.id;
             for set in sets {
-                match self.query_set(&bytes, request_id, set, direct_only).await {
+                match self
+                    .query_set(&bytes, request_id, set, direct_only, Some((host, *qtype)))
+                    .await
+                {
                     Ok(response) => {
-                        self.record_answers(&response);
                         let message = Message::from_vec(&response)
                             .map_err(|error| DnsError::Invalid(error.to_string()))?;
-                        let addresses = extract_addresses(&message, *qtype);
-                        if !addresses.is_empty() {
-                            return Ok(addresses);
-                        }
+                        return Ok(extract_addresses(&message, *qtype));
                     }
-                    Err(error @ DnsError::Protect(_)) => return Err(error),
-                    Err(error) => last_error = Some(error),
+                    Err(error) if error.is_socket_policy_error() => return Err(error),
+                    Err(error) => remember_dns_error(&mut last_error, error),
                 }
             }
         }
 
-        Err(last_error
-            .unwrap_or_else(|| DnsError::Resolve(format!("no addresses found for `{host}`"))))
+        Err(last_error.unwrap_or_else(|| DnsError::NoAddresses(host.to_owned())))
     }
 
     /// Copy live assignments only when the allocator changed since the last checkpoint.
@@ -861,8 +861,8 @@ impl Resolver {
                 .await
             {
                 Ok(response) => return Ok(response),
-                Err(error @ DnsError::Protect(_)) => return Err(error),
-                Err(error) => last_error = Some(error),
+                Err(error) if error.is_socket_policy_error() => return Err(error),
+                Err(error) => remember_dns_error(&mut last_error, error),
             }
         }
 
@@ -895,7 +895,7 @@ impl Resolver {
         }
 
         let response = self
-            .query_set(request_bytes, request_id, set, false)
+            .query_set(request_bytes, request_id, set, false, None)
             .await?;
         if let Some(key) = key {
             self.cache.insert(key, &response);
@@ -910,18 +910,22 @@ impl Resolver {
         request_id: u16,
         set: &NameserverSet,
         direct_only: bool,
+        lookup: Option<(&str, RecordType)>,
     ) -> Result<Vec<u8>, DnsError> {
         let mut last_error = None;
         let mut attempted = false;
 
-        for server in set.servers() {
+        'servers: for server in set.servers() {
             if direct_only && server.effective_proxy().is_some() {
                 continue;
             }
             let servers: Vec<Nameserver> = match &server.kind {
                 NameserverKind::System => {
                     if self.system.servers.is_empty() {
-                        last_error = Some(DnsError::SystemUnavailable(self.system.source.clone()));
+                        remember_dns_error(
+                            &mut last_error,
+                            DnsError::SystemUnavailable(self.system.source.clone()),
+                        );
                         continue;
                     }
                     self.system.servers.clone()
@@ -944,7 +948,7 @@ impl Resolver {
                     budget = budget.saturating_mul(2);
                 }
                 let result = timeout(budget, self.query_nameserver(nameserver, request)).await;
-                match result {
+                let error = match result {
                     Ok(Ok(response)) => match Message::from_vec(&response) {
                         Ok(message)
                             if message.metadata.id == request_id
@@ -953,28 +957,30 @@ impl Resolver {
                                     ResponseCode::ServFail | ResponseCode::Refused
                                 ) =>
                         {
+                            if let Some((host, qtype)) = lookup {
+                                self.record_answers(&response);
+                                if let Err(error) = validate_address_response(&message, host, qtype)
+                                {
+                                    remember_dns_error(&mut last_error, error);
+                                    break 'servers;
+                                }
+                            }
                             return Ok(response);
                         }
                         Ok(message) if message.metadata.id != request_id => {
-                            last_error =
-                                Some(DnsError::Resolve(format!("{label}: response id mismatch")));
+                            DnsError::Invalid(format!("{label}: response id mismatch"))
                         }
-                        Ok(message) => {
-                            last_error = Some(DnsError::Resolve(format!(
-                                "{label}: response code {:?}",
-                                message.metadata.response_code
-                            )));
+                        Ok(message) if message.metadata.response_code == ResponseCode::ServFail => {
+                            DnsError::Unavailable(format!("{label}: response code ServFail"))
                         }
-                        Err(error) => {
-                            last_error = Some(DnsError::Invalid(format!("{label}: {error}")));
-                        }
+                        Ok(_) => DnsError::Refused(label),
+                        Err(error) => DnsError::Invalid(format!("{label}: {error}")),
                     },
-                    Ok(Err(error @ DnsError::Protect(_))) => return Err(error),
-                    Ok(Err(error)) => last_error = Some(error),
-                    Err(_) => {
-                        last_error = Some(DnsError::Resolve(format!("timeout querying {label}")));
-                    }
-                }
+                    Ok(Err(error)) if error.is_socket_policy_error() => return Err(error),
+                    Ok(Err(error)) => error,
+                    Err(_) => DnsError::Unavailable(format!("timeout querying {label}")),
+                };
+                remember_dns_error(&mut last_error, error);
             }
         }
 
@@ -1116,7 +1122,7 @@ impl Resolver {
             let address = SocketAddr::new(ip, port);
             let started = tokio::time::Instant::now();
             let connect_timeout =
-                || DnsError::Resolve(format!("timeout connecting to {label} at {address}"));
+                || DnsError::Unavailable(format!("timeout connecting to {label} at {address}"));
             let open_endpoint = async {
                 if let Some((proxy, dialer)) = proxy_route {
                     let selector = pinned_proxy.as_deref().unwrap_or(proxy);
@@ -1149,10 +1155,10 @@ impl Resolver {
             let can_retry = proxy_route.is_none() || pinned_proxy.is_some();
             let (endpoint, relay) = match opened {
                 Ok(opened) => opened,
-                Err(error @ DnsError::Protect(_)) => return Err(error),
+                Err(error) if error.is_socket_policy_error() => return Err(error),
                 Err(error) if !can_retry => return Err(error),
                 Err(error) => {
-                    last_error = Some(error);
+                    remember_dns_error(&mut last_error, error);
                     continue;
                 }
             };
@@ -1169,15 +1175,21 @@ impl Resolver {
                     .await
                     .map_err(|_| connect_timeout())?
                     .map_err(|error| {
-                        DnsError::Resolve(format!(
-                            "QUIC handshake with {label} at {address} failed: {error}"
-                        ))
+                        let temporary = matches!(
+                            error,
+                            quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset
+                        );
+                        DnsError::Upstream {
+                            context: format!("QUIC handshake with {label} at {address} failed"),
+                            source: Box::new(error),
+                            temporary,
+                        }
                     })?;
                 // As with direct DoQ, only connection failures allow another address attempt.
                 let result = timeout(self.read_timeout, doq::exchange(&connection, request))
                     .await
                     .map_err(|_| {
-                        DnsError::Resolve(format!("timeout reading DoQ response from {label}"))
+                        DnsError::Unavailable(format!("timeout reading DoQ response from {label}"))
                     })
                     .and_then(|result| result);
                 let code = if matches!(result, Err(DnsError::Invalid(_))) {
@@ -1214,7 +1226,7 @@ impl Resolver {
                     return result;
                 }
                 Err(error) if !can_retry => return Err(error),
-                Err(error) => last_error = Some(error),
+                Err(error) => remember_dns_error(&mut last_error, error),
             }
         }
         Err(last_error
@@ -1246,8 +1258,8 @@ impl Resolver {
                 .await
             {
                 Ok(stream) => return Ok(Box::new(stream)),
-                Err(error @ DnsError::Protect(_)) => return Err(error),
-                Err(error) => last_error = Some(error),
+                Err(error) if error.is_socket_policy_error() => return Err(error),
+                Err(error) => remember_dns_error(&mut last_error, error),
             }
         }
         Err(last_error
@@ -1301,7 +1313,7 @@ impl Resolver {
                     self.query_bootstrap_server(server, &bytes),
                 )
                 .await;
-                match result {
+                let error = match result {
                     Ok(Ok(response)) => match Message::from_vec(&response) {
                         Ok(message)
                             if message.metadata.id == request.metadata.id
@@ -1310,43 +1322,40 @@ impl Resolver {
                                     ResponseCode::ServFail | ResponseCode::Refused
                                 ) =>
                         {
-                            let addresses = extract_addresses(&message, qtype);
-                            if !addresses.is_empty() {
-                                let ttl = bootstrap_ttl(&message);
-                                self.bootstrap_cache_insert(host.clone(), addresses.clone(), ttl);
-                                return Ok(addresses);
+                            match validate_address_response(&message, &host, qtype) {
+                                Ok(()) => {
+                                    let addresses = extract_addresses(&message, qtype);
+                                    let ttl = bootstrap_ttl(&message);
+                                    self.bootstrap_cache_insert(
+                                        host.clone(),
+                                        addresses.clone(),
+                                        ttl,
+                                    );
+                                    return Ok(addresses);
+                                }
+                                Err(error) => error,
                             }
                         }
                         Ok(message) if message.metadata.id != request.metadata.id => {
-                            last_error = Some(DnsError::Resolve(format!(
-                                "{}: response id mismatch",
-                                server
-                            )));
+                            DnsError::Invalid(format!("{server}: response id mismatch"))
                         }
-                        Ok(message) => {
-                            last_error = Some(DnsError::Resolve(format!(
-                                "{}: response code {:?}",
-                                server, message.metadata.response_code
-                            )));
+                        Ok(message) if message.metadata.response_code == ResponseCode::ServFail => {
+                            DnsError::Unavailable(format!("{server}: response code ServFail"))
                         }
-                        Err(error) => {
-                            last_error = Some(DnsError::Invalid(format!("{server}: {error}")));
-                        }
+                        Ok(_) => DnsError::Refused(server.to_string()),
+                        Err(error) => DnsError::Invalid(format!("{server}: {error}")),
                     },
-                    Ok(Err(error @ DnsError::Protect(_))) => return Err(error),
-                    Ok(Err(error)) => last_error = Some(error),
-                    Err(_) => {
-                        last_error = Some(DnsError::Resolve(format!("timeout querying {server}")));
-                    }
-                }
+                    Ok(Err(error)) if error.is_socket_policy_error() => return Err(error),
+                    Ok(Err(error)) => error,
+                    Err(_) => DnsError::Unavailable(format!("timeout querying {server}")),
+                };
+                remember_dns_error(&mut last_error, error);
             }
         }
 
         Err(DnsError::Bootstrap(
-            host,
-            last_error
-                .map(|error| error.to_string())
-                .unwrap_or_else(|| "no answer".to_string()),
+            host.clone(),
+            Box::new(last_error.unwrap_or(DnsError::NoAddresses(host))),
         ))
     }
 
@@ -1396,9 +1405,20 @@ impl Resolver {
         let connector = TlsConnector::from(config);
         timeout(self.connect_timeout, connector.connect(server_name, stream))
             .await
-            .map_err(|_| DnsError::Resolve(format!("timeout during TLS handshake with {label}")))?
+            .map_err(|_| {
+                DnsError::Unavailable(format!("timeout during TLS handshake with {label}"))
+            })?
             .map_err(|error| {
-                DnsError::Resolve(format!("TLS handshake with {label} failed: {error}"))
+                let temporary = (is_transient_connection_error(error.kind())
+                    || is_tls_handshake_eof(&error))
+                    && !error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<rustls::Error>());
+                DnsError::Upstream {
+                    context: format!("TLS handshake with {label} failed"),
+                    source: Box::new(error),
+                    temporary,
+                }
             })
     }
 
@@ -1428,7 +1448,7 @@ impl Resolver {
         };
         timeout(self.read_timeout, exchange)
             .await
-            .map_err(|_| DnsError::Resolve("timeout reading DNS response".to_string()))?
+            .map_err(|_| DnsError::Unavailable("timeout reading DNS response".to_string()))?
     }
 
     async fn exchange_https<S>(
@@ -1460,7 +1480,7 @@ impl Resolver {
         };
         timeout(self.read_timeout, exchange)
             .await
-            .map_err(|_| DnsError::Resolve("timeout reading DoH response".to_string()))?
+            .map_err(|_| DnsError::Unavailable("timeout reading DoH response".to_string()))?
     }
 
     async fn query_udp_proxied(
@@ -1479,13 +1499,15 @@ impl Resolver {
         let dialer = self.require_dialer(proxy, label)?;
         let mut session = timeout(self.connect_timeout, dialer.dial_udp(proxy, host, port))
             .await
-            .map_err(|_| DnsError::Resolve(format!("timeout connecting to {label} over UDP")))??;
+            .map_err(|_| {
+                DnsError::Unavailable(format!("timeout connecting to {label} over UDP"))
+            })??;
         let response = timeout(self.read_timeout, async {
             session.send(request).await?;
             session.recv().await
         })
         .await
-        .map_err(|_| DnsError::Resolve(format!("timeout exchanging UDP DNS with {label}")))??;
+        .map_err(|_| DnsError::Unavailable(format!("timeout exchanging UDP DNS with {label}")))??;
         if response.len() > MAX_DNS_DATAGRAM_BYTES {
             return Err(DnsError::Invalid(format!(
                 "DNS datagram response from {label} exceeds {MAX_DNS_DATAGRAM_BYTES} bytes"
@@ -1508,7 +1530,9 @@ impl Resolver {
             self.dial_proxied(&proxy, host, port, label),
         )
         .await
-        .map_err(|_| DnsError::Resolve(format!("timeout connecting to {label} for TCP retry")))??;
+        .map_err(|_| {
+            DnsError::Unavailable(format!("timeout connecting to {label} for TCP retry"))
+        })??;
         self.exchange_stream(&mut stream, request).await
     }
 
@@ -1519,11 +1543,11 @@ impl Resolver {
 
         timeout(self.read_timeout, socket.send(request))
             .await
-            .map_err(|_| DnsError::Resolve(format!("timeout sending to {address}")))??;
+            .map_err(|_| DnsError::Unavailable(format!("timeout sending to {address}")))??;
         let mut buffer = vec![0u8; MAX_DNS_DATAGRAM_BYTES];
         let length = timeout(self.read_timeout, socket.recv(&mut buffer))
             .await
-            .map_err(|_| DnsError::Resolve(format!("timeout querying {address}")))??;
+            .map_err(|_| DnsError::Unavailable(format!("timeout querying {address}")))??;
         if length == 0 {
             return Err(DnsError::Resolve(format!("empty response from {address}")));
         }
@@ -1542,7 +1566,9 @@ impl Resolver {
             self.sockets.protect(&socket, mark)?;
             socket.set_nonblocking(true)?;
             if let Some(mark) = mark {
-                socket.set_mark(mark)?;
+                socket
+                    .set_mark(mark)
+                    .map_err(|error| DnsError::SocketMark(Arc::new(error)))?;
             }
             match socket.connect(&address.into()) {
                 Ok(()) => {}
@@ -1560,7 +1586,7 @@ impl Resolver {
         };
         timeout(self.connect_timeout, connect)
             .await
-            .map_err(|_| DnsError::Resolve(format!("timeout connecting to {address}")))?
+            .map_err(|_| DnsError::Unavailable(format!("timeout connecting to {address}")))?
     }
 
     async fn query_tcp_direct(
@@ -1612,7 +1638,9 @@ fn bind_udp_socket(
     sockets.protect(&socket, mark)?;
     socket.set_nonblocking(true)?;
     if let Some(mark) = mark {
-        socket.set_mark(mark)?;
+        socket
+            .set_mark(mark)
+            .map_err(|error| DnsError::SocketMark(Arc::new(error)))?;
     }
     let bind = if address.is_ipv4() {
         SocketAddr::from(([0u8; 4], 0))
@@ -1892,15 +1920,59 @@ fn encode_message_ref(message: &Message) -> Result<Vec<u8>, DnsError> {
 }
 
 fn extract_addresses(message: &Message, qtype: RecordType) -> Vec<IpAddr> {
-    let mut addresses = Vec::new();
-    for record in &message.answers {
-        match (&record.data, qtype) {
-            (RData::A(address), RecordType::A) => addresses.push(IpAddr::V4(address.0)),
-            (RData::AAAA(address), RecordType::AAAA) => addresses.push(IpAddr::V6(address.0)),
-            _ => {}
-        }
+    message
+        .answers
+        .iter()
+        .filter_map(|record| answer_address(record, qtype))
+        .collect()
+}
+
+fn answer_address(record: &Record, qtype: RecordType) -> Option<IpAddr> {
+    match (&record.data, qtype) {
+        (RData::A(address), RecordType::A) => Some(IpAddr::V4(address.0)),
+        (RData::AAAA(address), RecordType::AAAA) => Some(IpAddr::V6(address.0)),
+        _ => None,
     }
-    addresses
+}
+
+fn validate_address_response(
+    message: &Message,
+    host: &str,
+    qtype: RecordType,
+) -> Result<(), DnsError> {
+    if message.metadata.message_type != MessageType::Response || message.metadata.truncation {
+        return Err(DnsError::Invalid("expected a complete DNS response".into()));
+    }
+    let code = message.metadata.response_code;
+    if code != ResponseCode::NoError {
+        return Err(DnsError::Resolve(format!("response code {code:?}")));
+    }
+    if !message
+        .answers
+        .iter()
+        .any(|record| answer_address(record, qtype).is_some())
+    {
+        return Err(DnsError::NoAddresses(host.to_owned()));
+    }
+    Ok(())
+}
+
+fn remember_dns_error(last: &mut Option<DnsError>, error: DnsError) {
+    let priority = |error: &DnsError| match error {
+        DnsError::NoAddresses(_) => 0,
+        // A refusal remains hard unless another configured resolver route is
+        // waiting for the startup routing table to expand.
+        DnsError::Refused(_) => 2,
+        DnsError::StartupRoutePending(_) => 3,
+        error if error.is_temporary() => 1,
+        _ => 4,
+    };
+    if last
+        .as_ref()
+        .is_none_or(|last| priority(last) <= priority(&error))
+    {
+        *last = Some(error);
+    }
 }
 
 fn bootstrap_ttl(message: &Message) -> u32 {

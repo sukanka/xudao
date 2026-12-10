@@ -54,10 +54,7 @@ impl ProfileTlsStream {
                 }
                 match ready!(self.poll_receive(cx)) {
                     Ok(0) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "TLS peer closed during the handshake",
-                        )));
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                     }
                     Ok(_) => {}
                     Err(error) => {

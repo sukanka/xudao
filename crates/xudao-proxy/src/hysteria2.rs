@@ -214,7 +214,7 @@ impl Hysteria2Outbound {
             }) as Box<dyn UdpSession>)
         })
         .await
-        .map_err(|_| ProxyError::Connect("hysteria2: UDP session timed out".to_string()))?
+        .map_err(|_| ProxyError::Timeout("hysteria2: UDP session timed out".to_string()))?
     }
 }
 
@@ -295,6 +295,9 @@ impl SharedClient {
 enum ConnectFailure {
     Protect(xudao_common::net::ProtectError),
     Io(Arc<io::Error>),
+    SocketMark(Arc<io::Error>),
+    Dns(String, Arc<dyn std::error::Error + Send + Sync>, bool),
+    Tls(String, Arc<io::Error>),
     Message(fn(String) -> ProxyError, String),
     Rejected,
 }
@@ -304,6 +307,13 @@ impl From<ProxyError> for ConnectFailure {
         match error {
             ProxyError::Protect(error) => Self::Protect(error),
             ProxyError::Io(error) => Self::Io(Arc::new(error)),
+            ProxyError::SocketMark(error) => Self::SocketMark(error),
+            ProxyError::Dns {
+                context,
+                source,
+                temporary,
+            } => Self::Dns(context, source, temporary),
+            ProxyError::Tls(context, error) => Self::Tls(context, error),
             ProxyError::Protocol(message) => Self::Message(ProxyError::Protocol, message),
             ProxyError::Unsupported(message) => Self::Message(ProxyError::Unsupported, message),
             ProxyError::Connect(message) => Self::Message(ProxyError::Connect, message),
@@ -321,6 +331,13 @@ impl ConnectFailure {
                 Some(code) => io::Error::from_raw_os_error(code),
                 None => io::Error::new(error.kind(), Arc::clone(error)),
             }),
+            Self::SocketMark(error) => ProxyError::SocketMark(Arc::clone(error)),
+            Self::Dns(context, source, temporary) => ProxyError::Dns {
+                context: context.clone(),
+                source: Arc::clone(source),
+                temporary: *temporary,
+            },
+            Self::Tls(context, error) => ProxyError::Tls(context.clone(), Arc::clone(error)),
             Self::Message(kind, message) => kind(message.clone()),
             Self::Rejected => ProxyError::Rejected,
         }
@@ -328,7 +345,15 @@ impl ConnectFailure {
 }
 
 fn connect_error(error: rsteria2::Error) -> ProxyError {
-    ProxyError::Connect(format!("hysteria2: {error}"))
+    match error {
+        rsteria2::Error::Connection(quinn::ConnectionError::TimedOut) => {
+            ProxyError::Timeout("hysteria2 QUIC connection".into())
+        }
+        rsteria2::Error::Connection(quinn::ConnectionError::Reset) => {
+            io::Error::new(io::ErrorKind::ConnectionReset, error).into()
+        }
+        _ => ProxyError::Connect(format!("hysteria2: {error}")),
+    }
 }
 
 // rsteria2 closes the QUIC connection when the client drops. Keep it alive
@@ -646,7 +671,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let udp = outbound.connect_udp(&target, &dialer).await;
         assert!(
-            matches!(udp, Err(ProxyError::Connect(message)) if message.contains("UDP session timed out"))
+            matches!(udp, Err(ProxyError::Timeout(message)) if message.contains("UDP session timed out"))
         );
         assert_eq!(started.elapsed().as_secs(), 10);
         assert_eq!(resolver.lookups.load(Ordering::Relaxed), 1);
