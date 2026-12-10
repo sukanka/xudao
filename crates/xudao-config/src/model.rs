@@ -130,6 +130,7 @@ pub enum Outbound {
     Vless(VlessOutbound),
     Vmess(VmessOutbound),
     Hysteria2(Hysteria2Outbound),
+    Tuic(TuicOutbound),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +318,25 @@ impl Hysteria2Outbound {
         self.hopping
             .as_ref()
             .map_or(self.port == port, |hopping| hopping.contains(port))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TuicOutbound {
+    pub server: String,
+    pub port: u16,
+    pub uuid: [u8; 16],
+    pub password: String,
+    pub sni: Option<String>,
+}
+
+impl std::fmt::Debug for TuicOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TuicOutbound")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("sni", &self.sni)
+            .finish_non_exhaustive()
     }
 }
 

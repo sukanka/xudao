@@ -35,7 +35,7 @@ struct NativeConfig {
     #[serde(default)]
     inbounds: BTreeMap<String, NativeInbound>,
     #[serde(default)]
-    outbounds: BTreeMap<String, NativeOutbound>,
+    outbounds: BTreeMap<String, toml::Table>,
     #[serde(default, rename = "proxy-groups")]
     proxy_groups: BTreeMap<String, NativeGroup>,
     #[serde(default)]
@@ -935,10 +935,17 @@ fn parse_protocols(
 }
 
 fn convert_outbound(
-    outbound: NativeOutbound,
+    fields: toml::Table,
     name: &str,
     warnings: &mut Vec<String>,
 ) -> Result<Outbound, ConfigError> {
+    if fields.get("type").and_then(toml::Value::as_str) == Some("tuic") {
+        return crate::tuic::convert(name, fields, |key| {
+            warnings.push(format!("unknown key `{key}` in outbounds.{name}"));
+        })
+        .map(Outbound::Tuic);
+    }
+    let outbound = NativeOutbound::deserialize(toml::Value::Table(fields))?;
     let kind = match &outbound.kind {
         NativeOutboundKind::Trojan { .. } => "trojan",
         NativeOutboundKind::Vless { .. } => "vless",

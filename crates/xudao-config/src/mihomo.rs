@@ -353,7 +353,7 @@ struct MihomoProxy {
     #[serde(default)]
     disable_mtu_discovery: Option<bool>,
     #[serde(default)]
-    smux: Option<SmuxInput>,
+    smux: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     tfo: Option<bool>,
     #[serde(default)]
@@ -944,6 +944,9 @@ fn convert_proxy(
     mut proxy: MihomoProxy,
     stats: &mut ProxyStats,
 ) -> Result<Option<Outbound>, ConfigError> {
+    if proxy.kind.eq_ignore_ascii_case("tuic") {
+        return convert_tuic(proxy, stats).map(|node| Some(Outbound::Tuic(node)));
+    }
     for key in proxy.extra.keys() {
         stats.ignore(key.clone());
     }
@@ -1008,6 +1011,8 @@ fn convert_proxy(
     let smux = match proxy
         .smux
         .take()
+        .map(SmuxInput::deserialize)
+        .transpose()?
         .unwrap_or_default()
         .validate(&kind, |warning| {
             *stats.smux_warnings.entry(warning).or_default() += 1;
@@ -1310,6 +1315,88 @@ fn convert_proxy(
             Ok(None)
         }
     }
+}
+
+// The general proxy schema has already consumed these keys. Include them in
+// TUIC validation before the compatibility layer can ignore transport options.
+fn convert_tuic(
+    proxy: MihomoProxy,
+    stats: &mut ProxyStats,
+) -> Result<crate::TuicOutbound, ConfigError> {
+    use serde_yaml_ng::Value;
+
+    let mut fields = proxy.extra;
+    for (key, value) in [
+        ("server", proxy.server),
+        ("uuid", proxy.uuid),
+        ("password", proxy.password),
+        ("sni", proxy.sni),
+        ("servername", proxy.servername),
+        ("network", proxy.network),
+        ("fingerprint", proxy.fingerprint),
+        ("client-fingerprint", proxy.client_fingerprint),
+        ("ip-version", proxy.ip_version),
+        ("obfs", proxy.obfs),
+        ("obfs-password", proxy.obfs_password),
+        ("plugin", proxy.plugin),
+        ("ws-path", proxy.ws_path),
+        ("auth", proxy.auth),
+        ("auth-str", proxy.auth_str),
+        ("flow", proxy.flow),
+        ("username", proxy.username),
+        ("packet-encoding", proxy.packet_encoding),
+        ("protocol", proxy.protocol),
+        ("protocol-param", proxy.protocol_param),
+        ("cipher", proxy.cipher),
+        ("method", proxy.method),
+    ] {
+        if let Some(value) = value {
+            fields.insert(key.into(), Value::String(value));
+        }
+    }
+    for (key, value) in [
+        ("tls", proxy.tls),
+        ("udp", proxy.udp),
+        ("skip-cert-verify", proxy.skip_cert_verify),
+        ("disable-mtu-discovery", proxy.disable_mtu_discovery),
+        ("tfo", proxy.tfo),
+        ("mptcp", proxy.mptcp),
+        ("global-padding", proxy.global_padding),
+        ("authenticated-length", proxy.authenticated_length),
+    ] {
+        if let Some(value) = value {
+            fields.insert(key.into(), Value::Bool(value));
+        }
+    }
+    for (key, value) in [
+        ("port", proxy.port.map(Value::from)),
+        ("alpn", proxy.alpn),
+        ("smux", proxy.smux),
+        ("ports", proxy.ports),
+        ("mport", proxy.mport),
+        ("hop-interval", proxy.hop_interval),
+        ("up", proxy.up),
+        ("down", proxy.down),
+        ("reality-opts", proxy.reality_opts),
+        ("plugin-opts", proxy.plugin_opts),
+        ("alterId", proxy.alter_id.map(Value::from)),
+    ] {
+        if let Some(value) = value {
+            fields.insert(key.into(), value);
+        }
+    }
+    for (key, present) in [
+        ("ws-opts", proxy.ws_opts.is_some()),
+        ("ws-headers", proxy.ws_headers.is_some()),
+        ("h2-opts", proxy.h2_opts.is_some()),
+        ("http-opts", proxy.http_opts.is_some()),
+        ("grpc-opts", proxy.grpc_opts.is_some()),
+    ] {
+        if present {
+            fields.insert(key.into(), Value::Null);
+        }
+    }
+    crate::tuic::convert(&proxy.name, fields, |field| stats.ignore(field))
 }
 
 // Keep an explicit null distinguishable from an absent hopping field.
