@@ -1022,7 +1022,16 @@ fn multiplexing_fixture() {
             .resolve_outbound("smux-unsupported-protocol")
             .is_none()
     );
-    assert_warning(&loaded, "unsupported smux.protocol `yamux`");
+    assert_warning(&loaded, "unsupported smux.protocol `unknown`");
+    let Some(Outbound::Vless(settings)) = config.resolve_outbound("vless-yamux-ws") else {
+        panic!("missing VLESS Yamux outbound");
+    };
+    assert!(matches!(&settings.transport, StreamTransport::WebSocket(ws) if ws.path == "/mux"));
+    let yamux = settings.smux.expect("Yamux settings");
+    assert_eq!(yamux.protocol, SmuxProtocol::Yamux);
+    assert_eq!(yamux.max_connections, 1);
+    assert_eq!(yamux.max_streams, 2);
+    assert!(yamux.padding);
 
     for (name, threshold, limit) in [
         ("vless-smux-default-limits", 1, 64),

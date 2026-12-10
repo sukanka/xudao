@@ -3,6 +3,8 @@
 - Status: accepted
 - Date: 2026-12-10
 
+[ADR 0033](0033-sing-mux-yamux.md) adds explicit `yamux` selection.
+
 ## Context
 
 [ADR 0015](0015-outbound-smux.md) introduced outbound sing-mux with smux v1.

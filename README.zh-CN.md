@@ -56,7 +56,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
   VMess AEAD、VLESS 和 Trojan 支持通过 sing-mux 在 TCP 和 WebSocket 传输上复用 TCP 流。
   在原生 TOML 和 Mihomo YAML 中，启用 `smux` 后，省略 `protocol` 或将其设为空字符串时，
-  默认使用 `h2mux`。显式设置为 `smux` 可使用 smux v1。两种协议均支持 `padding` 和连接及流数量限制。
+  默认使用 `h2mux`。可显式设置为 `smux` 或 `yamux`。三种协议均支持 `padding` 和连接及流数量限制。
   UDP 继续使用各协议的专用传输。[多路复用配置](docs/i18n/zh-CN/config.md)
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
   回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
@@ -109,7 +109,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 - 非 Linux 平台的透明捕获。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
-- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`yamux` 和 UDP 多路复用。
+- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess 和 UDP 多路复用。
 - Android 服务与转发引擎的对接、受保护的 TCP DNS 拦截、APK 打包和真机验证。保护模式会
   阻止 Hysteria2、TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
@@ -429,17 +429,19 @@ VLESS 和 VMess 的 PUT 握手、双向传输和半关闭。mihomo 仅在客户�
 覆盖这三种传输。[Go 对端](tests/interop/run-h2-go-peer.sh) · [进程内 HTTP/2 测试](crates/xudao-proxy/src/http2/tests.rs)
 
 运行协议互通测试可用真实 mihomo 监听器验证 VMess/VLESS/Trojan 的 TCP、TLS、WebSocket
-和 gRPC、sing-mux 的 `smux` 和 `h2mux`，以及 Trojan 和 Shadowsocks UDP（旧版 AEAD 和 2022）。
+和 gRPC、sing-mux 的 `smux`、`h2mux` 和 `yamux`，以及 Trojan 和 Shadowsocks UDP（旧版 AEAD 和 2022）。
 
 ```sh
 ./tests/interop/run-mihomo.sh
 ```
 
-单独运行 `h2mux` 测试时，每个用例通过一条已认证的连接打开两条流，分别访问不同的回显目标。
+`h2mux` 和 `yamux` 的独立测试通过一条已认证的连接同时打开两条流，分别访问不同的回显目标。
 测试覆盖七种 TCP/TLS 和 WebSocket 配置，每种配置分别启用和关闭 padding。
+Yamux 测试还验证客户端半关闭后仍能收到对端数据。
 
 ```sh
 ./tests/interop/run-mihomo.sh --exact mihomo_reference_h2mux_interop
+./tests/interop/run-mihomo.sh --exact mihomo_reference_yamux_interop
 ```
 
 脚本使用临时 `-d` 目录和回环端口 21001-21015 启动 `/usr/bin/mihomo`，然后以

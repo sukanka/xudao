@@ -1,5 +1,7 @@
 mod h2mux;
+mod status;
 mod wire;
+mod yamux;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -32,6 +34,7 @@ const INBOUND_QUEUE: usize = 2;
 pub enum SmuxProtocol {
     Smux,
     H2mux,
+    Yamux,
 }
 
 /// A bounded sing-mux client pool shared by clones of one outbound.
@@ -162,11 +165,13 @@ struct Session {
 enum SessionProtocol {
     Smux(SmuxSession),
     H2mux(h2mux::Session),
+    Yamux(yamux::Session),
 }
 
 enum PendingStream {
     Smux(Stream),
     H2mux(h2mux::Pending),
+    Yamux(yamux::Pending),
 }
 
 impl PendingStream {
@@ -180,6 +185,7 @@ impl PendingStream {
                 Ok(Box::new(stream))
             }
             Self::H2mux(stream) => Ok(Box::new(stream.open(request).await?)),
+            Self::Yamux(stream) => Ok(Box::new(stream.open(request).await?)),
         }
     }
 }
@@ -213,6 +219,12 @@ impl Session {
                 max_streams,
                 padding,
             )),
+            SmuxProtocol::Yamux => SessionProtocol::Yamux(yamux::Session::start(
+                transport,
+                state.clone(),
+                max_streams,
+                padding,
+            )),
         };
         let lease = Lease(state.clone());
         let session = Self {
@@ -232,7 +244,7 @@ impl Session {
         let active = activity.active;
         drop(activity);
         match &self.protocol {
-            SessionProtocol::Smux(_) => Some(active),
+            SessionProtocol::Smux(_) | SessionProtocol::Yamux(_) => Some(active),
             SessionProtocol::H2mux(session) => session.available(active, &self.state),
         }
     }
@@ -248,6 +260,7 @@ impl Session {
         match &self.protocol {
             SessionProtocol::Smux(session) => session.reserve(lease).map(PendingStream::Smux),
             SessionProtocol::H2mux(session) => Ok(PendingStream::H2mux(session.reserve(lease))),
+            SessionProtocol::Yamux(session) => Ok(PendingStream::Yamux(session.reserve(lease))),
         }
     }
 }

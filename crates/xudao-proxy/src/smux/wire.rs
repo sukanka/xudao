@@ -192,7 +192,7 @@ fn truncated_record() -> io::Error {
     )
 }
 
-/// Applies sing-mux padding to the physical byte stream used by HTTP/2.
+/// Applies sing-mux padding to the physical byte stream.
 pub(super) struct Padded<T> {
     reader: Reader<T>,
     records: u8,

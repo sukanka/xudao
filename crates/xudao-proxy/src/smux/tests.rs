@@ -10,6 +10,7 @@ use super::*;
 use crate::{HostResolver, Outbound, address::decode_socks_addr};
 
 mod h2mux;
+mod yamux;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 

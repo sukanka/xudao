@@ -1829,8 +1829,8 @@ target = "remote"
 
         for (invalid, warning) in [
             (
-                minimal.replace("protocol = \"smux\"", "protocol = \"yamux\""),
-                "unsupported smux.protocol `yamux`",
+                minimal.replace("protocol = \"smux\"", "protocol = \"unknown\""),
+                "unsupported smux.protocol `unknown`",
             ),
             (
                 minimal.replace(
