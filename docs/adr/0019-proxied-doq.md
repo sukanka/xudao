@@ -41,6 +41,12 @@ session is between the resolver and the DoQ server, with the same ALPN, trust
 roots, name checks, and DNS framing as direct DoQ. Relay state expires with the
 query and its close grace period. Each uncached query incurs a new connection
 handshake, and the concurrency limit can cause an attempt to fail under load.
+
+In Android protected mode, direct DoQ gives Quinn the resolver's already
+protected and bound socket through a single-datagram adapter. This avoids the
+native backend's GSO/GRO probe sockets. Proxied DoQ still relies on the selected
+outbound to protect the sockets it opens. [Android socket protection](../android-socket-protection.md)
+
 The Chinese configuration documentation update is pending.
 
 ## Alternatives

@@ -24,7 +24,7 @@ Serialize service registration and teardown. Revoke before releasing the service
 | `1`           | Proxy dialer TCP | DIRECT TCP, proxy-server TCP, stream transports and health probes using those outbounds    |
 | `2`           | Proxy dialer UDP | Connected DIRECT and proxy-server UDP, unconnected SOCKS5 relay sockets                    |
 | `3`           | Resolver TCP     | Plain TCP, UDP truncation retry, TCP bootstrap, direct DoT and DoH                         |
-| `4`           | Resolver UDP     | Plain upstream queries and UDP bootstrap, including IP nameservers read from `resolv.conf` |
+| `4`           | Resolver UDP     | Plain upstream queries, UDP bootstrap, system IP nameservers and direct DoQ                |
 
 All other JNI IDs return `false`. Each listed constructor also returns `false` from the capability query while the slot is empty. The result is a snapshot. Every dial still calls `protectFd`. Leave the outbound mark unset on Android. An explicit mark, including zero, fails before `SO_MARK` could replace the service's routing mark. Linux retains its socket marks, resolver fallback and existing transports.
 
@@ -32,7 +32,7 @@ All other JNI IDs return `false`. Each listed constructor also returns `false` f
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Operating-system hostname lookup    | Blocked before `lookup_host`. Supply a protected `HostResolver` for names. Numeric destinations need no lookup. Proxy-server names and DIRECT targets retain separate resolution methods.                                    |
 | Hysteria2 TCP, UDP and port hopping | Blocked before DNS lookup, cached-client reuse or QUIC setup. `rsteria2` creates and binds its own UDP socket.                                                                                                               |
-| Direct DoQ, including `#DIRECT`     | Blocked before bootstrap. Quinn's native UDP backend binds additional GSO/GRO probe sockets internally.                                                                                                                      |
+| Direct DoQ, including `#DIRECT`     | The resolver protects the UDP fd before bind and gives Quinn the bound socket through an adapter that opens no extra sockets. Bootstrap uses protected DNS sockets and TLS verifies the configured hostname.                  |
 | Proxied DNS, including proxied DoQ  | Requires a `DnsDialer` that opts in for the selected route. Proxied DoQ supplies Quinn with an abstract datagram socket. Its underlying session must protect every real socket, including retries through a pinned outbound. |
 | Remote provider downloads           | The direct and routed downloaders return `E_PROTECT` before network I/O. The planned VPN embedding rejects remote provider URLs during config validation and accepts local file providers.                                   |
 
@@ -46,7 +46,7 @@ The Rust packet dispatcher accepts a caller-provided DNS socket factory. The Kot
 
 ## Verification
 
-`cargo test --locked -p xudao-proxy -p xudao-dns -p xudao-android --lib` runs the host tests. They inspect the borrowed fd before bind or connect, check loopback peers after refusal, and exercise a revoke and restart while a callback is in flight.
+`cargo test --locked -p xudao-proxy -p xudao-dns -p xudao-android --lib` runs the host tests. They inspect the borrowed fd before bind or connect, check loopback peers after refusal, and exercise a revoke and restart while a callback is in flight. The resolver tests also complete a DoQ exchange with a loopback server and a local certificate, checking approvals for both bootstrap and QUIC.
 
 `cargo test --locked -p xudao-android --test udp_engine` also drives a DNS packet through a factory using the protector. Refusal and revocation each leave the listener and the packet peer without a datagram.
 

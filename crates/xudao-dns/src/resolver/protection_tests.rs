@@ -1,3 +1,6 @@
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::AtomicUsize;
 
@@ -158,16 +161,126 @@ async fn delegated_dns_requires_an_active_service_and_an_opted_in_route() {
 }
 
 #[tokio::test]
-async fn direct_doq_is_rejected_before_any_bootstrap_or_endpoint() {
-    for server in ["quic://resolver.test", "quic://resolver.test#DIRECT"] {
-        let slot = Arc::new(ProtectorSlot::default());
-        slot.install(|_: BorrowedFd<'_>| panic!("direct DoQ attempted a dial"))
+async fn direct_doq_protects_bootstrap_and_quic_sockets() {
+    let (tls, client) = support::tls_pair(&["resolver.test"], b"doq");
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let endpoint = quinn::Endpoint::server(server, ([127, 0, 0, 1], 0).into()).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let answer = [192, 0, 2, 46];
+    let server_task = tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut query = vec![0; usize::from(recv.read_u16().await.unwrap())];
+        recv.read_exact(&mut query).await.unwrap();
+        assert_eq!(query[..2], [0, 0]);
+        assert_eq!(recv.read(&mut [0]).await.unwrap(), None);
+        let response = support::response_bytes(&query, answer);
+        send.write_all(&(response.len() as u16).to_be_bytes())
+            .await
             .unwrap();
-        let mut resolver = Resolver::new(ResolverOptions::new([server])).unwrap();
-        resolver.sockets = OutboundSockets::protected(slot);
-        assert!(
-            matches!(resolver.resolve("query.test", RecordType::A).await,
-            Err(DnsError::Unsupported(message)) if message.contains("direct DoQ"))
+        send.write_all(&response).await.unwrap();
+        send.finish().unwrap();
+        assert!(matches!(
+            conn.closed().await,
+            quinn::ConnectionError::ApplicationClosed(close) if close.error_code == doq::NO_ERROR
+        ));
+    });
+
+    let (bootstrap, bootstrap_task) = support::udp_upstream([127, 0, 0, 1], 1).await;
+    let mut opts =
+        ResolverOptions::new([format!("quic://resolver.test:{}#DIRECT", address.port())]);
+    opts.default_nameservers = vec![bootstrap.to_string()];
+    opts.tls_config = Some(client);
+    let mut resolver = Resolver::new(opts).unwrap();
+    let slot = Arc::new(ProtectorSlot::default());
+    let approvals = Arc::new(AtomicUsize::new(0));
+    slot.install({
+        let approvals = Arc::clone(&approvals);
+        move |fd: BorrowedFd<'_>| {
+            assert_eq!(unbound_type(fd), Type::DGRAM);
+            approvals.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    })
+    .unwrap();
+    resolver.sockets = OutboundSockets::protected(slot);
+    assert_eq!(
+        resolver.resolve("query.test", RecordType::A).await.unwrap(),
+        [IpAddr::from(answer)]
+    );
+    assert_eq!(approvals.load(Ordering::Relaxed), 2);
+    timeout(Duration::from_secs(5), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), bootstrap_task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn direct_doq_protection_failures_send_nothing_and_stop_fallback() {
+    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let bootstrap = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    bootstrap.set_nonblocking(true).unwrap();
+    let fallback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    fallback.set_nonblocking(true).unwrap();
+    let address = upstream.local_addr().unwrap();
+    for server in [
+        format!("quic://{address}"),
+        format!("quic://resolver.test:{}#DIRECT", address.port()),
+    ] {
+        let mut opts = ResolverOptions::new([server]);
+        opts.default_nameservers = vec![bootstrap.local_addr().unwrap().to_string()];
+        opts.fallback = vec![format!("tcp://{}", fallback.local_addr().unwrap())];
+        let mut resolver = Resolver::new(opts).unwrap();
+        let slot = Arc::new(ProtectorSlot::default());
+        resolver.sockets = OutboundSockets::protected(Arc::clone(&slot));
+        assert_doq_protect_error(&resolver).await;
+
+        slot.install(|fd: BorrowedFd<'_>| {
+            assert_eq!(unbound_type(fd), Type::DGRAM);
+            Err(ProtectError)
+        })
+        .unwrap();
+        assert_doq_protect_error(&resolver).await;
+        slot.revoke();
+
+        let pending_slot = Arc::downgrade(&slot);
+        slot.install(move |fd: BorrowedFd<'_>| {
+            assert_eq!(unbound_type(fd), Type::DGRAM);
+            pending_slot.upgrade().unwrap().revoke();
+            Ok(())
+        })
+        .unwrap();
+        assert_doq_protect_error(&resolver).await;
+        assert!(!slot.can_protect(xudao_common::net::SocketPath::DirectDoq));
+        assert_doq_protect_error(&resolver).await;
+
+        slot.install(|_: BorrowedFd<'_>| Ok(())).unwrap();
+        resolver.mark = Some(0);
+        assert_doq_protect_error(&resolver).await;
+        assert_eq!(slot.failures(), 5);
+    }
+
+    for peer in [upstream, bootstrap] {
+        assert_eq!(
+            peer.recv(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
         );
     }
+    assert_eq!(
+        fallback.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+async fn assert_doq_protect_error(resolver: &Resolver) {
+    assert!(matches!(
+        resolver.resolve("query.test", RecordType::A).await,
+        Err(DnsError::Protect(_))
+    ));
 }

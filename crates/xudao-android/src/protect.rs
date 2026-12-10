@@ -59,9 +59,9 @@ mod tests {
         for path in [0, 5, -1, i32::MAX] {
             assert!(!can_protect_socket(&slot, path));
         }
+        assert!(sockets.permits(SocketPath::DirectDoq));
         for path in [
             SocketPath::Hysteria2,
-            SocketPath::DirectDoq,
             SocketPath::SystemLookup,
             SocketPath::ProviderDownload,
         ] {
@@ -73,6 +73,7 @@ mod tests {
         slot.revoke();
         slot.revoke();
         assert!(!can_protect_socket(&slot, 2));
+        assert!(!sockets.permits(SocketPath::DirectDoq));
         assert_eq!(sockets.protect(&caller, None), Err(ProtectError));
         install_protect_fd(&slot, |_| false).unwrap();
         assert_eq!(sockets.protect(&caller, None), Err(ProtectError));

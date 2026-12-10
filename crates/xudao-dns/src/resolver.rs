@@ -21,7 +21,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use xudao_common::net::{OutboundSockets, SocketPath};
+use xudao_common::net::OutboundSockets;
 use xudao_rules::DomainMatcher;
 
 use crate::cache::{CacheKey, ResponseCache};
@@ -977,12 +977,6 @@ impl Resolver {
         label: &Nameserver,
         request: &[u8],
     ) -> Result<Vec<u8>, DnsError> {
-        if label.effective_proxy().is_none() && !self.sockets.permits(SocketPath::DirectDoq) {
-            // Quinn's native UDP backend binds additional sockets for GSO/GRO probes.
-            return Err(DnsError::Unsupported(
-                "direct DoQ cannot protect Quinn's UDP probe sockets".into(),
-            ));
-        }
         let config = self.quic_doq.as_ref().map_err(|error| {
             DnsError::Config(format!(
                 "TLS configuration for {label} cannot use QUIC: {error}"
@@ -1021,13 +1015,17 @@ impl Resolver {
                     let (endpoint, relay) = Relay::endpoint(address, session)?;
                     return Ok((endpoint, Some(relay)));
                 }
-                let socket = bind_udp_socket(address, self.mark, &self.sockets)?;
-                let endpoint = quinn::Endpoint::new(
-                    quinn::EndpointConfig::default(),
-                    None,
-                    socket.into(),
-                    Arc::new(quinn::TokioRuntime),
-                )?;
+                let socket = bind_udp_socket(address, self.mark, &self.sockets)?.into();
+                let endpoint = if self.sockets.requires_protection() {
+                    doq::protected_endpoint(socket)?
+                } else {
+                    quinn::Endpoint::new(
+                        quinn::EndpointConfig::default(),
+                        None,
+                        socket,
+                        Arc::new(quinn::TokioRuntime),
+                    )?
+                };
                 Ok((endpoint, None))
             };
             let opened = timeout(self.connect_timeout, open_endpoint)

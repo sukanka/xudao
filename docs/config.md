@@ -917,8 +917,8 @@ and one bidirectional QUIC stream per query. Each stream carries a single query
 and response, each with a two-byte length prefix, a zero DNS message ID, and a
 65,535-byte message limit. The resolver restores the original ID before
 returning the response. All three transports verify certificates with rustls
-using the configured TLS roots or the default webpki roots. Direct upstreams
-honor `mark` and 5-second connect/read timeouts.
+using the configured TLS roots or the default webpki roots. Direct upstreams use
+5-second connect/read timeouts and honor `mark` on Linux.
 
 The last `#` selects a proxy, matching the mihomo frontend. Proxied UDP, TCP,
 DoT, DoH, and DoQ upstreams resolve the selector like a rule target, including
@@ -945,6 +945,12 @@ with one bidirectional stream. The resolver allows up to 64 concurrent proxied
 DoQ attempts. Address retries keep the same selected outbound. If the selected
 outbound fails or cannot carry UDP, the resolver moves to the next configured
 nameserver. See [ADR 0019](adr/0019-proxied-doq.md).
+
+On Android, direct DoQ, including `#DIRECT`, uses the resolver's protected UDP
+socket and keeps the configured hostname as the TLS identity. Leave `mark`
+unset. Proxied DoQ requires a dialer that supports protection for the selected
+route. A protection failure terminates the query with `E_PROTECT`.
+[Android socket protection](android-socket-protection.md)
 
 Resolution behavior:
 
