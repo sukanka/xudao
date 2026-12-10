@@ -99,6 +99,8 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/proxies/{name}/delay", get(proxy_delay))
         .route("/group", get(groups))
         .route("/group/", get(groups))
+        .route("/group/{name}", get(group))
+        .route("/group/{name}/", get(group))
         .route("/group/{name}/delay", get(group_delay))
         .route("/providers/proxies", get(provider_proxies))
         .route(
@@ -414,6 +416,23 @@ async fn groups(
         .map(|(name, group)| group_json(&state, name, group))
         .collect();
     Ok(Json(json!({ "proxies": groups })))
+}
+
+async fn group(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    authorize(&state, &headers)?;
+    let config = state.engine.config();
+    Ok(match config.groups.get(&name) {
+        Some(group) => Json(group_json(&state, &name, group)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "Resource not found" })),
+        )
+            .into_response(),
+    })
 }
 
 async fn proxy(

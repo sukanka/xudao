@@ -1361,7 +1361,11 @@ omitted because TUN runtime state is not exposed and the hybrid transparent
 inbound cannot distinguish REDIRECT from TPROXY.
 
 `GET /group` and `GET /group/` return `{"proxies":[...]}` with one object per
-configured group. `GET /proxies/<name>` returns one proxy or group. Group objects include
+configured group. `GET /group/<name>` and `GET /group/<name>/` return the same
+group object by its exact name. A missing group or a standalone outbound returns
+404. Mihomo v1.19.34 also creates an implicit `GLOBAL` selector. xudao exposes
+`GLOBAL` when explicitly configured. `GET /proxies/<name>` returns one proxy
+or group. Group objects include
 `type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
 history reflect the currently selected member because the engine stores health
 per outbound. `GET /proxies/<name>/delay` probes the selected route and returns

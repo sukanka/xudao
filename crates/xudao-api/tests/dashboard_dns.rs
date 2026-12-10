@@ -388,6 +388,17 @@ async fn singular_group_route_lists_only_group_objects() {
     for path in ["/group", "/group/"] {
         assert_eq!(get(addr, path).await, json!({"proxies":[group]}));
     }
+    for path in ["/group/manual", "/group/manual/"] {
+        assert_eq!(get(addr, path).await, group);
+        call(addr, "GET", path, "", 401).await;
+    }
+    for name in ["DIRECT", "absent", "MANUAL"] {
+        let body = call(addr, "GET", &format!("/group/{name}"), BEARER, 404).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"message": "Resource not found"})
+        );
+    }
     call(addr, "GET", "/groups", BEARER, 404).await;
 }
 

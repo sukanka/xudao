@@ -508,7 +508,8 @@ curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 永远不会返回。`tun`、`redir-port` 和 `tproxy-port` 不返回，因为引擎不暴露
 运行时 TUN 状态，混合透明入站也无法区分 REDIRECT 和 TPROXY。
 
-`GET /group` 的 `proxies` 数组列出当前配置的代理组。
+`GET /group` 的 `proxies` 数组列出当前配置的代理组。`GET /group/<name>` 按名称精确匹配并返回单个组。
+两个接口都接受末尾的斜杠。只有配置中显式定义了 `GLOBAL` 组时，xudao 才会列出它。
 `/proxies` 与 `/providers/proxies` 为同一 provider 节点返回相同的 `alive`、
 `delay` 和最近的 `history`。`/proxies` 也会返回代理组配置的 `icon`。代理组还包含
 `type`、`now`、`all`、`alive`、`delay` 和 `history`。由于健康状态按出站记录，代理组的

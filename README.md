@@ -591,6 +591,8 @@ expose runtime TUN state and the hybrid transparent inbound cannot distinguish
 REDIRECT from TPROXY.
 
 `GET /group` lists the configured proxy groups in a `proxies` array.
+`GET /group/<name>` returns one group by its exact name. Both routes accept a
+trailing slash. xudao lists `GLOBAL` only when the configuration defines it.
 `/proxies` and `/providers/proxies` report the same `alive`, `delay`, and
 recent `history` for each provider node. `/proxies` includes `icon` for groups
 that set one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and
