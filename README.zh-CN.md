@@ -94,7 +94,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   在交给处理器前按原始源地址、源端口、目的地址和目的端口查询一次。无法取得 UID 时继续按常规规则路由。
   [Android 套接字 UID 归属](docs/android-owner-uid.md)
 - Android 宿主应用可使用 Kotlin `:vpn` 服务库处理 VPN 授权、按应用选路和前台服务生命周期。
-  当前生产引擎会在加载 JNI 或创建 TUN 前返回 `E_ENGINE_UNAVAILABLE`。[Android VPN 服务库](docs/android-service.md)
+  服务通过 JNI 启动 TCP、UDP 和 DNS 转发，支持重载应用私有配置和读取汇总统计。[Android VPN 服务库](docs/android-service.md)
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
   路由、fake-IP DNS 路由、基于解析器的 proxy-server 拨号、本地 SOCKS5 UDP
   入站，以及 DIRECT、fake-IP 和 SOCKS5 UDP 流的端到端测试。
@@ -109,7 +109,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`yamux` 和 UDP 多路复用。
-- Android 服务与转发引擎的 JNI 对接、APK 打包和真机验证。保护模式会
+- Android 宿主 APK 打包和真机验证。保护模式会
   阻止 Hysteria2、TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 

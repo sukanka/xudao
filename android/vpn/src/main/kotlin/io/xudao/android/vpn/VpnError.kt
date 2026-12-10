@@ -7,7 +7,7 @@ object VpnErrorCode {
     const val NOT_PREPARED = "E_NOT_PREPARED"
     const val INVALID_REQUEST = "E_INVALID_ARGUMENT"
     const val START_REFUSED = "E_START_REFUSED"
-    const val ENGINE_UNAVAILABLE = "E_ENGINE_UNAVAILABLE"
+
     const val ENGINE_START_FAILED = "E_ENGINE_START_FAILED"
     const val ESTABLISH_FAILED = "E_ESTABLISH_FAILED"
     const val PROTECT_UNAVAILABLE = "E_PROTECT"
@@ -32,6 +32,21 @@ object NativeErrorCode {
     const val UNSUPPORTED = 10
     const val IO = 11
     const val SHUTDOWN_TIMEOUT = 12
+
+    internal fun error(code: Int): VpnError = VpnError(when (code) {
+        INVALID_ARGUMENT -> VpnErrorCode.INVALID_REQUEST
+        CONFIG -> "E_CONFIG"
+        ALREADY_RUNNING -> VpnErrorCode.ALREADY_RUNNING
+        NOT_RUNNING -> "E_NOT_RUNNING"
+        TUN_FD -> VpnErrorCode.TUN_FD
+        NETSTACK -> "E_NETSTACK"
+        RESTART_REQUIRED -> "E_RESTART_REQUIRED"
+        PROTECT -> VpnErrorCode.PROTECT_UNAVAILABLE
+        UNSUPPORTED -> "E_UNSUPPORTED"
+        IO -> "E_IO"
+        SHUTDOWN_TIMEOUT -> "E_SHUTDOWN_TIMEOUT"
+        else -> VpnErrorCode.INTERNAL
+    }, describe(code))
 
     fun describe(code: Int): String = when (code) {
         OK -> "ok"

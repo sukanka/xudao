@@ -138,7 +138,7 @@ impl OwnerUidRegistry {
 
     /// The JVM is releasing the native library. The global class reference pins
     /// the loader through an in-flight JNI call. Join the worker before unmapping.
-    #[cfg(all(target_os = "android", feature = "jni"))]
+    #[cfg(feature = "jni")]
     pub(crate) fn unload(&self) {
         self.revoke();
         let worker = self
@@ -159,7 +159,7 @@ impl Drop for OwnerUidRegistry {
     }
 }
 
-#[cfg(all(target_os = "android", feature = "jni"))]
+#[cfg(feature = "jni")]
 pub(crate) static ANDROID_OWNERS: std::sync::LazyLock<OwnerUidRegistry> =
     std::sync::LazyLock::new(OwnerUidRegistry::default);
 

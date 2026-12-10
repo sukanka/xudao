@@ -10,51 +10,34 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import io.xudao.android.NativeBridge
 import java.io.IOException
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
+
 
 /**
  * Non-UI VpnService lifecycle.
  *
- * Startup is gated on [VpnEngine.readiness] before `Builder.establish()`: this
- * slice's production backend is [UnavailableVpnEngine], so the service refuses
- * to install an interface that would forward nothing. All interface, JNI, and
- * native work runs on one lifecycle executor, so establish/start/stop cannot
- * interleave. `startForeground` happens on the main thread before slow work,
- * as the platform requires.
+ * The process lifecycle executor owns the original PFD and sequences all native
+ * management calls. Platform revocation invalidates callbacks immediately.
  */
 class XudaoVpnService : VpnService() {
 
-    private val engine: VpnEngine = UnavailableVpnEngine()
+    private val engine = NativeVpnEngine { applicationContext.noBackupFilesDir }
     private val lifecycle = VpnLifecycleCoordinator(engine)
-    private val lifecycleExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "xudao-vpn-lifecycle").apply { isDaemon = true }
-    }
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile private var terminal = false
     @Volatile private var latestStartId = 0
+    private var handledStartId = 0
     private var tunInterface: ParcelFileDescriptor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
-        val promoted = try {
-            VpnNotifications.ensureChannel(this)
-            val notification = VpnNotifications.build(this)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(VpnNotifications.NOTIFICATION_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            } else {
-                startForeground(VpnNotifications.NOTIFICATION_ID, notification)
-            }
-            true
-        } catch (failure: RuntimeException) {
-            Log.w(TAG, VpnErrorCode.START_REFUSED)
-            false
-        }
-        enqueue(startId) {
+        val promotionFailed = !terminal && intent?.action == ACTION_START && !promote()
+        VpnManagement.execute {
+            handledStartId = startId
             when {
-                terminal || !promoted -> stop(StopReason.UNEXPECTED, startId)
+                terminal -> stop(StopReason.REVOKED, startId)
+                promotionFailed -> stop(StopReason.UNEXPECTED, startId,
+                    VpnError(VpnErrorCode.START_REFUSED, "Foreground service promotion failed."))
                 intent == null -> stop(StopReason.SYSTEM_RESTART, startId)
                 intent.action == ACTION_START -> start(intent, startId)
                 intent.action == ACTION_STOP -> stop(StopReason.USER, startId)
@@ -64,29 +47,35 @@ class XudaoVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    private fun promote(): Boolean = try {
+        VpnNotifications.ensureChannel(this)
+        val notification = VpnNotifications.build(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(VpnNotifications.NOTIFICATION_ID, notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(VpnNotifications.NOTIFICATION_ID, notification)
+        }
+        true
+    } catch (_: RuntimeException) {
+        false
+    }
+
     override fun onRevoke() {
         terminate(StopReason.REVOKED)
     }
 
     override fun onDestroy() {
         terminate(StopReason.DESTROYED)
-        lifecycleExecutor.shutdown()
+
         super.onDestroy()
     }
 
     private fun terminate(reason: StopReason) {
         terminal = true
-        NativeBridge.revokeOwnerUid(this)
+        NativeBridge.invalidate(this)
         val startId = latestStartId
-        enqueue(startId) { stop(reason, startId) }
-    }
-
-    private fun enqueue(startId: Int, command: () -> Unit) {
-        try {
-            lifecycleExecutor.execute(command)
-        } catch (closed: RejectedExecutionException) {
-            finish(startId)
-        }
+        VpnManagement.execute { stop(reason, startId) }
     }
 
     private fun finish(startId: Int) {
@@ -102,12 +91,23 @@ class XudaoVpnService : VpnService() {
     }
 
     private fun start(intent: Intent, startId: Int) {
-        if (!granted()) {
-            Log.w(TAG, VpnErrorCode.NOT_PREPARED)
-            stop(StopReason.UNEXPECTED, startId)
+        if (VpnManagement.active != null) {
+            Log.w(TAG, VpnErrorCode.ALREADY_RUNNING)
+            if (VpnManagement.active !== this) finish(startId)
             return
         }
-        val decision = lifecycle.requestStart()
+        VpnManagement.active = this
+        VpnManagement.status = VpnServiceStatus(VpnLifecycleState.STARTING)
+        if (!granted()) {
+            Log.w(TAG, VpnErrorCode.NOT_PREPARED)
+            stop(StopReason.UNEXPECTED, startId, VpnError(VpnErrorCode.NOT_PREPARED, "VPN consent is required."))
+            return
+        }
+        engine.id = VpnManagement.nextGeneration()
+        engine.profileName = try {
+            if (intent.hasExtra(EXTRA_PROFILE)) intent.getStringExtra(EXTRA_PROFILE).orEmpty() else VpnProfiles.DEFAULT
+        } catch (_: RuntimeException) { "" }
+        val decision = lifecycle.requestStart(engine.id)
         decision.error?.let { Log.w(TAG, it.code) }
         for (action in decision.actions) {
             if (action is VpnAction.EstablishInterface) establish(intent, action.generation, startId)
@@ -135,7 +135,7 @@ class XudaoVpnService : VpnService() {
         if (plan is PerAppDecision.Rejected) return fail(plan.error.code)
         if (terminal) return stop(StopReason.REVOKED, startId)
         val pfd = try {
-            val builder = Builder().setSession(SESSION_NAME).setMtu(DEFAULT_MTU)
+            val builder = Builder().setSession(SESSION_NAME).setMtu(DEFAULT_MTU).setBlocking(false)
                 .addAddress(ADDRESS_V4, 32).addAddress(ADDRESS_V6, 128)
                 .addRoute("0.0.0.0", 0).addRoute("::", 0)
                 .addDnsServer(DNS_V4).addDnsServer(DNS_V6)
@@ -150,8 +150,9 @@ class XudaoVpnService : VpnService() {
         } catch (failure: Exception) {
             null
         } ?: return fail(VpnErrorCode.ESTABLISH_FAILED)
-        tunInterface = pfd
         val actions = lifecycle.onInterfaceEstablished(generation, pfd.fd)
+        if (actions.isEmpty()) return closeDescriptor(pfd)
+        tunInterface = pfd
         if (terminal) return stop(StopReason.REVOKED, startId)
         for (action in actions) {
             if (action is VpnAction.StartEngine) attach(action, startId) else cleanup(action, startId)
@@ -160,12 +161,13 @@ class XudaoVpnService : VpnService() {
 
     private fun attach(action: VpnAction.StartEngine, startId: Int) {
         if (terminal) return stop(StopReason.REVOKED, startId)
-        if (!NativeBridge.register(this, ADDRESS_V4, ADDRESS_V6)) {
+        if (!NativeBridge.registerForForwarding(this, ADDRESS_V4, ADDRESS_V6, action.generation)) {
             val error = VpnError(VpnErrorCode.PROTECT_UNAVAILABLE, "Socket protection registration failed.")
             Log.w(TAG, error.code)
             lifecycle.onProtectorRefused(action.generation, error).forEach { cleanup(it, startId) }
             return
         }
+        lifecycle.onProtectorInstalled(action.generation)
         if (terminal) return stop(StopReason.REVOKED, startId)
         val result = try {
             engine.start(action.tunFd)
@@ -173,7 +175,7 @@ class XudaoVpnService : VpnService() {
             EngineStartResult.Failed(VpnError(VpnErrorCode.ENGINE_START_FAILED, "Engine start failed."))
         }
         val actions = when (result) {
-            EngineStartResult.Started -> lifecycle.onEngineStarted(action.generation)
+            EngineStartResult.Started -> lifecycle.onEngineStarted(action.generation).also { publishStatus() }
             is EngineStartResult.Failed -> {
                 Log.w(TAG, result.error.code)
                 lifecycle.onEngineFailed(action.generation, result.error)
@@ -183,10 +185,37 @@ class XudaoVpnService : VpnService() {
         if (terminal) stop(StopReason.REVOKED, startId)
     }
 
-    private fun stop(reason: StopReason, startId: Int) {
-        NativeBridge.revokeOwnerUid(this)
+    internal fun stopFromHost(): Int {
+        stop(StopReason.USER, handledStartId)
+        return engine.stopCode
+    }
+
+    internal fun reload(profileName: String): Int = engine.reload(profileName)
+    internal fun stats(): String = engine.stats()
+
+    internal fun onWorkerExit(generation: Long, code: Int) {
+        if (engine.id != generation || lifecycle.state != VpnLifecycleState.RUNNING) return
+        val error = NativeErrorCode.error(if (code == NativeErrorCode.OK) NativeErrorCode.INTERNAL else code)
+        Log.w(TAG, error.code)
+        lifecycle.onEngineFailed(generation, error).forEach { cleanup(it, handledStartId) }
+    }
+
+    private fun publishStatus() {
+        if (VpnManagement.active === this) {
+            VpnManagement.status = VpnServiceStatus(lifecycle.state, lifecycle.lastError)
+        }
+    }
+
+    private fun stop(reason: StopReason, startId: Int, error: VpnError? = null) {
+        NativeBridge.invalidate(this)
         val actions = lifecycle.requestStop(reason).actions
-        if (actions.isEmpty()) finish(startId) else actions.forEach { cleanup(it, startId) }
+        if (error != null) {
+            lifecycle.onStopError(error)
+            if (VpnManagement.active == null) VpnManagement.status = VpnServiceStatus(lifecycle.state, error)
+        }
+        publishStatus()
+        if (actions.isEmpty()) cleanup(VpnAction.StopSelf, startId)
+        else actions.forEach { cleanup(it, startId) }
     }
 
     private fun cleanup(action: VpnAction, startId: Int) {
@@ -194,7 +223,9 @@ class XudaoVpnService : VpnService() {
             VpnAction.StopEngine -> {
                 try {
                     engine.stop()
+                    if (engine.stopCode != NativeErrorCode.OK) lifecycle.onStopError(NativeErrorCode.error(engine.stopCode))
                 } catch (_: Throwable) {
+                    lifecycle.onStopError(NativeErrorCode.error(NativeErrorCode.INTERNAL))
                     Log.w(TAG, VpnErrorCode.INTERNAL)
                 }
             }
@@ -202,6 +233,8 @@ class XudaoVpnService : VpnService() {
             VpnAction.CloseTun -> closeInterface()
             VpnAction.StopSelf -> {
                 lifecycle.onCleanupComplete()
+                publishStatus()
+                if (VpnManagement.active === this) VpnManagement.active = null
                 finish(startId)
             }
             is VpnAction.EstablishInterface, is VpnAction.StartEngine -> error("Unexpected start action")
@@ -211,8 +244,12 @@ class XudaoVpnService : VpnService() {
     private fun closeInterface() {
         val interfaceFd = tunInterface ?: return
         tunInterface = null
+        closeDescriptor(interfaceFd)
+    }
+
+    private fun closeDescriptor(pfd: ParcelFileDescriptor) {
         try {
-            interfaceFd.close()
+            pfd.close()
         } catch (failure: IOException) {
             Log.w(TAG, "Closing the tunnel descriptor failed.")
         }
@@ -222,6 +259,7 @@ class XudaoVpnService : VpnService() {
         const val ACTION_START = "io.xudao.android.vpn.action.START"
         const val ACTION_STOP = "io.xudao.android.vpn.action.STOP"
 
+        internal const val EXTRA_PROFILE = "io.xudao.android.vpn.PROFILE"
         const val EXTRA_MODE = "io.xudao.android.vpn.MODE"
         const val EXTRA_ALLOW = "io.xudao.android.vpn.ALLOW"
         const val EXTRA_DENY = "io.xudao.android.vpn.DENY"

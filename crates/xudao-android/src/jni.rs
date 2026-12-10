@@ -1,14 +1,18 @@
 use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 
-use jni::objects::{JClass, JString};
-use jni::sys::{JNI_ERR, JNI_OK, JNI_VERSION_1_6, JNIEnv, JavaVM, jclass, jint, jvalue};
+use jni::objects::{JCharArray, JClass, JString};
+use jni::sys::{
+    JNI_ERR, JNI_OK, JNI_VERSION_1_6, JNIEnv, JavaVM, jclass, jint, jlong, jstring, jvalue,
+};
 use jni::{Env, EnvUnowned, JValue, Outcome, jni_sig, jni_str};
 
 use crate::boundary::{DescriptorSlot, catch_status};
 use crate::owner_uid::ANDROID_OWNERS;
 use crate::protect::{android_protector, install_protect_fd};
+use crate::{ForwarderError, ForwarderStats, management};
 
 static DESCRIPTOR: DescriptorSlot = DescriptorSlot::new();
 const E_ALREADY_RUNNING: jint = 3;
@@ -34,6 +38,7 @@ pub extern "system" fn JNI_OnLoad(vm: *mut JavaVM, _reserved: *mut c_void) -> ji
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnUnload(_vm: *mut JavaVM, _reserved: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        management::unload();
         ANDROID_OWNERS.unload();
         android_protector().revoke();
         DESCRIPTOR.release();
@@ -41,6 +46,9 @@ pub extern "system" fn JNI_OnUnload(_vm: *mut JavaVM, _reserved: *mut c_void) {
 }
 
 fn install_callback(env: &mut Env<'_>, class: &JClass<'_>) -> jni::errors::Result<jint> {
+    if management::occupied() {
+        return Ok(E_ALREADY_RUNNING);
+    }
     let vm = env.get_java_vm()?;
     let signature = jni_sig!("(I)Z");
     let method = env.get_static_method_id(class, jni_str!("protectFd"), &signature)?;
@@ -97,6 +105,231 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeInstallSocketPro
     })
 }
 
+// Java strings can contain lone UTF-16 surrogates. Check the length before
+// copying and reject malformed paths instead of opening a lossy replacement.
+fn bounded_string(
+    env: &mut Env<'_>,
+    value: &JString<'_>,
+    limit: usize,
+) -> jni::errors::Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let len = env
+        .call_method(value, jni_str!("length"), jni_sig!("()I"), &[])?
+        .i()? as usize;
+    if len == 0 || len > limit {
+        return Ok(None);
+    }
+    let chars = env
+        .call_method(value, jni_str!("toCharArray"), jni_sig!("()[C"), &[])?
+        .l()?;
+    let chars = JCharArray::cast_local(env, chars)?;
+    let mut units = vec![0; len];
+    chars.get_region(env, 0, &mut units)?;
+    Ok(String::from_utf16(&units)
+        .ok()
+        .filter(|s| s.len() <= limit && !s.contains('\0')))
+}
+
+fn path_arg(env: &mut Env<'_>, value: &JString<'_>) -> jni::errors::Result<Option<PathBuf>> {
+    Ok(bounded_string(env, value, libc::PATH_MAX as usize - 1)?
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute()))
+}
+
+fn native_call<'local, T: Copy>(
+    mut caller: EnvUnowned<'local>,
+    fallback: T,
+    call: impl FnOnce(&mut Env<'local>) -> jni::errors::Result<T>,
+) -> T {
+    catch_unwind(AssertUnwindSafe(|| {
+        match caller
+            .with_env(|env| {
+                let result = call(env);
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(fallback);
+                }
+                result
+            })
+            .into_outcome()
+        {
+            Outcome::Ok(value) => value,
+            _ => fallback,
+        }
+    }))
+    .unwrap_or(fallback)
+}
+
+// SAFETY: matches NativeBridge.nativeValidateConfig(String, String, int): int.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeValidateConfig<'l>(
+    env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    directory: JString<'l>,
+    profile: JString<'l>,
+    mtu: jint,
+) -> jint {
+    native_call(env, E_INTERNAL, |env| {
+        let (Some(directory), Some(profile)) =
+            (path_arg(env, &directory)?, path_arg(env, &profile)?)
+        else {
+            return Ok(1);
+        };
+        if !(1280..=65535).contains(&mtu) {
+            return Ok(1);
+        }
+        if management::occupied() {
+            return Ok(E_ALREADY_RUNNING);
+        }
+        Ok(crate::config::load(&directory, &profile, mtu).map_or_else(|e| e.code(), |_| JNI_OK))
+    })
+}
+
+// SAFETY: matches NativeBridge.nativeStart(long, String, String, int, int): int.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStart<'l>(
+    env: EnvUnowned<'l>,
+    class: JClass<'l>,
+    id: jlong,
+    directory: JString<'l>,
+    profile: JString<'l>,
+    fd: jint,
+    mtu: jint,
+) -> jint {
+    native_call(env, E_INTERNAL, |env| {
+        let (Some(directory), Some(profile)) =
+            (path_arg(env, &directory)?, path_arg(env, &profile)?)
+        else {
+            return Ok(1);
+        };
+        if id <= 0 || fd < 0 || !(1280..=65535).contains(&mtu) {
+            return Ok(1);
+        }
+        let vm = env.get_java_vm()?;
+        let signature = jni_sig!("(JI)V");
+        let method = env.get_static_method_id(&class, jni_str!("onNativeEvent"), &signature)?;
+        let class = env.new_global_ref(&class)?;
+        Ok(management::start(
+            management::Start {
+                id,
+                directory,
+                profile,
+                fd,
+                mtu,
+            },
+            move |code| {
+                let _ = vm.attach_current_thread_for_scope(|env| {
+                    // SAFETY: the global declaring class pins the cached (JI)V method.
+                    // Only the generation and sanitized terminal code cross threads.
+                    let result = unsafe {
+                        env.call_static_method_unchecked(
+                            &*class,
+                            method,
+                            signature.ret(),
+                            &[jvalue { j: id }, jvalue { i: code }],
+                        )
+                    };
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    result.map(|_| ())
+                });
+            },
+        ))
+    })
+}
+
+// SAFETY: matches NativeBridge.nativeUpdateConfig(long, String): int.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeUpdateConfig<'l>(
+    env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    id: jlong,
+    profile: JString<'l>,
+) -> jint {
+    native_call(env, E_INTERNAL, |env| {
+        Ok(path_arg(env, &profile)?.map_or(1, |path| management::reload(id, path)))
+    })
+}
+
+// SAFETY: matches NativeBridge.nativeStop(long): int.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStop(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    id: jlong,
+) -> jint {
+    catch_status(E_INTERNAL, || management::stop(id))
+}
+
+// SAFETY: matches NativeBridge.nativeStats(long): String. The returned local
+// reference belongs to the calling Java frame and is never retained by Rust.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStats<'l>(
+    env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    id: jlong,
+) -> jstring {
+    native_call(env, std::ptr::null_mut(), |env| {
+        Ok(env
+            .new_string(stats_json(management::stats(id)).to_string())?
+            .into_raw())
+    })
+}
+
+fn stats_json(result: Result<ForwarderStats, ForwarderError>) -> serde_json::Value {
+    use serde_json::json;
+    let stats = match result {
+        Ok(stats) => stats,
+        Err(error) => return json!({"code": error.code()}),
+    };
+    let tcp = stats.tcp;
+    let udp = stats.udp;
+    json!({
+        "code": 0,
+        "oversized_reads": stats.oversized_reads,
+        "unhandled_packets": stats.unhandled_packets,
+        "tcp": {
+            "ingress_packets": stats.tcp_ingress,
+            "egress_packets": stats.tcp_egress,
+            "malformed": tcp.malformed,
+            "unsupported": tcp.unsupported,
+            "oversized": tcp.oversized,
+            "flow_limit": tcp.flow_limit,
+            "admission_limit": tcp.admission_limit,
+            "unknown_tuple": tcp.unknown_tuple,
+            "established": tcp.established,
+            "dispatch_limit": tcp.dispatch_limit,
+            "handshake_expired": tcp.handshake_expired,
+            "live_flows": tcp.live_flows
+        },
+        "udp": {
+            "ingress_packets": udp.ingress_packets,
+            "forwarded_packets": udp.forwarded_packets,
+            "egress_packets": udp.egress_packets,
+            "oversized_reads": udp.oversized_reads,
+            "drop_unsupported": udp.drop_unsupported,
+            "drop_malformed": udp.drop_malformed,
+            "drop_mtu": udp.drop_mtu,
+            "drop_flow_limit": udp.drop_flow_limit,
+            "drop_admission": udp.drop_admission,
+            "drop_flow_queue": udp.drop_flow_queue,
+            "drop_ingress_queue": udp.drop_ingress_queue,
+            "drop_reply_queue": udp.drop_reply_queue,
+            "drop_stopping": udp.drop_stopping,
+            "flows_opened": udp.flows_opened,
+            "flows_closed": udp.flows_closed,
+            "flows_idle": udp.flows_idle,
+            "flows_failed": udp.flows_failed,
+            "handler_unsupported": udp.handler_unsupported,
+            "handler_errors": udp.handler_errors,
+            "dns_errors": udp.dns_errors
+        }
+    })
+}
+
 fn numeric_ip(endpoint: SocketAddr) -> String {
     match endpoint {
         SocketAddr::V6(v6) if v6.scope_id() != 0 => format!("{}%{}", v6.ip(), v6.scope_id()),
@@ -110,9 +343,9 @@ fn install_owner_uid(
     ipv4: &JString<'_>,
     ipv6: &JString<'_>,
 ) -> jni::errors::Result<bool> {
-    let (Ok(ipv4), Ok(ipv6)) = (
-        ipv4.try_to_string(env)?.parse(),
-        ipv6.try_to_string(env)?.parse(),
+    let (Some(ipv4), Some(ipv6)) = (
+        bounded_string(env, ipv4, 15)?.and_then(|s| s.parse().ok()),
+        bounded_string(env, ipv6, 45)?.and_then(|s| s.parse().ok()),
     ) else {
         return Ok(false);
     };

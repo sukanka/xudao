@@ -64,8 +64,29 @@ class VpnLifecycleCoordinator(private val engine: VpnEngine) {
      * Checks the engine gate before any interface exists. A refusal returns only
      * foreground/service cleanup, never an establish action.
      */
+    fun requestStart(): StartDecision = requestStart(null)
+
+    internal fun requestStart(id: Long?): StartDecision {
+        val decision = reserveStart(id)
+        if (!decision.accepted) return decision
+        val readiness = try {
+            engine.readiness()
+        } catch (_: Throwable) {
+            EngineReadiness.Unavailable(VpnError(VpnErrorCode.INTERNAL, "The forwarding engine readiness probe failed."))
+        }
+        return synchronized(this) {
+            if (generation != decision.generation || state != VpnLifecycleState.STARTING) {
+                StartDecision(decision.generation, emptyList(), VpnError(VpnErrorCode.STOPPING, "VPN start cancelled."))
+            } else if (readiness is EngineReadiness.Unavailable) {
+                state = VpnLifecycleState.ERROR
+                lastError = readiness.error
+                StartDecision(generation, listOf(VpnAction.StopSelf), readiness.error)
+            } else decision
+        }
+    }
+
     @Synchronized
-    fun requestStart(): StartDecision {
+    private fun reserveStart(id: Long?): StartDecision {
         when (state) {
             VpnLifecycleState.STARTING, VpnLifecycleState.RUNNING -> return StartDecision(
                 generation,
@@ -82,47 +103,33 @@ class VpnLifecycleCoordinator(private val engine: VpnEngine) {
             VpnLifecycleState.STOPPED, VpnLifecycleState.ERROR -> Unit
         }
 
-        val readiness = try {
-            engine.readiness()
-        } catch (throwable: Throwable) {
-            EngineReadiness.Unavailable(
-                VpnError(VpnErrorCode.INTERNAL, "The forwarding engine readiness probe failed."),
-            )
-        }
-
-        if (readiness is EngineReadiness.Unavailable) {
-            state = VpnLifecycleState.ERROR
-            lastError = readiness.error
-            return StartDecision(
-                generation,
-                listOf(VpnAction.StopSelf),
-                readiness.error,
-            )
-        }
-
-        generation += 1
+        generation = id ?: (generation + 1)
         state = VpnLifecycleState.STARTING
         lastError = null
         return StartDecision(generation, listOf(VpnAction.EstablishInterface(generation)), null)
     }
 
     /**
-     * Called after Kotlin established the interface. A stale generation only
-     * gets [VpnAction.CloseTun]; no native state exists for that attempt.
+     * Accept ownership of the just-established PFD. The caller closes its local
+     * PFD if a stale result is rejected before transfer to the service slot.
      */
     @Synchronized
     fun onInterfaceEstablished(generation: Long, tunFd: Int): List<VpnAction> {
         if (generation != this.generation || state != VpnLifecycleState.STARTING) {
-            return listOf(VpnAction.CloseTun)
+            return emptyList()
         }
         tunOpen = true
-        protectorInstalled = true
         return listOf(VpnAction.StartEngine(generation, tunFd))
     }
 
     @Synchronized
+    internal fun onProtectorInstalled(generation: Long) {
+        if (generation == this.generation && state == VpnLifecycleState.STARTING) protectorInstalled = true
+    }
+
+    @Synchronized
     fun onInterfaceFailed(generation: Long, error: VpnError): List<VpnAction> {
-        if (generation != this.generation) return emptyList()
+        if (generation != this.generation || state != VpnLifecycleState.STARTING) return emptyList()
         state = VpnLifecycleState.ERROR
         lastError = error
         return terminalActions()
@@ -130,7 +137,7 @@ class VpnLifecycleCoordinator(private val engine: VpnEngine) {
 
     @Synchronized
     fun onProtectorRefused(generation: Long, error: VpnError): List<VpnAction> {
-        if (generation != this.generation) return emptyList()
+        if (generation != this.generation || state != VpnLifecycleState.STARTING) return emptyList()
         state = VpnLifecycleState.ERROR
         lastError = error
         protectorInstalled = false
@@ -140,10 +147,7 @@ class VpnLifecycleCoordinator(private val engine: VpnEngine) {
     @Synchronized
     fun onEngineStarted(generation: Long): List<VpnAction> {
         if (generation != this.generation || state != VpnLifecycleState.STARTING) {
-            // The start outlived a stop or revoke request. Tear down whatever
-            // attached; a later stop must not repeat these actions.
-            protectorInstalled = false
-            return listOf(VpnAction.StopEngine, VpnAction.RevokeSocketProtector)
+            return emptyList()
         }
         engineRunning = true
         state = VpnLifecycleState.RUNNING
@@ -152,7 +156,7 @@ class VpnLifecycleCoordinator(private val engine: VpnEngine) {
 
     @Synchronized
     fun onEngineFailed(generation: Long, error: VpnError): List<VpnAction> {
-        if (generation != this.generation) return emptyList()
+        if (generation != this.generation || (state != VpnLifecycleState.STARTING && state != VpnLifecycleState.RUNNING)) return emptyList()
         state = VpnLifecycleState.ERROR
         lastError = error
         // A failed start may still have attached a partial worker.
@@ -165,7 +169,7 @@ class VpnLifecycleCoordinator(private val engine: VpnEngine) {
      */
     @Synchronized
     fun requestStop(reason: StopReason): StopDecision {
-        if (state == VpnLifecycleState.STOPPED || state == VpnLifecycleState.STOPPING) {
+        if (state == VpnLifecycleState.STOPPED || state == VpnLifecycleState.STOPPING || state == VpnLifecycleState.ERROR) {
             return StopDecision(generation, emptyList(), reason)
         }
 
@@ -186,6 +190,12 @@ class VpnLifecycleCoordinator(private val engine: VpnEngine) {
         }
         actions += VpnAction.StopSelf
         return StopDecision(generation, actions, reason)
+    }
+
+    @Synchronized
+    internal fun onStopError(error: VpnError) {
+        state = VpnLifecycleState.ERROR
+        if (lastError == null || error.code == "E_SHUTDOWN_TIMEOUT") lastError = error
     }
 
     @Synchronized

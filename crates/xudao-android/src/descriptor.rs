@@ -85,7 +85,11 @@ impl FdTun {
     /// Borrows the caller's fd only for the atomic duplication. The caller and
     /// consumer must agree on a single reader and the shared file status flags.
     pub fn attach(packet: BorrowedFd<'_>) -> Result<(Self, StopHandle), DescriptorError> {
-        let packet = duplicate_cloexec(packet.as_raw_fd())?;
+        Self::attach_raw(packet.as_raw_fd())
+    }
+
+    pub(crate) fn attach_raw(packet: RawFd) -> Result<(Self, StopHandle), DescriptorError> {
+        let packet = duplicate_cloexec(packet)?;
         let (stop, writer) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)
             .map_err(|err| DescriptorError::StopPipe(err.into()))?;
         Ok((Self { packet, stop }, StopHandle(writer)))

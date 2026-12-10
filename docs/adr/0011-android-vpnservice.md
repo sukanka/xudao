@@ -374,8 +374,11 @@ The first slice is correctness-first but still respects the hot-path rules:
 
 #### 4.2 Function surface
 
-The surface stays small: start, stop, update config, stats, last error, and
-three callbacks.
+The table records the design surface. The service implementation adds a process-unique
+`Long` generation to management calls and terminal events. Preflight and start take
+the Context-derived private directory independently of the profile path. The Kotlin
+service exposes its sanitized last lifecycle error through `XudaoVpnControl.status`.
+The host chooses when to reconnect after a restart-required reload. [Implemented service API](../android-service.md)
 
 | Kotlin declaration                                                                                                                | JNI symbol suffix                                | Direction      | Threading                            | Contract                                                                                                |
 | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | -------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
@@ -400,10 +403,10 @@ Kotlin fd remains open.
 `IllegalArgumentException`, `SecurityException`, and `Process.INVALID_UID` as
 "unavailable".
 
-`nativeStop` returns after a bounded join. If the join times out, it still
-releases Rust state, returns `E_SHUTDOWN_TIMEOUT`, and never closes Kotlin's
-descriptor. Kotlin then closes the `ParcelFileDescriptor` and stops the
-foreground service regardless.
+`nativeStop` returns after a bounded join. On `E_SHUTDOWN_TIMEOUT` the native
+management owner keeps the cancelling generation until its worker terminates
+and joins it before accepting a successor. Kotlin revokes its registrations,
+closes its `ParcelFileDescriptor` and stops the foreground service.
 
 #### 4.3 Error codes
 

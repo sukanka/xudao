@@ -110,8 +110,8 @@ still in progress.
   socket tuple once per flow. An unavailable UID leaves ordinary routing in
   effect. [Android connection owner UID](docs/android-owner-uid.md)
 - Android host apps can use the Kotlin `:vpn` service library for consent,
-  per-app routing and foreground lifecycle handling. Its production engine
-  returns `E_ENGINE_UNAVAILABLE` before loading JNI or creating a TUN.
+  per-app routing and foreground lifecycle handling. The service starts the native
+  TCP/UDP/DNS forwarder, reloads private profiles and reports aggregate stats.
   [Android VPN service library](docs/android-service.md)
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
@@ -130,7 +130,7 @@ still in progress.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `yamux`, and UDP
   multiplexing.
-- Android service-to-engine JNI wiring, APK packaging, and device validation. Protected mode blocks
+- Android host APK packaging and device validation. Protected mode blocks
   Hysteria2, TUIC v5, and remote provider downloads. Proxied DNS needs a
   dialer eligible for the selected route.
 - Full Clash dashboard parity.

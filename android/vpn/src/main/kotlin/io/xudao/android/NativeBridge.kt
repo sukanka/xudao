@@ -7,167 +7,137 @@ import android.net.VpnService
 import android.os.Build
 import io.xudao.android.vpn.ConnectionOwnerLookup
 import io.xudao.android.vpn.NativeErrorCode
+import io.xudao.android.vpn.VpnManagement
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
-/**
- * JNI callbacks for the active VPN's outbound socket protection and optional UID lookup.
- *
- * `crates/xudao-android/src/jni.rs` exports the native methods and looks up the
- * static `protectFd` and `lookupConnectionOwnerUid` callbacks by name and JVM
- * signature. The AAR's consumer rules preserve those names.
- *
- * Registration is one owned slot. [register] publishes this service only after
- * the native slot accepts it; a refused or competing install never touches the
- * existing owner. [unregister] revokes only the matching owner.
- */
+/** One service registration, published only after its native callbacks are installed. */
 object NativeBridge {
-    private class Registration(val service: VpnService, val ownerUid: ConnectionOwnerLookup?)
+    private sealed interface Slot
+    private data object Changing : Slot
+    private class Registration(val service: VpnService, val ownerUid: ConnectionOwnerLookup?, val generation: Long) : Slot {
+        val active = AtomicBoolean(true)
+    }
+    private val slot = AtomicReference<Slot?>()
+    @Volatile private var loaded = false
 
-    @Volatile
-    private var registration: Registration? = null
-
-    @Volatile
-    private var loaded: Boolean = false
-
-    @Volatile
-    private var loadError: String? = null
-
-    /**
-     * Loads `libxudao_android.so` once. The service calls this only after the
-     * forwarding gate accepts a start, never during ordinary startup.
-     */
     fun load(): Boolean {
         if (loaded) return true
-        synchronized(this) {
-            if (loaded) return true
-            if (loadError != null) return false
-            return try {
-                System.loadLibrary("xudao_android")
-                loaded = true
-                true
-            } catch (error: UnsatisfiedLinkError) {
-                loadError = "libxudao_android.so could not be loaded."
-                false
-            } catch (error: SecurityException) {
-                loadError = "Loading libxudao_android.so was refused."
-                false
-            }
+        return try {
+            System.loadLibrary("xudao_android")
+            loaded = true
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: SecurityException) {
+            false
         }
     }
 
-    /**
-     * Installs the protector for [service] and then publishes it as the
-     * synchronous `protect` target. Returns false when another owner exists,
-     * the library is missing, or the native slot refuses; a failed install
-     * never revokes the existing registration.
-     */
-    fun register(service: VpnService): Boolean = register(service) { null }
+    fun register(service: VpnService): Boolean = register(service, 0) { null }
 
-    /**
-     * Registers socket protection and enables optional API 29+ UID lookup for
-     * the exact numeric [ipv4] and [ipv6] addresses assigned to this VPN.
-     * The return value reports whether socket protection was installed.
-     */
-    fun register(service: VpnService, ipv4: String, ipv6: String): Boolean = register(service) {
-        ConnectionOwnerLookup.forApi(Build.VERSION.SDK_INT) { installOwnerUid(service, ipv4, ipv6) }
-    }
+    fun register(service: VpnService, ipv4: String, ipv6: String): Boolean =
+        registerForForwarding(service, ipv4, ipv6, 0)
 
-    private fun register(service: VpnService, installOwner: () -> ConnectionOwnerLookup?): Boolean {
-        synchronized(this) {
-            if (registration != null) return false
-            if (!load()) return false
-            val status = try {
-                nativeInstallSocketProtector()
-            } catch (throwable: Throwable) {
-                NativeErrorCode.INTERNAL
-            }
-            if (status != NativeErrorCode.OK) return false
-            registration = Registration(service, installOwner())
+    internal fun registerForForwarding(service: VpnService, ipv4: String, ipv6: String, generation: Long): Boolean =
+        register(service, generation) {
+            ConnectionOwnerLookup.forApi(Build.VERSION.SDK_INT) { installOwnerUid(service, ipv4, ipv6) }
+        }
+
+    private fun register(service: VpnService, generation: Long, owner: () -> ConnectionOwnerLookup?): Boolean {
+        if (!load() || !slot.compareAndSet(null, Changing)) return false
+        var installed = false
+        var published = false
+        try {
+            installed = nativeInstallSocketProtector() == NativeErrorCode.OK
+            if (!installed) return false
+            slot.set(Registration(service, owner(), generation))
+            published = true
             return true
+        } catch (_: LinkageError) {
+            return false
+        } catch (_: RuntimeException) {
+            return false
+        } finally {
+            if (!published) {
+                if (installed) nativeCode { nativeRevokeSocketProtector() }
+                slot.set(null)
+            }
         }
     }
 
     @TargetApi(Build.VERSION_CODES.Q)
-    private fun installOwnerUid(
-        service: VpnService,
-        ipv4: String,
-        ipv6: String,
-    ): ConnectionOwnerLookup? {
+    private fun installOwnerUid(service: VpnService, ipv4: String, ipv6: String): ConnectionOwnerLookup? {
         val context = service.applicationContext
-        val addresses = setOf(
-            InetAddresses.parseNumericAddress(ipv4),
-            InetAddresses.parseNumericAddress(ipv6),
-        )
+        val addresses = setOf(InetAddresses.parseNumericAddress(ipv4), InetAddresses.parseNumericAddress(ipv6))
         val lookup = ConnectionOwnerLookup(addresses, InetAddresses::parseNumericAddress) { protocol, local, remote ->
-            val manager = context.getSystemService(ConnectivityManager::class.java)
-            manager?.getConnectionOwnerUid(protocol, local, remote) ?: ConnectionOwnerLookup.UNKNOWN
+            context.getSystemService(ConnectivityManager::class.java)?.getConnectionOwnerUid(protocol, local, remote)
+                ?: ConnectionOwnerLookup.UNKNOWN
         }
         return if (nativeInstallOwnerUid(ipv4, ipv6)) lookup else null
     }
 
-    internal fun revokeOwnerUid(service: VpnService) {
-        val current = registration ?: return
-        if (current.service === service) current.ownerUid?.revoke()
-    }
-
-    /**
-     * Revokes [service] only when it is the current owner, then clears the
-     * callback target. Returns false when [service] does not own the slot.
-     */
-    fun unregister(service: VpnService): Boolean {
-        synchronized(this) {
-            val current = registration ?: return false
-            if (current.service !== service) return false
+    internal fun invalidate(service: VpnService) {
+        val current = slot.get() as? Registration ?: return
+        if (current.service === service) {
+            current.active.set(false)
             current.ownerUid?.revoke()
-            val revoked = try {
-                load() && nativeRevokeSocketProtector() == NativeErrorCode.OK
-            } catch (throwable: Throwable) {
-                false
-            }
-            registration = null
-            return revoked
         }
     }
 
-    /**
-     * Cached by Rust as a static method and called on the socket-creation
-     * thread while the fd is unbound. It must return before the caller can use
-     * the socket, and it never retains, adopts, duplicates, or closes the fd.
-     */
+    fun unregister(service: VpnService): Boolean {
+        val current = slot.get() as? Registration ?: return false
+        if (current.service !== service || !slot.compareAndSet(current, Changing)) return false
+        return try {
+            current.active.set(false)
+            current.ownerUid?.revoke()
+            nativeCode { nativeRevokeSocketProtector() } == NativeErrorCode.OK
+        } finally {
+            slot.set(null)
+        }
+    }
+
     @JvmStatic
     fun protectFd(fd: Int): Boolean {
-        if (fd < 0) return false
-        val current = registration ?: return false
-        val protected = try {
-            current.service.protect(fd)
-        } catch (throwable: Throwable) {
-            // A revoked or torn-down service must refuse, not fail the engine.
-            false
+        val current = slot.get() as? Registration ?: return false
+        if (fd < 0 || !current.active.get()) return false
+        val protected = try { current.service.protect(fd) } catch (_: Throwable) { false }
+        if (!protected && current.generation != 0L && current.active.compareAndSet(true, false)) {
+            current.ownerUid?.revoke()
+            onNativeEvent(current.generation, NativeErrorCode.PROTECT)
         }
-        // A revoke or hand-over during protect() invalidates this approval.
-        return registration === current && protected
+        return protected && current.active.get() && slot.get() === current
     }
 
     @JvmStatic
-    fun lookupConnectionOwnerUid(
-        protocol: Int,
-        localIp: String,
-        localPort: Int,
-        remoteIp: String,
-        remotePort: Int,
-    ): Int {
-        val lookup = registration?.ownerUid ?: return ConnectionOwnerLookup.UNKNOWN
+    fun lookupConnectionOwnerUid(protocol: Int, localIp: String, localPort: Int, remoteIp: String, remotePort: Int): Int {
+        val lookup = (slot.get() as? Registration)?.ownerUid ?: return ConnectionOwnerLookup.UNKNOWN
         return lookup.lookup(protocol, localIp, localPort, remoteIp, remotePort)
     }
 
-    @JvmStatic
-    private external fun nativeInstallOwnerUid(ipv4: String, ipv6: String): Boolean
+    @JvmStatic private fun onNativeEvent(generation: Long, code: Int) = VpnManagement.terminal(generation, code)
 
-    @JvmStatic
-    external fun nativeInstallSocketProtector(): Int
+    private inline fun nativeCode(call: () -> Int): Int = try { call() }
+        catch (_: LinkageError) { NativeErrorCode.IO }
+        catch (_: RuntimeException) { NativeErrorCode.INTERNAL }
 
-    @JvmStatic
-    external fun nativeRevokeSocketProtector(): Int
+    internal fun validate(root: String, profile: String, mtu: Int): Int =
+        if (load()) nativeCode { nativeValidateConfig(root, profile, mtu) } else NativeErrorCode.IO
+    internal fun start(id: Long, root: String, profile: String, fd: Int, mtu: Int): Int =
+        nativeCode { nativeStart(id, root, profile, fd, mtu) }
+    internal fun reload(id: Long, profile: String): Int = nativeCode { nativeUpdateConfig(id, profile) }
+    internal fun stop(id: Long): Int = nativeCode { nativeStop(id) }
+    internal fun stats(id: Long): String = try { nativeStats(id) ?: "{\"code\":9}" }
+        catch (_: LinkageError) { "{\"code\":11}" }
+        catch (_: RuntimeException) { "{\"code\":9}" }
 
-    @JvmStatic
-    external fun nativeCanProtectSocket(path: Int): Boolean
+    @JvmStatic private external fun nativeValidateConfig(root: String, profile: String, mtu: Int): Int
+    @JvmStatic private external fun nativeStart(id: Long, root: String, profile: String, fd: Int, mtu: Int): Int
+    @JvmStatic private external fun nativeUpdateConfig(id: Long, profile: String): Int
+    @JvmStatic private external fun nativeStop(id: Long): Int
+    @JvmStatic private external fun nativeStats(id: Long): String?
+    @JvmStatic private external fun nativeInstallOwnerUid(ipv4: String, ipv6: String): Boolean
+    @JvmStatic external fun nativeInstallSocketProtector(): Int
+    @JvmStatic external fun nativeRevokeSocketProtector(): Int
+    @JvmStatic external fun nativeCanProtectSocket(path: Int): Boolean
 }

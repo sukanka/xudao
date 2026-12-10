@@ -3957,10 +3957,12 @@ name = "xudao-android"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-executor",
  "hickory-proto",
  "jni",
  "libc",
  "rustix",
+ "serde_json",
  "smoltcp",
  "socket2",
  "tempfile",

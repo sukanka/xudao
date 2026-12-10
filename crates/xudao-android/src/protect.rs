@@ -7,6 +7,14 @@ use xudao_common::net::ProtectError;
 pub use xudao_common::net::android_protector;
 pub use xudao_common::net::{AlreadyInstalled, ProtectorSlot, SocketPath};
 
+/// The host JNI fixture needs the same mandatory policy on its own sockets.
+#[cfg(all(feature = "jni", target_os = "linux"))]
+pub(crate) fn android_protector() -> &'static std::sync::Arc<ProtectorSlot> {
+    static SLOT: std::sync::LazyLock<std::sync::Arc<ProtectorSlot>> =
+        std::sync::LazyLock::new(Default::default);
+    &SLOT
+}
+
 /// JNI capability IDs identify xudao-owned socket constructors. All other IDs
 /// fail closed, including library transports and future, unknown constructors.
 pub fn can_protect_socket(slot: &ProtectorSlot, path: i32) -> bool {
