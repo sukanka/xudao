@@ -126,7 +126,9 @@ fn tcp_adapter_round_trips_through_a_real_dual_stack_tun() {
                     engine: server.engine(),
                     metadata,
                 });
-                let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).await.unwrap();
+                let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))
+                    .await
+                    .unwrap();
                 let file = original.try_clone().expect("duplicate TUN");
                 // SAFETY: AsyncFd owns the File, which keeps the same descriptor open until drop.
                 let tun = unsafe { AsyncFd::register(file) }.unwrap();

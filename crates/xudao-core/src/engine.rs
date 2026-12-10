@@ -1974,7 +1974,8 @@ impl EngineState {
         }
 
         if let Some(protocols) = sniffer.protocols_for_port(target.port, Network::Tcp)
-            && let Some(found) = sniff::sniff_stream(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
+            && let Some(found) =
+                sniff::sniff_stream(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
             && !sniffer.is_skipped(&found.domain)
         {
             if sniffer.override_destination(found.protocol) {
