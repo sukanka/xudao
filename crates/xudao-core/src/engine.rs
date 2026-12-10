@@ -922,6 +922,7 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
             // Exclude the QUIC peer and leave TUIC flows on the ordinary userspace path.
             ConfigOutbound::Tuic(settings) => (&settings.server, false),
             ConfigOutbound::Http(settings) => (&settings.server, false),
+            ConfigOutbound::Ssh(settings) => (&settings.server, false),
         };
         match server
             .parse::<IpAddr>()
@@ -1367,12 +1368,11 @@ impl EngineState {
             let existing = previous
                 .filter(|state| state.config.outbounds.get(name) == Some(outbound))
                 .and_then(|state| state.outbounds.get(name));
-            outbounds.insert(
-                name.clone(),
-                existing
-                    .cloned()
-                    .unwrap_or_else(|| convert_outbound(outbound)),
-            );
+            let runtime = match existing {
+                Some(existing) => existing.clone(),
+                None => convert_outbound(outbound)?,
+            };
+            outbounds.insert(name.clone(), runtime);
         }
         // The rule engine owns the rules. Keeping a second copy in `Config` was
         // measurable before compiled rule sets made clones cheap.
@@ -3157,8 +3157,8 @@ fn describe_rule(rule: &xudao_rules::Rule) -> String {
     }
 }
 
-fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
-    match outbound {
+fn convert_outbound(outbound: &ConfigOutbound) -> Result<ProxyOutbound, CoreError> {
+    Ok(match outbound {
         ConfigOutbound::Direct => ProxyOutbound::Direct,
         ConfigOutbound::Reject => ProxyOutbound::Reject,
         ConfigOutbound::Socks5(settings) => ProxyOutbound::Socks5 {
@@ -3216,6 +3216,22 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             &settings.password,
             settings.sni.as_deref(),
         )),
+        #[cfg(not(feature = "ssh"))]
+        ConfigOutbound::Ssh(_) => {
+            return Err(CoreError::InvalidConfig(
+                "SSH outbound requires the Cargo feature `ssh` [ssh-feature]".into(),
+            ));
+        }
+        #[cfg(feature = "ssh")]
+        ConfigOutbound::Ssh(settings) => ProxyOutbound::Ssh(xudao_proxy::SshOutbound::new(
+            settings.server.clone(),
+            settings.port,
+            settings.username.clone(),
+            settings.password.clone(),
+            settings.private_key.clone(),
+            Arc::clone(&settings.host_keys),
+            settings.host_key_algorithms.clone(),
+        )),
         ConfigOutbound::Hysteria2(settings) => {
             ProxyOutbound::Hysteria2(Hysteria2Outbound::new_with_hopping(
                 &settings.server,
@@ -3230,7 +3246,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
                 }),
             ))
         }
-    }
+    })
 }
 
 fn convert_smux(settings: xudao_config::SmuxConfig) -> Arc<SmuxPool> {

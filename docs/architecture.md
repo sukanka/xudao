@@ -382,7 +382,9 @@ fallback to TPROXY is automatic and observable.
 
 TUIC v5 supports TCP streams and native UDP relay. [TUIC v5](tuic-v5.md)
 
-WireGuard, SSH, Reality/uTLS, SS plugins, fuzzing, security review,
+The opt-in SSH TCP outbound requires host-key pins. [ADR 0030](adr/0030-ssh-outbound.md)
+
+WireGuard, Reality/uTLS, SS plugins, fuzzing, security review,
 Android productization, APK packaging, and final tuning remain on the roadmap.
 Hysteria2 is available, and Debian, Arch, and RPM recipes package a prebuilt
 Linux binary.

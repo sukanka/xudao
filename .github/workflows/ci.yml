@@ -27,6 +27,28 @@ jobs:
       - run: cargo test --workspace
       - run: cargo bench --workspace --no-run
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --all-targets
+
+  ssh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --all-targets --features xudao/ssh,xudao-android/ssh
+      - run: cargo test --locked -p xudao-config -p xudao-proxy --features ssh --test ssh --test ssh_outbound
+      - run: cargo test --locked -p xudao-api -p xudao-core --features xudao-core/ssh --lib tuic_and_ssh_type_names_match_mihomo
+
   compat:
     runs-on: ubuntu-latest
     steps:

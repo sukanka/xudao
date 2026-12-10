@@ -18,6 +18,8 @@ mod providers;
 mod refresh;
 mod smux;
 mod sniffer;
+#[cfg(feature = "ssh")]
+mod ssh;
 mod stream_transport;
 mod tuic;
 
@@ -50,6 +52,22 @@ pub use refresh::{
 };
 
 pub use smux::{SmuxConfig, SmuxProtocol};
+#[cfg(feature = "ssh")]
+pub use ssh::SshOutbound;
+
+/// SSH settings when this crate is built without SSH support. The variant
+/// stays available to downstream code under Cargo feature unification.
+#[cfg(not(feature = "ssh"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshOutbound {
+    pub server: String,
+    _disabled: std::convert::Infallible,
+}
+
+#[cfg(not(feature = "ssh"))]
+fn ssh_feature_required() -> ConfigError {
+    ConfigError::Unsupported("SSH outbound requires the Cargo feature `ssh` [ssh-feature]".into())
+}
 
 #[derive(Debug)]
 pub(crate) struct BuildResult {

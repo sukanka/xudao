@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+ssh = ["dep:russh"]
+
 [dependencies]
 aes.workspace = true
 aes-gcm.workspace = true
@@ -23,6 +26,7 @@ md-5.workspace = true
 quinn.workspace = true
 rand.workspace = true
 rsteria2 = "0.1"
+russh = { workspace = true, optional = true }
 rustls.workspace = true
 sha1.workspace = true
 sha2.workspace = true
@@ -44,6 +48,10 @@ h3 = "0.0.8"
 h3-quinn = "0.0.10"
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "ssh_outbound"
+required-features = ["ssh"]
 
 [[bench]]
 name = "relay"

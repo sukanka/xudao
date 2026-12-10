@@ -10,6 +10,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 jni = ["dep:jni"]
+ssh = ["xudao-config/ssh", "xudao-proxy/ssh", "xudao-core/ssh"]
 
 [dependencies]
 async-trait.workspace = true

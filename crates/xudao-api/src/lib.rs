@@ -1213,6 +1213,7 @@ fn outbound_type(outbound: &Outbound) -> &'static str {
         Outbound::Vmess(_) => "Vmess",
         Outbound::Hysteria2(_) => "Hysteria2",
         Outbound::Tuic(_) => "Tuic",
+        Outbound::Ssh(_) => "Ssh",
     }
 }
 
@@ -1231,6 +1232,23 @@ mod tests {
     };
     use xudao_core::tracker::ConnectionInfo;
     use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
+
+    #[test]
+    fn tuic_and_ssh_type_names_match_mihomo() {
+        let nodes = include_str!("../../../tests/compat/mihomo/tuic-v5/local.yaml");
+        let tuic = xudao_config::parse_mihomo(&format!("mixed-port: 7890\n{nodes}"))
+            .expect("TUIC fixture");
+        assert_eq!(outbound_type(&tuic.config.outbounds["peer"]), "Tuic");
+
+        let profile = include_str!("../../xudao-config/tests/fixtures/ssh/native.toml");
+        match xudao_config::parse_native(profile) {
+            Ok(ssh) => assert_eq!(outbound_type(&ssh.config.outbounds["ssh-peer"]), "Ssh"),
+            Err(xudao_config::ConfigError::Unsupported(reason)) => {
+                assert!(reason.contains("[ssh-feature]"));
+            }
+            Err(error) => panic!("SSH fixture: {error}"),
+        }
+    }
 
     async fn request(address: SocketAddr, raw: &str) -> String {
         let mut stream = TcpStream::connect(address).await.expect("connect API");

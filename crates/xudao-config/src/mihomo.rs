@@ -25,6 +25,8 @@ use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSp
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
 use crate::sniffer::{SnifferInput, convert_sniffer};
+#[cfg(feature = "ssh")]
+use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{
     GrpcTransportOptions, H2TransportOptions, HttpOptions, StringOrList,
 };
@@ -32,7 +34,7 @@ use crate::{BuildResult, warn_extra};
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct MihomoConfig {
     #[serde(default)]
@@ -261,7 +263,7 @@ struct MihomoWsOpts {
 // Many mihomo proxy options are accepted for compatibility even when the
 // corresponding runtime feature is not implemented yet.
 #[allow(dead_code)]
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct MihomoProxy {
     name: String,
@@ -653,7 +655,8 @@ pub(crate) fn parse_with_files(
                 "duplicate proxy name `{name}`"
             )));
         }
-        if let Some(outbound) = convert_proxy(proxy, &mut stats)? {
+        let key_file_base = if files.embedded() { None } else { base };
+        if let Some(outbound) = convert_proxy(proxy, key_file_base, &mut stats, &mut warnings)? {
             outbounds.insert(name, outbound);
         }
     }
@@ -942,10 +945,22 @@ fn parse_controller_addr(value: &str) -> Result<SocketAddr, ConfigError> {
 
 fn convert_proxy(
     mut proxy: MihomoProxy,
+    key_file_base: Option<&Path>,
     stats: &mut ProxyStats,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<Outbound>, ConfigError> {
     if proxy.kind.eq_ignore_ascii_case("tuic") {
         return convert_tuic(proxy, stats).map(|node| Some(Outbound::Tuic(node)));
+    }
+    if proxy.kind.eq_ignore_ascii_case("ssh") {
+        #[cfg(feature = "ssh")]
+        return convert_ssh(proxy, key_file_base, warnings)
+            .map(|settings| Some(Outbound::Ssh(settings)));
+        #[cfg(not(feature = "ssh"))]
+        {
+            let _ = (key_file_base, warnings);
+            return Err(crate::ssh_feature_required());
+        }
     }
     for key in proxy.extra.keys() {
         stats.ignore(key.clone());
@@ -1399,6 +1414,93 @@ fn convert_tuic(
     crate::tuic::convert(&proxy.name, fields, |field| stats.ignore(field))
 }
 
+#[cfg(feature = "ssh")]
+fn convert_ssh(
+    proxy: MihomoProxy,
+    key_file_base: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Result<crate::SshOutbound, ConfigError> {
+    use serde_yaml_ng::Value;
+
+    let invalid = |message| invalid_ssh(&proxy.name, message);
+    // Every legacy field needs an explicit SSH policy. The remaining SSH
+    // options go through the same strict schema used by the native frontend.
+    let MihomoProxy {
+        name: _,
+        kind: _,
+        server,
+        port,
+        username,
+        password,
+        udp,
+        extra,
+        ports: None,
+        mport: None,
+        hop_interval: None,
+        method: None,
+        cipher: None,
+        uuid: None,
+        alter_id: None,
+        tls: None,
+        sni: None,
+        servername: None,
+        network: None,
+        http_opts: None,
+        h2_opts: None,
+        grpc_opts: None,
+        ws_opts: None,
+        ws_path: None,
+        ws_headers: None,
+        reality_opts: None,
+        flow: None,
+        client_fingerprint: None,
+        fingerprint: None,
+        obfs: None,
+        obfs_password: None,
+        skip_cert_verify: None,
+        plugin: None,
+        plugin_opts: None,
+        auth: None,
+        auth_str: None,
+        up: None,
+        down: None,
+        protocol: None,
+        protocol_param: None,
+        alpn: None,
+        packet_encoding: None,
+        global_padding: None,
+        authenticated_length: None,
+        disable_mtu_discovery: None,
+        smux: None,
+        tfo: None,
+        mptcp: None,
+        ip_version: None,
+    } = proxy
+    else {
+        return Err(invalid("unsupported SSH options"));
+    };
+
+    let mut fields: serde_yaml_ng::Mapping = extra
+        .into_iter()
+        .map(|(key, value)| (Value::String(key), value))
+        .collect();
+    let server = server.ok_or_else(|| invalid("server is required"))?;
+    let port = port.ok_or_else(|| invalid("port is required"))?;
+    let username = username.ok_or_else(|| invalid("username is required"))?;
+    fields.insert(Value::from("server"), Value::String(server));
+    fields.insert(Value::from("port"), Value::from(port));
+    fields.insert(Value::from("username"), Value::String(username));
+    if let Some(password) = password {
+        fields.insert(Value::from("password"), Value::String(password));
+    }
+    if let Some(udp) = udp {
+        fields.insert(Value::from("udp"), Value::Bool(udp));
+    }
+    let input: SshInput = serde_yaml_ng::from_value(Value::Mapping(fields))
+        .map_err(|_| invalid("missing, invalid, or unsupported SSH fields"))?;
+    input.convert(&proxy.name, key_file_base, |warning| warnings.push(warning))
+}
+
 // Keep an explicit null distinguishable from an absent hopping field.
 fn deserialize_present_yaml_value<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1777,7 +1879,7 @@ fn convert_proxy_providers(
             }
 
             proxy.name = final_name.clone();
-            if let Some(outbound) = convert_proxy(proxy, stats)? {
+            if let Some(outbound) = convert_proxy(proxy, None, stats, warnings)? {
                 outbounds.insert(final_name.clone(), outbound);
                 nodes.push(final_name);
             }

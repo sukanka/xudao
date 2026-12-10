@@ -5,9 +5,12 @@ contains the rules that must not change.
 
 ## 1. Toolchain and repository
 
-- The default-feature workspace uses Rust edition 2024 and requires Rust 1.88
-  for the patched dependencies in `Cargo.lock`. Clippy reads the same minimum
-  version from `Cargo.toml`. The `check` CI job uses stable Rust.
+- The default-feature workspace uses Rust edition 2024 and targets Rust 1.88.
+  The `msrv` CI job checks the locked default graph on Rust 1.88.0. The `check`
+  job runs on current stable Rust. Clippy reads the workspace minimum from
+  `Cargo.toml`.
+- The opt-in `ssh` feature requires Rust 1.89 because of russh. The `ssh` CI job
+  checks the enabled graph and runs the SSH tests on Rust 1.89.0.
 - The eBPF object build requires nightly Cargo and rustc with matching
   `rust-src` and `bpf-linker`. The host `ebpf` feature needs Rust 1.98+
   for `aya` 0.16.
@@ -298,6 +301,10 @@ The workflow lives in `.github/workflows/ci.yml`.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, and `cargo bench --workspace --no-run`.
   It must never require root or a 6.18 kernel.
+- `msrv`: checks default-feature targets on Rust 1.88.0 with the committed lockfile.
+- The `ssh` job checks workspace targets with `xudao/ssh` and `xudao-android/ssh`
+  on Rust 1.89.0. It tests SSH configuration, pinned loopback forwarding, and
+  the dashboard type names for SSH and TUIC.
 - `compat`: the separate `compat` job runs
   `cargo xtask compat --suite mihomo` on the committed corpus; reference-peer
   interop remains outside the default CI matrix.
