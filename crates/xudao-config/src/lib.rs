@@ -18,6 +18,7 @@ mod providers;
 mod refresh;
 mod smux;
 mod sniffer;
+mod ssh;
 mod stream_transport;
 
 pub use embedded::PrivateFileOpener;
@@ -49,6 +50,7 @@ pub use refresh::{
 };
 
 pub use smux::SmuxConfig;
+pub use ssh::SshOutbound;
 
 #[derive(Debug)]
 pub(crate) struct BuildResult {

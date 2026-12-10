@@ -920,6 +920,7 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
             ConfigOutbound::Vmess(settings) => (&settings.server, true),
             ConfigOutbound::Hysteria2(settings) => (&settings.server, true),
             ConfigOutbound::Http(settings) => (&settings.server, false),
+            ConfigOutbound::Ssh(settings) => (&settings.server, false),
         };
         match server
             .parse::<IpAddr>()
@@ -3206,6 +3207,15 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             transport: convert_transport(&settings.transport),
             smux: settings.smux.map(convert_smux),
         },
+        ConfigOutbound::Ssh(settings) => ProxyOutbound::Ssh(xudao_proxy::SshOutbound::new(
+            settings.server.clone(),
+            settings.port,
+            settings.username.clone(),
+            settings.password.clone(),
+            settings.private_key.clone(),
+            Arc::clone(&settings.host_keys),
+            settings.host_key_algorithms.clone(),
+        )),
         ConfigOutbound::Hysteria2(settings) => {
             ProxyOutbound::Hysteria2(Hysteria2Outbound::new_with_hopping(
                 &settings.server,

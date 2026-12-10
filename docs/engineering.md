@@ -5,8 +5,8 @@ contains the rules that must not change.
 
 ## 1. Toolchain and repository
 
-- The default-feature workspace uses Rust edition 2024 and requires Rust 1.88
-  for the patched dependencies in `Cargo.lock`. Clippy reads the same minimum
+- The default-feature workspace uses Rust edition 2024 and requires Rust 1.89
+  for the dependencies in `Cargo.lock`. Clippy reads the same minimum
   version from `Cargo.toml`. The `check` CI job uses stable Rust.
 - The eBPF object build requires nightly Cargo and rustc with matching
   `rust-src` and `bpf-linker`. The host `ebpf` feature needs Rust 1.98+

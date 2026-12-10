@@ -130,6 +130,7 @@ pub enum Outbound {
     Vless(VlessOutbound),
     Vmess(VmessOutbound),
     Hysteria2(Hysteria2Outbound),
+    Ssh(crate::SshOutbound),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

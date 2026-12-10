@@ -18,6 +18,10 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0012: Forwarded IPv4 UDP PROXY delivery](0012-ebpf-proxied-redirect.md)
 - [0027: Guarded forwarded IPv4 TCP rules](0027-ebpf-port-rules.md)
 
+## Outbounds
+
+- [0030: SSH outbound with pinned host keys](0030-ssh-outbound.md)
+
 ## Template
 
 ```markdown

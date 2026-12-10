@@ -1,0 +1,12 @@
+proxies:
+  - name: ssh-peer
+    type: ssh
+    server: ssh.example
+    port: 2222
+    username: proxy-user
+    password: fixture-credential
+    host-key: ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea fixture-host"]
+    host-key-algorithms: [ssh-ed25519]
+    udp: true
+rules:
+  - MATCH,ssh-peer

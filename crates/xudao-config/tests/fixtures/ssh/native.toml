@@ -1,0 +1,11 @@
+version = 1
+
+[outbounds.ssh-peer]
+type = "ssh"
+server = "ssh.example"
+port = 2222
+username = "proxy-user"
+password = "fixture-credential"
+host_key = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea fixture-host"]
+host_key_algorithms = ["ssh-ed25519"]
+udp = true

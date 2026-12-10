@@ -15,6 +15,7 @@ use crate::error::{ProxyError, Result};
 use crate::http;
 pub use crate::hysteria2::{Hysteria2HopConfig, Hysteria2Outbound};
 use crate::smux::{self, SmuxPool};
+use crate::ssh::SshOutbound;
 use crate::target::{Target, TargetHost};
 use crate::transport::{ProxyTransport, StreamTransport};
 use crate::udp::{MAX_UDP_DATAGRAM, UdpSession};
@@ -75,6 +76,7 @@ pub enum Outbound {
         smux: Option<Arc<SmuxPool>>,
     },
     Hysteria2(Hysteria2Outbound),
+    Ssh(SshOutbound),
 }
 
 impl Outbound {
@@ -139,6 +141,7 @@ impl Outbound {
                 }
             }
             Self::Hysteria2(settings) => settings.connect(target, dialer).await,
+            Self::Ssh(settings) => settings.connect(target, dialer).await,
         }
     }
 
@@ -333,6 +336,9 @@ impl Outbound {
                 .await
             }
             Self::Hysteria2(settings) => settings.connect_udp(target, dialer).await,
+            Self::Ssh(_) => Err(ProxyError::Unsupported(
+                "SSH outbound does not support UDP [ssh-udp]".into(),
+            )),
             Self::Http { .. } => Err(ProxyError::Unsupported(
                 "HTTP outbound does not support UDP; use DIRECT or SOCKS5".to_string(),
             )),

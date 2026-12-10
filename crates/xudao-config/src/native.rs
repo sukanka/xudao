@@ -23,9 +23,10 @@ use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSp
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
 use crate::sniffer::{SnifferInput, convert_sniffer};
+use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{GrpcTransportOptions, H2TransportOptions, HttpOptions};
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct NativeConfig {
     version: u32,
     #[serde(default)]
@@ -140,7 +141,7 @@ struct NativeWsOptions {
     headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct NativeOutbound {
     smux: Option<SmuxInput>,
     #[serde(flatten)]
@@ -157,7 +158,7 @@ struct NativeStreamTransport {
     extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum NativeOutboundKind {
     Direct,
@@ -224,6 +225,10 @@ enum NativeOutboundKind {
         skip_cert_verify: bool,
         #[serde(flatten)]
         transport: NativeStreamTransport,
+    },
+    Ssh {
+        #[serde(flatten)]
+        options: toml::Table,
     },
     #[serde(rename = "hysteria2")]
     Hysteria2 {
@@ -493,7 +498,11 @@ pub(crate) fn parse_with_files(
     base: Option<&Path>,
     files: &mut ProviderFiles<'_>,
 ) -> Result<BuildResult, ConfigError> {
-    let raw: NativeConfig = toml::from_str(text)?;
+    let raw: NativeConfig = toml::from_str(text).map_err(|mut error: toml::de::Error| {
+        // Source excerpts can contain an outbound credential on the error line.
+        error.set_input(None);
+        error
+    })?;
     for provider in raw.rule_providers.values() {
         files.check_definition(&provider.kind, provider.url.is_some())?;
     }
@@ -608,7 +617,8 @@ pub(crate) fn parse_with_files(
                 "outbound name `{name}` is reserved"
             )));
         }
-        let outbound = convert_outbound(outbound, &name, &mut warnings)?;
+        let key_file_base = if files.embedded() { None } else { base };
+        let outbound = convert_outbound(outbound, &name, key_file_base, &mut warnings)?;
         let insecure = match &outbound {
             Outbound::Trojan(settings) => settings.skip_cert_verify,
             Outbound::Vless(settings) => settings.skip_cert_verify,
@@ -937,6 +947,7 @@ fn parse_protocols(
 fn convert_outbound(
     outbound: NativeOutbound,
     name: &str,
+    key_file_base: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<Outbound, ConfigError> {
     let kind = match &outbound.kind {
@@ -949,7 +960,11 @@ fn convert_outbound(
         NativeOutboundKind::Http { .. } => "http",
         NativeOutboundKind::Shadowsocks { .. } => "shadowsocks",
         NativeOutboundKind::Hysteria2 { .. } => "hysteria2",
+        NativeOutboundKind::Ssh { .. } => "ssh",
     };
+    if kind == "ssh" && outbound.smux.is_some() {
+        return Err(invalid_ssh(name, "smux is unsupported"));
+    }
     let smux = outbound
         .smux
         .unwrap_or_default()
@@ -959,6 +974,14 @@ fn convert_outbound(
     match outbound.kind {
         NativeOutboundKind::Direct => Ok(Outbound::Direct),
         NativeOutboundKind::Reject => Ok(Outbound::Reject),
+        NativeOutboundKind::Ssh { options } => {
+            let input: SshInput = toml::Value::Table(options)
+                .try_into()
+                .map_err(|_| invalid_ssh(name, "missing, invalid, or unsupported SSH fields"))?;
+            input
+                .convert(name, key_file_base, |warning| warnings.push(warning))
+                .map(Outbound::Ssh)
+        }
         NativeOutboundKind::Socks5 {
             server,
             port,

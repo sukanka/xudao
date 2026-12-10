@@ -220,6 +220,72 @@ hopping on one unmarked UDP socket with a fixed source port.
 
 Translation pending (2026-12-09) for this configuration section.
 
+### SSH outbound
+
+An SSH outbound opens an RFC 4254 `direct-tcpip` channel to the original TCP
+host and port. The regular outbound dialer resolves and connects to the SSH
+server with the configured socket mark and protection. The SSH server resolves
+destination domains. It must allow local TCP forwarding to the requested target.
+
+```toml
+[outbounds.ssh-peer]
+type = "ssh"
+server = "ssh.example.com"
+port = 22
+username = "proxy-user"
+private_key = "keys/client.openssh"
+host_key = ["ssh-ed25519 AAAA..."]
+```
+
+```yaml
+proxies:
+  - name: ssh-peer
+    type: ssh
+    server: ssh.example.com
+    port: 22
+    username: proxy-user
+    private-key: keys/client.openssh
+    host-key: ["ssh-ed25519 AAAA..."]
+```
+
+Replace `AAAA...` with the actual public key from a trusted source. List one to
+16 OpenSSH public key lines. Comments are optional and ignored for verification.
+Multiple pins allow rotation. The optional `host-key-algorithms` list orders and
+restricts negotiation to pinned key types. Supported names are `ssh-ed25519`,
+`ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`,
+`rsa-sha2-256`, and `rsa-sha2-512`. The `rsa` alias enables both RSA SHA-2
+signatures with an `ssh-rsa` public key pin. A missing, empty, or invalid pin
+list fails validation. There is no TOFU, `known_hosts` lookup, host certificate
+trust, or verification bypass.
+
+Supply `password`, `private-key`, or both. With both configured, the client tries
+the key first and submits the password if the server still offers password
+authentication. Use an Ed25519, ECDSA, or RSA OpenSSH private key (up to 64 KiB).
+For an encrypted OpenSSH key, supply `private-key-passphrase`. Up to 64 bcrypt
+rounds are supported. Top-level file-based configurations can use an absolute
+path or a path relative to the config data directory. Provider nodes, embedded
+VPN configurations, and in-memory inputs require inline keys. Quote credentials
+as strings. Config debug output and SSH diagnostics redact credential values and
+key paths.
+
+The fields in the examples plus `password`, `private-key-passphrase`,
+`host-key-algorithms`, and `udp` are the supported SSH fields. Native TOML accepts
+underscores or hyphens in `private-key`, `private-key-passphrase`, `host-key`,
+and `host-key-algorithms`.
+Setting `udp: true` warns. UDP connections always return `[ssh-udp]`. Sessions
+are opened per TCP flow, with a limit of 32 per outbound and separate 10-second
+deadlines for server dial, handshake, authentication, and channel open.
+
+Unsupported options include `smux`, TLS and `skip-cert-verify`, alternative
+transports, `dialer-proxy`, `interface-name`, per-node `routing-mark`, `ip-version`,
+`tfo`, and `mptcp`. Agent, keyboard-interactive, certificate and unauthenticated
+login, legacy RSA/SHA-1 signatures, DSA, PEM/PKCS#8 and PuTTY private key formats,
+shell, command execution, and reverse forwarding are unsupported.
+[Mihomo SSH configuration](https://wiki.metacubex.one/config/proxies/ssh/) ·
+[ADR 0030](adr/0030-ssh-outbound.md)
+
+Simplified Chinese translation of this section is pending.
+
 ### Outbound TCP multiplexing
 
 VMess AEAD, VLESS, and Trojan can multiplex TCP flows over one or more
@@ -606,6 +672,7 @@ carries UDP over CONNECT-IP, and its L4 mode accepts TCP only. [HTTP adapter](ht
 `skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 after an
 explicit warning; it stays off by default.
 Hysteria2 supports [`ports`, `mport`, and `hop-interval`](#hysteria2-port-hopping).
+[SSH](#ssh-outbound) requires explicit host-key pins in both frontends.
 `ws-opts.path`, `ws-opts.headers`, legacy `ws-path`/`ws-headers`,
 `servername`/`sni`, `tls`, and `cipher` are parsed. The WebSocket `Host` header
 is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
@@ -1139,6 +1206,7 @@ UDP outbound support:
 | VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
 | Trojan      | Implemented: command 0x03 over the configured stream transport           |
 | HTTP        | TCP CONNECT only. UDP returns `Unsupported`                              |
+| SSH         | TCP `direct-tcpip` only. UDP returns `Unsupported`                        |
 
 Trojan UDP sends one SOCKS5-addressed frame per datagram (address, big-endian
 length, CRLF, payload). Frames are capped at 8192 bytes and never split; larger

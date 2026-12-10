@@ -47,7 +47,9 @@ still in progress.
 - `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
   `GEOIP,PRIVATE` use built-in ranges. See [Geo data](#geo-data).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
-  Trojan, VLESS, VMess AEAD, and Hysteria2 (QUIC). The ordinary HTTP outbound
+  Trojan, VLESS, VMess AEAD, Hysteria2 (QUIC), and SSH. The SSH outbound
+  requires pinned host keys and carries TCP only. See [SSH configuration](docs/config.md#ssh-outbound).
+  The ordinary HTTP outbound
   uses TCP CONNECT and rejects UDP flows. Trojan, VLESS, and VMess
   support TCP, WebSocket, and gRPC. VLESS and VMess also support mihomo's
   HTTP/1.1 camouflage (`http`) and HTTP/2 (`h2`) transports. Trojan requires
@@ -382,6 +384,7 @@ do for any other UDP flow.
 | SOCKS5      | Yes: UDP ASSOCIATE, no-auth and username/password                                 |
 | Shadowsocks | Yes: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305); single base64 PSK |
 | Hysteria2   | Yes: QUIC datagrams via `rsteria2`                                                |
+| SSH         | No. TCP `direct-tcpip` only                                                       |
 | VLESS       | Yes: UDP command over the configured stream transport                             |
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
 | Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum        |

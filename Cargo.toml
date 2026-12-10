@@ -19,7 +19,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [workspace.dependencies]
 aes = "0.9"
@@ -50,6 +50,14 @@ md-5 = "0.11"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.8"
 rcgen = "0.13"
+russh = { version = "=0.66.1", default-features = false, features = [
+    "ring",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "cipher-aes-gcm",
+    "cipher-aes-ctr",
+] }
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = [
     "ring",

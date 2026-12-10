@@ -16,6 +16,7 @@ mod shadowsocks;
 mod smux;
 pub mod sniff;
 mod socks5_udp;
+mod ssh;
 mod target;
 mod tls;
 mod transport;
@@ -36,6 +37,7 @@ pub use inbound::{
 pub use outbound::{Hysteria2HopConfig, Hysteria2Outbound, Outbound};
 pub use smux::SmuxPool;
 pub use socks5_udp::MAX_UDP_FLOWS_PER_ASSOCIATION;
+pub use ssh::SshOutbound;
 pub use target::{Target, TargetHost};
 pub use transport::StreamTransport;
 pub use udp::{
