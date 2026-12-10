@@ -76,6 +76,7 @@ tun:
   strict-route: false
   dns-hijack:
     - any:53
+    - tcp://any:53
   route-exclude-address:
     - 203.0.113.200/32
     - 2001:db8:3::/64
@@ -86,6 +87,9 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.0/15
+  fake-ip-filter: [policy.test]
+  nameserver-policy:
+    policy.test: tcp://198.51.100.2:53
   nameserver:
     - 127.0.0.1:15353
 
@@ -180,6 +184,8 @@ ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_socks5.py" >"$TMP/socks.log"
 ip netns exec "$NS" python3 "$ROOT/tests/netns/echo_servers.py" >"$TMP/echo.log" 2>&1 &
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" 198.51.100.2 >"$TMP/echo-veth.log" 2>&1 &
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" 2001:db8:2::2 >"$TMP/echo-v6.log" 2>&1 &
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 198.51.100.2 53 >"$TMP/dns-v4.log" 2>&1 &
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 198.51.100.2 53 tcp >"$TMP/dns-tcp.log" 2>&1 &
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 2001:db8:2::2 53 >"$TMP/dns-v6.log" 2>&1 &
 sleep 1
 
@@ -329,6 +335,8 @@ if [ "$tun_rp_filter" != "0" ]; then
 fi
 
 ip netns exec "$NS" python3 "$ROOT/tests/netns/client.py" || fail "local client failed"
+ip netns exec "$NS" python3 "$ROOT/tests/netns/client_forwarded.py" local-tcp-dns ||
+    fail "local TCP DNS failed"
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" ||
     fail "forwarded client failed"
 
@@ -337,6 +345,24 @@ assert_hybrid_cleanup
 [ "$(ip netns exec "$NS" ip -6 -j rule show pref 110)" = "$disjoint_rule" ] ||
     fail "hybrid startup or cleanup changed the disjoint IPv6 rule"
 ip netns exec "$NS" ip -6 rule del pref 110 fwmark 0x4/0x6 lookup main protocol static
+
+# Each hijack selector applies only to its transport on the forwarded path.
+# The real peer offers both transports on port 53 to detect accidental capture.
+cp "$TMP/config.yaml" "$TMP/config-both.yaml"
+sed '/    - any:53/d' "$TMP/config-both.yaml" >"$TMP/config.yaml"
+start_hybrid
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" tcp-only ||
+    fail "TCP-only forwarded DNS hijack failed"
+stop_hybrid
+assert_hybrid_cleanup
+
+sed '\|    - tcp://any:53|d' "$TMP/config-both.yaml" >"$TMP/config.yaml"
+start_hybrid
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" udp-only ||
+    fail "UDP-only forwarded DNS hijack failed"
+stop_hybrid
+assert_hybrid_cleanup
+mv "$TMP/config-both.yaml" "$TMP/config.yaml"
 
 # Disable IPv6 on every existing interface, then leave IPv6 enabled for new
 # interfaces. The new TUN must not make this IPv4-only namespace look dual-stack.

@@ -176,6 +176,8 @@ wildcard accepts IPv4 REDIRECT as well when the bound socket has
 unavailable loopback family leaves that traffic on its original path. With
 Linux transparent capture, `dns.listen` can specify port `0`. The service binds
 TCP and UDP to the same kernel-assigned port and uses it in the redirect rules.
+The DNS TCP listener handles multiple two-byte length-prefixed requests per
+connection, with a 10-second idle timeout while waiting for the next request.
 The resolver records a TTL-bounded IP-to-domain map. `nameservers` accepts bare
 IPs, `udp://`, `tcp://`, DoT (`tls://`), DoH (`https://`), and DoQ (`quic://`)
 endpoints.
@@ -1281,18 +1283,26 @@ Mapping and deviations:
 - `device` is the TUN name (`xudao0` when unset). Creation is exclusive; an
   existing interface with the same name is an error.
 - `mtu` sets the TUN MTU (default 1500).
-- `stack` is ignored; there is no gVisor/system/mips userspace stack.
-- `auto-route` and `auto-redirect` are approximated: the hybrid always installs
-  the nftables and policy-routing state it needs.
-- `auto-detect-interface` is ignored; outbound sockets use the system route and
-  the `0x4` mark.
-- `strict-route` is not enforced.
-- `dns-hijack` entries with UDP/53 relay forwarded DNS through the TUN when
-  the listener provides a usable address for the query family. Forwarded UDP
-  can use a specific non-loopback listener address. Local DNS follows the
-  loopback redirect eligibility above. `tcp://` entries are approximated by
-  proxying TCP DNS as a normal connection.
-- `route-exclude-address` CIDRs bypass TCP and UDP capture in both families.
+- `stack` accepts strings such as `mips` and warns that the selection is
+  ignored. The Linux hybrid uses the kernel TCP stack and a raw L3 TUN for UDP.
+- The hybrid always installs the nftables and policy routes it needs, including
+  with `auto-route: true` and `auto-redirect: true`. Outbound sockets use the
+  system route and the `0x4` mark for interface selection. Setting
+  `auto-detect-interface` leaves that behavior in place. The hybrid does not
+  enforce `strict-route`.
+- Forwarded `dns-hijack` requires `dns.enable`. `any:53` and `udp://any:53`
+  select UDP/53. `tcp://any:53` selects TCP/53. Other selectors produce a warning.
+  Forwarded UDP uses the TUN and requires a DNS socket reachable in the query
+  family. Forwarded TCP uses the transparent TCP listener and relays to the
+  bound DNS service, so the client and DNS socket can use different IP families.
+  Both use the configured DNS policy, including fake IP and upstream selection.
+- Local TCP/53 and UDP/53 continue to use the loopback redirect eligibility
+  above, independent of the forwarded `dns-hijack` selectors. When TCP hijack is
+  configured and the DNS bind limits local TCP redirects, startup reports that
+  limitation. Android VPN applies its own port 53 capture when DNS is enabled.
+  [Mihomo TUN reference](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](android-udp.md)
+- Built-in bypass ranges and `route-exclude-address` CIDRs apply to forwarded
+  TCP and UDP, including forwarded DNS.
 - If no transparent inbound exists, an implicit transparent TCP listener starts
   at `0.0.0.0:7893` (up to ten consecutive ports are tried). It also binds a
   v6-only `[::]:7893` socket with `IPV6_V6ONLY=1` on the same port. An explicit
@@ -1321,13 +1331,15 @@ Mapping and deviations:
   interface and warns when the global value is strict.
 
 The root-only e2e harness is `tests/netns/udp_hybrid.sh`; see the README. It
-covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, IPv6 DNS bypass with a
-v4-only DNS listener, IPv6 UDP route conflict rollback and retry, IPv4-only
-fallback, and shutdown cleanup.
+covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, local and forwarded TCP DNS
+with multiple requests, TCP-only and UDP-only forwarded selectors, DNS policy
+and marked TCP upstream traffic. It also covers IPv6 DNS bypass where the
+listener cannot accept local IPv6 DNS or relay forwarded IPv6 UDP, IPv6 UDP
+route conflict rollback and retry, IPv4-only fallback, and shutdown cleanup.
 `tests/netns/tproxy_dns.py` exercises local IPv4 and IPv6 DNS over TCP and UDP
 with TUN disabled, including mismatched binds, `bindv6only`, and ephemeral ports.
 
-Translation status: the `zh-CN` update for this section is pending.
+[Chinese](i18n/zh-CN/config.md#linux-混合-tun-与-dns-劫持)
 
 ### 5.6 Process and UID attribution (Linux)
 

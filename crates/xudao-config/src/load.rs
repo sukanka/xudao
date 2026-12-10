@@ -8,7 +8,7 @@ use crate::error::ConfigError;
 use crate::mihomo;
 use crate::model::{
     Config, DIRECT, EBPF_MAX_RULES_HARD, FindProcessMode, GroupKind, Mode, Outbound, ProxyGroup,
-    REJECT,
+    REJECT, dns_hijack_entry,
 };
 use crate::native;
 use crate::provider_files::{
@@ -626,34 +626,22 @@ pub(crate) fn validate(
                         .to_string(),
                 );
         }
-        let mut forwards_tcp_dns = false;
+        let mut requests_dns = false;
         for entry in &tun.dns_hijack {
             match dns_hijack_entry(entry) {
-                    Some((tcp_only, port)) => {
-                        if port != 53 {
-                            warnings.push(format!(
-                                "tun.dns-hijack entry `{entry}` is not port 53; only UDP/53 capture is implemented"
-                            ));
-                        }
-                        if tcp_only {
-                            forwards_tcp_dns = true;
-                        } else if !config.dns.enable {
-                            warnings.push(
-                                "tun.dns-hijack requests UDP/53 capture but dns.enable is false; forwarded DNS will not be intercepted"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                    None => warnings.push(format!(
-                        "tun.dns-hijack entry `{entry}` is not understood; expected any:53, udp://any:53, or tcp://any:53"
-                    )),
-                }
+                Some((_, 53)) => requests_dns = true,
+                Some(_) => warnings.push(format!(
+                    "tun.dns-hijack entry `{entry}` is ignored; capture supports port 53"
+                )),
+                None => warnings.push(format!(
+                    "tun.dns-hijack entry `{entry}` is ignored; expected any:53, udp://any:53, or tcp://any:53"
+                )),
+            }
         }
-        if forwards_tcp_dns {
+        if requests_dns && !config.dns.enable {
             warnings.push(
-                    "forwarded TCP DNS hijack is approximated: TCP/53 is proxied as a normal TCP connection"
-                        .to_string(),
-                );
+                "tun.dns-hijack requires dns.enable; forwarded DNS hijack is disabled".to_string(),
+            );
         }
     }
     validate_ebpf(config, warnings)?;
@@ -788,17 +776,6 @@ fn validate_tun_device(device: &str) -> Result<(), ConfigError> {
             "tun.device `{device}` is not a valid Linux interface name (1-15 characters: letters, digits, `_`, `-`, `.`)"
         )))
     }
-}
-
-/// Parse a mihomo `dns-hijack` entry into `(tcp_only, port)`.
-fn dns_hijack_entry(entry: &str) -> Option<(bool, u16)> {
-    let (scheme, target) = match entry.split_once("://") {
-        Some((scheme, target)) => (Some(scheme), target),
-        None => (None, entry),
-    };
-    let port = target.rsplit_once(':')?.1.parse::<u16>().ok()?;
-    let tcp_only = scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("tcp"));
-    Some((tcp_only, port))
 }
 
 fn rule_uses_process_metadata(rule: &xudao_rules::Rule) -> bool {

@@ -80,8 +80,12 @@ Userspace:
 - Local DNS uses output REDIRECT in the families where the bound DNS sockets
   accept the loopback destination. Forwarded UDP/53 is captured by the TUN
   when `tun.dns-hijack` requests UDP and the relay has a bound listener address
-  for the query family. `tcp://` hijack entries are approximated by normal TCP
-  proxying. [ADR 0005](0005-ipv6-tcp-transparent.md)
+  for the query family. `tcp://any:53` instead selects TCP/53 connections
+  accepted by the hybrid transparent listener. The accept path relays their
+  byte stream over a marked local socket to the DNS service. This lets IPv4
+  and IPv6 clients use the same resolver, regardless of the DNS bind family.
+  DNS-over-TCP framing, connection limits, timeouts, and resolver selection
+  belong to the DNS service. [ADR 0005](0005-ipv6-tcp-transparent.md)
 
 The nft table reserves ownership with dormant hooks until the policy routes
 and rules are installed. IPv6 UDP capture requires an IPv6-enabled interface

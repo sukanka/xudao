@@ -83,6 +83,13 @@ impl DnsListener {
         }
     }
 
+    pub(crate) fn tcp_target(self) -> Option<SocketAddr> {
+        self.tcp
+            .ipv4
+            .or(self.tcp.ipv6)
+            .filter(|target| target.port() != 0)
+    }
+
     pub(crate) fn udp_targets(self) -> DnsTargets {
         self.udp
     }
