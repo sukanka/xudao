@@ -1,10 +1,11 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use xudao_common::net::{OutboundSockets, SocketPath};
 
@@ -35,6 +36,41 @@ enum ResolveKind {
     Direct,
 }
 
+/// Optional TCP keep-alive tuning for outbound sockets.
+///
+/// Unset values leave the operating-system default in place. Wrapping the
+/// settings in an `Option` on [`TcpOptions`] lets a dialer opt out of
+/// keep-alive entirely, which mirrors mihomo on Android.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeepAliveOptions {
+    idle: Option<Duration>,
+    interval: Option<Duration>,
+}
+
+impl KeepAliveOptions {
+    pub const fn new(idle: Option<Duration>, interval: Option<Duration>) -> Self {
+        Self { idle, interval }
+    }
+}
+
+/// Connection policy applied when creating outbound TCP sockets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpOptions {
+    /// Try every resolved address concurrently and keep the first success.
+    concurrent: bool,
+    /// `None` leaves `SO_KEEPALIVE` disabled for new sockets.
+    keep_alive: Option<KeepAliveOptions>,
+}
+
+impl TcpOptions {
+    pub const fn new(concurrent: bool, keep_alive: Option<KeepAliveOptions>) -> Self {
+        Self {
+            concurrent,
+            keep_alive,
+        }
+    }
+}
+
 /// Outbound dialing context: socket mark plus an optional host resolver.
 ///
 /// The operating system resolver is available when socket protection is optional.
@@ -43,6 +79,7 @@ pub struct Dialer {
     mark: Option<u32>,
     resolver: Option<Arc<dyn HostResolver>>,
     sockets: OutboundSockets,
+    tcp: TcpOptions,
 }
 
 impl Dialer {
@@ -51,12 +88,19 @@ impl Dialer {
             mark,
             resolver,
             sockets: OutboundSockets::default(),
+            tcp: TcpOptions::default(),
         }
     }
 
     /// Apply the embedder's socket policy to every connection and lookup.
     pub fn with_socket_policy(mut self, sockets: OutboundSockets) -> Self {
         self.sockets = sockets;
+        self
+    }
+
+    /// Apply the configured TCP concurrency and keep-alive policy.
+    pub fn with_tcp_options(mut self, tcp: TcpOptions) -> Self {
+        self.tcp = tcp;
         self
     }
 
@@ -93,7 +137,7 @@ impl Dialer {
 
     /// Connect to an already resolved socket address.
     pub async fn connect_addr(&self, address: SocketAddr) -> Result<TcpStream> {
-        connect_addr(address, self.mark, &self.sockets).await
+        connect_addr_until(address, self.mark, &self.sockets, self.tcp, CONNECT_TIMEOUT).await
     }
 
     /// Resolve a DIRECT target to socket addresses, preserving address order.
@@ -212,24 +256,33 @@ impl Dialer {
             )));
         }
 
-        let mut last_error = None;
-        for address in addresses {
-            match self.connect_addr(SocketAddr::new(address, port)).await {
-                Ok(stream) => return Ok(stream),
-                Err(ProxyError::Io(error)) => {
-                    last_error = Some(error.to_string());
-                }
-                Err(ProxyError::Connect(error)) => {
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(error),
+        let result = if addresses.len() == 1 {
+            self.connect_addr(SocketAddr::new(addresses[0], port)).await
+        } else {
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
+            if self.tcp.concurrent {
+                dial_parallel(
+                    &addresses,
+                    port,
+                    self.mark,
+                    &self.sockets,
+                    self.tcp,
+                    deadline,
+                )
+                .await
+            } else {
+                dial_dual_stack(
+                    &addresses,
+                    port,
+                    self.mark,
+                    &self.sockets,
+                    self.tcp,
+                    deadline,
+                )
+                .await
             }
-        }
-
-        Err(ProxyError::Connect(match last_error {
-            Some(error) => format!("{host}:{port}: {error}"),
-            None => format!("{host}:{port}: no connection succeeded"),
-        }))
+        };
+        result.map_err(|error| host_error(&host, port, error))
     }
 
     async fn resolve(&self, host: &str, port: u16, kind: ResolveKind) -> Result<Vec<IpAddr>> {
@@ -271,10 +324,12 @@ fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_string()
 }
 
-async fn connect_addr(
+async fn connect_addr_until(
     address: SocketAddr,
     mark: Option<u32>,
     sockets: &OutboundSockets,
+    tcp: TcpOptions,
+    limit: Duration,
 ) -> Result<TcpStream> {
     let future = async {
         let socket = Socket::new(
@@ -288,6 +343,7 @@ async fn connect_addr(
         if let Some(mark) = mark {
             socket.set_mark(mark)?;
         }
+        apply_tcp_options(&socket, tcp)?;
         match socket.connect(&address.into()) {
             Ok(()) => {}
             Err(error)
@@ -300,17 +356,150 @@ async fn connect_addr(
         if let Some(error) = stream.take_error()? {
             return Err(ProxyError::Io(error));
         }
-        stream.set_nodelay(true)?;
         Ok(stream)
     };
 
-    match timeout(CONNECT_TIMEOUT, future).await {
+    match timeout(limit, future).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(ProxyError::Connect(format!(
             "{address}: connection timed out"
         ))),
     }
+}
+
+/// Apply disabled Nagle and the configured TCP keep-alive settings.
+///
+/// Keep-alive is enabled with operating-system defaults when the policy carries
+/// no idle or interval values, matching mihomo's default keep-alive behavior.
+fn apply_tcp_options(socket: &Socket, tcp: TcpOptions) -> std::io::Result<()> {
+    socket.set_tcp_nodelay(true)?;
+    if let Some(keep_alive) = tcp.keep_alive {
+        let mut params = TcpKeepalive::new();
+        let mut configured = false;
+        if let Some(idle) = keep_alive.idle {
+            params = params.with_time(idle);
+            configured = true;
+        }
+        if let Some(interval) = keep_alive.interval {
+            params = params.with_interval(interval);
+            configured = true;
+        }
+        if configured {
+            socket.set_tcp_keepalive(&params)?;
+        } else {
+            socket.set_keepalive(true)?;
+        }
+    }
+    Ok(())
+}
+
+fn host_error(host: &str, port: u16, error: ProxyError) -> ProxyError {
+    match error {
+        ProxyError::Io(error) => ProxyError::Connect(format!("{host}:{port}: {error}")),
+        ProxyError::Connect(error) => ProxyError::Connect(format!("{host}:{port}: {error}")),
+        error => error,
+    }
+}
+
+async fn dial_sequential(
+    addresses: &[IpAddr],
+    port: u16,
+    mark: Option<u32>,
+    sockets: &OutboundSockets,
+    tcp: TcpOptions,
+    deadline: Instant,
+) -> Result<TcpStream> {
+    let mut last_error = None;
+    for address in addresses {
+        let address = SocketAddr::new(*address, port);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match connect_addr_until(address, mark, sockets, tcp, remaining).await {
+            Ok(stream) => return Ok(stream),
+            Err(error @ ProxyError::Io(_)) | Err(error @ ProxyError::Connect(_)) => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        ProxyError::Connect("no connection attempt had time remaining".to_string())
+    }))
+}
+
+async fn dial_parallel(
+    addresses: &[IpAddr],
+    port: u16,
+    mark: Option<u32>,
+    sockets: &OutboundSockets,
+    tcp: TcpOptions,
+    deadline: Instant,
+) -> Result<TcpStream> {
+    let mut tasks = JoinSet::new();
+    for address in addresses {
+        let address = *address;
+        let sockets = OutboundSockets::clone(sockets);
+        tasks.spawn(async move {
+            let target = SocketAddr::new(address, port);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            connect_addr_until(target, mark, &sockets, tcp, remaining).await
+        });
+    }
+    collect_first(tasks).await
+}
+
+async fn dial_dual_stack(
+    addresses: &[IpAddr],
+    port: u16,
+    mark: Option<u32>,
+    sockets: &OutboundSockets,
+    tcp: TcpOptions,
+    deadline: Instant,
+) -> Result<TcpStream> {
+    let (ipv4, ipv6): (Vec<IpAddr>, Vec<IpAddr>) = addresses
+        .iter()
+        .copied()
+        .partition(|address| address.is_ipv4());
+    match (ipv4.is_empty(), ipv6.is_empty()) {
+        (true, true) => Err(ProxyError::Connect("no addresses returned".to_string())),
+        (false, true) => dial_sequential(&ipv4, port, mark, sockets, tcp, deadline).await,
+        (true, false) => dial_sequential(&ipv6, port, mark, sockets, tcp, deadline).await,
+        // With no per-outbound address-family preference, mihomo races the two
+        // family groups and keeps the first success, dialing sequentially
+        // inside each family.
+        (false, false) => {
+            let mut tasks = JoinSet::new();
+            for family in [ipv4, ipv6] {
+                let sockets = OutboundSockets::clone(sockets);
+                tasks.spawn(async move {
+                    dial_sequential(&family, port, mark, &sockets, tcp, deadline).await
+                });
+            }
+            collect_first(tasks).await
+        }
+    }
+}
+
+async fn collect_first(mut tasks: JoinSet<Result<TcpStream>>) -> Result<TcpStream> {
+    let mut errors = Vec::new();
+    let mut fatal = None;
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(stream)) => {
+                tasks.abort_all();
+                return Ok(stream);
+            }
+            Ok(Err(error @ (ProxyError::Protect(_) | ProxyError::Unsupported(_)))) => {
+                fatal = Some(error);
+            }
+            Ok(Err(error)) => errors.push(error.to_string()),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    if let Some(error) = fatal {
+        return Err(error);
+    }
+    Err(ProxyError::Connect(errors.join("; ")))
 }
 
 async fn bind_udp(
@@ -351,5 +540,7 @@ async fn bind_udp(
     }
 }
 
+#[cfg(all(test, not(target_os = "android")))]
+mod dialing_tests;
 #[cfg(all(test, not(target_os = "android")))]
 mod protection_tests;

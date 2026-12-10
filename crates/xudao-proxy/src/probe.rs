@@ -166,12 +166,12 @@ pub struct ProbeResponse {
     pub delay: Duration,
 }
 
-/// Perform an HTTP GET through an outbound and return the observed latency.
+/// Perform an HTTP probe through an outbound and return the observed latency.
 ///
 /// Any 2xx response counts as healthy.
 pub async fn http_delay(outbound: &Outbound, url: &str, dialer: &Dialer) -> Result<Duration> {
     Ok(
-        http_probe(outbound, url, dialer, DEFAULT_PROBE_TIMEOUT, None)
+        http_probe(outbound, url, dialer, DEFAULT_PROBE_TIMEOUT, None, false)
             .await?
             .delay,
     )
@@ -187,8 +187,10 @@ pub async fn http_probe(
     dialer: &Dialer,
     request_timeout: Duration,
     expected_status: Option<u16>,
+    unified_delay: bool,
 ) -> Result<ProbeResponse> {
-    let response = http_probe_response(outbound, url, dialer, request_timeout).await?;
+    let response =
+        http_probe_response(outbound, url, dialer, request_timeout, unified_delay).await?;
     let status = response.status;
     let healthy = match expected_status {
         Some(expected) => status == expected,
@@ -206,11 +208,17 @@ pub async fn http_probe(
 }
 
 /// Perform an HTTP probe and let the caller decide which statuses to accept.
+///
+/// With `unified_delay` enabled the first request warms the connection and the
+/// reported latency covers a second request on that connection, matching
+/// mihomo. The default keeps the latency of the first request, including
+/// connection establishment.
 pub async fn http_probe_response(
     outbound: &Outbound,
     url: &str,
     dialer: &Dialer,
     request_timeout: Duration,
+    unified_delay: bool,
 ) -> Result<ProbeResponse> {
     let url = HttpUrl::parse(url)?;
     let host = match url.host.parse::<IpAddr>() {
@@ -225,8 +233,13 @@ pub async fn http_probe_response(
     };
     let started = Instant::now();
 
+    // HEAD has no response body, so a second request can reuse the same
+    // connection without HTTP body framing. The default GET preserves the
+    // existing single-request behavior.
+    let method = if unified_delay { "HEAD" } else { "GET" };
+    let connection = if unified_delay { "keep-alive" } else { "close" };
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xudao-health-check\r\nConnection: close\r\n\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xudao-health-check\r\nConnection: {connection}\r\n\r\n",
         url.path,
         url.host_header()
     );
@@ -241,22 +254,41 @@ pub async fn http_probe_response(
             stream
         };
         stream.write_all(request.as_bytes()).await?;
-        let head = http::read_head(&mut stream, MAX_HEAD_BYTES).await?;
-        http::status_code(&head).ok_or_else(|| {
-            ProxyError::Protocol("health check returned a malformed response".to_string())
-        })
+        let first = status_of(http::read_head(&mut stream, MAX_HEAD_BYTES).await?)?;
+        if !unified_delay {
+            return Ok((first, started.elapsed()));
+        }
+
+        let second_started = Instant::now();
+        let second = async {
+            stream.write_all(request.as_bytes()).await?;
+            status_of(http::read_head(&mut stream, MAX_HEAD_BYTES).await?)
+        }
+        .await;
+        match second {
+            Ok(status) => Ok((status, second_started.elapsed())),
+            Err(error) => {
+                // Keep the first response and its full elapsed time when the
+                // warm connection cannot carry a second request, as mihomo does.
+                tracing::debug!(%error, "unified delay second request failed");
+                Ok((first, started.elapsed()))
+            }
+        }
     };
 
     match timeout(limit, probe).await {
-        Ok(Ok(status)) => Ok(ProbeResponse {
-            status,
-            delay: started.elapsed(),
-        }),
+        Ok(Ok((status, delay))) => Ok(ProbeResponse { status, delay }),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(ProxyError::Connect(format!(
             "health check timed out after {limit:?}"
         ))),
     }
+}
+
+fn status_of(head: Vec<u8>) -> Result<u16> {
+    http::status_code(&head).ok_or_else(|| {
+        ProxyError::Protocol("health check returned a malformed response".to_string())
+    })
 }
 
 #[cfg(test)]
@@ -339,6 +371,7 @@ mod tests {
             &Dialer::default(),
             Duration::from_secs(5),
             Some(200),
+            false,
         )
         .await
         .expect("expected status");
@@ -350,10 +383,54 @@ mod tests {
             &Dialer::default(),
             Duration::from_secs(5),
             Some(204),
+            false,
         )
         .await
         .expect_err("status mismatch");
         assert!(error.to_string().contains("status 200"), "{error}");
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn unified_delay_measures_the_second_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            for (index, response) in [
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".as_slice(),
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .as_slice(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut request = [0u8; 1024];
+                let read = stream.read(&mut request).await.expect("read request");
+                assert!(read > 0);
+                if index == 0 {
+                    assert!(
+                        std::str::from_utf8(&request[..read])
+                            .expect("utf8")
+                            .starts_with("HEAD ")
+                    );
+                }
+                stream.write_all(response).await.expect("write response");
+            }
+        });
+
+        let url = format!("http://{address}/generate_204");
+        let probe = http_probe(
+            &Outbound::Direct,
+            &url,
+            &Dialer::default(),
+            Duration::from_secs(5),
+            None,
+            true,
+        )
+        .await
+        .expect("unified delay probe");
+        assert_eq!(probe.status, 201);
         server.await.expect("server task");
     }
 }

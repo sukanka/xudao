@@ -931,8 +931,9 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
-warning; native TOML keeps the fail-closed error. General settings such as
-`unified-delay`, `tcp-concurrent`, keep-alive values, profile persistence,
+warning; native TOML keeps the fail-closed error. `tcp-concurrent`,
+`keep-alive-idle`, `keep-alive-interval`, and `unified-delay` drive outbound
+TCP dialing and health-check measurement (5.9). Profile persistence,
 geodata/geox URLs, `interface-name`, and `routing-mark` are stored for future
 runtimes. `external-controller-cors` is applied by the control API (5.8).
 `find-process-mode` drives Linux-local attribution (5.6); it is
@@ -1522,6 +1523,36 @@ allowed origins, preflight handling that does not require the secret, and no
 Native TOML does not expose CORS yet.
 
 Translation status: the `zh-CN` update for this section is pending.
+
+### 5.9 Outbound TCP dialing
+
+`tcp-concurrent`, `keep-alive-idle`, `keep-alive-interval`, and `unified-delay`
+are applied to the outbound socket dialer. They follow mihomo's semantics and
+preserve the routing mark, socket protection, and resolver role of every
+connection.
+
+- `tcp-concurrent: true` resolves the destination once and races every address
+  concurrently, keeping the first success and canceling the rest. `false`
+  (default) races the IPv4 and IPv6 families, dialing addresses sequentially
+  within each family and keeping the first success. A single address is dialed
+  directly.
+- The whole hostname dial shares one connect budget. Each attempt uses the time
+  that remains, so a dead address cannot multiply the timeout by the number of
+  resolved addresses.
+- `keep-alive-idle` and `keep-alive-interval` are seconds. Setting either value
+  enables `SO_KEEPALIVE` and writes the corresponding `TCP_KEEPIDLE` or
+  `TCP_KEEPINTVL`. Omitting both enables keep-alive with operating-system
+  defaults, and a value of `0` leaves that parameter at the OS default.
+  Keep-alive is disabled on Android regardless of the setting, matching mihomo.
+- `unified-delay: false` (default) measures a health check from before the
+  outbound connection through the first response, including connection and
+  protocol handshakes. `unified-delay: true` first warms the connection, then
+  reports the time of a second `HEAD` request on that connection, excluding
+  connection establishment. If the second request fails on an HTTP health-check
+  URL, the first response and its full elapsed time are reported.
+
+These options are read from the mihomo frontend. Native TOML does not expose
+them yet.
 
 ## 6. Canonical semantics
 
