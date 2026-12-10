@@ -595,8 +595,14 @@ non-AEAD VMess, authenticated transports, and plugin-based Shadowsocks are
 skipped with an aggregate warning; the warning names the node type and never
 includes credentials or node names. For the supported TCP subset and the
 options that cause a node to be skipped, see
-[outbound TCP multiplexing](#outbound-tcp-multiplexing). HTTP outbounds that set `udp: true` stay
-usable with a warning that HTTP outbound UDP is not implemented.
+[outbound TCP multiplexing](#outbound-tcp-multiplexing).
+
+The ordinary `type: http` outbound opens TCP CONNECT tunnels. Setting
+`udp: true` on an HTTP node produces a warning. The node remains usable for
+TCP and rejects UDP flows. Mihomo has a separate `type: masque` outbound.
+MASQUE defines CONNECT-UDP for datagrams. The v1.19.34 adapter's IP mode
+carries UDP over CONNECT-IP, and its L4 mode accepts TCP only. [HTTP adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/http.go) · [MASQUE adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [RFC 9298](https://www.rfc-editor.org/rfc/rfc9298)
+
 `skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 after an
 explicit warning; it stays off by default.
 Hysteria2 supports [`ports`, `mport`, and `hop-interval`](#hysteria2-port-hopping).
@@ -878,8 +884,8 @@ Known deviations from mihomo in this package:
   provider. A literal-IP `DIRECT` provider can bootstrap its cache. Other
   explicit routes require a seed. [HTTP provider download routing](provider-fetch-routing.md)
 - Section 5.2 describes DNS deviations and the supported `hosts` syntax.
-- UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
-  explicit error, and the frontend warns when an HTTP node sets `udp: true`.
+- Section 5.4 lists UDP-capable outbounds. The YAML frontend warns when
+  `udp: true` is set on a TCP-only HTTP CONNECT node.
 - Both frontends support `UID`/`PROCESS-*` rules and Linux `find-process-mode`.
   Forwarded traffic, containers in a separate network namespace, and SOCKS UDP
   lack an attributable local socket tuple. Android API 29+ can supply a UID for
@@ -1126,7 +1132,7 @@ UDP outbound support:
 | VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
 | VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
 | Trojan      | Implemented: command 0x03 over the configured stream transport           |
-| HTTP        | Not implemented: returns Unsupported                                     |
+| HTTP        | TCP CONNECT only. UDP returns `Unsupported`                              |
 
 Trojan UDP sends one SOCKS5-addressed frame per datagram (address, big-endian
 length, CRLF, payload). Frames are capped at 8192 bytes and never split; larger
@@ -1475,7 +1481,7 @@ errors. Startup and reload use the same validator.
   hopping, HTTP/1.1 camouflage, HTTP/2, gRPC, and outbound TCP `smux` over TCP
   and WebSocket. It also checks that nodes combining `smux` with any HTTP
   transport are skipped, along with warnings or skips for VLESS Reality and
-  xtls `flow`, legacy VMess, `h2mux`, and HTTP outbound UDP. The GeoSite
+  xtls `flow`, legacy VMess, `h2mux`, and `udp: true` on TCP-only HTTP nodes. The GeoSite
   regex fixture ships its own database. Its companion reload test selects
   an invalid DNS regex and checks the active rules and mixed listener.
   [GeoSite fixture](../tests/compat/mihomo/geosite-regex/config.yaml)

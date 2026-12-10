@@ -42,7 +42,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 - `GEOIP` 和 `GEOSITE` 路由使用本地 V2Ray 数据库。`GEOIP,LAN` 和
   `GEOIP,PRIVATE` 使用内置地址段。见 [GEO 数据](#geo-数据)。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
-  Trojan、VLESS、VMess AEAD 和 Hysteria2（QUIC）。Trojan、VLESS 和 VMess 支持
+  Trojan、VLESS、VMess AEAD 和 Hysteria2（QUIC）。普通 HTTP 出站仅通过 TCP CONNECT
+  建立连接，遇到 UDP 流时返回错误。Trojan、VLESS 和 VMess 支持
   TCP、WebSocket 和 gRPC。VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
   和 HTTP/2（`h2`）传输。Trojan 始终使用 TLS，VLESS 和 VMess 也可使用明文传输。
   VMess 支持 `auto`、`aes-128-gcm` 和 `chacha20-poly1305`。
@@ -100,7 +101,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证和
   rooted Android 的 root 辅助程序也仍待完成。
 - 非 Linux 平台的透明捕获。
-- HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
+- mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
+  mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`h2mux`、`yamux` 和 UDP 多路复用。
 - Android 服务与转发引擎的对接、TCP 数据包处理及其 UID 归属、APK 打包和真机验证。保护模式会
   阻止 Hysteria2、直连 DoQ 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
@@ -325,7 +327,7 @@ Linux 基准已记录路径计数及守护进程 CPU 时间，完整转发路径
 | VLESS       | 支持：在配置的流式传输上使用 UDP 命令                         |
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
 | Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                              |
-| HTTP        | 不支持；返回明确错误                                                           |
+| HTTP        | 仅支持 TCP CONNECT，UDP 流返回错误                                                     |
 
 Trojan UDP 在配置的传输上建立关联，每个数据报发送一个
 SOCKS5 地址帧：地址、大端长度、CRLF 和载荷。单帧上限 8192 字节，不做拆分；

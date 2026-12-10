@@ -1,5 +1,5 @@
-# Known deviation: HTTP outbound UDP is not implemented. The node loads and is
-# usable for TCP; loading warns.
+# Ordinary HTTP proxies use TCP CONNECT. This node loads for TCP and the YAML
+# frontend warns about the requested UDP capability.
 mixed-port: 7890
 
 proxies:

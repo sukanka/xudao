@@ -47,7 +47,8 @@ still in progress.
 - `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
   `GEOIP,PRIVATE` use built-in ranges. See [Geo data](#geo-data).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
-  Trojan, VLESS, VMess AEAD, and Hysteria2 (QUIC). Trojan, VLESS, and VMess
+  Trojan, VLESS, VMess AEAD, and Hysteria2 (QUIC). The ordinary HTTP outbound
+  uses TCP CONNECT and rejects UDP flows. Trojan, VLESS, and VMess
   support TCP, WebSocket, and gRPC. VLESS and VMess also support mihomo's
   HTTP/1.1 camouflage (`http`) and HTTP/2 (`h2`) transports. Trojan requires
   TLS. VLESS and VMess can use cleartext. VMess supports `auto`,
@@ -119,8 +120,8 @@ still in progress.
   GEOIP/GEOSITE, and rule sets). GKI 6.1 device validation and the rooted
   Android helper are pending.
 - Transparent capture on non-Linux platforms.
-- HTTP outbound UDP. It returns an explicit unsupported error instead of
-  falling back to DIRECT.
+- Mihomo's separate `masque` outbound. MASQUE defines CONNECT-UDP for datagrams.
+  Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `h2mux`, `yamux`, and UDP
   multiplexing.
 - Android service-to-engine forwarding, a TCP packet engine with socket owner
@@ -381,7 +382,7 @@ do for any other UDP flow.
 | VLESS       | Yes: UDP command over the configured stream transport                             |
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
 | Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum        |
-| HTTP        | Unsupported; returns a clear error                                                |
+| HTTP        | TCP CONNECT only. UDP returns an unsupported error                               |
 
 Trojan UDP opens an association over the configured transport and sends one
 SOCKS5-addressed frame per datagram with its address, big-endian length, CRLF,

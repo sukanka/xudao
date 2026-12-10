@@ -1046,7 +1046,7 @@ fn http_udp_fixture() {
         config.resolve_outbound("http-udp"),
         Some(Outbound::Http(_))
     ));
-    assert_warning(&loaded, "HTTP outbound UDP is not implemented");
+    assert_warning(&loaded, "TCP CONNECT only");
 }
 
 #[test]

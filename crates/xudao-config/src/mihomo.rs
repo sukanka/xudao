@@ -507,7 +507,7 @@ impl ProxyStats {
         }
         if self.http_udp > 0 {
             warnings.push(format!(
-                "{} HTTP proxy node(s) set udp: true; HTTP outbound UDP is not implemented and UDP flows through them will fail",
+                "{} HTTP proxy node(s) set udp: true. The HTTP outbound uses TCP CONNECT only and rejects UDP flows",
                 self.http_udp
             ));
         }
@@ -2976,7 +2976,7 @@ rules: ['MATCH,web']
             result
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("HTTP outbound UDP")),
+                .any(|warning| warning.contains("TCP CONNECT only")),
             "{:?}",
             result.warnings
         );
