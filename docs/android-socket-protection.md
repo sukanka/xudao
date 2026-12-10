@@ -34,9 +34,13 @@ All other JNI IDs return `false`. Each listed constructor also returns `false` f
 | Hysteria2 TCP, UDP and port hopping | Blocked before DNS lookup, cached-client reuse or QUIC setup. `rsteria2` creates and binds its own UDP socket.                                                                                                               |
 | Direct DoQ, including `#DIRECT`     | The resolver protects the UDP fd before bind and gives Quinn the bound socket through an adapter that opens no extra sockets. Bootstrap uses protected DNS sockets and TLS verifies the configured hostname.                  |
 | Proxied DNS, including proxied DoQ  | Requires a `DnsDialer` that opts in for the selected route. Proxied DoQ supplies Quinn with an abstract datagram socket. Its underlying session must protect every real socket, including retries through a pinned outbound. |
-| Remote provider downloads           | The direct and routed downloaders return `E_PROTECT` before network I/O. The planned VPN embedding rejects remote provider URLs during config validation and accepts local file providers.                                   |
+| Remote provider downloads           | The direct and routed downloaders return `E_PROTECT` before network I/O. Embedded core startup and reload reject remote provider URLs and accept local file providers.                                                 |
 
-`HostResolver` and `DnsDialer` default to ineligible in protected mode. The desktop engine adapters use that default. Implement `supports_socket_protection` only for paths that enforce the same pre-use check on every socket and preserve protection refusals. Linux callers can continue using either trait with its default method. DNS clients keep their configured upstream order, bootstrap, caching and fallback policies. A typed `DnsError::Protect` terminates the query, including address and nameserver retries.
+`HostResolver` and `DnsDialer` default to ineligible in protected mode. The
+core adapters opt in because they use the protected resolver and proxy dialer,
+including Android's direct DNS bootstrap. They preserve typed protection
+errors when passing between the resolver and proxy. A `DnsError::Protect`
+terminates the query, including address and nameserver retries.
 
 ## Platform integration
 

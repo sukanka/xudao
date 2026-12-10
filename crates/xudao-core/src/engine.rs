@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(target_os = "linux")]
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
@@ -10,21 +11,26 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use thiserror::Error;
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::net::TcpStream;
+#[cfg(target_os = "linux")]
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
+#[cfg(target_os = "linux")]
+use xudao_config::TunConfig;
 use xudao_config::{
     Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
     FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GeoSiteData, GroupKind, Inbound,
     InboundProtocols, Mode, Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate,
     ProviderCachePublication, ProviderCacheStatus, ProviderRefreshError, ProviderSource,
-    ProxyGroup, REJECT, StreamTransport as ConfigTransport, TunConfig,
+    ProxyGroup, ProxyProviderKind, REJECT, StreamTransport as ConfigTransport,
 };
-#[cfg(feature = "ebpf")]
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer};
 use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
+#[cfg(target_os = "linux")]
 use xudao_datapath::tun::{DnsCapture, HybridOptions};
 use xudao_dns::{
     BoxedIo, DnsDatagramSession, DnsDialer, DnsError, DnsMode, DnsService, DomainMap,
@@ -53,6 +59,7 @@ use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS,
 
 /// Upper bound for one blocking process/UID attribution call.
 const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
+const EMBEDDED_DNS_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -69,6 +76,10 @@ pub enum CoreError {
     },
     #[error("no inbound listeners are configured")]
     NoInbounds,
+    #[error("engine already has a running server or a start in progress")]
+    AlreadyRunning,
+    #[error(transparent)]
+    Protect(#[from] xudao_common::net::ProtectError),
     #[error("unsupported runtime feature: {0}")]
     Unsupported(String),
     #[error("failed to start transparent inbound `{name}`: {source}")]
@@ -82,7 +93,7 @@ pub enum CoreError {
         #[source]
         source: xudao_dns::DnsError,
     },
-    #[cfg(feature = "ebpf")]
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     #[error("eBPF fast path failed: {source}")]
     Ebpf {
         #[source]
@@ -105,6 +116,7 @@ pub struct Engine {
     state: ArcSwap<EngineState>,
     running: RwLock<Option<RunningControl>>,
     shared: Arc<SharedState>,
+    start_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Immutable routing snapshot built from one validated configuration.
@@ -329,6 +341,7 @@ pub struct RunningServer {
     addresses: Vec<(String, SocketAddr)>,
     handles: Vec<JoinHandle<()>>,
     generation: Arc<Mutex<RunningGeneration>>,
+    _start_guard: OwnedMutexGuard<()>,
 }
 
 struct RunningControl {
@@ -341,11 +354,14 @@ struct RunningControl {
 pub(crate) struct RunningGeneration {
     engine: Arc<Engine>,
     health_handles: Vec<JoinHandle<()>>,
+    embedded: bool,
     // Declared before the datapath fields so its `Drop` runs after packet tasks
     // are aborted in `Drop` and before the TPROXY/TUN nft tables are removed.
-    #[cfg(feature = "ebpf")]
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     ebpf: Option<EbpfServer>,
+    #[cfg(target_os = "linux")]
     _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
+    #[cfg(target_os = "linux")]
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
     dns: Option<DnsService>,
     refresh: Option<ProviderRefreshTask>,
@@ -353,6 +369,37 @@ pub(crate) struct RunningGeneration {
 }
 
 impl RunningServer {
+    fn new(
+        addresses: Vec<(String, SocketAddr)>,
+        handles: Vec<JoinHandle<()>>,
+        live: RunningGeneration,
+        start_guard: OwnedMutexGuard<()>,
+    ) -> Self {
+        let config = live.engine.config();
+        let generation = Arc::new(Mutex::new(live));
+        generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start_provider_updates(&config, Arc::downgrade(&generation));
+        Self {
+            addresses,
+            handles,
+            generation,
+            _start_guard: start_guard,
+        }
+    }
+
+    /// The live traffic handler and administrative handle shared across reloads.
+    pub fn engine(&self) -> Arc<Engine> {
+        Arc::clone(
+            &self
+                .generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .engine,
+        )
+    }
+
     pub fn addresses(&self) -> &[(String, SocketAddr)] {
         &self.addresses
     }
@@ -401,7 +448,12 @@ impl RunningServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = live.engine.current();
-        validate_reload_topology(&current.config, &config)?;
+        validate_reload_topology(&current.config, &config, live.embedded)?;
+        if live.embedded {
+            validate_embedded_config(&config)?;
+            #[cfg(target_os = "android")]
+            require_embedded_socket_protection()?;
+        }
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
         let resume = live.prepare_kernel(&state)?;
         let _publication = publish().inspect_err(|_| live.restore_kernel(&current, resume))?;
@@ -517,20 +569,24 @@ impl RunningGeneration {
         result.map(|_| ProviderCacheStatus::Changed)
     }
 
-    fn prepare_kernel(&mut self, state: &EngineState) -> Result<bool, CoreError> {
-        #[cfg(feature = "ebpf")]
-        {
-            self.prepare_fast_path_reload(state)
+    fn prepare_kernel(&mut self, _state: &EngineState) -> Result<bool, CoreError> {
+        if self.embedded {
+            return Ok(false);
         }
-        #[cfg(not(feature = "ebpf"))]
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
         {
-            reject_unsupported_fast_path(state)?;
+            self.prepare_fast_path_reload(_state)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+        {
+            #[cfg(target_os = "linux")]
+            reject_unsupported_fast_path(_state)?;
             Ok(false)
         }
     }
 
     fn restore_kernel(&mut self, _previous: &EngineState, _staged: bool) {
-        #[cfg(feature = "ebpf")]
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
         if _staged {
             // The candidate is suspended. Only re-enable acceleration after the
             // plan belonging to the still-live userspace snapshot is installed.
@@ -544,7 +600,7 @@ impl RunningGeneration {
         }
     }
 
-    #[cfg(feature = "ebpf")]
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     fn resume_kernel(&mut self) {
         if let Some(server) = self.ebpf.as_mut()
             && let Err(error) = server.resume()
@@ -561,7 +617,7 @@ impl RunningGeneration {
         self.engine.shared.seed_groups(&state.groups);
         self.engine.shared.retain_health(state, current);
         self.engine.state.store(Arc::clone(state));
-        #[cfg(feature = "ebpf")]
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
         if _resume {
             self.resume_kernel();
         }
@@ -571,7 +627,7 @@ impl RunningGeneration {
         self.health_handles = spawn_health_loops(state);
     }
 
-    #[cfg(feature = "ebpf")]
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     fn prepare_fast_path_reload(&mut self, state: &EngineState) -> Result<bool, CoreError> {
         if !state.config.ebpf.enable {
             return Ok(false);
@@ -625,15 +681,15 @@ impl RunningGeneration {
 
     /// Whether the live fast path needs periodic admission and delivery checks.
     pub fn monitors_fast_path(&self) -> bool {
-        #[cfg(feature = "ebpf")]
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
         return self.ebpf.as_ref().is_some_and(EbpfServer::guarded_active);
-        #[cfg(not(feature = "ebpf"))]
+        #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
         false
     }
 
     /// Suspend acceleration on loss of the namespace reservation or delivery path.
     pub fn check_fast_path(&mut self) -> Result<(), CoreError> {
-        #[cfg(feature = "ebpf")]
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
         if let Some(server) = self.ebpf.as_mut()
             && server.guarded_active()
             && let Err(error) = server.revalidate_guarded(self._hybrid.as_ref())
@@ -679,6 +735,11 @@ impl Drop for RunningServer {
         for handle in &live.health_handles {
             handle.abort();
         }
+        if live.embedded {
+            // A provider worker can still hold the generation while it retires.
+            // Close the embedded listener with the server owner.
+            live.dns = None;
+        }
     }
 }
 
@@ -710,7 +771,11 @@ fn spawn_health_loops(state: &Arc<EngineState>) -> Vec<JoinHandle<()>> {
 /// Rule, DNS, and fast-path plan changes are applied in process; everything that
 /// touches kernel listeners, the TUN device, eBPF topology, or socket marks needs
 /// a full restart.
-fn validate_reload_topology(current: &Config, next: &Config) -> Result<(), CoreError> {
+fn validate_reload_topology(
+    current: &Config,
+    next: &Config,
+    embedded: bool,
+) -> Result<(), CoreError> {
     if sorted_inbounds(current, false) != sorted_inbounds(next, false) {
         return Err(CoreError::RestartRequired(
             "non-transparent inbound listener",
@@ -725,10 +790,16 @@ fn validate_reload_topology(current: &Config, next: &Config) -> Result<(), CoreE
     if current.ebpf != next.ebpf {
         return Err(CoreError::RestartRequired("eBPF topology"));
     }
-    if dns_listen_addr(&current.dns) != dns_listen_addr(&next.dns)
-        || current.dns.enable != next.dns.enable
-    {
+    let listen = if embedded {
+        embedded_dns_listen_addr
+    } else {
+        dns_listen_addr
+    };
+    if listen(&current.dns) != listen(&next.dns) || current.dns.enable != next.dns.enable {
         return Err(CoreError::RestartRequired("DNS listener"));
+    }
+    if embedded && current.log_level != next.log_level {
+        return Err(CoreError::RestartRequired("log level"));
     }
     if outbound_mark_for(current) != outbound_mark_for(next) {
         return Err(CoreError::RestartRequired("outbound mark"));
@@ -758,6 +829,60 @@ fn outbound_mark_for(config: &Config) -> Option<u32> {
 fn dns_listen_addr(dns: &DnsConfig) -> SocketAddr {
     dns.listen
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 1053)))
+}
+
+fn embedded_dns_listen_addr(dns: &DnsConfig) -> SocketAddr {
+    dns.listen.unwrap_or(EMBEDDED_DNS_LISTEN)
+}
+
+fn validate_embedded_config(config: &Config) -> Result<(), CoreError> {
+    let unsupported = |feature: &str| CoreError::Unsupported(format!("{feature} in embedded mode"));
+    if !config.inbounds.is_empty() || config.api.is_some() {
+        return Err(unsupported("configured inbound listeners or control API"));
+    }
+    if config.ebpf != xudao_config::EbpfConfig::default() {
+        return Err(unsupported("eBPF settings"));
+    }
+    if config
+        .tun
+        .as_ref()
+        .is_some_and(|tun| tun.enable || !tun.route_exclude_address.is_empty())
+        || config.routing_mark.is_some()
+        || config.interface_name.is_some()
+    {
+        return Err(unsupported(
+            "Linux TUN capture, route exclusions, or socket routing settings",
+        ));
+    }
+    if embedded_dns_listen_addr(&config.dns) != EMBEDDED_DNS_LISTEN {
+        return Err(unsupported("DNS listen address other than 127.0.0.1:0"));
+    }
+    if config
+        .proxy_providers
+        .values()
+        .any(|provider| provider.kind != ProxyProviderKind::File || provider.url.is_some())
+        || config
+            .rule_provider_caches
+            .values()
+            .any(|provider| provider.kind != ProxyProviderKind::File || provider.url.is_some())
+        || config
+            .rule_providers
+            .values()
+            .any(|provider| provider.kind != ProxyProviderKind::File)
+    {
+        return Err(unsupported("remote providers"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn require_embedded_socket_protection() -> Result<(), CoreError> {
+    use xudao_common::net::{ProtectError, SocketPath, android_protector};
+
+    if !android_protector().can_protect(SocketPath::DialerTcp) {
+        return Err(ProtectError.into());
+    }
+    Ok(())
 }
 
 /// Compile the subset whose decisions depend only on the forwarded tuple.
@@ -852,7 +977,7 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
     }
 }
 
-#[cfg(not(feature = "ebpf"))]
+#[cfg(all(target_os = "linux", not(feature = "ebpf")))]
 fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     let ebpf = &state.config.ebpf;
     if !ebpf.enable {
@@ -876,7 +1001,7 @@ fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
 ///
 /// A `require = true` failure drops the bound listeners and the hybrid owner,
 /// which stops its relay tasks and removes the capture state.
-#[cfg(feature = "ebpf")]
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
 fn start_fast_path(
     state: &EngineState,
     hybrid: Option<&xudao_datapath::tun::HybridServer>,
@@ -913,13 +1038,14 @@ fn start_fast_path(
     }
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
 fn log_degraded_reload(error: &EbpfError) {
     tracing::warn!(code = "ebpf.reload.degraded", reason = error.code(), %error, "eBPF reload is using the userspace datapath");
 }
 
 const EPHEMERAL_BIND_RETRIES: usize = 8;
 
+#[cfg(target_os = "linux")]
 async fn bind_inbound(
     inbound: &Inbound,
     mut bind_udp: impl AsyncFnMut(SocketAddr) -> io::Result<UdpSocket>,
@@ -974,6 +1100,7 @@ impl Engine {
             state: ArcSwap::from(state),
             running: RwLock::default(),
             shared,
+            start_lock: Arc::default(),
         })
     }
 
@@ -981,12 +1108,54 @@ impl Engine {
         self.state.load_full()
     }
 
+    fn reserve_start(&self) -> Result<OwnedMutexGuard<()>, CoreError> {
+        Arc::clone(&self.start_lock)
+            .try_lock_owned()
+            .map_err(|_| CoreError::AlreadyRunning)
+    }
+
+    /// Start the userspace services for a normalized configuration.
+    /// The caller owns the packet dispatcher and cancels its flows on shutdown.
+    pub async fn start_embedded(self: Arc<Self>) -> Result<RunningServer, CoreError> {
+        let start_guard = self.reserve_start()?;
+        let state = self.current();
+        validate_embedded_config(&state.config)?;
+        #[cfg(target_os = "android")]
+        require_embedded_socket_protection()?;
+        let dns = start_dns(&state, EMBEDDED_DNS_LISTEN).await?;
+        let addresses = dns
+            .iter()
+            .map(|service| ("dns".to_string(), service.listen_addr()))
+            .collect();
+        Ok(RunningServer::new(
+            addresses,
+            Vec::new(),
+            RunningGeneration {
+                engine: self,
+                health_handles: spawn_health_loops(&state),
+                embedded: true,
+                #[cfg(all(target_os = "linux", feature = "ebpf"))]
+                ebpf: None,
+                #[cfg(target_os = "linux")]
+                _tproxy: Vec::new(),
+                #[cfg(target_os = "linux")]
+                _hybrid: None,
+                dns,
+                refresh: None,
+                observer: None,
+            },
+            start_guard,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn start(self: Arc<Self>) -> Result<RunningServer, CoreError> {
         self.start_inner(None).await
     }
 
     /// Start with an observer for changed scheduled rounds. Updates are live
     /// before the notification, including when the daemon has no observer.
+    #[cfg(target_os = "linux")]
     pub async fn start_with_reload(
         self: Arc<Self>,
         observer: ReloadNotifier,
@@ -994,10 +1163,12 @@ impl Engine {
         self.start_inner(Some(observer)).await
     }
 
+    #[cfg(target_os = "linux")]
     async fn start_inner(
         self: Arc<Self>,
         observer: Option<ReloadNotifier>,
     ) -> Result<RunningServer, CoreError> {
+        let start_guard = self.reserve_start()?;
         let state = self.current();
         if state.config.inbounds.is_empty() {
             return Err(CoreError::NoInbounds);
@@ -1005,22 +1176,10 @@ impl Engine {
 
         // Fail before binding listeners when a required fast path cannot exist
         // in this build. Without `require`, keep running on TPROXY/TUN.
-        #[cfg(not(feature = "ebpf"))]
+        #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
         reject_unsupported_fast_path(&state)?;
 
-        let dns = if state.config.dns.enable {
-            Some(
-                start_with_resolver(ListenerOptions {
-                    listen: dns_listen_addr(&state.config.dns),
-                    resolver: Arc::clone(&state.resolver),
-                    mark: state.outbound_mark,
-                })
-                .await
-                .map_err(|source| CoreError::Dns { source })?,
-            )
-        } else {
-            None
-        };
+        let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
         let dns_port = dns
             .as_ref()
             .map(DnsService::listen_addr)
@@ -1115,7 +1274,7 @@ impl Engine {
 
         // The hybrid relay and capture state must be ready before eBPF attaches.
         // On a required failure the hybrid owner takes care of teardown.
-        #[cfg(feature = "ebpf")]
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
         let ebpf = start_fast_path(&state, hybrid.as_ref())?;
 
         let mut handles = Vec::with_capacity(bound.len());
@@ -1139,27 +1298,55 @@ impl Engine {
             }));
         }
 
-        let health_handles = spawn_health_loops(&state);
-        let generation = Arc::new(Mutex::new(RunningGeneration {
-            engine: Arc::clone(&self),
-            health_handles,
-            #[cfg(feature = "ebpf")]
-            ebpf,
-            _tproxy: tproxy,
-            _hybrid: hybrid,
-            dns,
-            refresh: None,
-            observer,
-        }));
-        generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .start_provider_updates(&state.config, Arc::downgrade(&generation));
-        Ok(RunningServer {
+        Ok(RunningServer::new(
             addresses,
             handles,
-            generation,
-        })
+            RunningGeneration {
+                engine: self,
+                health_handles: spawn_health_loops(&state),
+                embedded: false,
+                #[cfg(feature = "ebpf")]
+                ebpf,
+                _tproxy: tproxy,
+                _hybrid: hybrid,
+                dns,
+                refresh: None,
+                observer,
+            },
+            start_guard,
+        ))
+    }
+}
+
+async fn start_dns(
+    state: &EngineState,
+    listen: SocketAddr,
+) -> Result<Option<DnsService>, CoreError> {
+    if !state.config.dns.enable {
+        return Ok(None);
+    }
+    let options = ListenerOptions {
+        listen,
+        resolver: Arc::clone(&state.resolver),
+        mark: state.outbound_mark,
+    };
+    // TCP and UDP allocate ephemeral ports independently. If the UDP port
+    // is already occupied by a TCP listener, try a new kernel-assigned port.
+    let mut retries_left = if listen.port() == 0 {
+        EPHEMERAL_BIND_RETRIES
+    } else {
+        0
+    };
+    loop {
+        match start_with_resolver(options.clone()).await {
+            Ok(service) => return Ok(Some(service)),
+            Err(DnsError::Io(error))
+                if retries_left > 0 && error.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                retries_left -= 1;
+            }
+            Err(source) => return Err(CoreError::Dns { source }),
+        }
     }
 }
 
@@ -1481,13 +1668,39 @@ impl EngineState {
         name: &str,
         bytes: Option<Vec<u8>>,
     ) -> Result<(PreparedProviderUpdate, Option<Arc<Self>>), ProviderRefreshError> {
-        let mut prepared =
-            self.config
-                .prepare_provider_update(self.rules.rules(), source, name, bytes)?;
+        // Provider replay uses the daemon config validator, which requires an
+        // inbound and a fixed DNS port. Supply its topology only on the copy
+        // used for validation, and restore the embedded topology before build.
+        let daemon_config = self.config.inbounds.is_empty().then(|| {
+            let mut config = self.config.as_ref().clone();
+            config.inbounds.push(Inbound {
+                name: "embedded".into(),
+                listen: EMBEDDED_DNS_LISTEN,
+                protocols: InboundProtocols::HTTP,
+                transparent: false,
+                block_quic: false,
+            });
+            config.dns.listen = None;
+            config
+        });
+        let mut prepared = daemon_config
+            .as_ref()
+            .unwrap_or(&self.config)
+            .prepare_provider_update(self.rules.rules(), source, name, bytes)?;
         let candidate = prepared
             .config
             .take()
             .map(|mut config| {
+                if daemon_config.is_some() {
+                    config.inbounds.clear();
+                    config.dns.listen = self.config.dns.listen;
+                    validate_embedded_config(&config).map_err(|_| {
+                        ProviderRefreshError::new(
+                            "provider-candidate-engine-invalid",
+                            "engine rejected the embedded provider snapshot",
+                        )
+                    })?;
+                }
                 config.mode = self.mode();
                 Self::build(config, Arc::clone(&self.shared), Some(self)).map_err(|_| {
                     ProviderRefreshError::new(
@@ -1815,36 +2028,45 @@ impl EngineState {
                     .connect_addr(SocketAddr::new(address, port))
                     .await
                     .map_err(|error| {
-                        DnsError::Resolve(format!(
-                            "direct DNS connection to {address}:{port} failed: {error}"
-                        ))
+                        dns_proxy_error(
+                            error,
+                            format_args!("direct DNS connection to {address}:{port} failed"),
+                        )
                     })?;
                 Ok(Box::new(stream))
             }
             Some(proxy) if proxy.eq_ignore_ascii_case(DIRECT) => {
-                // DIRECT proxied upstreams are bootstrapped through the system
-                // resolver, never through the DNS resolver they belong to.
-                let system_dialer = Dialer::new(self.outbound_mark, None);
-                let stream = system_dialer
+                // Bootstrap outside the normal resolver policy to avoid recursion.
+                let stream = self
+                    .dns_bootstrap_dialer()
                     .connect_proxy_server(host, port)
                     .await
                     .map_err(|error| {
-                        DnsError::Resolve(format!(
-                            "direct DNS connection to `{host}:{port}` failed: {error}"
-                        ))
+                        dns_proxy_error(
+                            error,
+                            format_args!("direct DNS connection to `{host}:{port}` failed"),
+                        )
                     })?;
                 Ok(Box::new(stream))
             }
             Some(proxy) => {
                 let (_, outbound, target) = self.dns_proxy_route(proxy, host, port)?;
-                let stream = outbound
-                    .connect(&target, &self.dialer)
-                    .await
-                    .map_err(|error| {
-                        DnsError::Resolve(format!(
-                            "DNS upstream `{target}` via `{proxy}` failed: {error}"
-                        ))
-                    })?;
+                let bootstrap_dialer;
+                let dialer = if cfg!(target_os = "android")
+                    && matches!(outbound, ProxyOutbound::Direct)
+                    && target.domain().is_some()
+                {
+                    bootstrap_dialer = self.dns_bootstrap_dialer();
+                    &bootstrap_dialer
+                } else {
+                    &self.dialer
+                };
+                let stream = outbound.connect(&target, dialer).await.map_err(|error| {
+                    dns_proxy_error(
+                        error,
+                        format_args!("DNS upstream `{target}` via `{proxy}` failed"),
+                    )
+                })?;
                 Ok(Box::new(stream))
             }
         }
@@ -1857,11 +2079,10 @@ impl EngineState {
         port: u16,
     ) -> Result<Box<dyn DnsDatagramSession>, DnsError> {
         let (outbound_name, outbound, target) = self.dns_proxy_route(proxy, host, port)?;
-        let system_dialer;
+        let bootstrap_dialer;
         let dialer = if matches!(outbound, ProxyOutbound::Direct) && target.domain().is_some() {
-            // Use the same bootstrap as an explicit TCP #DIRECT dial to avoid recursion.
-            system_dialer = Dialer::new(self.outbound_mark, None);
-            &system_dialer
+            bootstrap_dialer = self.dns_bootstrap_dialer();
+            &bootstrap_dialer
         } else {
             &self.dialer
         };
@@ -1869,17 +2090,25 @@ impl EngineState {
             .connect_udp(&target, dialer)
             .await
             .map_err(|error| {
-                let message =
-                    format!("UDP DNS upstream `{target}` via `{outbound_name}` failed: {error}");
-                match error {
-                    ProxyError::Unsupported(_) => DnsError::Unsupported(message),
-                    _ => DnsError::Resolve(message),
-                }
+                dns_proxy_error(
+                    error,
+                    format_args!("UDP DNS upstream `{target}` via `{outbound_name}` failed"),
+                )
             })?;
         Ok(Box::new(EngineDnsDatagramSession {
             session,
             outbound_name: outbound_name.to_owned(),
         }))
+    }
+
+    fn dns_bootstrap_dialer(&self) -> Dialer {
+        #[cfg(target_os = "android")]
+        let resolver = Some(
+            Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver))) as Arc<dyn HostResolver>,
+        );
+        #[cfg(not(target_os = "android"))]
+        let resolver = None;
+        Dialer::new(self.outbound_mark, resolver)
     }
 
     fn dns_proxy_route(
@@ -2619,6 +2848,12 @@ impl EngineDnsDialer {
 
 #[async_trait]
 impl DnsDialer for EngineDnsDialer {
+    fn supports_socket_protection(&self, _proxy: &str) -> bool {
+        // All routes use Dialer, including DIRECT bootstrap. Unsupported
+        // library-owned socket paths are rejected by the outbound itself.
+        true
+    }
+
     async fn dial(&self, proxy: Option<&str>, host: &str, port: u16) -> Result<BoxedIo, DnsError> {
         self.engine()?.dial_dns_upstream(proxy, host, port).await
     }
@@ -2644,19 +2879,19 @@ struct EngineDnsDatagramSession {
 impl DnsDatagramSession for EngineDnsDatagramSession {
     async fn send(&mut self, message: &[u8]) -> Result<(), DnsError> {
         self.session.send(message).await.map_err(|error| {
-            DnsError::Resolve(format!(
-                "sending UDP DNS via `{}` failed: {error}",
-                self.outbound_name
-            ))
+            dns_proxy_error(
+                error,
+                format_args!("sending UDP DNS via `{}` failed", self.outbound_name),
+            )
         })
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>, DnsError> {
         self.session.recv().await.map_err(|error| {
-            DnsError::Resolve(format!(
-                "receiving UDP DNS via `{}` failed: {error}",
-                self.outbound_name
-            ))
+            dns_proxy_error(
+                error,
+                format_args!("receiving UDP DNS via `{}` failed", self.outbound_name),
+            )
         })
     }
 
@@ -2671,23 +2906,65 @@ struct EngineHostResolver {
 
 #[async_trait]
 impl HostResolver for EngineHostResolver {
+    fn supports_socket_protection(&self) -> bool {
+        true
+    }
+
     async fn resolve_proxy_server(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
         self.resolver
             .resolve_proxy_server(host)
             .await
             .map_err(|error| {
-                ProxyError::Connect(format!(
-                    "proxy server DNS resolution for `{host}` failed: {error}"
-                ))
+                proxy_dns_error(
+                    error,
+                    format_args!("proxy server DNS resolution for `{host}` failed"),
+                )
             })
     }
 
     async fn resolve_direct(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
         self.resolver.resolve_direct(host).await.map_err(|error| {
-            ProxyError::Connect(format!(
-                "direct DNS resolution for `{host}` failed: {error}"
-            ))
+            proxy_dns_error(
+                error,
+                format_args!("direct DNS resolution for `{host}` failed"),
+            )
         })
+    }
+}
+
+#[cfg(target_os = "android")]
+struct EngineBootstrapResolver(Arc<Resolver>);
+
+#[cfg(target_os = "android")]
+#[async_trait]
+impl HostResolver for EngineBootstrapResolver {
+    fn supports_socket_protection(&self) -> bool {
+        true
+    }
+
+    async fn resolve_proxy_server(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
+        self.0.bootstrap_host(host).await.map_err(|error| {
+            proxy_dns_error(error, format_args!("DNS bootstrap for `{host}` failed"))
+        })
+    }
+
+    async fn resolve_direct(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
+        self.resolve_proxy_server(host).await
+    }
+}
+
+fn dns_proxy_error(error: ProxyError, context: std::fmt::Arguments<'_>) -> DnsError {
+    match error {
+        ProxyError::Protect(error) => DnsError::Protect(error),
+        ProxyError::Unsupported(_) => DnsError::Unsupported(format!("{context}: {error}")),
+        error => DnsError::Resolve(format!("{context}: {error}")),
+    }
+}
+
+fn proxy_dns_error(error: DnsError, context: std::fmt::Arguments<'_>) -> ProxyError {
+    match error {
+        DnsError::Protect(error) => ProxyError::Protect(error),
+        error => ProxyError::Connect(format!("{context}: {error}")),
     }
 }
 
@@ -2986,6 +3263,7 @@ fn convert_transport(transport: &ConfigTransport) -> ProxyTransport {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {
     xudao_proxy::Protocols {
         socks: protocols.socks,
@@ -2997,6 +3275,7 @@ fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {
 ///
 /// Entries may be `any:53`, `udp://any:53`, or `tcp://any:53`. Only the UDP
 /// port 53 entries are relevant here; local DNS still uses the output redirect.
+#[cfg(target_os = "linux")]
 fn dns_hijack_udp(tun: &TunConfig, listen: SocketAddr) -> bool {
     if listen.port() == 0 {
         return false;
@@ -3026,7 +3305,7 @@ fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
@@ -4467,5 +4746,40 @@ target = "DIRECT"
         assert!(entry.alive);
         assert_eq!(entry.delay, Some(42));
         assert_eq!(engine.delay("DIRECT"), Some(42));
+    }
+}
+
+#[cfg(all(test, target_os = "android"))]
+mod android_tests {
+    use xudao_common::net::{ProtectError, android_protector};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn embedded_requires_protection_and_preserves_dns_refusal() {
+        let mut config = Config::default();
+        config.dns.nameservers = vec![DnsServerSpec::parse("udp://127.0.0.1:9#via-direct")];
+        config.groups.insert(
+            "via-direct".into(),
+            ProxyGroup::new("via-direct", GroupKind::Select, vec![DIRECT.into()]),
+        );
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        assert!(matches!(
+            Arc::clone(&engine).start_embedded().await,
+            Err(CoreError::Protect(_))
+        ));
+
+        let slot = android_protector();
+        slot.install(|_: std::os::fd::BorrowedFd<'_>| Err(ProtectError))
+            .expect("register protector");
+        let server = Arc::clone(&engine).start_embedded().await.expect("start");
+        let result = engine
+            .current()
+            .dialer
+            .resolve_direct_addresses("embedded-protection.invalid", 443)
+            .await;
+        server.shutdown();
+        slot.revoke();
+        assert!(matches!(result, Err(ProxyError::Protect(_))));
     }
 }

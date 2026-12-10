@@ -6,9 +6,12 @@
 //! address. Both are deliberately kept separate from the proxy engine so the
 //! userspace proxy does not depend on root-only kernel features.
 
+#[cfg(target_os = "linux")]
 pub mod nft;
 pub mod process;
+#[cfg(target_os = "linux")]
 pub mod tproxy;
+#[cfg(target_os = "linux")]
 pub mod tun;
 
 #[cfg(all(feature = "ebpf", target_os = "linux"))]

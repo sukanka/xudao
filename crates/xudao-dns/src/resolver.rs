@@ -1177,7 +1177,8 @@ impl Resolver {
         Ok(dialer)
     }
 
-    async fn bootstrap_host(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
+    /// Resolve an upstream hostname through the direct bootstrap nameservers.
+    pub async fn bootstrap_host(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         let (host, addresses) = self.host_lookup(host);
         if !addresses.is_empty() {
             return Ok(addresses.to_vec());

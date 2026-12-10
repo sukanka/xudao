@@ -122,8 +122,10 @@ The native library implements cancellable TUN I/O, bounded UDP/DNS dispatch
 and a JNI callback for socket protection. The Kotlin `:vpn` library handles
 consent, per-app policy and foreground service lifecycle. Its production
 engine returns `E_ENGINE_UNAVAILABLE` before JNI loading or TUN establishment.
-The diagram and steps below describe the planned forwarding path. Native
-engine startup, TCP forwarding and device validation are pending.
+The core supports embedded startup with a loopback DNS service. The diagram and
+steps below describe the planned forwarding path. JNI startup wiring, TCP
+forwarding and device validation are pending. Simplified Chinese translation
+of embedded startup is pending.
 [Service library](android-service.md) · [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
 
 ```mermaid

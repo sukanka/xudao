@@ -12,6 +12,7 @@ pub use xudao_config::ProviderSource;
 
 /// Load and validate provider data before any newly downloaded seeds are written.
 /// A literal-IP DIRECT origin can use the runtime dialer during this stage.
+#[cfg(target_os = "linux")]
 pub async fn prepare_config(
     path: std::path::PathBuf,
     base: std::path::PathBuf,
