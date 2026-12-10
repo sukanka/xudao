@@ -26,6 +26,7 @@ use crate::sniffer::{SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
 use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{GrpcTransportOptions, H2TransportOptions, HttpOptions};
+use crate::vless;
 
 #[derive(Deserialize)]
 struct NativeConfig {
@@ -205,10 +206,26 @@ enum NativeOutboundKind {
         uuid: String,
         #[serde(default)]
         tls: bool,
-        #[serde(default, alias = "server_name")]
+        #[serde(
+            default,
+            alias = "server_name",
+            alias = "server-name",
+            alias = "servername"
+        )]
         sni: Option<String>,
-        #[serde(default, alias = "allow_insecure")]
+        #[serde(
+            default,
+            alias = "allow_insecure",
+            alias = "allow-insecure",
+            alias = "skip-cert-verify"
+        )]
         skip_cert_verify: bool,
+        #[serde(default, alias = "client-fingerprint")]
+        client_fingerprint: Option<String>,
+        #[serde(default)]
+        flow: Option<String>,
+        #[serde(default, alias = "reality_opts", alias = "reality-opts")]
+        reality: Option<toml::Value>,
         #[serde(flatten)]
         transport: NativeStreamTransport,
     },
@@ -1118,20 +1135,54 @@ fn convert_outbound(
             tls,
             sni,
             skip_cert_verify,
+            client_fingerprint,
+            flow,
+            reality,
             transport,
         } => {
             validate_remote(&server, port, "vless")?;
             validate_nonempty(&uuid, "vless uuid")?;
-            Ok(Outbound::Vless(VlessOutbound {
+            let has_reality = reality.is_some();
+            for (field, value) in &transport.extra {
+                let unsupported = match field.as_str() {
+                    "fingerprint" | "packet_encoding" | "packet-encoding" => {
+                        !value.as_str().is_some_and(|value| value.trim().is_empty())
+                    }
+                    "alpn" => !value.as_array().is_some_and(Vec::is_empty),
+                    "encryption" => value.as_str().is_none_or(vless::requires_vless_encryption),
+                    "udp" if has_reality => value.as_bool() != Some(false),
+                    "network" | "ws-opts" | "ws-path" | "ws-headers" | "http-opts" | "h2-opts"
+                    | "grpc-opts" => true,
+                    _ => vless::unsupported_extra(field),
+                };
+                if unsupported {
+                    return Err(ConfigError::Unsupported(vless::unsupported_option(field)));
+                }
+            }
+            let mut outbound = VlessOutbound {
                 server,
                 port,
                 uuid,
                 tls,
+                tls_profile: Default::default(),
                 sni,
-                skip_cert_verify,
+                skip_cert_verify: skip_cert_verify && !has_reality,
                 transport: transport.convert(name, warnings, smux.is_some())?,
                 smux,
-            }))
+            };
+            outbound.tls_profile = vless::validate_profile(
+                &outbound,
+                name,
+                client_fingerprint.as_deref(),
+                flow.as_deref(),
+                reality,
+            )?;
+            if skip_cert_verify && has_reality {
+                warnings.push(format!(
+                    "outbound `{name}` uses VLESS REALITY Vision with skip_cert_verify = true. Remove this setting. REALITY peer authentication is always required [vless-reality-skip-cert-verify]"
+                ));
+            }
+            Ok(Outbound::Vless(outbound))
         }
         NativeOutboundKind::Vmess {
             server,

@@ -262,13 +262,13 @@ fn loads_full_desktop_fixture() {
         loaded
             .warnings
             .iter()
-            .any(|warning| warning.contains("`vless` with Reality"))
+            .any(|warning| warning.contains("REALITY requires flow xtls-rprx-vision"))
     );
     assert!(
         loaded
             .warnings
             .iter()
-            .any(|warning| warning.contains("`vless` with xtls flow"))
+            .any(|warning| warning.contains("XTLS flow requires REALITY Vision"))
     );
     assert!(
         !loaded

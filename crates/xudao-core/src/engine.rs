@@ -18,6 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
 use xudao_common::net::{IpFamily, OutboundSockets, ProtectError, SocketPath};
+use xudao_common::vless::VlessTlsProfile;
 use xudao_config::{
     CacheAlgorithm as ConfigCacheAlgorithm, Config, ConfigError, DIRECT, DnsConfig,
     DnsMode as ConfigDnsMode, DnsServerSpec, FakeIpFilterMode as ConfigFakeIpFilterMode,
@@ -550,7 +551,7 @@ impl RunningGeneration {
     pub(crate) fn install_provider(
         &mut self,
         current: &Arc<EngineState>,
-        prepared: PreparedProviderUpdate,
+        mut prepared: PreparedProviderUpdate,
         state: Option<Arc<EngineState>>,
     ) -> Result<ProviderCacheStatus, ProviderRefreshError> {
         if self.refresh.is_none() || !Arc::ptr_eq(current, &self.engine.current()) {
@@ -575,13 +576,14 @@ impl RunningGeneration {
         } else {
             false
         };
-        let result = prepared.publish(|| {
-            self.install_data_state(current, &state, resume);
-        });
-        if result.is_err() {
-            self.restore_kernel(current, resume);
+        let warnings = std::mem::take(&mut prepared.warnings);
+        prepared
+            .publish(|| self.install_data_state(current, &state, resume))
+            .inspect_err(|_| self.restore_kernel(current, resume))?;
+        for warning in warnings {
+            tracing::warn!(code = "provider-candidate-warning", "{warning}");
         }
-        result.map(|_| ProviderCacheStatus::Changed)
+        Ok(ProviderCacheStatus::Changed)
     }
 
     #[cfg(target_os = "linux")]
@@ -1012,7 +1014,10 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
             ConfigOutbound::Socks5(settings) => (&settings.server, true),
             ConfigOutbound::Shadowsocks(settings) => (&settings.server, true),
             ConfigOutbound::Trojan(settings) => (&settings.server, true),
-            ConfigOutbound::Vless(settings) => (&settings.server, true),
+            ConfigOutbound::Vless(settings) => (
+                &settings.server,
+                !matches!(settings.tls_profile, VlessTlsProfile::RealityVision { .. }),
+            ),
             ConfigOutbound::Vmess(settings) => (&settings.server, true),
             ConfigOutbound::Hysteria2(settings) => (&settings.server, true),
             // Exclude the QUIC peer and leave TUIC flows on the ordinary userspace path.
@@ -3333,6 +3338,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> Result<ProxyOutbound, CoreErro
             tls: settings.tls,
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
+            tls_profile: settings.tls_profile,
             transport: convert_transport(&settings.transport),
             smux: settings.smux.map(convert_smux),
         },

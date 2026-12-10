@@ -2,7 +2,7 @@
 
 [English](../../config.md#outbound-tcp-multiplexing)
 
-VMess AEAD、VLESS 和 Trojan 可在 TCP 或 WebSocket 传输上通过 sing-mux 复用 TCP 流。
+VMess AEAD、普通 VLESS 和 Trojan 可在 TCP 或 WebSocket 传输上通过 sing-mux 复用 TCP 流。
 对端须支持所选协议。每条物理连接的代理目标为 `sp.mux.sing-box.arpa:444`，每条逻辑流携带自己的目标地址。
 UDP 继续使用各代理协议的专用传输。
 
@@ -28,15 +28,49 @@ smux:
 每个出站最多同时处理 128 个流打开请求。三种协议均每 5 秒检查一次，回收空闲满 60 秒的会话。
 `h2mux` 遵循对端通告的 HTTP/2 并发流上限。`h2mux` 和 `yamux` 按应用实际读取的字节数归还各流的流控额度。
 `yamux` 为每条流使用 256 KiB 的接收窗口，并支持 TCP 半关闭。流打开失败时仅重试所配置的协议。
-启用复用的出站仅支持 TCP 或 WebSocket，使用 HTTP/1.1 伪装、HTTP/2 或 gRPC 时，
-原生 TOML 验证失败，Mihomo YAML 则跳过该节点并给出警告。
+HTTP/1.1 伪装、HTTP/2、gRPC 和 VLESS REALITY Vision 均要求每条流使用独立连接。
+对这些出站启用复用时，原生 TOML 验证失败，Mihomo YAML 则跳过节点并发出警告。
 
-# VLESS REALITY 与指纹
+# VLESS TLS 配置与 REALITY Vision
 
-Mihomo YAML 会跳过配置了 `reality-opts` 的 VLESS 节点，即使公钥和短 ID 有效。
-对于其他受支持的 VLESS 节点，`client-fingerprint`（ClientHello 特征）和
-`fingerprint`（对端证书指纹）会被忽略，并给出警告。
-[English](../../config.md#5-mihomo-yaml-frontend) · [REALITY 传输提案](../../adr/0036-vless-reality-client.md)
+在原生 TOML 中设置 `client_fingerprint`，或在 Mihomo YAML 中设置 `client-fingerprint`，
+可选择 Mihomo v1.19.34 的 `chrome`（Chrome 133）、`safari`（Safari 26.3）或 `ios`（iOS 14）
+ClientHello 配置。普通 VLESS 可在原始 TCP 或 WebSocket 上启用 TLS 并使用这些配置。
+此时 WebSocket 通过 HTTP/1.1 升级，ALPN 仅通告 `http/1.1`。普通 Chrome 和 Safari 配置
+分别独立生成 `X25519MLKEM768` 和 `X25519` 的密钥交换份额。
+
+在 YAML 中，VLESS TLS 节点省略 `client-fingerprint` 或将其设为空时，会继承
+`global-client-fingerprint`，通过代理提供者加载的节点也适用。节点上的非空值优先。
+普通 VLESS 可将其设为 `none` 以使用默认 TLS。实际选用的配置未知或不兼容时，
+YAML 前端会跳过该节点并发出警告。
+
+普通 VLESS TLS 默认使用内置的 WebPKI 根证书校验服务端证书链和名称，使用浏览器配置时也一样。
+设置 TOML 的 `skip_cert_verify = true` 或 YAML 的 `skip-cert-verify: true` 会跳过证书链和名称校验，
+并发出警告。TLS 握手签名仍须通过校验。
+
+REALITY Vision 要求在原始 TCP 上启用 `tls`，将 `flow` 设为 `xtls-rprx-vision`，
+选择 `safari` 或 `ios`，并提供有效的 DNS 掩护域名。可在 TOML 中用 `sni` 或在 YAML 中用
+`servername` 指定该域名。省略时使用 `server` 的主机名，代理提供者的节点也适用。
+`server` 为 IP 地址时，必须显式指定 DNS 掩护域名。
+REALITY 提供 `X25519` 密钥交换份额，即使选用 Safari 也会省略 `X25519MLKEM768`。
+公钥为 32 字节的非全零 X25519 公钥，使用 URL 安全的 Base64 编码，填充可省略。
+可选的短 ID 为偶数位的十六进制字符串，最多 16 位，末尾用零字节补足至八字节。
+
+每条 REALITY 连接都须在发送 VLESS 流量前完成对端认证及 TLS 1.3 握手。
+认证失败时关闭连接，不回退到普通 TLS。若启用了跳过证书校验的选项，两种前端都会忽略该选项，
+保留其余设置有效的 REALITY 节点，并发出 `[vless-reality-skip-cert-verify]` 警告。
+[ADR 0036](../../adr/0036-vless-reality-client.md)
+
+REALITY Vision 仅支持 TCP，并要求禁用 `smux`。YAML 中的 `udp: true`，或将 `packet-encoding`
+设为 `xudp`、`packet` 或 `packetaddr`，都会保留可用的 TCP 节点并发出 `[vless-reality-tcp-only]`
+警告。原生 TOML 拒绝这些 UDP 设置。除上述 YAML 例外，VLESS 拒绝非空分组编码（TOML 中为
+`packet_encoding`）、证书绑定（`fingerprint`）和自定义 ALPN。VLESS 加密设置接受空值或 `none`。
+XTLS `flow` 要求启用 REALITY。REALITY 不支持启用混合密钥交换（TOML 用 `support_x25519mlkem768`，
+YAML 用 `support-x25519mlkem768`）。遇到不支持的设置时，TOML 验证失败，YAML 前端则跳过节点并发出警告。
+格式错误的 REALITY 公钥或短 ID 在两种格式中都会导致验证失败。
+
+示例片段使用保留的 `.invalid` 域名和 RFC 7748 的 X25519 测试公钥。原生 TOML 省略传输表即选择
+原始 TCP，YAML 接受 `network: tcp` 或 `network: raw`。[TOML 与 YAML 示例](../../config.md#vless-tls-profiles-and-reality-vision)
 
 # 提供者缓存路径
 

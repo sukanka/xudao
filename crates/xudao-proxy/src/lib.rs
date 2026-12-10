@@ -11,6 +11,7 @@ mod hysteria2;
 pub mod inbound;
 pub mod outbound;
 pub mod probe;
+mod profile_tls;
 pub mod relay;
 mod shadowsocks;
 mod smux;
@@ -54,6 +55,7 @@ pub use ws::WsOptions;
 pub use xudao_common::http_transport::{
     GrpcOptions, H2Options, Http2Options, HttpCamouflageOptions,
 };
+pub use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 

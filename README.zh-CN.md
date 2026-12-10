@@ -45,19 +45,22 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   Trojan、VLESS、VMess AEAD、Hysteria2、TUIC v5（QUIC）和可选的 SSH。使用 Rust 1.89 或更新版本
   并通过 `--features ssh` 构建后，可使用固定主机公钥转发 TCP。
   参见 [SSH 配置](docs/config.md#ssh-outbound)。普通 HTTP 出站仅通过 TCP CONNECT
-  建立连接，遇到 UDP 流时返回错误。Trojan、VLESS 和 VMess 支持
-  TCP、WebSocket 和 gRPC。VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
+  建立连接，遇到 UDP 流时返回错误。Trojan、普通 VLESS 和 VMess 支持
+  TCP、WebSocket 和 gRPC。普通 VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
   和 HTTP/2（`h2`）传输。Trojan 始终使用 TLS，VLESS 和 VMess 也可使用明文传输。
   VMess 支持 `auto`、`aes-128-gcm` 和 `chacha20-poly1305`。
   两种配置格式都可以通过 `ports` 或 `mport` 启用 Hysteria2 的目标端口跳跃。
   服务端主机名通过配置的 proxy-server 解析器解析。使用同一拨号上下文的并发 TCP
   和 UDP 连接共享一次域名解析与 QUIC 认证。
-  Trojan、VLESS、VMess 和 Hysteria2 会遵循 `skip-cert-verify` 并给出警告。
+  Trojan、普通 VLESS TLS、VMess 和 Hysteria2 默认校验证书，启用 `skip-cert-verify` 时跳过校验并发出警告。
   TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
-  VMess AEAD、VLESS 和 Trojan 支持通过 sing-mux 在 TCP 和 WebSocket 传输上复用 TCP 流。
+  VMess AEAD、普通 VLESS 和 Trojan 支持通过 sing-mux 在 TCP 和 WebSocket 传输上复用 TCP 流。
   在原生 TOML 和 Mihomo YAML 中，启用 `smux` 后，省略 `protocol` 或将其设为空字符串时，
   默认使用 `h2mux`。可显式设置为 `smux` 或 `yamux`。三种协议均支持 `padding` 和连接及流数量限制。
   UDP 继续使用各协议的专用传输。[多路复用配置](docs/i18n/zh-CN/config.md)
+- VLESS TLS 在原始 TCP 或 HTTP/1.1 WebSocket 上支持 Chrome 133、Safari 26.3 和 iOS 14 的
+  ClientHello 配置。REALITY Vision 仅支持 TCP，要求选择 Safari 或 iOS 配置并完成对端认证。
+  [VLESS 配置](docs/i18n/zh-CN/config.md#vless-tls-配置与-reality-vision)
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
   回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
   `UDP ASSOCIATE` 向本地应用开放该路径，Linux 混合数据面则通过 TUN 接入；
@@ -108,7 +111,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   rooted Android 的 root 辅助程序也仍待完成。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
-- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess 和 UDP 多路复用。
+- 其他 VLESS REALITY 模式和 XTLS `flow`、旧版或非 AEAD VMess，以及 UDP 多路复用。
 - Android 宿主 APK 打包和真机验证。保护模式会
   阻止 Hysteria2、TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
@@ -251,8 +254,7 @@ UDP 应答带截断（TC）位时，
 流量。仅 TUN 模式默认允许 QUIC。在 mihomo YAML 中配置 `sniffer.sniff.QUIC.ports`
 后，Initial 包的 SNI 可用于域名规则和连接跟踪。Hysteria2 服务端使用 UDP/443 时
 （包括跳跃端口集合包含 `443` 的情况），配置校验要求透明入站设置
-`block_quic = false`。默认启用证书校验。`skip-cert-verify` 会为 Trojan、VLESS、
-VMess 和 Hysteria2 显式生效并给出警告。
+`block_quic = false`。
 
 可选的 eBPF 快速路径可以为匹配小型 DIRECT 规则子集的转发流量绕过捕获；见
 [eBPF 快速路径](#ebpf-快速路径linux)。
@@ -336,7 +338,7 @@ Linux 基准已记录路径计数及守护进程 CPU 时间，完整转发路径
 | Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
 | TUIC v5     | 原生 QUIC DATAGRAM，支持有界分片。[配置与互通测试](docs/i18n/zh-CN/tuic-v5.md) |
 | SSH         | 不支持，仅提供 TCP `direct-tcpip`                                                 |
-| VLESS       | 支持：在配置的流式传输上使用 UDP 命令                                          |
+| VLESS       | 普通 VLESS 在配置的流式传输上使用 UDP 命令。REALITY Vision 仅支持 TCP。        |
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
 | Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                              |
 | HTTP        | 仅支持 TCP CONNECT，UDP 流返回错误                                                     |
@@ -455,6 +457,11 @@ Yamux 测试还验证客户端半关闭后仍能收到对端数据。
 上的 VMess（明文与 TLS）、VLESS（TLS）和 Trojan（TLS），端口为 21012-21015。
 完整测试还会验证 Trojan gRPC 的正常关闭。mihomo 发送完整消息后，即使不附带
 状态尾部标头，客户端也能读到 EOF。可通过 `MIHOMO_BIN` 指定其他二进制。
+
+VLESS 线协议测试在回环接口上比较 TCP 和 HTTP/1.1 WebSocket 的 ClientHello，
+检查证书校验、REALITY Vision 载荷传输以及错误公钥和短 ID 的拒绝行为。测试密钥在本地生成。
+REALITY 参考测试使用 Mihomo 担任客户端和服务端。
+[VLESS 线协议测试](tests/interop/run-vless-wire.py) · [Mihomo REALITY 参考测试](tests/interop/run-mihomo-reality.py)
 
 CI 的 `compat` 作业运行 `cargo xtask compat --suite mihomo`，通过 `xudao-config`
 加载各场景的 `config.yaml`，离线校验其行为。工作区测试还使用 GeoSite 测试数据，验证

@@ -51,22 +51,27 @@ still in progress.
   Rust 1.89+ and `--features ssh` for TCP forwarding with pinned host keys.
   See [SSH configuration](docs/config.md#ssh-outbound).
   The ordinary HTTP outbound
-  uses TCP CONNECT and rejects UDP flows. Trojan, VLESS, and VMess
-  support TCP, WebSocket, and gRPC. VLESS and VMess also support mihomo's
+  uses TCP CONNECT and rejects UDP flows. Trojan, ordinary VLESS, and VMess
+  support TCP, WebSocket, and gRPC. Ordinary VLESS and VMess also support mihomo's
   HTTP/1.1 camouflage (`http`) and HTTP/2 (`h2`) transports. Trojan requires
   TLS. VLESS and VMess can use cleartext. VMess supports `auto`,
   `aes-128-gcm`, and `chacha20-poly1305`. Hysteria2 supports destination port
   hopping through `ports` or `mport` in both config formats. Its server
   hostname is resolved through the configured proxy-server resolver. Concurrent
   TCP and UDP opens with the same dialer share lookup and QUIC authentication.
-  Trojan, VLESS, VMess, and Hysteria2 honor `skip-cert-verify` with a warning.
+  Trojan, ordinary VLESS TLS, VMess, and Hysteria2 verify certificates by
+  default and honor `skip-cert-verify` with a warning.
   TCP is the default transport. See the
   [transport configuration](docs/config.md#stream-transports)
-  and the UDP support matrix below. VMess AEAD, VLESS, and Trojan can share
-  TCP and WebSocket connections across TCP flows when `smux.enabled` is true.
+  and the UDP support matrix below. VMess AEAD, ordinary VLESS, and Trojan can
+  share TCP and WebSocket connections across TCP flows when `smux.enabled`
+  is true.
   An omitted or empty `smux.protocol` selects `h2mux`. Select `smux` for smux v1
   or `yamux` for Yamux.
   [Multiplexing configuration](docs/config.md#outbound-tcp-multiplexing)
+- VLESS TLS supports Chrome 133, Safari 26.3, and iOS 14 ClientHello profiles
+  on raw TCP or HTTP/1.1 WebSocket. REALITY Vision is TCP-only and requires
+  a Safari or iOS profile and peer authentication. [VLESS configuration](docs/config.md#vless-tls-profiles-and-reality-vision)
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
   SOCKS-enabled inbounds expose it to local applications through `UDP ASSOCIATE`,
@@ -129,8 +134,8 @@ still in progress.
   Android helper are pending.
 - Mihomo's separate `masque` outbound. MASQUE defines CONNECT-UDP for datagrams.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
-- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess and UDP
-  multiplexing.
+- Additional VLESS REALITY modes and XTLS flows, legacy/non-AEAD VMess, and
+  UDP multiplexing.
 - Android host APK packaging and device validation. Protected mode blocks
   Hysteria2, TUIC v5, and remote provider downloads. Proxied DNS needs a
   dialer eligible for the selected route.
@@ -300,8 +305,7 @@ in both TCP and TUN modes. TUN-only mode allows QUIC by default. In mihomo
 YAML, configure `sniffer.sniff.QUIC.ports` to use Initial SNI for domain rules
 and tracking. Config validation requires `block_quic = false` on a transparent
 inbound when a Hysteria2 server uses UDP/443, including when `443` is in its
-hop set. Certificate verification is on by default. `skip-cert-verify` is
-honored for Trojan, VLESS, VMess, and Hysteria2 with an explicit warning.
+hop set.
 
 ## eBPF fast path (Linux)
 
@@ -395,7 +399,7 @@ do for any other UDP flow.
 | Hysteria2   | Yes: QUIC datagrams via `rsteria2`                                                |
 | TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Guide and wire test](docs/tuic-v5.md) |
 | SSH         | No. TCP `direct-tcpip` only                                                       |
-| VLESS       | Yes: UDP command over the configured stream transport                             |
+| VLESS       | Ordinary VLESS uses the UDP command. REALITY Vision is TCP only.                 |
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
 | Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum        |
 | HTTP        | TCP CONNECT only. UDP returns an unsupported error                               |
@@ -538,6 +542,12 @@ VLESS (TLS), and Trojan (TLS) against mihomo's gun server on ports 21012-21015.
 The full suite checks that a Trojan gRPC stream reaches EOF after a complete
 message when mihomo closes without status trailers. Set `MIHOMO_BIN` to use a
 different binary.
+
+The loopback VLESS wire fixture compares ClientHello captures over TCP and
+HTTP/1.1 WebSocket and checks certificate validation, REALITY Vision payloads,
+and rejection of incorrect public keys and short IDs. The fixtures generate
+test keys locally. The REALITY reference uses Mihomo as both client and server.
+[VLESS wire fixture](tests/interop/run-vless-wire.py) · [Mihomo REALITY reference](tests/interop/run-mihomo-reality.py)
 
 The `compat` CI job runs `cargo xtask compat --suite mihomo` to load each
 scenario's `config.yaml` through `xudao-config` and check its behavior offline.

@@ -78,6 +78,7 @@ fn vless(port: u16, ws: Option<WsOptions>) -> Outbound {
         tls: true,
         sni: Some(SNI.to_string()),
         skip_cert_verify: true,
+        tls_profile: xudao_proxy::VlessTlsProfile::Default,
         transport: ws.map_or(StreamTransport::Tcp, StreamTransport::WebSocket),
         smux: None,
     }

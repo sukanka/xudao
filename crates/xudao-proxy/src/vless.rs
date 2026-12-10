@@ -6,21 +6,28 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
+use xudao_common::vless::VlessTlsProfile;
 
 use crate::BoxedStream;
 use crate::address::encode_port_then_addr;
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
+use crate::profile_tls::connect_profile;
 use crate::target::Target;
-use crate::transport::{ProxyTransport, StreamTransport, connect_transport};
+use crate::transport::{
+    ProxyTransport, StreamTransport, connect_transport_with_profile, write_handshake,
+};
 use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpSession};
+
+mod vision;
 
 const DUPLEX_BUFFER: usize = 64 * 1024;
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
+const COMMAND_TCP: u8 = 1;
+const COMMAND_UDP: u8 = 2;
 
-// VLESS takes both the TLS switch and the verification override; grouping them
-// would only add an allocation-free wrapper without improving clarity.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect(
     server: &str,
@@ -29,13 +36,28 @@ pub(crate) async fn connect(
     tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    tls_profile: &VlessTlsProfile,
     transport: &StreamTransport,
     target: &Target,
     dialer: &Dialer,
     pooled: bool,
 ) -> Result<ProxyTransport> {
-    let request = build_request(uuid, target, 0x01)?;
-    let stream = connect_transport(
+    let uuid = parse_uuid(uuid)?;
+    if matches!(tls_profile, VlessTlsProfile::RealityVision { .. }) {
+        let mut request = build_request(&uuid, target, COMMAND_TCP, VISION_ADDON)?;
+        vision::append_initial_frame(&mut request, uuid.as_bytes());
+        let server_name = sni.unwrap_or(server);
+        let tcp = dialer.connect_proxy_server(server, port).await?;
+        let mut stream = connect_profile(tcp, server_name, tls_profile, false, false).await?;
+        write_handshake(&mut stream, &request, true).await?;
+        return Ok(ProxyTransport {
+            io: Box::new(vision::relay(stream, *uuid.as_bytes())),
+            relay: None,
+        });
+    }
+
+    let request = build_request(&uuid, target, COMMAND_TCP, &[])?;
+    let stream = connect_transport_with_profile(
         (server, port),
         tls,
         sni,
@@ -44,6 +66,7 @@ pub(crate) async fn connect(
         &request,
         dialer,
         pooled,
+        tls_profile,
     )
     .await?;
 
@@ -59,14 +82,19 @@ pub(crate) async fn connect(
     })
 }
 
-fn build_request(uuid: &str, target: &Target, command: u8) -> Result<Vec<u8>> {
-    let uuid = Uuid::parse_str(uuid)
-        .map_err(|error| ProxyError::Protocol(format!("invalid VLESS UUID: {error}")))?;
+fn parse_uuid(uuid: &str) -> Result<Uuid> {
+    Uuid::parse_str(uuid)
+        .map_err(|error| ProxyError::Protocol(format!("invalid VLESS UUID: {error}")))
+}
 
-    let mut request = Vec::with_capacity(32);
+fn build_request(uuid: &Uuid, target: &Target, command: u8, addons: &[u8]) -> Result<Vec<u8>> {
+    let addons_len = u8::try_from(addons.len())
+        .map_err(|_| ProxyError::Protocol("VLESS request addons too long".into()))?;
+    let mut request = Vec::with_capacity(32 + addons.len());
     request.push(0x00); // version
     request.extend_from_slice(uuid.as_bytes());
-    request.push(0x00); // addons length
+    request.push(addons_len);
+    request.extend_from_slice(addons);
     request.push(command);
     encode_port_then_addr(target, &mut request)?;
     Ok(request)
@@ -80,12 +108,13 @@ pub(crate) async fn connect_udp(
     tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    tls_profile: &VlessTlsProfile,
     transport: &StreamTransport,
     target: &Target,
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
-    let request = build_request(uuid, target, 0x02)?;
-    let mut stream = connect_transport(
+    let request = build_request(&parse_uuid(uuid)?, target, COMMAND_UDP, &[])?;
+    let stream = connect_transport_with_profile(
         (server, port),
         tls,
         sni,
@@ -94,20 +123,35 @@ pub(crate) async fn connect_udp(
         &request,
         dialer,
         false,
+        tls_profile,
     )
     .await?;
 
-    timeout(RESPONSE_HEADER_TIMEOUT, read_response_header(&mut stream))
-        .await
-        .map_err(|_| ProxyError::Connect("VLESS UDP handshake timed out".to_string()))??;
+    start_udp_session(stream, !matches!(tls_profile, VlessTlsProfile::Default)).await
+}
+
+async fn start_udp_session(mut stream: BoxedStream, profiled: bool) -> Result<Box<dyn UdpSession>> {
+    if !profiled {
+        read_udp_response_header(&mut stream).await?;
+    }
 
     let (reader, writer) = tokio::io::split(stream);
     let (sender, incoming) = mpsc::channel(UDP_CHANNEL_CAPACITY);
-    let task = tokio::spawn(read_udp_frames(reader, sender));
+    let task = tokio::spawn(async move {
+        let mut reader = reader;
+        // A peer can defer its response header until the first datagram
+        // returns. The profiled path can send before that header arrives.
+        if profiled && let Err(error) = read_udp_response_header(&mut reader).await {
+            let _ = sender.send(Err(error)).await;
+            return;
+        }
+        read_udp_frames(reader, sender).await;
+    });
     Ok(Box::new(VlessUdpSession {
         writer,
         incoming,
         task,
+        flush: profiled,
     }))
 }
 
@@ -115,6 +159,7 @@ struct VlessUdpSession {
     writer: tokio::io::WriteHalf<BoxedStream>,
     incoming: mpsc::Receiver<Result<Vec<u8>>>,
     task: JoinHandle<()>,
+    flush: bool,
 }
 
 #[async_trait]
@@ -130,9 +175,15 @@ impl UdpSession for VlessUdpSession {
         let mut frame = Vec::with_capacity(2 + payload.len());
         frame.extend_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(payload);
-        timeout(UDP_WRITE_TIMEOUT, self.writer.write_all(&frame))
-            .await
-            .map_err(|_| ProxyError::Timeout("VLESS UDP write timed out".to_string()))??;
+        timeout(UDP_WRITE_TIMEOUT, async {
+            self.writer.write_all(&frame).await?;
+            if self.flush {
+                self.writer.flush().await?;
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .map_err(|_| ProxyError::Timeout("VLESS UDP write timed out".to_string()))??;
         Ok(())
     }
 
@@ -203,6 +254,12 @@ where
     Ok(())
 }
 
+async fn read_udp_response_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+    timeout(RESPONSE_HEADER_TIMEOUT, read_response_header(reader))
+        .await
+        .map_err(|_| ProxyError::Connect("VLESS UDP handshake timed out".to_string()))?
+}
+
 async fn relay(
     server_side: tokio::io::DuplexStream,
     stream: BoxedStream,
@@ -264,7 +321,8 @@ mod tests {
         let target =
             Target::new(TargetHost::Domain("example.invalid".to_string()), 53).expect("target");
         let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
-        let request = build_request(uuid, &target, 0x02).expect("request");
+        let request = build_request(&parse_uuid(uuid).expect("uuid"), &target, COMMAND_UDP, &[])
+            .expect("request");
         assert_eq!(request[18], 0x02);
         assert_eq!(&request[19..21], &53u16.to_be_bytes());
         assert_eq!(request[21], 0x02);
@@ -275,7 +333,8 @@ mod tests {
         let target =
             Target::new(TargetHost::Domain("example.invalid".to_string()), 443).expect("target");
         let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
-        let request = build_request(uuid, &target, 0x01).expect("request");
+        let request = build_request(&parse_uuid(uuid).expect("uuid"), &target, COMMAND_TCP, &[])
+            .expect("request");
         assert_eq!(request[0], 0x00);
         assert_eq!(
             &request[1..17],
@@ -286,5 +345,36 @@ mod tests {
         assert_eq!(request[21], 0x02);
         assert_eq!(request[22], "example.invalid".len() as u8);
         assert_eq!(&request[23..38], b"example.invalid");
+    }
+
+    #[test]
+    fn encodes_vision_flow_addon_before_the_tcp_command() {
+        let target = Target::parse_authority("127.0.0.1:443").unwrap();
+        let request = build_request(&Uuid::nil(), &target, COMMAND_TCP, VISION_ADDON).unwrap();
+        assert_eq!(&request[17..36], b"\x12\x0a\x10xtls-rprx-vision");
+        assert_eq!(&request[36..], &[1, 1, 187, 1, 127, 0, 0, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn profiled_udp_sends_before_a_delayed_response_header() {
+        let (stream, mut peer) = tokio::io::duplex(16);
+        let client = async {
+            let mut session = start_udp_session(Box::new(stream), true).await.unwrap();
+            session.send(b"ping").await.unwrap();
+            assert_eq!(session.recv().await.unwrap(), b"pong");
+        };
+        let server = async {
+            let mut bytes = [0; 6];
+            peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"\0\x04ping");
+            peer.write_all(b"\0").await.unwrap();
+            tokio::task::yield_now().await;
+            peer.write_all(b"\0\0\x04pong").await.unwrap();
+        };
+        timeout(RESPONSE_HEADER_TIMEOUT, async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap();
     }
 }

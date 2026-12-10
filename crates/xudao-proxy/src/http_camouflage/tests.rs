@@ -92,6 +92,7 @@ async fn vless_camouflage_sends_first_write_in_get_and_post_body() {
                 tls: false,
                 sni: None,
                 skip_cert_verify: false,
+                tls_profile: crate::VlessTlsProfile::Default,
                 transport: StreamTransport::HttpCamouflage(options),
                 smux: None,
             };

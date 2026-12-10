@@ -26,6 +26,7 @@ mod sniffer;
 mod ssh;
 mod stream_transport;
 mod tuic;
+mod vless;
 
 pub use embedded::PrivateFileOpener;
 pub use error::ConfigError;

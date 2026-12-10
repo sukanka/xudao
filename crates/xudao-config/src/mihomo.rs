@@ -30,6 +30,7 @@ use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{
     GrpcTransportOptions, H2TransportOptions, HttpOptions, StringOrList,
 };
+use crate::vless;
 use crate::{BuildResult, warn_extra};
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
@@ -85,6 +86,8 @@ struct MihomoConfig {
     geo_update_interval: Option<u64>,
     #[serde(default)]
     geox_url: BTreeMap<String, String>,
+    #[serde(default, alias = "global_client_fingerprint")]
+    global_client_fingerprint: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     proxies: Vec<MihomoProxy>,
     #[serde(default)]
@@ -300,11 +303,16 @@ struct MihomoProxy {
     ws_path: Option<String>,
     #[serde(default)]
     ws_headers: Option<BTreeMap<String, StringOrList>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "reality_opts",
+        alias = "reality",
+        deserialize_with = "deserialize_present_yaml_value"
+    )]
     reality_opts: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     flow: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "client_fingerprint")]
     client_fingerprint: Option<String>,
     #[serde(default)]
     fingerprint: Option<String>,
@@ -312,7 +320,12 @@ struct MihomoProxy {
     obfs: Option<String>,
     #[serde(default)]
     obfs_password: Option<String>,
-    #[serde(default, alias = "allow-insecure", alias = "allow_insecure")]
+    #[serde(
+        default,
+        alias = "allow-insecure",
+        alias = "allow_insecure",
+        alias = "skip_cert_verify"
+    )]
     skip_cert_verify: Option<bool>,
     #[serde(default)]
     udp: Option<bool>,
@@ -335,7 +348,7 @@ struct MihomoProxy {
     protocol_param: Option<String>,
     #[serde(default)]
     alpn: Option<serde_yaml_ng::Value>,
-    #[serde(default)]
+    #[serde(default, alias = "packet_encoding")]
     packet_encoding: Option<String>,
     #[serde(default)]
     global_padding: Option<bool>,
@@ -453,6 +466,8 @@ struct ProxyStats {
     skipped: BTreeMap<String, usize>,
     ignored_fields: BTreeMap<String, usize>,
     skip_cert_verify: usize,
+    reality_skip_cert_verify: usize,
+    reality_udp: usize,
     http_udp: usize,
     smux_warnings: BTreeMap<String, usize>,
 }
@@ -491,6 +506,18 @@ impl ProxyStats {
             warnings.push(format!(
                 "{} proxy node(s) enable skip-cert-verify; TLS certificate verification is disabled for them",
                 self.skip_cert_verify
+            ));
+        }
+        if self.reality_skip_cert_verify > 0 {
+            warnings.push(format!(
+                "{} VLESS REALITY Vision proxy node(s) set skip-cert-verify: true. Remove this setting. REALITY peer authentication is always required [vless-reality-skip-cert-verify]",
+                self.reality_skip_cert_verify
+            ));
+        }
+        if self.reality_udp > 0 {
+            warnings.push(format!(
+                "{} VLESS REALITY Vision proxy node(s) specify `udp: true` or a UDP packet encoding. Only TCP is available for these nodes [vless-reality-tcp-only]",
+                self.reality_udp
             ));
         }
         for (warning, count) in self.smux_warnings {
@@ -621,6 +648,7 @@ pub(crate) fn parse_with_files(
     );
 
     let mut stats = ProxyStats::default();
+    let global_client_fingerprint = raw.global_client_fingerprint.as_ref();
     let mut outbounds: BTreeMap<String, Outbound> = BTreeMap::new();
     for proxy in raw.proxies {
         let name = proxy.name.clone();
@@ -639,7 +667,13 @@ pub(crate) fn parse_with_files(
             )));
         }
         let key_file_base = if files.embedded() { None } else { base };
-        if let Some(outbound) = convert_proxy(proxy, key_file_base, &mut stats, &mut warnings)? {
+        if let Some(outbound) = convert_proxy(
+            proxy,
+            key_file_base,
+            global_client_fingerprint,
+            &mut stats,
+            &mut warnings,
+        )? {
             outbounds.insert(name, outbound);
         }
     }
@@ -691,6 +725,7 @@ pub(crate) fn parse_with_files(
         raw.proxy_providers,
         base,
         files,
+        global_client_fingerprint,
         &mut outbounds,
         &mut stats,
         &mut warnings,
@@ -972,6 +1007,7 @@ fn parse_controller_addr(value: &str) -> Result<SocketAddr, ConfigError> {
 fn convert_proxy(
     mut proxy: MihomoProxy,
     key_file_base: Option<&Path>,
+    global_client_fingerprint: Option<&serde_yaml_ng::Value>,
     stats: &mut ProxyStats,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Outbound>, ConfigError> {
@@ -988,11 +1024,28 @@ fn convert_proxy(
             return Err(crate::ssh_feature_required());
         }
     }
+    let kind = proxy.kind.to_ascii_lowercase();
+    if kind == "vless"
+        && let Some((field, _)) = proxy.extra.iter().find(|(field, value)| {
+            if field.as_str() == "encryption" {
+                return value.as_str().is_none_or(vless::requires_vless_encryption);
+            }
+            matches!(field.as_str(), "ws" | "http" | "h2" | "grpc")
+                || vless::unsupported_extra(field)
+        })
+    {
+        stats.skip(vless::unsupported_option(field));
+        return Ok(None);
+    }
     for key in proxy.extra.keys() {
         stats.ignore(key.clone());
     }
     let name = proxy.name.clone();
-    let kind = proxy.kind.to_ascii_lowercase();
+    let conflicting_sni = proxy
+        .sni
+        .as_ref()
+        .zip(proxy.servername.as_ref())
+        .is_some_and(|(sni, servername)| !sni.eq_ignore_ascii_case(servername));
     let sni = proxy.sni.take().or_else(|| proxy.servername.take());
     let skip_cert_verify = proxy.skip_cert_verify.unwrap_or(false);
     let uses_websocket =
@@ -1003,7 +1056,10 @@ fn convert_proxy(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_ascii_lowercase);
-    let network = network.as_deref();
+    let network = match (kind.as_str(), network.as_deref()) {
+        ("vless", Some("raw")) => Some("tcp"),
+        (_, network) => network,
+    };
     let unsupported_transport =
         network.filter(|value| !matches!(*value, "tcp" | "ws" | "http" | "h2" | "grpc"));
     if matches!(kind.as_str(), "trojan" | "vless" | "vmess") {
@@ -1043,10 +1099,10 @@ fn convert_proxy(
             }
         }
     }
-    if proxy.client_fingerprint.is_some() {
+    if kind != "vless" && proxy.client_fingerprint.is_some() {
         stats.ignore("client-fingerprint");
     }
-    if proxy.fingerprint.is_some() {
+    if kind != "vless" && proxy.fingerprint.is_some() {
         stats.ignore("fingerprint");
     }
     let smux = match proxy
@@ -1207,23 +1263,58 @@ fn convert_proxy(
             })))
         }
         "vless" => {
-            if proxy.reality_opts.is_some() {
-                stats.skip("`vless` with Reality");
+            if unsupported_transport.is_some() {
+                stats.skip(vless::unsupported_option("network"));
                 return Ok(None);
             }
-            if let Some(transport) = unsupported_transport {
-                stats.skip(format!("`vless` with `{transport}` transport"));
-                return Ok(None);
-            }
-            if proxy
-                .flow
+            let tls = proxy.tls.unwrap_or(false);
+            let has_reality = proxy.reality_opts.is_some();
+            let packet_encoding = proxy
+                .packet_encoding
                 .as_deref()
-                .is_some_and(|flow| !flow.trim().is_empty() && !flow.eq_ignore_ascii_case("none"))
-            {
-                stats.skip("`vless` with xtls flow");
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let reality_udp_encoding =
+                has_reality && matches!(packet_encoding, Some("xudp" | "packet" | "packetaddr"));
+            let unsupported = [
+                (
+                    proxy
+                        .fingerprint
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty()),
+                    "fingerprint",
+                ),
+                (
+                    proxy
+                        .alpn
+                        .as_ref()
+                        .is_some_and(|value| !value.as_sequence().is_some_and(Vec::is_empty)),
+                    "alpn",
+                ),
+                (
+                    packet_encoding.is_some() && !reality_udp_encoding,
+                    "packet-encoding",
+                ),
+            ];
+            if let Some((_, field)) = unsupported.into_iter().find(|(present, _)| *present) {
+                stats.skip(vless::unsupported_option(field));
                 return Ok(None);
             }
             let transport = take_stream_transport(&mut proxy, network, uses_websocket, stats)?;
+            let mut client_fingerprint = proxy
+                .client_fingerprint
+                .as_deref()
+                .filter(|value| !value.trim().is_empty());
+            if tls
+                && client_fingerprint.is_none()
+                && let Some(global) = global_client_fingerprint
+            {
+                let Some(value) = global.as_str() else {
+                    stats.skip(vless::unsupported_option("global-client-fingerprint"));
+                    return Ok(None);
+                };
+                client_fingerprint = Some(value);
+            }
             let server = proxy.server.ok_or_else(|| {
                 ConfigError::Invalid(format!("vless proxy `{name}` is missing server"))
             })?;
@@ -1231,23 +1322,48 @@ fn convert_proxy(
                 ConfigError::Invalid(format!("vless proxy `{name}` is missing port"))
             })?;
             validate_remote(&name, &server, port, "vless")?;
-            if skip_cert_verify {
-                stats.skip_cert_verify += 1;
-            }
             let uuid = proxy.uuid.ok_or_else(|| {
                 ConfigError::Invalid(format!("vless proxy `{name}` is missing uuid"))
             })?;
             require_nonempty(&name, &uuid, "uuid")?;
-            Ok(Some(Outbound::Vless(VlessOutbound {
+            let mut outbound = VlessOutbound {
                 server,
                 port,
                 uuid,
-                tls: proxy.tls.unwrap_or(false),
+                tls,
+                tls_profile: Default::default(),
                 sni,
-                skip_cert_verify,
+                skip_cert_verify: skip_cert_verify && !has_reality,
                 transport,
                 smux,
-            })))
+            };
+            outbound.tls_profile = match vless::validate_profile(
+                &outbound,
+                &name,
+                client_fingerprint,
+                proxy.flow.as_deref(),
+                proxy.reality_opts,
+            ) {
+                Ok(profile) => profile,
+                Err(ConfigError::Unsupported(reason)) => {
+                    stats.skip(reason);
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            if conflicting_sni && outbound.tls_profile != Default::default() {
+                return Err(vless::invalid(
+                    &name,
+                    "has conflicting sni and servername options",
+                ));
+            }
+            if has_reality {
+                stats.reality_udp += usize::from(proxy.udp == Some(true) || reality_udp_encoding);
+                stats.reality_skip_cert_verify += usize::from(skip_cert_verify);
+            } else if skip_cert_verify {
+                stats.skip_cert_verify += 1;
+            }
+            Ok(Some(Outbound::Vless(outbound)))
         }
         "vmess" => {
             if proxy.reality_opts.is_some() {
@@ -1527,7 +1643,7 @@ fn convert_ssh(
     input.convert(&proxy.name, key_file_base, |warning| warnings.push(warning))
 }
 
-// Keep an explicit null distinguishable from an absent hopping field.
+// Keep an explicit null distinguishable from an absent option.
 fn deserialize_present_yaml_value<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<serde_yaml_ng::Value>, D::Error> {
@@ -1746,6 +1862,7 @@ fn convert_proxy_providers(
     raw: BTreeMap<String, MihomoProxyProvider>,
     base: Option<&Path>,
     files: &mut ProviderFiles<'_>,
+    global_client_fingerprint: Option<&serde_yaml_ng::Value>,
     outbounds: &mut BTreeMap<String, Outbound>,
     stats: &mut ProxyStats,
     warnings: &mut Vec<String>,
@@ -1861,8 +1978,12 @@ fn convert_proxy_providers(
         };
 
         let document: MihomoProviderDocument = serde_yaml_ng::from_str(&text).map_err(|error| {
+            // YAML diagnostics can include provider values such as credentials.
+            let location = error.location().map_or_else(String::new, |location| {
+                format!(" at line {}, column {}", location.line(), location.column())
+            });
             ConfigError::Invalid(format!(
-                "proxy provider `{name}` failed to parse provider document: {error}"
+                "proxy provider `{name}` failed to parse provider document{location}"
             ))
         })?;
         if document.proxies.len() > MAX_PROVIDER_PROXIES {
@@ -1908,7 +2029,9 @@ fn convert_proxy_providers(
             }
 
             proxy.name = final_name.clone();
-            if let Some(outbound) = convert_proxy(proxy, None, stats, warnings)? {
+            if let Some(outbound) =
+                convert_proxy(proxy, None, global_client_fingerprint, stats, warnings)?
+            {
                 outbounds.insert(final_name.clone(), outbound);
                 nodes.push(final_name);
             }
@@ -1960,6 +2083,7 @@ pub(crate) fn replace_proxy_provider(
         BTreeMap::from([(name.to_string(), definition)]),
         base,
         files,
+        raw.global_client_fingerprint.as_ref(),
         &mut config.outbounds,
         &mut stats,
         warnings,

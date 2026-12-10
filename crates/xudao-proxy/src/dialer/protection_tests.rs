@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use socket2::SockRef;
 use xudao_common::net::{ProtectError, ProtectorSlot};
+use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
 
 use super::*;
 use crate::{Hysteria2Outbound, Outbound, Target, TuicOutbound};
@@ -297,6 +298,7 @@ async fn yamux_uses_the_protected_proxy_dial_and_rejects_a_conflicting_mark() {
         tls: true,
         sni: Some("node.test".into()),
         skip_cert_verify: false,
+        tls_profile: VlessTlsProfile::Default,
         transport: crate::StreamTransport::Tcp,
         smux: Some(Arc::new(crate::SmuxPool::with_protocol(
             crate::SmuxProtocol::Yamux,
@@ -321,4 +323,72 @@ async fn yamux_uses_the_protected_proxy_dial_and_rejects_a_conflicting_mark() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[tokio::test]
+async fn vless_profiles_require_protection_before_the_proxy_connection() {
+    use crate::StreamTransport::{Tcp, WebSocket};
+
+    let slot = Arc::new(ProtectorSlot::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    slot.install({
+        let calls = calls.clone();
+        move |fd: BorrowedFd<'_>| {
+            let socket = SockRef::from(&fd);
+            assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
+            assert!(socket.peer_addr().is_err());
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(ProtectError)
+        }
+    })
+    .unwrap();
+    let dialer = Dialer {
+        sockets: OutboundSockets::protected(slot),
+        ..Dialer::default()
+    };
+    let browser = VlessTlsProfile::Browser(ClientFingerprint::Safari);
+    let reality = VlessTlsProfile::RealityVision {
+        fingerprint: ClientFingerprint::Safari,
+        public_key: [1; 32],
+        short_id: [2; 8],
+    };
+    let outbound = |transport, tls_profile| Outbound::Vless {
+        server: "127.0.0.1".into(),
+        port: 443,
+        uuid: "00000000-0000-0000-0000-000000000001".into(),
+        tls: true,
+        sni: Some("node.test".into()),
+        skip_cert_verify: false,
+        tls_profile,
+        transport,
+        smux: None,
+    };
+    let target = Target::parse_authority("target.test:443").unwrap();
+    for transport in [Tcp, WebSocket(crate::WsOptions::new("/vless"))] {
+        let outbound = outbound(transport, browser);
+        assert!(matches!(
+            outbound.connect(&target, &dialer).await,
+            Err(ProxyError::Protect(_))
+        ));
+        assert!(matches!(
+            outbound.connect_udp(&target, &dialer).await,
+            Err(ProxyError::Protect(_))
+        ));
+    }
+    let vision = outbound(Tcp, reality);
+    assert!(matches!(
+        vision.connect(&target, &dialer).await,
+        Err(ProxyError::Protect(_))
+    ));
+    assert!(matches!(
+        vision.connect_udp(&target, &dialer).await,
+        Err(ProxyError::Unsupported(message)) if message.contains("XUDP")
+    ));
+    assert!(matches!(
+        outbound(WebSocket(crate::WsOptions::new("/vless")), reality)
+            .connect(&target, &dialer)
+            .await,
+        Err(ProxyError::Unsupported(_))
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
 }

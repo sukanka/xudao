@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
+use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
 
 use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
@@ -63,6 +64,7 @@ pub enum Outbound {
         tls: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
+        tls_profile: VlessTlsProfile,
         transport: StreamTransport,
         smux: Option<Arc<SmuxPool>>,
     },
@@ -85,6 +87,7 @@ pub enum Outbound {
 
 impl Outbound {
     pub async fn connect(&self, target: &Target, dialer: &Dialer) -> Result<BoxedStream> {
+        self.validate_vless_transport()?;
         match self {
             Self::Direct => Ok(Box::new(direct_connect(target, dialer).await?)),
             Self::Reject => Err(ProxyError::Rejected),
@@ -187,6 +190,7 @@ impl Outbound {
                 tls,
                 sni,
                 skip_cert_verify,
+                tls_profile,
                 transport,
                 ..
             } => {
@@ -197,6 +201,7 @@ impl Outbound {
                     *tls,
                     sni.as_deref(),
                     *skip_cert_verify,
+                    tls_profile,
                     transport,
                     target,
                     dialer,
@@ -245,6 +250,18 @@ impl Outbound {
         target: &Target,
         dialer: &Dialer,
     ) -> Result<Box<dyn UdpSession>> {
+        if matches!(
+            self,
+            Self::Vless {
+                tls_profile: VlessTlsProfile::RealityVision { .. },
+                ..
+            }
+        ) {
+            return Err(ProxyError::Unsupported(
+                "VLESS REALITY Vision UDP requires XUDP [vless-vision-udp]".into(),
+            ));
+        }
+        self.validate_vless_transport()?;
         match self {
             Self::Direct => Ok(Box::new(DirectUdpSession::new(
                 direct_udp_connect(target, dialer).await?,
@@ -300,6 +317,7 @@ impl Outbound {
                 tls,
                 sni,
                 skip_cert_verify,
+                tls_profile,
                 transport,
                 ..
             } => {
@@ -310,6 +328,7 @@ impl Outbound {
                     *tls,
                     sni.as_deref(),
                     *skip_cert_verify,
+                    tls_profile,
                     transport,
                     target,
                     dialer,
@@ -349,6 +368,51 @@ impl Outbound {
             )),
             Self::Http { .. } => Err(ProxyError::Unsupported(
                 "HTTP outbound does not support UDP; use DIRECT or SOCKS5".to_string(),
+            )),
+        }
+    }
+
+    fn validate_vless_transport(&self) -> Result<()> {
+        let Self::Vless {
+            server,
+            tls,
+            sni,
+            skip_cert_verify,
+            tls_profile,
+            transport,
+            smux,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let server_name = sni.as_deref().unwrap_or(server);
+
+        match tls_profile {
+            VlessTlsProfile::Default => Ok(()),
+            VlessTlsProfile::Browser(_)
+                if *tls && matches!(transport, StreamTransport::Tcp | StreamTransport::WebSocket(_)) =>
+            {
+                Ok(())
+            }
+            VlessTlsProfile::Browser(_) => Err(ProxyError::Unsupported(
+                "VLESS browser TLS profiles require TLS over TCP or WebSocket [vless-tls-profile]"
+                    .into(),
+            )),
+            VlessTlsProfile::RealityVision { fingerprint, public_key, .. }
+                if *tls
+                    && *fingerprint != ClientFingerprint::Chrome
+                    && *public_key != [0; 32]
+                    && !server_name.contains('_')
+                    && matches!(ServerName::try_from(server_name), Ok(ServerName::DnsName(_)))
+                    && !skip_cert_verify
+                    && matches!(transport, StreamTransport::Tcp)
+                    && smux.is_none() =>
+            {
+                Ok(())
+            }
+            VlessTlsProfile::RealityVision { .. } => Err(ProxyError::Unsupported(
+                "VLESS REALITY Vision requires a Safari or iOS profile, a valid DNS cover name, a public key, and verified TLS over TCP without smux [vless-vision-transport]".into(),
             )),
         }
     }
@@ -667,4 +731,44 @@ async fn http_connect(
     }
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reality_transport_requires_a_dns_cover_name() {
+        let cover = "cover.example.invalid";
+        for (server, sni, valid) in [
+            (cover, None, true),
+            ("192.0.2.1", Some(cover), true),
+            ("192.0.2.1", None, false),
+            ("2001:db8::1", None, false),
+            (cover, Some("192.0.2.1"), false),
+            (cover, Some("invalid_name.example.invalid"), false),
+            (cover, Some(""), false),
+        ] {
+            let outbound = Outbound::Vless {
+                server: server.into(),
+                port: 443,
+                uuid: "11111111-1111-4111-8111-111111111111".into(),
+                tls: true,
+                sni: sni.map(str::to_owned),
+                skip_cert_verify: false,
+                tls_profile: VlessTlsProfile::RealityVision {
+                    fingerprint: ClientFingerprint::Safari,
+                    public_key: [1; 32],
+                    short_id: [0; 8],
+                },
+                transport: StreamTransport::Tcp,
+                smux: None,
+            };
+            let result = outbound.validate_vless_transport();
+            assert_eq!(result.is_ok(), valid, "{server} with SNI {sni:?}");
+            if let Err(error) = result {
+                assert!(error.to_string().contains("[vless-vision-transport]"));
+            }
+        }
+    }
 }

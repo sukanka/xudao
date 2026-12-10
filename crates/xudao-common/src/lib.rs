@@ -6,6 +6,7 @@ pub mod log_bus;
 pub mod logging;
 #[cfg(unix)]
 pub mod net;
+pub mod vless;
 
 pub use fast_path::{
     FastPathAction, FastPathFamily, FastPathPlan, FastPathPrefix, FastPathRule, FastPathTcp,

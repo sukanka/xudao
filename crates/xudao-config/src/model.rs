@@ -6,6 +6,7 @@ use indexmap::IndexMap;
 
 use ipnet::IpNet;
 use xudao_common::http_transport::{Http2Options, HttpCamouflageOptions};
+use xudao_common::vless::VlessTlsProfile;
 use xudao_rules::{Network, Rule};
 
 pub const DIRECT: &str = "DIRECT";
@@ -283,6 +284,7 @@ pub struct VlessOutbound {
     pub port: u16,
     pub uuid: String,
     pub tls: bool,
+    pub tls_profile: VlessTlsProfile,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     pub transport: StreamTransport,

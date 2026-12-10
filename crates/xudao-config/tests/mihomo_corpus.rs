@@ -9,6 +9,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
 use xudao_config::{
     DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, LoadedConfig, LogLevel, Mode, Outbound,
     ProxyProviderKind, SmuxProtocol, SnifferProtocol, StreamTransport, load_from_path_with_base,
@@ -914,22 +915,41 @@ fn vless_reality_and_flow_fixture() {
     let loaded = load("deviation-vless-reality-flow");
     let config = &loaded.config;
 
-    assert!(config.resolve_outbound("vless-reality").is_none());
+    let Some(Outbound::Vless(reality)) = config.resolve_outbound("vless-reality") else {
+        panic!("expected VLESS REALITY Vision");
+    };
+    assert!(reality.tls);
+    assert_eq!(reality.transport, StreamTransport::Tcp);
+    let VlessTlsProfile::RealityVision {
+        fingerprint,
+        short_id,
+        ..
+    } = reality.tls_profile
+    else {
+        panic!("expected a REALITY Vision profile");
+    };
+    assert_eq!(fingerprint, ClientFingerprint::Safari);
+    assert_eq!(short_id, [0xab, 0xcd, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
     assert!(config.resolve_outbound("vless-vision").is_none());
-    match config.resolve_outbound("vless-plain") {
+    assert!(config.resolve_outbound("vless-pinned").is_none());
+    match config.resolve_outbound("vless-browser") {
         Some(Outbound::Vless(settings)) => {
             assert!(settings.tls);
             assert_eq!(settings.sni.as_deref(), Some("example.invalid"));
+            assert_eq!(
+                settings.tls_profile,
+                VlessTlsProfile::Browser(ClientFingerprint::Chrome)
+            );
+            assert_eq!(
+                settings.transport,
+                StreamTransport::WebSocket(xudao_config::WsOptions::new("/tls"))
+            );
         }
-        other => panic!("expected plain VLESS, got {other:?}"),
+        other => panic!("expected VLESS with browser TLS, got {other:?}"),
     }
 
-    assert_warning(&loaded, "`vless` with Reality");
-    assert_warning(&loaded, "`vless` with xtls flow");
-    assert_warning(
-        &loaded,
-        "ignored unsupported proxy fields: client-fingerprint (2), fingerprint (1)",
-    );
+    assert_warning(&loaded, "XTLS flow requires REALITY Vision");
+    assert_warning(&loaded, "VLESS option `fingerprint` is unsupported");
     for warning in &loaded.warnings {
         assert!(!warning.contains("00000000-0000"));
         assert!(!warning.contains("fixture-"));

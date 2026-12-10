@@ -28,6 +28,7 @@ arc-swap = "1"
 aes-gcm = "0.11"
 anyhow = "1"
 async-trait = "0.1"
+aws-lc-rs = { version = "1.18", default-features = false }
 aya = "0.16"
 aya-ebpf = "0.3"
 axum = "0.8"
@@ -70,6 +71,13 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 sha1 = "0.11"
 sha2 = "0.10"
+shaped_rustls = { package = "shaped-rustls", version = "=0.23.4600", default-features = false, features = [
+    "aws_lc_rs",
+    "brotli",
+    "std",
+    "tls12",
+    "zlib",
+] }
 shadowsocks-crypto = { version = "0.8", features = ["v1-aead", "v2"] }
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
@@ -90,3 +98,5 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 url = "2"
 uuid = "1"
 webpki-roots = "1"
+x509-parser = "0.18"
+zeroize = "1"

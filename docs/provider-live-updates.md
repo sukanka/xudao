@@ -92,4 +92,7 @@ publishes the prepared userspace snapshot. A subsequent process loads the
 committed cache offline. An external edit to a provider file remains an
 independent input on the next full load.
 
+The daemon logs validation and compatibility warnings once after publishing a
+changed provider.
+
 [ADR 0025](adr/0025-provider-live-updates.md) · [Fake-IP flush](adr/0023-fake-ip-cache-flush.md)

@@ -1,7 +1,5 @@
-# Known deviation: VLESS Reality and xtls flow nodes are skipped. The plain
-# VLESS node stays usable and its client-fingerprint is ignored. The REALITY
-# public key is the RFC 7748 X25519 test vector, so rejection does not depend on
-# malformed key material.
+# REALITY Vision and ordinary profiled TLS are distinct VLESS modes. The
+# REALITY public key is an RFC 7748 X25519 test vector.
 mixed-port: 7890
 
 proxies:
@@ -12,17 +10,18 @@ proxies:
     uuid: 00000000-0000-0000-0000-000000000030
     tls: true
     servername: example.invalid
+    flow: xtls-rprx-vision
     reality-opts:
       public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
       short-id: 'abcd001122334455'
-    client-fingerprint: chrome
+    client-fingerprint: safari
   - name: vless-vision
     type: vless
     server: 192.0.2.31
     port: 443
     uuid: 00000000-0000-0000-0000-000000000031
     flow: xtls-rprx-vision
-  - name: vless-plain
+  - name: vless-browser
     type: vless
     server: 192.0.2.32
     port: 443
@@ -30,7 +29,16 @@ proxies:
     tls: true
     servername: example.invalid
     client-fingerprint: chrome
+    network: ws
+    ws-opts:
+      path: /tls
+  - name: vless-pinned
+    type: vless
+    server: 192.0.2.33
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000033
+    tls: true
     fingerprint: fixture-certificate-fingerprint
 
 rules:
-  - MATCH,vless-plain
+  - MATCH,vless-browser

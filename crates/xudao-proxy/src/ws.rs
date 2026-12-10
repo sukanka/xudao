@@ -7,7 +7,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use rand::RngCore;
 use sha1::{Digest as _, Sha1};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::timeout;
 
 use crate::error::{ProxyError, Result};
@@ -118,6 +118,7 @@ pub(crate) async fn connect<S>(
     stream: S,
     options: &WsOptions,
     default_host: &str,
+    flush_request: bool,
 ) -> Result<WebSocketStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -127,7 +128,10 @@ where
 
     let handshake = async {
         let mut stream = stream;
-        write_all(&mut stream, request.text.as_bytes()).await?;
+        stream.write_all(request.text.as_bytes()).await?;
+        if flush_request {
+            stream.flush().await?;
+        }
         let head = http::read_head(&mut stream, MAX_HEAD_BYTES).await?;
         validate_response(&head, &expected_accept)?;
         Ok::<S, ProxyError>(stream)
@@ -140,15 +144,6 @@ where
             "WebSocket handshake timed out".to_string(),
         )),
     }
-}
-
-async fn write_all<S>(stream: &mut S, data: &[u8]) -> Result<()>
-where
-    S: AsyncWrite + Unpin,
-{
-    use tokio::io::AsyncWriteExt as _;
-    stream.write_all(data).await?;
-    Ok(())
 }
 
 struct HandshakeRequest {
@@ -1009,7 +1004,7 @@ mod tests {
             write_server_frame(&mut server, OPCODE_BINARY, true, b"done").await;
         });
 
-        let mut client = connect(client, &options, "127.0.0.1")
+        let mut client = connect(client, &options, "127.0.0.1", false)
             .await
             .expect("handshake");
         let mut payload = [0u8; 5];

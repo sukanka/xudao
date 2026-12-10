@@ -301,7 +301,7 @@ Simplified Chinese translation of this section is pending.
 
 ### Outbound TCP multiplexing
 
-VMess AEAD, VLESS, and Trojan can multiplex TCP flows over one or more
+VMess AEAD, ordinary VLESS, and Trojan can multiplex TCP flows over one or more
 connections to a server that supports the selected sing-mux protocol. The
 outer proxy request targets `sp.mux.sing-box.arpa:444`. Each logical stream
 carries its own destination. These examples enable `yamux` in a native
@@ -323,14 +323,14 @@ smux:
 | Outbound        | TCP flow transports with `smux`        | UDP flows                        |
 | --------------- | -------------------------------------- | -------------------------------- |
 | VMess AEAD      | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VMess UDP transport    |
-| VLESS           | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VLESS UDP transport    |
+| Ordinary VLESS  | TCP, TLS/TCP, WebSocket, TLS/WebSocket | Dedicated VLESS UDP transport    |
 | Trojan          | TLS/TCP, TLS/WebSocket                 | Dedicated Trojan UDP transport   |
 | Other outbounds | Unsupported                            | Protocol's existing UDP behavior |
 
-Enabled `smux` requires TCP or WebSocket. HTTP/1.1 camouflage, HTTP/2, and
-gRPC use dedicated proxy sessions. Combining any of those transports with
-enabled `smux` fails native TOML validation. The YAML frontend skips the node
-with a warning. A disabled `smux` block is accepted.
+Enabled `smux` requires TCP or WebSocket. HTTP/1.1 camouflage, HTTP/2, gRPC,
+and VLESS REALITY Vision require a dedicated connection per flow. Enabling
+`smux` with any of these fails TOML validation or skips the YAML node with a
+warning. A disabled `smux` block is accepted.
 
 | Field (mihomo YAML)        | Behavior                                                                                                                                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -468,9 +468,9 @@ Translation status: the `zh-CN` update for this section is pending.
 
 ### Stream transports
 
-For `vmess`, `vless`, and `trojan`, omit the transport table for TCP or set
-one of `ws`, `http`, `h2`, or `grpc` in the outbound table. `http` and `h2`
-are available for VMess and VLESS. All three protocols support `ws` and `grpc`.
+For VMess, ordinary VLESS, and Trojan, omit the transport table for TCP. All
+three support `ws` and `grpc` in the outbound table. VMess and ordinary VLESS
+also support `http` and `h2`.
 
 ```toml
 # HTTP/1.1 camouflage for VMess or VLESS
@@ -490,9 +490,9 @@ http = { method = "GET", path = ["/", "/video"], headers = { Host = ["cdn.exampl
 `grpc` require ALPN `h2` over TLS and use prior-knowledge HTTP/2 with
 cleartext VMess or VLESS. `sni` (alias `server_name`) takes precedence for the
 TLS server name. WebSocket uses its configured `Host` as a fallback. The
-remaining transports fall back to `server`. `skip_cert_verify` (alias
-`allow_insecure`) explicitly disables certificate verification and emits a
-warning at load time.
+remaining transports fall back to `server`. For ordinary TLS,
+`skip_cert_verify` (alias `allow_insecure`) explicitly disables certificate
+verification and emits a warning at load time.
 
 `http.method` accepts `GET` (default) and `POST`. `http.path` accepts a path or
 a list of paths and defaults to `/`. The client selects one path and one value
@@ -523,6 +523,91 @@ A partial message or an explicit error status fails the read. The inbound
 gRPC message limit is 1 MiB. All three HTTP transports cap inbound headers
 at 16 KiB. See [ADR 0016](adr/0016-http2-stream-transports.md) for the wire
 behavior and transport boundaries. The `zh-CN` update for Gun EOF is pending.
+
+### VLESS TLS profiles and REALITY Vision
+
+Set `client_fingerprint` in native TOML or `client-fingerprint` in Mihomo
+YAML to select `chrome` (Chrome 133), `safari` (Safari 26.3), or `ios`
+(iOS 14), following the profiles in Mihomo v1.19.34. Ordinary VLESS supports
+these profiles with TLS on raw TCP and WebSocket. Profiled WebSocket uses an
+HTTP/1.1 upgrade and offers only `http/1.1` via ALPN. Ordinary Chrome and
+Safari profiles offer independently generated `X25519MLKEM768` and `X25519`
+key shares.
+
+In YAML, VLESS TLS nodes with an omitted or empty `client-fingerprint`
+inherit the configured `global-client-fingerprint`, including nodes loaded
+through proxy providers. A nonempty node value takes precedence. On ordinary
+VLESS, `none` selects default TLS without a browser profile. Unknown or
+incompatible profiles cause the YAML frontend to skip the affected node with
+a warning.
+
+Ordinary VLESS TLS verifies the server certificate chain and name against the
+built-in WebPKI roots by default, including with a browser profile. Setting
+`skip_cert_verify = true` in TOML or `skip-cert-verify: true` in YAML bypasses
+chain and name verification and emits a warning. TLS handshake signatures
+are still verified.
+
+REALITY Vision requires `tls` enabled on raw TCP, `flow` set to
+`xtls-rprx-vision`, a `safari` or `ios` profile, and a valid DNS cover name.
+Set `sni` in TOML or `servername` in YAML to specify that name. If omitted,
+the `server` hostname supplies it, including for nodes from proxy providers.
+An IP address in `server` requires an explicit DNS cover name. REALITY offers
+an `X25519` key share and omits `X25519MLKEM768` even with Safari. The public
+key is a nonzero 32-byte X25519 key encoded in URL-safe base64 with optional
+padding. The optional short ID is an even-length hexadecimal string of up to
+16 digits, padded with trailing zero bytes to eight bytes.
+
+REALITY Vision requires peer authentication and a completed TLS 1.3 handshake
+before it sends VLESS traffic. Authentication failure closes the connection
+without falling back to ordinary TLS. Both frontends ignore the certificate
+verification flag when enabled for REALITY, warn with
+`[vless-reality-skip-cert-verify]`, and keep otherwise valid nodes usable.
+[ADR 0036](adr/0036-vless-reality-client.md)
+
+REALITY Vision carries TCP only and requires `smux` to be disabled. In YAML,
+`udp: true` or `packet-encoding` set to `xudp`, `packet`, or `packetaddr`
+keeps the TCP node usable and emits `[vless-reality-tcp-only]`. Native TOML
+rejects those UDP requests. Beyond that YAML exception, VLESS rejects nonempty
+packet encodings (`packet_encoding` in TOML), certificate pins (`fingerprint`),
+and custom ALPN. VLESS encryption accepts an empty value or `none`. XTLS flow
+requires REALITY. Setting REALITY's `support_x25519mlkem768`
+(`support-x25519mlkem768` in YAML) to `true` is unsupported.
+Unsupported settings fail TOML validation or skip the YAML node with a warning.
+Malformed REALITY keys and short IDs fail validation in both formats.
+
+These REALITY config fragments use reserved `.invalid` names and the RFC 7748
+X25519 public test key. Omit the transport table for raw TCP in TOML. YAML
+accepts `network: tcp` or `network: raw`.
+
+```toml
+[outbounds.vless-vision]
+type = "vless"
+server = "proxy.example.invalid"
+port = 443
+uuid = "00000000-0000-0000-0000-000000000002"
+tls = true
+sni = "cover.example.invalid"
+client_fingerprint = "safari"
+flow = "xtls-rprx-vision"
+reality = { public_key = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo", short_id = "00112233" }
+```
+
+```yaml
+global-client-fingerprint: safari
+proxies:
+  - name: vless-vision
+    type: vless
+    server: proxy.example.invalid
+    port: 443
+    uuid: "00000000-0000-0000-0000-000000000002"
+    tls: true
+    servername: cover.example.invalid
+    network: tcp
+    flow: xtls-rprx-vision
+    reality-opts:
+      public-key: "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+      short-id: "00112233"
+```
 
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
 `load-balance`. `url-test`, `fallback`, and `load-balance` groups run periodic
@@ -729,17 +814,15 @@ Compatibility rules:
 - Bound file size, nesting depth, alias count/expansion, and string length.
 
 Supported proxy types are `DIRECT`, `REJECT`, `socks5`, `http`,
-`ss`/`shadowsocks`, `trojan`, `vless`, `vmess`, and `hysteria2`. Trojan, VLESS,
-and VMess AEAD support TCP, WebSocket, and gRPC. VMess and VLESS also support
-HTTP/1.1 camouflage and HTTP/2. Trojan always uses TLS. VLESS and VMess support
-optional TLS. VMess AEAD supports the `auto`, `aes-128-gcm`, and
-`chacha20-poly1305` ciphers. Unknown proxy types, VLESS with
-Reality, VLESS with a non-empty xtls `flow`, VMess with a nonzero `alterId`,
-non-AEAD VMess, authenticated transports, and plugin-based Shadowsocks are
-skipped with an aggregate warning; the warning names the node type and never
-includes credentials or node names. For the supported TCP subset and the
-options that cause a node to be skipped, see
-[outbound TCP multiplexing](#outbound-tcp-multiplexing).
+`ss`/`shadowsocks`, `trojan`, `vless`, `vmess`, and `hysteria2`. Trojan,
+ordinary VLESS, and VMess AEAD support TCP, WebSocket, and gRPC. Ordinary
+VLESS and VMess also support HTTP/1.1 camouflage and HTTP/2. Trojan always
+uses TLS. Ordinary VLESS and VMess support optional TLS. VMess AEAD supports
+the `auto`, `aes-128-gcm`, and `chacha20-poly1305` ciphers. The loader skips
+unknown proxy types, legacy or non-AEAD VMess, authenticated transports, and
+plugin-based Shadowsocks. The aggregate warning identifies the node type and
+omits node names and credentials.
+[VLESS configuration](#vless-tls-profiles-and-reality-vision) · [TCP multiplexing](#outbound-tcp-multiplexing)
 
 The ordinary `type: http` outbound opens TCP CONNECT tunnels. Setting
 `udp: true` on an HTTP node produces a warning. The node remains usable for
@@ -747,8 +830,6 @@ TCP and rejects UDP flows. Mihomo has a separate `type: masque` outbound.
 MASQUE defines CONNECT-UDP for datagrams. The v1.19.34 adapter's IP mode
 carries UDP over CONNECT-IP, and its L4 mode accepts TCP only. [HTTP adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/http.go) · [MASQUE adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [RFC 9298](https://www.rfc-editor.org/rfc/rfc9298)
 
-`skip-cert-verify` is honored for Trojan, VLESS, VMess, and Hysteria2 after an
-explicit warning; it stays off by default.
 Hysteria2 supports [`ports`, `mport`, and `hop-interval`](#hysteria2-port-hopping).
 [SSH](#ssh-outbound) requires explicit host-key pins in both frontends.
 `ws-opts.path`, `ws-opts.headers`, legacy `ws-path`/`ws-headers`,
@@ -756,11 +837,8 @@ Hysteria2 supports [`ports`, `mport`, and `hop-interval`](#hysteria2-port-hoppin
 is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `servername`/`sni` is set. The `server-name` and `server_name` aliases map to
 `servername`. The `allow-insecure` and `allow_insecure` aliases map to
-`skip-cert-verify`. The YAML frontend skips VLESS nodes with `reality-opts`,
-including nodes with valid REALITY keys and short IDs. It reports
-`client-fingerprint` (the ClientHello profile) and `fingerprint` (the peer
-certificate fingerprint) as ignored on otherwise supported VLESS nodes.
-[REALITY transport proposal](adr/0036-vless-reality-client.md)
+`skip-cert-verify`, which defaults to `false`. Trojan, ordinary VLESS TLS,
+VMess, and Hysteria2 honor `true` with a warning.
 
 | YAML network | Options                                          | Outbounds            | Wire behavior                                                                   |
 | ------------ | ------------------------------------------------ | -------------------- | ------------------------------------------------------------------------------- |
@@ -1036,11 +1114,10 @@ xudao check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 
 Known deviations from mihomo in this package:
 
-- The YAML frontend skips VLESS REALITY and XTLS flow nodes, legacy or non-AEAD
-  VMess, and nodes using unsupported authenticated or plugin transports.
-  It warns when it ignores VLESS ClientHello profiles on otherwise supported
-  nodes. Multiplexing supports `h2mux`, `smux`, and `yamux` for VMess AEAD,
-  VLESS, and Trojan TCP flows.
+- VLESS REALITY Vision is TCP-only. Browser profiles and UDP settings follow
+  the [VLESS compatibility rules](#vless-tls-profiles-and-reality-vision).
+  [TCP multiplexing](#outbound-tcp-multiplexing) supports `h2mux`, `smux`, and
+  `yamux` for VMess AEAD, ordinary VLESS, and Trojan.
 - The HTTP/1.1 camouflage transport supports `GET` and `POST`. gRPC uses a
   dedicated HTTP/2 connection per proxy session. gRPC compression, pooling,
   and keepalive tuning are outside the supported subset.
@@ -1308,7 +1385,7 @@ UDP outbound support:
 | Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)   |
 | Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
 | TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Configuration and wire test](tuic-v5.md) |
-| VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
+| VLESS       | Ordinary VLESS uses command 0x02. REALITY Vision is TCP only.             |
 | VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
 | Trojan      | Implemented: command 0x03 over the configured stream transport           |
 | HTTP        | TCP CONNECT only. UDP returns `Unsupported`                              |
@@ -1340,9 +1417,9 @@ Limitations:
   represent zero-length datagrams (an empty chunk terminates the session),
   caps payloads at 65,519 bytes, and its 16-bit chunk counter allows at most
   65,536 datagrams per direction per session.
-- VLESS UDP assumes the standard response header followed by length-framed
-  datagrams; interop is covered by protocol tests but not yet by the mihomo
-  reference harness.
+- Ordinary VLESS UDP assumes the standard response header followed by
+  datagrams with 2-byte length framing. Protocol tests cover this framing.
+  Mihomo reference interop for VLESS UDP is pending.
 
 Translation status: the `zh-CN` update for this UDP section is pending.
 
@@ -1702,12 +1779,14 @@ errors. Startup and reload use the same validator.
   committed HTTP provider caches. It covers the documented inbound, outbound,
   group, DNS hosts patterns and aliases, TUN, rule, rule-provider,
   proxy-provider, GEOIP/GEOSITE, eBPF, sniffer port mappings, Hysteria2 port
-  hopping, HTTP/1.1 camouflage, HTTP/2, gRPC, and outbound TCP multiplexing
-  with `h2mux`, `smux`, and `yamux`. It also checks that nodes combining `smux` with any HTTP
-  transport are skipped, along with warnings or skips for VLESS Reality and
-  xtls `flow`, legacy VMess, unknown mux protocols, and `udp: true` on TCP-only HTTP nodes. The GeoSite
-  regex fixture ships its own database. Its companion reload test selects
-  an invalid DNS regex and checks the active rules and mixed listener.
+  hopping, HTTP/1.1 camouflage, HTTP/2, gRPC, VLESS TLS profiles and REALITY
+  Vision configuration, and outbound TCP multiplexing with `h2mux`, `smux`,
+  and `yamux`. The corpus includes skip cases for `smux` with HTTP
+  transports, XTLS flow without REALITY, VLESS certificate pins, legacy VMess,
+  and unknown mux protocols. It also covers the warning for `udp: true` on
+  TCP-only HTTP nodes. The GeoSite regex fixture ships its own database.
+  Its companion reload test selects an invalid DNS regex and checks the
+  active rules and mixed listener.
   [GeoSite fixture](../tests/compat/mihomo/geosite-regex/config.yaml)
 - `cargo xtask compat --suite mihomo` (also a separate `compat` CI job) loads
   every fixture through the public `xudao-config` loader and asserts semantic

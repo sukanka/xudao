@@ -82,6 +82,8 @@ impl ProviderInputs {
 /// the engine and checks the generation before committing the cache and state.
 pub struct PreparedProviderUpdate {
     pub config: Option<Config>,
+    /// Compatibility and validation warnings from a changed candidate.
+    pub warnings: Vec<String>,
     path: PathBuf,
     download: Option<Vec<u8>>,
     observed: ObservedProviders,
@@ -174,12 +176,12 @@ impl Config {
             ));
         }
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let mut warnings = Vec::new();
         let config = if original.inputs.digests.get(path) == Some(&digest) {
             None
         } else {
             let mut config = self.clone();
             let mut next = original.clone();
-            let mut warnings = Vec::new();
             match source {
                 ProviderSource::Proxy => {
                     let mut files = original
@@ -212,6 +214,7 @@ impl Config {
         };
         Ok(PreparedProviderUpdate {
             config,
+            warnings,
             path: path.clone(),
             download: (kind == ProxyProviderKind::Http).then_some(bytes),
             observed,

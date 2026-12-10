@@ -185,6 +185,7 @@ async fn authenticates_one_vless_dial_for_distinct_streams_with_and_without_padd
                 tls: false,
                 sni: None,
                 skip_cert_verify: false,
+                tls_profile: crate::VlessTlsProfile::Default,
                 transport: StreamTransport::Tcp,
                 smux: Some(Arc::new(SmuxPool::with_protocol(
                     SmuxProtocol::H2mux,

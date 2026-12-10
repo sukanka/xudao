@@ -1,14 +1,16 @@
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use xudao_common::http_transport::{Http2Options, HttpCamouflageOptions};
+use xudao_common::vless::VlessTlsProfile;
 
 use crate::BoxedStream;
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
+use crate::profile_tls::connect_profile;
 use crate::tls::wrap_tls;
 use crate::ws::{self, WsOptions};
 use crate::{http_camouflage, http2};
@@ -43,6 +45,32 @@ pub(crate) async fn connect_transport(
     dialer: &Dialer,
     keepalive: bool,
 ) -> Result<BoxedStream> {
+    connect_transport_with_profile(
+        (server, port),
+        tls,
+        sni,
+        skip_cert_verify,
+        transport,
+        handshake,
+        dialer,
+        keepalive,
+        &VlessTlsProfile::Default,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_transport_with_profile(
+    (server, port): (&str, u16),
+    tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    transport: &StreamTransport,
+    handshake: &[u8],
+    dialer: &Dialer,
+    keepalive: bool,
+    profile: &VlessTlsProfile,
+) -> Result<BoxedStream> {
     let request = match transport {
         StreamTransport::Http2(options) => Some((
             http2::request(options, server, port, sni)?,
@@ -62,12 +90,26 @@ pub(crate) async fn connect_transport(
         #[cfg(any(target_os = "linux", target_os = "android"))]
         socket.set_tcp_user_timeout(Some(Duration::from_secs(45)))?;
     }
+    let profiled = !matches!(profile, VlessTlsProfile::Default);
     let stream: BoxedStream = if tls {
         let tls_name = match transport {
             StreamTransport::WebSocket(options) => ws::tls_server_name(sni, Some(options)),
             _ => sni,
         };
-        wrap_tls(server, tcp, tls_name, skip_cert_verify, request.is_some()).await?
+        if profiled {
+            Box::new(
+                connect_profile(
+                    tcp,
+                    tls_name.unwrap_or(server),
+                    profile,
+                    skip_cert_verify,
+                    matches!(transport, StreamTransport::WebSocket(_)),
+                )
+                .await?,
+            )
+        } else {
+            wrap_tls(server, tcp, tls_name, skip_cert_verify, request.is_some()).await?
+        }
     } else {
         Box::new(tcp)
     };
@@ -83,17 +125,33 @@ pub(crate) async fn connect_transport(
             })?;
         }
         StreamTransport::WebSocket(options) => {
-            Box::new(ws::connect(stream, options, server).await?)
+            Box::new(ws::connect(stream, options, server, profiled).await?)
         }
         _ => match request {
             Some((request, grpc)) => http2::connect(stream, request, grpc).await?,
             None => stream,
         },
     };
-    if !handshake.is_empty() {
-        timeout(HANDSHAKE_WRITE_TIMEOUT, stream.write_all(handshake))
-            .await
-            .map_err(|_| ProxyError::Timeout("proxy request header write timed out".into()))??;
-    }
+    write_handshake(&mut stream, handshake, profiled).await?;
     Ok(stream)
+}
+
+pub(crate) async fn write_handshake(
+    stream: &mut (impl AsyncWrite + Unpin),
+    handshake: &[u8],
+    flush: bool,
+) -> Result<()> {
+    if handshake.is_empty() {
+        return Ok(());
+    }
+    timeout(HANDSHAKE_WRITE_TIMEOUT, async {
+        stream.write_all(handshake).await?;
+        if flush {
+            stream.flush().await?;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .map_err(|_| ProxyError::Timeout("proxy request header write timed out".into()))??;
+    Ok(())
 }
