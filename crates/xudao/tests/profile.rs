@@ -39,14 +39,18 @@ fn start(config: &Path, directory: &Path, api: SocketAddr) -> Daemon {
     daemon
 }
 
-fn stop(mut daemon: Daemon) {
+fn signal(daemon: &Daemon, name: &str) {
     assert!(
         Command::new("kill")
-            .args(["-TERM", &daemon.0.id().to_string()])
+            .args([name, &daemon.0.id().to_string()])
             .status()
             .expect("signal daemon")
             .success()
     );
+}
+
+fn stop(mut daemon: Daemon) {
+    signal(&daemon, "-TERM");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = daemon.0.try_wait().expect("wait for checkpoint") {
@@ -72,7 +76,7 @@ fn controller(api: SocketAddr, method: &str, body: &str) -> serde_json::Value {
 }
 
 #[test]
-fn cli_check_and_sigterm_restart_use_explicit_data_directory() {
+fn cli_check_restart_and_sighup_use_explicit_data_directory() {
     let source = tempfile::tempdir().expect("config directory");
     let data = tempfile::tempdir().expect("state directory");
     let config = source.path().join("profile.yaml");
@@ -80,7 +84,10 @@ fn cli_check_and_sigterm_restart_use_explicit_data_directory() {
     let address = api.local_addr().expect("controller port");
     let inbound = TcpListener::bind("127.0.0.1:0").expect("reserve inbound");
     let port = inbound.local_addr().expect("inbound port").port();
-    fs::write(&config, format!("port: {port}\nexternal-controller: '{address}'\nprofile: {{store-selected: true}}\nproxy-groups: [{{name: Manual, type: select, proxies: [DIRECT, REJECT]}}]\nrules: ['MATCH,Manual']\n")).expect("write fixture");
+    let yaml = format!(
+        "port: {port}\nexternal-controller: '{address}'\nprofile: {{store-selected: true}}\nproxy-groups: [{{name: Manual, type: select, proxies: [DIRECT, REJECT]}}]\nrules: ['MATCH,Manual']\n"
+    );
+    fs::write(&config, &yaml).expect("write fixture");
     assert!(
         Command::new(CLI)
             .arg("check")
@@ -102,5 +109,28 @@ fn cli_check_and_sigterm_restart_use_explicit_data_directory() {
     assert!(!source.path().join("profile").exists());
     let daemon = start(&config, data.path(), address);
     assert_eq!(controller(address, "GET", "")["now"], "REJECT");
+
+    fs::write(
+        &config,
+        yaml.replace(
+            "[DIRECT, REJECT]",
+            "[REJECT, DIRECT], default-selected: DIRECT",
+        ),
+    )
+    .expect("write reload fixture");
+    signal(&daemon, "-HUP");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let group = controller(address, "GET", "");
+        if group["all"][0] == "REJECT" {
+            assert_eq!(group["now"], "REJECT");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SIGHUP did not publish the changed group"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     stop(daemon);
 }

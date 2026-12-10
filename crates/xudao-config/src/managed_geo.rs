@@ -648,6 +648,62 @@ rules:
     }
 
     #[test]
+    fn saved_provider_route_keeps_dial_settings_and_stages_referenced_geo_data() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let base = directory.path();
+        let path = base.join("profile.yaml");
+        fs::write(
+            &path,
+            format!(
+                "{SETTINGS}
+profile: {{store-selected: true}}
+tcp-concurrent: true
+keep-alive-idle: 30
+keep-alive-interval: 5
+dns: {{cache-algorithm: arc}}
+proxy-groups: [{{name: download, type: select, proxies: [REJECT, DIRECT]}}]
+rule-providers:
+  sites:
+    type: http
+    behavior: classical
+    format: text
+    path: sites.txt
+    url: https://data.invalid/sites
+    proxy: download
+rules: ['RULE-SET,sites,DIRECT', 'MATCH,DIRECT']
+"
+            ),
+        )
+        .expect("write profile");
+        let choices = std::collections::BTreeMap::from([("download".into(), "DIRECT".into())]);
+        let prepared = crate::prepare_daemon_config_with_profile(
+            &path,
+            base,
+            &|startup, outbound, _, _| {
+                assert_eq!(outbound, "DIRECT");
+                assert_eq!(startup.tcp_concurrent, Some(true));
+                assert_eq!(startup.keep_alive_idle_secs, Some(30));
+                assert_eq!(startup.keep_alive_interval_secs, Some(5));
+                assert_eq!(startup.dns.cache_algorithm, crate::CacheAlgorithm::Arc);
+                Ok(b"GEOSITE,ROUTING\n".to_vec())
+            },
+            Some(&|| Ok(choices.clone())),
+            &fetch,
+        )
+        .expect("prepare routed provider and managed GeoSite");
+        assert_eq!(prepared.selections, choices);
+        assert!(matches!(
+            prepared.loaded.config.rules[0],
+            Rule::GeoSiteSet { .. }
+        ));
+        assert!(!base.join("sites.txt").exists());
+        assert!(!base.join(BUNDLE_FILE).exists());
+        prepared.publish().expect("accept provider and geo data");
+        assert!(base.join("sites.txt").is_file());
+        assert!(base.join(BUNDLE_FILE).is_file());
+    }
+
+    #[test]
     fn bootstrap_fetches_required_databases_without_scheduled_updates() {
         for settings in [
             SETTINGS.replace("geo-auto-update: true\n", ""),
