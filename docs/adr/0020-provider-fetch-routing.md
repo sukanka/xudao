@@ -17,19 +17,28 @@ requests one validated snapshot reload when caches change.
 
 Use `proxy` on an HTTP provider to select a named outbound or group, with the
 same case-insensitive lookup as traffic routing. Validate explicit selectors
-and their dependency graph even when refresh is disabled. A group depends on
-its member routes and the proxy providers it lists in `use`. A provider node
-depends on its supplying provider. Reject unknown selectors and dependency
-cycles, including cycles involving nested groups or several proxy providers.
-File providers have no download selector.
+and their dependency graph even when refresh is disabled. Follow a select
+group's configured default when it matches an expanded member, or its first
+member. Follow all expanded members of health-based and load-balancing groups.
+A selected provider node depends on its supplying provider. Reject unknown
+selectors and dependency cycles, including cycles involving nested groups or
+several proxy providers. File providers have no download selector.
 
-The CLI may bootstrap a missing cache when the selector is explicitly
-`DIRECT` and the origin is an IP literal. The transport applies the derived
-socket mark and uses the same HTTP(S) policy as scheduled routed downloads.
-A hostname requires the engine's direct DNS policy, which can use routes or
-rules supplied by providers. Those origins and named proxies or groups need a
-seed cache. The loader uses an existing cache offline. Providers without a
-selector retain their existing direct download path.
+On a cold CLI load, bootstrap can follow nested select groups to a built-in or
+statically configured outbound. Resolve each group from its explicit members
+and default. When a default might match a provider-derived member, or group
+membership or selection otherwise requires unavailable provider data or health
+state, require a seed. Never skip an unavailable selected member to try a
+later one. This permits a select group initially set to DIRECT to offer
+provider-backed alternatives even when all those caches are missing.
+
+Use the runtime resolver and marked dialer with a startup routing table that
+contains the same statically resolvable routes for DNS upstreams. DIRECT
+origins use direct DNS policy, and proxy origins keep their domain while proxy
+endpoint names use proxy-server DNS policy. Unavailable DNS routes fail
+within the configured resolver policy. Reload keeps the existing literal-IP
+DIRECT bootstrap and uses cached bodies for other explicit routes. Providers
+without a selector retain their existing download path.
 
 The scheduler resolves the selector in the snapshot that created the schedule.
 It uses the existing group selection and outbound transport, including its
@@ -62,17 +71,17 @@ updates in one round request one validated reload.
 ## Consequences
 
 Operators can route both provider downloads through existing outbounds and
-switch select groups while the server is running. Named selectors and
-hostname-based DIRECT deployments need a seed cache. When several providers
-must change together, an intermediate candidate may be rejected. The live
-reload still performs platform operations such as eBPF publication. Proxy
-providers remain a mihomo frontend feature. Both frontends accept the
-rule-provider selector.
+switch select groups while the server is running. A cold download that needs
+a provider-derived route or a health-based selection still needs a seed. When
+several providers must change together, an intermediate candidate may be
+rejected. Live reload still performs platform operations such as eBPF
+publication. Proxy providers remain a mihomo frontend feature. Both frontends
+accept the rule-provider selector.
 
 ## Alternatives
 
-Bootstrapping a partial engine would require resolving dependencies before all
-provider nodes, group memberships, and DNS policies are available. Cache
-seeding gives startup and reload one verifiable configuration and routing
-model. A local listener or environment HTTP proxy would introduce an extra
-routing path outside the configured outbound and dialer.
+Fetching providers recursively would require discovering node ownership and
+expanded group membership during downloads. Requiring a seed for those routes
+keeps cold-start selection deterministic. A local listener or environment HTTP
+proxy would introduce an extra routing path outside the configured outbound
+and dialer.

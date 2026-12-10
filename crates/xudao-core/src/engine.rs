@@ -223,12 +223,7 @@ impl SharedState {
         for (name, group) in groups {
             match group.kind {
                 GroupKind::Select => {
-                    if let Some(selected) = group.default_selected.as_deref()
-                        && let Some(member) = group
-                            .members
-                            .iter()
-                            .find(|member| member.eq_ignore_ascii_case(selected))
-                    {
+                    if let Some(member) = group.default_member() {
                         selection
                             .entry(name.clone())
                             .or_insert_with(|| member.clone());

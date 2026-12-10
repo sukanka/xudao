@@ -480,10 +480,9 @@ Each update validates the named provider against active peers. Changed HTTP
 content replaces its cache atomically with mode `0600` after validation. A
 failed fetch or validation preserves the last good cache and routes.
 
-Set `proxy` to choose the download route. An explicit `DIRECT` route can
-bootstrap a missing cache for a literal-IP origin. Named routes and hostname
-origins with explicit `DIRECT` need a seed. File providers poll modification
-time and length. The scheduler watches up to 512 files and checks at most 64
+Set `proxy` to choose the download route. Cold startup can download a missing
+cache through a static outbound or through nested `select` groups that
+initially select one. File providers poll modification time and length. The scheduler watches up to 512 files and checks at most 64
 per iteration. [Live provider updates](docs/provider-live-updates.md) · [HTTP provider download routing](docs/provider-fetch-routing.md)
 
 Native TOML rule providers support `type = "http"` with `url`, `interval`

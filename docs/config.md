@@ -973,8 +973,8 @@ Known deviations from mihomo in this package:
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
   `http` and `file` providers of both classes refresh on schedule (60-second
   minimum). File providers poll metadata and apply changes to the named
-  provider. A literal-IP `DIRECT` provider can bootstrap its cache. Other
-  explicit routes require a seed. [HTTP provider download routing](provider-fetch-routing.md)
+  provider. Cold startup can download missing HTTP caches through static
+  outbounds and nested `select` groups. [HTTP provider download routing](provider-fetch-routing.md)
 - Section 5.2 describes DNS deviations and the supported `hosts` syntax.
 - Section 5.4 lists UDP-capable outbounds. The YAML frontend warns when
   `udp: true` is set on a TCP-only HTTP CONNECT node.
