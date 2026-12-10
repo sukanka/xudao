@@ -1366,12 +1366,11 @@ impl EngineState {
             let existing = previous
                 .filter(|state| state.config.outbounds.get(name) == Some(outbound))
                 .and_then(|state| state.outbounds.get(name));
-            outbounds.insert(
-                name.clone(),
-                existing
-                    .cloned()
-                    .unwrap_or_else(|| convert_outbound(outbound)),
-            );
+            let runtime = match existing {
+                Some(existing) => existing.clone(),
+                None => convert_outbound(outbound)?,
+            };
+            outbounds.insert(name.clone(), runtime);
         }
         // The rule engine owns the rules. Keeping a second copy in `Config` was
         // measurable before compiled rule sets made clones cheap.
@@ -3155,8 +3154,8 @@ fn describe_rule(rule: &xudao_rules::Rule) -> String {
     }
 }
 
-fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
-    match outbound {
+fn convert_outbound(outbound: &ConfigOutbound) -> Result<ProxyOutbound, CoreError> {
+    Ok(match outbound {
         ConfigOutbound::Direct => ProxyOutbound::Direct,
         ConfigOutbound::Reject => ProxyOutbound::Reject,
         ConfigOutbound::Socks5(settings) => ProxyOutbound::Socks5 {
@@ -3207,6 +3206,13 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             transport: convert_transport(&settings.transport),
             smux: settings.smux.map(convert_smux),
         },
+        #[cfg(not(feature = "ssh"))]
+        ConfigOutbound::Ssh(_) => {
+            return Err(CoreError::InvalidConfig(
+                "SSH outbound requires the Cargo feature `ssh` [ssh-feature]".into(),
+            ));
+        }
+        #[cfg(feature = "ssh")]
         ConfigOutbound::Ssh(settings) => ProxyOutbound::Ssh(xudao_proxy::SshOutbound::new(
             settings.server.clone(),
             settings.port,
@@ -3230,7 +3236,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
                 }),
             ))
         }
-    }
+    })
 }
 
 fn convert_smux(settings: xudao_config::SmuxConfig) -> Arc<SmuxPool> {

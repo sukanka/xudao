@@ -47,8 +47,9 @@ still in progress.
 - `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
   `GEOIP,PRIVATE` use built-in ranges. See [Geo data](#geo-data).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
-  Trojan, VLESS, VMess AEAD, Hysteria2 (QUIC), and SSH. The SSH outbound
-  requires pinned host keys and carries TCP only. See [SSH configuration](docs/config.md#ssh-outbound).
+  Trojan, VLESS, VMess AEAD, Hysteria2 (QUIC), and optional SSH. Build with
+  Rust 1.89+ and `--features ssh` for TCP forwarding with pinned host keys.
+  [SSH configuration](docs/config.md#ssh-outbound)
   The ordinary HTTP outbound
   uses TCP CONNECT and rejects UDP flows. Trojan, VLESS, and VMess
   support TCP, WebSocket, and gRPC. VLESS and VMess also support mihomo's

@@ -9,6 +9,7 @@ rust-version.workspace = true
 # The eBPF DIRECT fast path. Aya requires a newer toolchain than the workspace
 # MSRV, so this feature is off by default and release builds opt in.
 ebpf = ["xudao-datapath/ebpf"]
+ssh = ["xudao-config/ssh", "xudao-proxy/ssh"]
 
 [dependencies]
 ipnet.workspace = true

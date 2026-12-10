@@ -25,6 +25,7 @@ use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSp
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
 use crate::sniffer::{SnifferInput, convert_sniffer};
+#[cfg(feature = "ssh")]
 use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{
     GrpcTransportOptions, H2TransportOptions, HttpOptions, StringOrList,
@@ -949,8 +950,14 @@ fn convert_proxy(
     warnings: &mut Vec<String>,
 ) -> Result<Option<Outbound>, ConfigError> {
     if proxy.kind.eq_ignore_ascii_case("ssh") {
+        #[cfg(feature = "ssh")]
         return convert_ssh(proxy, key_file_base, warnings)
             .map(|settings| Some(Outbound::Ssh(settings)));
+        #[cfg(not(feature = "ssh"))]
+        {
+            let _ = (key_file_base, warnings);
+            return Err(crate::ssh_feature_required());
+        }
     }
     for key in proxy.extra.keys() {
         stats.ignore(key.clone());
@@ -1320,6 +1327,7 @@ fn convert_proxy(
     }
 }
 
+#[cfg(feature = "ssh")]
 fn convert_ssh(
     proxy: MihomoProxy,
     key_file_base: Option<&Path>,

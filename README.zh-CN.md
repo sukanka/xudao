@@ -42,8 +42,9 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 - `GEOIP` 和 `GEOSITE` 路由使用本地 V2Ray 数据库。`GEOIP,LAN` 和
   `GEOIP,PRIVATE` 使用内置地址段。见 [GEO 数据](#geo-数据)。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
-  Trojan、VLESS、VMess AEAD、Hysteria2（QUIC）和 SSH。SSH 出站要求固定主机公钥，
-  仅支持 TCP。参见 [SSH 配置](docs/config.md#ssh-outbound)。普通 HTTP 出站仅通过 TCP CONNECT
+  Trojan、VLESS、VMess AEAD、Hysteria2（QUIC）和可选的 SSH。使用 Rust 1.89 或更新版本
+  并通过 `--features ssh` 构建后，可使用固定主机公钥转发 TCP。
+  参见 [SSH 配置](docs/config.md#ssh-outbound)。普通 HTTP 出站仅通过 TCP CONNECT
   建立连接，遇到 UDP 流时返回错误。Trojan、VLESS 和 VMess 支持
   TCP、WebSocket 和 gRPC。VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
   和 HTTP/2（`h2`）传输。Trojan 始终使用 TLS，VLESS 和 VMess 也可使用明文传输。

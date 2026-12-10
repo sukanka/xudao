@@ -23,6 +23,7 @@ use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSp
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::smux::SmuxInput;
 use crate::sniffer::{SnifferInput, convert_sniffer};
+#[cfg(feature = "ssh")]
 use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{GrpcTransportOptions, H2TransportOptions, HttpOptions};
 
@@ -227,6 +228,7 @@ enum NativeOutboundKind {
         transport: NativeStreamTransport,
     },
     Ssh {
+        #[cfg(feature = "ssh")]
         #[serde(flatten)]
         options: toml::Table,
     },
@@ -962,6 +964,9 @@ fn convert_outbound(
         NativeOutboundKind::Hysteria2 { .. } => "hysteria2",
         NativeOutboundKind::Ssh { .. } => "ssh",
     };
+    #[cfg(not(feature = "ssh"))]
+    let _ = key_file_base;
+    #[cfg(feature = "ssh")]
     if kind == "ssh" && outbound.smux.is_some() {
         return Err(invalid_ssh(name, "smux is unsupported"));
     }
@@ -974,6 +979,9 @@ fn convert_outbound(
     match outbound.kind {
         NativeOutboundKind::Direct => Ok(Outbound::Direct),
         NativeOutboundKind::Reject => Ok(Outbound::Reject),
+        #[cfg(not(feature = "ssh"))]
+        NativeOutboundKind::Ssh {} => Err(crate::ssh_feature_required()),
+        #[cfg(feature = "ssh")]
         NativeOutboundKind::Ssh { options } => {
             let input: SshInput = toml::Value::Table(options)
                 .try_into()

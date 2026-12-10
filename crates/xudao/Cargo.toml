@@ -14,6 +14,7 @@ path = "src/main.rs"
 # Opt-in eBPF DIRECT fast path. Kept out of the default feature set because
 # aya requires a newer toolchain than the workspace MSRV.
 ebpf = ["xudao-core/ebpf"]
+ssh = ["xudao-core/ssh"]
 
 [dependencies]
 anyhow.workspace = true

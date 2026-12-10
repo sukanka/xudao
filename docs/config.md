@@ -222,6 +222,11 @@ Translation pending (2026-12-09) for this configuration section.
 
 ### SSH outbound
 
+Build the CLI with Rust 1.89 or newer and `cargo build --locked --release -p xudao --features ssh`.
+Embedded engine consumers enable `xudao-core/ssh`. Consumers of the standalone
+Android config loader enable `xudao-android/ssh`. Builds without the feature
+reject `type: ssh` with `[ssh-feature]` in either frontend.
+
 An SSH outbound opens an RFC 4254 `direct-tcpip` channel to the original TCP
 host and port. The regular outbound dialer resolves and connects to the SSH
 server with the configured socket mark and protection. The SSH server resolves

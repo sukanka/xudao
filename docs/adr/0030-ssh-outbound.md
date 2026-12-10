@@ -16,8 +16,21 @@ sending credentials or a destination. Mihomo permits an empty host-key list.
 ## Decision
 
 Use russh `=0.66.1` with `ring`, Ed25519, ECDSA, RSA SHA-2, OpenSSH key
-decryption, and modern AES ciphers. Workspace Rust 1.89 is required by russh.
-The same dependency parses and verifies keys in both configuration frontends.
+decryption, and modern AES ciphers. The `ssh` Cargo feature enables the
+same dependency for key validation and outbound transport. Its published
+minimum is Rust 1.89. The default workspace keeps its Rust 1.88 policy and
+rejects SSH configuration with `[ssh-feature]`.
+
+Crates.io lists 0.63.1 as the last stable russh release declaring a minimum
+below Rust 1.89. It is affected by the client EXT_INFO advisory, fixed in
+0.65.0. The packet-size and host-key callback advisories are fixed in 0.65.0
+and 0.65.1, respectively. Disabling optional crypto or compression does not
+remove the affected client packet handling. The OSV query on 2026-12-10
+returned no entries for russh 0.66.1, russh-cryptovec 0.66.0 or russh-util
+0.66.0. The workspace advisory policy applies to the opt-in lockfile entries.
+[EXT_INFO advisory](https://osv.dev/vulnerability/GHSA-4p9f-7p9m-5vfg) ·
+[Packet-size advisory](https://osv.dev/vulnerability/GHSA-fw5c-8223-6h42) ·
+[Host-key callback advisory](https://osv.dev/vulnerability/GHSA-9264-jvgf-6w2f)
 
 Require OpenSSH public-key pins and compare key data during key exchange.
 Limit negotiation to algorithms matching a pin and the operator's optional
