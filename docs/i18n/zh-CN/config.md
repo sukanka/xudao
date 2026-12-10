@@ -40,3 +40,36 @@ smux:
 代理提供者遵循同一规则：`type = "file"` 是相对数据目录解析的输入，`type = "http"` 在使用 `-d /etc/xudao` 时缓存到 `/var/lib/xudao` 下。
 
 Linux 上的 mihomo YAML 还可从配置的来源获取缺失的 GeoIP 和 GeoSite 数据库。打包服务将托管缓存保存在 `/var/lib/xudao/.xudao-geo/`。[自动获取和定时更新](geosite.md#linux-自动获取)
+
+## Linux 混合 TUN 与 DNS 劫持
+
+[English](../../config.md#55-tun-datapath-mapping-linux)
+
+```yaml
+tun:
+  enable: true
+  stack: mips
+  auto-route: true
+  auto-redirect: true
+  auto-detect-interface: true
+  dns-hijack: [any:53, tcp://any:53]
+```
+
+Linux 使用内核 TCP 协议栈和 nftables 处理透明 TCP，并通过三层 TUN 处理 UDP。
+`stack: mips` 可以载入，xudao 会提示忽略协议栈选择。混合数据路径会安装所需的
+nftables 规则和策略路由。`auto-detect-interface` 由系统路由和出站套接字的
+`0x4` 标记替代。`strict-route` 不会强制执行。
+
+启用 `dns.enable` 后，`any:53` 和 `udp://any:53` 匹配转发的 UDP/53，
+`tcp://any:53` 匹配转发的 TCP/53。其他选择器会产生警告。转发的 UDP DNS 通过
+TUN 中继，并要求 DNS 套接字可通过对应的 IP 地址族访问。转发的 TCP DNS 连接由
+透明 TCP 监听器接收，再通过带标记的套接字交给内置 DNS 服务，因此客户端和 DNS
+监听地址可以使用不同的地址族。TCP DNS 使用两字节长度前缀，支持同一连接上的
+多次查询，等待下一条请求时的空闲超时为 10 秒。两种传输均使用配置中的 DNS 策略，
+包括 Fake IP 和上游选择。
+
+本机 TCP/53 和 UDP/53 的重定向由 DNS 监听地址能否接收对应地址族的回环连接决定，
+与转发流量的 `dns-hijack` 选择器无关。配置 TCP 劫持后，如果 DNS 绑定条件限制了
+本机 TCP/53 重定向，启动时会提示。转发的 DNS 仍遵循内置绕过网段和
+`route-exclude-address`。Android VPN 在启用 DNS 时按端口 53 捕获流量，
+使用自身的数据路径。 [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)

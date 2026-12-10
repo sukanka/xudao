@@ -43,12 +43,14 @@ const RP_FILTER_SETTLE: Duration = Duration::from_secs(3);
 /// Poll interval while keeping `rp_filter` disabled during the settle window.
 const RP_FILTER_POLL: Duration = Duration::from_millis(100);
 
-/// DNS listener used to answer forwarded UDP/53 queries captured by the TUN.
+/// DNS listener used for local redirects and forwarded DNS hijack.
 #[derive(Debug, Clone, Copy)]
 pub struct DnsCapture {
     pub listen: SocketAddr,
     /// Capture forwarded UDP/53. Local DNS uses the existing output redirect.
     pub hijack_udp: bool,
+    /// Capture forwarded TCP/53 on the transparent TCP listener.
+    pub hijack_tcp: bool,
 }
 
 /// Configuration for [`start`].
@@ -144,6 +146,20 @@ pub async fn start_with_dns_socket_modes(
         .dns
         .map(|dns| nft::DnsListener::new(dns.listen, ipv6_only));
     let dns_redirect = dns_listener.map(nft::DnsListener::redirect);
+    let dns_tcp_target = dns_listener
+        .filter(|_| options.dns.is_some_and(|dns| dns.hijack_tcp))
+        .map(|listener| listener.tcp_target().ok_or(DataPathError::DnsTcpListener))
+        .transpose()?;
+    if dns_tcp_target.is_some()
+        && let Some(redirect) = dns_redirect
+        && ((local_addr.is_ipv4() && !redirect.tcp_v4) || (ipv6_tcp && !redirect.tcp_v6))
+    {
+        tracing::warn!(
+            redirect_ipv4 = redirect.tcp_v4,
+            redirect_ipv6 = redirect.tcp_v6,
+            "the DNS bind limits local TCP/53 redirects; forwarded TCP DNS hijack is active"
+        );
+    }
     let dns_targets = dns_listener
         .filter(|_| options.dns.is_some_and(|dns| dns.hijack_udp))
         .map(nft::DnsListener::udp_targets)
@@ -192,6 +208,7 @@ pub async fn start_with_dns_socket_modes(
         listener,
         Arc::clone(&inbound),
         tcp_port,
+        dns_tcp_target,
         Arc::clone(&options.handler),
     )));
     if let Some(listener) = listener_v6 {
@@ -199,6 +216,7 @@ pub async fn start_with_dns_socket_modes(
             listener,
             inbound,
             tcp_port,
+            dns_tcp_target,
             options.handler,
         )));
     }
@@ -209,6 +227,7 @@ pub async fn start_with_dns_socket_modes(
         ipv6_tcp,
         ipv6_udp,
         local_addr_v6 = ?local_addr_v6,
+        dns_hijack_tcp = dns_tcp_target.is_some(),
         dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
         "hybrid TPROXY/TUN datapath started"
     );

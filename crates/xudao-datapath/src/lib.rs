@@ -62,6 +62,14 @@ pub enum DataPathError {
     Io(#[from] std::io::Error),
     #[error("cannot determine original destination: {0}")]
     OriginalDestination(String),
+    #[error("TCP DNS hijack requires a reachable bound DNS TCP listener")]
+    DnsTcpListener,
+    #[error("cannot connect to DNS TCP listener {target}: {source}")]
+    DnsTcpConnect {
+        target: std::net::SocketAddr,
+        #[source]
+        source: xudao_proxy::ProxyError,
+    },
     #[error("transparent proxy port must not be zero")]
     ZeroPort,
     #[error("invalid TUN device name `{0}`")]

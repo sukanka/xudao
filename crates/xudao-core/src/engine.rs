@@ -26,7 +26,7 @@ use xudao_config::{
     REJECT, StreamTransport as ConfigTransport,
 };
 #[cfg(target_os = "linux")]
-use xudao_config::{InboundProtocols, PreparedGeoUpdate, TunConfig};
+use xudao_config::{InboundProtocols, PreparedGeoUpdate};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer};
 #[cfg(target_os = "linux")]
@@ -1322,7 +1322,8 @@ impl Engine {
             };
             let dns_capture = dns.as_ref().map(|service| DnsCapture {
                 listen: service.listen_addr(),
-                hijack_udp: dns_hijack_udp(tun, service.listen_addr()),
+                hijack_udp: tun.hijacks_dns(Network::Udp),
+                hijack_tcp: tun.hijacks_dns(Network::Tcp),
             });
             let handler: Arc<dyn TrafficHandler> = self.clone();
             let server = xudao_datapath::tun::start_with_dns_socket_modes(
@@ -3372,30 +3373,6 @@ fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {
     }
 }
 
-/// Whether `tun.dns-hijack` asks for forwarded UDP/53 capture.
-///
-/// Entries may be `any:53`, `udp://any:53`, or `tcp://any:53`. Only the UDP
-/// port 53 entries are relevant here; local DNS still uses the output redirect.
-#[cfg(target_os = "linux")]
-fn dns_hijack_udp(tun: &TunConfig, listen: SocketAddr) -> bool {
-    if listen.port() == 0 {
-        return false;
-    }
-    tun.dns_hijack.iter().any(|entry| {
-        let (scheme, target) = match entry.split_once("://") {
-            Some((scheme, target)) => (Some(scheme), target),
-            None => (None, entry.as_str()),
-        };
-        if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("tcp")) {
-            return false;
-        }
-        target
-            .rsplit_once(':')
-            .and_then(|(_, port)| port.parse::<u16>().ok())
-            == Some(53)
-    })
-}
-
 fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
     rules.iter().any(|rule| match rule {
         xudao_rules::Rule::GeoIp { .. } | xudao_rules::Rule::GeoSite { .. } => true,
@@ -3417,7 +3394,7 @@ mod tests {
 
     use xudao_config::{
         HealthCheckConfig, Inbound, InboundProtocols, PortRange, ProxyProvider, ProxyProviderKind,
-        SnifferConfig, SnifferProtocol, load_from_path,
+        SnifferConfig, SnifferProtocol, TunConfig, load_from_path,
     };
     use xudao_proxy::ProcessMetadata;
 

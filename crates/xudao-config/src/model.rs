@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 
 use ipnet::IpNet;
 use xudao_common::http_transport::{Http2Options, HttpCamouflageOptions};
-use xudao_rules::Rule;
+use xudao_rules::{Network, Rule};
 
 pub const DIRECT: &str = "DIRECT";
 pub const REJECT: &str = "REJECT";
@@ -645,6 +645,28 @@ pub struct TunConfig {
     pub dns_hijack: Vec<String>,
     pub route_exclude_address: Vec<IpNet>,
     pub mtu: Option<u16>,
+}
+
+impl TunConfig {
+    /// Whether the wildcard selectors request capture for this DNS transport.
+    pub fn hijacks_dns(&self, transport: Network) -> bool {
+        self.dns_hijack
+            .iter()
+            .any(|entry| dns_hijack_entry(entry) == Some((transport, 53)))
+    }
+}
+
+/// Parse a supported wildcard selector, retaining the port for validation.
+pub(crate) fn dns_hijack_entry(entry: &str) -> Option<(Network, u16)> {
+    let (network, target) = match entry.trim().split_once("://") {
+        Some((scheme, target)) => (Network::parse(scheme)?, target),
+        None => (Network::Udp, entry.trim()),
+    };
+    let (host, port) = target.rsplit_once(':')?;
+    if !host.eq_ignore_ascii_case("any") {
+        return None;
+    }
+    Some((network, port.parse().ok()?))
 }
 
 /// Default number of compiled fast-path rules.

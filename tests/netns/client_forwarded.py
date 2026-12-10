@@ -1,7 +1,9 @@
 import socket
 import struct
+import sys
 
 DNS_TARGET = ("8.8.8.8", 53)
+V4_DNS_TARGET = ("198.51.100.2", 53)
 V6_DNS_TARGET = ("2001:db8:2::2", 53)
 UDP_ECHO_PORT = 19001
 V4_TCP_TARGET = ("198.51.100.2", 19003)
@@ -45,11 +47,12 @@ def build_query(name, identifier):
     return request + struct.pack("!HH", 1, 1)
 
 
-def query(name, identifier):
-    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    client.settimeout(5)
-    client.sendto(build_query(name, identifier), DNS_TARGET)
-    response, _peer = client.recvfrom(4096)
+def query(name, identifier, target=DNS_TARGET):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(5)
+        client.sendto(build_query(name, identifier), target)
+        response, peer = client.recvfrom(4096)
+        assert peer == target, f"unexpected DNS reply source {peer}"
     return parse_a(response)
 
 
@@ -60,6 +63,37 @@ def query_v6_bypass(name, identifier):
     response, peer = client.recvfrom(4096)
     assert peer[:2] == V6_DNS_TARGET, f"unexpected DNS reply source {peer}"
     return parse_a(response)
+
+
+def tcp_dns_roundtrip(target, requests):
+    frames = []
+    for name, identifier, _expected in requests:
+        message = build_query(name, identifier)
+        frames.append(struct.pack("!H", len(message)) + message)
+
+    with socket.create_connection(target, 5) as connection:
+        assert connection.getpeername()[:2] == target, connection.getpeername()
+        # Split the first length prefix and pipeline the remaining frames.
+        connection.sendall(frames[0][:1])
+        connection.sendall(frames[0][1:] + b"".join(frames[1:]))
+        connection.shutdown(socket.SHUT_WR)
+        with connection.makefile("rb") as replies:
+            for name, identifier, expected in requests:
+                prefix = replies.read(2)
+                assert len(prefix) == 2, f"missing TCP DNS length for {name} via {target}"
+                length = struct.unpack("!H", prefix)[0]
+                response = replies.read(length)
+                assert len(response) == length, response
+                assert struct.unpack("!H", response[:2])[0] == identifier, response
+                answer = parse_a(response)
+                assert answer.startswith(expected), (target, name, answer)
+            assert replies.read(1) == b"", f"unexpected TCP DNS data via {target}"
+
+
+def tcp_dns_hijack(target):
+    tcp_dns_roundtrip(
+        target, [("echo.test", 0x2003, "198.18."), ("policy.test", 0x2004, "192.0.2.53")]
+    )
 
 
 def tcp_roundtrip(target, payload):
@@ -94,8 +128,24 @@ def main():
 
     tcp_roundtrip(V4_TCP_TARGET, b"forwarded-tcp-v4")
     print("FORWARDED TCP IPv4 ok", flush=True)
+
+    for target in (V4_DNS_TARGET, V6_DNS_TARGET):
+        tcp_dns_hijack(target)
+    print("FORWARDED TCP DNS framing, fake IP, and upstream policy ok", flush=True)
     print("FORWARDED PASS", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    mode = sys.argv[1] if len(sys.argv) > 1 else "both"
+    if mode == "tcp-only":
+        tcp_dns_hijack(V4_DNS_TARGET)
+        assert query("echo.test", 0x2005, V4_DNS_TARGET) == "127.0.0.1"
+    elif mode == "udp-only":
+        assert query("echo.test", 0x2006, V4_DNS_TARGET).startswith("198.18.")
+        tcp_dns_roundtrip(V4_DNS_TARGET, [("echo.test", 0x2007, "192.0.2.53")])
+    elif mode == "local-tcp-dns":
+        tcp_dns_hijack(V4_DNS_TARGET)
+    elif mode == "both":
+        main()
+    else:
+        raise ValueError(f"unknown DNS capture mode {mode}")

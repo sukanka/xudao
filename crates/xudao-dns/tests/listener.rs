@@ -31,7 +31,7 @@ fn assert_address(message: &Message, expected: [u8; 4]) {
 
 #[tokio::test]
 async fn serves_udp_and_tcp_queries() {
-    let (upstream, upstream_task) = support::udp_upstream([192, 0, 2, 33], 2).await;
+    let (upstream, upstream_task) = support::udp_upstream([192, 0, 2, 33], 3).await;
     let resolver = Arc::new(
         Resolver::new(ResolverOptions::new([format!("udp://{upstream}")])).expect("resolver"),
     );
@@ -57,27 +57,29 @@ async fn serves_udp_and_tcp_queries() {
     let response = Message::from_vec(&buffer[..length]).expect("udp response parse");
     assert_address(&response, [192, 0, 2, 33]);
 
-    let tcp_request = support::query_bytes("tcp.example.", RecordType::A, 2);
     let mut stream = TcpStream::connect(service.listen_addr())
         .await
         .expect("tcp connect");
-    stream
-        .write_all(&(tcp_request.len() as u16).to_be_bytes())
-        .await
-        .expect("tcp length");
-    stream.write_all(&tcp_request).await.expect("tcp request");
-    let mut length = [0u8; 2];
-    timeout(Duration::from_secs(3), stream.read_exact(&mut length))
-        .await
-        .expect("tcp response length timeout")
-        .expect("tcp response length");
-    let mut response = vec![0u8; u16::from_be_bytes(length) as usize];
-    timeout(Duration::from_secs(3), stream.read_exact(&mut response))
-        .await
-        .expect("tcp response timeout")
-        .expect("tcp response");
-    let response = Message::from_vec(&response).expect("tcp response parse");
-    assert_address(&response, [192, 0, 2, 33]);
+    for (name, id) in [("tcp-first.example.", 2), ("tcp-second.example.", 3)] {
+        let request = support::query_bytes(name, RecordType::A, id);
+        stream
+            .write_u16(request.len() as u16)
+            .await
+            .expect("tcp length");
+        stream.write_all(&request).await.expect("tcp request");
+        let length = timeout(Duration::from_secs(3), stream.read_u16())
+            .await
+            .expect("tcp response length timeout")
+            .expect("tcp response length");
+        let mut response = vec![0u8; usize::from(length)];
+        timeout(Duration::from_secs(3), stream.read_exact(&mut response))
+            .await
+            .expect("tcp response timeout")
+            .expect("tcp response");
+        let response = Message::from_vec(&response).expect("tcp response parse");
+        assert_eq!(response.metadata.id, id);
+        assert_address(&response, [192, 0, 2, 33]);
+    }
 
     drop(service);
     upstream_task.await.expect("upstream task");
