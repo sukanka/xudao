@@ -1,11 +1,17 @@
 //! Protocol sniffing for HTTP/1.x, TLS, QUIC Initial packets and plaintext DNS.
 //!
-//! Sniffing is advisory. [`sniff_tcp`] peeks at the socket and
-//! [`sniff_udp`] borrows the first datagram, preserving relay payloads.
+//! [`sniff_tcp`] and [`sniff_stream`] peek at TCP bytes. [`sniff_udp`] borrows
+//! the first datagram. All three preserve the payload for the relay.
 
+use std::future::poll_fn;
+use std::io;
 use std::net::IpAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use tokio::io::ReadBuf;
+use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 
 use crate::PeekableStream;
@@ -214,15 +220,34 @@ pub fn parse_http_host(data: &[u8]) -> Option<String> {
     None
 }
 
-/// Peek at a TCP stream and try to recover a domain.
-///
-/// The stream is never consumed. `timeout` is the overall budget for the
-/// attempt; when the deadline expires or the payload is clearly not one of
-/// `protocols`, `None` is returned and the caller relays the stream unchanged.
+/// Peek at a TCP socket to recover a domain within the overall `timeout`.
 pub async fn sniff_tcp(
+    stream: &TcpStream,
+    protocols: &[SniffProtocol],
+    timeout: Duration,
+) -> Option<Sniffed> {
+    sniff_with(protocols, timeout, |cx, buf| {
+        stream.poll_peek(cx, &mut ReadBuf::new(buf))
+    })
+    .await
+}
+
+/// Apply the same non-consuming sniff to a userspace or kernel TCP stream.
+pub async fn sniff_stream(
     stream: &mut dyn PeekableStream,
     protocols: &[SniffProtocol],
     timeout: Duration,
+) -> Option<Sniffed> {
+    sniff_with(protocols, timeout, |cx, buf| {
+        Pin::new(&mut *stream).poll_peek(cx, buf)
+    })
+    .await
+}
+
+async fn sniff_with(
+    protocols: &[SniffProtocol],
+    timeout: Duration,
+    mut peek: impl FnMut(&mut Context<'_>, &mut [u8]) -> Poll<io::Result<usize>>,
 ) -> Option<Sniffed> {
     let limit = protocols
         .iter()
@@ -236,12 +261,7 @@ pub async fn sniff_tcp(
     let deadline = Instant::now() + timeout;
     let mut buffer = vec![0u8; limit];
     loop {
-        let peeked = match timeout_at(
-            deadline,
-            std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_peek(cx, &mut buffer)),
-        )
-        .await
-        {
+        let peeked = match timeout_at(deadline, poll_fn(|cx| peek(cx, &mut buffer))).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
             Ok(Ok(peeked)) => peeked,
         };
@@ -788,10 +808,16 @@ mod tests {
         });
 
         let (mut server, _) = listener.accept().await.expect("accept");
-        let sniffed = sniff_tcp(&mut server, &[SniffProtocol::Tls], Duration::from_secs(1))
+        let protocols = [SniffProtocol::Tls];
+        let timeout = Duration::from_secs(1);
+        let sniffed = sniff_tcp(&server, &protocols, timeout)
             .await
-            .expect("sniffed");
+            .expect("socket SNI");
         assert_eq!(sniffed.domain, "echo.example");
+        assert_eq!(
+            sniff_stream(&mut server, &protocols, timeout).await,
+            Some(sniffed)
+        );
 
         let mut replay = vec![0u8; client_hello(Some("echo.example"), None).len()];
         server
@@ -821,13 +847,9 @@ mod tests {
 
         let (mut server, _) = listener.accept().await.expect("accept");
         assert!(
-            sniff_tcp(
-                &mut server,
-                &[SniffProtocol::Tls],
-                Duration::from_millis(50)
-            )
-            .await
-            .is_none()
+            sniff_tcp(&server, &[SniffProtocol::Tls], Duration::from_millis(50))
+                .await
+                .is_none()
         );
 
         let mut replay = [0u8; 5];

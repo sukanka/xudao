@@ -185,10 +185,10 @@ the performance path. Benchmark against gVisor before locking the choice.
 | `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback                   |
 | `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                                |
 
-All backends implement:
+The userspace paths dispatch connections through `TrafficHandler`.
 
-- `TrafficHandler::on_tcp(stream, original_dst, meta)`
-- `TrafficHandler::on_udp(session, original_dst, meta)`
+- `handle_tcp(target, stream, meta)` accepts a boxed `PeekableStream`.
+- `handle_udp(flow, packets, replies)` relays datagrams through bounded channels.
 
 Metadata includes source/destination, protocol, inbound interface, UID, process
 name when available, and datapath capabilities. Unsupported metadata or rule types
@@ -262,9 +262,10 @@ compare kernel plans with userspace first match.
   flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
   process rules need it. Forwarded and container flows have no local socket in
   the proxy namespace and cannot match process/UID conditions; the connection
-  continues. Android API 29+ supports optional UID lookup for local VPN UDP
-  handler flows. Android TCP attribution and eBPF process attribution remain
-  pending. For the forwarded eBPF fast path and Linux process matching, see
+  continues. On Android API 29+, the native adapters can look up the UID of
+  an established TCP connection or an admitted UDP flow using the original
+  local VPN tuple. eBPF process attribution remains pending. For the forwarded
+  eBPF fast path and Linux process matching, see
   [ADR 0012](adr/0012-ebpf-proxied-redirect.md) and
   [ADR 0008](adr/0008-process-metadata.md).
 - Bound file size, nesting depth, and alias expansion.
@@ -285,10 +286,10 @@ Implement from public specifications and validate against reference peers
 ## 10. Workspace and dependency direction
 
 Start with the minimum number of crates; split only for an independent API,
-feature set, or platform boundary. The planned layout includes the Kotlin app
-and the TCP netstack. The `xudao-android` crate uses `xudao-common` for socket
-protection, `xudao-proxy` for the traffic-handler interface, and `xudao-dns`
-in host integration tests.
+feature set, or platform boundary. The `xudao-android` crate uses
+`xudao-netstack` for userspace TCP, `xudao-common` for socket protection and
+`xudao-proxy` for the traffic-handler interface. Host integration tests run
+the adapter against the embedded core.
 
 ```text
 crates/
@@ -298,7 +299,7 @@ crates/
   xudao-rules/      rule AST, matchers, geo data, eBPF rule compiler
   xudao-dns/        resolver, fake-IP, DNS policy
   xudao-proxy/      inbounds, outbounds, transports, mux, sniffing
-  xudao-netstack/   NetStack trait and lwIP wrapper
+  xudao-netstack/   NetStack trait and smoltcp TCP adapter
   xudao-datapath/   TUN, TPROXY, eBPF loader, routing setup
   xudao-ebpf/       aya eBPF programs, no_std, separate toolchain
   xudao-api/        HTTP/WebSocket control API
@@ -330,7 +331,7 @@ platform code contained.
 
 Plans are directional and may change. Current implementation status is
 summarized in `README.md`. Linux supports local process and UID attribution,
-and the Android UDP dispatcher can supply a UID on API 29+.
+and the Android TCP and UDP adapters can supply a UID on API 29+.
 [Linux attribution](adr/0008-process-metadata.md) · [Android UID lookup](android-owner-uid.md)
 
 The first Linux forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices

@@ -226,11 +226,10 @@ when present to turn off checksum offload.
   advertise the same MTU given to `start`; a mismatch shows up as `TooLarge`
   drops. A UDP-only development build needs controlled routed apps and
   prefixes, and a production route set must handle all traffic it captures.
-- **TCP and other traffic.** TCP, ICMP, fragments, and IPv6 extension headers
-  stay dropped and counted. Until the TCP netstack exists, a VPN that routes TCP
-  into this engine black-holes it, including pending TCP connections, so the
-  device build must keep TCP out of the interface or fail closed rather than
-  claim success.
+- The UDP dispatcher counts and drops TCP, ICMP, fragments, and IPv6 extension
+  headers. The native TCP adapter accepts raw IPv4 and IPv6 TCP packets. A
+  shared TUN pump still needs to dispatch each transport to its adapter before
+  a device build can forward both. [TCP adapter](android-tcp.md)
 - Protected mode blocks remote provider downloads. Use local provider data.
 - The three API 24 shared libraries pass the 16 KB ELF check. APK packaging
   and service instrumentation on 4 KB and 16 KB devices remain pending.

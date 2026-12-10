@@ -5,13 +5,16 @@ packets. The Android `TcpAdapter` delivers established connections to
 `TrafficHandler::handle_tcp`. The target and `client_remote` are the original
 destination, `source` is the client endpoint, and the inbound is `vpn`.
 Smoltcp generates replies with the original destination as their source. The
-stream supports non-consuming TCP sniffing and independent read and write
-shutdown. Android's service-scoped UID resolver can look up the exact tuple
+stream supports independent read and write shutdown. The proxy exposes
+`sniff::sniff_tcp` for a shared Tokio socket reference and `sniff::sniff_stream`
+for a mutable `PeekableStream`. Both leave inspected bytes available for the
+relay. Android's service-scoped UID resolver can look up the exact tuple
 once per established connection. [ADR 0011 §3.2](adr/0011-android-vpnservice.md#32-tcp) · [UID lookup](android-owner-uid.md)
 
 ## Packet pump integration
 
-A shared pump owns the TUN descriptor and routes raw TCP packets to
+Pass `RunningServer::engine()` to `TcpAdapter::new` after starting the embedded
+core. A shared pump must route raw TCP packets from the TUN descriptor to
 `TcpAdapter::receive`. Drive `poll` after input, after a `ready` wake, and
 after draining egress. Send `packet()` through the shared writer and call
 `consume_packet()` only after the writer accepts it. If `receive` reports
@@ -43,8 +46,10 @@ routing for all TCP destination ports.
 
 Run these commands serially from the workspace root. The ignored fixture
 requires Linux with `/dev/net/tun`, user and network namespaces, `unshare`,
-`ip`, and `timeout`. It uses kernel TCP clients over a dual-stack TUN to
-check the handshake, original tuple, UID, sniffing, half-close, and stop.
+`ip`, and `timeout`. Kernel TCP clients connect through a dual-stack TUN. The
+fixture checks the original tuple and UID lookup, then the embedded core uses
+the sniffed HTTP host and UID to select DIRECT. A loopback server checks the
+request bytes and observes both client half-close and cancellation on stop.
 
 ```sh
 cargo fmt --all -- --check

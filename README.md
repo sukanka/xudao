@@ -99,8 +99,9 @@ still in progress.
   dispatcher supports loopback DNS forwarding and preserves the original reply
   tuple. Kotlin owns the original descriptor. A JNI callback lets eligible DNS
   and proxy dialers protect each socket before bind or connect. These paths
-  have Linux host tests. The userspace TCP adapter is available for packet pump
-  integration. [TCP bring-up](docs/android-tcp.md) · [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
+  have Linux host tests. The userspace TCP adapter hands established IPv4 and
+  IPv6 connections to the embedded engine with the original client and destination
+  endpoints. Production service forwarding still needs a shared TCP/UDP TUN pump. [TCP bring-up](docs/android-tcp.md) · [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
 - The Rust embedded engine can start and reload an app-private VPN configuration.
   Local providers refresh within the original directory, and optional DNS listens
   on one loopback port for TCP and UDP. [Private VPN configuration](docs/android-private-config.md) · [Embedded lifecycle](docs/android-native.md#embedded-core-lifecycle)
