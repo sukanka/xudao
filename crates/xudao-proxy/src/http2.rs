@@ -92,19 +92,10 @@ pub(crate) async fn connect(
     request: Request<()>,
     grpc: bool,
 ) -> Result<BoxedStream> {
-    let (mut client, connection) = timeout(
-        HANDSHAKE_TIMEOUT,
-        h2::client::Builder::new()
-            .enable_push(false)
-            .max_concurrent_streams(0)
-            .initial_max_send_streams(1)
-            .max_header_list_size(MAX_HEADER_LIST_BYTES)
-            .max_send_buffer_size(16 * 1024)
-            .handshake(stream),
-    )
-    .await
-    .map_err(|_| ProxyError::Timeout("HTTP/2 handshake timed out".into()))?
-    .map_err(|error| ProxyError::Connect(format!("HTTP/2 handshake failed: {error}")))?;
+    let (mut client, connection) = timeout(HANDSHAKE_TIMEOUT, client_builder(1).handshake(stream))
+        .await
+        .map_err(|_| ProxyError::Timeout("HTTP/2 handshake timed out".into()))?
+        .map_err(|error| ProxyError::Connect(format!("HTTP/2 handshake failed: {error}")))?;
     let (response, send) = client
         .send_request(request, false)
         .map_err(|error| ProxyError::Connect(format!("HTTP/2 request failed: {error}")))?;
@@ -129,6 +120,17 @@ pub(crate) async fn connect(
         message: Bytes::new(),
         grpc: grpc.then(GrpcDecoder::default),
     }))
+}
+
+pub(crate) fn client_builder(initial_max_send_streams: usize) -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder
+        .enable_push(false)
+        .max_concurrent_streams(0)
+        .initial_max_send_streams(initial_max_send_streams)
+        .max_header_list_size(MAX_HEADER_LIST_BYTES)
+        .max_send_buffer_size(16 * 1024);
+    builder
 }
 
 enum ResponseState {
@@ -299,7 +301,7 @@ impl Drop for Http2Stream {
     }
 }
 
-fn copy_bytes(source: &mut Bytes, destination: &mut ReadBuf<'_>) {
+pub(crate) fn copy_bytes(source: &mut Bytes, destination: &mut ReadBuf<'_>) {
     let len = source.len().min(destination.remaining());
     destination.put_slice(&source[..len]);
     source.advance(len);

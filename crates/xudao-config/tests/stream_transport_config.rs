@@ -1,5 +1,5 @@
 use xudao_common::http_transport::Http2Options;
-use xudao_config::{Outbound, StreamTransport, parse_mihomo, parse_native};
+use xudao_config::{Outbound, SmuxProtocol, StreamTransport, parse_mihomo, parse_native};
 
 const YAML: &str = r#"
 mixed-port: 7890
@@ -228,34 +228,42 @@ proxies:
 
 #[test]
 fn native_smux_supports_tcp_and_websocket_and_rejects_http_transports() {
-    let tcp_smux = format!("{TOML}\nsmux = {{ enabled = true, protocol = \"smux\" }}\n");
-    for (table, expected) in [
-        ("", StreamTransport::Tcp),
-        (
-            "ws = {}",
-            StreamTransport::WebSocket(xudao_config::WsOptions::new("/")),
-        ),
-    ] {
-        let loaded = parse_native(&format!("{tcp_smux}{table}\n")).expect("valid smux transport");
-        let Some(Outbound::Vless(settings)) = loaded.config.resolve_outbound("stream") else {
-            panic!("missing VLESS outbound");
-        };
-        assert_eq!(settings.transport, expected);
-        assert!(settings.smux.is_some());
-        assert!(
-            !loaded
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("unknown key `smux`"))
-        );
-    }
-    for transport in ["http", "h2", "grpc"] {
-        let error = parse_native(&format!("{tcp_smux}{transport} = {{}}\n"))
-            .expect_err("smux must not wrap HTTP transports");
-        assert!(
-            error.to_string().contains("Smux requires TCP or WebSocket"),
-            "{error}"
-        );
+    for (protocol, expected_protocol) in
+        [("smux", SmuxProtocol::Smux), ("h2mux", SmuxProtocol::H2mux)]
+    {
+        let tcp_smux = format!("{TOML}\nsmux = {{ enabled = true, protocol = \"{protocol}\" }}\n");
+        for (table, expected) in [
+            ("", StreamTransport::Tcp),
+            (
+                "ws = {}",
+                StreamTransport::WebSocket(xudao_config::WsOptions::new("/")),
+            ),
+        ] {
+            let loaded =
+                parse_native(&format!("{tcp_smux}{table}\n")).expect("valid smux transport");
+            let Some(Outbound::Vless(settings)) = loaded.config.resolve_outbound("stream") else {
+                panic!("missing VLESS outbound");
+            };
+            assert_eq!(settings.transport, expected);
+            assert_eq!(
+                settings.smux.expect("smux settings").protocol,
+                expected_protocol
+            );
+            assert!(
+                !loaded
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("unknown key `smux`"))
+            );
+        }
+        for transport in ["http", "h2", "grpc"] {
+            let error = parse_native(&format!("{tcp_smux}{transport} = {{}}\n"))
+                .expect_err("smux requires TCP or WebSocket");
+            assert!(
+                error.to_string().contains("Smux requires TCP or WebSocket"),
+                "{error}"
+            );
+        }
     }
     let grpc = parse_native(&format!(
         "{TOML}\nsmux = {{ enabled = false }}\ngrpc = {{}}\n"

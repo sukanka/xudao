@@ -3224,7 +3224,12 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
 }
 
 fn convert_smux(settings: xudao_config::SmuxConfig) -> Arc<SmuxPool> {
-    Arc::new(SmuxPool::new(
+    let protocol = match settings.protocol {
+        xudao_config::SmuxProtocol::Smux => xudao_proxy::SmuxProtocol::Smux,
+        xudao_config::SmuxProtocol::H2mux => xudao_proxy::SmuxProtocol::H2mux,
+    };
+    Arc::new(SmuxPool::with_protocol(
+        protocol,
         settings.max_connections,
         settings.min_streams,
         settings.max_streams,

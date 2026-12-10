@@ -3,6 +3,8 @@
 - Status: accepted
 - Date: 2026-12-09
 
+[ADR 0026](0026-sing-mux-h2mux.md) adds `h2mux` as the configuration default.
+
 ## Context
 
 Mihomo wraps an outbound TCP connection to `sp.mux.sing-box.arpa:444` in
@@ -20,7 +22,8 @@ sing-mux server. Each TCP flow opens a logical stream with its own destination. 
 protocol's dedicated UDP path.
 
 The configuration frontends share validation. An omitted protocol selects
-`h2mux` in Mihomo 1.19.34, which xudao reports as unsupported. With `smux`
+`h2mux` in Mihomo 1.19.34. The original smux-only implementation rejected
+this default until ADR 0026 added support. With `smux`
 selected and the connection cap omitted or zero, xudao bounds Mihomo's
 uncapped allocation policy at 16 physical connections. Per-session stream and
 queue limits still apply.

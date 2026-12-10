@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use xudao_config::{
     DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, LoadedConfig, LogLevel, Mode, Outbound,
-    ProxyProviderKind, SnifferProtocol, StreamTransport, load_from_path_with_base,
+    ProxyProviderKind, SmuxProtocol, SnifferProtocol, StreamTransport, load_from_path_with_base,
 };
 use xudao_rules::{Engine, Flow, Network, Rule, RuleSetBehavior, RuleSetMatcher};
 
@@ -962,6 +962,7 @@ fn multiplexing_fixture() {
         Some(Outbound::Vmess(settings)) => {
             assert_eq!(settings.transport, StreamTransport::Tcp);
             let smux = settings.smux.expect("smux settings");
+            assert_eq!(smux.protocol, SmuxProtocol::Smux);
             assert_eq!(smux.max_connections, 4);
             assert_eq!(smux.min_streams, 2);
             assert_eq!(smux.max_streams, 8);
@@ -989,10 +990,39 @@ fn multiplexing_fixture() {
             &format!("smux with `{network}` transport requires TCP or WebSocket"),
         );
     }
-    assert!(config.resolve_outbound("vmess-h2mux").is_none());
-    assert!(config.resolve_outbound("smux-default-protocol").is_none());
-    assert_warning(&loaded, "unsupported smux.protocol `h2mux`");
-    assert_warning(&loaded, "smux.protocol defaults to unsupported `h2mux`");
+    assert!(matches!(
+        config.resolve_outbound("vmess-h2mux"),
+        Some(Outbound::Vmess(settings)) if settings.transport == StreamTransport::Tcp
+            && settings.smux.is_some_and(|smux| smux.protocol == SmuxProtocol::H2mux && smux.padding)
+    ));
+    for (name, websocket) in [
+        ("smux-default-protocol", false),
+        ("smux-empty-protocol", true),
+    ] {
+        let Some(Outbound::Vless(settings)) = config.resolve_outbound(name) else {
+            panic!("missing VLESS outbound `{name}`");
+        };
+        assert_eq!(
+            settings.transport,
+            if websocket {
+                StreamTransport::WebSocket(xudao_config::WsOptions::new("/mux"))
+            } else {
+                StreamTransport::Tcp
+            }
+        );
+        let smux = settings.smux.expect("smux settings");
+        assert_eq!(smux.protocol, SmuxProtocol::H2mux);
+        assert_eq!(smux.max_connections, 16);
+        assert_eq!(smux.min_streams, 1);
+        assert_eq!(smux.max_streams, 64);
+        assert!(!smux.padding);
+    }
+    assert!(
+        config
+            .resolve_outbound("smux-unsupported-protocol")
+            .is_none()
+    );
+    assert_warning(&loaded, "unsupported smux.protocol `yamux`");
 
     for (name, threshold, limit) in [
         ("vless-smux-default-limits", 1, 64),
@@ -1001,6 +1031,7 @@ fn multiplexing_fixture() {
         match config.resolve_outbound(name) {
             Some(Outbound::Vless(settings)) => {
                 let smux = settings.smux.expect("smux settings");
+                assert_eq!(smux.protocol, SmuxProtocol::Smux);
                 assert_eq!(smux.max_connections, 16);
                 assert_eq!(smux.min_streams, threshold);
                 assert_eq!(smux.max_streams, limit);

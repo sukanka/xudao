@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
 use xudao_proxy::{
-    GrpcOptions, Http2Options, Outbound, SmuxPool, StreamTransport, Target, TargetHost, WsOptions,
+    BoxedStream, Dialer, GrpcOptions, HostResolver, Http2Options, Outbound, ProxyError, SmuxPool,
+    SmuxProtocol, StreamTransport, Target, TargetHost, WsOptions,
 };
 
 const VMESS_UUID: &str = "11111111-1111-4111-8111-111111111111";
@@ -101,7 +104,7 @@ fn shadowsocks(port: u16, method: &str, password: &str) -> Outbound {
     }
 }
 
-async fn start_echo() -> u16 {
+async fn start_echo(peer_id: Option<u8>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
     let port = listener.local_addr().expect("echo address").port();
     tokio::spawn(async move {
@@ -110,6 +113,11 @@ async fn start_echo() -> u16 {
                 return;
             };
             tokio::spawn(async move {
+                if let Some(id) = peer_id
+                    && stream.write_u8(id).await.is_err()
+                {
+                    return;
+                }
                 let mut buffer = [0u8; 32 * 1024];
                 loop {
                     let read = match stream.read(&mut buffer).await {
@@ -144,24 +152,43 @@ async fn start_udp_echo() -> u16 {
 }
 
 async fn run_case(name: &str, outbound: Outbound, target: Target) -> Result<(), String> {
-    let payload: Vec<u8> = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
     let result = timeout(Duration::from_secs(20), async {
-        let mut stream = outbound
-            .connect(&target, &xudao_proxy::Dialer::default())
-            .await?;
-        stream.write_all(&payload).await?;
-        let mut received = vec![0u8; payload.len()];
-        stream.read_exact(&mut received).await?;
-        if received != payload {
-            return Err(xudao_proxy::ProxyError::Protocol(format!(
-                "{name}: echoed payload did not match"
-            )));
-        }
-        stream.shutdown().await?;
-        Ok::<(), xudao_proxy::ProxyError>(())
+        let stream = outbound.connect(&target, &Dialer::default()).await?;
+        exchange_tcp(stream, None).await
     })
     .await;
+    report_tcp_case(name, result)
+}
 
+async fn exchange_tcp(mut stream: BoxedStream, peer_id: Option<u8>) -> Result<(), ProxyError> {
+    let stream_id = peer_id.unwrap_or(0);
+    let payload: Vec<u8> = (0..128 * 1024)
+        .map(|index| (index % 251) as u8 ^ stream_id)
+        .collect();
+    stream.write_all(&payload).await?;
+    if let Some(expected) = peer_id {
+        let actual = stream.read_u8().await?;
+        if actual != expected {
+            return Err(ProxyError::Protocol(format!(
+                "expected echo target {expected}, reached {actual}"
+            )));
+        }
+    }
+    let mut received = vec![0u8; payload.len()];
+    stream.read_exact(&mut received).await?;
+    if received != payload {
+        return Err(ProxyError::Protocol(format!(
+            "stream {stream_id} echoed payload did not match"
+        )));
+    }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+fn report_tcp_case(
+    name: &str,
+    result: Result<Result<(), ProxyError>, tokio::time::error::Elapsed>,
+) -> Result<(), String> {
     match result {
         Ok(Ok(())) => {
             eprintln!("interop {name}: PASS");
@@ -256,7 +283,7 @@ async fn mihomo_reference_interop() {
         return;
     }
 
-    let echo_port = start_echo().await;
+    let echo_port = start_echo(None).await;
     let udp_echo_port = start_udp_echo().await;
     let target = Target::new(
         TargetHost::Ip("127.0.0.1".parse().expect("loopback")),
@@ -350,10 +377,43 @@ async fn mihomo_reference_interop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mihomo_reference_smux_interop() {
+    run_reference_mux_cases("smux", |padding| SmuxPool::new(1, 1, 4, padding)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mihomo_reference_h2mux_interop() {
+    run_reference_mux_cases("h2mux", |padding| {
+        SmuxPool::with_protocol(SmuxProtocol::H2mux, 1, 1, 4, padding)
+    })
+    .await;
+}
+
+// Each physical proxy dial resolves exactly one loopback address. This counts
+// connections to the real listener across both logical streams.
+#[derive(Default)]
+struct ReferenceResolver(AtomicUsize);
+
+#[async_trait::async_trait]
+impl HostResolver for ReferenceResolver {
+    async fn resolve_proxy_server(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
+        assert_eq!(host, "mihomo.invalid");
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![Ipv4Addr::LOCALHOST.into()])
+    }
+
+    async fn resolve_direct(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
+        panic!("unexpected direct resolution of {host}");
+    }
+}
+
+async fn run_reference_mux_cases(protocol: &str, pool: impl Fn(bool) -> SmuxPool) {
     if !enabled() {
         return;
     }
-    let target = Target::parse_authority(&format!("127.0.0.1:{}", start_echo().await)).unwrap();
+    let first_target =
+        Target::parse_authority(&format!("127.0.0.1:{}", start_echo(Some(0)).await)).unwrap();
+    let second_target =
+        Target::parse_authority(&format!("127.0.0.1:{}", start_echo(Some(1)).await)).unwrap();
     let cases = [
         ("vmess-tcp", vmess(21001, false, "auto", None)),
         ("vmess-tls-tcp", vmess(21002, true, "auto", None)),
@@ -368,24 +428,41 @@ async fn mihomo_reference_smux_interop() {
         for padding in [false, true] {
             let mut outbound = outbound.clone();
             match &mut outbound {
-                Outbound::Vmess { smux, .. }
-                | Outbound::Vless { smux, .. }
-                | Outbound::Trojan { smux, .. } => {
-                    *smux = Some(Arc::new(SmuxPool::new(1, 1, 4, padding)));
+                Outbound::Vmess { server, smux, .. }
+                | Outbound::Vless { server, smux, .. }
+                | Outbound::Trojan { server, smux, .. } => {
+                    *server = "mihomo.invalid".into();
+                    *smux = Some(Arc::new(pool(padding)));
                 }
                 _ => unreachable!("fixture requires a stream outbound"),
             }
-            let name = format!("{name}-smux-padding-{padding}");
-            let (first, second) = tokio::join!(
-                run_case(&name, outbound.clone(), target.clone()),
-                run_case(&name, outbound, target.clone()),
-            );
-            failures.extend([first, second].into_iter().filter_map(Result::err));
+            let name = format!("{name}-{protocol}-padding-{padding}");
+            let result = timeout(Duration::from_secs(20), async {
+                let resolver = Arc::new(ReferenceResolver::default());
+                let dialer = Dialer::new(None, Some(resolver.clone()));
+                let sibling = outbound.clone();
+                let (first, second) = tokio::try_join!(
+                    outbound.connect(&first_target, &dialer),
+                    sibling.connect(&second_target, &dialer),
+                )?;
+                tokio::try_join!(exchange_tcp(first, Some(0)), exchange_tcp(second, Some(1)))?;
+                let dials = resolver.0.load(Ordering::Relaxed);
+                if dials != 1 {
+                    return Err(ProxyError::Protocol(format!(
+                        "expected one physical dial, observed {dials}"
+                    )));
+                }
+                Ok(())
+            })
+            .await;
+            if let Err(error) = report_tcp_case(&name, result) {
+                failures.push(error);
+            }
         }
     }
     assert!(
         failures.is_empty(),
-        "mihomo smux interop failures: {}",
+        "mihomo {protocol} interop failures: {}",
         failures.join("; ")
     );
 }
@@ -397,7 +474,7 @@ async fn mihomo_reference_http2_interop() {
         return;
     }
 
-    let echo_port = start_echo().await;
+    let echo_port = start_echo(None).await;
     let target = Target::new(
         TargetHost::Ip("127.0.0.1".parse().expect("loopback")),
         echo_port,
@@ -458,7 +535,7 @@ async fn mihomo_reference_grpc_clean_close_interop() {
         return;
     }
 
-    let echo_port = start_echo().await;
+    let echo_port = start_echo(None).await;
     let target = Target::new(
         TargetHost::Ip("127.0.0.1".parse().expect("loopback")),
         echo_port,

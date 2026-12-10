@@ -59,9 +59,10 @@ still in progress.
   Trojan, VLESS, VMess, and Hysteria2 honor `skip-cert-verify` with a warning.
   TCP is the default transport. See the
   [transport configuration](docs/config.md#stream-transports)
-  and the UDP support matrix below. VMess, VLESS, and Trojan can share
-  TCP and WebSocket transports across TCP flows with
-  [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing).
+  and the UDP support matrix below. VMess AEAD, VLESS, and Trojan can share
+  TCP and WebSocket connections across TCP flows when `smux.enabled` is true.
+  An omitted or empty `smux.protocol` selects `h2mux`. Set it to `smux` for smux v1.
+  [Multiplexing configuration](docs/config.md#outbound-tcp-multiplexing)
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
   SOCKS-enabled inbounds expose it to local applications through `UDP ASSOCIATE`,
@@ -125,7 +126,7 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - Mihomo's separate `masque` outbound. MASQUE defines CONNECT-UDP for datagrams.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
-- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `h2mux`, `yamux`, and UDP
+- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `yamux`, and UDP
   multiplexing.
 - Android service-to-engine forwarding, a TCP packet engine with socket owner
   attribution, APK packaging, and device validation. Protected mode blocks
@@ -495,19 +496,27 @@ independent Go TLS peer that checks VLESS and VMess PUT handshakes, payloads
 and half-close. Mihomo implements H2 PUT only as a client. Its config corpus
 covers all three transports. [Go peer](tests/interop/run-h2-go-peer.sh) · [In-process HTTP/2 tests](crates/xudao-proxy/src/http2/tests.rs)
 
-The VMess/VLESS/Trojan TCP, TLS, WebSocket, and gRPC paths, sing-mux `smux`
-with and without padding, and UDP paths have an env-gated wire interop harness
-against real mihomo listeners:
+Run the protocol interop suite against real mihomo listeners to exercise
+VMess/VLESS/Trojan TCP, TLS, WebSocket, and gRPC, sing-mux `smux` and `h2mux`,
+and UDP.
 
 ```sh
 ./tests/interop/run-mihomo.sh
+```
+
+The focused `h2mux` test opens two streams to distinct echo targets on one
+authenticated connection. It exercises seven TCP/TLS and WebSocket configurations
+with padding enabled and disabled.
+
+```sh
+./tests/interop/run-mihomo.sh --exact mihomo_reference_h2mux_interop
 ```
 
 The script starts `/usr/bin/mihomo` with a temporary `-d` directory and loopback
 ports 21001-21015, then runs the Rust integration test with
 `XUDAO_MIHOMO_REFERENCE=1`. The gRPC cases cover VMess (cleartext and TLS),
 VLESS (TLS), and Trojan (TLS) against mihomo's gun server on ports 21012-21015.
-Every live run checks that a Trojan gRPC stream reaches EOF after a complete
+The full suite checks that a Trojan gRPC stream reaches EOF after a complete
 message when mihomo closes without status trailers. Set `MIHOMO_BIN` to use a
 different binary.
 

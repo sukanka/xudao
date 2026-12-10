@@ -9,6 +9,8 @@ use tokio::net::TcpListener;
 use super::*;
 use crate::{HostResolver, Outbound, address::decode_socks_addr};
 
+mod h2mux;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn target() -> Target {

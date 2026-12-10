@@ -1731,6 +1731,8 @@ target = "ss"
 
     #[test]
     fn parses_and_validates_smux() {
+        use crate::SmuxProtocol;
+
         let config = r#"
 version = 1
 [inbounds.mixed]
@@ -1753,6 +1755,7 @@ target = "remote"
             }
         };
         let smux = load(config).expect("smux settings");
+        assert_eq!(smux.protocol, SmuxProtocol::Smux);
         assert_eq!(smux.max_connections, 4);
         assert_eq!(smux.min_streams, 2);
         assert_eq!(smux.max_streams, 8);
@@ -1767,6 +1770,19 @@ target = "remote"
         assert_eq!(defaults.min_streams, 1);
         assert_eq!(defaults.max_streams, 64);
         assert!(!defaults.padding);
+        for source in [
+            minimal.replace(", protocol = \"smux\"", ""),
+            minimal.replace("protocol = \"smux\"", "protocol = \"\""),
+            minimal.replace("protocol = \"smux\"", "protocol = \"h2mux\""),
+        ] {
+            assert_eq!(
+                load(&source),
+                Some(crate::SmuxConfig {
+                    protocol: SmuxProtocol::H2mux,
+                    ..defaults
+                })
+            );
+        }
         let zero_cap = minimal.replace(
             "protocol = \"smux\"",
             "protocol = \"smux\", max_connections = 0",
@@ -1774,14 +1790,6 @@ target = "remote"
         assert_eq!(load(&zero_cap), Some(defaults));
 
         for (invalid, warning) in [
-            (
-                minimal.replace(", protocol = \"smux\"", ""),
-                "defaults to unsupported `h2mux`",
-            ),
-            (
-                minimal.replace("protocol = \"smux\"", "protocol = \"h2mux\""),
-                "unsupported smux.protocol `h2mux`",
-            ),
             (
                 minimal.replace("protocol = \"smux\"", "protocol = \"yamux\""),
                 "unsupported smux.protocol `yamux`",
@@ -1808,6 +1816,12 @@ target = "remote"
         let invalid_cap = config.replace("max_connections = 4", "max_connections = 17");
         let error = parse(&invalid_cap).expect_err("invalid connection cap");
         assert!(error.to_string().contains("smux.max-connections"));
+        let invalid_streams = config.replace(
+            "protocol = \"smux\", max_connections = 4, min_streams = 2",
+            "protocol = \"h2mux\", max_connections = 4, min_streams = 9",
+        );
+        let error = parse(&invalid_streams).expect_err("invalid stream limits");
+        assert!(error.to_string().contains("smux stream limits"));
     }
 
     #[test]
