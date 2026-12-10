@@ -28,7 +28,7 @@ A rejected reload keeps serving the previous snapshot. The embedding caller
 cancels its own flows before dropping the server, which cancels DNS, provider
 refresh and health work. [ADR 0011 §5.2](adr/0011-android-vpnservice.md#52-embedded-engine)
 
-Run the host lifecycle tests with `cargo test -p xudao-core --test embedded`.
+Run `cargo test -p xudao-core --test embedded` for the host lifecycle tests and `cargo test -p xudao-android --test private_config` for private configuration startup, live refresh and reload. [Private VPN configuration](android-private-config.md)
 
 ## Rust packet I/O
 

@@ -208,11 +208,11 @@ when present to turn off checksum offload.
 
 ## 7. Prerequisites to enable this on a device
 
-- **Embedded startup and engine exposure.** `RunningServer::addresses()`
-  exists, but embedded engine startup, exposing the engine and its UDP datapath
-  through the native surface, normalizing config into `UdpEngineOptions`, and
-  `nativeStart`/`nativeStop` lifecycle wiring do not. The caller must supply the
-  `Arc<dyn TrafficHandler>` and the `DnsService` listen address.
+- The Rust caller can load the private VPN configuration, start the embedded
+  engine, and obtain the traffic handler from `RunningServer::engine()` and the
+  DNS address from `RunningServer::addresses()`. The JNI management task still
+  needs to pass them to `UdpEngineOptions` and own dispatcher startup and
+  shutdown. [Private VPN configuration](android-private-config.md) · [Embedded lifecycle](android-native.md#embedded-core-lifecycle)
 - **Start/stop ordering.** `start` requires the nonblocking raw-IP descriptor
   borrowed from `VpnService.Builder.establish()`, owned by Kotlin. The engine
   must be shut down before Kotlin closes the `ParcelFileDescriptor` or the

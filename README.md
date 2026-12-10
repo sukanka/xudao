@@ -99,6 +99,9 @@ still in progress.
   tuple. Kotlin owns the original descriptor. A JNI callback lets eligible DNS
   and proxy dialers protect each socket before bind or connect. These paths
   have Linux host tests. [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
+- The Rust embedded engine can start and reload an app-private VPN configuration.
+  Local providers refresh within the original directory, and optional DNS listens
+  on one loopback port for TCP and UDP. [Private VPN configuration](docs/android-private-config.md) · [Embedded lifecycle](docs/android-native.md#embedded-core-lifecycle)
 - On Android API 29+, the native UDP dispatcher can attach a UID to an admitted
   handler flow from an assigned VPN address. It queries the app's original
   socket tuple once per flow. An unavailable UID leaves ordinary routing in

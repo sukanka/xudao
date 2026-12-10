@@ -2,13 +2,15 @@
 
 Call `xudao_android::config::load(private_dir, config_path, mtu)` on the engine management thread for startup and reload. It returns an `xudao_config::LoadedConfig` containing the normalized snapshot and warnings. Pass the MTU used by `VpnService.Builder.setMtu` and an absolute config path. Obtain the trusted directory independently from the app's internal storage context. Use its canonical spelling when constructing the config path so system directory aliases are resolved before loading. A dedicated directory with mode `0700` works on both Android and Linux hosts.
 
+Pass `loaded.config` to `Engine::new`, wrap the engine in `Arc`, and await `start_embedded()`. On reload, load the file again with the active VPN MTU and pass the resulting config to `RunningServer::reload`. DNS and scheduled health checks start after validation. A rejected reload keeps serving the active configuration. [Embedded lifecycle](android-native.md#embedded-core-lifecycle)
+
 ## Private inputs
 
 Save `.toml`, `.yaml` or `.yml` configurations and their local data beneath the trusted directory. Use mode `0600` for files. Write updates to a temporary file in the same directory, fsync it, then rename it over the live file.
 
 The loader walks from a directory descriptor with `openat` and `O_NOFOLLOW`. It checks the opened file's owner, permissions, type and size and reads from that descriptor. Symlinks in the root, intermediate directories or final filename fail validation. Configuration and data paths containing `..` also fail. The app must own the trusted directory and its data subdirectories and prevent other users from writing them.
 
-The configuration limit is 4 MiB. File rule providers work in both frontends. The mihomo frontend also expands file proxy providers and their groups. Relative provider paths resolve beside the configuration file. Each provider has an 8 MiB limit and a load accepts up to 64 MiB of provider data. Unused local rule providers receive the same file checks. Provider content reads during refresh use the original directory descriptor and check replacement files again.
+The configuration limit is 4 MiB. File rule providers work in both frontends. The mihomo frontend also expands file proxy providers and their groups. Relative provider paths resolve beside the configuration file. Each provider has an 8 MiB limit and a load accepts up to 64 MiB of provider data. Unused local rule providers receive the same file checks. Scheduled polls, manual refreshes and publication checks use the original directory descriptor even after the directory is renamed. An invalid replacement leaves the last accepted provider active.
 
 HTTP providers and providers declaring a `url` return `E_UNSUPPORTED`, including unused definitions, preseeded caches and `DIRECT` download selectors. The check runs before cache lookup and HTTP bootstrap. Group and provider health-check URLs remain configuration data during loading.
 
