@@ -41,6 +41,8 @@ smux:
 
 Linux 上的 mihomo YAML 还可从配置的来源获取缺失的 GeoIP 和 GeoSite 数据库。打包服务将托管缓存保存在 `/var/lib/xudao/.xudao-geo/`。[自动获取和定时更新](geosite.md#linux-自动获取)
 
+Linux CLI 可通过 `profile.store-selected` 保存手动选择的组成员，通过 `profile.store-fake-ip` 保存 Fake-IP 映射。这两个开关默认关闭。[CLI 配置状态持久化](cli-profile.md)
+
 ## Linux 混合 TUN 与 DNS 劫持
 
 [English](../../config.md#55-tun-datapath-mapping-linux)

@@ -80,7 +80,9 @@ fake-IP allocator with its predecessor. Clients can open new connections with
 valid cached fake IPs. Flushed addresses stay reserved for one advertised A-record TTL,
 even if the flush occurs while the update is being prepared. Established
 TCP connections and UDP flows keep their original snapshot and outbound.
-A full configuration reload creates a fresh allocator.
+A full configuration reload creates a new allocator. If either configuration
+enables `profile.store-fake-ip`, the Linux CLI transfers eligible mappings and
+flush reservations within the same pool. [CLI profile persistence](cli-profile.md)
 
 Commit takes the same generation lock as reload. A stale download cannot write
 its cache after the daemon retires its generation. The daemon stages a changed

@@ -63,6 +63,12 @@ DIRECT origins can use hostnames and the configured direct DNS policy, with
 static routes available for DNS upstreams. Providers without `proxy` keep the
 existing direct download path. [CLI profile persistence](cli-profile.md)
 
+Cold routed downloads use the configured TCP concurrency and keep-alive settings.
+Their bootstrap resolver can load GeoSite DNS matchers from a local `.dat` file.
+The loader opens the managed geo bundle after provider expansion, so DNS policies
+that depend solely on that bundle take effect in the final engine and its provider
+refreshes. [Managed geo data](config.md#automatic-acquisition-on-linux)
+
 The loader holds cache-miss downloads in memory until it has validated the
 complete configuration. The CLI also validates the engine snapshot before
 publishing new seeds. Bootstrap staging is limited to 64 MiB in aggregate.

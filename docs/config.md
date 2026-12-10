@@ -335,7 +335,7 @@ with a warning. A disabled `smux` block is accepted.
 | Field (mihomo YAML)        | Behavior                                                                                                                                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`                  | Defaults to `false`.                                                                                                                                                                                          |
-| `protocol`                 | Omitted or empty selects `h2mux` in both formats. Explicit options are `h2mux`, `smux` (smux v1), and `yamux`.                                                                                                |
+| `protocol`                 | Omitted or empty selects `h2mux` in both formats. Explicit options are `h2mux`, `smux` (smux v1), and `yamux`.                                                                                                 |
 | `max-connections`          | Physical connections per outbound, from 1 to 16. Omitted or 0 uses the xudao safety limit of 16.                                                                                                              |
 | `min-streams`              | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1, or the configured `max-streams` when `max-connections` is also omitted or 0. |
 | `max-streams`              | Concurrent stream cap per connection, from 1 to 64. Omitted or 0 uses 64. It must be at least `min-streams`.                                                                                                  |
@@ -1295,18 +1295,18 @@ source-address rules behave as described in 5.6.
 
 UDP outbound support:
 
-| Outbound    | Status                                                                                     |
-| ----------- | ------------------------------------------------------------------------------------------ |
-| `DIRECT`    | Implemented: ephemeral marked socket, resolver-ordered targets                             |
-| SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password                   |
-| Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)                     |
-| Hysteria2   | Implemented through `rsteria2` QUIC datagrams                                              |
+| Outbound    | Status                                                                   |
+| ----------- | ------------------------------------------------------------------------ |
+| `DIRECT`    | Implemented: ephemeral marked socket, resolver-ordered targets           |
+| SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password |
+| Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)   |
+| Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
 | TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Configuration and wire test](tuic-v5.md) |
-| VLESS       | Implemented: command 0x02 with 2-byte length framing                                       |
-| VMess       | Implemented: command 0x02, one AEAD chunk per datagram                                     |
-| Trojan      | Implemented: command 0x03 over the configured stream transport                             |
-| HTTP        | TCP CONNECT only. UDP returns `Unsupported`                                                |
-| SSH         | TCP `direct-tcpip` only. UDP returns `Unsupported`                                         |
+| VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
+| VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
+| Trojan      | Implemented: command 0x03 over the configured stream transport           |
+| HTTP        | TCP CONNECT only. UDP returns `Unsupported`                              |
+| SSH         | TCP `direct-tcpip` only. UDP returns `Unsupported`                        |
 
 Trojan UDP sends one SOCKS5-addressed frame per datagram (address, big-endian
 length, CRLF, payload). Frames are capped at 8192 bytes and never split; larger
@@ -1540,7 +1540,8 @@ inbound cannot distinguish REDIRECT from TPROXY.
 
 `GET /group` and `GET /group/` return `{"proxies":[...]}` with one object per
 configured group. `GET /group/<name>` and `GET /group/<name>/` return the same
-group object by its exact name. A missing group or a standalone outbound returns 404. Mihomo v1.19.34 also creates an implicit `GLOBAL` selector. xudao exposes
+group object by its exact name. A missing group or a standalone outbound returns
+404. Mihomo v1.19.34 also creates an implicit `GLOBAL` selector. xudao exposes
 `GLOBAL` when explicitly configured. `GET /proxies/<name>` returns one proxy
 or group. Group objects include
 `type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and

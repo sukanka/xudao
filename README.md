@@ -283,8 +283,9 @@ A `[::]` listener also accepts IPv4 when its socket is dual-stack. Traffic in
 an unsupported family goes to the originally requested DNS server. A listen
 port of `0` uses the kernel-assigned port for both TCP and UDP. With a
 UDP/53 entry in `tun.dns-hijack`, TUN also relays forwarded UDP/53 when the DNS
-listener can receive that family. Forwarded TCP DNS is proxied as a normal TCP
-connection. Real answers are recorded in a TTL-bounded
+listener can receive that family. With `tcp://any:53`, the hybrid transparent
+TCP listener relays forwarded TCP/53 to the DNS service over a marked socket.
+Real answers are recorded in a TTL-bounded
 real-IP-to-domain map so domain rules still work for transparent TCP, while
 fake-IP mode maps allocated addresses back to their domains before routing and
 dialing. Nameservers support bare IPs, `udp://`, `tcp://`, DoT (`tls://`),
@@ -727,9 +728,11 @@ flows keep the snapshot they started with. Rules, outbounds, proxy groups, DNS
 nameservers and policies on the same listen address, sniffer settings, mode, geo
 data, provider definitions, and the eBPF rule-map plan apply in process.
 Connection tracking, health history, real-IP associations and selector choices
-survive. A full reload starts a fresh fake-IP allocator, so clients may need
-to resolve cached names again. A provider-only update preserves valid fake-IP
-mappings and the quarantine deadline of flushed addresses.
+survive. If either the old or new configuration enables `profile.store-fake-ip`,
+the Linux CLI transfers eligible fake-IP mappings and flush reservations to the
+new allocator. With persistence disabled, clients may need to resolve cached
+names again. A provider-only update shares the live allocator.
+[CLI profile persistence](docs/cli-profile.md)
 
 With the `ebpf` feature, the reload stages a complete kernel generation and
 closes new admissions before publishing the userspace snapshot. The fast path
