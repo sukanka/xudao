@@ -5,7 +5,7 @@ use socket2::SockRef;
 use xudao_common::net::{ProtectError, ProtectorSlot};
 
 use super::*;
-use crate::{Hysteria2Outbound, Outbound, Target};
+use crate::{Hysteria2Outbound, Outbound, Target, TuicOutbound};
 
 #[tokio::test]
 async fn tcp_and_udp_need_approval_before_bind_or_connect() {
@@ -214,4 +214,53 @@ async fn library_owned_sockets_are_blocked_even_with_an_active_service() {
     assert!(
         matches!(hy2.connect_udp(&target, &dialer).await, Err(ProxyError::Unsupported(message)) if message.contains("Hysteria2"))
     );
+}
+
+#[tokio::test]
+async fn tuic_refuses_protected_tcp_and_udp_before_resolving_or_binding() {
+    struct UnusedResolver;
+
+    #[async_trait]
+    impl HostResolver for UnusedResolver {
+        fn supports_socket_protection(&self) -> bool {
+            true
+        }
+
+        async fn resolve_proxy_server(&self, _: &str) -> Result<Vec<IpAddr>> {
+            panic!("TUIC attempted proxy-server resolution")
+        }
+
+        async fn resolve_direct(&self, _: &str) -> Result<Vec<IpAddr>> {
+            panic!("TUIC attempted direct resolution")
+        }
+    }
+
+    let slot = Arc::new(ProtectorSlot::default());
+    let approvals = Arc::new(AtomicUsize::new(0));
+    slot.install({
+        let approvals = approvals.clone();
+        move |_: BorrowedFd<'_>| {
+            approvals.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    })
+    .unwrap();
+    let dialer = Dialer {
+        sockets: OutboundSockets::protected(slot),
+        resolver: Some(Arc::new(UnusedResolver)),
+        mark: None,
+    };
+    let target = Target::parse_authority("target.test:53").unwrap();
+    for server in ["node.test", "127.0.0.1"] {
+        let tuic = Outbound::Tuic(TuicOutbound::new(server, 443, [1; 16], "test", None));
+        assert!(matches!(
+            tuic.connect(&target, &dialer).await,
+            Err(ProxyError::Protect(_))
+        ));
+        assert!(matches!(
+            tuic.connect_udp(&target, &dialer).await,
+            Err(ProxyError::Protect(_))
+        ));
+    }
+    assert_eq!(approvals.load(Ordering::Relaxed), 0);
 }

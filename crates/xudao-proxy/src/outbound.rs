@@ -17,6 +17,7 @@ pub use crate::hysteria2::{Hysteria2HopConfig, Hysteria2Outbound};
 use crate::smux::{self, SmuxPool};
 use crate::target::{Target, TargetHost};
 use crate::transport::{ProxyTransport, StreamTransport};
+pub use crate::tuic::TuicOutbound;
 use crate::udp::{MAX_UDP_DATAGRAM, UdpSession};
 use crate::{BoxedStream, shadowsocks, trojan, vless, vmess};
 
@@ -75,6 +76,7 @@ pub enum Outbound {
         smux: Option<Arc<SmuxPool>>,
     },
     Hysteria2(Hysteria2Outbound),
+    Tuic(TuicOutbound),
 }
 
 impl Outbound {
@@ -139,6 +141,7 @@ impl Outbound {
                 }
             }
             Self::Hysteria2(settings) => settings.connect(target, dialer).await,
+            Self::Tuic(settings) => settings.connect(target, dialer).await,
         }
     }
 
@@ -333,6 +336,7 @@ impl Outbound {
                 .await
             }
             Self::Hysteria2(settings) => settings.connect_udp(target, dialer).await,
+            Self::Tuic(settings) => settings.connect_udp(target, dialer).await,
             Self::Http { .. } => Err(ProxyError::Unsupported(
                 "HTTP outbound does not support UDP; use DIRECT or SOCKS5".to_string(),
             )),

@@ -20,6 +20,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 md-5.workspace = true
+quinn.workspace = true
 rand.workspace = true
 rsteria2 = "0.1"
 rustls.workspace = true
@@ -41,7 +42,6 @@ xudao-common = { path = "../xudao-common" }
 criterion.workspace = true
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
-quinn.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

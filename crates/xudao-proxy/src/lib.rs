@@ -20,6 +20,7 @@ mod target;
 mod tls;
 mod transport;
 mod trojan;
+mod tuic;
 pub mod udp;
 mod vless;
 mod vmess;
@@ -33,7 +34,7 @@ pub use inbound::{
     ConnectionMeta, InboundOptions, ProcessMetadata, Protocols, TrafficHandler, serve,
     serve_with_options,
 };
-pub use outbound::{Hysteria2HopConfig, Hysteria2Outbound, Outbound};
+pub use outbound::{Hysteria2HopConfig, Hysteria2Outbound, Outbound, TuicOutbound};
 pub use smux::SmuxPool;
 pub use socks5_udp::MAX_UDP_FLOWS_PER_ASSOCIATION;
 pub use target::{Target, TargetHost};

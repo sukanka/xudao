@@ -34,6 +34,7 @@ pub enum SocketPath {
     DnsUdp,
     SystemLookup,
     Hysteria2,
+    Tuic,
     DirectDoq,
     ProviderDownload,
 }
