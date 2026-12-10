@@ -1,6 +1,6 @@
 # Android VPN service library
 
-The `:vpn` library in `android/` connects an unrooted `VpnService` to `AndroidForwarder` on API 24+. Package the matching `libxudao_android.so` with the consuming app for each supported ABI. The AAR supplies Kotlin, resources, the service manifest and JNI consumer rules. Build the native library with the `jni` feature. [Native build and 16 KB checks](android-native.md#build-and-verify)
+The `:vpn` library in `android/` connects an unrooted `VpnService` to `AndroidForwarder` on API 24+. The release AAR contains Kotlin classes, resources, the service manifest and JNI consumer rules. A host can supply its own matching JNI libraries or use a release AAR that bundles the three supported ABIs. The host supplies the UI and presents the system consent dialog. [Build a bundled AAR](#bundle-the-native-libraries)
 
 ## Consent and startup
 
@@ -40,12 +40,36 @@ python3 crates/xudao-android/tests/host-jni/run.py target/debug/libxudao_android
 gradle -p android --max-workers=1 :vpn:testDebugUnitTest :vpn:assembleRelease
 ```
 
+### Bundle the native libraries
+
+By default `:vpn:assembleRelease` leaves native packaging to the host. To include the libraries in the AAR, build all three from the same checkout and `Cargo.lock` with the same Cargo features. Use `jni` for the default protocols (Rust 1.88+) or `jni,ssh` for opt-in SSH (Rust 1.89+). The protected-socket restrictions apply to both builds. [Native toolchain and targets](android-native.md#build-and-verify) · [Socket protection](android-socket-protection.md#socket-paths)
+
+From the repository root, set `ANDROID_NDK_HOME` to your NDK and `XUDAO_THIRD_PARTY_NOTICES` to the reviewed notices for this build. Include the locked Android dependencies, their license texts and copyright notices, and the applicable runtime notices. Include Yamux and, when enabled, the SSH dependencies. [Licensing](licensing.md#6-compliance-checks)
+
+```sh
+set -eu
+bundle=$(mktemp -d)
+features=jni
+cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+  -o "$bundle/jniLibs" build --locked --release -p xudao-android --features "$features"
+export LLVM_READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+crates/xudao-android/verify-load-alignment.sh "$bundle"/jniLibs/*/libxudao_android.so
+mkdir -p "$bundle/assets/xudao/licenses"
+cp LICENSE "$bundle/assets/xudao/licenses/LICENSE"
+cp "$XUDAO_THIRD_PARTY_NOTICES" "$bundle/assets/xudao/licenses/THIRD-PARTY-NOTICES.txt"
+gradle -p android -PxudaoNativeBundle="$bundle" :vpn:assembleRelease
+```
+
+Gradle packages the staged `jniLibs` and `assets` directories into `android/vpn/build/outputs/aar/vpn-release.aar`. It preserves the native library bytes. A host using the AAR as a local file also needs the Kotlin standard library on its runtime classpath. This project builds with `org.jetbrains.kotlin:kotlin-stdlib:2.2.21`.
+
+### Device instrumentation
+
 The opt-in `io.xudao.vpntest.ServiceForwardingTest` instrumentation uses the public Kotlin API and the app service. Package the matching JNI library in the instrumented target, install the target and test APK, and prepare VPN consent for that target on a dedicated unrooted device. Start with the service stopped. Supply the package of an installed, visible test client distinct from the host to limit capture to that client. Use the instrumentation component printed by `adb shell pm list instrumentation`.
 
 ```sh
 adb shell am instrument -w -e xudaoTestClient TEST_CLIENT_PACKAGE TEST_APK_PACKAGE/io.xudao.vpntest.ServiceForwardingTest
 ```
 
-The runner exercises rejected and accepted startup, protection of an unbound socket through the registered service, stats, rejected and accepted reload and repeated idle stop. End-to-end device traffic, Binder attribution, system revoke, process kill and APK loading on 4 KB and 16 KB systems require device qualification. The host supplies its UI and native packaging.
+The runner exercises rejected and accepted startup, protection of an unbound socket through the registered service, stats, rejected and accepted reload and repeated idle stop. End-to-end device traffic, Binder attribution, system revoke, process kill and APK loading on 4 KB and 16 KB systems require device qualification of the consuming APK.
 
 Simplified Chinese translation pending.

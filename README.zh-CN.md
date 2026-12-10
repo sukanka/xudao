@@ -94,7 +94,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   在交给处理器前按原始源地址、源端口、目的地址和目的端口查询一次。无法取得 UID 时继续按常规规则路由。
   [Android 套接字 UID 归属](docs/android-owner-uid.md)
 - Android 宿主应用可使用 Kotlin `:vpn` 服务库处理 VPN 授权、按应用选路和前台服务生命周期。
-  服务通过 JNI 启动 TCP、UDP 和 DNS 转发，支持重载应用私有配置和读取汇总统计。[Android VPN 服务库](docs/android-service.md)
+  服务通过 JNI 启动 TCP、UDP 和 DNS 转发，支持重载应用私有配置和读取汇总统计。
+  发布版 AAR 可随包提供 arm64-v8a、armeabi-v7a 和 x86_64 三种架构的配套 JNI 库及许可声明。[服务与宿主 API](docs/android-service.md) · [构建包含原生库的 AAR](docs/android-service.md#bundle-the-native-libraries)
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
   路由、fake-IP DNS 路由、基于解析器的 proxy-server 拨号、本地 SOCKS5 UDP
   入站，以及 DIRECT、fake-IP 和 SOCKS5 UDP 流的端到端测试。
@@ -105,7 +106,6 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   输出加速、流与 UDP NAT 状态，以及完整规则子集（域名、通用端口规则、源地址、进程/
   UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证和
   rooted Android 的 root 辅助程序也仍待完成。
-- 非 Linux 平台的透明捕获。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess 和 UDP 多路复用。

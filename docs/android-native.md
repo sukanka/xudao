@@ -223,8 +223,14 @@ were verified together before service management was added. Both `cargo check` a
 NDK r27d at API 24 and `--features jni -Zbuild-std` for arm64-v8a, armeabi-v7a
 and x86_64. Each library exported both VM hooks and all six native methods
 declared in the release AAR, including `nativeInstallOwnerUid`. All four
-`PT_LOAD` segments in each library passed the 16 KB alignment check. APK entry
-alignment, device callbacks and startup with a forwarding engine still require
-validation.
+`PT_LOAD` segments in each library passed the 16 KB alignment check.
+
+The service release adds five JNI methods for preflight, start, reload, stop
+and stats. The API 24 `jni,ssh` release AAR contains three NDK-linked libraries.
+Each exports both VM hooks and eleven native methods. Their SHA-256 hashes match
+the ELF files checked for 16 KB alignment. A Linux JVM ran the packaged Kotlin
+engine through startup, profile reload and shutdown using the host JNI library.
+APK entry alignment, platform callbacks and forwarding on 4 KB and 16 KB Android
+devices still require qualification. [Service AAR](android-service.md#bundle-the-native-libraries)
 
 Simplified Chinese translation pending.

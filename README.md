@@ -113,7 +113,8 @@ still in progress.
 - Android host apps can use the Kotlin `:vpn` service library for consent,
   per-app routing and foreground lifecycle handling. The service starts the native
   TCP/UDP/DNS forwarder, reloads private profiles and reports aggregate stats.
-  [Android VPN service library](docs/android-service.md)
+  The release AAR can bundle matching JNI libraries and license notices for
+  arm64-v8a, armeabi-v7a and x86_64. [Service and host API](docs/android-service.md) · [Build the bundled AAR](docs/android-service.md#bundle-the-native-libraries)
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
   routing, resolver-based proxy-server dialing, the local SOCKS5 UDP inbound,
@@ -126,7 +127,6 @@ still in progress.
   (domains, general port rules, source addresses, process/UID, logical rules,
   GEOIP/GEOSITE, and rule sets). GKI 6.1 device validation and the rooted
   Android helper are pending.
-- Transparent capture on non-Linux platforms.
 - Mihomo's separate `masque` outbound. MASQUE defines CONNECT-UDP for datagrams.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess and UDP
