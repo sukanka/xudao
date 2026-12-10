@@ -1,10 +1,12 @@
 # Updating a provider in a running daemon
 
+[Chinese (Simplified)](i18n/zh-CN/provider-live-updates.md)
+
 A proxy or rule provider can be refreshed on its configured interval or through
 the Clash controller. Native TOML and mihomo YAML support rule providers.
 Proxy subscriptions use the mihomo YAML frontend. Each operation takes the
-provider definition from the active configuration. Use SIGHUP to apply edits to the main configuration or
-to replace several interdependent providers together.
+provider definition from the active configuration. Use SIGHUP to apply edits
+to the main configuration or to replace several interdependent providers together.
 
 ## Controller requests
 
@@ -24,15 +26,15 @@ payload identical to the active one. Inspect the same URL with GET for node
 membership or `ruleCount`. Rule counts describe entries expanded by configured
 `RULE-SET` uses. An unreferenced rule provider reports zero.
 
-| HTTP status | Meaning |
-| --- | --- |
-| 401 | A configured bearer secret was missing or incorrect. |
-| 404 | The requested namespace has no provider with this name (`provider-not-found`). |
-| 409 | The generation was retired, the file changed during validation, or multiple providers share the update path. |
-| 422 | The provider parser, dependent configuration, or engine rejected the candidate. |
-| 502 | The selected route or HTTP download failed. |
-| 503 | The updater is unavailable or its 32-slot queue is full. |
-| 500 | A local read, cache write, worker, or generation installation failed. |
+| HTTP status | Meaning                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------ |
+| 401         | A configured bearer secret was missing or incorrect.                                                         |
+| 404         | The requested namespace has no provider with this name (`provider-not-found`).                               |
+| 409         | The generation was retired, the file changed during validation, or multiple providers share the update path. |
+| 422         | The provider parser, dependent configuration, or engine rejected the candidate.                              |
+| 502         | The selected route or HTTP download failed.                                                                  |
+| 503         | The updater is unavailable or its 32-slot queue is full.                                                     |
+| 500         | A local read, cache write, worker, or generation installation failed.                                        |
 
 Update failures return an English `message` and a stable `code`, for example
 `{"code":"provider-candidate-invalid","message":"Provider candidate failed validation"}`.
@@ -72,10 +74,13 @@ can apply providers that share a path or must change together.
 A changed payload builds a routing snapshot with the existing listeners and
 unchanged outbound transports. The resolver and health plans are rebuilt, and
 health loops start for the new snapshot. Active lazy checks resume. Matching
-outbounds retain their health history. Resolver-local DNS caches and fake-IP
-allocations are rebuilt, so a client with a previously issued fake IP may need
-to resolve its name again. Established TCP connections and UDP flows keep the
-snapshot and outbound they acquired when they started.
+outbounds retain their health history. The resolver starts with a fresh DNS
+answer cache and dials upstreams through the new routes. It shares the live
+fake-IP allocator with its predecessor. Clients can open new connections with
+valid cached fake IPs. A flush reserves addresses for the rest of their
+quarantine, even if it occurs while the update is being prepared. Established
+TCP connections and UDP flows keep their original snapshot and outbound.
+A full configuration reload creates a fresh allocator.
 
 Commit takes the same generation lock as reload. A stale download cannot write
 its cache after the daemon retires its generation. The daemon stages a changed
@@ -85,4 +90,4 @@ publishes the prepared userspace snapshot. A subsequent process loads the
 committed cache offline. An external edit to a provider file remains an
 independent input on the next full load.
 
-Chinese translation pending as of 2026-12-10. [ADR 0025](adr/0025-provider-live-updates.md)
+[ADR 0025](adr/0025-provider-live-updates.md) · [Fake-IP flush](adr/0023-fake-ip-cache-flush.md)

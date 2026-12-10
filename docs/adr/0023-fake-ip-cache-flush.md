@@ -34,10 +34,11 @@ address is available. [Allocator](../../crates/xudao-dns/src/fake_ip.rs)
 
 A new connection to a flushed address fails while it has no mapping. The
 client can resolve the domain again to obtain a fresh address.
-Small pools can temporarily run out of addresses. Reservations belong to the
-resolver that issued the answers. A concurrent reload and flush are ordered by
-the snapshot the flush acquires. A request after reload reaches the new resolver
-and old flows continue on their original snapshot. [Engine](../../crates/xudao-core/src/engine.rs)
+Small pools can temporarily run out of addresses. Provider-only publications
+share the allocator, including its live mappings and quarantine deadlines.
+Flushing during preparation therefore also clears those mappings in the
+candidate. A full configuration reload creates a fresh allocator. A concurrent
+flush acts on the snapshot it acquires. [Engine](../../crates/xudao-core/src/engine.rs) · [Live provider updates](0025-provider-live-updates.md)
 
 ## Alternatives
 

@@ -42,5 +42,8 @@ A single provider must validate against its active peers. Changes requiring a
 coordinated edit to several inputs can use a complete configuration reload.
 HTTP caches survive process restart. Validation protects the live snapshot
 when an operator supplies an invalid file. Starting a new process reads the
-operator-owned file again. Engine snapshot construction can rebuild derived
-routing, resolver and health state while traffic continues on the old snapshot.
+operator-owned file again. A provider update rebuilds DNS policy and upstream
+dialers against the new routes. Both generations use the same fake-IP allocator
+when the pool and lifetimes match. This preserves valid client answers and
+flush reservations, including changes made during preparation. A full
+configuration reload starts a new allocator. [Flush semantics](0023-fake-ip-cache-flush.md)

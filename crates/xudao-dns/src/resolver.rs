@@ -207,7 +207,7 @@ impl Default for ResolverOptions {
 pub type Options = ResolverOptions;
 
 struct FakeIpState {
-    allocator: Mutex<FakeIpAllocator>,
+    allocator: Arc<Mutex<FakeIpAllocator>>,
     filter: DomainSet,
     filter_mode: FakeIpFilterMode,
     answer_ttl: u32,
@@ -267,6 +267,16 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(options: ResolverOptions) -> Result<Self, DnsError> {
+        Self::new_with_fake_ip_from(options, None)
+    }
+
+    /// Build fresh DNS policy and transports. For a provider-only update, share
+    /// the previous allocator when its range, capacity, and lifetimes match.
+    /// DNS queries and flushes can still modify it while the update is staged.
+    pub fn new_with_fake_ip_from(
+        options: ResolverOptions,
+        previous: Option<&Resolver>,
+    ) -> Result<Self, DnsError> {
         let mut warnings = Vec::new();
 
         let nameservers = build_nameserver_set(&options.nameservers)?;
@@ -304,6 +314,16 @@ impl Resolver {
                     options.max_fake_ip_entries,
                     options.fake_ip_mapping_ttl,
                 )?;
+                let answer_ttl = options.fake_ip_answer_ttl.clamp(1, 60);
+                let allocator = match previous.and_then(|resolver| resolver.fake.as_ref()) {
+                    Some(old)
+                        if old.answer_ttl == answer_ttl
+                            && old.lock_allocator()?.same_settings(&allocator) =>
+                    {
+                        Arc::clone(&old.allocator)
+                    }
+                    _ => Arc::new(Mutex::new(allocator)),
+                };
                 let mut filter = DomainSet::builder();
                 for pattern in &options.fake_ip_filter {
                     filter.add_pattern(pattern.clone());
@@ -317,10 +337,10 @@ impl Resolver {
                 let filter = filter.build();
                 warnings.extend(filter.warnings().iter().cloned());
                 Some(FakeIpState {
-                    allocator: Mutex::new(allocator),
+                    allocator,
                     filter,
                     filter_mode: options.fake_ip_filter_mode,
-                    answer_ttl: options.fake_ip_answer_ttl.clamp(1, 60),
+                    answer_ttl,
                 })
             }
         };
@@ -2000,6 +2020,26 @@ mod tests {
             resolver.fake_ip_for("example.com"),
             Some(IpAddr::V4(address))
         );
+    }
+
+    #[test]
+    fn staged_resolver_sees_queries_and_flushes_before_publication() {
+        let options = || {
+            let mut options = fake_options();
+            options.fake_ip_range = Some("198.18.0.1/32".parse().expect("single address"));
+            options.fake_ip_answer_ttl = 60;
+            options
+        };
+        let active = Resolver::new(options()).expect("active resolver");
+        let staged = Resolver::new_with_fake_ip_from(options(), Some(&active)).expect("candidate");
+        let address = active.fake_ip_for("cached.test").expect("fake address");
+        assert_eq!(
+            staged.domain_for_ip(address).as_deref(),
+            Some("cached.test")
+        );
+        active.flush_fake_ip().expect("flush active resolver");
+        assert!(staged.domain_for_ip(address).is_none());
+        assert!(staged.try_fake_ip_for("other.test").is_err());
     }
 
     #[tokio::test]

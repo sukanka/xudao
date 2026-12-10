@@ -1214,6 +1214,7 @@ impl EngineState {
             outbound_mark,
             Arc::clone(&dns_dialer) as Arc<dyn DnsDialer>,
             Arc::clone(&shared.domain_map),
+            previous.map(|state| state.resolver.as_ref()),
         )?);
         let dialer = Dialer::new(
             outbound_mark,
@@ -2631,6 +2632,7 @@ fn build_resolver(
     mark: Option<u32>,
     dialer: Arc<dyn DnsDialer>,
     domain_map: Arc<DomainMap>,
+    previous: Option<&Resolver>,
 ) -> Result<Resolver, CoreError> {
     let dns = &config.dns;
     let geosites = load_dns_geosites(config, rules)?;
@@ -2699,7 +2701,7 @@ fn build_resolver(
         domain_map,
         ..ResolverOptions::default()
     };
-    Resolver::new(options).map_err(|source| CoreError::Dns { source })
+    Resolver::new_with_fake_ip_from(options, previous).map_err(|source| CoreError::Dns { source })
 }
 
 fn dns_server_values(servers: &[DnsServerSpec]) -> Vec<String> {

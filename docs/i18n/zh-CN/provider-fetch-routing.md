@@ -2,16 +2,14 @@
 
 [English](../../provider-fetch-routing.md)
 
-提供者热更新的中文说明待补充（2026-12-10）。[英文文档](../../provider-live-updates.md)
-
-在 HTTP 代理提供者或 HTTP 规则提供者中设置 `proxy`，即可指定定时下载使用的出站或代理组。mihomo YAML 支持这两种提供者，原生 TOML 支持 HTTP 规则提供者。
+在 HTTP 代理提供者或 HTTP 规则提供者中设置 `proxy`，即可指定定时和按需下载使用的出站或代理组。mihomo YAML 支持这两种提供者，原生 TOML 支持 HTTP 规则提供者。
 
 ```yaml
 proxies:
-  - {name: bootstrap, type: socks5, server: 192.0.2.10, port: 1080}
+  - { name: bootstrap, type: socks5, server: 192.0.2.10, port: 1080 }
 
 proxy-groups:
-  - {name: downloads, type: select, proxies: [bootstrap]}
+  - { name: downloads, type: select, proxies: [bootstrap] }
 
 proxy-providers:
   subscription:
@@ -57,10 +55,8 @@ proxy = "downloads"
 
 指定路由的下载通过所选出站使用 HTTP/1.1。HTTPS 使用内置的公共信任根验证源站。单次下载总时限为 10 秒，响应正文上限为 8 MiB，最多跟随 10 次同源重定向，且始终使用同一出站。客户端接受未编码的正文和常规分块传输。可用 `header` 设置 `Authorization`、`User-Agent` 等源站请求头。请通过请求头或出站配置提供凭据。指定路由的 URL 禁止包含用户信息，客户端统一设置源站标识、连接、请求分帧和编码相关请求头。
 
-响应正文有变化时，调度器先按配置解析提供者，然后用候选内容和当前提供者文件重新验证已加载的配置。验证涵盖筛选条件、代理组成员、规则展开以及引擎能否构建候选快照。候选内容被拒绝或下载中断时，原缓存和正在使用的快照都会保留，下次刷新可以重试。即使 HTTP 规则提供者未被引用，调度器也会验证其内容。
+响应正文有变化时，守护进程依据当前配置和其他已生效的提供者，校验该提供者的筛选条件、代理组成员、规则展开及候选引擎快照。未被引用的规则提供者也须通过校验。下载中断或校验失败时，继续使用原缓存和快照。定时与手动更新使用同一事务，成功后以 `0600` 权限原子替换该提供者的缓存，并为新连接发布快照。[单个提供者热更新](provider-live-updates.md)
 
-通过验证的响应以 `0600` 权限原子替换对应的缓存。同一轮刷新中的变更合并为一次经验证的重载。进程内的缓存写入按顺序验证和发布，重载可以检测到读取期间发生的文件变更。每个缓存文件单独原子发布。依赖多个提供者同步变更的更新，在候选内容能与其他已发布缓存一起通过验证前可能被拒绝。监听器及内核相关操作仍由常规重载流程处理。
-
-Android 保护模式会阻止远程提供者下载，包括以 IP 字面地址通过 `DIRECT` 首次下载和按指定路由定时下载。规划中的 VPN 服务仅接受本地文件提供者。[Android 套接字保护](../../android-socket-protection.md#socket-paths)
+Android 保护模式会阻止远程提供者下载，包括以 IP 字面地址通过 `DIRECT` 首次下载和按指定路由定时下载。VPN 服务接入转发引擎后，启动前须检查提供者数据是否全部来自本地。[Android 套接字保护](../../android-socket-protection.md#socket-paths)
 
 [ADR 0020](../../adr/0020-provider-fetch-routing.md)

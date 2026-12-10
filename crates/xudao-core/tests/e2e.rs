@@ -307,6 +307,98 @@ async fn fake_ip_dns_routes_back_to_the_domain() {
 }
 
 #[tokio::test]
+async fn provider_updates_preserve_fake_ip_routing_and_flush_quarantine() {
+    use hickory_proto::op::ResponseCode;
+    use std::fs;
+    use xudao_core::ProviderSource;
+
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().expect("provider directory");
+        let config = dir.path().join("config.yaml");
+        let rules = dir.path().join("rules.txt");
+        let proxies = dir.path().join("nodes.yaml");
+        let upstream = spawn_udp_dns_upstream([127, 0, 0, 1], 1).await;
+        fs::write(&rules, "initial.test\n").expect("seed rules");
+        fs::write(&proxies, "proxies: []\n").expect("seed subscription");
+        fs::write(
+            &config,
+            format!(
+                r#"
+mixed-port: 7890
+dns:
+  enable: true
+  listen: '{}'
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.9/32
+  use-hosts: false
+  use-system-hosts: false
+  nameserver: ['udp://{upstream}']
+proxy-providers:
+  nodes: {{type: file, path: nodes.yaml}}
+rule-providers:
+  allow: {{type: file, path: rules.txt, behavior: domain, format: text}}
+rules: ['RULE-SET,allow,DIRECT', 'MATCH,REJECT']
+"#,
+                free_local_addr()
+            ),
+        )
+        .expect("write config");
+        let mut config = xudao_config::load_from_path(&config).expect("load").config;
+        config.inbounds[0].listen.set_port(0);
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let addr = |kind| {
+            server
+                .addresses()
+                .iter()
+                .find(|(name, _)| name == kind)
+                .expect("listener")
+                .1
+        };
+        let dns = addr("dns");
+        let proxy = addr("mixed");
+        let fake = query_a(dns, "allowed.test.").await;
+        let echo = echo_server().await;
+
+        fs::write(&rules, "allowed.test\n").expect("change rule provider");
+        engine
+            .refresh_provider(ProviderSource::Rule, "allow")
+            .await
+            .expect("rule update");
+        // A new SOCKS connection uses the cached address and the newly accepted rule.
+        let mut client = socks5_connect(proxy, SocketAddr::new(fake, echo.port())).await;
+        client.write_all(b"before").await.expect("send");
+        let mut payload = [0; 6];
+        client
+            .read_exact(&mut payload)
+            .await
+            .expect("cached fake IP still routes");
+        assert_eq!(&payload, b"before");
+
+        fs::write(&proxies, "proxies: [{name: next, type: direct}]\n")
+            .expect("change subscription");
+        engine.flush_fake_ip().expect("flush");
+        engine
+            .refresh_provider(ProviderSource::Proxy, "nodes")
+            .await
+            .expect("proxy update");
+        assert!(engine.knows_proxy("next"));
+        let reply = query_a_message(dns, "different.test.").await;
+        assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+        assert!(reply.answers.is_empty());
+        client.write_all(b"pinned").await.expect("send after flush");
+        client
+            .read_exact(&mut payload)
+            .await
+            .expect("pinned stream");
+        assert_eq!(&payload, b"pinned");
+        server.shutdown();
+    })
+    .await
+    .expect("provider fake-IP test timed out");
+}
+
+#[tokio::test]
 async fn udp_direct_echo_roundtrip() {
     timeout(Duration::from_secs(10), async {
         let echo = udp_echo_server().await;
@@ -1483,7 +1575,7 @@ async fn spawn_udp_dns_upstream(address: [u8; 4], expected: usize) -> SocketAddr
     listen
 }
 
-async fn query_a(server: SocketAddr, name: &str) -> IpAddr {
+async fn query_a_message(server: SocketAddr, name: &str) -> Message {
     let request = query_bytes(name, RecordType::A, 7);
     let client = UdpSocket::bind("127.0.0.1:0")
         .await
@@ -1494,7 +1586,11 @@ async fn query_a(server: SocketAddr, name: &str) -> IpAddr {
         .await
         .expect("dns response timeout")
         .expect("dns response");
-    let message = Message::from_vec(&buffer[..length]).expect("dns response parse");
+    Message::from_vec(&buffer[..length]).expect("dns response parse")
+}
+
+async fn query_a(server: SocketAddr, name: &str) -> IpAddr {
+    let message = query_a_message(server, name).await;
     let answer = message.answers.first().expect("dns answer");
     match &answer.data {
         RData::A(address) => IpAddr::V4(address.0),

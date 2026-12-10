@@ -458,6 +458,54 @@ rules: ['RULE-SET,remote,exit', 'MATCH,DIRECT']
 }
 
 #[tokio::test]
+async fn dns_invalid_provider_snapshot_keeps_the_cache_and_retries() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let cache = directory.path().join("rules.txt");
+    let geo = directory.path().join("GeoSite.dat");
+    let valid_geo = include_bytes!("../../../tests/compat/mihomo/geosite-regex/GeoSite.dat");
+    fs::write(&geo, valid_geo).expect("seed GeoSite");
+    fs::write(&cache, "old.test\n").expect("seed provider");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin");
+    let addr = origin.local_addr().expect("origin address");
+    fs::write(&config, format!(r#"
+mixed-port: 7890
+dns:
+  enable: false
+  nameserver-policy: {{'geosite:geosite-test@cn': ['127.0.0.1']}}
+rule-providers:
+  remote: {{type: http, behavior: domain, format: text, url: 'http://{addr}/rules', proxy: DIRECT, path: rules.txt}}
+rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+"#)).expect("write config");
+    let (engine, server) = start(&config).await;
+    resume();
+    let origin = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = origin.accept().await.expect("GET");
+            assert!(read_head(&mut stream).await.starts_with("GET /rules "));
+            serve_body(stream, "new.test\n").await;
+        }
+    });
+    let before = engine.rules();
+    fs::write(&geo, [0xff]).expect("invalidate DNS GeoSite");
+    let error = engine
+        .refresh_provider(ProviderSource::Rule, "remote")
+        .await
+        .expect_err("reject snapshot");
+    assert_eq!(error.code(), "provider-candidate-engine-invalid");
+    assert_eq!(fs::read(&cache).expect("old cache"), b"old.test\n");
+    assert_eq!(engine.rules(), before);
+    fs::write(&geo, valid_geo).expect("restore GeoSite");
+    engine
+        .refresh_provider(ProviderSource::Rule, "remote")
+        .await
+        .expect("retry");
+    assert_eq!(fs::read(cache).expect("new cache"), b"new.test\n");
+    origin.await.expect("origin task");
+    server.shutdown();
+}
+
+#[tokio::test]
 async fn reloading_during_a_partial_download_keeps_the_previous_cache() {
     let directory = tempfile::tempdir().expect("data directory");
     let config = directory.path().join("config.yaml");

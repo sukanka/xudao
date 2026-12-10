@@ -93,6 +93,12 @@ impl FakeIpAllocator {
         self.forward.len()
     }
 
+    pub(crate) fn same_settings(&self, other: &Self) -> bool {
+        self.range == other.range
+            && self.max_entries == other.max_entries
+            && self.mapping_ttl == other.mapping_ttl
+    }
+
     pub fn contains(&self, address: IpAddr) -> bool {
         self.range.contains(&address)
     }
