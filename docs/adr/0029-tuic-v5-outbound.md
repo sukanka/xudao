@@ -144,7 +144,7 @@ while any preceding endpoint is still draining.
    DNS, a proxied DNS exchange, socket mark application and the protection
    refusal before lookup or bind. Use local fixtures for bad fragments, bounds,
    saturation, timeout, close and cancellation.
-2. Extend the env-gated [`run-mihomo.sh`](../../tests/interop/run-mihomo.sh)
+2. Use the dedicated [`run-tuic-v5.sh`](../../tests/interop/run-tuic-v5.sh)
    harness to launch the installed Mihomo **1.19.34** as a real `type: tuic`
    v5 UDP listener on loopback, with a `users` map and ephemeral credentials.
    Keep the reference, TCP and UDP echo peers, and any DNS fixture on
