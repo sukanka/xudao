@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -211,6 +211,14 @@ struct FakeIpState {
     filter: DomainSet,
     filter_mode: FakeIpFilterMode,
     answer_ttl: u32,
+}
+
+impl FakeIpState {
+    fn lock_allocator(&self) -> Result<MutexGuard<'_, FakeIpAllocator>, DnsError> {
+        self.allocator
+            .lock()
+            .map_err(|_| DnsError::Resolve("fake-IP allocator lock is poisoned".to_string()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -511,13 +519,27 @@ impl Resolver {
             .unwrap_or_else(|| DnsError::Resolve(format!("no addresses found for `{host}`"))))
     }
 
-    pub fn fake_ip_for(&self, domain: &str) -> Option<IpAddr> {
-        let fake = self.fake.as_ref()?;
-        if !self.fake_eligible(domain) {
-            return None;
+    /// Invalidate both directions of the fake-IP mapping for this resolver.
+    pub fn flush_fake_ip(&self) -> Result<(), DnsError> {
+        if let Some(fake) = &self.fake {
+            fake.lock_allocator()?
+                .flush(Instant::now(), Duration::from_secs(fake.answer_ttl.into()));
         }
-        let mut allocator = fake.allocator.lock().ok()?;
-        allocator.allocate(domain).ok().map(IpAddr::V4)
+        Ok(())
+    }
+
+    pub fn fake_ip_for(&self, domain: &str) -> Option<IpAddr> {
+        self.try_fake_ip_for(domain).ok().flatten().map(IpAddr::V4)
+    }
+
+    fn try_fake_ip_for(&self, domain: &str) -> Result<Option<Ipv4Addr>, DnsError> {
+        let Some(fake) = &self.fake else {
+            return Ok(None);
+        };
+        if domain.is_empty() || !self.fake_eligible(domain) {
+            return Ok(None);
+        }
+        fake.lock_allocator()?.allocate(domain).map(Some)
     }
 
     pub fn domain_for_ip(&self, address: IpAddr) -> Option<String> {
@@ -588,8 +610,13 @@ impl Resolver {
         let query = request.queries.first()?;
         match query.query_type {
             RecordType::A => {
-                let IpAddr::V4(address) = self.fake_ip_for(name)? else {
-                    return None;
+                let address = match self.try_fake_ip_for(name) {
+                    Ok(address) => address?,
+                    Err(_) => {
+                        let mut response = synth_response(request, None);
+                        response.metadata.response_code = ResponseCode::ServFail;
+                        return Some(response);
+                    }
                 };
                 let record = Record::from_rdata(
                     query.name().clone(),
@@ -1973,6 +2000,68 @@ mod tests {
             resolver.fake_ip_for("example.com"),
             Some(IpAddr::V4(address))
         );
+    }
+
+    #[tokio::test]
+    async fn flushed_single_address_pool_returns_servfail_and_preserves_real_dns() {
+        let mut options = fake_options();
+        options.fake_ip_range = Some("198.18.0.1/32".parse().expect("single address"));
+        options.fake_ip_answer_ttl = 60;
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("upstream");
+        options.nameservers = vec![format!(
+            "udp://{}",
+            upstream.local_addr().expect("upstream address")
+        )];
+        options.use_hosts = false;
+        options.use_system_hosts = false;
+        let resolver = Resolver::new(options).expect("resolver");
+        let real_query = query_bytes("real.lan.", RecordType::A);
+        let server = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            let (len, peer) = upstream.recv_from(&mut buf).await.expect("upstream query");
+            let request = Message::from_vec(&buf[..len]).expect("parse query");
+            let record = Record::from_rdata(
+                request.queries[0].name().clone(),
+                60,
+                RData::A(A(Ipv4Addr::LOCALHOST)),
+            );
+            let answer = synth_response(&request, Some(record))
+                .to_vec()
+                .expect("encode answer");
+            upstream
+                .send_to(&answer, peer)
+                .await
+                .expect("upstream answer");
+        });
+        let real_answer = resolver.query(&real_query).await.expect("real answer");
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("upstream timeout")
+            .expect("upstream served one request");
+        let old = resolver.fake_ip_for("old.test").expect("fake address");
+        resolver.flush_fake_ip().expect("flush");
+        assert!(resolver.domain_for_ip(old).is_none());
+        assert!(resolver.is_fake_ip(old));
+        assert_eq!(
+            resolver
+                .domain_map()
+                .lookup(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .as_deref(),
+            Some("real.lan")
+        );
+        assert_eq!(
+            resolver.query(&real_query).await.expect("cached answer"),
+            real_answer
+        );
+
+        let response = resolver
+            .query(&query_bytes("new.test.", RecordType::A))
+            .await
+            .expect("DNS response");
+        let message = Message::from_vec(&response).expect("parse");
+        assert_eq!(message.metadata.response_code, ResponseCode::ServFail);
+        assert!(message.answers.is_empty());
+        assert!(resolver.domain_for_ip(old).is_none());
     }
 
     #[tokio::test]

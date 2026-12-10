@@ -2932,6 +2932,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
+ "hickory-proto",
  "hyper",
  "hyper-util",
  "serde",

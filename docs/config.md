@@ -1336,8 +1336,8 @@ Translation status: the `zh-CN` update for this section is pending.
 
 ### 5.8 Control API compatibility
 
-The control API implements the read-only surface that Clash-compatible
-dashboards use. `GET /configs` reports `mode`, `log-level`, `port`,
+The control API exposes configuration and runtime operations for Clash-compatible
+dashboards. `GET /configs` reports `mode`, `log-level`, `port`,
 `http-port` (an xudao alias for the HTTP inbound), `socks-port`, `mixed-port`,
 `allow-lan`, `bind-address`, `ipv6`, `unified-delay`, `tcp-concurrent`,
 `find-process-mode`, `interface-name`, `routing-mark`, and `sniffing`.
@@ -1364,8 +1364,18 @@ results as described in section 4.
 `GET /memory` returns a single bounded `{"inuse":<resident-bytes>,"oslimit":0}`
 snapshot from `/proc/self/status` on Linux and Android; it is not mihomo's
 once-per-second stream, and `inuse` is resident set size rather than heap use.
-`POST /cache/fakeip/flush` is not implemented because the resolver does not
-expose a safe control-plane flush.
+
+`POST /cache/fakeip/flush` takes an empty request and uses the controller’s
+configured bearer secret. With a secretless controller, a browser POST from
+another origin must match the CORS allowlist or it receives `403 Forbidden`.
+Success returns `204 No Content`, including when the fake-IP table is empty or
+fake-IP mode is disabled. The resolver clears both mapping directions. Established flows keep their targets, and real DNS cache
+entries and learned real-IP associations stay available. Within the current
+snapshot, flushed addresses are reserved for one synthesized A-record TTL.
+A new connection using an unmapped fake IP is rejected. Clients can resolve
+the name again. If the pool has no safe address, eligible A queries receive
+`SERVFAIL` until an address is available. After reload the operation targets
+the newly published resolver. [ADR 0023](adr/0023-fake-ip-cache-flush.md)
 
 The mihomo frontend applies `external-controller-cors` (5.1) with reflected
 allowed origins, preflight handling that does not require the secret, and no

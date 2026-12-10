@@ -10,13 +10,13 @@ use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONNECTION, ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONNECTION, HOST, ORIGIN,
     SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE, VARY,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -81,6 +81,7 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
     let app = Router::new()
         .route("/version", get(version))
         .route("/configs", get(configs).patch(update_configs))
+        .route("/cache/fakeip/flush", post(flush_fake_ip))
         .route("/proxies", get(proxies))
         .route("/proxies/{name}", get(proxy).put(select_proxy))
         .route("/proxies/{name}/delay", get(proxy_delay))
@@ -157,7 +158,7 @@ async fn cors(State(state): State<Arc<ApiState>>, request: Request, next: Next) 
         apply_cors_headers(&mut response, &allowed_origin);
         response.headers_mut().insert(
             ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, PUT, PATCH, DELETE"),
+            HeaderValue::from_static("GET, PUT, PATCH, DELETE, POST"),
         );
         response.headers_mut().insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
@@ -220,6 +221,42 @@ async fn version(
         "version": env!("CARGO_PKG_VERSION"),
         "meta": true,
     })))
+}
+
+async fn flush_fake_ip(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&state, &headers)?;
+    // Browsers can send a bodyless cross-origin POST without a CORS preflight.
+    if state.secret.is_none()
+        && let Some(origin) = headers.get(ORIGIN)
+    {
+        let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        let host = headers.get(HOST).and_then(|host| host.to_str().ok());
+        let same_origin = headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site == "same-origin")
+            || origin
+                .strip_prefix("http://")
+                .zip(host)
+                .is_some_and(|(authority, host)| authority.eq_ignore_ascii_case(host));
+        if !same_origin
+            && !state
+                .engine
+                .config()
+                .external_controller_cors
+                .as_ref()
+                .is_some_and(|cors| allowed_cors_origin(cors, origin).is_some())
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    state.engine.flush_fake_ip().map_err(|error| {
+        tracing::error!(code = error.code(), %error, "fake-IP cache flush failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn memory(
@@ -1070,6 +1107,139 @@ mod tests {
         assert!(authorized.contains("\"meta\":true"));
     }
 
+    async fn cached_fake_ip(dns: SocketAddr) -> std::net::Ipv4Addr {
+        use hickory_proto::op::{Message, MessageType, OpCode, Query};
+        use hickory_proto::rr::{Name, RData, RecordType};
+        use tokio::net::UdpSocket;
+
+        let mut query = Message::new(7, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(
+            Name::from_ascii("cached.test.").expect("name"),
+            RecordType::A,
+        ));
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("DNS client");
+        client.connect(dns).await.expect("connect DNS");
+        client
+            .send(&query.to_vec().expect("encode query"))
+            .await
+            .expect("send DNS query");
+        let mut bytes = [0; 512];
+        let len = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut bytes))
+            .await
+            .expect("DNS timeout")
+            .expect("receive answer");
+        let reply = Message::from_vec(&bytes[..len]).expect("parse answer");
+        match &reply.answers.first().expect("one fake answer").data {
+            RData::A(address) => address.0,
+            answer => panic!("expected A answer, got {answer:?}"),
+        }
+    }
+
+    async fn flush_request(server: &ApiServer, method: &str, headers: &str) -> String {
+        let raw = format!(
+            "{method} /cache/fakeip/flush HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n"
+        );
+        request(server.address(), &raw).await
+    }
+
+    #[tokio::test]
+    async fn fake_ip_flush_authorizes_before_clearing_the_reloaded_resolver() {
+        let listen = "127.0.0.1:0".parse().expect("listen");
+        let mut config = Config {
+            external_controller_cors: Some(ExternalControllerCors {
+                allow_origins: vec!["https://dashboard.example".to_string()],
+                allow_private_network: false,
+            }),
+            ..Config::default()
+        };
+        config.inbounds.push(Inbound {
+            name: "mixed".to_string(),
+            listen,
+            protocols: InboundProtocols::MIXED,
+            transparent: false,
+            block_quic: false,
+        });
+        config.dns.enable = true;
+        config.dns.listen = Some(listen);
+        config.dns.mode = xudao_config::DnsMode::FakeIp;
+        config.dns.fake_ip_range = Some("198.18.0.0/24".parse().expect("first range"));
+        config.dns.use_hosts = false;
+        config.dns.use_system_hosts = false;
+        let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+        let mut running = Arc::clone(&engine).start().await.expect("DNS listener");
+        let dns = running
+            .addresses()
+            .iter()
+            .find(|(name, _)| name == "dns")
+            .expect("DNS address")
+            .1;
+        let api = start(
+            Arc::clone(&engine),
+            ApiConfig {
+                listen,
+                secret: Some("test-secret".to_string()),
+            },
+        )
+        .await
+        .expect("API");
+        let initial = cached_fake_ip(dns).await;
+        config.dns.fake_ip_range = Some("198.19.0.0/24".parse().expect("second range"));
+        running.reload(config.clone()).expect("reload range");
+        let before = cached_fake_ip(dns).await;
+        assert_ne!(initial, before);
+
+        let bearer = "Authorization: Bearer test-secret\r\n";
+        for (method, headers, expected) in [
+            ("POST", "", "401"),
+            ("POST", "Authorization: Bearer wrong\r\n", "401"),
+            ("GET", bearer, "405"),
+            (
+                "OPTIONS",
+                "Origin: https://dashboard.example\r\nAccess-Control-Request-Method: POST\r\n",
+                "204",
+            ),
+        ] {
+            let response = flush_request(&api, method, headers).await;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{response}"
+            );
+            assert_eq!(cached_fake_ip(dns).await, before);
+        }
+
+        let local_api = start(
+            engine,
+            ApiConfig {
+                listen,
+                secret: None,
+            },
+        )
+        .await
+        .expect("secretless API");
+        let response =
+            flush_request(&local_api, "POST", "Origin: https://untrusted.example\r\n").await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert_eq!(cached_fake_ip(dns).await, before);
+
+        let response = flush_request(&api, "POST", bearer).await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        assert!(response_body(&response).is_empty());
+        assert_ne!(cached_fake_ip(dns).await, before);
+        for headers in [
+            "",
+            "Origin: http://localhost\r\n",
+            "Origin: https://dashboard.example\r\n",
+        ] {
+            let response = flush_request(&local_api, "POST", headers).await;
+            assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        }
+
+        config.dns.mode = xudao_config::DnsMode::RedirHost;
+        running.reload(config).expect("disable fake-IP mode");
+        let response = flush_request(&api, "POST", bearer).await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    }
+
     #[tokio::test]
     async fn configs_mode_can_be_changed() {
         let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
@@ -1604,7 +1774,7 @@ mod tests {
             "{preflight}"
         );
         assert!(
-            lower.contains("access-control-allow-methods: get, put, patch, delete"),
+            lower.contains("access-control-allow-methods: get, put, patch, delete, post"),
             "{preflight}"
         );
         assert!(

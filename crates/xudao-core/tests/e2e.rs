@@ -282,13 +282,23 @@ async fn fake_ip_dns_routes_back_to_the_domain() {
         client.read_exact(&mut payload).await.expect("socks echo");
         assert_eq!(&payload, b"fake");
 
-        let unmapped = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 254)), echo.port());
-        let mut rejected = socks5_connect(proxy, unmapped).await;
-        let mut byte = [0u8; 1];
-        let read = timeout(Duration::from_secs(3), rejected.read(&mut byte))
+        engine.flush_fake_ip().expect("flush mappings");
+        assert_ne!(query_a(dns, "other.test.").await, fake);
+        client.write_all(b"live").await.expect("established flow");
+        client
+            .read_exact(&mut payload)
             .await
-            .expect("unmapped fake IP should close the connection");
-        assert!(matches!(read, Ok(0) | Err(_)), "unexpected data: {read:?}");
+            .expect("echo after flush");
+        assert_eq!(&payload, b"live");
+
+        for unmapped in [fake, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 254))] {
+            let mut rejected = socks5_connect(proxy, SocketAddr::new(unmapped, echo.port())).await;
+            let mut byte = [0u8; 1];
+            let read = timeout(Duration::from_secs(3), rejected.read(&mut byte))
+                .await
+                .expect("unmapped fake IP should close the connection");
+            assert!(matches!(read, Ok(0) | Err(_)), "unexpected data: {read:?}");
+        }
 
         server.shutdown();
     })
@@ -418,13 +428,24 @@ async fn udp_fake_ip_routes_back_to_the_domain() {
         let fake = query_a(dns, "example.test.").await;
         assert!(fake.is_ipv4());
 
-        let reply = udp_roundtrip(
-            Arc::clone(&engine),
-            SocketAddr::new(fake, echo.port()),
-            b"udp-fake",
-        )
-        .await;
-        assert_eq!(&reply, b"udp-fake");
+        let flow = udp_flow(SocketAddr::new(fake, echo.port()));
+        let (packets, incoming) = mpsc::channel(4);
+        let (outgoing, mut replies) = mpsc::channel(4);
+        let handler = Arc::clone(&engine);
+        let relay = tokio::spawn(async move { handler.handle_udp(flow, incoming, outgoing).await });
+        packets.send(b"first".to_vec()).await.expect("first packet");
+        assert_eq!(replies.recv().await.as_deref(), Some(b"first".as_slice()));
+        engine.flush_fake_ip().expect("flush mappings");
+        packets
+            .send(b"second".to_vec())
+            .await
+            .expect("second packet");
+        assert_eq!(replies.recv().await.as_deref(), Some(b"second".as_slice()));
+        drop(packets);
+        relay
+            .await
+            .expect("relay task")
+            .expect("established UDP flow");
 
         server.shutdown();
     })
@@ -843,11 +864,9 @@ async fn udp_echo_server() -> SocketAddr {
     address
 }
 
-async fn udp_roundtrip(engine: Arc<Engine>, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
-    let (packets_tx, packets_rx) = mpsc::channel(256);
-    let (replies_tx, mut replies_rx) = mpsc::channel(256);
+fn udp_flow(target: SocketAddr) -> UdpFlow {
     let source: SocketAddr = "127.0.0.1:45678".parse().expect("source");
-    let flow = UdpFlow {
+    UdpFlow {
         target: Target::parse_authority(&target.to_string()).expect("target"),
         client: source,
         meta: ConnectionMeta {
@@ -857,8 +876,13 @@ async fn udp_roundtrip(engine: Arc<Engine>, target: SocketAddr, payload: &[u8]) 
             client_remote: None,
             process: None,
         },
-    };
+    }
+}
 
+async fn udp_roundtrip(engine: Arc<Engine>, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let (packets_tx, packets_rx) = mpsc::channel(256);
+    let (replies_tx, mut replies_rx) = mpsc::channel(256);
+    let flow = udp_flow(target);
     let handle = tokio::spawn(async move { engine.handle_udp(flow, packets_rx, replies_tx).await });
     packets_tx
         .send(payload.to_vec())

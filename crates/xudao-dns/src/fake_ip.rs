@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,12 @@ struct ReverseEntry {
     expires: Instant,
 }
 
+struct FlushedAddresses {
+    reuse_after: Instant,
+    // None reserves the whole pool if overlapping flushes exceed max_entries.
+    addresses: Option<HashSet<Ipv4Addr>>,
+}
+
 /// Bounded fake-IP allocator with a stable domain -> address mapping and a
 /// TTL-bounded reverse mapping.
 pub struct FakeIpAllocator {
@@ -44,6 +50,7 @@ pub struct FakeIpAllocator {
     next_sequence: u64,
     forward: HashMap<String, ForwardEntry>,
     reverse: HashMap<Ipv4Addr, ReverseEntry>,
+    flushed: Option<FlushedAddresses>,
 }
 
 impl FakeIpAllocator {
@@ -77,6 +84,7 @@ impl FakeIpAllocator {
             next_sequence: 0,
             forward: HashMap::new(),
             reverse: HashMap::new(),
+            flushed: None,
         })
     }
 
@@ -87,6 +95,27 @@ impl FakeIpAllocator {
 
     pub fn contains(&self, address: IpAddr) -> bool {
         self.range.contains(&address)
+    }
+
+    pub(crate) fn flush(&mut self, now: Instant, answer_ttl: Duration) {
+        if self.reverse.is_empty() {
+            return;
+        }
+        let previous = self.flushed.take().filter(|set| now < set.reuse_after);
+        let mut addresses = previous.map_or_else(|| Some(HashSet::new()), |set| set.addresses);
+        if let Some(set) = &mut addresses {
+            if set.len() + self.reverse.len() <= self.max_entries {
+                set.extend(self.reverse.keys().copied());
+            } else {
+                addresses = None;
+            }
+        }
+        self.flushed = Some(FlushedAddresses {
+            reuse_after: now + answer_ttl,
+            addresses,
+        });
+        self.forward.clear();
+        self.reverse.clear();
     }
 
     /// Return the stable fake address for `domain`, allocating one if needed.
@@ -136,6 +165,19 @@ impl FakeIpAllocator {
         }
 
         let capacity = self.last_offset - self.first_offset + 1;
+        let mut reserved = None;
+        if let Some(set) = self.flushed.as_ref().filter(|set| now < set.reuse_after) {
+            match &set.addresses {
+                Some(ips) if ((ips.len() + self.reverse.len()) as u64) < capacity => {
+                    reserved = Some(ips);
+                }
+                _ => {
+                    return Err(DnsError::Resolve(
+                        "fake-IP address range is exhausted after a flush".to_string(),
+                    ));
+                }
+            }
+        }
         for _ in 0..capacity {
             let offset = self.next_offset;
             self.next_offset = if offset >= self.last_offset {
@@ -144,7 +186,9 @@ impl FakeIpAllocator {
                 offset + 1
             };
             let address = Ipv4Addr::from(self.network.wrapping_add(offset as u32));
-            if !self.reverse.contains_key(&address) {
+            if !self.reverse.contains_key(&address)
+                && reserved.is_none_or(|ips| !ips.contains(&address))
+            {
                 self.next_sequence = self.next_sequence.wrapping_add(1);
                 let sequence = self.next_sequence;
                 self.forward.insert(
@@ -267,6 +311,44 @@ mod tests {
             allocator.domain_for_ip_at(second, now).as_deref(),
             Some("two.example")
         );
+    }
+
+    #[test]
+    fn flush_clears_both_maps_and_reserves_addresses_across_wraparound() {
+        let range = "198.18.0.0/30".parse().expect("two hosts");
+        let mut allocator = FakeIpAllocator::new(range, 2, 60).expect("allocator");
+        let now = Instant::now();
+        let ttl = Duration::from_secs(5);
+        let first = allocator.allocate_at("one.test", now).expect("first");
+        allocator.flush(now, ttl);
+        assert!(allocator.lookup_at("one.test", now).is_none());
+        assert!(allocator.domain_for_ip_at(first, now).is_none());
+
+        let second = allocator.allocate_at("two.test", now).expect("second");
+        assert_ne!(first, second);
+        allocator.flush(now, ttl);
+        assert!(allocator.domain_for_ip_at(second, now).is_none());
+        assert!(allocator.allocate_at("three.test", now).is_err());
+        allocator.flush(now + Duration::from_secs(4), ttl);
+        assert_eq!(
+            allocator.allocate_at("three.test", now + ttl).ok(),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn overlapping_flushes_bound_address_reservations() {
+        let range = "198.18.0.0/24".parse().expect("range");
+        let mut allocator = FakeIpAllocator::new(range, 1, 60).expect("allocator");
+        let now = Instant::now();
+        let ttl = Duration::from_secs(5);
+        allocator.allocate_at("one.test", now).expect("first");
+        allocator.flush(now, ttl);
+        allocator.allocate_at("two.test", now).expect("second");
+        let later = now + Duration::from_secs(1);
+        allocator.flush(later, ttl);
+        assert!(allocator.allocate_at("three.test", now + ttl).is_err());
+        assert!(allocator.allocate_at("three.test", later + ttl).is_ok());
     }
 
     #[test]

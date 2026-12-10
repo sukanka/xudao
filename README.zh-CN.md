@@ -479,6 +479,7 @@ curl http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl http://127.0.0.1:9090/memory
+curl -X POST http://127.0.0.1:9090/cache/fakeip/flush
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
@@ -545,8 +546,11 @@ external-controller-cors:
 不会设置 `Access-Control-Allow-Credentials`。在无 secret 的回环 API 上使用通配
 来源会让任意网页读取 API；应优先使用明确的来源列表。
 
-`POST /cache/fakeip/flush` 未实现：Fake-IP 分配由解析器持有，引擎未暴露安全的
-控制面刷新接口。
+`POST /cache/fakeip/flush` 清除当前解析器中域名与 Fake-IP 的双向映射，返回
+`204 No Content`。已建立的 TCP 连接和 UDP 流可以继续传输。客户端若要使用已清除
+映射的地址建立新连接，需要重新解析域名。解析器会将清除的地址保留一个 DNS 应答
+TTL，期间不会将其分配给其他域名。未设置 secret 时，浏览器跨源发送的刷新请求
+须匹配 CORS 允许的来源，否则返回 `403 Forbidden`。[ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
 设置 `secret` 后需要带 `Authorization: Bearer <secret>`。监听非回环地址时必须设置
 secret。
