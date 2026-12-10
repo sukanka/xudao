@@ -11,9 +11,8 @@ bounded flows to a [`TrafficHandler`](../crates/xudao-proxy/src/inbound.rs), and
 writes the reply back with the original destination as the source.
 
 Linux host tests drive the dispatcher through its Rust API with an injected
-handler. JNI exposes descriptor ownership and socket-protector registration.
-The Kotlin service gates startup before TUN creation. Connecting its lifecycle
-to the native packet dispatcher still requires a forwarding engine and JNI entry point.
+handler. The Kotlin service preflights the profile before TUN creation and
+uses the JNI owner to run the shared TCP/UDP/DNS forwarder.
 [Service library](android-service.md) · [Native TUN support](android-native.md) · [Socket protection](android-socket-protection.md)
 
 ## 1. Modules

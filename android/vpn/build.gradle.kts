@@ -11,6 +11,7 @@ android {
 
     defaultConfig {
         minSdk = 24
+        testInstrumentationRunner = "io.xudao.vpntest.ServiceForwardingTest"
         consumerProguardFiles("consumer-rules.pro")
     }
 

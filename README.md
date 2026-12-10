@@ -101,7 +101,7 @@ still in progress.
   and proxy dialers protect each socket before bind or connect. These paths
   have Linux host tests. The userspace TCP adapter hands established IPv4 and
   IPv6 connections to the embedded engine with the original client and destination
-  endpoints. Production service forwarding still needs a shared TCP/UDP TUN pump. [TCP bring-up](docs/android-tcp.md) · [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
+  endpoints through the shared TUN pump. [TCP bring-up](docs/android-tcp.md) · [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
 - The Rust embedded engine can start and reload an app-private VPN configuration.
   Local providers refresh within the original directory, and optional DNS listens
   on one loopback port for TCP and UDP. [Private VPN configuration](docs/android-private-config.md) · [Embedded lifecycle](docs/android-native.md#embedded-core-lifecycle)
@@ -110,8 +110,8 @@ still in progress.
   socket tuple once per flow. An unavailable UID leaves ordinary routing in
   effect. [Android connection owner UID](docs/android-owner-uid.md)
 - Android host apps can use the Kotlin `:vpn` service library for consent,
-  per-app routing and foreground lifecycle handling. Its production engine
-  returns `E_ENGINE_UNAVAILABLE` before loading JNI or creating a TUN.
+  per-app routing and foreground lifecycle handling. The service starts the native
+  TCP/UDP/DNS forwarder, reloads private profiles and reports aggregate stats.
   [Android VPN service library](docs/android-service.md)
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
@@ -130,8 +130,7 @@ still in progress.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `yamux`, and UDP
   multiplexing.
-- Android service-to-engine forwarding, protected TCP DNS interception, APK
-  packaging, and device validation. Protected mode blocks
+- Android host APK packaging and device validation. Protected mode blocks
   Hysteria2 and remote provider downloads. Proxied DNS needs a
   dialer eligible for the selected route.
 - Full Clash dashboard parity.

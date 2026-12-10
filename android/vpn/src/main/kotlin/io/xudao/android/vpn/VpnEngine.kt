@@ -1,64 +1,78 @@
 package io.xudao.android.vpn
 
-/**
- * Functional gate in front of `VpnService.Builder.establish()`.
- *
- * A backend reports [EngineReadiness.Ready] only when it can attach a real
- * forwarding worker to the descriptor that Kotlin is about to create. Holding a
- * duplicated descriptor or being able to call `protect` proves nothing about
- * packet forwarding and must not be reported as ready.
- */
+import io.xudao.android.NativeBridge
+import java.io.File
+import java.io.IOException
+
 interface VpnEngine {
-    /** Cheap, side-effect-free probe. Called before the TUN interface exists. */
+    /** Runs on the lifecycle executor before the interface exists. */
     fun readiness(): EngineReadiness
-
-    /**
-     * Starts forwarding on a descriptor owned by Kotlin. Return
-     * [EngineStartResult.Started] only after the worker has attached.
-     */
     fun start(tunFd: Int): EngineStartResult
-
-    /** Stops the worker and releases native state. Must be idempotent. */
     fun stop()
 }
 
 sealed interface EngineReadiness {
     data object Ready : EngineReadiness
-
     data class Unavailable(val error: VpnError) : EngineReadiness
 }
 
 sealed interface EngineStartResult {
     data object Started : EngineStartResult
-
     data class Failed(val error: VpnError) : EngineStartResult
 }
 
-/**
- * Fixed production backend for this slice.
- *
- * The workspace has no embedded Android engine, no userspace netstack, and no
- * `nativeStart` JNI export yet. This backend therefore refuses both readiness
- * and start, so the service never builds an interface that would black-hole
- * all device traffic. It deliberately has no setter, Intent override, or
- * test-only escape hatch.
- */
-class UnavailableVpnEngine(
-    private val reason: String = DEFAULT_REASON,
-) : VpnEngine {
-    override fun readiness(): EngineReadiness = EngineReadiness.Unavailable(
-        VpnError(VpnErrorCode.ENGINE_UNAVAILABLE, reason),
-    )
+internal object VpnProfiles {
+    const val DEFAULT = "vpn.toml"
+    private val basename = Regex("[A-Za-z0-9][A-Za-z0-9._-]*\\.(toml|yaml|yml)")
+    fun valid(name: String): Boolean = name.length in 1..255 && basename.matches(name)
+}
 
-    override fun start(tunFd: Int): EngineStartResult = EngineStartResult.Failed(
-        VpnError(VpnErrorCode.ENGINE_UNAVAILABLE, reason),
-    )
+/** Confined to the service executor. Only the trusted Context supplies the directory. */
+internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEngine {
+    var id = 0L
+    var profileName = VpnProfiles.DEFAULT
+    private var directory: File? = null
+    var stopCode = NativeErrorCode.OK
+        private set
 
-    override fun stop() = Unit
+    override fun readiness(): EngineReadiness {
+        val code = try {
+            if (!VpnProfiles.valid(profileName)) return EngineReadiness.Unavailable(NativeErrorCode.error(NativeErrorCode.INVALID_ARGUMENT))
+            // Resolve Android system aliases in the trusted root only. Rust checks
+            // the profile and each provider component with O_NOFOLLOW on open.
+            val storage = privateDirectory()
+            val parent = storage.parentFile ?: return EngineReadiness.Unavailable(NativeErrorCode.error(NativeErrorCode.CONFIG))
+            val root = File(parent.canonicalFile, storage.name)
+            directory = root
+            NativeBridge.validate(root.path, File(root, profileName).path, XudaoVpnService.DEFAULT_MTU)
+        } catch (_: IOException) {
+            NativeErrorCode.IO
+        } catch (_: SecurityException) {
+            NativeErrorCode.IO
+        }
+        return if (code == NativeErrorCode.OK) EngineReadiness.Ready
+        else EngineReadiness.Unavailable(NativeErrorCode.error(code))
+    }
 
-    companion object {
-        const val DEFAULT_REASON =
-            "Android forwarding is not linked: the embedded engine, userspace netstack, " +
-                "and nativeStart export are still pending."
+    override fun start(tunFd: Int): EngineStartResult {
+        val root = directory ?: return EngineStartResult.Failed(NativeErrorCode.error(NativeErrorCode.CONFIG))
+        val code = NativeBridge.start(id, root.path, File(root, profileName).path, tunFd, XudaoVpnService.DEFAULT_MTU)
+        return if (code == NativeErrorCode.OK) EngineStartResult.Started
+        else EngineStartResult.Failed(NativeErrorCode.error(code))
+    }
+
+    fun reload(name: String): Int {
+        if (!VpnProfiles.valid(name)) return NativeErrorCode.INVALID_ARGUMENT
+        val root = directory ?: return NativeErrorCode.NOT_RUNNING
+        val code = NativeBridge.reload(id, File(root, name).path)
+        if (code == NativeErrorCode.OK) profileName = name
+        return code
+    }
+
+    fun stats(): String = NativeBridge.stats(id)
+
+    override fun stop() {
+        stopCode = NativeBridge.stop(id)
+        directory = null
     }
 }

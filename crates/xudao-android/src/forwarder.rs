@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc as sync};
@@ -122,6 +122,7 @@ impl ForwarderError {
 }
 
 type Outcome = Result<ForwarderReport, ForwarderError>;
+type Startup = sync::Receiver<Option<SocketAddr>>;
 type Reload = (Box<Config>, sync::SyncSender<Result<(), ForwarderError>>);
 
 /// Owns the stop pipe, worker and its embedded core. Management calls may block.
@@ -145,6 +146,21 @@ impl AndroidForwarder {
         mtu: i32,
         options: ForwarderOptions,
     ) -> Result<Self, ForwarderError> {
+        let (mut forwarder, started) =
+            Self::launch(private_dir, path, packet.as_raw_fd(), mtu, options)?;
+        forwarder.wait_ready(started)?;
+        Ok(forwarder)
+    }
+
+    // The JNI owner keeps the handle even if stopping a partial start times out.
+    // The caller keeps the original fd open until the synchronous startup reply.
+    pub(crate) fn launch(
+        private_dir: &Path,
+        path: &Path,
+        packet: RawFd,
+        mtu: i32,
+        options: ForwarderOptions,
+    ) -> Result<(Self, Startup), ForwarderError> {
         let loaded = config::load(private_dir, path, mtu)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
         let engine = Arc::new(
@@ -163,7 +179,7 @@ impl AndroidForwarder {
             .validate()
             .map_err(|error| ForwarderError::from_code(error.code()))?;
         let (tun, stop) =
-            FdTun::attach(packet).map_err(|error| ForwarderError::from_code(error.code()))?;
+            FdTun::attach_raw(packet).map_err(|error| ForwarderError::from_code(error.code()))?;
         tun.require_nonblocking()
             .map_err(|error| ForwarderError::from_code(error.code()))?;
         let (stats, requests) = mpsc::channel(1);
@@ -190,7 +206,7 @@ impl AndroidForwarder {
                 let _ = finished.send(());
             })
             .map_err(|_| ForwarderError::Io)?;
-        let mut forwarder = Self {
+        let forwarder = Self {
             private_dir: private_dir.into(),
             mtu,
             dns: None,
@@ -201,17 +217,21 @@ impl AndroidForwarder {
             done,
             exit,
         };
+        Ok((forwarder, started))
+    }
+
+    pub(crate) fn wait_ready(&mut self, started: Startup) -> Result<(), ForwarderError> {
         match started.recv_timeout(START_TIMEOUT) {
             Ok(dns) => {
-                forwarder.dns = dns;
-                Ok(forwarder)
+                self.dns = dns;
+                Ok(())
             }
             Err(error) => {
                 let fallback = match error {
                     sync::RecvTimeoutError::Timeout => ForwarderError::Netstack,
                     sync::RecvTimeoutError::Disconnected => ForwarderError::Internal,
                 };
-                Err(forwarder.stop().err().unwrap_or(fallback))
+                Err(self.stop().err().unwrap_or(fallback))
             }
         }
     }

@@ -1,27 +1,51 @@
 # Android VPN service library
 
-The standalone `android/` Gradle project provides the `:vpn` library for host apps on API 24 and later. The host supplies the UI and owns its application backup policy. The merged service is non-exported, requires `BIND_VPN_SERVICE`, and opts out of always-on VPN. The library provides an ongoing foreground notification with a disconnect action.
+The `:vpn` library in `android/` connects an unrooted `VpnService` to `AndroidForwarder` on API 24+. Package the matching `libxudao_android.so` with the consuming app for each supported ABI. The AAR supplies Kotlin, resources, the service manifest and JNI consumer rules. Build the native library with the `jni` feature. [Native build and 16 KB checks](android-native.md#build-and-verify)
 
 ## Consent and startup
 
-From a user-initiated action, call `VpnPermission.prepareIntent(context)`. If it returns an intent, launch the system consent screen and wait for the result. Call `XudaoVpnControl.startIfGranted(context, request)` after approval or when preparation returns null. `ConsentRequired` means the grant is missing. `Refused` carries a stable error code. `Started` acknowledges submission of the service command. The service checks consent again before probing readiness and immediately before establishing the interface.
+Write a private profile directly under `context.applicationContext.noBackupFilesDir`, using mode `0600` and atomic replacement. Use a basename up to 255 ASCII characters, starting with a letter or digit and containing letters, digits, `.`, `_` or `-`, with a lowercase `.toml`, `.yaml` or `.yml` extension. The default is `vpn.toml`. The service obtains the trusted directory from its own Context. JNI validates and opens the profile and local data through the private loader. [Profile and provider limits](android-private-config.md)
 
-The default `PerAppRequest(PerAppMode.ALL)` excludes the host. `ALLOW` requires a nonempty list excluding the host. `DENY` adds the host to the exclusions. A ready service resolves the selected list before building the interface. Mixed lists and unresolved packages fail the request.
+From a user action call `VpnPermission.prepareIntent(context)`. If Android returns an intent, the host presents it and waits for consent. After approval or when preparation returns null, submit the service command.
 
-## Forwarding and descriptor ownership
+```kotlin
+val result = XudaoVpnControl.startIfGranted(context, "work.yaml", PerAppRequest(PerAppMode.ALL))
+```
 
-The fixed production `UnavailableVpnEngine` returns `E_ENGINE_UNAVAILABLE` before the service loads JNI or creates a TUN. The pending engine must embed the `xudao-core` configuration and runtime and forward IPv4 and IPv6 TCP, UDP, and DNS traffic over the borrowed TUN while preserving each flow’s original destination. Preflight must reject unsupported socket paths and remote providers before activation. The serialized service owner must start and stop a real native forwarding worker and receive an unexpected-exit signal so it can tear down the VPN if forwarding stops. See [Android socket protection](android-socket-protection.md) and [Android native integration](android-native.md).
+`ConsentRequired` means a grant is needed. `Refused.error` describes a rejected submission. `Started` acknowledges submission. Read `XudaoVpnControl.status` for `STARTING`, `RUNNING`, `STOPPING`, `STOPPED` or `ERROR` and the sanitized lifecycle error. The host and service share a process. `RUNNING` acknowledges the worker, TUN duplicate and configured DNS listener. A missing native library produces `E_IO` during preflight.
 
-The engine’s start call borrows the Kotlin `ParcelFileDescriptor.fd`, duplicates it for the worker, and acknowledges startup only after attachment. Startup failures must carry a stable error and support cleanup of partially started workers. Stop must quiesce the worker and release its duplicate before Kotlin unregisters socket protection and closes its PFD.
+The foreground service checks consent again, preflights the private profile, resolves per-app packages, and establishes a nonblocking dual-stack interface at MTU 1500. `ALL` excludes the host. `ALLOW` requires a nonempty list excluding the host. `DENY` adds the host to the exclusions. The library declares a non-exported service with `BIND_VPN_SERVICE`, posts an ongoing disconnect notification and leaves permission dialogs to the host.
 
-`io.xudao.android.NativeBridge.register(service)` installs the synchronous `protectFd(int)` callback. The overload `register(service, ipv4, ipv6)` also enables optional owner UID lookup on API 29+ for the VPN's assigned addresses. Every outbound path must request protection before bind or connect and close the socket on refusal. `io.xudao.android.DescriptorBridge.nativeAcquireDescriptor(int)` and `nativeReleaseDescriptor()` manage an idle duplicate. [Connection owner UID](android-owner-uid.md) · [ADR 0011](adr/0011-android-vpnservice.md)
+## Management and teardown
+
+| Kotlin entry                          | Result                                                                                                                                                                                                |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `XudaoVpnControl.reload("work.yaml")` | `CompletableFuture<Int>` with an ADR 0011 code. `0` acknowledges publication, `2` rejects a profile and `7` requests an explicit stop and fresh start. The active profile keeps serving on rejection. |
+| `XudaoVpnControl.stats()`             | `CompletableFuture<String>` with bounded JSON. `code` is numeric. Success includes aggregate `tcp` and `udp` counters, `oversized_reads` and `unhandled_packets`. Stopped returns `{"code":4}`.       |
+| `XudaoVpnControl.stop(context)`       | `CompletableFuture<Int>` with the native stop result after callback and PFD cleanup. Idle stop succeeds and cancels any start still pending in Android. A platform refusal returns `11`.              |
+
+Reload and stats operate on the running service in the host process. Use asynchronous continuations for results on a UI thread. `NativeErrorCode.describe(code)` provides English messages. The service executor serializes management across service recreation. Terminal callbacks carry a process-unique generation. A late callback from an earlier generation is discarded.
+
+Kotlin keeps the original PFD open throughout startup. It registers mandatory `VpnService.protect(fd)` and attempts API 29+ UID attribution for the builder's exact addresses before starting Rust. Rust revalidates the profile and duplicates the fd once. A refused protection callback rejects the socket and tells the service to tear down. Registration failure, startup failure, device EOF and worker errors take the same ordered cleanup path for the resources acquired. [Socket protection](android-socket-protection.md) · [UID lookup](android-owner-uid.md) · [Rust forwarding API](android-forwarder.md)
+
+Stop and revoke wake idle packet I/O. After native stop returns, Kotlin unregisters its callbacks, closes its original PFD and removes the service notification. The five-second join deadline begins when the native owner processes stop. Profile I/O and already queued management work can add time before that point. If the join expires, Kotlin still releases its resources and publishes `E_SHUTDOWN_TIMEOUT`. The native owner retains the cancelling worker, refuses a successor and joins it on termination. A callback stalled in platform code can delay retirement. On process death the kernel closes both descriptors and Android releases the VPN. The service returns `START_NOT_STICKY`, opts out of always-on and requires a fresh consent check for the next start.
 
 ## Build and validation
 
-Use JDK 17, Gradle 8.13, Android Gradle Plugin 8.11.1, Kotlin 2.2.21, Android SDK platform 36 and Build Tools 35.0.0. Configure the SDK location and run `gradle -p android :vpn:testDebugUnitTest :vpn:assembleRelease` from the repository root. The service AAR contains Kotlin classes, resources, its manifest and R8 consumer rules for both JNI bridge classes. A host that uses JNI supplies `libxudao_android.so` separately.
+Use JDK 17, Gradle 8.13, Android Gradle Plugin 8.11.1, Kotlin 2.2.21, SDK platform 36 and Build Tools 35.0.0. The Linux JNI fixture uses inherited `SOCK_SEQPACKET` endpoints with the shared library and a JVM callback class. It checks fd counts, startup failures, reload, idle stop, EOF, a blocked protection callback across a join timeout and restart, and kernel fd cleanup on abrupt JVM exit. Run each validation separately.
 
-All 34 JVM tests passed. A separate Kotlin module compiled against both registration overloads in the release AAR. On a host JVM, a host build of the Rust JNI entry points invoked the release AAR’s callback with a test connectivity service. The check covered original IPv4 and IPv6 tuples, UID 0, denial, revocation and the API 28 fallback. Device qualification still requires consent, foreground promotion, Binder UID lookup, revocation, socket protection and teardown.
+```sh
+cargo build --locked -j 1 -p xudao-android --features jni
+python3 crates/xudao-android/tests/host-jni/run.py target/debug/libxudao_android.so
+gradle -p android --max-workers=1 :vpn:testDebugUnitTest :vpn:assembleRelease
+```
 
-Native integration requires NDK r27 or later and Android Rust targets for arm64-v8a and x86_64. Inspect every packaged library’s ELF LOAD segments with NDK `llvm-readelf -l` for at least 16 KB alignment. Check the consuming APK with `zipalign -c -P 16 -v 4` followed by its path. Verify installation and library loading on both 4 KB and 16 KB systems, then exercise packet forwarding with a real engine. JVM tests and AAR assembly cannot certify those properties.
+The opt-in `io.xudao.vpntest.ServiceForwardingTest` instrumentation uses the public Kotlin API and the app service. Package the matching JNI library in the instrumented target, install the target and test APK, and prepare VPN consent for that target on a dedicated unrooted device. Start with the service stopped. Supply the package of an installed, visible test client distinct from the host to limit capture to that client. Use the instrumentation component printed by `adb shell pm list instrumentation`.
+
+```sh
+adb shell am instrument -w -e xudaoTestClient TEST_CLIENT_PACKAGE TEST_APK_PACKAGE/io.xudao.vpntest.ServiceForwardingTest
+```
+
+The runner exercises rejected and accepted startup, protection of an unbound socket through the registered service, stats, rejected and accepted reload and repeated idle stop. End-to-end device traffic, Binder attribution, system revoke, process kill and APK loading on 4 KB and 16 KB systems require device qualification. The host supplies its UI and native packaging.
 
 Simplified Chinese translation pending.

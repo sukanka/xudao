@@ -1,6 +1,6 @@
 # Android VPN packet forwarder
 
-`xudao_android::AndroidForwarder` runs the embedded proxy and DNS service over one nonblocking raw-IP TUN from `VpnService`. It accepts IPv4 and IPv6 TCP and UDP. The management interface is synchronous and owns its worker thread and Tokio runtime. The Kotlin service and JNI start/stop bindings are a separate integration step. [ADR 0011](adr/0011-android-vpnservice.md)
+`xudao_android::AndroidForwarder` runs the embedded proxy and DNS service over one nonblocking raw-IP TUN from `VpnService`. It accepts IPv4 and IPv6 TCP and UDP. The management interface is synchronous and owns its worker thread and Tokio runtime. The Kotlin VPN service starts it through the generation-scoped JNI owner. [Host app entry and teardown](android-service.md) · [ADR 0011](adr/0011-android-vpnservice.md)
 
 ## Rust interface for JNI
 

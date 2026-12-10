@@ -6,9 +6,8 @@ TUN descriptor and an optional Android JNI bridge that holds one descriptor in
 The Rust UDP dispatcher accepts a nonblocking TUN descriptor and an injected
 traffic handler. The JNI socket protector registers the service callback used
 by eligible proxy and DNS sockets. The Kotlin `:vpn` library owns the service
-lifecycle. Its production engine refuses startup before JNI loading or TUN
-creation. The userspace TCP adapter can dispatch to the embedded core. The JNI
-management task and shared TUN packet pump still need lifecycle wiring.
+lifecycle. Its production JNI owner starts one shared TCP/UDP/DNS forwarder,
+observes worker termination and retires the Rust-owned duplicate on stop.
 [TCP bring-up](android-tcp.md) · [Service library](android-service.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
 
 ## Embedded core lifecycle
@@ -145,8 +144,8 @@ the current owner.
 The Rust API also returns `E_TUN_FD` for device/poll faults and `11` (`E_IO`)
 for stop-pipe failures. `DescriptorError` supplies an English message.
 `JNI_OnLoad` returns JNI 1.6 on success or `JNI_ERR` on failure. If the VM
-unloads the library, `JNI_OnUnload` revokes UID lookup and socket protection
-and releases any held duplicate. The descriptor bridge retains only its duplicate. While
+unloads the library, `JNI_OnUnload` retires the management thread, revokes UID
+lookup and socket protection and releases any held descriptor-bridge duplicate. The descriptor bridge retains only its duplicate. While
 registered, the protector retains the VM and a global class reference for the
 synchronous `protectFd(int)` callback. All JNI exports catch unwinds. The
 JNI feature requires `panic = "unwind"`. [Socket protection](android-socket-protection.md#register-the-service) · [Connection owner UID](android-owner-uid.md)
@@ -219,8 +218,8 @@ file-offset/virtual-address congruence. APK entry alignment and loading on
 
 ## Integrated native library
 
-The UDP dispatcher, descriptor bridge, socket protector and owner UID bridge
-build together. Both `cargo check` and `cargo build --release` passed with
+The earlier UDP dispatcher, descriptor bridge, socket protector and owner UID bridge
+were verified together before service management was added. Both `cargo check` and `cargo build --release` passed with
 NDK r27d at API 24 and `--features jni -Zbuild-std` for arm64-v8a, armeabi-v7a
 and x86_64. Each library exported both VM hooks and all six native methods
 declared in the release AAR, including `nativeInstallOwnerUid`. All four

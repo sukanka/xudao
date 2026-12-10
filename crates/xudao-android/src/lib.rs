@@ -40,10 +40,12 @@ pub use udp::{
     UdpPacketEngine, UdpStats, UdpStatsSnapshot,
 };
 
-#[cfg(any(test, all(target_os = "android", feature = "jni")))]
+#[cfg(any(test, feature = "jni"))]
 mod boundary;
 
-#[cfg(all(target_os = "android", feature = "jni"))]
+#[cfg(feature = "jni")]
 mod jni;
+#[cfg(feature = "jni")]
+mod management;
 
 pub mod protect;

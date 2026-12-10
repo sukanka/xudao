@@ -36,7 +36,7 @@ class VpnLifecycleCoordinatorTest {
     fun unavailableEngineRefusesBeforeAnyInterfaceExists() {
         val engine = FakeEngine(
             readiness = EngineReadiness.Unavailable(
-                VpnError(VpnErrorCode.ENGINE_UNAVAILABLE, "no forwarding engine"),
+                NativeErrorCode.error(NativeErrorCode.CONFIG),
             ),
         )
         val coordinator = VpnLifecycleCoordinator(engine)
@@ -44,7 +44,7 @@ class VpnLifecycleCoordinatorTest {
         val decision = coordinator.requestStart()
 
         assertFalse(decision.accepted)
-        assertEquals(VpnErrorCode.ENGINE_UNAVAILABLE, decision.error?.code)
+        assertEquals("E_CONFIG", decision.error?.code)
         assertEquals(
             listOf(VpnAction.StopSelf),
             decision.actions,
@@ -95,6 +95,7 @@ class VpnLifecycleCoordinatorTest {
         val coordinator = VpnLifecycleCoordinator(FakeEngine())
         coordinator.requestStart()
         coordinator.onInterfaceEstablished(1L, 9)
+        coordinator.onProtectorInstalled(1L)
 
         val actions = coordinator.onEngineFailed(
             1L,
@@ -163,19 +164,19 @@ class VpnLifecycleCoordinatorTest {
     }
 
     @Test
-    fun staleEstablishAfterStopOnlyClosesTheTunnel() {
+    fun staleEstablishAfterStopLeavesTheDescriptorWithTheCaller() {
         val coordinator = VpnLifecycleCoordinator(FakeEngine())
         coordinator.requestStart()
         coordinator.requestStop(StopReason.USER)
 
         val actions = coordinator.onInterfaceEstablished(1L, 5)
 
-        assertEquals(listOf(VpnAction.CloseTun), actions)
+        assertTrue(actions.isEmpty())
         assertEquals(VpnLifecycleState.STOPPING, coordinator.state)
     }
 
     @Test
-    fun staleEngineStartAfterStopStopsEngineAndRevokesProtection() {
+    fun staleEngineStartAfterStopCannotTouchANewerRegistration() {
         val coordinator = VpnLifecycleCoordinator(FakeEngine())
         coordinator.requestStart()
         coordinator.onInterfaceEstablished(1L, 5)
@@ -183,10 +184,7 @@ class VpnLifecycleCoordinatorTest {
 
         val actions = coordinator.onEngineStarted(1L)
 
-        assertEquals(
-            listOf(VpnAction.StopEngine, VpnAction.RevokeSocketProtector),
-            actions,
-        )
+        assertTrue(actions.isEmpty())
         assertEquals(VpnLifecycleState.STOPPING, coordinator.state)
     }
 
@@ -195,6 +193,7 @@ class VpnLifecycleCoordinatorTest {
         val coordinator = VpnLifecycleCoordinator(FakeEngine())
         coordinator.requestStart()
         coordinator.onInterfaceEstablished(1L, 11)
+        coordinator.onProtectorInstalled(1L)
         coordinator.onEngineStarted(1L)
 
         val decision = coordinator.requestStop(StopReason.USER)
@@ -257,7 +256,7 @@ class VpnLifecycleCoordinatorTest {
 
         val stale = coordinator.onInterfaceEstablished(1L, 4)
 
-        assertEquals(listOf(VpnAction.CloseTun), stale)
+        assertTrue(stale.isEmpty())
         assertEquals(VpnLifecycleState.STARTING, coordinator.state)
     }
 
@@ -302,22 +301,60 @@ class VpnLifecycleCoordinatorTest {
     }
 
     @Test
-    fun productionBackendNeverReportsReadyOrStarts() {
-        val engine = UnavailableVpnEngine()
-        val coordinator = VpnLifecycleCoordinator(engine)
+    fun workerFaultCleansOnceAndIgnoresLateEventsAcrossRestart() {
+        val coordinator = VpnLifecycleCoordinator(FakeEngine())
+        val generation = coordinator.requestStart(41L).generation
+        coordinator.onInterfaceEstablished(generation, 7)
+        coordinator.onProtectorInstalled(generation)
+        coordinator.onEngineStarted(generation)
+        val fault = NativeErrorCode.error(NativeErrorCode.TUN_FD)
+        assertEquals(listOf(VpnAction.StopEngine, VpnAction.RevokeSocketProtector, VpnAction.CloseTun, VpnAction.StopSelf),
+            coordinator.onEngineFailed(generation, fault))
+        assertTrue(coordinator.onEngineFailed(generation, fault).isEmpty())
+        assertTrue(coordinator.requestStop(StopReason.DESTROYED).actions.isEmpty())
+        assertEquals(fault, coordinator.lastError)
+        coordinator.requestStart(42L)
+        assertTrue(coordinator.onEngineFailed(generation, fault).isEmpty())
+        assertEquals(VpnLifecycleState.STARTING, coordinator.state)
+    }
 
-        val decision = coordinator.requestStart()
+    @Test
+    fun stopDeadlineStillClosesOriginalAndKeepsSafeStatus() {
+        val coordinator = VpnLifecycleCoordinator(FakeEngine())
+        val generation = coordinator.requestStart().generation
+        coordinator.onInterfaceEstablished(generation, 8)
+        coordinator.onProtectorInstalled(generation)
+        coordinator.onEngineStarted(generation)
+        val executed = mutableListOf<VpnAction>()
+        for (action in coordinator.requestStop(StopReason.REVOKED).actions) {
+            executed += action
+            when (action) {
+                VpnAction.StopEngine -> coordinator.onStopError(NativeErrorCode.error(12))
+                VpnAction.StopSelf -> coordinator.onCleanupComplete()
+                else -> Unit
+            }
+        }
+        assertEquals(listOf(VpnAction.StopEngine, VpnAction.RevokeSocketProtector, VpnAction.CloseTun, VpnAction.StopSelf), executed)
+        assertEquals("E_SHUTDOWN_TIMEOUT", coordinator.lastError?.code)
+        assertTrue(coordinator.requestStop(StopReason.USER).actions.isEmpty())
+    }
 
-        assertFalse(decision.accepted)
-        assertTrue(engine.readiness() is EngineReadiness.Unavailable)
-        assertTrue(decision.actions.none { it is VpnAction.EstablishInterface })
+    @Test
+    fun idleQueriesAndReloadDoNotStartAServiceOrLoadJni() {
+        val deadline = java.util.concurrent.TimeUnit.SECONDS
+        assertEquals("{\"code\":4}", XudaoVpnControl.stats().get(2, deadline))
+        assertEquals(NativeErrorCode.NOT_RUNNING, XudaoVpnControl.reload("vpn.toml").get(2, deadline))
+        assertEquals(NativeErrorCode.INVALID_ARGUMENT, XudaoVpnControl.reload("../vpn.toml").get(2, deadline))
+        assertEquals(VpnLifecycleState.STOPPED, XudaoVpnControl.status.state)
+    }
 
-        val start = engine.start(0)
-        assertTrue(start is EngineStartResult.Failed)
-        assertEquals(
-            VpnErrorCode.ENGINE_UNAVAILABLE,
-            (start as EngineStartResult.Failed).error.code,
-        )
-        engine.stop()
+    @Test
+    fun invalidProfileNeverConsultsStorageOrLoadsJni() {
+        val engine = NativeVpnEngine { throw AssertionError("consulted storage") }
+        for (name in listOf("", "../vpn.toml", "/vpn.toml", "a/b.yml", "x\\\\y.toml", "a\u0000.yaml", "x".repeat(256) + ".toml")) {
+            engine.profileName = name
+            assertEquals("E_INVALID_ARGUMENT", (engine.readiness() as EngineReadiness.Unavailable).error.code)
+        }
+        for (name in listOf("vpn.toml", "work-v2.yaml", "lab_1.yml")) assertTrue(VpnProfiles.valid(name))
     }
 }

@@ -1,6 +1,6 @@
 # Android connection owner UID
 
-The UDP dispatcher and TCP adapter can supply a socket owner's UID in `ConnectionMeta.process` before the traffic handler selects a route. The Kotlin service still gates production startup with `E_ENGINE_UNAVAILABLE`. Device validation is pending. [ADR 0011 §4.2](adr/0011-android-vpnservice.md#42-function-surface)
+The UDP dispatcher and TCP adapter can supply a socket owner's UID in `ConnectionMeta.process` before the traffic handler selects a route. The Kotlin service installs the registration before native startup. Device validation is pending. [ADR 0011 §4.2](adr/0011-android-vpnservice.md#42-function-surface)
 
 ## Which flows qualify
 
