@@ -374,6 +374,36 @@ impl FakeIpFilterMode {
     }
 }
 
+/// Eviction policy for the DNS answer cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheAlgorithm {
+    #[default]
+    Lru,
+    Arc,
+}
+
+impl CacheAlgorithm {
+    /// Parse a mihomo `cache-algorithm` value. An empty value selects the
+    /// default, matching mihomo's YAML decoding.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("lru") {
+            Some(Self::Lru)
+        } else if value.eq_ignore_ascii_case("arc") {
+            Some(Self::Arc)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lru => "lru",
+            Self::Arc => "arc",
+        }
+    }
+}
+
 /// A DNS upstream as written in mihomo configuration.
 ///
 /// `url#proxy` selects the proxy used to reach the upstream; only the last
@@ -424,6 +454,8 @@ pub struct DnsConfig {
     pub direct_nameservers: Vec<DnsServerSpec>,
     pub direct_nameserver_follow_policy: bool,
     pub prefer_h3: Option<bool>,
+    /// Eviction policy for the DNS answer cache.
+    pub cache_algorithm: CacheAlgorithm,
 }
 
 impl Default for DnsConfig {
@@ -449,6 +481,7 @@ impl Default for DnsConfig {
             direct_nameservers: Vec::new(),
             direct_nameserver_follow_policy: false,
             prefer_h3: None,
+            cache_algorithm: CacheAlgorithm::default(),
         }
     }
 }

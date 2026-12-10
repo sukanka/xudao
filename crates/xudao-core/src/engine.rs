@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
 use xudao_common::net::{OutboundSockets, ProtectError, SocketPath};
 use xudao_config::{
-    Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
+    CacheAlgorithm as ConfigCacheAlgorithm, Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
     FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GroupKind, Inbound, Mode,
     Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate, ProviderCachePublication,
     ProviderCacheStatus, ProviderRefreshError, ProviderSource, ProxyGroup, ProxyProviderKind,
@@ -3145,6 +3145,10 @@ fn build_resolver(
             ConfigFakeIpFilterMode::Whitelist => xudao_dns::FakeIpFilterMode::Whitelist,
         },
         fake_ip_filter: dns.fake_ip_filter.clone(),
+        cache_algorithm: match dns.cache_algorithm {
+            ConfigCacheAlgorithm::Lru => xudao_dns::CacheAlgorithm::Lru,
+            ConfigCacheAlgorithm::Arc => xudao_dns::CacheAlgorithm::Arc,
+        },
         hosts: dns
             .hosts
             .iter()

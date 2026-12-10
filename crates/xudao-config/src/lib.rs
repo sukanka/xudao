@@ -49,13 +49,13 @@ pub use load::{
 #[cfg(target_os = "linux")]
 pub use managed_geo::{GeoFetcher, PreparedGeoUpdate};
 pub use model::{
-    ApiConfig, Config, DnsConfig, DnsMode, DnsServerSpec, EbpfConfig, ExternalControllerCors,
-    FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound,
-    Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, PortRange,
-    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, RuleProvider, RuleProviderCache,
-    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, StreamTransport,
-    TrojanOutbound, TuicOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions, DIRECT,
-    EBPF_MAX_RULES_DEFAULT, EBPF_MAX_RULES_HARD, REJECT,
+    ApiConfig, CacheAlgorithm, Config, DnsConfig, DnsMode, DnsServerSpec, EbpfConfig,
+    ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig,
+    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
+    PortRange, ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, RuleProvider,
+    RuleProviderCache, ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound,
+    StreamTransport, TrojanOutbound, TuicOutbound, TunConfig, VlessOutbound, VmessOutbound,
+    WsOptions, DIRECT, EBPF_MAX_RULES_DEFAULT, EBPF_MAX_RULES_HARD, REJECT,
 };
 pub use provider_files::{
     DirectSeedFetcher, ProviderFileIdentity, ProviderSeedFetcher, SelectionLoader,

@@ -24,7 +24,7 @@ use tokio_rustls::TlsConnector;
 use xudao_common::net::OutboundSockets;
 use xudao_rules::DomainMatcher;
 
-use crate::cache::{CacheKey, ResponseCache};
+use crate::cache::{CacheAlgorithm, CacheKey, ResponseCache};
 use crate::domain_map::DomainMap;
 use crate::doq;
 use crate::doq_relay::Relay;
@@ -128,6 +128,8 @@ pub struct ResolverOptions {
     pub fake_ip_mapping_ttl: u64,
     pub max_fake_ip_entries: usize,
     pub cache_size: usize,
+    /// Eviction policy for the DNS answer cache.
+    pub cache_algorithm: CacheAlgorithm,
     /// Static answers from the configured `hosts` map, consulted only when
     /// `use_hosts` is enabled.
     pub hosts: Vec<(String, Vec<IpAddr>)>,
@@ -185,6 +187,7 @@ impl Default for ResolverOptions {
             fake_ip_mapping_ttl: 3600,
             max_fake_ip_entries: 65_536,
             cache_size: 8192,
+            cache_algorithm: CacheAlgorithm::default(),
             hosts: Vec::new(),
             host_aliases: Vec::new(),
             use_hosts: false,
@@ -364,7 +367,7 @@ impl Resolver {
             ipv6: options.ipv6,
             policy,
             fake,
-            cache: ResponseCache::new(options.cache_size),
+            cache: ResponseCache::new(options.cache_size, options.cache_algorithm),
             domain_map: options.domain_map,
             hosts,
             system,

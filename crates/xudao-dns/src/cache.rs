@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -7,6 +8,17 @@ use hickory_proto::op::Message;
 use crate::DnsError;
 
 const MAX_CACHE_TTL_SECS: u32 = 86_400;
+
+/// Eviction policy for the DNS answer cache.
+///
+/// `Lru` is the default and matches mihomo's default. `Arc` selects the
+/// Adaptive Replacement Cache, which tracks both recency and frequency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheAlgorithm {
+    #[default]
+    Lru,
+    Arc,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CacheKey {
@@ -19,35 +31,397 @@ pub(crate) struct CacheKey {
 struct Entry {
     response: Vec<u8>,
     expires: Instant,
+    seq: u64,
 }
 
+/// Recency order for one LRU or ARC list. Smaller sequence numbers are older.
 #[derive(Default)]
-struct CacheInner {
+struct RecencyList {
+    keys: BTreeMap<u64, CacheKey>,
+}
+
+impl RecencyList {
+    fn insert(&mut self, seq: u64, key: CacheKey) {
+        self.keys.insert(seq, key);
+    }
+
+    fn remove(&mut self, seq: u64) {
+        self.keys.remove(&seq);
+    }
+
+    /// Remove and return the oldest key.
+    fn pop_lru(&mut self) -> Option<(u64, CacheKey)> {
+        self.keys.pop_first()
+    }
+}
+
+/// Standard least-recently-used cache with bounded capacity.
+struct LruCache {
+    capacity: usize,
+    seq: u64,
     entries: HashMap<CacheKey, Entry>,
-    order: VecDeque<CacheKey>,
+    order: RecencyList,
+}
+
+impl LruCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            seq: 0,
+            entries: HashMap::new(),
+            order: RecencyList::default(),
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        seq
+    }
+
+    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<Vec<u8>> {
+        let mut entry = self.entries.remove(key)?;
+        self.order.remove(entry.seq);
+        if entry.expires <= now {
+            return None;
+        }
+        entry.seq = self.next_seq();
+        let response = entry.response.clone();
+        self.order.insert(entry.seq, key.clone());
+        self.entries.insert(key.clone(), entry);
+        Some(response)
+    }
+
+    fn insert(&mut self, key: CacheKey, response: &[u8], expires: Instant) {
+        if let Some(existing) = self.entries.remove(&key) {
+            self.order.remove(existing.seq);
+        } else {
+            while self.entries.len() >= self.capacity {
+                let Some((_, oldest)) = self.order.pop_lru() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        let seq = self.next_seq();
+        self.order.insert(seq, key.clone());
+        self.entries.insert(
+            key,
+            Entry {
+                response: response.to_vec(),
+                expires,
+                seq,
+            },
+        );
+    }
+}
+
+/// Adaptive Replacement Cache (ARC).
+///
+/// `t1` holds entries seen once, `t2` holds entries seen at least twice, and
+/// `b1`/`b2` are bounded ghost lists of evicted keys. `target_t1` adapts
+/// between recency (`b1` hits) and frequency (`b2` hits).
+struct ArcCache {
+    capacity: usize,
+    target_t1: usize,
+    seq: u64,
+    t1: HashMap<CacheKey, Entry>,
+    t1_order: RecencyList,
+    t2: HashMap<CacheKey, Entry>,
+    t2_order: RecencyList,
+    b1: HashMap<CacheKey, u64>,
+    b1_order: RecencyList,
+    b2: HashMap<CacheKey, u64>,
+    b2_order: RecencyList,
+}
+
+impl ArcCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            target_t1: 0,
+            seq: 0,
+            t1: HashMap::new(),
+            t1_order: RecencyList::default(),
+            t2: HashMap::new(),
+            t2_order: RecencyList::default(),
+            b1: HashMap::new(),
+            b1_order: RecencyList::default(),
+            b2: HashMap::new(),
+            b2_order: RecencyList::default(),
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        seq
+    }
+
+    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<Vec<u8>> {
+        let mut entry = self.take_cached(key)?;
+        if entry.expires <= now {
+            return None;
+        }
+        // Case I hit: both T1 and T2 entries move to the most-recent T2 slot.
+        entry.seq = self.next_seq();
+        let seq = entry.seq;
+        let response = entry.response.clone();
+        self.t2.insert(key.clone(), entry);
+        self.t2_order.insert(seq, key.clone());
+        Some(response)
+    }
+
+    fn insert(&mut self, key: CacheKey, response: &[u8], expires: Instant, now: Instant) {
+        // A concurrent insert can race with this one; refresh as a hit.
+        if let Some(mut entry) = self.take_cached(&key) {
+            entry.response = response.to_vec();
+            entry.expires = expires;
+            entry.seq = self.next_seq();
+            let seq = entry.seq;
+            self.t2.insert(key.clone(), entry);
+            self.t2_order.insert(seq, key);
+            return;
+        }
+
+        let capacity = self.capacity;
+        let b1_len = self.b1.len();
+        let b2_len = self.b2.len();
+
+        // Case II: the key was evicted from T1 and is being requested again.
+        if let Some(seq) = self.b1.remove(&key) {
+            self.b1_order.remove(seq);
+            let delta = (b2_len / b1_len.max(1)).max(1);
+            self.target_t1 = self.target_t1.saturating_add(delta).min(capacity);
+            self.replace(false, now);
+            self.insert_t2(key, response, expires);
+            self.enforce_bounds();
+            return;
+        }
+
+        // Case III: the key was evicted from T2.
+        if let Some(seq) = self.b2.remove(&key) {
+            self.b2_order.remove(seq);
+            let delta = (b1_len / b2_len.max(1)).max(1);
+            self.target_t1 = self.target_t1.saturating_sub(delta);
+            self.replace(true, now);
+            self.insert_t2(key, response, expires);
+            self.enforce_bounds();
+            return;
+        }
+
+        // Case IV: a miss that is not present in either ghost list.
+        let recent = self.t1.len() + self.b1.len();
+        match recent.cmp(&capacity) {
+            Ordering::Equal => {
+                if self.t1.len() < capacity {
+                    self.pop_b1_lru();
+                    self.replace(false, now);
+                } else {
+                    self.pop_t1_lru();
+                }
+            }
+            Ordering::Less => {
+                let total = self.t1.len() + self.t2.len() + self.b1.len() + self.b2.len();
+                if total >= capacity {
+                    if total == capacity.saturating_mul(2) {
+                        self.pop_b2_lru();
+                    }
+                    self.replace(false, now);
+                }
+            }
+            Ordering::Greater => {
+                // Defensive: the invariants keep T1 + B1 within capacity.
+                if self.pop_t1_lru().is_none() {
+                    self.pop_b1_lru();
+                }
+            }
+        }
+        self.insert_t1(key, response, expires);
+        self.enforce_bounds();
+    }
+
+    /// Enforce the ARC size invariants after an insertion.
+    ///
+    /// The algorithm maintains these bounds on its own; this is a defensive
+    /// guard so a bug can never grow memory without limit.
+    fn enforce_bounds(&mut self) {
+        while self.t1.len() + self.t2.len() > self.capacity {
+            if self.pop_t1_lru().is_none() && self.pop_t2_lru().is_none() {
+                break;
+            }
+        }
+        while self.t1.len() + self.b1.len() > self.capacity {
+            if self.pop_b1_lru().is_none() {
+                break;
+            }
+        }
+        while self.t2.len() + self.b2.len() > self.capacity {
+            if self.pop_b2_lru().is_none() {
+                break;
+            }
+        }
+    }
+
+    fn take_cached(&mut self, key: &CacheKey) -> Option<Entry> {
+        if let Some(entry) = self.t1.remove(key) {
+            self.t1_order.remove(entry.seq);
+            return Some(entry);
+        }
+        if let Some(entry) = self.t2.remove(key) {
+            self.t2_order.remove(entry.seq);
+            return Some(entry);
+        }
+        None
+    }
+
+    fn insert_t1(&mut self, key: CacheKey, response: &[u8], expires: Instant) {
+        let seq = self.next_seq();
+        self.t1_order.insert(seq, key.clone());
+        self.t1.insert(
+            key,
+            Entry {
+                response: response.to_vec(),
+                expires,
+                seq,
+            },
+        );
+    }
+
+    fn insert_t2(&mut self, key: CacheKey, response: &[u8], expires: Instant) {
+        let seq = self.next_seq();
+        self.t2_order.insert(seq, key.clone());
+        self.t2.insert(
+            key,
+            Entry {
+                response: response.to_vec(),
+                expires,
+                seq,
+            },
+        );
+    }
+
+    fn replace(&mut self, key_in_b2: bool, now: Instant) {
+        let t1_len = self.t1.len();
+        let prefer_t1 =
+            t1_len > 0 && (t1_len > self.target_t1 || (key_in_b2 && t1_len == self.target_t1));
+        if prefer_t1 {
+            if !self.move_t1_to_ghost(now) {
+                self.move_t2_to_ghost(now);
+            }
+        } else if !self.move_t2_to_ghost(now) {
+            self.move_t1_to_ghost(now);
+        }
+    }
+
+    fn move_t1_to_ghost(&mut self, now: Instant) -> bool {
+        let Some((_, key, entry)) = self.pop_t1_lru() else {
+            return false;
+        };
+        // TTL expiry is distinct from ARC eviction: an expired entry never
+        // enters the ghost list.
+        if entry.expires > now {
+            let seq = self.next_seq();
+            self.b1.insert(key.clone(), seq);
+            self.b1_order.insert(seq, key);
+        }
+        true
+    }
+
+    fn move_t2_to_ghost(&mut self, now: Instant) -> bool {
+        let Some((_, key, entry)) = self.pop_t2_lru() else {
+            return false;
+        };
+        if entry.expires > now {
+            let seq = self.next_seq();
+            self.b2.insert(key.clone(), seq);
+            self.b2_order.insert(seq, key);
+        }
+        true
+    }
+
+    fn pop_t1_lru(&mut self) -> Option<(u64, CacheKey, Entry)> {
+        let (seq, key) = self.t1_order.pop_lru()?;
+        let entry = self.t1.remove(&key)?;
+        Some((seq, key, entry))
+    }
+
+    fn pop_t2_lru(&mut self) -> Option<(u64, CacheKey, Entry)> {
+        let (seq, key) = self.t2_order.pop_lru()?;
+        let entry = self.t2.remove(&key)?;
+        Some((seq, key, entry))
+    }
+
+    fn pop_b1_lru(&mut self) -> Option<CacheKey> {
+        let (_, key) = self.b1_order.pop_lru()?;
+        self.b1.remove(&key);
+        Some(key)
+    }
+
+    fn pop_b2_lru(&mut self) -> Option<CacheKey> {
+        let (_, key) = self.b2_order.pop_lru()?;
+        self.b2.remove(&key);
+        Some(key)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.t1.len() + self.t2.len()
+    }
+}
+
+enum CacheInner {
+    Lru(LruCache),
+    Arc(ArcCache),
+}
+
+impl CacheInner {
+    fn new(capacity: usize, algorithm: CacheAlgorithm) -> Self {
+        match algorithm {
+            CacheAlgorithm::Lru => Self::Lru(LruCache::new(capacity)),
+            CacheAlgorithm::Arc => Self::Arc(ArcCache::new(capacity)),
+        }
+    }
+
+    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<Vec<u8>> {
+        match self {
+            Self::Lru(cache) => cache.get(key, now),
+            Self::Arc(cache) => cache.get(key, now),
+        }
+    }
+
+    fn insert(&mut self, key: CacheKey, response: &[u8], expires: Instant, now: Instant) {
+        match self {
+            Self::Lru(cache) => cache.insert(key, response, expires),
+            Self::Arc(cache) => cache.insert(key, response, expires, now),
+        }
+    }
 }
 
 pub(crate) struct ResponseCache {
     capacity: usize,
+    algorithm: CacheAlgorithm,
     inner: Mutex<CacheInner>,
 }
 
 impl ResponseCache {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize, algorithm: CacheAlgorithm) -> Self {
+        let capacity = capacity.max(1);
         Self {
-            capacity: capacity.max(1),
-            inner: Mutex::new(CacheInner::default()),
+            capacity,
+            algorithm,
+            inner: Mutex::new(CacheInner::new(capacity, algorithm)),
         }
     }
 
     pub(crate) fn clear(&self) -> Result<(), DnsError> {
-        // Retire the entries and their eviction order together. Free the wire
+        // Retire the entries and their eviction state together. Free the wire
         // responses after releasing the mutex used by ongoing lookups.
         let retired = {
             let mut inner = self.inner.lock().map_err(|_| {
                 DnsError::Resolve("DNS response cache lock is poisoned".to_string())
             })?;
-            std::mem::take(&mut *inner)
+            std::mem::replace(&mut *inner, CacheInner::new(self.capacity, self.algorithm))
         };
         drop(retired);
         Ok(())
@@ -59,12 +433,7 @@ impl ResponseCache {
             Ok(inner) => inner,
             Err(_) => return None,
         };
-        let entry = inner.entries.get(key)?;
-        if entry.expires <= now {
-            inner.entries.remove(key);
-            return None;
-        }
-        Some(entry.response.clone())
+        inner.get(key, now)
     }
 
     pub(crate) fn insert(&self, key: CacheKey, response: &[u8]) {
@@ -80,32 +449,18 @@ impl ResponseCache {
             Ok(inner) => inner,
             Err(_) => return,
         };
-
-        let existed = inner.entries.contains_key(&key);
-        if !existed {
-            while inner.entries.len() >= self.capacity {
-                let Some(oldest) = inner.order.pop_front() else {
-                    break;
-                };
-                inner.entries.remove(&oldest);
-            }
-            inner.order.push_back(key.clone());
-        }
-        inner.entries.insert(
-            key,
-            Entry {
-                response: response.to_vec(),
-                expires,
-            },
-        );
+        inner.insert(key, response, expires, now);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|inner| inner.entries.len())
-            .unwrap_or(0)
+        match self.inner.lock() {
+            Ok(inner) => match &*inner {
+                CacheInner::Lru(cache) => cache.entries.len(),
+                CacheInner::Arc(cache) => cache.len(),
+            },
+            Err(_) => 0,
+        }
     }
 }
 
@@ -155,41 +510,145 @@ mod tests {
         message.to_vec().expect("encode")
     }
 
+    fn cache(algorithm: CacheAlgorithm, capacity: usize) -> ResponseCache {
+        ResponseCache::new(capacity, algorithm)
+    }
+
     #[test]
     fn caches_until_ttl_expires() {
-        let cache = ResponseCache::new(8);
-        let now = Instant::now();
-        cache.insert_at(key(1), &response(60), now - Duration::from_secs(59));
-        assert!(cache.get(&key(1)).is_some());
-        cache.insert_at(key(2), &response(60), now - Duration::from_secs(61));
-        assert!(cache.get(&key(2)).is_none());
+        for algorithm in [CacheAlgorithm::Lru, CacheAlgorithm::Arc] {
+            let cache = cache(algorithm, 8);
+            let now = Instant::now();
+            cache.insert_at(key(1), &response(60), now - Duration::from_secs(59));
+            assert!(cache.get(&key(1)).is_some(), "{algorithm:?}");
+            cache.insert_at(key(2), &response(60), now - Duration::from_secs(61));
+            assert!(cache.get(&key(2)).is_none(), "{algorithm:?}");
+        }
     }
 
     #[test]
     fn zero_ttl_is_not_cached() {
-        let cache = ResponseCache::new(8);
-        cache.insert_at(key(1), &response(0), Instant::now());
-        assert_eq!(cache.len(), 0);
-        assert!(cache.get(&key(1)).is_none());
+        for algorithm in [CacheAlgorithm::Lru, CacheAlgorithm::Arc] {
+            let cache = cache(algorithm, 8);
+            cache.insert_at(key(1), &response(0), Instant::now());
+            assert_eq!(cache.len(), 0, "{algorithm:?}");
+            assert!(cache.get(&key(1)).is_none(), "{algorithm:?}");
+        }
     }
 
     #[test]
     fn different_upstream_lists_do_not_share_entries() {
-        let cache = ResponseCache::new(8);
-        cache.insert_at(key(1), &response(60), Instant::now());
-        assert!(cache.get(&key(1)).is_some());
-        assert!(cache.get(&key(2)).is_none());
+        for algorithm in [CacheAlgorithm::Lru, CacheAlgorithm::Arc] {
+            let cache = cache(algorithm, 8);
+            cache.insert_at(key(1), &response(60), Instant::now());
+            assert!(cache.get(&key(1)).is_some(), "{algorithm:?}");
+            assert!(cache.get(&key(2)).is_none(), "{algorithm:?}");
+        }
     }
 
     #[test]
     fn capacity_is_enforced() {
-        let cache = ResponseCache::new(2);
-        for set_id in 1..=3 {
-            cache.insert_at(key(set_id), &response(60), Instant::now());
+        for algorithm in [CacheAlgorithm::Lru, CacheAlgorithm::Arc] {
+            let cache = cache(algorithm, 2);
+            for set_id in 1..=3 {
+                cache.insert_at(key(set_id), &response(60), Instant::now());
+            }
+            assert_eq!(cache.len(), 2, "{algorithm:?}");
+            assert!(cache.get(&key(1)).is_none(), "{algorithm:?}");
+            assert!(cache.get(&key(2)).is_some(), "{algorithm:?}");
+            assert!(cache.get(&key(3)).is_some(), "{algorithm:?}");
         }
-        assert_eq!(cache.len(), 2);
-        assert!(cache.get(&key(1)).is_none());
-        assert!(cache.get(&key(2)).is_some());
+    }
+
+    #[test]
+    fn lru_refreshes_recency_on_hit() {
+        let cache = cache(CacheAlgorithm::Lru, 2);
+        let now = Instant::now();
+        cache.insert_at(key(1), &response(60), now);
+        cache.insert_at(key(2), &response(60), now);
+        assert!(cache.get(&key(1)).is_some());
+        cache.insert_at(key(3), &response(60), now);
+        assert!(cache.get(&key(2)).is_none());
+        assert!(cache.get(&key(1)).is_some());
         assert!(cache.get(&key(3)).is_some());
+    }
+
+    #[test]
+    fn arc_promotes_a_repeated_entry_to_the_frequent_list() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(60);
+        let mut cache = ArcCache::new(4);
+        cache.insert(key(1), &response(60), expires, now);
+        assert_eq!(cache.t1.len(), 1);
+        assert!(cache.get(&key(1), now).is_some());
+        assert!(cache.t1.is_empty());
+        assert_eq!(cache.t2.len(), 1);
+        assert!(cache.t2.contains_key(&key(1)));
+    }
+
+    #[test]
+    fn arc_ghost_hits_adapt_the_target_and_promote_to_t2() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(60);
+        let mut cache = ArcCache::new(2);
+        cache.insert(key(1), &response(60), expires, now);
+        assert!(cache.get(&key(1), now).is_some());
+        cache.insert(key(2), &response(60), expires, now);
+        cache.insert(key(3), &response(60), expires, now);
+        assert_eq!(cache.b1.len(), 1);
+        assert_eq!(cache.target_t1, 0);
+
+        // Re-requesting a key evicted from T1 adapts toward recency.
+        cache.insert(key(2), &response(60), expires, now);
+        assert_eq!(cache.target_t1, 1);
+        assert!(cache.b1.is_empty());
+        assert!(cache.t2.contains_key(&key(2)));
+
+        // Re-requesting a key evicted from T2 adapts back toward frequency.
+        cache.insert(key(1), &response(60), expires, now);
+        assert_eq!(cache.target_t1, 0);
+        assert!(cache.b2.is_empty());
+        assert!(cache.t2.contains_key(&key(1)));
+    }
+
+    #[test]
+    fn arc_bounds_hold_across_ghost_churn() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(60);
+        let mut cache = ArcCache::new(4);
+        for round in 0..20u64 {
+            for value in 0..12u64 {
+                let id = if round % 2 == 0 { value } else { value % 6 };
+                let key = key(id);
+                if cache.get(&key, now).is_none() {
+                    cache.insert(key, &response(60), expires, now);
+                }
+                assert!(cache.len() <= 4);
+                assert!(cache.t1.len() + cache.b1.len() <= 4);
+                assert!(cache.t2.len() + cache.b2.len() <= 4);
+            }
+        }
+    }
+
+    #[test]
+    fn arc_expired_entries_are_dropped_without_ghosts() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(1);
+        let mut cache = ArcCache::new(4);
+        cache.insert(key(1), &response(60), past, now);
+        assert!(cache.get(&key(1), now).is_none());
+        assert!(cache.t1.is_empty() && cache.t2.is_empty());
+        assert!(cache.b1.is_empty() && cache.b2.is_empty());
+    }
+
+    #[test]
+    fn arc_expired_entries_are_not_promoted_to_ghosts() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(1);
+        let mut cache = ArcCache::new(4);
+        cache.insert(key(1), &response(60), past, now);
+        cache.replace(false, now);
+        assert!(cache.t1.is_empty());
+        assert!(cache.b1.is_empty());
     }
 }

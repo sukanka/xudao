@@ -12,7 +12,7 @@ use crate::error::ConfigError;
 use crate::fetch::{resolve_http_cache_path, resolve_path};
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
+    ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
     FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
     LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, ProxyProviderKind, REJECT,
     ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
@@ -483,6 +483,8 @@ struct NativeDns {
     use_hosts: Option<bool>,
     #[serde(default, alias = "use-system-hosts")]
     use_system_hosts: Option<bool>,
+    #[serde(default, alias = "cache-algorithm")]
+    cache_algorithm: Option<String>,
     #[serde(default)]
     hosts: BTreeMap<String, HostsValue>,
 }
@@ -1594,6 +1596,14 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         .transpose()?;
 
     let hosts = parse_hosts(dns.hosts, "dns.hosts")?;
+    let cache_algorithm = match dns.cache_algorithm.as_deref() {
+        Some(value) => CacheAlgorithm::parse(value).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "unknown dns.cache_algorithm `{value}`; expected lru or arc"
+            ))
+        })?,
+        None => CacheAlgorithm::default(),
+    };
     Ok(DnsConfig {
         enable: dns.enable,
         listen,
@@ -1605,6 +1615,7 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         host_aliases: hosts.aliases,
         use_hosts: dns.use_hosts.unwrap_or(true),
         use_system_hosts: dns.use_system_hosts.unwrap_or(true),
+        cache_algorithm,
         ..DnsConfig::default()
     })
 }
@@ -1645,6 +1656,53 @@ target = "DIRECT"
         assert_eq!(result.config.inbounds.len(), 1);
         assert_eq!(result.config.rules.len(), 1);
         assert!(result.config.resolve_outbound("direct").is_some());
+    }
+
+    #[test]
+    fn dns_cache_algorithm_defaults_to_lru() {
+        let result = parse(MINIMAL).expect("config should parse");
+        assert_eq!(result.config.dns.cache_algorithm, CacheAlgorithm::Lru);
+    }
+
+    #[test]
+    fn parses_dns_cache_algorithm_with_snake_and_kebab_keys() {
+        for key in ["cache_algorithm", "cache-algorithm"] {
+            let config = format!(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+{key} = "arc"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            );
+            let result = parse(&config).expect("config should parse");
+            assert_eq!(
+                result.config.dns.cache_algorithm,
+                CacheAlgorithm::Arc,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_dns_cache_algorithm() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+cache_algorithm = "clock"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let error = parse(config).expect_err("unknown algorithm");
+        assert!(error.to_string().contains("cache_algorithm"), "{error}");
     }
 
     #[test]

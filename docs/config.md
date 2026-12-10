@@ -155,6 +155,7 @@ target = "direct"
 enable = true
 listen = "127.0.0.1:1053"
 mode = "redir-host"
+cache_algorithm = "lru"
 nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
 
 [dns.hosts]
@@ -1144,7 +1145,11 @@ Resolution behavior:
 - A bounded response cache (8192 entries by default) keys on lowercased qname,
   qtype, qclass, and upstream-list identity. Entries expire with the smallest
   answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
-  answers are not cached.
+  answers are not cached. `cache-algorithm` selects the eviction policy: `lru`
+  (the default) or `arc` (Adaptive Replacement Cache). Both policies keep a
+  bounded entry count, and eviction never changes TTL expiry or Fake-IP state.
+  An unknown value fails configuration validation; native TOML uses
+  `cache_algorithm` (alias `cache-algorithm`).
 - `system` resolves `/etc/resolv.conf` at construction and ignores loopback and
   the listener's own address to avoid loops. An empty result is reported only
   when `system` is actually selected.
@@ -1157,8 +1162,7 @@ Resolution behavior:
 Known DNS deviations:
 
 - Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
-- `respect-rules`, `cache-algorithm`, and `prefer-h3` remain
-  configuration-only or unsupported.
+- `respect-rules` and `prefer-h3` remain configuration-only or unsupported.
 - A direct DNS dialer only accepts an IP literal. If a hostname reaches that
   path it returns a clear error instead of recursively querying itself.
 
