@@ -96,5 +96,5 @@ successful update atomically replaces changed cache bytes with mode `0600`
 and publishes its snapshot for new flows. [Live provider updates](provider-live-updates.md) · [ADR 0020](adr/0020-provider-fetch-routing.md)
 
 Android protected mode blocks remote provider downloads, including literal-IP
-`DIRECT` bootstrap and scheduled routed downloads. The VPN service requires
-local provider data before activation. [Android socket protection](android-socket-protection.md#socket-paths)
+`DIRECT` bootstrap and scheduled routed downloads. The planned embedded forwarder must
+validate local provider data before service activation. [Android socket protection](android-socket-protection.md#socket-paths)

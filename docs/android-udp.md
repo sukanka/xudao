@@ -12,8 +12,9 @@ writes the reply back with the original destination as the source.
 
 Linux host tests drive the dispatcher through its Rust API with an injected
 handler. JNI exposes descriptor ownership and socket-protector registration.
-Kotlin service startup and the JNI entry point for packet dispatch are pending.
-[Native TUN support](android-native.md) · [Socket protection](android-socket-protection.md)
+The Kotlin service gates startup before TUN creation. Connecting its lifecycle
+to the native packet dispatcher still requires a forwarding engine and JNI entry point.
+[Service library](android-service.md) · [Native TUN support](android-native.md) · [Socket protection](android-socket-protection.md)
 
 ## 1. Modules
 

@@ -3,7 +3,7 @@
 - Status: proposed
 - Date: 2026-12-08
 - Deciders: xudao maintainers
-- Implementation: not started
+- Implementation: the Kotlin `:vpn` service library, native TUN I/O, UDP/DNS dispatcher and socket-protection bridge are present. Production startup stops before creating a TUN. Embedded forwarding, TCP and device qualification remain open. [Service library](../android-service.md) · [Native integration](../android-native.md)
 - Related: [0002](0002-hybrid-linux-datapath.md),
   [0005](0005-ipv6-tcp-transparent.md),
   [0007](0007-zero-downtime-reload.md),
@@ -14,13 +14,12 @@
 
 ## Context
 
-### Current state
+### Design baseline on 2026-12-08
 
-The workspace has a userspace proxy engine, a Linux TPROXY/TUN datapath, DNS,
-rules, and control primitives, but no Android integration:
+The proposal assumed the following workspace and platform capabilities.
 
-- There is no `android/` Gradle project, no `xudao-android` crate, no
-  `xudao-netstack` crate, and no lwIP or gVisor netstack.
+- Android Gradle modules, the `xudao-android` and `xudao-netstack` crates,
+  and a userspace TCP stack were planned components.
 - `xudao-core` exposes `Engine` and `RunningServer`. `TrafficHandler` is
   implemented by `Engine` for TCP and UDP
   ([engine.rs](../../crates/xudao-core/src/engine.rs)).
@@ -94,7 +93,7 @@ is `x86_64-pc-linux-gnu`, and there is no `ANDROID_HOME`, NDK, sysroot, or
 Android target installed. At the time of this survey the workspace MSRV was
 Rust 1.85. `smoltcp` 0.12 requires Rust 1.80 and uses the 0BSD license.
 Versions 0.13 and 0.14 require Rust 1.91. Subsequent host and cross-target
-checks are recorded in the [native descriptor build guide](../android-native.md#worktree-verification-2026-12-10).
+checks are recorded in the [native descriptor build guide](../android-native.md#integrated-native-library).
 
 ### Prior art reviewed
 

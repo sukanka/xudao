@@ -42,7 +42,7 @@ All other JNI IDs return `false`. Each listed constructor also returns `false` f
 
 Rust embedders can register a synchronous callback with `install_protect_fd(android_protector(), callback)` and revoke it through the same slot. Packet-dispatcher socket factories can call `OutboundSockets::default().protect(&socket, None)` immediately after creation. Link the bridge, resolver and dialer into the same native library so they share the process slot. Host tests can inject a local `ProtectorSlot` without changing other dialers in the process.
 
-The Rust packet dispatcher accepts a caller-provided DNS socket factory. The Kotlin service, its wiring to the dispatcher, embedded-engine configuration, and device verification are pending. Protected sockets use the system default network. Reconnection after network changes belongs to the flow owner. [UDP and DNS packet path](android-udp.md)
+The Rust packet dispatcher accepts a caller-provided DNS socket factory. The Kotlin service library implements the protection callback. Its production readiness check stops startup before JNI registration. Wiring the service to a forwarding engine and exercising the callback on a device are pending. Protected sockets use the system default network. Reconnection after network changes belongs to the flow owner. [Service library](android-service.md) · [UDP and DNS packet path](android-udp.md)
 
 ## Verification
 

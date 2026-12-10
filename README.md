@@ -20,7 +20,7 @@ still in progress.
   iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
   replies preserve the original destination. See
   [Transparent mode](#transparent-mode-linux).
-- Opt-in Linux eBPF fast path on configured LAN ingress. DIRECT traffic can
+- Experimental ABI 3 eBPF fast path on configured Linux LAN ingress. DIRECT traffic can
   bypass capture. Eligible forwarded IPv4 UDP for a fixed proxy uses a guarded
   shortcut to the existing TUN relay. See [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
@@ -98,6 +98,10 @@ still in progress.
   tuple. Kotlin owns the original descriptor. A JNI callback lets eligible DNS
   and proxy dialers protect each socket before bind or connect. These paths
   have Linux host tests. [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
+- Android host apps can use the Kotlin `:vpn` service library for consent,
+  per-app routing and foreground lifecycle handling. Its production engine
+  returns `E_ENGINE_UNAVAILABLE` before loading JNI or creating a TUN.
+  [Android VPN service library](docs/android-service.md)
 - Structured logging, configuration validation, and end-to-end tests for the
   SOCKS5/HTTP direct path, HTTP forward proxying, TLS-SNI routing, fake-IP DNS
   routing, resolver-based proxy-server dialing, the local SOCKS5 UDP inbound,
@@ -107,7 +111,7 @@ still in progress.
 
 - The full eBPF datapath: TC redirect with `bpf_sk_assign` into a TUN device,
   local output acceleration, flow and UDP NAT state, and the full rule subset
-  (domains, ports, source addresses, process/UID, logical rules,
+  (domains, general port rules, source addresses, process/UID, logical rules,
   GEOIP/GEOSITE, and rule sets). GKI 6.1 device validation and the rooted
   Android helper are pending.
 - Transparent capture on non-Linux platforms.
@@ -118,7 +122,7 @@ still in progress.
   attributable tuple.
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `h2mux`, `yamux`, and UDP
   multiplexing.
-- Kotlin `VpnService` startup and teardown, a TCP packet engine, APK packaging,
+- Android service-to-engine forwarding, a TCP packet engine, APK packaging,
   and device validation. Protected mode blocks Hysteria2, direct DoQ and remote
   provider downloads. Proxied DNS needs a dialer eligible for the selected route.
 - Full Clash dashboard parity.
@@ -163,8 +167,10 @@ cargo xtask bench --no-run # compile the benchmark targets only
 `tests/netns/ebpf_bench.py` measures forwarded traffic through hybrid TPROXY/TUN
 and eBPF in private Linux network namespaces. Run
 `python3 tests/netns/ebpf_bench.py --smoke` for an unprivileged harness check.
-The report includes the privileged run command, measured throughput and latency,
-and the remaining CPU qualification. [Linux eBPF datapath benchmarks](docs/ebpf-benchmarks.md)
+ABI 3 is experimental. Its 5% performance regression gate remains open pending
+dedicated-host repeats, forwarding CPU measurements and physical NIC validation.
+The historical ABI 2 comparison can be reproduced with its original binaries.
+[ABI 3 results and limits](docs/ebpf-port-rules.md#benchmark) · [Historical ABI 2 comparison](docs/ebpf-benchmarks.md#measured-three-mode-run)
 
 ## Packaging
 
@@ -478,9 +484,10 @@ connection continues. See
 Loopback tests cover VLESS HTTP/1.1 camouflage with GET and POST, including the
 initial request body and subsequent raw traffic. An in-process HTTP/2 server
 with a self-signed TLS certificate tests ALPN, flow control, HTTP/2 PUT, and
-gRPC framing and trailers. This server provides H2 PUT coverage because mihomo
-implements PUT only as a client. The mihomo config corpus covers all three
-transports. [In-process HTTP/2 tests](crates/xudao-proxy/src/http2/tests.rs)
+gRPC framing and trailers. Run `bash tests/interop/run-h2-go-peer.sh` for an
+independent Go TLS peer that checks VLESS and VMess PUT handshakes, payloads
+and half-close. Mihomo implements H2 PUT only as a client. Its config corpus
+covers all three transports. [Go peer](tests/interop/run-h2-go-peer.sh) · [In-process HTTP/2 tests](crates/xudao-proxy/src/http2/tests.rs)
 
 The VMess/VLESS/Trojan TCP, TLS, WebSocket, and gRPC paths, sing-mux `smux`
 with and without padding, and UDP paths have an env-gated wire interop harness
@@ -640,8 +647,9 @@ a secret lets any web page read the API; prefer an explicit origin list.
 reverse mappings and returns `204 No Content`. Established TCP connections and
 UDP flows continue. Clients opening a new connection to a flushed address must
 resolve the name again. The resolver reserves flushed addresses for one DNS
-answer TTL. On a secretless controller, a cross-origin browser flush requires
-an allowed CORS origin. [ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
+answer TTL, including across provider updates. An eligible A query returns
+`SERVFAIL` while the pool has no safe address. On a secretless controller, a
+cross-origin browser flush requires an allowed CORS origin. [ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
 When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
 listeners require a secret.
@@ -660,10 +668,10 @@ the process. New TCP connections and UDP flows use the new snapshot; established
 flows keep the snapshot they started with. Rules, outbounds, proxy groups, DNS
 nameservers and policies on the same listen address, sniffer settings, mode, geo
 data, provider definitions, and the eBPF rule-map plan apply in process.
-Runtime state survives: connection tracking, health history, the
-real-IP-to-domain map, and selector choices. Fake-IP allocations are
-resolver-local, so clients that still use a pre-reload fake IP may need to
-re-resolve after a DNS-affecting reload.
+Connection tracking, health history, real-IP associations and selector choices
+survive. A full reload starts a fresh fake-IP allocator, so clients may need
+to resolve cached names again. A provider-only update preserves valid fake-IP
+mappings and the quarantine deadline of flushed addresses.
 
 With the `ebpf` feature, the reload stages a complete kernel generation and
 closes new admissions before publishing the userspace snapshot. The fast path

@@ -2,8 +2,6 @@
 
 [English](README.md) | 简体中文
 
-提供者热更新的中文说明待补充（2026-12-10）。[英文文档](docs/provider-live-updates.md)
-
 xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
 **状态：早期开发阶段。** 用户态代理链路、Linux TCP-TPROXY/UDP-TUN 混合数据面
@@ -20,7 +18,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
   见 [Linux 透明模式](#linux-透明模式)。
-- 可选的 Linux eBPF 快速路径作用于指定的 LAN 入口。符合条件的 DIRECT 流量由
+- 实验性的 ABI 3 eBPF 快速路径可在指定的 Linux LAN 入口启用。符合条件的 DIRECT 流量由
   内核直接转发。发往固定代理的 IPv4 UDP 流量经 nftables 校验后可送入已有的
   TUN 中继。见 [eBPF 快速路径](#ebpf-快速路径linux)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
@@ -40,7 +38,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   检查，以及通过 API 切换 select 组。
 - 面向仪表盘和工具的 Clash 兼容 API：代理与代理组（包括按名称读取和组延迟
   探测）、provider、规则、连接、`/traffic` 和 `/logs` WebSocket、`/memory`、
-  select 组与模式切换、按需延迟探测，以及面向浏览器仪表盘的 CORS。
+  select 组与模式切换、按需更新提供者与延迟探测，以及面向浏览器仪表盘的 CORS。
 - `GEOIP` 和 `GEOSITE` 路由使用本地 V2Ray 数据库。`GEOIP,LAN` 和
   `GEOIP,PRIVATE` 使用内置地址段。见 [GEO 数据](#geo-数据)。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
@@ -69,15 +67,14 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   `/proc` 扫描以获取 `PROCESS-NAME`/`PROCESS-PATH`。归属是尽力而为，绝不会因
   归属失败而断开连接；SOCKS UDP 没有可归属的元组。
 - 文件型与 HTTP rule provider，带本地缓存、就地编译的 `RULE-SET` 匹配器，两者
-  都支持定时刷新。文件型 provider 按配置的 interval 轮询文件元数据，文件变化时
-  请求重载。
+  都支持定时和按需更新。
 - 代理提供者（`http`/`file`），支持组的 `use`、`filter`、`exclude-filter`、
   `empty-fallback` 和 `default-selected` 展开。启用健康检查后，即使没有组
   引用该 provider，也会检查其所有已加载节点。HTTP provider 缓存按配置的
   interval 抓取，文件型 provider 按 interval 轮询文件变化（最小 60 秒）；
-  同一轮刷新的变化会触发一次校验后的进程内重载。HTTP 代理和规则提供者均可指定
-  下载所用的出站或代理组。[提供者下载路由](docs/i18n/zh-CN/provider-fetch-routing.md)
-- 收到 SIGHUP 或 provider 刷新时进行进程内重载：新配置先校验，再以不可变
+  每次定时刷新或控制器 PUT 只更新指定的提供者及其关联的路由和组。HTTP 提供者可指定
+  下载所用的出站或代理组。[单个提供者热更新](docs/i18n/zh-CN/provider-live-updates.md) · [下载路由](docs/i18n/zh-CN/provider-fetch-routing.md)
+- 收到 SIGHUP 时进行完整配置重载。新配置先校验，再以不可变
   快照原子发布。新流使用新快照；已建立的 TCP 连接和 UDP 流继续使用启动时的
   快照。监听器、TUN、eBPF 拓扑、DNS 监听、出站 mark、API 和日志过滤器变更
   仍需重启进程；见[重载](#重载)。
@@ -87,6 +84,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   环回 DNS 转发，应答保留原始地址和端口。Kotlin 持有原描述符。支持保护的 DNS 与代理
   拨号器通过 JNI 回调，在绑定或连接前保护套接字。这些路径已在 Linux 主机上测试。
   [TUN 描述符](docs/android-native.md) · [UDP 与 DNS](docs/android-udp.md) · [套接字保护及限制](docs/android-socket-protection.md)
+- Android 宿主应用可使用 Kotlin `:vpn` 服务库处理 VPN 授权、按应用选路和前台服务生命周期。
+  当前生产引擎会在加载 JNI 或创建 TUN 前返回 `E_ENGINE_UNAVAILABLE`。[Android VPN 服务库](docs/android-service.md)
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
   路由、fake-IP DNS 路由、基于解析器的 proxy-server 拨号、本地 SOCKS5 UDP
   入站，以及 DIRECT、fake-IP 和 SOCKS5 UDP 流的端到端测试。
@@ -94,16 +93,16 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 ## 尚未实现
 
 - 完整的 eBPF 数据面：使用 `bpf_sk_assign` 重定向到 TUN 的 TC redirect、本机
-  输出加速、流与 UDP NAT 状态，以及完整规则子集（域名、端口、源地址、进程/
+  输出加速、流与 UDP NAT 状态，以及完整规则子集（域名、通用端口规则、源地址、进程/
   UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证和
   rooted Android 的 root 辅助程序也仍待完成。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- 单独热切换某个 provider。
+
 - Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
   元组，因此无法进行进程/UID 匹配。
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`h2mux`、`yamux` 和 UDP 多路复用。
-- Kotlin `VpnService` 的启动与停止、TCP 数据包处理、APK 打包及真机验证。保护模式会
+- Android 服务与转发引擎的对接、TCP 数据包处理、APK 打包及真机验证。保护模式会
   阻止 Hysteria2、直连 DoQ 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 
@@ -142,8 +141,9 @@ cargo xtask bench --no-run # 仅编译基准目标
 
 `tests/netns/ebpf_bench.py` 在独立的 Linux 网络命名空间中测量混合 TPROXY/TUN
 和 eBPF 的转发性能。运行 `python3 tests/netns/ebpf_bench.py --smoke` 可进行
-无特权自检。基准报告列出了特权测试命令、实测吞吐量和延迟，以及仍待验证的
-CPU 开销。见 [Linux eBPF 数据面基准](docs/ebpf-benchmarks.md)。
+无特权自检。ABI 3 仍处于实验阶段，5% 性能回归门槛尚待专机复测、完整转发路径的 CPU
+计数和物理网卡验证。用历史 ABI 2 与 ABI 1 二进制仍可运行原来的 `--bin`、`--abi1-bin` 命令。
+[ABI 3 测量及限制](docs/ebpf-port-rules.md#benchmark) · [历史 ABI 2 对比](docs/ebpf-benchmarks.md#measured-three-mode-run)
 
 > 翻译说明：CI 矩阵、依赖检查与基准测试方法目前仅在英文
 > `docs/engineering.md` 中维护。
@@ -277,6 +277,9 @@ ebpf:
 计划大小；硬上限是 65,536。
 
 在 rule 模式下，内核计划编译开头一段互不重叠的 `IP-CIDR` 或 `IP-CIDR6` 规则。
+紧随其后的第一条规则若为指向内置 `DIRECT` 的精确 `DST-PORT` 或 `NETWORK,tcp`，
+可用于普通转发 IPv4 TCP 连接。前面的前缀优先，UDP 端口规则由用户态处理。[IPv4 TCP 规则](docs/ebpf-port-rules.md)
+
 末尾的 `MATCH,DIRECT` 可以提供默认路由，同时保留显式例外。IPv4 前缀指向支持 UDP
 的固定出站，且能够排除所有代理端点时，才有资格使用 `PROXY_UDP4`。代理组、REJECT、
 默认代理路由、IPv6 代理前缀和不支持的目标均交回普通捕获路径。启用嗅探或 fake-IP
@@ -383,18 +386,16 @@ proxy provider 的 `health-check` 定时检查其所有节点。设置 `lazy: tr
 组就会复用 provider 的结果。需要单独检查的组使用自己的结果进行路由选择。
 
 HTTP 和文件型的 proxy provider 与 rule provider 会按配置的正 `interval` 定时刷新；
-小于 60 秒的值会被提升到 60 秒，缺失或为零的 interval 不调度。HTTP 抓取限定为
-HTTP(S)，校验 header，使用 10 秒超时和 8 MiB 上限。内容变化后先解析提供者数据、
-重新加载配置并校验引擎快照，通过后才以 `0600` 权限原子替换缓存。抓取或校验失败时，
-保留上一份可用缓存。
+最短间隔为 60 秒。间隔缺失或为零时仍可手动 PUT。下载沿用 HTTP(S) 请求头校验、
+10 秒超时和 8 MiB 上限。守护进程用当前配置和其他已生效的提供者校验新内容，
+成功后以 `0600` 权限原子替换该提供者的 HTTP 缓存。抓取或校验失败时保留原缓存和路由。
 
 用 `proxy` 选择下载出站或组。显式指定 `DIRECT` 且源站使用 IP 字面量时，可在缓存缺失时
 首次下载。命名出站、代理组以及显式 `DIRECT` 的域名源站都需要预置缓存。选定路由拒绝连接时，
 本次下载终止。[HTTP 提供者下载路由](docs/i18n/zh-CN/provider-fetch-routing.md)
 
 文件型 provider 轮询文件的修改时间与长度。文件不可读或内容无效时，保留上一份可用快照。
-最多监视 512 个文件型 provider，每轮轮询最多执行 64 次文件元数据检查。同一轮刷新的变化
-合并为一次校验后的进程内重载。
+最多监视 512 个文件型 provider，每轮轮询最多执行 64 次文件元数据检查。每个提供者独立提交。
 
 原生 TOML rule provider 除 `type = "file"` 外，也支持 `type = "http"`，可设置
 `url`、`interval`（秒，或 `30s`、`5m`、`1h` 这类时长）、`proxy` 和 `header`
@@ -413,8 +414,9 @@ UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 
 
 回环测试验证 VLESS 的 HTTP/1.1 GET 和 POST 伪装，包括首个请求体与后续原始字节流。
 进程内自签名 TLS HTTP/2 服务端用于验证 ALPN、流量控制、HTTP/2 PUT、gRPC 帧格式
-及尾部标头。mihomo 仅在客户端实现 H2 PUT，因此该路径由进程内服务端测试。
-mihomo 配置测试集覆盖这三种传输。见[进程内 HTTP/2 测试](crates/xudao-proxy/src/http2/tests.rs)。
+及尾部标头。运行 `bash tests/interop/run-h2-go-peer.sh`，可通过独立的 Go TLS 对端验证
+VLESS 和 VMess 的 PUT 握手、双向传输和半关闭。mihomo 仅在客户端实现 H2 PUT，其配置测试集
+覆盖这三种传输。[Go 对端](tests/interop/run-h2-go-peer.sh) · [进程内 HTTP/2 测试](crates/xudao-proxy/src/http2/tests.rs)
 
 VMess/VLESS/Trojan 的 TCP、TLS、WebSocket 和 gRPC 路径，sing-mux `smux`
 （有无 padding），以及 Trojan 与 Shadowsocks UDP（旧版 AEAD 和 2022），
@@ -478,6 +480,8 @@ curl http://127.0.0.1:9090/providers/proxies
 curl http://127.0.0.1:9090/providers/proxies/subscription
 curl http://127.0.0.1:9090/providers/rules
 curl http://127.0.0.1:9090/providers/rules/ads
+curl -X PUT http://127.0.0.1:9090/providers/proxies/subscription
+curl -X PUT http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl http://127.0.0.1:9090/memory
@@ -522,8 +526,8 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 `GET /providers/proxies/<name>/healthcheck` 使用 provider 的健康检查 URL（未设置
 时使用默认健康 URL）按需探测 provider 中的每个节点，探测结束后返回 204。
 启用健康检查的 provider 还会按自己的周期检查所有节点。启用 `lazy` 时，首次使用会启动该周期。
-`GET /providers/rules/<name>` 是 xudao 的只读扩展；mihomo 只为规则 provider
-定义了刷新的 `PUT`。
+向 `/providers/proxies/<name>` 或 `/providers/rules/<name>` 发送 PUT 会等待指定提供者更新，
+成功后返回 204。[单个提供者热更新](docs/i18n/zh-CN/provider-live-updates.md)
 
 `GET /memory` 返回一次有界快照 `{"inuse":<常驻字节>,"oslimit":0}`，在 Linux
 和 Android 上读取 `/proc/self/status`。`inuse` 是进程常驻内存，不是垃圾回收
@@ -551,7 +555,8 @@ external-controller-cors:
 `POST /cache/fakeip/flush` 清除当前解析器中域名与 Fake-IP 的双向映射，返回
 `204 No Content`。已建立的 TCP 连接和 UDP 流可以继续传输。客户端若要使用已清除
 映射的地址建立新连接，需要重新解析域名。解析器会将清除的地址保留一个 DNS 应答
-TTL，期间不会将其分配给其他域名。未设置 secret 时，浏览器跨源发送的刷新请求
+TTL，单独更新提供者也会保留此期限。池中没有可安全分配的地址时，需合成地址的 A 查询返回
+`SERVFAIL`。未设置 secret 时，浏览器跨源发送的刷新请求
 须匹配 CORS 允许的来源，否则返回 `403 Forbidden`。[ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
 设置 `secret` 后需要带 `Authorization: Bearer <secret>`。监听非回环地址时必须设置
@@ -570,8 +575,8 @@ kill -HUP "$(pidof xudao)"
 使用其启动时的快照。规则、出站、代理组、同一监听地址上的 DNS nameserver 和
 策略、嗅探设置、模式、geo 数据、provider 定义以及 eBPF 规则映射计划都在进程
 内生效。运行时状态会保留：连接跟踪、健康历史、真实 IP 到域名的映射和 select
-组选择。fake-IP 分配属于解析器本地状态，因此受 DNS 影响的重载后，仍在使用旧
-fake-IP 的客户端可能需要重新解析。
+组选择。完整重载会创建新的 Fake-IP 分配器，使用缓存地址的客户端可能需要重新解析。
+单独更新提供者会保留有效映射和已清除地址的隔离期限。
 
 启用 `ebpf` 特性时，新的规则映射 generation 会在用户态快照交换之前安装，并在
 交换之后恢复。如果新规则没有可挂载的 DIRECT 计划，内核快速路径会在应用新用户
@@ -592,9 +597,8 @@ conntrack mark 保持其流决策。
 API 监听地址或 secret 变更会在重载前被拒绝；日志级别过滤器只安装一次，因此
 `log-level` 变更会通过 API 反映配置值，但要重启进程才会生效。
 
-HTTP proxy provider、rule provider 的定时刷新以及文件型 provider 的元数据轮询
-走同一路径。同一轮刷新的变化合并为一次重载。HTTP 候选数据未通过校验时保留原缓存和
-快照。文件型 provider 的修改无效时，原快照继续运行。
+单个提供者的更新与 SIGHUP 串行发布。更新依据正在使用的提供者定义，仅校验该提供者及其
+关联的路由和组。[单个提供者热更新](docs/i18n/zh-CN/provider-live-updates.md)
 
 ## 文档
 

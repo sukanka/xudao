@@ -7,6 +7,9 @@
   polling of file providers, and independent proxy-provider health checks.
   [ADR 0007](0007-zero-downtime-reload.md) · [ADR 0009](0009-scheduled-rule-provider-refresh.md) · [ADR 0013](0013-file-provider-refresh.md) · [ADR 0014](0014-proxy-provider-health.md)
 
+The reload step below is historical. Each changed provider now publishes its
+own validated snapshot. [ADR 0025](0025-provider-live-updates.md)
+
 ## Context
 
 HTTP proxy providers are subscriptions: their contents change after the daemon

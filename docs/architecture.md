@@ -103,14 +103,15 @@ then requests one of the following actions.
   An accepted request gets `0x2` and follows the standard IPv4 TUN route.
 - **PUNT** preserves the normal hybrid path and full rule evaluation.
 
-ABI 3 tags both address families with one generation. A zero publication word
-suspends TC decisions during reload. nftables closes new DIRECT admissions
+The experimental ABI 3 classifier tags both address families with one
+generation. A zero publication word suspends TC decisions during reload. nftables closes new DIRECT admissions
 before the snapshot swap and rechecks delayed marks against the current plan.
 Userspace retains existing relayed sessions and decides new sessions, including
 late IPv4 UDP requests. The existing relay owns bounded UDP flow state.
 
-The namespace benchmark measures forwarded traffic on the hybrid and eBPF
-paths. Local output, WAN ingress, raw TC redirect, TCP `bpf_sk_assign`, kernel
+The namespace benchmark measures forwarded traffic on hybrid and eBPF paths.
+Dedicated-host repeatability, forwarding CPU cost and the 5% regression gate
+remain open. Local output, WAN ingress, raw TC redirect, TCP `bpf_sk_assign`, kernel
 UDP NAT, and rooted Android support remain future work. [Benchmark results](ebpf-benchmarks.md)
 
 ## 5. Android paths
@@ -118,9 +119,12 @@ UDP NAT, and rooted Android support remain future work. [Benchmark results](ebpf
 ### 5.1 Unrooted: VpnService
 
 The native library implements cancellable TUN I/O, bounded UDP/DNS dispatch
-and a JNI callback for socket protection. The diagram and lifecycle below
-describe the planned service. Kotlin startup, TCP and device instrumentation
-are pending. [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
+and a JNI callback for socket protection. The Kotlin `:vpn` library handles
+consent, per-app policy and foreground service lifecycle. Its production
+engine returns `E_ENGINE_UNAVAILABLE` before JNI loading or TUN establishment.
+The diagram and steps below describe the planned forwarding path. Native
+engine startup, TCP forwarding and device validation are pending.
+[Service library](android-service.md) · [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
 
 ```mermaid
 flowchart LR
@@ -138,8 +142,8 @@ flowchart LR
    available as metadata.
 4. DNS is captured through the VPN DNS configuration and/or fake-IP; every upstream
    socket is protected.
-5. The service runs in the foreground with an ongoing notification and supports
-   always-on VPN and quick settings tiles.
+5. The service runs in the foreground with an ongoing notification. Its manifest
+   opts out of always-on VPN. Quick settings tiles are planned.
 
 ### 5.2 Rooted: eBPF
 
@@ -247,9 +251,9 @@ compare kernel plans with userspace first match.
 - Scheduled and on-demand refresh share a per-provider transaction. A changed
   file or HTTP response is staged against active providers. Group expansion,
   rule-set uses, health plans and the engine snapshot are validated before
-  cache and generation publication. The daemon preserves listener sockets and
-  provider polling deadlines. An HTTP `proxy` selector uses the active engine's
-  outbound transport. [Live provider updates](provider-live-updates.md) ·
+  cache and generation publication. Provider-only updates preserve listener
+  sockets, peer polling deadlines, valid fake-IP mappings and flush reservations.
+  An HTTP `proxy` selector uses the active engine's outbound transport. [Live provider updates](provider-live-updates.md) ·
   [ADR 0020](adr/0020-provider-fetch-routing.md) · [ADR 0025](adr/0025-provider-live-updates.md)
 - Process/UID metadata is attributed for Linux-local TCP connections and TUN UDP
   flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
@@ -296,7 +300,7 @@ crates/
   xudao-api/        HTTP/WebSocket control API
   xudao-common/     errors, logging, metrics, buffer pools
   xudao-android/    cdylib and JNI bindings
-android/            Kotlin app and Gradle project
+android/            Kotlin :vpn service library and Gradle project
 third_party/lwip/   vendored lwIP source, BSD-3-Clause
 docs/               architecture, engineering, config, i18n, licensing, ADRs
 tests/              network-namespace and compatibility tests

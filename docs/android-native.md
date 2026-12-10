@@ -5,8 +5,10 @@ TUN descriptor and an optional Android JNI bridge that holds one descriptor in
 `libxudao_android.so`. A `VpnService` can supply its TUN descriptor without root.
 The Rust UDP dispatcher accepts a nonblocking TUN descriptor and an injected
 traffic handler. The JNI socket protector registers the service callback used
-by eligible proxy and DNS sockets. The Kotlin service lifecycle, embedded-engine
-startup and TCP netstack are pending. [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
+by eligible proxy and DNS sockets. The Kotlin `:vpn` library owns the service
+lifecycle. Its production engine refuses startup before JNI loading or TUN
+creation. Embedded-engine startup and the TCP netstack are pending.
+[Service library](android-service.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
 
 ## Rust packet I/O
 
@@ -201,7 +203,7 @@ The UDP dispatcher, descriptor bridge and socket-protector JNI exports build
 together. With NDK r27d at API 24, `cargo check` and `cargo build --release`
 with `--features jni -Zbuild-std` passed for all three targets. Each library
 exported the seven JNI symbols and passed the verifier for all four `PT_LOAD`
-segments. Kotlin service startup, APK entry alignment, callbacks on a device,
-and the TCP datapath require separate validation.
+segments. End-to-end service startup with a forwarding engine, APK entry
+alignment, callbacks on a device and the TCP datapath require separate validation.
 
 Simplified Chinese translation pending.

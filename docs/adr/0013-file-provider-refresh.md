@@ -5,6 +5,9 @@
 - Deciders: xudao maintainers
 - Related: [0007](0007-zero-downtime-reload.md), [0009](0009-scheduled-rule-provider-refresh.md)
 
+The reload step below is historical. Each changed provider now publishes its
+own validated snapshot. [ADR 0025](0025-provider-live-updates.md)
+
 ## Context
 
 [0009](0009-scheduled-rule-provider-refresh.md) scheduled HTTP proxy and rule

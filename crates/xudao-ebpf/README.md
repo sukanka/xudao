@@ -1,7 +1,9 @@
 # xudao-ebpf
 
-Shared ABI 3 and TC ingress classifier for CIDR DIRECT, conditional IPv4 TCP
-DIRECT, and guarded IPv4 UDP delivery.
+Experimental ABI 3 and TC ingress classifier for CIDR DIRECT, conditional IPv4
+TCP DIRECT, and guarded IPv4 UDP delivery. The 5% performance regression gate
+remains open. [Benchmark results and limits](../../docs/ebpf-port-rules.md#benchmark)
+
 The crate is host-buildable: non-BPF targets compile only `src/abi.rs`.
 The classifier and the `aya-ebpf` dependency are compiled only for
 `bpfel-unknown-none`.

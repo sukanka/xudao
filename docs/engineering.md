@@ -85,8 +85,9 @@ cargo build --release -p xudao --features ebpf
 The Android native crate builds the UDP dispatcher, JNI descriptor bridge and
 socket-protection callback with `cargo ndk` and `--features jni`. The build
 guide lists the three ABI targets and the 16 KB `PT_LOAD` alignment check.
-Kotlin service and APK builds are pending.
-[Android native build and verification](android-native.md#build-and-verify)
+The separate Kotlin `:vpn` library has JVM lifecycle tests. The production
+forwarder, APK integration and device verification are pending.
+[Android service build](android-service.md#build-and-validation) · [Native build and verification](android-native.md#build-and-verify)
 
 ## 3. Rust and `unsafe`
 
@@ -191,8 +192,9 @@ snapshots for configuration. Measure before optimizing.
   compile-only tests are insufficient.
 - On rooted Android, the root helper loads eBPF; the app process does not.
 
-Linux uses ABI 3 for the TC ingress classifier. Both inner LPM tries use
-16-byte rule values with an operand for the conditional IPv4 TCP fallback.
+The opt-in Linux TC ingress classifier uses experimental ABI 3. Both inner
+LPM tries use 16-byte rule values with an operand for the conditional IPv4
+TCP fallback.
 The loader checks ELF version metadata, BTF map shapes and inner templates
 before attaching. The single publication word selects a slot by parity. An
 entry tag and a second state read protect against slot reuse. Check stats
@@ -254,15 +256,17 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
 
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the
-  `tun_netns` and `udp_netns` tests for real Linux TUN coverage. Kotlin service
-  and device instrumentation are pending. [Android native tests](android-native.md#build-and-verify)
+  `tun_netns` and `udp_netns` tests for real Linux TUN coverage. Kotlin JVM
+  tests cover per-app routing and service lifecycle. Forwarding through a real
+  Android VPN requires device instrumentation. [Service tests](android-service.md#build-and-validation) · [Native tests](android-native.md#build-and-verify)
 - **Compatibility:** the self-contained mihomo configuration corpus in
   `tests/compat/mihomo/` runs through `crates/xudao-config/tests/mihomo_corpus.rs`
   with semantic assertions and no network, root, or eBPF requirements:
   `cargo xtask compat --suite mihomo`. Run `tests/interop/run-mihomo.sh` for
   live wire coverage, including all four VMess/VLESS/Trojan gRPC configurations
   and Trojan clean close. Mihomo implements HTTP/2 PUT only as a client.
-  `crates/xudao-proxy/src/http2/tests.rs` exercises PUT against an in-process peer.
+  `crates/xudao-proxy/src/http2/tests.rs` exercises PUT in process. The
+  separate Go peer checks VLESS and VMess PUT on the wire.
 
 ### Independent HTTP/2 PUT reference peer
 
@@ -343,7 +347,8 @@ same namespace topology. It can also run an ABI 1 or ABI 2 reference binary. Use
 `python3 tests/netns/ebpf_bench.py --smoke` to check the harness locally.
 The privileged `--run` mode records packet rates, loss, latency, daemon CPU
 time, and path counters. The benchmark report documents the six-iteration
-comparison and the remaining forwarding CPU measurements. [Benchmark report](ebpf-benchmarks.md)
+historical ABI 2 comparison. The ABI 3 performance gate remains open pending
+forwarding CPU measurements and dedicated-host repeats. [Historical comparison](ebpf-benchmarks.md) · [ABI 3 measurements](ebpf-port-rules.md#benchmark)
 
 ## 15. Security and privileges
 

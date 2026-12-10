@@ -15,6 +15,10 @@
   qualification and validation on the minimum Linux version remain pending.
 - Related: [0010](0010-ebpf-fast-path.md), [0002](0002-hybrid-linux-datapath.md), [0007](0007-zero-downtime-reload.md), [architecture, sections 4 and 6–8](../architecture.md)
 
+The ABI 2 decision below describes the original UDP handoff. The experimental
+ABI 3 classifier retains that handoff and adds guarded IPv4 TCP rules.
+[ADR 0027](0027-ebpf-port-rules.md)
+
 ## Context
 
 ADR 0010 lets TC request DIRECT on a configured LAN ingress interface. Its other action, PUNT, leaves nftables to decide whether to capture the packet. In particular, even an exact destination-prefix match for a fixed proxy takes the full capture path. The next Phase 3 question is whether recognizing such a match at TC can reduce capture work while preserving forwarding policy. Outbound selection, protocol handling and reply delivery already work in userspace. Moving those into BPF would make a capture experiment much harder to verify. [Classifier](../../crates/xudao-ebpf/src/classifier.rs) · [Capture chains](../../crates/xudao-datapath/src/nft.rs)

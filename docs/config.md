@@ -378,8 +378,9 @@ port 53) and destination UDP port 443 follow normal capture.
 
 The GKI object builds with the `gki` feature. Android GKI 6.1 device validation
 and the root helper are pending. The Linux benchmark measures forwarded traffic,
-path counters, and daemon CPU time. Full forwarding CPU qualification is pending.
-[Benchmark results and limits](ebpf-benchmarks.md)
+path counters, and daemon CPU time. ABI 3 is experimental. Dedicated-host
+repeatability, forwarding CPU cost and the 5% regression gate remain open.
+[ABI 3 measurements](ebpf-port-rules.md#measured-run) · [Historical ABI 2 results](ebpf-benchmarks.md#measured-three-mode-run)
 
 Translation status: the `zh-CN` update for this section is pending.
 
@@ -1322,13 +1323,14 @@ while the old configuration stays live:
 
 API listen-address or secret changes are rejected before reload. The tracing
 log-level filter is installed once; a `log_level` change is reflected through
-the API but takes effect only after a process restart. Each snapshot owns its
-resolver and fake-IP allocator, so clients that still use a fake IP from before
-a DNS-affecting reload may need to re-resolve the name. Named provider
-updates use the same generation lock.
-They stage one provider against active peers and preserve listening sockets
-and provider polling deadlines. A changed payload rebuilds the snapshot's
-resolver and health loops. [Live provider updates](provider-live-updates.md)
+the API but takes effect only after a process restart. A full configuration
+reload creates a fresh resolver and fake-IP allocator. Clients with cached
+fake IPs may need to resolve their names again.
+
+A named provider update takes the same generation lock. It preserves listeners
+and peer polling deadlines. A changed payload rebuilds DNS policy, dialers
+and health loops. The new resolver shares the fake-IP allocator, so valid
+mappings and flush reservations survive publication. [Live provider updates](provider-live-updates.md)
 
 Translation status: the `zh-CN` update for this section is pending.
 
@@ -1366,8 +1368,8 @@ configured bearer secret. With a secretless controller, a browser POST from
 another origin must match the CORS allowlist or it receives `403 Forbidden`.
 Success returns `204 No Content`, including when the fake-IP table is empty or
 fake-IP mode is disabled. The resolver clears both mapping directions. Established flows keep their targets, and real DNS cache
-entries and learned real-IP associations stay available. Within the current
-snapshot, flushed addresses are reserved for one synthesized A-record TTL.
+entries and learned real-IP associations stay available. Flushed addresses
+are reserved for one synthesized A-record TTL across provider-only updates.
 A new connection using an unmapped fake IP is rejected. Clients can resolve
 the name again. If the pool has no safe address, eligible A queries receive
 `SERVFAIL` until an address is available. After reload the operation targets
@@ -1445,8 +1447,8 @@ errors. Startup and reload use the same validator.
   alias bombs, invalid regex.
 - `tests/interop/run-mihomo.sh` exercises live mihomo listeners for TCP, TLS,
   WebSocket, gRPC, smux, and UDP. It includes Trojan gRPC clean close. The
-  in-process HTTP/2 tests cover H2 PUT because mihomo's PUT transport is
-  client-only. [Protocol interop tests](../README.md#protocol-interop-tests)
+  in-process HTTP/2 tests and an independent Go TLS peer cover VMess and
+  VLESS H2 PUT. Mihomo implements PUT only as a client. [Go peer runner](../tests/interop/run-h2-go-peer.sh) · [Protocol interop tests](../README.md#protocol-interop-tests)
 - Sing-box peer tests and `xudao config convert` round-trip tests remain planned.
 
 ## 9. Open questions

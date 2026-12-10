@@ -93,15 +93,14 @@ Each snapshot owns its resolver and DNS dialer. The dialer holds a weak
 reference back to its own `EngineState`, so DNS upstream traffic configured
 through a proxy keeps the routes belonging to that resolver. The DNS service
 loads the current resolver once per request; requests already in flight finish
-with the previous resolver. Fake-IP allocations are resolver-local: an
-in-process reload rebuilds the allocator, so a client that still uses a fake IP
-from before a DNS-affecting reload may need to re-resolve the name. Existing
-connections are unaffected because they keep their old snapshot.
+with the previous resolver. Full configuration reload rebuilds the fake-IP
+allocator, so a client with a cached fake IP may need to resolve its name
+again. Established connections keep their mapped destinations.
 
-Provider refresh internals are unchanged. After reload, a new
-`ProviderRefreshTask` is spawned from the new provider definitions using the
-same `ReloadNotifier`, so the next changed cache still triggers the same
-validate-then-apply path. There is no re-exec and no signal to self.
+Named provider updates share the generation lock with full reload. They
+rebuild the resolver with a dialer for the new routes and retain the active
+fake-IP allocator, including reservations from a flush. Peer providers keep
+their polling deadlines. [Live provider updates](0025-provider-live-updates.md)
 
 ### API and logging constraints
 

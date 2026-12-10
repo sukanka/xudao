@@ -26,15 +26,15 @@ payload identical to the active one. Inspect the same URL with GET for node
 membership or `ruleCount`. Rule counts describe entries expanded by configured
 `RULE-SET` uses. An unreferenced rule provider reports zero.
 
-| HTTP status | Meaning                                                                                                      |
-| ----------- | ------------------------------------------------------------------------------------------------------------ |
-| 401         | A configured bearer secret was missing or incorrect.                                                         |
-| 404         | The requested namespace has no provider with this name (`provider-not-found`).                               |
-| 409         | The generation was retired, the file changed during validation, or multiple providers share the update path. |
-| 422         | The provider parser, dependent configuration, or engine rejected the candidate.                              |
-| 502         | The selected route or HTTP download failed.                                                                  |
-| 503         | The updater is unavailable or its 32-slot queue is full.                                                     |
-| 500         | A local read, cache write, worker, or generation installation failed.                                        |
+| HTTP status | Meaning |
+| --- | --- |
+| 401 | A configured bearer secret was missing or incorrect. |
+| 404 | The requested namespace has no provider with this name (`provider-not-found`). |
+| 409 | The generation was retired, the file changed during validation, or multiple providers share the update path. |
+| 422 | The provider parser, dependent configuration, or engine rejected the candidate. |
+| 502 | The selected route or HTTP download failed. |
+| 503 | The updater is unavailable or its 32-slot queue is full. |
+| 500 | A local read, cache write, worker, or generation installation failed. |
 
 Update failures return an English `message` and a stable `code`, for example
 `{"code":"provider-candidate-invalid","message":"Provider candidate failed validation"}`.
@@ -77,8 +77,8 @@ health loops start for the new snapshot. Active lazy checks resume. Matching
 outbounds retain their health history. The resolver starts with a fresh DNS
 answer cache and dials upstreams through the new routes. It shares the live
 fake-IP allocator with its predecessor. Clients can open new connections with
-valid cached fake IPs. A flush reserves addresses for the rest of their
-quarantine, even if it occurs while the update is being prepared. Established
+valid cached fake IPs. Flushed addresses stay reserved for one advertised A-record TTL,
+even if the flush occurs while the update is being prepared. Established
 TCP connections and UDP flows keep their original snapshot and outbound.
 A full configuration reload creates a fresh allocator.
 

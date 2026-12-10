@@ -10,6 +10,9 @@
   and candidate validation before cache publication. The historical text
   below describes the original behavior.
 
+The reload step below is historical. Each changed provider now publishes its
+own validated snapshot. [ADR 0025](0025-provider-live-updates.md)
+
 ## Context
 
 [0006](0006-scheduled-provider-refresh.md) scheduled only HTTP proxy
