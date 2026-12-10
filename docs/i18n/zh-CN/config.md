@@ -30,3 +30,11 @@ smux:
 `yamux` 为每条流使用 256 KiB 的接收窗口，并支持 TCP 半关闭。流打开失败时仅重试所配置的协议。
 启用复用的出站仅支持 TCP 或 WebSocket，使用 HTTP/1.1 伪装、HTTP/2 或 gRPC 时，
 原生 TOML 验证失败，Mihomo YAML 则跳过该节点并给出警告。
+
+# DNS 应答缓存
+
+[English](../../config.md#52-dns-resolver-and-engine-integration)
+
+DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclass 和上游列表标识为键。条目按应答和授权记录中的最小 TTL 过期，命中缓存不会递减 TTL；Fake-IP 合成应答不进入缓存。
+
+`cache-algorithm` 选择淘汰策略：`lru`（默认，最近最少使用）或 `arc`（自适应替换缓存）。两种策略都有固定上限，过期与淘汰互不影响。未知取值会使配置校验失败。原生 TOML 使用 `cache_algorithm`（别名 `cache-algorithm`），Mihomo YAML 使用 `cache-algorithm`。

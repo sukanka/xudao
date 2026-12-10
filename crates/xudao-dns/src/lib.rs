@@ -12,6 +12,7 @@ pub mod resolver;
 mod server;
 mod upstream;
 
+pub use cache::CacheAlgorithm;
 pub use domain_map::DomainMap;
 pub use fake_ip::FakeIpFilterMode;
 pub use hosts::HostsTable;

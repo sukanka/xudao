@@ -13,7 +13,7 @@ use crate::fetch::resolve_path;
 use crate::filter::CompiledFilter;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
+    ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
     ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig,
     HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
     ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
@@ -2169,9 +2169,14 @@ fn convert_dns(
         nameserver_policy.insert(key, servers);
     }
 
-    if dns.cache_algorithm.is_some() {
-        warnings.push("dns.cache-algorithm is ignored".to_string());
-    }
+    let cache_algorithm = match dns.cache_algorithm.as_deref() {
+        Some(value) => CacheAlgorithm::parse(value).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "unknown dns.cache-algorithm `{value}`; expected lru or arc"
+            ))
+        })?,
+        None => CacheAlgorithm::default(),
+    };
     if dns.fallback_filter.is_some() {
         warnings.push("dns.fallback-filter is ignored".to_string());
     }
@@ -2200,6 +2205,7 @@ fn convert_dns(
         direct_nameservers: parse_servers(&dns.direct_nameserver, "dns.direct-nameserver")?,
         direct_nameserver_follow_policy: dns.direct_nameserver_follow_policy.unwrap_or(false),
         prefer_h3: dns.prefer_h3,
+        cache_algorithm,
     })
 }
 
@@ -2302,6 +2308,50 @@ rules: ['MATCH,DIRECT']
                 "2001:db8::21".parse::<IpAddr>().expect("ip")
             ]
         );
+    }
+
+    #[test]
+    fn parses_dns_cache_algorithm_and_defaults_to_lru() {
+        let loaded = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  cache-algorithm: arc
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("config should parse");
+        assert_eq!(loaded.config.dns.cache_algorithm, CacheAlgorithm::Arc);
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("cache-algorithm"))
+        );
+
+        let loaded = crate::parse_mihomo("rules: ['MATCH,DIRECT']\n").expect("config should parse");
+        assert_eq!(loaded.config.dns.cache_algorithm, CacheAlgorithm::Lru);
+    }
+
+    #[test]
+    fn dns_cache_algorithm_is_case_insensitive() {
+        for (value, expected) in [("lru", CacheAlgorithm::Lru), ("ARC", CacheAlgorithm::Arc)] {
+            let loaded = crate::parse_mihomo(&format!(
+                "dns: {{enable: true, cache-algorithm: '{value}'}}\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .expect("config should parse");
+            assert_eq!(loaded.config.dns.cache_algorithm, expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_dns_cache_algorithm() {
+        let error = crate::parse_mihomo(
+            "dns: {enable: true, cache-algorithm: slru}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect_err("unknown algorithm");
+        assert!(error.to_string().contains("cache-algorithm"), "{error}");
     }
 
     #[test]

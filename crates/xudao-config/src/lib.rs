@@ -36,7 +36,7 @@ pub use load::{
     parse_mihomo, parse_native, prepare_from_path, prepare_from_path_with_options,
 };
 pub use model::{
-    ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
+    ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
     EBPF_MAX_RULES_HARD, EbpfConfig, ExternalControllerCors, FakeIpFilterMode, FindProcessMode,
     GroupKind, HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
     LogLevel, Mode, Outbound, PortRange, ProfileConfig, ProxyGroup, ProxyProvider,
