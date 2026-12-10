@@ -168,6 +168,7 @@ cp "$script_dir/../common/xudao.sysusers" "$top/SOURCES/xudao.sysusers"
 cp "$script_dir/../common/xudao.tmpfiles" "$top/SOURCES/xudao.tmpfiles"
 cp "$config" "$top/SOURCES/config.toml.example"
 cp "$repo_root/LICENSE" "$top/SOURCES/LICENSE"
+sh "$script_dir/../common/source-notices.sh" "$repo_root" >"$top/SOURCES/SOURCE-NOTICES.txt"
 
 sed \
     -e "s|@VERSION@|$version_escaped|g" \
@@ -224,14 +225,15 @@ printf '%s\n' "$changelog" | grep -q "$version" ||
 
 file_list=$(rpmq -l "$rpm_file")
 file_count=$(printf '%s\n' "$file_list" | grep -c .)
-[ "$file_count" -eq 6 ] || fail "unexpected payload file count: $file_count"
+[ "$file_count" -eq 7 ] || fail "unexpected payload file count: $file_count"
 for path in \
     /usr/bin/xudao \
     /usr/lib/systemd/system/xudao.service \
     /usr/lib/sysusers.d/xudao.conf \
     /usr/lib/tmpfiles.d/xudao.conf \
     /usr/share/xudao/config.toml.example \
-    /usr/share/licenses/xudao/LICENSE; do
+    /usr/share/licenses/xudao/LICENSE \
+    /usr/share/licenses/xudao/SOURCE-NOTICES.txt; do
     printf '%s\n' "$file_list" | grep -qx "$path" || fail "missing $path"
 done
 if printf '%s\n' "$file_list" | grep -Eq '^/(etc|var)/'; then
@@ -247,7 +249,8 @@ for path in \
     /usr/lib/sysusers.d/xudao.conf \
     /usr/lib/tmpfiles.d/xudao.conf \
     /usr/share/xudao/config.toml.example \
-    /usr/share/licenses/xudao/LICENSE; do
+    /usr/share/licenses/xudao/LICENSE \
+    /usr/share/licenses/xudao/SOURCE-NOTICES.txt; do
     case "$path" in
     /usr/bin/xudao) expected="-rwxr-xr-x root root" ;;
     *) expected="-rw-r--r-- root root" ;;

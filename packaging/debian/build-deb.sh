@@ -206,6 +206,7 @@ install -Dm0644 "$script_dir/../common/xudao.tmpfiles" \
     "$pkgroot/usr/lib/tmpfiles.d/xudao.conf"
 install -Dm0644 "$config" "$pkgroot/usr/share/xudao/config.toml.example"
 install -Dm0644 "$script_dir/copyright" "$pkgroot/usr/share/doc/xudao/copyright"
+sh "$script_dir/../common/source-notices.sh" "$repo_root" >"$pkgroot/usr/share/doc/xudao/SOURCE-NOTICES.txt"
 
 if ! changelog_date=$(date -u -R -d "@$SOURCE_DATE_EPOCH" 2>/dev/null); then
     changelog_date=$(date -u -R)

@@ -182,7 +182,8 @@ expected_payload=$(printf '%s\n' \
     usr/lib/sysusers.d/xudao.conf \
     usr/lib/tmpfiles.d/xudao.conf \
     usr/share/xudao/config.toml.example \
-    usr/share/licenses/xudao/LICENSE | LC_ALL=C sort)
+    usr/share/licenses/xudao/LICENSE \
+    usr/share/licenses/xudao/SOURCE-NOTICES.txt | LC_ALL=C sort)
 [ "$actual_payload" = "$expected_payload" ] ||
     fail "unexpected package payload:
 $actual_payload"
@@ -197,7 +198,8 @@ for path in \
     usr/lib/sysusers.d/xudao.conf \
     usr/lib/tmpfiles.d/xudao.conf \
     usr/share/xudao/config.toml.example \
-    usr/share/licenses/xudao/LICENSE; do
+    usr/share/licenses/xudao/LICENSE \
+    usr/share/licenses/xudao/SOURCE-NOTICES.txt; do
     line=$(printf '%s\n' "$listing" | grep " $path$" || true)
     case "$line" in
     -rw-r--r--*root*root*) ;;

@@ -44,7 +44,7 @@ gradle -p android --max-workers=1 :vpn:testDebugUnitTest :vpn:assembleRelease
 
 By default `:vpn:assembleRelease` leaves native packaging to the host. To include the libraries in the AAR, build all three from the same checkout and `Cargo.lock` with the same Cargo features. Use `jni` for the default protocols (Rust 1.88+) or `jni,ssh` for opt-in SSH (Rust 1.89+). The protected-socket restrictions apply to both builds. [Native toolchain and targets](android-native.md#build-and-verify) · [Socket protection](android-socket-protection.md#socket-paths)
 
-From the repository root, set `ANDROID_NDK_HOME` to your NDK and `XUDAO_THIRD_PARTY_NOTICES` to the reviewed notices for this build. Include the locked Android dependencies, their license texts and copyright notices, and the applicable runtime notices. Include Yamux and, when enabled, the SSH dependencies. [Licensing](licensing.md#6-compliance-checks)
+From the repository root, set `ANDROID_NDK_HOME` to your NDK and `XUDAO_THIRD_PARTY_NOTICES` to the reviewed notices for this build. Include the locked Android dependencies, their license texts and copyright notices, and the applicable runtime notices. Include Yamux, the TLS dependencies, and, when enabled, the SSH dependencies. Add the vendored and adapted source licenses from `sh packaging/common/source-notices.sh .` to the bundle's notices. [Source inventory](../third_party/README.md) · [Licensing](licensing.md#6-compliance-checks)
 
 ```sh
 set -eu

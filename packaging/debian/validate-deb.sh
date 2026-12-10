@@ -50,6 +50,7 @@ for path in \
     ./usr/lib/tmpfiles.d/xudao.conf \
     ./usr/share/xudao/config.toml.example \
     ./usr/share/doc/xudao/copyright \
+    ./usr/share/doc/xudao/SOURCE-NOTICES.txt \
     ./usr/share/doc/xudao/changelog.Debian.gz; do
     printf '%s\n' "$contents" | grep -q " $path$" || fail "missing $path"
 done
@@ -76,6 +77,7 @@ for path in \
     ./usr/lib/tmpfiles.d/xudao.conf \
     ./usr/share/xudao/config.toml.example \
     ./usr/share/doc/xudao/copyright \
+    ./usr/share/doc/xudao/SOURCE-NOTICES.txt \
     ./usr/share/doc/xudao/changelog.Debian.gz; do
     line=$(printf '%s\n' "$fsys" | grep " $path$" || true)
     case "$line" in

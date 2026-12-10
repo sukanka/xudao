@@ -23,6 +23,7 @@ Source2:        xudao.sysusers
 Source3:        xudao.tmpfiles
 Source4:        config.toml.example
 Source5:        LICENSE
+Source6:        SOURCE-NOTICES.txt
 
 Requires(pre):  /usr/bin/getent
 Requires(pre):  /usr/sbin/groupadd
@@ -52,6 +53,7 @@ install -Dm0644 %{SOURCE2} %{buildroot}%{_sysusersdir}/xudao.conf
 install -Dm0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/xudao.conf
 install -Dm0644 %{SOURCE4} %{buildroot}%{_datadir}/xudao/config.toml.example
 install -Dm0644 %{SOURCE5} %{buildroot}%{_licensedir}/xudao/LICENSE
+install -Dm0644 %{SOURCE6} %{buildroot}%{_licensedir}/xudao/SOURCE-NOTICES.txt
 find %{buildroot} -type f -exec touch -d "@%{xudao_source_date_epoch}" {} +
 
 %pre
@@ -117,6 +119,7 @@ fi
 %attr(0644,root,root) %{_tmpfilesdir}/xudao.conf
 %attr(0644,root,root) %{_datadir}/xudao/config.toml.example
 %license %{_licensedir}/xudao/LICENSE
+%license %{_licensedir}/xudao/SOURCE-NOTICES.txt
 
 %changelog
 * @CHANGELOG_DATE@ @MAINTAINER@ - %{version}-%{release}

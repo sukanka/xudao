@@ -116,6 +116,7 @@ The payload contains only:
 | `/usr/lib/tmpfiles.d/xudao.conf`           | `0644 root:root` | config/state directories |
 | `/usr/share/xudao/config.toml.example`     | `0644 root:root` | sample config            |
 | `/usr/share/doc/xudao/copyright`           | `0644 root:root` | GPL-3.0-only notice      |
+| `/usr/share/doc/xudao/SOURCE-NOTICES.txt`  | `0644 root:root` | vendored source notices  |
 | `/usr/share/doc/xudao/changelog.Debian.gz` | `0644 root:root` | generated changelog      |
 
 `/etc/xudao` and `/var/lib/xudao` are intentionally not in the payload.
@@ -187,14 +188,15 @@ supported. The package is named `xudao`, conflicts with and replaces
 
 The payload contains:
 
-| Path                                    | Mode             | Purpose                  |
-| --------------------------------------- | ---------------- | ------------------------ |
-| `/usr/bin/xudao`                        | `0755 root:root` | daemon                   |
-| `/usr/lib/systemd/system/xudao.service` | `0644 root:root` | unit                     |
-| `/usr/lib/sysusers.d/xudao.conf`        | `0644 root:root` | service account          |
-| `/usr/lib/tmpfiles.d/xudao.conf`        | `0644 root:root` | config/state directories |
-| `/usr/share/xudao/config.toml.example`  | `0644 root:root` | sample config            |
-| `/usr/share/licenses/xudao/LICENSE`     | `0644 root:root` | GPL-3.0-only text        |
+| Path                                           | Mode             | Purpose                  |
+| ---------------------------------------------- | ---------------- | ------------------------ |
+| `/usr/bin/xudao`                               | `0755 root:root` | daemon                   |
+| `/usr/lib/systemd/system/xudao.service`        | `0644 root:root` | unit                     |
+| `/usr/lib/sysusers.d/xudao.conf`               | `0644 root:root` | service account          |
+| `/usr/lib/tmpfiles.d/xudao.conf`               | `0644 root:root` | config/state directories |
+| `/usr/share/xudao/config.toml.example`         | `0644 root:root` | sample config            |
+| `/usr/share/licenses/xudao/LICENSE`            | `0644 root:root` | GPL-3.0-only text        |
+| `/usr/share/licenses/xudao/SOURCE-NOTICES.txt` | `0644 root:root` | vendored source notices  |
 
 `/etc/xudao` and `/var/lib/xudao` are not in the payload. There is no
 `.install` hook: systemd's pacman hooks apply the sysusers and tmpfiles files,
@@ -270,14 +272,15 @@ glibc you intend to support.
 The payload path and mode layout matches the Arch package; RPM keeps the
 prebuilt binary unstripped:
 
-| Path                                    | Mode             | Purpose                  |
-| --------------------------------------- | ---------------- | ------------------------ |
-| `/usr/bin/xudao`                        | `0755 root:root` | daemon                   |
-| `/usr/lib/systemd/system/xudao.service` | `0644 root:root` | unit                     |
-| `/usr/lib/sysusers.d/xudao.conf`        | `0644 root:root` | service account          |
-| `/usr/lib/tmpfiles.d/xudao.conf`        | `0644 root:root` | config/state directories |
-| `/usr/share/xudao/config.toml.example`  | `0644 root:root` | sample config            |
-| `/usr/share/licenses/xudao/LICENSE`     | `0644 root:root` | GPL-3.0-only text        |
+| Path                                           | Mode             | Purpose                  |
+| ---------------------------------------------- | ---------------- | ------------------------ |
+| `/usr/bin/xudao`                               | `0755 root:root` | daemon                   |
+| `/usr/lib/systemd/system/xudao.service`        | `0644 root:root` | unit                     |
+| `/usr/lib/sysusers.d/xudao.conf`               | `0644 root:root` | service account          |
+| `/usr/lib/tmpfiles.d/xudao.conf`               | `0644 root:root` | config/state directories |
+| `/usr/share/xudao/config.toml.example`         | `0644 root:root` | sample config            |
+| `/usr/share/licenses/xudao/LICENSE`            | `0644 root:root` | GPL-3.0-only text        |
+| `/usr/share/licenses/xudao/SOURCE-NOTICES.txt` | `0644 root:root` | vendored source notices  |
 
 `/etc/xudao` and `/var/lib/xudao` are not in the payload.
 
