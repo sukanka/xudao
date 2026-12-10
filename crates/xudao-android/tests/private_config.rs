@@ -7,6 +7,8 @@ use std::net::{SocketAddr, TcpListener};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tempfile::tempdir;
 use xudao_android::config::{AndroidConfigError, load};
@@ -14,6 +16,7 @@ use xudao_config::{
     EbpfConfig, FindProcessMode, GeoSiteData, ProviderCachePublication, ProviderSource,
     load_from_path,
 };
+use xudao_core::Engine;
 
 fn write_private(path: &Path, bytes: impl AsRef<[u8]>) {
     OpenOptions::new()
@@ -419,6 +422,216 @@ fn local_refresh_stays_anchored_after_root_rename_and_rechecks_each_leaf() {
     symlink(root.join("rules"), renamed.join("rules")).unwrap();
     assert!(update().is_err());
     assert!(ProviderCachePublication::for_loaded(source).is_err());
+}
+
+async fn poll_for_rules(engine: &Engine, count: usize) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.config().rule_providers["ads"].rule_count != count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("scheduled refresh of the pinned file");
+}
+
+#[tokio::test]
+async fn embedded_provider_worker_follows_the_private_root_across_directory_changes() {
+    let sandbox = tempdir().unwrap();
+    let root = sandbox.path().join("app");
+    let moved = sandbox.path().join("moved");
+    fs::create_dir_all(root.join("data")).unwrap();
+    let path = root.join("config.yaml");
+    write_private(
+        &path,
+        r#"
+rule-providers:
+  ads: {type: file, behavior: domain, format: text, path: data/rules, interval: 60}
+rules: ['RULE-SET,ads,REJECT', 'MATCH,DIRECT']
+"#,
+    );
+    write_private(&root.join("data/rules"), "one.example\n");
+    let engine = Arc::new(Engine::new(load(&root, &path, 1500).unwrap().config).unwrap());
+    #[cfg(target_os = "android")]
+    {
+        assert!(matches!(
+            Arc::clone(&engine).start_embedded().await,
+            Err(xudao_core::CoreError::Protect(_))
+        ));
+        xudao_android::protect::install_protect_fd(
+            xudao_android::protect::android_protector(),
+            |_| false,
+        )
+        .unwrap();
+    }
+    let mut server = Arc::clone(&engine).start_embedded().await.unwrap();
+    assert!(server.addresses().is_empty());
+
+    fs::rename(&root, &moved).unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    write_private(&root.join("data/rules"), "decoy.example\n");
+    let rules = moved.join("data/rules");
+    write_private(&rules, "one.example\ntwo.example\n");
+    poll_for_rules(&engine, 2).await;
+    write_private(&rules, "one.example\ntwo.example\nthree.example\n");
+    poll_for_rules(&engine, 3).await;
+
+    let snapshot = engine.config();
+    fs::rename(moved.join("data"), moved.join("saved")).unwrap();
+    symlink(root.join("data"), moved.join("data")).unwrap();
+    assert!(
+        engine
+            .refresh_provider(ProviderSource::Rule, "ads")
+            .await
+            .is_err()
+    );
+    fs::remove_file(moved.join("data")).unwrap();
+    fs::rename(moved.join("saved"), moved.join("data")).unwrap();
+    fs::remove_file(&rules).unwrap();
+    symlink(root.join("data/rules"), &rules).unwrap();
+    assert!(
+        engine
+            .refresh_provider(ProviderSource::Rule, "ads")
+            .await
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&snapshot, &engine.config()));
+    fs::remove_file(&rules).unwrap();
+    write_private(&rules, "recovered.example\n");
+    engine
+        .refresh_provider(ProviderSource::Rule, "ads")
+        .await
+        .unwrap();
+    assert_eq!(engine.config().rule_providers["ads"].rule_count, 1);
+    assert!(engine.config().inbounds.is_empty());
+    let reload = || {
+        load(&moved, &moved.join("config.yaml"), 1500)
+            .unwrap()
+            .config
+    };
+    server.reload(reload()).unwrap();
+    #[cfg(target_os = "android")]
+    {
+        xudao_android::protect::android_protector().revoke();
+        let snapshot = engine.config();
+        assert!(matches!(
+            server.reload(reload()),
+            Err(xudao_core::CoreError::Protect(_))
+        ));
+        assert!(Arc::ptr_eq(&snapshot, &engine.config()));
+    }
+    server.shutdown();
+}
+
+// The Linux host can receive a real DIRECT health probe as a positive control.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn private_reload_validates_before_health_or_provider_networking() {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::timeout;
+    use xudao_core::CoreError;
+
+    let root = tempdir().unwrap();
+    let path = root.path().join("vpn.yaml");
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/check", origin.local_addr().unwrap());
+    let eager = format!(
+        "proxy-groups:\n  - {{name: eager, type: url-test, proxies: [DIRECT], url: '{url}', lazy: false}}\n"
+    );
+    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let nameserver = format!("'udp://{}'", upstream.local_addr().unwrap());
+    let profile = |answer: &str, servers: &str| {
+        format!(
+            "dns: {{enable: true, nameserver: [{servers}], use-hosts: true, use-system-hosts: false}}\nhosts: {{vpn.test: {answer}}}\nrules: ['MATCH,DIRECT']\n"
+        )
+    };
+    let initial = profile("192.0.2.1", &nameserver);
+    let next = profile("192.0.2.2", &nameserver) + &eager;
+    let invalid = profile("192.0.2.2", &format!("{nameserver}, 'udp://127.0.0.1:0'")) + &eager;
+    let read = || load(root.path(), &path, 1500);
+    write_private(&path, &invalid);
+    assert!(matches!(
+        Engine::new(read().unwrap().config),
+        Err(CoreError::Dns { .. })
+    ));
+    write_private(&path, initial);
+    let engine = Arc::new(Engine::new(read().unwrap().config).unwrap());
+    let mut server = Arc::clone(&engine).start_embedded().await.unwrap();
+    let dns = server.addresses()[0].1;
+    let query = || async {
+        let client = xudao_dns::Resolver::new(xudao_dns::ResolverOptions {
+            nameservers: vec![dns.to_string()],
+            ipv6: false,
+            ..Default::default()
+        })
+        .unwrap();
+        timeout(Duration::from_secs(2), client.resolve_direct("vpn.test"))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let snapshot = engine.config();
+    write_private(&path, &invalid);
+    assert!(matches!(
+        server.reload(read().unwrap().config),
+        Err(CoreError::Dns { .. })
+    ));
+
+    let cache = root.path().join("rules.txt");
+    write_private(
+        &path,
+        format!(
+            "{next}rule-providers:\n  sub: {{type: http, path: rules.txt, behavior: domain, format: text, proxy: DIRECT, url: '{url}'}}\n"
+        ),
+    );
+    for seeded in [false, true] {
+        if seeded {
+            write_private(&cache, "old.example\n");
+        }
+        assert_eq!(read().unwrap_err(), AndroidConfigError::Unsupported);
+        assert_eq!(
+            fs::read_to_string(&cache).ok().as_deref(),
+            seeded.then_some("old.example\n")
+        );
+    }
+
+    // Fail at the publication barrier after the resolver and health plans were built.
+    write_private(
+        &path,
+        format!(
+            "{next}rule-providers:\n  sub: {{type: file, path: rules.txt, behavior: domain, format: text}}\n"
+        ),
+    );
+    let stale = read().unwrap().config;
+    write_private(&cache, "new.example\n");
+    assert!(matches!(server.reload(stale), Err(CoreError::Config(_))));
+    assert!(Arc::ptr_eq(&snapshot, &engine.config()));
+    assert_eq!(query().await, [std::net::Ipv4Addr::new(192, 0, 2, 1)]);
+    assert!(
+        timeout(Duration::from_millis(150), origin.accept())
+            .await
+            .is_err()
+    );
+
+    assert_eq!(
+        upstream.recv_from(&mut [0; 512]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    server.reload(read().unwrap().config).unwrap();
+    assert_eq!(server.addresses()[0].1, dns);
+    assert_eq!(query().await, [std::net::Ipv4Addr::new(192, 0, 2, 2)]);
+    timeout(Duration::from_secs(5), async {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let mut prefix = [0; 11];
+        stream.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"GET /check ");
+    })
+    .await
+    .expect("accepted reload starts the configured probe");
+    server.shutdown();
 }
 
 #[test]

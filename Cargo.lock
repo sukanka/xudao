@@ -2926,6 +2926,7 @@ dependencies = [
  "tokio",
  "xudao-common",
  "xudao-config",
+ "xudao-core",
  "xudao-dns",
  "xudao-proxy",
 ]

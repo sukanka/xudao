@@ -26,15 +26,32 @@ const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) static CACHE_PUBLICATION: Mutex<()> = Mutex::new(());
 
+/// Metadata used to detect changes between provider polls and during publication.
 #[derive(PartialEq, Eq)]
-struct FileIdentity {
+pub struct ProviderFileIdentity {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
     inode: (u64, u64, i64, i64),
 }
 
-impl FileIdentity {
+impl ProviderFileIdentity {
+    /// Read the identity through the same directory capability used to load this source.
+    pub fn read(
+        path: &Path,
+        source: Option<&crate::ProviderConfigSource>,
+    ) -> std::io::Result<Self> {
+        Self::read_with(path, source.and_then(|s| s.private.as_ref()))
+    }
+
+    fn read_with(path: &Path, private: Option<&PrivateFiles>) -> std::io::Result<Self> {
+        let metadata = match private {
+            Some(files) => (files.0)(path)?.metadata(),
+            None => fs::metadata(path),
+        }?;
+        Ok(Self::from_metadata(metadata))
+    }
+
     fn from_metadata(metadata: fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -52,12 +69,8 @@ impl FileIdentity {
     }
 
     fn at(path: &Path, private: Option<&PrivateFiles>) -> Result<Option<Self>, ConfigError> {
-        let metadata = match private {
-            Some(files) => (files.0)(path).and_then(|file| file.metadata()),
-            None => fs::metadata(path),
-        };
-        match metadata {
-            Ok(metadata) => Ok(Some(Self::from_metadata(metadata))),
+        match Self::read_with(path, private) {
+            Ok(identity) => Ok(Some(identity)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(ConfigError::Read {
                 path: path.to_path_buf(),
@@ -69,7 +82,7 @@ impl FileIdentity {
 
 #[derive(Default)]
 pub(crate) struct ObservedProviders {
-    paths: BTreeMap<PathBuf, Option<FileIdentity>>,
+    paths: BTreeMap<PathBuf, Option<ProviderFileIdentity>>,
     private: Option<PrivateFiles>,
 }
 
@@ -93,7 +106,7 @@ impl ObservedProviders {
                 path: path.into(),
                 source,
             })?;
-            let identity = FileIdentity::from_metadata(metadata);
+            let identity = ProviderFileIdentity::from_metadata(metadata);
             match self.paths.entry(path.into()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(Some(identity));
@@ -117,7 +130,7 @@ impl ObservedProviders {
         if !self.paths.contains_key(path) {
             self.paths.insert(
                 path.to_path_buf(),
-                FileIdentity::at(path, self.private.as_ref())?,
+                ProviderFileIdentity::at(path, self.private.as_ref())?,
             );
         }
         Ok(())
@@ -125,7 +138,7 @@ impl ObservedProviders {
 
     pub(crate) fn verify(&self) -> Result<(), ConfigError> {
         for (path, identity) in &self.paths {
-            if FileIdentity::at(path, self.private.as_ref())? != *identity {
+            if ProviderFileIdentity::at(path, self.private.as_ref())? != *identity {
                 return Err(ConfigError::Invalid(format!(
                     "provider file {} changed during validation [provider-cache-conflict]",
                     path.display(),

@@ -201,7 +201,10 @@ impl Config {
                     .replace_rule_provider(&mut config, rules, name, path, &bytes, &mut warnings)
                     .map_err(|_| invalid())?,
             }
-            crate::load::validate(&config, &mut warnings, next.format, next.private.is_some())
+            // The running snapshot already owns its listener topology. An embedder
+            // can normalize a desktop source before starting the engine as well.
+            let embedded = next.private.is_some() || self.inbounds.is_empty();
+            crate::load::validate(&config, &mut warnings, next.format, embedded)
                 .map_err(|_| invalid())?;
             next.inputs.digests.insert(path.clone(), digest);
             config.provider_source = Some(Arc::new(next));

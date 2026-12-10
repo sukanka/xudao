@@ -18,15 +18,15 @@ use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
-#[cfg(target_os = "linux")]
-use xudao_config::TunConfig;
 use xudao_config::{
     Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
     FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GeoSiteData, GroupKind, Inbound,
-    InboundProtocols, Mode, Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate,
+    Mode, Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate,
     ProviderCachePublication, ProviderCacheStatus, ProviderRefreshError, ProviderSource,
     ProxyGroup, ProxyProviderKind, REJECT, StreamTransport as ConfigTransport,
 };
+#[cfg(target_os = "linux")]
+use xudao_config::{InboundProtocols, TunConfig};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer};
 use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
@@ -1668,32 +1668,14 @@ impl EngineState {
         name: &str,
         bytes: Option<Vec<u8>>,
     ) -> Result<(PreparedProviderUpdate, Option<Arc<Self>>), ProviderRefreshError> {
-        // Provider replay uses the daemon config validator, which requires an
-        // inbound and a fixed DNS port. Supply its topology only on the copy
-        // used for validation, and restore the embedded topology before build.
-        let daemon_config = self.config.inbounds.is_empty().then(|| {
-            let mut config = self.config.as_ref().clone();
-            config.inbounds.push(Inbound {
-                name: "embedded".into(),
-                listen: EMBEDDED_DNS_LISTEN,
-                protocols: InboundProtocols::HTTP,
-                transparent: false,
-                block_quic: false,
-            });
-            config.dns.listen = None;
-            config
-        });
-        let mut prepared = daemon_config
-            .as_ref()
-            .unwrap_or(&self.config)
-            .prepare_provider_update(self.rules.rules(), source, name, bytes)?;
+        let mut prepared =
+            self.config
+                .prepare_provider_update(self.rules.rules(), source, name, bytes)?;
         let candidate = prepared
             .config
             .take()
             .map(|mut config| {
-                if daemon_config.is_some() {
-                    config.inbounds.clear();
-                    config.dns.listen = self.config.dns.listen;
+                if self.config.inbounds.is_empty() {
                     validate_embedded_config(&config).map_err(|_| {
                         ProviderRefreshError::new(
                             "provider-candidate-engine-invalid",

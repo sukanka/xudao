@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use xudao_config::{
     Config, MAX_PROVIDER_BYTES, MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus,
-    ProviderRefreshError, ProviderSource, ProxyProviderKind, download_direct_provider,
-    routed_provider_request,
+    ProviderConfigSource, ProviderFileIdentity, ProviderRefreshError, ProviderSource,
+    ProxyProviderKind, download_direct_provider, routed_provider_request,
 };
 
 use crate::Engine;
@@ -171,6 +171,7 @@ impl ProviderRefreshTask {
         tokio::spawn(run(requests, stop, Arc::downgrade(engine), generation));
         let schedule = tokio::spawn(schedule(
             scheduled_providers(config),
+            config.provider_source.clone(),
             updates.clone(),
             observer,
         ));
@@ -262,19 +263,13 @@ async fn update(
     .map_err(worker_error)?
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Fingerprint {
-    modified: Option<SystemTime>,
-    len: u64,
-}
-
 struct ScheduledProvider {
     source: ProviderSource,
     name: String,
     interval: Duration,
     next_due: Option<Instant>,
     file: Option<PathBuf>,
-    fingerprint: Option<Fingerprint>,
+    fingerprint: Option<ProviderFileIdentity>,
 }
 
 fn scheduled_providers(config: &Config) -> Vec<ScheduledProvider> {
@@ -318,22 +313,22 @@ fn scheduled_providers(config: &Config) -> Vec<ScheduledProvider> {
 }
 
 impl ScheduledProvider {
-    async fn check(&mut self, updates: &ProviderUpdates) -> Result<ProviderCacheStatus> {
+    async fn check(
+        &mut self,
+        updates: &ProviderUpdates,
+        source: Option<&Arc<ProviderConfigSource>>,
+    ) -> Result<ProviderCacheStatus> {
         if let Some(path) = self.file.clone() {
-            let metadata = tokio::task::spawn_blocking(move || std::fs::metadata(path))
-                .await
-                .map_err(worker_error)?
-                .map_err(|_| {
-                    ProviderRefreshError::new(
-                        "file-metadata",
-                        "could not read provider file metadata",
-                    )
-                })?;
-            let fingerprint = Fingerprint {
-                modified: metadata.modified().ok(),
-                len: metadata.len(),
-            };
-            if self.fingerprint == Some(fingerprint) {
+            let source = source.cloned();
+            let fingerprint = tokio::task::spawn_blocking(move || {
+                ProviderFileIdentity::read(&path, source.as_deref())
+            })
+            .await
+            .map_err(worker_error)?
+            .map_err(|_| {
+                ProviderRefreshError::new("file-metadata", "could not read provider file metadata")
+            })?;
+            if self.fingerprint.as_ref() == Some(&fingerprint) {
                 return Ok(ProviderCacheStatus::Unchanged);
             }
             // Record the successful application below. A transient failure can
@@ -348,6 +343,7 @@ impl ScheduledProvider {
 
 async fn schedule(
     mut providers: Vec<ScheduledProvider>,
+    source: Option<Arc<ProviderConfigSource>>,
     updates: ProviderUpdates,
     observer: Option<ReloadNotifier>,
 ) {
@@ -367,7 +363,7 @@ async fn schedule(
                 file_budget -= 1;
             }
             provider.next_due = now.checked_add(provider.interval);
-            match provider.check(&updates).await {
+            match provider.check(&updates, source.as_ref()).await {
                 Ok(ProviderCacheStatus::Changed) => {
                     changed = true;
                     tracing::info!(source = provider.source.label(), provider = %provider.name, "provider update committed");

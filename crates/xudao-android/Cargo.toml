@@ -30,4 +30,6 @@ jni = { version = "0.22", optional = true }
 hickory-proto.workspace = true
 tempfile = "3"
 rustix = { version = "1", features = ["net"] }
+tokio = { workspace = true, features = ["test-util"] }
+xudao-core = { path = "../xudao-core" }
 xudao-dns = { path = "../xudao-dns" }

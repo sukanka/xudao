@@ -41,7 +41,7 @@ pub use model::{
     SnifferProtocol, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
     VmessOutbound, WsOptions,
 };
-pub use provider_files::DirectSeedFetcher;
+pub use provider_files::{DirectSeedFetcher, ProviderFileIdentity};
 pub use provider_update::{PreparedProviderUpdate, ProviderSource};
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
