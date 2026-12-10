@@ -51,8 +51,10 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   和 UDP 连接共享一次域名解析与 QUIC 认证。
   Trojan、VLESS、VMess 和 Hysteria2 会遵循 `skip-cert-verify` 并给出警告。
   TCP 是默认传输。详见[传输配置](docs/config.md#stream-transports)和下方 UDP 矩阵。
-  VMess、VLESS 和 Trojan 支持通过 [sing-mux `smux`](docs/config.md#outbound-tcp-multiplexing)
-  在 TCP 和 WebSocket 传输上复用 TCP 流。
+  VMess AEAD、VLESS 和 Trojan 支持通过 sing-mux 在 TCP 和 WebSocket 传输上复用 TCP 流。
+  在原生 TOML 和 Mihomo YAML 中，启用 `smux` 后，省略 `protocol` 或将其设为空字符串时，
+  默认使用 `h2mux`。显式设置为 `smux` 可使用 smux v1。两种协议均支持 `padding` 和连接及流数量限制。
+  UDP 继续使用各协议的专用传输。[多路复用配置](docs/i18n/zh-CN/config.md)
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
   回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
   `UDP ASSOCIATE` 向本地应用开放该路径，Linux 混合数据面则通过 TUN 接入；
@@ -101,7 +103,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   rooted Android 的 root 辅助程序也仍待完成。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`h2mux`、`yamux` 和 UDP 多路复用。
+- VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`yamux` 和 UDP 多路复用。
 - Android 服务与转发引擎的对接、TCP 数据包处理及其 UID 归属、APK 打包和真机验证。保护模式会
   阻止 Hysteria2、直连 DoQ 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
@@ -322,9 +324,9 @@ Linux 基准已记录路径计数及守护进程 CPU 时间，完整转发路径
 | SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/password认证                               |
 | Shadowsocks | 支持：旧版 AEAD 与 2022（AES-128/256-GCM、ChaCha20-Poly1305）；单个 base64 PSK |
 | Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
-| VLESS       | 支持：在配置的流式传输上使用 UDP 命令                         |
+| VLESS       | 支持：在配置的流式传输上使用 UDP 命令                                          |
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
-| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                              |
+| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                      |
 | HTTP        | 不支持；返回明确错误                                                           |
 
 Trojan UDP 在配置的传输上建立关联，每个数据报发送一个
@@ -418,18 +420,24 @@ UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 
 VLESS 和 VMess 的 PUT 握手、双向传输和半关闭。mihomo 仅在客户端实现 H2 PUT，其配置测试集
 覆盖这三种传输。[Go 对端](tests/interop/run-h2-go-peer.sh) · [进程内 HTTP/2 测试](crates/xudao-proxy/src/http2/tests.rs)
 
-VMess/VLESS/Trojan 的 TCP、TLS、WebSocket 和 gRPC 路径，sing-mux `smux`
-（有无 padding），以及 Trojan 与 Shadowsocks UDP（旧版 AEAD 和 2022），
-提供环境变量控制的线级互通测试，对端为真实 mihomo 监听器：
+运行协议互通测试可用真实 mihomo 监听器验证 VMess/VLESS/Trojan 的 TCP、TLS、WebSocket
+和 gRPC、sing-mux 的 `smux` 和 `h2mux`，以及 Trojan 和 Shadowsocks UDP（旧版 AEAD 和 2022）。
 
 ```sh
 ./tests/interop/run-mihomo.sh
 ```
 
+单独运行 `h2mux` 测试时，每个用例通过一条已认证的连接打开两条流，分别访问不同的回显目标。
+测试覆盖七种 TCP/TLS 和 WebSocket 配置，每种配置分别启用和关闭 padding。
+
+```sh
+./tests/interop/run-mihomo.sh --exact mihomo_reference_h2mux_interop
+```
+
 脚本使用临时 `-d` 目录和回环端口 21001-21015 启动 `/usr/bin/mihomo`，然后以
 `XUDAO_MIHOMO_REFERENCE=1` 运行 Rust 集成测试。gRPC 用例覆盖 mihomo 的 gun 服务端
 上的 VMess（明文与 TLS）、VLESS（TLS）和 Trojan（TLS），端口为 21012-21015。
-每次运行都会验证 Trojan gRPC 的正常关闭。mihomo 发送完整消息后，即使不附带
+完整测试还会验证 Trojan gRPC 的正常关闭。mihomo 发送完整消息后，即使不附带
 状态尾部标头，客户端也能读到 EOF。可通过 `MIHOMO_BIN` 指定其他二进制。
 
 CI 的 `compat` 作业运行 `cargo xtask compat --suite mihomo`，通过 `xudao-config`

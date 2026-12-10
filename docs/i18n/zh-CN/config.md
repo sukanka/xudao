@@ -1,0 +1,31 @@
+# 出站 TCP 多路复用
+
+[English](../../config.md#outbound-tcp-multiplexing)
+
+VMess AEAD、VLESS 和 Trojan 可在 TCP 或 WebSocket 传输上通过 sing-mux 复用 TCP 流。
+对端须支持所选协议。每条物理连接的代理目标为 `sp.mux.sing-box.arpa:444`，每条逻辑流携带自己的目标地址。
+UDP 继续使用各代理协议的专用传输。
+
+在原生 TOML 的出站或 Mihomo YAML 的代理节点中设置 `smux.enabled` 即可启用复用。
+省略 `protocol` 或将其设为空字符串时，默认使用 `h2mux`。显式设置为 `smux` 可使用 smux v1。
+
+```toml
+smux = { enabled = true, protocol = "h2mux", max_connections = 2, padding = true }
+```
+
+```yaml
+smux:
+  enabled: true
+  protocol: h2mux
+  max-connections: 2
+  padding: true
+  only-tcp: true
+```
+
+两种协议均支持 `padding`，默认关闭。每个出站最多可配置 16 条物理连接，每条连接最多可配置 64 条并发流。
+`max-connections` 和 `max-streams` 省略或为 0 时分别采用 16 和 64。
+连接池只复用拨号上下文相同的会话。有余量且负载最低的会话达到 `min-streams` 时会开启新连接。
+每个出站最多同时处理 128 个流打开请求。两种协议均每 5 秒检查一次，回收空闲满 60 秒的会话。
+`h2mux` 还遵循对端通告的 HTTP/2 并发流上限，按应用实际读取的字节数归还流控额度。
+启用复用的出站仅支持 TCP 或 WebSocket，使用 HTTP/1.1 伪装、HTTP/2 或 gRPC 时，
+原生 TOML 验证失败，Mihomo YAML 则跳过该节点并给出警告。

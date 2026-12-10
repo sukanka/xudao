@@ -1,4 +1,4 @@
-# TCP sing-mux supports smux v1. Mihomo's omitted protocol selects h2mux.
+# TCP sing-mux supports smux v1 and defaults to h2mux.
 mixed-port: 7890
 
 proxies:
@@ -32,6 +32,7 @@ proxies:
     smux:
       enabled: true
       protocol: h2mux
+      padding: true
   - name: smux-default-protocol
     type: vless
     server: 192.0.2.53
@@ -39,6 +40,25 @@ proxies:
     uuid: 00000000-0000-0000-0000-000000000053
     smux:
       enabled: true
+  - name: smux-empty-protocol
+    type: vless
+    server: 192.0.2.60
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000060
+    network: ws
+    ws-opts:
+      path: /mux
+    smux:
+      enabled: true
+      protocol: ""
+  - name: smux-unsupported-protocol
+    type: vless
+    server: 192.0.2.61
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000061
+    smux:
+      enabled: true
+      protocol: yamux
   - name: vless-smux-default-limits
     type: vless
     server: 192.0.2.54
@@ -86,7 +106,7 @@ proxies:
     network: h2
     smux:
       enabled: true
-      protocol: smux
+      protocol: h2mux
   - name: trojan-smux-grpc
     type: trojan
     server: 192.0.2.59

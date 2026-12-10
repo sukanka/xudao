@@ -44,7 +44,7 @@ pub use refresh::{
     download_direct_provider, routed_provider_request,
 };
 
-pub use smux::SmuxConfig;
+pub use smux::{SmuxConfig, SmuxProtocol};
 
 #[derive(Debug)]
 pub(crate) struct BuildResult {

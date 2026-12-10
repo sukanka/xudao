@@ -7,9 +7,17 @@ use crate::ConfigError;
 const MAX_CONNECTIONS: u8 = 16;
 const MAX_STREAMS: u8 = 64;
 
-/// Validated sing-mux settings for a TCP outbound using smux v1.
+/// Wire protocol for a sing-mux session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmuxProtocol {
+    Smux,
+    H2mux,
+}
+
+/// Validated sing-mux settings for a TCP outbound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmuxConfig {
+    pub protocol: SmuxProtocol,
     pub max_connections: u8,
     pub min_streams: u8,
     pub max_streams: u8,
@@ -69,20 +77,15 @@ impl SmuxInput {
                 "smux is unsupported for `{kind}` outbounds"
             )));
         }
-        match self.protocol.as_deref() {
-            Some("smux") => {}
-            None | Some("") => {
-                return Err(ConfigError::Unsupported(
-                    "smux.protocol defaults to unsupported `h2mux` in mihomo; set `smux` to use smux v1"
-                        .to_string(),
-                ));
-            }
+        let protocol = match self.protocol.as_deref() {
+            Some("smux") => SmuxProtocol::Smux,
+            None | Some("" | "h2mux") => SmuxProtocol::H2mux,
             Some(protocol) => {
                 return Err(ConfigError::Unsupported(format!(
-                    "unsupported smux.protocol `{protocol}`; supported protocol is `smux`"
+                    "unsupported smux.protocol `{protocol}`; supported protocols are `h2mux` and `smux`"
                 )));
             }
-        }
+        };
         if self.statistic {
             return Err(ConfigError::Unsupported(
                 "smux.statistic=true requests unsupported physical transport statistics"
@@ -124,6 +127,7 @@ impl SmuxInput {
             )));
         }
         Ok(Some(SmuxConfig {
+            protocol,
             max_connections,
             min_streams,
             max_streams,
