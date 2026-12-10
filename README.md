@@ -603,12 +603,16 @@ WebSocket that streams `{"type":"info","payload":"..."}` records from the
 daemon's tracing log.
 
 `GET /proxies/<name>/delay?url=...` runs an on-demand HTTP(S) probe through the
-selected route, records the result, and returns `{"delay":<ms>}`. Failures
-return 504. `GET /group/<name>/delay?url=...` probes every member of a group
-with the same bounded concurrency as scheduled health checks and returns a map
-of member name to delay; failed probes are reported as `0`. Both use the fixed
-five-second health-check timeout; mihomo's `timeout` and `expected` query
-parameters are not supported.
+selected route, records a successful result, and returns `{"delay":<ms>}`.
+Failures return 504. `GET /group/<name>/delay?url=...` returns a map of member
+names to delays, using `0` for failed members or members the probe could not
+start before the deadline. Dashboard probes share the 16-probe concurrency
+limit with scheduled health checks. Both endpoints accept `timeout` in
+milliseconds (1–60,000, default 5,000). A group shares one deadline across
+all members, including time spent waiting for a probe slot. `expected`
+accepts exact HTTP codes and inclusive ranges separated by `/` or `,`, such
+as `200/204,400-404`. Use `expected=*` or `expected=` to accept any status.
+Omitting `expected` accepts any 2xx status. Invalid options return 400.
 
 `GET /providers/proxies/<name>/healthcheck` probes every node in a proxy
 provider using the provider's health-check URL (or the default health URL) and

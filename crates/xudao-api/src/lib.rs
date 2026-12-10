@@ -4,6 +4,7 @@ mod provider_update;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use axum::http::header::{
     ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONNECTION, HOST, ORIGIN,
     SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE, VARY,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
@@ -27,13 +28,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 use xudao_common::{LogEvent, log_bus};
 use xudao_config::{
     ApiConfig, Config, ExternalControllerCors, Mode, Outbound, ProxyGroup, ProxyProvider,
     ProxyProviderKind, RuleProvider,
 };
 use xudao_core::Engine;
-use xudao_core::health::{DEFAULT_HEALTH_URL, MAX_CONCURRENT_HEALTH_PROBES};
+use xudao_core::health::{
+    DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_URL, MAX_CONCURRENT_HEALTH_PROBES,
+    MAX_HEALTH_TIMEOUT_MS,
+};
 use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
 
 /// Bounded read for `/proc/self/status` on the control plane.
@@ -564,7 +569,7 @@ async fn provider_healthcheck(
         .url
         .clone()
         .unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
-    let _ = probe_members(&state.engine, &provider.nodes, &url).await;
+    let _ = probe_members(&state.engine, &provider.nodes, &url, None).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -651,26 +656,110 @@ async fn select_proxy(
     Ok(Json(json!({})))
 }
 
-#[derive(Debug, Deserialize)]
+const MAX_DELAY_QUERY_BYTES: usize = 8 * 1024;
+const MAX_EXPECTED_RANGES: usize = 28;
+
+#[derive(Deserialize)]
 struct DelayQuery {
-    #[serde(default)]
     url: Option<String>,
+    timeout: Option<u64>,
+    expected: Option<String>,
+}
+
+struct DelayOptions {
+    deadline: Instant,
+    expected: Vec<RangeInclusive<u16>>,
+}
+
+impl DelayQuery {
+    fn parse(uri: &Uri) -> Result<(String, DelayOptions), StatusCode> {
+        if uri
+            .query()
+            .is_some_and(|query| query.len() > MAX_DELAY_QUERY_BYTES)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let Query(query) = Query::<Self>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let timeout = query.timeout.unwrap_or(DEFAULT_HEALTH_TIMEOUT_MS);
+        if !(1..=MAX_HEALTH_TIMEOUT_MS).contains(&timeout) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let url = query.url.unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
+        if url
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let expected = match query.expected.as_deref() {
+            Some(value) => parse_expected_statuses(value)?,
+            None => std::iter::once(200..=299).collect(),
+        };
+        Ok((
+            url,
+            DelayOptions {
+                deadline: Instant::now() + Duration::from_millis(timeout),
+                expected,
+            },
+        ))
+    }
+}
+
+fn parse_expected_statuses(value: &str) -> Result<Vec<RangeInclusive<u16>>, StatusCode> {
+    let value = value.trim();
+    if value.is_empty() || value == "*" {
+        return Ok(Vec::new());
+    }
+
+    let parse_code = |code: &str| {
+        let code = code.trim();
+        if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let code = code.parse::<u16>().map_err(|_| StatusCode::BAD_REQUEST)?;
+        if !(100..=599).contains(&code) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(code)
+    };
+
+    let mut ranges = Vec::new();
+    for term in value.split(['/', ',']) {
+        if ranges.len() == MAX_EXPECTED_RANGES {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let term = term.trim();
+        let term = term
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(term);
+        let range = if let Some((start, end)) = term.split_once('-') {
+            let start = parse_code(start)?;
+            let end = parse_code(end)?;
+            start.min(end)..=start.max(end)
+        } else {
+            let code = parse_code(term)?;
+            code..=code
+        };
+        ranges.push(range);
+    }
+    Ok(ranges)
 }
 
 async fn proxy_delay(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
-    Query(query): Query<DelayQuery>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
     if !state.engine.knows_proxy(&name) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let url = query.url.unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
+    let (url, options) = DelayQuery::parse(&uri)?;
     let delay = state
         .engine
-        .probe_delay(&name, &url)
+        .probe_delay_with_options(&name, &url, options.deadline, &options.expected)
         .await
         .map_err(|error| {
             tracing::debug!(%name, %error, "latency probe failed");
@@ -682,7 +771,7 @@ async fn proxy_delay(
 async fn group_delay(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
-    Query(query): Query<DelayQuery>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Json<BTreeMap<String, u32>>, StatusCode> {
     authorize(&state, &headers)?;
@@ -690,19 +779,18 @@ async fn group_delay(
     let Some((_, group)) = find_group(&config, &name) else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let url = query.url.unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
+    let (url, options) = DelayQuery::parse(&uri)?;
     Ok(Json(
-        probe_members(&state.engine, &group.members, &url).await,
+        probe_members(&state.engine, &group.members, &url, Some(Arc::new(options))).await,
     ))
 }
 
-/// Probe every member concurrently with the same bound as engine health checks.
-///
-/// Failed probes are reported as `0`, matching the Clash group-delay shape.
+/// Probe members concurrently and report failed or untested members as `0`.
 async fn probe_members(
     engine: &Arc<Engine>,
     members: &[String],
     url: &str,
+    options: Option<Arc<DelayOptions>>,
 ) -> BTreeMap<String, u32> {
     let mut delays = BTreeMap::new();
     let mut members = members.iter();
@@ -712,11 +800,31 @@ async fn probe_members(
             let Some(member) = members.next() else {
                 break;
             };
+            if options
+                .as_ref()
+                .is_some_and(|options| options.deadline <= Instant::now())
+            {
+                delays.insert(member.clone(), 0);
+                continue;
+            }
             let engine = Arc::clone(engine);
             let member = member.clone();
             let url = url.to_string();
+            let options = options.clone();
             tasks.spawn(async move {
-                let delay = engine.probe_delay(&member, &url).await;
+                let delay = match options {
+                    Some(options) => {
+                        engine
+                            .probe_delay_with_options(
+                                &member,
+                                &url,
+                                options.deadline,
+                                &options.expected,
+                            )
+                            .await
+                    }
+                    None => engine.probe_delay(&member, &url).await,
+                };
                 (member, delay)
             });
         }
@@ -2260,7 +2368,28 @@ mod tests {
             .unwrap_or("")
     }
 
+    const TEAPOT_RESPONSE: &[u8] =
+        b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    async fn delay_request(address: SocketAddr, endpoint: &str, query: &str) -> String {
+        request(
+            address,
+            &format!(
+                "GET {endpoint}?{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await
+    }
+
     async fn health_server() -> SocketAddr {
+        health_server_with_response(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    async fn health_server_with_response(response: &'static [u8], delay: Duration) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("health bind");
         let address = listener.local_addr().expect("health address");
         tokio::spawn(async move {
@@ -2271,11 +2400,10 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buffer = [0u8; 1024];
                     let _ = stream.read(&mut buffer).await;
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let _ = stream.write_all(response).await;
                 });
             }
         });
@@ -2313,6 +2441,166 @@ mod tests {
         )
         .await;
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn proxy_delay_honors_expected_status_and_timeout() {
+        let health = health_server_with_response(TEAPOT_RESPONSE, Duration::from_millis(150)).await;
+        let server = start(
+            Arc::new(Engine::new(Config::default()).expect("engine")),
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+        let endpoint = "/proxies/DIRECT/delay";
+        for (options, status) in [
+            ("timeout=1000&expected=418", 200),
+            ("timeout=1000&expected=200%2F204%2C418-429", 200),
+            ("timeout=60000&expected=%5B429-418%5D", 200),
+            ("timeout=1000&expected=%2A", 200),
+            ("timeout=1000&expected=", 200),
+            ("timeout=1000&expected=419-429/200", 504),
+            ("timeout=1000", 504),
+            ("timeout=25&expected=418", 504),
+        ] {
+            let response = delay_request(
+                server.address(),
+                endpoint,
+                &format!("url=http://{health}/status&{options}"),
+            )
+            .await;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{options}: {response}"
+            );
+            if status == 200 {
+                let value: Value =
+                    serde_json::from_str(response_body(&response)).expect("delay JSON");
+                assert!(
+                    value["delay"].as_u64().is_some_and(|delay| delay > 0),
+                    "{response}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delay_endpoints_reject_invalid_queries() {
+        let mut config = Config::default();
+        config.groups.insert(
+            "manual".to_string(),
+            ProxyGroup::new("manual", GroupKind::Select, vec!["DIRECT".to_string()]),
+        );
+        let server = start(
+            Arc::new(Engine::new(config).expect("engine")),
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+        let too_many_ranges = format!("expected={}418", "200/".repeat(MAX_EXPECTED_RANGES));
+        let oversized_query = format!("ignored={}", "x".repeat(MAX_DELAY_QUERY_BYTES));
+        for endpoint in ["/proxies/DIRECT/delay", "/group/manual/delay"] {
+            for options in [
+                "timeout=",
+                "timeout=0",
+                "timeout=-1",
+                "timeout=60001",
+                "timeout=18446744073709551616",
+                "timeout=10ms",
+                "timeout=100&timeout=200",
+                "expected=99",
+                "expected=600",
+                "expected=65954",
+                "expected=418-",
+                "expected=418-429-500",
+                "expected=418//429",
+                "expected=2xx",
+                "expected=*,418",
+                "url=http://127.0.0.1:1/%0D%0A",
+                &too_many_ranges,
+                &oversized_query,
+            ] {
+                let query = if options.starts_with("url=") {
+                    options.to_string()
+                } else {
+                    format!("url=http://127.0.0.1:1/&{options}")
+                };
+                let response = delay_request(server.address(), endpoint, &query).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 400 "),
+                    "{endpoint}: {response}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn group_delay_shares_deadline_across_bounded_probes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("health bind");
+        let health = listener.local_addr().expect("health address");
+        let count = MAX_CONCURRENT_HEALTH_PROBES + 2;
+        let members: Vec<_> = (0..count).map(|index| format!("node-{index}")).collect();
+        let mut config = Config::default();
+        for member in &members {
+            config.outbounds.insert(member.clone(), Outbound::Direct);
+        }
+        config.groups.insert(
+            "manual".to_string(),
+            ProxyGroup::new("manual", GroupKind::Select, members.clone()),
+        );
+        let server = start(
+            Arc::new(Engine::new(config).expect("engine")),
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        let upstream = async {
+            let mut pending = Vec::new();
+            for _ in 0..MAX_CONCURRENT_HEALTH_PROBES {
+                let (mut stream, _) = listener.accept().await.expect("accept probe");
+                let _ = read_head(&mut stream).await;
+                pending.push(stream);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                    .await
+                    .is_err()
+            );
+            pending[0]
+                .write_all(TEAPOT_RESPONSE)
+                .await
+                .expect("complete one probe");
+            let (mut stream, _) = listener.accept().await.expect("accept queued probe");
+            let _ = read_head(&mut stream).await;
+            pending.push(stream);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(950), listener.accept())
+                    .await
+                    .is_err()
+            );
+        };
+        let query = format!("url=http://{health}/status&timeout=750&expected=410-418");
+        let (response, upstream) = tokio::join!(
+            delay_request(server.address(), "/group/manual/delay", &query),
+            tokio::time::timeout(Duration::from_secs(2), upstream),
+        );
+        upstream.expect("upstream fixture timeout");
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        let delays: BTreeMap<String, u32> =
+            serde_json::from_str(response_body(&response)).expect("delay JSON");
+        assert_eq!(delays.len(), count);
+        assert!(members.iter().all(|member| delays.contains_key(member)));
+        assert_eq!(delays.values().filter(|&&delay| delay > 0).count(), 1);
     }
 
     async fn read_head(stream: &mut TcpStream) -> Vec<u8> {

@@ -518,10 +518,14 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。
 
 `GET /proxies/<name>/delay?url=...` 会通过当前选中路由执行一次按需 HTTP(S)
-探测，记录结果并返回 `{"delay":<毫秒>}`；失败返回 504。
-`GET /group/<name>/delay?url=...` 会以与定时健康检查相同的并发上限探测组内
-所有成员，返回成员名称到延迟的映射；失败的探测报告为 `0`。两者都使用固定的
-五秒健康检查超时，不支持 mihomo 的 `timeout` 和 `expected` 查询参数。
+探测，记录成功结果并返回 `{"delay":<毫秒>}`，失败则返回 504。
+`GET /group/<name>/delay?url=...` 返回成员名称到延迟的映射，探测失败或在时限内
+未能启动探测的成员记为 `0`。仪表盘探测与定时健康检查共享 16 个并发名额。
+两个端点均接受以毫秒为单位的 `timeout`（1–60,000，默认 5,000）。组内成员共享同一
+时限，包括等待并发名额的时间。`expected` 接受最多 28 个 HTTP 状态码或闭区间，
+状态码须在 100–599 之间。各项可用 `/` 或 `,` 分隔，例如 `200/204,400-404`。
+`expected=*` 或 `expected=` 接受任意状态码，省略 `expected` 时接受任意 2xx 状态码。
+无效的 `timeout` 或 `expected` 值以及超过 8 KiB 的原始查询字符串返回 400。
 
 `GET /providers/proxies/<name>/healthcheck` 使用 provider 的健康检查 URL（未设置
 时使用默认健康 URL）按需探测 provider 中的每个节点，探测结束后返回 204。

@@ -188,6 +188,30 @@ pub async fn http_probe(
     request_timeout: Duration,
     expected_status: Option<u16>,
 ) -> Result<ProbeResponse> {
+    let response = http_probe_response(outbound, url, dialer, request_timeout).await?;
+    let status = response.status;
+    let healthy = match expected_status {
+        Some(expected) => status == expected,
+        None => (200..300).contains(&status),
+    };
+    if !healthy {
+        let expected = expected_status
+            .map(|value| format!("expected {value}"))
+            .unwrap_or_else(|| "expected any 2xx".to_string());
+        return Err(ProxyError::Protocol(format!(
+            "health check returned status {status} ({expected})"
+        )));
+    }
+    Ok(response)
+}
+
+/// Perform an HTTP probe and let the caller decide which statuses to accept.
+pub async fn http_probe_response(
+    outbound: &Outbound,
+    url: &str,
+    dialer: &Dialer,
+    request_timeout: Duration,
+) -> Result<ProbeResponse> {
     let url = HttpUrl::parse(url)?;
     let host = match url.host.parse::<IpAddr>() {
         Ok(ip) => TargetHost::Ip(ip),
@@ -218,22 +242,9 @@ pub async fn http_probe(
         };
         stream.write_all(request.as_bytes()).await?;
         let head = http::read_head(&mut stream, MAX_HEAD_BYTES).await?;
-        let status = http::status_code(&head).ok_or_else(|| {
+        http::status_code(&head).ok_or_else(|| {
             ProxyError::Protocol("health check returned a malformed response".to_string())
-        })?;
-        let healthy = match expected_status {
-            Some(expected) => status == expected,
-            None => (200..300).contains(&status),
-        };
-        if !healthy {
-            let expected = expected_status
-                .map(|value| format!("expected {value}"))
-                .unwrap_or_else(|| "expected any 2xx".to_string());
-            return Err(ProxyError::Protocol(format!(
-                "health check returned status {status} ({expected})"
-            )));
-        }
-        Ok::<u16, ProxyError>(status)
+        })
     };
 
     match timeout(limit, probe).await {

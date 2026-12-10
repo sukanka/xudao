@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -12,6 +13,7 @@ use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
 use xudao_config::{
     Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
@@ -1968,14 +1970,32 @@ impl EngineState {
     }
 
     /// Probe the current route for a proxy or group and record the result.
-    async fn probe_delay(&self, name: &str, url: &str) -> Result<u32, String> {
+    async fn probe_delay(
+        &self,
+        name: &str,
+        url: &str,
+        timeout: Duration,
+        expected: &[RangeInclusive<u16>],
+    ) -> Result<u32, String> {
         let (outbound_name, outbound) = self
             .resolve_route(name, 0)
             .ok_or_else(|| format!("unknown proxy or group `{name}`"))?;
-        let delay = xudao_proxy::probe::http_delay(outbound, url, &self.dialer)
+        let response = probe::http_probe_response(outbound, url, &self.dialer, timeout)
             .await
             .map_err(|error| error.to_string())?;
-        let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
+        if !expected.is_empty()
+            && !expected
+                .iter()
+                .any(|range| range.contains(&response.status))
+        {
+            return Err(format!(
+                "latency probe returned unexpected status {}",
+                response.status
+            ));
+        }
+        let millis = u32::try_from(response.delay.as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1);
         let canonical = outbound_name.to_string();
         let active = self
             .generation_active
@@ -2313,7 +2333,42 @@ impl Engine {
     pub async fn probe_delay(&self, name: &str, url: &str) -> Result<u32, String> {
         // Keep one snapshot for the whole probe so a concurrent reload cannot
         // mix routes from two configurations.
-        self.current().probe_delay(name, url).await
+        self.current()
+            .probe_delay(
+                name,
+                url,
+                probe::DEFAULT_PROBE_TIMEOUT,
+                std::slice::from_ref(&(200..=299)),
+            )
+            .await
+    }
+
+    /// Probe a dashboard route within a deadline that includes waiting for a probe slot.
+    /// An empty list of expected ranges accepts any HTTP status.
+    pub async fn probe_delay_with_options(
+        &self,
+        name: &str,
+        url: &str,
+        deadline: Instant,
+        expected: &[RangeInclusive<u16>],
+    ) -> Result<u32, String> {
+        timeout_at(deadline, async {
+            let _permit = self
+                .shared
+                .health_probes
+                .acquire()
+                .await
+                .map_err(|error| error.to_string())?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("latency probe timed out".to_string());
+            }
+            self.current()
+                .probe_delay(name, url, remaining, expected)
+                .await
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     /// Health entry for an outbound, including check history.

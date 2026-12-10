@@ -1348,10 +1348,22 @@ inbound cannot distinguish REDIRECT from TPROXY.
 `GET /proxies/<name>` returns one proxy or group. Group objects include
 `type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
 history reflect the currently selected member because the engine stores health
-per outbound. `GET /group/<name>/delay` probes every member with the same
-concurrency bound as scheduled health checks and returns a name-to-delay map,
-reporting failed probes as `0`. Both delay endpoints use the fixed five-second
-probe timeout; mihomo's `timeout` and `expected` query parameters are ignored.
+per outbound. `GET /proxies/<name>/delay` probes the selected route and returns
+`{"delay":<ms>}` or 504 on failure. `GET /group/<name>/delay` returns a
+name-to-delay map and reports failed or untested members as `0`. Dashboard
+probes share the 16-probe concurrency limit with scheduled health checks.
+
+Both delay endpoints accept the following query parameters. Invalid `timeout`
+or `expected` values and raw queries longer than 8 KiB return 400.
+
+- `url` selects the HTTP(S) target and defaults to the health-check URL.
+- `timeout` sets a deadline of 1–60,000 ms and defaults to 5,000 ms. A group
+  shares the deadline across all members and their wait for a probe slot.
+- `expected` accepts up to 28 exact HTTP status codes or inclusive ranges
+  with endpoints in 100–599. Use `/` or `,` to separate entries, as in
+  `200/204,400-404`. Use `*` or an empty value to accept any status. An
+  omitted `expected` accepts any 2xx status.
+
 `GET /providers/proxies/<name>` and `GET /providers/rules/<name>` return the
 same metadata as the list endpoints. PUT on either URL waits for the named
 update and returns 204 on success. `GET /providers/proxies/<name>/healthcheck`

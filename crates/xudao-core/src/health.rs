@@ -12,7 +12,7 @@ pub const MAX_HEALTH_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_HEALTH_TOLERANCE_MS: u64 = 50;
 pub const DEFAULT_MAX_FAILED_TIMES: u32 = 1;
 pub const MAX_HEALTH_HISTORY: usize = 10;
-/// Maximum concurrent HTTP probes shared by group and provider schedules.
+/// Maximum concurrent HTTP probes shared by scheduled and dashboard checks.
 pub const MAX_CONCURRENT_HEALTH_PROBES: usize = 16;
 pub(crate) const MAX_HEALTH_PROVIDERS: usize = 512;
 pub(crate) const MAX_PROVIDER_HEALTH_NODES: usize = 8192;
