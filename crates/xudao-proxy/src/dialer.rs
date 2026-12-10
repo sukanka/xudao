@@ -7,7 +7,7 @@ use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use xudao_common::net::{OutboundSockets, SocketPath};
+use xudao_common::net::{IpFamily, OutboundSockets, SocketPath};
 
 use crate::error::{ProxyError, Result};
 
@@ -21,19 +21,27 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// normal resolver policy.
 #[async_trait]
 pub trait HostResolver: Send + Sync {
-    /// Opt in only when both lookup methods protect every network socket they create.
+    /// Opt in only when all lookups protect every network socket they create.
     fn supports_socket_protection(&self) -> bool {
         false
     }
 
     async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>>;
     async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>>;
+
+    /// Resolvers with independent A and AAAA lookups can start either family immediately.
+    async fn resolve_direct_family(&self, host: &str, family: IpFamily) -> Result<Vec<IpAddr>> {
+        let mut addresses = self.resolve_direct(host).await?;
+        addresses.retain(|address| family.matches(*address));
+        Ok(addresses)
+    }
 }
 
 #[derive(Clone, Copy)]
 enum ResolveKind {
     ProxyServer,
     Direct,
+    DirectFamily(IpFamily),
 }
 
 /// Optional TCP keep-alive tuning for outbound sockets.
@@ -133,6 +141,16 @@ impl Dialer {
     /// [`HostResolver::resolve_direct`].
     pub async fn connect_direct(&self, host: &str, port: u16) -> Result<TcpStream> {
         self.connect_host(host, port, ResolveKind::Direct).await
+    }
+
+    pub(crate) async fn connect_direct_family(
+        &self,
+        host: &str,
+        port: u16,
+        family: IpFamily,
+    ) -> Result<TcpStream> {
+        self.connect_host(host, port, ResolveKind::DirectFamily(family))
+            .await
     }
 
     /// Connect to an already resolved socket address.
@@ -246,6 +264,9 @@ impl Dialer {
             ));
         }
         if let Ok(address) = host.parse::<IpAddr>() {
+            if matches!(kind, ResolveKind::DirectFamily(family) if !family.matches(address)) {
+                return Err(ProxyError::Connect("address family mismatch".into()));
+            }
             return self.connect_addr(SocketAddr::new(address, port)).await;
         }
 
@@ -294,6 +315,9 @@ impl Dialer {
                     match kind {
                         ResolveKind::ProxyServer => resolver.resolve_proxy_server(host).await,
                         ResolveKind::Direct => resolver.resolve_direct(host).await,
+                        ResolveKind::DirectFamily(family) => {
+                            resolver.resolve_direct_family(host, family).await
+                        }
                     }
                 };
                 timeout(RESOLVE_TIMEOUT, resolve)
@@ -309,7 +333,13 @@ impl Dialer {
                     .await
                     .map_err(|_| ProxyError::Connect(format!("timed out resolving `{host}`")))?
                     .map_err(|error| ProxyError::Connect(format!("{host}:{port}: {error}")))?;
-                Ok(addresses.map(|address| address.ip()).collect())
+                let addresses = addresses.map(|address| address.ip());
+                Ok(match kind {
+                    ResolveKind::DirectFamily(family) => {
+                        addresses.filter(|ip| family.matches(*ip)).collect()
+                    }
+                    _ => addresses.collect(),
+                })
             }
         }
     }

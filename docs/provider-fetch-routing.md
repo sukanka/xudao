@@ -96,6 +96,12 @@ outbound socket mark and DNS policies apply. A proxied origin hostname is sent
 to the outbound as a hostname. Proxy endpoint names use the proxy-server DNS
 policy, and DIRECT origin names use the direct DNS policy.
 
+When `dns.ipv6` is enabled, a hostname-based HTTPS provider on `DIRECT` can
+use either address family. A and AAAA lookups run independently through the
+direct DNS policy. Both connections use the outbound socket mark. The first
+connection to verify TLS for the origin carries the GET and its configured
+headers. Both attempts share the download deadline.
+
 Routed downloads use HTTP/1.1 over the selected outbound. HTTPS verifies the
 origin with the built-in public trust roots. Each download has a ten-second
 total deadline, an 8 MiB body limit, and up to ten same-origin redirects

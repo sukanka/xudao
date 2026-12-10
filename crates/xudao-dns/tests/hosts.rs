@@ -1,12 +1,98 @@
 mod support;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use hickory_proto::op::Message;
-use hickory_proto::rr::{RData, RecordType};
+use hickory_proto::op::{Message, OpCode};
+use hickory_proto::rr::rdata::{A, AAAA};
+use hickory_proto::rr::{RData, Record, RecordType};
 use tokio::net::UdpSocket;
+use xudao_common::net::IpFamily;
 use xudao_dns::{Resolver, ResolverOptions};
+
+#[tokio::test]
+async fn direct_aaaa_uses_matching_policy_even_when_a_is_available() {
+    let policy = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("policy upstream");
+    let other = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("ordinary upstream");
+    let domain = "subscription.test";
+    let ipv4 = Ipv4Addr::new(192, 0, 2, 1);
+    let ipv6: Ipv6Addr = "2001:db8::1".parse().expect("IPv6 answer");
+    let resolver = |enable_ipv6| {
+        let ordinary = other.local_addr().expect("ordinary address").to_string();
+        Resolver::new(ResolverOptions {
+            ipv6: enable_ipv6,
+            connect_timeout: Duration::from_millis(300),
+            read_timeout: Duration::from_millis(300),
+            direct_nameservers: vec![ordinary.clone()],
+            direct_nameserver_follow_policy: true,
+            nameserver_policy: vec![(
+                domain.to_owned(),
+                vec![format!(
+                    "udp://{}#DIRECT",
+                    policy.local_addr().expect("policy address")
+                )],
+            )],
+            ..ResolverOptions::new([ordinary])
+        })
+        .expect("resolver")
+    };
+    assert!(
+        resolver(false)
+            .resolve_direct_family(domain, Some(IpFamily::V6))
+            .await
+            .expect("IPv6 disabled")
+            .is_empty()
+    );
+    let resolver = resolver(true);
+    let lookups = async {
+        for (family, expected) in [
+            (IpFamily::V4, IpAddr::V4(ipv4)),
+            (IpFamily::V6, IpAddr::V6(ipv6)),
+        ] {
+            let addresses = resolver
+                .resolve_direct_family(domain, Some(family))
+                .await
+                .expect("family lookup");
+            assert_eq!(addresses, [expected]);
+        }
+    };
+    let answers = async {
+        for (qtype, data) in [
+            (RecordType::A, RData::A(A(ipv4))),
+            (RecordType::AAAA, RData::AAAA(AAAA(ipv6))),
+        ] {
+            let mut buf = [0; 512];
+            let (len, peer) = policy.recv_from(&mut buf).await.expect("policy lookup");
+            let request = Message::from_vec(&buf[..len]).expect("request");
+            let query = &request.queries[0];
+            assert_eq!(query.query_type, qtype);
+            assert_eq!(query.name().to_ascii(), "subscription.test.");
+            let mut response = Message::response(request.metadata.id, OpCode::Query);
+            response.add_query(query.clone());
+            response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+            policy
+                .send_to(&response.to_vec().expect("answer"), peer)
+                .await
+                .expect("reply");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(lookups, answers)
+    })
+    .await
+    .expect("bounded lookup");
+    assert_eq!(
+        other
+            .try_recv(&mut [0; 512])
+            .expect_err("ordinary upstream unused")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
 
 #[tokio::test]
 async fn system_hosts_file_is_used_only_when_enabled() {

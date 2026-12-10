@@ -17,7 +17,7 @@ use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
-use xudao_common::net::{OutboundSockets, ProtectError, SocketPath};
+use xudao_common::net::{IpFamily, OutboundSockets, ProtectError, SocketPath};
 use xudao_config::{
     CacheAlgorithm as ConfigCacheAlgorithm, Config, ConfigError, DIRECT, DnsConfig,
     DnsMode as ConfigDnsMode, DnsServerSpec, FakeIpFilterMode as ConfigFakeIpFilterMode,
@@ -3086,6 +3086,22 @@ impl HostResolver for EngineHostResolver {
                 format_args!("direct DNS resolution for `{host}` failed"),
             )
         })
+    }
+
+    async fn resolve_direct_family(
+        &self,
+        host: &str,
+        family: IpFamily,
+    ) -> xudao_proxy::Result<Vec<IpAddr>> {
+        self.resolver
+            .resolve_direct_family(host, Some(family))
+            .await
+            .map_err(|error| {
+                proxy_dns_error(
+                    error,
+                    format_args!("direct DNS resolution for `{host}` failed"),
+                )
+            })
     }
 }
 

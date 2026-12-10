@@ -21,7 +21,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use xudao_common::net::OutboundSockets;
+use xudao_common::net::{IpFamily, OutboundSockets};
 use xudao_rules::DomainMatcher;
 
 use crate::cache::{CacheAlgorithm, CacheKey, ResponseCache};
@@ -458,21 +458,47 @@ impl Resolver {
         }
 
         let (host, addresses) = self.host_lookup(host);
-        self.resolve_from_sets(host, addresses, &self.proxy_resolution_sets, true)
-            .await
+        self.resolve_from_sets(
+            host,
+            addresses,
+            &self.proxy_resolution_sets,
+            true,
+            self.query_types(),
+        )
+        .await
     }
 
     /// Resolve a direct target hostname. Uses `direct-nameserver` when
     /// configured, optionally following `nameserver-policy`; otherwise follows
     /// the normal policy path.
     pub async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
+        self.resolve_direct_family(host, None).await
+    }
+
+    /// Resolve one family independently through the DIRECT policy. An unspecified
+    /// family keeps the ordinary A-then-AAAA lookup order.
+    pub async fn resolve_direct_family(
+        &self,
+        host: &str,
+        family: Option<IpFamily>,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        let qtypes: &[RecordType] = match family {
+            Some(IpFamily::V4) => &[RecordType::A],
+            Some(IpFamily::V6) if self.ipv6 => &[RecordType::AAAA],
+            Some(IpFamily::V6) => return Ok(Vec::new()),
+            None => self.query_types(),
+        };
         let host = host.trim();
         let host = host
             .strip_prefix('[')
             .and_then(|value| value.strip_suffix(']'))
             .unwrap_or(host);
         if let Ok(address) = host.parse::<IpAddr>() {
-            return Ok(vec![address]);
+            return Ok(if family.is_none_or(|family| family.matches(address)) {
+                vec![address]
+            } else {
+                Vec::new()
+            });
         }
 
         let (host, addresses) = self.host_lookup(host);
@@ -496,7 +522,7 @@ impl Resolver {
             push_unique(&mut candidates, Arc::clone(fallback));
         }
 
-        self.resolve_from_sets(host, addresses, &candidates, false)
+        self.resolve_from_sets(host, addresses, &candidates, false, qtypes)
             .await
     }
 
@@ -522,9 +548,10 @@ impl Resolver {
         addresses: &[IpAddr],
         sets: &[Arc<NameserverSet>],
         direct_only: bool,
+        qtypes: &[RecordType],
     ) -> Result<Vec<IpAddr>, DnsError> {
         let mut last_error = None;
-        for qtype in self.query_types() {
+        for qtype in qtypes {
             let matching: Vec<_> = addresses
                 .iter()
                 .copied()

@@ -11,10 +11,12 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Body;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use url::{Host, Origin, Position, Url};
+use xudao_common::net::IpFamily;
 
-use crate::{Dialer, Outbound, Target, TargetHost, tls::wrap_tls};
+use crate::{BoxedStream, Dialer, Outbound, ProxyError, Target, TargetHost, tls::wrap_tls};
 
 const PROVIDER_DEADLINE: Duration = Duration::from_secs(10);
 const GEO_DEADLINE: Duration = Duration::from_secs(180);
@@ -109,23 +111,15 @@ async fn download(
     if !dialer.permits(xudao_common::net::SocketPath::ProviderDownload) {
         return Err(DownloadError::Protect);
     }
-    let (original_origin, deadline, io_timeout, timeout_error) = match &policy {
-        DownloadPolicy::Provider(origin) => (
-            Some(origin),
-            PROVIDER_DEADLINE,
-            None,
-            DownloadError::Timeout,
-        ),
-        DownloadPolicy::Geo => (
-            None,
-            GEO_DEADLINE,
-            Some(GEO_IO_TIMEOUT),
-            DownloadError::GeoTimeout,
-        ),
+    let (original_origin, deadline, timeout_error) = match &policy {
+        DownloadPolicy::Provider(origin) => {
+            (Some(origin), PROVIDER_DEADLINE, DownloadError::Timeout)
+        }
+        DownloadPolicy::Geo => (None, GEO_DEADLINE, DownloadError::GeoTimeout),
     };
     let download = async {
         for hop in 0..=MAX_REDIRECTS {
-            match request(outbound, dialer, &url, headers, max_bytes, io_timeout).await? {
+            match request(outbound, dialer, &url, headers, max_bytes, &policy).await? {
                 Response::Body(bytes) => return Ok(bytes),
                 Response::Redirect(location) => {
                     if hop == MAX_REDIRECTS {
@@ -182,14 +176,61 @@ async fn with_io_timeout<T>(
     }
 }
 
+fn dial_error(error: ProxyError) -> DownloadError {
+    match error {
+        ProxyError::Protect(_) => DownloadError::Protect,
+        _ => DownloadError::Dial,
+    }
+}
+
+async fn direct_https<F>(
+    dialer: &Dialer,
+    host: &str,
+    port: u16,
+    verify: impl Fn(TcpStream) -> F,
+) -> Result<BoxedStream, DownloadError>
+where
+    F: Future<Output = crate::Result<BoxedStream>>,
+{
+    let verify = &verify;
+    let connect = |family| async move {
+        let stream = dialer
+            .connect_direct_family(host, port, family)
+            .await
+            .map_err(dial_error)?;
+        verify(stream).await.map_err(|_| DownloadError::Tls)
+    };
+    // A transparent listener may accept TCP before it can reach the origin.
+    // Keep both families eligible until one verifies TLS. Only the winner sends HTTP.
+    let ipv4 = connect(IpFamily::V4);
+    let ipv6 = connect(IpFamily::V6);
+    tokio::pin!(ipv4, ipv6);
+    let (first, remaining) = tokio::select! {
+        result = &mut ipv4 => (result, ipv6),
+        result = &mut ipv6 => (result, ipv4),
+    };
+    match first {
+        Ok(stream) => Ok(stream),
+        Err(DownloadError::Protect) => Err(DownloadError::Protect),
+        Err(first_error) => match remaining.await {
+            Err(DownloadError::Dial) => Err(first_error),
+            result => result,
+        },
+    }
+}
+
 async fn request(
     outbound: &Outbound,
     dialer: &Dialer,
     url: &Url,
     headers: &HeaderMap,
     max_bytes: u64,
-    io_timeout: Option<Duration>,
+    policy: &DownloadPolicy,
 ) -> Result<Response, DownloadError> {
+    let io_timeout = match policy {
+        DownloadPolicy::Provider(_) => None,
+        DownloadPolicy::Geo => Some(GEO_IO_TIMEOUT),
+    };
     if !valid_url(url) {
         return Err(DownloadError::Request);
     }
@@ -211,30 +252,29 @@ async fn request(
         .body(Empty::<Bytes>::new())
         .map_err(|_| DownloadError::Request)?;
 
-    let stream = outbound
-        .connect(&target, dialer)
-        .await
-        .map_err(|error| match error {
-            crate::ProxyError::Protect(_) => DownloadError::Protect,
-            _ => DownloadError::Dial,
-        })?;
-    let stream = if url.scheme() == "https" {
-        with_io_timeout(
-            io_timeout,
-            wrap_tls(
-                url.host_str()
-                    .ok_or(DownloadError::Request)?
-                    .trim_matches(['[', ']']),
-                stream,
-                None,
-                false,
-                false,
-            ),
-        )
+    let stream = if let (DownloadPolicy::Provider(_), Outbound::Direct, "https", Some(host)) =
+        (policy, outbound, url.scheme(), target.domain())
+    {
+        direct_https(dialer, host, port, |stream| {
+            wrap_tls(host, stream, None, false, false)
+        })
         .await?
-        .map_err(|_| DownloadError::Tls)?
     } else {
-        stream
+        let stream = outbound
+            .connect(&target, dialer)
+            .await
+            .map_err(dial_error)?;
+        if url.scheme() == "https" {
+            let host = url
+                .host_str()
+                .ok_or(DownloadError::Request)?
+                .trim_matches(['[', ']']);
+            with_io_timeout(io_timeout, wrap_tls(host, stream, None, false, false))
+                .await?
+                .map_err(|_| DownloadError::Tls)?
+        } else {
+            stream
+        }
     };
     let (mut sender, connection) = http1::Builder::new()
         .max_buf_size(MAX_RESPONSE_HEAD_BYTES)
@@ -298,6 +338,97 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_https_completes_on_ipv6_after_ipv4_accepts_and_stalls_at_tls() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        const HOST: &str = "subscription.test";
+        struct Loopback;
+        #[async_trait::async_trait]
+        impl crate::HostResolver for Loopback {
+            async fn resolve_proxy_server(&self, _: &str) -> crate::Result<Vec<IpAddr>> {
+                panic!("a DIRECT origin must use direct DNS")
+            }
+            async fn resolve_direct(&self, host: &str) -> crate::Result<Vec<IpAddr>> {
+                assert_eq!(host, HOST);
+                Ok(vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()])
+            }
+        }
+        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("IPv4 listener");
+        let port = ipv4.local_addr().expect("port").port();
+        let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+            .await
+            .expect("IPv6 listener");
+        let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).expect("certificate");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(cert.cert.der().clone())
+            .expect("test trust anchor");
+        let server = rustls::ServerConfig::builder_with_provider(crate::tls::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                cert.key_pair.serialize_der().try_into().expect("key"),
+            )
+            .expect("server certificate");
+        let client = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client));
+        let (hello_sent, hello_seen) = tokio::sync::oneshot::channel();
+        let stalled = async {
+            let (mut stream, _) = ipv4.accept().await.expect("IPv4 accept");
+            assert_eq!(stream.read_u8().await.expect("TLS handshake record"), 22);
+            hello_sent.send(()).expect("IPv6 still eligible");
+            tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                .await
+                .expect("losing socket closed");
+        };
+        let healthy = async {
+            let (stream, _) = ipv6.accept().await.expect("IPv6 accept");
+            hello_seen.await.expect("IPv4 started TLS first");
+            let mut tls = TlsAcceptor::from(Arc::new(server))
+                .accept(stream)
+                .await
+                .expect("IPv6 TLS");
+            assert_eq!(tls.get_ref().1.server_name(), Some(HOST));
+            let mut method = [0; 3];
+            tls.read_exact(&mut method)
+                .await
+                .expect("request on verified stream");
+            assert_eq!(&method, b"GET");
+        };
+        let download = async {
+            let dialer = Dialer::new(None, Some(Arc::new(Loopback)));
+            let mut stream = direct_https(&dialer, HOST, port, |tcp| {
+                let handshake = connector.connect(HOST.try_into().expect("server name"), tcp);
+                async move { Ok(Box::new(handshake.await?) as BoxedStream) }
+            })
+            .await
+            .expect("verified IPv6 stream");
+            stream
+                .write_all(b"GET / HTTP/1.1\r\n\r\n")
+                .await
+                .expect("request");
+            stream.flush().await.expect("flush request");
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(stalled, healthy, download)
+        })
+        .await
+        .expect("stalled IPv4 must not consume the provider deadline");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn geo_io_allows_progress_after_ten_seconds_but_bounds_stalls() {
