@@ -34,7 +34,7 @@ pub use inbound::{
     serve_with_options,
 };
 pub use outbound::{Hysteria2HopConfig, Hysteria2Outbound, Outbound};
-pub use smux::SmuxPool;
+pub use smux::{SmuxPool, SmuxProtocol};
 pub use socks5_udp::MAX_UDP_FLOWS_PER_ASSOCIATION;
 pub use target::{Target, TargetHost};
 pub use transport::StreamTransport;
