@@ -168,15 +168,15 @@ rules: ['MATCH,DIRECT']
 }
 
 #[test]
-fn cold_select_bootstrap_rejects_unavailable_defaults_and_nested_cycles() {
+fn cold_select_bootstrap_rejects_unrooted_provider_cycles() {
     use xudao_config::{Config, prepare_from_path_with_routes};
 
     let directory = tempdir().expect("data directory");
     let config = directory.path().join("config.yaml");
     let fetch = |_: &Config, _: &str, _, _| panic!("unavailable selection must not fetch");
     for (default, code) in [
-        ("derived", "provider-route-cache-required"),
-        ("node-a", "provider-route-cache-required"),
+        ("derived", "provider-route-cycle"),
+        ("node-a", "provider-route-cycle"),
         ("nested", "provider-route-cycle"),
     ] {
         fs::write(&config, format!(r#"
@@ -186,7 +186,7 @@ proxy-providers:
 proxy-groups:
   - {{name: downloads, type: select, proxies: [DIRECT, derived, nested], use: [a], default-selected: {default}}}
   - {{name: derived, type: select, use: [a], empty-fallback: DIRECT}}
-  - {{name: nested, type: select, proxies: [DOWNLOADS]}}
+  - {{name: nested, type: select, proxies: [derived]}}
 rules: ['MATCH,DIRECT']
 "#)).expect("write config");
         let error = prepare_from_path_with_routes(&config, directory.path(), &fetch)
@@ -195,6 +195,175 @@ rules: ['MATCH,DIRECT']
             .to_string();
         assert!(error.contains(code), "{error}");
         assert!(!directory.path().join("a.yaml").exists());
+    }
+}
+
+#[test]
+fn cold_bootstrap_rejects_group_cycles_even_when_unselected() {
+    use xudao_config::{Config, prepare_from_path_with_routes};
+
+    let directory = tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    fs::write(
+        &config,
+        r#"
+mixed-port: 7890
+proxy-groups:
+  - {name: downloads, type: select, proxies: [DIRECT, nested]}
+  - {name: nested, type: select, proxies: [DOWNLOADS]}
+rules: ['MATCH,DIRECT']
+"#,
+    )
+    .expect("write config");
+    let fetch = |_: &Config, _: &str, _, _| panic!("group cycle has no provider to fetch");
+    let error = prepare_from_path_with_routes(&config, directory.path(), &fetch)
+        .err()
+        .expect("invalid group graph")
+        .to_string();
+    assert!(error.contains("proxy group cycle involving"), "{error}");
+}
+
+#[test]
+fn cold_routed_seeds_follow_expanded_selects_through_file_and_staged_members() {
+    use std::cell::RefCell;
+    use xudao_config::{Config, prepare_from_path_with_routes};
+
+    let directory = tempdir().expect("data directory");
+    let base = directory.path();
+    let path = base.join("config.yaml");
+    fs::write(
+        base.join("local.yaml"),
+        "proxies: [{name: skip, type: direct}, {name: keep, type: direct}]\n",
+    )
+    .expect("local nodes");
+    fs::write(
+        &path,
+        r#"
+mixed-port: 7890
+proxy-providers:
+  a: {type: http, url: 'http://origin.test/a', proxy: file-exit, path: a.yaml}
+  b: {type: http, url: 'http://origin.test/b', proxy: a-exit, path: b.yaml}
+  local: {type: file, path: local.yaml, override: {additional-prefix: 'file-'}}
+rule-providers:
+  r: {type: http, url: 'http://origin.test/r', proxy: b-exit, path: r.yaml, behavior: domain}
+proxy-groups:
+  - {name: file-exit, type: select, use: [local], filter: '^file-keep$'}
+  - {name: a-exit, type: select, use: [a], empty-fallback: DIRECT}
+  - {name: b-exit, type: select, proxies: [DIRECT], use: [b], default-selected: node-b}
+rules: ['RULE-SET,r,REJECT', 'MATCH,DIRECT']
+"#,
+    )
+    .expect("config");
+    let calls = RefCell::new(Vec::new());
+    let fetch = |config: &Config, outbound: &str, url: url::Url, _| {
+        assert!(config.outbounds.contains_key(outbound));
+        calls
+            .borrow_mut()
+            .push((url.path().to_owned(), outbound.to_owned()));
+        let body = match url.path() {
+            "/a" => "proxies: [{name: node-a, type: direct}]\n",
+            "/b" => "proxies: [{name: node-b, type: direct}]\n",
+            "/r" => "payload: [blocked.example]\n",
+            _ => panic!("unexpected provider"),
+        };
+        Ok(body.as_bytes().to_vec())
+    };
+    let prepared = prepare_from_path_with_routes(&path, base, &fetch).expect("load routed seeds");
+    let calls = calls.borrow();
+    let routes: Vec<_> = calls
+        .iter()
+        .map(|(path, outbound)| (path.as_str(), outbound.as_str()))
+        .collect();
+    assert_eq!(
+        routes,
+        [("/a", "file-keep"), ("/b", "node-a"), ("/r", "node-b")]
+    );
+    assert_eq!(prepared.loaded.config.rule_providers["r"].rule_count, 1);
+    for name in ["a.yaml", "b.yaml", "r.yaml"] {
+        assert!(!base.join(name).exists());
+    }
+}
+
+#[test]
+fn deferred_health_selectors_need_an_independent_branch_after_expansion() {
+    use xudao_config::{
+        Config, ProviderRefreshError, ProviderSource, prepare_from_path_with_routes,
+    };
+
+    let directory = tempdir().expect("data directory");
+    let base = directory.path();
+    let path = base.join("config.yaml");
+    let template = r#"
+mixed-port: 7890
+proxy-providers:
+  a: {type: http, url: 'http://origin.test/a', path: a.yaml, proxy: SELECTOR}
+  b: {type: http, url: 'http://origin.test/b', path: b.yaml, proxy: PEER}
+proxy-groups:
+  - {name: auto, type: url-test, use: [MEMBERS], empty-fallback: DIRECT}
+rules: ['MATCH,DIRECT']
+"#;
+    for (selector, peer, members, fetch_peer, expected) in [
+        ("auto", "DIRECT", "a", false, Some("provider-route-cycle")),
+        ("auto", "auto", "a, b", false, Some("provider-route-cycle")),
+        (
+            "typo",
+            "DIRECT",
+            "a, b",
+            false,
+            Some("provider-route-unknown"),
+        ),
+        ("auto", "DIRECT", "a, b", false, None),
+        ("auto", "DIRECT", "a, b", true, None),
+    ] {
+        fs::write(
+            &path,
+            template
+                .replace("SELECTOR", selector)
+                .replace("PEER", peer)
+                .replace("MEMBERS", members),
+        )
+        .expect("config");
+        let fetch = |_: &Config, outbound: &str, url: url::Url, _| {
+            assert_eq!((outbound, url.path()), ("DIRECT", "/b"));
+            if fetch_peer {
+                Ok(
+                    b"proxies: [{name: independent, type: http, server: 127.0.0.1, port: 9}]\n"
+                        .to_vec(),
+                )
+            } else {
+                Err(ProviderRefreshError::new(
+                    "fetch-timeout",
+                    "synthetic failure",
+                ))
+            }
+        };
+        let result = prepare_from_path_with_routes(&path, base, &fetch);
+        if let Some(code) = expected {
+            let error = result.err().expect("reject invalid dependency").to_string();
+            assert!(error.contains(code), "{error}");
+        } else {
+            let prepared = result.expect("independent route can recover");
+            let source = prepared
+                .loaded
+                .config
+                .provider_source
+                .as_ref()
+                .expect("provider source");
+            assert_eq!(
+                source.temporary_group_fallbacks().contains("auto"),
+                !fetch_peer
+            );
+            assert!(source.provider_initialization_pending(ProviderSource::Proxy, "a"));
+            assert_eq!(
+                source.provider_initial_failure(ProviderSource::Proxy, "a"),
+                None
+            );
+            assert_eq!(
+                source.provider_initial_failure(ProviderSource::Proxy, "b"),
+                (!fetch_peer).then_some("fetch-timeout")
+            );
+        }
+        assert!(!base.join("a.yaml").exists() && !base.join("b.yaml").exists());
     }
 }
 

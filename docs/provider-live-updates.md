@@ -8,7 +8,7 @@ Proxy subscriptions use the mihomo YAML frontend. Each operation takes the
 provider definition from the active configuration. Use SIGHUP to apply edits
 to the main configuration or to replace several interdependent providers together.
 
-## Startup during an HTTP outage
+## Startup with unavailable HTTP provider bodies
 
 HTTP proxy and rule providers use an existing cache first. If a provider has
 no cache and its initial download fails with a classified transient transport
@@ -16,6 +16,14 @@ error, a read timeout, or HTTP 408, 429, 502, 503 or 504,
 xudao can start after validating the configuration and all available provider
 bodies. Startup warnings identify the provider type, name and error
 code. The missing body has no cache file until a valid update commits.
+
+A routed cold load can also defer a provider when its valid download
+selector needs live group selection or missing subscription members.
+`check` reports `provider-route-pending` after validation. `run` schedules
+the first attempt immediately through the original selector, using the
+current selection and health state. Startup attempts and manual updates
+share the provider worker and cache transaction. A temporary empty-group
+fallback cannot stand in for a missing download route.
 
 An unavailable subscription supplies zero nodes. Groups continue using their
 static members and available subscriptions. If such a group is empty after
@@ -33,10 +41,12 @@ waiting choice. Explicit group members must still resolve.
 A positive provider `interval` enables initial retries after 1, 2, 4, 8 and
 16 seconds, then every 30 seconds while the provider remains unavailable.
 After recovery, scheduled updates use the configured interval and the usual
-60-second minimum. Zero or absent intervals leave recovery to a manual PUT
-or another load. HTTP errors outside the temporary list, invalid bodies or
-requests, and TLS verification failures still fail initial validation. The
-configured download routing and seed requirements apply throughout recovery.
+60-second minimum. When cold bootstrap reached the transport, zero or absent
+intervals leave recovery to a manual PUT or another load. When bootstrap
+left the route pending, those intervals allow one immediate live attempt
+and then require a manual update. HTTP errors outside the temporary list,
+invalid bodies or requests, and TLS verification failures still fail a cold
+download that was attempted. Live attempt failures log a redacted error code.
 
 ## Controller requests
 
@@ -55,8 +65,12 @@ A `204 No Content` response means the operation finished. It also covers a
 payload identical to the active one. Inspect the same URL with GET for node
 membership or `ruleCount`. Rule counts describe entries expanded by configured
 `RULE-SET` uses. An unreferenced rule provider reports zero. The detail and list
-responses include `initialFailureCode` for unavailable providers and omit the
-field after a recovery commits.
+responses include `initialFailureCode` for a failed cold fetch or
+`initializationPending: true` when cold bootstrap left the route to the
+daemon and no body has been accepted. With a zero or absent interval, a
+failed startup attempt leaves `initializationPending: true` and logs the
+failure code. A manual PUT is then required to retry in the running daemon.
+The status field disappears after a body commits.
 
 | HTTP status | Meaning |
 | --- | --- |
@@ -85,8 +99,8 @@ endpoints.
 - **HTTP providers.** Both triggers download through the configured `proxy`
   selector when present. The worker resolves the selector against the active
   snapshot and uses the selected outbound for the download. A failed explicit
-  route fails the request. Downloads use an 8 MiB body limit. The existing
-  seed, header, redirect and timeout rules apply to PUT too.
+  route fails the request. Downloads use an 8 MiB body limit. The header,
+  redirect and timeout rules apply to PUT too.
   [HTTP provider download routing](provider-fetch-routing.md)
 - **Proxy subscriptions.** The loader reapplies filters, prefixes and node
   validation, then expands the groups that `use` this subscription. Surviving

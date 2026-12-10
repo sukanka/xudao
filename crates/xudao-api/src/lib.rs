@@ -669,12 +669,12 @@ fn add_provider_initial_failure(
     kind: ProviderSource,
     name: &str,
 ) {
-    if let Some(code) = config
-        .provider_source
-        .as_ref()
-        .and_then(|source| source.provider_initial_failure(kind, name))
-    {
-        json["initialFailureCode"] = json!(code);
+    if let Some(source) = &config.provider_source {
+        if source.provider_initialization_pending(kind, name) {
+            json["initializationPending"] = json!(true);
+        } else if let Some(code) = source.provider_initial_failure(kind, name) {
+            json["initialFailureCode"] = json!(code);
+        }
     }
 }
 

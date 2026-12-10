@@ -792,6 +792,413 @@ rules: ['RULE-SET,shared,exit', 'MATCH,REJECT']
 }
 
 #[tokio::test]
+async fn uncached_url_test_rule_provider_with_no_interval_initializes_once_after_start() {
+    uncached_url_test_rule_provider("", false).await;
+}
+
+#[tokio::test]
+async fn uncached_url_test_rule_provider_with_zero_interval_recovers_by_manual_update() {
+    uncached_url_test_rule_provider(", interval: 0", true).await;
+}
+
+async fn uncached_url_test_rule_provider(interval: &str, outage: bool) {
+    const UNAVAILABLE: &[u8] =
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let directory = tempfile::tempdir().expect("data directory");
+    let base = directory.path();
+    let path = base.join("config.yaml");
+    let cache = base.join("rules.yaml");
+    let subscriptions = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind subscriptions");
+    let subscriptions_addr = subscriptions.local_addr().expect("subscriptions address");
+    let trap = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind direct origin trap");
+    let origin = trap.local_addr().expect("trapped origin address");
+    let slow = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind first proxy");
+    let preferred = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind preferred proxy");
+    let slow_port = slow.local_addr().expect("first proxy address").port();
+    let preferred_port = preferred
+        .local_addr()
+        .expect("preferred proxy address")
+        .port();
+
+    fs::write(&path, format!(r#"
+mixed-port: 7890
+proxies:
+  - {{name: empty-exit, type: http, server: 127.0.0.1, port: {slow_port}}}
+proxy-providers:
+  p0: {{type: http, url: 'http://{subscriptions_addr}/p0', proxy: DIRECT, path: p0.yaml}}
+  p1: {{type: http, url: 'http://{subscriptions_addr}/p1', proxy: DIRECT, path: p1.yaml}}
+  p2: {{type: http, url: 'http://{subscriptions_addr}/p2', proxy: DIRECT, path: p2.yaml}}
+  p3: {{type: http, url: 'http://{subscriptions_addr}/p3', proxy: DIRECT, path: p3.yaml}}
+proxy-groups:
+  - {{name: downloads, type: url-test, use: [p0, p1, p2, p3], empty-fallback: empty-exit, url: 'http://{origin}/health', expected-status: 200, interval: 86400, max-failed-times: 1}}
+rule-providers:
+  r: {{type: http, url: 'http://{origin}/rules', proxy: dOwNlOaDs, path: rules.yaml, behavior: domain{interval}}}
+rules: ['RULE-SET,r,REJECT', 'MATCH,DIRECT']
+"#)).expect("configuration");
+    let seed_server =
+        tokio::spawn(async move {
+            for i in 0..4 {
+                let (mut stream, _) = subscriptions
+                    .accept()
+                    .await
+                    .expect("accept subscription GET");
+                assert!(
+                    read_head(&mut stream)
+                        .await
+                        .starts_with(&format!("GET /p{i} HTTP/1.1\r\n"))
+                );
+                if outage && i == 2 {
+                    stream
+                        .write_all(UNAVAILABLE)
+                        .await
+                        .expect("temporary subscription outage");
+                    continue;
+                }
+                let port = if i == 3 { preferred_port } else { slow_port };
+                serve_body(stream, &format!(
+                "proxies: [{{name: node-{i}, type: http, server: 127.0.0.1, port: {port}}}]\n"
+            )).await;
+            }
+            subscriptions
+        });
+    let (rule_requests, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let preferred_peer = tokio::spawn(async move {
+        let mut fail_next = outage;
+        loop {
+            let (mut stream, request) = accept_tunnel(&preferred, &origin.to_string()).await;
+            if request.starts_with("GET /rules HTTP/1.1\r\n") {
+                if std::mem::take(&mut fail_next) {
+                    stream
+                        .write_all(UNAVAILABLE)
+                        .await
+                        .expect("serve failed initialization");
+                } else {
+                    serve_body(stream, RULE_BODY).await;
+                }
+                rule_requests.send(()).expect("record rule request");
+            } else {
+                assert!(request.starts_with("GET /health HTTP/1.1\r\n"), "{request}");
+                serve_body(stream, "").await;
+            }
+        }
+    });
+    let slow_peer = tokio::spawn(async move {
+        loop {
+            let (mut stream, request) = accept_tunnel(&slow, &origin.to_string()).await;
+            assert!(request.starts_with("GET /health HTTP/1.1\r\n"), "{request}");
+            stream
+                .write_all(UNAVAILABLE)
+                .await
+                .expect("serve failed health check");
+        }
+    });
+
+    let mut prepared = timeout(
+        Duration::from_secs(5),
+        xudao_core::prepare_config(path.clone(), base.to_owned()),
+    )
+    .await
+    .expect("cold config deadline")
+    .expect("prepare four uncached subscriptions");
+    let subscriptions = timeout(Duration::from_secs(1), seed_server)
+        .await
+        .expect("one request per subscription")
+        .expect("seed server");
+    assert_eq!(
+        subscriptions
+            .into_std()
+            .expect("subscription listener")
+            .accept()
+            .expect_err("no additional cold request")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    for name in ["p0.yaml", "p1.yaml", "p2.yaml", "p3.yaml", "rules.yaml"] {
+        assert!(!base.join(name).exists(), "{name} is unpublished");
+    }
+    let source = prepared
+        .loaded
+        .config
+        .provider_source
+        .as_ref()
+        .expect("provider source");
+    assert!(source.provider_initialization_pending(ProviderSource::Rule, "r"));
+    assert_eq!(
+        source.provider_initial_failure(ProviderSource::Rule, "r"),
+        None
+    );
+    assert!(
+        prepared
+            .loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("[provider-route-pending]"))
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "cold load must leave the URL-test route to the live engine"
+    );
+    prepared.loaded.config.inbounds[0].listen.set_port(0);
+    let profile = xudao_core::ProfileStore::new(base);
+    let engine = Arc::new(
+        profile
+            .build_engine(&prepared)
+            .expect("build expanded engine"),
+    );
+    prepared.publish().expect("publish subscriptions");
+    if outage {
+        assert!(!base.join("p2.yaml").exists());
+        assert!(!engine.knows_proxy("node-2"));
+        assert_eq!(
+            engine
+                .config()
+                .provider_source
+                .as_ref()
+                .expect("provider source")
+                .provider_initial_failure(ProviderSource::Proxy, "p2"),
+            Some("fetch-http-status")
+        );
+    } else {
+        assert!(
+            xudao_core::prepare_config_for_reload(path, base.to_owned())
+                .await
+                .err()
+                .expect("reload requires a seed")
+                .to_string()
+                .contains("provider-route-cache-required")
+        );
+    }
+    assert!(engine.knows_proxy("node-3"));
+    assert_eq!(engine.config().rule_providers["r"].rule_count, 0);
+    let flow = xudao_rules::Flow {
+        domain: Some("blocked.example"),
+        dst_ip: None,
+        dst_port: 443,
+        src_ip: None,
+        src_port: 0,
+        inbound: None,
+        inbound_port: 0,
+        network: xudao_rules::Network::Tcp,
+        process_name: None,
+        process_path: None,
+        uid: None,
+    };
+    assert_eq!(
+        xudao_rules::Engine::new(engine.rules()).route(&flow),
+        Some("DIRECT")
+    );
+
+    // Give the fourth member a measured delay so runtime selection differs from
+    // the configured order even if the startup download wins the task race.
+    engine
+        .probe_delay("node-3", &format!("http://{origin}/health"))
+        .await
+        .expect("probe preferred member");
+    assert_eq!(engine.group_now("downloads").as_deref(), Some("node-3"));
+    let server = Arc::clone(&engine)
+        .start()
+        .await
+        .expect("start live provider worker");
+    timeout(Duration::from_secs(4), requests.recv())
+        .await
+        .expect("immediate live download")
+        .expect("rule request");
+    // The same worker processes this after it finishes the scheduled request.
+    assert_eq!(
+        engine
+            .refresh_provider(ProviderSource::Rule, "missing")
+            .await
+            .expect_err("unknown fixture provider")
+            .code(),
+        "provider-not-found"
+    );
+    assert!(
+        timeout(Duration::from_millis(100), requests.recv())
+            .await
+            .is_err()
+    );
+    pause();
+    advance(Duration::from_secs(120)).await;
+    resume();
+    assert!(
+        timeout(Duration::from_millis(100), requests.recv())
+            .await
+            .is_err(),
+        "startup must not enable polling"
+    );
+    if outage {
+        assert!(!cache.exists());
+        assert_eq!(engine.config().rule_providers["r"].rule_count, 0);
+        let config = engine.config();
+        assert!(
+            config
+                .provider_source
+                .as_ref()
+                .expect("provider source")
+                .provider_initialization_pending(ProviderSource::Rule, "r")
+        );
+        engine
+            .refresh_provider(ProviderSource::Rule, "r")
+            .await
+            .expect("manual retry");
+        timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("manual request was recorded")
+            .expect("manual retry used the same tunnel");
+    }
+
+    assert_eq!(
+        fs::read_to_string(&cache).expect("committed rules"),
+        RULE_BODY
+    );
+    let config = engine.config();
+    assert_eq!(config.rule_providers["r"].rule_count, 2);
+    assert!(
+        !config
+            .provider_source
+            .as_ref()
+            .expect("provider source")
+            .is_provider_deferred(ProviderSource::Rule, "r")
+    );
+    assert_eq!(
+        xudao_rules::Engine::new(engine.rules()).route(&flow),
+        Some("REJECT")
+    );
+    assert_eq!(
+        trap.into_std()
+            .expect("origin trap")
+            .accept()
+            .expect_err("no direct origin connection")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    server.shutdown();
+    assert!(
+        !slow_peer.is_finished() && !preferred_peer.is_finished(),
+        "unexpected proxy request"
+    );
+    slow_peer.abort();
+    preferred_peer.abort();
+}
+
+#[tokio::test]
+async fn live_download_guards_only_the_selected_waiting_branch() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let base = directory.path();
+    let path = base.join("config.yaml");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin trap");
+    let address = origin.local_addr().expect("origin address");
+    let proxy = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("shared transport");
+    let port = proxy.local_addr().expect("proxy address").port();
+    fs::write(&path, format!(r#"
+mixed-port: 7890
+proxies:
+  - {{name: transport, type: http, server: 127.0.0.1, port: {port}}}
+proxy-providers:
+  p: {{type: http, url: 'http://{address}/subscription', path: p.yaml, proxy: DIRECT}}
+proxy-groups:
+  - {{name: download, type: select, proxies: [waiting, ready]}}
+  - {{name: waiting, type: select, use: [p], empty-fallback: transport}}
+  - {{name: ready, type: select, proxies: [transport]}}
+rule-providers:
+  r: {{type: http, url: 'http://{address}/rules', proxy: dOwNlOaD, path: rules.yaml, behavior: domain, interval: 86400}}
+rules: ['RULE-SET,r,REJECT', 'MATCH,waiting']
+"#)).expect("configuration");
+
+    let mut prepared =
+        xudao_config::prepare_from_path_with_routes(&path, base, &|_, outbound, url, _| {
+            assert_eq!((outbound, url.path()), ("DIRECT", "/subscription"));
+            Err(xudao_config::ProviderRefreshError::http_status(503))
+        })
+        .expect("prepare during subscription outage");
+    prepared.loaded.config.inbounds[0].listen.set_port(0);
+    let engine =
+        Arc::new(Engine::new(prepared.publish().expect("publish").config).expect("engine"));
+    assert_eq!(engine.group_now("waiting").as_deref(), Some("transport"));
+    assert_eq!(engine.group_now("download").as_deref(), Some("waiting"));
+    let (committed, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let observer = xudao_core::ReloadNotifier::new(move || {
+        let _ = committed.send(());
+    });
+    let server = Arc::clone(&engine)
+        .start_with_reload(observer)
+        .await
+        .expect("start live worker");
+
+    let error = timeout(
+        Duration::from_secs(3),
+        engine.refresh_provider(ProviderSource::Rule, "r"),
+    )
+    .await
+    .expect("guarded update completed")
+    .expect_err("selected branch is waiting");
+    assert_eq!(error.code(), "provider-route-unavailable");
+    assert!(!base.join("rules.yaml").exists());
+    assert!(
+        timeout(Duration::from_millis(50), proxy.accept())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), origin.accept())
+            .await
+            .is_err()
+    );
+
+    let proxy_peer = tokio::spawn(async move {
+        loop {
+            let (stream, request) = accept_tunnel(&proxy, &address.to_string()).await;
+            assert!(request.starts_with("GET /rules HTTP/1.1\r\n"), "{request}");
+            serve_body(stream, RULE_BODY).await;
+        }
+    });
+    engine
+        .select_group("download", "ready")
+        .expect("select independent branch");
+    timeout(Duration::from_secs(4), updates.recv())
+        .await
+        .expect("retry preceded the regular interval")
+        .expect("same transport is usable through ready");
+    engine
+        .select_group("download", "waiting")
+        .expect("select waiting branch again");
+    let error = timeout(
+        Duration::from_secs(3),
+        engine.refresh_provider(ProviderSource::Rule, "r"),
+    )
+    .await
+    .expect("guarded refresh completed")
+    .expect_err("selected fallback cannot refresh the cache");
+    assert_eq!(error.code(), "provider-route-unavailable");
+    assert_eq!(
+        fs::read_to_string(base.join("rules.yaml")).expect("rule cache"),
+        RULE_BODY
+    );
+    assert_eq!(engine.config().rule_providers["r"].rule_count, 2);
+    assert!(
+        timeout(Duration::from_millis(50), origin.accept())
+            .await
+            .is_err()
+    );
+    server.shutdown();
+    assert!(
+        !proxy_peer.is_finished(),
+        "expected only tunneled rule requests"
+    );
+    proxy_peer.abort();
+}
+
+#[tokio::test]
 async fn invalid_downloads_keep_both_caches_and_the_running_snapshot_across_retries() {
     let directory = tempfile::tempdir().expect("data directory");
     let config = directory.path().join("config.yaml");

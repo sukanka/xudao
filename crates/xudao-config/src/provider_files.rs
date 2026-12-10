@@ -17,11 +17,12 @@ use crate::fetch::{
     MAX_PROVIDER_BYTES, routed_request, seed_atomic, validate_headers, validate_http_url,
 };
 use crate::model::{DIRECT, ProxyProviderKind};
-use crate::provider_routes::{bootstrap_outbound, validate_selector};
+use crate::provider_routes::{bootstrap_expanded_groups, bootstrap_outbound, validate_selector};
 use crate::{Config, ConfigError, ProviderRefreshError};
 
 // A single load can hold more than one missing provider before validating it.
 const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const PENDING_ROUTE: &str = "provider-route-pending";
 
 pub(crate) static CACHE_PUBLICATION: Mutex<()> = Mutex::new(());
 
@@ -156,7 +157,7 @@ impl ObservedProviders {
 pub type DirectSeedFetcher<'a> =
     dyn Fn(Url, HeaderMap, bool) -> Result<Vec<u8>, ProviderRefreshError> + 'a;
 
-/// Fetch a seed through a resolved outbound in the static startup routing table.
+/// Fetch a seed through a resolved outbound in the current startup routing table.
 pub type ProviderSeedFetcher<'a> =
     dyn Fn(&Config, &str, Url, HeaderMap) -> Result<Vec<u8>, ProviderRefreshError> + 'a;
 
@@ -328,8 +329,13 @@ impl<'a> ProviderFiles<'a> {
             match self.bootstrap.filter(|_| self.allow_download) {
                 Some(SeedFetcher::Routed(fetcher, _)) => {
                     let config = self.bootstrap_config.as_ref().ok_or_else(cache_required)?;
-                    let outbound =
-                        bootstrap_outbound(config, selector)?.ok_or_else(cache_required)?;
+                    let Some(outbound) = bootstrap_outbound(config, selector)? else {
+                        if self.selections.is_none() {
+                            return Err(cache_required());
+                        }
+                        self.defer(source, name, path, PENDING_ROUTE);
+                        return Ok(());
+                    };
                     fetcher(config, outbound, url, headers)
                 }
                 Some(SeedFetcher::LiteralDirect(fetcher))
@@ -349,17 +355,99 @@ impl<'a> ProviderFiles<'a> {
             }
             crate::refresh::download_direct_provider(kind, name, url, headers)
         };
+        self.accept_download(source, name, path, result)?;
+        Ok(())
+    }
+
+    /// Revisit pending requests once the usual parser has expanded locally available nodes.
+    /// A request that reaches its transport is never retried in the same load.
+    pub(crate) fn resume_routed_seeds(
+        &mut self,
+        text: &str,
+        config: &Config,
+    ) -> Result<bool, ConfigError> {
+        let (Some(SeedFetcher::Routed(fetcher, _)), Some(startup), Some(selections)) =
+            (self.bootstrap, &self.bootstrap_config, &self.selections)
+        else {
+            return Ok(false);
+        };
+        let inputs = self.inputs.get_mut();
+        let pending: Vec<_> = inputs
+            .deferred
+            .iter()
+            .filter(|(_, entry)| entry.code == PENDING_ROUTE)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        // Check deferred cache ownership before staging any bodies. Rule
+        // targets can still resolve once those bodies expand into members.
+        let mut ownership = ProviderInputs::default();
+        ownership.deferred.clone_from(&inputs.deferred);
+        ownership.identify_shared_paths(config, self.embedded);
+        ownership.validate(config)?;
+        let startup = Config {
+            outbounds: config.outbounds.clone(),
+            groups: bootstrap_expanded_groups(text, config, inputs, selections)?,
+            ..startup.clone()
+        };
+        let mut staged = false;
+        for (source, name) in pending {
+            let (selector, url, path, headers) = match source {
+                ProviderSource::Proxy => {
+                    let Some(spec) = config.proxy_providers.get(&name) else {
+                        continue;
+                    };
+                    (&spec.proxy, &spec.url, &spec.path, &spec.headers)
+                }
+                ProviderSource::Rule => {
+                    let Some(spec) = config.rule_provider_caches.get(&name) else {
+                        continue;
+                    };
+                    (&spec.proxy, &spec.url, &spec.path, &spec.headers)
+                }
+            };
+            let (Some(selector), Some(url)) = (selector, url) else {
+                continue;
+            };
+            let Some(outbound) = bootstrap_outbound(&startup, selector)? else {
+                continue;
+            };
+            let (url, headers) = routed_request(source.label(), &name, url, headers)?;
+            staged |= self.accept_download(
+                source,
+                &name,
+                path,
+                fetcher(&startup, outbound, url, headers),
+            )?;
+        }
+        Ok(staged)
+    }
+
+    fn defer(&mut self, source: ProviderSource, name: &str, path: &Path, code: &'static str) {
+        self.inputs.get_mut().deferred.insert(
+            (source, name.to_owned()),
+            DeferredProvider {
+                path: path.to_owned(),
+                code,
+            },
+        );
+    }
+
+    fn accept_download(
+        &mut self,
+        source: ProviderSource,
+        name: &str,
+        path: &Path,
+        result: Result<Vec<u8>, ProviderRefreshError>,
+    ) -> Result<bool, ConfigError> {
+        let kind = source.label();
         let bytes = match result {
             Ok(bytes) => bytes,
             Err(error) if error.is_temporary() => {
-                self.inputs.get_mut().deferred.insert(
-                    (source, name.to_owned()),
-                    DeferredProvider {
-                        path: path.to_owned(),
-                        code: error.code(),
-                    },
-                );
-                return Ok(());
+                self.defer(source, name, path, error.code());
+                return Ok(false);
             }
             Err(error) => {
                 return Err(ConfigError::Invalid(format!(
@@ -370,7 +458,11 @@ impl<'a> ProviderFiles<'a> {
         };
         self.account_bytes(kind, name, bytes.len())?;
         self.staged.insert(path.to_path_buf(), bytes);
-        Ok(())
+        self.inputs
+            .get_mut()
+            .deferred
+            .remove(&(source, name.to_owned()));
+        Ok(true)
     }
 
     pub(crate) fn is_deferred(&self, source: ProviderSource, name: &str, path: &Path) -> bool {
