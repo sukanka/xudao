@@ -70,10 +70,13 @@ pub fn load_from_path(path: &Path) -> Result<LoadedConfig, ConfigError> {
     load_from_path_with_base(path, base)
 }
 
-/// Load a configuration, resolving relative provider paths against `base`.
+/// Load a configuration, using `base` as its data directory.
 ///
 /// mihomo resolves provider paths against its `-d` data directory, which may
-/// differ from the configuration file's parent directory.
+/// differ from the configuration file's parent directory. On Linux the packaged
+/// `/etc/xudao` data directory is read-only, so relative HTTP provider cache
+/// paths resolve below `/var/lib/xudao`; file providers and geo databases remain
+/// inputs below the data directory.
 pub fn load_from_path_with_base(path: &Path, base: &Path) -> Result<LoadedConfig, ConfigError> {
     prepare_from_path(path, base, None)?.publish()
 }

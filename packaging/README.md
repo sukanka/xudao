@@ -170,9 +170,11 @@ read-only to the service and are not secrets; mode `0644` is sufficient. See
 
 ### Provider caches
 
-Relative provider `path` values resolve against `/etc/xudao`, which is
-read-only inside the service. HTTP rule-provider and proxy-provider caches must
-use absolute paths below the writable state directory. For example, add:
+File providers and Geo databases are inputs below `/etc/xudao` (the
+`--directory` value) and are only read during load or reload. Relative HTTP
+rule-provider and proxy-provider cache `path` values resolve below the writable
+state directory `/var/lib/xudao`, preserving subdirectories, so a config can
+keep a relative cache path. For example, add:
 
 ```toml
 [rule-providers.ads]
@@ -180,7 +182,7 @@ type = "http"
 behavior = "domain"
 format = "yaml"
 url = "https://example.invalid/ads.yaml"   # replace with the real URL
-path = "/var/lib/xudao/rules/ads.yaml"
+path = "./rules/ads.yaml"                   # -> /var/lib/xudao/rules/ads.yaml
 interval = "24h"
 
 [[rules]]
@@ -189,10 +191,11 @@ provider = "ads"
 target = "REJECT"
 ```
 
-Proxy providers use the same rule: point `path` at `/var/lib/xudao/...`. With
-the unit's `UMask=0077`, missing parent directories are created as `0700`, and
-cache files are replaced atomically with mode `0600`. File providers can stay
-under `/etc/xudao` and are only read during load or reload.
+Proxy providers use the same rule: a relative `type = "http"` cache path lands
+under `/var/lib/xudao`, and an absolute `path` selects another writable
+location. With the unit's `UMask=0077`, missing parent directories are created
+as `0700`, and cache files are replaced atomically with mode `0600`. A relative
+cache path that would escape `/var/lib/xudao` is rejected.
 
 Run configuration checks as the service user so it owns any newly created
 cache. The example above uses the default direct download path and needs a

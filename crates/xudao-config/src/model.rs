@@ -616,8 +616,7 @@ pub struct RuleProvider {
 pub struct RuleProviderCache {
     pub kind: ProxyProviderKind,
     pub url: Option<String>,
-    /// Local file path, or the cache path for HTTP providers. Relative paths are
-    /// resolved against the configuration base directory during parsing.
+    /// Resolved local file path, or the cache path for HTTP providers.
     pub path: PathBuf,
     pub interval_secs: Option<u64>,
     pub headers: BTreeMap<String, Vec<String>>,

@@ -7,7 +7,6 @@ use serde::Deserialize;
 use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
 
 use crate::error::ConfigError;
-use crate::fetch::resolve_path;
 use crate::model::{ProxyProviderKind, RuleProvider, RuleProviderCache};
 use crate::provider_files::ProviderFiles;
 
@@ -77,8 +76,7 @@ pub(crate) struct ProviderSpec {
     pub interval_secs: Option<u64>,
     pub headers: BTreeMap<String, Vec<String>>,
     pub proxy: Option<String>,
-    /// Local file path, or the cache path for HTTP providers. `ProviderSet::insert`
-    /// resolves relative paths against the configuration base directory.
+    /// Resolved local file or HTTP cache path.
     pub path: PathBuf,
 }
 
@@ -104,28 +102,19 @@ impl ProviderRules {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ProviderSet {
-    base: Option<PathBuf>,
     specs: BTreeMap<String, ProviderSpec>,
     loaded: BTreeMap<String, ProviderRules>,
 }
 
 impl ProviderSet {
-    pub fn new(base: Option<&Path>) -> Self {
-        Self {
-            base: base.map(Path::to_path_buf),
-            specs: BTreeMap::new(),
-            loaded: BTreeMap::new(),
-        }
-    }
-
-    pub fn insert(&mut self, name: String, mut spec: ProviderSpec) -> Result<(), ConfigError> {
+    pub fn insert(&mut self, name: String, spec: ProviderSpec) -> Result<(), ConfigError> {
         if name.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "rule provider name must not be empty".to_string(),
             ));
         }
-        spec.path = resolve_path(self.base.as_deref(), &spec.path);
         self.specs.insert(name, spec);
         Ok(())
     }
@@ -153,8 +142,7 @@ impl ProviderSet {
     ///
     /// HTTP providers retain the URL and headers; file providers retain the
     /// resolved local path. Unlike [`Self::metadata`], these are not exposed
-    /// through the control API. Paths are resolved against the configuration
-    /// base directory.
+    /// through the control API.
     pub fn refresh_specs(&self) -> BTreeMap<String, RuleProviderCache> {
         self.specs
             .iter()
@@ -405,13 +393,26 @@ mod tests {
     }
 
     #[test]
+    fn insert_preserves_already_resolved_paths() {
+        let path = PathBuf::from("/var/lib/xudao/rules.yaml");
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "ads".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Yaml, path.clone()),
+            )
+            .expect("insert");
+        assert_eq!(providers.refresh_specs()["ads"].path, path);
+    }
+
+    #[test]
     fn expands_domain_providers() {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("domain.yaml");
         std::fs::write(&path, "payload:\n  - '+.example.com'\n  - example.org\n")
             .expect("write provider");
 
-        let mut providers = ProviderSet::new(None);
+        let mut providers = ProviderSet::default();
         providers
             .insert(
                 "ads".to_string(),
@@ -443,7 +444,7 @@ mod tests {
         let path = directory.path().join("cidr.txt");
         std::fs::write(&path, "10.0.0.0/8\n# comment\n192.0.2.0/24\n").expect("write provider");
 
-        let mut providers = ProviderSet::new(None);
+        let mut providers = ProviderSet::default();
         providers
             .insert(
                 "cidrs".to_string(),
@@ -480,7 +481,7 @@ mod tests {
         )
         .expect("write provider");
 
-        let mut providers = ProviderSet::new(None);
+        let mut providers = ProviderSet::default();
         providers
             .insert(
                 "classic".to_string(),
@@ -508,37 +509,8 @@ mod tests {
     }
 
     #[test]
-    fn resolves_relative_provider_paths() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        std::fs::write(
-            directory.path().join("rules.yaml"),
-            "payload:\n  - example.com\n",
-        )
-        .expect("write provider");
-
-        let mut providers = ProviderSet::new(Some(directory.path()));
-        providers
-            .insert(
-                "relative".to_string(),
-                spec(
-                    ProviderBehavior::Domain,
-                    ProviderFormat::Yaml,
-                    PathBuf::from("rules.yaml"),
-                ),
-            )
-            .expect("insert");
-        let rules = providers.expand("relative", "DIRECT").expect("expand");
-        assert_eq!(rules.len(), 1);
-        assert!(matches!(&rules[0], Rule::RuleSet { .. }));
-        assert_eq!(
-            providers.refresh_specs()["relative"].path,
-            directory.path().join("rules.yaml")
-        );
-    }
-
-    #[test]
     fn refresh_specs_retain_http_metadata() {
-        let mut providers = ProviderSet::new(None);
+        let mut providers = ProviderSet::default();
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), vec!["xudao".to_string()]);
         providers
@@ -572,28 +544,8 @@ mod tests {
     }
 
     #[test]
-    fn resolves_relative_paths_exactly_once() {
-        let mut providers = ProviderSet::new(Some(Path::new("data")));
-        providers
-            .insert(
-                "relative".to_string(),
-                spec(
-                    ProviderBehavior::Domain,
-                    ProviderFormat::Yaml,
-                    PathBuf::from("rules.yaml"),
-                ),
-            )
-            .expect("insert");
-
-        assert_eq!(
-            providers.refresh_specs()["relative"].path,
-            PathBuf::from("data/rules.yaml")
-        );
-    }
-
-    #[test]
     fn rejects_unknown_and_wildcard_entries() {
-        let mut providers = ProviderSet::new(None);
+        let mut providers = ProviderSet::default();
         assert!(providers.expand("missing", "DIRECT").is_err());
 
         let directory = tempfile::tempdir().expect("temp dir");
@@ -614,7 +566,7 @@ mod tests {
         let path = directory.path().join("domain.yaml");
         std::fs::write(&path, "payload:\n  - example.com\n").expect("write provider");
 
-        let mut providers = ProviderSet::new(None);
+        let mut providers = ProviderSet::default();
         providers
             .insert(
                 "shared".to_string(),

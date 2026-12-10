@@ -30,3 +30,11 @@ smux:
 `yamux` 为每条流使用 256 KiB 的接收窗口，并支持 TCP 半关闭。流打开失败时仅重试所配置的协议。
 启用复用的出站仅支持 TCP 或 WebSocket，使用 HTTP/1.1 伪装、HTTP/2 或 gRPC 时，
 原生 TOML 验证失败，Mihomo YAML 则跳过该节点并给出警告。
+
+# 提供者缓存路径
+
+[English](../../config.md#5-mihomo-yaml-frontend)
+
+文件提供者与 Geo 数据库属于输入：相对路径以 `-d` 指定的数据目录（未指定时为配置文件所在目录）为基准解析。`type = "http"` 的 `path` 是缓存路径。Linux 上打包服务使用 `--directory /etc/xudao`，该目录在 `ProtectSystem=strict` 下为只读，因此相对的 HTTP 缓存路径会解析到 `/var/lib/xudao` 下并保留子目录（例如 `./rules/ads.yaml` 变为 `/var/lib/xudao/rules/ads.yaml`）。显式绝对缓存路径按原样使用，自定义数据目录保持 mihomo 的解析行为。会越出 `/var/lib/xudao` 的相对缓存路径（如 `../etc/...`）会以 `provider-cache-path` 拒绝。
+
+代理提供者遵循同一规则：`type = "file"` 是相对数据目录解析的输入，`type = "http"` 在使用 `-d /etc/xudao` 时缓存到 `/var/lib/xudao` 下。

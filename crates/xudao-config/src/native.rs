@@ -9,7 +9,7 @@ use xudao_rules::{Network, Rule};
 use crate::BuildResult;
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
-use crate::fetch::resolve_path;
+use crate::fetch::{resolve_http_cache_path, resolve_path};
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
@@ -635,7 +635,7 @@ pub(crate) fn parse_with_files(
         outbounds.insert(name, outbound);
     }
 
-    let mut providers = ProviderSet::new(base);
+    let mut providers = ProviderSet::default();
     for (name, provider) in raw.rule_providers {
         for key in provider.extra.keys() {
             warnings.push(format!("unknown key `{key}` in rule-providers.{name}"));
@@ -655,9 +655,10 @@ pub(crate) fn parse_with_files(
             })?,
         };
         validate_nonempty(&provider.path, "rule provider path")?;
-        let resolved = resolve_path(base, Path::new(&provider.path));
+        let path = Path::new(&provider.path);
         let headers = normalize_headers(provider.header);
-        let kind = if provider.kind.eq_ignore_ascii_case("http") {
+        let (kind, resolved) = if provider.kind.eq_ignore_ascii_case("http") {
+            let resolved = resolve_http_cache_path(base, path)?;
             let url = provider.url.as_deref().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
             })?;
@@ -669,7 +670,7 @@ pub(crate) fn parse_with_files(
                 &resolved,
                 &headers,
             )?;
-            ProxyProviderKind::Http
+            (ProxyProviderKind::Http, resolved)
         } else if provider.kind.eq_ignore_ascii_case("file") {
             crate::provider_routes::validate_selector(
                 "rule provider",
@@ -682,7 +683,7 @@ pub(crate) fn parse_with_files(
                     "rule provider `{name}` sets url on a file provider; url is ignored"
                 ));
             }
-            ProxyProviderKind::File
+            (ProxyProviderKind::File, resolve_path(base, path))
         } else {
             return Err(ConfigError::Unsupported(format!(
                 "rule provider `{name}` uses unsupported type `{}`; expected http or file",
@@ -713,7 +714,7 @@ pub(crate) fn parse_with_files(
                 interval_secs,
                 headers,
                 proxy: provider.proxy,
-                path: PathBuf::from(provider.path),
+                path: resolved,
             },
         )?;
     }

@@ -343,6 +343,11 @@ All three packages install the existing
   datapath needs `/dev/net/tun` and writes the TUN `rp_filter`;
 - uses `StateDirectory=xudao` for `/var/lib/xudao`.
 
+Relative HTTP provider cache paths in a `/etc/xudao` data directory resolve
+below `/var/lib/xudao`, preserving subdirectories; file providers and Geo
+databases remain inputs below `/etc/xudao`, and absolute cache paths are used as
+written.
+
 For SOCKS/HTTP-only deployments, remove the capabilities with a systemd
 drop-in as described in [`packaging/README.md`](../packaging/README.md). The
 packages do not add SELinux or AppArmor policy.

@@ -828,10 +828,18 @@ semantics, may start with `+.` or `.`, and are compiled into one suffix matcher;
 wildcards are rejected. An `ipcidr` provider is compiled into one IP matcher
 whose rule sets `no-resolve`. A `classical` provider expands its individual
 entries in place because classical entries are full rules without a target and
-may not contain `MATCH`; these providers are normally small. `path` is required
-and resolved against the data directory passed with `-d` (or the config file's
-parent when `-d` is omitted); for `type: http` it is the cache path. For
-`type: http`, an existing cache is read without touching the network; on a
+may not contain `MATCH`; these providers are normally small. `path` is required.
+File providers and Geo databases are inputs: a relative path resolves against
+the data directory passed with `-d` (or the config file's parent when `-d` is
+omitted). For `type: http`, `path` is the cache path. On Linux the packaged
+service uses `--directory /etc/xudao`, which is read-only under
+`ProtectSystem=strict`, so a relative HTTP cache path resolves below
+`/var/lib/xudao`, preserving its subdirectories (`./rules/ads.yaml` becomes
+`/var/lib/xudao/rules/ads.yaml`). An explicit absolute cache path is used as
+written, and a custom data directory keeps mihomo's resolution. A relative
+cache path that would escape `/var/lib/xudao` (such as `../etc/...`) is
+rejected with `provider-cache-path`. For `type: http`, an existing cache is
+read without touching the network; on a
 cache miss the URL is fetched with the configured headers, a 10-second
 connect/read timeout, redirects, and an 8 MiB limit. After configuration
 validation, the loader publishes new caches atomically with mode `0600`. Fetch
@@ -880,6 +888,10 @@ proxy-groups:
     empty-fallback: REJECT
     default-selected: "[sub]HK 01"
 ```
+
+Proxy-provider `path` values follow the same rule: `type: file` resolves against
+the data directory as an input, while `type: http` caches below `/var/lib/xudao`
+when `-d /etc/xudao` is used.
 
 Provider `filter`/`exclude-filter` match node names before the prefix is
 applied; group filters match the prefixed names and apply only to

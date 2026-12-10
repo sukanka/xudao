@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -47,6 +49,15 @@ impl FetchError {
     }
 }
 
+/// Packaged Linux configuration directory. The systemd unit mounts it read-only.
+#[cfg(target_os = "linux")]
+const SYSTEM_CONFIG_DIR: &str = "/etc/xudao";
+/// Packaged Linux state directory (`StateDirectory=xudao`).
+#[cfg(target_os = "linux")]
+const SYSTEM_STATE_DIR: &str = "/var/lib/xudao";
+
+/// Resolve an input path (configuration, file provider, or geo database) against
+/// the data directory. Absolute paths are preserved.
 pub(crate) fn resolve_path(base: Option<&Path>, path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
@@ -55,6 +66,65 @@ pub(crate) fn resolve_path(base: Option<&Path>, path: &Path) -> PathBuf {
         Some(base) => base.join(path),
         None => path.to_path_buf(),
     }
+}
+
+/// Resolve the cache path of an HTTP provider.
+///
+/// The packaged Linux service passes `--directory /etc/xudao`, which the unit
+/// mounts read-only under `ProtectSystem=strict`. A relative cache path in that
+/// layout is placed below the writable state directory instead, preserving its
+/// subdirectories. Custom data directories, a missing data directory, and
+/// explicit absolute paths keep mihomo's behavior. Relative traversal that
+/// would escape the state directory (for example `../etc`) is rejected.
+pub(crate) fn resolve_http_cache_path(
+    base: Option<&Path>,
+    path: &Path,
+) -> Result<PathBuf, ConfigError> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if base == Some(Path::new(SYSTEM_CONFIG_DIR)) {
+            let relative = normalize_cache_relative(path)?;
+            return Ok(Path::new(SYSTEM_STATE_DIR).join(relative));
+        }
+    }
+    Ok(resolve_path(base, path))
+}
+
+/// Confine a relative cache path below the state directory, resolving `.` and
+/// interior `..` components and rejecting any escape.
+#[cfg(target_os = "linux")]
+fn normalize_cache_relative(path: &Path) -> Result<PathBuf, ConfigError> {
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => relative.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !relative.pop() {
+                    return Err(ConfigError::Invalid(format!(
+                        "relative HTTP provider cache path `{}` escapes `{SYSTEM_STATE_DIR}` [provider-cache-path]",
+                        path.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(ConfigError::Invalid(format!(
+                    "relative HTTP provider cache path `{}` must stay below `{SYSTEM_STATE_DIR}` [provider-cache-path]",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "relative HTTP provider cache path `{}` names no file below `{SYSTEM_STATE_DIR}` [provider-cache-path]",
+            path.display()
+        )));
+    }
+    Ok(relative)
 }
 
 pub(crate) fn read_bounded(kind: &str, name: &str, path: &Path) -> Result<Vec<u8>, ConfigError> {
@@ -361,6 +431,72 @@ mod tests {
             let mode = fs::metadata(&path).expect("metadata").permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn keeps_input_paths_below_the_data_directory() {
+        assert_eq!(
+            resolve_path(Some(Path::new("/etc/xudao")), Path::new("rules/local.yaml")),
+            PathBuf::from("/etc/xudao/rules/local.yaml")
+        );
+        assert_eq!(
+            resolve_path(Some(Path::new("/etc/xudao")), Path::new("/opt/rules.yaml")),
+            PathBuf::from("/opt/rules.yaml")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn redirects_system_cache_paths_below_the_state_directory() {
+        let base = Path::new("/etc/xudao");
+        assert_eq!(
+            resolve_http_cache_path(Some(base), Path::new("./rules/ads.yaml")).expect("resolve"),
+            PathBuf::from("/var/lib/xudao/rules/ads.yaml")
+        );
+        assert_eq!(
+            resolve_http_cache_path(Some(base), Path::new("providers/nested/sub.yaml"))
+                .expect("resolve"),
+            PathBuf::from("/var/lib/xudao/providers/nested/sub.yaml")
+        );
+        assert_eq!(
+            resolve_http_cache_path(Some(base), Path::new("rules/../providers/ads.yaml"))
+                .expect("resolve"),
+            PathBuf::from("/var/lib/xudao/providers/ads.yaml")
+        );
+        assert_eq!(
+            resolve_http_cache_path(Some(Path::new("/etc/xudao/")), Path::new("ads.yaml"))
+                .expect("resolve"),
+            PathBuf::from("/var/lib/xudao/ads.yaml")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keeps_explicit_system_cache_paths_and_rejects_escapes() {
+        let base = Path::new("/etc/xudao");
+        assert_eq!(
+            resolve_http_cache_path(Some(base), Path::new("/var/lib/xudao/custom.yaml"))
+                .expect("resolve"),
+            PathBuf::from("/var/lib/xudao/custom.yaml")
+        );
+        assert!(resolve_http_cache_path(Some(base), Path::new("../etc/passwd")).is_err());
+        assert!(resolve_http_cache_path(Some(base), Path::new("rules/../../etc/passwd")).is_err());
+        assert!(resolve_http_cache_path(Some(base), Path::new(".")).is_err());
+        assert!(resolve_http_cache_path(Some(base), Path::new("rules/..")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keeps_legacy_cache_paths_for_custom_data_directories() {
+        let base = Path::new("/var/lib/mihomo");
+        assert_eq!(
+            resolve_http_cache_path(Some(base), Path::new("rules/ads.yaml")).expect("resolve"),
+            PathBuf::from("/var/lib/mihomo/rules/ads.yaml")
+        );
+        assert_eq!(
+            resolve_http_cache_path(None, Path::new("rules/ads.yaml")).expect("resolve"),
+            PathBuf::from("rules/ads.yaml")
+        );
     }
 
     #[test]
