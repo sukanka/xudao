@@ -11,11 +11,9 @@ import io.xudao.android.vpn.NativeErrorCode
 /**
  * JNI callbacks for the active VPN's outbound socket protection and optional UID lookup.
  *
- * The class name and method signatures are part of the ABI: they must match
- * `Java_io_xudao_android_NativeBridge_*` exports in
- * `crates/xudao-android/src/jni.rs` and the cached callback lookup performed by
- * `nativeInstallSocketProtector`. Renaming either class or method breaks
- * protection, so `consumer-rules.pro` keeps them.
+ * `crates/xudao-android/src/jni.rs` exports the native methods and looks up the
+ * static `protectFd` and `lookupConnectionOwnerUid` callbacks by name and JVM
+ * signature. The AAR's consumer rules preserve those names.
  *
  * Registration is one owned slot. [register] publishes this service only after
  * the native slot accepts it; a refused or competing install never touches the
@@ -62,9 +60,18 @@ object NativeBridge {
      * the library is missing, or the native slot refuses; a failed install
      * never revokes the existing registration.
      */
-    fun register(service: VpnService): Boolean = register(service, null, null)
+    fun register(service: VpnService): Boolean = register(service) { null }
 
-    internal fun register(service: VpnService, ipv4: String?, ipv6: String?): Boolean {
+    /**
+     * Registers socket protection and enables optional API 29+ UID lookup for
+     * the exact numeric [ipv4] and [ipv6] addresses assigned to this VPN.
+     * The return value reports whether socket protection was installed.
+     */
+    fun register(service: VpnService, ipv4: String, ipv6: String): Boolean = register(service) {
+        ConnectionOwnerLookup.forApi(Build.VERSION.SDK_INT) { installOwnerUid(service, ipv4, ipv6) }
+    }
+
+    private fun register(service: VpnService, installOwner: () -> ConnectionOwnerLookup?): Boolean {
         synchronized(this) {
             if (registration != null) return false
             if (!load()) return false
@@ -74,18 +81,22 @@ object NativeBridge {
                 NativeErrorCode.INTERNAL
             }
             if (status != NativeErrorCode.OK) return false
-            val ownerUid = if (ipv4 == null || ipv6 == null) null else {
-                ConnectionOwnerLookup.forApi(Build.VERSION.SDK_INT) { installOwnerUid(service, ipv4, ipv6) }
-            }
-            registration = Registration(service, ownerUid)
+            registration = Registration(service, installOwner())
             return true
         }
     }
 
     @TargetApi(Build.VERSION_CODES.Q)
-    private fun installOwnerUid(service: VpnService, ipv4: String, ipv6: String): ConnectionOwnerLookup? {
+    private fun installOwnerUid(
+        service: VpnService,
+        ipv4: String,
+        ipv6: String,
+    ): ConnectionOwnerLookup? {
         val context = service.applicationContext
-        val addresses = setOf(InetAddresses.parseNumericAddress(ipv4), InetAddresses.parseNumericAddress(ipv6))
+        val addresses = setOf(
+            InetAddresses.parseNumericAddress(ipv4),
+            InetAddresses.parseNumericAddress(ipv6),
+        )
         val lookup = ConnectionOwnerLookup(addresses, InetAddresses::parseNumericAddress) { protocol, local, remote ->
             val manager = context.getSystemService(ConnectivityManager::class.java)
             manager?.getConnectionOwnerUid(protocol, local, remote) ?: ConnectionOwnerLookup.UNKNOWN
@@ -137,7 +148,13 @@ object NativeBridge {
     }
 
     @JvmStatic
-    fun lookupConnectionOwnerUid(protocol: Int, localIp: String, localPort: Int, remoteIp: String, remotePort: Int): Int {
+    fun lookupConnectionOwnerUid(
+        protocol: Int,
+        localIp: String,
+        localPort: Int,
+        remoteIp: String,
+        remotePort: Int,
+    ): Int {
         val lookup = registration?.ownerUid ?: return ConnectionOwnerLookup.UNKNOWN
         return lookup.lookup(protocol, localIp, localPort, remoteIp, remotePort)
     }

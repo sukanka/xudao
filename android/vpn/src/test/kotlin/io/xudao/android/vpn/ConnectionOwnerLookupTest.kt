@@ -1,5 +1,8 @@
 package io.xudao.android.vpn
 
+import android.net.VpnService
+import io.xudao.android.NativeBridge
+import java.lang.reflect.Modifier
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
@@ -18,6 +21,26 @@ class ConnectionOwnerLookupTest {
 
     private fun lookup(query: (Int, InetSocketAddress, InetSocketAddress) -> Int) =
         ConnectionOwnerLookup(setOf(addresses.getValue(local)), { addresses.getValue(it) }, query)
+
+    @Test
+    fun registrationOverloadsAndOwnerCallbacksKeepTheirJvmSignatures() {
+        val bridge = NativeBridge::class.java
+        val service = VpnService::class.java
+        val string = String::class.java
+        val int = Int::class.javaPrimitiveType!!
+        val boolean = Boolean::class.javaPrimitiveType!!
+        assertEquals(boolean, bridge.getMethod("register", service).returnType)
+        assertEquals(boolean, bridge.getMethod("register", service, string, string).returnType)
+
+        val install = bridge.getDeclaredMethod("nativeInstallOwnerUid", string, string)
+        assertEquals(boolean, install.returnType)
+        assertTrue(Modifier.isStatic(install.modifiers) && Modifier.isNative(install.modifiers))
+
+        val callback = bridge.getMethod("lookupConnectionOwnerUid", int, string, int, string, int)
+        assertTrue(Modifier.isStatic(callback.modifiers))
+        assertEquals(int, callback.returnType)
+        assertEquals(-1, callback.invoke(null, 17, local, 41001, remote, 443))
+    }
 
     @Test
     fun optionalRegistrationIsGuardedBeforeCallingThePlatform() {
