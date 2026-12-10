@@ -3961,6 +3961,8 @@ dependencies = [
  "jni",
  "libc",
  "rustix",
+ "smoltcp",
+ "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

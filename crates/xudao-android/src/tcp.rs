@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::future::pending;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::{Id, JoinError, JoinSet};
 use xudao_netstack::{FlowId, NetStack, SmoltcpNetStack, TcpFlow, TcpStream};
-use xudao_proxy::{ConnectionMeta, PeekableStream, Target, TargetHost, TrafficHandler};
+use xudao_proxy::{ConnectionMeta, Dialer, PeekableStream, Target, TargetHost, TrafficHandler};
 
 use crate::{OwnerProtocol, OwnerUidResolver};
 
@@ -31,6 +32,7 @@ pub struct TcpAdapter {
     handler: Arc<dyn TrafficHandler>,
     owner_uid: Option<OwnerUidResolver>,
     inbound: Arc<str>,
+    dns: Option<(SocketAddr, Dialer)>,
     tasks: JoinSet<bool>,
     flows: HashMap<Id, FlowId>,
 }
@@ -50,9 +52,14 @@ impl TcpAdapter {
             handler,
             owner_uid,
             inbound: Arc::from("vpn"),
+            dns: None,
             tasks: JoinSet::new(),
             flows: HashMap::with_capacity(limits.max_flows),
         })
+    }
+
+    pub(crate) fn capture_dns(&mut self, listener: SocketAddr, dialer: Dialer) {
+        self.dns = Some((listener, dialer));
     }
 
     /// Hand a raw IP packet to the stack. A full reply queue leaves ingress
@@ -75,6 +82,7 @@ impl TcpAdapter {
             handler,
             owner_uid,
             inbound,
+            dns,
             ..
         } = self;
         stack.poll(Instant::now(), |flow| {
@@ -83,11 +91,16 @@ impl TcpAdapter {
                 return false;
             }
             let id = flow.id;
+            let dns = dns
+                .as_ref()
+                .filter(|_| flow.original_dst.port() == 53)
+                .cloned();
             let task = tasks.spawn(dispatch(
                 flow,
                 Arc::clone(handler),
                 owner_uid.clone(),
                 Arc::clone(inbound),
+                dns,
             ));
             flows.insert(task.id(), id);
             true
@@ -149,15 +162,21 @@ async fn dispatch(
     handler: Arc<dyn TrafficHandler>,
     owner_uid: Option<OwnerUidResolver>,
     inbound: Arc<str>,
+    dns: Option<(SocketAddr, Dialer)>,
 ) -> bool {
     let TcpFlow {
         client,
         original_dst,
-        stream,
+        mut stream,
         mut cancelled,
         ..
     } = flow;
     let service = async {
+        if let Some((listener, dialer)) = dns {
+            let mut upstream = dialer.connect_addr(listener).await?;
+            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+            return Ok(());
+        }
         let target = Target::new(TargetHost::Ip(original_dst.ip()), original_dst.port())?;
         let process = match owner_uid {
             Some(resolver) => {

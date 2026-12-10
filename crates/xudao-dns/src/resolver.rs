@@ -383,6 +383,12 @@ impl Resolver {
         })
     }
 
+    /// Apply the embedder's socket policy before publishing this resolver.
+    pub fn with_socket_policy(mut self, sockets: OutboundSockets) -> Self {
+        self.sockets = sockets;
+        self
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }

@@ -28,7 +28,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::net::UdpSocket as TokioUdpSocket;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id as TaskId, JoinError, JoinHandle as TaskHandle, JoinSet};
 use xudao_proxy::udp::{self, UdpSession};
 use xudao_proxy::{ConnectionMeta, ProxyError, Target, TargetHost, TrafficHandler, UdpFlow};
@@ -81,8 +81,6 @@ const DNS_PORT: u16 = 53;
 const MIN_SWEEP: Duration = Duration::from_millis(10);
 /// Longest idle sweep interval.
 const MAX_SWEEP: Duration = Duration::from_millis(250);
-/// How long the writer waits for a reply before rechecking the stop latch.
-const WRITER_POLL: Duration = Duration::from_millis(100);
 
 /// Why the engine stopped polling and serving packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +159,7 @@ impl Default for UdpLimits {
 impl UdpLimits {
     /// Reject empty, unbounded, or non-finite settings before any channel or
     /// task exists.
-    fn validate(&self) -> Result<(), UdpEngineError> {
+    pub(crate) fn validate(&self) -> Result<(), UdpEngineError> {
         let reason = if !(1..=MAX_FLOWS_LIMIT).contains(&self.max_flows) {
             "max_flows must be between 1 and 65536"
         } else if !(1..=MAX_QUEUE_LIMIT).contains(&self.flow_queue) {
@@ -245,6 +243,17 @@ pub struct UdpEngineOptions {
 }
 
 impl UdpEngineOptions {
+    fn validate(&mut self) -> Result<(), UdpEngineError> {
+        if !(MIN_PACKET_MTU..=MAX_PACKET_MTU).contains(&self.mtu) {
+            return Err(UdpEngineError::InvalidMtu { mtu: self.mtu });
+        }
+        self.limits.validate()?;
+        if let Some(dns) = &mut self.dns {
+            dns.listen = validate_dns(dns.listen)?;
+        }
+        Ok(())
+    }
+
     /// Options with default limits and no DNS forwarding.
     pub fn new(
         mtu: usize,
@@ -439,8 +448,7 @@ struct Reply {
 }
 
 /// One-shot shutdown latch. The first reason wins, dropping the stop handle
-/// wakes both blocking poll calls, and a `Notify` wakes the supervisor without
-/// touching the mutex from the hot path.
+/// wakes blocking packet I/O, and the watch channel wakes idle consumers.
 #[derive(Debug)]
 struct LatchState {
     stop: Option<StopHandle>,
@@ -451,18 +459,18 @@ struct LatchState {
 struct StopLatch {
     state: Mutex<LatchState>,
     stopped: AtomicBool,
-    notify: Arc<Notify>,
+    notify: watch::Sender<bool>,
 }
 
 impl StopLatch {
-    fn new(stop: StopHandle) -> Self {
+    fn new(stop: Option<StopHandle>) -> Self {
         Self {
             state: Mutex::new(LatchState {
-                stop: Some(stop),
+                stop,
                 terminal: None,
             }),
             stopped: AtomicBool::new(false),
-            notify: Arc::new(Notify::new()),
+            notify: watch::Sender::new(false),
         }
     }
 
@@ -479,7 +487,7 @@ impl StopLatch {
         self.stopped.store(true, Ordering::Release);
         // Closing the pipe is what wakes the pending poll calls.
         drop(stop);
-        self.notify.notify_one();
+        self.notify.send_replace(true);
     }
 
     fn is_stopped(&self) -> bool {
@@ -507,7 +515,7 @@ struct Shared {
     stats: UdpStats,
     live: AtomicUsize,
     latch: StopLatch,
-    writer: SyncSender<Reply>,
+    writer: mpsc::Sender<Reply>,
     observer: Option<Arc<dyn FailureObserver>>,
     base: Instant,
 }
@@ -608,22 +616,21 @@ impl Supervisor {
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // A stop, EOF, or fault must win over a ready ingress queue, so the
         // supervisor ends without draining backlog or admitting new flows.
-        let notify = Arc::clone(&self.shared.latch.notify);
-        let stopped = notify.notified();
-        tokio::pin!(stopped);
+        let mut stopped = self.shared.latch.notify.subscribe();
         loop {
             // The atomic is the authority; the notification only wakes us.
             if self.shared.latch.is_stopped() {
                 break;
             }
             let has_tasks = !self.tasks.is_empty();
+            let has_flows = !self.flows.is_empty();
             let event = {
                 let Self { tasks, ingress, .. } = &mut self;
                 tokio::select! {
                     biased;
-                    _ = &mut stopped => Event::Stop,
+                    _ = stopped.changed() => Event::Stop,
                     // Idle expiry must stay live while ingress never empties.
-                    _ = sweep.tick() => Event::Tick,
+                    _ = sweep.tick(), if has_flows => Event::Tick,
                     completion = tasks.join_next_with_id(), if has_tasks => {
                         Event::Reaped(completion)
                     }
@@ -905,11 +912,11 @@ fn forward_reply(shared: &Shared, key: FlowKey, activity: &AtomicU64, payload: V
             activity.store(shared.now_ms(), Ordering::Relaxed);
             true
         }
-        Err(TrySendError::Full(_)) => {
+        Err(mpsc::error::TrySendError::Full(_)) => {
             bump(&shared.stats.drop_reply_queue);
             true
         }
-        Err(TrySendError::Disconnected(_)) => {
+        Err(mpsc::error::TrySendError::Closed(_)) => {
             bump(&shared.stats.drop_stopping);
             false
         }
@@ -1007,6 +1014,130 @@ impl UdpSession for DnsUdpSession {
     }
 }
 
+/// Packet-facing half of the UDP supervisor. The unified pump borrows its own
+/// ingress buffer and prepares replies in one reusable egress buffer.
+pub(crate) struct UdpDispatch {
+    shared: Arc<Shared>,
+    ingress: mpsc::Sender<Ingress>,
+    replies: mpsc::Receiver<Reply>,
+}
+
+impl UdpDispatch {
+    fn new(options: UdpEngineOptions, stop: Option<StopHandle>) -> (Self, Supervisor) {
+        let limits = options.limits;
+        let (writer, replies) = mpsc::channel(limits.write_queue);
+        let (ingress, incoming) = mpsc::channel(limits.ingress_queue);
+        let shared = Arc::new(Shared {
+            mtu: options.mtu,
+            inbound: options.inbound,
+            inbound_port: options.inbound_port,
+            handler: options.handler,
+            owner_uid: options.owner_uid,
+            dns: options.dns,
+            limits,
+            stats: UdpStats::default(),
+            live: AtomicUsize::new(0),
+            latch: StopLatch::new(stop),
+            writer,
+            observer: options.observer,
+            base: Instant::now(),
+        });
+        let supervisor = Supervisor {
+            shared: Arc::clone(&shared),
+            ingress: incoming,
+            flows: HashMap::new(),
+            owners: HashMap::new(),
+            retiring: HashSet::new(),
+            tasks: JoinSet::new(),
+            admission: Admission::new(limits.new_flows_per_second),
+        };
+        (
+            Self {
+                shared,
+                ingress,
+                replies,
+            },
+            supervisor,
+        )
+    }
+
+    pub(crate) fn start(
+        mut options: UdpEngineOptions,
+    ) -> Result<(Self, TaskHandle<()>), UdpEngineError> {
+        options.validate()?;
+        let runtime = options.runtime.clone();
+        let (dispatch, supervisor) = Self::new(options, None);
+        Ok((dispatch, runtime.spawn(supervisor.run())))
+    }
+
+    pub(crate) fn receive(&self, packet: &[u8]) {
+        submit_udp(packet, &self.ingress, &self.shared);
+    }
+
+    /// One channel receive per call, including an unencodable reply. The caller
+    /// can service stop, TCP and ingress between dropped datagrams.
+    pub(crate) async fn next_reply(&mut self, scratch: &mut Vec<u8>) -> bool {
+        let Some(reply) = self.replies.recv().await else {
+            return false;
+        };
+        scratch.clear();
+        encode_reply(&self.shared, reply, scratch);
+        true
+    }
+
+    pub(crate) fn written(&self) {
+        bump(&self.shared.stats.egress_packets);
+    }
+
+    pub(crate) fn stats(&self) -> UdpStatsSnapshot {
+        self.shared.stats.snapshot()
+    }
+
+    pub(crate) fn stop(&self, reason: TerminalReason) {
+        self.shared.latch.stop(reason);
+    }
+}
+
+fn submit_udp(packet: &[u8], ingress: &mpsc::Sender<Ingress>, shared: &Shared) {
+    let datagram = match parse_udp(packet, shared.mtu) {
+        Ok(datagram) => datagram,
+        Err(error) => {
+            count_drop(&shared.stats, &error);
+            return;
+        }
+    };
+    match ingress.try_reserve() {
+        Ok(permit) => {
+            bump(&shared.stats.ingress_packets);
+            permit.send(Ingress {
+                key: FlowKey {
+                    client: datagram.source,
+                    target: datagram.destination,
+                },
+                payload: datagram.payload.to_vec(),
+            });
+        }
+        Err(mpsc::error::TrySendError::Full(())) => bump(&shared.stats.drop_ingress_queue),
+        Err(mpsc::error::TrySendError::Closed(())) => bump(&shared.stats.drop_stopping),
+    }
+}
+
+fn encode_reply(shared: &Shared, reply: Reply, scratch: &mut Vec<u8>) -> bool {
+    match encode_udp_packet(
+        scratch,
+        reply.key.target,
+        reply.key.client,
+        &reply.payload,
+        shared.mtu,
+    ) {
+        Ok(()) => true,
+        Err(error) => {
+            count_drop(&shared.stats, &error);
+            false
+        }
+    }
+}
+
 /// Poll the packet fd, validate one packet, and reserve ingress capacity before
 /// copying the payload.
 fn reader_loop(
@@ -1016,35 +1147,7 @@ fn reader_loop(
 ) {
     loop {
         match reader.read_packet() {
-            Ok(PacketRead::Packet(packet)) => {
-                let datagram = match parse_udp(packet, shared.mtu) {
-                    Ok(datagram) => datagram,
-                    Err(error) => {
-                        count_drop(&shared.stats, &error);
-                        continue;
-                    }
-                };
-                let key = FlowKey {
-                    client: datagram.source,
-                    target: datagram.destination,
-                };
-                match ingress.try_reserve() {
-                    Ok(permit) => {
-                        bump(&shared.stats.ingress_packets);
-                        permit.send(Ingress {
-                            key,
-                            payload: datagram.payload.to_vec(),
-                        });
-                    }
-                    Err(mpsc::error::TrySendError::Full(())) => {
-                        bump(&shared.stats.drop_ingress_queue);
-                    }
-                    Err(mpsc::error::TrySendError::Closed(())) => {
-                        bump(&shared.stats.drop_stopping);
-                        return;
-                    }
-                }
-            }
+            Ok(PacketRead::Packet(packet)) => submit_udp(packet, &ingress, &shared),
             Ok(PacketRead::Oversized) => bump(&shared.stats.oversized_reads),
             Ok(PacketRead::EndOfStream) => {
                 shared.latch.stop(TerminalReason::EndOfStream);
@@ -1059,44 +1162,35 @@ fn reader_loop(
     }
 }
 
-/// Sole packet builder and writer. Built replies are the only thing this thread
-/// waits for, so the stop latch is rechecked on a bounded timeout.
-fn writer_loop(mut writer: PacketWriter, replies: Receiver<Reply>, shared: Arc<Shared>) {
+/// The UDP-only entry point runs these blocking writes on its egress thread.
+async fn writer_loop(
+    mut writer: PacketWriter,
+    mut replies: mpsc::Receiver<Reply>,
+    shared: Arc<Shared>,
+) {
     let mut scratch = Vec::with_capacity(shared.mtu);
-    loop {
-        let reply = match replies.recv_timeout(WRITER_POLL) {
-            Ok(reply) => reply,
-            Err(RecvTimeoutError::Timeout) => {
-                if shared.latch.is_stopped() {
-                    return;
-                }
-                continue;
-            }
-            Err(RecvTimeoutError::Disconnected) => return,
+    let mut stopped = shared.latch.notify.subscribe();
+    while !shared.latch.is_stopped() {
+        let reply = tokio::select! {
+            biased;
+            _ = stopped.changed() => return,
+            reply = replies.recv() => reply,
         };
-        if shared.latch.is_stopped() {
-            return;
+        let Some(reply) = reply else { return };
+        if !encode_reply(&shared, reply, &mut scratch) {
+            continue;
         }
-        match encode_udp_packet(
-            &mut scratch,
-            reply.key.target,
-            reply.key.client,
-            &reply.payload,
-            shared.mtu,
-        ) {
-            Ok(()) => match writer.write_packet(&scratch) {
-                Ok(PacketWrite::Written) => bump(&shared.stats.egress_packets),
-                Ok(PacketWrite::Cancelled) => return,
-                Err(PacketError::WriteHangup) => {
-                    shared.latch.stop(TerminalReason::EndOfStream);
-                    return;
-                }
-                Err(_) => {
-                    shared.latch.stop(TerminalReason::DeviceFault);
-                    return;
-                }
-            },
-            Err(error) => count_drop(&shared.stats, &error),
+        match writer.write_packet(&scratch) {
+            Ok(PacketWrite::Written) => bump(&shared.stats.egress_packets),
+            Ok(PacketWrite::Cancelled) => return,
+            Err(PacketError::WriteHangup) => {
+                shared.latch.stop(TerminalReason::EndOfStream);
+                return;
+            }
+            Err(_) => {
+                shared.latch.stop(TerminalReason::DeviceFault);
+                return;
+            }
         }
     }
 }
@@ -1122,43 +1216,20 @@ impl UdpPacketEngine {
     /// `VpnService.Builder.establish()`; it is only borrowed for duplication.
     pub fn start(
         packet: BorrowedFd<'_>,
-        options: UdpEngineOptions,
+        mut options: UdpEngineOptions,
     ) -> Result<Self, UdpEngineError> {
-        if !(MIN_PACKET_MTU..=MAX_PACKET_MTU).contains(&options.mtu) {
-            return Err(UdpEngineError::InvalidMtu { mtu: options.mtu });
-        }
-        options.limits.validate()?;
-        let dns = match options.dns {
-            Some(dns) => Some(DnsForwarding {
-                listen: validate_dns(dns.listen)?,
-                factory: dns.factory,
-            }),
-            None => None,
-        };
-
+        options.validate()?;
         let runtime = options.runtime.clone();
         let (tun, stop) = FdTun::attach(packet)?;
         let (reader, writer) = tun.into_packet_io(options.mtu)?;
-        let (writer_tx, writer_rx) = sync_channel(options.limits.write_queue);
-        let (ingress_tx, ingress_rx) = mpsc::channel(options.limits.ingress_queue);
-        let shared = Arc::new(Shared {
-            mtu: options.mtu,
-            inbound: options.inbound,
-            inbound_port: options.inbound_port,
-            handler: options.handler,
-            owner_uid: options.owner_uid,
-            dns,
-            limits: options.limits,
-            stats: UdpStats::default(),
-            live: AtomicUsize::new(0),
-            latch: StopLatch::new(stop),
-            writer: writer_tx,
-            observer: options.observer,
-            base: Instant::now(),
-        });
+        let (dispatch, supervisor) = UdpDispatch::new(options, Some(stop));
+        let UdpDispatch {
+            shared,
+            ingress,
+            replies,
+        } = dispatch;
 
         let reader_thread = {
-            let ingress = ingress_tx;
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("xudao-udp-ingress".to_string())
@@ -1170,9 +1241,10 @@ impl UdpPacketEngine {
         };
         let writer_thread = {
             let writer_shared = Arc::clone(&shared);
+            let runtime = runtime.clone();
             match thread::Builder::new()
                 .name("xudao-udp-egress".to_string())
-                .spawn(move || writer_loop(writer, writer_rx, writer_shared))
+                .spawn(move || runtime.block_on(writer_loop(writer, replies, writer_shared)))
             {
                 Ok(thread) => thread,
                 Err(source) => {
@@ -1185,18 +1257,7 @@ impl UdpPacketEngine {
                 }
             }
         };
-        let supervisor = runtime.spawn(
-            Supervisor {
-                shared: Arc::clone(&shared),
-                ingress: ingress_rx,
-                flows: HashMap::new(),
-                owners: HashMap::new(),
-                retiring: HashSet::new(),
-                tasks: JoinSet::new(),
-                admission: Admission::new(options.limits.new_flows_per_second),
-            }
-            .run(),
-        );
+        let supervisor = runtime.spawn(supervisor.run());
 
         Ok(Self {
             shared,
