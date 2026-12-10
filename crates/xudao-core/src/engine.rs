@@ -2174,15 +2174,14 @@ impl EngineState {
             Some(proxy) => {
                 let (_, outbound, target) = self.dns_proxy_route(proxy, host, port)?;
                 let bootstrap_dialer;
-                let dialer = if cfg!(target_os = "android")
-                    && matches!(outbound, ProxyOutbound::Direct)
-                    && target.domain().is_some()
-                {
-                    bootstrap_dialer = self.dns_bootstrap_dialer();
-                    &bootstrap_dialer
-                } else {
-                    &self.dialer
-                };
+                let dialer =
+                    if matches!(outbound, ProxyOutbound::Direct) && target.domain().is_some() {
+                        // The normal direct resolver can contain this same upstream.
+                        bootstrap_dialer = self.dns_bootstrap_dialer();
+                        &bootstrap_dialer
+                    } else {
+                        &self.dialer
+                    };
                 let stream = outbound.connect(&target, dialer).await.map_err(|error| {
                     dns_proxy_error(
                         error,
@@ -2224,10 +2223,8 @@ impl EngineState {
     }
 
     fn dns_bootstrap_dialer(&self) -> Dialer {
-        let resolver = self.shared.sockets.requires_protection().then(|| {
-            Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver))) as Arc<dyn HostResolver>
-        });
-        Dialer::new(self.outbound_mark, resolver)
+        let resolver = Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver)));
+        Dialer::new(self.outbound_mark, Some(resolver))
             .with_socket_policy(self.shared.sockets.clone())
             .with_tcp_options(tcp_options_for(&self.config))
     }
@@ -3424,7 +3421,9 @@ fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use hickory_proto::rr::RecordType;
+    use hickory_proto::op::{Message, OpCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record, RecordType};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
@@ -4670,6 +4669,99 @@ target = "DIRECT"
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn doh_through_direct_group_bootstraps_outside_normal_dns_policy() {
+        let bootstrap = UdpSocket::bind("127.0.0.1:0").await.expect("bootstrap DNS");
+        let policy = UdpSocket::bind("127.0.0.1:0").await.expect("policy DNS");
+        let upstream = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("DoH listener");
+        let bootstrap_addr = bootstrap.local_addr().expect("bootstrap address");
+        let policy_addr = policy.local_addr().expect("policy address");
+        let port = upstream.local_addr().expect("DoH address").port();
+        let config = xudao_config::parse_mihomo(&format!(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  use-hosts: false
+  use-system-hosts: false
+  nameserver: ['https://resolver.test:{port}/dns-query#dns-route']
+  default-nameserver: ['udp://{bootstrap_addr}']
+  nameserver-policy:
+    'resolver.test': ['udp://{policy_addr}']
+proxy-groups:
+  - {{name: dns-route, type: select, proxies: [REJECT, DIRECT], default-selected: DIRECT}}
+"#
+        ))
+        .expect("parse DNS config");
+        let engine = Engine::new(config.config).expect("engine");
+        let state = engine.current();
+        let serve = async {
+            let mut buffer = [0; 1500];
+            let (len, sender) = bootstrap
+                .recv_from(&mut buffer)
+                .await
+                .expect("bootstrap query");
+            let request = Message::from_vec(&buffer[..len]).expect("decode bootstrap query");
+            let question = request.queries.first().expect("bootstrap question");
+            assert_eq!(question.name().to_ascii(), "resolver.test.");
+            assert_eq!(question.query_type(), RecordType::A);
+            let mut response = Message::response(request.metadata.id, OpCode::Query);
+            response.add_query(question.clone());
+            response.add_answer(Record::from_rdata(
+                question.name().clone(),
+                60,
+                RData::A(A::new(127, 0, 0, 1)),
+            ));
+            bootstrap
+                .send_to(&response.to_vec().expect("encode bootstrap reply"), sender)
+                .await
+                .expect("send bootstrap reply");
+
+            let (mut stream, _) = upstream.accept().await.expect("accept DoH connection");
+            // Read the first TLS record, then close before a handshake can complete.
+            assert_eq!(stream.read_u8().await.expect("TLS content type"), 22);
+            stream.read_u16().await.expect("TLS record version");
+            let len = usize::from(stream.read_u16().await.expect("TLS record length"));
+            let mut hello = vec![0; len];
+            stream
+                .read_exact(&mut hello)
+                .await
+                .expect("TLS ClientHello");
+            assert!(
+                hello
+                    .windows(b"resolver.test".len())
+                    .any(|bytes| bytes == b"resolver.test")
+            );
+        };
+
+        let mut unexpected = [0; 1500];
+        timeout(Duration::from_secs(3), async {
+            let result = tokio::select! {
+                _ = policy.recv_from(&mut unexpected) => panic!("DoH bootstrap entered normal DNS policy"),
+                (_, result) = async { tokio::join!(serve, state.resolver.resolve("query.test", RecordType::A)) } => result,
+            };
+            assert!(matches!(
+                result,
+                Err(DnsError::Resolve(message)) if message.contains("TLS handshake with")
+            ));
+
+            engine.select_group("dns-route", "REJECT").expect("reject DNS route");
+            let result = tokio::select! {
+                biased;
+                _ = upstream.accept() => panic!("DoH bypassed the selected REJECT outbound"),
+                result = state.resolver.resolve("query.test", RecordType::A) => result,
+            };
+            assert!(matches!(
+                result,
+                Err(DnsError::Resolve(message)) if message.contains("resolves to REJECT")
+            ));
+        })
+        .await
+        .expect("local DNS fixture finished");
     }
 
     #[tokio::test]

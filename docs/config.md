@@ -1091,8 +1091,10 @@ using the configured TLS roots or the default webpki roots. Direct upstreams use
 
 The last `#` selects a proxy, matching the mihomo frontend. Proxied UDP, TCP,
 DoT, DoH, and DoQ upstreams resolve the selector like a rule target, including
-nested groups. `#DIRECT` dials directly. `REJECT` and unknown selectors fail
-the nameserver attempt.
+nested groups. `#DIRECT` dials directly. When the selected outbound is `DIRECT`,
+upstream hostnames use the resolver's bootstrap path through `default-nameserver`.
+This avoids re-entering the DNS policy that selected the upstream. `REJECT` and
+unknown selectors fail the nameserver attempt.
 
 Plain UDP accepts both `192.0.2.53#proxy` and `udp://dns.example:5353#proxy`.
 A proxy can receive a hostname as the UDP destination. Direct plain UDP and

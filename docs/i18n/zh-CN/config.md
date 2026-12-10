@@ -76,6 +76,13 @@ TUN 中继，并要求 DNS 套接字可通过对应的 IP 地址族访问。转�
 `route-exclude-address`。Android VPN 在启用 DNS 时按端口 53 捕获流量，
 使用自身的数据路径。 [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)
 
+# DNS 上游路由
+
+当上游选择器最终选中 `DIRECT` 时，解析器通过 `default-nameserver` 引导解析上游主机名，
+避免再次进入选中该上游的 DNS 策略。选中 `REJECT` 或选择器未知时，本次上游请求失败。
+
+[English](../../config.md#52-dns-resolver-and-engine-integration)
+
 # DNS 应答缓存
 
 [English](../../config.md#52-dns-resolver-and-engine-integration)
