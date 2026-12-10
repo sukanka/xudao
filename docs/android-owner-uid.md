@@ -10,7 +10,7 @@ UID `0` is valid. API 24–28, forwarded sources, permission denial, a negative 
 
 ## Worker and service lifetime
 
-A host using the `:vpn` AAR calls `NativeBridge.register(service, ipv4, ipv6)` with the numeric host addresses assigned by its VPN builder. Register before creating the UDP engine options. A `true` return confirms socket protection. UID lookup is optional. The one-argument `register(service)` installs protection alone. Stop the engine before `NativeBridge.unregister(service)`.
+The `:vpn` service registers the builder's numeric addresses before starting the forwarder. A host implementing its own service can call `NativeBridge.register(service, ipv4, ipv6)` before creating the engine options. A `true` return confirms socket protection. UID lookup is optional. The one-argument `register(service)` installs protection alone. Stop the engine before `NativeBridge.unregister(service)`.
 
 `UdpEngineOptions::new` snapshots the active JNI registration. An embedder can set `owner_uid` to `None` when its routing policy disables attribution. For host integration, install a callback in an isolated `OwnerUidRegistry` and assign `registry.current()` to the options. Keep the registry alive for the VPN session.
 

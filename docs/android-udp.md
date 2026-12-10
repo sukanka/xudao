@@ -1,7 +1,7 @@
 # Android UDP and DNS packet path
 
-Status: host-tested core, not enabled on a device. Simplified Chinese
-translation pending.
+The service packet path has passed Linux host tests. Android device qualification
+and the Simplified Chinese translation are pending.
 
 `xudao-android` contains the UDP half of the unrooted `VpnService` datapath
 described in [ADR 0011](adr/0011-android-vpnservice.md), sections 3.3 and 3.5.
@@ -207,15 +207,15 @@ when present to turn off checksum offload.
 
 ## 7. Prerequisites to enable this on a device
 
-- The Rust caller can load the private VPN configuration, start the embedded
-  engine, and obtain the traffic handler from `RunningServer::engine()` and the
-  DNS address from `RunningServer::addresses()`. The JNI management task still
-  needs to pass them to `UdpEngineOptions` and own dispatcher startup and
-  shutdown. [Private VPN configuration](android-private-config.md) · [Embedded lifecycle](android-native.md#embedded-core-lifecycle)
-- **Start/stop ordering.** `start` requires the nonblocking raw-IP descriptor
-  borrowed from `VpnService.Builder.establish()`, owned by Kotlin. The engine
-  must be shut down before Kotlin closes the `ParcelFileDescriptor` or the
-  runtime is shut down.
+- The service starts the shared Rust forwarder through JNI. The forwarder loads
+  the private profile, uses `RunningServer::engine()` for ordinary UDP flows
+  and sends captured DNS to the bound listener in `RunningServer::addresses()`.
+  [Private VPN configuration](android-private-config.md) · [Embedded lifecycle](android-native.md#embedded-core-lifecycle)
+- Kotlin lends the nonblocking raw-IP descriptor from `VpnService.Builder.establish()`
+  and owns its original `ParcelFileDescriptor`. Rust owns one duplicate. On stop
+  the service requests native shutdown before releasing its callbacks and original
+  descriptor. The native owner handles a worker that exceeds the join deadline.
+  [Service teardown](android-service.md#management-and-teardown)
 - Eligible proxy and resolver sockets call the registered protector before
   bind or connect. The embedding supplies a `DnsSocketFactory` with the same
   guarantee for loopback DNS forwarding. In host tests, callback refusal or

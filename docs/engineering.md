@@ -85,12 +85,11 @@ cargo build --release -p xudao --features ebpf
 - The embedded object is the only eBPF bytecode ever loaded. Use the `ebpf`
   feature for the host binary; do not load objects from runtime paths.
 
-The Android native crate builds the UDP dispatcher, JNI descriptor bridge and
-socket-protection callback with `cargo ndk` and `--features jni`. The build
-guide lists the three ABI targets and the 16 KB `PT_LOAD` alignment check.
-The separate Kotlin `:vpn` library has JVM lifecycle tests. The production
-forwarder, APK integration and device verification are pending.
-[Android service build](android-service.md#build-and-validation) · [Native build and verification](android-native.md#build-and-verify)
+Build the Android TCP/UDP/DNS forwarder and its JNI lifecycle with `cargo ndk`
+and `--features jni`. Check 16 KB `PT_LOAD` alignment for each ABI before
+bundling the libraries into the Kotlin `:vpn` release AAR. The service lifecycle
+has JVM tests. Host APK integration and Android device qualification are pending.
+[Service AAR](android-service.md#bundle-the-native-libraries) · [Native build and verification](android-native.md#build-and-verify)
 
 ## 3. Rust and `unsafe`
 
@@ -259,8 +258,9 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
 
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the
-  `tun_netns`, `udp_netns`, and `tcp_netns` tests for real Linux TUN coverage. Kotlin JVM
-  tests cover per-app routing and service lifecycle. Forwarding through a real
+  `tun_netns`, `udp_netns`, `tcp_netns`, and `forwarder` ignored fixtures for
+  real Linux TUN coverage, including mixed TCP/UDP and DNS on one interface.
+  Kotlin JVM tests cover per-app routing and service lifecycle. Forwarding through a real
   Android VPN requires device instrumentation. [Service tests](android-service.md#build-and-validation) · [Native tests](android-native.md#build-and-verify)
 - **Compatibility:** the self-contained mihomo configuration corpus in
   `tests/compat/mihomo/` runs through `crates/xudao-config/tests/mihomo_corpus.rs`

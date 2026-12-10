@@ -38,8 +38,9 @@ and discards remaining egress.
 
 With embedded DNS enabled, the forwarder relays TCP/53 to the local DNS listener
 through a protected socket, preserving DNS length framing. With DNS disabled,
-TCP/53 follows ordinary routing. Production service startup and Android device
-validation remain pending. [Packet forwarder](android-forwarder.md)
+TCP/53 follows ordinary routing. The Kotlin service starts the forwarder through
+JNI. Dual-stack forwarding has been exercised with kernel clients on Linux.
+Android device qualification is pending. [Packet forwarder](android-forwarder.md) · [VPN service library](android-service.md)
 
 ## Validation
 

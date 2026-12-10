@@ -3,7 +3,7 @@
 - Status: proposed
 - Date: 2026-12-08
 - Deciders: xudao maintainers
-- Implementation: the Kotlin `:vpn` service library and socket-protection bridge are present. The Rust forwarder handles TCP, UDP and DNS on one TUN. Production startup stops before creating a TUN pending JNI lifecycle wiring and device qualification. [Packet forwarder](../android-forwarder.md) · [Service library](../android-service.md) · [Native integration](../android-native.md)
+- The Kotlin `:vpn` service establishes the TUN, registers socket protection and starts the Rust TCP/UDP/DNS forwarder through JNI. The host controls reload, stats and stop. Android device qualification is pending. [Packet forwarder](../android-forwarder.md) · [Service library](../android-service.md) · [Native integration](../android-native.md)
 - Related: [0002](0002-hybrid-linux-datapath.md),
   [0005](0005-ipv6-tcp-transparent.md),
   [0007](0007-zero-downtime-reload.md),

@@ -1379,10 +1379,10 @@ identity. `PROCESS-NAME` is `comm`, truncated to 15 characters.
 scripts report their interpreter. Both are advisory and spoofable, not a
 security boundary. eBPF process attribution remains pending. [ADR 0008](adr/0008-process-metadata.md)
 
-On Android API 29+, the native VPN dispatcher can query `getConnectionOwnerUid`
-for an admitted UDP handler flow from an assigned interface address. A missing
-UID leaves the flow on its ordinary route. TCP attribution and embedded service
-forwarding remain pending. [Android UID lookup](android-owner-uid.md)
+On Android API 29+, the VPN service registers UID lookup for its assigned
+interface addresses. The forwarder queries `getConnectionOwnerUid` with the
+original socket tuple once per eligible TCP connection or UDP handler flow.
+A missing UID leaves the flow on its ordinary route. [Android UID lookup](android-owner-uid.md) · [VPN service library](android-service.md)
 
 Translation status: the `zh-CN` update for this section is pending.
 
