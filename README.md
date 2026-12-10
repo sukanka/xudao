@@ -255,13 +255,18 @@ capture without being policy-routed to loopback.
 
 The optional eBPF fast path accelerates eligible forwarded traffic; see [eBPF fast path](#ebpf-fast-path-linux).
 
-When an IPv6 listener is present, the IPv6 `fwmark 0x1/0x1` policy rule and
-`local ::/0` route are required and verified during startup; if they cannot be
-installed, startup fails instead of leaving forwarded IPv6 TCP uncaptured. If
-the host has IPv6 disabled, the implicit listener falls back to IPv4-only with a
-warning and does not claim IPv6 capture. For locally generated IPv6 connections,
-the original destination is recovered with `IP6T_SO_ORIGINAL_DST` at
-`SOL_IPV6`; recovery failure closes the connection rather than guessing.
+When an IPv6 listener is present, startup requires the IPv6
+`fwmark 0x1/0x1` policy rule and `local ::/0` route for forwarded IPv6 TCP.
+If IPv6 is unavailable, the implicit hybrid listener uses IPv4 only. For local
+IPv6 connections, the datapath recovers the original destination with
+`IP6T_SO_ORIGINAL_DST` at `SOL_IPV6` and closes the connection if recovery
+fails.
+
+The hybrid datapath enables UDP marking after its policy routes and rules are
+installed. If IPv6 is available on an existing interface, IPv6 UDP setup
+requires an empty IPv6 table `2024` and a free IPv6 rule priority `110`.
+A conflict aborts startup and leaves foreign routes intact. On IPv4-only
+systems, only IPv4 UDP is marked for the TUN.
 
 Forwarded UDP replies require reverse-path filtering to accept the TUN ingress.
 The datapath disables `rp_filter` on its TUN interface; if
@@ -428,8 +433,8 @@ sudo tests/netns/tproxy_dns.py
 
 The hybrid test covers DNS hijack, DIRECT and SOCKS5 UDP through fake-IP,
 mixed-inbound TCP, local and forwarded IPv4 and IPv6 transparent TCP, IPv6 UDP,
-IPv6 DNS bypass with a v4-only DNS listener, and cleanup after SIGTERM and setup
-failure.
+IPv6 DNS bypass with a v4-only DNS listener, IPv6 UDP route conflict rollback
+and retry, IPv4-only fallback, and shutdown cleanup.
 The standalone test checks IPv4 and IPv6 DNS redirect and bypass over TCP and
 UDP with TUN disabled, including ephemeral ports, IPv6 link-local UDP replies,
 and shutdown cleanup. The same harness is available as the ignored Cargo test

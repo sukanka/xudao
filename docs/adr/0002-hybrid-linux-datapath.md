@@ -83,6 +83,13 @@ Userspace:
   for the query family. `tcp://` hijack entries are approximated by normal TCP
   proxying. [ADR 0005](0005-ipv6-tcp-transparent.md)
 
+The nft table reserves ownership with dormant hooks until the policy routes
+and rules are installed. IPv6 UDP capture requires an IPv6-enabled interface
+before the TUN is created. On such systems, startup requires an empty IPv6
+UDP table 2024 and a free IPv6 rule priority 110. A setup failure rolls back
+the owned state. When IPv6 is unavailable, the UDP marking rules cover IPv4
+only.
+
 Cleanup removes the nft table, both policy rules/routes (`0x1`/2023 and
 `0x2`/2024), and the TUN device on normal shutdown, `SIGTERM`, and setup failure.
 No policy rule or route is installed for `0x4`.

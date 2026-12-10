@@ -1300,8 +1300,7 @@ Mapping and deviations:
   address captures IPv4 only, and an explicit IPv6 listener captures IPv6.
 - When an IPv6 listener is bound, the IPv6 `fwmark 0x1/0x1` policy rule and the
   `local ::/0` route must install successfully or startup fails. If the host has
-  IPv6 disabled, the implicit listener warns and falls back to IPv4-only, and no
-  IPv6 capture is claimed.
+  IPv6 disabled, the implicit hybrid listener uses IPv4 only.
 - Forwarded IPv6 TCP uses TPROXY and keeps the original destination as the
   accepted socket's local address. Locally generated IPv6 TCP uses output
   REDIRECT and recovers the destination with `IP6T_SO_ORIGINAL_DST` at
@@ -1309,9 +1308,11 @@ Mapping and deviations:
 - Link-local (`fe80::/10`), unique-local (`fc00::/7`), multicast (`ff00::/8`),
   loopback, and configured exclude ranges bypass IPv6 capture. There is no
   NAT64/464XLAT translation.
-- IPv6 UDP policy routing remains best-effort, matching the pre-existing TUN
-  behavior; IPv6 TCP policy routing is mandatory whenever an IPv6 listener is
-  bound.
+- UDP marking starts after policy routes and rules are installed. If an
+  existing interface has IPv6 enabled, hybrid startup requires an empty IPv6
+  table `2024` and a free IPv6 rule priority `110`. A conflict fails startup
+  and preserves foreign routes. With IPv6 unavailable, UDP marking covers
+  IPv4 only.
 - QUIC blocking follows a configured transparent inbound's `block_quic`; with no
   transparent inbound, TUN mode does not block QUIC.
 - Reply forwarding to LAN clients requires `net.ipv4.conf.all.rp_filter` to be
@@ -1320,7 +1321,8 @@ Mapping and deviations:
 
 The root-only e2e harness is `tests/netns/udp_hybrid.sh`; see the README. It
 covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, IPv6 DNS bypass with a
-v4-only DNS listener, and cleanup after SIGTERM and setup failure.
+v4-only DNS listener, IPv6 UDP route conflict rollback and retry, IPv4-only
+fallback, and shutdown cleanup.
 `tests/netns/tproxy_dns.py` exercises local IPv4 and IPv6 DNS over TCP and UDP
 with TUN disabled, including mismatched binds, `bindv6only`, and ephemeral ports.
 

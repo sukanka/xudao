@@ -166,6 +166,8 @@ pub(crate) struct DnsRedirect {
 pub(crate) struct UdpCapture<'a> {
     /// TUN device used as the policy-routing next hop.
     pub device: &'a str,
+    /// Require IPv6 UDP policy routing and include IPv6 in the mark rules.
+    pub ipv6: bool,
     /// DNS targets for forwarded UDP/53, when hijack is enabled.
     pub dns_targets: DnsTargets,
     /// Destinations that must not be captured.
@@ -179,14 +181,20 @@ pub(crate) struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if table_listing().is_ok_and(|listing| {
-            listing.is_some_and(|text| {
-                text.lines()
-                    .any(|line| line.trim() == format!("comment \"{}\"", self.owner))
-            })
+        let listing = match table_listing() {
+            Ok(listing) => listing,
+            Err(error) => {
+                tracing::warn!(%error, "could not verify nftables ownership for cleanup");
+                return;
+            }
+        };
+        if listing.is_some_and(|text| {
+            text.lines()
+                .any(|line| line.trim() == format!("comment \"{}\"", self.owner))
         }) && let Err(error) = run_nft(&format!("delete table inet {TABLE_NAME}\n"))
         {
             tracing::warn!(%error, "could not remove owned nftables table");
+            return;
         }
         for route in self.routes.iter().rev() {
             route.remove();
@@ -324,6 +332,11 @@ fn reconcile_table() -> Result<(), DataPathError> {
             "a stale eBPF instance requires an eBPF build for reconciliation".into(),
         ));
     }
+    // Stop the stale hooks before removing their routes, while retaining the
+    // exclusive table reservation until reconciliation finishes.
+    run_nft(&format!(
+        "add table inet {TABLE_NAME} {{ flags dormant; }}\n"
+    ))?;
     // Match the exact routes and routing protocol from the stale owner's
     // record. Other routes in the reserved tables survive reconciliation.
     for ipv6 in [false, true] {
@@ -358,6 +371,8 @@ pub(crate) fn apply(
 
     reconcile_table()?;
     let owner = table_owner(udp);
+    // Claim the table exclusively before touching routes. Activate its hooks
+    // only once every family they can mark has a policy route and rule.
     run_nft(&script(port, dns, block_quic, ipv6_tcp, udp))?;
     let mut guard = Guard {
         owner,
@@ -377,20 +392,48 @@ pub(crate) fn apply(
     }
     if let Some(udp) = udp {
         for ipv6 in [false, true] {
+            if ipv6 && !udp.ipv6 {
+                continue;
+            }
+            if ipv6 {
+                check_ipv6_udp_routing_slot()?;
+            }
             let route = PolicyRoute {
                 ipv6,
                 udp: true,
                 device: udp.device.into(),
             };
-            match route.install() {
-                Ok(()) => guard.routes.push(route),
-                // IPv6 UDP policy routing is best-effort.
-                Err(_) if ipv6 => {}
-                Err(error) => return Err(error),
-            }
+            route.install()?;
+            guard.routes.push(route);
         }
     }
+    run_nft(&format!("add table inet {TABLE_NAME}\n"))?;
     Ok(guard)
+}
+
+fn check_ipv6_udp_routing_slot() -> Result<(), DataPathError> {
+    // Foreign routes can take precedence even when adding our default would
+    // succeed, for example via a more specific prefix or a lower metric.
+    match run_ip_program(Some("-6"), &["route", "show", "table", UDP_ROUTE_TABLE]) {
+        Ok(routes) if routes.trim().is_empty() => {}
+        Ok(_) => {
+            return Err(DataPathError::Ipv6UdpRoutingConflict(format!(
+                "table {UDP_ROUTE_TABLE} already contains routes"
+            )));
+        }
+        Err(DataPathError::CommandFailed { stderr, .. })
+            if stderr.contains("FIB table does not exist") => {}
+        Err(error) => return Err(error),
+    }
+    // Linux allows duplicate rule priorities. Reserve this slot so a foreign
+    // rule there cannot arbitrate packets carrying the UDP mark.
+    let rules = run_ip_program(Some("-6"), &["rule", "show", "pref", UDP_RULE_PRIORITY])?;
+    if !rules.trim().is_empty() {
+        return Err(DataPathError::Ipv6UdpRoutingConflict(format!(
+            "rule priority {UDP_RULE_PRIORITY} is occupied"
+        )));
+    }
+    Ok(())
 }
 
 fn table_owner(udp: Option<UdpCapture<'_>>) -> String {
@@ -410,7 +453,6 @@ fn script(
 ) -> String {
     let dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
-    let dns_prerouting = udp.map_or_else(String::new, |udp| dns_prerouting_rules(udp.dns_targets));
     let tproxy = tproxy_rules(port, ipv6_tcp);
     let direct = direct_rules();
     let owner = table_owner(udp);
@@ -434,22 +476,26 @@ fn script(
     };
 
     let (udp_prerouting, tun_return, udp_output) = match udp {
-        Some(udp) => (
-            format!(
-                "{dns_prerouting}        meta l4proto udp meta mark set {UDP_MARK:#x} accept\n"
-            ),
-            format!("        iifname \"{device}\" return\n", device = udp.device),
-            format!(
-                "\n    chain output_udp {{\n        type route hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n{dns_bypass}        meta l4proto udp meta mark set {UDP_MARK:#x}\n    }}\n",
-                v4 = bypass_v4(Some(udp)),
-                v6 = bypass_v6(Some(udp)),
-            ),
-        ),
+        Some(udp) => {
+            let family = if udp.ipv6 { "" } else { "meta nfproto ipv4 " };
+            let mark_udp = format!("{family}meta l4proto udp meta mark set {UDP_MARK:#x}");
+            let dns_prerouting = dns_prerouting_rules(udp.dns_targets, udp.ipv6);
+            (
+                format!("{dns_prerouting}        {mark_udp} accept\n"),
+                format!("        iifname \"{device}\" return\n", device = udp.device),
+                format!(
+                    "\n    chain output_udp {{\n        type route hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n{dns_bypass}        {mark_udp}\n    }}\n",
+                    v4 = bypass_v4(Some(udp)),
+                    v6 = bypass_v6(Some(udp)),
+                ),
+            )
+        }
         None => (String::new(), String::new(), String::new()),
     };
 
     format!(
         r#"create table inet {TABLE_NAME} {{
+    flags dormant
     comment "{owner}"
 
     set {BYPASS4_SET} {{
@@ -531,11 +577,14 @@ fn dns_udp_bypass(dns: Option<DnsRedirect>) -> String {
 
 /// Only divert forwarded UDP queries when the relay has an endpoint for the
 /// query family. Replies to queries on the main route also bypass capture.
-fn dns_prerouting_rules(targets: DnsTargets) -> String {
+fn dns_prerouting_rules(targets: DnsTargets, ipv6: bool) -> String {
     let mut rules = "        meta l4proto udp udp sport 53 return\n".to_string();
     let capture = format!("meta mark set {UDP_MARK:#x} accept");
-    for (family, target) in [("ipv4", targets.ipv4), ("ipv6", targets.ipv6)] {
-        let action = if target.is_some() { &capture } else { "return" };
+    for (family, eligible) in [
+        ("ipv4", targets.ipv4.is_some()),
+        ("ipv6", ipv6 && targets.ipv6.is_some()),
+    ] {
+        let action = if eligible { &capture } else { "return" };
         rules.push_str(&format!(
             "        meta nfproto {family} meta l4proto udp udp dport 53 {action}\n"
         ));
@@ -642,14 +691,14 @@ fn display_nft_args<S: AsRef<OsStr>>(args: &[S]) -> String {
 }
 
 pub(crate) fn run_ip(args: &[&str]) -> Result<(), DataPathError> {
-    run_ip_program(None, args)
+    run_ip_program(None, args).map(|_| ())
 }
 
 fn run_ip6(args: &[&str]) -> Result<(), DataPathError> {
-    run_ip_program(Some("-6"), args)
+    run_ip_program(Some("-6"), args).map(|_| ())
 }
 
-fn run_ip_program(family: Option<&str>, args: &[&str]) -> Result<(), DataPathError> {
+fn run_ip_program(family: Option<&str>, args: &[&str]) -> Result<String, DataPathError> {
     let mut command = Command::new("ip");
     command.env("LC_ALL", "C");
     if let Some(family) = family {
@@ -671,7 +720,7 @@ fn run_ip_program(family: Option<&str>, args: &[&str]) -> Result<(), DataPathErr
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn display_args(family: Option<&str>, args: &[&str]) -> String {
@@ -691,6 +740,7 @@ mod tests {
     fn capture() -> UdpCapture<'static> {
         UdpCapture {
             device: "xudao0",
+            ipv6: true,
             dns_targets: DnsTargets::from_bound_addr("127.0.0.1:1053".parse().expect("DNS"), false),
             route_exclude: &[],
         }
@@ -1051,6 +1101,7 @@ mod tests {
         ];
         let udp = UdpCapture {
             device: "xudao0",
+            ipv6: true,
             dns_targets: DnsTargets::default(),
             route_exclude: &excludes,
         };

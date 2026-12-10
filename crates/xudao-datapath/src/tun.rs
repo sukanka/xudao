@@ -8,8 +8,8 @@
 //! header. TCP keeps using the existing TPROXY/redirect backend.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -122,12 +122,14 @@ pub async fn start_with_dns_socket_modes(
     options: HybridOptions,
     ipv6_only: (bool, bool),
 ) -> Result<HybridServer, DataPathError> {
+    // A new TUN can inherit IPv6 settings different from all existing links.
+    let ipv6_udp = ipv6_enabled()?;
     let mut tun = TunDevice::create(
         options.tun_device.as_deref(),
         options.tun_mtu.unwrap_or(DEFAULT_MTU),
     )?;
     let (listener, listener_v6) =
-        tproxy::bind_transparent_pair(options.tcp_listen, options.tcp_port_fallback)?;
+        tproxy::bind_transparent_pair(options.tcp_listen, options.tcp_port_fallback, ipv6_udp)?;
     let local_addr = listener.local_addr()?;
     let tcp_port = local_addr.port();
     let local_addr_v6 = match &listener_v6 {
@@ -154,6 +156,7 @@ pub async fn start_with_dns_socket_modes(
         ipv6_tcp,
         Some(UdpCapture {
             device: &tun.name,
+            ipv6: ipv6_udp,
             dns_targets,
             route_exclude: &options.route_exclude,
         }),
@@ -204,6 +207,7 @@ pub async fn start_with_dns_socket_modes(
         device = %tun.name,
         tcp_port,
         ipv6_tcp,
+        ipv6_udp,
         local_addr_v6 = ?local_addr_v6,
         dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
         "hybrid TPROXY/TUN datapath started"
@@ -216,6 +220,33 @@ pub async fn start_with_dns_socket_modes(
         _kernel: kernel,
         _tun: tun,
     })
+}
+
+fn ipv6_enabled() -> io::Result<bool> {
+    match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+    // `all.disable_ipv6` can stay set after IPv6 is enabled on one interface.
+    for entry in fs::read_dir("/proc/sys/net/ipv6/conf")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "all" || name == "default" {
+            continue;
+        }
+        if fs::read_to_string(entry.path().join("disable_ipv6"))?.trim() == "0" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -81,7 +81,7 @@ async fn start_inner(
 
     // Bind before installing kernel state so a bind failure cannot leave
     // nftables rules or policy routing behind.
-    let (listener, listener_v6) = bind_transparent_pair(listen, false)?;
+    let (listener, listener_v6) = bind_transparent_pair(listen, false, true)?;
     let local_addr = listener.local_addr()?;
     let proxy_port = local_addr.port();
     let ipv6_tcp = listener_v6.is_some() || local_addr.is_ipv6();
@@ -112,18 +112,20 @@ async fn start_inner(
 
 /// Bind the configured transparent TCP listener.
 ///
-/// An unspecified IPv4 address (the implicit hybrid listener) also gets a
-/// separate v6-only listener on the same port. Two sockets give the kernel an
+/// With IPv6 enabled, an unspecified IPv4 address also gets a separate
+/// v6-only listener on the same port. Two sockets give the kernel an
 /// unambiguous family-specific match for TPROXY delivery and output REDIRECT;
 /// a dual-stack wildcard would make IPv6 and IPv4 handling depend on
 /// `IPV6_V6ONLY` defaults and could collide with an existing IPv4 bind.
 pub(crate) fn bind_transparent_pair(
     listen: SocketAddr,
     fallback: bool,
+    ipv6_enabled: bool,
 ) -> Result<(TcpListener, Option<TcpListener>), DataPathError> {
+    let bind_sibling = ipv6_enabled && needs_ipv6_sibling(listen);
     if !fallback {
         let primary = create_listener(listen)?;
-        if !needs_ipv6_sibling(listen) {
+        if !bind_sibling {
             return Ok((primary, None));
         }
         return match ipv6_sibling(listen.port()) {
@@ -153,7 +155,7 @@ pub(crate) fn bind_transparent_pair(
             Err(DataPathError::Io(error)) if error.kind() == ErrorKind::AddrInUse => continue,
             Err(error) => return Err(error),
         };
-        if !needs_ipv6_sibling(listen) {
+        if !bind_sibling {
             return Ok((primary, None));
         }
         match ipv6_sibling(port) {

@@ -43,6 +43,8 @@ pub const DIRECT_MARK: u32 = 0x8;
 pub enum DataPathError {
     #[error("nftables ownership conflict: {0}")]
     NftOwnership(String),
+    #[error("IPv6 UDP policy routing conflict: {0}")]
+    Ipv6UdpRoutingConflict(String),
     #[error("failed to run {program} {args}: {source}")]
     Command {
         program: &'static str,

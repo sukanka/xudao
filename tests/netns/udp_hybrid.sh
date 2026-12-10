@@ -114,7 +114,11 @@ ip netns exec "$NS" ip link set lo up
 # Disable IPv6 duplicate-address detection in the test namespaces. With DAD
 # enabled the first TCP SYN can race the address becoming usable, which looks
 # like a datapath failure.
-ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+# Keep the namespace-wide value at 1 while enabling IPv6 on its real links.
+# A startup probe must use the per-interface state.
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=1
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.default.disable_ipv6=0
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.lo.disable_ipv6=0
 ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.accept_dad=0
 ip netns exec "$NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$NS" ip link add dummy0 type dummy
@@ -179,25 +183,81 @@ ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" 2001:db8:2:
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 2001:db8:2::2 53 >"$TMP/dns-v6.log" 2>&1 &
 sleep 1
 
-ip netns exec "$NS" "$BIN" run -f "$TMP/config.yaml" >"$LOG" 2>&1 &
-XUDAO_PID=$!
+start_hybrid() {
+    ip netns exec "$NS" "$BIN" run -f "$TMP/config.yaml" >"$LOG" 2>&1 &
+    XUDAO_PID=$!
+    attempt=0
+    while [ "$attempt" -lt 100 ] && kill -0 "$XUDAO_PID" 2>/dev/null; do
+        if grep -Fq "xudao is running" "$LOG"; then
+            return
+        fi
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+    fail "xudao did not start the hybrid datapath"
+}
 
-ready=0
-attempt=0
-while [ "$attempt" -lt 100 ]; do
-    if ! kill -0 "$XUDAO_PID" 2>/dev/null; then
-        break
+stop_hybrid() {
+    kill -TERM "$XUDAO_PID" 2>/dev/null || true
+    attempt=0
+    while [ "$attempt" -lt 100 ] && kill -0 "$XUDAO_PID" 2>/dev/null; do
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+    if kill -0 "$XUDAO_PID" 2>/dev/null; then
+        kill -KILL "$XUDAO_PID" 2>/dev/null || true
+        fail "xudao did not exit after SIGTERM"
     fi
-    if ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1 &&
-        ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1 &&
-        ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x1/(0x)?1.*2023'; then
-        ready=1
-        break
+    wait "$XUDAO_PID" 2>/dev/null || true
+    XUDAO_PID=
+}
+
+assert_hybrid_cleanup() {
+    if ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1; then
+        fail "nft table inet xudao still exists after shutdown"
     fi
-    attempt=$((attempt + 1))
-    sleep 0.1
-done
-[ "$ready" -eq 1 ] || fail "xudao did not start the hybrid datapath with IPv6 TCP capture"
+    if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
+        fail "policy routing rules still exist after shutdown"
+    fi
+    if ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
+        fail "IPv6 policy routing rules still exist after shutdown"
+    fi
+    if [ -n "$(ip netns exec "$NS" ip route show table 2023)" ]; then
+        fail "TCP policy routing table 2023 is not empty"
+    fi
+    if [ -n "$(ip netns exec "$NS" ip route show table 2024)" ]; then
+        fail "UDP policy routing table 2024 is not empty"
+    fi
+    if [ -n "$(ip netns exec "$NS" ip -6 route show table 2023)" ]; then
+        fail "IPv6 TCP policy routing table 2023 is not empty"
+    fi
+    if [ -n "$(ip netns exec "$NS" ip -6 route show table 2024)" ]; then
+        fail "IPv6 UDP policy routing table 2024 is not empty"
+    fi
+    if ip netns exec "$NS" ss -H -ltn "sport = :$TRANSPARENT_PORT" | grep -q .; then
+        fail "transparent TCP listeners on port $TRANSPARENT_PORT still exist after shutdown"
+    fi
+    if ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1; then
+        fail "TUN device $TUN still exists after shutdown"
+    fi
+}
+
+# A foreign default with a lower metric can win even if adding our UDP default
+# succeeds. The failure must roll back owned state and keep the foreign route.
+[ "$(ip netns exec "$NS" sysctl -n net.ipv6.conf.all.disable_ipv6)" = 1 ] ||
+    fail "namespace-wide IPv6 flag did not retain its value"
+ip netns exec "$NS" ip -6 route add default dev veth-o table 2024 metric 42 proto static
+foreign_route=$(ip netns exec "$NS" ip -6 route show table 2024)
+if timeout 10s ip netns exec "$NS" "$BIN" run -f "$TMP/config.yaml" >"$TMP/conflict.log" 2>&1; then
+    fail "hybrid startup accepted a conflicting IPv6 UDP route"
+fi
+grep -Fq "IPv6 UDP policy routing conflict: table 2024 already contains routes" "$TMP/conflict.log" ||
+    fail "startup failed for a reason other than the IPv6 UDP route conflict"
+[ "$(ip netns exec "$NS" ip -6 route show table 2024)" = "$foreign_route" ] ||
+    fail "rollback changed the foreign IPv6 UDP route table"
+ip netns exec "$NS" ip -6 route del default dev veth-o table 2024 metric 42 proto static
+assert_hybrid_cleanup
+start_hybrid
 if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x4/(0x)?4'; then
     fail "OUTBOUND_MARK must not have a policy-routing rule"
 fi
@@ -225,8 +285,8 @@ fi
 if ! ip netns exec "$NS" ip route show table 2023 | grep -Eq '(^| )local (default|0\.0\.0\.0/0)( |$)'; then
     fail "IPv4 local default policy route is missing"
 fi
-if ! ip netns exec "$NS" ip -6 route show table 2024 | grep -q .; then
-    fail "IPv6 UDP policy route is missing"
+if ! ip netns exec "$NS" ip -6 route get 2001:db8:2::2 mark 0x2 | grep -Fq "dev $TUN table 2024"; then
+    fail "IPv6 UDP mark does not route to the TUN"
 fi
 
 nft_rules=$(ip netns exec "$NS" nft list table inet xudao)
@@ -256,51 +316,34 @@ ip netns exec "$NS" python3 "$ROOT/tests/netns/client.py" || fail "local client 
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" ||
     fail "forwarded client failed"
 
-kill -TERM "$XUDAO_PID" 2>/dev/null || true
-attempt=0
-while [ "$attempt" -lt 100 ] && kill -0 "$XUDAO_PID" 2>/dev/null; do
-    attempt=$((attempt + 1))
-    sleep 0.1
-done
-if kill -0 "$XUDAO_PID" 2>/dev/null; then
-    kill -KILL "$XUDAO_PID" 2>/dev/null || true
-    fail "xudao did not exit after SIGTERM"
-fi
-wait "$XUDAO_PID" 2>/dev/null || true
-XUDAO_PID=
+stop_hybrid
+assert_hybrid_cleanup
 
-if ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1; then
-    fail "nft table inet xudao still exists after shutdown"
+# Disable IPv6 on every existing interface, then leave IPv6 enabled for new
+# interfaces. The new TUN must not make this IPv4-only namespace look dual-stack.
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=1
+ip netns exec "$NS" sysctl -qw net.ipv6.conf.default.disable_ipv6=0
+start_hybrid
+if ip netns exec "$NS" ip -6 rule show pref 110 | grep -q .; then
+    fail "IPv4-only startup installed an IPv6 UDP rule"
 fi
-if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
-    fail "policy routing rules still exist after shutdown"
+if [ -n "$(ip netns exec "$NS" ip -6 route show table 2024 2>/dev/null)" ]; then
+    fail "IPv4-only startup installed an IPv6 UDP route"
 fi
-if ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x(1|2|4)/(0x)?(1|2|4)'; then
-    fail "IPv6 policy routing rules still exist after shutdown"
-fi
-if [ -n "$(ip netns exec "$NS" ip route show table 2023)" ]; then
-    fail "TCP policy routing table 2023 is not empty"
-fi
-if [ -n "$(ip netns exec "$NS" ip route show table 2024)" ]; then
-    fail "UDP policy routing table 2024 is not empty"
-fi
-if [ -n "$(ip netns exec "$NS" ip -6 route show table 2023)" ]; then
-    fail "IPv6 TCP policy routing table 2023 is not empty"
-fi
-if [ -n "$(ip netns exec "$NS" ip -6 route show table 2024)" ]; then
-    fail "IPv6 UDP policy routing table 2024 is not empty"
-fi
-if ip netns exec "$NS" ss -H -ltn "sport = :$TRANSPARENT_PORT" | grep -q .; then
-    fail "transparent TCP listeners on port $TRANSPARENT_PORT still exist after shutdown"
-fi
-if ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1; then
-    fail "TUN device $TUN still exists after shutdown"
-fi
+ip netns exec "$NS" nft list table inet xudao | awk '
+    /meta mark set 0x0*2( |$)/ { if ($0 !~ /meta nfproto ipv4/) invalid = 1; found = 1 }
+    END { exit (!found || invalid) }
+' || fail "IPv4-only startup must restrict UDP marking to IPv4"
+ip netns exec "$NS" env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/tests/netns" \
+    python3 -c 'from client import UDP_ECHO_PORT, query, udp_roundtrip; udp_roundtrip(query("echo.test", 0x1004), UDP_ECHO_PORT, b"ipv4-only-tun")' ||
+    fail "IPv4-only TUN UDP round trip failed"
+echo "IPv6 UDP conflict rollback, retry, and IPv4-only UDP fallback ok"
+stop_hybrid
+assert_hybrid_cleanup
 
 # Setup-failure cleanup: run a standalone IPv6 transparent inbound with an
-# `ip` wrapper that fails only on IPv6 rule commands. nftables, the IPv4 policy
-# route/rule, and the IPv6 route are installed before the IPv6 rule fails, so
-# the guard must remove the table, both policy routes/rules, and the listener.
+# `ip` wrapper that fails only on IPv6 rule commands. The nft table must still
+# be dormant, and the guard must remove it, both policy routes and the listener.
 REAL_IP=$(command -v ip)
 mkdir -p "$TMP/fakebin"
 cat >"$TMP/fakebin/ip" <<'FAKE_IP'
@@ -308,6 +351,10 @@ cat >"$TMP/fakebin/ip" <<'FAKE_IP'
 if [ "$1" = "-6" ]; then
     for arg in "$@"; do
         if [ "$arg" = "rule" ]; then
+            if ! nft list table inet xudao | grep -Fq "flags dormant"; then
+                echo "nft capture activated before the policy rule was installed" >&2
+                exit 1
+            fi
             echo "simulated IPv6 policy rule failure" >&2
             exit 1
         fi

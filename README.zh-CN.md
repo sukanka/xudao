@@ -199,6 +199,10 @@ nftables TPROXY 投递的报文（策略路由表 `2023`），`0x2` 标记送入
 监听套接字不设置 mark，接受连接时再设置 `0x4`。`0x4` 只跳过捕获、没有策略
 路由规则，因此出站流量和应答走主路由表并到达真实网络。
 
+混合数据面先安装策略路由和规则，再启用 UDP 标记。已有接口支持 IPv6 时，IPv6 UDP
+要求 IPv6 路由表 `2024` 为空，且规则优先级 `110` 未被占用。发生冲突时启动失败，
+保留其他程序的路由。仅支持 IPv4 的系统只标记发往 TUN 的 IPv4 UDP 数据报。
+
 ```sh
 sudo target/debug/xudao run --config examples/tproxy.toml
 # 或从启用 tun.enable 的 mihomo 配置启动混合数据面：
@@ -365,8 +369,8 @@ sudo tests/netns/tproxy_dns.py
 ```
 
 混合数据面测试覆盖 DNS 劫持、fake-IP 下的 DIRECT 与 SOCKS5 UDP、混合入站 TCP、本机与转发
-的 IPv4/IPv6 透明 TCP、IPv6 UDP、v4-only DNS 监听器下的 IPv6 DNS 绕过，以及
-SIGTERM 和启动失败后的清理。独立透明入站测试在关闭 TUN 时检查 IPv4/IPv6
+的 IPv4/IPv6 透明 TCP、IPv6 UDP、v4-only DNS 监听器下的 IPv6 DNS 绕过、IPv6 UDP
+路由冲突回滚与重试、仅 IPv4 回退，以及退出清理。独立透明入站测试在关闭 TUN 时检查 IPv4/IPv6
 TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口、IPv6 链路本地 UDP 应答和退出清理。
 设置 `XUDAO_NETNS_E2E=1` 后，也可运行默认忽略的 Cargo 测试 `netns_tproxy_dns`。
 

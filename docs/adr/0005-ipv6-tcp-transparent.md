@@ -71,8 +71,9 @@ Capture IPv6 TCP only when the datapath actually binds an IPv6 listener.
   `ip -6 route local ::/0 dev lo table 2023`. Failure aborts startup; it is not
   best-effort. The existing guard removes any state already installed.
 - IPv4 policy routing is installed and verified as before.
-- IPv6 UDP policy routing remains best-effort, preserving the previous TUN
-  behavior so a host without usable IPv6 can still run the IPv4 UDP datapath.
+- Hybrid IPv6 UDP marking also requires a working policy route. On systems
+  where IPv6 is unavailable, hybrid startup uses IPv4-only UDP marking.
+  [ADR 0002](0002-hybrid-linux-datapath.md)
 - Accepted transparent TCP sockets are marked `0x4`, which only bypasses the
   capture chains. They are not marked `0x1`, whose policy rule points at the
   loopback table and would misroute replies to forwarded clients.
@@ -111,7 +112,6 @@ Capture IPv6 TCP only when the datapath actually binds an IPv6 listener.
   UDP DNS hijack enabled, the TUN relay uses a reachable bound listener
   address for the query family, including specific non-loopback addresses.
   Queries in unsupported families bypass the relay.
-- Non-DNS IPv6 UDP capture is unchanged.
 
 ### Cleanup
 
