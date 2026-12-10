@@ -18,6 +18,8 @@ UPSTREAMS = ("198.51.100.3", "2001:db8::3")
 DIRECT = "192.0.2.10"
 REDIRECTED = "192.0.2.20"
 TPROXY_PORT = 17893
+PROXY_LINK_LOCAL = "fe80::11"
+PEER_LINK_LOCAL = "fe80::12"
 
 
 def read_frame(connection):
@@ -102,6 +104,29 @@ def client(expected_v4, expected_v6):
                     assert actual == want, f"{context}: expected {want}, got {actual}"
 
 
+def scoped_client(port):
+    interface = socket.if_nametoindex("dns-s")
+    for client_ip, client_scope, server_ip, server_scope in (
+        (PEER_LINK_LOCAL, interface, PROXY_LINK_LOCAL, interface),
+        (PEER_LINK_LOCAL, interface, "2001:db8::1", 0),
+        (TARGETS[1], 0, PROXY_LINK_LOCAL, interface),
+    ):
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as conn:
+            conn.settimeout(2)
+            conn.bind((client_ip, 0, 0, client_scope))
+            request = struct.pack("!6H", 0x4321, 0x0100, 1, 0, 0, 0)
+            request += b"\x06scoped\x04test\x00\x00\x01\x00\x01"
+            server = (server_ip, port, 0, server_scope)
+            conn.sendto(request, server)
+            try:
+                response, source = conn.recvfrom(4096)
+            except OSError as error:
+                raise RuntimeError(f"UDP {client_ip} to {server}: {error}") from error
+            assert (source[0], source[1], source[3]) == (server_ip, port, server_scope), source
+            assert response[:2] == request[:2] and response[6:8] == b"\x00\x01", response
+            assert socket.inet_ntoa(response[-4:]) == REDIRECTED, response
+
+
 def run(*args, check=True):
     return subprocess.run(args, check=check, capture_output=True, text=True)
 
@@ -146,7 +171,7 @@ def check_cleanup(ns, dns_port):
         assert not sockets, sockets
 
 
-def test_case(ns, binary, temp, listen, only_v6, expected, upstream, ipv6_loopback=True):
+def test_case(ns, peer, binary, temp, listen, only_v6, expected, upstream, ipv6_loopback=True):
     run(*netns(ns, "sysctl", "-qw", f"net.ipv6.bindv6only={only_v6}"))
     run(*netns(ns, "sysctl", "-qw", f"net.ipv6.conf.lo.disable_ipv6={int(not ipv6_loopback)}"))
     # An IPv6 transparent TCP listener requires a policy route on lo even
@@ -182,6 +207,9 @@ nameservers = ["{upstream}:53"]
         assert "output_udp" not in rules, rules
         client_run = run(*netns(ns, sys.executable, __file__, "client", *expected), check=False)
         assert client_run.returncode == 0, client_run.stderr + log.read_text()[-3000:]
+        if listen == "[::]:0" and only_v6:
+            scoped = run(*netns(peer, sys.executable, __file__, "scoped-client", str(dns_port)), check=False)
+            assert scoped.returncode == 0, scoped.stderr + log.read_text()[-3000:]
         child.terminate()
         assert child.wait(timeout=5) == 0, log.read_text()[-3000:]
     check_cleanup(ns, dns_port)
@@ -210,6 +238,11 @@ def main():
             run(*netns(ns, "ip", "addr", "add", f"{v4}/24", "dev", dev))
             run(*netns(ns, "ip", "-6", "addr", "add", f"{v6}/64", "dev", dev, "nodad"))
             run(*netns(ns, "ip", "link", "set", dev, "up"))
+        for ns, dev, address in (
+            (proxy, "dns-p", PROXY_LINK_LOCAL),
+            (peer, "dns-s", PEER_LINK_LOCAL),
+        ):
+            run(*netns(ns, "ip", "-6", "addr", "add", f"{address}/64", "dev", dev, "nodad"))
         with tempfile.TemporaryDirectory(prefix="xudao-tproxy-dns-") as directory:
             temp = Path(directory)
             log = temp / "peer.log"
@@ -226,7 +259,7 @@ def main():
                     ("[2001:db8::1]:0", 0, (DIRECT, DIRECT), f"udp://[{UPSTREAMS[1]}]", True),
                     ("[::]:0", 0, (REDIRECTED, DIRECT), f"udp://{UPSTREAMS[0]}", False),
                 ):
-                    test_case(proxy, str(binary), temp, listen, only_v6, expected, upstream, ipv6_loopback)
+                    test_case(proxy, peer, str(binary), temp, listen, only_v6, expected, upstream, ipv6_loopback)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(error.stderr) from error
     finally:
@@ -239,5 +272,7 @@ if __name__ == "__main__":
         serve()
     elif sys.argv[1:2] == ["client"]:
         client(*sys.argv[2:])
+    elif sys.argv[1:2] == ["scoped-client"]:
+        scoped_client(int(sys.argv[2]))
     else:
         main()

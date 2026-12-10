@@ -367,7 +367,8 @@ sudo tests/netns/tproxy_dns.py
 混合数据面测试覆盖 DNS 劫持、fake-IP 下的 DIRECT 与 SOCKS5 UDP、混合入站 TCP、本机与转发
 的 IPv4/IPv6 透明 TCP、IPv6 UDP、v4-only DNS 监听器下的 IPv6 DNS 绕过，以及
 SIGTERM 和启动失败后的清理。独立透明入站测试在关闭 TUN 时检查 IPv4/IPv6
-TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口和退出清理。
+TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口、IPv6 链路本地 UDP 应答和退出清理。
+设置 `XUDAO_NETNS_E2E=1` 后，也可运行默认忽略的 Cargo 测试 `netns_tproxy_dns`。
 
 ## 配置
 

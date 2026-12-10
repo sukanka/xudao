@@ -431,7 +431,9 @@ mixed-inbound TCP, local and forwarded IPv4 and IPv6 transparent TCP, IPv6 UDP,
 IPv6 DNS bypass with a v4-only DNS listener, and cleanup after SIGTERM and setup
 failure.
 The standalone test checks IPv4 and IPv6 DNS redirect and bypass over TCP and
-UDP with TUN disabled, including ephemeral ports and shutdown cleanup.
+UDP with TUN disabled, including ephemeral ports, IPv6 link-local UDP replies,
+and shutdown cleanup. The same harness is available as the ignored Cargo test
+`netns_tproxy_dns` with `XUDAO_NETNS_E2E=1`.
 
 ## Configuration
 
