@@ -84,6 +84,9 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   环回 DNS 转发，应答保留原始地址和端口。Kotlin 持有原描述符。支持保护的 DNS 与代理
   拨号器通过 JNI 回调，在绑定或连接前保护套接字。这些路径已在 Linux 主机上测试。
   [TUN 描述符](docs/android-native.md) · [UDP 与 DNS](docs/android-udp.md) · [套接字保护及限制](docs/android-socket-protection.md)
+- Android API 29 及以上版本支持查询本地 UDP 流所属的应用 UID。原生分发器接纳来自 VPN 接口地址的流后，
+  在交给处理器前按原始源地址、源端口、目的地址和目的端口查询一次。无法取得 UID 时继续按常规规则路由。
+  [Android 套接字 UID 归属](docs/android-owner-uid.md)
 - Android 宿主应用可使用 Kotlin `:vpn` 服务库处理 VPN 授权、按应用选路和前台服务生命周期。
   当前生产引擎会在加载 JNI 或创建 TUN 前返回 `E_ENGINE_UNAVAILABLE`。[Android VPN 服务库](docs/android-service.md)
 - 结构化日志、配置校验，以及 SOCKS5/HTTP 直连路径、HTTP 正向代理、TLS-SNI
@@ -98,11 +101,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   rooted Android 的 root 辅助程序也仍待完成。
 - 非 Linux 平台的透明捕获。
 - HTTP 的 UDP 出站；它会返回明确的不支持错误，不会静默回退到 DIRECT。
-
-- Android `VpnService` 的 UID 归属。转发/容器流量和 SOCKS UDP 没有可归属的
-  元组，因此无法进行进程/UID 匹配。
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`h2mux`、`yamux` 和 UDP 多路复用。
-- Android 服务与转发引擎的对接、TCP 数据包处理、APK 打包及真机验证。保护模式会
+- Android 服务与转发引擎的对接、TCP 数据包处理及其 UID 归属、APK 打包和真机验证。保护模式会
   阻止 Hysteria2、直连 DoQ 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 
@@ -401,7 +401,7 @@ HTTP 和文件型的 proxy provider 与 rule provider 会按配置的正 `interv
 `url`、`interval`（秒，或 `30s`、`5m`、`1h` 这类时长）、`proxy` 和 `header`
 （头名称到字符串或字符串列表的映射）。HTTP provider 的 `path` 是缓存路径。
 
-`find-process-mode` 在两种前端中均可用（原生 TOML 使用 `[general]` 下的
+两种前端均可用 `find-process-mode` 配置 Linux 进程归属（原生 TOML 使用 `[general]` 下的
 `find-process-mode` 或 `find_process_mode`）：`off` 关闭归属；`strict`（默认）
 只在已加载规则需要 UID 或进程元数据时解析；`always` 会为每个 TCP 连接和 TUN
 UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 TOML 和 mihomo YAML

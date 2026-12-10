@@ -682,11 +682,11 @@ process conditions are allowed inside logical rules; geo conditions are
 compiled recursively into those rules. If a required geo database cannot be
 found, the loader warns. Both `check` and `run` reject unexpanded routing
 conditions, including those inside logical rules.
-`PROCESS-NAME`, `PROCESS-PATH`, and `UID` match when the Linux attribution
-path supplies metadata (see 5.6); native TOML spells them
-`type = "process-name"`, `type = "process-path"`, and `type = "uid"`. A
-condition whose datum is unavailable evaluates false and the connection
-continues.
+Native TOML spells `PROCESS-NAME`, `PROCESS-PATH`, and `UID` as
+`type = "process-name"`, `type = "process-path"`, and `type = "uid"`. Linux
+can supply all three fields for local sockets (see 5.6). The Android VPN UDP
+dispatcher can supply a UID on API 29+. A condition with a missing field
+evaluates false and the flow continues. [Android UID lookup](android-owner-uid.md)
 
 Rule providers are supported in both frontends. `RULE-SET` compiles in place at
 load time, so rule order is preserved and an entire provider becomes one rule.
@@ -880,10 +880,10 @@ Known deviations from mihomo in this package:
 - Section 5.2 describes DNS deviations and the supported `hosts` syntax.
 - UDP outbounds are limited to the matrix in 5.4; HTTP UDP fails with an
   explicit error, and the frontend warns when an HTTP node sets `udp: true`.
-- Process/UID rules match only where Linux-local attribution succeeds; forwarded
-  or container traffic and SOCKS UDP have no metadata. Both frontends support
-  `UID`/`PROCESS-*` rules and `find-process-mode`; Android UID lookup is not
-  implemented.
+- Both frontends support `UID`/`PROCESS-*` rules and Linux `find-process-mode`.
+  Forwarded traffic, containers in a separate network namespace, and SOCKS UDP
+  lack an attributable local socket tuple. Android API 29+ can supply a UID for
+  admitted local VPN UDP handler flows. [Android UID lookup](android-owner-uid.md)
 - `check` and `run` reject unexpanded geo routing rules. DNS-only GeoSite
   patterns with no discovered database are skipped with a warning.
 
@@ -1277,7 +1277,7 @@ Availability and limits:
 | Forwarded UDP, TUN              | no      | no                  |
 | SOCKS UDP                       | no      | no                  |
 | Container with a separate netns | no      | no                  |
-| Android `VpnService`            | pending | no                  |
+| Android API 29+, local VPN UDP  | yes     | no                  |
 
 `UID` is the socket creator's UID from SOCK_DIAG and works across UIDs for local
 TCP and TUN UDP. Process name/path are best-effort and require `/proc`
@@ -1288,9 +1288,12 @@ connection continues; attribution never fails a connection and never guesses an
 identity. `PROCESS-NAME` is `comm`, truncated to 15 characters.
 `PROCESS-PATH` is the `/proc/<pid>/exe` target, including a ` (deleted)` suffix;
 scripts report their interpreter. Both are advisory and spoofable, not a
-security boundary. Android UID lookup through `getConnectionOwnerUid` is not
-implemented yet; eBPF process attribution remains future work
-([ADR 0008](adr/0008-process-metadata.md)).
+security boundary. eBPF process attribution remains pending. [ADR 0008](adr/0008-process-metadata.md)
+
+On Android API 29+, the native VPN dispatcher can query `getConnectionOwnerUid`
+for an admitted UDP handler flow from an assigned interface address. A missing
+UID leaves the flow on its ordinary route. TCP attribution and embedded service
+forwarding remain pending. [Android UID lookup](android-owner-uid.md)
 
 Translation status: the `zh-CN` update for this section is pending.
 

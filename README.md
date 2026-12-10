@@ -98,6 +98,10 @@ still in progress.
   tuple. Kotlin owns the original descriptor. A JNI callback lets eligible DNS
   and proxy dialers protect each socket before bind or connect. These paths
   have Linux host tests. [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
+- On Android API 29+, the native UDP dispatcher can attach a UID to an admitted
+  handler flow from an assigned VPN address. It queries the app's original
+  socket tuple once per flow. An unavailable UID leaves ordinary routing in
+  effect. [Android connection owner UID](docs/android-owner-uid.md)
 - Android host apps can use the Kotlin `:vpn` service library for consent,
   per-app routing and foreground lifecycle handling. Its production engine
   returns `E_ENGINE_UNAVAILABLE` before loading JNI or creating a TUN.
@@ -117,14 +121,12 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
-- Android UID attribution for `VpnService`. Process/UID matching is unavailable
-  for forwarded/container traffic and SOCKS UDP because they have no
-  attributable tuple.
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `h2mux`, `yamux`, and UDP
   multiplexing.
-- Android service-to-engine forwarding, a TCP packet engine, APK packaging,
-  and device validation. Protected mode blocks Hysteria2, direct DoQ and remote
-  provider downloads. Proxied DNS needs a dialer eligible for the selected route.
+- Android service-to-engine forwarding, a TCP packet engine with socket owner
+  attribution, APK packaging, and device validation. Protected mode blocks
+  Hysteria2, direct DoQ and remote provider downloads. Proxied DNS needs a
+  dialer eligible for the selected route.
 - Full Clash dashboard parity.
 
 ## Build
@@ -467,8 +469,8 @@ Native TOML rule providers support `type = "http"` with `url`, `interval`
 (a map of header names to strings or lists), in addition to `type = "file"`.
 `path` is the cache path for HTTP providers.
 
-`find-process-mode` is available in both frontends (`find-process-mode` or
-`find_process_mode` under `[general]` in native TOML): `off` disables
+Both frontends configure Linux attribution with `find-process-mode` (or
+`find_process_mode` under `[general]` in native TOML). `off` disables
 attribution; `strict` (the default) resolves only when a loaded rule needs UID
 or process metadata; `always` resolves every TCP connection and TUN UDP flow,
 while the `/proc` scan still runs only when process rules exist. Both

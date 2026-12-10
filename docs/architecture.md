@@ -138,8 +138,9 @@ flowchart LR
 1. Kotlin creates a `VpnService` TUN interface and passes the fd to Rust over JNI.
 2. Rust runs the userspace TCP/IP stack over the fd, terminates TCP and relays UDP,
    and forwards payloads to the proxy core.
-3. Per-app routing uses `addAllowedApplication` / `addDisallowedApplication`; UID is
-   available as metadata.
+3. Per-app routing uses `addAllowedApplication` / `addDisallowedApplication`.
+   On API 29+, the UDP dispatcher can attach the local socket owner's UID to
+   an admitted handler flow. [Android UID lookup](android-owner-uid.md)
 4. DNS is captured through the VPN DNS configuration and/or fake-IP; every upstream
    socket is protected.
 5. The service runs in the foreground with an ongoing notification. Its manifest
@@ -259,8 +260,9 @@ compare kernel plans with userspace first match.
   flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
   process rules need it. Forwarded and container flows have no local socket in
   the proxy namespace and cannot match process/UID conditions; the connection
-  continues. Android `VpnService` UID lookup and eBPF process attribution are
-  pending. The forwarded eBPF fast path is implemented; see
+  continues. Android API 29+ supports optional UID lookup for local VPN UDP
+  handler flows. Android TCP attribution and eBPF process attribution remain
+  pending. For the forwarded eBPF fast path and Linux process matching, see
   [ADR 0012](adr/0012-ebpf-proxied-redirect.md) and
   [ADR 0008](adr/0008-process-metadata.md).
 - Bound file size, nesting depth, and alias expansion.
@@ -325,12 +327,14 @@ platform code contained.
 ## 11. Roadmap
 
 Plans are directional and may change. Current implementation status is
-summarized in `README.md`: process/UID matching is Linux-local today
-([ADR 0008](adr/0008-process-metadata.md)), and the first Linux
-forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices are implemented,
-with a conditional IPv4 TCP fallback for DIRECT. TC redirect, local output,
-the full rule subset, flow/NAT state, Android GKI 6.1 device and root-helper
-support, and forwarding CPU qualification remain.
+summarized in `README.md`. Linux supports local process and UID attribution,
+and the Android UDP dispatcher can supply a UID on API 29+.
+[Linux attribution](adr/0008-process-metadata.md) · [Android UID lookup](android-owner-uid.md)
+
+The first Linux forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices
+are implemented, with a conditional IPv4 TCP fallback for DIRECT. TC redirect,
+local output, the full rule subset, flow/NAT state, Android GKI 6.1 device
+and root-helper support, and forwarding CPU qualification remain.
 [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)
 
 ### Phase 0 — Bootstrap

@@ -199,11 +199,13 @@ file-offset/virtual-address congruence. APK entry alignment and loading on
 
 ## Integrated native library
 
-The UDP dispatcher, descriptor bridge and socket-protector JNI exports build
-together. With NDK r27d at API 24, `cargo check` and `cargo build --release`
-with `--features jni -Zbuild-std` passed for all three targets. Each library
-exported the seven JNI symbols and passed the verifier for all four `PT_LOAD`
-segments. End-to-end service startup with a forwarding engine, APK entry
-alignment, callbacks on a device and the TCP datapath require separate validation.
+The UDP dispatcher, descriptor bridge, socket protector and owner UID bridge
+build together. Both `cargo check` and `cargo build --release` passed with
+NDK r27d at API 24 and `--features jni -Zbuild-std` for arm64-v8a, armeabi-v7a
+and x86_64. Each library exported both VM hooks and all six native methods
+declared in the release AAR, including `nativeInstallOwnerUid`. All four
+`PT_LOAD` segments in each library passed the 16 KB alignment check. APK entry
+alignment, device callbacks and startup with a forwarding engine still require
+validation.
 
 Simplified Chinese translation pending.
