@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use rustix::fs::{Mode, OFlags, open, openat};
 use rustix::process::geteuid;
-use xudao_config::{Config, ConfigError, EbpfConfig, LoadedConfig, load_private_config};
+use xudao_config::{
+    Config, ConfigError, EbpfConfig, LoadedConfig, PrivateFileOpener, load_private_config,
+};
 
 const PATH_LIMIT: usize = libc::PATH_MAX as usize;
 
@@ -38,23 +40,49 @@ impl AndroidConfigError {
 /// TUN fd. Supply the app's trusted storage directory independently of `path`.
 /// Use the same entry point on reload with the active VpnService MTU.
 pub fn load(private_dir: &Path, path: &Path, mtu: i32) -> Result<LoadedConfig, AndroidConfigError> {
-    let mtu = u16::try_from(mtu)
-        .ok()
-        .filter(|&mtu| mtu >= 576)
-        .ok_or(AndroidConfigError::InvalidArgument)?;
-    if !valid_argument(private_dir) || !valid_argument(path) {
-        return Err(AndroidConfigError::InvalidArgument);
+    ProfileLoader::open(private_dir, path, mtu).map(|(_, loaded)| loaded)
+}
+
+pub(crate) struct ProfileLoader {
+    files: Arc<PrivateFileOpener>,
+    mtu: u16,
+}
+
+impl ProfileLoader {
+    pub(crate) fn open(
+        private_dir: &Path,
+        path: &Path,
+        mtu: i32,
+    ) -> Result<(Self, LoadedConfig), AndroidConfigError> {
+        let mtu = u16::try_from(mtu)
+            .ok()
+            .filter(|&mtu| mtu >= 576)
+            .ok_or(AndroidConfigError::InvalidArgument)?;
+        if !valid_argument(private_dir) || !valid_argument(path) {
+            return Err(AndroidConfigError::InvalidArgument);
+        }
+        let directory =
+            PrivateDirectory::open(private_dir).map_err(|_| AndroidConfigError::Config)?;
+        let loader = Self {
+            files: Arc::new(move |path| directory.file(path)),
+            mtu,
+        };
+        let loaded = loader.load(path)?;
+        Ok((loader, loaded))
     }
-    let directory = PrivateDirectory::open(private_dir).map_err(|_| AndroidConfigError::Config)?;
-    load_private_config(
-        path,
-        Arc::new(move |path| directory.file(path)),
-        |config, warnings| normalize(config, warnings, mtu),
-    )
-    .map_err(|error| match error {
-        ConfigError::Unsupported(_) => AndroidConfigError::Unsupported,
-        _ => AndroidConfigError::Config,
-    })
+
+    pub(crate) fn load(&self, path: &Path) -> Result<LoadedConfig, AndroidConfigError> {
+        if !valid_argument(path) {
+            return Err(AndroidConfigError::InvalidArgument);
+        }
+        load_private_config(path, Arc::clone(&self.files), |config, warnings| {
+            normalize(config, warnings, self.mtu)
+        })
+        .map_err(|error| match error {
+            ConfigError::Unsupported(_) => AndroidConfigError::Unsupported,
+            _ => AndroidConfigError::Config,
+        })
+    }
 }
 
 fn valid_argument(path: &Path) -> bool {
@@ -154,6 +182,7 @@ impl PrivateDirectory {
         if path.as_os_str().len() >= PATH_LIMIT {
             return Err(denied());
         }
+        check_directory(&self.directory)?;
         let relative = path.strip_prefix(&self.path).map_err(|_| denied())?;
         let mut parts = relative.components();
         let leaf = name(parts.next_back().ok_or_else(denied)?)?;

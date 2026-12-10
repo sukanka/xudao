@@ -4,7 +4,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::BorrowedFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, mpsc as sync};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -126,8 +126,7 @@ type Reload = (Box<Config>, sync::SyncSender<Result<(), ForwarderError>>);
 
 /// Owns the stop pipe, worker and its embedded core. Management calls may block.
 pub struct AndroidForwarder {
-    private_dir: PathBuf,
-    mtu: i32,
+    profiles: Option<config::ProfileLoader>,
     dns: Option<SocketAddr>,
     stats: Option<mpsc::Sender<StatsRequest>>,
     reloads: mpsc::Sender<Reload>,
@@ -145,7 +144,7 @@ impl AndroidForwarder {
         mtu: i32,
         options: ForwarderOptions,
     ) -> Result<Self, ForwarderError> {
-        let loaded = config::load(private_dir, path, mtu)
+        let (profiles, loaded) = config::ProfileLoader::open(private_dir, path, mtu)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
         let engine = Arc::new(
             Engine::new_protected(loaded.config, options.sockets.clone())
@@ -191,8 +190,7 @@ impl AndroidForwarder {
             })
             .map_err(|_| ForwarderError::Io)?;
         let mut forwarder = Self {
-            private_dir: private_dir.into(),
-            mtu,
+            profiles: Some(profiles),
             dns: None,
             stats: Some(stats),
             reloads,
@@ -246,10 +244,14 @@ impl AndroidForwarder {
     }
 
     pub fn reload(&mut self, path: &Path) -> Result<(), ForwarderError> {
-        if self.stop.is_none() || self.exit.borrow().is_some() {
+        if self.exit.borrow().is_some() {
             return Err(ForwarderError::NotRunning);
         }
-        let loaded = config::load(&self.private_dir, path, self.mtu)
+        let loaded = self
+            .profiles
+            .as_ref()
+            .ok_or(ForwarderError::NotRunning)?
+            .load(path)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
         let (reply, result) = sync::sync_channel(1);
         self.reloads
@@ -265,6 +267,7 @@ impl AndroidForwarder {
         // Closing the request queue also wakes the packet thread directly if a
         // synchronous platform callback has stalled the runtime I/O driver.
         drop(self.stats.take());
+        drop(self.profiles.take());
         if self.worker.is_some() {
             if let Err(sync::RecvTimeoutError::Timeout) = self.done.recv_timeout(STOP_TIMEOUT) {
                 return Err(ForwarderError::ShutdownTimeout);

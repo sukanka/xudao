@@ -6,7 +6,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -228,12 +228,14 @@ fn tcp_reply(bytes: &[u8], client: SocketAddr, remote: SocketAddr) -> TcpRepr<'_
 
 #[test]
 fn mixed_packets_reach_embedded_dns_and_reload_keeps_the_listener() {
-    let root = tempfile::tempdir().unwrap();
-    let path = profile(root.path(), &dns_profile(ANSWER));
+    let storage = tempfile::tempdir().unwrap();
+    let root = storage.path().join("profiles");
+    std::fs::create_dir(&root).unwrap();
+    let path = profile(&root, &dns_profile(ANSWER));
     let (original, peer) = pair(true);
     let (options, _, approvals) = options();
     let mut engine =
-        AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options).unwrap();
+        AndroidForwarder::start(&root, &path, original.as_fd(), MTU as i32, options).unwrap();
     let listener = engine.dns_listener().unwrap();
     assert!(listener.ip().is_loopback() && listener.port() != 0);
     let udp = (
@@ -298,9 +300,9 @@ fn mixed_packets_reach_embedded_dns_and_reload_keeps_the_listener() {
     answer(&response[2..], 23, ANSWER);
     assert_eq!(approvals.load(Ordering::Relaxed), 2);
 
-    profile(root.path(), "dns: [");
+    profile(&root, "dns: [");
     assert_eq!(engine.reload(&path), Err(ForwarderError::Config));
-    profile(root.path(), DIRECT);
+    profile(&root, DIRECT);
     assert_eq!(engine.reload(&path), Err(ForwarderError::RestartRequired));
     let exchange = |id, expected| {
         send(
@@ -319,14 +321,21 @@ fn mixed_packets_reach_embedded_dns_and_reload_keeps_the_listener() {
     };
     exchange(29, ANSWER);
     let replacement = Ipv4Addr::new(192, 0, 2, 99);
-    profile(root.path(), &dns_profile(replacement));
+    let moved = storage.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    profile(&root, &dns_profile(ANSWER));
+    profile(&moved, &dns_profile(replacement));
     engine.reload(&path).unwrap();
     assert_eq!(engine.dns_listener(), Some(listener));
     exchange(31, replacement);
+    std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(engine.reload(&path), Err(ForwarderError::Config));
+    exchange(32, replacement);
     let report = engine.stop().unwrap();
     assert_eq!(report.stats.tcp.established, 1);
     assert_eq!(report.stats.tcp.live_flows, 0);
-    assert_eq!(report.stats.udp.egress_packets, 3);
+    assert_eq!(report.stats.udp.egress_packets, 4);
     assert_eq!(report.terminal, TerminalReason::Stopped);
     assert!(TcpStream::connect(listener).is_err());
 }
