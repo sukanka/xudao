@@ -387,6 +387,205 @@ rules: ['RULE-SET,rules,exit', 'MATCH,DIRECT']
 }
 
 #[tokio::test]
+async fn cold_start_uses_nested_direct_selection_for_four_hostname_subscriptions() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = origin.local_addr().expect("origin address").port();
+    let direct_dns = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind direct DNS");
+    let dns_addr = direct_dns.local_addr().expect("direct DNS address");
+    let unused_dns = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind normal DNS trap");
+    let unused_addr = unused_dns.local_addr().expect("normal DNS address");
+    let mut yaml = format!(
+        r#"
+mixed-port: 7890
+dns:
+  enable: false
+  nameserver: ['udp://{unused_addr}']
+  direct-nameserver: ['udp://{dns_addr}']
+proxy-groups:
+  - {{name: downloads, type: select, proxies: [REJECT, initial], default-selected: INITIAL}}
+  - {{name: initial, type: select, proxies: [DIRECT, auto, default]}}
+  - {{name: auto, type: url-test, use: [p0, p1]}}
+  - {{name: default, type: select, use: [p2, p3]}}
+rule-providers:
+  r: {{type: http, url: 'http://rules.test:{port}/rules', path: rules.yaml, proxy: downloads, behavior: domain}}
+rules: ['RULE-SET,r,REJECT', 'MATCH,DIRECT']
+proxy-providers:
+"#
+    );
+    for id in 0..4 {
+        yaml.push_str(&format!("  p{id}: {{type: http, url: 'http://p{id}.test:{port}/p{id}', path: p{id}.yaml, proxy: DownLoads}}\n"));
+    }
+    fs::write(&config, yaml).expect("write config");
+
+    let dns = tokio::spawn(async move {
+        for host in [
+            "p0.test.",
+            "p1.test.",
+            "p2.test.",
+            "p3.test.",
+            "rules.test.",
+        ] {
+            let mut buffer = [0; 1500];
+            let (size, sender) = direct_dns
+                .recv_from(&mut buffer)
+                .await
+                .expect("read DNS query");
+            let request = Message::from_vec(&buffer[..size]).expect("decode DNS query");
+            let question = request.queries.first().expect("DNS question");
+            assert_eq!(question.name().to_ascii(), host);
+            let mut response = Message::response(request.metadata.id, OpCode::Query);
+            response.metadata.recursion_available = true;
+            response.add_query(question.clone());
+            response.add_answer(Record::from_rdata(
+                question.name().clone(),
+                60,
+                RData::A(A::new(127, 0, 0, 1)),
+            ));
+            direct_dns
+                .send_to(&response.to_vec().expect("encode DNS reply"), sender)
+                .await
+                .expect("send DNS reply");
+        }
+    });
+    let requests = tokio::spawn(async move {
+        for id in 0..4 {
+            let (mut stream, _) = origin.accept().await.expect("accept subscription GET");
+            let request = read_head(&mut stream).await;
+            assert!(
+                request.starts_with(&format!("GET /p{id} HTTP/1.1\r\n")),
+                "{request}"
+            );
+            assert!(
+                request.contains(&format!("host: p{id}.test:{port}\r\n")),
+                "{request}"
+            );
+            serve_body(
+                stream,
+                &format!(
+                    "proxies: [{{name: node-{id}, type: http, server: 127.0.0.1, port: 80}}]\n"
+                ),
+            )
+            .await;
+        }
+        let (mut stream, _) = origin.accept().await.expect("accept rules GET");
+        assert!(
+            read_head(&mut stream)
+                .await
+                .starts_with("GET /rules HTTP/1.1\r\n")
+        );
+        serve_body(stream, RULE_BODY).await;
+    });
+
+    let base = directory.path().to_path_buf();
+    let prepared = xudao_core::prepare_config(config.clone(), base.clone())
+        .await
+        .expect("cold load");
+    dns.await.expect("direct DNS task");
+    requests.await.expect("origin task");
+    assert_eq!(
+        unused_dns
+            .try_recv_from(&mut [0; 1500])
+            .expect_err("normal DNS untouched")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    for name in ["p0.yaml", "p1.yaml", "p2.yaml", "p3.yaml", "rules.yaml"] {
+        assert!(!base.join(name).exists());
+    }
+    let engine = Engine::new(prepared.loaded.config.clone()).expect("validate complete engine");
+    assert_eq!(engine.group_now("downloads").as_deref(), Some("initial"));
+    assert_eq!(engine.group_now("initial").as_deref(), Some("DIRECT"));
+    assert!(engine.knows_proxy("node-3"));
+    let error = xudao_core::prepare_config_for_reload(config.clone(), base.clone())
+        .await
+        .err()
+        .expect("reload requires group-routed caches");
+    assert!(
+        error.to_string().contains("provider-route-cache-required"),
+        "{error}"
+    );
+    prepared.publish().expect("publish validated seeds");
+    let reloaded = xudao_core::prepare_config_for_reload(config, base)
+        .await
+        .expect("reload offline");
+    assert_eq!(reloaded.loaded.config.proxy_providers.len(), 4);
+    assert_eq!(reloaded.loaded.config.rule_providers["r"].rule_count, 2);
+}
+
+#[tokio::test]
+async fn cold_native_rule_download_tunnels_origin_hostname_through_initial_proxy() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.toml");
+    let origin = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind origin trap");
+    let origin_port = origin.local_addr().expect("origin address").port();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_port = proxy.local_addr().expect("proxy address").port();
+    fs::write(
+        &config,
+        format!(
+            r#"
+version = 1
+[inbounds.mixed]
+listen = '127.0.0.1:7890'
+[dns.hosts]
+'proxy.test' = '127.0.0.1'
+'origin.test' = '127.0.0.1'
+[outbounds.transport]
+type = 'http'
+server = 'proxy.test'
+port = {proxy_port}
+[proxy-groups.download]
+type = 'select'
+proxies = ['transport', 'DIRECT']
+[rule-providers.r]
+type = 'http'
+behavior = 'domain'
+path = 'rules.yaml'
+url = 'http://origin.test:{origin_port}/rules'
+proxy = 'DOWNLOAD'
+[[rules]]
+type = 'rule-set'
+provider = 'r'
+target = 'REJECT'
+"#
+        ),
+    )
+    .expect("write config");
+    let peer = tokio::spawn(async move {
+        let (stream, request) = accept_tunnel(&proxy, &format!("origin.test:{origin_port}")).await;
+        assert!(request.starts_with("GET /rules HTTP/1.1\r\n"), "{request}");
+        serve_body(stream, RULE_BODY).await;
+    });
+    let base = directory.path().to_path_buf();
+    let prepared = xudao_core::prepare_config(config.clone(), base.clone())
+        .await
+        .expect("cold load through proxy");
+    peer.await.expect("proxy task");
+    assert!(!base.join("rules.yaml").exists());
+    let error = xudao_core::prepare_config(config, base)
+        .await
+        .err()
+        .expect("closed proxy fails the download");
+    assert!(error.to_string().contains("fetch-dial"), "{error}");
+    assert!(
+        timeout(Duration::from_millis(50), origin.accept())
+            .await
+            .is_err(),
+        "bootstrap reached the direct origin"
+    );
+    Engine::new(prepared.loaded.config.clone()).expect("validate engine");
+    prepared.publish().expect("publish rules");
+}
+
+#[tokio::test]
 async fn invalid_downloads_keep_both_caches_and_the_running_snapshot_across_retries() {
     let directory = tempfile::tempdir().expect("data directory");
     let config = directory.path().join("config.yaml");

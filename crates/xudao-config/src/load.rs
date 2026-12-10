@@ -12,7 +12,8 @@ use crate::model::{
 };
 use crate::native;
 use crate::provider_files::{
-    CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, ProviderFiles, publish_seeds,
+    CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, ProviderFiles, ProviderSeedFetcher,
+    SeedFetcher, publish_seeds,
 };
 use crate::provider_update::ProviderInputs;
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
@@ -154,6 +155,34 @@ pub fn prepare_from_path_with_options(
     bootstrap: Option<&DirectSeedFetcher<'_>>,
     options: ConfigLoadOptions,
 ) -> Result<PreparedConfig, ConfigError> {
+    prepare_path(
+        path,
+        base,
+        bootstrap.map(SeedFetcher::LiteralDirect),
+        options,
+    )
+}
+
+/// Prepare a cold CLI load with the runtime transport for static download routes.
+pub fn prepare_from_path_with_routes(
+    path: &Path,
+    base: &Path,
+    bootstrap: &ProviderSeedFetcher<'_>,
+) -> Result<PreparedConfig, ConfigError> {
+    prepare_path(
+        path,
+        base,
+        Some(SeedFetcher::Routed(bootstrap)),
+        ConfigLoadOptions::default(),
+    )
+}
+
+fn prepare_path(
+    path: &Path,
+    base: &Path,
+    bootstrap: Option<SeedFetcher<'_>>,
+    options: ConfigLoadOptions,
+) -> Result<PreparedConfig, ConfigError> {
     let file = std::fs::File::open(path).map_err(|source| ConfigError::Read {
         path: path.into(),
         source,
@@ -266,10 +295,7 @@ impl ProviderConfigSource {
         }
     }
 
-    pub(crate) fn files<'a>(
-        &self,
-        bootstrap: Option<&'a DirectSeedFetcher<'a>>,
-    ) -> ProviderFiles<'a> {
+    pub(crate) fn files<'a>(&self, bootstrap: Option<SeedFetcher<'a>>) -> ProviderFiles<'a> {
         ProviderFiles::with_options(bootstrap, self.options, self.private.clone())
     }
 
@@ -321,10 +347,7 @@ impl ProviderConfigSource {
         Ok(loaded)
     }
 
-    fn prepare(
-        &self,
-        bootstrap: Option<&DirectSeedFetcher<'_>>,
-    ) -> Result<PreparedConfig, ConfigError> {
+    fn prepare(&self, bootstrap: Option<SeedFetcher<'_>>) -> Result<PreparedConfig, ConfigError> {
         let mut files = self.files(bootstrap);
         let loaded = self.load(&mut files, |_, _| Ok(()))?;
         let (seeds, observed) = files.into_staging();

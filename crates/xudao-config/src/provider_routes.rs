@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Config, ConfigError, ProxyGroup, ProxyProviderKind};
+use crate::{Config, ConfigError, GroupKind, ProxyGroup, ProxyProviderKind};
 
 pub(crate) fn validate_selector(
     kind: &str,
@@ -115,11 +115,16 @@ impl Config {
                     }
                     Dependency::Route(key) => match routes[key] {
                         Route::Group(group) => {
-                            for member in &group.members {
+                            let members: &[String] = if group.kind == GroupKind::Select {
+                                group
+                                    .default_member()
+                                    .or_else(|| group.members.first())
+                                    .map_or(&[], std::slice::from_ref)
+                            } else {
+                                &group.members
+                            };
+                            for member in members {
                                 stack.push((route_dependency(&routes, member, &context)?, false));
-                            }
-                            for provider in &group.providers {
-                                stack.push((Dependency::Provider(provider), false));
                             }
                         }
                         Route::Outbound { owner, .. } => {
@@ -172,4 +177,67 @@ fn route_dependency<'a>(
                 "{context} references unknown outbound or group `{name}` [provider-route-unknown]"
             ))
         })
+}
+
+/// Project a select group onto its initial member when static data determines it.
+pub(crate) fn bootstrap_select_group(
+    name: &str,
+    kind: GroupKind,
+    members: &[String],
+    default: Option<&str>,
+    uses_providers: bool,
+    empty_fallback: Option<&str>,
+) -> Option<ProxyGroup> {
+    if kind != GroupKind::Select {
+        return None;
+    }
+    let explicit_default = default.and_then(|default| {
+        members
+            .iter()
+            .find(|member| member.eq_ignore_ascii_case(default))
+    });
+    if uses_providers && (members.is_empty() || default.is_some() && explicit_default.is_none()) {
+        // A provider can supply the first member or match the configured default.
+        return None;
+    }
+    let member = explicit_default
+        .or_else(|| members.first())
+        .map(String::as_str)
+        .or(empty_fallback)?;
+    Some(ProxyGroup::new(name, kind, vec![member.to_owned()]))
+}
+
+/// Resolve a selector against the outbound table and single-member startup groups.
+pub(crate) fn bootstrap_outbound<'a>(
+    config: &'a Config,
+    selector: &str,
+) -> Result<Option<&'a str>, ConfigError> {
+    let mut current = selector;
+    let mut visited = BTreeSet::new();
+    for _ in 0..=16 {
+        if let Some((name, _)) = config
+            .outbounds
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(current))
+        {
+            return Ok(Some(name));
+        }
+        let Some((name, group)) = config
+            .groups
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(current))
+        else {
+            return Ok(None);
+        };
+        if !visited.insert(name) {
+            return Err(ConfigError::Invalid(format!(
+                "download selector `{selector}` has a group cycle involving `{name}` [provider-route-cycle]"
+            )));
+        }
+        let Some(member) = group.members.first() else {
+            return Ok(None);
+        };
+        current = member;
+    }
+    Ok(None)
 }

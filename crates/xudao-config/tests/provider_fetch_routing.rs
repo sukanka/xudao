@@ -168,6 +168,64 @@ rules: ['MATCH,DIRECT']
 }
 
 #[test]
+fn cold_select_bootstrap_rejects_unavailable_defaults_and_nested_cycles() {
+    use xudao_config::{Config, prepare_from_path_with_routes};
+
+    let directory = tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let fetch = |_: &Config, _: &str, _, _| panic!("unavailable selection must not fetch");
+    for (default, code) in [
+        ("derived", "provider-route-cache-required"),
+        ("node-a", "provider-route-cache-required"),
+        ("nested", "provider-route-cycle"),
+    ] {
+        fs::write(&config, format!(r#"
+mixed-port: 7890
+proxy-providers:
+  a: {{type: http, url: 'http://origin.test/subscription', path: a.yaml, proxy: downloads}}
+proxy-groups:
+  - {{name: downloads, type: select, proxies: [DIRECT, derived, nested], use: [a], default-selected: {default}}}
+  - {{name: derived, type: select, use: [a], empty-fallback: DIRECT}}
+  - {{name: nested, type: select, proxies: [DOWNLOADS]}}
+rules: ['MATCH,DIRECT']
+"#)).expect("write config");
+        let error = prepare_from_path_with_routes(&config, directory.path(), &fetch)
+            .err()
+            .expect("unavailable bootstrap route")
+            .to_string();
+        assert!(error.contains(code), "{error}");
+        assert!(!directory.path().join("a.yaml").exists());
+    }
+}
+
+#[test]
+fn cached_select_dependency_follows_configured_default_after_expansion() {
+    let directory = tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    fs::write(
+        directory.path().join("a.yaml"),
+        "proxies: [{name: node-a, type: http, server: 127.0.0.1, port: 80}]\n",
+    )
+    .expect("seed subscription");
+    let yaml = r#"
+mixed-port: 7890
+proxy-providers:
+  a: {type: http, url: 'http://origin.test/subscription', path: a.yaml, proxy: downloads}
+proxy-groups:
+  - {name: downloads, type: select, proxies: [DIRECT], use: [a], default-selected: DEFAULT}
+rules: ['MATCH,DIRECT']
+"#;
+    fs::write(&config, yaml.replace("DEFAULT", "DiReCt")).expect("write safe default");
+    load_from_path(&config).expect("unselected provider-backed branch is allowed");
+    fs::write(&config, yaml.replace("DEFAULT", "NODE-A"))
+        .expect("change to provider-backed default");
+    let error = load_from_path(&config)
+        .expect_err("reject cyclic default")
+        .to_string();
+    assert!(error.contains("provider-route-cycle"), "{error}");
+}
+
+#[test]
 fn native_rule_providers_validate_cached_selectors_and_request_headers() {
     let directory = tempdir().expect("data directory");
     let config = directory.path().join("config.toml");

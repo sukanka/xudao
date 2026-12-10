@@ -18,8 +18,8 @@ use crate::fetch::{
     validate_http_url,
 };
 use crate::model::{DIRECT, ProxyProviderKind};
-use crate::provider_routes::validate_selector;
-use crate::{ConfigError, ProviderRefreshError};
+use crate::provider_routes::{bootstrap_outbound, validate_selector};
+use crate::{Config, ConfigError, ProviderRefreshError};
 
 // A single load can hold more than one missing provider before validating it.
 const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
@@ -152,12 +152,23 @@ impl ObservedProviders {
 pub type DirectSeedFetcher<'a> =
     dyn Fn(Url, HeaderMap, bool) -> Result<Vec<u8>, ProviderRefreshError> + 'a;
 
+/// Fetch a seed through a resolved outbound in the static startup routing table.
+pub type ProviderSeedFetcher<'a> =
+    dyn Fn(&Config, &str, Url, HeaderMap) -> Result<Vec<u8>, ProviderRefreshError> + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SeedFetcher<'a> {
+    LiteralDirect(&'a DirectSeedFetcher<'a>),
+    Routed(&'a ProviderSeedFetcher<'a>),
+}
+
 pub(crate) struct ProviderFiles<'a> {
     staged: BTreeMap<PathBuf, Vec<u8>>,
     allow_download: bool,
     options: ConfigLoadOptions,
     embedded: bool,
-    bootstrap: Option<&'a DirectSeedFetcher<'a>>,
+    bootstrap: Option<SeedFetcher<'a>>,
+    bootstrap_config: Option<Config>,
     capture: bool,
     staged_bytes: Cell<u64>,
     observed: RefCell<ObservedProviders>,
@@ -167,11 +178,15 @@ pub(crate) struct ProviderFiles<'a> {
 impl<'a> ProviderFiles<'a> {
     #[cfg(test)]
     pub(crate) fn load(bootstrap: Option<&'a DirectSeedFetcher<'a>>) -> Self {
-        Self::with_options(bootstrap, ConfigLoadOptions::default(), None)
+        Self::with_options(
+            bootstrap.map(SeedFetcher::LiteralDirect),
+            ConfigLoadOptions::default(),
+            None,
+        )
     }
 
     pub(crate) fn with_options(
-        bootstrap: Option<&'a DirectSeedFetcher<'a>>,
+        bootstrap: Option<SeedFetcher<'a>>,
         options: ConfigLoadOptions,
         private: Option<PrivateFiles>,
     ) -> Self {
@@ -181,6 +196,7 @@ impl<'a> ProviderFiles<'a> {
             options,
             embedded: private.is_some(),
             bootstrap,
+            bootstrap_config: None,
             capture: false,
             staged_bytes: Cell::new(0),
             inputs: RefCell::default(),
@@ -216,6 +232,18 @@ impl<'a> ProviderFiles<'a> {
         self.capture = capture;
     }
 
+    pub(crate) fn uses_routed_bootstrap(&self) -> bool {
+        self.allow_download && matches!(self.bootstrap, Some(SeedFetcher::Routed(_)))
+    }
+
+    pub(crate) fn set_bootstrap_config(&mut self, mut config: Config, base: Option<&Path>) {
+        config.ensure_builtins();
+        if config.geosite_path.is_none() {
+            config.geosite_path = crate::geo::discover_geosite_path(base);
+        }
+        self.bootstrap_config = Some(config);
+    }
+
     pub(crate) fn into_staging(self) -> (BTreeMap<PathBuf, Vec<u8>>, ObservedProviders) {
         (self.staged, self.observed.into_inner())
     }
@@ -248,20 +276,30 @@ impl<'a> ProviderFiles<'a> {
         }
 
         let bytes = if let Some(((url, headers), selector)) = routed.zip(selector) {
-            let fetcher = self.bootstrap.filter(|_| {
-                self.allow_download
-                    && selector.eq_ignore_ascii_case(DIRECT)
-                    && matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
-            });
-            let Some(fetcher) = fetcher else {
-                return Err(ConfigError::Invalid(format!(
+            let cache_required = || {
+                ConfigError::Invalid(format!(
                     "{kind} `{name}` uses download selector `{selector}` and needs a seed cache at {} [provider-route-cache-required]",
                     path.display()
-                )));
+                ))
             };
-            fetcher(url, headers, self.capture).map_err(|error| {
+            let (outbound, result) = match self.bootstrap.filter(|_| self.allow_download) {
+                Some(SeedFetcher::Routed(fetcher)) => {
+                    let config = self.bootstrap_config.as_ref().ok_or_else(cache_required)?;
+                    let outbound =
+                        bootstrap_outbound(config, selector)?.ok_or_else(cache_required)?;
+                    (outbound, fetcher(config, outbound, url, headers))
+                }
+                Some(SeedFetcher::LiteralDirect(fetcher))
+                    if selector.eq_ignore_ascii_case(DIRECT)
+                        && matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) =>
+                {
+                    (DIRECT, fetcher(url, headers, self.capture))
+                }
+                _ => return Err(cache_required()),
+            };
+            result.map_err(|error| {
                 ConfigError::Invalid(format!(
-                    "{kind} `{name}` could not bootstrap through DIRECT: {error} [{}]",
+                    "{kind} `{name}` could not bootstrap through `{outbound}`: {error} [{}]",
                     error.code()
                 ))
             })?

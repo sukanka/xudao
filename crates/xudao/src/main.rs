@@ -7,7 +7,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use xudao_common::init_logging;
-use xudao_core::{Engine, prepare_config};
+use xudao_core::{Engine, prepare_config, prepare_config_for_reload};
 
 #[derive(Debug, Parser)]
 #[command(name = "xudao", version, about = "High-performance transparent proxy")]
@@ -112,7 +112,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
             _ = terminate.recv() => break,
             _ = hangup.recv() => {},
         };
-        match prepare_config(path.clone(), base.clone()).await {
+        match prepare_config_for_reload(path.clone(), base.clone()).await {
             Ok(prepared) => {
                 let loaded = &prepared.loaded;
                 if loaded.config.api != api_config {

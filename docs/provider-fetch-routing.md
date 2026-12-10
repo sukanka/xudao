@@ -3,8 +3,8 @@
 [Chinese (Simplified)](i18n/zh-CN/provider-fetch-routing.md)
 
 Set `proxy` on an HTTP proxy provider or HTTP rule provider to choose the
-outbound or group used for scheduled and on-demand downloads. mihomo YAML supports both
-provider types. Native TOML supports HTTP rule providers.
+outbound or group used for downloads. mihomo YAML supports both provider types.
+Native TOML supports HTTP rule providers.
 
 ```yaml
 proxies:
@@ -43,32 +43,40 @@ proxy = "downloads" # A configured outbound or group
 
 ## Startup and reload
 
-The loader uses existing caches offline. Relative paths resolve against `-d`
-when set and against the configuration file's parent otherwise. Use a trusted
-copy of the subscription or rule set when seeding a cache, and give each
-provider its own cache path.
+The loader uses existing caches offline. Use a trusted copy of the
+subscription or rule set when seeding a cache, and give each provider its own
+cache path. [Provider cache paths](config.md#5-mihomo-yaml-frontend)
 
-On a cache miss, `check` and `run` can bootstrap an explicitly selected
-`DIRECT` origin with an IPv4 or IPv6 literal. This uses the runtime DIRECT
-transport and socket mark, with the same HTTP and TLS limits as a scheduled
-routed download. For a hostname, the engine's direct DNS policy can depend on
-an outbound or rule supplied by a provider, so bootstrap requires an existing
-seed. A named proxy or group also requires a seed. The error
-`provider-route-cache-required` identifies the path to seed. Providers without
-`proxy` keep the existing direct download path.
+On a cold `check` or `run`, a missing cache can be downloaded through a built-in
+or static outbound, including through nested `select` groups. Each group uses
+its configured `default-selected` if it matches an explicit member, or its
+first member. For example, a `select` group with `[DIRECT, auto, default]`
+starts on DIRECT when no default is configured. The `auto` and `default`
+branches can still use the subscriptions being downloaded.
+
+A group needs a seed when its first member or configured default depends on
+provider expansion, or when selection depends on health or load balancing.
+A provider-derived outbound also needs a seed. The error
+`provider-route-cache-required` identifies the cache path. A selected proxy
+uses the runtime proxy transport and a failed route fails the download.
+DIRECT origins can use hostnames and the configured direct DNS policy, with
+static routes available for DNS upstreams. Providers without `proxy` keep the
+existing direct download path.
 
 The loader holds cache-miss downloads in memory until it has validated the
 complete configuration. The CLI also validates the engine snapshot before
 publishing new seeds. Bootstrap staging is limited to 64 MiB in aggregate.
+On SIGHUP, explicit routes use existing caches, with literal-IP `DIRECT`
+bootstrap still available. This avoids applying startup group defaults in
+place of live selections.
 
-Selectors use case-insensitive outbound and group names. Choose a route that
-is independent of the provider being downloaded. For example, a subscription
-cannot select a group that uses that subscription, even if the group also has
-a static member. An outbound supplied by another provider can serve as the
-route when the dependencies are acyclic and the needed caches are available.
-Unknown selectors, cycles, empty selectors, and selectors on file providers
-fail validation. A positive interval schedules refresh with a 60-second
-minimum. An absent or zero interval disables scheduled downloads.
+Selectors use case-insensitive outbound and group names. Validation follows
+nested select defaults against expanded members and checks possible members
+of health-based and load-balancing groups. A selected provider node adds a
+dependency on its supplying provider. Unknown selectors, cycles, empty
+selectors, and selectors on file providers fail validation. A positive
+interval schedules refresh with a 60-second minimum. An absent or zero
+interval disables scheduled downloads.
 
 ## Routing and HTTP limits
 
@@ -95,6 +103,6 @@ rejected download preserves the previous cache and routing snapshot. Each
 successful update atomically replaces changed cache bytes with mode `0600`
 and publishes its snapshot for new flows. [Live provider updates](provider-live-updates.md) · [ADR 0020](adr/0020-provider-fetch-routing.md)
 
-Android protected mode blocks remote provider downloads, including literal-IP
-`DIRECT` bootstrap and scheduled routed downloads. The planned embedded forwarder must
+Android protected mode blocks remote provider downloads, including cold-start
+bootstrap and scheduled routed downloads. The planned embedded forwarder must
 validate local provider data before service activation. [Android socket protection](android-socket-protection.md#socket-paths)

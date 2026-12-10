@@ -661,6 +661,45 @@ pub(crate) fn parse_with_files(
         }
     }
 
+    let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
+    if files.uses_routed_bootstrap()
+        && (raw
+            .proxy_providers
+            .values()
+            .any(|provider| provider.proxy.is_some())
+            || raw
+                .rule_providers
+                .values()
+                .any(|provider| provider.proxy.is_some()))
+    {
+        let groups = raw
+            .proxy_groups
+            .iter()
+            .filter_map(|group| {
+                let projected = crate::provider_routes::bootstrap_select_group(
+                    &group.name,
+                    GroupKind::parse(&group.kind)?,
+                    &group.proxies,
+                    group.default_selected.as_deref(),
+                    !group.providers.is_empty(),
+                    group.empty_fallback.as_deref(),
+                )?;
+                Some((group.name.clone(), projected))
+            })
+            .collect();
+        files.set_bootstrap_config(
+            Config {
+                inbounds: inbounds.clone(),
+                outbounds: outbounds.clone(),
+                groups,
+                dns: dns.clone(),
+                tun: tun.clone(),
+                ..Config::default()
+            },
+            base,
+        );
+    }
+
     let proxy_providers = convert_proxy_providers(
         raw.proxy_providers,
         base,
@@ -817,7 +856,6 @@ pub(crate) fn parse_with_files(
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
-    let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
     let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
     let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
 

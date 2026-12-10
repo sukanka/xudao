@@ -34,6 +34,7 @@ pub use load::{
     ConfigFormat, ConfigLoadOptions, LoadedConfig, MAX_CONFIG_BYTES, PreparedConfig,
     ProviderCachePublication, ProviderConfigSource, load_from_path, load_from_path_with_base,
     parse_mihomo, parse_native, prepare_from_path, prepare_from_path_with_options,
+    prepare_from_path_with_routes,
 };
 pub use model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
@@ -44,7 +45,7 @@ pub use model::{
     SnifferProtocol, Socks5Outbound, StreamTransport, TrojanOutbound, TuicOutbound, TunConfig,
     VlessOutbound, VmessOutbound, WsOptions,
 };
-pub use provider_files::{DirectSeedFetcher, ProviderFileIdentity};
+pub use provider_files::{DirectSeedFetcher, ProviderFileIdentity, ProviderSeedFetcher};
 pub use provider_update::{PreparedProviderUpdate, ProviderSource};
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,

@@ -634,6 +634,80 @@ pub(crate) fn parse_with_files(
         }
         outbounds.insert(name, outbound);
     }
+    // Routed seeds need group membership and DNS policy before provider I/O.
+    let mut groups = BTreeMap::new();
+    for (name, group) in raw.proxy_groups {
+        if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group name `{name}` is reserved"
+            )));
+        }
+        for key in group.extra.keys() {
+            warnings.push(format!("unknown key `{key}` in proxy-groups.{name}"));
+        }
+        let kind = GroupKind::parse(&group.kind).ok_or_else(|| {
+            ConfigError::Unsupported(format!(
+                "proxy group `{name}` uses unsupported type `{}`",
+                group.kind
+            ))
+        })?;
+        if group.proxies.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` has no members"
+            )));
+        }
+        let interval_secs = group
+            .interval
+            .as_ref()
+            .map(|value| parse_interval(value, &format!("proxy-groups.{name}.interval")))
+            .transpose()?;
+        let tolerance_ms = group.tolerance;
+        if interval_secs == Some(0) {
+            return Err(ConfigError::Invalid(format!(
+                "proxy-groups.{name}.interval must be greater than zero"
+            )));
+        }
+        let mut parsed_group = ProxyGroup::new(name.clone(), kind, group.proxies);
+        parsed_group.url = group.url;
+        parsed_group.interval_secs = interval_secs;
+        parsed_group.tolerance_ms = tolerance_ms;
+        groups.insert(name, parsed_group);
+    }
+
+    let dns = convert_dns(raw.dns)?;
+    if files.uses_routed_bootstrap()
+        && raw
+            .rule_providers
+            .values()
+            .any(|provider| provider.proxy.is_some())
+    {
+        let startup_groups = groups
+            .iter()
+            .filter_map(|(name, group)| {
+                let projected = crate::provider_routes::bootstrap_select_group(
+                    name,
+                    group.kind,
+                    &group.members,
+                    group.default_selected.as_deref(),
+                    false,
+                    None,
+                )?;
+                Some((name.clone(), projected))
+            })
+            .collect();
+        files.set_bootstrap_config(
+            Config {
+                inbounds: inbounds.clone(),
+                outbounds: outbounds.clone(),
+                groups: startup_groups,
+                dns: dns.clone(),
+                tun: tun.clone(),
+                geosite_path: raw.general.geosite_path.clone(),
+                ..Config::default()
+            },
+            base,
+        );
+    }
 
     let mut providers = ProviderSet::new(base);
     for (name, provider) in raw.rule_providers {
@@ -737,49 +811,9 @@ pub(crate) fn parse_with_files(
         }
     }
 
-    let mut groups = BTreeMap::new();
-    for (name, group) in raw.proxy_groups {
-        if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
-            return Err(ConfigError::Invalid(format!(
-                "proxy group name `{name}` is reserved"
-            )));
-        }
-        for key in group.extra.keys() {
-            warnings.push(format!("unknown key `{key}` in proxy-groups.{name}"));
-        }
-        let kind = GroupKind::parse(&group.kind).ok_or_else(|| {
-            ConfigError::Unsupported(format!(
-                "proxy group `{name}` uses unsupported type `{}`",
-                group.kind
-            ))
-        })?;
-        if group.proxies.is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "proxy group `{name}` has no members"
-            )));
-        }
-        let interval_secs = group
-            .interval
-            .as_ref()
-            .map(|value| parse_interval(value, &format!("proxy-groups.{name}.interval")))
-            .transpose()?;
-        let tolerance_ms = group.tolerance;
-        if interval_secs == Some(0) {
-            return Err(ConfigError::Invalid(format!(
-                "proxy-groups.{name}.interval must be greater than zero"
-            )));
-        }
-        let mut parsed_group = ProxyGroup::new(name.clone(), kind, group.proxies);
-        parsed_group.url = group.url;
-        parsed_group.interval_secs = interval_secs;
-        parsed_group.tolerance_ms = tolerance_ms;
-        groups.insert(name, parsed_group);
-    }
-
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
-    let dns = convert_dns(raw.dns)?;
     let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
     let mut config = Config {
         mode,

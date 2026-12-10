@@ -561,6 +561,14 @@ impl ProxyGroup {
         }
     }
 
+    /// Resolve the configured default against the members of this group.
+    pub fn default_member(&self) -> Option<&String> {
+        let selected = self.default_selected.as_deref()?;
+        self.members
+            .iter()
+            .find(|member| member.eq_ignore_ascii_case(selected))
+    }
+
     pub fn health_check(&self) -> HealthCheckConfig {
         HealthCheckConfig {
             enabled: self.url.is_some(),
