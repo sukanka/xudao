@@ -8,7 +8,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use crate::domain_map::DomainMap;
@@ -168,8 +168,14 @@ async fn udp_loop(
     semaphore: Arc<Semaphore>,
 ) {
     let mut buffer = vec![0u8; 65_535];
+    let mut requests = JoinSet::new();
     loop {
-        let (length, peer) = match socket.recv_from(&mut buffer).await {
+        let received = tokio::select! {
+            biased;
+            _ = requests.join_next(), if !requests.is_empty() => continue,
+            received = socket.recv_from(&mut buffer) => received,
+        };
+        let (length, peer) = match received {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(%error, "DNS UDP receive failed");
@@ -188,7 +194,7 @@ async fn udp_loop(
         // Load the resolver once per request so a concurrent reload either
         // applies to the whole request or not at all.
         let resolver = resolver.load_full();
-        tokio::spawn(async move {
+        requests.spawn(async move {
             let _permit = permit;
             let max_payload = max_udp_payload(&request);
             match timeout(REQUEST_TIMEOUT, resolver.query(&request)).await {
@@ -219,8 +225,14 @@ async fn tcp_loop(
     resolver: Arc<ArcSwap<Resolver>>,
     semaphore: Arc<Semaphore>,
 ) {
+    let mut requests = JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = requests.join_next(), if !requests.is_empty() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(%error, "DNS TCP accept failed");
@@ -234,7 +246,7 @@ async fn tcp_loop(
         // Load the resolver when the connection is accepted; every query on
         // this TCP connection uses the same snapshot.
         let resolver = resolver.load_full();
-        tokio::spawn(async move {
+        requests.spawn(async move {
             let _permit = permit;
             if let Err(error) = handle_tcp(stream, &resolver).await {
                 tracing::debug!(

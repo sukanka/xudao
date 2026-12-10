@@ -8,11 +8,8 @@
 //! Attribution failure is never an error: an unavailable lookup, a permission
 //! denial, a timeout, or an ambiguous result all produce no metadata.
 
-use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use xudao_proxy::ProcessMetadata;
 
@@ -74,13 +71,17 @@ pub use linux::LinuxProcessResolver;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::{HashMap, VecDeque};
     use std::fs;
+    use std::hash::Hash;
     use std::io::Read;
     use std::net::{IpAddr, SocketAddr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
 
     use super::*;
 

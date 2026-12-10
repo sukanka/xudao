@@ -7,8 +7,28 @@ The Rust UDP dispatcher accepts a nonblocking TUN descriptor and an injected
 traffic handler. The JNI socket protector registers the service callback used
 by eligible proxy and DNS sockets. The Kotlin `:vpn` library owns the service
 lifecycle. Its production engine refuses startup before JNI loading or TUN
-creation. Embedded-engine startup and the TCP netstack are pending.
+creation. The core exposes embedded startup. Wiring that startup to the JNI
+management task and connecting the TCP netstack to the engine are pending.
 [Service library](android-service.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
+
+## Embedded core lifecycle
+
+Build an `Arc<Engine>` from a validated and normalized config, then await
+`Arc::clone(&engine).start_embedded()`. The config must have empty `inbounds`,
+no API, and no kernel capture or socket-routing settings. File providers can
+refresh while the server runs. Android requires an active socket protector
+before startup and checks each new outbound socket before use.
+
+Use `RunningServer::engine()` for the dispatcher's `TrafficHandler` and
+administrative calls. If DNS is enabled, `RunningServer::addresses()` reports
+one `dns` entry for both UDP and TCP on `127.0.0.1` at the assigned port.
+`RunningServer::reload()` takes another normalized config and keeps that port
+bound. Changes to TUN topology, DNS topology, or log level require a restart.
+A rejected reload keeps serving the previous snapshot. The embedding caller
+cancels its own flows before dropping the server, which cancels DNS, provider
+refresh and health work. [ADR 0011 §5.2](adr/0011-android-vpnservice.md#52-embedded-engine)
+
+Run the host lifecycle tests with `cargo test -p xudao-core --test embedded`.
 
 ## Rust packet I/O
 

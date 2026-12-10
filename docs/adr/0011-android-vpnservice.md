@@ -496,9 +496,11 @@ designed; it is not a silent fallback to an unprotected socket.
 
 `xudao-core` gains an embedded start mode:
 
-- `Engine::start_embedded(config)` starts the DNS service when `dns.enable` is
-  set, health loops, and the provider-refresh task, but starts no inbounds and
-  no Linux datapath. It does not require a non-empty `inbounds` list.
+- `Arc<Engine>::start_embedded()` starts health loops and the file-provider
+  refresh worker. When `dns.enable` is set, it binds DNS on TCP and UDP at the
+  same kernel-assigned `127.0.0.1` port. The caller passes the normalized config
+  to `Engine::new` with an empty `inbounds` list and no API or Linux capture
+  settings.
 - `RunningServer::engine()` returns the `Arc<Engine>` used as the
   `TrafficHandler` by the Android dispatcher.
 - `RunningServer::addresses()` exposes the actual DNS listener address.
