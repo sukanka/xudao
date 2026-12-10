@@ -1,8 +1,11 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 
+use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
 use xudao_config::{
-    DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, Mode, Outbound, ProxyProviderKind,
-    SnifferProtocol, StreamTransport, load_from_path_with_base,
+    DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, Mode, Outbound, ProviderRefreshError,
+    ProviderSource, ProxyProviderKind, SnifferProtocol, StreamTransport, load_from_path_with_base,
+    prepare_from_path_with_routes,
 };
 use xudao_rules::Rule;
 
@@ -118,6 +121,8 @@ fn loads_full_desktop_fixture() {
             "[primary]JP WS".to_string(),
             "[primary]VM 01".to_string(),
             "[primary]HY ports".to_string(),
+            "[primary]JP Reality Vision".to_string(),
+            "[primary]TUIC".to_string(),
             "[primary]TR WS".to_string()
         ]
     );
@@ -136,6 +141,10 @@ fn loads_full_desktop_fixture() {
             };
             assert_eq!(ws.path, "/ws");
             assert_eq!(ws.host.as_deref(), Some("example.invalid"));
+            assert_eq!(
+                settings.tls_profile,
+                VlessTlsProfile::Browser(ClientFingerprint::Chrome)
+            );
             assert!(settings.tls);
         }
         other => panic!("expected VLESS WebSocket, got {other:?}"),
@@ -168,6 +177,36 @@ fn loads_full_desktop_fixture() {
         other => panic!("expected Hysteria2, got {other:?}"),
     };
     assert!(hk.skip_cert_verify);
+    assert_eq!(hk.fingerprint, Some([0xab; 32]));
+    let Some(Outbound::Vless(vision)) = config.resolve_outbound("[primary]JP Reality Vision")
+    else {
+        panic!("expected a REALITY Vision outbound");
+    };
+    assert!(matches!(
+        vision.tls_profile,
+        VlessTlsProfile::RealityVision {
+            fingerprint: ClientFingerprint::Ios,
+            ..
+        }
+    ));
+    assert!(!vision.skip_cert_verify);
+    assert!(matches!(
+        config.resolve_outbound("[primary]TUIC"),
+        Some(Outbound::Tuic(_))
+    ));
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("1 proxy node(s) enable skip-cert-verify"))
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("1 VLESS REALITY Vision proxy node(s)")
+                && w.contains("[vless-reality-skip-cert-verify]"))
+    );
     let hopping = match config.resolve_outbound("[primary]HY ports") {
         Some(Outbound::Hysteria2(settings)) => settings.hopping.as_ref().expect("hop set"),
         other => panic!("expected Hysteria2, got {other:?}"),
@@ -194,7 +233,9 @@ fn loads_full_desktop_fixture() {
         [
             "[primary]JP 01".to_string(),
             "[primary]VM 01".to_string(),
-            "[primary]HY ports".to_string()
+            "[primary]HY ports".to_string(),
+            "[primary]JP Reality Vision".to_string(),
+            "[primary]TUIC".to_string()
         ]
     );
     let empty = &config.groups["仅美国"];
@@ -285,6 +326,83 @@ fn loads_full_desktop_fixture() {
 }
 
 #[test]
+fn deferred_desktop_subscription_recovers_the_same_tls_settings_as_a_cache_load() {
+    let fixture = fixture_dir();
+    let path = fixture.join("config.yaml");
+    let temp = tempfile::tempdir().expect("temporary data directory");
+    let data = temp.path();
+    fs::create_dir(data.join("ruleset")).expect("rule cache directory");
+    fs::copy(
+        fixture.join("ruleset/ads.yaml"),
+        data.join("ruleset/ads.yaml"),
+    )
+    .expect("cached rule provider");
+    let config = prepare_from_path_with_routes(&path, data, &|_, outbound, _, _| {
+        assert_eq!(outbound, "DIRECT");
+        Err(ProviderRefreshError::new(
+            "fetch-timeout",
+            "fixture timeout",
+        ))
+    })
+    .expect("deferred subscription")
+    .publish()
+    .expect("publish cold start")
+    .config;
+    let source = ProviderSource::Proxy;
+    assert_eq!(
+        config
+            .provider_source
+            .as_ref()
+            .unwrap()
+            .provider_initial_failure(source, "primary"),
+        Some("fetch-timeout")
+    );
+    let cache = data.join("proxy_provider/primary.yaml");
+    let body = fs::read_to_string(fixture.join("proxy_provider/primary.yaml"))
+        .expect("subscription fixture");
+    let invalid = body.replace(&"ab".repeat(32), "invalid-fixture-pin");
+    let rejected = config
+        .prepare_provider_update(&config.rules, source, "primary", Some(invalid.into_bytes()))
+        .err()
+        .expect("invalid pin rejects the update");
+    assert_eq!(rejected.code(), "provider-candidate-invalid");
+    assert!(!rejected.to_string().contains("invalid-fixture-pin"));
+    assert!(!cache.exists());
+
+    let mut prepared = config
+        .prepare_provider_update(&config.rules, source, "primary", Some(body.into_bytes()))
+        .expect("recover subscription");
+    let candidate = prepared.config.take().expect("changed provider");
+    let warnings = std::mem::take(&mut prepared.warnings);
+    assert_eq!(
+        candidate
+            .provider_source
+            .as_ref()
+            .unwrap()
+            .provider_initial_failure(source, "primary"),
+        None
+    );
+    assert!(!cache.exists());
+    prepared.publish(|| {}).expect("commit the validated cache");
+    let reloaded = prepare_from_path_with_routes(&path, data, &|_, _, _, _| {
+        panic!("unexpected download with warm caches")
+    })
+    .expect("load committed cache")
+    .publish()
+    .expect("publish warm start");
+    assert_eq!(candidate.outbounds, reloaded.config.outbounds);
+    assert_eq!(candidate.proxy_providers, reloaded.config.proxy_providers);
+    assert_eq!(candidate.groups, reloaded.config.groups);
+    let tls_warnings = |warnings: Vec<String>| {
+        warnings
+            .into_iter()
+            .filter(|w| w.contains("skip-cert-verify") || w.contains("[vless-reality-tcp-only]"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tls_warnings(warnings), tls_warnings(reloaded.warnings));
+}
+
+#[test]
 fn loads_real_mihomo_config_when_configured() {
     let Some(path) = std::env::var_os("XUDAO_MIHOMO_CONFIG") else {
         return;
@@ -306,7 +424,31 @@ fn loads_real_mihomo_config_when_configured() {
         .groups
         .get("自动选择")
         .expect("自动选择 group");
-    assert!(auto.members.len() >= 50, "members={}", auto.members.len());
+    let source = loaded
+        .config
+        .provider_source
+        .as_ref()
+        .expect("provider source");
+    if auto.providers.iter().any(|name| {
+        source
+            .provider_initial_failure(ProviderSource::Proxy, name)
+            .is_some()
+    }) {
+        assert!(
+            !auto.members.is_empty(),
+            "expected a surviving member or fallback"
+        );
+        assert!(auto.members.iter().all(|member| {
+            loaded.config.resolve_outbound(member).is_some()
+                || loaded
+                    .config
+                    .groups
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case(member))
+        }));
+    } else {
+        assert!(auto.members.len() >= 50, "members={}", auto.members.len());
+    }
 
     let has_geoip = data.join("GeoIP.dat").exists() || data.join("geoip.dat").exists();
     let has_geosite = data.join("GeoSite.dat").exists() || data.join("geosite.dat").exists();

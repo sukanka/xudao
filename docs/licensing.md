@@ -48,7 +48,13 @@ Rejected by default:
 
 If a dependency's license is unclear, do not add it. Ask for an ADR.
 
-## 4. Vendored C and generated code
+VLESS uses the pinned crates.io release of `shaped-rustls`. Hysteria2 uses a
+private path dependency on the reviewed `rsteria2` source in this repository.
+Its MIT verifier hook is required for pinned QUIC handshakes. The source
+inventory records the release archive checksum, upstream revision, local
+changes and license texts for vendored and adapted code. [Third-party inventory](../third_party/README.md) · [TLS dependency decision](adr/0036-vless-reality-client.md)
+
+## 4. Vendored and generated code
 
 - Vendor only what is necessary; pin the version and record the upstream commit.
 - Keep upstream license files under `third_party/<name>/`.

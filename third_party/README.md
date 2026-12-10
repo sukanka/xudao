@@ -1,0 +1,5 @@
+# Third-party source and notices
+
+The VLESS ClientHello tables adapt uTLS `v1.9.0-alpha.1` (BSD-3-Clause). The Vision padding code adapts `shoes` `0.3.2` (MIT). Each notice records the upstream revision, local changes, and license. [uTLS notice](utls/README.md) · [Vision notice](vless-vision/README.md)
+
+`rsteria2` 0.1.1 is distributed under the MIT license. The source and license come from the crates.io archive with SHA-256 `1abe0be87d7e1a8450a64dba96a009906f5b8a5a5cbe87f6770d3d34d71da9bf`, upstream revision `63fb8e43827a698bcc7321477492b3c7a2bdc226`. The private Cargo manifest contains the release's library dependencies. The library is formatted with `cargo fmt`. The functional changes in `config.rs`, `connect.rs`, and `transport/tls.rs` pass an application-supplied rustls server certificate verifier from `Config` to the QUIC handshake. xudao uses it for Hysteria2 certificate pins and handshake signatures. [Upstream package](https://crates.io/crates/rsteria2/0.1.1) · [License](rsteria2/LICENSE)

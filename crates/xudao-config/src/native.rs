@@ -255,6 +255,10 @@ enum NativeOutboundKind {
     Hysteria2 {
         server: String,
         #[serde(default)]
+        fingerprint: Option<toml::Value>,
+        #[serde(default, alias = "name-cert-verify")]
+        name_cert_verify: Option<toml::Value>,
+        #[serde(default)]
         port: Option<u16>,
         #[serde(default)]
         ports: Option<Hysteria2Scalar>,
@@ -644,13 +648,7 @@ pub(crate) fn parse_with_files(
         }
         let key_file_base = if files.embedded() { None } else { base };
         let outbound = convert_outbound(outbound, &name, key_file_base, &mut warnings)?;
-        let insecure = match &outbound {
-            Outbound::Trojan(settings) => settings.skip_cert_verify,
-            Outbound::Vless(settings) => settings.skip_cert_verify,
-            Outbound::Vmess(settings) => settings.skip_cert_verify,
-            _ => false,
-        };
-        if insecure {
+        if outbound.skips_certificate_verification() {
             warnings.push(format!(
                 "outbound `{name}` enables skip_cert_verify and disables TLS certificate verification"
             ));
@@ -1227,6 +1225,8 @@ fn convert_outbound(
         }
         NativeOutboundKind::Hysteria2 {
             server,
+            fingerprint,
+            name_cert_verify,
             port,
             ports,
             mport,
@@ -1245,6 +1245,14 @@ fn convert_outbound(
             validate_remote(&server, port, "hysteria2")?;
             validate_nonempty(&password, "hysteria2 password")?;
             Ok(Outbound::Hysteria2(Hysteria2Outbound {
+                fingerprint: fingerprint.as_ref().map_or(Ok(None), |value| {
+                    crate::hysteria2::parse_fingerprint(
+                        value.as_str(),
+                        name_cert_verify
+                            .as_ref()
+                            .is_some_and(|name| name.as_str() != Some("")),
+                    )
+                })?,
                 server,
                 port,
                 hopping,

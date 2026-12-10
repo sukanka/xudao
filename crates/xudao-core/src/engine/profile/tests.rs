@@ -235,7 +235,8 @@ async fn cold_downloads_follow_nested_saved_routes_or_require_a_seed() {
         .await
         .err()
         .expect("selected REJECT fails the real cold download");
-    assert!(error.to_string().contains("through `REJECT`"), "{error}");
+    assert!(error.to_string().contains("[fetch-dial]"), "{error}");
+    assert!(!base.join("rules.txt").exists());
     let prepared = load().expect("static choice");
     assert_eq!(&*routed.borrow(), &["REJECT"]);
     let engine = store

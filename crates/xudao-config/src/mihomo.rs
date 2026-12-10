@@ -314,8 +314,8 @@ struct MihomoProxy {
     flow: Option<String>,
     #[serde(default, alias = "client_fingerprint")]
     client_fingerprint: Option<String>,
-    #[serde(default)]
-    fingerprint: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_yaml_value")]
+    fingerprint: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     obfs: Option<String>,
     #[serde(default)]
@@ -674,6 +674,7 @@ pub(crate) fn parse_with_files(
             &mut stats,
             &mut warnings,
         )? {
+            stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
             outbounds.insert(name, outbound);
         }
     }
@@ -1011,6 +1012,33 @@ fn convert_proxy(
     stats: &mut ProxyStats,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Outbound>, ConfigError> {
+    let fingerprint = if proxy.kind.eq_ignore_ascii_case("hysteria2") {
+        proxy.fingerprint.take().map_or(Ok(None), |value| {
+            crate::hysteria2::parse_fingerprint(
+                value.as_str(),
+                ["name-cert-verify", "name_cert_verify"]
+                    .iter()
+                    .any(|field| {
+                        proxy
+                            .extra
+                            .get(*field)
+                            .is_some_and(|name| name.as_str() != Some(""))
+                    }),
+            )
+        })?
+    } else {
+        // Other adapters retain their optional string field and its existing validation.
+        if let Some(value) = proxy.fingerprint.take() {
+            proxy.fingerprint = Option::<String>::deserialize(value)
+                .map_err(|_| {
+                    ConfigError::Invalid(
+                        "proxy fingerprint must be a string [proxy-fingerprint]".into(),
+                    )
+                })?
+                .map(serde_yaml_ng::Value::String);
+        }
+        None
+    };
     if proxy.kind.eq_ignore_ascii_case("tuic") {
         return convert_tuic(proxy, stats).map(|node| Some(Outbound::Tuic(node)));
     }
@@ -1245,9 +1273,6 @@ fn convert_proxy(
                 ConfigError::Invalid(format!("trojan proxy `{name}` is missing port"))
             })?;
             validate_remote(&name, &server, port, "trojan")?;
-            if skip_cert_verify {
-                stats.skip_cert_verify += 1;
-            }
             let password = proxy.password.ok_or_else(|| {
                 ConfigError::Invalid(format!("trojan proxy `{name}` is missing password"))
             })?;
@@ -1280,7 +1305,8 @@ fn convert_proxy(
                 (
                     proxy
                         .fingerprint
-                        .as_deref()
+                        .as_ref()
+                        .and_then(serde_yaml_ng::Value::as_str)
                         .is_some_and(|value| !value.trim().is_empty()),
                     "fingerprint",
                 ),
@@ -1360,8 +1386,6 @@ fn convert_proxy(
             if has_reality {
                 stats.reality_udp += usize::from(proxy.udp == Some(true) || reality_udp_encoding);
                 stats.reality_skip_cert_verify += usize::from(skip_cert_verify);
-            } else if skip_cert_verify {
-                stats.skip_cert_verify += 1;
             }
             Ok(Some(Outbound::Vless(outbound)))
         }
@@ -1401,9 +1425,6 @@ fn convert_proxy(
                 ConfigError::Invalid(format!("vmess proxy `{name}` is missing port"))
             })?;
             validate_remote(&name, &server, port, "vmess")?;
-            if skip_cert_verify {
-                stats.skip_cert_verify += 1;
-            }
             let uuid = proxy.uuid.ok_or_else(|| {
                 ConfigError::Invalid(format!("vmess proxy `{name}` is missing uuid"))
             })?;
@@ -1437,9 +1458,6 @@ fn convert_proxy(
                     ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing port"))
                 })?;
             validate_remote(&name, &server, port, "hysteria2")?;
-            if skip_cert_verify {
-                stats.skip_cert_verify += 1;
-            }
             let password = proxy.password.ok_or_else(|| {
                 ConfigError::Invalid(format!("hysteria2 proxy `{name}` is missing password"))
             })?;
@@ -1456,6 +1474,7 @@ fn convert_proxy(
                 )));
             }
             Ok(Some(Outbound::Hysteria2(Hysteria2Outbound {
+                fingerprint,
                 server,
                 port,
                 hopping,
@@ -1490,7 +1509,6 @@ fn convert_tuic(
         ("sni", proxy.sni),
         ("servername", proxy.servername),
         ("network", proxy.network),
-        ("fingerprint", proxy.fingerprint),
         ("client-fingerprint", proxy.client_fingerprint),
         ("ip-version", proxy.ip_version),
         ("obfs", proxy.obfs),
@@ -1527,6 +1545,7 @@ fn convert_tuic(
     }
     for (key, value) in [
         ("port", proxy.port.map(Value::from)),
+        ("fingerprint", proxy.fingerprint),
         ("alpn", proxy.alpn),
         ("smux", proxy.smux),
         ("ports", proxy.ports),
@@ -1643,7 +1662,7 @@ fn convert_ssh(
     input.convert(&proxy.name, key_file_base, |warning| warnings.push(warning))
 }
 
-// Keep an explicit null distinguishable from an absent option.
+// Security-sensitive options distinguish explicit null from an omitted field.
 fn deserialize_present_yaml_value<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<serde_yaml_ng::Value>, D::Error> {
@@ -2032,6 +2051,7 @@ fn convert_proxy_providers(
             if let Some(outbound) =
                 convert_proxy(proxy, None, global_client_fingerprint, stats, warnings)?
             {
+                stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
                 outbounds.insert(final_name.clone(), outbound);
                 nodes.push(final_name);
             }

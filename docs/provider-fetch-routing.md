@@ -8,10 +8,10 @@ Native TOML supports HTTP rule providers.
 
 ```yaml
 proxies:
-  - {name: bootstrap, type: socks5, server: 192.0.2.10, port: 1080}
+  - { name: bootstrap, type: socks5, server: 192.0.2.10, port: 1080 }
 
 proxy-groups:
-  - {name: downloads, type: select, proxies: [bootstrap]}
+  - { name: downloads, type: select, proxies: [bootstrap] }
 
 proxy-providers:
   subscription:
@@ -83,8 +83,10 @@ nested select defaults against expanded members and checks possible members
 of health-based and load-balancing groups. A selected provider node adds a
 dependency on its supplying provider. Unknown selectors, cycles, empty
 selectors, and selectors on file providers fail validation. A positive
-interval schedules refresh with a 60-second minimum. An absent or zero
-interval disables scheduled downloads.
+interval schedules refresh with a 60-second minimum once a body is available.
+After a transient cold-start failure, a deferred provider retries on a shorter
+schedule using the same routing policy. An absent or zero interval disables
+scheduled downloads. [Cold-start recovery](provider-live-updates.md#startup-during-an-http-outage)
 
 ## Routing and HTTP limits
 

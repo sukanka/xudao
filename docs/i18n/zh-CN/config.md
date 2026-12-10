@@ -1,3 +1,19 @@
+# Hysteria2 证书固定
+
+在原生 TOML 出站、mihomo YAML 代理节点或代理提供者的节点中，将 `fingerprint` 设置为**整个 DER 编码证书**的 SHA-256 摘要。对于本地 PEM 证书，可用 `openssl x509 -in peer.pem -noout -fingerprint -sha256` 查看摘要，仅复制十六进制字节。两种配置均接受 64 位十六进制数字，大小写均可，可包含冒号和首尾空白。省略字段或使用空字符串时采用常规 TLS 策略。其他格式错误会导致配置校验失败，错误码为 `[hy2-fingerprint]`。mihomo 使用单独的 `client-fingerprint` 字段选择 ClientHello 特征。 [English](../../config.md#hysteria2-certificate-pinning) · [mihomo 实现](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/fingerprint.go)
+
+| 配置                                        | QUIC 握手要求                                                                                                                                                              |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 未固定证书，`skip-cert-verify` 关闭（默认） | 按常规方式校验证书链和服务端名称。                                                                                                                                         |
+| 未固定证书，`skip-cert-verify` 开启         | 对端须证明确实持有叶证书对应的私钥，跳过证书链和名称校验。                                                                                                                 |
+| 已配置指纹，`skip-cert-verify` 任意取值     | 指纹决定信任对象。若叶证书完全匹配，直接信任该证书，自签名证书也可使用。若匹配签发者证书，对端须发送该证书，叶证书须通过以该签发者为信任锚的证书链、服务端用途和名称校验。 |
+
+原生 TOML 中的开关名为 `skip_cert_verify`。所有模式都会验证 TLS 握手签名。指纹不匹配或固定的证书链无效时，握手在发送 Hysteria2 认证请求之前终止。TCP、UDP 和健康检查均遵循这一规则。固定签发者时会校验配置的 TLS 名称，IP 地址必须匹配证书中的 IP SAN。指纹与单独的 `name-cert-verify` 名称覆盖同时设置时，配置校验以 `[hy2-fingerprint-name]` 拒绝。更换固定的证书时须同步更新指纹。 [mihomo TLS 配置](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/config.go)
+
+# 提供者订阅恢复
+
+冷启动时，如果没有缓存的 HTTP 订阅遇到临时下载故障，受影响的空组默认使用 `REJECT`。如果选择组的默认成员或已保存成员暂时缺失，该组会使用 `REJECT` 等待成员恢复。定时重试和手动 PUT 均会重新校验提供者节点的 TLS 配置，包括 Hysteria2 指纹和 VLESS REALITY 配置。校验成功后才提交缓存并发布新的代理组。[提供者热更新](provider-live-updates.md)
+
 # 出站 TCP 多路复用
 
 [English](../../config.md#outbound-tcp-multiplexing)

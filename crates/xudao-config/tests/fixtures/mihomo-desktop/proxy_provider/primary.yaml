@@ -5,12 +5,33 @@ mode: rule
 log-level: info
 proxies:
   - { name: 'quota remaining', type: hysteria2, server: 192.0.2.10, port: 8443, password: fixture, sni: example.invalid, udp: true }
-  - { name: 'HK 01', type: hysteria2, server: 192.0.2.11, port: 8443, password: fixture, sni: example.invalid, skip-cert-verify: true }
+  - { name: 'HK 01', type: hysteria2, server: 192.0.2.11, port: 8443, password: fixture, sni: example.invalid, skip-cert-verify: true, fingerprint: 'abababababababababababababababababababababababababababababababab' }
   - { name: 'JP 01', type: vless, server: 192.0.2.12, port: 443, uuid: 00000000-0000-0000-0000-000000000001, tls: true, servername: example.invalid }
-  - { name: 'JP WS', type: vless, server: 192.0.2.13, port: 443, uuid: 00000000-0000-0000-0000-000000000002, tls: true, network: ws, ws-opts: { path: /ws, headers: { Host: example.invalid } } }
+  - { name: 'JP WS', type: vless, server: 192.0.2.13, port: 443, uuid: 00000000-0000-0000-0000-000000000002, tls: true, client-fingerprint: chrome, network: ws, ws-opts: { path: /ws, headers: { Host: example.invalid } } }
   - { name: 'VM 01', type: vmess, server: 192.0.2.14, port: 443, uuid: 00000000-0000-0000-0000-000000000003, alterId: 0, cipher: auto, tls: true, servername: example.invalid }
   - { name: 'HY ports', type: hysteria2, server: 192.0.2.15, port: 60000, ports: 60000-65530, mport: 60000-65530, password: fixture }
   - { name: 'quota expire', type: hysteria2, server: 192.0.2.16, port: 8443, password: fixture }
   - { name: 'JP Reality', type: vless, server: 192.0.2.17, port: 443, uuid: 00000000-0000-0000-0000-000000000004, tls: true, servername: example.invalid, reality-opts: { public-key: fixture, short-id: fixture } }
+  - name: JP Reality Vision
+    type: vless
+    server: 192.0.2.20
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000006
+    tls: true
+    servername: example.invalid
+    client-fingerprint: ios
+    flow: xtls-rprx-vision
+    reality-opts:
+      public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
+      short-id: '1200'
+    skip-cert-verify: true
+    udp: true
+  - name: TUIC
+    type: tuic
+    server: 192.0.2.21
+    port: 8443
+    uuid: 00000000-0000-0000-0000-000000000007
+    password: fixture
+    sni: example.invalid
   - { name: 'JP Vision', type: vless, server: 192.0.2.18, port: 443, uuid: 00000000-0000-0000-0000-000000000005, tls: true, servername: example.invalid, flow: xtls-rprx-vision }
   - { name: 'TR WS', type: trojan, server: 192.0.2.19, port: 443, password: fixture, sni: example.invalid, skip-cert-verify: true, network: ws, ws-opts: { path: /trojan, headers: { Host: example.invalid } } }

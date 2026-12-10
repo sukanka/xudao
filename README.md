@@ -59,8 +59,10 @@ still in progress.
   hopping through `ports` or `mport` in both config formats. Its server
   hostname is resolved through the configured proxy-server resolver. Concurrent
   TCP and UDP opens with the same dialer share lookup and QUIC authentication.
-  Trojan, ordinary VLESS TLS, VMess, and Hysteria2 verify certificates by
-  default and honor `skip-cert-verify` with a warning.
+  Trojan, ordinary VLESS TLS, VMess TLS, and unpinned Hysteria2 verify
+  certificates by default and honor `skip-cert-verify` with a warning.
+  Hysteria2 enforces a configured SHA-256 certificate pin for TCP and UDP even
+  with `skip-cert-verify` enabled. [Certificate pinning](docs/config.md#hysteria2-certificate-pinning)
   TCP is the default transport. See the
   [transport configuration](docs/config.md#stream-transports)
   and the UDP support matrix below. VMess AEAD, ordinary VLESS, and Trojan can

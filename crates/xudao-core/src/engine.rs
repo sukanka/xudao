@@ -3377,12 +3377,15 @@ fn convert_outbound(outbound: &ConfigOutbound) -> Result<ProxyOutbound, CoreErro
             settings.host_key_algorithms.clone(),
         )),
         ConfigOutbound::Hysteria2(settings) => {
-            ProxyOutbound::Hysteria2(Hysteria2Outbound::new_with_hopping(
+            ProxyOutbound::Hysteria2(Hysteria2Outbound::new_with_tls(
                 &settings.server,
                 settings.port,
                 &settings.password,
-                settings.sni.as_deref(),
-                settings.skip_cert_verify,
+                xudao_proxy::Hysteria2Tls {
+                    sni: settings.sni.as_deref(),
+                    skip_cert_verify: settings.skip_cert_verify,
+                    fingerprint: settings.fingerprint,
+                },
                 settings.obfs_password.as_deref(),
                 settings.hopping.as_ref().map(|hopping| Hysteria2HopConfig {
                     ports: hopping.port_spec(),

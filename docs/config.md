@@ -228,6 +228,18 @@ hopping on one unmarked UDP socket with a fixed source port.
 
 Translation pending (2026-12-09) for this configuration section.
 
+### Hysteria2 certificate pinning
+
+Set `fingerprint` in the native TOML outbound, mihomo YAML proxy, or proxy-provider node to the SHA-256 digest of the **complete DER-encoded certificate**. For a local PEM certificate, `openssl x509 -in peer.pem -noout -fingerprint -sha256` prints the digest. Copy just the hexadecimal bytes. Both frontends accept 64 hexadecimal digits in either case, optional colons and surrounding whitespace. An omitted field or empty string selects the ordinary TLS policy. Other malformed values fail configuration validation with `[hy2-fingerprint]`. Mihomo uses the separate `client-fingerprint` field for ClientHello profiles. [Mihomo Hysteria2 outbound](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/hysteria2.go) · [Fingerprint parser and verifier](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/fingerprint.go)
+
+| Configuration                                 | QUIC handshake requirement                                                                                                                                                                                                      |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pin omitted, `skip-cert-verify` off (default) | The leaf must pass normal CA and name verification.                                                                                                                                                                             |
+| Pin omitted, `skip-cert-verify` on            | The peer must prove possession of its leaf private key. The certificate chain and name are unchecked.                                                                                                                           |
+| Pin present, either flag setting              | The pin is the trust decision. An exact leaf match authenticates that certificate directly, including a self-signed certificate. A matching issuer must be sent by the peer and validate the leaf's server-auth chain and name. |
+
+Native TOML spells the flag `skip_cert_verify`. Every mode verifies the TLS handshake signature. A mismatch or invalid pinned chain stops the handshake before the Hysteria2 authentication request, including for TCP, UDP and health checks. Issuer pins check the configured TLS identity, including an IP SAN for an IP identity. Combining a pin with a separate `name-cert-verify` override fails configuration validation with `[hy2-fingerprint-name]`. Rotate the pin when the pinned certificate changes. [Mihomo TLS selection](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/config.go) · [中文](i18n/zh-CN/config.md#hysteria2-证书固定)
+
 ### SSH outbound
 
 Build the CLI with Rust 1.89 or newer and `cargo build --locked --release -p xudao --features ssh`.
@@ -830,7 +842,8 @@ TCP and rejects UDP flows. Mihomo has a separate `type: masque` outbound.
 MASQUE defines CONNECT-UDP for datagrams. The v1.19.34 adapter's IP mode
 carries UDP over CONNECT-IP, and its L4 mode accepts TCP only. [HTTP adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/http.go) · [MASQUE adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [RFC 9298](https://www.rfc-editor.org/rfc/rfc9298)
 
-Hysteria2 supports [`ports`, `mport`, and `hop-interval`](#hysteria2-port-hopping).
+Hysteria2 supports `ports`, `mport`, `hop-interval`, and SHA-256 certificate
+pins. [Port hopping](#hysteria2-port-hopping) · [Certificate pinning](#hysteria2-certificate-pinning)
 [SSH](#ssh-outbound) requires explicit host-key pins in both frontends.
 `ws-opts.path`, `ws-opts.headers`, legacy `ws-path`/`ws-headers`,
 `servername`/`sni`, `tls`, and `cipher` are parsed. The WebSocket `Host` header
@@ -838,7 +851,8 @@ is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `servername`/`sni` is set. The `server-name` and `server_name` aliases map to
 `servername`. The `allow-insecure` and `allow_insecure` aliases map to
 `skip-cert-verify`, which defaults to `false`. Trojan, ordinary VLESS TLS,
-VMess, and Hysteria2 honor `true` with a warning.
+VMess TLS, and unpinned Hysteria2 honor `true` with a warning. A configured
+Hysteria2 pin and REALITY peer authentication are enforced with either setting.
 
 | YAML network | Options                                          | Outbounds            | Wire behavior                                                                   |
 | ------------ | ------------------------------------------------ | -------------------- | ------------------------------------------------------------------------------- |
@@ -1042,16 +1056,19 @@ when `-d /etc/xudao` is used.
 Provider `filter`/`exclude-filter` match node names before the prefix is
 applied; group filters match the prefixed names and apply only to
 provider-derived members, never to explicit `proxies`. Members are explicit
-proxies first, then provider nodes in provider order, deduplicated. When the
-result is empty, `empty-fallback` supplies the single member (mihomo behavior);
-an empty group without a fallback is an error. An unknown `use` provider is an
-error. `default-selected` must be a member; otherwise it is warned about and
-ignored, and the group starts at its first member. Duplicate resulting node
-names are an error that names the provider. A positive `interval` schedules a
-refresh with a 60-second minimum. PUT refreshes the named subscription on
-demand. Both triggers validate the candidate against its active peers and
-apply the dependent groups and health plans. A rejected candidate leaves the
-previous snapshot and managed cache live. [Live provider updates](provider-live-updates.md)
+proxies first, then provider nodes in provider order, deduplicated. An empty
+group uses its `empty-fallback`. With all providers available, an empty group
+requires an explicit fallback, and a missing `default-selected` produces a
+warning and selects the first member. An unknown `use` provider or duplicate
+resulting node name fails validation.
+
+At cold startup an uncached HTTP subscription can be deferred after a transient
+fetch failure. An affected empty group defaults to `REJECT`. A select group
+with a missing saved or configured choice uses `REJECT` while waiting for the
+member. A positive `interval` enables recovery retries and then regular
+refresh with a 60-second minimum. PUT also refreshes the named subscription.
+Both paths validate TLS settings, groups, and health plans against the active
+peers before committing the cache and snapshot. [Live provider updates](provider-live-updates.md)
 
 The `health-check` block runs HTTP(S) probes through every loaded node of a
 proxy provider, even when no group uses it. `enable` defaults to `true` when the

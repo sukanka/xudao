@@ -2740,8 +2740,6 @@ dependencies = [
 [[package]]
 name = "rsteria2"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1abe0be87d7e1a8450a64dba96a009906f5b8a5a5cbe87f6770d3d34d71da9bf"
 dependencies = [
  "blake2 0.10.6",
  "bytes",
@@ -4460,6 +4458,7 @@ dependencies = [
  "rsteria2",
  "russh",
  "rustls",
+ "rustls-webpki",
  "sha1",
  "sha2 0.10.9",
  "shadowsocks-crypto",

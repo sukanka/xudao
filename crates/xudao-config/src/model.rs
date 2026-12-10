@@ -135,6 +135,18 @@ pub enum Outbound {
     Ssh(crate::SshOutbound),
 }
 
+impl Outbound {
+    pub(crate) fn skips_certificate_verification(&self) -> bool {
+        match self {
+            Self::Trojan(node) => node.skip_cert_verify,
+            Self::Vless(node) => node.tls && node.skip_cert_verify,
+            Self::Vmess(node) => node.tls && node.skip_cert_verify,
+            Self::Hysteria2(node) => node.fingerprint.is_none() && node.skip_cert_verify,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Socks5Outbound {
     pub server: String,
@@ -305,7 +317,7 @@ pub struct VmessOutbound {
     pub smux: Option<crate::SmuxConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Hysteria2Outbound {
     pub server: String,
     pub port: u16,
@@ -313,7 +325,17 @@ pub struct Hysteria2Outbound {
     pub password: String,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
+    pub fingerprint: Option<[u8; 32]>,
     pub obfs_password: Option<String>,
+}
+
+impl std::fmt::Debug for Hysteria2Outbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hysteria2Outbound")
+            .field("pinned", &self.fingerprint.is_some())
+            .field("skip_cert_verify", &self.skip_cert_verify)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Hysteria2Outbound {

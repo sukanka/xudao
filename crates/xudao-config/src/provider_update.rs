@@ -6,8 +6,8 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use xudao_rules::Rule;
 
-use crate::provider_files::{ObservedProviders, CACHE_PUBLICATION};
-use crate::providers::{parse_provider, ProviderBehavior, ProviderFormat};
+use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders};
+use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
 use crate::refresh::store_provider_cache;
 use crate::{Config, ConfigError, ProviderCacheStatus, ProviderRefreshError, ProxyProviderKind};
 

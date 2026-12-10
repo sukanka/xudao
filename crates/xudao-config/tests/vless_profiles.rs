@@ -285,6 +285,14 @@ fn mihomo_skips_unsupported_profiles_without_falling_back() {
 }
 
 #[test]
+fn malformed_certificate_pin_diagnostics_omit_the_input() {
+    let error = parse_mihomo(&mihomo("tls: true, fingerprint: [synthetic-invalid-pin]"))
+        .expect_err("a malformed pin must fail validation");
+    assert!(error.to_string().contains("[proxy-fingerprint]"));
+    assert!(!error.to_string().contains("synthetic-invalid-pin"));
+}
+
+#[test]
 fn mihomo_reality_keeps_tcp_nodes_with_udp_settings() {
     let mut text =
         "mixed-port: 7890\nglobal-client-fingerprint: safari\nrules: ['MATCH,DIRECT']\nproxies:\n"
@@ -490,7 +498,7 @@ fn provider_nodes_and_refresh_share_vless_profile_validation() {
             ),
             node("browser", "tls: true, network: ws, client-fingerprint: ios"),
             node("implicit", "tls: true"),
-            node("legacy", "tls: false"),
+            node("legacy", "tls: false, skip-cert-verify: true"),
             node(
                 "hybrid",
                 &format!(
@@ -525,6 +533,7 @@ fn provider_nodes_and_refresh_share_vless_profile_validation() {
         VlessTlsProfile::Default
     );
     let warnings = loaded.warnings.join("\n");
+    assert!(!warnings.contains("TLS certificate verification is disabled"));
     assert!(warnings.contains("[vless-reality-tcp-only]"));
     assert!(warnings.contains("[vless-reality-skip-cert-verify]"));
     assert!(warnings.contains("REALITY support-x25519mlkem768 is unsupported"));
