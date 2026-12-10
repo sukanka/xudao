@@ -379,11 +379,9 @@ mod tests {
             );
             queued.push(query);
         }
-        let mut overflow = Box::pin(resolver.resolve(OwnerProtocol::Udp, local, remote));
+        let overflow = std::pin::pin!(resolver.resolve(OwnerProtocol::Udp, local, remote));
         assert_eq!(
-            overflow
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
+            overflow.poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(None)
         );
         assert!(
