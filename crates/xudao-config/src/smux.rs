@@ -12,6 +12,7 @@ const MAX_STREAMS: u8 = 64;
 pub enum SmuxProtocol {
     Smux,
     H2mux,
+    Yamux,
 }
 
 /// Validated sing-mux settings for a TCP outbound.
@@ -79,10 +80,11 @@ impl SmuxInput {
         }
         let protocol = match self.protocol.as_deref() {
             Some("smux") => SmuxProtocol::Smux,
+            Some("yamux") => SmuxProtocol::Yamux,
             None | Some("" | "h2mux") => SmuxProtocol::H2mux,
             Some(protocol) => {
                 return Err(ConfigError::Unsupported(format!(
-                    "unsupported smux.protocol `{protocol}`; supported protocols are `h2mux` and `smux`"
+                    "unsupported smux.protocol `{protocol}`; supported protocols are `h2mux`, `smux`, and `yamux`"
                 )));
             }
         };

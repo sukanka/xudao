@@ -296,17 +296,17 @@ Simplified Chinese translation of this section is pending.
 VMess AEAD, VLESS, and Trojan can multiplex TCP flows over one or more
 connections to a server that supports the selected sing-mux protocol. The
 outer proxy request targets `sp.mux.sing-box.arpa:444`. Each logical stream
-carries its own destination. These examples enable `h2mux` in a native
+carries its own destination. These examples enable `yamux` in a native
 outbound and a Mihomo proxy node.
 
 ```toml
-smux = { enabled = true, protocol = "h2mux", max_connections = 2, padding = true }
+smux = { enabled = true, protocol = "yamux", max_connections = 2, padding = true }
 ```
 
 ```yaml
 smux:
   enabled: true
-  protocol: h2mux
+  protocol: yamux
   max-connections: 2
   padding: true
   only-tcp: true
@@ -327,7 +327,7 @@ with a warning. A disabled `smux` block is accepted.
 | Field (mihomo YAML)        | Behavior                                                                                                                                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`                  | Defaults to `false`.                                                                                                                                                                                          |
-| `protocol`                 | Omitted or empty selects `h2mux` in both formats. Set `smux` for smux v1.                                                                                                                                     |
+| `protocol`                 | Omitted or empty selects `h2mux` in both formats. Explicit options are `h2mux`, `smux` (smux v1), and `yamux`.                                                                                                 |
 | `max-connections`          | Physical connections per outbound, from 1 to 16. Omitted or 0 uses the xudao safety limit of 16.                                                                                                              |
 | `min-streams`              | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1, or the configured `max-streams` when `max-connections` is also omitted or 0. |
 | `max-streams`              | Concurrent stream cap per connection, from 1 to 64. Omitted or 0 uses 64. It must be at least `min-streams`.                                                                                                  |
@@ -350,14 +350,16 @@ affected proxy with a warning, including provider nodes. Invalid limits fail
 validation. The connection cap and per-session stream cap apply together.
 
 The pool prefers the least loaded session with the same dialer context. A dial
-fails when the pool has no capacity. Both protocols use TCP keepalive, check
-for 60-second idle expiry every five seconds, and retry a failed stream open
-once. Up to 128 opens per outbound can be pending at once. `h2mux` also honors
-the peer's HTTP/2 stream limit and returns receive credit as each stream is
-read. Smux v1 applies backpressure across the session and closes it if a
-transport write or full receive queue stalls for 30 seconds. Active streams on
-a failed session lose their connection. A VMess physical session also has the
-existing AEAD limit of 65,536 chunks per direction.
+fails when the pool has no capacity. All three protocols use TCP keepalive,
+check for 60-second idle expiry every five seconds, and retry a failed stream
+open once using the configured protocol. Up to 128 opens per outbound can be
+pending at once. `h2mux` honors the peer's HTTP/2 stream limit. `h2mux` and
+`yamux` return receive credit as the application reads each stream. Yamux uses
+a 256 KiB receive window per stream and supports TCP half-close. Smux v1
+applies backpressure across the session and closes it if a transport write or
+full receive queue stalls for 30 seconds. Active streams on a failed session
+lose their connection. A VMess physical session also has the AEAD limit of
+65,536 chunks per direction. [ADR 0033](adr/0033-sing-mux-yamux.md)
 
 [Chinese configuration reference](i18n/zh-CN/config.md)
 
@@ -946,7 +948,7 @@ Known deviations from mihomo in this package:
 
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
   authenticated transports, and plugin transports are not implemented; affected
-  nodes are skipped with warnings. Multiplexing supports `h2mux` and `smux`
+  nodes are skipped with warnings. Multiplexing supports `h2mux`, `smux`, and `yamux`
   for VMess AEAD, VLESS, and Trojan TCP flows.
 - The HTTP/1.1 camouflage transport supports `GET` and `POST`. gRPC uses a
   dedicated HTTP/2 connection per proxy session. gRPC compression, pooling,
@@ -1564,9 +1566,9 @@ errors. Startup and reload use the same validator.
   group, DNS hosts patterns and aliases, TUN, rule, rule-provider,
   proxy-provider, GEOIP/GEOSITE, eBPF, sniffer port mappings, Hysteria2 port
   hopping, HTTP/1.1 camouflage, HTTP/2, gRPC, and outbound TCP multiplexing
-  with `h2mux` and `smux`. It also checks that nodes combining `smux` with any HTTP
+  with `h2mux`, `smux`, and `yamux`. It also checks that nodes combining `smux` with any HTTP
   transport are skipped, along with warnings or skips for VLESS Reality and
-  xtls `flow`, legacy VMess, `yamux`, and `udp: true` on TCP-only HTTP nodes. The GeoSite
+  xtls `flow`, legacy VMess, unknown mux protocols, and `udp: true` on TCP-only HTTP nodes. The GeoSite
   regex fixture ships its own database. Its companion reload test selects
   an invalid DNS regex and checks the active rules and mixed listener.
   [GeoSite fixture](../tests/compat/mihomo/geosite-regex/config.yaml)
@@ -1580,7 +1582,7 @@ errors. Startup and reload use the same validator.
   alias bombs, invalid regex.
 - `tests/interop/run-mihomo.sh` exercises live mihomo listeners for TCP, TLS,
   WebSocket, gRPC, and UDP. It includes Trojan gRPC clean close and sing-mux
-  `smux` and `h2mux` over TCP/TLS and WebSocket with and without padding.
+  `smux`, `h2mux`, and `yamux` over TCP/TLS and WebSocket with and without padding.
   The in-process HTTP/2 tests and an independent Go TLS peer cover VMess and
   VLESS H2 PUT. Mihomo implements PUT only as a client. [Go peer runner](../tests/interop/run-h2-go-peer.sh) · [Protocol interop tests](../README.md#protocol-interop-tests)
 - Sing-box peer tests and `xudao config convert` round-trip tests remain planned.

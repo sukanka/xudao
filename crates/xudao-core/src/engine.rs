@@ -3266,6 +3266,7 @@ fn convert_smux(settings: xudao_config::SmuxConfig) -> Arc<SmuxPool> {
     let protocol = match settings.protocol {
         xudao_config::SmuxProtocol::Smux => xudao_proxy::SmuxProtocol::Smux,
         xudao_config::SmuxProtocol::H2mux => xudao_proxy::SmuxProtocol::H2mux,
+        xudao_config::SmuxProtocol::Yamux => xudao_proxy::SmuxProtocol::Yamux,
     };
     Arc::new(SmuxPool::with_protocol(
         protocol,

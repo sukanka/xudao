@@ -264,3 +264,58 @@ async fn tuic_refuses_protected_tcp_and_udp_before_resolving_or_binding() {
     }
     assert_eq!(approvals.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn yamux_uses_the_protected_proxy_dial_and_rejects_a_conflicting_mark() {
+    let slot = Arc::new(ProtectorSlot::default());
+    let approvals = Arc::new(AtomicUsize::new(0));
+    slot.install({
+        let approvals = approvals.clone();
+        move |fd: BorrowedFd<'_>| {
+            let socket = SockRef::from(&fd);
+            assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
+            assert!(socket.peer_addr().is_err());
+            approvals.fetch_add(1, Ordering::Relaxed);
+            Err(ProtectError)
+        }
+    })
+    .unwrap();
+    let mut dialer = Dialer {
+        sockets: OutboundSockets::protected(slot),
+        resolver: Some(Arc::new(StaticResolver { protected: true })),
+        mark: None,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let outbound = Outbound::Vless {
+        server: "node.test".into(),
+        port: listener.local_addr().unwrap().port(),
+        uuid: "00000000-0000-0000-0000-000000000001".into(),
+        tls: true,
+        sni: Some("node.test".into()),
+        skip_cert_verify: false,
+        transport: crate::StreamTransport::Tcp,
+        smux: Some(Arc::new(crate::SmuxPool::with_protocol(
+            crate::SmuxProtocol::Yamux,
+            1,
+            1,
+            2,
+            true,
+        ))),
+    };
+    let target = Target::parse_authority("target.test:443").unwrap();
+    assert!(matches!(
+        outbound.connect(&target, &dialer).await,
+        Err(ProxyError::Protect(_))
+    ));
+    dialer.mark = Some(0x1234);
+    assert!(matches!(
+        outbound.connect(&target, &dialer).await,
+        Err(ProxyError::Protect(_))
+    ));
+    assert_eq!(approvals.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

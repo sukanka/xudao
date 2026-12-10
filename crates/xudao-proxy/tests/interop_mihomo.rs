@@ -105,6 +105,10 @@ fn shadowsocks(port: u16, method: &str, password: &str) -> Outbound {
 }
 
 async fn start_echo(peer_id: Option<u8>) -> u16 {
+    start_echo_with_trailer(peer_id, None).await
+}
+
+async fn start_echo_with_trailer(peer_id: Option<u8>, trailer: Option<u8>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
     let port = listener.local_addr().expect("echo address").port();
     tokio::spawn(async move {
@@ -121,7 +125,13 @@ async fn start_echo(peer_id: Option<u8>) -> u16 {
                 let mut buffer = [0u8; 32 * 1024];
                 loop {
                     let read = match stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => return,
+                        Ok(0) => {
+                            if let Some(trailer) = trailer {
+                                let _ = stream.write_u8(trailer).await;
+                            }
+                            return;
+                        }
+                        Err(_) => return,
                         Ok(read) => read,
                     };
                     if stream.write_all(&buffer[..read]).await.is_err() {
@@ -154,13 +164,17 @@ async fn start_udp_echo() -> u16 {
 async fn run_case(name: &str, outbound: Outbound, target: Target) -> Result<(), String> {
     let result = timeout(Duration::from_secs(20), async {
         let stream = outbound.connect(&target, &Dialer::default()).await?;
-        exchange_tcp(stream, None).await
+        exchange_tcp(stream, None, None).await
     })
     .await;
     report_tcp_case(name, result)
 }
 
-async fn exchange_tcp(mut stream: BoxedStream, peer_id: Option<u8>) -> Result<(), ProxyError> {
+async fn exchange_tcp(
+    mut stream: BoxedStream,
+    peer_id: Option<u8>,
+    trailer: Option<u8>,
+) -> Result<(), ProxyError> {
     let stream_id = peer_id.unwrap_or(0);
     let payload: Vec<u8> = (0..128 * 1024)
         .map(|index| (index % 251) as u8 ^ stream_id)
@@ -182,6 +196,13 @@ async fn exchange_tcp(mut stream: BoxedStream, peer_id: Option<u8>) -> Result<()
         )));
     }
     stream.shutdown().await?;
+    if let Some(expected) = trailer
+        && (stream.read_u8().await? != expected || stream.read(&mut [0]).await? != 0)
+    {
+        return Err(ProxyError::Protocol(format!(
+            "stream {stream_id} did not receive the expected response after half-close"
+        )));
+    }
     Ok(())
 }
 
@@ -377,13 +398,21 @@ async fn mihomo_reference_interop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mihomo_reference_smux_interop() {
-    run_reference_mux_cases("smux", |padding| SmuxPool::new(1, 1, 4, padding)).await;
+    run_reference_mux_cases("smux", None, |padding| SmuxPool::new(1, 1, 4, padding)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mihomo_reference_h2mux_interop() {
-    run_reference_mux_cases("h2mux", |padding| {
+    run_reference_mux_cases("h2mux", None, |padding| {
         SmuxPool::with_protocol(SmuxProtocol::H2mux, 1, 1, 4, padding)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mihomo_reference_yamux_interop() {
+    run_reference_mux_cases("yamux", Some(0xa5), |padding| {
+        SmuxPool::with_protocol(SmuxProtocol::Yamux, 1, 1, 2, padding)
     })
     .await;
 }
@@ -406,14 +435,24 @@ impl HostResolver for ReferenceResolver {
     }
 }
 
-async fn run_reference_mux_cases(protocol: &str, pool: impl Fn(bool) -> SmuxPool) {
+async fn run_reference_mux_cases(
+    protocol: &str,
+    trailer: Option<u8>,
+    pool: impl Fn(bool) -> SmuxPool,
+) {
     if !enabled() {
         return;
     }
-    let first_target =
-        Target::parse_authority(&format!("127.0.0.1:{}", start_echo(Some(0)).await)).unwrap();
-    let second_target =
-        Target::parse_authority(&format!("127.0.0.1:{}", start_echo(Some(1)).await)).unwrap();
+    let first_target = Target::parse_authority(&format!(
+        "127.0.0.1:{}",
+        start_echo_with_trailer(Some(0), trailer).await
+    ))
+    .unwrap();
+    let second_target = Target::parse_authority(&format!(
+        "127.0.0.1:{}",
+        start_echo_with_trailer(Some(1), trailer).await
+    ))
+    .unwrap();
     let cases = [
         ("vmess-tcp", vmess(21001, false, "auto", None)),
         ("vmess-tls-tcp", vmess(21002, true, "auto", None)),
@@ -445,7 +484,10 @@ async fn run_reference_mux_cases(protocol: &str, pool: impl Fn(bool) -> SmuxPool
                     outbound.connect(&first_target, &dialer),
                     sibling.connect(&second_target, &dialer),
                 )?;
-                tokio::try_join!(exchange_tcp(first, Some(0)), exchange_tcp(second, Some(1)))?;
+                tokio::try_join!(
+                    exchange_tcp(first, Some(0), trailer),
+                    exchange_tcp(second, Some(1), trailer),
+                )?;
                 let dials = resolver.0.load(Ordering::Relaxed);
                 if dials != 1 {
                     return Err(ProxyError::Protocol(format!(

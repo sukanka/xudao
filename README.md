@@ -64,7 +64,8 @@ still in progress.
   [transport configuration](docs/config.md#stream-transports)
   and the UDP support matrix below. VMess AEAD, VLESS, and Trojan can share
   TCP and WebSocket connections across TCP flows when `smux.enabled` is true.
-  An omitted or empty `smux.protocol` selects `h2mux`. Set it to `smux` for smux v1.
+  An omitted or empty `smux.protocol` selects `h2mux`. Select `smux` for smux v1
+  or `yamux` for Yamux.
   [Multiplexing configuration](docs/config.md#outbound-tcp-multiplexing)
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
@@ -128,7 +129,7 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - Mihomo's separate `masque` outbound. MASQUE defines CONNECT-UDP for datagrams.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
-- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `yamux`, and UDP
+- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess and UDP
   multiplexing.
 - Android host APK packaging and device validation. Protected mode blocks
   Hysteria2, TUIC v5, and remote provider downloads. Proxied DNS needs a
@@ -500,19 +501,21 @@ and half-close. Mihomo implements H2 PUT only as a client. Its config corpus
 covers all three transports. [Go peer](tests/interop/run-h2-go-peer.sh) · [In-process HTTP/2 tests](crates/xudao-proxy/src/http2/tests.rs)
 
 Run the protocol interop suite against real mihomo listeners to exercise
-VMess/VLESS/Trojan TCP, TLS, WebSocket, and gRPC, sing-mux `smux` and `h2mux`,
+VMess/VLESS/Trojan TCP, TLS, WebSocket, and gRPC, sing-mux `smux`, `h2mux`, and `yamux`,
 and UDP.
 
 ```sh
 ./tests/interop/run-mihomo.sh
 ```
 
-The focused `h2mux` test opens two streams to distinct echo targets on one
-authenticated connection. It exercises seven TCP/TLS and WebSocket configurations
-with padding enabled and disabled.
+The focused `h2mux` and `yamux` tests open two overlapping streams to distinct
+echo targets on one authenticated connection. Each exercises seven TCP/TLS and
+WebSocket configurations with padding enabled and disabled. The Yamux cases
+also verify that the peer can return data after the client half-closes.
 
 ```sh
 ./tests/interop/run-mihomo.sh --exact mihomo_reference_h2mux_interop
+./tests/interop/run-mihomo.sh --exact mihomo_reference_yamux_interop
 ```
 
 The script starts `/usr/bin/mihomo` with a temporary `-d` directory and loopback

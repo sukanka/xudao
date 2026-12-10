@@ -228,9 +228,11 @@ proxies:
 
 #[test]
 fn native_smux_supports_tcp_and_websocket_and_rejects_http_transports() {
-    for (protocol, expected_protocol) in
-        [("smux", SmuxProtocol::Smux), ("h2mux", SmuxProtocol::H2mux)]
-    {
+    for (protocol, expected_protocol) in [
+        ("smux", SmuxProtocol::Smux),
+        ("h2mux", SmuxProtocol::H2mux),
+        ("yamux", SmuxProtocol::Yamux),
+    ] {
         let tcp_smux = format!("{TOML}\nsmux = {{ enabled = true, protocol = \"{protocol}\" }}\n");
         for (table, expected) in [
             ("", StreamTransport::Tcp),
