@@ -14,6 +14,63 @@ async fn prepare(base: &Path) -> PreparedConfig {
 }
 
 #[tokio::test]
+async fn deferred_saved_choice_survives_a_checkpoint_until_the_user_selects_a_peer() {
+    let dir = tempfile::tempdir().expect("data directory");
+    let base = dir.path();
+    let path = base.join("config.yaml");
+    fs::write(
+        &path,
+        r#"
+mixed-port: 7890
+profile: {store-selected: true}
+proxy-providers:
+  p: {type: http, proxy: DIRECT, path: p.yaml, url: 'http://127.0.0.1:1/provider'}
+proxy-groups:
+  - {name: Manual, type: select, proxies: [DIRECT], use: [p]}
+rules: ['MATCH,Manual']
+"#,
+    )
+    .expect("configure saved selector");
+    let store = ProfileStore::new(base);
+    store
+        .write(SELECTED, &[("Manual", "missing-node")])
+        .expect("save fixture");
+    let prepared = xudao_config::prepare_daemon_config_with_profile(
+        &path,
+        base,
+        &|_, _, _, _| {
+            Err(xudao_config::ProviderRefreshError::new(
+                "fetch-timeout",
+                "synthetic timeout",
+            ))
+        },
+        Some(&|| store.load_selections()),
+        &|_, _| panic!("unexpected geo fetch"),
+    )
+    .expect("prepare during outage");
+    let engine = Arc::new(
+        store
+            .build_engine(&prepared)
+            .expect("build deferred selector"),
+    );
+    assert_eq!(engine.group_now("Manual").as_deref(), Some("REJECT"));
+    engine
+        .checkpoint_profile()
+        .await
+        .expect("checkpoint during outage");
+    assert_eq!(store.load_selections().unwrap()["manual"], "missing-node");
+
+    engine
+        .select_group("Manual", "DIRECT")
+        .expect("select available member");
+    engine
+        .checkpoint_profile()
+        .await
+        .expect("checkpoint explicit choice");
+    assert_eq!(store.load_selections().unwrap()["manual"], "DIRECT");
+}
+
+#[tokio::test]
 async fn orderly_restart_restores_valid_choices_and_both_fake_ip_indexes() {
     let dir = tempfile::tempdir().expect("data directory");
     let base = dir.path();

@@ -623,11 +623,17 @@ target = 'REJECT'
         .expect("cold load through proxy");
     peer.await.expect("proxy task");
     assert!(!base.join("rules.yaml").exists());
-    let error = xudao_core::prepare_config(config, base)
+    let deferred = xudao_core::prepare_config(config, base)
         .await
-        .err()
-        .expect("closed proxy fails the download");
-    assert!(error.to_string().contains("fetch-dial"), "{error}");
+        .expect("closed proxy defers the rule provider");
+    assert_eq!(deferred.loaded.config.rule_providers["r"].rule_count, 0);
+    assert!(
+        deferred
+            .loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("fetch-transport"))
+    );
     assert!(
         timeout(Duration::from_millis(50), origin.accept())
             .await
@@ -636,6 +642,153 @@ target = 'REJECT'
     );
     Engine::new(prepared.loaded.config.clone()).expect("validate engine");
     prepared.publish().expect("publish rules");
+}
+
+#[tokio::test]
+async fn deferred_providers_retry_or_recover_manually_and_reject_stale_reload() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let base = directory.path();
+    let path = base.join("config.yaml");
+    let probe = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve address");
+    let address = probe.local_addr().expect("origin address");
+    drop(probe);
+    fs::write(&path, format!(r#"
+mixed-port: 7890
+proxy-providers:
+  shared: {{type: http, url: 'http://{address}/proxy', proxy: DIRECT, interval: 86400, path: proxy.yaml}}
+rule-providers:
+  shared: {{type: http, url: 'http://{address}/rule', proxy: DIRECT, interval: 0, path: rule.txt, behavior: classical, format: text}}
+proxy-groups:
+  - {{name: exit, type: select, proxies: [DIRECT], use: [shared], default-selected: downloaded}}
+rules: ['RULE-SET,shared,exit', 'MATCH,REJECT']
+"#)).expect("configuration");
+    let mut prepared = xudao_core::prepare_config(path.clone(), base.to_owned())
+        .await
+        .expect("cold load during transport failure");
+    let mut stale = xudao_core::prepare_config_for_reload(path.clone(), base.to_owned())
+        .await
+        .expect("prepare reload before recovery");
+    prepared.loaded.config.inbounds[0].listen.set_port(0);
+    stale.loaded.config.inbounds[0].listen.set_port(0);
+    let config = prepared
+        .publish()
+        .expect("publish deferred configuration")
+        .config;
+    let engine = Arc::new(Engine::new(config).expect("build engine"));
+    assert_eq!(engine.group_now("exit").as_deref(), Some("REJECT"));
+    assert!(!base.join("proxy.yaml").exists() && !base.join("rule.txt").exists());
+
+    pause();
+    let mut server = Arc::clone(&engine).start().await.expect("start server");
+    let origin = TcpListener::bind(address)
+        .await
+        .expect("restore provider origin");
+    advance(Duration::from_secs(1)).await;
+    resume();
+    let accept = || async {
+        timeout(Duration::from_secs(5), origin.accept())
+            .await
+            .expect("provider request")
+            .expect("accept provider request")
+            .0
+    };
+    let mut stream = accept().await;
+    assert!(
+        read_head(&mut stream)
+            .await
+            .starts_with("GET /proxy HTTP/1.1\r\n")
+    );
+    serve_body(stream, "proxies: [\n").await;
+
+    let mut stream = accept().await;
+    assert!(
+        read_head(&mut stream)
+            .await
+            .starts_with("GET /proxy HTTP/1.1\r\n")
+    );
+    assert!(!base.join("proxy.yaml").exists());
+    assert_eq!(engine.group_now("exit").as_deref(), Some("REJECT"));
+    serve_body(stream, PROXY_BODY).await;
+    timeout(Duration::from_secs(3), async {
+        while !engine.knows_proxy("downloaded") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("live proxy recovery");
+    assert_eq!(engine.group_now("exit").as_deref(), Some("downloaded"));
+    assert!(!base.join("rule.txt").exists());
+
+    for error in [
+        server
+            .reload(stale.loaded.config.clone())
+            .expect_err("reject plain stale load"),
+        server
+            .reload_prepared(stale)
+            .expect_err("reject stale prepared load"),
+    ] {
+        assert!(
+            error.to_string().contains("provider-cache-conflict"),
+            "{error}"
+        );
+    }
+    assert!(engine.knows_proxy("downloaded"));
+    assert_eq!(
+        fs::read_to_string(base.join("proxy.yaml")).unwrap(),
+        PROXY_BODY
+    );
+
+    let manual = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move {
+            engine
+                .refresh_provider(ProviderSource::Rule, "shared")
+                .await
+        }
+    });
+    let mut stream = accept().await;
+    assert!(
+        read_head(&mut stream)
+            .await
+            .starts_with("GET /rule HTTP/1.1\r\n")
+    );
+    serve_body(stream, "DOMAIN,blocked.example\n").await;
+    manual.await.expect("join update").expect("manual recovery");
+    assert_eq!(engine.config().rule_providers["shared"].rule_count, 1);
+    assert!(engine.knows_proxy("downloaded"));
+    pause();
+    advance(Duration::from_secs(60)).await;
+    resume();
+    assert!(
+        timeout(Duration::from_millis(100), origin.accept())
+            .await
+            .is_err()
+    );
+
+    drop(origin);
+    fs::remove_file(base.join("proxy.yaml")).expect("external cache removal");
+    let mut missing = xudao_core::prepare_config_for_reload(path, base.to_owned())
+        .await
+        .expect("prepare with the missing cache and unavailable origin");
+    missing.loaded.config.inbounds[0].listen.set_port(0);
+    for error in [
+        server
+            .reload(missing.loaded.config.clone())
+            .expect_err("plain reload lost last good"),
+        server
+            .reload_prepared(missing)
+            .expect_err("prepared reload lost last good"),
+    ] {
+        assert!(
+            error.to_string().contains("provider-cache-conflict"),
+            "{error}"
+        );
+    }
+    assert_eq!(engine.group_now("exit").as_deref(), Some("downloaded"));
+    assert_eq!(engine.config().rule_providers["shared"].rule_count, 1);
+    assert!(!base.join("proxy.yaml").exists());
 }
 
 #[tokio::test]

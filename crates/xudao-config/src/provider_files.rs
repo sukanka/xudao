@@ -10,12 +10,11 @@ use sha2::{Digest, Sha256};
 
 use crate::embedded::{PrivateFiles, bounded_bytes};
 use crate::load::ConfigLoadOptions;
-use crate::provider_update::ProviderInputs;
+use crate::provider_update::{DeferredProvider, ProviderInputs, ProviderSource};
 use url::Url;
 
 use crate::fetch::{
-    MAX_PROVIDER_BYTES, fetch, redact_url, routed_request, seed_atomic, validate_headers,
-    validate_http_url,
+    MAX_PROVIDER_BYTES, routed_request, seed_atomic, validate_headers, validate_http_url,
 };
 use crate::model::{DIRECT, ProxyProviderKind};
 use crate::provider_routes::{bootstrap_outbound, validate_selector};
@@ -136,6 +135,11 @@ impl ObservedProviders {
         Ok(())
     }
 
+    pub(crate) fn is_missing(&mut self, path: &Path) -> Result<bool, ConfigError> {
+        self.observe(path)?;
+        Ok(self.paths.get(path).is_some_and(Option::is_none))
+    }
+
     pub(crate) fn verify(&self) -> Result<(), ConfigError> {
         for (path, identity) in &self.paths {
             if ProviderFileIdentity::at(path, self.private.as_ref())? != *identity {
@@ -174,6 +178,8 @@ pub(crate) struct ProviderFiles<'a> {
     bootstrap: Option<SeedFetcher<'a>>,
     bootstrap_config: Option<Config>,
     pub(crate) selections: Option<BTreeMap<String, String>>,
+    selection_error: Option<&'static str>,
+    selections_loaded: bool,
     capture: bool,
     staged_bytes: Cell<u64>,
     observed: RefCell<ObservedProviders>,
@@ -203,6 +209,8 @@ impl<'a> ProviderFiles<'a> {
             bootstrap,
             bootstrap_config: None,
             selections: Some(BTreeMap::new()),
+            selection_error: None,
+            selections_loaded: false,
             capture: false,
             staged_bytes: Cell::new(0),
             inputs: RefCell::default(),
@@ -240,10 +248,23 @@ impl<'a> ProviderFiles<'a> {
 
     pub(crate) fn load_selections(&mut self, enabled: bool, warnings: &mut Vec<String>) {
         if enabled && let Some(SeedFetcher::Routed(_, Some(load))) = self.bootstrap {
-            self.selections = load()
-                .inspect_err(|error| warnings.push((*error).into()))
-                .ok();
+            if !self.selections_loaded {
+                self.selections_loaded = true;
+                self.selections = load()
+                    .inspect_err(|error| self.selection_error = Some(*error))
+                    .ok();
+            }
+            if let Some(error) = self.selection_error {
+                warnings.push(error.into());
+            }
         }
+    }
+
+    pub(crate) fn restart_parse(&mut self) {
+        let inputs = self.inputs.get_mut();
+        let deferred = std::mem::take(&mut inputs.deferred);
+        *inputs = ProviderInputs::default();
+        inputs.deferred = deferred;
     }
 
     pub(crate) fn uses_routed_bootstrap(&self) -> bool {
@@ -280,16 +301,19 @@ impl<'a> ProviderFiles<'a> {
         } else {
             None
         };
-        if self.staged.contains_key(path)
-            || path.try_exists().map_err(|source| ConfigError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?
-        {
+        if self.staged.contains_key(path) || !self.observed.get_mut().is_missing(path)? {
+            return Ok(());
+        }
+        let source = if kind == ProviderSource::Proxy.label() {
+            ProviderSource::Proxy
+        } else {
+            ProviderSource::Rule
+        };
+        if self.is_deferred(source, name, path) {
             return Ok(());
         }
 
-        let bytes = if let Some(((url, headers), selector)) = routed.zip(selector) {
+        let result = if let Some(((url, headers), selector)) = routed.zip(selector) {
             let cache_required = || {
                 let reason = if self.selections.is_none() {
                     " (saved choices unavailable [profile-selected-invalid])"
@@ -301,27 +325,21 @@ impl<'a> ProviderFiles<'a> {
                     path.display()
                 ))
             };
-            let (outbound, result) = match self.bootstrap.filter(|_| self.allow_download) {
+            match self.bootstrap.filter(|_| self.allow_download) {
                 Some(SeedFetcher::Routed(fetcher, _)) => {
                     let config = self.bootstrap_config.as_ref().ok_or_else(cache_required)?;
                     let outbound =
                         bootstrap_outbound(config, selector)?.ok_or_else(cache_required)?;
-                    (outbound, fetcher(config, outbound, url, headers))
+                    fetcher(config, outbound, url, headers)
                 }
                 Some(SeedFetcher::LiteralDirect(fetcher))
                     if selector.eq_ignore_ascii_case(DIRECT)
                         && matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) =>
                 {
-                    (DIRECT, fetcher(url, headers, self.capture))
+                    fetcher(url, headers, self.capture)
                 }
                 _ => return Err(cache_required()),
-            };
-            result.map_err(|error| {
-                ConfigError::Invalid(format!(
-                    "{kind} `{name}` could not bootstrap through `{outbound}`: {error} [{}]",
-                    error.code()
-                ))
-            })?
+            }
         } else {
             if !self.allow_download {
                 return Err(ConfigError::Invalid(format!(
@@ -329,17 +347,38 @@ impl<'a> ProviderFiles<'a> {
                     path.display()
                 )));
             }
-            fetch(url, headers).map_err(|error| {
-                ConfigError::Invalid(format!(
-                    "{kind} `{name}` failed to fetch {}: {error} [{}]",
-                    redact_url(url),
+            crate::refresh::download_direct_provider(kind, name, url, headers)
+        };
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(error) if error.is_temporary() => {
+                self.inputs.get_mut().deferred.insert(
+                    (source, name.to_owned()),
+                    DeferredProvider {
+                        path: path.to_owned(),
+                        code: error.code(),
+                    },
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(ConfigError::Invalid(format!(
+                    "{kind} {name:?} initial download failed [{}]",
                     error.code()
-                ))
-            })?
+                )));
+            }
         };
         self.account_bytes(kind, name, bytes.len())?;
         self.staged.insert(path.to_path_buf(), bytes);
         Ok(())
+    }
+
+    pub(crate) fn is_deferred(&self, source: ProviderSource, name: &str, path: &Path) -> bool {
+        self.inputs
+            .borrow()
+            .deferred
+            .get(&(source, name.to_owned()))
+            .is_some_and(|entry| entry.path == path)
     }
 
     fn account_bytes(&self, kind: &str, name: &str, bytes: usize) -> Result<(), ConfigError> {
@@ -366,6 +405,11 @@ impl<'a> ProviderFiles<'a> {
                     path.display()
                 ))
             })?
+        } else if kind == ProviderSource::Proxy.label()
+            && self.is_deferred(ProviderSource::Proxy, name, path)
+        {
+            // Let the frontend build the usual proxy-provider metadata without recording a body.
+            return Ok("proxies: []".into());
         } else {
             let bytes = self.observed.borrow_mut().read(kind, name, path)?;
             if self.embedded {

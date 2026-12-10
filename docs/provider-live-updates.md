@@ -8,6 +8,36 @@ Proxy subscriptions use the mihomo YAML frontend. Each operation takes the
 provider definition from the active configuration. Use SIGHUP to apply edits
 to the main configuration or to replace several interdependent providers together.
 
+## Startup during an HTTP outage
+
+HTTP proxy and rule providers use an existing cache first. If a provider has
+no cache and its initial download fails with a classified transient transport
+error, a read timeout, or HTTP 408, 429, 502, 503 or 504,
+xudao can start after validating the configuration and all available provider
+bodies. Startup warnings identify the provider type, name and error
+code. The missing body has no cache file until a valid update commits.
+
+An unavailable subscription supplies zero nodes. Groups continue using their
+static members and available subscriptions. If such a group is empty after
+filtering, it uses its explicit `empty-fallback` or defaults to `REJECT`.
+An explicit fallback must name a built-in or statically configured outbound.
+An unavailable `RULE-SET` matches no traffic, so evaluation continues with the
+next rule. Its configured target still has to resolve.
+
+When an unavailable subscription could supply a select group's missing
+`default-selected` or saved profile choice, the group selects `REJECT` while
+waiting for that member. Valid explicit selections and other members remain
+usable. A provider update that supplies the matching member restores the
+waiting choice. Explicit group members must still resolve.
+
+A positive provider `interval` enables initial retries after 1, 2, 4, 8 and
+16 seconds, then every 30 seconds while the provider remains unavailable.
+After recovery, scheduled updates use the configured interval and the usual
+60-second minimum. Zero or absent intervals leave recovery to a manual PUT
+or another load. HTTP errors outside the temporary list, invalid bodies or
+requests, and TLS verification failures still fail initial validation. The
+configured download routing and seed requirements apply throughout recovery.
+
 ## Controller requests
 
 Use PUT on the provider detail URL with an empty body. Send the controller's
@@ -24,17 +54,19 @@ curl --fail-with-body -X PUT -H "Authorization: Bearer $XUDAO_SECRET" \
 A `204 No Content` response means the operation finished. It also covers a
 payload identical to the active one. Inspect the same URL with GET for node
 membership or `ruleCount`. Rule counts describe entries expanded by configured
-`RULE-SET` uses. An unreferenced rule provider reports zero.
+`RULE-SET` uses. An unreferenced rule provider reports zero. The detail and list
+responses include `initialFailureCode` for unavailable providers and omit the
+field after a recovery commits.
 
-| HTTP status | Meaning |
-| --- | --- |
-| 401 | A configured bearer secret was missing or incorrect. |
-| 404 | The requested namespace has no provider with this name (`provider-not-found`). |
-| 409 | The generation was retired, the file changed during validation, or multiple providers share the update path. |
-| 422 | The provider parser, dependent configuration, or engine rejected the candidate. |
-| 502 | The selected route or HTTP download failed. |
-| 503 | The updater is unavailable or its 32-slot queue is full. |
-| 500 | A local read, cache write, worker, or generation installation failed. |
+| HTTP status | Meaning                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------ |
+| 401         | A configured bearer secret was missing or incorrect.                                                         |
+| 404         | The requested namespace has no provider with this name (`provider-not-found`).                               |
+| 409         | The generation was retired, the file changed during validation, or multiple providers share the update path. |
+| 422         | The provider parser, dependent configuration, or engine rejected the candidate.                              |
+| 502         | The selected route or HTTP download failed.                                                                  |
+| 503         | The updater is unavailable or its 32-slot queue is full.                                                     |
+| 500         | A local read, cache write, worker, or generation installation failed.                                        |
 
 Update failures return an English `message` and a stable `code`, for example
 `{"code":"provider-candidate-invalid","message":"Provider candidate failed validation"}`.
@@ -85,7 +117,10 @@ enables `profile.store-fake-ip`, the Linux CLI transfers eligible mappings and
 flush reservations within the same pool. [CLI profile persistence](cli-profile.md)
 
 Commit takes the same generation lock as reload. A stale download cannot write
-its cache after the daemon retires its generation. The daemon stages a changed
+its cache after the daemon retires its generation. Live configuration reloads
+require all configured provider bodies. If a cache disappears and the origin
+is unavailable, the daemon rejects the reload and continues using its live
+configuration. The daemon stages a changed
 kernel plan before committing an HTTP cache. It compares the cache with the
 validated bytes, atomically replaces a changed cache with mode `0600`, and
 publishes the prepared userspace snapshot. A subsequent process loads the
@@ -95,4 +130,4 @@ independent input on the next full load.
 The daemon logs validation and compatibility warnings once after publishing a
 changed provider.
 
-[ADR 0025](adr/0025-provider-live-updates.md) · [Fake-IP flush](adr/0023-fake-ip-cache-flush.md)
+[ADR 0025](adr/0025-provider-live-updates.md) · [ADR 0037](adr/0037-deferred-http-providers.md) · [Fake-IP flush](adr/0023-fake-ip-cache-flush.md)

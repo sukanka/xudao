@@ -1,6 +1,175 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Config, ConfigError, GroupKind, ProxyGroup, ProxyProviderKind};
+use serde_yaml_ng::Value;
+
+use crate::provider_update::{GuardedSelection, ProviderInputs};
+use crate::{
+    Config, ConfigError, GroupKind, ProviderSource, ProxyGroup, ProxyProviderKind, REJECT,
+};
+
+/// Project only the fallback needed by the regular mihomo group expander.
+/// The stored source retains the original declarations for recovery.
+pub(crate) fn deferred_group_fallbacks(
+    text: &str,
+    inputs: &ProviderInputs,
+    replay_error: Option<&ConfigError>,
+) -> Result<Option<String>, ConfigError> {
+    // The frontend currently reports empty expansion as Invalid. Require its
+    // exact diagnostic for a group this projection can repair before replaying.
+    const EMPTY_GROUP: &str = "has no members after provider expansion and filtering";
+    let replay_error = match replay_error {
+        Some(ConfigError::Invalid(message)) if message.ends_with(EMPTY_GROUP) => Some(message),
+        Some(_) => return Ok(None),
+        None => None,
+    };
+    if !inputs
+        .deferred
+        .keys()
+        .any(|(source, _)| *source == ProviderSource::Proxy)
+    {
+        return Ok(None);
+    }
+    let mut document: Value = serde_yaml_ng::from_str(text)?;
+    let Some(groups) = document
+        .get_mut("proxy-groups")
+        .and_then(Value::as_sequence_mut)
+    else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    let mut repairable = replay_error.is_none();
+    for group in groups.iter_mut().filter_map(Value::as_mapping_mut) {
+        let uses_deferred = group
+            .get("use")
+            .and_then(Value::as_sequence)
+            .is_some_and(|uses| {
+                uses.iter()
+                    .filter_map(Value::as_str)
+                    .any(|name| inputs.is_deferred(ProviderSource::Proxy, name))
+            });
+        if !uses_deferred {
+            continue;
+        }
+        if group
+            .get("proxies")
+            .and_then(Value::as_sequence)
+            .is_some_and(|members| !members.is_empty())
+        {
+            continue;
+        }
+        if group.get("empty-fallback").is_none_or(Value::is_null) {
+            if let (Some(message), Some(name)) =
+                (replay_error, group.get("name").and_then(Value::as_str))
+            {
+                repairable |= *message == format!("proxy group `{name}` {EMPTY_GROUP}");
+            }
+            group.insert(Value::from("empty-fallback"), Value::from(REJECT));
+            changed = true;
+        }
+    }
+    if changed && repairable {
+        let projected = serde_yaml_ng::to_string(&document)?;
+        if projected.len() as u64 > crate::MAX_CONFIG_BYTES {
+            return Err(ConfigError::Invalid(
+                "provider group projection exceeds the configuration size limit".into(),
+            ));
+        }
+        Ok(Some(projected))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn guard_deferred_selections(
+    text: &str,
+    config: &mut Config,
+    inputs: &mut ProviderInputs,
+    saved: Option<&BTreeMap<String, String>>,
+    updated_provider: Option<&str>,
+) -> Result<(), ConfigError> {
+    if inputs.guarded_selections.is_empty()
+        && inputs.groups_without_static_members.is_empty()
+        && !inputs
+            .deferred
+            .keys()
+            .any(|(kind, _)| *kind == ProviderSource::Proxy)
+    {
+        return Ok(());
+    }
+    let document: Value = serde_yaml_ng::from_str(text)?;
+    let Some(groups) = document.get("proxy-groups").and_then(Value::as_sequence) else {
+        return Ok(());
+    };
+    for raw in groups {
+        let Some(group) = raw
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(|name| config.groups.get_mut(name))
+        else {
+            continue;
+        };
+        if group.kind != GroupKind::Select
+            || updated_provider
+                .is_some_and(|updated| !group.providers.iter().any(|name| name == updated))
+        {
+            continue;
+        }
+        let pending = group
+            .providers
+            .iter()
+            .any(|name| inputs.is_deferred(ProviderSource::Proxy, name));
+        if pending
+            && raw
+                .get("proxies")
+                .and_then(Value::as_sequence)
+                .is_none_or(Vec::is_empty)
+        {
+            inputs
+                .groups_without_static_members
+                .insert(group.name.clone());
+        } else {
+            inputs.groups_without_static_members.remove(&group.name);
+        }
+        let missing = |name: &str| {
+            !group
+                .members
+                .iter()
+                .any(|member| member.eq_ignore_ascii_case(name))
+        };
+        if pending && !inputs.guarded_selections.contains_key(&group.name) {
+            let choice = saved
+                .and_then(|choices| choices.get(&group.name.to_ascii_lowercase()))
+                .filter(|member| missing(member))
+                .map(|member| (member.as_str(), true))
+                .or_else(|| {
+                    raw.get("default-selected")
+                        .and_then(Value::as_str)
+                        .filter(|member| missing(member))
+                        .map(|member| (member, false))
+                });
+            if let Some((member, saved)) = choice {
+                inputs.guarded_selections.insert(
+                    group.name.clone(),
+                    GuardedSelection {
+                        member: member.to_owned(),
+                        saved,
+                    },
+                );
+            }
+        }
+        if let Some(choice) = inputs.guarded_selections.get(&group.name) {
+            if missing(&choice.member) {
+                if missing(REJECT) {
+                    group.members.push(REJECT.into());
+                }
+                group.default_selected = Some(REJECT.into());
+            } else {
+                group.default_selected = Some(choice.member.clone());
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_selector(
     kind: &str,
@@ -125,6 +294,31 @@ impl Config {
                             };
                             for member in members {
                                 stack.push((route_dependency(&routes, member, &context)?, false));
+                            }
+                            if let Some(source) = &self.provider_source {
+                                // An empty fallback is only temporary. Validate the
+                                // dependency once the missing provider supplies nodes.
+                                let provider_selected = group.kind != GroupKind::Select
+                                    || source
+                                        .inputs
+                                        .groups_without_static_members
+                                        .contains(&group.name)
+                                    || source
+                                        .inputs
+                                        .guarded_selections
+                                        .get(&group.name)
+                                        .is_some_and(|choice| {
+                                            !group.members.iter().any(|member| {
+                                                member.eq_ignore_ascii_case(&choice.member)
+                                            })
+                                        });
+                                if provider_selected {
+                                    for name in &group.providers {
+                                        if source.inputs.is_deferred(ProviderSource::Proxy, name) {
+                                            stack.push((Dependency::Provider(name), false));
+                                        }
+                                    }
+                                }
                             }
                         }
                         Route::Outbound { owner, .. } => {

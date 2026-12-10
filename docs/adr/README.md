@@ -21,6 +21,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 ## Configuration
 
 - [0035: Managed mihomo geo databases](0035-managed-mihomo-geo-data.md)
+- [0037: Deferred HTTP providers at startup](0037-deferred-http-providers.md)
 
 ## Outbounds
 

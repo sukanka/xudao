@@ -75,19 +75,23 @@ impl ProfileStore {
             for (name, group) in &state.groups {
                 if group.kind == GroupKind::Select
                     && let Some(saved) = prepared.selections.get(&name.to_ascii_lowercase())
-                    && let Some(member) = group
+                {
+                    if let Some(member) = group
                         .members
                         .iter()
                         .find(|member| member.eq_ignore_ascii_case(saved))
-                {
-                    selected.groups.insert(
-                        name.clone(),
-                        SelectorChoice {
-                            member: member.clone(),
-                            explicit: true,
-                        },
-                    );
-                    restored += 1;
+                    {
+                        selected.groups.insert(
+                            name.clone(),
+                            SelectorChoice {
+                                member: member.clone(),
+                                explicit: true,
+                            },
+                        );
+                        restored += 1;
+                    } else if guarded_saved_selection(&state, name) == Some(saved.as_str()) {
+                        restored += 1;
+                    }
                 }
             }
             let stale = prepared.selections.len() - restored;
@@ -184,6 +188,28 @@ impl Engine {
             stop,
             worker: Some(worker),
         }))
+    }
+}
+
+impl EngineState {
+    pub(crate) fn restore_recovered_saved_selections(&self) {
+        let Some(source) = &self.config.provider_source else {
+            return;
+        };
+        let mut selected = self
+            .shared
+            .group_selection
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, choice) in &mut selected.groups {
+            if !choice.explicit
+                && source
+                    .guarded_saved_selection(name)
+                    .is_some_and(|saved| choice.member.eq_ignore_ascii_case(saved))
+            {
+                choice.explicit = true;
+            }
+        }
     }
 }
 
@@ -318,18 +344,31 @@ fn explicit_choices(
     let mut rows = Vec::new();
     let mut bytes = 0;
     for (name, choice) in &selected.groups {
-        if choice.explicit {
-            if rows.len() == MAX_SELECTIONS || !valid_name(name) || !valid_name(&choice.member) {
+        let member = if choice.explicit {
+            Some(choice.member.as_str())
+        } else {
+            guarded_saved_selection(state, name)
+        };
+        if let Some(member) = member {
+            if rows.len() == MAX_SELECTIONS || !valid_name(name) || !valid_name(member) {
                 return Err(invalid());
             }
-            bytes += name.len() + choice.member.len();
+            bytes += name.len() + member.len();
             if bytes > SELECTED.limit {
                 return Err(invalid());
             }
-            rows.push((name.clone(), choice.member.clone()));
+            rows.push((name.clone(), member.to_owned()));
         }
     }
     Ok(Some((selected.revision, rows)))
+}
+
+fn guarded_saved_selection<'a>(state: &'a EngineState, group: &str) -> Option<&'a str> {
+    state
+        .config
+        .provider_source
+        .as_ref()?
+        .guarded_saved_selection(group)
 }
 
 #[cfg(test)]
