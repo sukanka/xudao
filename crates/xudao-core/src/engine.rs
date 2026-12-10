@@ -901,12 +901,12 @@ fn has_capture_path(config: &Config) -> bool {
         || config.inbounds.iter().any(|inbound| inbound.transparent)
 }
 
-fn outbound_mark_for(config: &Config) -> Option<u32> {
+pub(crate) fn outbound_mark_for(config: &Config) -> Option<u32> {
     has_capture_path(config).then_some(xudao_datapath::OUTBOUND_MARK)
 }
 
 /// Translate the mihomo general TCP settings into dialer policy.
-fn tcp_options_for(config: &Config) -> TcpOptions {
+pub(crate) fn tcp_options_for(config: &Config) -> TcpOptions {
     TcpOptions::new(
         config.tcp_concurrent.unwrap_or(false),
         keep_alive_options(config.keep_alive_idle_secs, config.keep_alive_interval_secs),

@@ -61,7 +61,18 @@ async fn prepare_config_inner(
         };
 
         let engine = std::cell::OnceCell::new();
-        let routed = |config: &xudao_config::Config, outbound: &str, url, headers| {
+        let routed: &xudao_config::ProviderSeedFetcher<'_> = &|config, outbound, url, headers| {
+            if outbound.eq_ignore_ascii_case(xudao_config::DIRECT)
+                && matches!(
+                    config.outbounds.get(outbound),
+                    Some(xudao_config::Outbound::Direct)
+                )
+                && url.domain().is_none()
+            {
+                let dialer = xudao_proxy::Dialer::new(engine::outbound_mark_for(config), None)
+                    .with_tcp_options(engine::tcp_options_for(config));
+                return fetch(&xudao_proxy::Outbound::Direct, &dialer, url, headers);
+            }
             let state = engine.get_or_init(|| {
                 Engine::new(config.clone())
                     .map(|engine| engine.current())
@@ -82,7 +93,7 @@ async fn prepare_config_inner(
                 xudao_config::prepare_daemon_config_with_profile(
                     &path,
                     &base,
-                    &routed,
+                    routed,
                     Some(&|| store.load_selections()),
                     geo_fetch,
                 )

@@ -387,6 +387,59 @@ rules: ['RULE-SET,rules,exit', 'MATCH,DIRECT']
 }
 
 #[tokio::test]
+async fn cold_literal_direct_download_precedes_dns_geosite_validation() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let base = directory.path().to_path_buf();
+    let config = base.join("config.yaml");
+    let cache = base.join("rules.yaml");
+    fs::write(base.join("GeoSite.dat"), [0xff]).expect("write invalid DNS GeoSite database");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let address = origin.local_addr().expect("origin address");
+    fs::write(
+        &config,
+        format!(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  nameserver-policy:
+    'geosite:geosite-test@cn': ['127.0.0.1']
+rule-providers:
+  remote: {{type: http, behavior: domain, url: 'http://{address}/rules', proxy: direct, path: rules.yaml}}
+rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+"#
+        ),
+    )
+    .expect("write config");
+
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.expect("accept provider request");
+        assert!(
+            read_head(&mut stream)
+                .await
+                .starts_with("GET /rules HTTP/1.1\r\n")
+        );
+        serve_body(stream, RULE_BODY).await;
+    });
+    let prepared = timeout(
+        Duration::from_secs(3),
+        xudao_core::prepare_config(config, base),
+    )
+    .await
+    .expect("local download finished")
+    .expect("stage literal-IP provider");
+    peer.await.expect("origin task");
+    let error = Engine::new(prepared.loaded.config.clone())
+        .err()
+        .expect("final engine rejects invalid DNS GeoSite database");
+    assert!(
+        error.to_string().contains("geosite data for DNS settings"),
+        "{error}"
+    );
+    assert!(!cache.exists());
+}
+
+#[tokio::test]
 async fn cold_start_uses_nested_direct_selection_for_four_hostname_subscriptions() {
     let directory = tempfile::tempdir().expect("data directory");
     let config = directory.path().join("config.yaml");

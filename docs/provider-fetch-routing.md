@@ -64,7 +64,9 @@ static routes available for DNS upstreams. Providers without `proxy` keep the
 existing direct download path. [CLI profile persistence](cli-profile.md)
 
 Cold routed downloads use the configured TCP concurrency and keep-alive settings.
-Their bootstrap resolver can load GeoSite DNS matchers from a local `.dat` file.
+For a literal-IP origin on the selected `DIRECT` outbound, the dialer uses the
+IP and the outbound socket mark. Hostname resolution uses a bootstrap resolver
+that can load GeoSite DNS matchers from a local `.dat` file.
 The loader opens the managed geo bundle after provider expansion, so DNS policies
 that depend solely on that bundle take effect in the final engine and its provider
 refreshes. [Managed geo data](config.md#automatic-acquisition-on-linux)
