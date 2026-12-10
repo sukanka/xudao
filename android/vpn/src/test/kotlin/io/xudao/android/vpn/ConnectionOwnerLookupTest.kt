@@ -1,0 +1,85 @@
+package io.xudao.android.vpn
+
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConnectionOwnerLookupTest {
+    private val local = "fd00:111::1"
+    private val remote = "2001:db8::7"
+    private val addresses = listOf(local, remote).associateWith { InetAddress.getByName(it) }
+
+    private fun lookup(query: (Int, InetSocketAddress, InetSocketAddress) -> Int) =
+        ConnectionOwnerLookup(setOf(addresses.getValue(local)), { addresses.getValue(it) }, query)
+
+    @Test
+    fun optionalRegistrationIsGuardedBeforeCallingThePlatform() {
+        for (api in listOf(24, 28)) {
+            assertNull(ConnectionOwnerLookup.forApi(api) { throw AssertionError("API 29 call on $api") })
+        }
+        val provider = lookup { _, _, _ -> 1 }
+        assertSame(provider, ConnectionOwnerLookup.forApi(29) { provider })
+        assertNull(ConnectionOwnerLookup.forApi(29) { throw SecurityException() })
+        assertNull(ConnectionOwnerLookup.forApi(29) { throw UnsatisfiedLinkError() })
+    }
+
+    @Test
+    fun tcpAndUdpKeepTheOriginalEndpointsAndZeroIsAUid() {
+        for (protocol in listOf(6, 17)) {
+            val provider = lookup { actual, source, destination ->
+                assertEquals(protocol, actual)
+                assertEquals(InetSocketAddress(addresses.getValue(local), 41001), source)
+                assertEquals(InetSocketAddress(addresses.getValue(remote), 443), destination)
+                0
+            }
+            assertEquals(0, provider.lookup(protocol, local, 41001, remote, 443))
+        }
+    }
+
+    @Test
+    fun invalidUnknownAndDeniedTuplesYieldNoUid() {
+        val unexpected = lookup { _, _, _ -> throw AssertionError("unexpected platform call") }
+        assertEquals(-1, unexpected.lookup(1, local, 1234, remote, 80))
+        assertEquals(-1, unexpected.lookup(6, local, 0, remote, 80))
+        assertEquals(-1, unexpected.lookup(6, local, 1234, remote, 65536))
+        assertEquals(-1, unexpected.lookup(6, local, 1234, "invalid", 80))
+        assertEquals(-1, unexpected.lookup(17, remote, 1234, local, 80))
+        for (failure in listOf(SecurityException(), IllegalArgumentException())) {
+            assertEquals(-1, lookup { _, _, _ -> throw failure }.lookup(17, local, 1234, remote, 80))
+        }
+        for (uid in listOf(-1, -2)) {
+            assertEquals(-1, lookup { _, _, _ -> uid }.lookup(17, local, 1234, remote, 80))
+        }
+    }
+
+    @Test
+    fun revocationDiscardsAnInFlightResultAndDisablesFurtherCalls() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val provider = lookup { _, _, _ ->
+            entered.countDown()
+            assertTrue(release.await(5, TimeUnit.SECONDS))
+            10234
+        }
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val pending = worker.submit<Int> { provider.lookup(17, local, 1234, remote, 80) }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            provider.revoke()
+            provider.revoke()
+            release.countDown()
+            assertEquals(-1, pending.get(5, TimeUnit.SECONDS).toInt())
+            assertEquals(-1, provider.lookup(17, local, 1234, remote, 80))
+        } finally {
+            release.countDown()
+            worker.shutdownNow()
+        }
+    }
+}

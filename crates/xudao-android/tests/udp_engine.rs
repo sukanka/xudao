@@ -7,7 +7,7 @@
 //! side is an injected [`TrafficHandler`] or a real loopback `DnsService`.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,11 +20,13 @@ use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use xudao_android::{
-    DnsForwarding, DnsSocketFactory, FailureObserver, FlowFailure, MAX_PACKET_MTU, TerminalReason,
-    UdpEngineOptions, UdpLimits, UdpPacketEngine, build_udp_packet, parse_udp,
+    DnsForwarding, DnsSocketFactory, FailureObserver, FlowFailure, MAX_PACKET_MTU, OwnerProtocol,
+    OwnerUidRegistry, TerminalReason, UdpEngineOptions, UdpLimits, UdpPacketEngine,
+    build_udp_packet, parse_udp,
 };
 use xudao_proxy::{
-    ConnectionMeta, ProxyError, Result as ProxyResult, Target, TargetHost, TrafficHandler, UdpFlow,
+    ConnectionMeta, ProcessMetadata, ProxyError, Result as ProxyResult, Target, TargetHost,
+    TrafficHandler, UdpFlow,
 };
 
 const MTU: usize = 1500;
@@ -109,7 +111,9 @@ fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordedFlow {
     client: SocketAddr,
+    source: SocketAddr,
     client_remote: Option<SocketAddr>,
+    process: Option<Arc<ProcessMetadata>>,
     target: Target,
     inbound: String,
     inbound_port: u16,
@@ -161,7 +165,9 @@ impl TrafficHandler for EchoHandler {
             .expect("recorder")
             .push(RecordedFlow {
                 client: flow.client,
+                source: flow.meta.source,
                 client_remote: flow.meta.client_remote,
+                process: flow.meta.process,
                 target: flow.target,
                 inbound: flow.meta.inbound.to_string(),
                 inbound_port: flow.meta.inbound_port,
@@ -318,6 +324,120 @@ fn ipv4_flow_preserves_the_tuple_and_records_connection_meta() {
     let report = runtime.block_on(engine.stop());
     assert_eq!(report.terminal, TerminalReason::Stopped);
     assert_eq!(report.stats.flows_closed, 1);
+}
+
+#[test]
+fn owner_uid_uses_the_original_local_tuple_once_per_admitted_handler_flow() {
+    let (original, peer) = packet_pair();
+    let runtime = Runtime::new().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let owners = OwnerUidRegistry::default();
+    let (queries, observed) = std::sync::mpsc::channel();
+    let ipv4 = Ipv4Addr::new(192, 0, 2, 10);
+    let ipv6: Ipv6Addr = "fd00:111::1".parse().unwrap();
+    assert!(owners.install(ipv4, ipv6, move |protocol, local, remote| {
+        queries.send((protocol, local, remote)).unwrap();
+        if remote == target() { 0 } else { -1 }
+    }));
+    let mut options = engine_options(&runtime, echo(&recorder, b""));
+    options.owner_uid = owners.current();
+    options.limits.max_flows = 3;
+    let engine = UdpPacketEngine::start(original.as_fd(), options).unwrap();
+
+    let v6_client = SocketAddr::from((ipv6, 49152));
+    let v6_target: SocketAddr = "[2001:db8::7]:443".parse().unwrap();
+    let cases = [
+        (client(), target(), Some(0)),
+        (v6_client, v6_target, None),
+        (other_client(), target(), None),
+    ];
+    for (local, remote, expected_uid) in cases {
+        for payload in [b"first".as_slice(), b"second".as_slice()] {
+            let request = build_udp_packet(local, remote, payload, MTU).unwrap();
+            write(&peer, &request).unwrap();
+            let reply = recv(&peer, TIMEOUT).expect("ordinary routing returned a reply");
+            let parsed = parse_udp(&reply, MTU).unwrap();
+            assert_eq!(
+                (parsed.source, parsed.destination, parsed.payload),
+                (remote, local, payload)
+            );
+        }
+        let flows = recorder.flows();
+        let flow = flows.last().unwrap();
+        assert_eq!(
+            (flow.client, flow.source, flow.client_remote),
+            (local, local, Some(remote))
+        );
+        assert_eq!(
+            flow.target,
+            Target::new(TargetHost::Ip(remote.ip()), remote.port()).unwrap()
+        );
+        assert_eq!(flow.process.as_deref().map(|p| p.uid), expected_uid);
+        if let Some(process) = &flow.process {
+            assert_eq!(
+                (&process.pid, &process.name, &process.path),
+                (&None, &None, &None)
+            );
+        }
+    }
+    let rejected =
+        build_udp_packet(SocketAddr::from((ipv4, 49999)), target(), b"full", MTU).unwrap();
+    write(&peer, &rejected).unwrap();
+    assert!(wait_for(|| engine.stats().drop_flow_limit == 1));
+    assert_eq!(recorder.flows().len(), 3);
+    assert_eq!(
+        observed.try_iter().collect::<Vec<_>>(),
+        vec![
+            (OwnerProtocol::Udp, client(), target()),
+            (OwnerProtocol::Udp, v6_client, v6_target),
+        ]
+    );
+    runtime.block_on(engine.stop());
+}
+
+#[test]
+fn stopping_with_a_blocked_owner_lookup_releases_the_packet_descriptor() {
+    let (original, peer) = packet_pair();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let handler = Arc::new(StalledHandler {
+        dropped: Arc::default(),
+    });
+    let owners = OwnerUidRegistry::default();
+    let (entered, started) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    assert!(owners.install(
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv6Addr::LOCALHOST,
+        move |_, _, _| {
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+            10123
+        }
+    ));
+    let mut options = engine_options(&runtime, handler);
+    options.owner_uid = owners.current();
+    let engine = UdpPacketEngine::start(original.as_fd(), options).unwrap();
+    let request = build_udp_packet(client(), target(), b"waiting", MTU).unwrap();
+    write(&peer, &request).unwrap();
+    started.recv_timeout(TIMEOUT).unwrap();
+    let report =
+        runtime.block_on(async { tokio::time::timeout(TIMEOUT, engine.stop()).await.unwrap() });
+    assert_eq!(report.stats.flows_closed, 1);
+    assert_eq!(write(&original, b"owned").unwrap(), 5);
+    assert_eq!(recv(&peer, TIMEOUT).unwrap().as_slice(), b"owned");
+    drop(original);
+    assert!(
+        recv(&peer, TIMEOUT).unwrap().is_empty(),
+        "all native TUN duplicates closed"
+    );
+    owners.revoke();
+    release.send(()).unwrap();
 }
 
 #[test]
@@ -569,11 +689,17 @@ fn idle_flows_expire_and_the_same_tuple_can_be_reopened() {
     let (original, peer) = packet_pair();
     let runtime = Runtime::new().expect("runtime");
     let recorder = Arc::new(Recorder::default());
-    let limits = UdpLimits {
-        idle_timeout: Duration::from_millis(120),
-        ..UdpLimits::default()
-    };
-    let engine = start(original.as_fd(), &runtime, echo(&recorder, b""), limits);
+    let owners = OwnerUidRegistry::default();
+    let next_uid = std::sync::atomic::AtomicI32::new(-1);
+    assert!(owners.install(
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv6Addr::LOCALHOST,
+        move |_, _, _| { next_uid.fetch_add(1, Ordering::Relaxed) }
+    ));
+    let mut options = engine_options(&runtime, echo(&recorder, b""));
+    options.owner_uid = owners.current();
+    options.limits.idle_timeout = Duration::from_millis(120);
+    let engine = UdpPacketEngine::start(original.as_fd(), options).unwrap();
 
     let request = build_udp_packet(client(), target(), b"first", MTU).expect("packet");
     assert_eq!(write(&peer, &request).expect("send"), request.len());
@@ -592,7 +718,10 @@ fn idle_flows_expire_and_the_same_tuple_can_be_reopened() {
         stats.flows_opened, 2,
         "the idle flow was removed and reopened"
     );
-    assert_eq!(recorder.flows().len(), 2);
+    let flows = recorder.flows();
+    assert_eq!(flows.len(), 2);
+    assert!(flows[0].process.is_none());
+    assert_eq!(flows[1].process.as_ref().unwrap().uid, 0);
     assert_eq!(engine.live_flows(), 1);
 
     // The idle flow counts as closed when the sweep removes it, and the second
@@ -784,7 +913,18 @@ fn dns_queries_are_forwarded_to_the_loopback_service_with_the_original_tuple() {
         (service.listen_addr(), service)
     });
 
+    let owners = OwnerUidRegistry::default();
+    let (queries, observed) = std::sync::mpsc::channel();
+    assert!(owners.install(
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv6Addr::LOCALHOST,
+        move |_, _, _| {
+            queries.send(()).unwrap();
+            0
+        }
+    ));
     let mut options = engine_options(&runtime, echo(&recorder, b"-handler"));
+    options.owner_uid = owners.current();
     options.dns = Some(DnsForwarding {
         listen,
         factory: Arc::new(LoopbackFactory),
@@ -808,8 +948,9 @@ fn dns_queries_are_forwarded_to_the_loopback_service_with_the_original_tuple() {
     };
     assert_eq!(address.0, std::net::Ipv4Addr::new(192, 0, 2, 77));
 
-    // The handler saw nothing: port 53 went to the DNS listener.
+    // Port 53 went to the DNS listener without querying its socket's owner.
     assert_eq!(recorder.flows().len(), 0);
+    assert!(observed.try_recv().is_err());
     assert_eq!(engine.stats().egress_packets, 1);
 
     let report = runtime.block_on(engine.stop());

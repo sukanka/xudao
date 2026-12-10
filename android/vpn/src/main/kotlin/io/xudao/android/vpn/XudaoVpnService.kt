@@ -76,6 +76,7 @@ class XudaoVpnService : VpnService() {
 
     private fun terminate(reason: StopReason) {
         terminal = true
+        NativeBridge.revokeOwnerUid(this)
         val startId = latestStartId
         enqueue(startId) { stop(reason, startId) }
     }
@@ -159,7 +160,7 @@ class XudaoVpnService : VpnService() {
 
     private fun attach(action: VpnAction.StartEngine, startId: Int) {
         if (terminal) return stop(StopReason.REVOKED, startId)
-        if (!NativeBridge.register(this)) {
+        if (!NativeBridge.register(this, ADDRESS_V4, ADDRESS_V6)) {
             val error = VpnError(VpnErrorCode.PROTECT_UNAVAILABLE, "Socket protection registration failed.")
             Log.w(TAG, error.code)
             lifecycle.onProtectorRefused(action.generation, error).forEach { cleanup(it, startId) }
@@ -183,6 +184,7 @@ class XudaoVpnService : VpnService() {
     }
 
     private fun stop(reason: StopReason, startId: Int) {
+        NativeBridge.revokeOwnerUid(this)
         val actions = lifecycle.requestStop(reason).actions
         if (actions.isEmpty()) finish(startId) else actions.forEach { cleanup(it, startId) }
     }

@@ -125,11 +125,11 @@ the current owner.
 The Rust API also returns `E_TUN_FD` for device/poll faults and `11` (`E_IO`)
 for stop-pipe failures. `DescriptorError` supplies an English message.
 `JNI_OnLoad` returns JNI 1.6 on success or `JNI_ERR` on failure. If the VM
-unloads the library, `JNI_OnUnload` revokes the socket protector and releases
-any held duplicate. The descriptor bridge retains only its duplicate. While
+unloads the library, `JNI_OnUnload` revokes UID lookup and socket protection
+and releases any held duplicate. The descriptor bridge retains only its duplicate. While
 registered, the protector retains the VM and a global class reference for the
-synchronous `protectFd(int)` callback. All seven exports catch unwinds. The
-JNI feature requires `panic = "unwind"`. [Callback lifecycle](android-socket-protection.md#register-the-service)
+synchronous `protectFd(int)` callback. All JNI exports catch unwinds. The
+JNI feature requires `panic = "unwind"`. [Socket protection](android-socket-protection.md#register-the-service) · [Connection owner UID](android-owner-uid.md)
 
 ## Build and verify
 
