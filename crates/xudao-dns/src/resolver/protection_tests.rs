@@ -160,31 +160,39 @@ async fn delegated_dns_requires_an_active_service_and_an_opted_in_route() {
     }
 }
 
-#[tokio::test]
-async fn direct_doq_protects_bootstrap_and_quic_sockets() {
-    let (tls, client) = support::tls_pair(&["resolver.test"], b"doq");
+fn doq_peer(cert_name: &str) -> (quinn::Endpoint, Arc<rustls::ClientConfig>) {
+    let (tls, client) = support::tls_pair(&[cert_name], b"doq");
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let endpoint = quinn::Endpoint::server(server, ([127, 0, 0, 1], 0).into()).unwrap();
+    (endpoint, client)
+}
+
+#[tokio::test]
+async fn direct_doq_protects_bootstrap_and_quic_sockets() {
+    let (endpoint, client) = doq_peer("resolver.test");
     let address = endpoint.local_addr().unwrap();
-    let answer = [192, 0, 2, 46];
+    let first = [192, 0, 2, 46];
+    let second = [192, 0, 2, 47];
     let server_task = tokio::spawn(async move {
-        let conn = endpoint.accept().await.unwrap().await.unwrap();
-        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-        let mut query = vec![0; usize::from(recv.read_u16().await.unwrap())];
-        recv.read_exact(&mut query).await.unwrap();
-        assert_eq!(query[..2], [0, 0]);
-        assert_eq!(recv.read(&mut [0]).await.unwrap(), None);
-        let response = support::response_bytes(&query, answer);
-        send.write_all(&(response.len() as u16).to_be_bytes())
-            .await
-            .unwrap();
-        send.write_all(&response).await.unwrap();
-        send.finish().unwrap();
-        assert!(matches!(
-            conn.closed().await,
-            quinn::ConnectionError::ApplicationClosed(close) if close.error_code == doq::NO_ERROR
-        ));
+        for answer in [first, second] {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut query = vec![0; usize::from(recv.read_u16().await.unwrap())];
+            recv.read_exact(&mut query).await.unwrap();
+            assert_eq!(query[..2], [0, 0]);
+            assert_eq!(recv.read(&mut [0]).await.unwrap(), None);
+            let response = support::response_bytes(&query, answer);
+            send.write_all(&(response.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            send.write_all(&response).await.unwrap();
+            send.finish().unwrap();
+            assert!(matches!(
+                conn.closed().await,
+                quinn::ConnectionError::ApplicationClosed(close) if close.error_code == doq::NO_ERROR
+            ));
+        }
     });
 
     let (bootstrap, bootstrap_task) = support::udp_upstream([127, 0, 0, 1], 1).await;
@@ -207,9 +215,28 @@ async fn direct_doq_protects_bootstrap_and_quic_sockets() {
     resolver.sockets = OutboundSockets::protected(slot);
     assert_eq!(
         resolver.resolve("query.test", RecordType::A).await.unwrap(),
-        [IpAddr::from(answer)]
+        [IpAddr::from(first)]
     );
     assert_eq!(approvals.load(Ordering::Relaxed), 2);
+    let name = Name::from_ascii("query.test.").unwrap();
+    let cached = resolver
+        .exchange(name.clone(), RecordType::A)
+        .await
+        .unwrap();
+    assert_eq!(
+        extract_addresses(&cached, RecordType::A),
+        [IpAddr::from(first)]
+    );
+    assert_eq!(approvals.load(Ordering::Relaxed), 2);
+
+    resolver.flush_cache().unwrap();
+    let fresh = resolver.exchange(name, RecordType::A).await.unwrap();
+    assert_eq!(
+        extract_addresses(&fresh, RecordType::A),
+        [IpAddr::from(second)]
+    );
+    // One new QUIC socket. The bootstrap address outlives the ordinary answer.
+    assert_eq!(approvals.load(Ordering::Relaxed), 3);
     timeout(Duration::from_secs(5), server_task)
         .await
         .unwrap()
@@ -218,6 +245,34 @@ async fn direct_doq_protects_bootstrap_and_quic_sockets() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn protected_doq_rejects_a_trusted_certificate_for_only_the_bootstrap_ip() {
+    let (endpoint, client) = doq_peer("127.0.0.1");
+    let address = endpoint.local_addr().unwrap();
+    let mut opts =
+        ResolverOptions::new([format!("quic://resolver.test:{}#DIRECT", address.port())]);
+    opts.use_hosts = true;
+    opts.hosts = vec![("resolver.test".into(), vec![address.ip()])];
+    opts.tls_config = Some(client);
+    let mut resolver = Resolver::new(opts).unwrap();
+    let slot = Arc::new(ProtectorSlot::default());
+    slot.install(|fd: BorrowedFd<'_>| {
+        assert_eq!(unbound_type(fd), Type::DGRAM);
+        Ok(())
+    })
+    .unwrap();
+    resolver.sockets = OutboundSockets::protected(slot);
+
+    let (reply, handshake) = tokio::join!(
+        resolver.exchange(Name::from_ascii("query.test.").unwrap(), RecordType::A),
+        timeout(Duration::from_secs(5), async {
+            endpoint.accept().await.unwrap().await
+        }),
+    );
+    assert!(matches!(reply, Err(DnsError::Resolve(message)) if message.contains("QUIC handshake")));
+    assert!(handshake.unwrap().is_err());
 }
 
 #[tokio::test]
