@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::process::{Command, Output, Stdio};
 
 use ipnet::IpNet;
+use serde_json::Value;
 
 use crate::{DIRECT_MARK, DataPathError, MARK, OUTBOUND_MARK, UDP_MARK};
 
@@ -425,15 +426,66 @@ fn check_ipv6_udp_routing_slot() -> Result<(), DataPathError> {
             if stderr.contains("FIB table does not exist") => {}
         Err(error) => return Err(error),
     }
-    // Linux allows duplicate rule priorities. Reserve this slot so a foreign
-    // rule there cannot arbitrate packets carrying the UDP mark.
-    let rules = run_ip_program(Some("-6"), &["rule", "show", "pref", UDP_RULE_PRIORITY])?;
-    if !rules.trim().is_empty() {
+    let rules = run_ip_program(
+        Some("-6"),
+        &["-j", "rule", "show", "pref", UDP_RULE_PRIORITY],
+    )?;
+    let rules: Vec<Value> = serde_json::from_str(&rules).map_err(|error| {
+        DataPathError::Ipv6UdpRoutingConflict(format!(
+            "cannot inspect rules at priority {UDP_RULE_PRIORITY}: {error}"
+        ))
+    })?;
+    if rules.iter().any(|rule| !rule_excludes_udp_mark(rule)) {
         return Err(DataPathError::Ipv6UdpRoutingConflict(format!(
-            "rule priority {UDP_RULE_PRIORITY} is occupied"
+            "a rule at priority {UDP_RULE_PRIORITY} may match mark {UDP_MARK:#x}"
         )));
     }
     Ok(())
+}
+
+fn rule_excludes_udp_mark(rule: &Value) -> bool {
+    let Some(rule) = rule.as_object() else {
+        return false;
+    };
+    let matches_mark = match (rule.get("fwmark"), rule.get("fwmask")) {
+        (None, None) => true,
+        (Some(mark), mask) => {
+            let (Some(mark), Some(mask)) =
+                (mark_number(mark), mask.map_or(Some(u32::MAX), mark_number))
+            else {
+                return false;
+            };
+            ((UDP_MARK ^ mark) & mask) == 0
+        }
+        (None, Some(_)) => return false,
+    };
+    match rule.get("not") {
+        None | Some(Value::Bool(false)) => !matches_mark,
+        // iproute2 emits `not: null`. Inversion applies to the whole selector,
+        // so a matching mark is sufficient only when no other selector can fail.
+        Some(Value::Null | Value::Bool(true)) => {
+            matches_mark
+                && rule.iter().all(|(field, value)| match field.as_str() {
+                    "src" | "dst" => value == "all",
+                    "priority" | "fwmark" | "fwmask" | "not" | "table" | "action" | "protocol" => {
+                        true
+                    }
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+fn mark_number(value: &Value) -> Option<u32> {
+    if let Some(text) = value.as_str() {
+        return if let Some(hex) = text.strip_prefix("0x") {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            text.parse().ok()
+        };
+    }
+    value.as_u64().and_then(|value| value.try_into().ok())
 }
 
 fn table_owner(udp: Option<UdpCapture<'_>>) -> String {
@@ -762,6 +814,39 @@ mod tests {
         let rest = &script[start..];
         let end = rest.find("\n    }").expect("chain end");
         &rest[..end]
+    }
+
+    #[test]
+    fn disjoint_ipv6_priority_rules_use_the_exact_udp_mark() {
+        use serde_json::json;
+
+        for (rule, disjoint) in [
+            (json!({"fwmark": "0x4"}), true),
+            (
+                json!({"fwmark": "0x4", "fwmask": "0x6", "iif": "wan"}),
+                true,
+            ),
+            (json!({"fwmark": "0x6", "fwmask": "0x2"}), false),
+            (json!({"fwmark": "0x4", "fwmask": "0"}), false),
+            (json!({"fwmark": 4, "fwmask": 6, "not": null}), false),
+            (
+                json!({"fwmark": 2, "fwmask": 2, "not": null, "src": "all", "table": "main"}),
+                true,
+            ),
+            (
+                json!({"fwmark": 2, "fwmask": 2, "not": true, "src": "2001:db8::", "srclen": 64}),
+                false,
+            ),
+            (
+                json!({"fwmark": 2, "fwmask": 2, "not": null, "iif": "wan"}),
+                false,
+            ),
+            (json!({"fwmark": 4, "fwmask": "invalid"}), false),
+            (json!({"fwmark": 4, "not": "unknown"}), false),
+            (json!({"src": "all", "table": "main"}), false),
+        ] {
+            assert_eq!(rule_excludes_udp_mark(&rule), disjoint, "{rule}");
+        }
     }
 
     #[test]

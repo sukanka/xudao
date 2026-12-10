@@ -257,6 +257,22 @@ grep -Fq "IPv6 UDP policy routing conflict: table 2024 already contains routes" 
     fail "rollback changed the foreign IPv6 UDP route table"
 ip netns exec "$NS" ip -6 route del default dev veth-o table 2024 metric 42 proto static
 assert_hybrid_cleanup
+
+# A disjoint rule can share priority 110. An inverted mark that matches 0x2
+# must still block startup and survive rollback along with the disjoint rule.
+ip netns exec "$NS" ip -6 rule add pref 110 fwmark 0x4/0x6 lookup main protocol static
+disjoint_rule=$(ip netns exec "$NS" ip -6 -j rule show pref 110)
+ip netns exec "$NS" ip -6 rule add pref 110 not fwmark 0x4/0x4 lookup main protocol static
+foreign_rules=$(ip netns exec "$NS" ip -6 -j rule show pref 110)
+if timeout 10s ip netns exec "$NS" "$BIN" run -f "$TMP/config.yaml" >"$TMP/rule-conflict.log" 2>&1; then
+    fail "hybrid startup accepted an overlapping IPv6 UDP rule"
+fi
+grep -Fq "a rule at priority 110 may match mark 0x2" "$TMP/rule-conflict.log" ||
+    fail "startup did not report the IPv6 UDP rule conflict"
+[ "$(ip netns exec "$NS" ip -6 -j rule show pref 110)" = "$foreign_rules" ] ||
+    fail "rollback changed the foreign IPv6 UDP rules"
+ip netns exec "$NS" ip -6 rule del pref 110 not fwmark 0x4/0x4 lookup main protocol static
+assert_hybrid_cleanup
 start_hybrid
 if ip netns exec "$NS" ip rule show | grep -Eq 'fwmark 0x4/(0x)?4'; then
     fail "OUTBOUND_MARK must not have a policy-routing rule"
@@ -318,6 +334,9 @@ ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" ||
 
 stop_hybrid
 assert_hybrid_cleanup
+[ "$(ip netns exec "$NS" ip -6 -j rule show pref 110)" = "$disjoint_rule" ] ||
+    fail "hybrid startup or cleanup changed the disjoint IPv6 rule"
+ip netns exec "$NS" ip -6 rule del pref 110 fwmark 0x4/0x6 lookup main protocol static
 
 # Disable IPv6 on every existing interface, then leave IPv6 enabled for new
 # interfaces. The new TUN must not make this IPv4-only namespace look dual-stack.

@@ -264,8 +264,9 @@ fails.
 
 The hybrid datapath enables UDP marking after its policy routes and rules are
 installed. If IPv6 is available on an existing interface, IPv6 UDP setup
-requires an empty IPv6 table `2024` and a free IPv6 rule priority `110`.
-A conflict aborts startup and leaves foreign routes intact. On IPv4-only
+requires an empty IPv6 table `2024`. A rule at IPv6 priority `110` that
+could match mark `0x2` causes startup to fail. Disjoint rules can share the
+priority, and earlier rules retain their normal precedence. On IPv4-only
 systems, only IPv4 UDP is marked for the TUN.
 
 Forwarded UDP replies require reverse-path filtering to accept the TUN ingress.

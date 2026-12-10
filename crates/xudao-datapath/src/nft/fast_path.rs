@@ -533,17 +533,6 @@ fn validate_ingress(interface: &str, program_id: Option<u32>) -> Result<(), Ebpf
     Ok(())
 }
 
-fn mark_number(value: &Value) -> Option<u32> {
-    if let Some(text) = value.as_str() {
-        return if let Some(hex) = text.strip_prefix("0x") {
-            u32::from_str_radix(hex, 16).ok()
-        } else {
-            text.parse().ok()
-        };
-    }
-    value.as_u64().and_then(|value| value.try_into().ok())
-}
-
 fn request_in_policy(rule: &Value) -> bool {
     policy_uses_bit(rule, PROXY_UDP4_MARK)
 }

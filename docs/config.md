@@ -1310,9 +1310,10 @@ Mapping and deviations:
   NAT64/464XLAT translation.
 - UDP marking starts after policy routes and rules are installed. If an
   existing interface has IPv6 enabled, hybrid startup requires an empty IPv6
-  table `2024` and a free IPv6 rule priority `110`. A conflict fails startup
-  and preserves foreign routes. With IPv6 unavailable, UDP marking covers
-  IPv4 only.
+  table `2024`. At IPv6 priority `110`, rules that could match mark `0x2`
+  fail startup, and disjoint rules can coexist. Earlier rules retain their
+  normal precedence. Rollback preserves foreign routes and rules. With IPv6
+  unavailable, UDP marking covers IPv4 only.
 - QUIC blocking follows a configured transparent inbound's `block_quic`; with no
   transparent inbound, TUN mode does not block QUIC.
 - Reply forwarding to LAN clients requires `net.ipv4.conf.all.rp_filter` to be

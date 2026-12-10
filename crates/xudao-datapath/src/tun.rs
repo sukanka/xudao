@@ -242,8 +242,12 @@ fn ipv6_enabled() -> io::Result<bool> {
         if name == "all" || name == "default" {
             continue;
         }
-        if fs::read_to_string(entry.path().join("disable_ipv6"))?.trim() == "0" {
-            return Ok(true);
+        match fs::read_to_string(entry.path().join("disable_ipv6")) {
+            Ok(value) if value.trim() == "0" => return Ok(true),
+            Ok(_) => {}
+            // The interface can disappear between reading the directory and its sysctl.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(false)

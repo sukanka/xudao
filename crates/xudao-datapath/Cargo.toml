@@ -11,7 +11,6 @@ ebpf = [
     "dep:aya",
     "dep:aya-obj",
     "dep:object",
-    "dep:serde_json",
     "dep:xudao-common",
     "dep:xudao-ebpf",
     "xudao-ebpf/userspace",
@@ -22,7 +21,6 @@ async-trait.workspace = true
 aya = { workspace = true, optional = true }
 aya-obj = { version = "0.6", optional = true }
 object = { version = "0.40", default-features = false, features = ["read_core", "elf"], optional = true }
-serde_json = { workspace = true, optional = true }
 ipnet.workspace = true
 libc.workspace = true
 socket2.workspace = true
@@ -32,3 +30,6 @@ tracing.workspace = true
 xudao-common = { path = "../xudao-common", optional = true }
 xudao-ebpf = { path = "../xudao-ebpf", optional = true }
 xudao-proxy = { path = "../xudao-proxy" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json.workspace = true
