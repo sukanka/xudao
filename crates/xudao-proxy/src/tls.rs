@@ -39,12 +39,19 @@ fn client_config(skip_cert_verify: bool, h2: bool) -> Result<Arc<ClientConfig>> 
         .map_err(ProxyError::Protocol)
 }
 
-#[allow(deprecated)]
+#[allow(
+    deprecated,
+    reason = "The workspace selects ring for proxy TLS and Quinn"
+)]
+pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn build_client_config(
     skip_cert_verify: bool,
     h2: bool,
 ) -> std::result::Result<Arc<ClientConfig>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let supported_algorithms = provider.signature_verification_algorithms;
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

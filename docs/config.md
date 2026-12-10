@@ -1136,6 +1136,7 @@ UDP outbound support:
 | SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password |
 | Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)   |
 | Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
+| TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Configuration and wire test](tuic-v5.md) |
 | VLESS       | Implemented: command 0x02 with 2-byte length framing                     |
 | VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
 | Trojan      | Implemented: command 0x03 over the configured stream transport           |

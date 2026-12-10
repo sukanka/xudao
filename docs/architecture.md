@@ -380,7 +380,9 @@ fallback to TPROXY is automatic and observable.
 
 ### Phase 4 — Breadth, performance, packaging
 
-TUIC v5, WireGuard, SSH, Reality/uTLS, SS plugins, fuzzing, security review,
+TUIC v5 supports TCP streams and native UDP relay. [TUIC v5](tuic-v5.md)
+
+WireGuard, SSH, Reality/uTLS, SS plugins, fuzzing, security review,
 Android productization, APK packaging, and final tuning remain on the roadmap.
 Hysteria2 is available, and Debian, Arch, and RPM recipes package a prebuilt
 Linux binary.

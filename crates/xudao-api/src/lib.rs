@@ -1212,6 +1212,7 @@ fn outbound_type(outbound: &Outbound) -> &'static str {
         Outbound::Vless(_) => "Vless",
         Outbound::Vmess(_) => "Vmess",
         Outbound::Hysteria2(_) => "Hysteria2",
+        Outbound::Tuic(_) => "Tuic",
     }
 }
 

@@ -1171,12 +1171,34 @@ fn corpus_inventory_is_fully_asserted() {
         "rule-providers",
         "rules",
         "stream-transports",
+        "tuic-v5",
         "tun",
     ];
     assert_eq!(
         names, expected,
         "every corpus fixture needs a matching assertion test"
     );
+}
+
+#[test]
+fn tuic_v5_fixture() {
+    let loaded = load("tuic-v5");
+    let members = &loaded.config.groups["relay"].members;
+    assert_eq!(members.len(), 3);
+    for name in ["inline", "file-peer", "cached-peer"] {
+        assert!(members.iter().any(|member| member == name));
+        let Some(Outbound::Tuic(node)) = loaded.config.resolve_outbound(name) else {
+            panic!("expected a TUIC v5 outbound for {name}");
+        };
+        assert_eq!(node.server, "127.0.0.1");
+        assert_eq!(node.port, 10443);
+        assert_eq!(node.sni.as_deref(), Some("peer.example.invalid"));
+        assert_eq!(
+            uuid::Uuid::from_bytes(node.uuid).to_string(),
+            "11111111-1111-4111-8111-111111111111"
+        );
+    }
+    assert_no_warning(&loaded, "tuic");
 }
 
 #[test]

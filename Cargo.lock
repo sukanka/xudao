@@ -3112,6 +3112,7 @@ dependencies = [
  "indexmap",
  "ipnet",
  "regex",
+ "rustls-pki-types",
  "serde",
  "serde_yaml_ng",
  "sha2",
@@ -3120,6 +3121,7 @@ dependencies = [
  "toml",
  "ureq",
  "url",
+ "uuid",
  "xudao-common",
  "xudao-rules",
 ]

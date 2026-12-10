@@ -12,6 +12,7 @@ http.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true
 regex.workspace = true
+rustls-pki-types = "1"
 sha2.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true
@@ -19,6 +20,7 @@ thiserror.workspace = true
 toml.workspace = true
 ureq.workspace = true
 url.workspace = true
+uuid.workspace = true
 xudao-common = { path = "../xudao-common" }
 xudao-rules = { path = "../xudao-rules" }
 

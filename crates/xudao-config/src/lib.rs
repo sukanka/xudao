@@ -19,6 +19,7 @@ mod refresh;
 mod smux;
 mod sniffer;
 mod stream_transport;
+mod tuic;
 
 pub use embedded::PrivateFileOpener;
 pub use error::ConfigError;
@@ -38,8 +39,8 @@ pub use model::{
     GroupKind, HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
     LogLevel, Mode, Outbound, PortRange, ProfileConfig, ProxyGroup, ProxyProvider,
     ProxyProviderKind, REJECT, RuleProvider, RuleProviderCache, ShadowsocksOutbound, SnifferConfig,
-    SnifferProtocol, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
-    VmessOutbound, WsOptions,
+    SnifferProtocol, Socks5Outbound, StreamTransport, TrojanOutbound, TuicOutbound, TunConfig,
+    VlessOutbound, VmessOutbound, WsOptions,
 };
 pub use provider_files::{DirectSeedFetcher, ProviderFileIdentity};
 pub use provider_update::{PreparedProviderUpdate, ProviderSource};

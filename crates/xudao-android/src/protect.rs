@@ -62,6 +62,7 @@ mod tests {
         assert!(sockets.permits(SocketPath::DirectDoq));
         for path in [
             SocketPath::Hysteria2,
+            SocketPath::Tuic,
             SocketPath::SystemLookup,
             SocketPath::ProviderDownload,
         ] {

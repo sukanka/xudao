@@ -47,7 +47,7 @@ still in progress.
 - `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
   `GEOIP,PRIVATE` use built-in ranges. See [Geo data](#geo-data).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
-  Trojan, VLESS, VMess AEAD, and Hysteria2 (QUIC). The ordinary HTTP outbound
+  Trojan, VLESS, VMess AEAD, Hysteria2, and TUIC v5 (QUIC). The ordinary HTTP outbound
   uses TCP CONNECT and rejects UDP flows. Trojan, VLESS, and VMess
   support TCP, WebSocket, and gRPC. VLESS and VMess also support mihomo's
   HTTP/1.1 camouflage (`http`) and HTTP/2 (`h2`) transports. Trojan requires
@@ -132,7 +132,7 @@ still in progress.
   multiplexing.
 - Android service-to-engine forwarding, protected TCP DNS interception, APK
   packaging, and device validation. Protected mode blocks
-  Hysteria2 and remote provider downloads. Proxied DNS needs a
+  Hysteria2, TUIC v5, and remote provider downloads. Proxied DNS needs a
   dialer eligible for the selected route.
 - Full Clash dashboard parity.
 
@@ -385,6 +385,7 @@ do for any other UDP flow.
 | SOCKS5      | Yes: UDP ASSOCIATE, no-auth and username/password                                 |
 | Shadowsocks | Yes: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305); single base64 PSK |
 | Hysteria2   | Yes: QUIC datagrams via `rsteria2`                                                |
+| TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Guide and wire test](docs/tuic-v5.md) |
 | VLESS       | Yes: UDP command over the configured stream transport                             |
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
 | Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum        |

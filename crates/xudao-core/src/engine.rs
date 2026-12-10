@@ -40,7 +40,8 @@ use xudao_proxy::sniff;
 use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound,
     Outbound as ProxyOutbound, ProxyError, SmuxPool, StreamTransport as ProxyTransport, Target,
-    TargetHost, TrafficHandler, UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
+    TargetHost, TrafficHandler, TuicOutbound, UdpCounters, UdpFlow, UdpSession,
+    WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, MetadataRequirements, Network, Rule,
@@ -918,6 +919,8 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
             ConfigOutbound::Vless(settings) => (&settings.server, true),
             ConfigOutbound::Vmess(settings) => (&settings.server, true),
             ConfigOutbound::Hysteria2(settings) => (&settings.server, true),
+            // Exclude the QUIC peer and leave TUIC flows on the ordinary userspace path.
+            ConfigOutbound::Tuic(settings) => (&settings.server, false),
             ConfigOutbound::Http(settings) => (&settings.server, false),
         };
         match server
@@ -3206,6 +3209,13 @@ fn convert_outbound(outbound: &ConfigOutbound) -> ProxyOutbound {
             transport: convert_transport(&settings.transport),
             smux: settings.smux.map(convert_smux),
         },
+        ConfigOutbound::Tuic(settings) => ProxyOutbound::Tuic(TuicOutbound::new(
+            &settings.server,
+            settings.port,
+            settings.uuid,
+            &settings.password,
+            settings.sni.as_deref(),
+        )),
         ConfigOutbound::Hysteria2(settings) => {
             ProxyOutbound::Hysteria2(Hysteria2Outbound::new_with_hopping(
                 &settings.server,
@@ -3423,6 +3433,31 @@ mod tests {
                 .is_some_and(FastPathPlan::has_proxy_udp4)
         );
         assert!(engine.set_mode(Mode::Global).is_err());
+
+        for (name, server) in [
+            ("other", "198.51.100.10"),
+            ("other", "peer.invalid"),
+            ("fixed", "192.0.2.2"),
+        ] {
+            let mut guarded = config.clone();
+            guarded.outbounds.insert(
+                name.into(),
+                ConfigOutbound::Tuic(xudao_config::TuicOutbound {
+                    server: server.into(),
+                    port: 443,
+                    uuid: [1; 16],
+                    password: "fixture".into(),
+                    sni: None,
+                }),
+            );
+            assert!(
+                Engine::new(guarded)
+                    .expect("engine")
+                    .current()
+                    .fast_path_plan
+                    .is_none()
+            );
+        }
 
         for server in ["example.org", "198.51.100.10", "::ffff:198.51.100.10"] {
             config.outbounds.insert("fixed".into(), socks(server));
