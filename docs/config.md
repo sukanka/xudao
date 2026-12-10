@@ -947,7 +947,7 @@ rule-providers:
     format: yaml # yaml (default) or text
     url: https://example.invalid/ads.txt
     path: ./rules/ads.yaml # cache file for HTTP providers
-    interval: 3600 # seconds; 0 or absent disables refresh
+    interval: 3600 # seconds between polls, 0 or absent disables polling
     header:
       User-Agent: [xudao]
     # proxy: DIRECT    # optional HTTP download route
@@ -1003,12 +1003,13 @@ read without touching the network; on a
 cache miss the URL is fetched with the configured headers, a 10-second
 connect/read timeout, redirects, and an 8 MiB limit. After configuration
 validation, the loader publishes new caches atomically with mode `0600`. Fetch
-errors name the provider and redact the URL to scheme and host. A
-positive `interval` schedules a refresh with a 60-second minimum. An absent
-or zero interval leaves the provider available for on-demand updates. HTTP
-providers fetch the candidate and file providers poll local modification time
-and length. Both frontends accept `proxy` on HTTP rule providers to select a
-download route. [HTTP provider download routing](provider-fetch-routing.md)
+errors name the provider and redact the URL to scheme and host. A positive
+`interval` enables regular polling with a 60-second minimum. HTTP providers
+fetch a candidate and file providers poll local modification time and length.
+Both frontends accept `proxy` on HTTP rule providers to select a download
+route. If that route needs live group selection, the daemon attempts the
+pending download at startup even with a zero or omitted interval. At those
+intervals, further attempts require an on-demand update. [HTTP provider download routing](provider-fetch-routing.md)
 
 Limits are 8 MiB per file, 500,000 entries, and 4096 bytes per entry. The
 scheduler watches at most 512 file providers and performs at most 64 file
@@ -1063,7 +1064,9 @@ warning and selects the first member. An unknown `use` provider or duplicate
 resulting node name fails validation.
 
 At cold startup an uncached HTTP subscription can be deferred after a transient
-fetch failure. An affected empty group defaults to `REJECT`. A select group
+fetch failure or when its download route needs live selection or unavailable
+subscription members. The daemon attempts a pending route once at startup
+regardless of `interval`. An affected empty group defaults to `REJECT`. A select group
 with a missing saved or configured choice uses `REJECT` while waiting for the
 member. A positive `interval` enables recovery retries and then regular
 refresh with a 60-second minimum. PUT also refreshes the named subscription.
@@ -1139,10 +1142,11 @@ Known deviations from mihomo in this package:
   dedicated HTTP/2 connection per proxy session. gRPC compression, pooling,
   and keepalive tuning are outside the supported subset.
 - TUN maps to the Linux hybrid datapath with documented approximations (5.5).
-  `http` and `file` providers of both classes refresh on schedule (60-second
-  minimum). File providers poll metadata and apply changes to the named
-  provider. Cold startup can download missing HTTP caches through static
-  outbounds and nested `select` groups. [HTTP provider download routing](provider-fetch-routing.md)
+  Regular `http` and `file` provider polling has a 60-second minimum. File
+  providers poll metadata and apply changes to the named provider. Cold startup
+  can download missing HTTP caches through nested `select` groups, including
+  members from files, caches, and subscriptions staged during the load. A
+  provider that needs a live selection gets its first attempt at daemon startup. [HTTP provider download routing](provider-fetch-routing.md)
 - Section 5.2 describes DNS deviations and the supported `hosts` syntax.
 - Section 5.4 lists UDP-capable outbounds. The YAML frontend warns when
   `udp: true` is set on a TCP-only HTTP CONNECT node.

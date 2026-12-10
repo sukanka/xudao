@@ -14,7 +14,7 @@ pub use engine::{CoreError, Engine, RunningServer};
 pub use provider_refresh::ReloadNotifier;
 pub use xudao_config::ProviderSource;
 
-/// Prepare a cold load with static provider routes and unpublished geo downloads.
+/// Prepare a cold load with routed provider bootstrap and unpublished geo downloads.
 #[cfg(target_os = "linux")]
 pub async fn prepare_config(
     path: std::path::PathBuf,
@@ -58,7 +58,7 @@ async fn prepare_config_inner(
             fetch(&xudao_proxy::Outbound::Direct, &dialer, url, headers)
         };
 
-        let engine = std::cell::OnceCell::new();
+        let engine = std::cell::RefCell::<Option<std::sync::Arc<engine::EngineState>>>::new(None);
         let routed: &xudao_config::ProviderSeedFetcher<'_> = &|config, outbound, url, headers| {
             if outbound.eq_ignore_ascii_case(xudao_config::DIRECT)
                 && matches!(
@@ -71,17 +71,21 @@ async fn prepare_config_inner(
                     .with_tcp_options(engine::tcp_options_for(config));
                 return fetch(&xudao_proxy::Outbound::Direct, &dialer, url, headers);
             }
-            let state = engine.get_or_init(|| {
-                Engine::new(config.clone())
-                    .map(|engine| engine.current())
-                    .map_err(|_| {
-                        xudao_config::ProviderRefreshError::new(
-                            "provider-route-engine-invalid",
-                            "engine rejected the provider startup routing table",
-                        )
-                    })
-            });
-            let state = state.as_ref().map_err(Clone::clone)?;
+            let mut cached = engine.borrow_mut();
+            let invalid = || {
+                xudao_config::ProviderRefreshError::new(
+                    "provider-route-engine-invalid",
+                    "engine rejected the provider startup routing table",
+                )
+            };
+            if cached
+                .as_ref()
+                .is_none_or(|state| state.config.as_ref() != config)
+            {
+                let state = Engine::new(config.clone()).map_err(|_| invalid())?;
+                *cached = Some(state.current());
+            }
+            let state = cached.as_ref().ok_or_else(invalid)?;
             let (outbound, dialer) = state.provider_route(outbound)?;
             fetch(outbound, dialer, url, headers)
         };

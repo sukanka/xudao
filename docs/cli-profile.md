@@ -14,7 +14,7 @@ profile:
 
 `PUT /proxies/{group}` records an explicit choice. At startup the CLI matches saved group and member names ignoring ASCII case. The group must still be a `select` and the member must occur in its current expanded membership. Removed choices fall back to `default-selected` or the first member. Other group types continue to use their own selection policy.
 
-`check` and `run` read the same choice table before downloading provider seeds. A static saved choice takes precedence at every level of a nested group, including groups used by the startup DNS dialer. If a saved choice could come from a provider, seed the cache before starting. An unreadable selector snapshot also requires a seed for a group-routed download. Refreshes use the live selection. [Provider routing](provider-fetch-routing.md)
+`check` and `run` read the same choice table before downloading provider seeds. A valid saved choice takes precedence at every level of a nested group, including groups used by the startup DNS dialer. Bootstrap can use provider members expanded from local files, caches, or subscriptions already staged during the load. If the saved choice is waiting for an unavailable subscription, the group selects `REJECT` until that member appears and a download that depends on the choice can remain pending. An unreadable selector snapshot requires a seed when it prevents resolving the download route. Refreshes use the live selection. [Provider routing](provider-fetch-routing.md)
 
 ## Fake-IP
 

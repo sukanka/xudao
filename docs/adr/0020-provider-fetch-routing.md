@@ -5,6 +5,7 @@
 - Related: [0006](0006-scheduled-provider-refresh.md), [0007](0007-zero-downtime-reload.md), [0009](0009-scheduled-rule-provider-refresh.md), [0013](0013-file-provider-refresh.md), [0014](0014-proxy-provider-health.md)
 
 [ADR 0025](0025-provider-live-updates.md) updates the publication path for scheduled and manual refresh.
+[ADR 0037](0037-deferred-http-providers.md) updates cold bootstrap and download dependency validation.
 
 ## Context
 

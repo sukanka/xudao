@@ -374,13 +374,12 @@ fn deferred_desktop_subscription_recovers_the_same_tls_settings_as_a_cache_load(
         .expect("recover subscription");
     let candidate = prepared.config.take().expect("changed provider");
     let warnings = std::mem::take(&mut prepared.warnings);
-    assert_eq!(
-        candidate
+    assert!(
+        !candidate
             .provider_source
             .as_ref()
             .unwrap()
-            .provider_initial_failure(source, "primary"),
-        None
+            .is_provider_deferred(source, "primary")
     );
     assert!(!cache.exists());
     prepared.publish(|| {}).expect("commit the validated cache");
@@ -429,11 +428,11 @@ fn loads_real_mihomo_config_when_configured() {
         .provider_source
         .as_ref()
         .expect("provider source");
-    if auto.providers.iter().any(|name| {
-        source
-            .provider_initial_failure(ProviderSource::Proxy, name)
-            .is_some()
-    }) {
+    if auto
+        .providers
+        .iter()
+        .any(|name| source.is_provider_deferred(ProviderSource::Proxy, name))
+    {
         assert!(
             !auto.members.is_empty(),
             "expected a surviving member or fallback"

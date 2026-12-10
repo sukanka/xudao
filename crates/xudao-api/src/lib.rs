@@ -601,7 +601,7 @@ fn proxy_provider_json(
         "vehicleType": provider_vehicle_type(provider.kind),
         "proxies": nodes,
     });
-    add_provider_initial_failure(&mut json, config, ProviderSource::Proxy, name);
+    add_provider_initial_status(&mut json, config, ProviderSource::Proxy, name);
     json
 }
 
@@ -659,22 +659,22 @@ fn rule_provider_json(config: &Config, name: &str, provider: &RuleProvider) -> V
         "format": provider.format,
         "ruleCount": provider.rule_count,
     });
-    add_provider_initial_failure(&mut json, config, ProviderSource::Rule, name);
+    add_provider_initial_status(&mut json, config, ProviderSource::Rule, name);
     json
 }
 
-fn add_provider_initial_failure(
+fn add_provider_initial_status(
     json: &mut Value,
     config: &Config,
     kind: ProviderSource,
     name: &str,
 ) {
-    if let Some(code) = config
-        .provider_source
-        .as_ref()
-        .and_then(|source| source.provider_initial_failure(kind, name))
-    {
-        json["initialFailureCode"] = json!(code);
+    if let Some(source) = &config.provider_source {
+        if source.provider_initialization_pending(kind, name) {
+            json["initializationPending"] = json!(true);
+        } else if let Some(code) = source.provider_initial_failure(kind, name) {
+            json["initialFailureCode"] = json!(code);
+        }
     }
 }
 

@@ -2,6 +2,9 @@
 
 Status accepted, 2026-12-11.
 
+[ADR 0037](0037-deferred-http-providers.md) updates cold bootstrap for saved
+choices supplied by provider members.
+
 ## Context
 
 A controller can change the active member of a select group. Clients can also keep a synthesized DNS answer across a daemon restart. Both operations depend on runtime state. HTTP providers can need a download route before the full group membership is available. [Provider routing](0020-provider-fetch-routing.md) · [Fake-IP flush](0023-fake-ip-cache-flush.md)

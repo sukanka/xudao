@@ -108,9 +108,8 @@ pub(crate) fn guard_deferred_selections(
         else {
             continue;
         };
-        if group.kind != GroupKind::Select
-            || updated_provider
-                .is_some_and(|updated| !group.providers.iter().any(|name| name == updated))
+        if updated_provider
+            .is_some_and(|updated| !group.providers.iter().any(|name| name == updated))
         {
             continue;
         }
@@ -123,12 +122,17 @@ pub(crate) fn guard_deferred_selections(
                 .get("proxies")
                 .and_then(Value::as_sequence)
                 .is_none_or(Vec::is_empty)
+            && group.members.len() == 1
+            && group.empty_fallback.as_ref() == group.members.first()
         {
             inputs
                 .groups_without_static_members
                 .insert(group.name.clone());
         } else {
             inputs.groups_without_static_members.remove(&group.name);
+        }
+        if group.kind != GroupKind::Select {
+            continue;
         }
         let missing = |name: &str| {
             !group
@@ -171,6 +175,88 @@ pub(crate) fn guard_deferred_selections(
     Ok(())
 }
 
+/// The expanded order already includes provider filters and name overrides.
+pub(crate) fn bootstrap_expanded_groups(
+    text: &str,
+    config: &Config,
+    inputs: &ProviderInputs,
+    selections: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, ProxyGroup>, ConfigError> {
+    let document: Value = serde_yaml_ng::from_str(text)?;
+    let Some(groups) = document.get("proxy-groups").and_then(Value::as_sequence) else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(groups
+        .iter()
+        .filter_map(|raw| {
+            let group = config.groups.get(raw.get("name")?.as_str()?)?;
+            if group.kind != GroupKind::Select
+                || inputs.groups_without_static_members.contains(&group.name)
+            {
+                return None;
+            }
+            let configured = raw.get("default-selected").and_then(Value::as_str);
+            let saved = selections.get(&group.name.to_ascii_lowercase());
+            let pending = group
+                .providers
+                .iter()
+                .any(|name| inputs.is_deferred(ProviderSource::Proxy, name));
+            let member = |choice: &str| {
+                group
+                    .members
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case(choice))
+            };
+            let selected = match (saved.map(String::as_str), configured) {
+                (Some(saved), _) if pending || member(saved).is_some() => member(saved),
+                (_, Some(default)) if pending || member(default).is_some() => member(default),
+                _ => {
+                    let first = group.members.first()?;
+                    if pending
+                        && raw
+                            .get("proxies")
+                            .and_then(Value::as_sequence)
+                            .is_none_or(Vec::is_empty)
+                        && group
+                            .providers
+                            .iter()
+                            .take_while(|name| {
+                                !config
+                                    .proxy_providers
+                                    .get(*name)
+                                    .is_some_and(|provider| provider.nodes.contains(first))
+                            })
+                            .any(|name| inputs.is_deferred(ProviderSource::Proxy, name))
+                    {
+                        return None;
+                    }
+                    Some(first)
+                }
+            }?;
+            // Selection guards can append REJECT to an expanded list. A choice
+            // can only use it here if it was also an original explicit member.
+            if selected == REJECT
+                && inputs.guarded_selections.contains_key(&group.name)
+                && !raw
+                    .get("proxies")
+                    .and_then(Value::as_sequence)
+                    .is_some_and(|members| {
+                        members.iter().any(|name| {
+                            name.as_str()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(REJECT))
+                        })
+                    })
+            {
+                return None;
+            }
+            Some((
+                group.name.clone(),
+                ProxyGroup::new(&group.name, GroupKind::Select, vec![selected.clone()]),
+            ))
+        })
+        .collect())
+}
+
 pub(crate) fn validate_selector(
     kind: &str,
     name: &str,
@@ -195,27 +281,17 @@ pub(crate) fn validate_selector(
 impl Config {
     /// Validate download routes after expanding proxy providers and groups.
     pub fn validate_provider_routes(&self) -> Result<(), ConfigError> {
-        let proxy_roots = self.proxy_providers.iter().map(|(name, provider)| {
-            (
-                "proxy provider",
-                name,
-                provider.kind,
-                provider.proxy.as_deref(),
-            )
-        });
-        let rule_roots = self.rule_provider_caches.iter().map(|(name, provider)| {
-            (
-                "rule provider",
-                name,
-                provider.kind,
-                provider.proxy.as_deref(),
-            )
-        });
-        let mut roots = proxy_roots
-            .chain(rule_roots)
-            .filter(|root| root.3.is_some())
-            .peekable();
-        if roots.peek().is_none() {
+        let specs = self
+            .proxy_providers
+            .iter()
+            .map(|(name, p)| (ProviderSource::Proxy, name, p.kind, p.proxy.as_deref()))
+            .chain(
+                self.rule_provider_caches
+                    .iter()
+                    .map(|(name, p)| (ProviderSource::Rule, name, p.kind, p.proxy.as_deref())),
+            );
+        let mut specs = specs.filter(|spec| spec.3.is_some()).peekable();
+        if specs.peek().is_none() {
             return Ok(());
         }
 
@@ -234,43 +310,33 @@ impl Config {
             .iter()
             .map(|(name, group)| (name.to_ascii_lowercase(), Route::Group(group)))
             .collect();
-        routes.extend(self.outbounds.keys().map(|name| {
+        routes.extend(self.outbounds.iter().map(|(name, outbound)| {
             let key = name.to_ascii_lowercase();
             let owner = owners.get(&key).copied();
-            (key, Route::Outbound { name, owner })
+            let reject = matches!(outbound, crate::Outbound::Reject);
+            (key, Route::Outbound { owner, reject })
         }));
 
+        let inputs = self.provider_source.as_ref().map(|source| &source.inputs);
         let mut checked = BTreeSet::new();
-        for (kind, name, source, selector) in roots {
-            validate_selector(kind, name, source, selector)?;
+        let mut roots = Vec::new();
+        let mut parents = BTreeMap::<_, Vec<_>>::new();
+        let mut viable = Vec::new();
+        for (kind, name, source, selector) in specs {
+            validate_selector(kind.label(), name, source, selector)?;
             let Some(selector) = selector else { continue };
-            let context = format!("{kind} `{name}` download selector `{selector}`");
-            let start = if kind == "proxy provider" {
-                Dependency::Provider(name)
-            } else {
-                route_dependency(&routes, selector, &context)?
+            let context = format!("{} `{name}` download selector `{selector}`", kind.label());
+            let selected = route_dependency(&routes, selector, &context)?;
+            let start = match kind {
+                ProviderSource::Proxy => Dependency::Provider(name),
+                ProviderSource::Rule => selected,
             };
-            let mut visiting = BTreeSet::new();
-            let mut stack = vec![(start, false)];
-            while let Some((node, exiting)) = stack.pop() {
-                if exiting {
-                    visiting.remove(&node);
-                    checked.insert(node);
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                if !checked.insert(node) {
                     continue;
                 }
-                if checked.contains(&node) {
-                    continue;
-                }
-                if !visiting.insert(node) {
-                    let (kind, name) = match node {
-                        Dependency::Provider(name) => ("proxy provider", name),
-                        Dependency::Route(key) => ("route", routes[key].name()),
-                    };
-                    return Err(ConfigError::Invalid(format!(
-                        "{context} has a dependency cycle involving {kind} `{name}` [provider-route-cycle]"
-                    )));
-                }
-                stack.push((node, true));
+                let mut dependencies = Vec::new();
                 match node {
                     Dependency::Provider(name) => {
                         let provider = self.proxy_providers.get(name).ok_or_else(|| {
@@ -279,12 +345,23 @@ impl Config {
                             ))
                         })?;
                         if let Some(selector) = provider.proxy.as_deref() {
-                            stack.push((route_dependency(&routes, selector, &context)?, false));
+                            let selected = route_dependency(&routes, selector, &context)?;
+                            if !provider.nodes.is_empty() && fixed_reject(&routes, selected, inputs)
+                            {
+                                viable.push(node);
+                            } else {
+                                dependencies.push(selected);
+                            }
+                        } else {
+                            viable.push(node);
                         }
                     }
-                    Dependency::Route(key) => match routes[key] {
-                        Route::Group(group) => {
-                            let members: &[String] = if group.kind == GroupKind::Select {
+                    Dependency::Route(key) => match routes.get(key).copied() {
+                        Some(Route::Group(group)) => {
+                            let waiting = awaiting_group_members(group, inputs);
+                            let members: &[String] = if waiting {
+                                &[]
+                            } else if group.kind == GroupKind::Select {
                                 group
                                     .default_member()
                                     .or_else(|| group.members.first())
@@ -293,63 +370,119 @@ impl Config {
                                 &group.members
                             };
                             for member in members {
-                                stack.push((route_dependency(&routes, member, &context)?, false));
+                                dependencies.push(route_dependency(&routes, member, &context)?);
                             }
-                            if let Some(source) = &self.provider_source {
-                                // An empty fallback is only temporary. Validate the
-                                // dependency once the missing provider supplies nodes.
-                                let provider_selected = group.kind != GroupKind::Select
-                                    || source
-                                        .inputs
-                                        .groups_without_static_members
-                                        .contains(&group.name)
-                                    || source
-                                        .inputs
-                                        .guarded_selections
-                                        .get(&group.name)
-                                        .is_some_and(|choice| {
-                                            !group.members.iter().any(|member| {
-                                                member.eq_ignore_ascii_case(&choice.member)
-                                            })
-                                        });
-                                if provider_selected {
-                                    for name in &group.providers {
-                                        if source.inputs.is_deferred(ProviderSource::Proxy, name) {
-                                            stack.push((Dependency::Provider(name), false));
-                                        }
+                            if let Some(inputs) = inputs
+                                && (waiting || group.kind != GroupKind::Select)
+                            {
+                                for name in &group.providers {
+                                    if inputs.is_deferred(ProviderSource::Proxy, name) {
+                                        dependencies.push(Dependency::Provider(name));
                                     }
                                 }
                             }
                         }
-                        Route::Outbound { owner, .. } => {
-                            if let Some(owner) = owner {
-                                stack.push((Dependency::Provider(owner), false));
+                        Some(Route::Outbound { owner, reject }) => {
+                            if !reject {
+                                if let Some(owner) = owner {
+                                    dependencies.push(Dependency::Provider(owner));
+                                } else {
+                                    viable.push(node);
+                                }
                             }
+                        }
+                        None => {
+                            return Err(ConfigError::Invalid(format!(
+                                "{context} references unknown outbound or group `{key}` [provider-route-unknown]"
+                            )));
                         }
                     },
                 }
+                for dependency in dependencies {
+                    parents.entry(dependency).or_default().push(node);
+                    stack.push(dependency);
+                }
+            }
+            roots.push((start, selected, context));
+        }
+
+        // Select groups have one fixed edge. A health or load-balancing group
+        // needs an independent path, even when some of its branches loop back
+        // to the requesting provider. Walk back from independent outbounds.
+        let mut reachable = BTreeSet::new();
+        while let Some(node) = viable.pop() {
+            if reachable.insert(node)
+                && let Some(parents) = parents.remove(&node)
+            {
+                viable.extend(parents);
+            }
+        }
+        for (start, selected, context) in roots {
+            if !reachable.contains(&start) && !fixed_reject(&routes, selected, inputs) {
+                return Err(ConfigError::Invalid(format!(
+                    "{context} has no independent usable outbound [provider-route-cycle]"
+                )));
             }
         }
         Ok(())
     }
 }
 
+fn awaiting_group_members(group: &ProxyGroup, inputs: Option<&ProviderInputs>) -> bool {
+    inputs.is_some_and(|inputs| {
+        inputs.groups_without_static_members.contains(&group.name)
+            || inputs
+                .guarded_selections
+                .get(&group.name)
+                .is_some_and(|choice| {
+                    !group
+                        .members
+                        .iter()
+                        .any(|member| member.eq_ignore_ascii_case(&choice.member))
+                })
+    })
+}
+
 #[derive(Clone, Copy)]
 enum Route<'a> {
     Group(&'a ProxyGroup),
     Outbound {
-        name: &'a str,
         owner: Option<&'a str>,
+        reject: bool,
     },
 }
 
-impl<'a> Route<'a> {
-    fn name(self) -> &'a str {
-        match self {
-            Self::Group(group) => &group.name,
-            Self::Outbound { name, .. } => name,
+// A statically chosen REJECT is a valid explicit policy. It cannot ground a
+// health group's dependency on an otherwise unavailable subscription.
+fn fixed_reject<'a>(
+    routes: &'a BTreeMap<String, Route<'a>>,
+    mut node: Dependency<'a>,
+    inputs: Option<&ProviderInputs>,
+) -> bool {
+    for _ in 0..=16 {
+        let Dependency::Route(key) = node else {
+            return false;
+        };
+        match routes.get(key).copied() {
+            Some(Route::Outbound {
+                owner: None,
+                reject,
+            }) => return reject,
+            Some(Route::Group(group))
+                if group.kind == GroupKind::Select && !awaiting_group_members(group, inputs) =>
+            {
+                let Some(member) = group.default_member().or_else(|| group.members.first()) else {
+                    return false;
+                };
+                let Ok(next) = route_dependency(routes, member, "") else {
+                    return false;
+                };
+                node = next;
+            }
+            _ => return false,
         }
     }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

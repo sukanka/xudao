@@ -79,20 +79,24 @@ impl ProviderUpdates {
         initial_retry: bool,
     ) -> Result<ProviderCacheStatus> {
         let (reply, result) = oneshot::channel();
-        self.0
-            .try_send(Request {
-                source,
-                name: name.to_owned(),
-                initial_retry,
-                reply,
-            })
-            .map_err(|error| match error {
+        let request = Request {
+            source,
+            name: name.to_owned(),
+            initial_retry,
+            reply,
+        };
+        if initial_retry {
+            // Queue pressure must not consume a provider's one startup attempt.
+            self.0.send(request).await.map_err(|_| retired())?;
+        } else {
+            self.0.try_send(request).map_err(|error| match error {
                 mpsc::error::TrySendError::Closed(_) => retired(),
                 mpsc::error::TrySendError::Full(_) => ProviderRefreshError::new(
                     "provider-refresh-busy",
                     "provider update queue is full",
                 ),
             })?;
+        }
         result.await.map_err(|_| retired())?
     }
 }
@@ -142,6 +146,9 @@ impl Spec<'_> {
             .url
             .ok_or_else(|| ProviderRefreshError::new("invalid-url", "HTTP provider has no URL"))?;
         if let Some(selector) = self.selector {
+            #[cfg(target_os = "linux")]
+            let (outbound, dialer) = state.live_provider_route(selector)?;
+            #[cfg(not(target_os = "linux"))]
             let (outbound, dialer) = state.provider_route(selector)?;
             let (url, headers) = routed_provider_request(kind, self.name, url, self.headers)?;
             return xudao_proxy::http_download::get(
@@ -305,7 +312,7 @@ async fn update(
 struct ScheduledProvider {
     source: ProviderSource,
     name: String,
-    interval: Duration,
+    interval: Option<Duration>,
     initial_retry: Option<Duration>,
     next_due: Option<Instant>,
     file: Option<PathBuf>,
@@ -319,13 +326,26 @@ fn is_deferred(config: &Config, source: ProviderSource, name: &str) -> bool {
         .is_some_and(|loaded| loaded.is_provider_deferred(source, name))
 }
 
+fn provider_initialization_pending(config: &Config, source: ProviderSource, name: &str) -> bool {
+    config
+        .provider_source
+        .as_ref()
+        .is_some_and(|loaded| loaded.provider_initialization_pending(source, name))
+}
+
 fn scheduled_providers(config: &Config) -> Vec<ScheduledProvider> {
     let now = Instant::now();
     let mut files = 0;
     let scheduled = specs(config)
         .filter_map(|spec| {
-            let secs = spec.interval.filter(|value| *value > 0)?;
-            let interval = Duration::from_secs(secs.max(MIN_PROVIDER_REFRESH_INTERVAL_SECS));
+            let pending = provider_initialization_pending(config, spec.source, spec.name);
+            let interval = spec
+                .interval
+                .filter(|value| *value > 0)
+                .map(|secs| Duration::from_secs(secs.max(MIN_PROVIDER_REFRESH_INTERVAL_SECS)));
+            if interval.is_none() && !pending {
+                return None;
+            }
             let file = (spec.kind == ProxyProviderKind::File).then(|| spec.path.to_owned());
             if file.is_some() {
                 files += 1;
@@ -333,10 +353,23 @@ fn scheduled_providers(config: &Config) -> Vec<ScheduledProvider> {
                     return None;
                 }
             }
-            let initial_retry =
-                is_deferred(config, spec.source, spec.name).then_some(INITIAL_RETRY_DELAY);
-            let next_due = now.checked_add(initial_retry.unwrap_or(interval));
-            if now.checked_add(interval).is_none() {
+            let deferred = is_deferred(config, spec.source, spec.name);
+            let initial_retry = deferred.then_some(if pending {
+                INITIAL_RETRY_DELAY
+            } else {
+                INITIAL_RETRY_DELAY * 2
+            });
+            let next_due = if pending {
+                Some(now)
+            } else {
+                let delay = if deferred {
+                    Some(INITIAL_RETRY_DELAY)
+                } else {
+                    interval
+                };
+                delay.and_then(|delay| now.checked_add(delay))
+            };
+            if interval.is_some_and(|interval| now.checked_add(interval).is_none()) {
                 tracing::warn!(
                     provider = spec.name,
                     "provider interval exceeds the scheduler clock range"
@@ -414,14 +447,19 @@ async fn schedule(
                 }
                 file_budget -= 1;
             }
-            provider.next_due = now.checked_add(provider.interval);
+            provider.next_due = provider
+                .interval
+                .and_then(|interval| now.checked_add(interval));
             let result = provider.check(&updates, source.as_ref()).await;
             if let Some(delay) = provider.initial_retry {
-                provider.initial_retry = result
-                    .is_err()
-                    .then_some((delay * 2).min(MAX_INITIAL_RETRY_DELAY));
-                provider.next_due =
-                    Instant::now().checked_add(provider.initial_retry.unwrap_or(provider.interval));
+                let retry = provider.interval.is_some() && result.is_err();
+                let next_delay = if retry {
+                    Some(delay)
+                } else {
+                    provider.interval
+                };
+                provider.initial_retry = retry.then_some((delay * 2).min(MAX_INITIAL_RETRY_DELAY));
+                provider.next_due = next_delay.and_then(|delay| Instant::now().checked_add(delay));
             }
             match result {
                 Ok(ProviderCacheStatus::Changed) => {
@@ -482,7 +520,7 @@ mod tests {
             schedule
                 .iter()
                 .filter(|item| item.file.is_some())
-                .all(|item| item.interval == Duration::from_secs(60))
+                .all(|item| item.interval == Some(Duration::from_secs(60)))
         );
         assert!(
             schedule

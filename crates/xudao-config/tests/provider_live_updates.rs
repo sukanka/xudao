@@ -56,10 +56,7 @@ rules: ['RULE-SET,shared,implicit', 'MATCH,REJECT']
         source.provider_initial_failure(ProviderSource::Proxy, "shared"),
         Some("fetch-transport")
     );
-    assert_eq!(
-        source.provider_initial_failure(ProviderSource::Proxy, "peer"),
-        None
-    );
+    assert!(!source.is_provider_deferred(ProviderSource::Proxy, "peer"));
     assert!(!loaded.warnings.join(" ").contains("synthetic"));
     assert!(!dir.path().join("missing.yaml").exists());
     assert!(!dir.path().join("missing.txt").exists());
@@ -198,10 +195,7 @@ rules: ['RULE-SET,pending,empty', 'MATCH,configured']
     }
     assert_eq!(next.groups["empty"].members, ["restored"]);
     let source = next.provider_source.as_ref().expect("provider source");
-    assert_eq!(
-        source.provider_initial_failure(ProviderSource::Proxy, "c"),
-        None
-    );
+    assert!(!source.is_provider_deferred(ProviderSource::Proxy, "c"));
     assert_eq!(
         source.provider_initial_failure(ProviderSource::Proxy, "d"),
         Some("fetch-timeout")

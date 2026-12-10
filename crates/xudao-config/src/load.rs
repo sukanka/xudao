@@ -14,13 +14,14 @@ use crate::model::{
 };
 use crate::native;
 use crate::provider_files::{
-    CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, ProviderFiles, ProviderSeedFetcher,
-    SeedFetcher, SelectionLoader, publish_seeds,
+    CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, PENDING_ROUTE, ProviderFiles,
+    ProviderSeedFetcher, SeedFetcher, SelectionLoader, publish_seeds,
 };
 use crate::provider_update::{ProviderInputs, ProviderSource};
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ROUTED_SEED_ROUNDS: usize = 16;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 const MAX_PRIVATE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -385,9 +386,19 @@ impl std::fmt::Debug for ProviderConfigSource {
 }
 
 impl ProviderConfigSource {
-    /// A provider whose initial HTTP fetch failed and has yet to publish a body.
+    /// A provider without an accepted body after cold startup.
     pub fn is_provider_deferred(&self, source: ProviderSource, name: &str) -> bool {
-        self.provider_initial_failure(source, name).is_some()
+        self.inputs.is_deferred(source, name)
+    }
+
+    /// Cold bootstrap left the route to the daemon, and no body has been accepted yet.
+    pub fn provider_initialization_pending(&self, source: ProviderSource, name: &str) -> bool {
+        self.deferred_code(source, name) == Some(PENDING_ROUTE)
+    }
+
+    /// Canonical names of groups using an empty fallback while awaiting subscriptions.
+    pub fn temporary_group_fallbacks(&self) -> &BTreeSet<String> {
+        &self.inputs.groups_without_static_members
     }
 
     /// Stable code for the initial failure, present until a body is committed.
@@ -396,6 +407,11 @@ impl ProviderConfigSource {
         source: ProviderSource,
         name: &str,
     ) -> Option<&'static str> {
+        self.deferred_code(source, name)
+            .filter(|code| *code != PENDING_ROUTE)
+    }
+
+    fn deferred_code(&self, source: ProviderSource, name: &str) -> Option<&'static str> {
         self.inputs
             .deferred
             .get(&(source, name.to_owned()))
@@ -455,31 +471,38 @@ impl ProviderConfigSource {
         let mut result = match self.format {
             ConfigFormat::Toml => native::parse_with_files(&self.text, base, files)?,
             ConfigFormat::MihomoYaml => {
-                let mut result = match mihomo::parse_with_files(&self.text, base, files) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        let projected = crate::provider_routes::deferred_group_fallbacks(
-                            &self.text,
-                            files.inputs.get_mut(),
-                            Some(&error),
-                        )?;
-                        let Some(projected) = projected else {
-                            return Err(error);
-                        };
-                        // Group expansion follows the subscription downloads and
-                        // precedes rule providers. Reuse every subscription observation.
-                        files.restart_parse();
-                        mihomo::parse_with_files(&projected, base, files)?
+                let mut rounds = 0;
+                loop {
+                    let mut result = match mihomo::parse_with_files(&self.text, base, files) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            let projected = crate::provider_routes::deferred_group_fallbacks(
+                                &self.text,
+                                files.inputs.get_mut(),
+                                Some(&error),
+                            )?;
+                            let Some(projected) = projected else {
+                                return Err(error);
+                            };
+                            files.restart_parse();
+                            mihomo::parse_with_files(&projected, base, files)?
+                        }
+                    };
+                    crate::provider_routes::guard_deferred_selections(
+                        &self.text,
+                        &mut result.config,
+                        files.inputs.get_mut(),
+                        files.selections.as_ref(),
+                        None,
+                    )?;
+                    if rounds == MAX_ROUTED_SEED_ROUNDS
+                        || !files.resume_routed_seeds(&self.text, &result.config)?
+                    {
+                        break result;
                     }
-                };
-                crate::provider_routes::guard_deferred_selections(
-                    &self.text,
-                    &mut result.config,
-                    files.inputs.get_mut(),
-                    files.selections.as_ref(),
-                    None,
-                )?;
-                result
+                    rounds += 1;
+                    files.restart_parse();
+                }
             }
         };
         let mut source = self.clone();
@@ -513,11 +536,16 @@ impl ProviderConfigSource {
             let mut inputs = files.inputs.take();
             inputs.identify_shared_paths(&result.config, self.private.is_some());
             inputs.validate(&result.config)?;
-            for ((kind, name), error) in &inputs.deferred {
+            for ((kind, name), entry) in &inputs.deferred {
+                let status = if entry.code == PENDING_ROUTE {
+                    "awaits initialization through its live selector"
+                } else {
+                    "is unavailable after initial download"
+                };
                 result.warnings.push(format!(
-                    "{} {name:?} is unavailable after initial download [{}]",
+                    "{} {name:?} {status} [{}]",
                     kind.label(),
-                    error.code,
+                    entry.code
                 ));
             }
             source.inputs = inputs;

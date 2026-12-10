@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use xudao_config::{DnsMode, GroupKind, PreparedConfig, ProfileConfig};
+use xudao_config::{DnsMode, GroupKind, PreparedConfig, ProfileConfig, ProviderRefreshError};
 use xudao_dns::FakeIpSnapshot;
+use xudao_proxy::{Dialer, Outbound};
 
 use super::{CoreError, Engine, EngineState, SelectorChoice};
 mod storage;
@@ -192,6 +193,74 @@ impl Engine {
 }
 
 impl EngineState {
+    pub(crate) fn live_provider_route(
+        &self,
+        selector: &str,
+    ) -> Result<(&Outbound, &Dialer), ProviderRefreshError> {
+        let Some(fallbacks) = self
+            .config
+            .provider_source
+            .as_ref()
+            .map(|source| source.temporary_group_fallbacks())
+            .filter(|fallbacks| !fallbacks.is_empty())
+        else {
+            return self.provider_route(selector);
+        };
+
+        let active = self
+            .generation_active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*active {
+            return Err(crate::provider_refresh::retired());
+        }
+        let unavailable = || {
+            ProviderRefreshError::new(
+                "provider-route-unavailable",
+                "download selector has no available outbound",
+            )
+        };
+        // A nested choice must come from one selector revision. choose_member
+        // reads selection state itself and advances each round-robin group once.
+        let revision = || {
+            self.shared
+                .group_selection
+                .read()
+                .map(|selection| selection.revision)
+                .map_err(|_| unavailable())
+        };
+        let initial_revision = revision()?;
+        let mut member = selector.to_owned();
+        for depth in 0..=16 {
+            if let Some((canonical, outbound)) = self.find_outbound(&member) {
+                if initial_revision != revision()? {
+                    return Err(unavailable());
+                }
+                self.activate_provider_node(canonical);
+                return Ok((outbound, &self.dialer));
+            }
+            if depth == 16 {
+                break;
+            }
+            let (canonical, group) = self.find_group(&member).ok_or_else(unavailable)?;
+            member = self
+                .choose_member(canonical, group, true)
+                .ok_or_else(unavailable)?;
+            if fallbacks.contains(canonical)
+                && group
+                    .empty_fallback
+                    .as_ref()
+                    .is_some_and(|fallback| fallback.eq_ignore_ascii_case(&member))
+            {
+                return Err(ProviderRefreshError::new(
+                    "provider-route-unavailable",
+                    "download selector is still waiting for provider members",
+                ));
+            }
+        }
+        Err(unavailable())
+    }
+
     pub(crate) fn restore_recovered_saved_selections(&self) {
         let Some(source) = &self.config.provider_source else {
             return;

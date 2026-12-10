@@ -8,10 +8,10 @@ Native TOML supports HTTP rule providers.
 
 ```yaml
 proxies:
-  - { name: bootstrap, type: socks5, server: 192.0.2.10, port: 1080 }
+  - {name: bootstrap, type: socks5, server: 192.0.2.10, port: 1080}
 
 proxy-groups:
-  - { name: downloads, type: select, proxies: [bootstrap] }
+  - {name: downloads, type: select, proxies: [bootstrap]}
 
 proxy-providers:
   subscription:
@@ -47,18 +47,26 @@ The loader uses existing caches offline. Use a trusted copy of the
 subscription or rule set when seeding a cache, and give each provider its own
 cache path. [Provider cache paths](config.md#5-mihomo-yaml-frontend)
 
-On a cold `check` or `run`, a missing cache can be downloaded through a built-in
-or static outbound, including through nested `select` groups. A saved selection takes precedence. A group without a saved choice uses
-its configured `default-selected` if it matches an explicit member, or its
-first member. For example, a `select` group with `[DIRECT, auto, default]`
+On a cold `check` or `run`, a missing cache can be downloaded through a known
+outbound, including through nested `select` groups. A valid saved selection
+takes precedence over a matching `default-selected` and the first member.
+The loader can use members expanded from local files, caches, and downloads
+staged during the same load. It uses the configured group filters and order.
+For example, a `select` group with `[DIRECT, auto, default]`
 starts on DIRECT when no default is configured. The `auto` and `default`
 branches can still use the subscriptions being downloaded.
 
-A group needs a seed when its saved choice, first member or configured default depends on
-provider expansion, or when selection depends on health or load balancing.
-A provider-derived outbound also needs a seed. The error
-`provider-route-cache-required` identifies the cache path. A selected proxy
-uses the runtime proxy transport and a failed route fails the download.
+A valid selector that needs live group selection or unavailable subscription
+members leaves its provider pending with a `provider-route-pending` warning.
+`check` validates the configuration and available bodies. `run` also tries
+the pending download as soon as the provider worker starts, through the
+original selector. A zero or omitted interval gives that provider one
+post-start attempt and allows manual updates. A positive interval enables
+retries and regular polling after recovery. An unreadable saved-selection
+snapshot still requires a seed when it prevents resolving the cold route.
+A missing cache with no routed bootstrap transport still reports
+`provider-route-cache-required`. A selected proxy uses the runtime proxy
+transport and a failed route fails the download.
 DIRECT origins can use hostnames and the configured direct DNS policy, with
 static routes available for DNS upstreams. Providers without `proxy` keep the
 existing direct download path. [CLI profile persistence](cli-profile.md)
@@ -79,14 +87,20 @@ bootstrap still available. This avoids applying startup group defaults in
 place of live selections.
 
 Selectors use case-insensitive outbound and group names. Validation follows
-nested select defaults against expanded members and checks possible members
-of health-based and load-balancing groups. A selected provider node adds a
-dependency on its supplying provider. Unknown selectors, cycles, empty
-selectors, and selectors on file providers fail validation. A positive
-interval schedules refresh with a 60-second minimum once a body is available.
-After a transient cold-start failure, a deferred provider retries on a shorter
-schedule using the same routing policy. An absent or zero interval disables
-scheduled downloads. [Cold-start recovery](provider-live-updates.md#startup-during-an-http-outage)
+nested select defaults against expanded members. A selected provider node
+adds a dependency on its supplying provider. Health-based and load-balancing
+groups need an independent usable branch, which can come from a provider
+that can initialize independently. Temporary empty-group fallbacks cannot
+satisfy a download dependency. A live download fails if the current selection
+leads through a group to its temporary empty fallback while it awaits
+subscription members. The same outbound remains usable when selected through
+an independent branch. Unknown selectors, unrooted dependency
+cycles, empty selectors, and selectors on file providers fail validation.
+
+With a positive `interval`, the worker retries a transient cold-start failure
+through the configured route after one second. Further failures back off to a
+maximum of 30 seconds. Once a body is accepted, regular polling uses the
+configured interval with a 60-second minimum. [Cold-start recovery](provider-live-updates.md#startup-with-unavailable-http-provider-bodies)
 
 ## Routing and HTTP limits
 

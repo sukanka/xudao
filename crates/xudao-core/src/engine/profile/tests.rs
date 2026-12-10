@@ -70,6 +70,59 @@ rules: ['MATCH,Manual']
     assert_eq!(store.load_selections().unwrap()["manual"], "DIRECT");
 }
 
+#[test]
+fn guarded_provider_route_advances_round_robin_once_per_attempt() {
+    let dir = tempfile::tempdir().expect("data directory");
+    let base = dir.path();
+    let path = base.join("config.yaml");
+    fs::write(
+        &path,
+        r#"
+mixed-port: 7890
+proxy-providers:
+  p: {type: http, proxy: DIRECT, path: p.yaml, url: 'http://127.0.0.1:1/provider'}
+proxy-groups:
+  - {name: download, type: load-balance, proxies: [waiting, DIRECT]}
+  - {name: waiting, type: select, use: [p], empty-fallback: DIRECT}
+rules: ['MATCH,waiting']
+"#,
+    )
+    .expect("configure waiting branch");
+    let prepared = xudao_config::prepare_from_path_with_routes(&path, base, &|_, _, _, _| {
+        Err(ProviderRefreshError::http_status(503))
+    })
+    .expect("prepare during outage");
+    let engine = Engine::new(prepared.loaded.config).expect("engine");
+    let state = engine.current();
+    assert_eq!(
+        state.resolve_route("waiting", 0).map(|route| route.0),
+        Some("DIRECT")
+    );
+    assert_eq!(
+        state
+            .live_provider_route("download")
+            .err()
+            .expect("selected fallback was guarded")
+            .code(),
+        "provider-route-unavailable"
+    );
+    assert_eq!(state.group_now("download").as_deref(), Some("DIRECT"));
+    let (outbound, _) = state
+        .live_provider_route("download")
+        .expect("explicit DIRECT member");
+    assert!(matches!(outbound, Outbound::Direct));
+    assert_eq!(state.group_now("download").as_deref(), Some("waiting"));
+    state.retire();
+    assert_eq!(
+        state
+            .live_provider_route("download")
+            .err()
+            .expect("retired state")
+            .code(),
+        "provider-refresh-retired"
+    );
+}
+
 #[tokio::test]
 async fn orderly_restart_restores_valid_choices_and_both_fake_ip_indexes() {
     let dir = tempfile::tempdir().expect("data directory");
@@ -208,7 +261,7 @@ async fn reload_transfers_live_state_and_only_accepted_disables_remove_files() {
 }
 
 #[tokio::test]
-async fn cold_downloads_follow_nested_saved_routes_or_require_a_seed() {
+async fn cold_downloads_follow_nested_saved_routes_and_reject_an_unreadable_profile() {
     let dir = tempfile::tempdir().expect("data directory");
     let base = dir.path();
     let path = base.join("config.yaml");
@@ -251,31 +304,42 @@ async fn cold_downloads_follow_nested_saved_routes_or_require_a_seed() {
     store
         .write(SELECTED, &[("outer", "inner"), ("inner", "derived")])
         .expect("provider choice");
-    let error = load()
-        .err()
-        .expect("provider-derived selection requires seed");
-    assert!(
-        error.to_string().contains("provider-route-cache-required"),
-        "{error}"
-    );
-    assert_eq!(routed.borrow().len(), 1);
-    fs::write(base.join("rules.txt"), "blocked.test\n").expect("seed");
+    let prepared = load().expect("saved provider-derived selection is locally available");
+    assert_eq!(&*routed.borrow(), &["REJECT", "derived"]);
+    assert!(!base.join("rules.txt").exists());
     let engine = store
-        .build_engine(&load().expect("seeded load"))
-        .expect("build seeded routes");
+        .build_engine(&prepared)
+        .expect("build prepared routes");
+    assert_eq!(engine.group_now("outer").as_deref(), Some("inner"));
     assert_eq!(engine.group_now("inner").as_deref(), Some("derived"));
+    assert_eq!(engine.config().rule_providers["rules"].rule_count, 1);
+    prepared.publish().expect("publish downloaded rules");
+    assert_eq!(
+        fs::read(base.join("rules.txt")).expect("rule cache"),
+        b"blocked.test\n"
+    );
+    let reloaded = prepare_config_for_reload(path.clone(), base.to_owned())
+        .await
+        .expect("reload from published cache");
+    assert_eq!(reloaded.loaded.config.rule_providers["rules"].rule_count, 1);
 
     fs::remove_file(base.join("rules.txt")).expect("remove seed");
     fs::write(base.join("profile/selected.json"), b"invalid").expect("damage selector snapshot");
-    assert!(load().is_err());
-    assert_eq!(routed.borrow().len(), 1);
+    let error = load()
+        .err()
+        .expect("unreadable choices require the missing seed");
+    assert!(
+        error.to_string().contains("[profile-selected-invalid]"),
+        "{error}"
+    );
+    assert_eq!(routed.borrow().len(), 2);
     fs::write(
         &path,
         yaml.replace("store-selected: true", "store-selected: false"),
     )
     .expect("disable selector restore");
     load().expect("disabled selections use the configured route");
-    assert_eq!(&*routed.borrow(), &["REJECT", "DIRECT"]);
+    assert_eq!(&*routed.borrow(), &["REJECT", "derived", "DIRECT"]);
 }
 
 #[test]
