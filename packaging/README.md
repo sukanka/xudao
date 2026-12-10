@@ -166,7 +166,14 @@ Geo databases are discovered in the `--directory` path (`/etc/xudao`) as
 `GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat`, unless
 `general.geoip_path` or `general.geosite_path` overrides them. They are
 read-only to the service and are not secrets; mode `0644` is sufficient. See
-[`../docs/config.md`](../docs/config.md) for discovery precedence.
+[`../docs/config.md`](../docs/config.md#geo-data) for discovery precedence.
+Eligible mihomo YAML profiles can acquire missing databases from configured
+URLs. The service user owns the managed cache in `/var/lib/xudao/.xudao-geo/`.
+The service unit provisions the state directory, and xudao can create it when
+the caller can write to its parent. Run `check` as the service user to reuse
+the cache. A matching cache remains usable when overdue. Set `geo-auto-update`
+with a positive interval to enable refresh in the running daemon.
+[Geo acquisition and refresh](../docs/config.md#automatic-acquisition-on-linux) · [ADR 0035](../docs/adr/0035-managed-mihomo-geo-data.md)
 
 ### Provider caches
 

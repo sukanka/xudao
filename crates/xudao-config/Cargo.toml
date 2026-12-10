@@ -29,6 +29,9 @@ uuid.workspace = true
 xudao-common = { path = "../xudao-common" }
 xudao-rules = { path = "../xudao-rules" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
 criterion.workspace = true
 tempfile = "3"

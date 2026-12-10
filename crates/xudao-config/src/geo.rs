@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,8 +9,9 @@ use ipnet::IpNet;
 use xudao_rules::{DomainMatcher, IpMatcher, Rule};
 
 use crate::error::ConfigError;
+use crate::{Config, DnsConfig};
 
-pub(crate) const MAX_GEO_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_GEO_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_GEOSITE_DOMAINS: usize = 200_000;
 
 pub(crate) fn expand_geo_rules(
@@ -22,22 +23,8 @@ pub(crate) fn expand_geo_rules(
 ) -> Result<Vec<Rule>, ConfigError> {
     expand_with_geo_paths(
         rules,
-        || {
-            resolve_geo_path(
-                geoip_path,
-                "XUDAO_GEOIP_PATH",
-                base,
-                &["GeoIP.dat", "geoip.dat"],
-            )
-        },
-        || {
-            resolve_geo_path(
-                geosite_path,
-                "XUDAO_GEOSITE_PATH",
-                base,
-                &["GeoSite.dat", "geosite.dat"],
-            )
-        },
+        || discover_geoip_path(geoip_path, base),
+        || resolve_geosite_path(geosite_path, base),
         warnings,
     )
 }
@@ -49,17 +36,26 @@ pub(crate) fn expand_with_geo_paths(
     geosite_path: impl FnOnce() -> Option<PathBuf>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Rule>, ConfigError> {
-    let needs_geoip = rules.iter().any(rule_needs_geoip);
-    let needs_geosite = rules.iter().any(rule_needs_geosite);
+    expand_with_geo_data(
+        rules,
+        || geoip_path().as_deref().map(load_geoip).transpose(),
+        || geosite_path().as_deref().map(GeoSiteData::load).transpose(),
+        warnings,
+    )
+}
+
+pub(crate) fn expand_with_geo_data(
+    rules: Vec<Rule>,
+    load_ip: impl FnOnce() -> Result<Option<GeoIpList>, ConfigError>,
+    load_site: impl FnOnce() -> Result<Option<GeoSiteData>, ConfigError>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Rule>, ConfigError> {
+    let needs_geoip = rules.iter().any(|rule| rule_needs_geoip(rule, false));
+    let needs_geosite = rules.iter().any(|rule| rule_needs_geosite(rule, false));
 
     let geoip = if needs_geoip {
-        match geoip_path() {
-            Some(path) => Some(decode_geoip(&read_file(&path)?).map_err(|error| {
-                ConfigError::Invalid(format!(
-                    "failed to parse geoip data {}: {error}",
-                    path.display()
-                ))
-            })?),
+        match load_ip()? {
+            Some(data) => Some(data),
             None => {
                 let count = count_geoip(&rules);
                 warnings.push(format!(
@@ -72,8 +68,8 @@ pub(crate) fn expand_with_geo_paths(
         None
     };
     let geosite = if needs_geosite {
-        match geosite_path() {
-            Some(path) => Some(GeoSiteData::load(&path)?),
+        match load_site()? {
+            Some(data) => Some(data),
             None => {
                 let count = count_geosite(&rules);
                 warnings.push(format!(
@@ -121,12 +117,12 @@ pub struct GeoSiteData {
 
 impl GeoSiteData {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let data = read_file(path)?;
-        let list = decode_geosite(&data).map_err(|error| {
-            ConfigError::Invalid(format!(
-                "failed to parse geosite data {}: {error}",
-                path.display()
-            ))
+        Self::decode(&read_file(path)?, &path.display())
+    }
+
+    pub(crate) fn decode(data: &[u8], label: &impl std::fmt::Display) -> Result<Self, ConfigError> {
+        let list = decode_geosite(data).map_err(|error| {
+            ConfigError::Invalid(format!("failed to parse geosite data {label}: {error}"))
         })?;
         Ok(Self { list })
     }
@@ -199,6 +195,111 @@ impl GeoSiteData {
     }
 }
 
+pub(crate) fn load_geoip(path: &Path) -> Result<GeoIpList, ConfigError> {
+    decode_geoip_data(&read_file(path)?, &path.display())
+}
+
+pub(crate) fn decode_geoip_data(
+    data: &[u8],
+    label: &impl std::fmt::Display,
+) -> Result<GeoIpList, ConfigError> {
+    decode_geoip(data).map_err(|error| {
+        ConfigError::Invalid(format!("failed to parse geoip data {label}: {error}"))
+    })
+}
+
+pub(crate) type DnsGeoSites = HashMap<String, Arc<DomainMatcher>>;
+
+impl Config {
+    /// Compile the DNS GeoSite codes, sharing routing matchers when available.
+    /// A missing local database is represented by `None`.
+    pub fn dns_geosite_matchers(
+        &self,
+        rules: &[Rule],
+    ) -> Result<Option<HashMap<String, Arc<DomainMatcher>>>, ConfigError> {
+        #[cfg(target_os = "linux")]
+        if let Some(matchers) = self
+            .provider_source
+            .as_ref()
+            .and_then(|source| source.managed_geo.as_ref())
+            .and_then(|geo| geo.dns.as_deref())
+        {
+            return Ok(Some(matchers.clone()));
+        }
+        compile_dns_geosites(&self.dns, rules, self.geosite_path.is_some(), || {
+            self.geosite_path
+                .as_deref()
+                .map(GeoSiteData::load)
+                .transpose()
+        })
+    }
+}
+
+impl DnsConfig {
+    pub fn geosite_codes(&self) -> BTreeSet<String> {
+        self.fake_ip_filter
+            .iter()
+            .chain(self.nameserver_policy.keys())
+            .filter_map(|pattern| pattern.trim().strip_prefix("geosite:"))
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+}
+
+pub(crate) fn compile_dns_geosites(
+    dns: &DnsConfig,
+    rules: &[Rule],
+    available: bool,
+    load: impl FnOnce() -> Result<Option<GeoSiteData>, ConfigError>,
+) -> Result<Option<DnsGeoSites>, ConfigError> {
+    let codes = dns.geosite_codes();
+    let mut compiled = HashMap::with_capacity(codes.len());
+    if codes.is_empty() {
+        return Ok(Some(compiled));
+    }
+    if !available {
+        return Ok(None);
+    }
+    let mut load = Some(load);
+    let mut data = None;
+    for code in codes {
+        let matcher = if let Some(matcher) = routing_geosite_matcher(rules, &code) {
+            Arc::clone(matcher)
+        } else {
+            if let Some(load) = load.take() {
+                data = load().map_err(|error| {
+                    ConfigError::Invalid(format!(
+                        "failed to load geosite data for DNS settings: {error}"
+                    ))
+                })?;
+            }
+            let Some(data) = &data else {
+                return Ok(None);
+            };
+            data.matcher(&code)
+                .map_err(|error| ConfigError::Invalid(format!("dns geosite `{code}`: {error}")))?
+        };
+        compiled.insert(code, matcher);
+    }
+    Ok(Some(compiled))
+}
+
+fn routing_geosite_matcher<'a>(rules: &'a [Rule], code: &str) -> Option<&'a Arc<DomainMatcher>> {
+    rules.iter().find_map(|rule| match rule {
+        Rule::GeoSiteSet {
+            code: rule_code,
+            matcher,
+            ..
+        } if rule_code.eq_ignore_ascii_case(code) => Some(matcher),
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+            routing_geosite_matcher(rules, code)
+        }
+        _ => None,
+    })
+}
+
 /// Decode a `GeoSite.dat` and return the DNS match patterns for `code`.
 ///
 /// Use [`GeoSiteData::matcher`] to include GeoSite regex entries.
@@ -206,22 +307,24 @@ pub fn geosite_domains(path: &Path, code: &str) -> Result<Vec<String>, ConfigErr
     GeoSiteData::load(path)?.domains(code)
 }
 
-fn rule_needs_geoip(rule: &Rule) -> bool {
+pub(crate) fn rule_needs_geoip(rule: &Rule, include_compiled: bool) -> bool {
     match rule {
         Rule::GeoIp { code, .. } => !is_private_code(code),
-        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
-            rules.iter().any(rule_needs_geoip)
-        }
+        Rule::GeoIpSet { code, .. } => include_compiled && !is_private_code(code),
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => rules
+            .iter()
+            .any(|rule| rule_needs_geoip(rule, include_compiled)),
         _ => false,
     }
 }
 
-fn rule_needs_geosite(rule: &Rule) -> bool {
+pub(crate) fn rule_needs_geosite(rule: &Rule, include_compiled: bool) -> bool {
     match rule {
         Rule::GeoSite { .. } => true,
-        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
-            rules.iter().any(rule_needs_geosite)
-        }
+        Rule::GeoSiteSet { .. } => include_compiled,
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => rules
+            .iter()
+            .any(|rule| rule_needs_geosite(rule, include_compiled)),
         _ => false,
     }
 }
@@ -529,11 +632,27 @@ fn split_attribute(code: &str) -> (&str, Option<&str>) {
 }
 
 pub(crate) fn discover_geosite_path(base: Option<&Path>) -> Option<PathBuf> {
+    resolve_geosite_path(None, base)
+}
+
+pub(crate) fn resolve_geosite_path(
+    explicit: Option<&Path>,
+    base: Option<&Path>,
+) -> Option<PathBuf> {
     resolve_geo_path(
-        None,
+        explicit,
         "XUDAO_GEOSITE_PATH",
         base,
         &["GeoSite.dat", "geosite.dat"],
+    )
+}
+
+pub(crate) fn discover_geoip_path(explicit: Option<&Path>, base: Option<&Path>) -> Option<PathBuf> {
+    resolve_geo_path(
+        explicit,
+        "XUDAO_GEOIP_PATH",
+        base,
+        &["GeoIP.dat", "geoip.dat"],
     )
 }
 

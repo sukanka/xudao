@@ -73,7 +73,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let engine = Arc::new(Engine::new(loaded.config.clone()).context("failed to build engine")?);
     prepared
         .publish()
-        .context("failed to publish provider seeds")?;
+        .context("failed to publish configuration caches")?;
     let mut server = Arc::clone(&engine)
         .start()
         .await
@@ -112,7 +112,16 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
             _ = terminate.recv() => break,
             _ = hangup.recv() => {},
         };
-        match prepare_config_for_reload(path.clone(), base.clone()).await {
+        let next = tokio::select! {
+            biased;
+            result = tokio::signal::ctrl_c() => {
+                result.context("failed to wait for shutdown signal")?;
+                break;
+            }
+            _ = terminate.recv() => break,
+            next = prepare_config_for_reload(path.clone(), base.clone()) => next,
+        };
+        match next {
             Ok(prepared) => {
                 let loaded = &prepared.loaded;
                 if loaded.config.api != api_config {
@@ -175,7 +184,7 @@ async fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> 
     Engine::new(loaded.config.clone()).context("failed to validate engine configuration")?;
     prepared
         .publish()
-        .context("failed to publish provider seeds")?;
+        .context("failed to publish configuration caches")?;
     println!("configuration is valid");
     Ok(())
 }

@@ -4064,6 +4064,7 @@ dependencies = [
  "libc",
  "regex",
  "russh",
+ "rustix",
  "rustls-pki-types",
  "serde",
  "serde_yaml_ng",

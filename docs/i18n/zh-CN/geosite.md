@@ -35,6 +35,51 @@ DNS 策略选中了非法正则时，`check`、`run` 和热重载都会报错。
 
 Go 专有写法（例如 `\Q...\E`）需要改写为 Rust 正则语法。
 
+## Linux 自动获取
+
+Linux 的 `run`、`check` 和 SIGHUP 加载 mihomo YAML 文件时，可以自动获取
+V2Ray `.dat` 数据库。下例同时为运行中的守护进程启用定时更新。
+
+```yaml
+geodata-mode: true
+geodata-loader: standard
+geo-auto-update: true
+geo-update-interval: 24
+geox-url:
+  geoip: https://data.example.invalid/geoip.dat
+  geosite: https://data.example.invalid/geosite.dat
+```
+
+设置 `geodata-mode: true` 和 `geodata-loader: standard` 后，可通过
+`geox-url.geoip` 和 `geox-url.geosite` 为所需数据库指定可信来源。未配置来源
+的数据库继续使用本地查找逻辑。xudao 优先使用显式配置路径、环境变量、`-d`
+数据目录和当前工作目录中的本地文件。显式路径被引用但无法读取时，配置校验失败。
+省略 `-d` 时，CLI 使用配置文件所在目录。引用范围包括逻辑条件、已使用的 classical
+规则提供器，以及 `nameserver-policy` 和 `fake-ip-filter` 中的 `geosite:CODE`。
+仅 DNS 使用 GeoSite 时也会按需获取。`GEOIP,PRIVATE` 和 `GEOIP,LAN` 使用内置网段。
+
+`run`、`check` 和 SIGHUP 会校验并复用来源相同的缓存，无论是否已到更新期限。
+缓存缺失或 URL 更换时，即使省略 `geo-auto-update`、将其设为 `false`，或将
+`geo-update-interval` 设为 `0`，加载仍会从配置的来源获取所需数据。运行中的守护
+进程只在 `geo-auto-update: true` 且间隔为正数时定时更新。间隔以小时为单位，默认
+24 小时。任务启动后立即检查，之后每分钟检查一次，失败后等待五分钟再试。定时更新
+使用生效中的配置和规则提供器数据。请通过 SIGHUP 应用 YAML 修改、新放入的本地数据库
+或需要新增数据库的规则提供器变更。
+
+打包服务使用 `/var/lib/xudao/.xudao-geo/`。自定义数据目录须位于 `/etc` 之外，
+托管数据存放在其 `.xudao-geo/` 子目录。获取数据时，如有写权限，xudao 会创建缺失
+的目录。请以守护进程用户运行 `check`。两个数据库由同一个缓存文件原子替换。候选数据
+通过路由、DNS 和引擎校验后才会发布，失败时保留此前接受的缓存和生效中的快照。
+
+下载通过直连和系统 DNS 进行，HTTPS 使用公共根证书校验服务端。每个数据库最多跟随
+十次重定向，响应体上限为 256 MiB。整个下载限时 180 秒，涵盖 DNS、连接、TLS、重定向
+和响应体传输。每次 TLS 握手、读取响应头及等待响应体数据帧分别限时 30 秒。URL 中的
+用户信息和从 HTTPS 降级到 HTTP 的重定向会被拒绝。
+
+Linux 文件配置的离线加载可以只读复用来源相同且已接受的缓存，不会安排定时更新。
+缓存缺失时沿用原有的缺失数据处理方式。字符串解析、原生 TOML 和私有嵌入式加载使用
+本地数据。[ADR 0035](../../adr/0035-managed-mihomo-geo-data.md)
+
 ## 路由示例
 
 ```yaml

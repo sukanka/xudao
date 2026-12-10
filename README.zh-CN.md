@@ -484,6 +484,9 @@ Rust regex 语法，并按 code 与 attribute 组合限制为最多 512 条、�
 或 `fake-ip-filter` 条目依赖缺失的 GeoSite 数据库，解析器会告警并跳过这些条目，
 其余 DNS 模式继续生效。显式指定的数据库文件不可读时，引用该文件的配置校验失败。
 
+在 Linux 上，`run`、`check` 和 SIGHUP 可以从 mihomo YAML 配置的来源获取
+本地缺失的所需数据库。[Linux 自动获取](docs/i18n/zh-CN/geosite.md#linux-自动获取)
+
 ## 控制 API
 
 在配置里启用 `[api]`：

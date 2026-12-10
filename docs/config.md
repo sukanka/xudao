@@ -579,7 +579,8 @@ with `Arc` when a code appears more than once. Resolution order is: explicit
 `general.geoip_path` / `general.geosite_path`; `XUDAO_GEOIP_PATH` /
 `XUDAO_GEOSITE_PATH`; a data directory passed with `-d`, trying `GeoIP.dat` then
 `geoip.dat` and `GeoSite.dat` then `geosite.dat`; and finally the working
-directory. GeoSite supports exact, suffix, keyword, and regex entries.
+directory. The CLI uses the configuration file's parent as the data directory
+when `-d` is omitted. GeoSite supports exact, suffix, keyword, and regex entries.
 `GEOSITE,code@attr` filters entries by attribute before compilation.
 
 Regex entries use Rust `regex` syntax and search the ASCII-lowercased hostname
@@ -600,6 +601,67 @@ If only DNS `geosite:CODE` patterns need the missing database, the resolver
 warns and skips those patterns in `nameserver-policy` and `fake-ip-filter`.
 An explicit config or environment path to an unreadable database fails
 validation when a routing rule or DNS pattern uses it.
+
+#### Automatic acquisition on Linux
+
+Linux `run`, `check`, and SIGHUP support automatic V2Ray database acquisition
+for file-backed mihomo YAML profiles. The following example also enables
+scheduled refresh for the running daemon.
+
+```yaml
+geodata-mode: true
+geodata-loader: standard
+geo-auto-update: true
+geo-update-interval: 24
+geox-url:
+  geoip: https://data.example.invalid/geoip.dat
+  geosite: https://data.example.invalid/geosite.dat
+```
+
+With `geodata-mode: true` and `geodata-loader: standard`, each required
+database can be acquired from its configured `geox-url.geoip` or
+`geox-url.geosite`. A missing source key keeps the local-only behavior for
+that database. An invalid source URL fails validation when acquisition is
+required. Local inputs take precedence, and an unreadable explicit
+override fails validation when referenced. GeoIP is used by routing rules,
+including logical conditions and used classical rule providers. GeoSite is
+also used by `geosite:CODE` in `nameserver-policy` and `fake-ip-filter`, including
+DNS-only profiles. `GEOIP,LAN` and `GEOIP,PRIVATE` use built-in ranges.
+
+`run`, `check`, and SIGHUP validate and reuse matching-source cache entries
+regardless of age. A missing entry or a changed URL triggers acquisition from
+the configured source, even if `geo-auto-update` is absent or false or
+`geo-update-interval` is zero. The running daemon refreshes overdue entries
+only when `geo-auto-update: true` and the interval is positive. The interval
+is in hours and defaults to 24. The first check runs immediately when the
+schedule starts. Later checks run every minute, with a five-minute retry delay
+after a failed refresh. Scheduled refresh uses the active profile and provider
+expansions. Apply YAML edits, newly placed local databases, and provider
+changes that require a new database through SIGHUP. A provider update can use
+the managed databases already available to the running configuration.
+
+The private managed namespace is `/var/lib/xudao/.xudao-geo/` for the packaged
+`/etc/xudao` data directory and `.xudao-geo/` inside a custom data directory
+outside `/etc`. A successful acquisition creates missing directories where
+the daemon has write access. Reserve that namespace for xudao and run `check`
+as the same user as the daemon. Both databases share one atomically replaced
+cache file.
+The candidate must pass routing, DNS and engine validation before publication.
+A failed load leaves the last accepted cache in place. Failed SIGHUP and
+scheduled attempts keep the running snapshot in place as well.
+
+Downloads use a direct HTTP(S) connection and the system resolver. HTTPS
+verifies certificates against public roots. Requests accept up to ten
+redirects and reject URL user information and HTTPS downgrades. Each database
+has a 256 MiB body limit and a 180-second total deadline covering DNS,
+connections, TLS, redirects, and body transfer. A 30-second limit applies to
+each TLS handshake, response head, and wait for a body frame.
+
+Offline Linux file loaders can also read a matching accepted cache for an
+eligible mihomo profile. They leave the managed cache read-only and have no
+refresh schedule. When managed data is unavailable, the existing missing-data
+behavior applies. String loaders, native TOML, and private embedded loaders
+use local geo inputs. [ADR 0035](adr/0035-managed-mihomo-geo-data.md)
 
 ### Provider refresh
 
@@ -945,14 +1007,16 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 frontend an unauthenticated off-loopback API is accepted with a prominent
 warning; native TOML keeps the fail-closed error. General settings such as
 `unified-delay`, `tcp-concurrent`, keep-alive values, profile persistence,
-geodata/geox URLs, `interface-name`, and `routing-mark` are stored for future
-runtimes. `external-controller-cors` is applied by the control API (5.8).
+`interface-name`, and `routing-mark` are stored for future runtimes.
+`external-controller-cors` is applied by the control API (5.8).
 `find-process-mode` drives Linux-local attribution (5.6); it is
 available as `find-process-mode` (or `find_process_mode`) under `[general]` in
 native TOML and as `find-process-mode` in the mihomo frontend.
 Geo databases are discovered in the `-d` data directory as
 `GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat` unless an explicit config
-path or environment variable takes precedence.
+path or environment variable takes precedence. See
+[automatic acquisition on Linux](#automatic-acquisition-on-linux) for the
+supported geo update settings.
 
 Use `-d/--directory` to set the data directory and `-f/--config` for the config
 path:
@@ -982,8 +1046,9 @@ Known deviations from mihomo in this package:
   Forwarded traffic, containers in a separate network namespace, and SOCKS UDP
   lack an attributable local socket tuple. Android API 29+ can supply a UID for
   admitted local VPN UDP handler flows. [Android UID lookup](android-owner-uid.md)
-- `check` and `run` reject unexpanded geo routing rules. DNS-only GeoSite
-  patterns with no discovered database are skipped with a warning.
+- `check` and `run` reject unexpanded geo routing rules. With automatic
+  acquisition disabled, DNS-only GeoSite patterns with no discovered
+  database are skipped with a warning.
 
 ### 5.2 DNS resolver and engine integration
 

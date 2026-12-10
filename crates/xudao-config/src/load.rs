@@ -5,6 +5,8 @@ use std::sync::{Arc, MutexGuard};
 use crate::BuildResult;
 use crate::embedded::{GeoDescriptors, PrivateFiles, bounded_bytes};
 use crate::error::ConfigError;
+#[cfg(target_os = "linux")]
+use crate::managed_geo::{GeoFetcher, GeoPublication, ManagedGeo};
 use crate::mihomo;
 use crate::model::{
     Config, DIRECT, EBPF_MAX_RULES_HARD, FindProcessMode, GroupKind, Mode, Outbound, ProxyGroup,
@@ -25,6 +27,7 @@ const MAX_PRIVATE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfigLoadOptions {
     /// Permit HTTP provider definitions, including ones with existing caches.
+    /// Managed geo acquisition also requires a separately supplied transport.
     pub allow_network: bool,
 }
 
@@ -77,7 +80,8 @@ pub fn load_from_path(path: &Path) -> Result<LoadedConfig, ConfigError> {
 /// differ from the configuration file's parent directory. On Linux the packaged
 /// `/etc/xudao` data directory is read-only, so relative HTTP provider cache
 /// paths resolve below `/var/lib/xudao`; file providers and geo databases remain
-/// inputs below the data directory.
+/// inputs below the data directory. Eligible Linux mihomo files can also read
+/// accepted managed Geo data from a matching source without fetching it.
 pub fn load_from_path_with_base(path: &Path, base: &Path) -> Result<LoadedConfig, ConfigError> {
     prepare_from_path(path, base, None)?.publish()
 }
@@ -87,6 +91,8 @@ pub struct PreparedConfig {
     pub loaded: LoadedConfig,
     seeds: BTreeMap<PathBuf, Vec<u8>>,
     observed: ObservedProviders,
+    #[cfg(target_os = "linux")]
+    geo: Option<GeoPublication>,
 }
 
 /// Keeps in-process refresh publication out of a prepared configuration's commit.
@@ -103,6 +109,10 @@ impl ProviderCachePublication {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(source) = source {
+            #[cfg(target_os = "linux")]
+            if let Some(geo) = &source.managed_geo {
+                geo.verify_active()?;
+            }
             for (path, digest) in &source.inputs.digests {
                 let bytes = match &source.private {
                     Some(private) => private.read(path, crate::MAX_PROVIDER_BYTES)?,
@@ -122,7 +132,15 @@ impl ProviderCachePublication {
     /// Publish validated seeds without replacing a concurrently created cache.
     pub fn publish(&self, prepared: PreparedConfig) -> Result<LoadedConfig, ConfigError> {
         prepared.observed.verify()?;
+        #[cfg(target_os = "linux")]
+        if let Some(geo) = &prepared.geo {
+            geo.verify()?;
+        }
         publish_seeds(prepared.seeds)?;
+        #[cfg(target_os = "linux")]
+        if let Some(mut geo) = prepared.geo {
+            geo.publish()?;
+        }
         Ok(prepared.loaded)
     }
 }
@@ -151,6 +169,32 @@ pub fn prepare_from_path(
     prepare_from_path_with_options(path, base, bootstrap, ConfigLoadOptions::default())
 }
 
+/// Prepare a Linux daemon load with literal-IP DIRECT provider bootstrap and
+/// an explicitly supplied geo transport.
+#[cfg(target_os = "linux")]
+pub fn prepare_daemon_config(
+    path: &Path,
+    base: &Path,
+    bootstrap: Option<&DirectSeedFetcher<'_>>,
+    geo_fetch: &GeoFetcher<'_>,
+) -> Result<PreparedConfig, ConfigError> {
+    source_from_path(path, base, ConfigLoadOptions::default())?
+        .prepare_file(bootstrap.map(SeedFetcher::LiteralDirect), Some(geo_fetch))
+}
+
+/// Prepare a cold Linux CLI load with static provider routes and the daemon's
+/// geo transport.
+#[cfg(target_os = "linux")]
+pub fn prepare_daemon_config_with_routes(
+    path: &Path,
+    base: &Path,
+    bootstrap: &ProviderSeedFetcher<'_>,
+    geo_fetch: &GeoFetcher<'_>,
+) -> Result<PreparedConfig, ConfigError> {
+    source_from_path(path, base, ConfigLoadOptions::default())?
+        .prepare_file(Some(SeedFetcher::Routed(bootstrap)), Some(geo_fetch))
+}
+
 /// Apply the provider network policy before cache lookup or bootstrap in either frontend.
 pub fn prepare_from_path_with_options(
     path: &Path,
@@ -166,7 +210,7 @@ pub fn prepare_from_path_with_options(
     )
 }
 
-/// Prepare a cold CLI load with the runtime transport for static download routes.
+/// Prepare a file load with the runtime transport for static provider routes.
 pub fn prepare_from_path_with_routes(
     path: &Path,
     base: &Path,
@@ -186,6 +230,22 @@ fn prepare_path(
     bootstrap: Option<SeedFetcher<'_>>,
     options: ConfigLoadOptions,
 ) -> Result<PreparedConfig, ConfigError> {
+    let source = source_from_path(path, base, options)?;
+    #[cfg(target_os = "linux")]
+    {
+        source.prepare_file(bootstrap, None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        source.prepare(bootstrap, |_, _| Ok(()))
+    }
+}
+
+fn source_from_path(
+    path: &Path,
+    base: &Path,
+    options: ConfigLoadOptions,
+) -> Result<ProviderConfigSource, ConfigError> {
     let file = std::fs::File::open(path).map_err(|source| ConfigError::Read {
         path: path.into(),
         source,
@@ -199,7 +259,13 @@ fn prepare_path(
         ))
     })?;
 
-    ProviderConfigSource::new(text, format, Some(base), options, None).prepare(bootstrap)
+    Ok(ProviderConfigSource::new(
+        text,
+        format,
+        Some(base),
+        options,
+        None,
+    ))
 }
 
 /// Load a private VPN snapshot using the supplied capability for every input.
@@ -229,7 +295,9 @@ pub fn load_private_config(
         Some(private),
     );
     let mut files = source.files(None);
-    let loaded = source.load(&mut files, normalize)?;
+    let loaded = source.load(&mut files, |_, config, warnings| {
+        normalize(config, warnings)
+    })?;
     let (_, observed) = files.into_staging();
     observed.verify()?;
     Ok(loaded)
@@ -255,7 +323,7 @@ pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
 
 fn parse_text(text: &str, format: ConfigFormat) -> Result<LoadedConfig, ConfigError> {
     ProviderConfigSource::new(text, format, None, ConfigLoadOptions::default(), None)
-        .prepare(None)?
+        .prepare(None, |_, _| Ok(()))?
         .publish()
 }
 
@@ -269,6 +337,8 @@ pub struct ProviderConfigSource {
     options: ConfigLoadOptions,
     pub(crate) private: Option<PrivateFiles>,
     geo: GeoDescriptors,
+    #[cfg(target_os = "linux")]
+    pub(crate) managed_geo: Option<ManagedGeo>,
 }
 
 impl std::fmt::Debug for ProviderConfigSource {
@@ -295,6 +365,8 @@ impl ProviderConfigSource {
             private,
             inputs: ProviderInputs::default(),
             geo: GeoDescriptors::default(),
+            #[cfg(target_os = "linux")]
+            managed_geo: None,
         }
     }
 
@@ -305,14 +377,15 @@ impl ProviderConfigSource {
     fn load(
         &self,
         files: &mut ProviderFiles<'_>,
-        normalize: impl FnOnce(&mut Config, &mut Vec<String>) -> Result<(), ConfigError>,
+        normalize: impl FnOnce(&mut Self, &mut Config, &mut Vec<String>) -> Result<(), ConfigError>,
     ) -> Result<LoadedConfig, ConfigError> {
         let base = self.base.as_deref();
         let mut result = match self.format {
             ConfigFormat::Toml => native::parse_with_files(&self.text, base, files)?,
             ConfigFormat::MihomoYaml => mihomo::parse_with_files(&self.text, base, files)?,
         };
-        normalize(&mut result.config, &mut result.warnings)?;
+        let mut source = self.clone();
+        normalize(&mut source, &mut result.config, &mut result.warnings)?;
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
         let geo = self.geo.clone();
         #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -334,31 +407,58 @@ impl ProviderConfigSource {
             }
             geo
         };
-        let mut loaded = self.finish(result)?;
+        let mut loaded = source.finish(result)?;
         if !geo.is_empty()
+            || source.has_managed_geo()
             || !loaded.config.proxy_providers.is_empty()
             || !loaded.config.rule_provider_caches.is_empty()
         {
             let mut inputs = files.inputs.take();
             inputs.identify_shared_paths(&loaded.config, self.private.is_some());
-            loaded.config.provider_source = Some(Arc::new(Self {
-                inputs,
-                geo,
-                ..self.clone()
-            }));
+            source.inputs = inputs;
+            source.geo = geo;
+            loaded.config.provider_source = Some(Arc::new(source));
         }
         Ok(loaded)
     }
 
-    fn prepare(&self, bootstrap: Option<SeedFetcher<'_>>) -> Result<PreparedConfig, ConfigError> {
+    fn prepare(
+        &self,
+        bootstrap: Option<SeedFetcher<'_>>,
+        prepare_geo: impl FnOnce(&mut Self, &Config) -> Result<(), ConfigError>,
+    ) -> Result<PreparedConfig, ConfigError> {
         let mut files = self.files(bootstrap);
-        let loaded = self.load(&mut files, |_, _| Ok(()))?;
+        let loaded = self.load(&mut files, |source, config, _| prepare_geo(source, config))?;
         let (seeds, observed) = files.into_staging();
         Ok(PreparedConfig {
             loaded,
             seeds,
             observed,
+            #[cfg(target_os = "linux")]
+            geo: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_file(
+        &self,
+        bootstrap: Option<SeedFetcher<'_>>,
+        fetch: Option<&GeoFetcher<'_>>,
+    ) -> Result<PreparedConfig, ConfigError> {
+        let mut geo = None;
+        let mut prepared = self.prepare(bootstrap, |source, config| {
+            if source.format == ConfigFormat::MihomoYaml
+                && let Some(base) = &source.base
+            {
+                let fetch = fetch.filter(|_| source.options.allow_network);
+                let (managed, publication) = ManagedGeo::prepare_initial(config, base, fetch)?;
+                source.managed_geo = managed;
+                geo = publication;
+            }
+            Ok(())
+        })?;
+        prepared.geo = geo;
+        Ok(prepared)
     }
 
     /// Replay the loaded configuration with a staged body, then allow the engine
@@ -397,7 +497,7 @@ impl ProviderConfigSource {
             .files(None)
             .with_candidate(path, bytes)
             .map_err(conflict)?;
-        let loaded = self.load(&mut files, |_, _| Ok(())).map_err(|_| {
+        let loaded = self.load(&mut files, |_, _, _| Ok(())).map_err(|_| {
             ProviderRefreshError::new(
                 "provider-candidate-invalid",
                 "download rejected by provider or configuration validation",
@@ -424,9 +524,18 @@ impl ProviderConfigSource {
         store_provider_cache("provider", "", path, bytes)
     }
 
-    fn finish(&self, mut result: BuildResult) -> Result<LoadedConfig, ConfigError> {
+    fn finish(&mut self, mut result: BuildResult) -> Result<LoadedConfig, ConfigError> {
+        #[cfg(target_os = "linux")]
+        if let Some(geo) = &self.managed_geo {
+            geo.apply_paths(&mut result.config);
+        }
         self.expand_geo(&mut result.config, &mut result.warnings)?;
-        if self.private.is_none() && result.config.geosite_path.is_none() {
+        #[cfg(target_os = "linux")]
+        if let Some(geo) = &mut self.managed_geo {
+            geo.prepare_dns(&result.config)?;
+        }
+        if self.private.is_none() && result.config.geosite_path.is_none() && !self.has_managed_geo()
+        {
             result.config.geosite_path = crate::geo::discover_geosite_path(self.base.as_deref());
         }
         validate(
@@ -447,6 +556,11 @@ impl ProviderConfigSource {
         warnings: &mut Vec<String>,
     ) -> Result<(), ConfigError> {
         let rules = std::mem::take(&mut config.rules);
+        #[cfg(target_os = "linux")]
+        if let Some(geo) = &self.managed_geo {
+            config.rules = geo.expand(rules, warnings)?;
+            return Ok(());
+        }
         config.rules = if self.private.is_some() {
             crate::geo::expand_with_geo_paths(
                 rules,
@@ -464,6 +578,15 @@ impl ProviderConfigSource {
             )?
         };
         Ok(())
+    }
+
+    fn has_managed_geo(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.managed_geo.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 }
 

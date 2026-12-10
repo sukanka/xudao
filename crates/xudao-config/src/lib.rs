@@ -6,8 +6,12 @@ mod error;
 mod fetch;
 mod filter;
 mod geo;
+#[cfg(target_os = "linux")]
+mod geo_cache;
 mod hysteria2;
 mod load;
+#[cfg(target_os = "linux")]
+mod managed_geo;
 mod mihomo;
 mod model;
 mod native;
@@ -26,6 +30,8 @@ mod tuic;
 pub use embedded::PrivateFileOpener;
 pub use error::ConfigError;
 pub use fetch::MAX_PROVIDER_BYTES;
+#[cfg(target_os = "linux")]
+pub use geo::MAX_GEO_FILE_BYTES;
 pub use geo::{GeoSiteData, geosite_domains};
 pub use hysteria2::Hysteria2PortHopping;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -36,6 +42,10 @@ pub use load::{
     parse_mihomo, parse_native, prepare_from_path, prepare_from_path_with_options,
     prepare_from_path_with_routes,
 };
+#[cfg(target_os = "linux")]
+pub use load::{prepare_daemon_config, prepare_daemon_config_with_routes};
+#[cfg(target_os = "linux")]
+pub use managed_geo::{GeoFetcher, PreparedGeoUpdate};
 pub use model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
     EBPF_MAX_RULES_HARD, EbpfConfig, ExternalControllerCors, FakeIpFilterMode, FindProcessMode,

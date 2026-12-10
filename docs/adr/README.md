@@ -18,6 +18,10 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0012: Forwarded IPv4 UDP PROXY delivery](0012-ebpf-proxied-redirect.md)
 - [0027: Guarded forwarded IPv4 TCP rules](0027-ebpf-port-rules.md)
 
+## Configuration
+
+- [0035: Managed mihomo geo databases](0035-managed-mihomo-geo-data.md)
+
 ## Outbounds
 
 - [0029: TUIC v5 outbound](0029-tuic-v5-outbound.md)

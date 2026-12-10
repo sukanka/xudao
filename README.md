@@ -573,6 +573,9 @@ DNS `nameserver-policy` or `fake-ip-filter` entries need the missing GeoSite
 database, the resolver warns, skips those entries, and keeps the other DNS
 patterns. An explicit path to an unreadable database fails validation when used.
 
+On Linux, `run`, `check`, and SIGHUP can fetch required databases from sources
+configured in mihomo YAML when local copies are unavailable. [Automatic acquisition on Linux](docs/config.md#automatic-acquisition-on-linux)
+
 ## Control API
 
 Enable the API with an `[api]` block:

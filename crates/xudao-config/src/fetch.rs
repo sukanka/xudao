@@ -51,7 +51,7 @@ impl FetchError {
 
 /// Packaged Linux configuration directory. The systemd unit mounts it read-only.
 #[cfg(target_os = "linux")]
-const SYSTEM_CONFIG_DIR: &str = "/etc/xudao";
+pub(crate) const SYSTEM_CONFIG_DIR: &str = "/etc/xudao";
 /// Packaged Linux state directory (`StateDirectory=xudao`).
 #[cfg(target_os = "linux")]
 const SYSTEM_STATE_DIR: &str = "/var/lib/xudao";

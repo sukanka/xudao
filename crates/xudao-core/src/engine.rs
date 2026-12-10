@@ -20,13 +20,13 @@ use xudao_common::fast_path::FastPathPlan;
 use xudao_common::net::{OutboundSockets, ProtectError, SocketPath};
 use xudao_config::{
     Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
-    FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GeoSiteData, GroupKind, Inbound,
-    Mode, Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate,
-    ProviderCachePublication, ProviderCacheStatus, ProviderRefreshError, ProviderSource,
-    ProxyGroup, ProxyProviderKind, REJECT, StreamTransport as ConfigTransport,
+    FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GroupKind, Inbound, Mode,
+    Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate, ProviderCachePublication,
+    ProviderCacheStatus, ProviderRefreshError, ProviderSource, ProxyGroup, ProxyProviderKind,
+    REJECT, StreamTransport as ConfigTransport,
 };
 #[cfg(target_os = "linux")]
-use xudao_config::{InboundProtocols, TunConfig};
+use xudao_config::{InboundProtocols, PreparedGeoUpdate, TunConfig};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer};
 #[cfg(target_os = "linux")]
@@ -51,6 +51,8 @@ use xudao_rules::{
     compile_fast_path_with_endpoints,
 };
 
+#[cfg(target_os = "linux")]
+use crate::geo_refresh::GeoRefreshTask;
 use crate::health::{
     DEFAULT_HEALTH_TOLERANCE_MS, DEFAULT_MAX_FAILED_TIMES, HealthState,
     MAX_CONCURRENT_HEALTH_PROBES, MAX_HEALTH_PROVIDERS, MAX_PROVIDER_HEALTH_NODES, MemberHealth,
@@ -365,6 +367,8 @@ pub(crate) struct RunningGeneration {
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
     dns: Option<DnsService>,
     refresh: Option<ProviderRefreshTask>,
+    #[cfg(target_os = "linux")]
+    geo_refresh: Option<GeoRefreshTask>,
     observer: Option<ReloadNotifier>,
 }
 
@@ -380,7 +384,7 @@ impl RunningServer {
         generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .start_provider_updates(&config, Arc::downgrade(&generation));
+            .start_updates(&config, Arc::downgrade(&generation));
         Self {
             addresses,
             handles,
@@ -428,7 +432,7 @@ impl RunningServer {
         })
     }
 
-    /// Install a prepared load and its staged cache seeds as one generation.
+    /// Install a prepared load and its staged caches as one generation.
     pub fn reload_prepared(&mut self, prepared: PreparedConfig) -> Result<(), CoreError> {
         let config = prepared.loaded.config.clone();
         self.reload_with(config, || {
@@ -458,7 +462,7 @@ impl RunningServer {
         let _publication = publish().inspect_err(|_| live.restore_kernel(&current, resume))?;
         current.retire();
         live.install_state(&current, &state, resume);
-        live.start_provider_updates(&state.config, Arc::downgrade(&self.generation));
+        live.start_updates(&state.config, Arc::downgrade(&self.generation));
         Ok(())
     }
 
@@ -482,7 +486,7 @@ impl RunningServer {
 }
 
 impl RunningGeneration {
-    fn start_provider_updates(&mut self, config: &Config, generation: Weak<Mutex<Self>>) {
+    fn start_updates(&mut self, config: &Config, generation: Weak<Mutex<Self>>) {
         let task = ProviderRefreshTask::spawn(
             config,
             &self.engine,
@@ -495,10 +499,15 @@ impl RunningGeneration {
             .running
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunningControl {
-            generation,
+            generation: generation.clone(),
             updates: task.updates(),
         });
         self.refresh = Some(task);
+        #[cfg(target_os = "linux")]
+        {
+            self.geo_refresh = (!self.embedded && config.geo_refresh_enabled())
+                .then(|| GeoRefreshTask::spawn(Arc::downgrade(&self.engine), generation));
+        }
     }
 
     pub(crate) fn install_provider(
@@ -530,42 +539,72 @@ impl RunningGeneration {
             false
         };
         let result = prepared.publish(|| {
-            current.retire();
-            // Preserve first-use activation across provider-only publications.
-            for (name, previous) in &current.provider_health {
-                if previous
-                    .activation
-                    .as_ref()
-                    .is_some_and(LazyActivation::is_active)
-                {
-                    state.activate_provider(name);
-                }
-            }
-            for (name, previous) in &current.group_health {
-                if previous
-                    .activation
-                    .as_ref()
-                    .is_some_and(LazyActivation::is_active)
-                {
-                    state.activate_group(name);
-                }
-                if let Some(plan) = state.group_health.get(name)
-                    && plan.settings == previous.settings
-                {
-                    plan.observations
-                        .inherit_entries(&previous.observations, |node| {
-                            plan.overrides.contains(node)
-                                && state.config.outbounds.get(node)
-                                    == current.config.outbounds.get(node)
-                        });
-                }
-            }
-            self.install_state(current, &state, resume);
+            self.install_data_state(current, &state, resume);
         });
         if result.is_err() {
             self.restore_kernel(current, resume);
         }
         result.map(|_| ProviderCacheStatus::Changed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_geo(
+        &mut self,
+        current: &Arc<EngineState>,
+        prepared: PreparedGeoUpdate,
+        state: &Arc<EngineState>,
+    ) -> Result<bool, CoreError> {
+        if !Arc::ptr_eq(current, &self.engine.current()) || state.config.mode != current.mode() {
+            return Ok(false);
+        }
+        let resume = if current.fast_path_plan == state.fast_path_plan {
+            false
+        } else {
+            self.prepare_kernel(state)?
+        };
+        prepared
+            .publish(|| self.install_data_state(current, state, resume))
+            .inspect_err(|_| self.restore_kernel(current, resume))?;
+        Ok(true)
+    }
+
+    fn install_data_state(
+        &mut self,
+        current: &EngineState,
+        state: &Arc<EngineState>,
+        resume: bool,
+    ) {
+        current.retire();
+        // Preserve first-use activation across provider and geo updates.
+        for (name, previous) in &current.provider_health {
+            if previous
+                .activation
+                .as_ref()
+                .is_some_and(LazyActivation::is_active)
+            {
+                state.activate_provider(name);
+            }
+        }
+        for (name, previous) in &current.group_health {
+            if previous
+                .activation
+                .as_ref()
+                .is_some_and(LazyActivation::is_active)
+            {
+                state.activate_group(name);
+            }
+            if let Some(plan) = state.group_health.get(name)
+                && plan.settings == previous.settings
+            {
+                plan.observations
+                    .inherit_entries(&previous.observations, |node| {
+                        plan.overrides.contains(node)
+                            && state.config.outbounds.get(node)
+                                == current.config.outbounds.get(node)
+                    });
+            }
+        }
+        self.install_state(current, state, resume);
     }
 
     fn prepare_kernel(&mut self, _state: &EngineState) -> Result<bool, CoreError> {
@@ -731,6 +770,10 @@ impl Drop for RunningServer {
         }
         drop(running);
         live.refresh = None;
+        #[cfg(target_os = "linux")]
+        {
+            live.geo_refresh = None;
+        }
         for handle in &live.health_handles {
             handle.abort();
         }
@@ -1156,6 +1199,8 @@ impl Engine {
                 _hybrid: None,
                 dns,
                 refresh: None,
+                #[cfg(target_os = "linux")]
+                geo_refresh: None,
                 observer: None,
             },
             start_guard,
@@ -1327,6 +1372,8 @@ impl Engine {
                 _hybrid: hybrid,
                 dns,
                 refresh: None,
+                #[cfg(target_os = "linux")]
+                geo_refresh: None,
                 observer,
             },
             start_guard,
@@ -1698,6 +1745,22 @@ impl EngineState {
             })
             .transpose()?;
         Ok((prepared, candidate))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stage_geo_refresh(
+        &self,
+    ) -> Result<Option<(PreparedGeoUpdate, Arc<Self>)>, CoreError> {
+        let prepared = crate::with_geo_fetcher(|fetch| {
+            self.config.prepare_geo_refresh(self.rules.rules(), fetch)
+        })?;
+        let Some(mut prepared) = prepared else {
+            return Ok(None);
+        };
+        let mut config = std::mem::take(&mut prepared.config);
+        config.mode = self.mode();
+        let state = Self::build(config, Arc::clone(&self.shared), Some(self))?;
+        Ok(Some((prepared, state)))
     }
 
     pub(crate) fn provider_route(
@@ -3048,77 +3111,24 @@ fn is_system_server(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case("system")
 }
 
-fn dns_geosite_codes(dns: &DnsConfig) -> Vec<String> {
-    let mut codes = Vec::new();
-    for pattern in &dns.fake_ip_filter {
-        if let Some(code) = pattern.trim().strip_prefix("geosite:")
-            && !code.trim().is_empty()
-        {
-            codes.push(code.trim().to_ascii_lowercase());
-        }
-    }
-    for pattern in dns.nameserver_policy.keys() {
-        if let Some(code) = pattern.trim().strip_prefix("geosite:")
-            && !code.trim().is_empty()
-        {
-            codes.push(code.trim().to_ascii_lowercase());
-        }
-    }
-    codes.sort();
-    codes.dedup();
-    codes
-}
-
 fn load_dns_geosites(
     config: &Config,
     rules: &[Rule],
 ) -> Result<HashMap<String, Arc<DomainMatcher>>, CoreError> {
-    let codes = dns_geosite_codes(&config.dns);
-    if codes.is_empty() {
-        return Ok(HashMap::new());
+    let matchers = config
+        .dns_geosite_matchers(rules)
+        .map_err(|error| match error {
+            ConfigError::Invalid(message) => CoreError::InvalidConfig(message),
+            error => error.into(),
+        })?;
+    if let Some(compiled) = matchers {
+        return Ok(compiled);
     }
-    let Some(path) = &config.geosite_path else {
-        tracing::warn!(
-            codes = ?codes,
-            "dns geosite entries are configured but geosite data is unavailable; they will be skipped"
-        );
-        return Ok(HashMap::new());
-    };
-    let mut data = None;
-    let mut compiled = HashMap::with_capacity(codes.len());
-    for code in codes {
-        let matcher = if let Some(matcher) = routing_geosite_matcher(rules, &code) {
-            Arc::clone(matcher)
-        } else {
-            let data = match &mut data {
-                Some(data) => data,
-                empty => empty.insert(GeoSiteData::load(path).map_err(|error| {
-                    CoreError::InvalidConfig(format!(
-                        "failed to load geosite data for DNS settings: {error}"
-                    ))
-                })?),
-            };
-            data.matcher(&code).map_err(|error| {
-                CoreError::InvalidConfig(format!("dns geosite `{code}`: {error}"))
-            })?
-        };
-        compiled.insert(code, matcher);
-    }
-    Ok(compiled)
-}
-
-fn routing_geosite_matcher<'a>(rules: &'a [Rule], code: &str) -> Option<&'a Arc<DomainMatcher>> {
-    rules.iter().find_map(|rule| match rule {
-        Rule::GeoSiteSet {
-            code: rule_code,
-            matcher,
-            ..
-        } if rule_code.eq_ignore_ascii_case(code) => Some(matcher),
-        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
-            routing_geosite_matcher(rules, code)
-        }
-        _ => None,
-    })
+    tracing::warn!(
+        codes = ?config.dns.geosite_codes(),
+        "dns geosite entries are configured but geosite data is unavailable; they will be skipped"
+    );
+    Ok(HashMap::new())
 }
 
 fn build_dns_policy(dns: &DnsConfig) -> Vec<(String, Vec<String>)> {

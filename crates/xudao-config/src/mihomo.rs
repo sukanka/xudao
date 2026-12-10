@@ -608,10 +608,12 @@ pub(crate) fn parse_with_files(
         }
         None => ProfileConfig::default(),
     };
-    for key in raw.geox_url.keys() {
-        if !matches!(key.as_str(), "geoip" | "geosite" | "mmdb" | "asn") {
-            warnings.push(format!("unknown geox-url key `{key}`"));
-        }
+    if raw
+        .geox_url
+        .keys()
+        .any(|key| !matches!(key.as_str(), "geoip" | "geosite" | "mmdb" | "asn"))
+    {
+        warnings.push("geox-url contains an unknown key".to_owned());
     }
 
     let bind = choose_bind(raw.bind_address.as_deref(), raw.allow_lan.unwrap_or(false));

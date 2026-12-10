@@ -344,9 +344,12 @@ All three packages install the existing
 - uses `StateDirectory=xudao` for `/var/lib/xudao`.
 
 Relative HTTP provider cache paths in a `/etc/xudao` data directory resolve
-below `/var/lib/xudao`, preserving subdirectories; file providers and Geo
-databases remain inputs below `/etc/xudao`, and absolute cache paths are used as
-written.
+below `/var/lib/xudao`, preserving subdirectories. File providers and local Geo
+databases are inputs below `/etc/xudao`. Absolute provider cache paths are used
+as written. Mihomo profiles with managed Geo sources use
+`/var/lib/xudao/.xudao-geo/` for acquisition and scheduled refresh. When the
+state directory is missing, acquisitions can create it with write access to
+`/var/lib`. [Geo acquisition settings](config.md#automatic-acquisition-on-linux) · [ADR 0035](adr/0035-managed-mihomo-geo-data.md)
 
 For SOCKS/HTTP-only deployments, remove the capabilities with a systemd
 drop-in as described in [`packaging/README.md`](../packaging/README.md). The

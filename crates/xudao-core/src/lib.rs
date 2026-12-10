@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod engine;
+#[cfg(target_os = "linux")]
+mod geo_refresh;
 pub mod health;
 mod provider_refresh;
 mod sniffer;
@@ -10,7 +12,7 @@ pub use engine::{CoreError, Engine, RunningServer};
 pub use provider_refresh::ReloadNotifier;
 pub use xudao_config::ProviderSource;
 
-/// Prepare a cold configuration load using the runtime transport for provider seeds.
+/// Prepare a cold load with static provider routes and unpublished geo downloads.
 #[cfg(target_os = "linux")]
 pub async fn prepare_config(
     path: std::path::PathBuf,
@@ -19,7 +21,7 @@ pub async fn prepare_config(
     prepare_config_inner(path, base, true).await
 }
 
-/// Prepare a reload without substituting startup defaults for live selections.
+/// Prepare a reload with literal-IP DIRECT provider bootstrap and geo acquisition.
 #[cfg(target_os = "linux")]
 pub async fn prepare_config_for_reload(
     path: std::path::PathBuf,
@@ -50,20 +52,14 @@ async fn prepare_config_inner(
                         xudao_config::ProviderRefreshError::new(error.code(), error.to_string())
                     })
             };
-        if !cold_start {
-            let bootstrap = |url, headers, capture: bool| {
-                let dialer = xudao_proxy::Dialer::new(
-                    capture.then_some(xudao_datapath::OUTBOUND_MARK),
-                    None,
-                );
-                fetch(&xudao_proxy::Outbound::Direct, &dialer, url, headers)
-            };
-            return xudao_config::prepare_from_path(&path, &base, Some(&bootstrap))
-                .map_err(CoreError::from);
-        }
+        let literal_direct = |url, headers, capture: bool| {
+            let dialer =
+                xudao_proxy::Dialer::new(capture.then_some(xudao_datapath::OUTBOUND_MARK), None);
+            fetch(&xudao_proxy::Outbound::Direct, &dialer, url, headers)
+        };
 
         let engine = std::cell::OnceCell::new();
-        let bootstrap = |config: &xudao_config::Config, outbound: &str, url, headers| {
+        let routed = |config: &xudao_config::Config, outbound: &str, url, headers| {
             let state = engine.get_or_init(|| {
                 Engine::new(config.clone())
                     .map(|engine| engine.current())
@@ -78,9 +74,36 @@ async fn prepare_config_inner(
             let (outbound, dialer) = state.provider_route(outbound)?;
             fetch(outbound, dialer, url, headers)
         };
-        xudao_config::prepare_from_path_with_routes(&path, &base, &bootstrap)
-            .map_err(CoreError::from)
+        with_geo_fetcher(|geo_fetch| {
+            if cold_start {
+                xudao_config::prepare_daemon_config_with_routes(&path, &base, &routed, geo_fetch)
+            } else {
+                xudao_config::prepare_daemon_config(&path, &base, Some(&literal_direct), geo_fetch)
+            }
+        })
+        .map_err(CoreError::from)
     })
     .await
     .map_err(CoreError::ConfigWorker)?
+}
+
+#[cfg(target_os = "linux")]
+fn with_geo_fetcher<T>(use_fetcher: impl FnOnce(&xudao_config::GeoFetcher<'_>) -> T) -> T {
+    let runtime = tokio::runtime::Handle::current();
+    use_fetcher(&|url, capture| {
+        let dialer =
+            xudao_proxy::Dialer::new(capture.then_some(xudao_datapath::OUTBOUND_MARK), None);
+        runtime
+            .block_on(xudao_proxy::http_download::get_geo(
+                &dialer,
+                url,
+                xudao_config::MAX_GEO_FILE_BYTES,
+            ))
+            .map_err(|error| {
+                xudao_config::ConfigError::Invalid(format!(
+                    "could not download a managed geo database [geo-download:{}]",
+                    error.code()
+                ))
+            })
+    })
 }

@@ -12,11 +12,13 @@ use hyper::body::Body;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::task::JoinSet;
-use url::{Host, Position, Url};
+use url::{Host, Origin, Position, Url};
 
 use crate::{Dialer, Outbound, Target, TargetHost, tls::wrap_tls};
 
-const DEADLINE: Duration = Duration::from_secs(10);
+const PROVIDER_DEADLINE: Duration = Duration::from_secs(10);
+const GEO_DEADLINE: Duration = Duration::from_secs(180);
+const GEO_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 10;
 const MAX_URL_BYTES: usize = 8192;
 const MAX_RESPONSE_HEAD_BYTES: usize = 32 * 1024;
@@ -43,6 +45,8 @@ pub enum DownloadError {
     Redirect,
     #[error("HTTP download exceeded the ten-second deadline")]
     Timeout,
+    #[error("Geo download exceeded its time limit")]
+    GeoTimeout,
 }
 
 impl DownloadError {
@@ -57,7 +61,7 @@ impl DownloadError {
             Self::TooLarge => "fetch-too-large",
             Self::Encoding => "fetch-encoding",
             Self::Redirect => "fetch-redirect",
-            Self::Timeout => "fetch-timeout",
+            Self::Timeout | Self::GeoTimeout => "fetch-timeout",
         }
     }
 }
@@ -67,34 +71,90 @@ impl DownloadError {
 pub async fn get(
     outbound: &Outbound,
     dialer: &Dialer,
+    url: Url,
+    headers: &HeaderMap,
+    max_bytes: u64,
+) -> Result<Vec<u8>, DownloadError> {
+    let policy = DownloadPolicy::Provider(url.origin());
+    download(outbound, dialer, url, headers, max_bytes, policy).await
+}
+
+/// Geo requests carry no configured headers and can follow release-asset
+/// redirects across origins. Each HTTPS hop verifies its own origin.
+pub async fn get_geo(dialer: &Dialer, url: Url, max_bytes: u64) -> Result<Vec<u8>, DownloadError> {
+    download(
+        &Outbound::Direct,
+        dialer,
+        url,
+        &HeaderMap::new(),
+        max_bytes,
+        DownloadPolicy::Geo,
+    )
+    .await
+}
+
+enum DownloadPolicy {
+    Provider(Origin),
+    Geo,
+}
+
+async fn download(
+    outbound: &Outbound,
+    dialer: &Dialer,
     mut url: Url,
     headers: &HeaderMap,
     max_bytes: u64,
+    policy: DownloadPolicy,
 ) -> Result<Vec<u8>, DownloadError> {
     if !dialer.permits(xudao_common::net::SocketPath::ProviderDownload) {
         return Err(DownloadError::Protect);
     }
-    let origin = url.origin();
+    let (original_origin, deadline, io_timeout, timeout_error) = match &policy {
+        DownloadPolicy::Provider(origin) => (
+            Some(origin),
+            PROVIDER_DEADLINE,
+            None,
+            DownloadError::Timeout,
+        ),
+        DownloadPolicy::Geo => (
+            None,
+            GEO_DEADLINE,
+            Some(GEO_IO_TIMEOUT),
+            DownloadError::GeoTimeout,
+        ),
+    };
     let download = async {
         for hop in 0..=MAX_REDIRECTS {
-            match request(outbound, dialer, &url, headers, max_bytes).await? {
+            match request(outbound, dialer, &url, headers, max_bytes, io_timeout).await? {
                 Response::Body(bytes) => return Ok(bytes),
                 Response::Redirect(location) => {
                     if hop == MAX_REDIRECTS {
                         return Err(DownloadError::Redirect);
                     }
-                    url = url.join(&location).map_err(|_| DownloadError::Redirect)?;
-                    if url.origin() != origin || !valid_url(&url) {
-                        return Err(DownloadError::Redirect);
-                    }
+                    url = redirect_target(&url, &location, original_origin)?;
                 }
             }
         }
         Err(DownloadError::Redirect)
     };
-    tokio::time::timeout(DEADLINE, download)
+    tokio::time::timeout(deadline, download)
         .await
-        .map_err(|_| DownloadError::Timeout)?
+        .map_err(|_| timeout_error)?
+}
+
+fn redirect_target(
+    url: &Url,
+    location: &str,
+    original_origin: Option<&Origin>,
+) -> Result<Url, DownloadError> {
+    let next = url.join(location).map_err(|_| DownloadError::Redirect)?;
+    if !valid_url(&next)
+        || original_origin.is_some_and(|origin| next.origin() != *origin)
+        || (url.scheme() == "https" && next.scheme() != "https")
+    {
+        return Err(DownloadError::Redirect);
+    }
+    Ok(next)
 }
 
 fn valid_url(url: &Url) -> bool {
@@ -110,12 +170,25 @@ enum Response {
     Body(Vec<u8>),
 }
 
+async fn with_io_timeout<T>(
+    timeout: Option<Duration>,
+    operation: impl Future<Output = T>,
+) -> Result<T, DownloadError> {
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, operation)
+            .await
+            .map_err(|_| DownloadError::GeoTimeout),
+        None => Ok(operation.await),
+    }
+}
+
 async fn request(
     outbound: &Outbound,
     dialer: &Dialer,
     url: &Url,
     headers: &HeaderMap,
     max_bytes: u64,
+    io_timeout: Option<Duration>,
 ) -> Result<Response, DownloadError> {
     if !valid_url(url) {
         return Err(DownloadError::Request);
@@ -146,16 +219,19 @@ async fn request(
             _ => DownloadError::Dial,
         })?;
     let stream = if url.scheme() == "https" {
-        wrap_tls(
-            url.host_str()
-                .ok_or(DownloadError::Request)?
-                .trim_matches(['[', ']']),
-            stream,
-            None,
-            false,
-            false,
+        with_io_timeout(
+            io_timeout,
+            wrap_tls(
+                url.host_str()
+                    .ok_or(DownloadError::Request)?
+                    .trim_matches(['[', ']']),
+                stream,
+                None,
+                false,
+                false,
+            ),
         )
-        .await
+        .await?
         .map_err(|_| DownloadError::Tls)?
     } else {
         stream
@@ -168,9 +244,8 @@ async fn request(
     // Dropping the connection driver on any exit cancels outstanding I/O.
     let mut connection_task = JoinSet::new();
     connection_task.spawn(connection);
-    let response = sender
-        .send_request(request)
-        .await
+    let response = with_io_timeout(io_timeout, sender.send_request(request))
+        .await?
         .map_err(|_| DownloadError::Http)?;
 
     let status = response.status();
@@ -209,7 +284,7 @@ async fn request(
         return Err(DownloadError::TooLarge);
     }
     let mut bytes = Vec::new();
-    while let Some(frame) = body.frame().await {
+    while let Some(frame) = with_io_timeout(io_timeout, body.frame()).await? {
         if let Ok(data) = frame.map_err(|_| DownloadError::Http)?.into_data() {
             if data.len() as u64 > max_bytes.saturating_sub(bytes.len() as u64) {
                 return Err(DownloadError::TooLarge);
@@ -218,4 +293,40 @@ async fn request(
         }
     }
     Ok(Response::Body(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn geo_io_allows_progress_after_ten_seconds_but_bounds_stalls() {
+        let progress = tokio::time::sleep(Duration::from_secs(11));
+        assert!(
+            with_io_timeout(Some(GEO_IO_TIMEOUT), progress)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            with_io_timeout(Some(GEO_IO_TIMEOUT), std::future::pending::<()>()).await,
+            Err(DownloadError::GeoTimeout)
+        ));
+    }
+
+    #[test]
+    fn geo_redirects_can_change_origin_with_verified_https() {
+        let origin = Url::parse("https://releases.invalid/a.dat").expect("valid origin");
+        let cdn = "https://cdn.invalid/release/a.dat";
+        assert!(redirect_target(&origin, cdn, None).is_ok());
+        assert!(redirect_target(&origin, cdn, Some(&origin.origin())).is_err());
+        for unsafe_target in [
+            "http://releases.invalid/a.dat",
+            "http://cdn.invalid/a.dat",
+            "file:///a.dat",
+            "https://user@cdn.invalid/a.dat",
+        ] {
+            assert!(redirect_target(&origin, unsafe_target, None).is_err());
+        }
+        assert!(redirect_target(&origin, "/b.dat", Some(&origin.origin())).is_ok());
+    }
 }
