@@ -764,6 +764,10 @@ pub(crate) fn parse_with_files(
                 .map_err(|error| {
                     ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
                 })?;
+            files
+                .inputs
+                .borrow_mut()
+                .record_use(fields[1], fields[2], rules.len(), expanded.len());
             rules.extend(expanded);
             continue;
         }
@@ -1684,6 +1688,46 @@ fn convert_proxy_providers(
     }
 
     Ok(providers)
+}
+
+/// Re-expand only the selected subscription and the groups that consume it.
+pub(crate) fn replace_proxy_provider(
+    text: &str,
+    base: Option<&Path>,
+    files: &mut ProviderFiles<'_>,
+    name: &str,
+    config: &mut Config,
+    warnings: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    let mut raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
+    let definition = raw.proxy_providers.remove(name).ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "proxy provider `{name}` is absent from the loaded source"
+        ))
+    })?;
+    if let Some(previous) = config.proxy_providers.get(name) {
+        for node in &previous.nodes {
+            config.outbounds.remove(node);
+        }
+    }
+    let mut stats = ProxyStats::default();
+    let updated = convert_proxy_providers(
+        BTreeMap::from([(name.to_string(), definition)]),
+        base,
+        files,
+        &mut config.outbounds,
+        &mut stats,
+        warnings,
+    )?;
+    config.proxy_providers.extend(updated);
+    stats.finish(warnings);
+    for group in raw.proxy_groups {
+        if group.providers.iter().any(|provider| provider == name) {
+            let expanded = expand_group(group, &config.proxy_providers, warnings)?;
+            config.groups.insert(expanded.name.clone(), expanded);
+        }
+    }
+    Ok(())
 }
 
 fn expand_group(

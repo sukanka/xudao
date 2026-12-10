@@ -2,6 +2,8 @@
 
 [English](../../provider-fetch-routing.md)
 
+提供者热更新的中文说明待补充（2026-12-10）。[英文文档](../../provider-live-updates.md)
+
 在 HTTP 代理提供者或 HTTP 规则提供者中设置 `proxy`，即可指定定时下载使用的出站或代理组。mihomo YAML 支持这两种提供者，原生 TOML 支持 HTTP 规则提供者。
 
 ```yaml

@@ -8,6 +8,7 @@ pub mod tracker;
 
 pub use engine::{CoreError, Engine, RunningServer};
 pub use provider_refresh::ReloadNotifier;
+pub use xudao_config::ProviderSource;
 
 /// Load and validate provider data before any newly downloaded seeds are written.
 /// A literal-IP DIRECT origin can use the runtime dialer during this stage.

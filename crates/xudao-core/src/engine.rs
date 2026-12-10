@@ -3,7 +3,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -16,7 +16,8 @@ use xudao_common::fast_path::FastPathPlan;
 use xudao_config::{
     Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
     FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GeoSiteData, GroupKind, Inbound,
-    InboundProtocols, Mode, Outbound as ConfigOutbound, PreparedConfig, ProviderRefreshError,
+    InboundProtocols, Mode, Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate,
+    ProviderCachePublication, ProviderCacheStatus, ProviderRefreshError, ProviderSource,
     ProxyGroup, REJECT, StreamTransport as ConfigTransport, TunConfig,
 };
 #[cfg(feature = "ebpf")]
@@ -44,7 +45,7 @@ use crate::health::{
     MAX_CONCURRENT_HEALTH_PROBES, MAX_HEALTH_PROVIDERS, MAX_PROVIDER_HEALTH_NODES, MemberHealth,
     ProbeSettings,
 };
-use crate::provider_refresh::{ProviderRefreshTask, ProviderSpec, ReloadNotifier};
+use crate::provider_refresh::{ProviderRefreshTask, ProviderUpdates, ReloadNotifier};
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
@@ -100,12 +101,13 @@ pub enum CoreError {
 /// lifetime, so in-flight traffic never observes a partially applied reload.
 pub struct Engine {
     state: ArcSwap<EngineState>,
+    running: RwLock<Option<RunningControl>>,
     shared: Arc<SharedState>,
 }
 
 /// Immutable routing snapshot built from one validated configuration.
 pub(crate) struct EngineState {
-    config: Arc<Config>,
+    pub(crate) config: Arc<Config>,
     rules: RuleEngine,
     /// Compiled kernel plan. `None` when eBPF is disabled or the
     /// rule set produced no attachable plan; a fast-path limitation never
@@ -116,8 +118,8 @@ pub(crate) struct EngineState {
     group_health: BTreeMap<String, GroupHealthPlan>,
     provider_health: BTreeMap<String, ProviderHealthPlan>,
     provider_nodes: BTreeMap<String, String>,
-    /// Prevent a retired scheduler from publishing observations after reload.
-    scheduled_health_active: RwLock<bool>,
+    /// Fence provider route selection and health writes against generation retirement.
+    generation_active: RwLock<bool>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
     resolver: Arc<Resolver>,
@@ -248,8 +250,14 @@ impl SharedState {
     }
 
     /// Drop runtime health state for proxies and groups that no longer exist.
-    fn retain_health(&self, state: &EngineState) {
-        let outbounds: BTreeSet<String> = state.outbounds.keys().cloned().collect();
+    fn retain_health(&self, state: &EngineState, previous: &EngineState) {
+        let outbounds = state
+            .config
+            .outbounds
+            .iter()
+            .filter(|(name, outbound)| previous.config.outbounds.get(*name) == Some(outbound))
+            .map(|(name, _)| name.clone())
+            .collect();
         let groups: BTreeMap<String, Vec<String>> = state
             .groups
             .iter()
@@ -316,9 +324,20 @@ struct ProviderHealthPlan {
 }
 
 pub struct RunningServer {
-    engine: Arc<Engine>,
     addresses: Vec<(String, SocketAddr)>,
     handles: Vec<JoinHandle<()>>,
+    generation: Arc<Mutex<RunningGeneration>>,
+}
+
+struct RunningControl {
+    generation: Weak<Mutex<RunningGeneration>>,
+    updates: ProviderUpdates,
+}
+
+/// Control-plane ownership of resources that follow a published snapshot.
+/// Traffic handlers never take this lock.
+pub(crate) struct RunningGeneration {
+    engine: Arc<Engine>,
     health_handles: Vec<JoinHandle<()>>,
     // Declared before the datapath fields so its `Drop` runs after packet tasks
     // are aborted in `Drop` and before the TPROXY/TUN nft tables are removed.
@@ -328,7 +347,7 @@ pub struct RunningServer {
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
     dns: Option<DnsService>,
     refresh: Option<ProviderRefreshTask>,
-    reload: Option<ReloadNotifier>,
+    observer: Option<ReloadNotifier>,
 }
 
 impl RunningServer {
@@ -349,93 +368,205 @@ impl RunningServer {
     /// With the `ebpf` feature, the fast path is a barrier around the userspace
     /// swap: the new plan is installed while the kernel path is disabled and
     /// before the snapshot is stored, then resumed afterwards. A failure before
-    /// the store leaves the old snapshot and old kernel generation live. A
+    /// the store keeps the old snapshot and may suspend acceleration. A
     /// resume failure after the store logs `ebpf.reload.degraded` and keeps the
     /// new snapshot with eBPF disabled. DNS, group, health, and provider-refresh
     /// updates only run after every fallible barrier decision has succeeded.
     pub fn reload(&mut self, config: Config) -> Result<(), CoreError> {
-        self.reload_with(config, || Ok(()))
+        let source = config.provider_source.clone();
+        self.reload_with(config, || {
+            ProviderCachePublication::for_loaded(source.as_deref())
+        })
     }
 
-    /// Apply a configuration load whose missing provider caches are staged.
+    /// Install a prepared load and its staged cache seeds as one generation.
     pub fn reload_prepared(&mut self, prepared: PreparedConfig) -> Result<(), CoreError> {
-        let publication = prepared.begin_publication()?;
-        self.reload_with(prepared.loaded.config.clone(), || {
-            publication.publish(prepared).map(|_| ())
+        let config = prepared.loaded.config.clone();
+        self.reload_with(config, || {
+            let publication = prepared.begin_publication()?;
+            publication.publish(prepared)?;
+            Ok(publication)
         })
     }
 
     fn reload_with(
         &mut self,
         config: Config,
-        publish_seeds: impl FnOnce() -> Result<(), ConfigError>,
+        publish: impl FnOnce() -> Result<ProviderCachePublication, ConfigError>,
     ) -> Result<(), CoreError> {
-        let current = self.engine.current();
+        let mut live = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = live.engine.current();
         validate_reload_topology(&current.config, &config)?;
+        let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
+        let resume = live.prepare_kernel(&state)?;
+        let _publication = publish().inspect_err(|_| live.restore_kernel(&current, resume))?;
+        current.retire();
+        live.install_state(&current, &state, resume);
+        live.start_provider_updates(&state.config, Arc::downgrade(&self.generation));
+        Ok(())
+    }
 
-        // Build and validate everything fallible before touching any live
-        // state or swapping the snapshot.
-        let state = EngineState::build(config, Arc::clone(&self.engine.shared))?;
-        publish_seeds()?;
+    pub fn monitors_fast_path(&self) -> bool {
+        self.generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .monitors_fast_path()
+    }
 
-        #[cfg(feature = "ebpf")]
-        let resume_fast_path = self.prepare_fast_path_reload(&state)?;
+    pub fn check_fast_path(&mut self) -> Result<(), CoreError> {
+        self.generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check_fast_path()
+    }
 
-        #[cfg(not(feature = "ebpf"))]
-        if state.config.ebpf.enable && state.config.ebpf.require {
-            return Err(CoreError::EbpfUnavailable {
-                reason: "this build was compiled without the `ebpf` cargo feature".to_string(),
-            });
+    pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+impl RunningGeneration {
+    fn start_provider_updates(&mut self, config: &Config, generation: Weak<Mutex<Self>>) {
+        let task = ProviderRefreshTask::spawn(
+            config,
+            &self.engine,
+            generation.clone(),
+            self.observer.clone(),
+        );
+        // Enqueueing a PUT must not block a Tokio thread on fsync or reload.
+        *self
+            .engine
+            .running
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunningControl {
+            generation,
+            updates: task.updates(),
+        });
+        self.refresh = Some(task);
+    }
+
+    pub(crate) fn install_provider(
+        &mut self,
+        current: &Arc<EngineState>,
+        prepared: PreparedProviderUpdate,
+        state: Option<Arc<EngineState>>,
+    ) -> Result<ProviderCacheStatus, ProviderRefreshError> {
+        if self.refresh.is_none() || !Arc::ptr_eq(current, &self.engine.current()) {
+            return Err(crate::provider_refresh::retired());
         }
+        let Some(state) = state else {
+            return prepared.publish(|| {});
+        };
+        if state.config.mode != current.mode() {
+            return Err(ProviderRefreshError::new(
+                "provider-generation-conflict",
+                "routing mode changed during provider validation",
+            ));
+        }
+        let resume = if current.fast_path_plan != state.fast_path_plan {
+            self.prepare_kernel(&state).map_err(|_| {
+                ProviderRefreshError::new(
+                    "provider-generation-rejected",
+                    "kernel rejected the provider routing generation",
+                )
+            })?
+        } else {
+            false
+        };
+        let result = prepared.publish(|| {
+            current.retire();
+            // Preserve first-use activation across provider-only publications.
+            for (name, previous) in &current.provider_health {
+                if previous
+                    .activation
+                    .as_ref()
+                    .is_some_and(LazyActivation::is_active)
+                {
+                    state.activate_provider(name);
+                }
+            }
+            for (name, previous) in &current.group_health {
+                if previous
+                    .activation
+                    .as_ref()
+                    .is_some_and(LazyActivation::is_active)
+                {
+                    state.activate_group(name);
+                }
+                if let Some(plan) = state.group_health.get(name)
+                    && plan.settings == previous.settings
+                {
+                    plan.observations
+                        .inherit_entries(&previous.observations, |node| {
+                            plan.overrides.contains(node)
+                                && state.config.outbounds.get(node)
+                                    == current.config.outbounds.get(node)
+                        });
+                }
+            }
+            self.install_state(current, &state, resume);
+        });
+        if result.is_err() {
+            self.restore_kernel(current, resume);
+        }
+        result.map(|_| ProviderCacheStatus::Changed)
+    }
 
-        self.refresh = None;
+    fn prepare_kernel(&mut self, state: &EngineState) -> Result<bool, CoreError> {
+        #[cfg(feature = "ebpf")]
+        {
+            self.prepare_fast_path_reload(state)
+        }
+        #[cfg(not(feature = "ebpf"))]
+        {
+            reject_unsupported_fast_path(state)?;
+            Ok(false)
+        }
+    }
+
+    fn restore_kernel(&mut self, _previous: &EngineState, _staged: bool) {
+        #[cfg(feature = "ebpf")]
+        if _staged {
+            // The candidate is suspended. Only re-enable acceleration after the
+            // plan belonging to the still-live userspace snapshot is installed.
+            match self.prepare_fast_path_reload(_previous) {
+                Ok(true) => self.resume_kernel(),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "could not restore acceleration after failed publication")
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn resume_kernel(&mut self) {
+        if let Some(server) = self.ebpf.as_mut()
+            && let Err(error) = server.resume()
+        {
+            log_degraded_reload(&error);
+        }
+    }
+
+    fn install_state(&mut self, current: &EngineState, state: &Arc<EngineState>, _resume: bool) {
         if let Some(dns) = &self.dns {
             dns.replace_resolver(Arc::clone(&state.resolver));
         }
-        self.engine.shared.seed_groups(&state.groups);
         self.engine.shared.retain_groups(&state.groups);
-        current.stop_health_checks();
-        self.engine.shared.retain_health(&state);
-        self.engine.state.store(Arc::clone(&state));
-
+        self.engine.shared.seed_groups(&state.groups);
+        self.engine.shared.retain_health(state, current);
+        self.engine.state.store(Arc::clone(state));
         #[cfg(feature = "ebpf")]
-        if resume_fast_path && let Some(server) = self.ebpf.as_mut() {
-            match server.resume() {
-                Ok(()) => tracing::debug!(
-                    generation = server.generation(),
-                    rules = state.fast_path_plan.as_ref().map_or(0, FastPathPlan::len),
-                    "published eBPF generation"
-                ),
-                Err(error) => log_degraded_reload(&error),
-            }
+        if _resume {
+            self.resume_kernel();
         }
-
         for handle in self.health_handles.drain(..) {
             handle.abort();
         }
-        self.health_handles = spawn_health_loops(&state);
-
-        // Rebuild the provider-refresh schedule from the new config; the
-        // task internals and the reload callback stay unchanged.
-        self.refresh = self.reload.as_ref().and_then(|reload| {
-            let specs = ProviderSpec::from_config(&state.config);
-            if specs.is_empty() {
-                None
-            } else {
-                Some(ProviderRefreshTask::spawn_with_routes(
-                    specs,
-                    reload.clone(),
-                    Arc::clone(&state),
-                ))
-            }
-        });
-
-        tracing::info!(
-            groups = state.groups.len(),
-            outbounds = state.outbounds.len(),
-            "configuration reloaded"
-        );
-        Ok(())
+        self.health_handles = spawn_health_loops(state);
     }
 
     #[cfg(feature = "ebpf")]
@@ -519,23 +650,31 @@ impl RunningServer {
         }
         Ok(())
     }
-
-    pub fn shutdown(self) {
-        // Drop is the single cleanup path: abort packet tasks, stop eBPF, and
-        // release the datapath servers.
-        drop(self);
-    }
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        // Abort packet tasks before any field is dropped. The `ebpf` field is
-        // declared before the TPROXY/TUN fields, so `EbpfServer::Drop` removes
-        // the classifier and nft jump before those tables are torn down.
         for handle in &self.handles {
             handle.abort();
         }
-        for handle in &self.health_handles {
+        let mut live = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut running = live
+            .engine
+            .running
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if running
+            .as_ref()
+            .is_some_and(|control| control.generation.ptr_eq(&Arc::downgrade(&self.generation)))
+        {
+            *running = None;
+        }
+        drop(running);
+        live.refresh = None;
+        for handle in &live.health_handles {
             handle.abort();
         }
     }
@@ -804,12 +943,13 @@ impl Engine {
     /// Reload and embedded users use this to preserve connection tracking and
     /// health history across configuration changes.
     pub(crate) fn with_shared(config: Config, shared: Arc<SharedState>) -> Result<Self, CoreError> {
-        let state = EngineState::build(config, Arc::clone(&shared))?;
+        let state = EngineState::build(config, Arc::clone(&shared), None)?;
         // Seed after the snapshot is fully built so an invalid configuration
         // cannot mutate runtime selector state.
         shared.seed_groups(&state.groups);
         Ok(Self {
             state: ArcSwap::from(state),
+            running: RwLock::default(),
             shared,
         })
     }
@@ -822,21 +962,18 @@ impl Engine {
         self.start_inner(None).await
     }
 
-    /// Start listeners and a background provider refresh loop.
-    ///
-    /// The refresher calls `reload` once per round that changed at least one
-    /// provider cache. The daemon maps that callback to its validated reload
-    /// path; the core crate never re-execs or sends signals itself.
+    /// Start with an observer for changed scheduled rounds. Updates are live
+    /// before the notification, including when the daemon has no observer.
     pub async fn start_with_reload(
         self: Arc<Self>,
-        reload: ReloadNotifier,
+        observer: ReloadNotifier,
     ) -> Result<RunningServer, CoreError> {
-        self.start_inner(Some(reload)).await
+        self.start_inner(Some(observer)).await
     }
 
     async fn start_inner(
         self: Arc<Self>,
-        reload: Option<ReloadNotifier>,
+        observer: Option<ReloadNotifier>,
     ) -> Result<RunningServer, CoreError> {
         let state = self.current();
         if state.config.inbounds.is_empty() {
@@ -980,44 +1117,50 @@ impl Engine {
         }
 
         let health_handles = spawn_health_loops(&state);
-        let refresh = reload.clone().and_then(|reload| {
-            let specs = ProviderSpec::from_config(&state.config);
-            if specs.is_empty() {
-                None
-            } else {
-                Some(ProviderRefreshTask::spawn_with_routes(
-                    specs,
-                    reload,
-                    Arc::clone(&state),
-                ))
-            }
-        });
-
-        Ok(RunningServer {
+        let generation = Arc::new(Mutex::new(RunningGeneration {
             engine: Arc::clone(&self),
-            addresses,
-            handles,
             health_handles,
             #[cfg(feature = "ebpf")]
             ebpf,
             _tproxy: tproxy,
             _hybrid: hybrid,
             dns,
-            refresh,
-            reload,
+            refresh: None,
+            observer,
+        }));
+        generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start_provider_updates(&state.config, Arc::downgrade(&generation));
+        Ok(RunningServer {
+            addresses,
+            handles,
+            generation,
         })
     }
 }
 
 impl EngineState {
     /// Build and fully validate one immutable routing snapshot.
-    fn build(mut config: Config, shared: Arc<SharedState>) -> Result<Arc<Self>, CoreError> {
+    fn build(
+        mut config: Config,
+        shared: Arc<SharedState>,
+        previous: Option<&Self>,
+    ) -> Result<Arc<Self>, CoreError> {
         config
             .validate_provider_routes()
             .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
         let mut outbounds = BTreeMap::new();
         for (name, outbound) in &config.outbounds {
-            outbounds.insert(name.clone(), convert_outbound(outbound));
+            let existing = previous
+                .filter(|state| state.config.outbounds.get(name) == Some(outbound))
+                .and_then(|state| state.outbounds.get(name));
+            outbounds.insert(
+                name.clone(),
+                existing
+                    .cloned()
+                    .unwrap_or_else(|| convert_outbound(outbound)),
+            );
         }
         // The rule engine owns the rules. Keeping a second copy in `Config` was
         // measurable before compiled rule sets made clones cheap.
@@ -1068,7 +1211,7 @@ impl EngineState {
             group_health: BTreeMap::new(),
             provider_health: BTreeMap::new(),
             provider_nodes: BTreeMap::new(),
-            scheduled_health_active: RwLock::new(true),
+            generation_active: RwLock::new(true),
             mode: RwLock::new(initial_mode),
             outbound_mark,
             resolver,
@@ -1181,9 +1324,9 @@ impl EngineState {
         Ok(())
     }
 
-    fn stop_health_checks(&self) {
+    fn retire(&self) {
         *self
-            .scheduled_health_active
+            .generation_active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
@@ -1308,40 +1451,51 @@ impl EngineState {
             .map(|(key, group)| (key.as_str(), group))
     }
 
-    pub(crate) fn publish_provider_candidate<G>(
+    pub(crate) fn stage_provider(
         &self,
-        path: &std::path::Path,
-        bytes: Vec<u8>,
-        begin_publication: impl FnOnce() -> Result<G, ProviderRefreshError>,
-    ) -> Result<xudao_config::ProviderCacheStatus, ProviderRefreshError> {
-        let source = self.config.provider_source.as_ref().ok_or_else(|| {
-            ProviderRefreshError::new(
-                "provider-validation-source-required",
-                "HTTP refresh needs a loaded configuration source",
-            )
-        })?;
-        source.publish_candidate(path, bytes, |config| {
-            let invalid = || {
-                ProviderRefreshError::new(
-                    "provider-candidate-engine-invalid",
-                    "download rejected by engine snapshot validation",
-                )
-            };
-            let candidate =
-                EngineState::build(config, Arc::clone(&self.shared)).map_err(|_| invalid())?;
-            if candidate.config.ebpf.enable
-                && candidate.config.ebpf.require
-                && candidate.fast_path_plan.is_none()
-            {
-                return Err(invalid());
-            }
-            begin_publication()
-        })
+        source: ProviderSource,
+        name: &str,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<(PreparedProviderUpdate, Option<Arc<Self>>), ProviderRefreshError> {
+        let mut prepared =
+            self.config
+                .prepare_provider_update(self.rules.rules(), source, name, bytes)?;
+        let candidate = prepared
+            .config
+            .take()
+            .map(|mut config| {
+                config.mode = self.mode();
+                Self::build(config, Arc::clone(&self.shared), Some(self)).map_err(|_| {
+                    ProviderRefreshError::new(
+                        "provider-candidate-engine-invalid",
+                        "engine rejected the provider snapshot",
+                    )
+                })
+            })
+            .transpose()?;
+        Ok((prepared, candidate))
     }
 
-    pub(crate) fn provider_route(&self, selector: &str) -> Option<(&ProxyOutbound, &Dialer)> {
+    pub(crate) fn provider_route(
+        &self,
+        selector: &str,
+    ) -> Result<(&ProxyOutbound, &Dialer), ProviderRefreshError> {
+        // Pin the selector choice before publication prunes shared group state.
+        let active = self
+            .generation_active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*active {
+            return Err(crate::provider_refresh::retired());
+        }
         self.resolve_route(selector, 0)
             .map(|(_, outbound)| (outbound, &self.dialer))
+            .ok_or_else(|| {
+                ProviderRefreshError::new(
+                    "provider-route-unavailable",
+                    "download selector has no available outbound",
+                )
+            })
     }
 
     fn resolve_route<'a>(
@@ -1801,7 +1955,13 @@ impl EngineState {
             .map_err(|error| error.to_string())?;
         let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
         let canonical = outbound_name.to_string();
-        self.shared.health.record(&canonical, Some(millis));
+        let active = self
+            .generation_active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *active {
+            self.shared.health.record(&canonical, Some(millis));
+        }
         Ok(millis)
     }
 
@@ -1926,7 +2086,7 @@ impl EngineState {
                 }
             };
             let active = self
-                .scheduled_health_active
+                .generation_active
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !*active {
@@ -1996,7 +2156,7 @@ impl EngineState {
             return;
         }
         let active = self
-            .scheduled_health_active
+            .generation_active
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !*active {
@@ -2033,6 +2193,35 @@ impl EngineState {
 }
 
 impl Engine {
+    fn running(&self) -> Option<Arc<Mutex<RunningGeneration>>> {
+        self.running
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|control| control.generation.upgrade())
+    }
+
+    /// Refresh a provider through the running server and await its commit.
+    pub async fn refresh_provider(
+        &self,
+        source: ProviderSource,
+        name: &str,
+    ) -> Result<(), ProviderRefreshError> {
+        let updates = self
+            .running
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|control| control.updates.clone())
+            .ok_or_else(|| {
+                ProviderRefreshError::new(
+                    "provider-refresh-unavailable",
+                    "provider updater is unavailable",
+                )
+            })?;
+        updates.request(source, name).await.map(|_| ())
+    }
+
     /// Current validated configuration snapshot.
     pub fn config(&self) -> Arc<Config> {
         Arc::clone(&self.current().config)
@@ -2054,6 +2243,11 @@ impl Engine {
 
     /// Change the routing mode for new connections.
     pub fn set_mode(&self, mode: Mode) -> Result<(), String> {
+        let live = self.running();
+        let _generation = live.as_ref().map(|live| {
+            live.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         self.current().set_mode(mode)
     }
 
@@ -2106,6 +2300,11 @@ impl Engine {
     }
 
     pub fn select_group(&self, name: &str, member: &str) -> Result<(), String> {
+        let live = self.running();
+        let _generation = live.as_ref().map(|live| {
+            live.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         self.current().select_group(name, member)
     }
 }

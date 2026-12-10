@@ -146,11 +146,16 @@ assert_flow() {
 
 write_config() {
     direct_target=$1
+    : >"$TMP/provider-cache.txt"
     cat >"$TMP/config.yaml" <<YAML
 mode: rule
 log-level: debug
 allow-lan: true
 mixed-port: 17890
+external-controller: 127.0.0.1:11090
+secret: provider-test
+rule-providers:
+  live: {type: http, path: provider-cache.txt, url: http://127.0.0.1:11091/rules, proxy: DIRECT, behavior: classical, format: text}
 
 tun:
   enable: true
@@ -187,6 +192,7 @@ proxies:
     port: 11080
 
 rules:
+  - RULE-SET,live,PROXY
   - IP-CIDR,198.51.100.0/24,$direct_target
   - IP-CIDR,203.0.113.0/24,PROXY
   - IP-CIDR6,2001:db8:2::/64,DIRECT
@@ -528,7 +534,19 @@ while ! grep -q 'ebpf.redirect.route' "$LOG" && [ "$attempt" -lt 100 ]; do
 done
 grep -q 'ebpf.redirect.route' "$LOG" || fail "missing TUN route was not reported"
 [ "$(generation)" = "3" ] || fail "required reload replaced the old generation despite a missing route"
+# The named HTTP update must also finish kernel staging before the cache rename.
+ip netns exec "$NS" python3 "$ROOT/tests/netns/provider_update.py" "$TMP/provider-cache.txt" reject
+[ "$(generation)" = "3" ] || fail "rejected provider update changed the kernel generation"
 ip netns exec "$NS" ip -4 route add default dev "$TUN" table 2024 proto 242
+ip netns exec "$NS" python3 "$ROOT/tests/netns/provider_update.py" "$TMP/provider-cache.txt" accept
+[ "$(generation)" = "4" ] || fail "provider PUT did not publish the expected kernel generation"
+requests_before=$(stats_total 16)
+commits_before=$(proxy_commits)
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" udp "$DIRECT_IP" "$UDP_PORT" provider-proxy
+[ "$(stats_total 16)" -gt "$requests_before" ] || fail "the updated prefix did not request UDP delivery"
+[ "$(proxy_commits)" -gt "$commits_before" ] || fail "the updated prefix did not reach the TUN relay"
+assert_flow "opening UDP flow" "$DIRECT_IP:$UDP_PORT" PROXY
+echo "provider PUT rejected a missing delivery route, then committed its cache and forwarded through the new kernel plan"
 
 # 6. Graceful shutdown must preserve an administrator's egress filter,
 # even when the daemon created its clsact qdisc.

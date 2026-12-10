@@ -43,7 +43,7 @@ still in progress.
 - Clash-compatible API endpoints for dashboards and tooling: proxies and
   groups (including per-name reads and group delay probes), providers, rules,
   connections, `/traffic` and `/logs` WebSockets, `/memory`, selector and mode
-  switching, on-demand latency probes, and CORS for browser dashboards.
+  switching, on-demand provider updates and latency probes, and CORS for dashboards.
 - `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
   `GEOIP,PRIVATE` use built-in ranges. See [Geo data](#geo-data).
 - Outbounds: `DIRECT`, `REJECT`, SOCKS5, HTTP, Shadowsocks (AEAD and 2022),
@@ -79,18 +79,15 @@ still in progress.
   needs it. Attribution is best-effort and never fails a connection; SOCKS UDP
   has no attributable tuple.
 - File and HTTP rule providers with local caches, in-place compiled `RULE-SET`
-  matchers, and scheduled refresh for both kinds. File providers poll their
-  metadata at the configured interval and request a reload when the file
-  changes.
+  matchers, and scheduled and on-demand updates for both kinds.
 - Proxy providers (`http` and `file`) with group `use`, `filter`,
   `exclude-filter`, `empty-fallback`, and `default-selected` expansion. Enabled
   provider health checks cover every loaded node, including providers with no
   groups. HTTP provider caches are fetched and file providers are polled at
-  their configured interval (60-second minimum). Changes from one refresh
-  round trigger one validated in-process reload. HTTP proxy and rule providers
-  can select a download outbound or group. [Provider download routing](docs/provider-fetch-routing.md)
-- In-process reload from SIGHUP or provider refresh: the new configuration is
-  validated and published as an immutable snapshot. New flows use it;
+  their configured interval (60-second minimum). A scheduled check or controller
+  PUT updates one provider and its dependent routes and groups. HTTP providers
+  can select the download outbound. [Live provider updates](docs/provider-live-updates.md) · [Download routing](docs/provider-fetch-routing.md)
+- SIGHUP validates and publishes a complete configuration. New flows use it and
   established TCP connections and UDP flows keep the snapshot they started
   with. Listener, TUN, eBPF topology, DNS-listen, outbound-mark, API, and
   log-filter changes still require a process restart; see [Reload](#reload).
@@ -116,7 +113,6 @@ still in progress.
 - Transparent capture on non-Linux platforms.
 - HTTP outbound UDP. It returns an explicit unsupported error instead of
   falling back to DIRECT.
-- Independent hot swaps of individual providers.
 - Android UID attribution for `VpnService`. Process/UID matching is unavailable
   for forwarded/container traffic and SOCKS UDP because they have no
   attributable tuple.
@@ -444,21 +440,16 @@ activation. A group that needs a separate check uses its own result for routing.
 See [Configuration reference](docs/config.md#5-mihomo-yaml-frontend).
 
 HTTP and file providers refresh at their configured positive `interval`, with a
-60-second minimum. A missing or zero interval disables scheduling. HTTP fetches
-use validated headers, a 10-second timeout, and an 8 MiB limit. When content
-changes, the engine parses the provider, replays the configuration, and builds
-the candidate snapshot before atomically replacing the cache with mode `0600`.
-A failed fetch or validation preserves the last good cache.
+60-second minimum. A missing or zero interval leaves manual PUT available.
+Each update validates the named provider against active peers. Changed HTTP
+content replaces its cache atomically with mode `0600` after validation. A
+failed fetch or validation preserves the last good cache and routes.
 
 Set `proxy` to choose the download route. An explicit `DIRECT` route can
 bootstrap a missing cache for a literal-IP origin. Named routes and hostname
-origins with explicit `DIRECT` need a seed. A rejected route stops the download.
-[HTTP provider download routing](docs/provider-fetch-routing.md)
-
-File providers poll modification time and length. Unreadable or invalid files
-leave the last good snapshot active. The scheduler watches up to 512 files and
-checks at most 64 per polling iteration. Changes from one refresh round trigger
-one validated in-process reload.
+origins with explicit `DIRECT` need a seed. File providers poll modification
+time and length. The scheduler watches up to 512 files and checks at most 64
+per iteration. [Live provider updates](docs/provider-live-updates.md) · [HTTP provider download routing](docs/provider-fetch-routing.md)
 
 Native TOML rule providers support `type = "http"` with `url`, `interval`
 (seconds or a duration such as `30s`, `5m`, or `1h`), `proxy`, and `header`
@@ -556,6 +547,8 @@ curl http://127.0.0.1:9090/providers/proxies
 curl http://127.0.0.1:9090/providers/proxies/subscription
 curl http://127.0.0.1:9090/providers/rules
 curl http://127.0.0.1:9090/providers/rules/ads
+curl -X PUT http://127.0.0.1:9090/providers/proxies/subscription
+curl -X PUT http://127.0.0.1:9090/providers/rules/ads
 curl http://127.0.0.1:9090/rules
 curl http://127.0.0.1:9090/connections
 curl http://127.0.0.1:9090/memory
@@ -607,11 +600,10 @@ parameters are not supported.
 
 `GET /providers/proxies/<name>/healthcheck` probes every node in a proxy
 provider using the provider's health-check URL (or the default health URL) and
-returns 204 after the probes finish. This is an on-demand probe. Enabled
-providers also check all their nodes on an independent schedule. A lazy
-provider starts its schedule on first use.
-`GET /providers/rules/<name>` is an xudao read-only extension; mihomo only
-defines `PUT` for refreshing a rule provider.
+returns 204 after the probes finish. Enabled providers also check all their
+nodes on an independent schedule. Lazy providers start on first use. PUT on
+`/providers/proxies/<name>` or `/providers/rules/<name>` waits for the named
+update and returns 204 on success. [Live provider updates](docs/provider-live-updates.md)
 
 `GET /memory` returns one bounded snapshot,
 `{"inuse":<resident-bytes>,"oslimit":0}`, read from `/proc/self/status` on
@@ -687,10 +679,8 @@ API listen-address or secret changes are rejected before reload; the tracing
 log-level filter is installed once, so a `log-level` change is reported through
 the API but takes effect only after a process restart.
 
-Scheduled HTTP proxy-provider and rule-provider refresh and file-provider
-metadata polling use the same path. Changes from one refresh round coalesce into
-one reload. A rejected HTTP candidate leaves the previous cache and snapshot
-live. An invalid edit to a file provider leaves the previous snapshot live.
+Provider updates serialize with SIGHUP. Each update uses the active provider
+definitions and validates its dependent routes and groups. [Live provider updates](docs/provider-live-updates.md)
 
 ## Documentation
 

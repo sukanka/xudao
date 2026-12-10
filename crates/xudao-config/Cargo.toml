@@ -12,6 +12,7 @@ http.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true
 regex.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true

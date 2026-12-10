@@ -24,3 +24,7 @@ xudao-common = { path = "../xudao-common" }
 xudao-api = { path = "../xudao-api" }
 xudao-config = { path = "../xudao-config" }
 xudao-core = { path = "../xudao-core" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

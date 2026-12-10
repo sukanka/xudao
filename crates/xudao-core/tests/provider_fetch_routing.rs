@@ -8,10 +8,9 @@ use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
 use tokio::time::{advance, pause, resume, timeout};
 use xudao_config::{Config, load_from_path};
-use xudao_core::{Engine, ReloadNotifier, RunningServer};
+use xudao_core::{Engine, ProviderSource, RunningServer};
 
 const PROXY_BODY: &str = "proxies: [{name: downloaded, type: http, server: 127.0.0.1, port: 80}]\n";
 const RULE_BODY: &str = "payload: [blocked.example, other.example]\n";
@@ -22,19 +21,11 @@ fn load_for_test(path: &Path) -> Config {
     config
 }
 
-async fn start(path: &Path) -> (Arc<Engine>, RunningServer, mpsc::UnboundedReceiver<()>) {
-    let config = load_for_test(path);
-    let engine = Arc::new(Engine::new(config).expect("build engine"));
-    let (notify, events) = mpsc::unbounded_channel();
+async fn start(path: &Path) -> (Arc<Engine>, RunningServer) {
+    let engine = Arc::new(Engine::new(load_for_test(path)).expect("build engine"));
     pause();
-    let server = Arc::clone(&engine)
-        .start_with_reload(ReloadNotifier::new(move || {
-            notify.send(()).expect("notify")
-        }))
-        .await
-        .expect("start server");
-    tokio::task::yield_now().await;
-    (engine, server, events)
+    let server = Arc::clone(&engine).start().await.expect("start server");
+    (engine, server)
 }
 
 async fn advance_to_refresh() {
@@ -67,7 +58,7 @@ async fn accept_tunnel(peer: &TcpListener, authority: &str) -> (TcpStream, Strin
 }
 
 #[tokio::test]
-async fn scheduled_proxy_and_rule_downloads_follow_selected_outbound_and_reload_together() {
+async fn scheduled_proxy_and_rule_downloads_follow_selected_outbound_and_go_live() {
     let directory = tempfile::tempdir().expect("data directory");
     let config = directory.path().join("config.yaml");
     let proxy_cache = directory.path().join("proxy.yaml");
@@ -120,7 +111,7 @@ rules: ['RULE-SET,shared,REJECT', 'MATCH,DIRECT']
     )
     .expect("write config");
 
-    let (engine, mut server, mut events) = start(&config).await;
+    let (engine, _server) = start(&config).await;
     assert!(!engine.knows_proxy("downloaded"));
     assert_eq!(engine.config().rule_providers["shared"].rule_count, 1);
     engine
@@ -194,21 +185,18 @@ rules: ['RULE-SET,shared,REJECT', 'MATCH,DIRECT']
         .await
         .expect("proxy requests completed")
         .expect("proxy peer");
-    assert_eq!(
-        timeout(Duration::from_secs(3), events.recv())
-            .await
-            .expect("reload due"),
-        Some(())
-    );
+    timeout(Duration::from_secs(3), async {
+        while engine.config().rule_providers["shared"].rule_count != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("scheduled rule update committed");
     dns.abort();
     assert!(dns.await.expect_err("stop DNS peer").is_cancelled());
     assert!(
         unused_dns.try_recv(&mut [0; 1500]).is_err(),
         "provider origins stay unresolved locally"
-    );
-    assert!(
-        events.try_recv().is_err(),
-        "one notification for both providers"
     );
     assert_eq!(
         fs::read_to_string(&proxy_cache).expect("proxy cache"),
@@ -232,10 +220,6 @@ rules: ['RULE-SET,shared,REJECT', 'MATCH,DIRECT']
             );
         }
     }
-    assert!(!engine.knows_proxy("downloaded"));
-    server
-        .reload(load_for_test(&config))
-        .expect("apply refresh");
     assert!(engine.knows_proxy("downloaded"));
     assert_eq!(engine.config().rule_providers["shared"].rule_count, 2);
 
@@ -277,8 +261,13 @@ rules: ['RULE-SET,blocked,REJECT', 'MATCH,DIRECT']
         ),
     )
     .expect("write config");
-    let (_engine, _server, mut events) = start(&config).await;
-    advance_to_refresh().await;
+    let (engine, _server) = start(&config).await;
+    resume();
+    let manual = tokio::spawn(async move {
+        engine
+            .refresh_provider(ProviderSource::Rule, "blocked")
+            .await
+    });
     let (mut stream, _) = timeout(Duration::from_secs(3), proxy.accept())
         .await
         .expect("selected proxy contacted")
@@ -294,11 +283,24 @@ rules: ['RULE-SET,blocked,REJECT', 'MATCH,DIRECT']
         .expect("reject tunnel");
     drop(stream);
 
-    tokio::select! {
-        _ = origin.accept() => panic!("provider dialed the origin directly"),
-        _ = events.recv() => panic!("rejected provider triggered a reload"),
-        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-    }
+    assert_eq!(
+        timeout(Duration::from_secs(3), manual)
+            .await
+            .expect("completed download")
+            .expect("task")
+            .expect_err("rejected route")
+            .code(),
+        "fetch-dial"
+    );
+    assert_eq!(
+        origin
+            .into_std()
+            .expect("trap socket")
+            .accept()
+            .expect_err("origin must remain untouched")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert_eq!(fs::read_to_string(cache).expect("cache retained"), cached);
 }
 
@@ -407,8 +409,8 @@ proxy-groups:
   - {{name: exit, type: select, use: [remote]}}
 rules: ['RULE-SET,remote,exit', 'MATCH,DIRECT']
 "#)).expect("write config");
-    let (engine, server, mut events) = start(&config).await;
-    let (sent, mut received) = mpsc::unbounded_channel();
+    let (engine, server) = start(&config).await;
+    resume();
     let responses = tokio::spawn(async move {
         for (proxy, rule) in [
             ("<html>login required</html>", "<html>login required</html>"),
@@ -424,26 +426,19 @@ rules: ['RULE-SET,remote,exit', 'MATCH,DIRECT']
             serve_body(stream, proxy).await;
             let (stream, _) = accept_tunnel(&peer, "rule.invalid:80").await;
             serve_body(stream, rule).await;
-            sent.send(()).expect("report round");
         }
     });
-    for attempt in 0..5 {
-        if attempt != 0 {
-            pause();
+    for _ in 0..5 {
+        for source in [ProviderSource::Proxy, ProviderSource::Rule] {
+            let error = timeout(
+                Duration::from_secs(3),
+                engine.refresh_provider(source, "remote"),
+            )
+            .await
+            .expect("operation completed")
+            .expect_err("invalid update");
+            assert_eq!(error.code(), "provider-candidate-invalid");
         }
-        advance_to_refresh().await;
-        assert_eq!(
-            timeout(Duration::from_secs(3), received.recv())
-                .await
-                .expect("round sent"),
-            Some(())
-        );
-        assert!(
-            timeout(Duration::from_millis(40), events.recv())
-                .await
-                .is_err(),
-            "invalid round triggered reload"
-        );
         assert_eq!(
             fs::read_to_string(&proxy_cache).expect("proxy cache"),
             PROXY_BODY
@@ -476,7 +471,7 @@ proxy-providers:
   remote: {{type: http, url: 'http://{address}/proxies', path: proxy.yaml, proxy: DIRECT, interval: 60}}
 rules: ['MATCH,DIRECT']
 "#)).expect("write config");
-    let (engine, mut server, mut events) = start(&config).await;
+    let (engine, mut server) = start(&config).await;
     advance_to_refresh().await;
     let (mut stream, _) = timeout(Duration::from_secs(3), origin.accept())
         .await
@@ -497,9 +492,19 @@ rules: ['MATCH,DIRECT']
         .await
         .expect("prepare reload from last good cache");
     prepared.loaded.config.inbounds[0].listen.set_port(0);
+    let mut queued = Box::pin(engine.refresh_provider(ProviderSource::Proxy, "remote"));
+    tokio::select! { biased; result = &mut queued => panic!("early result {result:?}"), _ = tokio::task::yield_now() => {} }
     server
         .reload_prepared(prepared)
         .expect("retire old schedule");
+    assert_eq!(
+        timeout(Duration::from_secs(3), queued)
+            .await
+            .expect("queued request completed")
+            .expect_err("retired request")
+            .code(),
+        "provider-refresh-retired"
+    );
     let mut buf = [0; 1];
     assert_eq!(
         timeout(Duration::from_secs(3), stream.read(&mut buf))
@@ -508,10 +513,231 @@ rules: ['MATCH,DIRECT']
             .expect("read EOF"),
         0
     );
-    assert!(events.try_recv().is_err());
     assert_eq!(
         fs::read_to_string(cache).expect("old cache"),
         "proxies: []\n"
     );
     assert!(!engine.knows_proxy("downloaded"));
+}
+
+#[tokio::test]
+async fn manual_update_queued_during_scheduled_fetch_wins_and_stale_reload_fails() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let cache = directory.path().join("shared.txt");
+    fs::write(&cache, "old.example\n").expect("seed rules");
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin");
+    let address = origin.local_addr().expect("address");
+    fs::write(&config, format!(r#"
+mixed-port: 7890
+rule-providers:
+  shared: {{type: http, url: 'http://{address}/rules', path: shared.txt, behavior: domain, format: text, proxy: DIRECT, interval: 60}}
+rules: ['RULE-SET,shared,REJECT', 'MATCH,DIRECT']
+"#)).expect("config");
+    let (engine, mut server) = start(&config).await;
+    let mut stale = xudao_core::prepare_config(config.clone(), directory.path().to_owned())
+        .await
+        .expect("prepare reload");
+    stale.loaded.config.inbounds[0].listen.set_port(0);
+    let plain = stale.loaded.config.clone();
+    advance_to_refresh().await;
+    timeout(Duration::from_secs(5), async {
+        let (mut scheduled, _) = origin.accept().await.expect("scheduled request");
+        read_head(&mut scheduled).await;
+        let mut manual = Box::pin(engine.refresh_provider(ProviderSource::Rule, "shared"));
+        // Poll until the receiver has the manual request, while the first GET
+        // still waits for its response. An early acknowledgement is a failure.
+        tokio::select! { biased; result = &mut manual => panic!("early result {result:?}"), _ = tokio::task::yield_now() => {} }
+        serve_body(scheduled, "scheduled.example\nsecond.example\n").await;
+        let (mut second, _) = origin.accept().await.expect("manual GET");
+        read_head(&mut second).await;
+        assert_eq!(engine.config().rule_providers["shared"].rule_count, 2);
+        assert_eq!(fs::read_to_string(&cache).expect("scheduled cache"), "scheduled.example\nsecond.example\n");
+        serve_body(second, "final.example\nfinal2.example\nfinal3.example\n").await;
+        manual.await.expect("manual commit");
+        assert_eq!(engine.config().rule_providers["shared"].rule_count, 3);
+        for result in [server.reload_prepared(stale), server.reload(plain)] {
+            assert!(result.expect_err("stale load rejected").to_string().contains("provider-cache-conflict"));
+        }
+        assert_eq!(engine.config().rule_providers["shared"].rule_count, 3);
+        assert_eq!(fs::read_to_string(cache).expect("manual cache"), "final.example\nfinal2.example\nfinal3.example\n");
+    }).await.expect("both operations completed");
+}
+
+#[tokio::test]
+async fn file_poll_consumes_only_the_changed_provider_and_reconciles_membership() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let nodes = directory.path().join("nodes.yaml");
+    let rules = directory.path().join("peer.txt");
+    fs::write(&nodes, "proxies: [{name: original, type: direct}]\n").expect("nodes");
+    fs::write(&rules, "old.example\n").expect("rules");
+    fs::write(
+        &config,
+        r#"
+mixed-port: 7890
+proxy-providers:
+  shared: {type: file, path: nodes.yaml, interval: 60}
+rule-providers:
+  shared: {type: file, path: peer.txt, behavior: domain, format: text}
+proxy-groups:
+  - {name: exit, type: select, use: [shared]}
+rules: ['RULE-SET,shared,exit', 'MATCH,DIRECT']
+"#,
+    )
+    .expect("config");
+    let (engine, _server) = start(&config).await;
+    engine.select_group("exit", "original").expect("selection");
+    engine.health().record("original", Some(25));
+    fs::write(&rules, "bad peer contents\n").expect("unrelated file edit");
+    let replacement = "proxies: [{name: replacement, type: direct}]\n";
+    fs::write(&nodes, replacement).expect("file rotation");
+    advance_to_refresh().await;
+    timeout(Duration::from_secs(3), async {
+        while !engine.knows_proxy("replacement") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("scheduled file update applied");
+    assert_eq!(engine.group_now("exit").as_deref(), Some("replacement"));
+    assert!(!engine.knows_proxy("original"));
+    assert!(engine.health().get("original").is_none());
+    assert_eq!(engine.config().rule_providers["shared"].rule_count, 1);
+    assert_eq!(
+        fs::read_to_string(&nodes).expect("operator file"),
+        replacement
+    );
+    let snapshot = engine.config();
+    let error = engine
+        .refresh_provider(ProviderSource::Rule, "shared")
+        .await
+        .expect_err("invalid file");
+    assert_eq!(error.code(), "provider-candidate-invalid");
+    assert!(Arc::ptr_eq(&snapshot, &engine.config()));
+    assert_eq!(
+        fs::read_to_string(&rules).expect("operator file"),
+        "bad peer contents\n"
+    );
+    engine
+        .refresh_provider(ProviderSource::Proxy, "shared")
+        .await
+        .expect("unchanged file");
+    assert!(Arc::ptr_eq(&snapshot, &engine.config()));
+}
+
+#[tokio::test]
+async fn live_provider_health_probes_follow_rotated_lazy_membership() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let nodes = directory.path().join("nodes.yaml");
+    let health = TcpListener::bind("127.0.0.1:0").await.expect("health peer");
+    let address = health.local_addr().expect("address");
+    fs::write(&nodes, "proxies: [{name: old, type: direct}]\n").expect("seed nodes");
+    fs::write(
+        &config,
+        format!(
+            r#"
+mixed-port: 7890
+proxy-providers:
+  local:
+    type: file
+    path: nodes.yaml
+    health-check: {{enable: true, lazy: true, url: 'http://{address}/check', interval: 3600}}
+rules: ['MATCH,DIRECT']
+"#
+        ),
+    )
+    .expect("config");
+    let (engine, _server) = start(&config).await;
+    resume();
+    timeout(Duration::from_secs(5), async {
+        assert!(engine.health_entry("old").is_none());
+        let (mut old, _) = health.accept().await.expect("first-use probe");
+        read_head(&mut old).await;
+        fs::write(&nodes, "proxies: [{name: new, type: direct}]\n").expect("rotate nodes");
+        engine
+            .refresh_provider(ProviderSource::Proxy, "local")
+            .await
+            .expect("update membership");
+        assert_eq!(old.read(&mut [0u8; 1]).await.expect("retired probe"), 0);
+        let (mut new, _) = health.accept().await.expect("activated replacement probe");
+        read_head(&mut new).await;
+        serve_body(new, "").await;
+        while !engine
+            .health()
+            .get("new")
+            .is_some_and(|entry| entry.alive && entry.delay.is_some())
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(engine.health().get("old").is_none());
+        assert_eq!(engine.config().proxy_providers["local"].nodes, ["new"]);
+    })
+    .await
+    .expect("provider health operations completed");
+}
+
+#[tokio::test]
+async fn conflicting_subscriptions_validate_against_the_last_commit() {
+    let directory = tempfile::tempdir().expect("data directory");
+    let config = directory.path().join("config.yaml");
+    let seed = "proxies: []\n";
+    for name in ["a", "b"] {
+        fs::write(directory.path().join(name), seed).expect("seed");
+    }
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin");
+    let address = origin.local_addr().expect("origin address");
+    fs::write(
+        &config,
+        format!(
+            r#"
+mixed-port: 7890
+proxy-providers:
+  a: {{type: http, url: 'http://{address}/a', path: a}}
+  b: {{type: http, url: 'http://{address}/b', path: b}}
+rules: ['MATCH,DIRECT']
+"#
+        ),
+    )
+    .expect("config");
+    let (engine, server) = start(&config).await;
+    resume();
+    timeout(Duration::from_secs(5), async {
+        let serve = async {
+            for _ in 0..2 {
+                let (mut stream, _) = origin.accept().await.expect("download");
+                read_head(&mut stream).await;
+                serve_body(stream, PROXY_BODY).await;
+            }
+        };
+        let (a, b, ()) = tokio::join!(
+            engine.refresh_provider(ProviderSource::Proxy, "a"),
+            engine.refresh_provider(ProviderSource::Proxy, "b"),
+            serve
+        );
+        let (winner, loser, error) = match (a, b) {
+            (Ok(()), Err(error)) => ("a", "b", error),
+            (Err(error), Ok(())) => ("b", "a", error),
+            result => panic!("expected exactly one commit, got {result:?}"),
+        };
+        assert_eq!(error.code(), "provider-candidate-invalid");
+        assert_eq!(
+            fs::read_to_string(directory.path().join(winner)).expect("accepted cache"),
+            PROXY_BODY
+        );
+        assert_eq!(
+            fs::read_to_string(directory.path().join(loser)).expect("rejected cache"),
+            seed
+        );
+        let active = engine.config();
+        assert_eq!(active.proxy_providers[winner].nodes, ["downloaded"]);
+        assert!(active.proxy_providers[loser].nodes.is_empty());
+        server.shutdown();
+        drop(origin);
+        let restart = Engine::new(load_for_test(&config)).expect("restart offline");
+        assert_eq!(restart.config().proxy_providers, active.proxy_providers);
+    })
+    .await
+    .expect("both refreshes completed");
 }

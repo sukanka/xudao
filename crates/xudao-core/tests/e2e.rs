@@ -582,22 +582,7 @@ async fn local_socks5_udp_associate_roundtrip() {
         let server = Arc::clone(&engine).start().await.expect("server");
         let listen = server.addresses()[0].1;
 
-        let mut control = TcpStream::connect(listen).await.expect("control connect");
-        control
-            .write_all(&[0x05, 0x01, 0x00])
-            .await
-            .expect("SOCKS greeting");
-        let mut greeting = [0u8; 2];
-        control
-            .read_exact(&mut greeting)
-            .await
-            .expect("SOCKS method reply");
-        assert_eq!(greeting, [0x05, 0x00]);
-        control
-            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await
-            .expect("UDP ASSOCIATE request");
-        let relay = read_socks5_associate_reply(&mut control).await;
+        let (control, relay) = open_udp_association(listen).await;
         assert_eq!(relay.ip(), listen.ip());
         assert_eq!(
             relay.port(),
@@ -627,6 +612,88 @@ async fn local_socks5_udp_associate_roundtrip() {
     })
     .await
     .expect("test timed out");
+}
+
+async fn open_udp_association(listen: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut control = TcpStream::connect(listen).await.expect("control connect");
+    control
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .expect("SOCKS greeting");
+    let mut greeting = [0u8; 2];
+    control
+        .read_exact(&mut greeting)
+        .await
+        .expect("SOCKS method reply");
+    assert_eq!(greeting, [0x05, 0x00]);
+    control
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("UDP ASSOCIATE request");
+    let relay = read_socks5_associate_reply(&mut control).await;
+    (control, relay)
+}
+
+#[tokio::test]
+async fn provider_rotation_keeps_the_outbound_of_an_established_socks_udp_flow() {
+    timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().expect("provider directory");
+        let path = dir.path().join("config.yaml");
+        let nodes = dir.path().join("nodes.yaml");
+        std::fs::write(&nodes, "proxies: [{name: original, type: direct}]\n").expect("nodes");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  local: {type: file, path: nodes.yaml}
+proxy-groups:
+  - {name: exit, type: select, use: [local]}
+rules: ['NETWORK,UDP,exit', 'MATCH,REJECT']
+"#,
+        )
+        .expect("config");
+        let mut config = xudao_config::load_from_path(&path).expect("load").config;
+        config.inbounds[0].listen.set_port(0);
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = Arc::clone(&engine).start().await.expect("server");
+        let (_control, relay) = open_udp_association(server.addresses()[0].1).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("UDP client");
+        let first = udp_echo_server().await;
+        let second = udp_echo_server().await;
+        for (echo, payload) in [(first, "before"), (first, "established"), (second, "new")] {
+            let datagram = socks5_udp_request(echo, payload.as_bytes());
+            client
+                .send_to(&datagram, relay)
+                .await
+                .expect("send UDP datagram");
+            let mut buf = [0; 128];
+            let length = client.recv(&mut buf).await.expect("UDP reply");
+            assert_eq!(
+                parse_socks5_udp_reply(&buf[..length]),
+                (echo, payload.as_bytes())
+            );
+            if payload == "before" {
+                std::fs::write(&nodes, "proxies: [{name: replacement, type: direct}]\n")
+                    .expect("rotate nodes");
+                engine
+                    .refresh_provider(xudao_core::ProviderSource::Proxy, "local")
+                    .await
+                    .expect("provider commit");
+                assert!(!engine.knows_proxy("original"));
+            }
+        }
+        let flows = engine.tracker().snapshot().connections;
+        for (echo, outbound) in [(first, "original"), (second, "replacement")] {
+            assert!(
+                flows
+                    .iter()
+                    .any(|flow| flow.destination_port == echo.port() && flow.outbound == outbound)
+            );
+        }
+    })
+    .await
+    .expect("UDP association completed");
 }
 
 #[tokio::test]

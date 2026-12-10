@@ -18,6 +18,7 @@ pub(crate) const MAX_HEALTH_PROVIDERS: usize = 512;
 pub(crate) const MAX_PROVIDER_HEALTH_NODES: usize = 8192;
 const MAX_HEALTH_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct ProbeSettings {
     pub url: String,
     pub interval: Duration,
@@ -131,6 +132,17 @@ impl HealthState {
 
     pub fn set_selected(&self, group: &str, member: &str) {
         write_lock(&self.selected).insert(group.to_string(), member.to_string());
+    }
+
+    /// Carry forward group-specific observations for surviving probe targets.
+    pub(crate) fn inherit_entries(&self, previous: &Self, keep: impl Fn(&str) -> bool) {
+        let entries = read_lock(&previous.entries);
+        write_lock(&self.entries).extend(
+            entries
+                .iter()
+                .filter(|(name, _)| keep(name))
+                .map(|(name, health)| (name.clone(), health.clone())),
+        );
     }
 
     /// Drop health history for removed outbounds and stale url-test selections.

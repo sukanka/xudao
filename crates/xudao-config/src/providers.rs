@@ -83,7 +83,7 @@ pub(crate) struct ProviderSpec {
 }
 
 #[derive(Debug)]
-enum ProviderRules {
+pub(crate) enum ProviderRules {
     Domain {
         matcher: Arc<DomainMatcher>,
         count: usize,
@@ -96,7 +96,7 @@ enum ProviderRules {
 }
 
 impl ProviderRules {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Domain { count, .. } | Self::IpCidr { count, .. } => *count,
             Self::Classical(values) => values.len(),
@@ -184,13 +184,8 @@ impl ProviderSet {
         files: &ProviderFiles<'_>,
     ) -> Result<(), ConfigError> {
         for (name, spec) in &self.specs {
-            if spec.kind == ProxyProviderKind::Http
-                && !self.loaded.contains_key(name)
-                && let ProviderRules::Classical(entries) = load_provider(files, name, spec)?
-            {
-                for (index, entry) in entries.iter().enumerate() {
-                    parse_classical_entry(name, index, entry, crate::DIRECT)?;
-                }
+            if spec.kind == ProxyProviderKind::Http && !self.loaded.contains_key(name) {
+                load_provider(files, name, spec)?.validate_unused(name)?;
             }
         }
         Ok(())
@@ -218,7 +213,22 @@ impl ProviderSet {
             ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
         })?;
 
-        match rules {
+        rules.expand(name, target)
+    }
+}
+
+impl ProviderRules {
+    pub(crate) fn validate_unused(&self, name: &str) -> Result<(), ConfigError> {
+        if let Self::Classical(entries) = self {
+            for (index, entry) in entries.iter().enumerate() {
+                parse_classical_entry(name, index, entry, crate::DIRECT)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expand(&self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
+        match self {
             ProviderRules::Domain { matcher, .. } => Ok(vec![Rule::RuleSet {
                 name: name.to_string(),
                 behavior: RuleSetBehavior::Domain,
@@ -273,9 +283,18 @@ fn load_provider(
     spec: &ProviderSpec,
 ) -> Result<ProviderRules, ConfigError> {
     let text = files.read_text("rule provider", name, &spec.path)?;
+    parse_provider(name, &spec.path, spec.format, spec.behavior, &text)
+}
 
-    let entries = match spec.format {
-        ProviderFormat::Yaml => parse_yaml(name, &spec.path, &text)?,
+pub(crate) fn parse_provider(
+    name: &str,
+    path: &Path,
+    format: ProviderFormat,
+    behavior: ProviderBehavior,
+    text: &str,
+) -> Result<ProviderRules, ConfigError> {
+    let entries = match format {
+        ProviderFormat::Yaml => parse_yaml(name, path, text)?,
         ProviderFormat::Text => text
             .lines()
             .map(str::trim)
@@ -297,7 +316,7 @@ fn load_provider(
         }
     }
 
-    match spec.behavior {
+    match behavior {
         ProviderBehavior::Domain => {
             let mut matcher = DomainMatcher::new();
             for (index, entry) in entries.iter().enumerate() {
