@@ -4,6 +4,8 @@
 #![cfg(any(target_os = "android", target_os = "linux"))]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod config;
+
 mod descriptor;
 pub use descriptor::{DescriptorError, FdTun, Readiness, StopHandle};
 

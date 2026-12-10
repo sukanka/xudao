@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,12 +8,14 @@ use std::time::SystemTime;
 use http::HeaderMap;
 use sha2::{Digest, Sha256};
 
+use crate::embedded::{PrivateFiles, bounded_bytes};
+use crate::load::ConfigLoadOptions;
 use crate::provider_update::ProviderInputs;
 use url::Url;
 
 use crate::fetch::{
-    MAX_PROVIDER_BYTES, fetch, read_text, redact_url, routed_request, seed_atomic,
-    validate_headers, validate_http_url,
+    MAX_PROVIDER_BYTES, fetch, redact_url, routed_request, seed_atomic, validate_headers,
+    validate_http_url,
 };
 use crate::model::{DIRECT, ProxyProviderKind};
 use crate::provider_routes::validate_selector;
@@ -33,23 +35,29 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn at(path: &Path) -> Result<Option<Self>, ConfigError> {
-        match fs::metadata(path) {
-            Ok(metadata) => {
-                #[cfg(unix)]
-                use std::os::unix::fs::MetadataExt;
-                Ok(Some(Self {
-                    len: metadata.len(),
-                    modified: metadata.modified().ok(),
-                    #[cfg(unix)]
-                    inode: (
-                        metadata.dev(),
-                        metadata.ino(),
-                        metadata.ctime(),
-                        metadata.ctime_nsec(),
-                    ),
-                }))
-            }
+    fn from_metadata(metadata: fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+
+    fn at(path: &Path, private: Option<&PrivateFiles>) -> Result<Option<Self>, ConfigError> {
+        let metadata = match private {
+            Some(files) => (files.0)(path).and_then(|file| file.metadata()),
+            None => fs::metadata(path),
+        };
+        match metadata {
+            Ok(metadata) => Ok(Some(Self::from_metadata(metadata))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(ConfigError::Read {
                 path: path.to_path_buf(),
@@ -60,19 +68,64 @@ impl FileIdentity {
 }
 
 #[derive(Default)]
-pub(crate) struct ObservedProviders(BTreeMap<PathBuf, Option<FileIdentity>>);
+pub(crate) struct ObservedProviders {
+    paths: BTreeMap<PathBuf, Option<FileIdentity>>,
+    private: Option<PrivateFiles>,
+}
 
 impl ObservedProviders {
+    pub(crate) fn new(private: Option<PrivateFiles>) -> Self {
+        Self {
+            paths: BTreeMap::new(),
+            private,
+        }
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        kind: &str,
+        name: &str,
+        path: &Path,
+    ) -> Result<Vec<u8>, ConfigError> {
+        if let Some(private) = &self.private {
+            let file = private.open(path)?;
+            let metadata = file.metadata().map_err(|source| ConfigError::Read {
+                path: path.into(),
+                source,
+            })?;
+            let identity = FileIdentity::from_metadata(metadata);
+            match self.paths.entry(path.into()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Some(identity));
+                }
+                std::collections::btree_map::Entry::Occupied(slot)
+                    if slot.get().as_ref() != Some(&identity) =>
+                {
+                    return Err(ConfigError::Invalid(
+                        "provider changed during validation [provider-cache-conflict]".into(),
+                    ));
+                }
+                _ => {}
+            }
+            return bounded_bytes(file, path, MAX_PROVIDER_BYTES);
+        }
+        self.observe(path)?;
+        crate::fetch::read_bounded(kind, name, path)
+    }
+
     pub(crate) fn observe(&mut self, path: &Path) -> Result<(), ConfigError> {
-        if !self.0.contains_key(path) {
-            self.0.insert(path.to_path_buf(), FileIdentity::at(path)?);
+        if !self.paths.contains_key(path) {
+            self.paths.insert(
+                path.to_path_buf(),
+                FileIdentity::at(path, self.private.as_ref())?,
+            );
         }
         Ok(())
     }
 
     pub(crate) fn verify(&self) -> Result<(), ConfigError> {
-        for (path, identity) in &self.0 {
-            if FileIdentity::at(path)? != *identity {
+        for (path, identity) in &self.paths {
+            if FileIdentity::at(path, self.private.as_ref())? != *identity {
                 return Err(ConfigError::Invalid(format!(
                     "provider file {} changed during validation [provider-cache-conflict]",
                     path.display(),
@@ -89,38 +142,61 @@ pub type DirectSeedFetcher<'a> =
 pub(crate) struct ProviderFiles<'a> {
     staged: BTreeMap<PathBuf, Vec<u8>>,
     allow_download: bool,
+    options: ConfigLoadOptions,
+    embedded: bool,
     bootstrap: Option<&'a DirectSeedFetcher<'a>>,
     capture: bool,
-    staged_bytes: u64,
+    staged_bytes: Cell<u64>,
     observed: RefCell<ObservedProviders>,
     pub(crate) inputs: RefCell<ProviderInputs>,
 }
 
 impl<'a> ProviderFiles<'a> {
+    #[cfg(test)]
     pub(crate) fn load(bootstrap: Option<&'a DirectSeedFetcher<'a>>) -> Self {
+        Self::with_options(bootstrap, ConfigLoadOptions::default(), None)
+    }
+
+    pub(crate) fn with_options(
+        bootstrap: Option<&'a DirectSeedFetcher<'a>>,
+        options: ConfigLoadOptions,
+        private: Option<PrivateFiles>,
+    ) -> Self {
         Self {
             staged: BTreeMap::new(),
-            allow_download: true,
+            allow_download: options.allow_network,
+            options,
+            embedded: private.is_some(),
             bootstrap,
             capture: false,
-            staged_bytes: 0,
+            staged_bytes: Cell::new(0),
             inputs: RefCell::default(),
-            observed: RefCell::default(),
+            observed: RefCell::new(ObservedProviders::new(private)),
         }
     }
 
-    pub(crate) fn candidate(path: &Path, bytes: Vec<u8>) -> Result<Self, ConfigError> {
-        let mut observed = ObservedProviders::default();
-        observed.observe(path)?;
-        Ok(Self {
-            staged: BTreeMap::from([(path.to_path_buf(), bytes)]),
-            allow_download: false,
-            bootstrap: None,
-            capture: false,
-            staged_bytes: 0,
-            inputs: RefCell::default(),
-            observed: RefCell::new(observed),
-        })
+    pub(crate) fn with_candidate(
+        mut self,
+        path: &Path,
+        bytes: Vec<u8>,
+    ) -> Result<Self, ConfigError> {
+        self.allow_download = false;
+        self.observed.get_mut().observe(path)?;
+        self.staged.insert(path.into(), bytes);
+        Ok(self)
+    }
+
+    pub(crate) fn embedded(&self) -> bool {
+        self.embedded
+    }
+
+    pub(crate) fn check_definition(&self, kind: &str, has_url: bool) -> Result<(), ConfigError> {
+        if !self.options.allow_network && (kind.eq_ignore_ascii_case("http") || has_url) {
+            return Err(ConfigError::Unsupported(
+                "remote providers are disabled for this configuration".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn set_capture(&mut self, capture: bool) {
@@ -140,6 +216,7 @@ impl<'a> ProviderFiles<'a> {
         path: &Path,
         headers: &BTreeMap<String, Vec<String>>,
     ) -> Result<(), ConfigError> {
+        self.check_definition("http", true)?;
         validate_http_url(url, kind, name)?;
         validate_headers(headers, kind, name)?;
         let routed = if let Some(selector) = selector {
@@ -190,14 +267,19 @@ impl<'a> ProviderFiles<'a> {
                 ))
             })?
         };
-        let next_size = self.staged_bytes.saturating_add(bytes.len() as u64);
-        if bytes.len() as u64 > MAX_PROVIDER_BYTES || next_size > MAX_STAGED_BYTES {
+        self.account_bytes(kind, name, bytes.len())?;
+        self.staged.insert(path.to_path_buf(), bytes);
+        Ok(())
+    }
+
+    fn account_bytes(&self, kind: &str, name: &str, bytes: usize) -> Result<(), ConfigError> {
+        let next_size = self.staged_bytes.get().saturating_add(bytes as u64);
+        if bytes as u64 > MAX_PROVIDER_BYTES || next_size > MAX_STAGED_BYTES {
             return Err(ConfigError::Invalid(format!(
                 "{kind} `{name}` exceeds the provider bootstrap staging limit [provider-cache-size]"
             )));
         }
-        self.staged_bytes = next_size;
-        self.staged.insert(path.to_path_buf(), bytes);
+        self.staged_bytes.set(next_size);
         Ok(())
     }
 
@@ -215,8 +297,16 @@ impl<'a> ProviderFiles<'a> {
                 ))
             })?
         } else {
-            self.observed.borrow_mut().observe(path)?;
-            read_text(kind, name, path)?
+            let bytes = self.observed.borrow_mut().read(kind, name, path)?;
+            if self.embedded {
+                self.account_bytes(kind, name, bytes.len())?;
+            }
+            String::from_utf8(bytes).map_err(|error| {
+                ConfigError::Invalid(format!(
+                    "{kind} `{name}` file {} is not valid UTF-8: {error}",
+                    path.display()
+                ))
+            })?
         };
         self.inputs
             .borrow_mut()

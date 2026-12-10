@@ -18,14 +18,16 @@ tokio = { workspace = true, features = ["rt"] }
 xudao-proxy = { path = "../xudao-proxy" }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+xudao-config = { path = "../xudao-config" }
 xudao-common = { path = "../xudao-common" }
 libc.workspace = true
-rustix = { version = "1", features = ["event", "fs", "pipe"] }
+rustix = { version = "1", features = ["event", "fs", "pipe", "process"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "0.22", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
 hickory-proto.workspace = true
+tempfile = "3"
 rustix = { version = "1", features = ["net"] }
 xudao-dns = { path = "../xudao-dns" }

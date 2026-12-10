@@ -96,16 +96,6 @@ pub(crate) fn read_bounded(kind: &str, name: &str, path: &Path) -> Result<Vec<u8
     Ok(bytes)
 }
 
-pub(crate) fn read_text(kind: &str, name: &str, path: &Path) -> Result<String, ConfigError> {
-    let bytes = read_bounded(kind, name, path)?;
-    String::from_utf8(bytes).map_err(|error| {
-        ConfigError::Invalid(format!(
-            "{kind} `{name}` file {} is not valid UTF-8: {error}",
-            path.display()
-        ))
-    })
-}
-
 pub(crate) fn routed_request(
     kind: &str,
     name: &str,
