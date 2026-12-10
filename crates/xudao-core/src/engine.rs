@@ -41,9 +41,9 @@ use xudao_dns::{
 use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
-    ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound,
+    ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound, KeepAliveOptions,
     Outbound as ProxyOutbound, ProxyError, SmuxPool, StreamTransport as ProxyTransport, Target,
-    TargetHost, TrafficHandler, TuicOutbound, UdpCounters, UdpFlow, UdpSession,
+    TargetHost, TcpOptions, TrafficHandler, TuicOutbound, UdpCounters, UdpFlow, UdpSession,
     WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
@@ -905,6 +905,26 @@ fn outbound_mark_for(config: &Config) -> Option<u32> {
     has_capture_path(config).then_some(xudao_datapath::OUTBOUND_MARK)
 }
 
+/// Translate the mihomo general TCP settings into dialer policy.
+fn tcp_options_for(config: &Config) -> TcpOptions {
+    TcpOptions::new(
+        config.tcp_concurrent.unwrap_or(false),
+        keep_alive_options(config.keep_alive_idle_secs, config.keep_alive_interval_secs),
+    )
+}
+
+/// mihomo enables TCP keep-alive with operating-system defaults unless
+/// `disable-keep-alive` is set, and forces it off on Android.
+fn keep_alive_options(idle: Option<u64>, interval: Option<u64>) -> Option<KeepAliveOptions> {
+    if cfg!(target_os = "android") {
+        return None;
+    }
+    Some(KeepAliveOptions::new(
+        idle.filter(|secs| *secs != 0).map(Duration::from_secs),
+        interval.filter(|secs| *secs != 0).map(Duration::from_secs),
+    ))
+}
+
 fn dns_listen_addr(dns: &DnsConfig) -> SocketAddr {
     dns.listen
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 1053)))
@@ -1502,7 +1522,8 @@ impl EngineState {
                 resolver: Arc::clone(&resolver),
             })),
         )
-        .with_socket_policy(shared.sockets.clone());
+        .with_socket_policy(shared.sockets.clone())
+        .with_tcp_options(tcp_options_for(&config));
         let sniffer = SnifferSettings::from_config(&config.sniffer);
         tracing::debug!(mark = ?outbound_mark, sniffer = ?sniffer.is_some(), "engine configured");
         let mut state = Self {
@@ -2206,7 +2227,9 @@ impl EngineState {
         let resolver = self.shared.sockets.requires_protection().then(|| {
             Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver))) as Arc<dyn HostResolver>
         });
-        Dialer::new(self.outbound_mark, resolver).with_socket_policy(self.shared.sockets.clone())
+        Dialer::new(self.outbound_mark, resolver)
+            .with_socket_policy(self.shared.sockets.clone())
+            .with_tcp_options(tcp_options_for(&self.config))
     }
 
     fn dns_proxy_route(
@@ -2307,9 +2330,11 @@ impl EngineState {
         let (outbound_name, outbound) = self
             .resolve_route(name, 0)
             .ok_or_else(|| format!("unknown proxy or group `{name}`"))?;
-        let response = probe::http_probe_response(outbound, url, &self.dialer, timeout)
-            .await
-            .map_err(|error| error.to_string())?;
+        let unified_delay = self.config.unified_delay.unwrap_or(false);
+        let response =
+            probe::http_probe_response(outbound, url, &self.dialer, timeout, unified_delay)
+                .await
+                .map_err(|error| error.to_string())?;
         if !expected.is_empty()
             && !expected
                 .iter()
@@ -2436,11 +2461,19 @@ impl EngineState {
                 let url = settings.url.clone();
                 let timeout = settings.timeout;
                 let expected_status = settings.expected_status;
+                let unified_delay = self.config.unified_delay.unwrap_or(false);
                 let dialer = self.dialer.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let result =
-                        probe::http_probe(&outbound, &url, &dialer, timeout, expected_status).await;
+                    let result = probe::http_probe(
+                        &outbound,
+                        &url,
+                        &dialer,
+                        timeout,
+                        expected_status,
+                        unified_delay,
+                    )
+                    .await;
                     (outbound_name, result)
                 });
                 #[cfg(test)]

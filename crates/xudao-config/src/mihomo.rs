@@ -678,6 +678,9 @@ pub(crate) fn parse_with_files(
                 groups,
                 dns: dns.clone(),
                 tun: tun.clone(),
+                tcp_concurrent: raw.tcp_concurrent,
+                keep_alive_idle_secs: raw.keep_alive_idle,
+                keep_alive_interval_secs: raw.keep_alive_interval,
                 ..Config::default()
             },
             base,

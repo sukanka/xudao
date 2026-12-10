@@ -34,7 +34,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub use dialer::{Dialer, HostResolver};
+pub use dialer::{Dialer, HostResolver, KeepAliveOptions, TcpOptions};
 pub use error::{ProxyError, Result};
 pub use inbound::{
     ConnectionMeta, InboundOptions, ProcessMetadata, Protocols, TrafficHandler, serve,

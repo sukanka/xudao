@@ -132,6 +132,7 @@ async fn exercise(base_port: u16, hop_ports: &[u16], wait_for_hop: bool) -> Test
         &dialer,
         Duration::from_secs(3),
         Some(204),
+        false,
     )
     .await?;
     assert_eq!(probe.status, 204);
