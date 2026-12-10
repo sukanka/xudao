@@ -22,7 +22,7 @@ use smoltcp::wire::{
     IpAddress, IpProtocol, IpRepr, Ipv4Packet, Ipv4Repr, Ipv6Packet, TcpControl, TcpPacket,
     TcpRepr, TcpSeqNumber,
 };
-use socket2::SockRef;
+use socket2::{SockRef, Type};
 use xudao_android::protect::ProtectorSlot;
 use xudao_android::{
     AndroidForwarder, ForwarderError, ForwarderOptions, OwnerProtocol, OwnerUidRegistry,
@@ -87,7 +87,7 @@ fn send(fd: &OwnedFd, bytes: &[u8]) {
     assert_eq!(write(fd, bytes).unwrap(), bytes.len());
 }
 
-fn recv(fd: &OwnedFd) -> Vec<u8> {
+fn wait_readable(fd: &impl AsFd) {
     let mut polls = [PollFd::new(fd, PollFlags::IN)];
     assert_eq!(
         poll(
@@ -99,8 +99,12 @@ fn recv(fd: &OwnedFd) -> Vec<u8> {
         )
         .unwrap(),
         1,
-        "packet peer deadline"
+        "peer read deadline"
     );
+}
+
+fn recv(fd: &OwnedFd) -> Vec<u8> {
+    wait_readable(fd);
     let mut bytes = vec![0; MTU + 1];
     let n = read(fd, &mut bytes[..]).unwrap();
     bytes.truncate(n);
@@ -224,6 +228,31 @@ fn tcp_reply(bytes: &[u8], client: SocketAddr, remote: SocketAddr) -> TcpRepr<'_
     assert_eq!(SocketAddr::new(src.into(), tcp.src_port), remote);
     assert_eq!(SocketAddr::new(dst.into(), tcp.dst_port), client);
     tcp
+}
+
+fn open_tcp(peer: &OwnedFd, client: SocketAddr, remote: SocketAddr, payload: &[u8]) {
+    let seq = TcpSeqNumber(120);
+    send(
+        peer,
+        &segment(client, remote, TcpControl::Syn, seq, None, &[]),
+    );
+    let bytes = recv(peer);
+    let reply = tcp_reply(&bytes, client, remote);
+    assert_eq!(
+        (reply.control, reply.ack_number),
+        (TcpControl::Syn, Some(seq + 1))
+    );
+    send(
+        peer,
+        &segment(
+            client,
+            remote,
+            TcpControl::None,
+            seq + 1,
+            Some(reply.seq_number + 1),
+            payload,
+        ),
+    );
 }
 
 #[test]
@@ -619,6 +648,130 @@ fn udp_uid_and_first_question_select_the_original_peer_once_per_flow() {
     assert_eq!(report.stats.udp.egress_packets, 2);
     assert!(observed.try_recv().is_err());
     assert_eq!(approvals.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn revoking_an_inflight_dns_approval_prevents_tcp_and_udp_connect() {
+    let root = tempfile::tempdir().unwrap();
+    let path = profile(root.path(), &dns_profile(ANSWER));
+    for transport in [Type::STREAM, Type::DGRAM] {
+        let slot = Arc::new(ProtectorSlot::default());
+        let (entered, socket) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        let wait = std::sync::Mutex::new(wait);
+        slot.install(move |fd: BorrowedFd<'_>| {
+            entered
+                .send(SockRef::from(&fd).try_clone().unwrap())
+                .unwrap();
+            wait.lock().unwrap().recv_timeout(WAIT).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let (original, peer) = pair(true);
+        let options = ForwarderOptions {
+            sockets: OutboundSockets::protected(slot.clone()),
+            ..Default::default()
+        };
+        let mut engine =
+            AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options)
+                .unwrap();
+        let client = (CLIENT6, 40205).into();
+        let dns = (REMOTE6, 53).into();
+        if transport == Type::STREAM {
+            open_tcp(&peer, client, dns, &framed(13));
+        } else {
+            send(
+                &peer,
+                &build_udp_packet(client, dns, &query(13), MTU).unwrap(),
+            );
+        }
+        let socket = socket.recv_timeout(WAIT).unwrap();
+        assert_eq!(socket.r#type().unwrap(), transport);
+        slot.revoke();
+        release.send(()).unwrap();
+        wait_for_stats(&engine, |stats| match transport {
+            Type::STREAM => stats.tcp.established == 1 && stats.tcp.live_flows == 0,
+            _ => stats.udp.dns_errors == 1,
+        });
+        assert_eq!(slot.failures(), 1);
+        assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
+        assert!(socket.peer_addr().is_err());
+        assert_eq!(engine.stop().unwrap().stats.udp.egress_packets, 0);
+    }
+}
+
+#[test]
+fn protected_forwarder_blocks_library_owned_quic_sockets_on_both_transports() {
+    let root = tempfile::tempdir().unwrap();
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    for (kind, extra) in [
+        ("hysteria2", ""),
+        ("tuic", ", uuid: 11111111-1111-4111-8111-111111111111"),
+    ] {
+        let path = profile(
+            root.path(),
+            &format!(
+                "dns: {{enable: false}}\nproxies: [{{name: relay, type: {kind}, server: 127.0.0.1, port: {port}, password: fixture{extra}}}]\nrules: ['MATCH,relay']\n"
+            ),
+        );
+        let (original, peer) = pair(true);
+        let (options, _, approvals) = options();
+        let mut engine =
+            AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options)
+                .unwrap();
+        let client = (CLIENT4, 40808).into();
+        let target = (REMOTE4, 443).into();
+        open_tcp(&peer, client, target, b"first");
+        send(
+            &peer,
+            &build_udp_packet(client, target, b"first", MTU).unwrap(),
+        );
+        wait_for_stats(&engine, |stats| {
+            stats.tcp.established == 1 && stats.tcp.live_flows == 0 && stats.udp.flows_failed == 1
+        });
+        assert_eq!(engine.stop().unwrap().stats.udp.egress_packets, 0);
+        assert_eq!(approvals.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            upstream.recv_from(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[cfg(feature = "ssh")]
+#[test]
+fn ssh_uses_a_protected_tcp_socket_and_refuses_udp() {
+    let root = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let fixture = include_str!("../../xudao-config/tests/fixtures/ssh/mihomo.yaml")
+        .replace("ssh.example", "127.0.0.1")
+        .replace(
+            "port: 2222",
+            &format!("port: {}", upstream.local_addr().unwrap().port()),
+        );
+    let path = profile(root.path(), &fixture);
+    let (original, peer) = pair(true);
+    let (options, _, approvals) = options();
+    let mut engine =
+        AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options).unwrap();
+    let client = (CLIENT6, 40809).into();
+    let target = (REMOTE6, 443).into();
+    open_tcp(&peer, client, target, b"first");
+    wait_readable(&upstream);
+    let (mut socket, _) = upstream.accept().unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let mut banner = [0; 8];
+    socket.read_exact(&mut banner).unwrap();
+    assert_eq!(&banner, b"SSH-2.0-");
+    send(
+        &peer,
+        &build_udp_packet(client, target, b"first", MTU).unwrap(),
+    );
+    wait_for_stats(&engine, |stats| stats.udp.handler_unsupported == 1);
+    assert_eq!(approvals.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.stop().unwrap().stats.tcp.live_flows, 0);
 }
 
 #[test]
