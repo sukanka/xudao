@@ -13,6 +13,7 @@ ipnet.workspace = true
 libc.workspace = true
 quinn.workspace = true
 rustls.workspace = true
+serde.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

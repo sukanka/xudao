@@ -29,7 +29,7 @@ use crate::domain_map::DomainMap;
 use crate::doq;
 use crate::doq_relay::Relay;
 use crate::error::DnsError;
-use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpAllocator, FakeIpFilterMode};
+use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpAllocator, FakeIpFilterMode, FakeIpSnapshot};
 use crate::hosts::{HostMatch, HostsTable, ResolverHosts};
 use crate::policy::{DomainSet, PolicySet};
 use crate::upstream::{Nameserver, NameserverKind, NameserverSet, parse_nameservers};
@@ -557,6 +557,70 @@ impl Resolver {
 
         Err(last_error
             .unwrap_or_else(|| DnsError::Resolve(format!("no addresses found for `{host}`"))))
+    }
+
+    /// Copy live assignments only when the allocator changed since the last checkpoint.
+    pub fn fake_ip_snapshot(
+        &self,
+        previous: Option<u64>,
+    ) -> Result<Option<(u64, FakeIpSnapshot)>, DnsError> {
+        let Some(fake) = &self.fake else {
+            return Ok(None);
+        };
+        let allocator = fake.lock_allocator()?;
+        if previous == Some(allocator.revision) {
+            return Ok(None);
+        }
+        let snapshot = allocator.snapshot(
+            Instant::now(),
+            FakeIpSnapshot::wall_clock_ms()?,
+            Duration::from_secs(fake.answer_ttl.into()),
+        );
+        Ok(Some((allocator.revision, snapshot)))
+    }
+
+    /// Restore into a new resolver before publication, using its own filter and hosts policy.
+    pub fn restore_fake_ip(&self, snapshot: FakeIpSnapshot) -> Result<(), DnsError> {
+        if let Some(fake) = &self.fake {
+            fake.lock_allocator()?.restore(
+                snapshot,
+                Instant::now(),
+                FakeIpSnapshot::wall_clock_ms()?,
+                |name| self.restorable_domain(name),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn restorable_domain(&self, name: &str) -> bool {
+        self.fake_eligible(name) && self.hosts.lookup(name).is_none()
+    }
+
+    /// Commit a full reload into this unpublished resolver after all fallible publication steps.
+    pub fn inherit_fake_ip(&self, previous: &Self) {
+        let Some(old) = &previous.fake else { return };
+        if self
+            .fake
+            .as_ref()
+            .is_some_and(|new| Arc::ptr_eq(&old.allocator, &new.allocator))
+        {
+            return;
+        }
+        let mut allocator = old
+            .allocator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = self.fake.as_ref().map(|new| {
+            new.allocator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        allocator.handoff(
+            next.as_deref_mut(),
+            Instant::now(),
+            Duration::from_secs(old.answer_ttl.into()),
+            |name| self.restorable_domain(name),
+        );
     }
 
     /// Invalidate both directions of the fake-IP mapping for this resolver.

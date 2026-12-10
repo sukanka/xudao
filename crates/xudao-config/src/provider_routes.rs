@@ -187,10 +187,19 @@ pub(crate) fn bootstrap_select_group(
     default: Option<&str>,
     uses_providers: bool,
     empty_fallback: Option<&str>,
+    selections: Option<&BTreeMap<String, String>>,
 ) -> Option<ProxyGroup> {
     if kind != GroupKind::Select {
         return None;
     }
+    // A missing stored member is provably stale only after all possible members are known.
+    let saved = selections?.get(&name.to_ascii_lowercase()).filter(|saved| {
+        uses_providers
+            || members
+                .iter()
+                .any(|member| member.eq_ignore_ascii_case(saved))
+    });
+    let default = saved.map(String::as_str).or(default);
     let explicit_default = default.and_then(|default| {
         members
             .iter()

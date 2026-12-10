@@ -932,7 +932,7 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 `external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
 frontend an unauthenticated off-loopback API is accepted with a prominent
 warning; native TOML keeps the fail-closed error. General settings such as
-`unified-delay`, `tcp-concurrent`, keep-alive values, profile persistence,
+`unified-delay`, `tcp-concurrent`, keep-alive values,
 geodata/geox URLs, `interface-name`, and `routing-mark` are stored for future
 runtimes. `external-controller-cors` is applied by the control API (5.8).
 `find-process-mode` drives Linux-local attribution (5.6); it is
@@ -941,6 +941,8 @@ native TOML and as `find-process-mode` in the mihomo frontend.
 Geo databases are discovered in the `-d` data directory as
 `GeoIP.dat`/`geoip.dat` and `GeoSite.dat`/`geosite.dat` unless an explicit config
 path or environment variable takes precedence.
+
+The Linux CLI implements `profile.store-selected` and `profile.store-fake-ip` in both frontends. Both flags default to `false`. [CLI profile persistence](cli-profile.md)
 
 Use `-d/--directory` to set the data directory and `-f/--config` for the config
 path:
@@ -1422,8 +1424,7 @@ while the old configuration stays live:
 API listen-address or secret changes are rejected before reload. The tracing
 log-level filter is installed once; a `log_level` change is reflected through
 the API but takes effect only after a process restart. A full configuration
-reload creates a fresh resolver and fake-IP allocator. Clients with cached
-fake IPs may need to resolve their names again.
+reload creates a fresh resolver. When `store-fake-ip` is enabled before or after reload, the CLI transfers eligible assignments and flush reservations in the same pool. Other clients with cached fake IPs may need to resolve their names again. [CLI profile persistence](cli-profile.md)
 
 A named provider update takes the same generation lock. It preserves listeners
 and peer polling deadlines. A changed payload rebuilds DNS policy, dialers
@@ -1600,5 +1601,4 @@ errors. Startup and reload use the same validator.
    explicit `name` fields.
 3. Exact mihomo compatibility level per release; publish a support matrix.
 4. Environment-variable expansion syntax and secret-file precedence.
-5. Whether YAML `profile` store/merge behavior is supported or rejected.
-6. Whether the API can rewrite config or only reload it.
+5. Whether the API can rewrite config or only reload it.

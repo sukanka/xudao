@@ -6,6 +6,8 @@ mod provider_refresh;
 mod sniffer;
 pub mod tracker;
 
+#[cfg(target_os = "linux")]
+pub use engine::profile::{ProfileStore, ProfileWriter};
 pub use engine::{CoreError, Engine, RunningServer};
 pub use provider_refresh::ReloadNotifier;
 pub use xudao_config::ProviderSource;
@@ -78,8 +80,14 @@ async fn prepare_config_inner(
             let (outbound, dialer) = state.provider_route(outbound)?;
             fetch(outbound, dialer, url, headers)
         };
-        xudao_config::prepare_from_path_with_routes(&path, &base, &bootstrap)
-            .map_err(CoreError::from)
+        let store = ProfileStore::new(&base);
+        xudao_config::prepare_from_path_with_profile(
+            &path,
+            &base,
+            &bootstrap,
+            Some(&|| store.load_selections()),
+        )
+        .map_err(CoreError::from)
     })
     .await
     .map_err(CoreError::ConfigWorker)?

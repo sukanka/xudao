@@ -37,8 +37,7 @@ client can resolve the domain again to obtain a fresh address.
 Small pools can temporarily run out of addresses. Provider-only publications
 share the allocator, including its live mappings and quarantine deadlines.
 Flushing during preparation therefore also clears those mappings in the
-candidate. A full configuration reload creates a fresh allocator. A concurrent
-flush acts on the snapshot it acquires. [Engine](../../crates/xudao-core/src/engine.rs) · [Live provider updates](0025-provider-live-updates.md)
+candidate. A full configuration reload creates a fresh allocator. The CLI serializes a flush with configuration publication. With profile persistence enabled, the new resolver inherits valid reservations and the flush waits for a durable checkpoint. [CLI profile persistence](0034-cli-profile-persistence.md) [Engine](../../crates/xudao-core/src/engine.rs) · [Live provider updates](0025-provider-live-updates.md)
 
 ## Alternatives
 

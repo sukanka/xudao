@@ -279,10 +279,14 @@ async fn flush_fake_ip(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     authorize_flush(&state, &headers)?;
-    state.engine.flush_fake_ip().map_err(|error| {
-        tracing::error!(code = error.code(), %error, "fake-IP cache flush failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let engine = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || engine.flush_fake_ip())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| {
+            tracing::error!(code = error.code(), %error, "fake-IP cache flush failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 

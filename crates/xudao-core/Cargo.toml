@@ -25,6 +25,11 @@ xudao-dns = { path = "../xudao-dns" }
 xudao-proxy = { path = "../xudao-proxy" }
 xudao-rules = { path = "../xudao-rules" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+
 [dev-dependencies]
 hickory-proto.workspace = true
 tempfile = "3"

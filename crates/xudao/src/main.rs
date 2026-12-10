@@ -7,7 +7,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use xudao_common::init_logging;
-use xudao_core::{Engine, prepare_config, prepare_config_for_reload};
+use xudao_core::{ProfileStore, prepare_config, prepare_config_for_reload};
 
 #[derive(Debug, Parser)]
 #[command(name = "xudao", version, about = "High-performance transparent proxy")]
@@ -20,7 +20,7 @@ struct Cli {
 enum Command {
     /// Run the proxy daemon.
     Run {
-        /// Data directory for relative provider paths (mihomo `-d`).
+        /// Data directory for providers and CLI profile state (mihomo `-d`).
         #[arg(short = 'd', long = "directory")]
         directory: Option<PathBuf>,
         /// Path to a TOML or mihomo YAML configuration file.
@@ -29,7 +29,7 @@ enum Command {
     },
     /// Validate a configuration file without starting listeners.
     Check {
-        /// Data directory for relative provider paths (mihomo `-d`).
+        /// Data directory for providers and CLI profile state (mihomo `-d`).
         #[arg(short = 'd', long = "directory")]
         directory: Option<PathBuf>,
         /// Path to a TOML or mihomo YAML configuration file.
@@ -70,15 +70,26 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
 
     let api_config = loaded.config.api.clone();
     let mut configured_log_level = loaded.config.log_level;
-    let engine = Arc::new(Engine::new(loaded.config.clone()).context("failed to build engine")?);
+    let profile = ProfileStore::new(&base);
+    let engine = Arc::new(
+        profile
+            .build_engine(&prepared)
+            .context("failed to build engine")?,
+    );
     prepared
         .publish()
         .context("failed to publish provider seeds")?;
+    let mut terminate =
+        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+    let mut hangup = signal(SignalKind::hangup()).context("failed to install SIGHUP handler")?;
     let mut server = Arc::clone(&engine)
         .start()
         .await
         .context("failed to start listeners")?;
 
+    let mut writer = engine
+        .start_profile_writer()
+        .context("failed to start profile worker")?;
     for (name, address) in server.addresses() {
         tracing::info!(inbound = %name, %address, "listening");
     }
@@ -93,9 +104,6 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     };
     tracing::info!("xudao is running; press Ctrl-C to stop");
 
-    let mut terminate =
-        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
-    let mut hangup = signal(SignalKind::hangup()).context("failed to install SIGHUP handler")?;
     let period = std::time::Duration::from_secs(10);
     let mut datapath_check = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     datapath_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -129,6 +137,14 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                 let next_log_level = loaded.config.log_level;
                 match server.reload_prepared(prepared) {
                     Ok(()) => {
+                        if writer.is_none() {
+                            writer = engine
+                                .start_profile_writer()
+                                .context("failed to start profile worker")?;
+                        }
+                        if let Err(error) = engine.checkpoint_profile().await {
+                            tracing::warn!(%error, "cannot save reloaded profile [profile-write-failed]");
+                        }
                         tracing::info!(cause = "signal", "configuration reloaded");
                         if next_log_level != configured_log_level {
                             tracing::warn!(
@@ -159,11 +175,13 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     tracing::info!("shutting down");
     drop(api);
     server.shutdown();
+    drop(writer);
     Ok(())
 }
 
 async fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
+    let profile = ProfileStore::new(&base);
     let prepared = prepare_config(path.clone(), base)
         .await
         .with_context(|| format!("failed to load config {}", path.display()))?;
@@ -172,7 +190,9 @@ async fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> 
     for warning in &loaded.warnings {
         tracing::warn!("{warning}");
     }
-    Engine::new(loaded.config.clone()).context("failed to validate engine configuration")?;
+    profile
+        .build_engine(&prepared)
+        .context("failed to validate engine configuration")?;
     prepared
         .publish()
         .context("failed to publish provider seeds")?;

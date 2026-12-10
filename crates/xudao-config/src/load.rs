@@ -13,7 +13,7 @@ use crate::model::{
 use crate::native;
 use crate::provider_files::{
     CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, ProviderFiles, ProviderSeedFetcher,
-    SeedFetcher, publish_seeds,
+    SeedFetcher, SelectionLoader, publish_seeds,
 };
 use crate::provider_update::ProviderInputs;
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
@@ -82,6 +82,8 @@ pub fn load_from_path_with_base(path: &Path, base: &Path) -> Result<LoadedConfig
 /// Configuration and validated, unpublished cache-miss downloads.
 pub struct PreparedConfig {
     pub loaded: LoadedConfig,
+    /// The same choices that governed cold provider bootstrap, checked against expanded groups by the CLI.
+    pub selections: BTreeMap<String, String>,
     seeds: BTreeMap<PathBuf, Vec<u8>>,
     observed: ObservedProviders,
 }
@@ -169,10 +171,20 @@ pub fn prepare_from_path_with_routes(
     base: &Path,
     bootstrap: &ProviderSeedFetcher<'_>,
 ) -> Result<PreparedConfig, ConfigError> {
+    prepare_from_path_with_profile(path, base, bootstrap, None)
+}
+
+/// Prepare routed seeds and the final configuration from a single selector snapshot.
+pub fn prepare_from_path_with_profile(
+    path: &Path,
+    base: &Path,
+    bootstrap: &ProviderSeedFetcher<'_>,
+    selections: Option<&SelectionLoader<'_>>,
+) -> Result<PreparedConfig, ConfigError> {
     prepare_path(
         path,
         base,
-        Some(SeedFetcher::Routed(bootstrap)),
+        Some(SeedFetcher::Routed(bootstrap, selections)),
         ConfigLoadOptions::default(),
     )
 }
@@ -350,9 +362,11 @@ impl ProviderConfigSource {
     fn prepare(&self, bootstrap: Option<SeedFetcher<'_>>) -> Result<PreparedConfig, ConfigError> {
         let mut files = self.files(bootstrap);
         let loaded = self.load(&mut files, |_, _| Ok(()))?;
+        let selections = files.selections.take().unwrap_or_default();
         let (seeds, observed) = files.into_staging();
         Ok(PreparedConfig {
             loaded,
+            selections,
             seeds,
             observed,
         })

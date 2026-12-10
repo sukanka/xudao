@@ -14,9 +14,9 @@ use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT, EbpfConfig,
     FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols,
-    LogLevel, Mode, Outbound, ProxyGroup, ProxyProviderKind, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
-    WsOptions,
+    LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, ProxyProviderKind, REJECT,
+    ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
+    VmessOutbound, WsOptions,
 };
 use crate::provider_files::ProviderFiles;
 use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
@@ -32,6 +32,8 @@ struct NativeConfig {
     version: u32,
     #[serde(default)]
     general: NativeGeneral,
+    #[serde(default)]
+    profile: ProfileInput,
     #[serde(default)]
     api: Option<NativeApi>,
     #[serde(default)]
@@ -559,6 +561,8 @@ pub(crate) fn parse_with_files(
     }
 
     let mut warnings = Vec::new();
+    let profile = raw.profile.finish(&mut warnings);
+    files.load_selections(profile.store_selected, &mut warnings);
     for key in raw.extra.keys() {
         warnings.push(format!("unknown top-level config key `{key}`"));
     }
@@ -691,6 +695,7 @@ pub(crate) fn parse_with_files(
                     group.default_selected.as_deref(),
                     false,
                     None,
+                    files.selections.as_ref(),
                 )?;
                 Some((name.clone(), projected))
             })
@@ -829,6 +834,7 @@ pub(crate) fn parse_with_files(
         tun,
         ebpf,
         sniffer: convert_sniffer(raw.sniffer, &mut warnings)?,
+        profile,
         find_process_mode,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,
