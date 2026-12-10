@@ -6,6 +6,45 @@ use tempfile::tempdir;
 use xudao_config::load_from_path;
 
 #[test]
+fn offline_options_reject_a_direct_seed_before_invoking_the_bootstrap_fetcher() {
+    use std::cell::Cell;
+    use xudao_config::{ConfigError, ConfigLoadOptions, prepare_from_path_with_options};
+
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    let cache = directory.path().join("rules.yaml");
+    fs::write(&config, "version = 1\n[inbounds.http]\nlisten = '127.0.0.1:7890'\n[rule-providers.r]\ntype = 'http'\nbehavior = 'domain'\npath = 'rules.yaml'\nurl = 'http://127.0.0.1/rules'\nproxy = 'DIRECT'\n").unwrap();
+    let calls = Cell::new(0);
+    let bootstrap = |_, _, _| {
+        calls.set(calls.get() + 1);
+        Ok(b"payload: [example.org]\n".to_vec())
+    };
+    let prepare = |options| {
+        prepare_from_path_with_options(&config, directory.path(), Some(&bootstrap), options)
+    };
+    let offline = ConfigLoadOptions {
+        allow_network: false,
+    };
+    assert!(matches!(prepare(offline), Err(ConfigError::Unsupported(_))));
+    assert_eq!(calls.get(), 0);
+    assert!(!cache.exists());
+    assert_eq!(
+        ConfigLoadOptions::default().allow_network,
+        !cfg!(target_os = "android")
+    );
+    prepare(ConfigLoadOptions {
+        allow_network: true,
+    })
+    .unwrap()
+    .publish()
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(cache.exists());
+    assert!(matches!(prepare(offline), Err(ConfigError::Unsupported(_))));
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
 fn explicit_selectors_require_seed_caches_and_never_fetch_during_load() {
     let directory = tempdir().expect("data directory");
     let config = directory.path().join("config.yaml");

@@ -179,12 +179,11 @@ impl ProviderSet {
         self.expand_with_files(&ProviderFiles::load(None), name, target)
     }
 
-    pub(crate) fn validate_unused_http(
-        &self,
-        files: &ProviderFiles<'_>,
-    ) -> Result<(), ConfigError> {
+    pub(crate) fn validate_unused(&self, files: &ProviderFiles<'_>) -> Result<(), ConfigError> {
         for (name, spec) in &self.specs {
-            if spec.kind == ProxyProviderKind::Http && !self.loaded.contains_key(name) {
+            if (spec.kind == ProxyProviderKind::Http || files.embedded())
+                && !self.loaded.contains_key(name)
+            {
                 load_provider(files, name, spec)?.validate_unused(name)?;
             }
         }

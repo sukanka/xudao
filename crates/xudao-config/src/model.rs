@@ -604,7 +604,7 @@ pub struct RuleProviderCache {
     pub proxy: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TunConfig {
     pub enable: bool,
     pub device: Option<String>,

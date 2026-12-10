@@ -530,13 +530,40 @@ pub(crate) fn parse_with_files(
     files: &mut ProviderFiles<'_>,
 ) -> Result<BuildResult, ConfigError> {
     let raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
+    if files.embedded() && raw.extra.contains_key("routing_mark") {
+        return Err(ConfigError::Unsupported(
+            "Android VPN does not support routing marks".into(),
+        ));
+    }
+    for provider in raw.proxy_providers.values() {
+        files.check_definition(&provider.kind, provider.url.is_some())?;
+    }
+    for provider in raw.rule_providers.values() {
+        files.check_definition(&provider.kind, provider.url.is_some())?;
+    }
+    if files.embedded()
+        && raw.tun.as_ref().is_some_and(|tun| {
+            !tun.route_exclude_address.is_empty()
+                || tun.extra.iter().any(|(key, value)| {
+                    crate::load::vpn_route_key(key)
+                        && !value.as_sequence().is_some_and(Vec::is_empty)
+                })
+        })
+    {
+        return Err(ConfigError::Unsupported(
+            "Android VPN does not support configured TUN routes".into(),
+        ));
+    }
     let mut warnings = Vec::new();
 
     warn_extra(&mut warnings, "top-level mihomo config", &raw.extra);
     if !raw.listeners.is_empty() {
-        return Err(ConfigError::Unsupported(
-            "custom listeners are not implemented yet".to_string(),
-        ));
+        if !files.embedded() {
+            return Err(ConfigError::Unsupported(
+                "custom listeners are not implemented yet".into(),
+            ));
+        }
+        warnings.push("Android ignores configured custom listeners".into());
     }
 
     let mode = match raw.mode.as_deref() {
@@ -596,7 +623,7 @@ pub(crate) fn parse_with_files(
     if let Some(port) = raw.socks_port {
         inbounds.push(make_inbound("socks", &bind, port, InboundProtocols::SOCKS)?);
     }
-    if inbounds.is_empty() {
+    if inbounds.is_empty() && !files.embedded() {
         return Err(ConfigError::Invalid(
             "mihomo config does not define mixed-port, port, or socks-port".to_string(),
         ));
@@ -784,7 +811,7 @@ pub(crate) fn parse_with_files(
         warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
     }
 
-    providers.validate_unused_http(files)?;
+    providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
     let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;

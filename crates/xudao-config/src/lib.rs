@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod dns_conf;
+mod embedded;
 mod error;
 mod fetch;
 mod filter;
@@ -19,14 +20,17 @@ mod smux;
 mod sniffer;
 mod stream_transport;
 
+pub use embedded::PrivateFileOpener;
 pub use error::ConfigError;
 pub use fetch::MAX_PROVIDER_BYTES;
 pub use geo::{GeoSiteData, geosite_domains};
 pub use hysteria2::Hysteria2PortHopping;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub use load::load_private_config;
 pub use load::{
-    ConfigFormat, LoadedConfig, MAX_CONFIG_BYTES, PreparedConfig, ProviderCachePublication,
-    ProviderConfigSource, load_from_path, load_from_path_with_base, parse_mihomo, parse_native,
-    prepare_from_path,
+    ConfigFormat, ConfigLoadOptions, LoadedConfig, MAX_CONFIG_BYTES, PreparedConfig,
+    ProviderCachePublication, ProviderConfigSource, load_from_path, load_from_path_with_base,
+    parse_mihomo, parse_native, prepare_from_path, prepare_from_path_with_options,
 };
 pub use model::{
     ApiConfig, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use xudao_rules::Rule;
 
-use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders, ProviderFiles};
+use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders};
 use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
 use crate::refresh::store_provider_cache;
 use crate::{Config, ConfigError, ProviderCacheStatus, ProviderRefreshError, ProxyProviderKind};
@@ -41,7 +41,7 @@ struct RuleSetUse {
 }
 
 impl ProviderInputs {
-    pub(crate) fn identify_shared_paths(&mut self, config: &Config) {
+    pub(crate) fn identify_shared_paths(&mut self, config: &Config, private: bool) {
         let paths = config
             .proxy_providers
             .values()
@@ -49,15 +49,19 @@ impl ProviderInputs {
             .chain(config.rule_provider_caches.values().map(|p| &p.path));
         let mut seen = BTreeMap::new();
         for path in paths {
-            let canonical = path
-                .canonicalize()
-                .or_else(|_| {
-                    let parent = path.parent().unwrap_or(Path::new("."));
-                    parent
-                        .canonicalize()
-                        .map(|p| p.join(path.file_name().unwrap_or_default()))
-                })
-                .unwrap_or_else(|_| path.clone());
+            // Private paths are absolute, component-checked and symlink-free.
+            let canonical = if private {
+                path.clone()
+            } else {
+                path.canonicalize()
+                    .or_else(|_| {
+                        let parent = path.parent().unwrap_or(Path::new("."));
+                        parent
+                            .canonicalize()
+                            .map(|p| p.join(path.file_name().unwrap_or_default()))
+                    })
+                    .unwrap_or_else(|_| path.clone())
+            };
             if let Some(other) = seen.insert(canonical, path) {
                 self.shared_paths.insert(other.clone());
                 self.shared_paths.insert(path.clone());
@@ -152,11 +156,11 @@ impl Config {
                 "providers sharing a path require a configuration reload",
             ));
         }
-        let mut observed = ObservedProviders::default();
+        let mut observed = ObservedProviders::new(original.private.clone());
         observed.observe(path).map_err(|_| conflict())?;
         let bytes = match download {
             Some(bytes) => bytes,
-            None => crate::fetch::read_bounded(source.label(), name, path).map_err(|_| {
+            None => observed.read(source.label(), name, path).map_err(|_| {
                 ProviderRefreshError::new(
                     "provider-file-read",
                     "could not read provider file within the size limit",
@@ -178,8 +182,10 @@ impl Config {
             let mut warnings = Vec::new();
             match source {
                 ProviderSource::Proxy => {
-                    let mut files =
-                        ProviderFiles::candidate(path, bytes.clone()).map_err(|_| conflict())?;
+                    let mut files = original
+                        .files(None)
+                        .with_candidate(path, bytes.clone())
+                        .map_err(|_| conflict())?;
                     crate::mihomo::replace_proxy_provider(
                         &next.text,
                         next.base.as_deref(),
@@ -195,7 +201,8 @@ impl Config {
                     .replace_rule_provider(&mut config, rules, name, path, &bytes, &mut warnings)
                     .map_err(|_| invalid())?,
             }
-            crate::load::validate(&config, &mut warnings, next.format).map_err(|_| invalid())?;
+            crate::load::validate(&config, &mut warnings, next.format, next.private.is_some())
+                .map_err(|_| invalid())?;
             next.inputs.digests.insert(path.clone(), digest);
             config.provider_source = Some(Arc::new(next));
             Some(config)
@@ -252,13 +259,7 @@ impl crate::ProviderConfigSource {
             provider.validate_unused(name)?;
         }
         metadata.rule_count = if used { provider.len() } else { 0 };
-        config.rules = crate::geo::expand_geo_rules(
-            rules,
-            config.geoip_path.as_deref(),
-            config.geosite_path.as_deref(),
-            self.base.as_deref(),
-            warnings,
-        )?;
-        Ok(())
+        config.rules = rules;
+        self.expand_geo(config, warnings)
     }
 }

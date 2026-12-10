@@ -2921,9 +2921,11 @@ dependencies = [
  "jni",
  "libc",
  "rustix",
+ "tempfile",
  "thiserror",
  "tokio",
  "xudao-common",
+ "xudao-config",
  "xudao-dns",
  "xudao-proxy",
 ]

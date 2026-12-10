@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
 use crate::BuildResult;
+use crate::embedded::{GeoDescriptors, PrivateFiles, bounded_bytes};
 use crate::error::ConfigError;
 use crate::mihomo;
 use crate::model::{
@@ -17,6 +18,22 @@ use crate::provider_update::ProviderInputs;
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const MAX_PRIVATE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigLoadOptions {
+    /// Permit HTTP provider definitions, including ones with existing caches.
+    pub allow_network: bool,
+}
+
+impl Default for ConfigLoadOptions {
+    fn default() -> Self {
+        Self {
+            allow_network: !cfg!(target_os = "android"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigFormat {
@@ -83,7 +100,10 @@ impl ProviderCachePublication {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(source) = source {
             for (path, digest) in &source.inputs.digests {
-                let bytes = crate::fetch::read_bounded("provider", "", path)?;
+                let bytes = match &source.private {
+                    Some(private) => private.read(path, crate::MAX_PROVIDER_BYTES)?,
+                    None => crate::fetch::read_bounded("provider", "", path)?,
+                };
                 if <[u8; 32]>::from(Sha256::digest(bytes)) != *digest {
                     return Err(ConfigError::Invalid(
                         "provider file changed since configuration load [provider-cache-conflict]"
@@ -124,22 +144,21 @@ pub fn prepare_from_path(
     base: &Path,
     bootstrap: Option<&DirectSeedFetcher<'_>>,
 ) -> Result<PreparedConfig, ConfigError> {
-    let metadata = std::fs::metadata(path).map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > MAX_CONFIG_BYTES {
-        return Err(ConfigError::TooLarge {
-            path: path.to_path_buf(),
-            size: metadata.len(),
-            limit: MAX_CONFIG_BYTES,
-        });
-    }
+    prepare_from_path_with_options(path, base, bootstrap, ConfigLoadOptions::default())
+}
 
-    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
+/// Apply the provider network policy before cache lookup or bootstrap in either frontend.
+pub fn prepare_from_path_with_options(
+    path: &Path,
+    base: &Path,
+    bootstrap: Option<&DirectSeedFetcher<'_>>,
+    options: ConfigLoadOptions,
+) -> Result<PreparedConfig, ConfigError> {
+    let file = std::fs::File::open(path).map_err(|source| ConfigError::Read {
+        path: path.into(),
         source,
     })?;
+    let text = read_config(file, path, MAX_CONFIG_BYTES)?;
 
     let format = ConfigFormat::from_path(path).ok_or_else(|| {
         ConfigError::Unsupported(format!(
@@ -148,13 +167,50 @@ pub fn prepare_from_path(
         ))
     })?;
 
-    Arc::new(ProviderConfigSource {
-        inputs: ProviderInputs::default(),
-        text: text.into(),
+    ProviderConfigSource::new(text, format, Some(base), options, None).prepare(bootstrap)
+}
+
+/// Load a private VPN snapshot using the supplied capability for every input.
+/// Relative providers and geo databases resolve beside the configuration file.
+/// The callback normalizes the parsed model before shared semantic validation.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub fn load_private_config(
+    path: &Path,
+    open: Arc<crate::PrivateFileOpener>,
+    normalize: impl FnOnce(&mut Config, &mut Vec<String>) -> Result<(), ConfigError>,
+) -> Result<LoadedConfig, ConfigError> {
+    let base = path
+        .parent()
+        .filter(|_| path.is_absolute())
+        .ok_or_else(|| ConfigError::Invalid("expected an absolute configuration path".into()))?;
+    let format = ConfigFormat::from_path(path)
+        .ok_or_else(|| ConfigError::Invalid("unknown configuration file extension".into()))?;
+    let private = PrivateFiles(open);
+    let text = read_config(private.open(path)?, path, MAX_PRIVATE_CONFIG_BYTES)?;
+    let source = ProviderConfigSource::new(
+        text,
         format,
-        base: Some(base.to_path_buf()),
+        Some(base),
+        ConfigLoadOptions {
+            allow_network: false,
+        },
+        Some(private),
+    );
+    let mut files = source.files(None);
+    let loaded = source.load(&mut files, normalize)?;
+    let (_, observed) = files.into_staging();
+    observed.verify()?;
+    Ok(loaded)
+}
+
+fn read_config(file: std::fs::File, path: &Path, limit: u64) -> Result<String, ConfigError> {
+    String::from_utf8(bounded_bytes(file, path, limit)?).map_err(|_| ConfigError::Read {
+        path: path.into(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        ),
     })
-    .prepare(bootstrap)
 }
 
 pub fn parse_native(text: &str) -> Result<LoadedConfig, ConfigError> {
@@ -166,14 +222,9 @@ pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
 }
 
 fn parse_text(text: &str, format: ConfigFormat) -> Result<LoadedConfig, ConfigError> {
-    Arc::new(ProviderConfigSource {
-        inputs: ProviderInputs::default(),
-        text: text.into(),
-        format,
-        base: None,
-    })
-    .prepare(None)?
-    .publish()
+    ProviderConfigSource::new(text, format, None, ConfigLoadOptions::default(), None)
+        .prepare(None)?
+        .publish()
 }
 
 /// Original source for repeatable validation of provider cache candidates.
@@ -183,6 +234,9 @@ pub struct ProviderConfigSource {
     pub(crate) format: ConfigFormat,
     pub(crate) base: Option<PathBuf>,
     pub(crate) inputs: ProviderInputs,
+    options: ConfigLoadOptions,
+    pub(crate) private: Option<PrivateFiles>,
+    geo: GeoDescriptors,
 }
 
 impl std::fmt::Debug for ProviderConfigSource {
@@ -194,32 +248,85 @@ impl std::fmt::Debug for ProviderConfigSource {
 }
 
 impl ProviderConfigSource {
-    fn load(self: &Arc<Self>, files: &mut ProviderFiles<'_>) -> Result<LoadedConfig, ConfigError> {
+    fn new(
+        text: impl Into<Arc<str>>,
+        format: ConfigFormat,
+        base: Option<&Path>,
+        options: ConfigLoadOptions,
+        private: Option<PrivateFiles>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            format,
+            base: base.map(Path::to_owned),
+            options,
+            private,
+            inputs: ProviderInputs::default(),
+            geo: GeoDescriptors::default(),
+        }
+    }
+
+    pub(crate) fn files<'a>(
+        &self,
+        bootstrap: Option<&'a DirectSeedFetcher<'a>>,
+    ) -> ProviderFiles<'a> {
+        ProviderFiles::with_options(bootstrap, self.options, self.private.clone())
+    }
+
+    fn load(
+        &self,
+        files: &mut ProviderFiles<'_>,
+        normalize: impl FnOnce(&mut Config, &mut Vec<String>) -> Result<(), ConfigError>,
+    ) -> Result<LoadedConfig, ConfigError> {
         let base = self.base.as_deref();
-        let result = match self.format {
+        let mut result = match self.format {
             ConfigFormat::Toml => native::parse_with_files(&self.text, base, files)?,
             ConfigFormat::MihomoYaml => mihomo::parse_with_files(&self.text, base, files)?,
         };
-        let mut loaded = finish(result, self.format, base)?;
-        if !loaded.config.proxy_providers.is_empty()
+        normalize(&mut result.config, &mut result.warnings)?;
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        let geo = self.geo.clone();
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let geo = {
+            let mut geo = self.geo.clone();
+            if let (Some(private), Some(base)) = (&self.private, base) {
+                result.config.geoip_path = geo.pin(
+                    private,
+                    base,
+                    result.config.geoip_path.as_deref(),
+                    &["GeoIP.dat", "geoip.dat"],
+                )?;
+                result.config.geosite_path = geo.pin(
+                    private,
+                    base,
+                    result.config.geosite_path.as_deref(),
+                    &["GeoSite.dat", "geosite.dat"],
+                )?;
+            }
+            geo
+        };
+        let mut loaded = self.finish(result)?;
+        if !geo.is_empty()
+            || !loaded.config.proxy_providers.is_empty()
             || !loaded.config.rule_provider_caches.is_empty()
         {
             let mut inputs = files.inputs.take();
-            inputs.identify_shared_paths(&loaded.config);
+            inputs.identify_shared_paths(&loaded.config, self.private.is_some());
             loaded.config.provider_source = Some(Arc::new(Self {
                 inputs,
-                ..self.as_ref().clone()
+                geo,
+                ..self.clone()
             }));
         }
         Ok(loaded)
     }
 
     fn prepare(
-        self: &Arc<Self>,
+        &self,
         bootstrap: Option<&DirectSeedFetcher<'_>>,
     ) -> Result<PreparedConfig, ConfigError> {
-        let mut files = ProviderFiles::load(bootstrap);
-        let loaded = self.load(&mut files)?;
+        let mut files = self.files(bootstrap);
+        let loaded = self.load(&mut files, |_, _| Ok(()))?;
         let (seeds, observed) = files.into_staging();
         Ok(PreparedConfig {
             loaded,
@@ -236,6 +343,12 @@ impl ProviderConfigSource {
         bytes: Vec<u8>,
         verify: impl FnOnce(Config) -> Result<G, ProviderRefreshError>,
     ) -> Result<ProviderCacheStatus, ProviderRefreshError> {
+        if !self.options.allow_network {
+            return Err(ProviderRefreshError::new(
+                "provider-network-disabled",
+                "HTTP providers are disabled for this configuration",
+            ));
+        }
         if bytes.len() as u64 > crate::MAX_PROVIDER_BYTES {
             return Err(ProviderRefreshError::new(
                 "fetch-too-large",
@@ -254,8 +367,11 @@ impl ProviderConfigSource {
                 "provider file changed or became unavailable during validation",
             )
         };
-        let mut files = ProviderFiles::candidate(path, bytes).map_err(conflict)?;
-        let loaded = self.load(&mut files).map_err(|_| {
+        let mut files = self
+            .files(None)
+            .with_candidate(path, bytes)
+            .map_err(conflict)?;
+        let loaded = self.load(&mut files, |_, _| Ok(())).map_err(|_| {
             ProviderRefreshError::new(
                 "provider-candidate-invalid",
                 "download rejected by provider or configuration validation",
@@ -281,39 +397,57 @@ impl ProviderConfigSource {
         })?;
         store_provider_cache("provider", "", path, bytes)
     }
-}
 
-fn finish(
-    mut result: BuildResult,
-    format: ConfigFormat,
-    base: Option<&Path>,
-) -> Result<LoadedConfig, ConfigError> {
-    let geoip_path = result.config.geoip_path.clone();
-    let geosite_path = result.config.geosite_path.clone();
-    let rules = std::mem::take(&mut result.config.rules);
-    result.config.rules = crate::geo::expand_geo_rules(
-        rules,
-        geoip_path.as_deref(),
-        geosite_path.as_deref(),
-        base,
-        &mut result.warnings,
-    )?;
-    if result.config.geosite_path.is_none() {
-        result.config.geosite_path = crate::geo::discover_geosite_path(base);
+    fn finish(&self, mut result: BuildResult) -> Result<LoadedConfig, ConfigError> {
+        self.expand_geo(&mut result.config, &mut result.warnings)?;
+        if self.private.is_none() && result.config.geosite_path.is_none() {
+            result.config.geosite_path = crate::geo::discover_geosite_path(self.base.as_deref());
+        }
+        validate(
+            &result.config,
+            &mut result.warnings,
+            self.format,
+            self.private.is_some(),
+        )?;
+        Ok(LoadedConfig {
+            config: result.config,
+            warnings: result.warnings,
+        })
     }
-    validate(&result.config, &mut result.warnings, format)?;
-    Ok(LoadedConfig {
-        config: result.config,
-        warnings: result.warnings,
-    })
+
+    pub(crate) fn expand_geo(
+        &self,
+        config: &mut Config,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ConfigError> {
+        let rules = std::mem::take(&mut config.rules);
+        config.rules = if self.private.is_some() {
+            crate::geo::expand_with_geo_paths(
+                rules,
+                || config.geoip_path.clone(),
+                || config.geosite_path.clone(),
+                warnings,
+            )?
+        } else {
+            crate::geo::expand_geo_rules(
+                rules,
+                config.geoip_path.as_deref(),
+                config.geosite_path.as_deref(),
+                self.base.as_deref(),
+                warnings,
+            )?
+        };
+        Ok(())
+    }
 }
 
 pub(crate) fn validate(
     config: &Config,
     warnings: &mut Vec<String>,
     format: ConfigFormat,
+    embedded: bool,
 ) -> Result<(), ConfigError> {
-    if config.inbounds.is_empty() {
+    if !embedded && config.inbounds.is_empty() {
         return Err(ConfigError::Invalid(
             "no inbound listeners are configured".to_string(),
         ));
@@ -419,6 +553,7 @@ pub(crate) fn validate(
     }
     if let Some(listen) = config.dns.listen
         && listen.port() == 0
+        && !(embedded && listen.ip().is_loopback())
     {
         return Err(ConfigError::Invalid(
             "dns.listen must use a fixed non-zero port".to_string(),
@@ -550,6 +685,23 @@ pub(crate) fn validate(
     }
 
     Ok(())
+}
+
+/// Imported TUN route filters outside the shared schema also affect which
+/// traffic enters the VPN. An active filter cannot be approximated by a warning.
+pub(crate) fn vpn_route_key(key: &str) -> bool {
+    let key = key.replace('_', "-");
+    let key = key
+        .strip_prefix("inet4-")
+        .or_else(|| key.strip_prefix("inet6-"))
+        .unwrap_or(&key);
+    matches!(
+        key,
+        "route-address"
+            | "route-address-set"
+            | "route-exclude-address"
+            | "route-exclude-address-set"
+    )
 }
 
 fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigError> {

@@ -10,7 +10,7 @@ use xudao_rules::{DomainMatcher, IpMatcher, Rule};
 
 use crate::error::ConfigError;
 
-const MAX_GEO_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_GEO_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_GEOSITE_DOMAINS: usize = 200_000;
 
 pub(crate) fn expand_geo_rules(
@@ -20,16 +20,40 @@ pub(crate) fn expand_geo_rules(
     base: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Rule>, ConfigError> {
+    expand_with_geo_paths(
+        rules,
+        || {
+            resolve_geo_path(
+                geoip_path,
+                "XUDAO_GEOIP_PATH",
+                base,
+                &["GeoIP.dat", "geoip.dat"],
+            )
+        },
+        || {
+            resolve_geo_path(
+                geosite_path,
+                "XUDAO_GEOSITE_PATH",
+                base,
+                &["GeoSite.dat", "geosite.dat"],
+            )
+        },
+        warnings,
+    )
+}
+
+/// A private snapshot supplies only the databases opened inside its trusted root.
+pub(crate) fn expand_with_geo_paths(
+    rules: Vec<Rule>,
+    geoip_path: impl FnOnce() -> Option<PathBuf>,
+    geosite_path: impl FnOnce() -> Option<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Rule>, ConfigError> {
     let needs_geoip = rules.iter().any(rule_needs_geoip);
     let needs_geosite = rules.iter().any(rule_needs_geosite);
 
     let geoip = if needs_geoip {
-        match resolve_geo_path(
-            geoip_path,
-            "XUDAO_GEOIP_PATH",
-            base,
-            &["GeoIP.dat", "geoip.dat"],
-        ) {
+        match geoip_path() {
             Some(path) => Some(decode_geoip(&read_file(&path)?).map_err(|error| {
                 ConfigError::Invalid(format!(
                     "failed to parse geoip data {}: {error}",
@@ -48,12 +72,7 @@ pub(crate) fn expand_geo_rules(
         None
     };
     let geosite = if needs_geosite {
-        match resolve_geo_path(
-            geosite_path,
-            "XUDAO_GEOSITE_PATH",
-            base,
-            &["GeoSite.dat", "geosite.dat"],
-        ) {
+        match geosite_path() {
             Some(path) => Some(GeoSiteData::load(&path)?),
             None => {
                 let count = count_geosite(&rules);
@@ -548,24 +567,20 @@ fn resolve_geo_path(
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, ConfigError> {
-    let metadata = std::fs::metadata(path).map_err(|error| {
+    let read_error = |error| {
         ConfigError::Invalid(format!(
             "failed to read geo data {}: {error}",
             path.display()
         ))
-    })?;
-    if metadata.len() > MAX_GEO_FILE_BYTES {
-        return Err(ConfigError::Invalid(format!(
-            "geo data {} is too large ({} bytes)",
-            path.display(),
-            metadata.len()
-        )));
-    }
-    std::fs::read(path).map_err(|error| {
-        ConfigError::Invalid(format!(
-            "failed to read geo data {}: {error}",
+    };
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    crate::embedded::bounded_bytes(file, path, MAX_GEO_FILE_BYTES).map_err(|error| match error {
+        ConfigError::Read { source, .. } => read_error(source),
+        ConfigError::TooLarge { size, .. } => ConfigError::Invalid(format!(
+            "geo data {} is too large ({size} bytes)",
             path.display()
-        ))
+        )),
+        other => other,
     })
 }
 

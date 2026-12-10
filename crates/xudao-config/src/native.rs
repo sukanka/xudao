@@ -66,6 +66,8 @@ struct NativeGeneral {
     geoip_path: Option<PathBuf>,
     #[serde(default)]
     geosite_path: Option<PathBuf>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,6 +494,52 @@ pub(crate) fn parse_with_files(
     files: &mut ProviderFiles<'_>,
 ) -> Result<BuildResult, ConfigError> {
     let raw: NativeConfig = toml::from_str(text)?;
+    for provider in raw.rule_providers.values() {
+        files.check_definition(&provider.kind, provider.url.is_some())?;
+    }
+    // Native TOML implements rule providers. Its extension map can also contain
+    // an imported mihomo proxy-provider section that Linux reports as unknown.
+    if let Some(providers) = raw
+        .extra
+        .get("proxy-providers")
+        .and_then(toml::Value::as_table)
+    {
+        for provider in providers.values() {
+            files.check_definition(
+                provider
+                    .get("type")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(""),
+                provider.get("url").is_some(),
+            )?;
+        }
+        if files.embedded() && !providers.is_empty() {
+            return Err(ConfigError::Unsupported(
+                "proxy providers require the mihomo frontend".into(),
+            ));
+        }
+    }
+    if files.embedded()
+        && raw.tun.as_ref().is_some_and(|tun| {
+            !tun.route_exclude_address.is_empty()
+                || tun.extra.iter().any(|(key, value)| {
+                    crate::load::vpn_route_key(key) && !value.as_array().is_some_and(Vec::is_empty)
+                })
+        })
+    {
+        return Err(ConfigError::Unsupported(
+            "Android VPN does not support configured TUN routes".into(),
+        ));
+    }
+    if files.embedded()
+        && ["routing_mark", "routing-mark"]
+            .iter()
+            .any(|key| raw.general.extra.contains_key(*key) || raw.extra.contains_key(*key))
+    {
+        return Err(ConfigError::Unsupported(
+            "Android VPN does not support routing marks".into(),
+        ));
+    }
     if raw.version != 1 {
         return Err(ConfigError::Unsupported(format!(
             "config version {} is not supported; expected 1",
@@ -716,7 +764,7 @@ pub(crate) fn parse_with_files(
         groups.insert(name, parsed_group);
     }
 
-    providers.validate_unused_http(files)?;
+    providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
     let dns = convert_dns(raw.dns)?;
