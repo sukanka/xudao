@@ -14,7 +14,7 @@ repo_root=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 
 binary="$repo_root/target/release/xudao"
 config="$repo_root/examples/minimal.toml"
-unit="$repo_root/packaging/systemd/xudao.service"
+unit="$repo_root/packaging/common/xudao.service"
 output_dir="$repo_root/target/packages"
 version=""
 release="1"
@@ -29,7 +29,7 @@ Build an RPM from target/release/xudao without installing it.
 Options:
   --binary PATH     Release binary (default: target/release/xudao)
   --config PATH     Example configuration (default: examples/minimal.toml)
-  --unit PATH       systemd unit (default: packaging/systemd/xudao.service)
+  --unit PATH       systemd unit (default: packaging/common/xudao.service)
   --output DIR      Output directory (default: target/packages)
   --version VERSION Package version (default: binary --version)
   --release REL     RPM release (default: 1)

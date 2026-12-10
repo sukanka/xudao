@@ -1,11 +1,11 @@
 #!/bin/sh
-# Build an Arch package from an existing release binary.
+# Build an Arch source package from the committed repository tree.
 #
-# makepkg performs the package assembly in a temporary staging directory. The
-# result is inspected before it is copied to target/packages; it is never
-# installed. The PKGBUILD is a local binary-package template: build-arch.sh
-# supplies the binary and support files, replaces pkgver and sha256sums, and
-# runs makepkg. No source archive or prebuilt package is committed.
+# build-arch.sh archives the committed HEAD tree, replaces pkgver and sha256sums
+# in the PKGBUILD, and runs makepkg in a temporary staging directory. makepkg
+# compiles the crate from source; the result is inspected before it is copied to
+# target/packages and it is never installed. No source archive or prebuilt
+# package is committed.
 set -eu
 umask 022
 export TZ=UTC
@@ -14,9 +14,7 @@ export LC_ALL=C
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 
-binary="$repo_root/target/release/xudao"
-config="$repo_root/examples/minimal.toml"
-unit="$repo_root/packaging/systemd/xudao.service"
+pkgname=xudao
 output_dir="$repo_root/target/packages"
 version=""
 
@@ -24,14 +22,12 @@ usage() {
     cat <<'EOF'
 Usage: build-arch.sh [options]
 
-Build a binary pacman package from target/release/xudao without installing it.
+Build a source pacman package for xudao without installing it. The script
+archives the committed HEAD tree and compiles it inside makepkg.
 
 Options:
-  --binary PATH     Release binary (default: target/release/xudao)
-  --config PATH     Example configuration (default: examples/minimal.toml)
-  --unit PATH       systemd unit (default: packaging/systemd/xudao.service)
   --output DIR      Output directory (default: target/packages)
-  --version VERSION Package version (default: binary --version)
+  --version VERSION Package version (default: cargo pkgid -p xudao)
   -h, --help        Show this help
 
 Environment:
@@ -43,18 +39,6 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --binary)
-        binary=$2
-        shift 2
-        ;;
-    --config)
-        config=$2
-        shift 2
-        ;;
-    --unit)
-        unit=$2
-        shift 2
-        ;;
     --output)
         output_dir=$2
         shift 2
@@ -75,34 +59,19 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-[ -f "$binary" ] && [ -x "$binary" ] || {
-    echo "error: release binary not found or not executable: $binary" >&2
-    echo "build it with: cargo build --release -p xudao" >&2
-    exit 1
-}
-[ -f "$config" ] || {
-    echo "error: config not found: $config" >&2
-    exit 1
-}
-[ -f "$unit" ] || {
-    echo "error: systemd unit not found: $unit" >&2
-    exit 1
-}
-command -v makepkg >/dev/null 2>&1 || {
-    echo "error: makepkg is required" >&2
-    exit 1
-}
-command -v bsdtar >/dev/null 2>&1 || {
-    echo "error: bsdtar (libarchive) is required for inspection" >&2
-    exit 1
-}
+for tool in makepkg bsdtar cargo; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "error: $tool is required" >&2
+        exit 1
+    }
+done
 if [ "$(id -u)" -eq 0 ]; then
     echo "error: makepkg must not run as root" >&2
     exit 1
 fi
 
 if [ -z "$version" ]; then
-    version=$("$binary" --version 2>/dev/null | awk 'NR == 1 { print $NF }')
+    version=$(cd "$repo_root" && cargo pkgid -p xudao 2>/dev/null | sed 's/.*#//')
 fi
 [ -n "$version" ] || {
     echo "error: cannot determine version; pass --version" >&2
@@ -138,20 +107,27 @@ export PACKAGER
 stage=$(mktemp -d "${TMPDIR:-/tmp}/xudao-arch.XXXXXX")
 trap 'rm -rf "$stage"' EXIT HUP INT TERM
 
-cp "$binary" "$stage/xudao"
-chmod 0755 "$stage/xudao"
-cp "$unit" "$stage/xudao.service"
-cp "$script_dir/../common/xudao.sysusers" "$stage/xudao.sysusers"
-cp "$script_dir/../common/xudao.tmpfiles" "$stage/xudao.tmpfiles"
-cp "$config" "$stage/config.toml.example"
-cp "$repo_root/LICENSE" "$stage/LICENSE"
+# The source archive comes from HEAD, not the working tree, so uncommitted
+# edits are not packaged silently. Warn when the checkout is dirty.
+if ! git -C "$repo_root" diff --quiet ||
+    ! git -C "$repo_root" diff --cached --quiet; then
+    echo "warning: working tree has uncommitted changes; the source archive is built from HEAD" >&2
+fi
+# Extract the committed tree under $stage/source. Do not use $stage/src:
+# makepkg owns BUILDDIR/src and extracts the source archive there itself.
+mkdir -p "$stage/source"
+git -C "$repo_root" archive --format=tar \
+    --prefix="$pkgname-$pkgver/" HEAD |
+    tar -xf - -C "$stage/source"
+
+tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 \
+    --numeric-owner -czf "$stage/$pkgname-$pkgver.tar.gz" \
+    -C "$stage/source" "$pkgname-$pkgver"
+
 cp "$script_dir/PKGBUILD" "$stage/PKGBUILD"
-cp "$script_dir/xudao.install" "$stage/xudao.install"
+archive_sha=$(sha256sum "$stage/$pkgname-$pkgver.tar.gz" | awk '{ print $1 }')
 sed -i.bak "s|^pkgver=.*|pkgver=$pkgver|" "$stage/PKGBUILD"
-sums=$(cd "$stage" && sha256sum xudao xudao.service xudao.sysusers \
-    xudao.tmpfiles config.toml.example LICENSE |
-    awk '{ printf "%s\047%s\047", sep, $1; sep = " " }')
-sed -i.bak "s|^sha256sums=.*|sha256sums=($sums)|" "$stage/PKGBUILD"
+sed -i.bak "s|^sha256sums=.*|sha256sums=('$archive_sha')|" "$stage/PKGBUILD"
 rm -f "$stage/PKGBUILD.bak"
 
 (
@@ -173,36 +149,44 @@ fail() {
 
 pkg_info=$(bsdtar -xOf "$pkg_file" .PKGINFO)
 for expected in \
-    'pkgname = xudao-bin' \
+    'pkgname = xudao' \
     'pkgver = '"$pkgver"'-1' \
     'arch = '"$(uname -m)" \
     'url = https://github.com/sukanka/xudao' \
     'license = GPL-3.0-only' \
     'depend = glibc' \
     'depend = gcc-libs' \
-    'provides = xudao' \
-    'conflict = xudao' \
     'packager = '"$PACKAGER"; do
     printf '%s\n' "$pkg_info" | grep -qxF "$expected" ||
         fail "unexpected .PKGINFO: missing '$expected'"
 done
 
-contents=$(bsdtar -tf "$pkg_file")
-printf '%s\n' "$contents" | grep -qx '.INSTALL' || fail "missing .INSTALL"
-for path in \
+listing=$(bsdtar -tvf "$pkg_file")
+if printf '%s\n' "$listing" | awk '{ print $NF }' | grep -qxF '.INSTALL'; then
+    fail "package must not contain .INSTALL"
+fi
+if printf '%s\n' "$listing" | awk '{ print $NF }' | grep -Eq '^(etc|var)/'; then
+    fail "package payload must not include /etc or /var"
+fi
+
+# Compare only payload files; makepkg may add directory entries and dotted
+# metadata (.PKGINFO, .BUILDINFO, .MTREE) alongside them.
+actual_payload=$(printf '%s\n' "$listing" |
+    grep -v '^d' |
+    awk '{ print $NF }' |
+    grep -v '^\.' |
+    LC_ALL=C sort)
+expected_payload=$(printf '%s\n' \
     usr/bin/xudao \
     usr/lib/systemd/system/xudao.service \
     usr/lib/sysusers.d/xudao.conf \
     usr/lib/tmpfiles.d/xudao.conf \
     usr/share/xudao/config.toml.example \
-    usr/share/licenses/xudao/LICENSE; do
-    printf '%s\n' "$contents" | grep -qx "$path" || fail "missing $path"
-done
-if printf '%s\n' "$contents" | grep -Eq '^(etc|var)/'; then
-    fail "package payload must not include /etc or /var"
-fi
+    usr/share/licenses/xudao/LICENSE | LC_ALL=C sort)
+[ "$actual_payload" = "$expected_payload" ] ||
+    fail "unexpected package payload:
+$actual_payload"
 
-listing=$(bsdtar -tvf "$pkg_file")
 binary_line=$(printf '%s\n' "$listing" | grep ' usr/bin/xudao$' || true)
 case "$binary_line" in
 -rwxr-xr-x*root*root*) ;;
@@ -220,6 +204,10 @@ for path in \
     *) fail "$path must be root:root mode 0644" ;;
     esac
 done
+
+magic=$(bsdtar -xOf "$pkg_file" usr/bin/xudao | head -c 4 |
+    od -An -tx1 | tr -d ' \n')
+[ "$magic" = "7f454c46" ] || fail "usr/bin/xudao is not an ELF binary"
 
 unit_text=$(bsdtar -xOf "$pkg_file" usr/lib/systemd/system/xudao.service)
 for expected in \
@@ -250,13 +238,5 @@ for expected in \
     'd /var/lib/xudao 0700 xudao xudao -'; do
     printf '%s\n' "$tmpfiles" | grep -qxF "$expected" || fail "tmpfiles missing: $expected"
 done
-
-install_text=$(bsdtar -xOf "$pkg_file" .INSTALL)
-printf '%s\n' "$install_text" | grep -qF '[ ! -e /etc/xudao/config.toml ]' ||
-    fail ".INSTALL must seed config only on a fresh install"
-printf '%s\n' "$install_text" | grep -qF 'post_upgrade' ||
-    fail ".INSTALL must handle upgrades"
-printf '%s\n' "$install_text" | grep -qF 'try-restart xudao.service' ||
-    fail ".INSTALL must restart an existing service on upgrade"
 
 sh "$script_dir/../common/publish-package.sh" "$pkg_file" "$output_dir"

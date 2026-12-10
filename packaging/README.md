@@ -1,9 +1,11 @@
 # Packaging and installation
 
 This is the manual, systemd-based installation for the Linux daemon. The
-distribution recipes under [`debian/`](debian/), [`arch/`](arch/), and
-[`rpm/`](rpm/) build from a release binary and reuse
-[`systemd/xudao.service`](systemd/xudao.service) and the paths below; see
+Debian and RPM recipes under [`debian/`](debian/) and [`rpm/`](rpm/) package a
+release binary, while the [`arch/`](arch/) recipe builds from source. All three
+reuse [`common/xudao.service`](common/xudao.service),
+[`common/xudao.sysusers`](common/xudao.sysusers), and
+[`common/xudao.tmpfiles`](common/xudao.tmpfiles), plus the paths below; see
 [`../docs/packaging-linux.md`](../docs/packaging-linux.md). Android is packaged
 separately and is not covered here.
 
@@ -96,7 +98,7 @@ sudo install -Dm0755 target/release/xudao /usr/bin/xudao
 sudo install -d -o xudao -g xudao -m0700 /var/lib/xudao /etc/xudao
 sudo install -o xudao -g xudao -m0600 examples/minimal.toml \
   /etc/xudao/config.toml
-sudo install -Dm0644 packaging/systemd/xudao.service \
+sudo install -Dm0644 packaging/common/xudao.service \
   /etc/systemd/system/xudao.service
 sudo systemctl daemon-reload
 ```

@@ -1,11 +1,12 @@
 # Maintainer: sukanka <su975853527@gmail.com>
 #
-# Local binary-package template. Drive it through build-arch.sh: the script
-# stages the release binary, unit, sysusers/tmpfiles files, sample config, and
-# LICENSE next to this file, replaces pkgver and sha256sums, and runs makepkg.
-# The repository does not commit a prebuilt binary or a release archive, so
-# running makepkg directly from this directory is not supported.
-pkgname=xudao-bin
+# Source package template. Drive it through build-arch.sh: the script archives
+# the repository tree as $pkgname-$pkgver.tar.gz, replaces pkgver and
+# sha256sums, and runs makepkg in a temporary directory. The repository does not
+# commit a release archive, so running makepkg directly in packaging/arch is not
+# supported. Runtime files come from packaging/common, which the Debian and RPM
+# recipes reuse.
+pkgname=xudao
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="High-performance transparent proxy for Linux and Android"
@@ -13,33 +14,39 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/sukanka/xudao"
 license=('GPL-3.0-only')
 depends=('glibc' 'gcc-libs')
+makedepends=('cargo')
 optdepends=(
     'nftables: transparent TPROXY/TUN capture'
     'iproute2: policy routing and TUN setup for transparent mode'
 )
-provides=('xudao')
-conflicts=('xudao')
-options=('!debug')
-install=xudao.install
-source=(
-    "xudao"
-    "xudao.service"
-    "xudao.sysusers"
-    "xudao.tmpfiles"
-    "config.toml.example"
-    "LICENSE"
-)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+conflicts=('xudao-bin')
+replaces=('xudao-bin')
+# makepkg's -flto CFLAGS break ring's C objects under rust-lld; disable LTO.
+options=('!debug' '!lto')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    cargo fetch --locked
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    cargo build --release --frozen -p xudao
+}
 
 package() {
-    install -Dm0755 "$srcdir/xudao" "$pkgdir/usr/bin/xudao"
-    install -Dm0644 "$srcdir/xudao.service" \
+    cd "$pkgname-$pkgver"
+    install -Dm0755 target/release/xudao \
+        "$pkgdir/usr/bin/xudao"
+    install -Dm0644 packaging/common/xudao.service \
         "$pkgdir/usr/lib/systemd/system/xudao.service"
-    install -Dm0644 "$srcdir/xudao.sysusers" \
+    install -Dm0644 packaging/common/xudao.sysusers \
         "$pkgdir/usr/lib/sysusers.d/xudao.conf"
-    install -Dm0644 "$srcdir/xudao.tmpfiles" \
+    install -Dm0644 packaging/common/xudao.tmpfiles \
         "$pkgdir/usr/lib/tmpfiles.d/xudao.conf"
-    install -Dm0644 "$srcdir/config.toml.example" \
+    install -Dm0644 examples/minimal.toml \
         "$pkgdir/usr/share/xudao/config.toml.example"
-    install -Dm0644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/xudao/LICENSE"
+    install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/xudao/LICENSE"
 }

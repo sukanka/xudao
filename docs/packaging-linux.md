@@ -1,8 +1,9 @@
 # Linux distribution packages
 
-The Debian, Arch, and RPM recipes build local artifacts from an existing
-release binary. All three take `target/release/xudao` (or `--binary PATH`)
-and write the completed package to `target/packages/`. The output filesystem
+The Debian and RPM recipes build local artifacts from an existing release
+binary (`target/release/xudao`, or `--binary PATH`); the Arch recipe archives
+the committed HEAD tree and builds from source. All three write the completed
+package to `target/packages/`. The output filesystem
 must support hard links. The builder links the complete artifact into place in
 one operation. An existing destination, including a symlink, causes the build
 to fail and preserves that destination. Use a new `--output DIR` to rebuild
@@ -22,8 +23,9 @@ Build host:
   `--root-owner-group`). The builder falls back to `ar` and `tar` when
   `dpkg-deb` is absent, but `packaging/debian/validate-deb.sh` needs
   `dpkg-deb`.
-- Arch package: `makepkg` and `bsdtar` (libarchive). `makepkg` refuses to run
-  as root.
+- Arch package: `makepkg`, `bsdtar` (libarchive), `rust` (which provides
+  `cargo`), and `git`. The builder archives the committed HEAD tree and compiles
+  from source. `makepkg` refuses to run as root.
 - RPM package: `rpmbuild` and `rpm` (the `rpm-tools` package on Arch), plus
   `rpm2cpio` and `cpio` for inspection. The builder uses a temporary `_topdir`
   and a temporary RPM database.
@@ -46,8 +48,8 @@ Runtime requirements are unchanged from the manual guide:
 
 ## 2. Build the release binary
 
-The packages do not compile Rust. Build the binary first, with or without the
-optional eBPF object:
+The Debian and RPM packages do not compile Rust. Build the binary first, with
+or without the optional eBPF object:
 
 ```sh
 cargo build --release -p xudao
@@ -57,9 +59,11 @@ cargo xtask ebpf build
 cargo build --release -p xudao --features ebpf
 ```
 
-All three builders default to `target/release/xudao`. Use `--binary PATH` to package
-a binary from another location, for example a cross-compiled or previously
-built release.
+The Debian and RPM builders default to `target/release/xudao`. Use
+`--binary PATH` to package a binary from another location, for example a
+cross-compiled or previously built release. The Arch builder does not use
+`target/release/xudao`: it archives the committed HEAD tree and compiles inside
+`makepkg`.
 
 `SOURCE_DATE_EPOCH` defaults to the HEAD commit timestamp. Set it explicitly
 when comparing builds:
@@ -163,18 +167,23 @@ configuration exists.
 packaging/arch/build-arch.sh
 ```
 
-The script copies the binary and support files into a private temporary
-`makepkg` directory, sets build, source, log and package destinations there,
-and substitutes `pkgver` and `sha256sums`. The resulting package is published at
+`build-arch.sh` archives the committed HEAD tree as `xudao-<version>.tar.gz`,
+substitutes `pkgver` and `sha256sums` in a copy of `packaging/arch/PKGBUILD`,
+and runs
+`makepkg` in a private temporary directory. `makepkg` compiles the crate with
+`cargo fetch --locked` and `cargo build --release --frozen`, and the
+script inspects the result before publishing it at
 
 ```
-target/packages/xudao-bin-<version>-<pkgrel>-<arch>.pkg.tar.zst
+target/packages/xudao-<version>-<pkgrel>-<arch>.pkg.tar.zst
 ```
 
-`packaging/arch/PKGBUILD` is a local binary-package template. It has no source
-URL or committed archive; running `makepkg` directly in `packaging/arch` is not
-supported because the binary and support files are supplied by the wrapper. The
-package is named `xudao-bin`, provides `xudao`, and conflicts with `xudao`.
+`packaging/arch/PKGBUILD` is a source-package template. It has no committed
+release archive, so running `makepkg` directly in `packaging/arch` is not
+supported. The package is named `xudao`, conflicts with and replaces
+`xudao-bin`, and takes its runtime files from
+`packaging/common/xudao.service`, `packaging/common/xudao.sysusers`,
+`packaging/common/xudao.tmpfiles`, and `examples/minimal.toml`.
 
 The payload contains:
 
@@ -187,21 +196,21 @@ The payload contains:
 | `/usr/share/xudao/config.toml.example`  | `0644 root:root` | sample config            |
 | `/usr/share/licenses/xudao/LICENSE`     | `0644 root:root` | GPL-3.0-only text        |
 
-`/etc/xudao` and `/var/lib/xudao` are not in the payload. The package uses the
-`xudao.install` hook to create them.
+`/etc/xudao` and `/var/lib/xudao` are not in the payload. There is no
+`.install` hook: systemd's pacman hooks apply the sysusers and tmpfiles files,
+and the example config is not seeded.
 
 ### Inspect and validate
 
 `build-arch.sh` validates the package before copying it to the output
-directory. It checks `.PKGINFO`, the payload list, root ownership and modes, the
-absence of `/etc` and `/var`, the unit's unprivileged user and ambient
-capabilities, the sysusers/tmpfiles entries, and the install-hook
-config-preservation logic. To inspect it again:
+directory. It checks `.PKGINFO`, the exact payload, root ownership and modes,
+the absence of `/etc`, `/var`, and `.INSTALL`, the ELF header, the unit's
+unprivileged user and ambient capabilities, and the sysusers/tmpfiles entries.
+To inspect it again:
 
 ```sh
-bsdtar -xOf target/packages/xudao-bin-0.1.0-1-x86_64.pkg.tar.zst .PKGINFO
-bsdtar -tvf target/packages/xudao-bin-0.1.0-1-x86_64.pkg.tar.zst
-bsdtar -xOf target/packages/xudao-bin-0.1.0-1-x86_64.pkg.tar.zst .INSTALL
+bsdtar -xOf target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst .PKGINFO
+bsdtar -tvf target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
 ### Install, upgrade, and remove
@@ -209,18 +218,24 @@ bsdtar -xOf target/packages/xudao-bin-0.1.0-1-x86_64.pkg.tar.zst .INSTALL
 Documentation only; not run by the build or tests:
 
 ```sh
-sudo pacman -U ./target/packages/xudao-bin-0.1.0-1-x86_64.pkg.tar.zst
-sudo pacman -R xudao-bin
+sudo pacman -U ./target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -R xudao
 ```
 
-`post_install` creates the account and directories, seeds the example config
-only when `/etc/xudao/config.toml` is missing, and reloads systemd. It does not
-enable or start the service. `post_upgrade` repairs root ownership left by a
-manual run, keeps mode `0600`, and restarts an already-running service.
-`pre_remove` stops and disables the service. Removing the package keeps
-`/etc/xudao` and `/var/lib/xudao`; remove them manually if they are no longer
-wanted. Back up `/etc/xudao/config.toml` first, because it may contain
-credentials.
+The pacman hooks create the account and directories from `xudao.sysusers` and
+`xudao.tmpfiles`, but the example config is not seeded. Copy
+`/usr/share/xudao/config.toml.example` to `/etc/xudao/config.toml`, set the
+owner and mode, edit it, and restart the service:
+
+```sh
+sudo install -o xudao -g xudao -m0600 \
+  /usr/share/xudao/config.toml.example /etc/xudao/config.toml
+sudo systemctl restart xudao
+```
+
+Removing the package keeps `/etc/xudao` and `/var/lib/xudao`; remove them
+manually if they are no longer wanted. Back up `/etc/xudao/config.toml` first,
+because it may contain credentials.
 
 ## 5. RPM package
 
@@ -316,7 +331,7 @@ disables it and keeps configuration/state.
 ## 6. Service privileges
 
 All three packages install the existing
-[`xudao.service`](../packaging/systemd/xudao.service) at
+[`xudao.service`](../packaging/common/xudao.service) at
 `/usr/lib/systemd/system/xudao.service`. The unit:
 
 - runs as `User=xudao` / `Group=xudao`, never as root;
@@ -337,7 +352,8 @@ packages do not add SELinux or AppArmor policy.
 All three builders export a `SOURCE_DATE_EPOCH` (HEAD commit time by default)
 and a UTC/C locale. The Debian helper uses deterministic `tar`/`ar` ordering
 and root-owned modes in the fallback path, and `dpkg-deb --root-owner-group`
-plus `gzip -n` when `dpkg-deb` is available. The Arch helper lets `makepkg`
+plus `gzip -n` when `dpkg-deb` is available. The Arch helper builds a
+deterministic source archive from the committed HEAD tree and lets `makepkg`
 clamp payload timestamps and build metadata to `SOURCE_DATE_EPOCH`.
 
 The RPM helper passes the epoch as both `BUILDTIME` and the payload mtime, sets
@@ -345,11 +361,12 @@ The RPM helper passes the epoch as both `BUILDTIME` and the payload mtime, sets
 payload is a prebuilt binary. With the same inputs, epoch, and tool versions,
 two RPM builds are byte-identical.
 
-Byte-identical Arch output also depends on the build directory and `PACKAGER`
-recorded in `.BUILDINFO`; use the same path, `PACKAGER`, tool versions, and
-`SOURCE_DATE_EPOCH` when comparing builds. The `.deb` and RPM producers can be
-compared with `sha256sum` when the same inputs, epoch, and tool versions are
-used.
+Byte-identical Arch output also depends on the source archive, `Cargo.lock`
+(the package builds with `--frozen`), the build directory, `PACKAGER`, tool
+versions, and `SOURCE_DATE_EPOCH`. Use the same checkout, `Cargo.lock`,
+`SOURCE_DATE_EPOCH`, `PACKAGER`, and tool versions when comparing builds. The
+`.deb` and RPM producers can be compared with `sha256sum` when the same inputs,
+epoch, and tool versions are used.
 
 ## 8. Validation commands
 
@@ -359,15 +376,15 @@ The repository does not run packaging in CI yet. Locally:
 # Script syntax and lint.
 sh -n packaging/debian/DEBIAN/postinst \
   packaging/debian/DEBIAN/prerm packaging/debian/DEBIAN/postrm \
-  packaging/arch/xudao.install packaging/rpm/build-rpm.sh
+  packaging/rpm/build-rpm.sh
 shellcheck packaging/debian/build-deb.sh packaging/debian/validate-deb.sh \
   packaging/debian/DEBIAN/postinst packaging/debian/DEBIAN/prerm \
   packaging/debian/DEBIAN/postrm packaging/arch/build-arch.sh \
-  packaging/arch/xudao.install packaging/rpm/build-rpm.sh
+  packaging/rpm/build-rpm.sh
 
 # Unit syntax. The verifier may warn that /usr/bin/xudao is absent on the build
 # host; inspect the staged package for the real unit.
-systemd-analyze verify packaging/systemd/xudao.service
+systemd-analyze verify packaging/common/xudao.service
 
 # Real artifacts.
 packaging/debian/build-deb.sh

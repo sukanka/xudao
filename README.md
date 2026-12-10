@@ -183,10 +183,11 @@ The historical ABI 2 comparison can be reproduced with its original binaries.
 
 ## Packaging
 
-The distribution helpers build Debian, Arch, and RPM packages from
-`target/release/xudao`. The manual installation guide covers systemd capabilities
-and provider cache permissions. [Package builders](docs/packaging-linux.md) ·
-[Manual installation](packaging/README.md) · [Service unit](packaging/systemd/xudao.service)
+The distribution helpers build Debian, Arch, and RPM packages. The Debian and
+RPM helpers package `target/release/xudao`; the Arch package builds from source.
+The manual installation guide covers systemd capabilities and provider cache
+permissions. [Package builders](docs/packaging-linux.md) ·
+[Manual installation](packaging/README.md) · [Service unit](packaging/common/xudao.service)
 
 ## Run
 

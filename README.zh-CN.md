@@ -157,9 +157,9 @@ cargo xtask bench --no-run # 仅编译基准目标
 
 ## 打包
 
-使用 `target/release/xudao` 可生成 Debian、Arch 和 RPM 软件包，构建和检查步骤见
+使用 `target/release/xudao` 可生成 Debian 和 RPM 软件包，Arch 软件包则从源码构建，构建和检查步骤见
 [发行版打包指南](docs/packaging-linux.md)。手动安装 systemd 服务所需的权限、provider
-缓存设置及升级卸载步骤见[安装指南](packaging/README.md)和[服务单元](packaging/systemd/xudao.service)。
+缓存设置及升级卸载步骤见[安装指南](packaging/README.md)和[服务单元](packaging/common/xudao.service)。
 
 ## 运行
 
