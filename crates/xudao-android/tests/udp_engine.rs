@@ -145,7 +145,7 @@ impl TrafficHandler for EchoHandler {
     async fn handle_tcp(
         &self,
         _target: Target,
-        _stream: tokio::net::TcpStream,
+        _stream: xudao_proxy::BoxedPeekableStream,
         _meta: ConnectionMeta,
     ) -> ProxyResult<()> {
         Err(ProxyError::Unsupported(
@@ -202,7 +202,7 @@ impl TrafficHandler for StalledHandler {
     async fn handle_tcp(
         &self,
         _target: Target,
-        _stream: tokio::net::TcpStream,
+        _stream: xudao_proxy::BoxedPeekableStream,
         _meta: ConnectionMeta,
     ) -> ProxyResult<()> {
         Err(ProxyError::Unsupported("tcp".to_string()))
@@ -228,7 +228,7 @@ impl TrafficHandler for TcpOnlyHandler {
     async fn handle_tcp(
         &self,
         _target: Target,
-        _stream: tokio::net::TcpStream,
+        _stream: xudao_proxy::BoxedPeekableStream,
         _meta: ConnectionMeta,
     ) -> ProxyResult<()> {
         Err(ProxyError::Unsupported("tcp".to_string()))
@@ -1094,7 +1094,7 @@ impl TrafficHandler for DropRepliesThenFail {
     async fn handle_tcp(
         &self,
         _target: Target,
-        _stream: tokio::net::TcpStream,
+        _stream: xudao_proxy::BoxedPeekableStream,
         _meta: ConnectionMeta,
     ) -> ProxyResult<()> {
         Err(ProxyError::Unsupported("tcp".to_string()))
@@ -1142,7 +1142,7 @@ impl TrafficHandler for PanicHandler {
     async fn handle_tcp(
         &self,
         _target: Target,
-        _stream: tokio::net::TcpStream,
+        _stream: xudao_proxy::BoxedPeekableStream,
         _meta: ConnectionMeta,
     ) -> ProxyResult<()> {
         Err(ProxyError::Unsupported("tcp".to_string()))

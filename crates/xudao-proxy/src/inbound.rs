@@ -7,6 +7,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 
+use crate::BoxedPeekableStream;
 use crate::error::{ProxyError, Result};
 use crate::http;
 use crate::socks5_udp::{self, Relay, RelayHandle, UdpAssociateRequest};
@@ -72,10 +73,14 @@ pub struct ConnectionMeta {
 
 #[async_trait]
 pub trait TrafficHandler: Send + Sync {
+    /// Handle one terminated TCP stream.
+    ///
+    /// The stream is boxed and peekable so datapaths that terminate TCP in
+    /// userspace share one code path with kernel-socket inbounds.
     async fn handle_tcp(
         &self,
         target: Target,
-        stream: TcpStream,
+        stream: BoxedPeekableStream,
         meta: ConnectionMeta,
     ) -> Result<()>;
 
@@ -218,7 +223,7 @@ async fn handle_connection(
             ));
         }
         let target = http_handshake(&mut stream).await?;
-        return handler.handle_tcp(target, stream, meta).await;
+        return handler.handle_tcp(target, Box::new(stream), meta).await;
     }
 
     if !protocols.socks {
@@ -227,7 +232,7 @@ async fn handle_connection(
         ));
     }
     match socks5_handshake(&mut stream).await? {
-        Socks5Request::Connect(target) => handler.handle_tcp(target, stream, meta).await,
+        Socks5Request::Connect(target) => handler.handle_tcp(target, Box::new(stream), meta).await,
         Socks5Request::UdpAssociate(request) => {
             let Some(relay) = relay else {
                 socks5_reply(&mut stream, 0x07).await;

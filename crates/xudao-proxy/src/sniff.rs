@@ -6,8 +6,9 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
+
+use crate::PeekableStream;
 
 mod dns;
 mod quic;
@@ -219,7 +220,7 @@ pub fn parse_http_host(data: &[u8]) -> Option<String> {
 /// attempt; when the deadline expires or the payload is clearly not one of
 /// `protocols`, `None` is returned and the caller relays the stream unchanged.
 pub async fn sniff_tcp(
-    stream: &TcpStream,
+    stream: &mut dyn PeekableStream,
     protocols: &[SniffProtocol],
     timeout: Duration,
 ) -> Option<Sniffed> {
@@ -235,7 +236,12 @@ pub async fn sniff_tcp(
     let deadline = Instant::now() + timeout;
     let mut buffer = vec![0u8; limit];
     loop {
-        let peeked = match timeout_at(deadline, stream.peek(&mut buffer)).await {
+        let peeked = match timeout_at(
+            deadline,
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_peek(cx, &mut buffer)),
+        )
+        .await
+        {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
             Ok(Ok(peeked)) => peeked,
         };
@@ -771,7 +777,9 @@ mod tests {
             .expect("listener");
         let address = listener.local_addr().expect("address");
         let client = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(address).await.expect("connect");
+            let mut stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
             stream
                 .write_all(&client_hello(Some("echo.example"), None))
                 .await
@@ -780,7 +788,7 @@ mod tests {
         });
 
         let (mut server, _) = listener.accept().await.expect("accept");
-        let sniffed = sniff_tcp(&server, &[SniffProtocol::Tls], Duration::from_secs(1))
+        let sniffed = sniff_tcp(&mut server, &[SniffProtocol::Tls], Duration::from_secs(1))
             .await
             .expect("sniffed");
         assert_eq!(sniffed.domain, "echo.example");
@@ -801,7 +809,9 @@ mod tests {
             .expect("listener");
         let address = listener.local_addr().expect("address");
         let client = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(address).await.expect("connect");
+            let mut stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
             stream
                 .write_all(&[0x16, 0x03, 0x01, 0x40, 0x00])
                 .await
@@ -811,9 +821,13 @@ mod tests {
 
         let (mut server, _) = listener.accept().await.expect("accept");
         assert!(
-            sniff_tcp(&server, &[SniffProtocol::Tls], Duration::from_millis(50))
-                .await
-                .is_none()
+            sniff_tcp(
+                &mut server,
+                &[SniffProtocol::Tls],
+                Duration::from_millis(50)
+            )
+            .await
+            .is_none()
         );
 
         let mut replay = [0u8; 5];

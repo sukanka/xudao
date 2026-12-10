@@ -25,7 +25,11 @@ mod vless;
 mod vmess;
 mod ws;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use dialer::{Dialer, HostResolver};
 pub use error::{ProxyError, Result};
@@ -51,3 +55,35 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 pub type BoxedStream = Box<dyn AsyncStream>;
+
+/// A byte stream that can be inspected without consuming bytes.
+///
+/// Datapaths that terminate a transport connection themselves (for example an
+/// Android `VpnService` netstack) hand the proxy a stream that is not a kernel
+/// socket but must still support the TLS/HTTP/DNS peeker. The kernel
+/// [`tokio::net::TcpStream`] implementation is the compatibility adapter for
+/// every existing inbound and transparent-capture path.
+pub trait PeekableStream: AsyncRead + AsyncWrite + Unpin + Send {
+    /// Copy buffered bytes into `buf` without removing them from the stream.
+    fn poll_peek(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>>;
+}
+
+impl PeekableStream for tokio::net::TcpStream {
+    fn poll_peek(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        tokio::net::TcpStream::poll_peek(self.get_mut(), cx, &mut ReadBuf::new(buf))
+    }
+}
+
+/// Object-safe boxed [`PeekableStream`].
+pub type BoxedPeekableStream = Box<dyn PeekableStream>;
