@@ -89,6 +89,12 @@ impl HybridServer {
             .is_some_and(|tasks| tasks.iter().all(|task| !task.is_finished()))
     }
 
+    #[cfg(feature = "ebpf")]
+    pub(crate) fn ipv4_tcp_capture_is_running(&self) -> bool {
+        // The primary accept loop follows the TUN writer and reader.
+        self.local_addr.is_ipv4() && self.handles.get(2).is_some_and(|task| !task.is_finished())
+    }
+
     pub fn device(&self) -> &str {
         &self.device
     }

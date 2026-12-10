@@ -23,7 +23,9 @@ const ROUTE_PROTOCOL: &str = "242";
 #[cfg(feature = "ebpf")]
 mod fast_path;
 #[cfg(feature = "ebpf")]
-pub(crate) use fast_path::{FastPathHook, interface_indices, validate_redirect};
+pub(crate) use fast_path::{
+    FastPathHook, interface_indices, validate_redirect, validate_transport_admission,
+};
 
 const BYPASS_V4: &[&str] = &[
     "0.0.0.0/8",

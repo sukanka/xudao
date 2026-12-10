@@ -8,8 +8,8 @@ pub mod logging;
 pub mod net;
 
 pub use fast_path::{
-    FastPathAction, FastPathFamily, FastPathPlan, FastPathPrefix, FastPathRule, MAX_RULES_DEFAULT,
-    MAX_RULES_HARD,
+    FastPathAction, FastPathFamily, FastPathPlan, FastPathPrefix, FastPathRule, FastPathTcp,
+    MAX_RULES_DEFAULT, MAX_RULES_HARD,
 };
 pub use log_bus::{LogBus, LogEvent, log_bus};
 pub use logging::{LoggingError, init_logging};

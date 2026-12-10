@@ -9,9 +9,10 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use aya::maps::lpm_trie::Key;
-use xudao_common::fast_path::{FastPathAction, FastPathFamily, FastPathPlan, FastPathRule};
+use xudao_common::{FastPathAction, FastPathFamily, FastPathPlan, FastPathRule, FastPathTcp};
 use xudao_ebpf::abi::{
-    ACTION_DIRECT, ACTION_PROXY_UDP4, ACTION_PUNT, AddrV4, AddrV6, MAX_RULES_HARD, RuleValue,
+    ACTION_DIRECT, ACTION_DIRECT_TCP4, ACTION_PROXY_UDP4, ACTION_PUNT, AddrV4, AddrV6,
+    MAX_RULES_HARD, RuleValue, TCP4_ANY_PORT,
 };
 
 use crate::ebpf::error::EbpfError;
@@ -33,8 +34,22 @@ pub(crate) struct CompiledPlan {
 /// [`MAX_RULES_HARD`], contains an address family in the wrong vector, or
 /// repeats an exact prefix (which would make publication order-dependent).
 pub(crate) fn compile(plan: &FastPathPlan, generation: u32) -> Result<CompiledPlan, EbpfError> {
+    let conditional = plan.tcp_direct().is_some();
+    if conditional != plan.tcp_excluded_v4().is_some()
+        || plan
+            .tcp_excluded_v4()
+            .is_some_and(|endpoints| endpoints.len() > RULE_LIMIT)
+    {
+        return Err(EbpfError::PlanUnsupported {
+            message: "TCP DIRECT requires explicit, bounded IPv4 endpoint exclusions".into(),
+        });
+    }
+    let v4 = compile_v4(plan.v4_rules(), generation)?;
+    if conditional {
+        check_overlaps(plan.v4_rules())?;
+    }
     Ok(CompiledPlan {
-        v4: compile_v4(plan.v4_rules(), generation)?,
+        v4,
         v6: compile_v6(plan.v6_rules(), generation)?,
     })
 }
@@ -52,7 +67,7 @@ fn compile_v4(
     let mut entries = Vec::with_capacity(rules.len());
     let mut seen = HashSet::with_capacity(rules.len());
 
-    for rule in rules {
+    for (index, rule) in rules.iter().enumerate() {
         if rule.prefix.family() != FastPathFamily::V4 {
             return Err(wrong_family(FastPathFamily::V4, rule));
         }
@@ -68,18 +83,39 @@ fn compile_v4(
                 message: "PROXY_UDP4 requires an explicit non-default prefix".into(),
             });
         }
-        let action = action_value(rule.action);
+        let (action, condition) = match rule.action {
+            FastPathAction::DirectTcp4(selector) => {
+                if !rule.prefix.is_default() || index + 1 != rules.len() {
+                    return Err(EbpfError::PlanUnsupported {
+                        message: "TCP DIRECT requires a terminal IPv4 default".into(),
+                    });
+                }
+                let condition = match selector {
+                    FastPathTcp::DstPort(0 | 53) => {
+                        return Err(EbpfError::PlanUnsupported {
+                            message: "TCP DIRECT cannot use destination port 0 or 53".into(),
+                        });
+                    }
+                    FastPathTcp::DstPort(port) => u32::from(port),
+                    FastPathTcp::AnyPort => TCP4_ANY_PORT,
+                };
+                (ACTION_DIRECT_TCP4, condition)
+            }
+            FastPathAction::Direct => (ACTION_DIRECT, 0),
+            FastPathAction::Punt => (ACTION_PUNT, 0),
+            FastPathAction::ProxyUdp4 => (ACTION_PROXY_UDP4, 0),
+        };
         entries.push((
             Key::new(u32::from(rule.prefix.prefix_len()), address),
             RuleValue {
                 action,
                 rule_id: rule.rule_id,
                 generation,
+                condition,
             },
         ));
     }
 
-    check_overlaps(rules)?;
     Ok(CompiledFamily { entries })
 }
 
@@ -105,34 +141,31 @@ fn compile_v6(
             return Err(duplicate(FastPathFamily::V6, Ipv6Addr::from(address), rule));
         }
 
-        if rule.action == FastPathAction::ProxyUdp4 {
-            return Err(EbpfError::PlanUnsupported {
-                message: "PROXY_UDP4 is IPv4 only".into(),
-            });
-        }
-        let action = action_value(rule.action);
+        let action = match rule.action {
+            FastPathAction::Direct => ACTION_DIRECT,
+            FastPathAction::Punt => ACTION_PUNT,
+            FastPathAction::ProxyUdp4 | FastPathAction::DirectTcp4(_) => {
+                return Err(EbpfError::PlanUnsupported {
+                    message: "transport actions are IPv4 only".into(),
+                });
+            }
+        };
         entries.push((
             Key::new(u32::from(rule.prefix.prefix_len()), address),
             RuleValue {
                 action,
                 rule_id: rule.rule_id,
                 generation,
+                condition: 0,
             },
         ));
     }
 
-    check_overlaps(rules)?;
     Ok(CompiledFamily { entries })
 }
 
 fn check_overlaps(rules: &[FastPathRule]) -> Result<(), EbpfError> {
-    let mut prefixes: Vec<_> = rules.iter().collect();
-    if prefixes
-        .last()
-        .is_some_and(|rule| rule.prefix.is_default() && rule.action.is_direct())
-    {
-        prefixes.pop();
-    }
+    let mut prefixes: Vec<_> = rules[..rules.len() - 1].iter().collect();
     prefixes.sort_unstable_by(|left, right| {
         left.prefix
             .bytes()
@@ -148,14 +181,6 @@ fn check_overlaps(rules: &[FastPathRule]) -> Result<(), EbpfError> {
         });
     }
     Ok(())
-}
-
-fn action_value(action: FastPathAction) -> u32 {
-    match action {
-        FastPathAction::ProxyUdp4 => ACTION_PROXY_UDP4,
-        FastPathAction::Punt => ACTION_PUNT,
-        FastPathAction::Direct => ACTION_DIRECT,
-    }
 }
 
 fn too_many(family: FastPathFamily, count: usize) -> EbpfError {
@@ -268,6 +293,68 @@ mod tests {
     }
 
     #[test]
+    fn conditional_default_preserves_legacy_actions() {
+        let plan = FastPathPlan::new(
+            vec![
+                v4_rule([192, 0, 2, 0], 24, FastPathAction::Direct, 0),
+                v4_rule([198, 51, 100, 0], 24, FastPathAction::ProxyUdp4, 1),
+                v4_rule(
+                    [0; 4],
+                    0,
+                    FastPathAction::DirectTcp4(FastPathTcp::DstPort(9000)),
+                    3,
+                ),
+            ],
+            vec![v6_rule([0; 16], 0, FastPathAction::Direct, 2)],
+        )
+        .with_tcp_excluded_v4(vec![]);
+        let compiled = compile(&plan, 4).expect("valid conditional plan");
+        let (_, direct) = compiled.v4.entries[0];
+        assert_eq!((direct.action, direct.condition), (ACTION_DIRECT, 0));
+        let (_, proxy) = compiled.v4.entries[1];
+        assert_eq!((proxy.action, proxy.condition), (ACTION_PROXY_UDP4, 0));
+        let (key, fallback) = compiled.v4.entries[2];
+        assert_eq!(key.prefix_len(), 0);
+        assert_eq!(
+            (fallback.action, fallback.condition, fallback.generation),
+            (ACTION_DIRECT_TCP4, 9000, 4)
+        );
+        let (_, v6) = compiled.v6.entries[0];
+        assert_eq!((v6.action, v6.condition), (ACTION_DIRECT, 0));
+    }
+
+    #[test]
+    fn malformed_tcp_plans_are_rejected_before_publication() {
+        let conditional = FastPathAction::DirectTcp4(FastPathTcp::AnyPort);
+        let missing_proof = FastPathPlan::new(vec![v4_rule([0; 4], 0, conditional, 0)], vec![]);
+        assert!(!missing_proof.should_attach());
+        for plan in [
+            missing_proof,
+            FastPathPlan::new(vec![], vec![v6_rule([0; 16], 0, conditional, 0)]),
+            FastPathPlan::new(vec![v4_rule([192, 0, 2, 0], 24, conditional, 0)], vec![])
+                .with_tcp_excluded_v4(vec![]),
+            FastPathPlan::new(
+                vec![
+                    v4_rule([0; 4], 0, conditional, 0),
+                    v4_rule([192, 0, 2, 0], 24, FastPathAction::Direct, 1),
+                ],
+                vec![],
+            ),
+            FastPathPlan::default().with_tcp_excluded_v4(vec![]),
+        ] {
+            let error = compile(&plan, 3).err().expect("invalid TCP plan");
+            assert_eq!(error.code(), "ebpf.plan.unsupported");
+        }
+        for port in [0, 53] {
+            let action = FastPathAction::DirectTcp4(FastPathTcp::DstPort(port));
+            let plan = FastPathPlan::new(vec![v4_rule([0; 4], 0, action, 0)], vec![])
+                .with_tcp_excluded_v4(vec![]);
+            let error = compile(&plan, 3).err().expect("invalid TCP port");
+            assert_eq!(error.code(), "ebpf.plan.unsupported");
+        }
+    }
+
+    #[test]
     fn punt_only_plan_reports_no_direct_entry() {
         let plan = FastPathPlan::new(
             vec![v4_rule([192, 0, 2, 0], 24, FastPathAction::Punt, 1)],
@@ -279,10 +366,17 @@ mod tests {
     }
 
     #[test]
-    fn nested_explicit_prefixes_are_rejected_before_admission() {
+    fn nested_explicit_prefixes_are_rejected_with_a_tcp_fallback() {
         let broad = v4_rule([192, 0, 2, 0], 24, FastPathAction::Direct, 0);
         let exception = v4_rule([192, 0, 2, 128], 25, FastPathAction::ProxyUdp4, 1);
-        let plan = FastPathPlan::new(vec![broad, exception], vec![]);
+        let fallback = v4_rule(
+            [0; 4],
+            0,
+            FastPathAction::DirectTcp4(FastPathTcp::AnyPort),
+            2,
+        );
+        let plan = FastPathPlan::new(vec![broad, exception, fallback], vec![])
+            .with_tcp_excluded_v4(vec![]);
         let error = compile(&plan, 2).err().expect("overlap must fail");
         assert_eq!(error.code(), "ebpf.plan.unsupported");
     }

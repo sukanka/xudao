@@ -12,6 +12,12 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - Link related ADRs and the code/PRs that implement them.
 - Update `AGENTS.md` only when a decision becomes a hard project rule.
 
+## Linux fast path
+
+- [0010: eBPF fast path](0010-ebpf-fast-path.md)
+- [0012: Forwarded IPv4 UDP PROXY delivery](0012-ebpf-proxied-redirect.md)
+- [0027: Guarded forwarded IPv4 TCP rules](0027-ebpf-port-rules.md)
+
 ## Template
 
 ```markdown

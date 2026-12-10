@@ -191,20 +191,22 @@ snapshots for configuration. Measure before optimizing.
   compile-only tests are insufficient.
 - On rooted Android, the root helper loads eBPF; the app process does not.
 
-Linux uses ABI 2 for the TC ingress classifier. The loader checks ELF version
-metadata, BTF map shapes and inner templates before attaching. The single
-publication word selects a slot by parity. An entry tag and a second state read
-protect against slot reuse. Check stats index 16 for TC requests, 17 for proxy
+Linux uses ABI 3 for the TC ingress classifier. Both inner LPM tries use
+16-byte rule values with an operand for the conditional IPv4 TCP fallback.
+The loader checks ELF version metadata, BTF map shapes and inner templates
+before attaching. The single publication word selects a slot by parity. An
+entry tag and a second state read protect against slot reuse. Check stats
+index 16 for TC requests, 17 for proxy
 eligibility punts and 18 for generation mismatches. The nft `ebpf_udp4` chain
 reports committed deliveries and guard fallthroughs separately.
 
 During reload, prepare both maps, close new DIRECT admissions, suspend TC,
 wait for old nft readers with a Linux global `membarrier`, then publish the
-userspace snapshot and enable the candidate generation. Use the
-current CIDR plan to validate delayed DIRECT marks. Keep existing conntrack
-marks and the UDP request consumer reachable through the transition. See
-[ADR 0012](adr/0012-ebpf-proxied-redirect.md) for the benchmark gate, namespace
-prerequisites and cleanup order.
+userspace snapshot and enable the candidate generation. Use the current plan
+to validate delayed DIRECT marks. Keep existing conntrack marks and the UDP
+request consumer reachable through the transition. The transport fallback
+also reserves netfilter ingress and prerouting to protect the tuple checked
+at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)
 
 ## 11. Android and JNI
 
@@ -245,6 +247,10 @@ prerequisites and cleanup order.
   IPv4 UDP delivery through the guarded TUN route, TCP/DNS/QUIC punts,
   delayed marks across slot reuse, missing delivery prerequisites, and
   cleanup of owned state.
+  The `ebpf_port_rules_netns` test in the same Cargo target also requires
+  the benchmark tools and kernel NFQUEUE support. It runs hybrid and ABI 3
+  on the same topology and holds a marked SYN across reload.
+  [Transport rule validation](ebpf-port-rules.md#differential-test)
 
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the
@@ -313,8 +319,8 @@ flamegraphs. The project has the following performance targets.
 - idle RSS under 64 MiB excluding geo databases;
 - no regression above 5% without an explicit note.
 
-`tests/netns/ebpf_bench.py` compares hybrid TPROXY/TUN and ABI 2 eBPF on the
-same namespace topology. It can also run an ABI 1 reference binary. Use
+`tests/netns/ebpf_bench.py` compares hybrid TPROXY/TUN and ABI 3 eBPF on the
+same namespace topology. It can also run an ABI 1 or ABI 2 reference binary. Use
 `python3 tests/netns/ebpf_bench.py --smoke` to check the harness locally.
 The privileged `--run` mode records packet rates, loss, latency, daemon CPU
 time, and path counters. The benchmark report documents the six-iteration

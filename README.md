@@ -312,11 +312,16 @@ and the TUN device are never attached. `max_rules` bounds each address
 family's compiled plan; 65,536 is the hard cap.
 
 The kernel plan covers a leading non-overlapping run of `IP-CIDR` or `IP-CIDR6`
-rules in rule mode. A terminal `MATCH,DIRECT` adds a default while preserving
-explicit exceptions. Fixed UDP-capable outbounds with known IPv4 endpoint
-exclusions may qualify for `PROXY_UDP4` on an explicit IPv4 prefix. A group,
-REJECT, proxy default, IPv6 proxy prefix, or unsupported target punts. Sniffing
-and fake-IP DNS disable compilation.
+rules in rule mode. The first rule after that run can add a guarded fallback
+for ordinary forwarded IPv4 TCP when an exact `DST-PORT` or `NETWORK,tcp`
+selects built-in `DIRECT`. CIDR DIRECT still covers TCP and UDP, and UDP
+transport rules use userspace. [IPv4 TCP rules](docs/ebpf-port-rules.md)
+
+A terminal `MATCH,DIRECT` adds a default while preserving explicit exceptions.
+Fixed UDP-capable outbounds with known IPv4 endpoint exclusions may qualify
+for `PROXY_UDP4` on an explicit IPv4 prefix. A group, REJECT, proxy default,
+IPv6 proxy prefix, or unsupported target punts. Sniffing and fake-IP DNS
+disable compilation.
 
 DIRECT uses `0x8`. Eligible forwarded IPv4 UDP can request TUN delivery with
 `0x10`. nftables clears the request, preserves existing DIRECT conntrack

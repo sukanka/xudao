@@ -4,7 +4,7 @@
 //! It deliberately contains no rule AST: every entry is a prefix, a decision,
 //! and the index of the userspace rule that produced it. The datapath can
 //! translate entries into LPM-trie keys without learning about domains,
-//! providers, ports, or proxy groups.
+//! providers or proxy groups.
 //!
 //! Addresses are stored as raw, network-order (big-endian) bytes, exactly as
 //! they appear on the wire. IPv4 prefixes use the first four bytes; IPv6
@@ -13,6 +13,8 @@
 //!
 //! This module is not an ABI definition. The eBPF crate owns the versioned
 //! `#[repr(C)]` map key/value layout; the loader converts plan entries into it.
+
+use std::net::Ipv4Addr;
 
 /// The default plan limit per address family.
 ///
@@ -55,6 +57,15 @@ impl std::fmt::Display for FastPathFamily {
     }
 }
 
+/// The destination port predicate on an IPv4 TCP DIRECT fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastPathTcp {
+    /// Match the exact TCP destination port.
+    DstPort(u16),
+    /// Match any eligible TCP destination port.
+    AnyPort,
+}
+
 /// The kernel decision for a matching destination prefix.
 ///
 /// The variants carry no counters. The datapath records DIRECT and punt
@@ -65,12 +76,14 @@ pub enum FastPathAction {
     Punt,
     /// Apply the DIRECT bypass in the kernel.
     Direct,
+    /// Request DIRECT on an ordinary IPv4 TCP packet matching the predicate.
+    DirectTcp4(FastPathTcp),
     /// Request guarded capture of forwarded IPv4 UDP for userspace proxying.
     ProxyUdp4,
 }
 
 impl FastPathAction {
-    /// Whether this action is [`FastPathAction::Direct`].
+    /// Whether this action is unconditional [`FastPathAction::Direct`].
     pub const fn is_direct(self) -> bool {
         matches!(self, Self::Direct)
     }
@@ -192,8 +205,7 @@ pub struct FastPathRule {
     ///
     /// This identifier is for diagnostics only. Within one family the values
     /// are increasing but may have gaps when rules of the other family were
-    /// interleaved. A `/0` default synthesized from a terminal `MATCH` rule
-    /// uses that `MATCH` rule's index.
+    /// interleaved. A synthesized `/0` uses the fallback rule's index.
     pub rule_id: u32,
 }
 
@@ -201,14 +213,14 @@ pub struct FastPathRule {
 ///
 /// Each vector preserves userspace rule order. The rules compiler guarantees
 /// that prefixes collected from the leading `IP-CIDR` run do not overlap, but a
-/// terminal `MATCH,DIRECT` may append a `/0` DIRECT default that intentionally
-/// overlaps every more-specific prefix. The kernel must therefore use
-/// longest-prefix match (or an equivalent exact-first-match structure), not
-/// userspace first-match order. A miss represents punt.
+/// synthesized `/0` fallback intentionally overlaps every more-specific
+/// prefix. The kernel uses longest-prefix match to preserve first match.
+/// A miss, including a TCP predicate miss, represents punt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FastPathPlan {
     v4: Vec<FastPathRule>,
     v6: Vec<FastPathRule>,
+    tcp_excluded_v4: Option<Vec<Ipv4Addr>>,
 }
 
 impl FastPathPlan {
@@ -219,7 +231,31 @@ impl FastPathPlan {
     /// non-overlapping. A synthesized `/0` default may overlap them and relies
     /// on longest-prefix matching.
     pub fn new(v4: Vec<FastPathRule>, v6: Vec<FastPathRule>) -> Self {
-        Self { v4, v6 }
+        Self {
+            v4,
+            v6,
+            tcp_excluded_v4: None,
+        }
+    }
+
+    /// Supply the complete set of IPv4 infrastructure destinations excluded
+    /// by the TCP fallback. An empty set explicitly asserts there are none.
+    pub fn with_tcp_excluded_v4(mut self, addresses: Vec<Ipv4Addr>) -> Self {
+        self.tcp_excluded_v4 = Some(addresses);
+        self
+    }
+
+    /// Infrastructure destinations excluded by the TCP fallback, when known.
+    pub fn tcp_excluded_v4(&self) -> Option<&[Ipv4Addr]> {
+        self.tcp_excluded_v4.as_deref()
+    }
+
+    /// The terminal IPv4 TCP predicate, if present.
+    pub fn tcp_direct(&self) -> Option<FastPathTcp> {
+        match self.v4.last()?.action {
+            FastPathAction::DirectTcp4(selector) => Some(selector),
+            _ => None,
+        }
     }
 
     /// IPv4 rules in userspace rule order.
@@ -259,6 +295,7 @@ impl FastPathPlan {
             .iter()
             .chain(&self.v6)
             .any(|rule| rule.action.is_direct())
+            || (self.tcp_direct().is_some() && self.tcp_excluded_v4.is_some())
             || self.has_proxy_udp4()
     }
 
