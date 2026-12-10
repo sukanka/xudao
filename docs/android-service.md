@@ -10,7 +10,7 @@ The default `PerAppRequest(PerAppMode.ALL)` excludes the host. `ALLOW` requires 
 
 ## Forwarding and descriptor ownership
 
-The fixed production `UnavailableVpnEngine` returns `E_ENGINE_UNAVAILABLE` before the service loads JNI or creates a TUN. The pending engine must embed the `xudao-core` configuration and runtime and forward IPv4 and IPv6 TCP, UDP, and DNS traffic over the borrowed TUN while preserving each flow’s original destination. Preflight must reject unsupported socket paths and remote providers before activation. The serialized service owner must start and stop a real native forwarding worker and receive an unexpected-exit signal so it can tear down the VPN if forwarding stops. See [Android socket protection](android-socket-protection.md) and [Android native integration](android-native.md).
+The fixed production `UnavailableVpnEngine` returns `E_ENGINE_UNAVAILABLE` before the service loads JNI or creates a TUN. The Rust `AndroidForwarder` embeds the core and handles IPv4 and IPv6 TCP, UDP, and DNS over a duplicate of the borrowed TUN. The service still needs JNI wiring to start and stop that worker and observe `termination()` for unexpected exits. [Packet forwarder](android-forwarder.md) · [Android socket protection](android-socket-protection.md) · [Android native integration](android-native.md)
 
 The engine’s start call borrows the Kotlin `ParcelFileDescriptor.fd`, duplicates it for the worker, and acknowledges startup only after attachment. Startup failures must carry a stable error and support cleanup of partially started workers. Stop must quiesce the worker and release its duplicate before Kotlin unregisters socket protection and closes its PFD.
 

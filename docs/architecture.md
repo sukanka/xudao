@@ -118,15 +118,15 @@ UDP NAT, and rooted Android support remain future work. [Benchmark results](ebpf
 
 ### 5.1 Unrooted: VpnService
 
-The native library implements cancellable TUN I/O, bounded UDP/DNS dispatch
-and a JNI callback for socket protection. A userspace TCP adapter is
-available for integration with a shared TUN pump. The Kotlin `:vpn` library handles
+The native `AndroidForwarder` drives the TCP adapter and UDP dispatcher from one
+nonblocking TUN duplicate. With DNS enabled, protected TCP and UDP sockets carry
+port 53 traffic to the embedded loopback listener. The Kotlin `:vpn` library handles
 consent, per-app policy and foreground service lifecycle. Its production
 engine returns `E_ENGINE_UNAVAILABLE` before JNI loading or TUN establishment.
 The Rust core can start and reload an app-private configuration with a loopback
-DNS service. The diagram and steps below describe the planned forwarding path.
-JNI startup wiring, shared TUN dispatch and device validation are pending.
-[Private VPN configuration](android-private-config.md) · [TCP adapter](android-tcp.md) · [Service library](android-service.md) · [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
+DNS service. The diagram shows the end-to-end service design. JNI lifecycle wiring
+and device validation remain pending.
+[Packet forwarder](android-forwarder.md) · [Private VPN configuration](android-private-config.md) · [TCP adapter](android-tcp.md) · [Service library](android-service.md) · [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
 
 ```mermaid
 flowchart LR

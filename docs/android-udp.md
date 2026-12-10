@@ -12,9 +12,9 @@ writes the reply back with the original destination as the source.
 
 Linux host tests drive the dispatcher through its Rust API with an injected
 handler. JNI exposes descriptor ownership and socket-protector registration.
-The Kotlin service gates startup before TUN creation. Connecting its lifecycle
-to the native packet dispatcher still requires a forwarding engine and JNI entry point.
-[Service library](android-service.md) · [Native TUN support](android-native.md) · [Socket protection](android-socket-protection.md)
+The Kotlin service gates startup before TUN creation. `AndroidForwarder` shares the packet loop with the TCP adapter.
+Service startup still requires JNI lifecycle wiring.
+[Packet forwarder](android-forwarder.md) · [Service library](android-service.md) · [Native TUN support](android-native.md) · [Socket protection](android-socket-protection.md)
 
 ## 1. Modules
 
@@ -226,10 +226,9 @@ when present to turn off checksum offload.
   advertise the same MTU given to `start`; a mismatch shows up as `TooLarge`
   drops. A UDP-only development build needs controlled routed apps and
   prefixes, and a production route set must handle all traffic it captures.
-- The UDP dispatcher counts and drops TCP, ICMP, fragments, and IPv6 extension
-  headers. The native TCP adapter accepts raw IPv4 and IPv6 TCP packets. A
-  shared TUN pump still needs to dispatch each transport to its adapter before
-  a device build can forward both. [TCP adapter](android-tcp.md)
+- The standalone UDP dispatcher drops TCP, ICMP, fragments, and IPv6 extension
+  headers. The unified forwarder sends raw IPv4 and IPv6 TCP packets to the
+  TCP adapter and UDP packets to the dispatcher. [Packet forwarder](android-forwarder.md) · [TCP adapter](android-tcp.md)
 - Protected mode blocks remote provider downloads. Use local provider data.
 - The three API 24 shared libraries pass the 16 KB ELF check. APK packaging
   and service instrumentation on 4 KB and 16 KB devices remain pending.

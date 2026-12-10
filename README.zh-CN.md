@@ -85,10 +85,9 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   仍需重启进程；见[重载](#重载)。
 - `GEOIP` 和 `GEOSITE` 按代码编译成紧凑匹配器，支持 `GEOIP` 的 `no-resolve`、
   `GEOSITE` 的 `@attribute` 过滤和逻辑规则嵌套。
-- Android 原生库支持可取消的 TUN 读写。IPv4/IPv6 UDP 分发器限制流和队列数量，支持
-  环回 DNS 转发，应答保留原始地址和端口。Kotlin 持有原描述符。支持保护的 DNS 与代理
-  拨号器通过 JNI 回调，在绑定或连接前保护套接字。这些路径已在 Linux 主机上测试。
-  用户态 TCP 适配器将已建立的 IPv4 和 IPv6 连接连同客户端及目的端的原始地址和端口交给嵌入式引擎。生产服务仍需接入 TCP 和 UDP 共用的 TUN 收发循环。[TCP 适配器](docs/android-tcp.md) · [TUN 描述符](docs/android-native.md) · [UDP 与 DNS](docs/android-udp.md) · [套接字保护及限制](docs/android-socket-protection.md)
+- Android 的 Rust 转发器通过同一个 TUN 描述符副本处理 IPv4 和 IPv6 的 TCP、UDP 流量，支持取消读写。
+  普通流量按原始源地址、目的地址和端口交给嵌入式引擎。启用 DNS 后，TCP/53 和 UDP/53 通过受保护的套接字访问同一个环回监听端口。
+  Kotlin 持有原始描述符。[数据包转发器](docs/android-forwarder.md) · [套接字保护及限制](docs/android-socket-protection.md)
 - Rust 嵌入式引擎可使用应用私有目录中的 VPN 配置启动和重载。刷新本地提供器时，引擎始终从原目录读取文件。启用 DNS 后，TCP 和 UDP 共用同一个环回端口。
   [VPN 私有配置](docs/i18n/zh-CN/android-private-config.md) · [嵌入式引擎生命周期](docs/android-native.md#embedded-core-lifecycle)
 - Android API 29 及以上版本支持查询本地 TCP 连接及 UDP 流所属的应用 UID。原生分发器接纳来自 VPN 接口地址的流后，
@@ -110,7 +109,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`yamux` 和 UDP 多路复用。
-- Android 服务与转发引擎的对接、受保护的 TCP DNS 拦截、APK 打包和真机验证。保护模式会
+- Android 服务与转发引擎的 JNI 对接、APK 打包和真机验证。保护模式会
   阻止 Hysteria2、TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 

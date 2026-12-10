@@ -13,9 +13,8 @@ once per established connection. [ADR 0011 §3.2](adr/0011-android-vpnservice.md
 
 ## Packet pump integration
 
-Pass `RunningServer::engine()` to `TcpAdapter::new` after starting the embedded
-core. A shared pump must route raw TCP packets from the TUN descriptor to
-`TcpAdapter::receive`. Drive `poll` after input, after a `ready` wake, and
+`AndroidForwarder` supplies the embedded engine to `TcpAdapter::new`. Its shared
+pump passes raw TCP packets from the TUN duplicate to `TcpAdapter::receive`. Drive `poll` after input, after a `ready` wake, and
 after draining egress. Send `packet()` through the shared writer and call
 `consume_packet()` only after the writer accepts it. If `receive` reports
 `Backpressured`, retain that input in the pump's bounded storage and retry it
@@ -37,10 +36,10 @@ TCP input follows smoltcp reset handling, including rejection at the flow and
 admission caps. A task error resets its connection. Stop cancels local flows
 and discards remaining egress.
 
-The adapter is available for host and pump integration. Production service
-startup, TCP/53 interception through a protected DNS socket, and Android
-on-device validation are pending. The adapter currently uses ordinary handler
-routing for all TCP destination ports.
+With embedded DNS enabled, the forwarder relays TCP/53 to the local DNS listener
+through a protected socket, preserving DNS length framing. With DNS disabled,
+TCP/53 follows ordinary routing. Production service startup and Android device
+validation remain pending. [Packet forwarder](android-forwarder.md)
 
 ## Validation
 

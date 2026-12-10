@@ -7,9 +7,9 @@ The Rust UDP dispatcher accepts a nonblocking TUN descriptor and an injected
 traffic handler. The JNI socket protector registers the service callback used
 by eligible proxy and DNS sockets. The Kotlin `:vpn` library owns the service
 lifecycle. Its production engine refuses startup before JNI loading or TUN
-creation. The userspace TCP adapter can dispatch to the embedded core. The JNI
-management task and shared TUN packet pump still need lifecycle wiring.
-[TCP bring-up](android-tcp.md) · [Service library](android-service.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
+creation. `AndroidForwarder` dispatches TCP and UDP from one TUN duplicate to the
+embedded core. The service still needs JNI bindings to manage that worker.
+[Packet forwarder](android-forwarder.md) · [TCP bring-up](android-tcp.md) · [Service library](android-service.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
 
 ## Embedded core lifecycle
 

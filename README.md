@@ -98,13 +98,10 @@ still in progress.
   log-filter changes still require a process restart; see [Reload](#reload).
 - Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
   `@attribute` filtering, and recursive logical-rule support.
-- Android native TUN reads and writes are cancellable. A bounded IPv4/IPv6 UDP
-  dispatcher supports loopback DNS forwarding and preserves the original reply
-  tuple. Kotlin owns the original descriptor. A JNI callback lets eligible DNS
-  and proxy dialers protect each socket before bind or connect. These paths
-  have Linux host tests. The userspace TCP adapter hands established IPv4 and
-  IPv6 connections to the embedded engine with the original client and destination
-  endpoints. Production service forwarding still needs a shared TCP/UDP TUN pump. [TCP bring-up](docs/android-tcp.md) · [TUN ownership](docs/android-native.md) · [UDP and DNS](docs/android-udp.md) · [Socket protection and limits](docs/android-socket-protection.md)
+- The Rust Android forwarder handles IPv4 and IPv6 TCP and UDP on one cancellable
+  TUN duplicate. Ordinary flows reach the embedded core with their original endpoints.
+  With DNS enabled, TCP/53 and UDP/53 use protected sockets to the same loopback
+  listener. Kotlin owns the original descriptor. [Packet forwarder](docs/android-forwarder.md) · [Socket protection and limits](docs/android-socket-protection.md)
 - The Rust embedded engine can start and reload an app-private VPN configuration.
   Local providers refresh within the original directory, and optional DNS listens
   on one loopback port for TCP and UDP. [Private VPN configuration](docs/android-private-config.md) · [Embedded lifecycle](docs/android-native.md#embedded-core-lifecycle)
@@ -133,8 +130,7 @@ still in progress.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, `yamux`, and UDP
   multiplexing.
-- Android service-to-engine forwarding, protected TCP DNS interception, APK
-  packaging, and device validation. Protected mode blocks
+- Android service-to-engine JNI wiring, APK packaging, and device validation. Protected mode blocks
   Hysteria2, TUIC v5, and remote provider downloads. Proxied DNS needs a
   dialer eligible for the selected route.
 - Full Clash dashboard parity.
