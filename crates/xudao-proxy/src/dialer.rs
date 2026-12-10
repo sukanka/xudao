@@ -54,6 +54,12 @@ impl Dialer {
         }
     }
 
+    /// Apply the embedder's socket policy to every connection and lookup.
+    pub fn with_socket_policy(mut self, sockets: OutboundSockets) -> Self {
+        self.sockets = sockets;
+        self
+    }
+
     pub fn mark(&self) -> Option<u32> {
         self.mark
     }

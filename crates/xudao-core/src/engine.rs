@@ -17,6 +17,7 @@ use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
+use xudao_common::net::{OutboundSockets, ProtectError, SocketPath};
 use xudao_config::{
     Config, ConfigError, DIRECT, DnsConfig, DnsMode as ConfigDnsMode, DnsServerSpec,
     FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GeoSiteData, GroupKind, Inbound,
@@ -172,6 +173,7 @@ impl ProcessResolution {
 
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
+    sockets: OutboundSockets,
     tracker: Arc<Tracker>,
     health: Arc<HealthState>,
     /// One limit shared by group and provider health checks.
@@ -190,6 +192,7 @@ pub(crate) struct SharedState {
 impl SharedState {
     fn new() -> Self {
         Self {
+            sockets: OutboundSockets::default(),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
             health: Arc::new(HealthState::new()),
             health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
@@ -450,8 +453,7 @@ impl RunningServer {
         validate_reload_topology(&current.config, &config, live.embedded)?;
         if live.embedded {
             validate_embedded_config(&config)?;
-            #[cfg(target_os = "android")]
-            require_embedded_socket_protection()?;
+            require_embedded_socket_protection(&live.engine.shared.sockets)?;
         }
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
         let resume = live.prepare_kernel(&state)?;
@@ -874,11 +876,8 @@ fn validate_embedded_config(config: &Config) -> Result<(), CoreError> {
     Ok(())
 }
 
-#[cfg(target_os = "android")]
-fn require_embedded_socket_protection() -> Result<(), CoreError> {
-    use xudao_common::net::{ProtectError, SocketPath, android_protector};
-
-    if !android_protector().can_protect(SocketPath::DialerTcp) {
+fn require_embedded_socket_protection(sockets: &OutboundSockets) -> Result<(), CoreError> {
+    if !sockets.permits(SocketPath::DialerTcp) {
         return Err(ProtectError.into());
     }
     Ok(())
@@ -1086,6 +1085,21 @@ impl Engine {
         Self::with_shared(config, Arc::new(SharedState::new()))
     }
 
+    /// Use the VPN service's mandatory socket policy for every routing generation,
+    /// including DNS bootstrap, provider health probes and DNS upstreams.
+    pub fn new_protected(config: Config, sockets: OutboundSockets) -> Result<Self, CoreError> {
+        validate_embedded_config(&config)?;
+        if !sockets.requires_protection() {
+            return Err(ProtectError.into());
+        }
+        require_embedded_socket_protection(&sockets)?;
+        let shared = SharedState {
+            sockets,
+            ..SharedState::new()
+        };
+        Self::with_shared(config, Arc::new(shared))
+    }
+
     /// Build a handle over existing shared state.
     ///
     /// Reload and embedded users use this to preserve connection tracking and
@@ -1119,8 +1133,7 @@ impl Engine {
         let start_guard = self.reserve_start()?;
         let state = self.current();
         validate_embedded_config(&state.config)?;
-        #[cfg(target_os = "android")]
-        require_embedded_socket_protection()?;
+        require_embedded_socket_protection(&self.shared.sockets)?;
         let dns = start_dns(&state, EMBEDDED_DNS_LISTEN).await?;
         let addresses = dns
             .iter()
@@ -1389,8 +1402,11 @@ impl EngineState {
         } else {
             None
         };
-        let process_resolution =
+        let mut process_resolution =
             ProcessResolution::from_config(&config, rules.metadata_requirements());
+        // The VPN adapter supplies the service's attribution for the original tuple.
+        // An unavailable UID must stay unknown, including on a Linux host fixture.
+        process_resolution.enabled &= !shared.sockets.requires_protection();
         let groups = config.groups.clone();
         let outbound_mark = outbound_mark_for(&config);
 
@@ -1401,7 +1417,7 @@ impl EngineState {
             rules.rules(),
             outbound_mark,
             Arc::clone(&dns_dialer) as Arc<dyn DnsDialer>,
-            Arc::clone(&shared.domain_map),
+            &shared,
             previous.map(|state| state.resolver.as_ref()),
         )?);
         let dialer = Dialer::new(
@@ -1409,7 +1425,8 @@ impl EngineState {
             Some(Arc::new(EngineHostResolver {
                 resolver: Arc::clone(&resolver),
             })),
-        );
+        )
+        .with_socket_policy(shared.sockets.clone());
         let sniffer = SnifferSettings::from_config(&config.sniffer);
         tracing::debug!(mark = ?outbound_mark, sniffer = ?sniffer.is_some(), "engine configured");
         let mut state = Self {
@@ -1974,7 +1991,8 @@ impl EngineState {
         }
 
         if let Some(protocols) = sniffer.protocols_for_port(target.port, Network::Tcp)
-            && let Some(found) = sniff::sniff_stream(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
+            && let Some(found) =
+                sniff::sniff_stream(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
             && !sniffer.is_skipped(&found.domain)
         {
             if sniffer.override_destination(found.protocol) {
@@ -2083,13 +2101,10 @@ impl EngineState {
     }
 
     fn dns_bootstrap_dialer(&self) -> Dialer {
-        #[cfg(target_os = "android")]
-        let resolver = Some(
-            Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver))) as Arc<dyn HostResolver>,
-        );
-        #[cfg(not(target_os = "android"))]
-        let resolver = None;
-        Dialer::new(self.outbound_mark, resolver)
+        let resolver = self.shared.sockets.requires_protection().then(|| {
+            Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver))) as Arc<dyn HostResolver>
+        });
+        Dialer::new(self.outbound_mark, resolver).with_socket_policy(self.shared.sockets.clone())
     }
 
     fn dns_proxy_route(
@@ -2913,10 +2928,7 @@ impl HostResolver for EngineHostResolver {
     }
 }
 
-#[cfg(target_os = "android")]
 struct EngineBootstrapResolver(Arc<Resolver>);
-
-#[cfg(target_os = "android")]
 #[async_trait]
 impl HostResolver for EngineBootstrapResolver {
     fn supports_socket_protection(&self) -> bool {
@@ -2954,7 +2966,7 @@ fn build_resolver(
     rules: &[Rule],
     mark: Option<u32>,
     dialer: Arc<dyn DnsDialer>,
-    domain_map: Arc<DomainMap>,
+    shared: &SharedState,
     previous: Option<&Resolver>,
 ) -> Result<Resolver, CoreError> {
     let dns = &config.dns;
@@ -3021,10 +3033,12 @@ fn build_resolver(
         }),
         mark,
         dialer: Some(dialer),
-        domain_map,
+        domain_map: Arc::clone(&shared.domain_map),
         ..ResolverOptions::default()
     };
-    Resolver::new_with_fake_ip_from(options, previous).map_err(|source| CoreError::Dns { source })
+    Resolver::new_with_fake_ip_from(options, previous)
+        .map(|resolver| resolver.with_socket_policy(shared.sockets.clone()))
+        .map_err(|source| CoreError::Dns { source })
 }
 
 fn dns_server_values(servers: &[DnsServerSpec]) -> Vec<String> {

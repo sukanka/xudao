@@ -1,0 +1,381 @@
+//! Blocking management interface for one unrooted VPN service generation.
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::os::fd::BorrowedFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc as sync};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use socket2::{Domain, Protocol, Socket, Type};
+use thiserror::Error;
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::{mpsc, oneshot, watch};
+use xudao_common::net::OutboundSockets;
+use xudao_config::Config;
+use xudao_core::{CoreError, Engine};
+use xudao_proxy::Dialer;
+
+use crate::pump::{PacketPump, StatsRequest};
+use crate::{
+    DnsForwarding, DnsSocketFactory, FdTun, OwnerUidResolver, StopHandle, TcpAdapter, TcpLimits,
+    TcpStats, TerminalReason, UdpEngineOptions, UdpLimits, UdpStatsSnapshot, config,
+};
+
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct ForwarderOptions {
+    pub sockets: OutboundSockets,
+    pub owner_uid: Option<OwnerUidResolver>,
+    pub tcp_limits: TcpLimits,
+    pub udp_limits: UdpLimits,
+}
+
+impl Default for ForwarderOptions {
+    fn default() -> Self {
+        Self {
+            sockets: OutboundSockets::default(),
+            owner_uid: OwnerUidResolver::for_vpn_service(),
+            tcp_limits: TcpLimits::default(),
+            udp_limits: UdpLimits::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForwarderStats {
+    pub tcp: TcpStats,
+    pub udp: UdpStatsSnapshot,
+    pub tcp_ingress: u64,
+    pub tcp_egress: u64,
+    pub oversized_reads: u64,
+    pub unhandled_packets: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwarderReport {
+    pub terminal: TerminalReason,
+    pub stats: ForwarderStats,
+}
+
+/// Sanitized ADR 0011 status suitable for the native management boundary.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ForwarderError {
+    #[error("Invalid VPN argument, packet descriptor mode or flow limits")]
+    InvalidArgument = 1,
+    #[error("Could not load or validate the private VPN configuration")]
+    Config = 2,
+    #[error("VPN engine is already running")]
+    AlreadyRunning = 3,
+    #[error("VPN engine is stopped")]
+    NotRunning = 4,
+    #[error("Could not attach or poll the VPN packet descriptor")]
+    Tun = 5,
+    #[error("Could not start the VPN packet engine")]
+    Netstack = 6,
+    #[error("VPN configuration change requires a restart")]
+    RestartRequired = 7,
+    #[error("VPN socket protection is unavailable")]
+    Protect = 8,
+    #[error("VPN worker failed")]
+    Internal = 9,
+    #[error("VPN configuration requests an unsupported feature")]
+    Unsupported = 10,
+    #[error("VPN management I/O failed")]
+    Io = 11,
+    #[error("VPN worker exceeded the shutdown deadline")]
+    ShutdownTimeout = 12,
+}
+
+impl ForwarderError {
+    pub const fn code(self) -> i32 {
+        self as i32
+    }
+
+    pub(crate) fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::InvalidArgument,
+            2 => Self::Config,
+            3 => Self::AlreadyRunning,
+            5 => Self::Tun,
+            8 => Self::Protect,
+            10 => Self::Unsupported,
+            11 => Self::Io,
+            _ => Self::Internal,
+        }
+    }
+
+    fn core(error: CoreError) -> Self {
+        match error {
+            CoreError::Protect(_) => Self::Protect,
+            CoreError::AlreadyRunning => Self::AlreadyRunning,
+            CoreError::RestartRequired(_) => Self::RestartRequired,
+            CoreError::Unsupported(_) => Self::Unsupported,
+            _ => Self::Config,
+        }
+    }
+}
+
+type Outcome = Result<ForwarderReport, ForwarderError>;
+type Reload = (Box<Config>, sync::SyncSender<Result<(), ForwarderError>>);
+
+/// Owns the stop pipe, worker and its embedded core. Management calls may block.
+pub struct AndroidForwarder {
+    private_dir: PathBuf,
+    mtu: i32,
+    dns: Option<SocketAddr>,
+    stats: Option<mpsc::Sender<StatsRequest>>,
+    reloads: mpsc::Sender<Reload>,
+    stop: Option<StopHandle>,
+    worker: Option<JoinHandle<()>>,
+    done: sync::Receiver<()>,
+    exit: watch::Receiver<Option<Outcome>>,
+}
+
+impl AndroidForwarder {
+    pub fn start(
+        private_dir: &Path,
+        path: &Path,
+        packet: BorrowedFd<'_>,
+        mtu: i32,
+        options: ForwarderOptions,
+    ) -> Result<Self, ForwarderError> {
+        let loaded = config::load(private_dir, path, mtu)
+            .map_err(|error| ForwarderError::from_code(error.code()))?;
+        let engine = Arc::new(
+            Engine::new_protected(loaded.config, options.sockets.clone())
+                .map_err(ForwarderError::core)?,
+        );
+        let tcp = TcpAdapter::new(
+            mtu as usize,
+            options.tcp_limits,
+            engine.clone(),
+            options.owner_uid.clone(),
+        )
+        .map_err(|error| ForwarderError::from_code(error.code()))?;
+        options
+            .udp_limits
+            .validate()
+            .map_err(|error| ForwarderError::from_code(error.code()))?;
+        let (tun, stop) =
+            FdTun::attach(packet).map_err(|error| ForwarderError::from_code(error.code()))?;
+        tun.require_nonblocking()
+            .map_err(|error| ForwarderError::from_code(error.code()))?;
+        let (stats, requests) = mpsc::channel(1);
+        let (reloads, changes) = mpsc::channel(1);
+        let (ready, started) = sync::sync_channel(1);
+        let (finished, done) = sync::sync_channel(1);
+        let (completed, exit) = watch::channel(None);
+        let work = Worker {
+            tun,
+            mtu: mtu as usize,
+            options,
+            tcp,
+            engine,
+            requests,
+            changes,
+            ready,
+        };
+        let worker = thread::Builder::new()
+            .name("xudao-vpn".into())
+            .spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| work.run_on_thread()))
+                    .unwrap_or(Err(ForwarderError::Internal));
+                completed.send_replace(Some(outcome));
+                let _ = finished.send(());
+            })
+            .map_err(|_| ForwarderError::Io)?;
+        let mut forwarder = Self {
+            private_dir: private_dir.into(),
+            mtu,
+            dns: None,
+            stats: Some(stats),
+            reloads,
+            stop: Some(stop),
+            worker: Some(worker),
+            done,
+            exit,
+        };
+        match started.recv_timeout(START_TIMEOUT) {
+            Ok(dns) => {
+                forwarder.dns = dns;
+                Ok(forwarder)
+            }
+            Err(error) => {
+                let fallback = match error {
+                    sync::RecvTimeoutError::Timeout => ForwarderError::Netstack,
+                    sync::RecvTimeoutError::Disconnected => ForwarderError::Internal,
+                };
+                Err(forwarder.stop().err().unwrap_or(fallback))
+            }
+        }
+    }
+
+    /// Actual address shared by both DNS transports while the generation is live.
+    pub fn dns_listener(&self) -> Option<SocketAddr> {
+        self.dns
+            .filter(|_| self.stop.is_some() && self.exit.borrow().is_none())
+    }
+
+    /// Receivers can await `changed()` independently of the management executor.
+    pub fn termination(&self) -> watch::Receiver<Option<Result<ForwarderReport, ForwarderError>>> {
+        self.exit.clone()
+    }
+
+    pub fn stats(&self) -> Result<ForwarderStats, ForwarderError> {
+        if let Some(outcome) = *self.exit.borrow() {
+            return outcome.map(|report| report.stats);
+        }
+        let (reply, result) = sync::sync_channel(1);
+        self.stats
+            .as_ref()
+            .ok_or(ForwarderError::NotRunning)?
+            .try_send(reply)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Closed(_) => ForwarderError::NotRunning,
+                mpsc::error::TrySendError::Full(_) => ForwarderError::Io,
+            })?;
+        result
+            .recv_timeout(STOP_TIMEOUT)
+            .map_err(|_| ForwarderError::Io)
+    }
+
+    pub fn reload(&mut self, path: &Path) -> Result<(), ForwarderError> {
+        if self.stop.is_none() || self.exit.borrow().is_some() {
+            return Err(ForwarderError::NotRunning);
+        }
+        let loaded = config::load(&self.private_dir, path, self.mtu)
+            .map_err(|error| ForwarderError::from_code(error.code()))?;
+        let (reply, result) = sync::sync_channel(1);
+        self.reloads
+            .try_send((Box::new(loaded.config), reply))
+            .map_err(|_| ForwarderError::NotRunning)?;
+        // Wait for publication or worker exit. An acknowledged config error must
+        // never race a later successful publication of the same request.
+        result.recv().map_err(|_| ForwarderError::NotRunning)?
+    }
+
+    pub fn stop(&mut self) -> Result<ForwarderReport, ForwarderError> {
+        drop(self.stop.take());
+        // Closing the request queue also wakes the packet thread directly if a
+        // synchronous platform callback has stalled the runtime I/O driver.
+        drop(self.stats.take());
+        if self.worker.is_some() {
+            if let Err(sync::RecvTimeoutError::Timeout) = self.done.recv_timeout(STOP_TIMEOUT) {
+                return Err(ForwarderError::ShutdownTimeout);
+            }
+            if let Some(worker) = self.worker.take() {
+                worker.join().map_err(|_| ForwarderError::Internal)?;
+            }
+        }
+        self.exit.borrow().unwrap_or(Err(ForwarderError::Internal))
+    }
+}
+
+impl Drop for AndroidForwarder {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            let _ = self.stop();
+        }
+    }
+}
+
+struct Worker {
+    tun: FdTun,
+    mtu: usize,
+    options: ForwarderOptions,
+    tcp: TcpAdapter,
+    engine: Arc<Engine>,
+    requests: mpsc::Receiver<StatsRequest>,
+    changes: mpsc::Receiver<Reload>,
+    ready: sync::SyncSender<Option<SocketAddr>>,
+}
+
+impl Worker {
+    fn run_on_thread(self) -> Outcome {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| ForwarderError::Io)?;
+        // Always run bounded runtime shutdown, including after a packet-thread panic.
+        let outcome = catch_unwind(AssertUnwindSafe(|| runtime.block_on(self.run())))
+            .unwrap_or(Err(ForwarderError::Internal));
+        runtime.shutdown_timeout(STOP_TIMEOUT);
+        outcome
+    }
+
+    async fn run(mut self) -> Outcome {
+        let mut server =
+            self.engine
+                .clone()
+                .start_embedded()
+                .await
+                .map_err(|error| match error {
+                    CoreError::Dns { .. } => ForwarderError::Io,
+                    other => ForwarderError::core(other),
+                })?;
+        let dns = server
+            .addresses()
+            .iter()
+            .find(|(name, _)| name == "dns")
+            .map(|(_, addr)| *addr);
+        if self.engine.config().dns.enable != dns.is_some()
+            || dns.is_some_and(|addr| !addr.ip().is_loopback() || addr.port() == 0)
+        {
+            return Err(ForwarderError::Internal);
+        }
+        let mut udp = UdpEngineOptions::new(self.mtu, "vpn", self.engine, Handle::current());
+        udp.owner_uid = self.options.owner_uid;
+        udp.limits = self.options.udp_limits;
+        if let Some(listener) = dns {
+            self.tcp.capture_dns(
+                listener,
+                Dialer::new(None, None).with_socket_policy(self.options.sockets.clone()),
+            );
+            udp.dns = Some(DnsForwarding {
+                listen: listener,
+                factory: Arc::new(ProtectedDns(self.options.sockets)),
+            });
+        }
+        let pump = PacketPump::new(self.tun, self.tcp, udp)?;
+        // Keep snapshot preparation and provider I/O off the packet thread.
+        let mut changes = self.changes;
+        let (serving, server_lost) = oneshot::channel();
+        let control = tokio::spawn(async move {
+            let _serving = serving;
+            while let Some((config, reply)) = changes.recv().await {
+                let _ = reply.try_send(server.reload(*config).map_err(ForwarderError::core));
+            }
+        });
+        let _ = self.ready.try_send(dns);
+        drop(self.ready);
+        let outcome = pump.run(self.requests, server_lost).await;
+        control.abort();
+        if control.await.is_err_and(|error| error.is_panic()) {
+            return Err(ForwarderError::Internal);
+        }
+        outcome
+    }
+}
+
+struct ProtectedDns(OutboundSockets);
+
+impl DnsSocketFactory for ProtectedDns {
+    fn connect(&self, target: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = Socket::new(
+            Domain::for_address(target),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        self.0.protect(&socket, None).map_err(io::Error::other)?;
+        socket.set_nonblocking(true)?;
+        socket.connect(&target.into())?;
+        Ok(socket.into())
+    }
+}

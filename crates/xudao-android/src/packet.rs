@@ -90,11 +90,7 @@ impl FdTun {
         if !(1..=MAX_PACKET_MTU).contains(&mtu) {
             return Err(PacketError::InvalidMtu { mtu });
         }
-        let flags = retry_on_intr(|| fcntl_getfl(&self))
-            .map_err(|err| PacketError::StatusFlags(err.into()))?;
-        if !flags.contains(OFlags::NONBLOCK) {
-            return Err(PacketError::BlockingFd);
-        }
+        self.require_nonblocking()?;
         let tun = Arc::new(self);
         let reader = PacketReader {
             tun: Arc::clone(&tun),
@@ -102,6 +98,15 @@ impl FdTun {
         };
         let writer = PacketWriter { tun, mtu };
         Ok((reader, writer))
+    }
+
+    pub(crate) fn require_nonblocking(&self) -> Result<(), PacketError> {
+        let flags = retry_on_intr(|| fcntl_getfl(self))
+            .map_err(|err| PacketError::StatusFlags(err.into()))?;
+        if !flags.contains(OFlags::NONBLOCK) {
+            return Err(PacketError::BlockingFd);
+        }
+        Ok(())
     }
 }
 

@@ -91,6 +91,10 @@ impl FdTun {
         Ok((Self { packet, stop }, StopHandle(writer)))
     }
 
+    pub(crate) fn into_parts(self) -> (OwnedFd, OwnedFd) {
+        (self.packet, self.stop)
+    }
+
     /// Waits without reading or modifying the packet fd. Cancellation takes
     /// precedence if poll reports both stop and device events in the same call.
     pub fn wait_readable(&mut self) -> Result<Readiness, DescriptorError> {

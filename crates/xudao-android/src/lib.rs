@@ -6,6 +6,12 @@
 
 pub mod config;
 
+mod forwarder;
+pub use forwarder::{
+    AndroidForwarder, ForwarderError, ForwarderOptions, ForwarderReport, ForwarderStats,
+};
+mod pump;
+
 mod descriptor;
 pub use descriptor::{DescriptorError, FdTun, Readiness, StopHandle};
 
