@@ -1,3 +1,4 @@
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ pub use crate::error::DnsError;
 
 mod udp;
 
+const EPHEMERAL_BIND_RETRIES: usize = 8;
 const SEMAPHORE_PERMITS: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,11 +120,11 @@ pub async fn start(options: Options, map: Arc<DomainMap>) -> Result<DnsService, 
 }
 
 pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService, DnsError> {
-    let udp = bind_udp(options.listen, options.mark)?;
-    // A zero port asks the kernel for an ephemeral port; bind TCP to the same
-    // address the UDP socket selected so both protocols share one port.
-    let listen = udp.local_addr()?;
-    let tcp = bind_tcp(listen, options.mark)?;
+    let (listen, udp, tcp) = bind_pair(
+        options.listen,
+        |address| bind_udp(address, options.mark),
+        |address| bind_tcp(address, options.mark),
+    )?;
     #[cfg(target_os = "linux")]
     let ipv6_only = if listen.is_ipv6() {
         (
@@ -153,7 +155,32 @@ pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService,
     })
 }
 
-fn bind_udp(address: SocketAddr, mark: Option<u32>) -> Result<std::net::UdpSocket, DnsError> {
+fn bind_pair(
+    listen: SocketAddr,
+    mut bind_udp: impl FnMut(SocketAddr) -> io::Result<std::net::UdpSocket>,
+    mut bind_tcp: impl FnMut(SocketAddr) -> io::Result<std::net::TcpListener>,
+) -> io::Result<(SocketAddr, std::net::UdpSocket, std::net::TcpListener)> {
+    let mut retries_left = if listen.port() == 0 {
+        EPHEMERAL_BIND_RETRIES
+    } else {
+        0
+    };
+    loop {
+        let udp = bind_udp(listen)?;
+        let address = udp.local_addr()?;
+        // The kernel allocates ephemeral ports independently for UDP and TCP.
+        // Drop this UDP socket before requesting a new ephemeral pair.
+        match bind_tcp(address) {
+            Ok(tcp) => return Ok((address, udp, tcp)),
+            Err(error) if retries_left > 0 && error.kind() == io::ErrorKind::AddrInUse => {
+                retries_left -= 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn bind_udp(address: SocketAddr, mark: Option<u32>) -> io::Result<std::net::UdpSocket> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::DGRAM,
@@ -168,7 +195,7 @@ fn bind_udp(address: SocketAddr, mark: Option<u32>) -> Result<std::net::UdpSocke
     Ok(socket.into())
 }
 
-fn bind_tcp(address: SocketAddr, mark: Option<u32>) -> Result<std::net::TcpListener, DnsError> {
+fn bind_tcp(address: SocketAddr, mark: Option<u32>) -> io::Result<std::net::TcpListener> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::STREAM,
@@ -501,6 +528,101 @@ mod tests {
             .expect("response timeout")
             .expect("client recv");
         Message::from_vec(&buffer[..length]).expect("response parse")
+    }
+
+    #[test]
+    fn ephemeral_dns_bind_releases_udp_before_retrying_tcp_collision() -> io::Result<()> {
+        let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+        let blocker = std::net::TcpListener::bind(listen)?;
+        let occupied = blocker.local_addr()?;
+        let (available, next_udp, next_tcp) = bind_pair(
+            listen,
+            |address| bind_udp(address, None),
+            |address| bind_tcp(address, None),
+        )?;
+        let mut next_udp = Some(next_udp);
+        let mut next_tcp = Some(next_tcp);
+        let mut attempts = 0;
+        let (address, udp, tcp) = bind_pair(
+            listen,
+            |requested| {
+                assert_eq!(
+                    requested, listen,
+                    "retry must request a fresh ephemeral port"
+                );
+                attempts += 1;
+                if attempts == 1 {
+                    bind_udp(occupied, None)
+                } else {
+                    std::net::UdpSocket::bind(occupied).expect("rejected UDP socket was released");
+                    Ok(next_udp.take().expect("at most one retry"))
+                }
+            },
+            |candidate| {
+                if candidate == occupied {
+                    let error = bind_tcp(candidate, None).expect_err("first TCP port is occupied");
+                    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+                    Err(error)
+                } else {
+                    assert_eq!(candidate, available);
+                    Ok(next_tcp.take().expect("at most one retry"))
+                }
+            },
+        )?;
+        assert_eq!(attempts, 2);
+        assert_eq!(address, available);
+        assert_eq!(udp.local_addr()?, available);
+        assert_eq!(tcp.local_addr()?, available);
+        Ok(())
+    }
+
+    #[test]
+    fn dns_bind_returns_udp_error_without_retry() {
+        let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut attempts = 0;
+        let error = bind_pair(
+            listen,
+            |_| {
+                attempts += 1;
+                Err(io::Error::new(io::ErrorKind::AddrInUse, "UDP bind failure"))
+            },
+            |_| panic!("TCP bind must follow a successful UDP bind"),
+        )
+        .expect_err("UDP failed");
+        assert_eq!(attempts, 1);
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(error.to_string(), "UDP bind failure");
+    }
+
+    #[test]
+    fn dns_bind_returns_last_tcp_error_after_allowed_attempts() -> io::Result<()> {
+        let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
+        let fixed = std::net::UdpSocket::bind(ephemeral)?.local_addr()?;
+        for (listen, kind, limit) in [
+            (
+                ephemeral,
+                io::ErrorKind::AddrInUse,
+                EPHEMERAL_BIND_RETRIES + 1,
+            ),
+            (ephemeral, io::ErrorKind::PermissionDenied, 1),
+            (fixed, io::ErrorKind::AddrInUse, 1),
+        ] {
+            let mut attempts = 0;
+            let error = bind_pair(
+                listen,
+                |address| bind_udp(address, None),
+                |_| {
+                    attempts += 1;
+                    assert!(attempts <= limit, "unexpected extra bind attempt");
+                    Err(io::Error::new(kind, format!("TCP bind attempt {attempts}")))
+                },
+            )
+            .expect_err("TCP failed");
+            assert_eq!(attempts, limit);
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), format!("TCP bind attempt {limit}"));
+        }
+        Ok(())
     }
 
     #[test]

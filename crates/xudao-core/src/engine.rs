@@ -1047,6 +1047,7 @@ fn log_degraded_reload(error: &EbpfError) {
     tracing::warn!(code = "ebpf.reload.degraded", reason = error.code(), %error, "eBPF reload is using the userspace datapath");
 }
 
+#[cfg(target_os = "linux")]
 const EPHEMERAL_BIND_RETRIES: usize = 8;
 
 #[cfg(target_os = "linux")]
@@ -1350,24 +1351,10 @@ async fn start_dns(
         resolver: Arc::clone(&state.resolver),
         mark: state.outbound_mark,
     };
-    // TCP and UDP allocate ephemeral ports independently. If the UDP port
-    // is already occupied by a TCP listener, try a new kernel-assigned port.
-    let mut retries_left = if listen.port() == 0 {
-        EPHEMERAL_BIND_RETRIES
-    } else {
-        0
-    };
-    loop {
-        match start_with_resolver(options.clone()).await {
-            Ok(service) => return Ok(Some(service)),
-            Err(DnsError::Io(error))
-                if retries_left > 0 && error.kind() == std::io::ErrorKind::AddrInUse =>
-            {
-                retries_left -= 1;
-            }
-            Err(source) => return Err(CoreError::Dns { source }),
-        }
-    }
+    start_with_resolver(options)
+        .await
+        .map(Some)
+        .map_err(|source| CoreError::Dns { source })
 }
 
 impl EngineState {

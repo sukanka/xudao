@@ -939,6 +939,34 @@ rules:
         assert_eq!(yaml_config.config.inbounds.len(), 1);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ephemeral_dns_listen_is_valid_with_linux_capture() {
+        for capture in [
+            "[inbounds.tproxy]\nlisten = \"0.0.0.0:7891\"\ntransparent = true",
+            "[tun]\nenable = true",
+        ] {
+            let config =
+                format!("{TOML_CONFIG}\n[dns]\nenable = true\nlisten = \"[::]:0\"\n{capture}");
+            let loaded = parse_native(&config).expect("capture supports ephemeral DNS");
+            assert_eq!(
+                loaded.config.dns.listen,
+                Some("[::]:0".parse().expect("address"))
+            );
+        }
+    }
+
+    #[test]
+    fn noncapture_dns_listen_requires_a_fixed_port() {
+        let no_capture = format!("{TOML_CONFIG}\n[tun]\nenable = false\n[dns]\nenable = true");
+        let config = format!("{no_capture}\nlisten = \"127.0.0.1:0\"");
+        let error = parse_native(&config).expect_err("noncapture requires a fixed DNS port");
+        assert!(matches!(error, ConfigError::Invalid(message)
+            if message == "dns.listen must use a fixed non-zero port"));
+        let config = format!("{no_capture}\nlisten = \"127.0.0.1:1053\"");
+        parse_native(&config).expect("fixed noncapture DNS port");
+    }
+
     #[test]
     fn rejects_unknown_rule_target() {
         let config = r#"
