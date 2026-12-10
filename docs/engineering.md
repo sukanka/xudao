@@ -254,7 +254,7 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
   The `ebpf_port_rules_netns` test in the same Cargo target also requires
   the benchmark tools and kernel NFQUEUE support. It runs hybrid and ABI 3
   on the same topology and holds a marked SYN across reload.
-  [Transport rule validation](ebpf-port-rules.md#differential-test)
+  [Transport rule validation](ebpf-port-rules.md#differential-test) · [Linux 6.18.y guest qualification](linux-618.md)
 
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the
