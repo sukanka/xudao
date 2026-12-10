@@ -933,6 +933,9 @@ fn vless_reality_and_flow_fixture() {
     for warning in &loaded.warnings {
         assert!(!warning.contains("00000000-0000"));
         assert!(!warning.contains("fixture-"));
+        assert!(!warning.contains("vless-reality"));
+        assert!(!warning.contains("abcd001122334455"));
+        assert!(!warning.contains("hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"));
     }
 }
 

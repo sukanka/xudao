@@ -31,6 +31,13 @@ smux:
 启用复用的出站仅支持 TCP 或 WebSocket，使用 HTTP/1.1 伪装、HTTP/2 或 gRPC 时，
 原生 TOML 验证失败，Mihomo YAML 则跳过该节点并给出警告。
 
+# VLESS REALITY 与指纹
+
+Mihomo YAML 会跳过配置了 `reality-opts` 的 VLESS 节点，即使公钥和短 ID 有效。
+对于其他受支持的 VLESS 节点，`client-fingerprint`（ClientHello 特征）和
+`fingerprint`（对端证书指纹）会被忽略，并给出警告。
+[English](../../config.md#5-mihomo-yaml-frontend) · [REALITY 传输提案](../../adr/0036-vless-reality-client.md)
+
 # 提供者缓存路径
 
 [English](../../config.md#5-mihomo-yaml-frontend)

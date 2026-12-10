@@ -1,5 +1,7 @@
 # Known deviation: VLESS Reality and xtls flow nodes are skipped. The plain
-# VLESS node stays usable and its client-fingerprint is ignored.
+# VLESS node stays usable and its client-fingerprint is ignored. The REALITY
+# public key is the RFC 7748 X25519 test vector, so rejection does not depend on
+# malformed key material.
 mixed-port: 7890
 
 proxies:
@@ -11,8 +13,8 @@ proxies:
     tls: true
     servername: example.invalid
     reality-opts:
-      public-key: fixture-public-key
-      short-id: abcd
+      public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
+      short-id: 'abcd001122334455'
     client-fingerprint: chrome
   - name: vless-vision
     type: vless

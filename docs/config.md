@@ -756,8 +756,11 @@ Hysteria2 supports [`ports`, `mport`, and `hop-interval`](#hysteria2-port-hoppin
 is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `servername`/`sni` is set. The `server-name` and `server_name` aliases map to
 `servername`. The `allow-insecure` and `allow_insecure` aliases map to
-`skip-cert-verify`. `reality-opts`, `client-fingerprint`, and certificate
-`fingerprint` are accepted without failing. Reality nodes are skipped.
+`skip-cert-verify`. The YAML frontend skips VLESS nodes with `reality-opts`,
+including nodes with valid REALITY keys and short IDs. It reports
+`client-fingerprint` (the ClientHello profile) and `fingerprint` (the peer
+certificate fingerprint) as ignored on otherwise supported VLESS nodes.
+[REALITY transport proposal](adr/0036-vless-reality-client.md)
 
 | YAML network | Options                                          | Outbounds            | Wire behavior                                                                   |
 | ------------ | ------------------------------------------------ | -------------------- | ------------------------------------------------------------------------------- |
@@ -1033,10 +1036,11 @@ xudao check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 
 Known deviations from mihomo in this package:
 
-- VLESS Reality/xtls `flow`, legacy/non-AEAD VMess, uTLS fingerprints,
-  authenticated transports, and plugin transports are not implemented; affected
-  nodes are skipped with warnings. Multiplexing supports `h2mux`, `smux`, and `yamux`
-  for VMess AEAD, VLESS, and Trojan TCP flows.
+- The YAML frontend skips VLESS REALITY and XTLS flow nodes, legacy or non-AEAD
+  VMess, and nodes using unsupported authenticated or plugin transports.
+  It warns when it ignores VLESS ClientHello profiles on otherwise supported
+  nodes. Multiplexing supports `h2mux`, `smux`, and `yamux` for VMess AEAD,
+  VLESS, and Trojan TCP flows.
 - The HTTP/1.1 camouflage transport supports `GET` and `POST`. gRPC uses a
   dedicated HTTP/2 connection per proxy session. gRPC compression, pooling,
   and keepalive tuning are outside the supported subset.

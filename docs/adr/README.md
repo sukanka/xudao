@@ -27,6 +27,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0029: TUIC v5 outbound](0029-tuic-v5-outbound.md)
 - [0030: SSH outbound with pinned host keys](0030-ssh-outbound.md)
 - [0033: Sing-mux Yamux for outbound TCP](0033-sing-mux-yamux.md)
+- [0036: VLESS REALITY client transport](0036-vless-reality-client.md)
 
 ## Template
 
