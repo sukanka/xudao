@@ -82,6 +82,7 @@ pub(crate) struct ProviderSpec {
 
 #[derive(Debug)]
 pub(crate) enum ProviderRules {
+    Empty,
     Domain {
         matcher: Arc<DomainMatcher>,
         count: usize,
@@ -96,6 +97,7 @@ pub(crate) enum ProviderRules {
 impl ProviderRules {
     pub(crate) fn len(&self) -> usize {
         match self {
+            Self::Empty => 0,
             Self::Domain { count, .. } | Self::IpCidr { count, .. } => *count,
             Self::Classical(values) => values.len(),
         }
@@ -216,6 +218,7 @@ impl ProviderRules {
 
     pub(crate) fn expand(&self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
         match self {
+            ProviderRules::Empty => Ok(Vec::new()),
             ProviderRules::Domain { matcher, .. } => Ok(vec![Rule::RuleSet {
                 name: name.to_string(),
                 behavior: RuleSetBehavior::Domain,
@@ -269,6 +272,11 @@ fn load_provider(
     name: &str,
     spec: &ProviderSpec,
 ) -> Result<ProviderRules, ConfigError> {
+    if spec.kind == ProxyProviderKind::Http
+        && files.is_deferred(crate::ProviderSource::Rule, name, &spec.path)
+    {
+        return Ok(ProviderRules::Empty);
+    }
     let text = files.read_text("rule provider", name, &spec.path)?;
     parse_provider(name, &spec.path, spec.format, spec.behavior, &text)
 }

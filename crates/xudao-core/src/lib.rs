@@ -50,9 +50,7 @@ async fn prepare_config_inner(
                         &headers,
                         xudao_config::MAX_PROVIDER_BYTES,
                     ))
-                    .map_err(|error| {
-                        xudao_config::ProviderRefreshError::new(error.code(), error.to_string())
-                    })
+                    .map_err(provider_refresh::download_error)
             };
         let literal_direct = |url, headers, capture: bool| {
             let dialer =

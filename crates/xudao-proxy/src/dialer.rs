@@ -1,3 +1,4 @@
+use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +14,21 @@ use crate::error::{ProxyError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn is_transient_connection_error(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | NetworkUnreachable
+            | HostUnreachable
+            | NetworkDown
+            | TimedOut
+            | BrokenPipe
+    )
+}
 
 /// Resolves hostnames for outbound connections.
 ///
@@ -148,8 +164,8 @@ impl Dialer {
         host: &str,
         port: u16,
         family: IpFamily,
-    ) -> Result<TcpStream> {
-        self.connect_host(host, port, ResolveKind::DirectFamily(family))
+    ) -> Result<Option<TcpStream>> {
+        self.connect_host_if_resolved(host, port, ResolveKind::DirectFamily(family))
             .await
     }
 
@@ -252,6 +268,17 @@ impl Dialer {
     }
 
     async fn connect_host(&self, host: &str, port: u16, kind: ResolveKind) -> Result<TcpStream> {
+        self.connect_host_if_resolved(host, port, kind)
+            .await?
+            .ok_or_else(|| ProxyError::Connect(format!("{host}:{port}: no addresses returned")))
+    }
+
+    async fn connect_host_if_resolved(
+        &self,
+        host: &str,
+        port: u16,
+        kind: ResolveKind,
+    ) -> Result<Option<TcpStream>> {
         if port == 0 {
             return Err(ProxyError::Protocol(
                 "outbound port must not be zero".to_string(),
@@ -265,16 +292,17 @@ impl Dialer {
         }
         if let Ok(address) = host.parse::<IpAddr>() {
             if matches!(kind, ResolveKind::DirectFamily(family) if !family.matches(address)) {
-                return Err(ProxyError::Connect("address family mismatch".into()));
+                return Ok(None);
             }
-            return self.connect_addr(SocketAddr::new(address, port)).await;
+            return self
+                .connect_addr(SocketAddr::new(address, port))
+                .await
+                .map(Some);
         }
 
         let addresses = self.resolve(&host, port, kind).await?;
         if addresses.is_empty() {
-            return Err(ProxyError::Connect(format!(
-                "{host}:{port}: no addresses returned"
-            )));
+            return Ok(None);
         }
 
         let result = if addresses.len() == 1 {
@@ -303,7 +331,9 @@ impl Dialer {
                 .await
             }
         };
-        result.map_err(|error| host_error(&host, port, error))
+        result
+            .map(Some)
+            .map_err(|error| host_error(&host, port, error))
     }
 
     async fn resolve(&self, host: &str, port: u16, kind: ResolveKind) -> Result<Vec<IpAddr>> {
@@ -392,9 +422,11 @@ async fn connect_addr_until(
     match timeout(limit, future).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(error)) => Err(error),
-        Err(_) => Err(ProxyError::Connect(format!(
-            "{address}: connection timed out"
-        ))),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{address}: connection timed out"),
+        )
+        .into()),
     }
 }
 
@@ -426,6 +458,9 @@ fn apply_tcp_options(socket: &Socket, tcp: TcpOptions) -> std::io::Result<()> {
 
 fn host_error(host: &str, port: u16, error: ProxyError) -> ProxyError {
     match error {
+        ProxyError::Io(error) if is_transient_connection_error(error.kind()) => {
+            io::Error::new(error.kind(), format!("{host}:{port}: {error}")).into()
+        }
         ProxyError::Io(error) => ProxyError::Connect(format!("{host}:{port}: {error}")),
         ProxyError::Connect(error) => ProxyError::Connect(format!("{host}:{port}: {error}")),
         error => error,
@@ -441,18 +476,22 @@ async fn dial_sequential(
     deadline: Instant,
 ) -> Result<TcpStream> {
     let mut last_error = None;
+    let mut non_transient = None;
     for address in addresses {
         let address = SocketAddr::new(*address, port);
         let remaining = deadline.saturating_duration_since(Instant::now());
         match connect_addr_until(address, mark, sockets, tcp, remaining).await {
             Ok(stream) => return Ok(stream),
+            Err(ProxyError::Io(error)) if !is_transient_connection_error(error.kind()) => {
+                non_transient = Some(ProxyError::Io(error));
+            }
             Err(error @ ProxyError::Io(_)) | Err(error @ ProxyError::Connect(_)) => {
                 last_error = Some(error);
             }
             Err(error) => return Err(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| {
+    Err(non_transient.or(last_error).unwrap_or_else(|| {
         ProxyError::Connect("no connection attempt had time remaining".to_string())
     }))
 }
@@ -513,6 +552,8 @@ async fn dial_dual_stack(
 async fn collect_first(mut tasks: JoinSet<Result<TcpStream>>) -> Result<TcpStream> {
     let mut errors = Vec::new();
     let mut fatal = None;
+    let mut transient_kind = None;
+    let mut only_transient = true;
     while let Some(result) = tasks.join_next().await {
         match result {
             Ok(Ok(stream)) => {
@@ -522,14 +563,28 @@ async fn collect_first(mut tasks: JoinSet<Result<TcpStream>>) -> Result<TcpStrea
             Ok(Err(error @ (ProxyError::Protect(_) | ProxyError::Unsupported(_)))) => {
                 fatal = Some(error);
             }
-            Ok(Err(error)) => errors.push(error.to_string()),
-            Err(error) => errors.push(error.to_string()),
+            Ok(Err(ProxyError::Io(error))) if is_transient_connection_error(error.kind()) => {
+                transient_kind = Some(error.kind());
+                errors.push(error.to_string());
+            }
+            Ok(Err(error)) => {
+                only_transient = false;
+                errors.push(error.to_string());
+            }
+            Err(error) => {
+                only_transient = false;
+                errors.push(error.to_string());
+            }
         }
     }
     if let Some(error) = fatal {
         return Err(error);
     }
-    Err(ProxyError::Connect(errors.join("; ")))
+    let message = errors.join("; ");
+    if only_transient && let Some(kind) = transient_kind {
+        return Err(io::Error::new(kind, message).into());
+    }
+    Err(ProxyError::Connect(message))
 }
 
 async fn bind_udp(

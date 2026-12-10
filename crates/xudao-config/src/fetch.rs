@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::error::Error as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -30,10 +31,14 @@ pub(crate) enum FetchError {
     HttpStatus(u16),
     #[error("transport error: {0}")]
     Transport(String),
+    #[error("HTTP request failed: {0}")]
+    Request(String),
     #[error("response is too large (limit is {MAX_PROVIDER_BYTES} bytes)")]
     TooLarge,
     #[error("failed to read response body: {0}")]
     Body(String),
+    #[error("timed out reading response body: {0}")]
+    BodyTimeout(String),
 }
 
 impl FetchError {
@@ -42,11 +47,39 @@ impl FetchError {
             #[cfg(unix)]
             Self::Protect => "E_PROTECT",
             Self::HttpStatus(_) => "fetch-http-status",
-            Self::Transport(_) => "fetch-transport",
+            Self::Transport(_) | Self::Request(_) => "fetch-transport",
             Self::TooLarge => "fetch-too-large",
-            Self::Body(_) => "fetch-body",
+            Self::Body(_) | Self::BodyTimeout(_) => "fetch-body",
         }
     }
+}
+
+pub(crate) fn body_error(error: io::Error) -> FetchError {
+    if error.kind() == io::ErrorKind::TimedOut {
+        FetchError::BodyTimeout(error.to_string())
+    } else {
+        FetchError::Body(error.to_string())
+    }
+}
+
+fn is_temporary_transport(kind: ureq::ErrorKind, io: Option<io::ErrorKind>) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io | ureq::ErrorKind::Dns
+    ) && matches!(
+        io,
+        Some(
+            ConnectionRefused
+                | ConnectionReset
+                | ConnectionAborted
+                | NetworkUnreachable
+                | HostUnreachable
+                | NetworkDown
+                | TimedOut
+                | BrokenPipe
+        )
+    )
 }
 
 /// Packaged Linux configuration directory. The systemd unit mounts it read-only.
@@ -250,6 +283,23 @@ pub(crate) fn validate_http_url(url: &str, kind: &str, name: &str) -> Result<(),
             "{kind} `{name}` url must use http:// or https://"
         )));
     }
+    if url.contains('\\')
+        || url
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || !url.split_once("://").is_some_and(|(_, rest)| {
+            rest.split(['/', '?', '#'])
+                .next()
+                .is_some_and(|authority| !authority.is_empty())
+        })
+        || !Url::parse(url).is_ok_and(|parsed| {
+            parsed.host().is_some() && parsed.port_or_known_default().is_some_and(|port| port != 0)
+        })
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{kind} `{name}` has an invalid HTTP URL"
+        )));
+    }
     Ok(())
 }
 
@@ -274,6 +324,11 @@ pub(crate) fn validate_headers(
                     "{kind} `{name}` header `{header}` contains a line break"
                 )));
             }
+            if HeaderValue::from_str(value).is_err() {
+                return Err(ConfigError::Invalid(format!(
+                    "{kind} `{name}` has an invalid value for header `{header}`"
+                )));
+            }
         }
     }
     Ok(())
@@ -296,7 +351,7 @@ pub(crate) fn fetch(
         .redirects(MAX_REDIRECTS)
         .build();
 
-    let mut request = agent.get(url);
+    let mut request = agent.get(url.trim());
     for (header, values) in headers {
         for value in values {
             request = request.set(header, value);
@@ -305,6 +360,10 @@ pub(crate) fn fetch(
 
     match request.call() {
         Ok(response) => {
+            let status = response.status();
+            if !(200..300).contains(&status) || status == 206 {
+                return Err(FetchError::HttpStatus(status));
+            }
             if let Some(length) = response
                 .header("Content-Length")
                 .and_then(|value| value.parse::<u64>().ok())
@@ -314,9 +373,7 @@ pub(crate) fn fetch(
             }
             let mut reader = response.into_reader().take(MAX_PROVIDER_BYTES + 1);
             let mut bytes = Vec::new();
-            reader
-                .read_to_end(&mut bytes)
-                .map_err(|error| FetchError::Body(error.to_string()))?;
+            reader.read_to_end(&mut bytes).map_err(body_error)?;
             if bytes.len() as u64 > MAX_PROVIDER_BYTES {
                 return Err(FetchError::TooLarge);
             }
@@ -324,7 +381,17 @@ pub(crate) fn fetch(
         }
         Err(ureq::Error::Status(code, _)) => Err(FetchError::HttpStatus(code)),
         Err(ureq::Error::Transport(error)) => {
-            Err(FetchError::Transport(format!("{:?}", error.kind())))
+            let kind = error.kind();
+            let io = error
+                .source()
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .map(io::Error::kind);
+            let label = format!("{kind:?}");
+            if is_temporary_transport(kind, io) {
+                Err(FetchError::Transport(label))
+            } else {
+                Err(FetchError::Request(label))
+            }
         }
     }
 }
@@ -387,35 +454,29 @@ fn publish_atomic(path: &Path, bytes: &[u8], seed: bool) -> std::io::Result<()> 
     result
 }
 
-/// Render a URL for diagnostics without userinfo, path, or query string.
-pub(crate) fn redact_url(raw: &str) -> String {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return "<redacted>".to_string();
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    if host.is_empty() {
-        return format!("{}://<redacted>", scheme.to_ascii_lowercase());
-    }
-    format!("{}://{}", scheme.to_ascii_lowercase(), host)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn redacts_userinfo_path_and_query() {
-        assert_eq!(
-            redact_url("https://user@example.com:8443/path?query=1"),
-            "https://example.com:8443"
-        );
-        assert_eq!(
-            redact_url("https://example.invalid/"),
-            "https://example.invalid"
-        );
-        assert_eq!(redact_url("not a url"), "<redacted>");
+    fn only_recognized_io_failures_are_temporary() {
+        use io::ErrorKind::*;
+        use ureq::ErrorKind::{ConnectionFailed, Dns, InvalidUrl, Io};
+
+        assert!(is_temporary_transport(
+            ConnectionFailed,
+            Some(ConnectionRefused)
+        ));
+        assert!(is_temporary_transport(Io, Some(TimedOut)));
+        assert!(is_temporary_transport(Dns, Some(NetworkUnreachable)));
+        assert!(!is_temporary_transport(Dns, None));
+        assert!(!is_temporary_transport(Dns, Some(Other)));
+        assert!(!is_temporary_transport(ConnectionFailed, Some(InvalidData)));
+        assert!(!is_temporary_transport(
+            ConnectionFailed,
+            Some(PermissionDenied)
+        ));
+        assert!(!is_temporary_transport(InvalidUrl, Some(TimedOut)));
     }
 
     #[test]

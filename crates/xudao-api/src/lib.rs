@@ -32,8 +32,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use xudao_common::{LogEvent, log_bus};
 use xudao_config::{
-    ApiConfig, Config, ExternalControllerCors, Mode, Outbound, ProxyGroup, ProxyProvider,
-    ProxyProviderKind, RuleProvider,
+    ApiConfig, Config, ExternalControllerCors, Mode, Outbound, ProviderSource, ProxyGroup,
+    ProxyProvider, ProxyProviderKind, RuleProvider,
 };
 use xudao_core::Engine;
 use xudao_core::health::{
@@ -595,12 +595,14 @@ fn proxy_provider_json(
             outbound_json(state, node, outbound)
         })
         .collect();
-    json!({
+    let mut json = json!({
         "name": name,
         "type": "Proxy",
         "vehicleType": provider_vehicle_type(provider.kind),
         "proxies": nodes,
-    })
+    });
+    add_provider_initial_failure(&mut json, config, ProviderSource::Proxy, name);
+    json
 }
 
 async fn provider_healthcheck(
@@ -630,7 +632,7 @@ async fn provider_rules(
     let config = state.engine.config();
     let mut providers = Map::new();
     for (name, provider) in &config.rule_providers {
-        providers.insert(name.clone(), rule_provider_json(name, provider));
+        providers.insert(name.clone(), rule_provider_json(&config, name, provider));
     }
     Ok(Json(json!({ "providers": providers })))
 }
@@ -645,18 +647,35 @@ async fn provider_rule(
     let Some((canonical, provider)) = find_rule_provider(&config, &name) else {
         return Err(StatusCode::NOT_FOUND);
     };
-    Ok(Json(rule_provider_json(canonical, provider)))
+    Ok(Json(rule_provider_json(&config, canonical, provider)))
 }
 
-fn rule_provider_json(name: &str, provider: &RuleProvider) -> Value {
-    json!({
+fn rule_provider_json(config: &Config, name: &str, provider: &RuleProvider) -> Value {
+    let mut json = json!({
         "name": name,
         "type": "Rule",
         "vehicleType": provider_vehicle_type(provider.kind),
         "behavior": provider.behavior,
         "format": provider.format,
         "ruleCount": provider.rule_count,
-    })
+    });
+    add_provider_initial_failure(&mut json, config, ProviderSource::Rule, name);
+    json
+}
+
+fn add_provider_initial_failure(
+    json: &mut Value,
+    config: &Config,
+    kind: ProviderSource,
+    name: &str,
+) {
+    if let Some(code) = config
+        .provider_source
+        .as_ref()
+        .and_then(|source| source.provider_initial_failure(kind, name))
+    {
+        json["initialFailureCode"] = json!(code);
+    }
 }
 
 fn history_json(health: Option<&xudao_core::health::MemberHealth>) -> Vec<Value> {

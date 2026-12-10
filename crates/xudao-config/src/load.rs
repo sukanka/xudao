@@ -17,7 +17,7 @@ use crate::provider_files::{
     CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, ProviderFiles, ProviderSeedFetcher,
     SeedFetcher, SelectionLoader, publish_seeds,
 };
-use crate::provider_update::ProviderInputs;
+use crate::provider_update::{ProviderInputs, ProviderSource};
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -111,6 +111,7 @@ impl ProviderCachePublication {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(source) = source {
+            source.require_complete_providers()?;
             #[cfg(target_os = "linux")]
             if let Some(geo) = &source.managed_geo {
                 geo.verify_active()?;
@@ -148,8 +149,16 @@ impl ProviderCachePublication {
 }
 
 impl PreparedConfig {
-    /// Check that the provider caches are current and prevent concurrent publication.
+    /// Check that a reload has all provider bodies and lock cache publication.
     pub fn begin_publication(&self) -> Result<ProviderCachePublication, ConfigError> {
+        let publication = self.lock_publication()?;
+        if let Some(source) = &self.loaded.config.provider_source {
+            source.require_complete_providers()?;
+        }
+        Ok(publication)
+    }
+
+    fn lock_publication(&self) -> Result<ProviderCachePublication, ConfigError> {
         let lock = CACHE_PUBLICATION
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -158,7 +167,7 @@ impl PreparedConfig {
     }
 
     pub fn publish(self) -> Result<LoadedConfig, ConfigError> {
-        self.begin_publication()?.publish(self)
+        self.lock_publication()?.publish(self)
     }
 }
 
@@ -376,6 +385,43 @@ impl std::fmt::Debug for ProviderConfigSource {
 }
 
 impl ProviderConfigSource {
+    /// A provider whose initial HTTP fetch failed and has yet to publish a body.
+    pub fn is_provider_deferred(&self, source: ProviderSource, name: &str) -> bool {
+        self.provider_initial_failure(source, name).is_some()
+    }
+
+    /// Stable code for the initial failure, present until a body is committed.
+    pub fn provider_initial_failure(
+        &self,
+        source: ProviderSource,
+        name: &str,
+    ) -> Option<&'static str> {
+        self.inputs
+            .deferred
+            .get(&(source, name.to_owned()))
+            .map(|entry| entry.code)
+    }
+
+    /// Saved choice held across incremental updates while its subscription recovers.
+    pub fn guarded_saved_selection(&self, group: &str) -> Option<&str> {
+        self.inputs
+            .guarded_selections
+            .get(group)
+            .filter(|choice| choice.saved)
+            .map(|choice| choice.member.as_str())
+    }
+
+    fn require_complete_providers(&self) -> Result<(), ConfigError> {
+        if self.inputs.deferred.is_empty() {
+            return Ok(());
+        }
+        // These entry points cannot inspect the active snapshot. An absent file
+        // may still have last-good data in the running generation.
+        Err(ConfigError::Invalid(
+            "reload requires available provider bodies [provider-cache-conflict]".into(),
+        ))
+    }
+
     fn new(
         text: impl Into<Arc<str>>,
         format: ConfigFormat,
@@ -408,7 +454,33 @@ impl ProviderConfigSource {
         let base = self.base.as_deref();
         let mut result = match self.format {
             ConfigFormat::Toml => native::parse_with_files(&self.text, base, files)?,
-            ConfigFormat::MihomoYaml => mihomo::parse_with_files(&self.text, base, files)?,
+            ConfigFormat::MihomoYaml => {
+                let mut result = match mihomo::parse_with_files(&self.text, base, files) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let projected = crate::provider_routes::deferred_group_fallbacks(
+                            &self.text,
+                            files.inputs.get_mut(),
+                            Some(&error),
+                        )?;
+                        let Some(projected) = projected else {
+                            return Err(error);
+                        };
+                        // Group expansion follows the subscription downloads and
+                        // precedes rule providers. Reuse every subscription observation.
+                        files.restart_parse();
+                        mihomo::parse_with_files(&projected, base, files)?
+                    }
+                };
+                crate::provider_routes::guard_deferred_selections(
+                    &self.text,
+                    &mut result.config,
+                    files.inputs.get_mut(),
+                    files.selections.as_ref(),
+                    None,
+                )?;
+                result
+            }
         };
         let mut source = self.clone();
         normalize(&mut source, &mut result.config, &mut result.warnings)?;
@@ -433,19 +505,25 @@ impl ProviderConfigSource {
             }
             geo
         };
-        let mut loaded = source.finish(result)?;
-        if !geo.is_empty()
+        let track_provider_source = !geo.is_empty()
             || source.has_managed_geo()
-            || !loaded.config.proxy_providers.is_empty()
-            || !loaded.config.rule_provider_caches.is_empty()
-        {
+            || !result.config.proxy_providers.is_empty()
+            || !result.config.rule_provider_caches.is_empty();
+        if track_provider_source {
             let mut inputs = files.inputs.take();
-            inputs.identify_shared_paths(&loaded.config, self.private.is_some());
+            inputs.identify_shared_paths(&result.config, self.private.is_some());
+            inputs.validate(&result.config)?;
+            for ((kind, name), error) in &inputs.deferred {
+                result.warnings.push(format!(
+                    "{} {name:?} is unavailable after initial download [{}]",
+                    kind.label(),
+                    error.code,
+                ));
+            }
             source.inputs = inputs;
             source.geo = geo;
-            loaded.config.provider_source = Some(Arc::new(source));
         }
-        Ok(loaded)
+        source.finish(result, track_provider_source)
     }
 
     fn prepare(
@@ -552,26 +630,35 @@ impl ProviderConfigSource {
         store_provider_cache("provider", "", path, bytes)
     }
 
-    fn finish(&mut self, mut result: BuildResult) -> Result<LoadedConfig, ConfigError> {
+    fn finish(
+        self,
+        mut result: BuildResult,
+        track_provider_source: bool,
+    ) -> Result<LoadedConfig, ConfigError> {
         #[cfg(target_os = "linux")]
-        if let Some(geo) = &self.managed_geo {
+        let mut source = self;
+        #[cfg(not(target_os = "linux"))]
+        let source = self;
+        #[cfg(target_os = "linux")]
+        if let Some(geo) = &source.managed_geo {
             geo.apply_paths(&mut result.config);
         }
-        self.expand_geo(&mut result.config, &mut result.warnings)?;
+        source.expand_geo(&mut result.config, &mut result.warnings)?;
         #[cfg(target_os = "linux")]
-        if let Some(geo) = &mut self.managed_geo {
+        if let Some(geo) = &mut source.managed_geo {
             geo.prepare_dns(&result.config)?;
         }
-        if self.private.is_none() && result.config.geosite_path.is_none() && !self.has_managed_geo()
+        if source.private.is_none()
+            && result.config.geosite_path.is_none()
+            && !source.has_managed_geo()
         {
-            result.config.geosite_path = crate::geo::discover_geosite_path(self.base.as_deref());
+            result.config.geosite_path = crate::geo::discover_geosite_path(source.base.as_deref());
         }
-        validate(
-            &result.config,
-            &mut result.warnings,
-            self.format,
-            self.private.is_some(),
-        )?;
+        let (format, embedded) = (source.format, source.private.is_some());
+        if track_provider_source {
+            result.config.provider_source = Some(Arc::new(source));
+        }
+        validate(&result.config, &mut result.warnings, format, embedded)?;
         Ok(LoadedConfig {
             config: result.config,
             warnings: result.warnings,
@@ -969,6 +1056,11 @@ fn rule_uses_process_metadata(rule: &xudao_rules::Rule) -> bool {
 
 fn validate_groups(config: &Config) -> Result<(), ConfigError> {
     let mut seen = BTreeSet::new();
+    let provider_nodes: BTreeSet<_> = config
+        .proxy_providers
+        .values()
+        .flat_map(|provider| provider.nodes.iter().map(|name| name.to_ascii_lowercase()))
+        .collect();
     for (name, group) in &config.groups {
         if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
             return Err(ConfigError::Invalid(format!(
@@ -992,6 +1084,14 @@ fn validate_groups(config: &Config) -> Result<(), ConfigError> {
         if group.members.is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "proxy group `{name}` has no members"
+            )));
+        }
+        if let Some(fallback) = &group.empty_fallback
+            && (config.resolve_outbound(fallback).is_none()
+                || provider_nodes.contains(&fallback.to_ascii_lowercase()))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "proxy group `{name}` empty-fallback `{fallback}` must name a concrete configured outbound [provider-empty-fallback]"
             )));
         }
         if group.interval_secs == Some(0) {

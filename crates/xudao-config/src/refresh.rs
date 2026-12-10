@@ -6,8 +6,8 @@ use http::HeaderMap;
 use url::Url;
 
 use crate::fetch::{
-    MAX_PROVIDER_BYTES, fetch, read_bounded, routed_request, validate_headers, validate_http_url,
-    write_atomic,
+    FetchError, MAX_PROVIDER_BYTES, fetch, read_bounded, routed_request, validate_headers,
+    validate_http_url, write_atomic,
 };
 
 /// Minimum delay between automatic HTTP provider refreshes.
@@ -30,6 +30,7 @@ pub enum ProviderCacheStatus {
 pub struct ProviderRefreshError {
     code: &'static str,
     message: String,
+    temporary: bool,
 }
 
 impl ProviderRefreshError {
@@ -37,12 +38,24 @@ impl ProviderRefreshError {
         Self {
             code,
             message: message.into(),
+            temporary: matches!(code, "fetch-transport" | "fetch-timeout"),
         }
+    }
+
+    /// A failed HTTP status, with only known temporary statuses eligible for deferral.
+    pub fn http_status(status: u16) -> Self {
+        let mut error = Self::new("fetch-http-status", format!("HTTP status {status}"));
+        error.temporary = matches!(status, 408 | 429 | 502 | 503 | 504);
+        error
     }
 
     /// Stable machine-readable error code.
     pub fn code(&self) -> &'static str {
         self.code
+    }
+
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.temporary
     }
 }
 
@@ -66,7 +79,19 @@ pub fn download_direct_provider(
     validate_headers(headers, kind, name)
         .map_err(|error| ProviderRefreshError::new("invalid-headers", error.to_string()))?;
 
-    fetch(url, headers).map_err(|error| ProviderRefreshError::new(error.code(), error.to_string()))
+    fetch(url, headers).map_err(direct_fetch_error)
+}
+
+fn direct_fetch_error(error: FetchError) -> ProviderRefreshError {
+    match error {
+        FetchError::HttpStatus(status) => ProviderRefreshError::http_status(status),
+        error => {
+            let mut diagnostic = ProviderRefreshError::new(error.code(), error.to_string());
+            diagnostic.temporary =
+                matches!(error, FetchError::Transport(_) | FetchError::BodyTimeout(_));
+            diagnostic
+        }
+    }
 }
 
 /// Validate the origin and request headers before downloading through a selector.
@@ -114,6 +139,33 @@ mod tests {
     use std::thread::JoinHandle;
 
     use super::*;
+
+    #[test]
+    fn direct_http_statuses_and_body_timeouts_keep_their_codes() {
+        for (status, temporary) in [
+            (408, true),
+            (429, true),
+            (502, true),
+            (503, true),
+            (504, true),
+            (401, false),
+            (403, false),
+            (500, false),
+            (206, false),
+        ] {
+            let error = direct_fetch_error(FetchError::HttpStatus(status));
+            assert_eq!(error.code(), "fetch-http-status");
+            assert_eq!(error.is_temporary(), temporary, "{status}");
+        }
+        for (kind, temporary) in [
+            (std::io::ErrorKind::TimedOut, true),
+            (std::io::ErrorKind::UnexpectedEof, false),
+        ] {
+            let error = direct_fetch_error(crate::fetch::body_error(std::io::Error::from(kind)));
+            assert_eq!(error.code(), "fetch-body");
+            assert_eq!(error.is_temporary(), temporary);
+        }
+    }
 
     fn fetch_and_store(
         kind: &str,

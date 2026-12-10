@@ -1,5 +1,7 @@
 //! Bounded HTTP/1.1 downloads over a selected outbound stream.
 
+use std::error::Error as _;
+use std::io;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,10 +15,14 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
 use url::{Host, Origin, Position, Url};
 use xudao_common::net::IpFamily;
 
-use crate::{BoxedStream, Dialer, Outbound, ProxyError, Target, TargetHost, tls::wrap_tls};
+use crate::{
+    BoxedStream, Dialer, Outbound, ProxyError, Target, TargetHost,
+    dialer::is_transient_connection_error, tls::wrap_tls,
+};
 
 const PROVIDER_DEADLINE: Duration = Duration::from_secs(10);
 const GEO_DEADLINE: Duration = Duration::from_secs(180);
@@ -33,6 +39,8 @@ pub enum DownloadError {
     Request,
     #[error("failed to connect through the selected outbound")]
     Dial,
+    #[error("transport unavailable through the selected outbound")]
+    Transport,
     #[error("failed to establish verified HTTPS to the provider origin")]
     Tls,
     #[error("invalid or incomplete HTTP response")]
@@ -57,6 +65,7 @@ impl DownloadError {
             Self::Protect => "E_PROTECT",
             Self::Request => "invalid-routed-request",
             Self::Dial => "fetch-dial",
+            Self::Transport => "fetch-transport",
             Self::Tls => "fetch-tls",
             Self::Http => "fetch-http",
             Self::Status(_) => "fetch-http-status",
@@ -117,9 +126,14 @@ async fn download(
         }
         DownloadPolicy::Geo => (None, GEO_DEADLINE, DownloadError::GeoTimeout),
     };
+    let deadline = Instant::now() + deadline;
     let download = async {
         for hop in 0..=MAX_REDIRECTS {
-            match request(outbound, dialer, &url, headers, max_bytes, &policy).await? {
+            match request(
+                outbound, dialer, &url, headers, max_bytes, &policy, deadline,
+            )
+            .await?
+            {
                 Response::Body(bytes) => return Ok(bytes),
                 Response::Redirect(location) => {
                     if hop == MAX_REDIRECTS {
@@ -131,7 +145,7 @@ async fn download(
         }
         Err(DownloadError::Redirect)
     };
-    tokio::time::timeout(deadline, download)
+    timeout_at(deadline, download)
         .await
         .map_err(|_| timeout_error)?
 }
@@ -179,7 +193,29 @@ async fn with_io_timeout<T>(
 fn dial_error(error: ProxyError) -> DownloadError {
     match error {
         ProxyError::Protect(_) => DownloadError::Protect,
+        ProxyError::Io(error) if is_transient_connection_error(error.kind()) => {
+            DownloadError::Transport
+        }
+        ProxyError::Timeout(_) => DownloadError::Transport,
         _ => DownloadError::Dial,
+    }
+}
+
+fn body_error(error: hyper::Error) -> DownloadError {
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        if source
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io| io.kind() == io::ErrorKind::TimedOut)
+        {
+            return DownloadError::Timeout;
+        }
+        cause = source.source();
+    }
+    if error.is_timeout() {
+        DownloadError::Timeout
+    } else {
+        DownloadError::Http
     }
 }
 
@@ -187,6 +223,7 @@ async fn direct_https<F>(
     dialer: &Dialer,
     host: &str,
     port: u16,
+    deadline: Instant,
     verify: impl Fn(TcpStream) -> F,
 ) -> Result<BoxedStream, DownloadError>
 where
@@ -194,11 +231,17 @@ where
 {
     let verify = &verify;
     let connect = |family| async move {
-        let stream = dialer
+        let Some(stream) = dialer
             .connect_direct_family(host, port, family)
             .await
-            .map_err(dial_error)?;
-        verify(stream).await.map_err(|_| DownloadError::Tls)
+            .map_err(dial_error)?
+        else {
+            return Ok(None);
+        };
+        verify(stream)
+            .await
+            .map(Some)
+            .map_err(|_| DownloadError::Tls)
     };
     // A transparent listener may accept TCP before it can reach the origin.
     // Keep both families eligible until one verifies TLS. Only the winner sends HTTP.
@@ -210,12 +253,26 @@ where
         result = &mut ipv6 => (result, ipv4),
     };
     match first {
-        Ok(stream) => Ok(stream),
+        Ok(Some(stream)) => Ok(stream),
         Err(DownloadError::Protect) => Err(DownloadError::Protect),
-        Err(first_error) => match remaining.await {
-            Err(DownloadError::Dial) => Err(first_error),
-            result => result,
+        first => match timeout_at(deadline, remaining)
+            .await
+            .unwrap_or(Err(DownloadError::Timeout))
+        {
+            Ok(Some(stream)) => Ok(stream),
+            second => Err(family_error(first.err(), second.err())),
         },
+    }
+}
+
+fn family_error(first: Option<DownloadError>, second: Option<DownloadError>) -> DownloadError {
+    use DownloadError::*;
+    match (first, second) {
+        (_, Some(Protect)) | (Some(Protect), _) => Protect,
+        (_, Some(Tls)) | (Some(Tls), _) => Tls,
+        (_, Some(Dial)) | (Some(Dial), _) | (None, None) => Dial,
+        (_, Some(Timeout)) | (Some(Timeout), _) => Timeout,
+        (Some(error), _) | (_, Some(error)) => error,
     }
 }
 
@@ -226,6 +283,7 @@ async fn request(
     headers: &HeaderMap,
     max_bytes: u64,
     policy: &DownloadPolicy,
+    deadline: Instant,
 ) -> Result<Response, DownloadError> {
     let io_timeout = match policy {
         DownloadPolicy::Provider(_) => None,
@@ -255,7 +313,7 @@ async fn request(
     let stream = if let (DownloadPolicy::Provider(_), Outbound::Direct, "https", Some(host)) =
         (policy, outbound, url.scheme(), target.domain())
     {
-        direct_https(dialer, host, port, |stream| {
+        direct_https(dialer, host, port, deadline, |stream| {
             wrap_tls(host, stream, None, false, false)
         })
         .await?
@@ -325,7 +383,7 @@ async fn request(
     }
     let mut bytes = Vec::new();
     while let Some(frame) = with_io_timeout(io_timeout, body.frame()).await? {
-        if let Ok(data) = frame.map_err(|_| DownloadError::Http)?.into_data() {
+        if let Ok(data) = frame.map_err(body_error)?.into_data() {
             if data.len() as u64 > max_bytes.saturating_sub(bytes.len() as u64) {
                 return Err(DownloadError::TooLarge);
             }
@@ -338,6 +396,30 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_direct_family_preserves_refusal_but_never_overrides_hard_errors() {
+        use DownloadError::*;
+        let refused = || dial_error(io::Error::from(io::ErrorKind::ConnectionRefused).into());
+        assert!(matches!(family_error(None, Some(refused())), Transport));
+        assert!(matches!(family_error(Some(refused()), None), Transport));
+        assert!(matches!(family_error(Some(refused()), Some(Tls)), Tls));
+        assert!(matches!(family_error(Some(Tls), Some(Timeout)), Tls));
+        assert!(matches!(
+            family_error(Some(refused()), Some(Protect)),
+            Protect
+        ));
+        assert!(matches!(family_error(Some(Dial), Some(refused())), Dial));
+        assert!(matches!(family_error(None, None), Dial));
+        assert!(matches!(
+            dial_error(ProxyError::Connect("DNS failure".into())),
+            Dial
+        ));
+        assert!(matches!(
+            dial_error(ProxyError::Protocol("handshake failure".into())),
+            Dial
+        ));
+    }
 
     #[tokio::test]
     async fn direct_https_completes_on_ipv6_after_ipv4_accepts_and_stalls_at_tls() {
@@ -411,10 +493,16 @@ mod tests {
         };
         let download = async {
             let dialer = Dialer::new(None, Some(Arc::new(Loopback)));
-            let mut stream = direct_https(&dialer, HOST, port, |tcp| {
-                let handshake = connector.connect(HOST.try_into().expect("server name"), tcp);
-                async move { Ok(Box::new(handshake.await?) as BoxedStream) }
-            })
+            let mut stream = direct_https(
+                &dialer,
+                HOST,
+                port,
+                Instant::now() + PROVIDER_DEADLINE,
+                |tcp| {
+                    let handshake = connector.connect(HOST.try_into().expect("server name"), tcp);
+                    async move { Ok(Box::new(handshake.await?) as BoxedStream) }
+                },
+            )
             .await
             .expect("verified IPv6 stream");
             stream

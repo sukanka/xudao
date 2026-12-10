@@ -11,7 +11,7 @@ use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
 use crate::refresh::store_provider_cache;
 use crate::{Config, ConfigError, ProviderCacheStatus, ProviderRefreshError, ProxyProviderKind};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProviderSource {
     Proxy,
     Rule,
@@ -29,8 +29,23 @@ impl ProviderSource {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProviderInputs {
     pub(crate) digests: BTreeMap<PathBuf, [u8; 32]>,
+    pub(crate) deferred: BTreeMap<(ProviderSource, String), DeferredProvider>,
+    pub(crate) groups_without_static_members: BTreeSet<String>,
+    pub(crate) guarded_selections: BTreeMap<String, GuardedSelection>,
     uses: Vec<RuleSetUse>,
     shared_paths: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DeferredProvider {
+    pub(crate) path: PathBuf,
+    pub(crate) code: &'static str,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct GuardedSelection {
+    pub(crate) member: String,
+    pub(crate) saved: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -41,6 +56,37 @@ struct RuleSetUse {
 }
 
 impl ProviderInputs {
+    pub(crate) fn is_deferred(&self, source: ProviderSource, name: &str) -> bool {
+        self.deferred.contains_key(&(source, name.to_owned()))
+    }
+
+    pub(crate) fn validate(&self, config: &Config) -> Result<(), ConfigError> {
+        for binding in &self.uses {
+            if binding.range.is_empty()
+                && config.resolve_outbound(&binding.target).is_none()
+                && !config
+                    .groups
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case(&binding.target))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "RULE-SET `{}` targets unknown outbound or group `{}`",
+                    binding.name, binding.target
+                )));
+            }
+        }
+        if self
+            .deferred
+            .values()
+            .any(|entry| self.shared_paths.contains(&entry.path))
+        {
+            return Err(ConfigError::Invalid(
+                "a deferred provider shares its cache path [provider-path-shared]".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn identify_shared_paths(&mut self, config: &Config, private: bool) {
         let paths = config
             .proxy_providers
@@ -179,6 +225,7 @@ impl Config {
         } else {
             let mut config = self.clone();
             let mut next = original.clone();
+            next.inputs.deferred.remove(&(source, name.to_owned()));
             let mut warnings = Vec::new();
             match source {
                 ProviderSource::Proxy => {
@@ -186,13 +233,27 @@ impl Config {
                         .files(None)
                         .with_candidate(path, bytes.clone())
                         .map_err(|_| conflict())?;
-                    crate::mihomo::replace_proxy_provider(
+                    let projected = crate::provider_routes::deferred_group_fallbacks(
                         &next.text,
+                        &next.inputs,
+                        None,
+                    )
+                    .map_err(|_| invalid())?;
+                    crate::mihomo::replace_proxy_provider(
+                        projected.as_deref().unwrap_or(&next.text),
                         next.base.as_deref(),
                         &mut files,
                         name,
                         &mut config,
                         &mut warnings,
+                    )
+                    .map_err(|_| invalid())?;
+                    crate::provider_routes::guard_deferred_selections(
+                        &next.text,
+                        &mut config,
+                        &mut next.inputs,
+                        None,
+                        Some(name),
                     )
                     .map_err(|_| invalid())?;
                     config.rules = rules.to_vec();
@@ -204,10 +265,11 @@ impl Config {
             // The running snapshot already owns its listener topology. An embedder
             // can normalize a desktop source before starting the engine as well.
             let embedded = next.private.is_some() || self.inbounds.is_empty();
-            crate::load::validate(&config, &mut warnings, next.format, embedded)
-                .map_err(|_| invalid())?;
+            next.inputs.validate(&config).map_err(|_| invalid())?;
             next.inputs.digests.insert(path.clone(), digest);
             config.provider_source = Some(Arc::new(next));
+            crate::load::validate(&config, &mut warnings, original.format, embedded)
+                .map_err(|_| invalid())?;
             Some(config)
         };
         Ok(PreparedProviderUpdate {

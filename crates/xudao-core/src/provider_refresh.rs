@@ -18,6 +18,8 @@ use crate::engine::{EngineState, RunningGeneration};
 const MAX_FILE_PROVIDER_WATCHES: usize = 512;
 const MAX_FILE_CHECKS_PER_TICK: usize = 64;
 const REQUEST_CAPACITY: usize = 32;
+const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_INITIAL_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 type Result<T> = std::result::Result<T, ProviderRefreshError>;
 
@@ -57,6 +59,7 @@ pub(crate) struct ProviderUpdates(mpsc::Sender<Request>);
 struct Request {
     source: ProviderSource,
     name: String,
+    initial_retry: bool,
     reply: oneshot::Sender<Result<ProviderCacheStatus>>,
 }
 
@@ -66,11 +69,21 @@ impl ProviderUpdates {
         source: ProviderSource,
         name: &str,
     ) -> Result<ProviderCacheStatus> {
+        self.enqueue(source, name, false).await
+    }
+
+    async fn enqueue(
+        &self,
+        source: ProviderSource,
+        name: &str,
+        initial_retry: bool,
+    ) -> Result<ProviderCacheStatus> {
         let (reply, result) = oneshot::channel();
         self.0
             .try_send(Request {
                 source,
                 name: name.to_owned(),
+                initial_retry,
                 reply,
             })
             .map_err(|error| match error {
@@ -140,7 +153,7 @@ impl Spec<'_> {
             )
             .await
             .map(Some)
-            .map_err(|error| ProviderRefreshError::new(error.code(), error.to_string()));
+            .map_err(download_error);
         }
         let name = self.name.to_owned();
         let url = url.to_owned();
@@ -149,6 +162,17 @@ impl Spec<'_> {
             .await
             .map_err(worker_error)?
             .map(Some)
+    }
+}
+
+pub(crate) fn download_error(
+    error: xudao_proxy::http_download::DownloadError,
+) -> ProviderRefreshError {
+    match error {
+        xudao_proxy::http_download::DownloadError::Status(status) => {
+            ProviderRefreshError::http_status(status.as_u16())
+        }
+        error => ProviderRefreshError::new(error.code(), error.to_string()),
     }
 }
 
@@ -209,14 +233,22 @@ async fn run(
         };
         let result = match engine.upgrade() {
             Some(engine) => {
-                update(
-                    engine.current(),
-                    request.source,
-                    &request.name,
-                    &mut stop,
-                    generation.clone(),
-                )
-                .await
+                let state = engine.current();
+                if request.initial_retry
+                    && !is_deferred(&state.config, request.source, &request.name)
+                {
+                    // A manual update may have recovered this provider ahead of this request.
+                    Ok(ProviderCacheStatus::Unchanged)
+                } else {
+                    update(
+                        state,
+                        request.source,
+                        &request.name,
+                        &mut stop,
+                        generation.clone(),
+                    )
+                    .await
+                }
             }
             None => Err(retired()),
         };
@@ -257,7 +289,14 @@ async fn update(
         if *stop.borrow() {
             return Err(retired());
         }
-        live.install_provider(&state, prepared, candidate)
+        #[cfg(target_os = "linux")]
+        let installed = candidate.clone();
+        let status = live.install_provider(&state, prepared, candidate)?;
+        #[cfg(target_os = "linux")]
+        if let Some(installed) = installed {
+            installed.restore_recovered_saved_selections();
+        }
+        Ok(status)
     })
     .await
     .map_err(worker_error)?
@@ -267,9 +306,17 @@ struct ScheduledProvider {
     source: ProviderSource,
     name: String,
     interval: Duration,
+    initial_retry: Option<Duration>,
     next_due: Option<Instant>,
     file: Option<PathBuf>,
     fingerprint: Option<ProviderFileIdentity>,
+}
+
+fn is_deferred(config: &Config, source: ProviderSource, name: &str) -> bool {
+    config
+        .provider_source
+        .as_ref()
+        .is_some_and(|loaded| loaded.is_provider_deferred(source, name))
 }
 
 fn scheduled_providers(config: &Config) -> Vec<ScheduledProvider> {
@@ -286,8 +333,10 @@ fn scheduled_providers(config: &Config) -> Vec<ScheduledProvider> {
                     return None;
                 }
             }
-            let next_due = now.checked_add(interval);
-            if next_due.is_none() {
+            let initial_retry =
+                is_deferred(config, spec.source, spec.name).then_some(INITIAL_RETRY_DELAY);
+            let next_due = now.checked_add(initial_retry.unwrap_or(interval));
+            if now.checked_add(interval).is_none() {
                 tracing::warn!(
                     provider = spec.name,
                     "provider interval exceeds the scheduler clock range"
@@ -297,6 +346,7 @@ fn scheduled_providers(config: &Config) -> Vec<ScheduledProvider> {
                 source: spec.source,
                 name: spec.name.to_owned(),
                 interval,
+                initial_retry,
                 next_due,
                 file,
                 fingerprint: None,
@@ -337,7 +387,9 @@ impl ScheduledProvider {
             self.fingerprint = Some(fingerprint);
             return Ok(status);
         }
-        updates.request(self.source, &self.name).await
+        updates
+            .enqueue(self.source, &self.name, self.initial_retry.is_some())
+            .await
     }
 }
 
@@ -363,7 +415,15 @@ async fn schedule(
                 file_budget -= 1;
             }
             provider.next_due = now.checked_add(provider.interval);
-            match provider.check(&updates, source.as_ref()).await {
+            let result = provider.check(&updates, source.as_ref()).await;
+            if let Some(delay) = provider.initial_retry {
+                provider.initial_retry = result
+                    .is_err()
+                    .then_some((delay * 2).min(MAX_INITIAL_RETRY_DELAY));
+                provider.next_due =
+                    Instant::now().checked_add(provider.initial_retry.unwrap_or(provider.interval));
+            }
+            match result {
                 Ok(ProviderCacheStatus::Changed) => {
                     changed = true;
                     tracing::info!(source = provider.source.label(), provider = %provider.name, "provider update committed");
