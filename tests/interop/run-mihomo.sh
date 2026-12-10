@@ -3,7 +3,7 @@
 # listeners and run the env-gated wire interop test. mihomo's inbound listeners
 # do not implement its client-only HTTP/2 PUT transport, so that case is
 # reported as skipped. This script is intentionally not wired into normal CI;
-# run it manually with network/loopback access.
+# run it manually with loopback access. Arguments are passed to the test binary.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -219,7 +219,7 @@ fi
 
 cd "$ROOT"
 status=0
-XUDAO_MIHOMO_REFERENCE=1 cargo test -p xudao-proxy --test interop_mihomo -- --nocapture --test-threads=1 || status=$?
+XUDAO_MIHOMO_REFERENCE=1 cargo test -p xudao-proxy --test interop_mihomo -- --nocapture --test-threads=1 "$@" || status=$?
 if [ "$status" -ne 0 ]; then
     echo "--- reference mihomo log ---" >&2
     cat "$TMP/mihomo.log" >&2
