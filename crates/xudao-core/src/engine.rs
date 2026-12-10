@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -755,6 +756,44 @@ fn log_degraded_reload(error: &EbpfError) {
     tracing::warn!(code = "ebpf.reload.degraded", reason = error.code(), %error, "eBPF reload is using the userspace datapath");
 }
 
+const EPHEMERAL_BIND_RETRIES: usize = 8;
+
+async fn bind_inbound(
+    inbound: &Inbound,
+    mut bind_udp: impl AsyncFnMut(SocketAddr) -> io::Result<UdpSocket>,
+) -> Result<(SocketAddr, TcpListener, Option<UdpSocket>), CoreError> {
+    let bind_error = |addr, source| CoreError::Bind {
+        name: inbound.name.clone(),
+        addr,
+        source,
+    };
+    let mut retries_left = if inbound.listen.port() == 0 {
+        EPHEMERAL_BIND_RETRIES
+    } else {
+        0
+    };
+    loop {
+        let listener = TcpListener::bind(inbound.listen)
+            .await
+            .map_err(|source| bind_error(inbound.listen, source))?;
+        let address = listener
+            .local_addr()
+            .map_err(|source| bind_error(inbound.listen, source))?;
+        if !inbound.protocols.socks {
+            return Ok((address, listener, None));
+        }
+        // SOCKS UDP ASSOCIATE advertises the TCP port, but TCP and UDP
+        // allocate ephemeral ports independently. Drop this listener on retry.
+        match bind_udp(address).await {
+            Ok(udp) => return Ok((address, listener, Some(udp))),
+            Err(source) if retries_left > 0 && source.kind() == io::ErrorKind::AddrInUse => {
+                retries_left -= 1;
+            }
+            Err(source) => return Err(bind_error(address, source)),
+        }
+    }
+}
+
 impl Engine {
     pub fn new(config: Config) -> Result<Self, CoreError> {
         Self::with_shared(config, Arc::new(SharedState::new()))
@@ -832,35 +871,7 @@ impl Engine {
             if inbound.transparent {
                 continue;
             }
-            let listener =
-                TcpListener::bind(inbound.listen)
-                    .await
-                    .map_err(|source| CoreError::Bind {
-                        name: inbound.name.clone(),
-                        addr: inbound.listen,
-                        source,
-                    })?;
-            let address = listener.local_addr().map_err(|source| CoreError::Bind {
-                name: inbound.name.clone(),
-                addr: inbound.listen,
-                source,
-            })?;
-            // Every SOCKS-enabled inbound owns a UDP relay on the same address
-            // so UDP ASSOCIATE can advertise a stable relay endpoint. HTTP-only
-            // inbounds never bind UDP and reject SOCKS requests entirely.
-            let udp = if inbound.protocols.socks {
-                Some(
-                    UdpSocket::bind(address)
-                        .await
-                        .map_err(|source| CoreError::Bind {
-                            name: inbound.name.clone(),
-                            addr: address,
-                            source,
-                        })?,
-                )
-            } else {
-                None
-            };
+            let (address, listener, udp) = bind_inbound(inbound, UdpSocket::bind).await?;
             bound.push((
                 inbound.name.clone(),
                 address,
@@ -3216,6 +3227,69 @@ mod tests {
             transparent: false,
             block_quic: false,
         });
+    }
+
+    #[tokio::test]
+    async fn inbound_bind_retries_an_ephemeral_udp_collision() -> io::Result<()> {
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        let inbound = &mut config.inbounds[0];
+        inbound.listen = ([127, 0, 0, 2], 0).into();
+        let mut occupied = None;
+        let (address, tcp, udp) = bind_inbound(inbound, async |candidate| {
+            if occupied.is_none() {
+                occupied = Some(UdpSocket::bind(candidate).await?);
+            }
+            UdpSocket::bind(candidate).await
+        })
+        .await
+        .expect("bind a fresh TCP/UDP pair");
+
+        let blocker = occupied.expect("occupied the first candidate");
+        let rejected = blocker.local_addr()?;
+        assert_ne!(address, rejected);
+        assert_eq!(tcp.local_addr()?, address);
+        assert_eq!(udp.expect("SOCKS relay").local_addr()?, address);
+        TcpListener::bind(rejected)
+            .await
+            .expect("released TCP port");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inbound_bind_returns_the_last_udp_error() -> io::Result<()> {
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        let inbound = &mut config.inbounds[0];
+        let fixed = UdpSocket::bind("127.0.0.3:0").await?;
+        for (listen, kind, limit) in [
+            (
+                inbound.listen,
+                io::ErrorKind::AddrInUse,
+                EPHEMERAL_BIND_RETRIES + 1,
+            ),
+            (inbound.listen, io::ErrorKind::PermissionDenied, 1),
+            (fixed.local_addr()?, io::ErrorKind::AddrInUse, 1),
+        ] {
+            inbound.listen = listen;
+            let mut attempts = Vec::new();
+            let error = bind_inbound(inbound, async |candidate| {
+                attempts.push(candidate);
+                assert!(attempts.len() <= limit, "unexpected extra bind");
+                if listen.port() == 0 {
+                    return Err(kind.into());
+                }
+                assert_eq!(candidate, listen);
+                UdpSocket::bind(candidate).await
+            })
+            .await
+            .expect_err("UDP bind failed");
+
+            assert_eq!(attempts.len(), limit);
+            assert!(matches!(error, CoreError::Bind { name, addr, source }
+                if name == inbound.name && Some(&addr) == attempts.last() && source.kind() == kind));
+        }
+        Ok(())
     }
 
     async fn wait_for_health(engine: &Engine, node: &str, samples: usize) -> MemberHealth {
