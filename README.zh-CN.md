@@ -42,7 +42,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 - `GEOIP` 和 `GEOSITE` 路由使用本地 V2Ray 数据库。`GEOIP,LAN` 和
   `GEOIP,PRIVATE` 使用内置地址段。见 [GEO 数据](#geo-数据)。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、
-  Trojan、VLESS、VMess AEAD 和 Hysteria2（QUIC）。普通 HTTP 出站仅通过 TCP CONNECT
+  Trojan、VLESS、VMess AEAD、Hysteria2 和 TUIC v5（QUIC）。普通 HTTP 出站仅通过 TCP CONNECT
   建立连接，遇到 UDP 流时返回错误。Trojan、VLESS 和 VMess 支持
   TCP、WebSocket 和 gRPC。VLESS 和 VMess 还支持 mihomo 的 HTTP/1.1 伪装（`http`）
   和 HTTP/2（`h2`）传输。Trojan 始终使用 TLS，VLESS 和 VMess 也可使用明文传输。
@@ -107,7 +107,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - VLESS Reality/xtls `flow`、旧版/非 AEAD VMess、`h2mux`、`yamux` 和 UDP 多路复用。
 - Android 服务与转发引擎的对接、TCP 数据包处理及其 UID 归属、APK 打包和真机验证。保护模式会
-  阻止 Hysteria2 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
+  阻止 Hysteria2、TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 
 ## 构建
@@ -326,6 +326,7 @@ Linux 基准已记录路径计数及守护进程 CPU 时间，完整转发路径
 | SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/password认证                               |
 | Shadowsocks | 支持：旧版 AEAD 与 2022（AES-128/256-GCM、ChaCha20-Poly1305）；单个 base64 PSK |
 | Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
+| TUIC v5     | 原生 QUIC DATAGRAM，支持有界分片。[配置与互通测试](docs/i18n/zh-CN/tuic-v5.md) |
 | VLESS       | 支持：在配置的流式传输上使用 UDP 命令                         |
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
 | Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                              |
