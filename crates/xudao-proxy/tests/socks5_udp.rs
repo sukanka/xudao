@@ -28,7 +28,7 @@ impl TrafficHandler for EchoHandler {
     async fn handle_tcp(
         &self,
         _target: Target,
-        _stream: TcpStream,
+        _stream: xudao_proxy::BoxedPeekableStream,
         _meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
         Ok(())

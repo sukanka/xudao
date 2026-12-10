@@ -7,9 +7,9 @@ The Rust UDP dispatcher accepts a nonblocking TUN descriptor and an injected
 traffic handler. The JNI socket protector registers the service callback used
 by eligible proxy and DNS sockets. The Kotlin `:vpn` library owns the service
 lifecycle. Its production engine refuses startup before JNI loading or TUN
-creation. The core exposes embedded startup. Wiring that startup to the JNI
-management task and connecting the TCP netstack to the engine are pending.
-[Service library](android-service.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
+creation. The userspace TCP adapter can dispatch to the embedded core. The JNI
+management task and shared TUN packet pump still need lifecycle wiring.
+[TCP bring-up](android-tcp.md) · [Service library](android-service.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md) · [ADR 0011](adr/0011-android-vpnservice.md)
 
 ## Embedded core lifecycle
 
@@ -156,12 +156,12 @@ JNI feature requires `panic = "unwind"`. [Socket protection](android-socket-prot
 Run the host tests with `cargo test --locked -p xudao-android`. The packet I/O
 suite uses `AF_UNIX/SOCK_SEQPACKET` for bidirectional I/O, backpressure, and
 stop behavior. The Linux integration test uses a real TUN interface and a
-kernel UDP socket in a disposable network namespace. To run it, use a Linux
+kernel UDP and TCP sockets in disposable network namespaces. To run them, use a Linux
 host with `/dev/net/tun`, user and network namespaces, `unshare`, `ip`, and
 `timeout`.
 
 ```sh
-cargo test --locked -p xudao-android --test tun_netns --test udp_netns -- --ignored --nocapture
+cargo test --locked -p xudao-android --test tun_netns --test udp_netns --test tcp_netns -- --ignored --nocapture --test-threads=1
 ```
 
 The following build uses the Android NDK r27 or newer, `cargo-ndk`, and Rust

@@ -11,7 +11,6 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use thiserror::Error;
-use tokio::net::TcpStream;
 #[cfg(target_os = "linux")]
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
@@ -1956,7 +1955,7 @@ impl EngineState {
         &self,
         target: &mut Target,
         mapped: Option<String>,
-        stream: &TcpStream,
+        stream: &mut dyn xudao_proxy::PeekableStream,
     ) -> Result<Option<String>, ProxyError> {
         if mapped.is_some() || target.ip().is_none() {
             return Ok(mapped);
@@ -2612,13 +2611,13 @@ impl TrafficHandler for EngineState {
     async fn handle_tcp(
         &self,
         target: Target,
-        stream: TcpStream,
+        mut stream: xudao_proxy::BoxedPeekableStream,
         mut meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
         let original_ip = target.ip();
         let (mut target, mapped_domain) = self.map_target(target)?;
         let domain = self
-            .resolve_domain(&mut target, mapped_domain, &stream)
+            .resolve_domain(&mut target, mapped_domain, stream.as_mut())
             .await?;
         self.enrich_process(&mut meta, ProcessProtocol::Tcp).await;
         let route = self.select(&target, domain.as_deref(), &meta, Network::Tcp)?;
@@ -2784,7 +2783,7 @@ impl TrafficHandler for Engine {
     async fn handle_tcp(
         &self,
         target: Target,
-        stream: TcpStream,
+        stream: xudao_proxy::BoxedPeekableStream,
         meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
         // Pin one immutable snapshot for the connection's whole lifetime.
@@ -4631,14 +4630,16 @@ target = "DIRECT"
         Engine::new(config).expect("engine")
     }
 
-    async fn http_sniff_stream(host: &str) -> TcpStream {
+    async fn http_sniff_stream(host: &str) -> tokio::net::TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("sniff listener");
         let address = listener.local_addr().expect("sniff address");
         let host = host.to_string();
         tokio::spawn(async move {
-            let mut stream = TcpStream::connect(address).await.expect("sniff client");
+            let mut stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("sniff client");
             let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
             stream
                 .write_all(request.as_bytes())
@@ -4651,7 +4652,7 @@ target = "DIRECT"
 
     #[tokio::test]
     async fn sniffer_precedence_and_override_destination() {
-        let stream = http_sniff_stream("sniffed.test").await;
+        let mut stream = http_sniff_stream("sniffed.test").await;
         let address = stream.local_addr().expect("stream address");
         let mut target =
             Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
@@ -4659,26 +4660,26 @@ target = "DIRECT"
         let engine = sniffing_engine(address.port(), false, false);
         let state = engine.current();
         let domain = state
-            .resolve_domain(&mut target, None, &stream)
+            .resolve_domain(&mut target, None, &mut stream)
             .await
             .expect("domain");
         assert_eq!(domain.as_deref(), Some("sniffed.test"));
         assert_eq!(target.ip(), Some(address.ip()));
 
-        let stream = http_sniff_stream("sniffed.test").await;
+        let mut stream = http_sniff_stream("sniffed.test").await;
         let address = stream.local_addr().expect("stream address");
         let mut target =
             Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
         let engine = sniffing_engine(address.port(), false, true);
         let state = engine.current();
         let domain = state
-            .resolve_domain(&mut target, None, &stream)
+            .resolve_domain(&mut target, None, &mut stream)
             .await
             .expect("domain");
         assert_eq!(domain.as_deref(), Some("sniffed.test"));
         assert_eq!(target.domain(), Some("sniffed.test"));
 
-        let stream = http_sniff_stream("sniffed.test").await;
+        let mut stream = http_sniff_stream("sniffed.test").await;
         let address = stream.local_addr().expect("stream address");
         let mut target =
             Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
@@ -4689,12 +4690,12 @@ target = "DIRECT"
             .insert(address.ip(), "mapped.test", 60);
         let state = engine.current();
         let domain = state
-            .resolve_domain(&mut target, None, &stream)
+            .resolve_domain(&mut target, None, &mut stream)
             .await
             .expect("domain");
         assert_eq!(domain.as_deref(), Some("mapped.test"));
 
-        let stream = http_sniff_stream("sniffed.test").await;
+        let mut stream = http_sniff_stream("sniffed.test").await;
         let address = stream.local_addr().expect("stream address");
         let mut target =
             Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
@@ -4719,7 +4720,7 @@ target = "DIRECT"
             .insert(address.ip(), "mapped.test", 60);
         let state = engine.current();
         let domain = state
-            .resolve_domain(&mut target, None, &stream)
+            .resolve_domain(&mut target, None, &mut stream)
             .await
             .expect("domain");
         assert_eq!(domain.as_deref(), Some("mapped.test"));

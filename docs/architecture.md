@@ -119,13 +119,14 @@ UDP NAT, and rooted Android support remain future work. [Benchmark results](ebpf
 ### 5.1 Unrooted: VpnService
 
 The native library implements cancellable TUN I/O, bounded UDP/DNS dispatch
-and a JNI callback for socket protection. The Kotlin `:vpn` library handles
+and a JNI callback for socket protection. A userspace TCP adapter is
+available for integration with a shared TUN pump. The Kotlin `:vpn` library handles
 consent, per-app policy and foreground service lifecycle. Its production
 engine returns `E_ENGINE_UNAVAILABLE` before JNI loading or TUN establishment.
 The Rust core can start and reload an app-private configuration with a loopback
 DNS service. The diagram and steps below describe the planned forwarding path.
-JNI startup wiring, TCP forwarding and device validation are pending.
-[Private VPN configuration](android-private-config.md) · [Service library](android-service.md) · [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
+JNI startup wiring, shared TUN dispatch and device validation are pending.
+[Private VPN configuration](android-private-config.md) · [TCP adapter](android-tcp.md) · [Service library](android-service.md) · [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
 
 ```mermaid
 flowchart LR
@@ -140,7 +141,7 @@ flowchart LR
 2. Rust runs the userspace TCP/IP stack over the fd, terminates TCP and relays UDP,
    and forwards payloads to the proxy core.
 3. Per-app routing uses `addAllowedApplication` / `addDisallowedApplication`.
-   On API 29+, the UDP dispatcher can attach the local socket owner's UID to
+   On API 29+, the TCP and UDP adapters can attach the local socket owner's UID to
    an admitted handler flow. [Android UID lookup](android-owner-uid.md)
 4. DNS is captured through the VPN DNS configuration and/or fake-IP; every upstream
    socket is protected.

@@ -8,7 +8,7 @@ use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, RecordType};
 use quinn::crypto::rustls::QuicServerConfig;
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 use xudao_dns::{BoxedIo, DnsDatagramSession, DnsDialer, DnsError, Resolver, ResolverOptions};
@@ -303,7 +303,7 @@ impl TrafficHandler for SocksRelay {
     async fn handle_tcp(
         &self,
         _: Target,
-        _: TcpStream,
+        _: xudao_proxy::BoxedPeekableStream,
         _: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
         panic!("DoQ must use SOCKS5 UDP ASSOCIATE");

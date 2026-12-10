@@ -290,7 +290,7 @@ async fn handle_connection(
     let target = Target::new(TargetHost::Ip(original.ip()), original.port())
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))?;
     handler
-        .handle_tcp(target, stream, meta)
+        .handle_tcp(target, Box::new(stream), meta)
         .await
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))
 }

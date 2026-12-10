@@ -34,7 +34,7 @@ impl xudao_proxy::TrafficHandler for EchoHandler {
     async fn handle_tcp(
         &self,
         _target: xudao_proxy::Target,
-        _stream: tokio::net::TcpStream,
+        _stream: xudao_proxy::BoxedPeekableStream,
         _meta: xudao_proxy::ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
         Err(xudao_proxy::ProxyError::Unsupported("tcp".to_string()))
