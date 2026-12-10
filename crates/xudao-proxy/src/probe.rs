@@ -177,7 +177,7 @@ pub async fn http_delay(outbound: &Outbound, url: &str, dialer: &Dialer) -> Resu
     )
 }
 
-/// Perform an HTTP GET through an outbound and return the status and latency.
+/// Perform an HTTP probe through an outbound and return the status and latency.
 ///
 /// When `expected_status` is set only that status is accepted. Otherwise any
 /// 2xx response is accepted. Timeouts are normalized to a bounded range.
@@ -246,6 +246,7 @@ pub async fn http_probe_response(
     let tls = url.tls;
     let sni = url.host.clone();
 
+    let mut first_response = None;
     let probe = async {
         let stream = outbound.connect(&target, dialer).await?;
         let mut stream: BoxedStream = if tls {
@@ -253,41 +254,42 @@ pub async fn http_probe_response(
         } else {
             stream
         };
-        stream.write_all(request.as_bytes()).await?;
-        let first = status_of(http::read_head(&mut stream, MAX_HEAD_BYTES).await?)?;
+        let first = measure_request(&mut stream, request.as_bytes(), started).await?;
         if !unified_delay {
-            return Ok((first, started.elapsed()));
+            return Ok(first);
         }
-
-        let second_started = Instant::now();
-        let second = async {
-            stream.write_all(request.as_bytes()).await?;
-            status_of(http::read_head(&mut stream, MAX_HEAD_BYTES).await?)
-        }
-        .await;
-        match second {
-            Ok(status) => Ok((status, second_started.elapsed())),
-            Err(error) => {
-                // Keep the first response and its full elapsed time when the
-                // warm connection cannot carry a second request, as mihomo does.
-                tracing::debug!(%error, "unified delay second request failed");
-                Ok((first, started.elapsed()))
-            }
-        }
+        first_response = Some(first);
+        measure_request(&mut stream, request.as_bytes(), Instant::now()).await
     };
 
-    match timeout(limit, probe).await {
-        Ok(Ok((status, delay))) => Ok(ProbeResponse { status, delay }),
-        Ok(Err(error)) => Err(error),
+    let result = match timeout(limit, probe).await {
+        Ok(result) => result,
         Err(_) => Err(ProxyError::Connect(format!(
             "health check timed out after {limit:?}"
         ))),
+    };
+    match (result, first_response) {
+        (Err(error), Some(first)) => {
+            tracing::debug!(%error, "unified delay second request failed");
+            Ok(first)
+        }
+        (result, _) => result,
     }
 }
 
-fn status_of(head: Vec<u8>) -> Result<u16> {
-    http::status_code(&head).ok_or_else(|| {
+async fn measure_request(
+    stream: &mut BoxedStream,
+    request: &[u8],
+    started: Instant,
+) -> Result<ProbeResponse> {
+    stream.write_all(request).await?;
+    let head = http::read_head(stream, MAX_HEAD_BYTES).await?;
+    let status = http::status_code(&head).ok_or_else(|| {
         ProxyError::Protocol("health check returned a malformed response".to_string())
+    })?;
+    Ok(ProbeResponse {
+        status,
+        delay: started.elapsed(),
     })
 }
 
@@ -388,6 +390,39 @@ mod tests {
         .await
         .expect_err("status mismatch");
         assert!(error.to_string().contains("status 200"), "{error}");
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn unified_delay_keeps_the_first_measurement_if_the_second_response_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            http::read_head(&mut stream, MAX_HEAD_BYTES)
+                .await
+                .expect("first request");
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .expect("first response");
+            http::read_head(&mut stream, MAX_HEAD_BYTES)
+                .await
+                .expect("second request");
+            assert_eq!(stream.read(&mut [0]).await.expect("client closes"), 0);
+        });
+        let limit = Duration::from_secs(1);
+        let result = http_probe(
+            &Outbound::Direct,
+            &format!("http://{address}/"),
+            &Dialer::default(),
+            limit,
+            Some(204),
+            true,
+        )
+        .await
+        .expect("first response within the deadline");
+        assert!(result.delay < limit);
         server.await.expect("server task");
     }
 
