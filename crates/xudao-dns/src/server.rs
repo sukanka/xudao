@@ -310,39 +310,50 @@ async fn tcp_loop(
 }
 
 async fn handle_tcp(mut stream: TcpStream, resolver: &Resolver) -> Result<(), DnsError> {
-    let mut length = [0u8; 2];
-    timeout(CLIENT_IO_TIMEOUT, stream.read_exact(&mut length))
-        .await
-        .map_err(|_| DnsError::Resolve("timeout reading DNS TCP length".to_string()))??;
-    let length = u16::from_be_bytes(length) as usize;
-    if length == 0 {
-        return Err(DnsError::Invalid("empty DNS TCP message".to_string()));
-    }
-    let mut request = vec![0u8; length];
-    timeout(CLIENT_IO_TIMEOUT, stream.read_exact(&mut request))
-        .await
-        .map_err(|_| DnsError::Resolve("timeout reading DNS TCP request".to_string()))??;
+    let mut request = Vec::new();
+    loop {
+        let mut length = [0u8; 2];
+        let read_length = async {
+            if stream.read(&mut length[..1]).await? == 0 {
+                return Ok::<_, io::Error>(None);
+            }
+            stream.read_exact(&mut length[1..]).await?;
+            Ok(Some(usize::from(u16::from_be_bytes(length))))
+        };
+        let Some(length) = timeout(CLIENT_IO_TIMEOUT, read_length)
+            .await
+            .map_err(|_| DnsError::Resolve("timeout reading DNS TCP length".to_string()))??
+        else {
+            return Ok(());
+        };
+        if length == 0 {
+            return Err(DnsError::Invalid("empty DNS TCP message".to_string()));
+        }
+        request.resize(length, 0);
+        timeout(CLIENT_IO_TIMEOUT, stream.read_exact(&mut request))
+            .await
+            .map_err(|_| DnsError::Resolve("timeout reading DNS TCP request".to_string()))??;
 
-    let response = timeout(REQUEST_TIMEOUT, resolver.query(&request))
-        .await
-        .map_err(|_| DnsError::Resolve("timeout resolving DNS TCP request".to_string()))??;
-    if response.len() > u16::MAX as usize {
-        return Err(DnsError::Invalid(
-            "DNS TCP response is larger than 65535 bytes".to_string(),
-        ));
-    }
+        let response = timeout(REQUEST_TIMEOUT, resolver.query(&request))
+            .await
+            .map_err(|_| DnsError::Resolve("timeout resolving DNS TCP request".to_string()))??;
+        if response.len() > u16::MAX as usize {
+            return Err(DnsError::Invalid(
+                "DNS TCP response is larger than 65535 bytes".to_string(),
+            ));
+        }
 
-    let write = async {
-        stream
-            .write_all(&(response.len() as u16).to_be_bytes())
-            .await?;
-        stream.write_all(&response).await?;
-        Ok::<(), std::io::Error>(())
-    };
-    timeout(CLIENT_IO_TIMEOUT, write)
-        .await
-        .map_err(|_| DnsError::Resolve("timeout writing DNS TCP response".to_string()))??;
-    Ok(())
+        let write = async {
+            stream
+                .write_all(&(response.len() as u16).to_be_bytes())
+                .await?;
+            stream.write_all(&response).await?;
+            Ok::<(), std::io::Error>(())
+        };
+        timeout(CLIENT_IO_TIMEOUT, write)
+            .await
+            .map_err(|_| DnsError::Resolve("timeout writing DNS TCP response".to_string()))??;
+    }
 }
 
 /// Effective UDP response budget from the request EDNS payload, defaulting to
