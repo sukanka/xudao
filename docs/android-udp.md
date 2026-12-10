@@ -85,7 +85,8 @@ A flow is keyed by `(client, original_destination)` and owns two bounded Tokio
 channels: client payloads to the handler and handler replies back to the writer
 queue. The engine passes the original destination as `flow.target` and
 `ConnectionMeta::client_remote`, the client as `ConnectionMeta::source`, and the
-caller-supplied inbound name and port.
+caller-supplied inbound name and port. A registered Android UID resolver can
+supply `ConnectionMeta::process` on admission. [Connection owner UID](android-owner-uid.md)
 
 | Limit | Default | Effect |
 | --- | --- | --- |

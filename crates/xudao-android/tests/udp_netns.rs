@@ -10,13 +10,15 @@
 
 mod support;
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::runtime::Runtime;
-use xudao_android::{TerminalReason, UdpEngineOptions, UdpLimits, UdpPacketEngine};
+use xudao_android::{
+    OwnerProtocol, OwnerUidRegistry, TerminalReason, UdpEngineOptions, UdpLimits, UdpPacketEngine,
+};
 
 const DEVICE: &str = "xudao-udp0";
 const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -25,7 +27,7 @@ const MTU: usize = 1500;
 const PAYLOAD: &[u8] = b"udp engine round trip";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-struct EchoHandler;
+struct EchoHandler(std::sync::mpsc::SyncSender<xudao_proxy::ConnectionMeta>);
 
 #[async_trait::async_trait]
 impl xudao_proxy::TrafficHandler for EchoHandler {
@@ -40,10 +42,11 @@ impl xudao_proxy::TrafficHandler for EchoHandler {
 
     async fn handle_udp(
         &self,
-        _flow: xudao_proxy::UdpFlow,
+        flow: xudao_proxy::UdpFlow,
         mut packets: tokio::sync::mpsc::Receiver<Vec<u8>>,
         replies: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> xudao_proxy::Result<()> {
+        self.0.try_send(flow.meta).expect("record admitted flow");
         while let Some(payload) = packets.recv().await {
             let mut response = payload;
             response.extend_from_slice(b" echoed");
@@ -67,16 +70,34 @@ fn udp_engine_round_trips_through_a_real_tun() {
     support::ip(&["address", "add", &format!("{LOCAL}/24"), "dev", DEVICE]);
     support::disable_checksum_offload(DEVICE);
 
+    let socket = UdpSocket::bind((LOCAL, 0)).expect("client bind");
+    let local = socket.local_addr().expect("client address");
+    let remote = SocketAddr::from((REMOTE, 15_000));
+    let owners = OwnerUidRegistry::default();
+    assert!(owners.install(
+        LOCAL,
+        Ipv6Addr::LOCALHOST,
+        move |protocol, source, destination| {
+            if (protocol, source, destination) == (OwnerProtocol::Udp, local, remote) {
+                0
+            } else {
+                -1
+            }
+        }
+    ));
+    let (record, metadata) = std::sync::mpsc::sync_channel(1);
     let runtime = Runtime::new().expect("runtime");
-    let mut options =
-        UdpEngineOptions::new(MTU, "vpn", Arc::new(EchoHandler), runtime.handle().clone());
+    let mut options = UdpEngineOptions::new(
+        MTU,
+        "vpn",
+        Arc::new(EchoHandler(record)),
+        runtime.handle().clone(),
+    );
+    options.owner_uid = owners.current();
     options.inbound_port = 0;
     options.limits = UdpLimits::default();
     let engine = UdpPacketEngine::start(original.as_fd(), options).expect("engine");
 
-    let socket = UdpSocket::bind((LOCAL, 0)).expect("client bind");
-    let local = socket.local_addr().expect("client address");
-    let remote = SocketAddr::from((REMOTE, 15_000));
     socket.connect(remote).expect("client connect");
     socket
         .set_read_timeout(Some(TIMEOUT))
@@ -89,6 +110,9 @@ fn udp_engine_round_trips_through_a_real_tun() {
     let mut expected = PAYLOAD.to_vec();
     expected.extend_from_slice(b" echoed");
     assert_eq!(&received[..length], expected.as_slice());
+    let meta = metadata.try_recv().expect("flow reached the handler");
+    assert_eq!((meta.source, meta.client_remote), (local, Some(remote)));
+    assert_eq!(meta.process.as_deref().map(|process| process.uid), Some(0));
 
     // The socket can only have received this datagram with the original
     // tuple. Bringing the interface up can queue control traffic such as IPv6

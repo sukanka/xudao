@@ -13,6 +13,9 @@ pub use ip::{
     build_udp_packet, parse_udp,
 };
 
+mod owner_uid;
+pub use owner_uid::{OwnerProtocol, OwnerUidRegistry, OwnerUidResolver};
+
 mod packet;
 pub use packet::{
     MAX_PACKET_MTU, PacketError, PacketRead, PacketReader, PacketWrite, PacketWriter,

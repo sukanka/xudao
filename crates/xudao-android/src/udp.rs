@@ -45,7 +45,7 @@ use crate::ip::{
     DropClass, IPV4_HEADER_LEN, UDP_HEADER_LEN, UdpPacketError, encode_udp_packet, parse_udp,
 };
 use crate::packet::{MAX_PACKET_MTU, PacketError, PacketRead, PacketWrite, PacketWriter};
-use crate::{FdTun, StopHandle};
+use crate::{FdTun, OwnerProtocol, OwnerUidResolver, StopHandle};
 
 /// Default cap on concurrent UDP flows.
 pub const DEFAULT_MAX_FLOWS: usize = 1024;
@@ -230,6 +230,8 @@ pub struct UdpEngineOptions {
     pub inbound_port: u16,
     /// Traffic handler, normally the embedded engine.
     pub handler: Arc<dyn TrafficHandler>,
+    /// UID lookup for local handler flows, pinned to the service that owns this TUN.
+    pub owner_uid: Option<OwnerUidResolver>,
     /// Opt-in UDP/53 forwarding. Without it, port 53 follows the normal handler
     /// path.
     pub dns: Option<DnsForwarding>,
@@ -255,6 +257,7 @@ impl UdpEngineOptions {
             inbound: inbound.into(),
             inbound_port: 0,
             handler,
+            owner_uid: OwnerUidResolver::for_vpn_service(),
             dns: None,
             limits: UdpLimits::default(),
             runtime,
@@ -498,6 +501,7 @@ struct Shared {
     inbound: Arc<str>,
     inbound_port: u16,
     handler: Arc<dyn TrafficHandler>,
+    owner_uid: Option<OwnerUidResolver>,
     dns: Option<DnsForwarding>,
     limits: UdpLimits,
     stats: UdpStats,
@@ -829,6 +833,17 @@ async fn flow_task(
                 .await
             }
             None => {
+                let process = match &relay_shared.owner_uid {
+                    Some(resolver) => {
+                        resolver
+                            .resolve(OwnerProtocol::Udp, key.client, key.target)
+                            .await
+                    }
+                    None => None,
+                };
+                if relay_shared.latch.is_stopped() {
+                    return FlowOutcome::Closed;
+                }
                 let flow = UdpFlow {
                     target,
                     client: key.client,
@@ -837,7 +852,7 @@ async fn flow_task(
                         inbound_port: relay_shared.inbound_port,
                         source: key.client,
                         client_remote: Some(key.target),
-                        process: None,
+                        process,
                     },
                 };
                 match relay_shared
@@ -1131,6 +1146,7 @@ impl UdpPacketEngine {
             inbound: options.inbound,
             inbound_port: options.inbound_port,
             handler: options.handler,
+            owner_uid: options.owner_uid,
             dns,
             limits: options.limits,
             stats: UdpStats::default(),

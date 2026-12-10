@@ -1,11 +1,13 @@
 use std::ffi::c_void;
+use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use jni::objects::JClass;
+use jni::objects::{JClass, JString};
 use jni::sys::{JNI_ERR, JNI_OK, JNI_VERSION_1_6, JNIEnv, JavaVM, jclass, jint, jvalue};
-use jni::{Env, EnvUnowned, Outcome, jni_sig, jni_str};
+use jni::{Env, EnvUnowned, JValue, Outcome, jni_sig, jni_str};
 
 use crate::boundary::{DescriptorSlot, catch_status};
+use crate::owner_uid::ANDROID_OWNERS;
 use crate::protect::{android_protector, install_protect_fd};
 
 static DESCRIPTOR: DescriptorSlot = DescriptorSlot::new();
@@ -32,6 +34,7 @@ pub extern "system" fn JNI_OnLoad(vm: *mut JavaVM, _reserved: *mut c_void) -> ji
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnUnload(_vm: *mut JavaVM, _reserved: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        ANDROID_OWNERS.unload();
         android_protector().revoke();
         DESCRIPTOR.release();
     }));
@@ -94,6 +97,83 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeInstallSocketPro
     })
 }
 
+fn numeric_ip(endpoint: SocketAddr) -> String {
+    match endpoint {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 => format!("{}%{}", v6.ip(), v6.scope_id()),
+        _ => endpoint.ip().to_string(),
+    }
+}
+
+fn install_owner_uid(
+    env: &mut Env<'_>,
+    class: &JClass<'_>,
+    ipv4: &JString<'_>,
+    ipv6: &JString<'_>,
+) -> jni::errors::Result<bool> {
+    let (Ok(ipv4), Ok(ipv6)) = (
+        ipv4.try_to_string(env)?.parse(),
+        ipv6.try_to_string(env)?.parse(),
+    ) else {
+        return Ok(false);
+    };
+    let vm = env.get_java_vm()?;
+    let signature = jni_sig!("(ILjava/lang/String;ILjava/lang/String;I)I");
+    let method =
+        env.get_static_method_id(class, jni_str!("lookupConnectionOwnerUid"), &signature)?;
+    let class = env.new_global_ref(class)?;
+    Ok(
+        ANDROID_OWNERS.install(ipv4, ipv6, move |protocol, local, remote| {
+            vm.attach_current_thread_for_scope(|env| {
+                let local_ip = env.new_string(numeric_ip(local))?;
+                let remote_ip = env.new_string(numeric_ip(remote))?;
+                let args = [
+                    JValue::Int(protocol as jint).as_jni(),
+                    JValue::from(&local_ip).as_jni(),
+                    JValue::Int(jint::from(local.port())).as_jni(),
+                    JValue::from(&remote_ip).as_jni(),
+                    JValue::Int(jint::from(remote.port())).as_jni(),
+                ];
+                // SAFETY: the global class pins this static method and its exact
+                // signature. Both local strings live through the synchronous call.
+                let result = unsafe {
+                    env.call_static_method_unchecked(&*class, method, signature.ret(), &args)
+                };
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(-1);
+                }
+                result.and_then(|value| value.i())
+            })
+            .unwrap_or(-1)
+        }),
+    )
+}
+
+// SAFETY: the symbol and ABI match the static NativeBridge method (String,String)Z.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeInstallOwnerUid<'local>(
+    mut env: EnvUnowned<'local>,
+    class: JClass<'local>,
+    ipv4: JString<'local>,
+    ipv6: JString<'local>,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        matches!(
+            env.with_env(|env| {
+                let result = install_owner_uid(env, &class, &ipv4, &ipv6);
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(false);
+                }
+                result
+            })
+            .into_outcome(),
+            Outcome::Ok(true)
+        )
+    }))
+    .unwrap_or(false)
+}
+
 // SAFETY: the symbol and ABI match the static NativeBridge method ()I.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeRevokeSocketProtector(
@@ -101,6 +181,7 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeRevokeSocketProt
     _class: jclass,
 ) -> jint {
     catch_status(E_INTERNAL, || {
+        ANDROID_OWNERS.revoke();
         android_protector().revoke();
         JNI_OK
     })
