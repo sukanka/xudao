@@ -262,6 +262,20 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
   on the same topology and holds a marked SYN across reload.
   [Transport rule validation](ebpf-port-rules.md#differential-test) · [Linux 6.18.y guest qualification](linux-618.md)
 
+  The local-output service boundary has a dedicated profile:
+
+  ```sh
+  sudo python3 tests/netns/local_tcp_direct.py --run --profile service --bin target/release/xudao
+  ```
+
+  It runs the daemon as UID/GID 65534 with exactly `CAP_BPF`, `CAP_NET_ADMIN`,
+  `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` (`0x8000003400`), `NoNewPrivileges`, no
+  file capabilities, and an 8 MiB memlock limit. Root-only netns runs do not
+  cover this profile. Under these caps, a load or verifier rejection is bounded
+  `ebpf.load.verifier` (4 KiB tail), not `ebpf.unavailable.cap`; only a
+  permission failure with no verifier log maps to the latter. Do not add
+  capabilities, raise memlock, or weaken the unit.
+
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the
   `tun_netns`, `udp_netns`, `tcp_netns`, and `forwarder` ignored fixtures for
