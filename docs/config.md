@@ -1672,9 +1672,14 @@ reuse compatible provider results as described in section 4. [Live provider upda
 `memory`, and a `connections` array. Each entry contains a string ID, connection
 metadata, byte counters, a start timestamp, the selected outbound in `chains`,
 and rule information. The source and destination ports are strings.
-`metadata.type` is `Unknown` because the tracker stores the inbound name and
-network without recording the per-flow ingress protocol. WebSocket upgrades
-send a complete snapshot immediately and then every `interval` milliseconds.
+`metadata.type` uses mihomo labels for each flow. HTTP forwarding is `HTTP`,
+HTTP CONNECT is `HTTPS`, and SOCKS5 TCP and UDP are `Socks5`. Linux transparent
+TCP reports `Redir` when the recovered destination differs from the accepted
+endpoint and `TProxy` when the socket retains the destination on a port other
+than the listener port. Linux TUN UDP and Android VPN TCP and UDP report `Tun`.
+Untyped callers and ambiguous Linux transparent TCP delivery report `Unknown`.
+WebSocket upgrades send a complete snapshot immediately and then every
+`interval` milliseconds.
 The default is 1,000 ms, and values outside 250–60,000 ms return 400. An empty
 tracker yields `connections: []`. The HTTP DELETE methods can still close all
 tracked connections or one by its ID.

@@ -42,10 +42,10 @@ use xudao_dns::{
 use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
-    ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound, KeepAliveOptions,
-    Outbound as ProxyOutbound, ProxyError, SmuxPool, StreamTransport as ProxyTransport, Target,
-    TargetHost, TcpOptions, TrafficHandler, TuicOutbound, UdpCounters, UdpFlow, UdpSession,
-    WsOptions as ProxyWsOptions, udp,
+    ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound, InboundType,
+    KeepAliveOptions, Outbound as ProxyOutbound, ProxyError, SmuxPool,
+    StreamTransport as ProxyTransport, Target, TargetHost, TcpOptions, TrafficHandler,
+    TuicOutbound, UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, Network, Rule, compile_fast_path_with_endpoints,
@@ -2830,13 +2830,13 @@ impl Engine {
     }
 }
 
-#[async_trait]
-impl TrafficHandler for EngineState {
+impl EngineState {
     async fn handle_tcp(
         &self,
         target: Target,
         mut stream: xudao_proxy::BoxedPeekableStream,
         mut meta: ConnectionMeta,
+        inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
         let original_ip = target.ip();
         let (mut target, mapped_domain) = self.map_target(target)?;
@@ -2867,7 +2867,10 @@ impl TrafficHandler for EngineState {
                 .and_then(|process| process.path.as_deref())
                 .map(str::to_string),
         };
-        let tracked = self.shared.tracker.track(info);
+        let tracked =
+            self.shared
+                .tracker
+                .track_with_inbound_type(info, ConnectionNetwork::Tcp, inbound_type);
         tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
         let remote = route.outbound.connect(&target, &self.dialer).await?;
         let (uplink, downlink) = match &tracked {
@@ -2897,6 +2900,7 @@ impl TrafficHandler for EngineState {
         flow: UdpFlow,
         mut packets: mpsc::Receiver<Vec<u8>>,
         replies: mpsc::Sender<Vec<u8>>,
+        inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
         let original_ip = flow.target.ip();
         let (target, mut domain) = self.map_target(flow.target)?;
@@ -2962,10 +2966,10 @@ impl TrafficHandler for EngineState {
                 .and_then(|process| process.path.as_deref())
                 .map(str::to_string),
         };
-        let tracked = self
-            .shared
-            .tracker
-            .track_with_network(info, ConnectionNetwork::Udp);
+        let tracked =
+            self.shared
+                .tracker
+                .track_with_inbound_type(info, ConnectionNetwork::Udp, inbound_type);
         tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
         let session = match route.outbound.connect_udp(&target, &self.dialer).await {
@@ -3012,9 +3016,20 @@ impl TrafficHandler for Engine {
         stream: xudao_proxy::BoxedPeekableStream,
         meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
+        self.handle_tcp_with_inbound_type(target, stream, meta, InboundType::Unknown)
+            .await
+    }
+
+    async fn handle_tcp_with_inbound_type(
+        &self,
+        target: Target,
+        stream: xudao_proxy::BoxedPeekableStream,
+        meta: ConnectionMeta,
+        inbound_type: InboundType,
+    ) -> xudao_proxy::Result<()> {
         // Pin one immutable snapshot for the connection's whole lifetime.
         let state = self.current();
-        state.handle_tcp(target, stream, meta).await
+        state.handle_tcp(target, stream, meta, inbound_type).await
     }
 
     async fn handle_udp(
@@ -3023,9 +3038,20 @@ impl TrafficHandler for Engine {
         packets: mpsc::Receiver<Vec<u8>>,
         replies: mpsc::Sender<Vec<u8>>,
     ) -> xudao_proxy::Result<()> {
+        self.handle_udp_with_inbound_type(flow, packets, replies, InboundType::Unknown)
+            .await
+    }
+
+    async fn handle_udp_with_inbound_type(
+        &self,
+        flow: UdpFlow,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Vec<u8>>,
+        inbound_type: InboundType,
+    ) -> xudao_proxy::Result<()> {
         // A UDP flow also keeps the snapshot it started with.
         let state = self.current();
-        state.handle_udp(flow, packets, replies).await
+        state.handle_udp(flow, packets, replies, inbound_type).await
     }
 }
 

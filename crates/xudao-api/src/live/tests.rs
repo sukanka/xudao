@@ -14,25 +14,34 @@ use crate::{ApiServer, start};
 const SECRET: &str = "dash token+/=&";
 const TOKEN: &str = concat!("token=", "dash+token", "%2B", "%2F", "%3D", "%26");
 const BEARER: &str = "Authorization: Bearer dash token+/=&\r\n";
+const YACD: &str = "https://yacd.askk.cc";
+const LOOKALIKE: &str = "https://yacd.askk.cc.example";
 
-async fn controller(secret: Option<&str>) -> (Arc<Engine>, ApiServer) {
-    let config = Config {
+fn dashboard_config() -> Config {
+    Config {
         external_controller_cors: Some(ExternalControllerCors {
-            allow_origins: vec!["https://dashboard.example".to_owned()],
+            allow_origins: vec![YACD.to_owned()],
             allow_private_network: false,
         }),
         ..Config::default()
-    };
-    let engine = Arc::new(Engine::new(config).expect("engine"));
-    let server = start(
-        Arc::clone(&engine),
+    }
+}
+
+async fn start_controller(engine: Arc<Engine>, secret: Option<&str>) -> ApiServer {
+    start(
+        engine,
         ApiConfig {
             listen: "127.0.0.1:0".parse().expect("listen"),
             secret: secret.map(str::to_owned),
         },
     )
     .await
-    .expect("API server");
+    .expect("API server")
+}
+
+async fn controller(secret: Option<&str>) -> (Arc<Engine>, ApiServer) {
+    let engine = Arc::new(Engine::new(dashboard_config()).expect("engine"));
+    let server = start_controller(Arc::clone(&engine), secret).await;
     (engine, server)
 }
 
@@ -170,6 +179,120 @@ async fn connections_websocket_streams_live_snapshots() {
     assert_eq!(gone["downloadTotal"], 202);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mixed_inbound_reports_live_flow_types_in_http_and_websocket() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use tokio::net::{TcpListener, UdpSocket};
+    use xudao_config::{Inbound, InboundProtocols, Mode};
+
+    async fn socks_request(proxy: SocketAddr, request: [u8; 10]) -> (TcpStream, [u8; 10]) {
+        let mut client = TcpStream::connect(proxy).await.expect("SOCKS connect");
+        client.write_all(&[5, 1, 0]).await.expect("SOCKS greeting");
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await.expect("SOCKS method");
+        assert_eq!(method, [5, 0]);
+        client.write_all(&request).await.expect("SOCKS request");
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).await.expect("SOCKS reply");
+        assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+        (client, reply)
+    }
+
+    timeout(Duration::from_secs(10), async {
+        let config = Config {
+            mode: Mode::Direct,
+            inbounds: vec![Inbound {
+                name: "shared".to_owned(),
+                listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                protocols: InboundProtocols::MIXED,
+                transparent: false,
+                block_quic: false,
+            }],
+            ..dashboard_config()
+        };
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let running = Arc::clone(&engine).start().await.expect("mixed inbound");
+        let proxy = running.addresses()[0].1;
+        let server = start_controller(engine, Some(SECRET)).await;
+        let address = server.address();
+        let origin = format!("Origin: {YACD}\r\n");
+
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("TCP origin");
+        let target = upstream.local_addr().expect("TCP origin address");
+        let mut forward = TcpStream::connect(proxy).await.expect("HTTP proxy connect");
+        let get = format!("GET http://{target}/held HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        forward.write_all(get.as_bytes()).await.expect("HTTP request");
+        let (mut forward_peer, _) = upstream.accept().await.expect("HTTP upstream");
+        assert_eq!(read_head(&mut forward_peer).await, get.as_bytes());
+
+        let mut connect = TcpStream::connect(proxy).await.expect("CONNECT proxy connect");
+        connect
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .expect("CONNECT request");
+        assert!(read_head(&mut connect).await.starts_with(b"HTTP/1.1 200 "));
+        let (_connect_peer, _) = upstream.accept().await.expect("CONNECT upstream");
+
+        let mut socks_connect = [5, 1, 0, 1, 127, 0, 0, 1, 0, 0];
+        socks_connect[8..].copy_from_slice(&target.port().to_be_bytes());
+        let (socks, _) = socks_request(proxy, socks_connect).await;
+        let (_socks_peer, _) = upstream.accept().await.expect("SOCKS upstream");
+
+        let udp_origin = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("UDP origin");
+        let (_control, reply) = socks_request(proxy, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        let relay = SocketAddrV4::new(
+            Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]),
+            u16::from_be_bytes([reply[8], reply[9]]),
+        );
+        let udp_client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("UDP client");
+        let mut datagram = [0, 0, 0, 1, 127, 0, 0, 1, 0, 0, b'x'];
+        let port = udp_origin.local_addr().expect("UDP origin address").port();
+        datagram[8..10].copy_from_slice(&port.to_be_bytes());
+        udp_client.send_to(&datagram, relay).await.expect("SOCKS datagram");
+        let mut buffer = [0; 64];
+        let (len, from) = udp_origin.recv_from(&mut buffer).await.expect("UDP upstream");
+        assert_eq!(&buffer[..len], b"x");
+        udp_origin.send_to(b"x", from).await.expect("UDP response");
+        let (len, _) = udp_client.recv_from(&mut buffer).await.expect("SOCKS UDP response");
+        assert_eq!(&buffer[..len], datagram.as_slice());
+
+        let expected = [
+            (forward.local_addr().expect("forward source").port(), "tcp", "HTTP"),
+            (connect.local_addr().expect("CONNECT source").port(), "tcp", "HTTPS"),
+            (socks.local_addr().expect("SOCKS source").port(), "tcp", "Socks5"),
+            (udp_client.local_addr().expect("UDP source").port(), "udp", "Socks5"),
+        ];
+        let mut websocket = open_websocket(address, &format!("/connections?{TOKEN}"), &origin).await;
+        let response = request(
+            address,
+            &format!("GET /connections HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{BEARER}{origin}\r\n"),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains(&format!("access-control-allow-origin: {YACD}\r\n")));
+        let rest: Value = serde_json::from_str(response_body(&response)).expect("REST snapshot");
+        let ws = read_snapshot(&mut websocket).await;
+        for snapshot in [rest, ws] {
+            let rows = snapshot["connections"].as_array().expect("connections array");
+            assert_eq!(rows.len(), expected.len());
+            for (port, network, ingress) in expected {
+                let port = port.to_string();
+                let metadata = rows
+                    .iter()
+                    .map(|row| &row["metadata"])
+                    .find(|meta| meta["sourcePort"] == port && meta["network"] == network)
+                    .expect("tracked flow");
+                assert_eq!(metadata["inboundName"], "shared");
+                assert_eq!(metadata["type"], ingress);
+            }
+        }
+        running.shutdown();
+    })
+    .await
+    .expect("mixed inbound flow deadline");
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn memory_websocket_streams_rss_and_http_returns_one_snapshot() {
@@ -232,9 +355,10 @@ async fn live_websocket_auth_keeps_query_tokens_out_of_http() {
 async fn secretless_snapshot_websockets_check_browser_origin() {
     let (_engine, server) = controller(None).await;
     let address = server.address();
-    let cross_origin = "Origin: https://other-dashboard.example\r\n";
+    let cross_origin = format!("Origin: {LOOKALIKE}\r\n");
+    let allowed_origin = format!("Origin: {YACD}\r\n");
     for path in ["/connections", "/memory"] {
-        let response = request(address, &handshake(path, cross_origin)).await;
+        let response = request(address, &handshake(path, &cross_origin)).await;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if path == "/memory" {
             assert!(response.starts_with("HTTP/1.1 501"), "{response}");
@@ -242,9 +366,33 @@ async fn secretless_snapshot_websockets_check_browser_origin() {
         }
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
         let _same_origin = open_websocket(address, path, "Origin: http://localhost\r\n").await;
-        let _allowed_origin =
-            open_websocket(address, path, "Origin: https://dashboard.example\r\n").await;
+        let _allowed_origin = open_websocket(address, path, &allowed_origin).await;
     }
+}
+
+#[tokio::test]
+async fn secretless_connection_cors_requires_the_configured_origin() {
+    let (_engine, server) = controller(None).await;
+    let preflight = |origin| {
+        format!(
+            "OPTIONS /connections HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n\r\n"
+        )
+    };
+    let allowed = request(server.address(), &preflight(YACD)).await;
+    assert!(allowed.starts_with("HTTP/1.1 204"), "{allowed}");
+    assert!(allowed.contains(&format!("access-control-allow-origin: {YACD}\r\n")));
+    assert!(allowed.contains("access-control-allow-headers: Authorization, Content-Type\r\n"));
+    assert!(allowed.contains("vary: Origin\r\n"));
+    let denied = request(server.address(), &preflight(LOOKALIKE)).await;
+    assert!(!denied.contains("access-control-allow-origin:"), "{denied}");
+    assert!(!denied.starts_with("HTTP/1.1 204"), "{denied}");
+
+    let engine = Arc::new(Engine::new(Config::default()).expect("engine"));
+    let server = start_controller(engine, None).await;
+    let origin = format!("Origin: {YACD}\r\n");
+    let denied = request(server.address(), &handshake("/connections", &origin)).await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+    assert!(!denied.contains("access-control-allow-origin:"), "{denied}");
 }
 
 #[tokio::test]

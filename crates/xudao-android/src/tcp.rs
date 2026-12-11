@@ -14,7 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::{Id, JoinError, JoinSet};
 use xudao_netstack::{FlowId, NetStack, SmoltcpNetStack, TcpFlow, TcpStream};
-use xudao_proxy::{ConnectionMeta, Dialer, PeekableStream, Target, TargetHost, TrafficHandler};
+use xudao_proxy::{
+    ConnectionMeta, Dialer, InboundType, PeekableStream, Target, TargetHost, TrafficHandler,
+};
 
 use crate::{OwnerProtocol, OwnerUidResolver};
 
@@ -194,7 +196,12 @@ async fn dispatch(
             process,
         };
         handler
-            .handle_tcp(target, Box::new(PeekableTcp(stream)), meta)
+            .handle_tcp_with_inbound_type(
+                target,
+                Box::new(PeekableTcp(stream)),
+                meta,
+                InboundType::Tun,
+            )
             .await
     };
     tokio::select! {

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Notify;
+use xudao_proxy::InboundType;
 
 /// Maximum number of simultaneously tracked connections.
 pub const MAX_TRACKED_CONNECTIONS: usize = 16_384;
@@ -63,6 +64,8 @@ pub struct ConnectionRecord {
     /// Best-effort executable path from `/proc/<pid>/exe`.
     pub process_path: Option<String>,
     pub network: ConnectionNetwork,
+    /// Flow ingress as observed by the caller that accepted it.
+    pub inbound_type: InboundType,
     pub started: SystemTime,
     upload: AtomicU64,
     download: AtomicU64,
@@ -135,6 +138,15 @@ impl Tracker {
         info: ConnectionInfo,
         network: ConnectionNetwork,
     ) -> Option<TrackedConnection> {
+        self.track_with_inbound_type(info, network, InboundType::Unknown)
+    }
+
+    pub(crate) fn track_with_inbound_type(
+        self: &Arc<Self>,
+        info: ConnectionInfo,
+        network: ConnectionNetwork,
+        inbound_type: InboundType,
+    ) -> Option<TrackedConnection> {
         let mut inner = lock(&self.inner);
         if inner.active.len() >= self.max_connections {
             return None;
@@ -159,6 +171,7 @@ impl Tracker {
             process_name: info.process_name,
             process_path: info.process_path,
             network,
+            inbound_type,
             started: SystemTime::now(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),

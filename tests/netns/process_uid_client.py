@@ -11,6 +11,9 @@ Modes:
 ``local6``
     IPv6 TCP from inside the proxy namespace (output REDIRECT). The UID rule
     must match and REJECT the connection.
+``local-echo``
+    IPv4 and IPv6 TCP control flows whose UID does not match the rule. Both
+    must echo and be reported as Redir.
 ``local-udp6-echo``
     IPv6 UDP from inside the proxy namespace through the TUN. The current UID
     must not match the UID rule, proving the capture and DIRECT control path.
@@ -23,6 +26,8 @@ Modes:
     and MATCH,DIRECT must deliver both.
 """
 
+import http.client
+import json
 import socket
 import sys
 
@@ -30,6 +35,31 @@ TARGET = ("198.51.100.2", 19003)
 TARGET6_TCP = ("2001:db8:2::2", 19003)
 TARGET6_UDP = ("2001:db8:2::2", 19001)
 PAYLOAD = b"process-uid"
+
+
+def records():
+    api = http.client.HTTPConnection("10.99.0.1", 17891, timeout=2)
+    try:
+        api.request("GET", "/connections")
+        response = api.getresponse()
+        assert response.status == 200, response.status
+        return json.load(response)["connections"]
+    finally:
+        api.close()
+
+
+def assert_ingress(client, target, network, ingress):
+    source_port = str(client.getsockname()[1])
+    rows = [
+        row["metadata"]
+        for row in records()
+        if row["metadata"]["sourcePort"] == source_port
+        and row["metadata"]["destinationIP"] == target[0]
+        and row["metadata"]["destinationPort"] == str(target[1])
+        and row["metadata"]["network"] == network
+    ]
+    assert len(rows) == 1, f"expected one active {ingress} {network} flow: {rows}"
+    assert rows[0]["type"] == ingress, f"expected {ingress} {network} flow: {rows}"
 
 
 def rejected_tcp_client(target, family):
@@ -58,13 +88,21 @@ def local6_client():
     rejected_tcp_client(TARGET6_TCP, "local IPv6")
 
 
+def tcp_echo(target, ingress):
+    with socket.create_connection(target, 5) as connection:
+        connection.sendall(PAYLOAD)
+        data = connection.recv(64)
+        assert data == PAYLOAD, f"unexpected {ingress} echo {data!r}"
+        assert_ingress(connection, target, "tcp", ingress)
+
+
+def local_echo():
+    for target in (TARGET, TARGET6_TCP):
+        tcp_echo(target, "Redir")
+
+
 def forwarded_client():
-    connection = socket.create_connection(TARGET, 5)
-    connection.settimeout(5)
-    connection.sendall(PAYLOAD)
-    data = connection.recv(64)
-    connection.close()
-    assert data == PAYLOAD, f"unexpected forwarded echo {data!r}"
+    tcp_echo(TARGET, "TProxy")
     print("forwarded IPv4 traffic without a local socket succeeded", flush=True)
 
 
@@ -74,6 +112,7 @@ def udp6_echo(payload):
     try:
         client.sendto(payload, TARGET6_UDP)
         data, peer = client.recvfrom(4096)
+        assert_ingress(client, TARGET6_UDP, "udp", "Tun")
     finally:
         client.close()
     assert peer[:2] == TARGET6_UDP, f"unexpected IPv6 UDP reply source {peer}"
@@ -103,12 +142,7 @@ def local_udp6_reject():
 
 
 def forwarded6_client():
-    connection = socket.create_connection(TARGET6_TCP, 5)
-    connection.settimeout(5)
-    connection.sendall(PAYLOAD)
-    data = connection.recv(64)
-    connection.close()
-    assert data == PAYLOAD, f"unexpected forwarded IPv6 echo {data!r}"
+    tcp_echo(TARGET6_TCP, "TProxy")
     print("forwarded IPv6 TCP without a local socket succeeded", flush=True)
 
     # The TCP roundtrip above primes neighbor discovery for the echo target so
@@ -118,9 +152,11 @@ def forwarded6_client():
 
 
 MODES = {
+    "ready": records,
     "local": local_client,
     "forwarded": forwarded_client,
     "local6": local6_client,
+    "local-echo": local_echo,
     "local-udp6-echo": local_udp6_echo,
     "local-udp6-reject": local_udp6_reject,
     "forwarded6": forwarded6_client,
@@ -130,7 +166,7 @@ MODES = {
 def main():
     if len(sys.argv) != 2 or sys.argv[1] not in MODES:
         raise SystemExit(
-            "usage: process_uid_client.py local|forwarded|local6|"
+            "usage: process_uid_client.py ready|local|forwarded|local6|local-echo|"
             "local-udp6-echo|local-udp6-reject|forwarded6"
         )
     MODES[sys.argv[1]]()

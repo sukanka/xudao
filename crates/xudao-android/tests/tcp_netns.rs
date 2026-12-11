@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use xudao_android::{OwnerProtocol, OwnerUidRegistry, TcpAdapter, TcpLimits, TcpStats};
 use xudao_core::{Engine, RunningServer};
-use xudao_proxy::{BoxedPeekableStream, ConnectionMeta, Target, TrafficHandler};
+use xudao_proxy::{BoxedPeekableStream, ConnectionMeta, InboundType, Target, TrafficHandler};
 
 const DEVICE: &str = "xudao-tcp0";
 const MTU: usize = 1500;
@@ -37,11 +37,24 @@ impl TrafficHandler for RecordingHandler {
         stream: BoxedPeekableStream,
         meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
+        self.handle_tcp_with_inbound_type(target, stream, meta, InboundType::Unknown)
+            .await
+    }
+
+    async fn handle_tcp_with_inbound_type(
+        &self,
+        target: Target,
+        stream: BoxedPeekableStream,
+        meta: ConnectionMeta,
+        inbound_type: InboundType,
+    ) -> xudao_proxy::Result<()> {
         self.metadata
             .send((target.clone(), meta.clone()))
             .await
             .expect("record TCP metadata");
-        self.engine.handle_tcp(target, stream, meta).await
+        self.engine
+            .handle_tcp_with_inbound_type(target, stream, meta, inbound_type)
+            .await
     }
 }
 
@@ -184,6 +197,14 @@ fn tcp_adapter_round_trips_through_a_real_dual_stack_tun() {
                     let mut request = [0; REQUEST.len()];
                     peer.read_exact(&mut request).await.unwrap();
                     assert_eq!(request.as_slice(), REQUEST);
+                    let source = held.local_addr().unwrap();
+                    let snapshot = server.engine().tracker().snapshot();
+                    let record = snapshot
+                        .connections
+                        .iter()
+                        .find(|record| record.source == source)
+                        .expect("tracked Android TCP flow");
+                    assert_eq!(record.inbound_type, InboundType::Tun);
                     stop.send(()).unwrap();
                     assert_eq!(peer.read(&mut [0]).await.expect("stop closes upstream"), 0);
                 };

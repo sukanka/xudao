@@ -39,7 +39,9 @@ use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id as TaskId, JoinError, JoinHandle as TaskHandle, JoinSet};
 use xudao_proxy::udp::{self, UdpSession};
-use xudao_proxy::{ConnectionMeta, ProxyError, Target, TargetHost, TrafficHandler, UdpFlow};
+use xudao_proxy::{
+    ConnectionMeta, InboundType, ProxyError, Target, TargetHost, TrafficHandler, UdpFlow,
+};
 
 use crate::ip::{
     DropClass, IPV4_HEADER_LEN, UDP_HEADER_LEN, UdpPacketError, encode_udp_packet, parse_udp,
@@ -864,7 +866,7 @@ async fn flow_task(
                 };
                 match relay_shared
                     .handler
-                    .handle_udp(flow, packets, reply_tx)
+                    .handle_udp_with_inbound_type(flow, packets, reply_tx, InboundType::Tun)
                     .await
                 {
                     Ok(()) => FlowOutcome::Closed,

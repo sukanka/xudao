@@ -25,7 +25,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::error::{ProxyError, Result};
-use crate::inbound::{ConnectionMeta, TrafficHandler};
+use crate::inbound::{ConnectionMeta, InboundType, TrafficHandler};
 use crate::target::Target;
 use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpFlow};
 
@@ -648,7 +648,12 @@ impl Association {
                     let _ = events.try_send(AssociationEvent::Activity);
                 }
             };
-            let handled = handler.handle_udp(flow, packets_rx, replies);
+            let handled = handler.handle_udp_with_inbound_type(
+                flow,
+                packets_rx,
+                replies,
+                InboundType::Socks5,
+            );
             let (handled, ()) = tokio::join!(handled, forward);
             if let Err(error) = handled {
                 tracing::debug!(

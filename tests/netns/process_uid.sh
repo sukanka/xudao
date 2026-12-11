@@ -14,11 +14,11 @@
 # IPv4 local output REDIRECT and IPv6 local output REDIRECT TCP clients are
 # rejected by their UID rule, proving SOCK_DIAG attribution for both families.
 # A local IPv6 UDP client is captured by the TUN; its first datagram is
-# attributed to the local UID and rejected (a control run with a UID outside
-# the rule echoes). Forwarded IPv4/IPv6 TCP and IPv6 UDP clients cross a veth
-# into the proxy namespace and have no client socket there, so attribution
-# must fail without failing the flow: the UID rule is false and MATCH routes
-# it DIRECT.
+# attributed to the local UID and rejected. Local TCP and UDP control flows
+# from a UID outside the rule echo. Forwarded IPv4/IPv6 TCP and IPv6 UDP
+# clients cross a veth into the proxy namespace and have no socket there.
+# The UID rule is false and MATCH routes them DIRECT. The echoed flows also
+# check their ingress type in the controller.
 #
 # PROCESS-NAME/PROCESS-PATH are intentionally not asserted: both depend on
 # /proc readability and the bounded scan deadline, so a busy host may return
@@ -96,6 +96,7 @@ cat >"$TMP/config.yaml" <<YAML
 mode: rule
 log-level: debug
 mixed-port: 17890
+external-controller: 10.99.0.1:17891
 
 tun:
   enable: true
@@ -185,7 +186,8 @@ while [ "$attempt" -lt 100 ]; do
     fi
     if ip netns exec "$NS" ip link show "$TUN" >/dev/null 2>&1 &&
         ip netns exec "$NS" nft list table inet xudao >/dev/null 2>&1 &&
-        ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x2/(0x)?2.*2024'; then
+        ip netns exec "$NS" ip -6 rule show | grep -Eq 'fwmark 0x2/(0x)?2.*2024' &&
+        ip netns exec "$NS" python3 "$TMP/process_uid_client.py" ready 2>/dev/null; then
         ready=1
         break
     fi
@@ -218,13 +220,13 @@ ip netns exec "$CLIENT_NS" python3 "$TMP/process_uid_client.py" forwarded ||
 run_as_client python3 "$TMP/process_uid_client.py" local6 ||
     fail "local IPv6 REDIRECT client was not rejected by its UID rule"
 
-# IPv6 local UDP is captured by the TUN. The control runs as root, whose UID is
-# not in the rule, so it proves the capture and DIRECT delivery work. When the
-# host cannot switch users the control would use the same UID as the reject
-# case and is skipped.
+# Local TCP and IPv6 TUN UDP controls run as root to verify capture and DIRECT
+# delivery. These controls require separate UIDs for the reject and echo cases.
 if [ -n "$CLIENT_GID" ]; then
+    ip netns exec "$NS" python3 "$TMP/process_uid_client.py" local-echo ||
+        fail "local REDIRECT TCP control failed delivery or ingress reporting"
     ip netns exec "$NS" python3 "$TMP/process_uid_client.py" local-udp6-echo ||
-        fail "local IPv6 TUN UDP control was not delivered"
+        fail "local IPv6 TUN UDP control failed delivery or ingress reporting"
 fi
 
 # The first datagram from the unprivileged client must be attributed and

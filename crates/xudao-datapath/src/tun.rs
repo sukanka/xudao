@@ -24,7 +24,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use xudao_proxy::udp::{self, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT, UdpFlow, UdpSession};
-use xudao_proxy::{ConnectionMeta, ProxyError, Target, TargetHost, TrafficHandler};
+use xudao_proxy::{ConnectionMeta, InboundType, ProxyError, Target, TargetHost, TrafficHandler};
 
 use crate::nft::{self, UdpCapture};
 use crate::tproxy;
@@ -497,7 +497,9 @@ fn spawn_flow(
                             process: None,
                         },
                     };
-                    handler.handle_udp(flow, packets, handler_tx).await
+                    handler
+                        .handle_udp_with_inbound_type(flow, packets, handler_tx, InboundType::Tun)
+                        .await
                 }
             }
         };

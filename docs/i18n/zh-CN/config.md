@@ -204,8 +204,12 @@ DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclas
 
 `GET /connections` 返回受跟踪连接的快照，包含 `downloadTotal`、`uploadTotal`、`memory`
 和 `connections`。连接条目包含字符串 ID、连接元数据、字节计数、开始时间、出站和路由规则。
-源端口和目标端口以字符串表示。跟踪器记录入站名称和网络类型，因此 `metadata.type`
-使用 `Unknown`。没有活动连接时，`connections` 为 `[]`。升级到 WebSocket 后立即发送完整快照，
+源端口和目标端口以字符串表示。`metadata.type` 按流使用 mihomo 的类型名称。HTTP 转发为 `HTTP`，
+HTTP CONNECT 为 `HTTPS`，SOCKS5 的 TCP 和 UDP 均为 `Socks5`。Linux 透明 TCP 恢复的原始目标
+与接收套接字的本地端点不同时显示 `Redir`，套接字保留原始目标且端口与监听端口不同时显示 `TProxy`。
+Linux TUN 的 UDP 以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。未提供入站类型的调用以及无法判定
+交付方式的 Linux 透明 TCP 使用 `Unknown`。没有活动连接时，`connections` 为 `[]`。
+升级到 WebSocket 后立即发送完整快照，
 之后每隔 `interval` 毫秒发送一次，默认 1,000 毫秒，超出 250–60,000 毫秒的请求返回 400。
 普通 HTTP DELETE 请求可关闭全部受跟踪连接，或按 ID 关闭单条连接。
 

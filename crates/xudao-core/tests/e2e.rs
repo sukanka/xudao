@@ -16,7 +16,7 @@ use xudao_config::{
     Socks5Outbound,
 };
 use xudao_core::Engine;
-use xudao_proxy::{ConnectionMeta, ProxyError, Target, TrafficHandler, UdpFlow};
+use xudao_proxy::{ConnectionMeta, InboundType, ProxyError, Target, TrafficHandler, UdpFlow};
 use xudao_rules::Rule;
 
 #[path = "sniff/dns.rs"]
@@ -472,6 +472,7 @@ async fn udp_quic_sni_routes_and_preserves_datagrams() {
         let [connection] = tracked.as_slice() else {
             panic!("expected one tracked UDP flow, got {tracked:?}");
         };
+        assert_eq!(connection.inbound_type, InboundType::Unknown);
         assert_eq!(connection.host.as_deref(), Some("example.com"));
         assert_eq!(connection.destination, address.to_string());
         assert_eq!(connection.destination_ip, Some(address.ip()));

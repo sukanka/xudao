@@ -25,8 +25,8 @@ use xudao_android::{
     build_udp_packet, parse_udp,
 };
 use xudao_proxy::{
-    ConnectionMeta, ProcessMetadata, ProxyError, Result as ProxyResult, Target, TargetHost,
-    TrafficHandler, UdpFlow,
+    ConnectionMeta, InboundType, ProcessMetadata, ProxyError, Result as ProxyResult, Target,
+    TargetHost, TrafficHandler, UdpFlow,
 };
 
 const MTU: usize = 1500;
@@ -116,6 +116,7 @@ struct RecordedFlow {
     process: Option<Arc<ProcessMetadata>>,
     target: Target,
     inbound: String,
+    inbound_type: InboundType,
     inbound_port: u16,
 }
 
@@ -156,8 +157,19 @@ impl TrafficHandler for EchoHandler {
     async fn handle_udp(
         &self,
         flow: UdpFlow,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Vec<u8>>,
+    ) -> ProxyResult<()> {
+        self.handle_udp_with_inbound_type(flow, packets, replies, InboundType::Unknown)
+            .await
+    }
+
+    async fn handle_udp_with_inbound_type(
+        &self,
+        flow: UdpFlow,
         mut packets: mpsc::Receiver<Vec<u8>>,
         replies: mpsc::Sender<Vec<u8>>,
+        inbound_type: InboundType,
     ) -> ProxyResult<()> {
         self.recorder
             .flows
@@ -170,6 +182,7 @@ impl TrafficHandler for EchoHandler {
                 process: flow.meta.process,
                 target: flow.target,
                 inbound: flow.meta.inbound.to_string(),
+                inbound_type,
                 inbound_port: flow.meta.inbound_port,
             });
         while let Some(payload) = packets.recv().await {
@@ -302,6 +315,7 @@ fn ipv4_flow_preserves_the_tuple_and_records_connection_meta() {
     assert_eq!(flows[0].client, client());
     assert_eq!(flows[0].client_remote, Some(target()));
     assert_eq!(flows[0].inbound, "vpn");
+    assert_eq!(flows[0].inbound_type, InboundType::Tun);
     assert_eq!(flows[0].inbound_port, 10_000);
     assert_eq!(
         flows[0].target,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use xudao_proxy::{ConnectionMeta, Dialer, Target, TargetHost, TrafficHandler};
+use xudao_proxy::{ConnectionMeta, Dialer, InboundType, Target, TargetHost, TrafficHandler};
 
 use crate::DataPathError;
 use crate::nft;
@@ -323,7 +323,7 @@ async fn handle_connection(
     // at the TPROXY loopback table, which would send replies for forwarded
     // clients back into the local stack.
     set_mark(stream.as_raw_fd(), crate::OUTBOUND_MARK)?;
-    let original = original_dst(&stream, proxy_port)?;
+    let (original, inbound_type) = original_dst(&stream, proxy_port)?;
     if let Some(target) = dns_tcp_target.filter(|_| original.port() == 53) {
         // Mark the local relay before connect to bypass transparent capture,
         // including when the DNS listener itself uses port 53.
@@ -342,27 +342,36 @@ async fn handle_connection(
     let target = Target::new(TargetHost::Ip(original.ip()), original.port())
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))?;
     handler
-        .handle_tcp(target, Box::new(stream), meta)
+        .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
         .await
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))
 }
 
-fn original_dst(stream: &TcpStream, proxy_port: u16) -> Result<SocketAddr, DataPathError> {
+fn original_dst(
+    stream: &TcpStream,
+    proxy_port: u16,
+) -> Result<(SocketAddr, InboundType), DataPathError> {
     let local = stream.local_addr()?;
     if local.port() != proxy_port {
         // TPROXY keeps the original destination as the socket's local address.
         // The accepted port therefore differs from the configured proxy port.
-        return Ok(local);
+        return Ok((local, InboundType::TProxy));
     }
-    // The local port matches the configured listener, so this socket can only
-    // be a locally REDIRECTed connection. Recover the pre-NAT destination;
-    // never guess the redirect target. A TPROXY connection whose original
-    // port happens to equal the proxy port also lands here and fails closed if
-    // the kernel cannot report an original destination.
-    match local {
+    // Both REDIRECT and TPROXY aimed at the listener port can reach this
+    // branch. Preserve destination recovery and require a changed endpoint
+    // as evidence of REDIRECT.
+    let original = match local {
         SocketAddr::V4(_) => original_dst_v4(stream),
         SocketAddr::V6(_) => original_dst_v6(stream),
-    }
+    }?;
+    let inbound_type = if original.port() != local.port()
+        || original.ip().to_canonical() != local.ip().to_canonical()
+    {
+        InboundType::Redir
+    } else {
+        InboundType::Unknown
+    };
+    Ok((original, inbound_type))
 }
 
 fn original_dst_v4(stream: &TcpStream) -> Result<SocketAddr, DataPathError> {

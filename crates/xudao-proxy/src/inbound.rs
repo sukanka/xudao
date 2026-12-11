@@ -36,6 +36,33 @@ impl Default for InboundOptions {
     }
 }
 
+/// The ingress observed for a flow, using mihomo dashboard labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InboundType {
+    #[default]
+    Unknown,
+    Http,
+    Https,
+    Socks5,
+    Redir,
+    TProxy,
+    Tun,
+}
+
+impl InboundType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Http => "HTTP",
+            Self::Https => "HTTPS",
+            Self::Socks5 => "Socks5",
+            Self::Redir => "Redir",
+            Self::TProxy => "TProxy",
+            Self::Tun => "Tun",
+        }
+    }
+}
+
 /// Process and UID attribution for the client socket.
 ///
 /// Attribution is best-effort. `uid` is the socket's creator UID when the
@@ -84,6 +111,18 @@ pub trait TrafficHandler: Send + Sync {
         meta: ConnectionMeta,
     ) -> Result<()>;
 
+    /// Handle a TCP stream whose ingress is known to the caller.
+    /// The default delegates to [`Self::handle_tcp`].
+    async fn handle_tcp_with_inbound_type(
+        &self,
+        target: Target,
+        stream: BoxedPeekableStream,
+        meta: ConnectionMeta,
+        _inbound_type: InboundType,
+    ) -> Result<()> {
+        self.handle_tcp(target, stream, meta).await
+    }
+
     /// Handle one UDP flow.
     ///
     /// Implementations that only support TCP keep this default, which reports a
@@ -98,6 +137,18 @@ pub trait TrafficHandler: Send + Sync {
         Err(ProxyError::Unsupported(
             "UDP is not supported by this traffic handler".to_string(),
         ))
+    }
+
+    /// Handle a UDP flow whose ingress is known to the caller.
+    /// The default delegates to [`Self::handle_udp`].
+    async fn handle_udp_with_inbound_type(
+        &self,
+        flow: UdpFlow,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Vec<u8>>,
+        _inbound_type: InboundType,
+    ) -> Result<()> {
+        self.handle_udp(flow, packets, replies).await
     }
 }
 
@@ -222,8 +273,10 @@ async fn handle_connection(
                 "HTTP is disabled on this inbound".to_string(),
             ));
         }
-        let target = http_handshake(&mut stream).await?;
-        return handler.handle_tcp(target, Box::new(stream), meta).await;
+        let (target, inbound_type) = http_handshake(&mut stream).await?;
+        return handler
+            .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
+            .await;
     }
 
     if !protocols.socks {
@@ -232,7 +285,11 @@ async fn handle_connection(
         ));
     }
     match socks5_handshake(&mut stream).await? {
-        Socks5Request::Connect(target) => handler.handle_tcp(target, Box::new(stream), meta).await,
+        Socks5Request::Connect(target) => {
+            handler
+                .handle_tcp_with_inbound_type(target, Box::new(stream), meta, InboundType::Socks5)
+                .await
+        }
         Socks5Request::UdpAssociate(request) => {
             let Some(relay) = relay else {
                 socks5_reply(&mut stream, 0x07).await;
@@ -366,7 +423,7 @@ async fn socks5_reply(stream: &mut TcpStream, code: u8) {
         .await;
 }
 
-async fn http_handshake(stream: &mut TcpStream) -> Result<Target> {
+async fn http_handshake(stream: &mut TcpStream) -> Result<(Target, InboundType)> {
     let head = match http::peek_head(stream, 16 * 1024, http::HEAD_TIMEOUT).await {
         Ok(head) => head,
         Err(error) => {
@@ -395,13 +452,13 @@ async fn http_handshake(stream: &mut TcpStream) -> Result<Target> {
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        return Ok(target);
+        return Ok((target, InboundType::Https));
     }
 
     // Absolute-form requests are valid for a proxy. Leave the head in the
     // socket: the relay forwards it, and any body, to the origin unchanged.
     match http::parse_forward_target(request.target) {
-        Ok(target) => Ok(target),
+        Ok(target) => Ok((target, InboundType::Http)),
         Err(error) => {
             http::write_status(stream, "400 Bad Request").await?;
             Err(error)

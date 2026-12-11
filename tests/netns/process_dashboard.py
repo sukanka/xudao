@@ -123,6 +123,7 @@ def browser_flow(program, directory, user, target):
                 ]
                 check(bool(rows), "BROWSER_RECORD")
                 meta = rows[0]
+                check(meta.get("type") == "HTTP", "BROWSER_INGRESS_TYPE")
                 local_port = int(meta["sourcePort"])
                 inodes = set()
                 for table in ("tcp", "tcp6"):
@@ -285,6 +286,7 @@ def scenario(
                 check(len(rows) == 1, "RECORD_COUNT")
                 row = rows[0]
                 meta = row["metadata"]
+                check(meta.get("type") == "HTTPS", "CONNECT_INGRESS_TYPE")
                 exe = os.readlink(f"/proc/{client.pid}/exe")
                 name_ok = meta.get("process", "") == (
                     Path(exe).name if expected_name else ""
@@ -361,6 +363,7 @@ def transparent_udp(binary, directory, client_user, service_user):
                 rows = [r for r in records() if r["metadata"].get("network") == "udp"]
                 check(len(rows) == 1, "TUN_UDP_RECORD")
                 meta = rows[0]["metadata"]
+                check(meta.get("type") == "Tun", "TUN_UDP_INGRESS_TYPE")
                 exe = os.readlink(f"/proc/{client.pid}/exe")
                 check(
                     meta.get("uid") == client_user.pw_uid
