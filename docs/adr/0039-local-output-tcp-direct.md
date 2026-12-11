@@ -128,16 +128,32 @@ This experiment establishes only the IPv4 nft_compat verdict mechanism. It is no
 
 ### Privileged local E2E
 
-The privileged local fixture (`tests/netns/local_tcp_direct.py`) passed on this kernel with the `0f514800` binary and fixture `2fb59c9`. It runs the real daemon in disposable router and peer namespaces and asserts:
+The privileged local fixture (`tests/netns/local_tcp_direct.py`) passed on this kernel with the `0f514800` binary and fixture `2fb59c9`. It runs the real daemon in disposable router and peer namespaces and observed:
 
 - IPv4/IPv6 literal DIRECT reach the peer once with the router's original source; the local counter increments; a later foreign output filter sees the packets; nothing is redirected.
 - Nonmatching v4/v6 misses do not increment the local counter, do not reach the peer, and traverse the output redirect.
 - TCP/53, UDP, and UDP/53 do not increment the local counter and remain on their existing paths.
-- A held TCP flow survives a policy-swapping SIGHUP reload without re-entering the admission, creating a new peer connection, or being redirected; new v4/v6 misses redirect and new direct flows admit after resume.
+- A held direct TCP flow survives a policy-swapping SIGHUP reload without re-entering the admission, creating a new peer connection, or being redirected; new v4/v6 misses redirect and new direct flows admit after resume.
 - Cleanup removes the owned `inet xudao` table, TUN, eBPF maps/programs, policy-routing state, and listener.
 - `xt_bpf`/`nft_compat` prerequisites are checked; the fixture never loads or unloads modules and skips in optional mode when they are absent.
 
-This is a disposable-netns test, not a host deployment, and it makes no throughput or latency claim. Configuration, a loaded program, or a zero counter is not traffic proof; only the positive counter/peer observation is.
+This is a disposable-netns test, not a host deployment, and it makes no throughput or latency claim. Configuration, a loaded program, or a zero counter is not traffic proof; only the positive counter/peer observation is. The decision is accepted, but this fixture is partial evidence and does not discharge the full acceptance criteria.
+
+### Remaining acceptance criteria
+
+The following original criteria remain required and are not established by this fixture:
+
+- IPv4 and IPv6 Proxy/Punt/non-DIRECT redirection with the original destination preserved. The fixture observes the redirect path but does not read `SO_ORIGINAL_DST` at the listener.
+- Established redirected TCP flow retention across reload, admission stop, and republish; only a held direct flow across a policy-swapping reload is observed. Publication failure or stop leaving new SYNs redirected is also not exercised.
+- Unusual packet forms: IPv6 extension headers, IPv4-mapped/malformed IPv6, IP options, fragments, nonzero skb or conntrack marks, and earlier-mutated tuples. The fixture uses ordinary headers.
+- No blanket bypass for Punt, Proxy, conditional TCP, fake-IP, sniffing, first-rule barriers, translated, unknown, and existing IPv6 bypass destinations. The fixture covers nonmatching destinations, TCP/53, UDP, and UDP/53.
+- No skb or conntrack mark, policy route, TC egress filter, or cgroup attachment. The fixture checks the client socket `SO_MARK` and cleanup state, not the full kernel state set.
+- Missing `xt_bpf`, missing object, insertion failure, and cleanup-failure fallback. The fixture checks prerequisites and successful cleanup; optional mode skips when modules are absent rather than exercising daemon fallback.
+- The process is not elevated and does not receive `CAP_SYS_MODULE`; this is not a runtime assertion in the fixture.
+
+### Verification coverage
+
+In-tree unit tests cover local plan projection (only `ACTION_DIRECT` with condition zero; conditional TCP and UDP request actions suppress), the xt_bpf v1 layout, netlink batch shape, foreign-hook reservation rejection, and exact private-rule shape. This report does not claim those tests were run for this change. The kernel loader test is `#[ignore]`d behind `CAP_BPF`/`CAP_NET_ADMIN` and is not claimed as run. The only network coverage asserted here is the privileged fixture result above; it is not a host deployment or a performance run.
 
 ## Consequences
 
