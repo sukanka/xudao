@@ -1,39 +1,41 @@
 # 0038. eBPF enabled by default on Linux distributions
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-12
 - Deciders: xudao maintainers
 - Related: [0002](0002-hybrid-linux-datapath.md), [0007](0007-zero-downtime-reload.md), [0010](0010-ebpf-fast-path.md), [0012](0012-ebpf-proxied-redirect.md), [0027](0027-ebpf-port-rules.md)
 
 ## Context
 
-eBPF is currently opt-in at two layers: the `ebpf` cargo feature is
-non-default, and `ebpf.enable` defaults to false in both configuration
-frontends. This keeps lean, library, and Android builds safe, but makes the
-Linux fast path easy to miss. The requested product default is that the Linux
-daemon distribution ships eBPF support and a trusted embedded object, and that
-configuration is eligible unless explicitly opted out. Safety should come from
-an explicit ingress list, not from a hidden enable toggle. Android remains a
-separate platform and is never implicitly opted in.
+eBPF was opt-in at two layers: the `ebpf` cargo feature was non-default, and
+`ebpf.enable` defaulted to false in both configuration frontends. That kept
+lean, library, and Android builds safe but made the Linux fast path easy to
+miss. The Linux daemon distribution should ship eBPF support and a verified
+embedded object, and configuration should be eligible unless explicitly opted
+out. Safety comes from an explicit ingress list, not a hidden enable toggle.
+Android remains separate and is never implicitly opted in.
 
 The classifier ABI, plan eligibility, reload protocol, and fallback behavior
-are unchanged; see ADRs 0010, 0012, and 0027. This ADR changes only the default
-posture and the packaging contract.
+are unchanged; see ADRs 0010, 0012, and 0027. This ADR changes the default
+posture and the packaging contract only.
 
 ## Decision
 
 ### Build and packaging
 
-- Linux daemon distribution builds enable the `ebpf` feature by default and
-  embed an object produced by the trusted release workflow: pinned toolchain,
-  verified ELF and `.BTF`, checksummed artifact. Production packages fail their
-  build or release when the object is absent or invalid; they must not silently
-  ship an empty or placeholder object.
+- The Linux daemon build enables the `ebpf` feature by default and embeds the
+  object produced by the documented release steps: `cargo xtask ebpf build`,
+  `cargo xtask ebpf verify`, then `cargo build --locked --release -p xudao`.
+  Verification checks the object and its `.BTF` section; this decision does not
+  require a separate pinned or checksummed workflow.
+- A developer build that omits the object still compiles and falls back at
+  runtime. Production packages use the verified release binary and must not
+  ship an object-less build as if eBPF were included.
 - Reusable libraries and all Android builds do not opt in unconditionally. The
   `xudao` CLI `--no-default-features` build remains lean, without `aya`, the
-  loader, or an embedded object. Android never implicitly enables eBPF:
-  unrooted `VpnService` is unchanged, and rooted use requires the explicit root
-  helper.
+  loader, or an embedded object; it retains the workspace Rust 1.88 baseline.
+  The default daemon graph needs the `aya` toolchain (Rust 1.98+), and the
+  `ssh` graph needs Rust 1.89+.
 - Neither build nor runtime edits host configuration or attaches outside the
   explicit interfaces below.
 
@@ -51,8 +53,7 @@ posture and the packaging contract.
     unattached. Keep normal TPROXY/TUN capture, install no TC or nftables eBPF
     state, do not probe for interfaces, and do not emit noisy errors.
   - `require = true` with enabled but no list: reject the configuration before
-    activation at startup or reload, rather than running an unsatisfiable
-    requirement.
+    activation at startup or reload.
   - Explicit `enable = false`: opt out. A supplied list is inert and keeps the
     existing warning.
   - Omitted `enable` with a supplied list: attempt attachment automatically.
@@ -75,13 +76,13 @@ posture and the packaging contract.
 
 - Linux packages get the fast path by default when operators list interfaces;
   an empty optional list remains a safe normal-capture configuration.
-- Release engineering must gate on a real verified object and the per-target
-  profiles (Linux 6.18+; GKI 6.1 variant for the rooted Android helper), and
-  must not produce empty production objects.
+- Release steps must build and verify the object before the release binary. The
+  process needs no additional pinned or checksummed object workflow beyond the
+  existing verification.
 - Migration: interface lists previously supplied while eBPF was disabled were
   inert and warned. Under the new default they become eligible and may attach.
   Operators relying on inert lists must set `enable = false` explicitly.
-  Release notes and `docs/config.md` must call this out when implemented.
+  Release notes and user docs call this out.
 - Lean, library, and Android builds are unchanged; default-feature disabling
   remains supported for size- or platform-restricted builds.
 - eBPF still does not promise universal attachment. Unsupported plans or hosts
@@ -97,5 +98,5 @@ posture and the packaging contract.
   platform boundaries.
 - Require a list with the new default and fail otherwise: rejected; safe normal
   capture is preferable when eBPF is optional.
-- Fail at runtime when the object is absent: rejected for lean and unsupported
-  builds; packaging, not runtime, must prevent empty production objects.
+- Fail at runtime when the object is absent: rejected for lean and developer
+  builds; packaging selects the verified release binary.
