@@ -164,7 +164,7 @@ jobs:
             echo "kernel BTF (/sys/kernel/btf/vmlinux) is required" >&2
             exit 1
           }
-          for tool in bpftool ip nft nsenter python3 ss sudo sysctl taskset tc unshare; do
+          for tool in bpftool ip nft nsenter prlimit python3 setpriv ss sudo sysctl taskset tc unshare; do
             command -v "$tool" >/dev/null || {
               echo "$tool is required" >&2
               exit 1
@@ -200,7 +200,8 @@ jobs:
           sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf.o target/debug/xudao
       - name: Run privileged eBPF network-namespace tests
         # The ignored target includes ebpf_forwarded_netns,
-        # ebpf_port_rules_netns, and local_tcp_direct_netns.
+        # ebpf_port_rules_netns, local_tcp_direct_netns, and the non-root
+        # service-boundary profile local_tcp_direct_service_netns.
         run: |
           CARGO_BIN=$(command -v cargo)
           sudo --preserve-env=PATH,RUSTUP_HOME,CARGO_HOME \

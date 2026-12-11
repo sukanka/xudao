@@ -19,6 +19,7 @@ passwordless sudo, after an administrator has made ``xt_bpf`` and
 import argparse
 from contextlib import ExitStack, contextmanager
 import ipaddress
+import errno
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,34 @@ CLEAN_ENV = {
     if key.lower() not in PROXY_ENV
 }
 CLEAN_ENV.update(LC_ALL="C", RUST_LOG="debug", TOKIO_WORKER_THREADS="1")
+SERVICE_UID = 65534
+SERVICE_GID = 65534
+SERVICE_MEMLOCK = 8 * 1024 * 1024
+SERVICE_CAP_BITS = ((39, "bpf"), (12, "net_admin"), (13, "net_raw"), (10, "net_bind_service"))
+SERVICE_CAPS = sum(1 << bit for bit, _name in SERVICE_CAP_BITS)
+SERVICE_CAP_ADD = "+bpf,+net_admin,+net_raw,+net_bind_service"
+SERVICE_FORBIDDEN = (
+    (16, "cap_sys_module"),
+    (19, "cap_sys_ptrace"),
+    (21, "cap_sys_admin"),
+    (24, "cap_sys_resource"),
+    (38, "cap_perfmon"),
+)
+SECURE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+SETPRIV = shutil.which("setpriv") or "/usr/bin/setpriv"
+PRLIMIT = shutil.which("prlimit") or "/usr/bin/prlimit"
+
+
+def service_env(scratch):
+    env = dict(CLEAN_ENV)
+    env.update(
+        PATH=SECURE_PATH,
+        HOME=str(scratch),
+        TMPDIR=str(scratch),
+        USER="nobody",
+        LOGNAME="nobody",
+    )
+    return env
 
 
 def require(condition, message):
@@ -265,6 +294,161 @@ def binary_prerequisite(mode, binary):
         unavailable(mode, f"xudao binary at {binary} is not a real build")
 
 
+def file_capabilities(binary):
+    try:
+        return os.getxattr(str(binary), "security.capability")
+    except OSError as error:
+        if error.errno in (errno.ENODATA, errno.ENOTSUP):
+            return b""
+        raise
+
+
+def service_prerequisites(args):
+    for tool in (SETPRIV, PRLIMIT):
+        require(
+            Path(tool).is_file() and os.access(tool, os.X_OK),
+            f"service profile requires executable {tool}",
+        )
+    for helper in ("nft", "ip", "tc"):
+        require(
+            shutil.which(helper, path=SECURE_PATH) is not None,
+            f"service profile requires {helper} in secure PATH {SECURE_PATH}",
+        )
+    require(
+        not file_capabilities(args.bin),
+        f"service profile requires no file capabilities on {args.bin}",
+    )
+
+
+def max_locked_memory(limits_path):
+    for line in Path(limits_path).read_text().splitlines():
+        if line.startswith("Max locked memory"):
+            fields = line.split()
+            require(len(fields) >= 5, f"unexpected limits line: {line}")
+            number = lambda value: None if value == "unlimited" else int(value)
+            return [number(fields[3]), number(fields[4])]
+    raise BenchmarkError(f"Max locked memory is missing from {limits_path}")
+
+
+def boundary_payload(status_path, limits_path, binary, config, scratch):
+    status = {}
+    for line in Path(status_path).read_text().splitlines():
+        key, separator, value = line.partition(":")
+        if separator:
+            status[key] = value.strip()
+    caps = {
+        name.lower(): int(status[f"Cap{name}"], 16)
+        for name in ("Inh", "Prm", "Eff", "Bnd", "Amb")
+    }
+    return {
+        "uid": [int(value) for value in status["Uid"].split()],
+        "gid": [int(value) for value in status["Gid"].split()],
+        "caps": caps,
+        "no_new_privs": int(status["NoNewPrivs"]),
+        "memlock": max_locked_memory(limits_path),
+        "binary_exec": os.access(binary, os.X_OK),
+        "config_read": os.access(config, os.R_OK),
+        "scratch_write": os.access(scratch, os.W_OK),
+    }
+
+
+def boundary_probe(binary, config, scratch):
+    payload = boundary_payload(
+        "/proc/self/status", "/proc/self/limits", binary, config, scratch
+    )
+    print(json.dumps(payload), flush=True)
+    return 0
+
+
+def verify_service_payload(payload, label):
+    require(payload["uid"] == [SERVICE_UID] * 4, f"{label}: UID is {payload['uid']}")
+    require(payload["gid"] == [SERVICE_GID] * 4, f"{label}: GID is {payload['gid']}")
+    for capability in ("inh", "prm", "eff", "bnd", "amb"):
+        require(
+            payload["caps"][capability] == SERVICE_CAPS,
+            f"{label}: Cap{capability.title()} {payload['caps'][capability]:#x} "
+            f"!= {SERVICE_CAPS:#x}",
+        )
+    require(payload["no_new_privs"] == 1, f"{label}: NoNewPrivs is {payload['no_new_privs']}")
+    require(
+        payload["memlock"] == [SERVICE_MEMLOCK, SERVICE_MEMLOCK],
+        f"{label}: max locked memory is {payload['memlock']}",
+    )
+    require(
+        payload["binary_exec"] and payload["config_read"] and payload["scratch_write"],
+        f"{label}: binary/config/scratch access is {payload}",
+    )
+    for bit, name in SERVICE_FORBIDDEN:
+        for capability in ("eff", "amb", "bnd"):
+            require(
+                payload["caps"][capability] & (1 << bit) == 0,
+                f"{label}: forbidden {name} is present in Cap{capability.title()}",
+            )
+
+
+def service_prefix():
+    return [
+        PRLIMIT,
+        f"--memlock={SERVICE_MEMLOCK}:{SERVICE_MEMLOCK}",
+        "--",
+        SETPRIV,
+        f"--reuid={SERVICE_UID}",
+        f"--regid={SERVICE_GID}",
+        "--clear-groups",
+        f"--inh-caps=-all,{SERVICE_CAP_ADD}",
+        f"--ambient-caps=-all,{SERVICE_CAP_ADD}",
+        f"--bounding-set=-all,{SERVICE_CAP_ADD}",
+        "--no-new-privs",
+    ]
+
+
+def verify_service_boundary(args, router, binary, config, scratch):
+    command = exe_in(
+        router, args.router_cpu, *service_prefix(), sys.executable, "-B", __file__,
+        "boundary-probe", str(binary), str(config), str(scratch),
+    )
+    with clean_child(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env=service_env(scratch),
+    ) as process:
+        line = read_line(process, 10)
+        require(process.wait(10) == 0, f"service boundary probe failed: {line}")
+    payload = json.loads(line)
+    verify_service_payload(payload, "service boundary probe")
+    print(
+        f"ok service boundary probe uid={payload['uid'][0]} gid={payload['gid'][0]} "
+        f"eff={payload['caps']['eff']:#x} amb={payload['caps']['amb']:#x} "
+        f"bnd={payload['caps']['bnd']:#x} memlock={payload['memlock']} file_caps=none",
+        flush=True,
+    )
+
+
+def verify_service_process(pid, binary, config, scratch, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not Path(f"/proc/{pid}").exists():
+            return False
+        status_path = Path(f"/proc/{pid}/status")
+        limits_path = Path(f"/proc/{pid}/limits")
+        if status_path.exists() and limits_path.exists():
+            try:
+                same_binary = os.path.samefile(f"/proc/{pid}/exe", binary)
+            except OSError:
+                same_binary = False
+            if same_binary:
+                payload = boundary_payload(status_path, limits_path, binary, config, scratch)
+                verify_service_payload(payload, "service daemon")
+                print(
+                    f"ok service daemon uid={payload['uid'][0]} gid={payload['gid'][0]} "
+                    f"eff={payload['caps']['eff']:#x} amb={payload['caps']['amb']:#x} "
+                    f"bnd={payload['caps']['bnd']:#x} memlock={payload['memlock']}",
+                    flush=True,
+                )
+                return True
+        time.sleep(0.05)
+    return False
+
+
 def policy_text(swapped):
     direct4, direct6 = (MISS4, MISS6) if swapped else (DIRECT4, DIRECT6)
     reject4, reject6 = (DIRECT4, DIRECT6) if swapped else (MISS4, MISS6)
@@ -338,8 +522,8 @@ def configure_network(router, peer):
 
 
 @contextmanager
-def clean_child(command, *, grace=1, **kwargs):
-    process = subprocess.Popen(command, env=CLEAN_ENV, text=True, **kwargs)
+def clean_child(command, *, grace=1, env=CLEAN_ENV, **kwargs):
+    process = subprocess.Popen(command, env=env, text=True, **kwargs)
     try:
         yield process
     finally:
@@ -364,6 +548,11 @@ def daemon_hint(log):
             "build the integrated ADR 0039 artifact"
         )
     for code in (
+        "ebpf.unavailable.kernel",
+        "ebpf.unavailable.btf",
+        "ebpf.unavailable.cap",
+        "ebpf.unavailable.object",
+        "ebpf.unavailable.unsupported",
         "ebpf.local_tcp.unavailable.module",
         "ebpf.local_tcp.unavailable.object",
         "ebpf.local_tcp.load",
@@ -911,6 +1100,8 @@ def run(args):
     platform_prerequisites()
     module_prerequisites(args.mode)
     binary_prerequisite(args.mode, args.bin)
+    if args.profile == "service":
+        service_prerequisites(args)
     available = sorted(os.sched_getaffinity(0))
     if args.cpus:
         require(len(args.cpus) in (1, 2), "--cpus accepts one or two CPU ids")
@@ -924,6 +1115,7 @@ def run(args):
 
     with tempfile.TemporaryDirectory(prefix="xdlt-") as directory, ExitStack() as stack:
         scratch = Path(directory)
+        os.chmod(scratch, 0o777)
         router, peer = Netns(stack), Netns(stack)
         configure_network(router, peer)
         events = scratch / "peer.jsonl"
@@ -939,14 +1131,33 @@ def run(args):
         preexisting_programs = program_ids(router)
         config = scratch / "xudao.yaml"
         config.write_text(policy_text(False))
+        os.chmod(config, 0o644)
+        if args.profile == "service":
+            verify_service_boundary(args, router, args.bin, config, scratch)
         log = scratch / "daemon.log"
         log_stream = log.open("w")
+        if args.profile == "service":
+            daemon_command = exe_in(
+                router, router_cpu, *service_prefix(), str(args.bin), "run", "-f", str(config)
+            )
+            daemon_env = service_env(scratch)
+        else:
+            daemon_command = exe_in(router, router_cpu, str(args.bin), "run", "-f", str(config))
+            daemon_env = CLEAN_ENV
         daemon = subprocess.Popen(
-            exe_in(router, router_cpu, str(args.bin), "run", "-f", str(config)),
-            env=CLEAN_ENV, text=True, stdout=log_stream, stderr=subprocess.STDOUT,
+            daemon_command, env=daemon_env, cwd=scratch,
+            text=True, stdout=log_stream, stderr=subprocess.STDOUT,
         )
         completed = False
         try:
+            if args.profile == "service" and not verify_service_process(
+                daemon.pid, args.bin, config, scratch
+            ):
+                print(
+                    "service daemon exited before its process boundary could be inspected; "
+                    "the pre-daemon boundary probe remains authoritative",
+                    file=sys.stderr,
+                )
             wait_for_daemon(daemon, log)
             owned_maps = map_ids(router) - preexisting_maps
             owned_programs = program_ids(router) - preexisting_programs
@@ -1014,6 +1225,9 @@ def main():
         return capture_main(
             interface, family, local, int(local_port), remote, int(remote_port), int(seconds)
         )
+    if command == ["boundary-probe"]:
+        _, _, binary, config, scratch = sys.argv
+        return boundary_probe(Path(binary), Path(config), Path(scratch))
     if command == ["tcp-hold"]:
         _, _, host, port, ready, go = sys.argv
         try:
@@ -1035,6 +1249,11 @@ def main():
     parser.add_argument("--run", action="store_true", help="opt in to the privileged test")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/xudao")
     parser.add_argument("--cpus", type=int, nargs="+", metavar="CPU")
+    parser.add_argument(
+        "--profile", choices=("root", "service"), default="root",
+        help="service runs the daemon as UID 65534 with the systemd-equivalent "
+             "capability set, NoNewPrivileges and an 8 MiB memlock limit",
+    )
     parser.add_argument(
         "--mode", choices=("require", "optional"), default="require",
         help="optional exits 77 only for missing platform/module prerequisites; "
