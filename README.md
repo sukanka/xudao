@@ -197,9 +197,13 @@ The historical ABI 2 comparison can be reproduced with its original binaries.
 ## Packaging
 
 The distribution helpers build Debian, Arch, and RPM packages. The Debian and
-RPM helpers package `target/release/xudao`; the Arch package builds from source.
-The manual installation guide covers systemd capabilities and provider cache
-permissions. [Package builders](docs/packaging-linux.md) ·
+RPM helpers package a prebuilt `target/release/xudao` and require the exact
+trusted generic eBPF object (`target/ebpf/xudao-ebpf.o`), or point them at
+another object with `--ebpf-object PATH` / `XUDAO_EBPF_OBJECT`; they verify the
+object and its embedded bytes offline without executing the binary. The Arch
+package builds and verifies the object from clean source. The manual
+installation guide covers systemd capabilities and provider cache permissions.
+[Package builders](docs/packaging-linux.md) ·
 [Manual installation](packaging/README.md) · [Service unit](packaging/common/xudao.service)
 
 ## Run

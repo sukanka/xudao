@@ -386,6 +386,8 @@ lose their connection. A VMess physical session also has the AEAD limit of
 
 [Chinese configuration reference](i18n/zh-CN/config.md)
 
+<a id="41-ebpf-fast-path-opt-in"></a>
+
 ### 4.1 eBPF fast path
 
 The eBPF TC `cls_bpf` classifier is enabled by default in Linux daemon builds

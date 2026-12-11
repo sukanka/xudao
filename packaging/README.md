@@ -24,6 +24,11 @@ separately and is not covered here.
   kernel with BTF (`/sys/kernel/btf/vmlinux`), `CAP_BPF` plus `CAP_NET_ADMIN`,
   and an explicit LAN interface list. `tc` from iproute2 is used for qdisc
   cleanup and startup reconciliation.
+- For distribution packaging, the exact trusted generic eBPF object
+  (`target/ebpf/xudao-ebpf.o` by default, or `--ebpf-object PATH` /
+  `XUDAO_EBPF_OBJECT`). Building and verifying it needs nightly cargo/rustc with
+  matching `rust-src`, `bpf-linker`, `python3`, and `readelf` or
+  `llvm-readelf`.
 - For non-transparent SOCKS/HTTP mode, no capabilities and no helper binaries
   are required: an unprivileged user can bind an unprivileged port and serve
   local clients.
@@ -35,6 +40,13 @@ cargo xtask ebpf build
 cargo xtask ebpf verify
 cargo build --locked --release -p xudao
 ```
+
+The Debian and RPM helpers package a prebuilt daemon and require the exact
+trusted generic object (`target/ebpf/xudao-ebpf.o`, or `--ebpf-object PATH` /
+`XUDAO_EBPF_OBJECT`). They verify the object and its exact embedded bytes
+offline without executing the binary and reject featureless or empty-object
+builds. The Arch source package builds and verifies the object from clean
+source.
 
 The daemon build enables eBPF by default. A developer build without the object
 still compiles; the runtime reports `ebpf.unavailable.object` and falls back to
@@ -170,9 +182,15 @@ After restart, the log line `eBPF fast path started` lists the attached
 interfaces; configuration alone only makes eBPF eligible. Fallback logs `eBPF
 fast path unavailable` with a stable code. A list written while eBPF was
 disabled was previously inert; under the new default it is attempted after
-restart. Set `enable = false` to keep it inert. The config guide covers prefix
-eligibility and the additional TUN, routing, and mark requirements for IPv4 UDP
-delivery. [eBPF configuration](../docs/config.md#41-ebpf-fast-path) ·
+restart. Set `enable = false` to keep it inert.
+
+Distribution packages use the exact generic object. The Debian and RPM helpers
+accept `--ebpf-object PATH` or `XUDAO_EBPF_OBJECT` and verify the embedded
+bytes offline; the Arch source package builds and verifies it from clean
+source. These checks do not execute the target binary.
+
+The config guide covers prefix eligibility and the additional TUN, routing, and
+mark requirements for IPv4 UDP delivery. [eBPF configuration](../docs/config.md#41-ebpf-fast-path) ·
 [DIRECT behavior](../docs/adr/0010-ebpf-fast-path.md) · [UDP delivery](../docs/adr/0012-ebpf-proxied-redirect.md)
 
 Geo databases are discovered in the `--directory` path (`/etc/xudao`) as

@@ -73,13 +73,15 @@ cargo build --release -p xudao --no-default-features  # lean, no aya
   `cargo`/`rustc` from `PATH`, `CARGO`, or `RUSTC`, and `bpf-linker` from
   `CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER`, `PATH`, or `~/.cargo/bin`.
   `crates/xudao-ebpf/build-ebpf.sh` is the equivalent script for the generic
-  object and also honors `BPF_LINKER`. `llvm-readelf` and `bpftool` are
-  optional diagnostics; `verify` checks the `.BTF` section and fails when it is
-  absent.
+  object and also honors `BPF_LINKER`. `verify` uses `llvm-readelf` when
+  available and otherwise scans the section-name table; it fails when `.BTF` is
+  absent. `bpftool` is an optional diagnostic.
 - The build uses `bpfel-unknown-none`, `-Z build-std=core`, `panic=abort`,
-  `opt-level=3`, LTO, one codegen unit, and
-  `RUSTFLAGS=-C debuginfo=2 -C link-arg=--btf`. The output is a relocatable
-  object with `.BTF`, `.BTF.ext`, `.maps`, and the `classifier` section.
+  `opt-level=3`, LTO, and one codegen unit. `RUSTFLAGS` contains
+  `-C debuginfo=2 -C link-arg=--btf` and
+  `--remap-path-prefix=<workspace>=/xudao`; the remap keeps BTF/DWARF
+  independent of the checkout path. The output is a relocatable object with
+  `.BTF`, `.BTF.ext`, `.maps`, and the `classifier` section.
 - The object is not committed. `xudao-datapath/build.rs` embeds
   `XUDAO_EBPF_OBJECT` when set, otherwise `target/ebpf/xudao-ebpf.o`. A missing
   conventional object produces a zero-length fallback so developer builds still
@@ -198,7 +200,7 @@ snapshots for configuration. Measure before optimizing.
   compile-only tests are insufficient.
 - On rooted Android, the root helper loads eBPF; the app process does not.
 
-The opt-in Linux TC ingress classifier uses experimental ABI 3. Both inner
+The Linux TC ingress classifier uses experimental ABI 3. Both inner
 LPM tries use 16-byte rule values with an operand for the conditional IPv4
 TCP fallback.
 The loader checks ELF version metadata, BTF map shapes and inner templates

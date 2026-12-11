@@ -16,19 +16,28 @@ permissions. [Manual systemd installation](../packaging/README.md)
 
 Build host:
 
-- Linux with a POSIX shell, `git`, and the Rust toolchain used by the project
-  (edition 2024). The release binary is normally built with
-  `cargo build --release -p xudao`.
+- Linux with a POSIX shell and `git`. The eBPF object needs a nightly
+  cargo/rustc with matching `rust-src` plus `bpf-linker`; the default
+  daemon graph needs Rust 1.98+ for `aya`, while the lean graph keeps the Rust
+  1.88 baseline. Build verification uses `python3` and `readelf` or
+  `llvm-readelf`.
 - Debian package: `dpkg-deb` from `dpkg` (1.19 or newer for
   `--root-owner-group`). The builder falls back to `ar` and `tar` when
   `dpkg-deb` is absent, but `packaging/debian/validate-deb.sh` needs
   `dpkg-deb`.
-- Arch package: `makepkg`, `bsdtar` (libarchive), `rust` (which provides
-  `cargo`), and `git`. The builder archives the committed HEAD tree and compiles
-  from source. `makepkg` refuses to run as root.
+- Arch package: `makepkg`, `bsdtar` (libarchive), `git`, and a nightly
+  cargo/rustc with matching `rust-src` plus `bpf-linker` (on Arch these are
+  `cargo-nightly`, `rust-src-nightly`, and `bpf-linker`). The builder archives
+  the committed HEAD tree and compiles the daemon and generic eBPF object from
+  source. `makepkg` refuses to run as root.
 - RPM package: `rpmbuild` and `rpm` (the `rpm-tools` package on Arch), plus
   `rpm2cpio` and `cpio` for inspection. The builder uses a temporary `_topdir`
   and a temporary RPM database.
+- Debian and RPM packages: the exact trusted generic eBPF object built for the
+  daemon, by default `target/ebpf/xudao-ebpf.o`; override it with
+  `--ebpf-object PATH` or `XUDAO_EBPF_OBJECT`. The builders verify the object
+  and its exact embedded bytes offline without executing the binary, and reject
+  a featureless or empty-object daemon.
 - Optional: `objdump`/`strip` from binutils (`objdump` is used to derive the
   glibc dependency floor; stripping is best-effort), `shellcheck`, `xz`, `gzip`,
   and `zstd`.
@@ -48,25 +57,33 @@ Runtime requirements are unchanged from the manual guide:
 
 ## 2. Build the release binary
 
-The Debian and RPM packages do not compile Rust. Build and verify the eBPF
-object, then build the release binary:
+The Debian and RPM packages do not compile Rust. They package a prebuilt
+daemon and require the exact trusted generic eBPF object. Build and verify the
+object, then build the default daemon with that object embedded:
 
 ```sh
 cargo xtask ebpf build
 cargo xtask ebpf verify
-cargo build --locked --release -p xudao
+XUDAO_EBPF_OBJECT=target/ebpf/xudao-ebpf.o \
+  cargo build --locked --release -p xudao
 ```
 
-The default daemon graph needs Rust 1.98+ for `aya`; the lean graph keeps the
-Rust 1.88 baseline. A developer build without the object still compiles and
-falls back to TPROXY/TUN at runtime. Packages must ship a binary built with the
-verified object. `--no-default-features` produces the lean CLI without `aya`.
-
 The Debian and RPM builders default to `target/release/xudao`. Use
-`--binary PATH` to package a binary from another location, for example a
-cross-compiled or previously built release. The Arch builder does not use
-`target/release/xudao`: it archives the committed HEAD tree and compiles inside
-`makepkg`.
+`--binary PATH` to package a binary from another location. The Arch builder
+does not use `target/release/xudao`: it archives the committed HEAD tree and
+compiles inside `makepkg`.
+
+A developer build without the object still compiles and falls back to
+TPROXY/TUN at runtime, but that is not a supported package. The builders reject
+a featureless or empty-object daemon. `--no-default-features` produces the lean
+CLI without `aya`.
+
+Debian accepts `--arch ARCH`; the exact-byte check is offline, so
+cross-architecture Debian packages are supported. The RPM builder has no
+`--arch` override: it uses the host architecture and rejects a package whose RPM
+architecture differs from `uname -m`. Both builders run the binary for the
+default version lookup, so pass `--version` when packaging a
+foreign-architecture Debian binary.
 
 `SOURCE_DATE_EPOCH` defaults to the HEAD commit timestamp. Set it explicitly
 when comparing builds:
@@ -92,6 +109,9 @@ target/packages/xudao_<version>-<revision>_<arch>.deb
 Useful options:
 
 - `--binary PATH`, `--config PATH`, `--unit PATH` to override the inputs.
+- `--ebpf-object PATH`, or `XUDAO_EBPF_OBJECT`. Trusted generic object to
+  require, default `target/ebpf/xudao-ebpf.o`. The builder checks the input and
+  staged payload for its exact bytes without executing the binary.
 - `--revision REV` (default `1`) and `--arch ARCH` (default mapped from
   `uname -m`).
 - `--maintainer TEXT`, or `XUDAO_DEB_MAINTAINER`. If neither is set, the builder
@@ -104,6 +124,10 @@ Useful options:
 - `--no-strip` to keep the staged binary unstripped. Stripping is best-effort:
   a cross-architecture binary that the host `strip` cannot handle is packaged
   unchanged with a warning.
+
+The object check never executes the staged daemon. The default version lookup
+does run the binary; pass `--version` for a foreign-architecture build.
+`--arch` is Debian-only.
 
 Because the default `Depends` comes from the binary's GLIBC symbols, build or
 cross-compile against the oldest glibc you intend to support. A binary built on
@@ -174,9 +198,11 @@ packaging/arch/build-arch.sh
 `build-arch.sh` archives the committed HEAD tree as `xudao-<version>.tar.gz`,
 substitutes `pkgver` and `sha256sums` in a copy of `packaging/arch/PKGBUILD`,
 and runs
-`makepkg` in a private temporary directory. `makepkg` compiles the crate with
-`cargo fetch --locked` and `cargo build --release --frozen`, and the
-script inspects the result before publishing it at
+`makepkg` in a private temporary directory. `makepkg` fetches locked
+dependencies, builds and verifies `target/ebpf/xudao-ebpf.o` with `cargo xtask
+ebpf build`, compiles the daemon with the default eBPF-enabled graph, and the
+script checks the packaged daemon embeds the exact object bytes before
+publishing it at
 
 ```
 target/packages/xudao-<version>-<pkgrel>-<arch>.pkg.tar.zst
@@ -188,6 +214,11 @@ supported. The package is named `xudao`, conflicts with and replaces
 `xudao-bin`, and takes its runtime files from
 `packaging/common/xudao.service`, `packaging/common/xudao.sysusers`,
 `packaging/common/xudao.tmpfiles`, and `examples/minimal.toml`.
+
+The build requires nightly cargo/rustc with matching `rust-src` and
+`bpf-linker` (the PKGBUILD declares `cargo-nightly`, `rust-src-nightly`, and
+`bpf-linker`). The source build verifies the object and the embedded bytes; it
+does not need an external object.
 
 The payload contains:
 
@@ -264,10 +295,18 @@ template; it does not download or build Rust code.
 
 Options:
 
-- `--binary`, `--config`, `--unit`, and `--output`.
+- `--binary`, `--config`, `--unit`, `--output`, and `--ebpf-object`.
+- `--ebpf-object PATH`, or `XUDAO_EBPF_OBJECT`. Trusted generic object to
+  require, default `target/ebpf/xudao-ebpf.o`. The builder checks the input and
+  extracted payload for exact bytes without executing the binary.
 - `--version` and `--release` (default `1`).
 - `--maintainer TEXT`, or `XUDAO_RPM_MAINTAINER`. If neither is set, the
   builder uses the git identity and fails if it cannot find one.
+
+The RPM builder has no `--arch` override: it uses the host architecture and
+validates the resulting RPM architecture against `uname -m`. The object checks
+do not execute the binary; the default version lookup does, so pass `--version`
+if it must not run.
 
 RPM generates ELF dependencies from the binary, so build against the oldest
 glibc you intend to support.
@@ -376,8 +415,10 @@ payload is a prebuilt binary. With the same inputs, epoch, and tool versions,
 two RPM builds are byte-identical.
 
 Byte-identical Arch output also depends on the source archive, `Cargo.lock`
-(the package builds with `--frozen`), the build directory, `PACKAGER`, tool
-versions, and `SOURCE_DATE_EPOCH`. Use the same checkout, `Cargo.lock`,
+(the package builds with `--frozen`), `PACKAGER`, tool versions (including the
+nightly toolchain and `bpf-linker`), and `SOURCE_DATE_EPOCH`. The object build
+remaps the checkout path to `/xudao` in DWARF/BTF, so the embedded object does
+not depend on the build directory. Use the same checkout, `Cargo.lock`,
 `SOURCE_DATE_EPOCH`, `PACKAGER`, and tool versions when comparing builds. The
 `.deb` and RPM producers can be compared with `sha256sum` when the same inputs,
 epoch, and tool versions are used.
@@ -388,13 +429,18 @@ The repository does not run packaging in CI yet. Locally:
 
 ```sh
 # Script syntax and lint.
-sh -n packaging/debian/DEBIAN/postinst \
+sh -n packaging/debian/build-deb.sh packaging/debian/DEBIAN/postinst \
   packaging/debian/DEBIAN/prerm packaging/debian/DEBIAN/postrm \
-  packaging/rpm/build-rpm.sh
+  packaging/rpm/build-rpm.sh packaging/common/verify-ebpf-object.sh
 shellcheck packaging/debian/build-deb.sh packaging/debian/validate-deb.sh \
   packaging/debian/DEBIAN/postinst packaging/debian/DEBIAN/prerm \
   packaging/debian/DEBIAN/postrm packaging/arch/build-arch.sh \
-  packaging/rpm/build-rpm.sh
+  packaging/rpm/build-rpm.sh packaging/common/verify-ebpf-object.sh
+
+# Trusted object and its embedding (offline; the binary is never executed).
+sh packaging/common/verify-ebpf-object.sh object target/ebpf/xudao-ebpf.o
+sh packaging/common/verify-ebpf-object.sh embedded \
+  target/ebpf/xudao-ebpf.o target/release/xudao
 
 # Unit syntax. The verifier may warn that /usr/bin/xudao is absent on the build
 # host; inspect the staged package for the real unit.
@@ -409,5 +455,7 @@ packaging/rpm/build-rpm.sh
 
 ## 9. Translation status
 
-Simplified Chinese translation pending. English is canonical; see
-[`docs/i18n.md`](i18n.md) for the translation workflow.
+Simplified Chinese translation pending; the short packaging summary in
+[`README.zh-CN.md`](../README.zh-CN.md#打包) is updated, but this detailed guide
+remains English-only. English is canonical; see [`docs/i18n.md`](i18n.md) for
+the translation workflow.
