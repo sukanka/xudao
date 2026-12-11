@@ -22,7 +22,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 - 实验性的 ABI 3 eBPF 快速路径在 Linux 守护进程构建中默认启用，但只挂载到
   显式 LAN 入口列表。符合条件的转发 DIRECT 流量由内核直接转发。发往固定代理的
   IPv4 UDP 流量经 nftables 校验后可送入已有的 TUN 中继。本机输出 TCP DIRECT 是
-  独立的已接受准入（[ADR 0039](docs/adr/0039-local-output-tcp-direct.md)），不由
+  独立的已实现准入（[ADR 0039](docs/adr/0039-local-output-tcp-direct.md)），不由
   `interfaces` 启用。
   见 [eBPF 快速路径](#ebpf-快速路径linux)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
@@ -111,9 +111,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 
 ## 尚未实现
 
-- 完整的 eBPF 数据面：使用 `bpf_sk_assign` 重定向到 TUN 的 TC redirect、本机
-  输出 TCP DIRECT 的产品实现与 E2E（[ADR 0039](docs/adr/0039-local-out-tcp-direct.md)
-  已接受；当前转发 TC 路径尚未实现）、流与 UDP NAT 状态，以及完整规则子集（域名、通用端口规则、源地址、进程/
+- 完整的 eBPF 数据面：使用 `bpf_sk_assign` 重定向到 TUN 的 TC redirect、流与
+  UDP NAT 状态，以及完整规则子集（域名、通用端口规则、源地址、进程/
   UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证和
   rooted Android 的 root 辅助程序也仍待完成。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
@@ -315,19 +314,21 @@ TPROXY/TUN 捕获，不安装 TC 状态，也不记录噪声错误。`require = 
 现有快速路径是转发 TC 路径：在显式 LAN 入口上使用 `tc` `cls_bpf` 处理转发流量，
 不会挂载到 `lo` 或本机输出，由 `ebpf.interfaces` 激活。
 
-本机输出 TCP 是独立的准入，已在 [ADR 0039](docs/adr/0039-local-output-tcp-direct.md)
-中接受，不属于转发 TC 挂载。它在 xudao 的 `inet xudao` output NAT 链中运行，位于
-现有 mark/DNS/bypass/地址族门禁之后、TCP `redirect` 之前。受信任的内嵌对象提供
-无标记的 `SOCKET_FILTER` 程序，由 `nft_compat` `xt_bpf` revision 1 以 `FD_ELF`
-执行；不使用 pin 或任意程序路径。
+本机输出 TCP 是已实现的独立准入，见 [ADR 0039](docs/adr/0039-local-output-tcp-direct.md)，
+不属于转发 TC 挂载。安装期间，其 hook 在 xudao 的 `inet xudao` output NAT 链中创建
+私有 `local_tcp_direct` 链和两条 jump，位于现有 mark/DNS/bypass/地址族门禁之后、
+TCP `redirect` 之前；移除 hook 会删除这些 jump 和链，恢复普通 redirect。受信任的
+内嵌对象提供无标记的 `SOCKET_FILTER` 程序，由 `nft_compat` `xt_bpf` revision 1 以
+`FD_ELF` 执行；不使用 pin 或任意程序路径。
 
 | 路径     | 钩子                                     | 流量           | 激活项            | 标记         |
 | -------- | ---------------------------------------- | -------------- | ----------------- | ------------ |
 | 转发 TC  | LAN `clsact` ingress                     | 转发           | `ebpf.interfaces` | `0x8` DIRECT |
 | 本机 TCP | `inet xudao` output NAT，TCP redirect 前 | 本机生成的 TCP | `ebpf.local_tcp`  | 无           |
 
-`ebpf.local_tcp` 仅限 Linux，默认 `false`。它需要 `ebpf.enable = true`；
-`enable = false` 时不生效。它与 `ebpf.interfaces` 独立：`local_tcp = true` 且
+`ebpf.local_tcp` 仅限 Linux，默认 `false`；Linux 的 `enable = true` 默认值不会
+自动启用它。它需要 `ebpf.enable = true`；`enable = false` 时不生效。它与
+`ebpf.interfaces` 独立：`local_tcp = true` 且
 `interfaces = []` 是合法的本机单独请求。非空接口列表不会
 启用本机输出；`local_tcp = false` 时，即使挂载了 TC，所有本机 TCP 仍走现有
 redirect。
@@ -336,6 +337,13 @@ redirect。
 时，`require = true` 只要求本机准入，空接口列表不会被当作缺少 TC 消费者。两者都
 请求时，严格模式要求两者都可用；`require = false` 时各消费者可独立回退。本机
 回退即普通 redirect。
+
+TC 与本机输出从同一受信任对象加载各自独立的 map/state 实例。map 名称和 ABI 相同，
+但内核对象和 ID 不同；不要把某一个 `bpftool` map id 当作唯一权威。重载时，本机
+输出先在自己外层 map 的非活动槽中准备两族内层 map，旧代仍可使用；随后把本机
+publication word 写零并 drain，之后才切换用户态快照；快照可见后才写入新代并恢复。
+TC 独立完成自己的暂存与恢复。若在暂存前就已干净地校验拒绝，原先的活动作用域
+应保持不变；若暂存或屏障状态不确定，则写零/drain 并回退到 redirect。
 
 ```toml
 [ebpf]
@@ -366,18 +374,27 @@ sudo modprobe xt_bpf
 xudao 只使用现有的 `CAP_BPF`/`CAP_NET_ADMIN`。`require = false` 时，缺少模块或
 准入失败回退到 redirect；`require = true` 时，对请求范围按启动或重载失败处理。
 
-仅配置不是证据。产生流量后检查私有链：
+仅配置、已加载的 socket filter，或计数为零的规则都不是流量证据。产生流量后检查
+私有链：
 
 ```sh
 sudo nft list chain inet xudao local_tcp_direct
 ```
 
-已安装规则在 match 后带原生 counter。计数为正表示本机 SYN 已被接纳；规则存在但
-计数为零表示尚未看到匹配 SYN；空链表示未安装准入。`ebpf.*` 日志和状态报告资格、
-回退和失败，但正向计数才是数据面观察。该准入不作吞吐或延迟声明。
+链不存在表示 hook 未安装；存在时其中恰好有一条规则。正向计数（以及 peer 观察）
+才表示本机 SYN 已被接纳；计数为零表示尚未看到匹配 SYN。守护进程会记录
+`local-output TCP DIRECT admission started`（含 generation 与 IPv4/IPv6 规则数）
+或带稳定 `ebpf.local_tcp.*` 错误码的 `local-output TCP DIRECT admission
+unavailable`；重载被拒时记录 `local-output TCP admission rejected`，前置条件
+丢失时记录 `... prerequisites changed`。日志和计数才是观察依据；不要从配置或
+已加载程序推断流量。该准入不作吞吐或延迟声明。
 
-状态：ADR 0039 已接受；产品实现和发布 E2E 仍待完成，因此上述命令描述的是已接受
-契约，不代表当前构建已经安装该链。
+本机特权 fixture 已在本内核通过，使用 `0f514800` 二进制与 fixture `2fb59c9`。
+它覆盖了 IPv4/IPv6 字面 DIRECT 到达 peer、不匹配 v4/v6 miss 走 redirect、TCP/53、
+UDP 与 UDP/53 不进入本准入、跨策略交换重载的既有 TCP 流、后续外部 output filter，
+以及清理。它运行在一次性网络命名空间，不是主机部署，也不作性能声明。fixture 不
+加载或卸载可选模块；要求 `xt_bpf`/`nft_compat` 已预加载，optional 模式在缺失时
+跳过。
 
 在 rule 模式下，内核计划编译开头一段互不重叠的 `IP-CIDR` 或 `IP-CIDR6` 规则。
 紧随其后的第一条规则若为指向内置 `DIRECT` 的精确 `DST-PORT` 或 `NETWORK,tcp`，
@@ -398,11 +415,13 @@ SIGHUP 会准备两个地址族的规则映射，暂停接纳新流，并在新�
 同一代规则。已有的 DIRECT conntrack 决策和中继会话继续生效。重载后，新的 UDP
 DIRECT 流在进程重启前走混合中继。延迟到达的捕获请求按当前用户态规则建立新会话。
 
-修改 `[ebpf]` 配置需要重启。重启后应看到带接口列表的 `eBPF fast path started`
-日志；仅启用配置只代表具备挂载资格。`require = false` 时，计划或运行条件不满足会
-记录 `eBPF fast path unavailable` 和稳定的 `ebpf.*` 错误码，并回退到混合路径。
-`require = true` 时，无法激活候选计划会导致启动或重载失败。若在最终发布阶段失败，
-新的用户态快照继续生效，并记录 `ebpf.reload.degraded`。
+修改 `[ebpf]` 配置需要重启。重启后，转发 TC 作用域记录带接口列表的
+`eBPF fast path started`；请求本机输出时记录带 generation 和 IPv4/IPv6 规则数的
+`local-output TCP DIRECT admission started`。仅启用配置只代表具备挂载资格。
+`require = false` 时，计划或运行条件不满足会记录 `eBPF fast path unavailable` 或
+`local-output TCP DIRECT admission unavailable` 和稳定 `ebpf.*` 错误码，并回退到
+混合路径。`require = true` 时，请求的作用域无法激活会导致启动或重载失败。若在最终
+发布阶段失败，新的用户态快照继续生效，并记录 `ebpf.reload.degraded`。
 
 迁移：此前在 eBPF 关闭时写入的接口列表不会生效；新默认值下重启后会自动尝试挂载。
 若要继续让它不生效，请显式设置 `enable = false`。Linux 基准已记录路径计数及守护

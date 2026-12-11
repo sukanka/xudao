@@ -393,7 +393,7 @@ lose their connection. A VMess physical session also has the AEAD limit of
 The eBPF TC `cls_bpf` classifier is enabled by default in Linux daemon builds
 and accelerates forwarded ingress on explicit LAN interfaces. DIRECT uses mark
 `0x8`. The `PROXY_UDP4` action requests capture through the hybrid IPv4 TUN
-relay using temporary mark `0x10`. A separate, accepted local-output TCP
+relay using temporary mark `0x10`. A separate, implemented local-output TCP
 admission is not a TC attachment; it is described below.
 [ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md)
 
@@ -419,7 +419,7 @@ and `bpf-linker`; `rustup` is not required.
 [ebpf]
 enable = true                  # default on Linux; false opts out
 interfaces = ["lan0", "eth0"]  # forwarded TC; may be empty for local-only
-local_tcp = false              # accepted local-output TCP; default false
+local_tcp = false              # implemented local-output TCP; default false
 require = false                # false: fall back; true: fail the requested scope
 max_rules = 16384              # per-family plan limit; 1..=65536
 ```
@@ -431,7 +431,7 @@ extension. `enable` defaults to true on Linux; set it to false to opt out:
 ebpf:
   enable: true # default on Linux; false opts out
   interfaces: [lan0, eth0] # forwarded TC; may be empty for local-only
-  local_tcp: false # accepted local-output TCP; default false
+  local_tcp: false # implemented local-output TCP; default false
   require: false
   max_rules: 16384
 ```
@@ -503,29 +503,34 @@ port 53) and destination UDP port 443 follow normal capture.
 - When `enable = false`, supplied interface, `local_tcp`, or requirement
   settings are inert and generate a warning. Unknown keys warn, and invalid
   values fail validation.
-- Configuration alone only makes eBPF eligible. After restart, the
-  `eBPF fast path started` log lists the attached interfaces; fallback logs
-  `eBPF fast path unavailable` with a stable code. A list written while eBPF
-  was disabled was previously inert and is now attempted; set `enable = false`
-  to keep it inert.
+- Configuration alone only makes eBPF eligible. After restart, the forwarded TC
+  scope logs `eBPF fast path started` with the attached interfaces, and a
+  requested local-output scope logs `local-output TCP DIRECT admission started`
+  with its generation and IPv4/IPv6 rule counts. Fallbacks log `eBPF fast path
+unavailable` or `local-output TCP DIRECT admission unavailable` with a stable
+  code. A list written while eBPF was disabled was previously inert and is now
+  attempted; set `enable = false` to keep it inert.
 
 #### Local-output TCP DIRECT
 
-The forwarded TC path and the local-output TCP admission are independent. Local
-output runs in the `inet xudao` output NAT chain, after the existing
-mark/DNS/bypass/family gates and immediately before the TCP `redirect`. It uses
-a mark-free `SOCKET_FILTER` program from the trusted embedded object, executed by
-`nft_compat` `xt_bpf` revision 1 with `XT_BPF_MODE_FD_ELF`. It holds a program FD;
-it does not use pins or arbitrary paths.
+The forwarded TC path and the local-output TCP admission are independent. While
+installed, the local hook creates the private `local_tcp_direct` chain and two
+jumps in the `inet xudao` output NAT chain, after the existing
+mark/DNS/bypass/family gates and immediately before the TCP `redirect`; removing
+the hook deletes those jumps and the chain and restores the plain redirect. It
+uses a mark-free `SOCKET_FILTER` program from the trusted embedded object,
+executed by `nft_compat` `xt_bpf` revision 1 with `XT_BPF_MODE_FD_ELF`. It holds a
+program FD; it does not use pins or arbitrary paths.
 
 | Path         | Hook                             | Scope                         | Activation   |
 | ------------ | -------------------------------- | ----------------------------- | ------------ |
 | Forwarded TC | LAN `clsact` ingress             | forwarded traffic             | `interfaces` |
 | Local TCP    | `output_nat` before TCP redirect | locally generated initial SYN | `local_tcp`  |
 
-`local_tcp` is Linux-only and defaults to false. It requires `enable = true`;
-with `enable = false` it is inert. It accepts only literal IPv4/IPv6 destination
-rules whose action is unconditional DIRECT. The packet
+`local_tcp` is Linux-only and defaults to false; Linux's `enable = true` default
+does not turn it on. It requires `enable = true`; with `enable = false` it is
+inert. It accepts only literal IPv4/IPv6 destination rules whose action is
+unconditional DIRECT. The packet
 must be an ordinary initial SYN: IPv4 IHL 5 with no options or fragments, or
 IPv6 fixed header with next header TCP, no extension header, and not
 IPv4-mapped/malformed. Port 53, UDP, Punt, Proxy, conditional TCP, domain,
@@ -541,6 +546,17 @@ change the default route.
 without treating the empty list as a missing TC consumer. With both requested,
 strict mode requires both; `require = false` allows independent fallback. The
 local fallback is the normal redirect.
+
+The two scopes load separate map/state instances from the same trusted object.
+The names and ABI match, but the kernel objects and IDs do not; do not treat one
+`bpftool` map id as authoritative. On reload, local output stages both new
+per-family inner maps into the inactive slot of its own outer map while the old
+generation remains usable, then writes zero to its own publication word and
+drains before the userspace snapshot swap; it writes the new generation only
+after the swap. TC stages and resumes its own instance independently. On a clean
+validation rejection before any staging mutation, the previously active scope
+should remain unchanged; if staging or barrier state is uncertain, the scope
+zeroes/drains and punts to the redirect.
 
 ```toml
 [ebpf]
@@ -561,20 +577,31 @@ The daemon keeps its existing `CAP_BPF`/`CAP_NET_ADMIN`. A missing module or
 failed admission falls back to the redirect with `require = false`; with
 `require = true` it fails startup or reload for the requested scope.
 
-Configuration alone is not evidence. Inspect the private chain after traffic:
+Configuration alone, a loaded socket filter, or a rule with zero packets is not
+traffic proof. Inspect the private chain after traffic:
 
 ```sh
 sudo nft list chain inet xudao local_tcp_direct
 ```
 
-The installed rule has a native counter after the match. A positive count shows
-admitted local SYNs; zero packets means no matching SYN yet; an empty chain
-means no admission is installed. `ebpf.*` logs report eligibility, fallback and
-failure, but the positive counter is the datapath observation. This admission
-makes no performance claim.
+If the chain is missing, the hook is not installed; when present, it contains
+exactly one rule. A positive counter (and the peer observation) shows admitted
+local SYNs; zero packets means no matching SYN yet. The daemon logs
+`local-output TCP DIRECT admission started` with generation and IPv4/IPv6 rule
+counts, or `local-output TCP DIRECT admission unavailable` with a stable
+`ebpf.local_tcp.*` code; a rejected reload logs `local-output TCP admission
+rejected`, and lost prerequisites log `local-output TCP admission prerequisites
+changed`. Logs and the counter are the observations; do not infer traffic from
+configuration or a loaded program. This admission makes no performance claim.
 
-Status: ADR 0039 is accepted; implementation and product E2E are pending. These
-commands describe the accepted contract, not a completed datapath.
+The privileged local fixture passed on this kernel with the `0f514800` binary
+and fixture `2fb59c9`. It exercised IPv4/IPv6 literal DIRECT, nonmatching v4/v6
+misses through the redirect, TCP/53, UDP and UDP/53 outside the admission, a held
+TCP flow across a policy-swapping reload, a later foreign output filter, and
+cleanup. It runs in disposable network namespaces, not as a host deployment, and
+makes no performance claim. The fixture does not load or unload the optional
+modules; it requires `xt_bpf`/`nft_compat` preloaded and skips in optional mode
+when they are absent.
 
 The GKI object builds with the `gki` feature. Android GKI 6.1 device validation
 and the root helper are pending. The Linux benchmark measures forwarded traffic,

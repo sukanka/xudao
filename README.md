@@ -25,9 +25,9 @@ full eBPF datapath, and protocol breadth are still in progress.
 - Experimental ABI 3 eBPF fast path, enabled by default in Linux daemon builds,
   on an explicit LAN ingress list. Forwarded DIRECT traffic can bypass capture.
   Eligible forwarded IPv4 UDP for a fixed proxy uses a guarded shortcut to the
-  existing TUN relay. Local-output TCP DIRECT is a separate accepted admission
-  ([ADR 0039](docs/adr/0039-local-output-tcp-direct.md)); it is not enabled by
-  `interfaces`. See [eBPF fast path](#ebpf-fast-path-linux).
+  existing TUN relay. Local-output TCP DIRECT is implemented as a separate
+  admission ([ADR 0039](docs/adr/0039-local-output-tcp-direct.md)); it is not
+  enabled by `interfaces`. See [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
   and DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
   real-IP-to-domain association for rules. UDP, TCP, DoT, DoH, and DoQ nameservers
@@ -135,9 +135,7 @@ full eBPF datapath, and protocol breadth are still in progress.
 ## Not implemented yet
 
 - The full eBPF datapath: TC redirect with `bpf_sk_assign` into a TUN device,
-  the local-output TCP DIRECT product implementation and E2E (accepted in
-  [ADR 0039](docs/adr/0039-local-output-tcp-direct.md); the current forwarded
-  TC path does not implement it), flow and UDP NAT state, and the full rule subset
+  flow and UDP NAT state, and the full rule subset
   (domains, general port rules, source addresses, process/UID, logical rules,
   GEOIP/GEOSITE, and rule sets). GKI 6.1 device validation and the rooted
   Android helper are pending.
@@ -374,11 +372,13 @@ The existing fast path is the forwarded TC path: `tc` `cls_bpf` on the explicit
 LAN ingress interfaces, acting on forwarded traffic before capture. It does not
 attach to `lo` or local output and is activated by `ebpf.interfaces`.
 
-A separate local-output TCP admission is accepted in
+The local-output TCP admission is implemented in
 [ADR 0039](docs/adr/0039-local-output-tcp-direct.md) and is not part of the
-forwarded TC attachment. It runs in xudao's `inet xudao` output NAT chain, after
-the existing mark/DNS/bypass/family gates and immediately before the TCP
-`redirect`. The trusted embedded object supplies a mark-free `SOCKET_FILTER`
+forwarded TC attachment. While installed, its hook creates the private
+`local_tcp_direct` chain and two jumps in xudao's `inet xudao` output NAT chain,
+after the existing mark/DNS/bypass/family gates and immediately before the TCP
+`redirect`; removing the hook removes those jumps and the chain and restores the
+plain redirect. The trusted embedded object supplies a mark-free `SOCKET_FILTER`
 program, executed through `nft_compat` `xt_bpf` revision 1 with `FD_ELF`; no pins
 or arbitrary program paths are used.
 
@@ -387,8 +387,9 @@ or arbitrary program paths are used.
 | Forwarded TC | LAN `clsact` ingress                        | forwarded             | `ebpf.interfaces` | `0x8` DIRECT |
 | Local TCP    | `inet xudao` output NAT before TCP redirect | locally generated TCP | `ebpf.local_tcp`  | none         |
 
-`ebpf.local_tcp` is Linux-only and defaults to `false`. It requires
-`ebpf.enable = true`; with `enable = false` it is inert. It is independent of
+`ebpf.local_tcp` is Linux-only and defaults to `false`; Linux's `enable = true`
+default does not turn it on. It requires `ebpf.enable = true`; with
+`enable = false` it is inert. It is independent of
 `ebpf.interfaces`: `local_tcp = true` with `interfaces = []` is a valid
 local-only request. A non-empty interface list does not enable local output, and
 `local_tcp = false` leaves all local TCP on the existing redirect even when TC
@@ -400,6 +401,17 @@ local admission; the empty interface list is not a missing TC consumer. With
 both requested, strict mode requires both, while `require = false` lets each
 unavailable consumer fall back independently. Local-output fallback is the
 normal redirect.
+
+TC and local output load separate map/state instances from the same trusted
+object. The map names and ABI match, but the kernel objects and IDs do not; do
+not treat one `bpftool` map id as authoritative. On reload, local output stages
+both new per-family inner maps into the inactive slot of its own outer map while
+the old generation stays live, then writes zero to its own publication word and
+drains before the userspace snapshot swap; it writes the new generation only
+after the swap. TC stages and resumes its own instance independently. On a clean
+validation rejection before any staging mutation, the previously active scope
+should remain unchanged; if staging or barrier state is uncertain, the scope
+zeroes/drains and punts to the redirect.
 
 ```toml
 [ebpf]
@@ -433,21 +445,32 @@ xudao uses its existing `CAP_BPF`/`CAP_NET_ADMIN`. With `require = false`, a
 missing module or failed admission falls back to the redirect. With
 `require = true`, it is a startup or reload failure for the requested scope.
 
-A configuration alone is not evidence. After traffic, inspect the private chain:
+Configuration alone, a loaded socket filter, or a rule with zero packets is not
+traffic proof. After traffic, inspect the private chain:
 
 ```sh
 sudo nft list chain inet xudao local_tcp_direct
 ```
 
-The installed rule has a native counter after the match. A positive count shows
-admitted local SYNs. A rule with zero packets means no matching SYN has been
-seen yet; an empty chain means no admission is installed. The `ebpf.*` logs and
-status report eligibility, fallback, and failure, but the positive counter is
-the datapath observation. This admission makes no throughput or latency claim.
+If the chain is missing, the hook is not installed; when present, it contains
+exactly one rule. A positive counter (and the peer observation) shows admitted
+local SYNs; zero packets means no matching SYN yet. The daemon logs
+`local-output TCP DIRECT admission started` with generation and IPv4/IPv6 rule
+counts, or `local-output TCP DIRECT admission unavailable` with a stable
+`ebpf.local_tcp.*` code; a rejected reload logs `local-output TCP admission
+rejected`, and lost prerequisites log `local-output TCP admission prerequisites
+changed`. The logs and counter are the observations; do not infer traffic from
+configuration or from a loaded program. This admission makes no throughput or
+latency claim.
 
-Status: ADR 0039 is accepted; the product implementation and shipping E2E are
-pending, so these commands document the accepted contract and are not a claim
-that the current build already installs the chain.
+The privileged local fixture passed on this kernel with the `0f514800` binary
+and fixture `2fb59c9`. It exercised IPv4/IPv6 literal DIRECT to a peer,
+nonmatching v4/v6 misses through the redirect, TCP/53, UDP and UDP/53 outside
+the admission, a held TCP flow across a policy-swapping reload, a later foreign
+output filter, and cleanup. It runs in disposable network namespaces, not as a
+host deployment, and makes no performance claim. The fixture does not load or
+unload the optional modules; it requires `xt_bpf`/`nft_compat` to be preloaded
+and skips in optional mode when they are absent.
 
 The kernel plan covers a leading non-overlapping run of `IP-CIDR` or `IP-CIDR6`
 rules in rule mode. The first rule after that run can add a guarded fallback
@@ -475,13 +498,16 @@ conntrack entries and relayed sessions keep their decisions. New UDP DIRECT
 admissions use the hybrid relay after a reload until restart. Late capture
 requests use the live userspace policy for new sessions.
 
-Changes to `[ebpf]` require restart. After restart, the daemon logs `eBPF fast
-path started` with the attached interface list; configuration alone only makes
-eBPF eligible. With `require = false`, unsupported plans or unavailable
-prerequisites log `eBPF fast path unavailable` with a stable `ebpf.*` code and
-use the hybrid path. `require = true` rejects startup or reload when the
-candidate cannot be activated. A failure during final publication leaves the new
-userspace snapshot live and logs `ebpf.reload.degraded`.
+Changes to `[ebpf]` require restart. After restart, the forwarded TC scope logs
+`eBPF fast path started` with the attached interface list, and a requested
+local-output scope logs `local-output TCP DIRECT admission started` with its
+generation and IPv4/IPv6 rule counts; configuration alone only makes eBPF
+eligible. With `require = false`, unsupported plans or unavailable
+prerequisites log `eBPF fast path unavailable` or `local-output TCP DIRECT
+admission unavailable` with a stable `ebpf.*` code and use the hybrid path.
+`require = true` rejects startup or reload when a requested scope cannot be
+activated. A failure during final publication leaves the new userspace snapshot
+live and logs `ebpf.reload.degraded`.
 
 Migration: a list written while eBPF was disabled was previously inert. Under
 the new default it is attempted after restart. Set `enable = false` explicitly
