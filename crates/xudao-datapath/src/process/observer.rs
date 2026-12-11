@@ -11,8 +11,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use socket2::{Domain, SockAddr, Socket, Type};
 
-use super::linux::{SocketIdentity, effective_uid, lookup, namespaces, scan_inode};
-use super::{ProcessMetadata, ProcessProtocol, ProcessQuery};
+use super::linux::{effective_uid, lookup, namespaces, scan_inode, unmap};
+use super::{ProcessMetadata, ProcessProtocol, ProcessQuery, SocketIdentity};
 
 const TIMEOUT: Duration = Duration::from_millis(150);
 const REQUEST_MAX: usize = 512;
@@ -99,19 +99,30 @@ pub(super) fn query(expected: SocketIdentity, query: ProcessQuery) -> Option<Pro
     })
 }
 
-fn identify(request: Request, scope: [u64; 3], uid: u32) -> Option<Identity> {
+fn identify(
+    request: Request,
+    scope: [u64; 3],
+    uid: u32,
+    scan: impl FnOnce(SocketIdentity) -> Option<ProcessMetadata>,
+) -> Option<Identity> {
     if request.version != 1 || request.scope != scope || request.socket.uid != uid {
         return None;
     }
-    let socket = lookup(
-        request.protocol,
-        super::linux::unmap(request.local),
-        super::linux::unmap(request.remote),
-    )?;
-    if socket != request.socket {
+    let same_socket = || {
+        lookup(
+            request.protocol,
+            unmap(request.local),
+            unmap(request.remote),
+        ) == Some(request.socket)
+    };
+    if !same_socket() {
         return None;
     }
-    let holder = scan_inode(socket)?;
+    let holder = scan(request.socket)?;
+    // A holder's descriptor can outlive the tuple or its inode can be reused during the scan.
+    if !same_socket() {
+        return None;
+    }
     Some(Identity {
         pid: holder.pid?,
         exe: holder.path?.to_string(),
@@ -125,6 +136,12 @@ pub fn serve_process_observer() -> io::Result<()> {
     if uid == 0 {
         return Err(io::Error::other("login user required [process-helper-uid]"));
     }
+    let service_uid = nix::unistd::User::from_name("xudao")
+        .ok()
+        .flatten()
+        .map(|user| user.uid.as_raw())
+        .filter(|uid| *uid != 0)
+        .ok_or_else(|| io::Error::other("service account unavailable [process-helper-peer]"))?;
     let scope = namespaces(Path::new("/proc/thread-self"))
         .ok_or_else(|| io::Error::other("namespace unavailable [process-helper-scope]"))?;
     let listener = Socket::from(rustix::io::dup(io::stdin())?);
@@ -136,11 +153,88 @@ pub fn serve_process_observer() -> io::Result<()> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     loop {
         let (socket, _) = listener.accept()?;
+        if !rustix::net::sockopt::socket_peercred(&socket)
+            .is_ok_and(|peer| peer.uid.as_raw() == service_uid)
+        {
+            continue;
+        }
         let Ok(mut file) = channel(socket) else {
             continue;
         };
         let reply = receive(&mut file, &mut [0; REQUEST_MAX + 1])
-            .and_then(|request| identify(request, scope, uid));
+            .and_then(|request| identify(request, scope, uid, scan_inode));
         let _ = send(&mut file, &reply);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    #[test]
+    fn observer_withholds_executable_after_tuple_reuse_during_scan() {
+        let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind fixture");
+        let server = bind();
+        let client = bind();
+        let local = client.local_addr().expect("local");
+        let remote = server.local_addr().expect("remote");
+        client.connect(remote).expect("connect fixture");
+        let socket = lookup(ProcessProtocol::Udp, local, remote).expect("verified fixture");
+        let scope = namespaces(Path::new("/proc/thread-self")).expect("scope");
+        let request = || Request {
+            version: 1,
+            scope,
+            socket,
+            protocol: ProcessProtocol::Udp,
+            local,
+            remote,
+        };
+        let holder = |socket: SocketIdentity| {
+            Some(ProcessMetadata {
+                pid: Some(std::process::id()),
+                path: Some(Arc::from("/fixture/holder")),
+                ..socket.uid_only()
+            })
+        };
+        assert!(identify(request(), scope, socket.uid, holder).is_some());
+        for stale in [
+            SocketIdentity {
+                uid: socket.uid ^ 1,
+                ..socket
+            },
+            SocketIdentity {
+                inode: socket.inode ^ 1,
+                ..socket
+            },
+            SocketIdentity {
+                cookie: (u64::from_ne_bytes(socket.cookie) ^ 1).to_ne_bytes(),
+                ..socket
+            },
+        ] {
+            assert!(
+                identify(
+                    Request {
+                        socket: stale,
+                        ..request()
+                    },
+                    scope,
+                    socket.uid,
+                    |_| { panic!("stale identity reached the descriptor scan") }
+                )
+                .is_none()
+            );
+        }
+        let mut replacement = None;
+        let reply = identify(request(), scope, socket.uid, |original| {
+            drop(client);
+            let rebound = UdpSocket::bind(local).expect("rebind same local endpoint");
+            rebound.connect(remote).expect("connect same peer");
+            replacement = Some(rebound);
+            holder(original)
+        });
+        let after = lookup(ProcessProtocol::Udp, local, remote).expect("replacement socket");
+        assert!(replacement.is_some() && after.uid == socket.uid && after.cookie != socket.cookie);
+        assert!(reply.is_none());
     }
 }

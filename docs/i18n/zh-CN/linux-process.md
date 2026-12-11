@@ -12,21 +12,25 @@ Yacd 读取连接记录中的 `metadata.process` 与 `metadata.processPath`。�
 
 ## 查询范围与权限
 
-显式 mixed TCP 使用客户端与本地代理监听端之间的元组。本地透明 TCP 与 TUN UDP 使用原始源、目的地址和端口。代理在自己的网络命名空间内通过 `NETLINK_SOCK_DIAG` 精确读取套接字 UID、inode 和 cookie。UDP 还要求源地址属于本命名空间，并在 IPv4、IPv6 两张 UDP 表中确认候选套接字唯一。表检查上限为 4,096 行或 15 毫秒。转发流量和缺少客户端元组的 SOCKS UDP 不提供进程信息。
+显式 mixed TCP 使用客户端与本地代理监听端之间的元组。本地透明 TCP 与 TUN UDP 使用原始源、目的地址和端口。代理在自己的网络命名空间内通过 `NETLINK_SOCK_DIAG` 精确读取套接字 UID、inode 和 cookie。UDP 的精确查询、IPv4 映射地址重试、本地地址核实和两张 UDP 表的扫描共用 15 毫秒预算。代理必须从完整的 `RTM_GETADDR` 响应中确认源地址已分配给本命名空间。最多接收 16 个地址数据报，每个上限 16 KiB，两张套接字表合计最多读取 4,096 行。通配绑定或共享端口也必须只有一个可能的发送者。如果核实未完成，UID 与进程字段均留空。转发流量和缺少客户端元组的 SOCKS UDP 不提供进程信息。
 
-服务账号可以读取其他 UID 的套接字归属，但读取对应进程的描述符及可执行文件链接受 procfs 权限控制。systemd 在需要时以登录用户身份启动无 capability 的本地辅助进程。系统管理器创建 `/run/xudao-process` 下的顺序包套接字，属组为 `xudao`，权限为 `0660`。请求携带元组与内核套接字标识。辅助进程独立检查命名空间、套接字标识以及拥有者 UID，随后查找自己用户的描述符。协议不接受调用方指定的 PID 或文件路径。
+服务账号可以读取其他 UID 的套接字归属，但读取对应进程的描述符及可执行文件链接受 procfs 权限控制。systemd 在需要时以登录用户身份启动无 capability 的本地辅助进程。系统管理器在 `/run/xudao-process` 下创建顺序包监听套接字，节点属主为 `xudao`，权限为 `0600`。代理核实监听端的 root 凭据。辅助进程在启动时查询 `xudao` 服务账号的 UID，在读取每个请求前通过 `SO_PEERCRED` 校验调用方。请求携带元组与内核套接字标识。辅助进程核实命名空间和套接字归属，在返回可执行文件前再次核对元组、UID、inode 和 cookie。代理在使用回复前独立复核。
 
-辅助进程仅采用同一用户、网络和 PID 命名空间内可核实的持有者。每次最多检查 4,096 个进程和 16,384 个描述符，限时 50 毫秒。如果发现第二个可见持有者、描述符或套接字发生变化、访问受限、辅助进程缺失或预算耗尽，进程字段留空。代理允许最多八个阻塞查询任务。代理进程内最多同时执行两次描述符扫描，每个登录用户的辅助进程逐个处理扫描请求。查询在新连接或新流建立时执行，后续报文复用记录。调试码 `process-scan-busy` 与 `process-holder-unavailable` 在累计次数达到二的整数次幂时输出计数。
+辅助进程仅采用同一用户、网络和 PID 命名空间内可核实的持有者。每次最多检查 4,096 个进程和 16,384 个描述符，限时 50 毫秒。如果发现第二个可见持有者、描述符或套接字发生变化、访问受限、辅助进程缺失或预算耗尽，进程字段留空。
+
+代理先记录已核实的套接字 UID，再查询可执行文件。套接字核实和进程名查询各有八个独立的工作名额。名称查询繁忙或 250 毫秒的连接建立预算耗尽时，规则仍能使用已核实的 UID。如果套接字核实任务无法调度或未能在预算内返回，且规则实际执行到 UID 条件，则连接建立失败，诊断码为 `process-verify-busy`。如果查询已经完成但没有找到可归属的套接字，规则按空元数据正常求值。代理进程内最多同时执行两次描述符扫描，每个登录用户的辅助进程逐个处理扫描请求。查询在新连接或新流建立时执行，后续报文复用记录。调试码 `process-scan-busy` 与 `process-holder-unavailable` 在累计次数达到二的整数次幂时输出计数。
 
 ## 安装与验证
 
-安装配套的代理程序、`xudao-process@.socket`、`xudao-process@.service` 和 `user@.service.d/xudao-process.conf`。重新加载 systemd 后，新登录的用户会自动获得按需启动的套接字。对于已经登录的桌面用户，在其终端执行以下命令完成切换。
+软件包包含 `/usr/bin/xudao`、`xudao-process@.socket`、`xudao-process@.service` 和 `user@.service.d/xudao-process.conf`。从允许同组用户写入套接字的版本升级时，部署新编译的程序和新的套接字模板，执行一次 `sudo systemctl daemon-reload`。对每个已启用的登录用户或手动配置的辅助实例，同时停止辅助进程和套接字，再启动套接字。在对应登录用户的终端执行以下命令。
 
 ```sh
-sudo systemctl daemon-reload
-sudo systemctl start "xudao-process@$(id -u).socket"
-sudo systemctl restart xudao.service
+observer="xudao-process@$(id -u)"
+sudo systemctl stop "$observer.service" "$observer.socket"
+sudo systemctl start "$observer.socket"
 ```
+
+这样会按新的属主和权限重新创建套接字节点。下一次查询会启动新版辅助进程。处理完所有实例后重启一次 `xudao.service`。此后新登录的 systemd 用户会话会自动获得套接字。
 
 在 `strict` 下新建一条会执行到进程条件的本地连接，或使用 `always` 观察所有可归属流量。切换前已经建立的连接保留原有记录。没有用户管理器的服务账号可由管理员显式启动对应套接字。LSM 策略、独立命名空间或禁止转储的进程可能使可执行文件信息不可用。
 

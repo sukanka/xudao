@@ -12,21 +12,25 @@ A rule that requests a lookup can fail to match and a later rule can select the 
 
 ## Socket and executable lookup
 
-For explicit mixed TCP the client connects to the proxy listener. For local transparent TCP and TUN UDP the client connects or sends to the original destination. During setup an exact `NETLINK_SOCK_DIAG` query in the proxy's network namespace identifies the client socket's UID, inode and cookie. For UDP the source must belong to the namespace and only one socket may match across its IPv4 and IPv6 UDP tables. The table check stops at 4,096 rows or 15 ms. Forwarded traffic and SOCKS UDP without a client tuple have unavailable process metadata.
+For explicit mixed TCP the client connects to the proxy listener. For local transparent TCP and TUN UDP the client connects or sends to the original destination. During setup an exact `NETLINK_SOCK_DIAG` query in the proxy's network namespace identifies the client socket's UID, inode and cookie. UDP verification has one 15 ms budget for the exact query, any IPv4-mapped retry, a kernel address dump and both UDP socket tables. A complete `RTM_GETADDR` dump must confirm the source is assigned locally. The reader accepts up to 16 datagrams of 16 KiB each and at most 4,096 socket rows. A wildcard or shared port must still identify exactly one possible sender. An incomplete check leaves all process metadata empty. Forwarded traffic and SOCKS UDP without a client tuple have unavailable process metadata.
 
-A service account can learn another UID from socket diagnostics. Reading that user's descriptor and executable links is a separate procfs permission. Systemd starts a local observer on demand as the login UID with an empty capability set. The system manager owns the sequential-packet socket under `/run/xudao-process`, with mode `0660` and group `xudao`. Requests carry a tuple and the kernel socket identity. The observer independently checks its namespaces, looks up the same socket, and checks that its own UID owns it before reading any task descriptors. It accepts no caller-supplied file path or PID.
+A service account can learn another UID from socket diagnostics. Reading that user's descriptor and executable links is a separate procfs permission. Systemd starts a local observer on demand as the login UID with an empty capability set. The system manager creates the sequential-packet listener under `/run/xudao-process`. The socket node is owned by `xudao` with mode `0600`. The proxy verifies the root credentials of the listener. The observer resolves the `xudao` service UID at startup and checks each caller with `SO_PEERCRED` before reading a request. Requests carry a tuple and the kernel socket identity. The observer verifies that its namespaces match the request and that its login UID owns the socket. It rechecks the tuple, UID, inode and cookie immediately before returning the holder's executable. The proxy repeats that check before using the reply.
 
-Only a visible descriptor holder in the same user, network and PID namespaces can supply an executable. The scan checks at most 4,096 tasks and 16,384 descriptor entries in 50 ms. A second visible holder, a changed descriptor or socket, denied access, a missing observer or an exhausted budget leaves the name and path empty. The proxy admits up to eight outstanding blocking lookups. At most two descriptor scans run inside the proxy, and each login-user observer scans one request at a time. A packet arriving on an established flow uses the result recorded during setup. The debug codes `process-scan-busy` and `process-holder-unavailable` report cumulative counts at powers of two.
+Only a visible descriptor holder in the same user, network and PID namespaces can supply an executable. The scan checks at most 4,096 tasks and 16,384 descriptor entries in 50 ms. A second visible holder, a changed descriptor or socket, denied access, a missing observer or an exhausted budget leaves the name and path empty.
+
+The proxy records the verified socket UID before requesting the executable. Up to eight socket verifications and eight name lookups can run independently. A busy name worker or expiry of the 250 ms setup budget leaves the verified UID available for routing. If the proxy cannot schedule or finish the verification worker within that budget and rule evaluation reaches a UID condition, setup fails with `process-verify-busy`. A completed lookup that finds no attributable socket follows the normal rules with empty metadata. At most two descriptor scans run inside the proxy, and each login-user observer scans one request at a time. A packet arriving on an established flow uses the result recorded during setup. The debug codes `process-scan-busy` and `process-holder-unavailable` report cumulative counts at powers of two.
 
 ## Installation and verification
 
-Install the matching proxy binary, `xudao-process@.socket`, `xudao-process@.service` and the packaged `user@.service.d/xudao-process.conf` drop-in. Reload the system manager. New systemd user sessions acquire their observer socket automatically. For an already active desktop, run the following from that user's shell during rollout.
+The packaged installation includes `/usr/bin/xudao`, `xudao-process@.socket`, `xudao-process@.service` and `user@.service.d/xudao-process.conf`. For an upgrade from the group-writable observer, deploy the rebuilt binary and updated socket template. Run `sudo systemctl daemon-reload` once. For each already active login or explicitly provisioned observer, stop the helper and socket together, then start the socket. Run the following from the login user's shell.
 
 ```sh
-sudo systemctl daemon-reload
-sudo systemctl start "xudao-process@$(id -u).socket"
-sudo systemctl restart xudao.service
+observer="xudao-process@$(id -u)"
+sudo systemctl stop "$observer.service" "$observer.socket"
+sudo systemctl start "$observer.socket"
 ```
+
+This recreates the socket node with the new owner and mode. The next request starts the updated helper. Restart `xudao.service` once after recreating the sockets. Future systemd user sessions acquire their socket automatically.
 
 Open a new local flow that reaches a process condition under `strict`, or use `always` to collect metadata independently of routing rules. Existing records retain their setup-time metadata. A headless service account without a user manager can receive an observer if its administrator explicitly starts its socket instance. An LSM, a private namespace or a non-dumpable process can still make executable metadata unavailable.
 

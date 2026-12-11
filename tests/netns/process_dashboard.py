@@ -5,7 +5,9 @@ sudo python3 tests/netns/process_dashboard.py /path/to/mihomo --reference
 """
 
 import argparse
+import configparser
 import contextlib
+import errno
 import http.client
 import json
 import os
@@ -82,9 +84,10 @@ s.sendall(b'x'); sys.stdin.buffer.read(1)
 """
 
 
-def browser_flow(program, directory, user, target):
-    # Keep the ordinary browser sandbox and create a fresh, private profile.
-    with tempfile.TemporaryDirectory(dir=directory) as profile:
+def browser_flow(program, user, target):
+    # Sandboxed children can still be exiting during cleanup. Namespace teardown
+    # reclaims any remaining profile files on the private /run tmpfs.
+    with tempfile.TemporaryDirectory(dir="/run", ignore_cleanup_errors=True) as profile:
         os.chown(profile, user.pw_uid, user.pw_gid)
         command = [
             str(program),
@@ -235,7 +238,7 @@ def scenario(
             )
         if browser:
             try:
-                browser_flow(browser, directory, client_user, target)
+                browser_flow(browser, client_user, target)
             except CheckFailed:
                 log.seek(0)
                 data = log.read(65536)
@@ -379,12 +382,57 @@ def transparent_udp(binary, directory, client_user, service_user):
                 print("TUN_UDP records=1 name=1 path=1 route_ok=1", flush=True)
 
 
+def observer_service_account():
+    try:
+        return pwd.getpwnam("xudao")
+    except KeyError:
+        # Uninstalled checkouts still exercise trusted NSS lookup in this private mount namespace.
+        service = pwd.getpwnam("daemon")
+        fixture = Path("/run/observer-test-passwd")
+        accounts = [
+            ("xudao", service),
+            ("nobody", pwd.getpwnam("nobody")),
+            ("root", pwd.getpwnam("root")),
+        ]
+        fixture.write_text(
+            "".join(
+                f"{name}:x:{account.pw_uid}:{account.pw_gid}::/:/bin/false\n"
+                for name, account in accounts
+            )
+        )
+        subprocess.run(["mount", "--bind", str(fixture), "/etc/passwd"], check=True)
+        return pwd.getpwnam("xudao")
+
+
+def observer_access(address, account, service_group, expected):
+    probe = """import socket,sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+    s.settimeout(2)
+    try: s.connect(sys.argv[1])
+    except PermissionError: sys.exit(0 if sys.argv[2] == 'mode_denied' else 1)
+    if sys.argv[2] == 'peer_denied': sys.exit(0 if s.recv(16) == b'' else 1)
+    if sys.argv[2] != 'allowed': sys.exit(1)
+    s.sendall(b'{}')
+    sys.exit(0 if s.recv(16) == b'null' else 1)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe, str(address), expected],
+        user=account.pw_uid,
+        group=account.pw_gid,
+        extra_groups=[service_group],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=3,
+    )
+    check(result.returncode == 0, f"OBSERVER_{expected.upper()}")
+
+
 def suite(args):
     check(os.getpid() == 1, "PRIVATE_PID_NAMESPACE_REQUIRED")
     subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     client_user = pwd.getpwnam("nobody")
-    service_user = client_user if args.reference else pwd.getpwnam("daemon")
+    service_user = client_user if args.reference else observer_service_account()
     with tempfile.TemporaryDirectory() as temp, socket.socket() as target:
         directory = Path(temp)
         binary = directory / "proxy"
@@ -420,23 +468,60 @@ def suite(args):
                     socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                 )
                 listener.bind(str(address))
-                os.chown(address, 0, service_user.pw_gid)
-                address.chmod(0o660)
-                listener.listen(16)
+                unit = configparser.ConfigParser(interpolation=None)
+                unit.read(
+                    Path(__file__).resolve().parents[2]
+                    / "packaging/common/xudao-process@.socket"
+                )
+                settings = unit["Socket"]
+                check(
+                    settings["SocketUser"] == settings["SocketGroup"] == "xudao",
+                    "OBSERVER_UNIT_OWNER",
+                )
+                mode = int(settings["SocketMode"], 8)
+                check(mode == 0o600, "OBSERVER_UNIT_MODE")
+                os.chown(address, service_user.pw_uid, service_user.pw_gid)
+                address.chmod(mode)
+                listener.listen(int(settings["Backlog"]))
+                # Match TemporaryFileSystem=/run:ro while passing the root-created listener on stdin.
+                helper_command = service_command(
+                    client_user, [str(binary), "process-helper"], caps="-all"
+                )
                 helper = stack.enter_context(
                     child(
-                        service_command(
-                            client_user, [str(binary), "process-helper"], caps="-all"
-                        ),
+                        [
+                            "unshare",
+                            "--mount",
+                            "--propagation",
+                            "private",
+                            sys.executable,
+                            "-c",
+                            "import os,subprocess,sys\n"
+                            "subprocess.run(['mount','-t','tmpfs','-o','ro','tmpfs','/run'],check=True)\n"
+                            "os.execvp(sys.argv[1],sys.argv[1:])",
+                            *helper_command,
+                        ],
                         stdin=listener,
                         stdout=subprocess.DEVNULL,
                     )
                 )
-                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as probe:
-                    probe.settimeout(2)
-                    probe.connect(str(address))
-                    probe.sendall(b'{"pid":1}')
-                    check(probe.recv(16) == b"null", "OBSERVER_INVALID_REQUEST")
+                check(service_user.pw_uid != client_user.pw_uid, "DISTINCT_SERVICE_UID")
+                observer_access(address, service_user, service_user.pw_gid, "allowed")
+                observer_access(
+                    address, client_user, service_user.pw_gid, "mode_denied"
+                )
+                # Admit a group member to this fixture to exercise peer authentication independently of DAC.
+                address.chmod(0o660)
+                try:
+                    observer_access(
+                        address, client_user, service_user.pw_gid, "peer_denied"
+                    )
+                finally:
+                    address.chmod(mode)
+                print(
+                    "OBSERVER_ACCESS authorized=1 group_denied=1 peer_denied_before_request=1",
+                    flush=True,
+                )
                 status = Path(f"/proc/{helper.pid}/status").read_text().splitlines()
                 check(
                     all(
@@ -557,5 +642,7 @@ if __name__ == "__main__":
         main()
     except CheckFailed as error:
         sys.exit(f"CHECK_FAILED {error}")
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except OSError as error:
+        sys.exit(f"CHECK_FAILED OS_{errno.errorcode.get(error.errno, 'UNKNOWN')}")
+    except (ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"CHECK_FAILED {type(error).__name__}")

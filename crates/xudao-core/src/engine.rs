@@ -64,11 +64,15 @@ use crate::provider_refresh::{ProviderRefreshTask, ProviderUpdates, ReloadNotifi
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
+#[cfg(all(test, target_os = "linux"))]
+mod process_tests;
 #[cfg(target_os = "linux")]
 pub mod profile;
 
-/// Upper bound for one blocking process/UID attribution call.
+/// Shared by socket verification and optional executable lookup during flow setup.
 const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
+const SOCKET_WORKERS: usize = 8;
+const PROCESS_NAME_WORKERS: usize = 8;
 const EMBEDDED_DNS_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
 #[derive(Debug, Error)]
@@ -205,7 +209,8 @@ pub(crate) struct SharedState {
     health_probes: Arc<Semaphore>,
     domain_map: Arc<DomainMap>,
     /// Bound outstanding blocking work across routing snapshot reloads.
-    process_workers: Arc<Semaphore>,
+    socket_workers: Arc<Semaphore>,
+    process_name_workers: Arc<Semaphore>,
     process_resolver: Arc<dyn ProcessResolver>,
     /// Runtime selector choices, keyed by the canonical group name.
     group_selection: RwLock<Selections>,
@@ -223,7 +228,8 @@ impl SharedState {
             health: Arc::new(HealthState::new()),
             health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
             domain_map: Arc::new(DomainMap::new()),
-            process_workers: Arc::new(Semaphore::new(8)),
+            socket_workers: Arc::new(Semaphore::new(SOCKET_WORKERS)),
+            process_name_workers: Arc::new(Semaphore::new(PROCESS_NAME_WORKERS)),
             process_resolver: xudao_datapath::process::platform_process_resolver(),
             group_selection: RwLock::default(),
             group_counters: RwLock::new(HashMap::new()),
@@ -1477,6 +1483,21 @@ async fn start_dns(
         .map_err(|source| CoreError::Dns { source })
 }
 
+/// Keep the admission permit until the blocking task exits, including after timeout or cancellation.
+async fn process_worker<T: Send + 'static>(
+    workers: &Arc<Semaphore>,
+    deadline: Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let permit = Arc::clone(workers).try_acquire_owned().ok()?;
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        // A job queued on Tokio's blocking pool can start after the caller has timed out.
+        (Instant::now() < deadline).then(work)
+    });
+    timeout_at(deadline, worker).await.ok()?.ok()?
+}
+
 impl EngineState {
     /// Build and fully validate one immutable routing snapshot.
     fn build(
@@ -1683,17 +1704,19 @@ impl EngineState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
 
-    /// Resolve the client socket's process/UID metadata once.
-    ///
-    /// The blocking resolver always runs on a blocking worker with a short
-    /// timeout. Failure, timeout, an unavailable resolver, or a missing client
-    /// tuple leaves `meta.process` unset and never fails the connection.
-    async fn enrich_process(&self, meta: &mut ConnectionMeta, network: Network) {
+    async fn enrich_process(
+        &self,
+        meta: &mut ConnectionMeta,
+        network: Network,
+        mode: Mode,
+        target: &Target,
+        domain: Option<&str>,
+    ) -> Result<(), ProxyError> {
         if meta.process.is_some() {
-            return;
+            return Ok(());
         }
         let Some(client_remote) = meta.client_remote else {
-            return;
+            return Ok(());
         };
         let query = ProcessQuery {
             protocol: match network {
@@ -1704,21 +1727,40 @@ impl EngineState {
             client_remote,
             need_process: true,
         };
-        let Ok(permit) = Arc::clone(&self.shared.process_workers).try_acquire_owned() else {
-            return;
-        };
+        let deadline = Instant::now() + PROCESS_RESOLVE_TIMEOUT;
         let resolver = Arc::clone(&self.process_resolver);
-        let resolved = tokio::time::timeout(
-            PROCESS_RESOLVE_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                resolver.resolve(query)
-            }),
-        )
+        let verified = process_worker(&self.shared.socket_workers, deadline, move || {
+            resolver.verify_socket(query)
+        })
         .await;
-        if let Ok(Ok(Some(metadata))) = resolved {
-            meta.process = Some(Arc::new(metadata));
+        let socket = match verified {
+            Some(Some(socket)) => socket,
+            Some(None) => return Ok(()), // The kernel could not attribute this tuple.
+            None => {
+                // Worker overload is not evidence that a UID rule is false.
+                if mode == Mode::Rule
+                    && self
+                        .rules
+                        .reaches_uid(&rule_flow(target, domain, meta, network))
+                {
+                    return Err(ProxyError::Protocol(
+                        "socket verification unavailable [process-verify-busy]".into(),
+                    ));
+                }
+                return Ok(());
+            }
+        };
+        meta.process = Some(Arc::new(socket.uid_only()));
+        let resolver = Arc::clone(&self.process_resolver);
+        if let Some(Some(holder)) =
+            process_worker(&self.shared.process_name_workers, deadline, move || {
+                resolver.resolve_process(query, socket)
+            })
+            .await
+        {
+            meta.process = Some(Arc::new(holder));
         }
+        Ok(())
     }
 
     async fn select<'a>(
@@ -1730,7 +1772,8 @@ impl EngineState {
     ) -> Result<Route<'a>, ProxyError> {
         let mode = self.mode();
         if self.process_resolution == FindProcessMode::Always {
-            self.enrich_process(meta, network).await;
+            self.enrich_process(meta, network, mode, target, domain)
+                .await?;
         }
         match mode {
             Mode::Direct => {
@@ -1777,7 +1820,8 @@ impl EngineState {
                     match self.rules.match_until_process(&flow) {
                         std::ops::ControlFlow::Continue(matched) => matched,
                         std::ops::ControlFlow::Break(remaining) => {
-                            self.enrich_process(meta, network).await;
+                            self.enrich_process(meta, network, mode, target, domain)
+                                .await?;
                             let enriched = rule_flow(target, domain, meta, network);
                             remaining.iter().find(|rule| rule.matches(&enriched))
                         }

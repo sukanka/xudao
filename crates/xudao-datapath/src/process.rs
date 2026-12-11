@@ -37,12 +37,51 @@ pub struct ProcessQuery {
     pub need_process: bool,
 }
 
+/// Identity returned by the kernel for one verified client tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", derive(serde::Serialize, serde::Deserialize))]
+pub struct SocketIdentity {
+    uid: u32,
+    inode: u32,
+    cookie: [u8; 8],
+}
+
+impl SocketIdentity {
+    /// Socket ownership is available independently of executable lookup.
+    pub fn uid_only(self) -> ProcessMetadata {
+        ProcessMetadata {
+            uid: self.uid,
+            pid: None,
+            name: None,
+            path: None,
+        }
+    }
+}
+
 /// Blocking process/UID resolver.
 ///
 /// Implementations must be safe to call from a blocking worker and must return
 /// promptly enough for connection setup; callers apply their own timeout.
 pub trait ProcessResolver: Send + Sync {
-    fn resolve(&self, query: ProcessQuery) -> Option<ProcessMetadata>;
+    /// Verify socket ownership without scanning tasks or waiting for an observer.
+    fn verify_socket(&self, query: ProcessQuery) -> Option<SocketIdentity>;
+
+    /// Resolve a descriptor holder only if this query still identifies the verified socket.
+    fn resolve_process(
+        &self,
+        query: ProcessQuery,
+        socket: SocketIdentity,
+    ) -> Option<ProcessMetadata>;
+
+    fn resolve(&self, query: ProcessQuery) -> Option<ProcessMetadata> {
+        let socket = self.verify_socket(query)?;
+        if query.need_process
+            && let Some(holder) = self.resolve_process(query, socket)
+        {
+            return Some(holder);
+        }
+        Some(socket.uid_only())
+    }
 }
 
 /// Resolver used on platforms without a native implementation.
@@ -50,7 +89,15 @@ pub trait ProcessResolver: Send + Sync {
 pub struct NoopProcessResolver;
 
 impl ProcessResolver for NoopProcessResolver {
-    fn resolve(&self, _query: ProcessQuery) -> Option<ProcessMetadata> {
+    fn verify_socket(&self, _query: ProcessQuery) -> Option<SocketIdentity> {
+        None
+    }
+
+    fn resolve_process(
+        &self,
+        _query: ProcessQuery,
+        _socket: SocketIdentity,
+    ) -> Option<ProcessMetadata> {
         None
     }
 }
@@ -70,6 +117,8 @@ pub fn platform_process_resolver() -> Arc<dyn ProcessResolver> {
 #[cfg(target_os = "linux")]
 pub use linux::LinuxProcessResolver;
 
+#[cfg(target_os = "linux")]
+mod address;
 #[cfg(target_os = "linux")]
 mod observer;
 #[cfg(target_os = "linux")]
@@ -133,13 +182,6 @@ mod linux {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub(super) struct SocketIdentity {
-        pub(super) uid: u32,
-        pub(super) inode: u32,
-        cookie: [u8; 8],
-    }
-
     /// Resolver backed by a fresh kernel socket identity and bounded descriptor search.
     #[derive(Default)]
     pub struct LinuxProcessResolver {
@@ -168,44 +210,38 @@ mod linux {
                 }
             }
         }
+    }
 
-        fn resolve_linux(&self, query: ProcessQuery) -> Option<ProcessMetadata> {
-            let local = unmap(query.client_local);
-            let remote = unmap(query.client_remote);
-            let socket = lookup(query.protocol, local, remote)?;
-            let uid_only = ProcessMetadata {
-                uid: socket.uid,
-                pid: None,
-                name: None,
-                path: None,
-            };
-            if !query.need_process {
-                return Some(uid_only);
-            }
+    impl ProcessResolver for LinuxProcessResolver {
+        fn verify_socket(&self, query: ProcessQuery) -> Option<SocketIdentity> {
+            lookup(
+                query.protocol,
+                unmap(query.client_local),
+                unmap(query.client_remote),
+            )
+        }
+
+        fn resolve_process(
+            &self,
+            query: ProcessQuery,
+            socket: SocketIdentity,
+        ) -> Option<ProcessMetadata> {
             let uid = effective_uid();
             let process = if uid == socket.uid || uid == 0 {
                 let Some(_slot) = self.try_scan_slot() else {
                     count_miss(&BUSY, "process-scan-busy");
-                    return Some(uid_only);
+                    return None;
                 };
                 scan_inode(socket)
             } else {
                 observer::query(socket, query)
             };
             // The tuple or inode may have been recycled during the descriptor scan.
-            if process.is_some() && lookup(query.protocol, local, remote) != Some(socket) {
-                return None;
-            }
-            if process.is_none() {
+            let verified = process.filter(|_| self.verify_socket(query) == Some(socket));
+            if verified.is_none() {
                 count_miss(&MISSING, "process-holder-unavailable");
             }
-            Some(process.unwrap_or(uid_only))
-        }
-    }
-
-    impl ProcessResolver for LinuxProcessResolver {
-        fn resolve(&self, query: ProcessQuery) -> Option<ProcessMetadata> {
-            self.resolve_linux(query)
+            verified
         }
     }
 
@@ -255,6 +291,19 @@ mod linux {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Option<SocketIdentity> {
+        let budget = match protocol {
+            ProcessProtocol::Tcp => Duration::from_millis(100),
+            ProcessProtocol::Udp => Duration::from_millis(15),
+        };
+        lookup_until(protocol, local, remote, Instant::now() + budget)
+    }
+
+    fn lookup_until(
+        protocol: ProcessProtocol,
+        local: SocketAddr,
+        remote: SocketAddr,
+        deadline: Instant,
+    ) -> Option<SocketIdentity> {
         if local.port() == 0
             || remote.port() == 0
             || local.ip().is_unspecified()
@@ -262,7 +311,7 @@ mod linux {
         {
             return None;
         }
-        let identity = exact_lookup(protocol, local, remote).or_else(|| {
+        let identity = exact_lookup(protocol, local, remote, deadline).or_else(|| {
             // An IPv4 packet can originate from a dual-stack IPv6 client socket.
             let (SocketAddr::V4(src), SocketAddr::V4(dst)) = (local, remote) else {
                 return None;
@@ -270,19 +319,23 @@ mod linux {
             let mapped = |a: std::net::SocketAddrV4| {
                 SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port())
             };
-            exact_lookup(protocol, mapped(src), mapped(dst))
+            exact_lookup(protocol, mapped(src), mapped(dst), deadline)
         })?;
         if protocol == ProcessProtocol::Udp {
-            udp::unique_sender(local, remote, identity)?;
+            udp::unique_sender(local, remote, identity, deadline)?;
         }
-        Some(identity)
+        (Instant::now() < deadline).then_some(identity)
     }
 
     fn exact_lookup(
         protocol: ProcessProtocol,
         local: SocketAddr,
         remote: SocketAddr,
+        deadline: Instant,
     ) -> Option<SocketIdentity> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let family = match (local.is_ipv4(), remote.is_ipv4()) {
             (true, true) => libc::AF_INET,
             (false, false) if local.is_ipv6() && remote.is_ipv6() => libc::AF_INET6,
@@ -301,11 +354,13 @@ mod linux {
         };
         let sequence = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let request = build_request(&query, sequence)?;
-        let socket = netlink_socket()?;
+        let socket = netlink_socket(libc::NETLINK_SOCK_DIAG)?;
         if !send_request(socket.as_raw_fd(), &request) {
             return None;
         }
-        receive(socket.as_raw_fd(), sequence, &query)
+        let mut buffer = [0; REPLY_BUFFER_LEN];
+        let reply = receive_kernel(socket.as_raw_fd(), &mut buffer, deadline)?;
+        parse_replies(reply, sequence, &query)
     }
 
     fn interface(query: &SocketQuery) -> Option<u32> {
@@ -372,14 +427,14 @@ mod linux {
         Some(())
     }
 
-    fn netlink_socket() -> Option<OwnedFd> {
+    pub(super) fn netlink_socket(protocol: libc::c_int) -> Option<OwnedFd> {
         // SAFETY: `socket` has no pointer preconditions. A negative return value
         // is checked below; the socket is a fresh descriptor owned by us.
         let raw = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
                 libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_SOCK_DIAG,
+                protocol,
             )
         };
         if raw < 0 {
@@ -400,7 +455,7 @@ mod linux {
         if bound != 0 {
             return None;
         }
-        set_receive_timeout(socket.as_raw_fd()).then_some(socket)
+        Some(socket)
     }
 
     fn netlink_address() -> libc::sockaddr_nl {
@@ -411,10 +466,15 @@ mod linux {
         address
     }
 
-    fn set_receive_timeout(fd: RawFd) -> bool {
+    fn set_receive_timeout(fd: RawFd, deadline: Instant) -> Option<()> {
+        let micros = deadline.checked_duration_since(Instant::now())?.as_micros();
+        // SO_RCVTIMEO interprets zero as an unlimited wait.
+        if micros == 0 {
+            return None;
+        }
         let timeout = libc::timeval {
             tv_sec: 0,
-            tv_usec: 100_000,
+            tv_usec: micros.try_into().ok()?,
         };
         // SAFETY: `fd` is a valid netlink socket and `timeout` points to a valid
         // `timeval` of the stated size.
@@ -427,9 +487,10 @@ mod linux {
                 std::mem::size_of_val(&timeout) as libc::socklen_t,
             ) == 0
         }
+        .then_some(())
     }
 
-    fn send_request(fd: RawFd, request: &[u8; REQUEST_LEN]) -> bool {
+    pub(super) fn send_request(fd: RawFd, request: &[u8]) -> bool {
         let address = netlink_address();
         // SAFETY: `fd` is a valid netlink socket, `request` is a live buffer,
         // and `address` is a valid kernel destination of the stated size.
@@ -438,7 +499,7 @@ mod linux {
                 fd,
                 request.as_ptr().cast(),
                 request.len(),
-                0,
+                libc::MSG_DONTWAIT,
                 (&address as *const libc::sockaddr_nl).cast(),
                 std::mem::size_of_val(&address) as libc::socklen_t,
             )
@@ -446,8 +507,8 @@ mod linux {
         sent == request.len() as isize
     }
 
-    fn receive(fd: RawFd, sequence: u32, query: &SocketQuery) -> Option<SocketIdentity> {
-        let mut buffer = [0u8; REPLY_BUFFER_LEN];
+    pub(super) fn receive_kernel(fd: RawFd, buffer: &mut [u8], deadline: Instant) -> Option<&[u8]> {
+        set_receive_timeout(fd, deadline)?;
         let mut sender = netlink_address();
         let mut addr_len = std::mem::size_of_val(&sender) as libc::socklen_t;
         // SAFETY: both output buffers and their lengths are valid for this call.
@@ -470,7 +531,10 @@ mod linux {
             return None;
         }
         let length = usize::try_from(received).ok()?;
-        parse_replies(buffer.get(..length)?, sequence, query)
+        if Instant::now() >= deadline {
+            return None;
+        }
+        buffer.get(..length)
     }
 
     fn parse_replies(buffer: &[u8], sequence: u32, query: &SocketQuery) -> Option<SocketIdentity> {
@@ -580,7 +644,7 @@ mod linux {
             .is_some_and(|bits| bits & 1 == 1)
     }
 
-    fn read_ip(family: u8, buffer: &[u8]) -> Option<IpAddr> {
+    pub(super) fn read_ip(family: u8, buffer: &[u8]) -> Option<IpAddr> {
         match i32::from(family) {
             libc::AF_INET => {
                 let octets: [u8; 4] = buffer.get(..4)?.try_into().ok()?;
@@ -598,11 +662,11 @@ mod linux {
         Some(u16::from_be_bytes(buffer.get(..2)?.try_into().ok()?))
     }
 
-    fn read_u16_ne(buffer: &[u8]) -> Option<u16> {
+    pub(super) fn read_u16_ne(buffer: &[u8]) -> Option<u16> {
         Some(u16::from_ne_bytes(buffer.get(..2)?.try_into().ok()?))
     }
 
-    fn read_u32_ne(buffer: &[u8]) -> Option<u32> {
+    pub(super) fn read_u32_ne(buffer: &[u8]) -> Option<u32> {
         Some(u32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?))
     }
 
@@ -756,6 +820,32 @@ mod linux {
             message[NL_HEADER_LEN + 64..NL_HEADER_LEN + 68].copy_from_slice(&uid.to_ne_bytes());
             message[NL_HEADER_LEN + 68..NL_HEADER_LEN + 72].copy_from_slice(&inode.to_ne_bytes());
             message
+        }
+
+        #[test]
+        fn udp_verification_cannot_renew_an_expired_budget() {
+            let client =
+                std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind local fixture");
+            let local = client.local_addr().expect("client address");
+            let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+            let socket = lookup(ProcessProtocol::Udp, local, remote).expect("unique local sender");
+            let expired = Instant::now();
+            assert!(lookup_until(ProcessProtocol::Udp, local, remote, expired).is_none());
+            assert!(udp::unique_sender(local, remote, socket, expired).is_none());
+            let fd = netlink_socket(libc::NETLINK_ROUTE).expect("netlink socket");
+            let start = Instant::now();
+            assert!(
+                receive_kernel(
+                    fd.as_raw_fd(),
+                    &mut [0; 32],
+                    start + Duration::from_millis(5)
+                )
+                .is_none()
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "idle kernel socket exceeded the receive bound"
+            );
         }
 
         #[test]
