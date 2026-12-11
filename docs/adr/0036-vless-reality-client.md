@@ -62,13 +62,43 @@ checking with a local CA. Qualify the admitted transport and flow combinations
 against a reference peer, including rejection of incorrect REALITY public
 keys and short IDs while a regular TLS client can verify the cover.
 
+### UDP over VLESS
+
+Mihomo 1.19.34 enables VLESS UDP with `udp: true` and selects XUDP by
+default for ordinary VLESS and REALITY Vision. The request uses command 3
+with no destination in the VLESS header. A Vision account supplies the same
+`xtls-rprx-vision` addon and padding used by its TCP streams. The listener
+rejects command 2 with this flow. Mihomo truncates a longer flow string to
+16 bytes before encoding the addon. xudao accepts the canonical spelling.
+The mux path forwards UDP/443 subject to ordinary routing and capture policy. [Mihomo outbound](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/vless.go) · [VLESS request](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/transport/vless/conn.go) · [Listener flow handling](https://github.com/MetaCubeX/sing-vmess/blob/v0.2.5/vless/service.go)
+
+Use one protected stream and mux session ID zero per destination flow. Send
+NEW with the first datagram and KEEP with subsequent datagrams. Each carries
+network UDP, the target port and address, and a length-delimited payload.
+Resolve domain targets once using normal target DNS policy. The inbound
+retains its original destination for replies. Validate addressed replies
+against the flow endpoint and accept addressless KEEP replies for that same
+session. The optional global ID for association migration is omitted. Bound
+metadata, payloads, queues, and write and response deadlines. Keep command 2
+for existing ordinary native TOML configurations. [XUDP codec](https://github.com/MetaCubeX/sing-vmess/blob/v0.2.5/xudp.go)
+
 ## Reference verification
 
-The wire harness exited with status 0 after all 20 xudao cases and all 20
-Mihomo client cases passed against Mihomo 1.19.34 VLESS listeners. The run used
-only synthetic credentials and local peers in a loopback-only Linux network
-namespace. It covered these transport and profile combinations.
+The release executable accepted 20 synthetic `udp: true` REALITY nodes
+without warnings. The loopback-only Linux namespace suite covers 20 TCP and
+17 UDP cases per client using xudao and Mihomo 1.19.34. The peers use local
+credentials and echo targets.
 
+- With the base `xtls-rprx-vision` flow, both Safari and iOS returned repeated
+  UDP datagrams from an ephemeral port and from port 443. Changing only the
+  listener account to an empty flow prevented echo. Incorrect REALITY public
+  keys and short IDs failed, including on reference client retries. The cover
+  received no VLESS application data.
+- Ordinary TLS returned XUDP echo on TCP and WebSocket for Chrome, Safari and
+  iOS. An independent TLS peer decoded both clients' mux requests, checked
+  the session ID, NEW/KEEP status, address and lengths, and sent both addressed
+  and addressless replies. The wire check also compares the final large UDP
+  payload and reply against the captured TLS streams to detect plaintext.
 - Ordinary VLESS TLS over TCP and WebSocket with `chrome` (Chrome 133),
   `safari` (Safari 26.3), and `ios` (iOS 14). Echo succeeded against the
   self-signed peer with `skip-cert-verify: true`. With certificate verification
@@ -87,7 +117,8 @@ shuffled extension order. [Wire harness](../../tests/interop/run-vless-wire.py)
 
 From the repository root containing the harness, run with Python 3.10 or later,
 OpenSSL, and `iproute2`. Set `XUDAO` to the prebuilt xudao executable and `MIHOMO`
-to the Mihomo 1.19.34 executable.
+to the Mihomo 1.19.34 executable. Append `--udp-only` to the Python command to run
+just the UDP cases.
 
 ```sh
 XUDAO=/path/to/prebuilt/xudao MIHOMO=/path/to/mihomo unshare -Urn sh -c \

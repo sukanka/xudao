@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
+use xudao_common::vless::{ClientFingerprint, VlessTlsProfile, VlessUdpMode};
 use xudao_config::{
     DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, Mode, Outbound, ProviderRefreshError,
     ProviderSource, ProxyProviderKind, SnifferProtocol, StreamTransport, load_from_path_with_base,
@@ -146,6 +146,7 @@ fn loads_full_desktop_fixture() {
                 VlessTlsProfile::Browser(ClientFingerprint::Chrome)
             );
             assert!(settings.tls);
+            assert_eq!(settings.udp, VlessUdpMode::Xudp);
         }
         other => panic!("expected VLESS WebSocket, got {other:?}"),
     }
@@ -190,6 +191,13 @@ fn loads_full_desktop_fixture() {
         }
     ));
     assert!(!vision.skip_cert_verify);
+    assert_eq!(vision.udp, VlessUdpMode::Xudp);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .all(|w| !w.contains("vless-reality-tcp-only"))
+    );
     assert!(matches!(
         config.resolve_outbound("[primary]TUIC"),
         Some(Outbound::Tuic(_))
@@ -392,10 +400,20 @@ fn deferred_desktop_subscription_recovers_the_same_tls_settings_as_a_cache_load(
     assert_eq!(candidate.outbounds, reloaded.config.outbounds);
     assert_eq!(candidate.proxy_providers, reloaded.config.proxy_providers);
     assert_eq!(candidate.groups, reloaded.config.groups);
+    for name in ["[primary]JP Reality Vision", "[primary]JP WS"] {
+        assert!(
+            matches!(candidate.resolve_outbound(name), Some(Outbound::Vless(node)) if node.udp == VlessUdpMode::Xudp)
+        );
+    }
     let tls_warnings = |warnings: Vec<String>| {
+        assert!(
+            warnings
+                .iter()
+                .all(|w| !w.contains("vless-reality-tcp-only"))
+        );
         warnings
             .into_iter()
-            .filter(|w| w.contains("skip-cert-verify") || w.contains("[vless-reality-tcp-only]"))
+            .filter(|w| w.contains("skip-cert-verify") || w.contains("[vless-packetaddr-tcp-only]"))
             .collect::<Vec<_>>()
     };
     assert_eq!(tls_warnings(warnings), tls_warnings(reloaded.warnings));

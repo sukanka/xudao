@@ -5,6 +5,7 @@ use std::path::Path;
 use indexmap::IndexMap;
 use ipnet::IpNet;
 use serde::Deserialize;
+use xudao_common::vless::VlessUdpMode;
 use xudao_rules::Rule;
 
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
@@ -467,7 +468,7 @@ struct ProxyStats {
     ignored_fields: BTreeMap<String, usize>,
     skip_cert_verify: usize,
     reality_skip_cert_verify: usize,
-    reality_udp: usize,
+    vless_packet_addr: usize,
     http_udp: usize,
     smux_warnings: BTreeMap<String, usize>,
 }
@@ -514,10 +515,10 @@ impl ProxyStats {
                 self.reality_skip_cert_verify
             ));
         }
-        if self.reality_udp > 0 {
+        if self.vless_packet_addr > 0 {
             warnings.push(format!(
-                "{} VLESS REALITY Vision proxy node(s) specify `udp: true` or a UDP packet encoding. Only TCP is available for these nodes [vless-reality-tcp-only]",
-                self.reality_udp
+                "{} VLESS proxy node(s) select the unsupported packetaddr encoding. Only TCP is available for these nodes [vless-packetaddr-tcp-only]",
+                self.vless_packet_addr
             ));
         }
         for (warning, count) in self.smux_warnings {
@@ -1136,6 +1137,19 @@ fn convert_proxy(
         }
     }
     let kind = proxy.kind.to_ascii_lowercase();
+    let legacy_packet_addr = if kind == "vless" {
+        let mut flag = |name: &str| match proxy.extra.remove(name) {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or_else(|| {
+                vless::invalid(&proxy.name, &format!("requires a boolean `{name}`"))
+            }),
+        };
+        let packet_addr = flag("packet-addr")?;
+        let xudp = flag("xudp")?;
+        packet_addr && !xudp
+    } else {
+        false
+    };
     if kind == "vless"
         && let Some((field, _)) = proxy.extra.iter().find(|(field, value)| {
             if field.as_str() == "encryption" {
@@ -1382,8 +1396,8 @@ fn convert_proxy(
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
-            let reality_udp_encoding =
-                has_reality && matches!(packet_encoding, Some("xudp" | "packet" | "packetaddr"));
+            let packet_addr =
+                legacy_packet_addr || matches!(packet_encoding, Some("packet" | "packetaddr"));
             let unsupported = [
                 (
                     proxy
@@ -1401,7 +1415,10 @@ fn convert_proxy(
                     "alpn",
                 ),
                 (
-                    packet_encoding.is_some() && !reality_udp_encoding,
+                    !matches!(
+                        packet_encoding,
+                        None | Some("xudp" | "packet" | "packetaddr")
+                    ),
                     "packet-encoding",
                 ),
             ];
@@ -1441,6 +1458,11 @@ fn convert_proxy(
                 uuid,
                 tls,
                 tls_profile: Default::default(),
+                udp: if proxy.udp == Some(true) && !packet_addr {
+                    VlessUdpMode::Xudp
+                } else {
+                    VlessUdpMode::Disabled
+                },
                 sni,
                 skip_cert_verify: skip_cert_verify && !has_reality,
                 transport,
@@ -1466,8 +1488,8 @@ fn convert_proxy(
                     "has conflicting sni and servername options",
                 ));
             }
+            stats.vless_packet_addr += usize::from(packet_addr);
             if has_reality {
-                stats.reality_udp += usize::from(proxy.udp == Some(true) || reality_udp_encoding);
                 stats.reality_skip_cert_verify += usize::from(skip_cert_verify);
             }
             Ok(Some(Outbound::Vless(outbound)))

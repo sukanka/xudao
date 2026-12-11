@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use socket2::SockRef;
 use xudao_common::net::{ProtectError, ProtectorSlot};
-use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
+use xudao_common::vless::{ClientFingerprint, VlessTlsProfile, VlessUdpMode};
 
 use super::*;
 use crate::{Hysteria2Outbound, Outbound, Target, TuicOutbound};
@@ -298,6 +298,7 @@ async fn yamux_uses_the_protected_proxy_dial_and_rejects_a_conflicting_mark() {
         tls: true,
         sni: Some("node.test".into()),
         skip_cert_verify: false,
+        udp: VlessUdpMode::Plain,
         tls_profile: VlessTlsProfile::Default,
         transport: crate::StreamTransport::Tcp,
         smux: Some(Arc::new(crate::SmuxPool::with_protocol(
@@ -360,10 +361,11 @@ async fn vless_profiles_require_protection_before_the_proxy_connection() {
         sni: Some("node.test".into()),
         skip_cert_verify: false,
         tls_profile,
+        udp: VlessUdpMode::Xudp,
         transport,
         smux: None,
     };
-    let target = Target::parse_authority("target.test:443").unwrap();
+    let target = Target::parse_authority("127.0.0.1:443").unwrap();
     for transport in [Tcp, WebSocket(crate::WsOptions::new("/vless"))] {
         let outbound = outbound(transport, browser);
         assert!(matches!(
@@ -382,7 +384,7 @@ async fn vless_profiles_require_protection_before_the_proxy_connection() {
     ));
     assert!(matches!(
         vision.connect_udp(&target, &dialer).await,
-        Err(ProxyError::Unsupported(message)) if message.contains("XUDP")
+        Err(ProxyError::Protect(_))
     ));
     assert!(matches!(
         outbound(WebSocket(crate::WsOptions::new("/vless")), reality)
@@ -390,5 +392,5 @@ async fn vless_profiles_require_protection_before_the_proxy_connection() {
             .await,
         Err(ProxyError::Unsupported(_))
     ));
-    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
 }

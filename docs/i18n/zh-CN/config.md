@@ -79,10 +79,21 @@ REALITY 提供 `X25519` 密钥交换份额，即使选用 Safari 也会省略 `X
 保留其余设置有效的 REALITY 节点，并发出 `[vless-reality-skip-cert-verify]` 警告。
 [ADR 0036](../../adr/0036-vless-reality-client.md)
 
-REALITY Vision 仅支持 TCP，并要求禁用 `smux`。YAML 中的 `udp: true`，或将 `packet-encoding`
-设为 `xudp`、`packet` 或 `packetaddr`，都会保留可用的 TCP 节点并发出 `[vless-reality-tcp-only]`
-警告。原生 TOML 拒绝这些 UDP 设置。除上述 YAML 例外，VLESS 拒绝非空分组编码（TOML 中为
-`packet_encoding`）、证书绑定（`fingerprint`）和自定义 ALPN。VLESS 加密设置接受空值或 `none`。
+Mihomo YAML 的 `udp: true` 为普通 VLESS 和 REALITY Vision 启用 XUDP。省略
+`packet-encoding` 或指定 `xudp` 均使用同一种线协议。省略 `udp` 或设为 `false` 时禁用 UDP。
+没有选择 packetaddr 时，`xudp: false` 也会按 Mihomo 1.19.34 的默认值选择 XUDP。
+`packet-encoding: packet`、`packetaddr` 或单独启用 `packet-addr` 会保留 TCP 节点并发出
+`[vless-packetaddr-tcp-only]` 警告。原生 TOML 拒绝 packetaddr，可用 `udp = true` 或 `packet_encoding = "xudp"`
+启用 XUDP，`udp = false` 禁用 UDP。两项均省略时，原生普通 VLESS 沿用命令 2，原生 REALITY 仅启用 TCP。
+
+REALITY Vision 要求禁用 `smux`。XUDP 使用带 Vision 附加字段及填充的 VLESS 命令 3。
+支持的流名称为 `xtls-rprx-vision`，该流支持 UDP/443，仍受路由及入站 `block_quic` 策略约束。
+回环互通测试覆盖了 Safari 和 iOS 在临时端口及 443 端口的多次回显，以及流名称不匹配、公钥错误和短 ID 错误时的拒绝行为。
+每条流独占一条连接，每帧携带固定目标。域名按普通目标 DNS 策略解析一次，返回给入站的地址保持原样。
+回复队列有界，带地址的回复必须匹配该目标。参考服务端会丢弃空数据报，发送时返回
+`[vless-xudp-empty]`。目前未实现跨流复用、全局 ID 迁移和 packetaddr。
+
+VLESS 拒绝证书绑定（`fingerprint`）和自定义 ALPN。VLESS 加密设置接受空值或 `none`。
 XTLS `flow` 要求启用 REALITY。REALITY 不支持启用混合密钥交换（TOML 用 `support_x25519mlkem768`，
 YAML 用 `support-x25519mlkem768`）。遇到不支持的设置时，TOML 验证失败，YAML 前端则跳过节点并发出警告。
 格式错误的 REALITY 公钥或短 ID 在两种格式中都会导致验证失败。

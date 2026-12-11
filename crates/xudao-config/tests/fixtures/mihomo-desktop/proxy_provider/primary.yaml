@@ -7,7 +7,7 @@ proxies:
   - { name: 'quota remaining', type: hysteria2, server: 192.0.2.10, port: 8443, password: fixture, sni: example.invalid, udp: true }
   - { name: 'HK 01', type: hysteria2, server: 192.0.2.11, port: 8443, password: fixture, sni: example.invalid, skip-cert-verify: true, fingerprint: 'abababababababababababababababababababababababababababababababab' }
   - { name: 'JP 01', type: vless, server: 192.0.2.12, port: 443, uuid: 00000000-0000-0000-0000-000000000001, tls: true, servername: example.invalid }
-  - { name: 'JP WS', type: vless, server: 192.0.2.13, port: 443, uuid: 00000000-0000-0000-0000-000000000002, tls: true, client-fingerprint: chrome, network: ws, ws-opts: { path: /ws, headers: { Host: example.invalid } } }
+  - { name: 'JP WS', type: vless, server: 192.0.2.13, port: 443, uuid: 00000000-0000-0000-0000-000000000002, tls: true, udp: true, client-fingerprint: chrome, network: ws, ws-opts: { path: /ws, headers: { Host: example.invalid } } }
   - { name: 'VM 01', type: vmess, server: 192.0.2.14, port: 443, uuid: 00000000-0000-0000-0000-000000000003, alterId: 0, cipher: auto, tls: true, servername: example.invalid }
   - { name: 'HY ports', type: hysteria2, server: 192.0.2.15, port: 60000, ports: 60000-65530, mport: 60000-65530, password: fixture }
   - { name: 'quota expire', type: hysteria2, server: 192.0.2.16, port: 8443, password: fixture }

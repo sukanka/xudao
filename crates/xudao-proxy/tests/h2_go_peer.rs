@@ -64,6 +64,7 @@ fn vless(port: u16, path: &str) -> Outbound {
         tls: true,
         sni: Some(SERVER_HOST.to_string()),
         skip_cert_verify: true,
+        udp: xudao_proxy::VlessUdpMode::Plain,
         tls_profile: xudao_proxy::VlessTlsProfile::Default,
         transport: h2(path),
         smux: None,

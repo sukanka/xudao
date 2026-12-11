@@ -61,7 +61,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   默认使用 `h2mux`。可显式设置为 `smux` 或 `yamux`。三种协议均支持 `padding` 和连接及流数量限制。
   UDP 继续使用各协议的专用传输。[多路复用配置](docs/i18n/zh-CN/config.md)
 - VLESS TLS 在原始 TCP 或 HTTP/1.1 WebSocket 上支持 Chrome 133、Safari 26.3 和 iOS 14 的
-  ClientHello 配置。REALITY Vision 仅支持 TCP，要求选择 Safari 或 iOS 配置并完成对端认证。
+  ClientHello 配置。REALITY Vision 通过已认证的原始 TCP 承载 TCP 流和 XUDP 数据报，支持 Safari 和 iOS 配置。
   [VLESS 配置](docs/i18n/zh-CN/config.md#vless-tls-配置与-reality-vision)
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
   回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
@@ -113,7 +113,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   rooted Android 的 root 辅助程序也仍待完成。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
-- 其他 VLESS REALITY 模式和 XTLS `flow`、旧版或非 AEAD VMess，以及 UDP 多路复用。
+- 其他 VLESS REALITY 模式和 XTLS `flow`、旧版或非 AEAD VMess，以及在一条出站连接上复用多个 UDP 流。
 - Android 宿主 APK 打包和真机验证。保护模式会
   阻止 Hysteria2、TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
@@ -340,7 +340,7 @@ Linux 基准已记录路径计数及守护进程 CPU 时间，完整转发路径
 | Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
 | TUIC v5     | 原生 QUIC DATAGRAM，支持有界分片。[配置与互通测试](docs/i18n/zh-CN/tuic-v5.md) |
 | SSH         | 不支持，仅提供 TCP `direct-tcpip`                                              |
-| VLESS       | 普通 VLESS 在配置的流式传输上使用 UDP 命令。REALITY Vision 仅支持 TCP。        |
+| VLESS       | Mihomo 配置 `udp: true` 时，普通 VLESS 和 REALITY Vision 使用 XUDP，支持 UDP/443。        |
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
 | Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                      |
 | HTTP        | 仅支持 TCP CONNECT，UDP 流返回错误                                             |
@@ -461,7 +461,7 @@ Yamux 测试还验证客户端半关闭后仍能收到对端数据。
 状态尾部标头，客户端也能读到 EOF。可通过 `MIHOMO_BIN` 指定其他二进制。
 
 VLESS 线协议测试在回环接口上比较 TCP 和 HTTP/1.1 WebSocket 的 ClientHello，
-检查证书校验、REALITY Vision 载荷传输以及错误公钥和短 ID 的拒绝行为。测试密钥在本地生成。
+检查证书校验、TCP 和 XUDP 回显、Vision 的 UDP/443，以及错误公钥和短 ID 的拒绝行为。测试密钥在本地生成。
 REALITY 参考测试使用 Mihomo 担任客户端和服务端。
 [VLESS 线协议测试](tests/interop/run-vless-wire.py) · [Mihomo REALITY 参考测试](tests/interop/run-mihomo-reality.py)
 

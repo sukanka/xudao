@@ -484,6 +484,21 @@ impl Resolver {
         host: &str,
         family: Option<IpFamily>,
     ) -> Result<Vec<IpAddr>, DnsError> {
+        self.resolve_target(host, family, self.direct.as_ref())
+            .await
+    }
+
+    /// Resolve a proxied datagram destination with the normal target policy.
+    pub async fn resolve_proxy_target(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
+        self.resolve_target(host, None, None).await
+    }
+
+    async fn resolve_target(
+        &self,
+        host: &str,
+        family: Option<IpFamily>,
+        direct: Option<&Arc<NameserverSet>>,
+    ) -> Result<Vec<IpAddr>, DnsError> {
         let qtypes: &[RecordType] = match family {
             Some(IpFamily::V4) => &[RecordType::A],
             Some(IpFamily::V6) if self.ipv6 => &[RecordType::AAAA],
@@ -506,7 +521,7 @@ impl Resolver {
         let (host, addresses) = self.host_lookup(host);
         let policy_match = self.policy.match_domain(host);
         let mut candidates: Vec<Arc<NameserverSet>> = Vec::new();
-        if let Some(direct) = &self.direct {
+        if let Some(direct) = direct {
             if self.direct_follow_policy
                 && let Some(set) = policy_match
             {

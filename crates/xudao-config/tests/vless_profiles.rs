@@ -1,6 +1,6 @@
 use std::fs;
 
-use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
+use xudao_common::vless::{ClientFingerprint, VlessTlsProfile, VlessUdpMode};
 use xudao_config::{
     Config, ConfigError, Outbound, ProviderSource, StreamTransport, VlessOutbound, WsOptions,
     load_from_path, parse_mihomo, parse_native,
@@ -76,16 +76,17 @@ fn browser_profiles_match_between_native_and_mihomo() {
             ),
         ] {
             let native = parse_native(&native(&format!(
-                "tls = true\nclient_fingerprint = '{name}'\n{toml_transport}"
+                "tls = true\nudp = true\nclient_fingerprint = '{name}'\n{toml_transport}"
             )))
             .expect("native browser profile");
             let mihomo = parse_mihomo(&mihomo(&format!(
-                "tls: true, client-fingerprint: {name}{yaml_transport}"
+                "tls: true, udp: true, client-fingerprint: {name}{yaml_transport}"
             )))
             .expect("mihomo browser profile");
             let outbound = vless(&native.config, "node");
             assert_eq!(outbound, vless(&mihomo.config, "node"));
             assert_eq!(outbound.tls_profile, VlessTlsProfile::Browser(fingerprint));
+            assert_eq!(outbound.udp, VlessUdpMode::Xudp);
             assert_eq!(outbound.transport, expected);
             assert!(mihomo.warnings.is_empty());
         }
@@ -236,8 +237,8 @@ fn native_rejects_unsupported_security_and_transport_options() {
         vision.replace("'ios'", "'chrome'"),
         format!("{vision}\nws = {{path = '/tls'}}"),
         format!("{vision}\nsmux = {{enabled = true}}"),
-        format!("{vision}\nudp = true"),
-        format!("{vision}\npacket_encoding = 'xudp'"),
+        format!("{vision}\npacket_encoding = 'packetaddr'"),
+        format!("{vision}\npacket_encoding = 'unknown'"),
         format!("{vision}\nskip_cert_verify = true\nfingerprint = 'synthetic-unsupported-pin'"),
         "tls = true\nfingerprint = 'synthetic-unsupported-pin'".into(),
         "tls = true\nencryption = 'synthetic-unsupported-encryption'".into(),
@@ -261,7 +262,7 @@ fn mihomo_skips_unsupported_profiles_without_falling_back() {
         format!("tls: true, flow: xtls-rprx-vision, {reality}"),
         format!("{vision}, network: ws"),
         format!("{vision}, udp: true, packet-encoding: unknown"),
-        "tls: true, packet-encoding: xudp".into(),
+        "tls: true, packet-encoding: unsupported".into(),
         format!("{vision}, smux: {{enabled: true}}"),
         format!("{vision}, skip-cert-verify: true, fingerprint: synthetic-unsupported-pin"),
     ] {
@@ -293,7 +294,7 @@ fn malformed_certificate_pin_diagnostics_omit_the_input() {
 }
 
 #[test]
-fn mihomo_reality_keeps_tcp_nodes_with_udp_settings() {
+fn mihomo_enables_default_xudp_on_all_twenty_vision_nodes() {
     let mut text =
         "mixed-port: 7890\nglobal-client-fingerprint: safari\nrules: ['MATCH,DIRECT']\nproxies:\n"
             .to_owned();
@@ -303,23 +304,18 @@ fn mihomo_reality_keeps_tcp_nodes_with_udp_settings() {
         } else {
             "client-fingerprint: iOS, "
         };
-        let udp = match index % 5 {
-            0 => "udp: true, packet-encoding: xudp",
-            1 => "udp: true",
-            2 => "packet-encoding: packetaddr",
-            3 => "packet-encoding: packet",
-            _ => "udp: false",
-        };
+
         text.push_str(&node(
             &format!("reality-{index}"),
             &format!(
-                "{profile}tls: true, network: raw, flow: xtls-rprx-vision, {udp}, \
+                "{profile}tls: true, network: raw, flow: xtls-rprx-vision, udp: true, \
                 reality-opts: {{public-key: '{PUBLIC_KEY}'}}"
             ),
         ));
     }
 
-    let loaded = parse_mihomo(&text).expect("REALITY Vision TCP outbounds");
+    let loaded = parse_mihomo(&text).expect("REALITY Vision outbounds");
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     assert_eq!(
         loaded
             .config
@@ -340,15 +336,86 @@ fn mihomo_reality_keeps_tcp_nodes_with_udp_settings() {
             ClientFingerprint::Ios
         };
         assert_eq!(fingerprint, expected);
+        assert_eq!(outbound.udp, VlessUdpMode::Xudp);
         assert_eq!(outbound.transport, StreamTransport::Tcp);
         assert!(outbound.smux.is_none());
     }
-    assert_eq!(loaded.warnings.len(), 1);
-    assert!(loaded.warnings[0].starts_with("16 VLESS REALITY Vision proxy node(s)"));
-    assert!(loaded.warnings[0].contains("Only TCP is available"));
-    assert!(loaded.warnings[0].contains("[vless-reality-tcp-only]"));
-    assert!(!loaded.warnings[0].contains("reality-0"));
-    assert!(!loaded.warnings[0].contains(PUBLIC_KEY));
+}
+
+#[test]
+fn vless_udp_switch_and_packet_encoding_select_the_wire_mode() {
+    let vision = format!("{REALITY_OPTIONS}, reality-opts: {{public-key: '{PUBLIC_KEY}'}}");
+    for profile in ["tls: true", &vision] {
+        for (options, mode, packetaddr) in [
+            ("", VlessUdpMode::Disabled, false),
+            (
+                ", udp: false, packet-encoding: xudp",
+                VlessUdpMode::Disabled,
+                false,
+            ),
+            (", udp: true", VlessUdpMode::Xudp, false),
+            (
+                ", udp: true, packet-encoding: xudp",
+                VlessUdpMode::Xudp,
+                false,
+            ),
+            (", udp: true, xudp: false", VlessUdpMode::Xudp, false),
+            (
+                ", udp: true, packet-addr: true, xudp: true",
+                VlessUdpMode::Xudp,
+                false,
+            ),
+            (
+                ", udp: true, packet-encoding: packet, xudp: true",
+                VlessUdpMode::Disabled,
+                true,
+            ),
+            (
+                ", udp: true, packet-encoding: packetaddr",
+                VlessUdpMode::Disabled,
+                true,
+            ),
+            (
+                ", udp: true, packet-addr: true",
+                VlessUdpMode::Disabled,
+                true,
+            ),
+        ] {
+            let loaded = parse_mihomo(&mihomo(&format!("{profile}{options}"))).unwrap();
+            assert_eq!(vless(&loaded.config, "node").udp, mode, "{options}");
+            if packetaddr {
+                assert_eq!(loaded.warnings.len(), 1);
+                assert!(loaded.warnings[0].contains("[vless-packetaddr-tcp-only]"));
+            } else {
+                assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            }
+        }
+    }
+    let vision = format!(
+        "tls = true\nclient_fingerprint = 'ios'\nflow = 'xtls-rprx-vision'\nreality = {{public_key = '{PUBLIC_KEY}'}}"
+    );
+    for (profile, default) in [
+        ("tls = true", VlessUdpMode::Plain),
+        (vision.as_str(), VlessUdpMode::Disabled),
+    ] {
+        for (options, expected) in [
+            ("", default),
+            ("udp = true", VlessUdpMode::Xudp),
+            ("packet_encoding = 'xudp'", VlessUdpMode::Xudp),
+            ("udp = false", VlessUdpMode::Disabled),
+        ] {
+            let config = native(&format!(
+                "{profile}\n{options}\n[[rules]]\ntype = 'match'\ntarget = 'node'"
+            ));
+            let loaded = parse_native(&config).unwrap();
+            assert_eq!(vless(&loaded.config, "node").udp, expected);
+            assert!(
+                loaded.warnings.is_empty(),
+                "{options}: {:?}",
+                loaded.warnings
+            );
+        }
+    }
 }
 
 #[test]
@@ -534,7 +601,8 @@ fn provider_nodes_and_refresh_share_vless_profile_validation() {
     );
     let warnings = loaded.warnings.join("\n");
     assert!(!warnings.contains("TLS certificate verification is disabled"));
-    assert!(warnings.contains("[vless-reality-tcp-only]"));
+    assert!(!warnings.contains("tcp-only"));
+    assert_eq!(vless(&config, "reality").udp, VlessUdpMode::Xudp);
     assert!(warnings.contains("[vless-reality-skip-cert-verify]"));
     assert!(warnings.contains("REALITY support-x25519mlkem768 is unsupported"));
     assert!(warnings.contains("client fingerprint must be chrome, safari, or ios"));
@@ -568,6 +636,7 @@ fn provider_nodes_and_refresh_share_vless_profile_validation() {
     assert_eq!(vless(updated, "reality").server, COVER_NAME);
     assert_eq!(vless(updated, "reality").sni, None);
     assert!(!vless(updated, "reality").skip_cert_verify);
+    assert_eq!(vless(updated, "reality").udp, VlessUdpMode::Xudp);
     let VlessTlsProfile::RealityVision {
         fingerprint,
         short_id,

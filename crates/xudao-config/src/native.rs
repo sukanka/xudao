@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use ipnet::IpNet;
 use serde::Deserialize;
+use xudao_common::vless::VlessUdpMode;
 use xudao_rules::{Network, Rule};
 
 use crate::BuildResult;
@@ -222,6 +223,10 @@ enum NativeOutboundKind {
         skip_cert_verify: bool,
         #[serde(default, alias = "client-fingerprint")]
         client_fingerprint: Option<String>,
+        #[serde(default)]
+        udp: Option<bool>,
+        #[serde(default, alias = "packet-encoding")]
+        packet_encoding: Option<String>,
         #[serde(default)]
         flow: Option<String>,
         #[serde(default, alias = "reality_opts", alias = "reality-opts")]
@@ -1134,6 +1139,8 @@ fn convert_outbound(
             sni,
             skip_cert_verify,
             client_fingerprint,
+            udp,
+            packet_encoding,
             flow,
             reality,
             transport,
@@ -1141,14 +1148,25 @@ fn convert_outbound(
             validate_remote(&server, port, "vless")?;
             validate_nonempty(&uuid, "vless uuid")?;
             let has_reality = reality.is_some();
+            let encoding = packet_encoding.as_deref().unwrap_or_default().trim();
+            if !matches!(encoding, "" | "xudp") {
+                return Err(ConfigError::Unsupported(vless::unsupported_option(
+                    "packet_encoding",
+                )));
+            }
+            let udp = match udp {
+                Some(false) => VlessUdpMode::Disabled,
+                Some(true) => VlessUdpMode::Xudp,
+                None if encoding == "xudp" => VlessUdpMode::Xudp,
+                None if has_reality => VlessUdpMode::Disabled,
+                None => VlessUdpMode::Plain,
+            };
             for (field, value) in &transport.extra {
                 let unsupported = match field.as_str() {
-                    "fingerprint" | "packet_encoding" | "packet-encoding" => {
-                        !value.as_str().is_some_and(|value| value.trim().is_empty())
-                    }
+                    "fingerprint" => !value.as_str().is_some_and(|value| value.trim().is_empty()),
                     "alpn" => !value.as_array().is_some_and(Vec::is_empty),
                     "encryption" => value.as_str().is_none_or(vless::requires_vless_encryption),
-                    "udp" if has_reality => value.as_bool() != Some(false),
+                    "xudp" | "packet_addr" | "packet-addr" => true,
                     "network" | "ws-opts" | "ws-path" | "ws-headers" | "http-opts" | "h2-opts"
                     | "grpc-opts" => true,
                     _ => vless::unsupported_extra(field),
@@ -1163,6 +1181,7 @@ fn convert_outbound(
                 uuid,
                 tls,
                 tls_profile: Default::default(),
+                udp,
                 sni,
                 skip_cert_verify: skip_cert_verify && !has_reality,
                 transport: transport.convert(name, warnings, smux.is_some())?,

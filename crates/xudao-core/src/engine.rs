@@ -18,7 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
 use xudao_common::net::{IpFamily, OutboundSockets, ProtectError, SocketPath};
-use xudao_common::vless::VlessTlsProfile;
+use xudao_common::vless::VlessUdpMode;
 use xudao_config::{
     CacheAlgorithm as ConfigCacheAlgorithm, Config, ConfigError, DIRECT, DnsConfig,
     DnsMode as ConfigDnsMode, DnsServerSpec, FakeIpFilterMode as ConfigFakeIpFilterMode,
@@ -1014,10 +1014,9 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
             ConfigOutbound::Socks5(settings) => (&settings.server, true),
             ConfigOutbound::Shadowsocks(settings) => (&settings.server, true),
             ConfigOutbound::Trojan(settings) => (&settings.server, true),
-            ConfigOutbound::Vless(settings) => (
-                &settings.server,
-                !matches!(settings.tls_profile, VlessTlsProfile::RealityVision { .. }),
-            ),
+            ConfigOutbound::Vless(settings) => {
+                (&settings.server, settings.udp != VlessUdpMode::Disabled)
+            }
             ConfigOutbound::Vmess(settings) => (&settings.server, true),
             ConfigOutbound::Hysteria2(settings) => (&settings.server, true),
             // Exclude the QUIC peer and leave TUIC flows on the ordinary userspace path.
@@ -3088,6 +3087,18 @@ impl HostResolver for EngineHostResolver {
             })
     }
 
+    async fn resolve_proxy_target(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
+        self.resolver
+            .resolve_proxy_target(host)
+            .await
+            .map_err(|error| {
+                proxy_dns_error(
+                    error,
+                    format_args!("proxy target DNS resolution for `{host}` failed"),
+                )
+            })
+    }
+
     async fn resolve_direct(&self, host: &str) -> xudao_proxy::Result<Vec<IpAddr>> {
         self.resolver.resolve_direct(host).await.map_err(|error| {
             proxy_dns_error(
@@ -3360,6 +3371,7 @@ fn convert_outbound(outbound: &ConfigOutbound) -> Result<ProxyOutbound, CoreErro
             sni: settings.sni.clone(),
             skip_cert_verify: settings.skip_cert_verify,
             tls_profile: settings.tls_profile,
+            udp: settings.udp,
             transport: convert_transport(&settings.transport),
             smux: settings.smux.map(convert_smux),
         },
@@ -3596,6 +3608,38 @@ mod tests {
                 .is_some_and(FastPathPlan::has_proxy_udp4)
         );
         assert!(engine.set_mode(Mode::Global).is_err());
+
+        for (udp, eligible) in [(VlessUdpMode::Xudp, true), (VlessUdpMode::Disabled, false)] {
+            let mut vision = config.clone();
+            vision.outbounds.insert(
+                "fixed".into(),
+                ConfigOutbound::Vless(xudao_config::VlessOutbound {
+                    server: "192.0.2.1".into(),
+                    port: 443,
+                    uuid: "00000000-0000-4000-8000-000000000001".into(),
+                    udp,
+                    tls: true,
+                    tls_profile: xudao_common::vless::VlessTlsProfile::RealityVision {
+                        fingerprint: xudao_common::vless::ClientFingerprint::Ios,
+                        public_key: [1; 32],
+                        short_id: [0; 8],
+                    },
+                    sni: Some("cover.invalid".into()),
+                    skip_cert_verify: false,
+                    transport: ConfigTransport::Tcp,
+                    smux: None,
+                }),
+            );
+            assert_eq!(
+                Engine::new(vision)
+                    .unwrap()
+                    .current()
+                    .fast_path_plan
+                    .as_ref()
+                    .is_some_and(FastPathPlan::has_proxy_udp4),
+                eligible
+            );
+        }
 
         for (name, server) in [
             ("other", "198.51.100.10"),

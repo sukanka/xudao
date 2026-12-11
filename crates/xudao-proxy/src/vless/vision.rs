@@ -55,9 +55,8 @@ pub(super) fn append_initial_frame(request: &mut Vec<u8>, uuid: &[u8; UUID_LEN])
     append_frame(request, Some(uuid), Command::Continue, &[], true);
 }
 
-pub(super) fn relay(tls: ProfileTlsStream, uuid: [u8; UUID_LEN]) -> VisionRelay {
+pub(super) fn relay(mut remote: VisionStream<ProfileTlsStream>) -> VisionRelay {
     let (io, mut local) = tokio::io::duplex(DUPLEX_BUFFER);
-    let mut remote = VisionStream::new(tls, uuid);
     let task = tokio::spawn(async move {
         if let Err(error) = copy_bidirectional(&mut local, &mut remote).await {
             tracing::debug!(%error, "VLESS Vision stream closed with error");
@@ -160,7 +159,7 @@ enum ReadPhase {
 /// One bounded frame can be pending in the write direction. The read direction
 /// never reads beyond the current field before applying a DIRECT command.
 /// Dropping this stream drops the socket and any partially processed frame.
-struct VisionStream<S> {
+pub(super) struct VisionStream<S> {
     inner: S,
     uuid: [u8; UUID_LEN],
     response_deadline: Option<Pin<Box<Sleep>>>,
@@ -177,7 +176,7 @@ struct VisionStream<S> {
 }
 
 impl<S> VisionStream<S> {
-    fn new(inner: S, uuid: [u8; UUID_LEN]) -> Self {
+    pub(super) fn new(inner: S, uuid: [u8; UUID_LEN]) -> Self {
         Self {
             inner,
             uuid,
@@ -196,7 +195,7 @@ impl<S> VisionStream<S> {
     }
 }
 
-trait RawSwitch: AsyncRead + AsyncWrite + Unpin {
+pub(super) trait RawSwitch: AsyncRead + AsyncWrite + Unpin {
     fn enable_raw_read(&mut self) -> io::Result<()>;
     fn enable_raw_write(&mut self) -> io::Result<()>;
 }

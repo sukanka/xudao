@@ -14,6 +14,7 @@ import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import itertools
+import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -22,6 +23,7 @@ import shutil
 import socket
 import socketserver
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -53,6 +55,7 @@ UPLOAD = hashlib.shake_256(b'fixture upload').digest(192 * 1024 + 157)
 DOWNLOAD = hashlib.shake_256(b'fixture download').digest(256 * 1024 + 719)
 WIRE_LIMIT = 1024 * 1024
 DIRECT_WIRE_BYTES = 160 * 1024
+UDP_PAYLOADS = (PAYLOAD, bytes(range(256)) * 5, *(bytes([n]) for n in range(8)), UPLOAD[:9000])
 
 
 @dataclass
@@ -281,6 +284,101 @@ def verify_cover(peer, cover, cert):
     assert not audit_cover(cover), 'cover readiness probe sent application data'
 
 
+def udp_exchange(mixed, target, *, reject=False):
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client,
+        socket.create_connection((LOOPBACK, mixed), timeout=TIMEOUT) as control,
+    ):
+        client.bind((LOOPBACK, 0))
+        client.settimeout(TIMEOUT)
+        control.sendall(b"\x05\x01\x00")
+        assert read_exact(control, 2) == b"\x05\x00"
+        control.sendall(
+            b"\x05\x03\x00\x01"
+            + socket.inet_aton(LOOPBACK)
+            + client.getsockname()[1].to_bytes(2, "big")
+        )
+        reply = read_exact(control, 4)
+        assert reply == b"\x05\x00\x00\x01", (
+            f"unexpected UDP ASSOCIATE reply {reply.hex()}"
+        )
+        relay_ip = socket.inet_ntoa(read_exact(control, 4))
+        assert relay_ip in (LOOPBACK, "0.0.0.0")
+        relay = (LOOPBACK, int.from_bytes(read_exact(control, 2), "big"))
+        header = (
+            b"\x00\x00\x00\x01"
+            + socket.inet_aton(LOOPBACK)
+            + target.getsockname()[1].to_bytes(2, "big")
+        )
+        target.settimeout(1.0 if reject else TIMEOUT)
+        for index, payload in enumerate(UDP_PAYLOADS):
+            client.sendto(header + payload, relay)
+            try:
+                received, source = target.recvfrom(65535)
+            except TimeoutError:
+                if reject:
+                    return
+                raise
+            assert not reject, "rejected UDP request reached the echo target"
+            assert received == payload, (
+                f"UDP datagram {index} lost its boundary or content"
+            )
+            response = bytes([index]) + received[::-1]
+            target.sendto(response, source)
+            data, sender = client.recvfrom(65535)
+            assert sender == relay and data == header + response, (
+                "UDP reply source or payload mismatch"
+            )
+        return payload, response
+
+
+class MuxWirePeer(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            with (self.server.tls.wrap_socket(self.request, server_side=True) as stream,
+                  socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream):
+                stream.settimeout(TIMEOUT)
+                upstream.settimeout(TIMEOUT)
+                assert read_exact(stream, 19) == b"\x00" + uuid.UUID(UUID).bytes + b"\x00\x03", \
+                    "expected ordinary VLESS mux with an empty addon and no target"
+                port_bytes = self.server.endpoint[1].to_bytes(2, "big")
+                destination = b"\x02" + port_bytes + b"\x01" + socket.inet_aton(LOOPBACK)
+                for index in range(len(UDP_PAYLOADS)):
+                    size = int.from_bytes(read_exact(stream, 2), "big")
+                    # Mihomo can append an eight-byte global ID on NEW.
+                    assert size in ((12, 20) if index == 0 else (12,)), f"invalid mux header size {size}"
+                    header = read_exact(stream, size)
+                    assert header[:12] == bytes((0, 0, 1 if index == 0 else 2, 1)) + destination
+                    payload = read_exact(stream, int.from_bytes(read_exact(stream, 2), "big"))
+                    upstream.sendto(payload, self.server.endpoint)
+                    reply, address = upstream.recvfrom(65535)
+                    assert address == self.server.endpoint
+                    if index == 0:
+                        stream.sendall(b"\x00\x00")
+                    metadata = b"\x00\x00\x02\x01" + (destination if index % 2 == 0 else b"")
+                    stream.sendall(len(metadata).to_bytes(2, "big") + metadata
+                                   + len(reply).to_bytes(2, "big") + reply)
+        except (AssertionError, EOFError, OSError) as error:
+            self.server.errors.put(str(error) or "unexpected XUDP metadata")
+
+
+def udp_cases(suite, peer, node, ports, *, rejection=None, cover=None):
+    for bind_port in ports:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as target:
+            target.bind((LOOPBACK, bind_port))
+            label = "REALITY Vision" if "reality-opts" in node else "VLESS TLS"
+            label += f" {node['network']} {node['client-fingerprint']} UDP/{bind_port or 'ephemeral'}"
+            if rejection:
+                label += f" rejection ({rejection})"
+            suite.case(
+                label,
+                peer,
+                dict(node, udp=True),
+                lambda client: udp_exchange(client, target, reject=bool(rejection)),
+                cover=cover, allow_retries=bool(rejection),
+            )
+
+
 def outbound(profile, network, *, skip_verify=False, credentials=None):
     node = {
         'name': 'fixture', 'type': 'vless', 'server': LOOPBACK, 'uuid': UUID,
@@ -384,14 +482,14 @@ class Suite:
         self.failures = []
         self.reference_profiles = {}
 
-    def case(self, label, peer, node, action, *, direct=False, rejected_target=None, cover=None):
+    def case(self, label, peer, node, action, *, direct=False, rejected_target=None, cover=None, allow_retries=False):
         reference = self.run(f'Mihomo {label}', None, peer, node, action,
-                             direct=direct, rejected_target=rejected_target, cover=cover)
+                             direct=direct, rejected_target=rejected_target, cover=cover, allow_retries=allow_retries)
         if reference is not None:
             self.check_reference_profile(node, reference)
         if self.xudao:
             self.run(f'xudao {label}', self.xudao, peer, node, action,
-                     direct=direct, rejected_target=rejected_target, cover=cover, reference=reference)
+                     direct=direct, rejected_target=rejected_target, cover=cover, allow_retries=allow_retries, reference=reference)
 
     def check_reference_profile(self, node, hello):
         network = 'reality' if 'reality-opts' in node else node['network']
@@ -404,7 +502,7 @@ class Suite:
                 self.failures.append(f'Mihomo {network} emitted identical profiles for {name} and {profile}')
         references[profile] = hello
 
-    def run(self, label, client, peer, node, action, *, direct, rejected_target, cover, reference=None):
+    def run(self, label, client, peer, node, action, *, direct, rejected_target, cover, allow_retries, reference=None):
         def check(operation):
             try:
                 return operation()
@@ -442,6 +540,10 @@ class Suite:
                     hello = observed
             if cover is not None:
                 check(lambda: audit_cover(cover))
+            if node.get('udp') and data is not None:
+                sent, received = data
+                if sent in wire.upload or received in wire.download:
+                    self.failures.append(f'{label}: UDP application data appeared outside TLS')
             if direct and data is not None:
                 for name, inner, outer in zip(('upload', 'download'), data,
                                               (wire.upload, wire.download)):
@@ -455,7 +557,7 @@ class Suite:
                 wire = captures.get_nowait()
             except Empty:
                 break
-            if rejected_target is None:
+            if rejected_target is None and not allow_retries:
                 self.failures.append(f'{label}: outbound opened more than one connection')
                 break
         if rejected_target is not None and rejected_target.reached.is_set():
@@ -465,7 +567,7 @@ class Suite:
         return hello
 
 
-def ordinary_tls(suite):
+def ordinary_tls(suite, udp_only):
     cert, key = suite.root / 'ordinary.pem', suite.root / 'ordinary.key'
     # A separate self-signed cert is absent from the clients' isolated trust store.
     openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
@@ -473,12 +575,23 @@ def ordinary_tls(suite):
             '-out', cert, '-keyout', key)
     # Mihomo accepts inline PEM and restricts referenced files to its own home.
     pem = {'certificate': cert.read_text(), 'private-key': key.read_text()}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as target:
+        target.bind((LOOPBACK, 0))
+        with listener(MuxWirePeer, tls=server_tls(cert, key), endpoint=target.getsockname(), errors=Queue()) as strict:
+            node = dict(outbound('safari', 'tcp', skip_verify=True), udp=True)
+            suite.case('ordinary VLESS XUDP wire frames', port(strict), node,
+                       lambda client: udp_exchange(client, target))
+            while not strict.errors.empty():
+                suite.failures.append(f'VLESS mux wire peer: {strict.errors.get()}')
     for network in ('tcp', 'ws'):
         settings = dict(pem)
         if network == 'ws':
             settings['ws-path'] = WS_PATH
         with peer_process(suite.root, lambda peer: vless_listener(peer, **settings)) as peer:
             for profile in PROFILES:
+                udp_cases(suite, peer, outbound(profile, network, skip_verify=True), (0,))
+                if udp_only:
+                    continue
                 for skip in (True, False):
                     node = outbound(profile, network, skip_verify=skip)
                     outcome = 'echo' if skip else 'untrusted certificate rejection'
@@ -490,8 +603,25 @@ def ordinary_tls(suite):
                                    rejected_target=None if skip else target)
 
 
-def reality(suite, cert, key):
+def check_udp_inventory(suite, public_key):
+    config = suite.root / 'inventory.yaml'
+    nodes = []
+    for index in range(20):
+        profile = 'safari' if index < 12 else 'ios'
+        node = outbound(profile, 'raw', credentials=(public_key, SHORT_ID))
+        nodes.append(dict(node, name=f'fixture-{index}', port=443, udp=True))
+    config.write_text(json.dumps({'mixed-port': 7890, 'proxies': nodes, 'rules': ['MATCH,fixture-0']}))
+    result = subprocess.run([suite.xudao, 'check', '-d', suite.root, '-f', config],
+                            capture_output=True, text=True, timeout=TIMEOUT, check=True)
+    output = result.stdout + result.stderr
+    assert 'configuration is valid' in output and 'WARN' not in output, output
+    print('xudao check accepted all 20 synthetic REALITY UDP nodes without warnings')
+
+
+def reality(suite, cert, key, udp_only):
     private, public = reality_keys()
+    if suite.xudao:
+        check_udp_inventory(suite, public)
     _, wrong_key = reality_keys()
     cover_tls = server_tls(cert, key, alpn=('h2', 'http/1.1'))
     inner_tls = server_tls(cert, key)
@@ -503,7 +633,10 @@ def reality(suite, cert, key):
         peer_process(suite.root, lambda peer: reality_listener(peer, port(cover), private, VISION)) as peer,
     ):
         for profile in ('safari', 'ios'):
-            node = outbound(profile, 'tcp', credentials=(public, SHORT_ID))
+            node = outbound(profile, 'raw', credentials=(public, SHORT_ID))
+            udp_cases(suite, peer, node, (0, 443))
+            if udp_only:
+                continue
             with listener(Echo, received=threading.Event()) as target:
                 suite.case(f'REALITY Vision {profile} plain echo', peer, node,
                            lambda client: expected_echo(client, target))
@@ -512,6 +645,12 @@ def reality(suite, cert, key):
                            lambda client: vision_exchange(client, inner, verifier), direct=True)
                 while not inner.errors.empty():
                     suite.failures.append(f'REALITY Vision {profile} inner TLS peer: {inner.errors.get()}')
+
+    with (listener(AuditedCover, tls=cover_tls, observations=Queue()) as cover,
+          peer_process(suite.root, lambda peer: reality_listener(peer, port(cover), private, '')) as peer):
+        for profile in ('safari', 'ios'):
+            udp_cases(suite, peer, outbound(profile, 'raw', credentials=(public, SHORT_ID)), (0,),
+                      rejection='account flow mismatch')
 
     for profile in ('safari', 'ios'):
         for label, credentials in (
@@ -523,6 +662,10 @@ def reality(suite, cert, key):
                 listener(ObservedEcho, reached=threading.Event(), received=threading.Event()) as target,
             ):
                 verify_cover(peer, cover, cert)
+                udp_cases(suite, peer, outbound(profile, 'raw', credentials=credentials), (0,),
+                          rejection=label, cover=cover)
+                if udp_only:
+                    continue
                 suite.case(f'REALITY Vision {profile} rejection ({label})', peer,
                            outbound(profile, 'tcp', credentials=credentials),
                            lambda client: rejected(client, target), rejected_target=target, cover=cover)
@@ -535,6 +678,7 @@ def main():
     parser.add_argument('xudao', nargs='?', default=os.environ.get('XUDAO', 'xudao'),
                         help='path to a prebuilt xudao binary (default: XUDAO or PATH)')
     parser.add_argument('--reference-only', action='store_true', help='run the Mihomo fixtures alone')
+    parser.add_argument('--udp-only', action='store_true', help='run the UDP cases only')
     args = parser.parse_args()
     xudao = None if args.reference_only else shutil.which(args.xudao)
     if not args.reference_only and xudao is None:
@@ -547,8 +691,8 @@ def main():
         try:
             with listener(Echo, received=threading.Event()) as readiness:
                 suite = Suite(root, xudao, port(readiness))
-                reality(suite, cert, key)
-                ordinary_tls(suite)
+                reality(suite, cert, key, args.udp_only)
+                ordinary_tls(suite, args.udp_only)
         except PermissionError as error:
             parser.exit(1, f'loopback fixture access denied: {error}\n')
         if suite.failures:

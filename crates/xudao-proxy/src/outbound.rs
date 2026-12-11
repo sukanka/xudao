@@ -8,7 +8,7 @@ use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
-use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
+use xudao_common::vless::{ClientFingerprint, VlessTlsProfile, VlessUdpMode};
 
 use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
@@ -65,6 +65,7 @@ pub enum Outbound {
         sni: Option<String>,
         skip_cert_verify: bool,
         tls_profile: VlessTlsProfile,
+        udp: VlessUdpMode,
         transport: StreamTransport,
         smux: Option<Arc<SmuxPool>>,
     },
@@ -250,17 +251,6 @@ impl Outbound {
         target: &Target,
         dialer: &Dialer,
     ) -> Result<Box<dyn UdpSession>> {
-        if matches!(
-            self,
-            Self::Vless {
-                tls_profile: VlessTlsProfile::RealityVision { .. },
-                ..
-            }
-        ) {
-            return Err(ProxyError::Unsupported(
-                "VLESS REALITY Vision UDP requires XUDP [vless-vision-udp]".into(),
-            ));
-        }
         self.validate_vless_transport()?;
         match self {
             Self::Direct => Ok(Box::new(DirectUdpSession::new(
@@ -318,6 +308,7 @@ impl Outbound {
                 sni,
                 skip_cert_verify,
                 tls_profile,
+                udp,
                 transport,
                 ..
             } => {
@@ -329,6 +320,7 @@ impl Outbound {
                     sni.as_deref(),
                     *skip_cert_verify,
                     tls_profile,
+                    *udp,
                     transport,
                     target,
                     dialer,
@@ -756,6 +748,7 @@ mod tests {
                 tls: true,
                 sni: sni.map(str::to_owned),
                 skip_cert_verify: false,
+                udp: VlessUdpMode::Xudp,
                 tls_profile: VlessTlsProfile::RealityVision {
                     fingerprint: ClientFingerprint::Safari,
                     public_key: [1; 32],

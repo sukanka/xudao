@@ -576,12 +576,26 @@ verification flag when enabled for REALITY, warn with
 `[vless-reality-skip-cert-verify]`, and keep otherwise valid nodes usable.
 [ADR 0036](adr/0036-vless-reality-client.md)
 
-REALITY Vision carries TCP only and requires `smux` to be disabled. In YAML,
-`udp: true` or `packet-encoding` set to `xudp`, `packet`, or `packetaddr`
-keeps the TCP node usable and emits `[vless-reality-tcp-only]`. Native TOML
-rejects those UDP requests. Beyond that YAML exception, VLESS rejects nonempty
-packet encodings (`packet_encoding` in TOML), certificate pins (`fingerprint`),
-and custom ALPN. VLESS encryption accepts an empty value or `none`. XTLS flow
+In mihomo YAML, `udp: true` enables XUDP for both ordinary VLESS and REALITY
+Vision. Omitting `packet-encoding` or setting it to `xudp` selects the same
+wire format. `udp: false` and omitted `udp` disable UDP on the outbound.
+Mihomo 1.19.34 also selects XUDP with `xudp: false` when packetaddr is absent.
+`packet-encoding: packet` or `packetaddr`, and a legacy `packet-addr: true`
+without `xudp: true`, keep the TCP node and emit `[vless-packetaddr-tcp-only]`.
+Native TOML rejects packetaddr. It accepts `udp = true` or `packet_encoding = "xudp"` for XUDP and
+`udp = false` to disable UDP. When both fields are omitted, ordinary native
+VLESS retains command 2 and native REALITY retains its TCP-only default.
+
+REALITY Vision requires disabled `smux`. Its XUDP association uses VLESS mux
+command 3 with the Vision addon and padding. Use the exact flow name
+`xtls-rprx-vision` for UDP, including port 443. Routing and inbound
+`block_quic` policy still apply.
+Each flow uses one stream with a fixed endpoint. Domain destinations are
+resolved once through normal target DNS policy. Replies retain the original
+inbound destination. Cross-flow multiplexing, global-ID migration and
+packetaddr are outside this implementation.
+
+VLESS rejects certificate pins (`fingerprint`) and custom ALPN. VLESS encryption accepts an empty value or `none`. XTLS flow
 requires REALITY. Setting REALITY's `support_x25519mlkem768`
 (`support-x25519mlkem768` in YAML) to `true` is unsupported.
 Unsupported settings fail TOML validation or skip the YAML node with a warning.
@@ -598,6 +612,7 @@ server = "proxy.example.invalid"
 port = 443
 uuid = "00000000-0000-0000-0000-000000000002"
 tls = true
+udp = true
 sni = "cover.example.invalid"
 client_fingerprint = "safari"
 flow = "xtls-rprx-vision"
@@ -613,6 +628,7 @@ proxies:
     port: 443
     uuid: "00000000-0000-0000-0000-000000000002"
     tls: true
+    udp: true
     servername: cover.example.invalid
     network: tcp
     flow: xtls-rprx-vision
@@ -1134,7 +1150,7 @@ xudao check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 
 Known deviations from mihomo in this package:
 
-- VLESS REALITY Vision is TCP-only. Browser profiles and UDP settings follow
+- VLESS REALITY Vision supports Safari and iOS on raw TCP. Browser profiles and UDP settings follow
   the [VLESS compatibility rules](#vless-tls-profiles-and-reality-vision).
   [TCP multiplexing](#outbound-tcp-multiplexing) supports `h2mux`, `smux`, and
   `yamux` for VMess AEAD, ordinary VLESS, and Trojan.
@@ -1406,7 +1422,7 @@ UDP outbound support:
 | Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)   |
 | Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
 | TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Configuration and wire test](tuic-v5.md) |
-| VLESS       | Ordinary VLESS uses command 0x02. REALITY Vision is TCP only.             |
+| VLESS       | Mihomo UDP uses XUDP on ordinary VLESS and REALITY Vision. Legacy native VLESS uses command 2.             |
 | VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
 | Trojan      | Implemented: command 0x03 over the configured stream transport           |
 | HTTP        | TCP CONNECT only. UDP returns `Unsupported`                              |
@@ -1438,9 +1454,10 @@ Limitations:
   represent zero-length datagrams (an empty chunk terminates the session),
   caps payloads at 65,519 bytes, and its 16-bit chunk counter allows at most
   65,536 datagrams per direction per session.
-- Ordinary VLESS UDP assumes the standard response header followed by
-  datagrams with 2-byte length framing. Protocol tests cover this framing.
-  Mihomo reference interop for VLESS UDP is pending.
+- XUDP uses a 16-bit payload length and the bounded per-flow reply queue.
+  Empty outbound datagrams return `[vless-xudp-empty]` because the reference
+  listener discards them. Addressed replies must match the session endpoint.
+  [Reference interop](adr/0036-vless-reality-client.md#reference-verification)
 
 Translation status: the `zh-CN` update for this UDP section is pending.
 

@@ -30,6 +30,11 @@ pub trait HostResolver: Send + Sync {
     async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>>;
     async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>>;
 
+    /// Resolve a destination for a proxy protocol that needs its numeric address.
+    async fn resolve_proxy_target(&self, host: &str) -> Result<Vec<IpAddr>> {
+        self.resolve_direct(host).await
+    }
+
     /// Resolvers with independent A and AAAA lookups can start either family immediately.
     async fn resolve_direct_family(&self, host: &str, family: IpFamily) -> Result<Vec<IpAddr>> {
         let mut addresses = self.resolve_direct(host).await?;
@@ -41,6 +46,7 @@ pub trait HostResolver: Send + Sync {
 #[derive(Clone, Copy)]
 enum ResolveKind {
     ProxyServer,
+    ProxyTarget,
     Direct,
     DirectFamily(IpFamily),
 }
@@ -163,6 +169,16 @@ impl Dialer {
     pub async fn resolve_direct_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         self.resolve_addresses(host, port, ResolveKind::Direct)
             .await
+    }
+
+    pub(crate) async fn resolve_proxy_target(&self, host: &str, port: u16) -> Result<SocketAddr> {
+        self.resolve_addresses(host, port, ResolveKind::ProxyTarget)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                ProxyError::Connect(format!("{host}:{port}: no target addresses returned"))
+            })
     }
 
     /// Resolve a proxy server to socket addresses, preserving address order.
@@ -327,6 +343,7 @@ impl Dialer {
                 let resolve = async {
                     match kind {
                         ResolveKind::ProxyServer => resolver.resolve_proxy_server(host).await,
+                        ResolveKind::ProxyTarget => resolver.resolve_proxy_target(host).await,
                         ResolveKind::Direct => resolver.resolve_direct(host).await,
                         ResolveKind::DirectFamily(family) => {
                             resolver.resolve_direct_family(host, family).await

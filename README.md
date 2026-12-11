@@ -72,8 +72,8 @@ still in progress.
   or `yamux` for Yamux.
   [Multiplexing configuration](docs/config.md#outbound-tcp-multiplexing)
 - VLESS TLS supports Chrome 133, Safari 26.3, and iOS 14 ClientHello profiles
-  on raw TCP or HTTP/1.1 WebSocket. REALITY Vision is TCP-only and requires
-  a Safari or iOS profile and peer authentication. [VLESS configuration](docs/config.md#vless-tls-profiles-and-reality-vision)
+  on raw TCP or HTTP/1.1 WebSocket. REALITY Vision carries TCP and XUDP over authenticated
+  raw TCP with the Safari and iOS profiles. [VLESS configuration](docs/config.md#vless-tls-profiles-and-reality-vision)
 - Userspace UDP relay core: `TrafficHandler::handle_udp` with bounded channels,
   60-second idle expiry, engine rule/fake-IP routing, and UDP outbound sessions.
   SOCKS-enabled inbounds expose it to local applications through `UDP ASSOCIATE`,
@@ -137,7 +137,7 @@ still in progress.
 - Mihomo's separate `masque` outbound. MASQUE defines CONNECT-UDP for datagrams.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - Additional VLESS REALITY modes and XTLS flows, legacy/non-AEAD VMess, and
-  UDP multiplexing.
+  sharing an outbound connection among multiple UDP flows.
 - Android host APK packaging and device validation. Protected mode blocks
   Hysteria2, TUIC v5, and remote provider downloads. Proxied DNS needs a
   dialer eligible for the selected route.
@@ -401,7 +401,7 @@ do for any other UDP flow.
 | Hysteria2   | Yes: QUIC datagrams via `rsteria2`                                                |
 | TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Guide and wire test](docs/tuic-v5.md) |
 | SSH         | No. TCP `direct-tcpip` only                                                       |
-| VLESS       | Ordinary VLESS uses the UDP command. REALITY Vision is TCP only.                 |
+| VLESS       | Mihomo `udp: true` uses XUDP for ordinary VLESS and REALITY Vision, including UDP/443.                 |
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                    |
 | Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum        |
 | HTTP        | TCP CONNECT only. UDP returns an unsupported error                               |
@@ -546,7 +546,7 @@ message when mihomo closes without status trailers. Set `MIHOMO_BIN` to use a
 different binary.
 
 The loopback VLESS wire fixture compares ClientHello captures over TCP and
-HTTP/1.1 WebSocket and checks certificate validation, REALITY Vision payloads,
+HTTP/1.1 WebSocket and checks certificate validation, TCP and XUDP echo, UDP/443 with Vision,
 and rejection of incorrect public keys and short IDs. The fixtures generate
 test keys locally. The REALITY reference uses Mihomo as both client and server.
 [VLESS wire fixture](tests/interop/run-vless-wire.py) · [Mihomo REALITY reference](tests/interop/run-mihomo-reality.py)

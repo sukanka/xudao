@@ -11,7 +11,7 @@ use xudao_common::net::IpFamily;
 use xudao_dns::{Resolver, ResolverOptions};
 
 #[tokio::test]
-async fn direct_aaaa_uses_matching_policy_even_when_a_is_available() {
+async fn proxied_targets_use_normal_policy_and_direct_family_lookups_follow_their_policy() {
     let policy = UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("policy upstream");
@@ -21,14 +21,14 @@ async fn direct_aaaa_uses_matching_policy_even_when_a_is_available() {
     let domain = "subscription.test";
     let ipv4 = Ipv4Addr::new(192, 0, 2, 1);
     let ipv6: Ipv6Addr = "2001:db8::1".parse().expect("IPv6 answer");
-    let resolver = |enable_ipv6| {
+    let resolver = |enable_ipv6, direct_follow_policy| {
         let ordinary = other.local_addr().expect("ordinary address").to_string();
         Resolver::new(ResolverOptions {
             ipv6: enable_ipv6,
             connect_timeout: Duration::from_millis(300),
             read_timeout: Duration::from_millis(300),
             direct_nameservers: vec![ordinary.clone()],
-            direct_nameserver_follow_policy: true,
+            direct_nameserver_follow_policy: direct_follow_policy,
             nameserver_policy: vec![(
                 domain.to_owned(),
                 vec![format!(
@@ -41,14 +41,19 @@ async fn direct_aaaa_uses_matching_policy_even_when_a_is_available() {
         .expect("resolver")
     };
     assert!(
-        resolver(false)
+        resolver(false, true)
             .resolve_direct_family(domain, Some(IpFamily::V6))
             .await
             .expect("IPv6 disabled")
             .is_empty()
     );
-    let resolver = resolver(true);
+    let proxied = resolver(false, false);
+    let resolver = resolver(true, true);
     let lookups = async {
+        assert_eq!(
+            proxied.resolve_proxy_target(domain).await.unwrap(),
+            [IpAddr::V4(ipv4)]
+        );
         for (family, expected) in [
             (IpFamily::V4, IpAddr::V4(ipv4)),
             (IpFamily::V6, IpAddr::V6(ipv6)),
@@ -62,6 +67,7 @@ async fn direct_aaaa_uses_matching_policy_even_when_a_is_available() {
     };
     let answers = async {
         for (qtype, data) in [
+            (RecordType::A, RData::A(A(ipv4))),
             (RecordType::A, RData::A(A(ipv4))),
             (RecordType::AAAA, RData::AAAA(AAAA(ipv6))),
         ] {
