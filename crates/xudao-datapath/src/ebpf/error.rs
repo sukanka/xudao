@@ -74,6 +74,18 @@ pub enum EbpfError {
         /// Why the plan was rejected.
         message: String,
     },
+    /// The plan has no literal DIRECT entry usable by local-output admission.
+    #[error("local-output TCP DIRECT admission plan is unsupported: {message}")]
+    LocalTcpPlan {
+        /// Why the plan was rejected.
+        message: String,
+    },
+    /// A local-output TCP admission generation could not be published.
+    #[error("local-output TCP DIRECT admission publication failed: {message}")]
+    LocalTcpPublish {
+        /// Details without packet data or secrets.
+        message: String,
+    },
     /// The server was used after shutdown.
     #[error("eBPF server is shut down")]
     Shutdown,
@@ -97,6 +109,8 @@ impl EbpfError {
             Self::RedirectRoute { .. } => "ebpf.redirect.route",
             Self::MarkConflict { .. } => "ebpf.redirect.mark_conflict",
             Self::PlanUnsupported { .. } => "ebpf.plan.unsupported",
+            Self::LocalTcpPlan { .. } => "ebpf.local_tcp.plan",
+            Self::LocalTcpPublish { .. } => "ebpf.local_tcp.publish",
             Self::Shutdown => "ebpf.server.shutdown",
         }
     }
@@ -130,7 +144,7 @@ mod tests {
 
     #[test]
     fn codes_match_the_adr_fallback_table() {
-        let cases: [(EbpfError, &str); 12] = [
+        let cases: [(EbpfError, &str); 14] = [
             (EbpfError::Disabled, "ebpf.disabled"),
             (
                 EbpfError::UnavailableKernel {
@@ -177,6 +191,18 @@ mod tests {
                     message: "plan".into(),
                 },
                 "ebpf.plan.unsupported",
+            ),
+            (
+                EbpfError::LocalTcpPlan {
+                    message: "plan".into(),
+                },
+                "ebpf.local_tcp.plan",
+            ),
+            (
+                EbpfError::LocalTcpPublish {
+                    message: "publish".into(),
+                },
+                "ebpf.local_tcp.publish",
             ),
             (EbpfError::Shutdown, "ebpf.server.shutdown"),
         ];

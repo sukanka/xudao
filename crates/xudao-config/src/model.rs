@@ -746,10 +746,15 @@ pub const EBPF_MAX_RULES_HARD: u32 = 65_536;
 /// validates only shape and conflicts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EbpfConfig {
-    /// Eligible when true. Effective activation also needs an ingress interface.
+    /// Eligible when true. Effective activation also needs an ingress interface
+    /// or [`Self::local_tcp`].
     pub enable: bool,
-    /// Ingress interfaces the classifier attaches to. Required for activation.
+    /// Ingress interfaces the classifier attaches to. Required for forwarded
+    /// LAN activation; local-output admission does not need any interface.
     pub interfaces: Vec<String>,
+    /// Admit literal-DIRECT IPv4/IPv6 locally generated TCP SYNs at the output
+    /// hook (ADR 0039). Independent of the LAN ingress attachment.
+    pub local_tcp: bool,
     /// Fail startup instead of falling back to TPROXY/TUN when eBPF is
     /// unavailable.
     pub require: bool,
@@ -762,10 +767,22 @@ impl EbpfConfig {
     /// opted out; only Linux distribution builds default to eligible.
     pub const DEFAULT_ENABLE: bool = cfg!(target_os = "linux");
 
-    /// Whether the configuration requests eBPF attachment. This is only a
-    /// request: the loader still validates capabilities and kernel state.
+    /// Whether the configuration requests the forwarded LAN attachment. This is
+    /// only a request: the loader still validates capabilities and kernel state.
     pub fn attachment_requested(&self) -> bool {
         self.enable && !self.interfaces.is_empty()
+    }
+
+    /// Whether the configuration requests local-output TCP DIRECT admission.
+    /// This is independent of [`Self::attachment_requested`] and needs no
+    /// ingress interface.
+    pub fn local_tcp_requested(&self) -> bool {
+        self.enable && self.local_tcp
+    }
+
+    /// Whether any eBPF consumer is requested.
+    pub fn any_attachment_requested(&self) -> bool {
+        self.attachment_requested() || self.local_tcp_requested()
     }
 }
 
@@ -774,6 +791,7 @@ impl Default for EbpfConfig {
         Self {
             enable: Self::DEFAULT_ENABLE,
             interfaces: Vec::new(),
+            local_tcp: false,
             require: false,
             max_rules: EBPF_MAX_RULES_DEFAULT,
         }

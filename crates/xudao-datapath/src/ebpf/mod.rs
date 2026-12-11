@@ -8,11 +8,13 @@ mod embed;
 mod error;
 mod interfaces;
 mod loader;
+mod local_tcp;
 mod plan;
 mod probe;
 mod stats;
 
 pub use error::EbpfError;
+pub use local_tcp::LocalTcpServer;
 pub use stats::FastPathStats;
 
 use aya::Ebpf;
@@ -281,7 +283,7 @@ impl Drop for EbpfServer {
     }
 }
 
-fn next_generation(last: u32, previous: u32) -> Option<u32> {
+pub(crate) fn next_generation(last: u32, previous: u32) -> Option<u32> {
     let next = last.checked_add(1)?;
     if generation_slot(next) == generation_slot(previous) {
         next.checked_add(1)
@@ -341,7 +343,7 @@ fn check_tcp_capture(plan: &FastPathPlan, hybrid: Option<&HybridServer>) -> Resu
     Ok(())
 }
 
-fn synchronize_network() -> Result<(), EbpfError> {
+pub(crate) fn synchronize_network() -> Result<(), EbpfError> {
     // Linux implements MEMBARRIER_CMD_GLOBAL with synchronize_rcu() on SMP.
     // Wait for existing receive-path RCU readers, including ones evaluating
     // the previous nft rule blob. Skbs arriving later see the new gate.
