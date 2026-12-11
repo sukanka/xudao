@@ -30,7 +30,7 @@ use xudao_config::{
 #[cfg(target_os = "linux")]
 use xudao_config::{InboundProtocols, PreparedGeoUpdate};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-use xudao_datapath::ebpf::{EbpfError, EbpfServer};
+use xudao_datapath::ebpf::{EbpfError, EbpfServer, LocalTcpServer};
 #[cfg(target_os = "linux")]
 use xudao_datapath::nft::DnsListener;
 use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
@@ -395,6 +395,13 @@ struct RunningControl {
     updates: ProviderUpdates,
 }
 
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+struct KernelStage {
+    tc: bool,
+    local: bool,
+}
+
 /// Control-plane ownership of resources that follow a published snapshot.
 /// Traffic handlers never take this lock.
 pub(crate) struct RunningGeneration {
@@ -405,6 +412,8 @@ pub(crate) struct RunningGeneration {
     // are aborted in `Drop` and before the TPROXY/TUN nft tables are removed.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     ebpf: Option<EbpfServer>,
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    local_ebpf: Option<LocalTcpServer>,
     #[cfg(target_os = "linux")]
     _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
     #[cfg(target_os = "linux")]
@@ -504,8 +513,10 @@ impl RunningServer {
             require_embedded_socket_protection(&live.engine.shared.sockets)?;
         }
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
-        let resume = live.prepare_kernel(&state)?;
-        let _publication = publish().inspect_err(|_| live.restore_kernel(&current, resume))?;
+        let kernel_changed = current.fast_path_plan != state.fast_path_plan;
+        let staged = live.prepare_kernel(&state)?;
+        let _publication =
+            publish().inspect_err(|_| live.restore_kernel(&current, kernel_changed))?;
         #[cfg(target_os = "linux")]
         if live.engine.profile.is_some()
             && (state.config.profile.store_fake_ip || current.config.profile.store_fake_ip)
@@ -513,7 +524,7 @@ impl RunningServer {
             state.resolver.inherit_fake_ip(&current.resolver);
         }
         current.retire();
-        live.install_state(&current, &state, resume);
+        live.install_state(&current, &state, staged);
         live.start_updates(&state.config, Arc::downgrade(&self.generation));
         Ok(())
     }
@@ -580,7 +591,8 @@ impl RunningGeneration {
                 "routing mode changed during provider validation",
             ));
         }
-        let resume = if current.fast_path_plan != state.fast_path_plan {
+        let plan_changed = current.fast_path_plan != state.fast_path_plan;
+        let staged = if plan_changed {
             self.prepare_kernel(&state).map_err(|_| {
                 ProviderRefreshError::new(
                     "provider-generation-rejected",
@@ -588,12 +600,12 @@ impl RunningGeneration {
                 )
             })?
         } else {
-            false
+            KernelStage::default()
         };
         let warnings = std::mem::take(&mut prepared.warnings);
         prepared
-            .publish(|| self.install_data_state(current, &state, resume))
-            .inspect_err(|_| self.restore_kernel(current, resume))?;
+            .publish(|| self.install_data_state(current, &state, staged))
+            .inspect_err(|_| self.restore_kernel(current, plan_changed))?;
         for warning in warnings {
             tracing::warn!(code = "provider-candidate-warning", "{warning}");
         }
@@ -610,14 +622,15 @@ impl RunningGeneration {
         if !Arc::ptr_eq(current, &self.engine.current()) || state.config.mode != current.mode() {
             return Ok(false);
         }
-        let resume = if current.fast_path_plan == state.fast_path_plan {
-            false
-        } else {
+        let plan_changed = current.fast_path_plan != state.fast_path_plan;
+        let staged = if plan_changed {
             self.prepare_kernel(state)?
+        } else {
+            KernelStage::default()
         };
         prepared
-            .publish(|| self.install_data_state(current, state, resume))
-            .inspect_err(|_| self.restore_kernel(current, resume))?;
+            .publish(|| self.install_data_state(current, state, staged))
+            .inspect_err(|_| self.restore_kernel(current, plan_changed))?;
         Ok(true)
     }
 
@@ -625,7 +638,7 @@ impl RunningGeneration {
         &mut self,
         current: &EngineState,
         state: &Arc<EngineState>,
-        resume: bool,
+        staged: KernelStage,
     ) {
         current.retire();
         // Preserve first-use activation across provider and geo updates.
@@ -657,12 +670,12 @@ impl RunningGeneration {
                     });
             }
         }
-        self.install_state(current, state, resume);
+        self.install_state(current, state, staged);
     }
 
-    fn prepare_kernel(&mut self, _state: &EngineState) -> Result<bool, CoreError> {
+    fn prepare_kernel(&mut self, _state: &EngineState) -> Result<KernelStage, CoreError> {
         if self.embedded {
-            return Ok(false);
+            return Ok(KernelStage::default());
         }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         {
@@ -672,18 +685,20 @@ impl RunningGeneration {
         {
             #[cfg(target_os = "linux")]
             reject_unsupported_fast_path(_state)?;
-            Ok(false)
+            Ok(KernelStage::default())
         }
     }
 
-    fn restore_kernel(&mut self, _previous: &EngineState, _staged: bool) {
+    fn restore_kernel(&mut self, _previous: &EngineState, _changed: bool) {
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        if _staged {
+        if _changed {
             // The candidate is suspended. Only re-enable acceleration after the
             // plan belonging to the still-live userspace snapshot is installed.
+            // Each scope is prepared and resumed independently: a scope that is
+            // still unavailable stays safely suspended instead of inheriting a
+            // stale staged plan.
             match self.prepare_fast_path_reload(_previous) {
-                Ok(true) => self.resume_kernel(),
-                Ok(false) => {}
+                Ok(stage) => self.resume_kernel(stage),
                 Err(error) => {
                     tracing::warn!(%error, "could not restore acceleration after failed publication")
                 }
@@ -692,15 +707,27 @@ impl RunningGeneration {
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    fn resume_kernel(&mut self) {
-        if let Some(server) = self.ebpf.as_mut()
+    fn resume_kernel(&mut self, stage: KernelStage) {
+        if stage.tc
+            && let Some(server) = self.ebpf.as_mut()
+            && let Err(error) = server.resume()
+        {
+            log_degraded_reload(&error);
+        }
+        if stage.local
+            && let Some(server) = self.local_ebpf.as_mut()
             && let Err(error) = server.resume()
         {
             log_degraded_reload(&error);
         }
     }
 
-    fn install_state(&mut self, current: &EngineState, state: &Arc<EngineState>, _resume: bool) {
+    fn install_state(
+        &mut self,
+        current: &EngineState,
+        state: &Arc<EngineState>,
+        _staged: KernelStage,
+    ) {
         if let Some(dns) = &self.dns {
             dns.replace_resolver(Arc::clone(&state.resolver));
         }
@@ -709,9 +736,7 @@ impl RunningGeneration {
         self.engine.shared.retain_health(state, current);
         self.engine.state.store(Arc::clone(state));
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        if _resume {
-            self.resume_kernel();
-        }
+        self.resume_kernel(_staged);
         for handle in self.health_handles.drain(..) {
             handle.abort();
         }
@@ -719,61 +744,139 @@ impl RunningGeneration {
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    fn prepare_fast_path_reload(&mut self, state: &EngineState) -> Result<bool, CoreError> {
-        if !state.config.ebpf.attachment_requested() {
-            return Ok(false);
+    fn prepare_fast_path_reload(&mut self, state: &EngineState) -> Result<KernelStage, CoreError> {
+        let ebpf = &state.config.ebpf;
+        if !ebpf.enable || !ebpf.any_attachment_requested() {
+            return Ok(KernelStage::default());
         }
-        let required = state.config.ebpf.require;
-        let error = match (self.ebpf.as_mut(), state.fast_path_plan.as_ref()) {
-            (Some(server), Some(plan)) => {
-                match server.install_with_hybrid(plan, self._hybrid.as_ref()) {
-                    Ok(()) => return Ok(true),
-                    Err(error) => error,
-                }
+        let required = ebpf.require;
+        let Some(plan) = state.fast_path_plan.as_ref() else {
+            let error = EbpfError::PlanUnsupported {
+                message: "configuration has no usable fast-path plan".into(),
+            };
+            if required {
+                tracing::error!(code = error.code(), %error, "eBPF reload rejected");
+                return Err(CoreError::Ebpf { source: error });
             }
-            (None, Some(plan)) => match EbpfServer::start_paused(
-                &state.config.ebpf.interfaces,
-                plan,
-                self._hybrid.as_ref(),
-                false,
-            ) {
-                Ok(server) => {
-                    self.ebpf = Some(server);
-                    return Ok(true);
-                }
-                Err(error) => error,
-            },
-            (_, None) => EbpfError::PlanUnsupported {
-                message: "configuration has no usable DIRECT or PROXY_UDP4 plan".into(),
-            },
+            // Nothing can be staged for either scope. Withdraw any existing
+            // kernel decision before the userspace snapshot is replaced.
+            if let Some(server) = self.ebpf.as_mut() {
+                server
+                    .degrade()
+                    .map_err(|source| CoreError::Ebpf { source })?;
+            }
+            if let Some(server) = self.local_ebpf.as_mut() {
+                server
+                    .degrade()
+                    .map_err(|source| CoreError::Ebpf { source })?;
+            }
+            log_degraded_reload(&error);
+            return Ok(KernelStage::default());
         };
-        // A staging failure is a failed reload. Optional prerequisites may
-        // degrade to the hybrid and can recover on a subsequent reload.
-        let can_fallback = self.ebpf.is_none()
-            || matches!(
-                error,
-                EbpfError::PlanUnsupported { .. }
-                    | EbpfError::RedirectRoute { .. }
-                    | EbpfError::MarkConflict { .. }
-                    | EbpfError::AttachInterface { .. }
-            );
-        if required || !can_fallback {
-            tracing::error!(code = error.code(), %error, "eBPF reload rejected");
-            return Err(CoreError::Ebpf { source: error });
-        }
-        if let Some(server) = self.ebpf.as_mut() {
-            server
-                .degrade()
+
+        let mut stage = KernelStage::default();
+        if ebpf.attachment_requested() {
+            stage.tc = self
+                .prepare_tc_scope(&ebpf.interfaces, plan, required)
                 .map_err(|source| CoreError::Ebpf { source })?;
         }
-        log_degraded_reload(&error);
-        Ok(false)
+        if ebpf.local_tcp_requested() {
+            stage.local = self
+                .prepare_local_scope(plan, required)
+                .map_err(|source| CoreError::Ebpf { source })?;
+        }
+        Ok(stage)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    fn prepare_tc_scope(
+        &mut self,
+        interfaces: &[String],
+        plan: &FastPathPlan,
+        required: bool,
+    ) -> Result<bool, EbpfError> {
+        let Some(server) = self.ebpf.as_mut() else {
+            return match EbpfServer::start_paused(interfaces, plan, self._hybrid.as_ref(), false) {
+                Ok(server) => {
+                    self.ebpf = Some(server);
+                    Ok(true)
+                }
+                Err(error) => {
+                    if required {
+                        tracing::error!(code = error.code(), %error, "eBPF reload rejected");
+                        Err(error)
+                    } else {
+                        log_degraded_reload(&error);
+                        Ok(false)
+                    }
+                }
+            };
+        };
+        match server.install_with_hybrid(plan, self._hybrid.as_ref()) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let can_fallback = matches!(
+                    error,
+                    EbpfError::PlanUnsupported { .. }
+                        | EbpfError::RedirectRoute { .. }
+                        | EbpfError::MarkConflict { .. }
+                        | EbpfError::AttachInterface { .. }
+                );
+                if required || !can_fallback {
+                    tracing::error!(code = error.code(), %error, "eBPF reload rejected");
+                    return Err(error);
+                }
+                server.degrade()?;
+                log_degraded_reload(&error);
+                Ok(false)
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    fn prepare_local_scope(
+        &mut self,
+        plan: &FastPathPlan,
+        required: bool,
+    ) -> Result<bool, EbpfError> {
+        let Some(server) = self.local_ebpf.as_mut() else {
+            return match LocalTcpServer::start_paused(plan) {
+                Ok(server) => {
+                    self.local_ebpf = Some(server);
+                    Ok(true)
+                }
+                Err(error) => {
+                    if required {
+                        tracing::error!(code = error.code(), %error, "local-output TCP admission rejected");
+                        Err(error)
+                    } else {
+                        log_degraded_reload(&error);
+                        Ok(false)
+                    }
+                }
+            };
+        };
+        match server.install(plan) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                if required {
+                    tracing::error!(code = error.code(), %error, "local-output TCP admission rejected");
+                    return Err(error);
+                }
+                // A failed degrade is fatal: the old admission could still
+                // bypass userspace under the new snapshot.
+                server.degrade()?;
+                log_degraded_reload(&error);
+                Ok(false)
+            }
+        }
     }
 
     /// Whether the live fast path needs periodic admission and delivery checks.
     pub fn monitors_fast_path(&self) -> bool {
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        return self.ebpf.as_ref().is_some_and(EbpfServer::guarded_active);
+        return self.ebpf.as_ref().is_some_and(EbpfServer::guarded_active)
+            || self.local_ebpf.as_ref().is_some_and(LocalTcpServer::active);
         #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
         false
     }
@@ -781,19 +884,38 @@ impl RunningGeneration {
     /// Suspend acceleration on loss of the namespace reservation or delivery path.
     pub fn check_fast_path(&mut self) -> Result<(), CoreError> {
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        if let Some(server) = self.ebpf.as_mut()
-            && server.guarded_active()
-            && let Err(error) = server.revalidate_guarded(self._hybrid.as_ref())
         {
-            tracing::warn!(code = error.code(), %error, "eBPF delivery prerequisites changed");
-            server
-                .degrade()
-                .map_err(|source| CoreError::Ebpf { source })?;
-            if matches!(
-                error,
-                EbpfError::RedirectRoute { .. } | EbpfError::NftHook { .. }
-            ) || self.engine.current().config.ebpf.require
+            let required = self.engine.current().config.ebpf.require;
+            let mut fatal = None;
+            if let Some(server) = self.ebpf.as_mut()
+                && server.guarded_active()
+                && let Err(error) = server.revalidate_guarded(self._hybrid.as_ref())
             {
+                tracing::warn!(code = error.code(), %error, "eBPF delivery prerequisites changed");
+                server
+                    .degrade()
+                    .map_err(|source| CoreError::Ebpf { source })?;
+                if matches!(
+                    error,
+                    EbpfError::RedirectRoute { .. } | EbpfError::NftHook { .. }
+                ) || required
+                {
+                    fatal = Some(error);
+                }
+            }
+            if let Some(server) = self.local_ebpf.as_mut()
+                && server.active()
+                && let Err(error) = server.revalidate()
+            {
+                tracing::warn!(code = error.code(), %error, "local-output TCP admission prerequisites changed");
+                server
+                    .degrade()
+                    .map_err(|source| CoreError::Ebpf { source })?;
+                if required {
+                    fatal = Some(error);
+                }
+            }
+            if let Some(error) = fatal {
                 return Err(CoreError::Ebpf { source: error });
             }
         }
@@ -956,6 +1078,7 @@ fn validate_embedded_config(config: &Config) -> Result<(), CoreError> {
         return Err(unsupported("configured inbound listeners or control API"));
     }
     if !config.ebpf.interfaces.is_empty()
+        || config.ebpf.local_tcp
         || config.ebpf.require
         || config.ebpf.max_rules != EBPF_MAX_RULES_DEFAULT
     {
@@ -1100,7 +1223,7 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
 #[cfg(all(target_os = "linux", not(feature = "ebpf")))]
 fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     let ebpf = &state.config.ebpf;
-    if !ebpf.attachment_requested() {
+    if !ebpf.attachment_requested() && !ebpf.local_tcp_requested() {
         return Ok(());
     }
     if ebpf.require {
@@ -1117,45 +1240,90 @@ fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Start the eBPF fast path after the TPROXY/TUN server created its nft table.
+/// Start each requested eBPF scope independently after the TPROXY/TUN server
+/// created its nft table.
 ///
 /// A `require = true` failure drops the bound listeners and the hybrid owner,
-/// which stops its relay tasks and removes the capture state.
+/// which stops its relay tasks and removes the capture state. An optional
+/// failure leaves the other scope running.
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-fn start_fast_path(
+fn start_kernel_servers(
     state: &EngineState,
     hybrid: Option<&xudao_datapath::tun::HybridServer>,
-) -> Result<Option<EbpfServer>, CoreError> {
+) -> Result<(Option<EbpfServer>, Option<LocalTcpServer>), CoreError> {
     let ebpf = &state.config.ebpf;
-    if !ebpf.attachment_requested() {
-        return Ok(None);
-    }
-    let result = (|| {
-        let plan = state
-            .fast_path_plan
-            .as_ref()
-            .ok_or_else(|| EbpfError::PlanUnsupported {
-                message: "configuration has no usable DIRECT or PROXY_UDP4 plan".into(),
-            })?;
-        if !has_capture_path(&state.config) && !plan.has_proxy_udp4() {
-            return Err(EbpfError::Disabled);
+    let tc_requested = ebpf.attachment_requested();
+    let local_requested = ebpf.local_tcp_requested();
+    if !tc_requested && !local_requested {
+        if ebpf.require && ebpf.enable {
+            return Err(CoreError::EbpfUnavailable {
+                reason: "ebpf.require is true but no eBPF scope is configured".into(),
+            });
         }
-        let mut server = EbpfServer::start_paused(&ebpf.interfaces, plan, hybrid, true)?;
-        server.resume()?;
-        tracing::info!(interfaces = ?ebpf.interfaces, generation = server.generation(), ipv4_rules = plan.v4_len(), ipv6_rules = plan.v6_len(), proxy_udp4 = plan.has_proxy_udp4(), "eBPF fast path started");
-        Ok(server)
-    })();
-    match result {
-        Ok(server) => Ok(Some(server)),
-        Err(error) => {
-            tracing::warn!(code = error.code(), %error, required = ebpf.require, "eBPF fast path unavailable");
-            if ebpf.require {
-                Err(CoreError::Ebpf { source: error })
-            } else {
-                Ok(None)
+        return Ok((None, None));
+    }
+    let Some(plan) = state.fast_path_plan.as_ref() else {
+        let error = EbpfError::PlanUnsupported {
+            message: "configuration has no usable fast-path plan".into(),
+        };
+        tracing::warn!(code = error.code(), %error, required = ebpf.require, "eBPF fast path unavailable");
+        if ebpf.require {
+            return Err(CoreError::Ebpf { source: error });
+        }
+        return Ok((None, None));
+    };
+
+    let mut tc = None;
+    if tc_requested {
+        match start_tc_scope(state, plan, hybrid) {
+            Ok(server) => tc = Some(server),
+            Err(error) => {
+                tracing::warn!(code = error.code(), %error, required = ebpf.require, "eBPF fast path unavailable");
+                if ebpf.require {
+                    return Err(CoreError::Ebpf { source: error });
+                }
             }
         }
     }
+
+    let mut local = None;
+    if local_requested {
+        match LocalTcpServer::start(plan) {
+            Ok(server) => {
+                tracing::info!(
+                    generation = server.generation(),
+                    ipv4_rules = plan.v4_len(),
+                    ipv6_rules = plan.v6_len(),
+                    "local-output TCP DIRECT admission started"
+                );
+                local = Some(server);
+            }
+            Err(error) => {
+                tracing::warn!(code = error.code(), %error, required = ebpf.require, "local-output TCP DIRECT admission unavailable");
+                if ebpf.require {
+                    return Err(CoreError::Ebpf { source: error });
+                }
+            }
+        }
+    }
+
+    Ok((tc, local))
+}
+
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+fn start_tc_scope(
+    state: &EngineState,
+    plan: &FastPathPlan,
+    hybrid: Option<&xudao_datapath::tun::HybridServer>,
+) -> Result<EbpfServer, EbpfError> {
+    let ebpf = &state.config.ebpf;
+    if !has_capture_path(&state.config) && !plan.has_proxy_udp4() {
+        return Err(EbpfError::Disabled);
+    }
+    let mut server = EbpfServer::start_paused(&ebpf.interfaces, plan, hybrid, true)?;
+    server.resume()?;
+    tracing::info!(interfaces = ?ebpf.interfaces, generation = server.generation(), ipv4_rules = plan.v4_len(), ipv6_rules = plan.v6_len(), proxy_udp4 = plan.has_proxy_udp4(), "eBPF fast path started");
+    Ok(server)
 }
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -1273,6 +1441,8 @@ impl Engine {
                 embedded: true,
                 #[cfg(all(target_os = "linux", feature = "ebpf"))]
                 ebpf: None,
+                #[cfg(all(target_os = "linux", feature = "ebpf"))]
+                local_ebpf: None,
                 #[cfg(target_os = "linux")]
                 _tproxy: Vec::new(),
                 #[cfg(target_os = "linux")]
@@ -1423,7 +1593,7 @@ impl Engine {
         // The hybrid relay and capture state must be ready before eBPF attaches.
         // On a required failure the hybrid owner takes care of teardown.
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        let ebpf = start_fast_path(&state, hybrid.as_ref())?;
+        let (ebpf, local_ebpf) = start_kernel_servers(&state, hybrid.as_ref())?;
 
         let mut handles = Vec::with_capacity(bound.len());
         for (name, address, protocols, listener, udp) in bound {
@@ -1455,6 +1625,8 @@ impl Engine {
                 embedded: false,
                 #[cfg(feature = "ebpf")]
                 ebpf,
+                #[cfg(feature = "ebpf")]
+                local_ebpf,
                 _tproxy: tproxy,
                 _hybrid: hybrid,
                 _egress: egress,
@@ -1536,7 +1708,7 @@ impl EngineState {
         // Compile the kernel plan before any listener or reload state is
         // touched. A compiler limit is a fast-path-only failure: log it and
         // keep the userspace configuration authoritative.
-        let fast_path_plan = if config.ebpf.attachment_requested() {
+        let fast_path_plan = if config.ebpf.any_attachment_requested() {
             compile_fast_path_plan(&rules, &config)
         } else {
             None
@@ -3690,6 +3862,7 @@ mod tests {
             health_handles: Vec::new(),
             embedded: false,
             ebpf: None,
+            local_ebpf: None,
             _tproxy: Vec::new(),
             _hybrid: None,
             _egress: None,
@@ -3720,6 +3893,66 @@ mod tests {
         assert!(engine.current().fast_path_plan.is_none());
     }
 
+    #[test]
+    fn local_tcp_only_compiles_without_interfaces() {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        config.ebpf.local_tcp = true;
+        config.rules = vec![Rule::Match {
+            target: "DIRECT".to_string(),
+        }];
+        assert!(!config.ebpf.attachment_requested());
+        assert!(config.ebpf.local_tcp_requested());
+        assert!(config.ebpf.any_attachment_requested());
+        let engine = Engine::new(config).expect("engine");
+        let current = engine.current();
+        let plan = current.fast_path_plan.as_ref().expect("local-only plan");
+        assert!(plan.v4_rules().iter().any(|rule| rule.action.is_direct()));
+    }
+
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[test]
+    fn local_only_optional_without_a_plan_does_not_fail_startup() {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        config.ebpf.local_tcp = true;
+        config.rules = vec![Rule::Match {
+            target: "REJECT".to_string(),
+        }];
+        let engine = Engine::new(config).expect("engine");
+        assert!(engine.current().fast_path_plan.is_none());
+        let (tc, local) =
+            start_kernel_servers(&engine.current(), None).expect("optional local fallback");
+        assert!(tc.is_none());
+        assert!(local.is_none());
+    }
+
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[test]
+    fn local_only_required_without_a_plan_rejects_startup() {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        config.ebpf.local_tcp = true;
+        config.ebpf.require = true;
+        config.rules = vec![Rule::Match {
+            target: "REJECT".to_string(),
+        }];
+        let engine = Engine::new(config).expect("engine");
+        assert!(start_kernel_servers(&engine.current(), None).is_err());
+    }
+
+    #[test]
+    fn disabled_ebpf_opts_local_tcp_out() {
+        let mut config = Config::default();
+        config.ebpf.enable = false;
+        config.ebpf.local_tcp = true;
+        assert!(!config.ebpf.local_tcp_requested());
+        assert!(!config.ebpf.any_attachment_requested());
+    }
+
     #[cfg(all(not(feature = "ebpf"), target_os = "linux"))]
     #[test]
     fn optional_empty_ebpf_is_silent_without_the_feature() {
@@ -3737,11 +3970,10 @@ mod tests {
         config.ebpf.enable = true;
         config.ebpf.interfaces.clear();
         let engine = Engine::new(config).expect("engine");
-        assert!(
-            start_fast_path(&engine.current(), None)
-                .expect("inactive eBPF must not attach")
-                .is_none()
-        );
+        let (tc, local) =
+            start_kernel_servers(&engine.current(), None).expect("inactive eBPF must not attach");
+        assert!(tc.is_none());
+        assert!(local.is_none());
     }
 
     #[cfg(all(feature = "ebpf", target_os = "linux"))]
@@ -3753,12 +3985,12 @@ mod tests {
         let engine = Arc::new(Engine::new(config).expect("engine"));
         let state = engine.current();
         let mut live = running_generation(Arc::clone(&engine));
-        assert!(
-            !live
-                .prepare_fast_path_reload(&state)
-                .expect("inactive eBPF reload")
-        );
+        let staged = live
+            .prepare_fast_path_reload(&state)
+            .expect("inactive eBPF reload");
+        assert!(!staged.tc && !staged.local);
         assert!(live.ebpf.is_none());
+        assert!(live.local_ebpf.is_none());
     }
 
     #[test]
@@ -3785,6 +4017,10 @@ mod tests {
         let mut max_rules = Config::default();
         max_rules.ebpf.max_rules = 1;
         assert!(validate_embedded_config(&max_rules).is_err());
+
+        let mut local_tcp = Config::default();
+        local_tcp.ebpf.local_tcp = true;
+        assert!(validate_embedded_config(&local_tcp).is_err());
     }
 
     #[test]

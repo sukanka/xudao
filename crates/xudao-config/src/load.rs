@@ -996,9 +996,9 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
             ebpf.max_rules
         )));
     }
-    if ebpf.enable && ebpf.require && ebpf.interfaces.is_empty() {
+    if ebpf.enable && ebpf.require && !ebpf.any_attachment_requested() {
         return Err(ConfigError::Invalid(
-            "ebpf.require is true but ebpf.interfaces is empty; list at least one ingress interface"
+            "ebpf.require is true but ebpf.interfaces is empty and ebpf.local_tcp is false; list an ingress interface or enable ebpf.local_tcp"
                 .to_string(),
         ));
     }
@@ -1033,6 +1033,12 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
         if !ebpf.interfaces.is_empty() {
             warnings.push(
                 "ebpf.interfaces is set but ebpf.enable is false; the interface list is inert"
+                    .to_string(),
+            );
+        }
+        if ebpf.local_tcp {
+            warnings.push(
+                "ebpf.local_tcp is set but ebpf.enable is false; local-output admission is inert"
                     .to_string(),
             );
         }

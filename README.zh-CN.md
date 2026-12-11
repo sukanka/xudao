@@ -20,8 +20,10 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
   见 [Linux 透明模式](#linux-透明模式)。
 - 实验性的 ABI 3 eBPF 快速路径在 Linux 守护进程构建中默认启用，但只挂载到
-  显式 LAN 入口列表。符合条件的 DIRECT 流量由内核直接转发。发往固定代理的
-  IPv4 UDP 流量经 nftables 校验后可送入已有的 TUN 中继。
+  显式 LAN 入口列表。符合条件的转发 DIRECT 流量由内核直接转发。发往固定代理的
+  IPv4 UDP 流量经 nftables 校验后可送入已有的 TUN 中继。本机输出 TCP DIRECT 是
+  独立的已接受准入（[ADR 0039](docs/adr/0039-local-output-tcp-direct.md)），不由
+  `interfaces` 启用。
   见 [eBPF 快速路径](#ebpf-快速路径linux)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
@@ -110,7 +112,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 ## 尚未实现
 
 - 完整的 eBPF 数据面：使用 `bpf_sk_assign` 重定向到 TUN 的 TC redirect、本机
-  输出加速、流与 UDP NAT 状态，以及完整规则子集（域名、通用端口规则、源地址、进程/
+  输出 TCP DIRECT 的产品实现与 E2E（[ADR 0039](docs/adr/0039-local-out-tcp-direct.md)
+  已接受；当前转发 TC 路径尚未实现）、流与 UDP NAT 状态，以及完整规则子集（域名、通用端口规则、源地址、进程/
   UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证和
   rooted Android 的 root 辅助程序也仍待完成。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
@@ -279,7 +282,7 @@ Linux 守护进程构建默认启用 eBPF 快速路径，但仍需显式 LAN 接
 ```toml
 [ebpf]
 enable = true                  # Linux 上默认 true；false 表示退出
-interfaces = ["lan0", "eth1"]  # 挂载所必需
+interfaces = ["lan0", "eth1"]  # 转发 TC；本机单独请求时可留空
 require = false                # true：无法启用时启动失败，而不是回退
 max_rules = 16384              # 每个地址族的计划上限，1..=65536
 ```
@@ -288,21 +291,93 @@ mihomo YAML 前端把同样的设置作为已记录的 xudao 扩展接受：
 
 ```yaml
 ebpf:
-  enable: true                  # Linux 上默认 true；false 表示退出
-  interfaces: [lan0, eth1]      # 挂载所必需
+  enable: true # Linux 上默认 true；false 表示退出
+  interfaces: [lan0, eth1] # 转发 TC；本机单独请求时可留空
   require: false
   max_rules: 16384
 ```
 
-默认 `enable = true` 时，挂载需要非空的 `interfaces` 列表，条目必须是 1-15 个
-字符的 Linux 接口名。列表必须指定 LAN 侧入口接口，且不能包含 `lo`、配置的 TUN
-设备或重复项。WAN 入口、本机输出和 TUN 设备永远不会被挂载，也不会自动探测接口。
+默认 `enable = true` 时，转发 TC 挂载需要非空的 `interfaces` 列表，条目必须是
+1-15 个字符的 Linux 接口名。列表必须指定 LAN 侧入口接口，且不能包含 `lo`、配置的 TUN
+设备或重复项。TC 不会挂载 WAN 入口、本机输出或 TUN 设备，也不会自动探测接口；
+本机 TCP 使用独立的输出准入（见下）。
 
-默认 `require = false` 时，省略或留空列表是无操作：继续使用普通 TPROXY/TUN 捕获，
-不安装 TC 或 nftables eBPF 状态，也不记录噪声错误。`require = true` 且没有列表时
-会在激活前拒绝配置。显式 `enable = false` 表示退出，此时提供的列表不会生效；
-省略 `enable` 但提供列表时，Linux 上会自动尝试挂载。`max_rules` 限制每个地址族
-编译出的计划大小；硬上限是 65,536。
+默认 `require = false` 时，省略或留空列表对 TC 路径是无操作：继续使用普通
+TPROXY/TUN 捕获，不安装 TC 状态，也不记录噪声错误。`require = true` 且没有列表时，
+若只请求 TC 会在激活前拒绝配置；本机单独请求（`local_tcp = true`、
+`interfaces = []`）合法，按独立范围处理（见下）。显式 `enable = false` 表示退出，
+此时提供的列表不会生效；省略 `enable` 但提供列表时，Linux 上会自动尝试挂载。
+
+`max_rules` 限制每个地址族编译出的计划大小；硬上限是 65,536。
+
+### 转发 TC 与本机 TCP 准入
+
+现有快速路径是转发 TC 路径：在显式 LAN 入口上使用 `tc` `cls_bpf` 处理转发流量，
+不会挂载到 `lo` 或本机输出，由 `ebpf.interfaces` 激活。
+
+本机输出 TCP 是独立的准入，已在 [ADR 0039](docs/adr/0039-local-output-tcp-direct.md)
+中接受，不属于转发 TC 挂载。它在 xudao 的 `inet xudao` output NAT 链中运行，位于
+现有 mark/DNS/bypass/地址族门禁之后、TCP `redirect` 之前。受信任的内嵌对象提供
+无标记的 `SOCKET_FILTER` 程序，由 `nft_compat` `xt_bpf` revision 1 以 `FD_ELF`
+执行；不使用 pin 或任意程序路径。
+
+| 路径     | 钩子                                     | 流量           | 激活项            | 标记         |
+| -------- | ---------------------------------------- | -------------- | ----------------- | ------------ |
+| 转发 TC  | LAN `clsact` ingress                     | 转发           | `ebpf.interfaces` | `0x8` DIRECT |
+| 本机 TCP | `inet xudao` output NAT，TCP redirect 前 | 本机生成的 TCP | `ebpf.local_tcp`  | 无           |
+
+`ebpf.local_tcp` 仅限 Linux，默认 `false`。它需要 `ebpf.enable = true`；
+`enable = false` 时不生效。它与 `ebpf.interfaces` 独立：`local_tcp = true` 且
+`interfaces = []` 是合法的本机单独请求。非空接口列表不会
+启用本机输出；`local_tcp = false` 时，即使挂载了 TC，所有本机 TCP 仍走现有
+redirect。
+
+`ebpf.require` 只作用于实际请求的消费者。`local_tcp = true` 且 `interfaces = []`
+时，`require = true` 只要求本机准入，空接口列表不会被当作缺少 TC 消费者。两者都
+请求时，严格模式要求两者都可用；`require = false` 时各消费者可独立回退。本机
+回退即普通 redirect。
+
+```toml
+[ebpf]
+enable = true
+local_tcp = true
+interfaces = []  # 合法：只请求本机准入
+require = true   # 严格约束本机准入
+```
+
+只允许字面 IPv4 或 IPv6 目标规则，且编译后的动作必须是无条件 DIRECT。报文必须是
+普通初始 TCP SYN：IPv4 使用 IHL 5、无选项和分片；IPv6 使用固定头、下一头部为 TCP、
+无扩展头，且不是 IPv4-mapped 或畸形报文。端口 53 永不接纳；UDP 不受影响。Punt、
+Proxy、条件 TCP、域名、进程/UID、逻辑、translated、unknown、fake-IP、嗅探和首条
+规则屏障计划都留在用户态路径。`local_tcp` 不改变全局 `mode`、fake-IP 或嗅探。
+IPv6 准入沿用现有 IPv6 TCP 捕获范围；该地址族被禁用时，现有 family gate 会先
+return，本准入不会重新启用它。
+
+该准入不设置 `SO_MARK` 或 skb mark，不添加策略路由，也不改变默认路由；只为该报文
+返回 nft verdict。
+
+`xt_bpf` 和 `nft_compat` 可能是模块。若 `xt_bpf` 尚未加载，由管理员预加载；不要
+给守护进程 `CAP_SYS_MODULE`：
+
+```sh
+sudo modprobe xt_bpf
+```
+
+xudao 只使用现有的 `CAP_BPF`/`CAP_NET_ADMIN`。`require = false` 时，缺少模块或
+准入失败回退到 redirect；`require = true` 时，对请求范围按启动或重载失败处理。
+
+仅配置不是证据。产生流量后检查私有链：
+
+```sh
+sudo nft list chain inet xudao local_tcp_direct
+```
+
+已安装规则在 match 后带原生 counter。计数为正表示本机 SYN 已被接纳；规则存在但
+计数为零表示尚未看到匹配 SYN；空链表示未安装准入。`ebpf.*` 日志和状态报告资格、
+回退和失败，但正向计数才是数据面观察。该准入不作吞吐或延迟声明。
+
+状态：ADR 0039 已接受；产品实现和发布 E2E 仍待完成，因此上述命令描述的是已接受
+契约，不代表当前构建已经安装该链。
 
 在 rule 模式下，内核计划编译开头一段互不重叠的 `IP-CIDR` 或 `IP-CIDR6` 规则。
 紧随其后的第一条规则若为指向内置 `DIRECT` 的精确 `DST-PORT` 或 `NETWORK,tcp`，
@@ -349,18 +424,18 @@ DIRECT 流在进程重启前走混合中继。延迟到达的捕获请求按当�
 60 秒无流量后回收。仅 HTTP 的入站不会绑定 UDP，并继续拒绝 SOCKS 握手。引擎的
 规则、fake-IP、真实 IP 到域名映射及 QUIC 嗅探路径与其他 UDP 流一致。
 
-| 出站        | UDP 支持                                                                       |
-| ----------- | ------------------------------------------------------------------------------ |
-| `DIRECT`    | 支持：带 mark 的临时套接字，按解析顺序尝试目标                                 |
-| SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/password认证                               |
-| Shadowsocks | 支持：旧版 AEAD 与 2022（AES-128/256-GCM、ChaCha20-Poly1305）；单个 base64 PSK |
-| Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                           |
-| TUIC v5     | 原生 QUIC DATAGRAM，支持有界分片。[配置与互通测试](docs/i18n/zh-CN/tuic-v5.md) |
-| SSH         | 不支持，仅提供 TCP `direct-tcpip`                                              |
-| VLESS       | Mihomo 配置 `udp: true` 时，普通 VLESS 和 REALITY Vision 使用 XUDP，支持 UDP/443。        |
-| VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                  |
-| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                      |
-| HTTP        | 仅支持 TCP CONNECT，UDP 流返回错误                                             |
+| 出站        | UDP 支持                                                                           |
+| ----------- | ---------------------------------------------------------------------------------- |
+| `DIRECT`    | 支持：带 mark 的临时套接字，按解析顺序尝试目标                                     |
+| SOCKS5      | 支持：UDP ASSOCIATE，无认证与用户名/password认证                                   |
+| Shadowsocks | 支持：旧版 AEAD 与 2022（AES-128/256-GCM、ChaCha20-Poly1305）；单个 base64 PSK     |
+| Hysteria2   | 支持：通过 `rsteria2` 的 QUIC 数据报                                               |
+| TUIC v5     | 原生 QUIC DATAGRAM，支持有界分片。[配置与互通测试](docs/i18n/zh-CN/tuic-v5.md)     |
+| SSH         | 不支持，仅提供 TCP `direct-tcpip`                                                  |
+| VLESS       | Mihomo 配置 `udp: true` 时，普通 VLESS 和 REALITY Vision 使用 XUDP，支持 UDP/443。 |
+| VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                      |
+| Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                          |
+| HTTP        | 仅支持 TCP CONNECT，UDP 流返回错误                                                 |
 
 Trojan UDP 在配置的传输上建立关联，每个数据报发送一个
 SOCKS5 地址帧：地址、大端长度、CRLF 和载荷。单帧上限 8192 字节，不做拆分；
@@ -669,7 +744,8 @@ conntrack mark 保持其流决策。
 - 非透明入站的集合、名称、监听地址或协议；
 - 透明入站的集合、名称、监听地址或 `block_quic`；
 - 任意 `tun` 变更；
-- 任意 `[ebpf]` 变更（`enable`、`interfaces`、`require` 或 `max_rules`）；
+- 任意 `[ebpf]` 变更（`enable`、`interfaces`、`require`、`max_rules` 或
+  `local_tcp`）；
 - 启用/禁用 DNS 监听器或修改其监听地址；
 - 派生出的出站套接字 mark 发生变化。
 

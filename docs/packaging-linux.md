@@ -42,7 +42,7 @@ Build host:
   glibc dependency floor; stripping is best-effort), `shellcheck`, `xz`, `gzip`,
   and `zstd`.
 
-Runtime requirements are unchanged from the manual guide:
+Runtime requirements:
 
 - Linux 6.18 or newer.
 - systemd with ambient capabilities and `StateDirectory=` support (245 or newer
@@ -50,9 +50,19 @@ Runtime requirements are unchanged from the manual guide:
 - Transparent TPROXY/TUN mode needs the `nft` and `ip` binaries, a usable
   `/dev/net/tun`, and the kernel nftables/policy-routing options described in
   [`packaging/README.md`](../packaging/README.md).
-- The eBPF DIRECT path is enabled by default in the daemon build. It needs a
-  kernel with BTF at `/sys/kernel/btf/vmlinux`, `CAP_BPF` plus `CAP_NET_ADMIN`,
-  `tc` from iproute2, and an explicit LAN interface list in the configuration.
+- The forwarded eBPF TC DIRECT path is enabled by default in the daemon build.
+  It needs a kernel with BTF at `/sys/kernel/btf/vmlinux`, `CAP_BPF` plus
+  `CAP_NET_ADMIN`, `tc` from iproute2, and an explicit LAN interface list in the
+  configuration.
+- The accepted local-output TCP DIRECT admission (ADR 0039) is independent of
+  the forwarded TC path. It needs `nft_compat` and `xt_bpf`; if `xt_bpf` is
+  modular and not already loaded, preload it as an administrator, for example
+  `sudo modprobe xt_bpf`. Do not grant the daemon `CAP_SYS_MODULE`: it keeps only
+  its existing `CAP_BPF`/`CAP_NET_ADMIN`. `ebpf.local_tcp = true` with an empty
+  `interfaces` list is valid, and `require` is scoped to the requested consumers.
+  A missing module or failed admission falls back to the normal local TCP
+  redirect unless `require = true`. The design is accepted; implementation and
+  product E2E are pending.
 - Non-transparent SOCKS/HTTP mode needs no capabilities and no helper binaries.
 
 ## 2. Build the release binary

@@ -456,6 +456,8 @@ struct MihomoEbpf {
     enable: Option<bool>,
     #[serde(default)]
     interfaces: Vec<String>,
+    #[serde(default, alias = "local-tcp")]
+    local_tcp: bool,
     #[serde(default)]
     require: bool,
     #[serde(default, alias = "max-rules")]
@@ -2541,6 +2543,7 @@ fn convert_ebpf(
     EbpfConfig {
         enable: ebpf.enable.unwrap_or(default_enable),
         interfaces: ebpf.interfaces,
+        local_tcp: ebpf.local_tcp,
         require: ebpf.require,
         max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
     }
@@ -3429,6 +3432,46 @@ rules: ['MATCH,DIRECT']
         let error = parse_ebpf_error("ebpf:\n  enable: true\n  require: true");
         assert!(error.contains("ebpf.require is true"), "{error}");
         assert!(error.contains("ebpf.interfaces is empty"), "{error}");
+        assert!(error.contains("ebpf.local_tcp is false"), "{error}");
+    }
+
+    #[test]
+    fn parses_local_tcp_and_local_only_scope() {
+        for key in ["local_tcp", "local-tcp"] {
+            let loaded =
+                crate::parse_mihomo(&ebpf_yaml(&format!("ebpf:\n  enable: true\n  {key}: true")))
+                    .expect("config should load");
+            let ebpf = &loaded.config.ebpf;
+            assert!(ebpf.local_tcp, "{key}");
+            assert!(ebpf.local_tcp_requested(), "{key}");
+            assert!(ebpf.any_attachment_requested(), "{key}");
+            assert!(ebpf.interfaces.is_empty(), "{key}");
+            assert!(!ebpf.attachment_requested(), "{key}");
+        }
+    }
+
+    #[test]
+    fn local_tcp_satisfies_require_without_interfaces() {
+        let loaded = crate::parse_mihomo(&ebpf_yaml(
+            "ebpf:\n  enable: true\n  local_tcp: true\n  require: true",
+        ))
+        .expect("config should load");
+        assert!(loaded.config.ebpf.local_tcp_requested());
+    }
+
+    #[test]
+    fn disabled_local_tcp_is_inert_with_a_warning() {
+        let loaded = crate::parse_mihomo(&ebpf_yaml("ebpf:\n  enable: false\n  local_tcp: true"))
+            .expect("config should load");
+        assert!(!loaded.config.ebpf.local_tcp_requested());
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("local-output admission is inert")),
+            "{:?}",
+            loaded.warnings
+        );
     }
 
     #[test]

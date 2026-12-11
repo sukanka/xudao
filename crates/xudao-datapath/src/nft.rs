@@ -20,14 +20,20 @@ const UDP_RULE_PRIORITY: &str = "110";
 const BYPASS4_SET: &str = "bypass4";
 const ADMISSION_CHAIN: &str = "ebpf_admit";
 const TABLE_OWNER: &str = "xudao-datapath";
+const TCP_REDIRECT_COMMENT: &str = "xudao local tcp redirect";
 const ROUTE_PROTOCOL: &str = "242";
 
 #[cfg(feature = "ebpf")]
 mod fast_path;
 #[cfg(feature = "ebpf")]
+mod local_tcp;
+#[cfg(feature = "ebpf")]
 pub(crate) use fast_path::{
     FastPathHook, interface_indices, validate_redirect, validate_transport_admission,
 };
+#[cfg(feature = "ebpf")]
+#[allow(unused_imports)]
+pub(crate) use local_tcp::LocalTcpHook;
 
 const BYPASS_V4: &[&str] = &[
     "0.0.0.0/8",
@@ -582,7 +588,7 @@ fn script(
         meta mark {OUTBOUND_MARK:#x} return
 {dns_nat}{v6_nat_return}        ip daddr {{ {v4} }} return
         ip6 daddr {{ {v6} }} return
-        meta l4proto tcp redirect to :{port}
+        meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
     }}
 {udp_output}{quic_output}}}
 "#,

@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+"""Privileged network-namespace E2E for mark-free local-output TCP DIRECT.
+
+ADR 0039 admits only an ordinary local TCP SYN whose destination has a true
+literal DIRECT action in the active eBPF plan.  This fixture runs the real
+xudao binary in a private router namespace, sends ordinary local IPv4 and IPv6
+TCP/UDP traffic from that namespace, and observes the peer link.  It uses only
+documentation destination addresses, so pre-exempt private ranges cannot make a
+DIRECT path look successful.
+
+The fixture is deliberately standalone and bounded: two anonymous namespaces,
+one veth, one TUN, one daemon, a peer echo process and a test-owned nftables
+witness table.  It never touches a host interface, route, service or module,
+and it never loads or unloads kernel modules.  Run it only with root or
+passwordless sudo, after an administrator has made ``xt_bpf`` and
+``nft_compat`` available (for example ``sudo modprobe xt_bpf nft_compat``).
+"""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+
+from ebpf_bench import BenchmarkError, Netns, ROOT, Skip, exe_in, read_line
+
+DIRECT4 = "198.51.100.2"
+DIRECT6 = "2001:db8:100::2"
+MISS4 = "203.0.113.2"
+MISS6 = "2001:db8:101::2"
+ROUTER4 = "198.51.100.1"
+ROUTER6 = "2001:db8:100::1"
+TCP_PORT = 19010
+UDP_PORT = 19010
+DNS_PORT = 53
+TUN = "xdlt0"
+WITNESS = "xudao_local_tcp_witness"
+PROXY_ENV = {"http_proxy", "https_proxy", "all_proxy", "no_proxy", "ftp_proxy"}
+TOOLS = ("ip", "nft", "bpftool", "ss", "unshare", "nsenter", "sysctl", "taskset")
+CLEAN_ENV = {
+    key: value
+    for key, value in os.environ.items()
+    if key.lower() not in PROXY_ENV
+}
+CLEAN_ENV.update(LC_ALL="C", RUST_LOG="debug", TOKIO_WORKER_THREADS="1")
+
+
+def require(condition, message):
+    if not condition:
+        raise BenchmarkError(message)
+
+
+def unavailable(mode, message):
+    if mode == "optional":
+        raise Skip(message)
+    raise BenchmarkError(message)
+
+
+def has_proxy_env():
+    return any(key.lower() in PROXY_ENV for key in os.environ)
+
+
+def emit_status(sock):
+    mark = int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK))
+    print(json.dumps({"mark": mark, "proxy_env": has_proxy_env()}), flush=True)
+
+
+def roundtrip(connection, payload):
+    connection.sendall(payload)
+    received = b""
+    while len(received) < len(payload):
+        chunk = connection.recv(4096)
+        if not chunk:
+            raise AssertionError("connection closed before the echo arrived")
+        received += chunk
+    if received != payload:
+        raise AssertionError(f"echo mismatch: {received!r}")
+
+
+def tcp_exchange(host, port, payload):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as client:
+        client.settimeout(5)
+        emit_status(client)
+        client.connect((host, port))
+        roundtrip(client, payload)
+    print("ok", flush=True)
+
+
+def tcp_hold(host, port, ready_path, go_path):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as client:
+        client.settimeout(10)
+        emit_status(client)
+        client.connect((host, port))
+        roundtrip(client, b"before-reload")
+        Path(ready_path).touch()
+        print("ready", flush=True)
+        deadline = time.monotonic() + 30
+        while not Path(go_path).exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError("timed out waiting for the reload marker")
+            time.sleep(0.05)
+        roundtrip(client, b"after-reload")
+    print("done", flush=True)
+
+
+def udp_exchange(host, port, payload):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as client:
+        client.settimeout(5)
+        emit_status(client)
+        client.sendto(payload, (host, port))
+        reply, peer = client.recvfrom(65535)
+    if reply != payload or peer[:2] != (host, port):
+        raise AssertionError(f"wrong UDP echo or reply tuple: {reply!r} from {peer}")
+    print("ok", flush=True)
+
+
+def peer_record(write, proto, target, port, peer):
+    write({
+        "proto": proto,
+        "target": target,
+        "port": port,
+        "source": peer[0],
+        "source_port": peer[1],
+    })
+
+
+def peer_tcp(listener, target, port, write):
+    while True:
+        connection, peer = listener.accept()
+        peer_record(write, "tcp", target, port, peer)
+        with connection:
+            connection.settimeout(30)
+            try:
+                while data := connection.recv(16384):
+                    connection.sendall(data)
+            except OSError:
+                pass
+
+
+def peer_udp(listener, target, port, write):
+    while True:
+        data, peer = listener.recvfrom(65535)
+        peer_record(write, "udp", target, port, peer)
+        listener.sendto(data, peer)
+
+
+def peer_main(events_path):
+    output = Path(events_path)
+    lock = threading.Lock()
+
+    def write(event):
+        with lock:
+            with output.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event) + "\n")
+
+    specs = (
+        (DIRECT4, TCP_PORT),
+        (DIRECT4, DNS_PORT),
+        (DIRECT6, TCP_PORT),
+        (DIRECT6, DNS_PORT),
+        (MISS4, TCP_PORT),
+        (MISS6, TCP_PORT),
+    )
+    listeners = []
+    try:
+        for host, port in specs:
+            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                listener = socket.socket(family, kind)
+                if family == socket.AF_INET6:
+                    listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                if kind == socket.SOCK_STREAM:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind((host, port))
+                listeners.append((listener, host, port, kind))
+    except OSError as error:
+        print(f"peer bind failed: {error}", flush=True)
+        return 1
+
+    print("ready", flush=True)
+    for listener, host, port, kind in listeners:
+        target = peer_tcp if kind == socket.SOCK_STREAM else peer_udp
+        threading.Thread(
+            target=target, args=(listener, host, port, write), daemon=True
+        ).start()
+    while True:
+        time.sleep(3600)
+
+
+def platform_prerequisites():
+    if sys.platform != "linux":
+        raise Skip("this fixture requires Linux")
+    if os.geteuid() != 0:
+        raise Skip("run with sudo: root is required for eBPF, nftables and netns")
+    version = re.match(r"(\d+)\.(\d+)", platform.release())
+    if version is None or tuple(map(int, version.groups())) < (6, 18):
+        raise Skip(f"Linux 6.18 or newer is required, found {platform.release()}")
+    status = Path("/proc/self/status").read_text()
+    capabilities = re.search(r"^CapEff:\s*([0-9a-fA-F]+)", status, re.MULTILINE)
+    needed = (1 << 12) | (1 << 21)  # CAP_NET_ADMIN and CAP_SYS_ADMIN.
+    if capabilities is None or int(capabilities[1], 16) & needed != needed:
+        raise Skip("CAP_NET_ADMIN and CAP_SYS_ADMIN are required")
+    for path in ("/sys/kernel/btf/vmlinux", "/dev/net/tun"):
+        if not os.access(path, os.R_OK):
+            raise Skip(f"{path} is required")
+    for tool in TOOLS:
+        if shutil.which(tool) is None:
+            raise Skip(f"{tool} is required")
+
+
+def module_prerequisites(mode):
+    for module in ("nft_compat", "xt_bpf"):
+        if not Path(f"/sys/module/{module}").is_dir():
+            unavailable(
+                mode,
+                f"kernel module `{module}` is not loaded; run "
+                "`sudo modprobe xt_bpf nft_compat` before this test. "
+                "The fixture never loads or unloads shared host modules.",
+            )
+
+
+def binary_prerequisite(mode, binary):
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        unavailable(mode, f"executable xudao binary required at {binary}")
+    if binary.stat().st_size < 1024:
+        unavailable(mode, f"xudao binary at {binary} is not a real build")
+
+
+def policy_text(swapped):
+    direct4, direct6 = (MISS4, MISS6) if swapped else (DIRECT4, DIRECT6)
+    reject4, reject6 = (DIRECT4, DIRECT6) if swapped else (MISS4, MISS6)
+    direct4_net = ipaddress.ip_network(f"{direct4}/24", strict=False)
+    direct6_net = ipaddress.ip_network(f"{direct6}/64", strict=False)
+    reject4_net = ipaddress.ip_network(f"{reject4}/24", strict=False)
+    reject6_net = ipaddress.ip_network(f"{reject6}/64", strict=False)
+    return f"""mode: rule
+log-level: debug
+tun:
+  enable: true
+  device: {TUN}
+  mtu: 1500
+  stack: mips
+  auto-route: false
+  auto-redirect: false
+ebpf:
+  local_tcp: true
+  require: true
+rules:
+  - IP-CIDR,{direct4_net},DIRECT
+  - IP-CIDR6,{direct6_net},DIRECT
+  - IP-CIDR,{reject4_net},REJECT
+  - IP-CIDR6,{reject6_net},REJECT
+  - MATCH,REJECT
+"""
+
+
+def configure_network(router, peer):
+    for namespace in (router, peer):
+        namespace.run(
+            "sysctl", "-qw",
+            "net.ipv4.conf.all.rp_filter=0",
+            "net.ipv4.conf.default.rp_filter=0",
+            "net.ipv6.conf.all.disable_ipv6=0",
+            "net.ipv6.conf.default.disable_ipv6=0",
+            "net.ipv6.conf.all.accept_dad=0",
+            "net.ipv6.conf.default.accept_dad=0",
+            "net.ipv6.conf.default.addr_gen_mode=1",
+        )
+        namespace.run("ip", "link", "set", "lo", "up")
+
+    router.run("ip", "link", "add", "lt-route", "type", "veth", "peer", "name", "lt-peer")
+    router.run("ip", "link", "set", "lt-peer", "netns", str(peer.path))
+    router.run(
+        "ip", "link", "set", "lt-route",
+        "address", "02:00:00:00:10:01", "mtu", "1500", "up",
+    )
+    router.run("ip", "link", "set", "lt-route", "addrgenmode", "eui64")
+    router.run("ip", "addr", "add", f"{ROUTER4}/24", "dev", "lt-route")
+    router.run("ip", "-6", "addr", "add", f"{ROUTER6}/64", "dev", "lt-route", "nodad")
+    router.run("ip", "route", "add", "203.0.113.0/24", "dev", "lt-route", "src", ROUTER4)
+    router.run("ip", "-6", "route", "add", "2001:db8:101::/64", "dev", "lt-route", "src", ROUTER6)
+
+    peer.run(
+        "ip", "link", "set", "lt-peer",
+        "address", "02:00:00:00:10:02", "mtu", "1500", "up",
+    )
+    peer.run("ip", "link", "set", "lt-peer", "addrgenmode", "eui64")
+    peer.run("ip", "addr", "add", f"{DIRECT4}/24", "dev", "lt-peer")
+    peer.run("ip", "addr", "add", f"{MISS4}/32", "dev", "lt-peer")
+    peer.run("ip", "-6", "addr", "add", f"{DIRECT6}/64", "dev", "lt-peer", "nodad")
+    peer.run("ip", "-6", "addr", "add", f"{MISS6}/128", "dev", "lt-peer", "nodad")
+
+
+@contextmanager
+def clean_child(command, *, grace=1, **kwargs):
+    process = subprocess.Popen(command, env=CLEAN_ENV, text=True, **kwargs)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(grace)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def daemon_hint(log):
+    text = log.read_text() if log.exists() else ""
+    if ("ebpf.require is true but ebpf.interfaces is empty" in text
+            or "unknown key `local_tcp`" in text):
+        return (
+            "the binary does not accept `ebpf.local_tcp` with empty interfaces; "
+            "build the integrated ADR 0039 artifact"
+        )
+    for code in (
+        "ebpf.local_tcp.unavailable.module",
+        "ebpf.local_tcp.unavailable.object",
+        "ebpf.local_tcp.load",
+        "ebpf.local_tcp.nft",
+        "ebpf.local_tcp.plan",
+        "ebpf.local_tcp.publish",
+    ):
+        if code in text:
+            return f"local-output TCP admission is unavailable ({code})"
+    if "no embedded eBPF object" in text:
+        return "the binary has no embedded eBPF object; build it first"
+    return f"daemon did not become ready; last log:\n{text[-4096:]}"
+
+
+def wait_for_daemon(daemon, log, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if "xudao is running" in log.read_text():
+            return
+        if daemon.poll() is not None:
+            raise BenchmarkError(daemon_hint(log))
+        time.sleep(0.05)
+    raise BenchmarkError(daemon_hint(log))
+
+
+def listener_port(log):
+    matches = re.findall(r"\btcp_port=(\d+)", log.read_text())
+    require(matches, "daemon log did not report the hybrid TCP listener port")
+    return int(matches[-1])
+
+
+def stop_daemon(daemon):
+    if daemon.poll() is None:
+        daemon.send_signal(signal.SIGTERM)
+        try:
+            return daemon.wait(10)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+            daemon.wait()
+            return None
+    return daemon.returncode
+
+
+def chain(router, table, name):
+    data = router.read_json("nft", "-j", "list", "chain", "inet", table, name)
+    return [entry["rule"] for entry in data["nftables"] if entry.get("rule")]
+
+
+def local_counter(router):
+    try:
+        rules = chain(router, "xudao", "local_tcp_direct")
+    except BenchmarkError as error:
+        raise BenchmarkError(
+            "the `inet xudao local_tcp_direct` admission chain is missing or "
+            f"unreadable: {error}"
+        ) from error
+    require(len(rules) == 1, f"local_tcp_direct must contain exactly one rule, found {len(rules)}")
+    counters = [
+        expression["counter"]["packets"]
+        for expression in rules[0].get("expr", [])
+        if "counter" in expression
+    ]
+    require(counters, "local_tcp_direct admission rule has no packet counter")
+    return sum(int(value) for value in counters)
+
+
+def witness_counter(router, comment):
+    rules = chain(router, WITNESS, "output")
+    matching = [rule for rule in rules if rule.get("comment") == comment]
+    require(len(matching) == 1, f"expected one witness rule for {comment}")
+    counters = [
+        expression["counter"]["packets"]
+        for expression in matching[0].get("expr", [])
+        if "counter" in expression
+    ]
+    require(len(counters) == 1, f"expected one witness counter for {comment}")
+    return int(counters[0])
+
+
+def install_witness(router, path, proxy_port):
+    path.write_text(
+        f"""add table inet {WITNESS}
+add chain inet {WITNESS} output {{ type filter hook output priority 10; policy accept; }}
+add rule inet {WITNESS} output meta nfproto ipv4 meta l4proto tcp ip daddr {DIRECT4} tcp dport {TCP_PORT} counter comment "direct4"
+add rule inet {WITNESS} output meta nfproto ipv6 meta l4proto tcp ip6 daddr {DIRECT6} tcp dport {TCP_PORT} counter comment "direct6"
+add rule inet {WITNESS} output meta nfproto ipv4 meta l4proto tcp ip daddr {MISS4} tcp dport {TCP_PORT} counter comment "miss4"
+add rule inet {WITNESS} output meta nfproto ipv6 meta l4proto tcp ip6 daddr {MISS6} tcp dport {TCP_PORT} counter comment "miss6"
+add rule inet {WITNESS} output meta l4proto tcp tcp dport {proxy_port} counter comment "redirected"
+"""
+    )
+    router.run("nft", "-f", str(path))
+
+
+def read_events(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+
+def event_count(events, proto, target, port):
+    return len([
+        event for event in events
+        if event["proto"] == proto and event["target"] == target and event["port"] == port
+    ])
+
+
+def event_sources(events, proto, target, port):
+    return [
+        event["source"] for event in events
+        if event["proto"] == proto and event["target"] == target and event["port"] == port
+    ]
+
+
+def run_tcp(router, cpu, host, port, payload, expect_ok):
+    command = exe_in(
+        router, cpu, sys.executable, "-B", __file__, "tcp", host, str(port), payload.decode()
+    )
+    with clean_child(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        status = json.loads(read_line(process, 10))
+        require(status["mark"] == 0, f"{host}:{port}: client socket SO_MARK is {status['mark']}, want 0")
+        require(not status["proxy_env"], f"{host}:{port}: proxy environment leaked into the client")
+        if expect_ok:
+            require(read_line(process, 10) == "ok", f"{host}:{port}: client did not receive its echo")
+            require(process.wait(10) == 0, f"{host}:{port}: client failed")
+        else:
+            try:
+                code = process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise BenchmarkError(f"{host}:{port}: non-DIRECT client hung instead of redirecting")
+            require(code != 0, f"{host}:{port}: non-DIRECT connection unexpectedly succeeded")
+
+
+def run_udp(router, cpu, host, port, payload):
+    command = exe_in(
+        router, cpu, sys.executable, "-B", __file__, "udp", host, str(port), payload.decode()
+    )
+    with clean_child(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        status = json.loads(read_line(process, 10))
+        require(status["mark"] == 0, f"{host}:{port}: client socket SO_MARK is {status['mark']}, want 0")
+        require(not status["proxy_env"], f"{host}:{port}: proxy environment leaked into the client")
+        require(read_line(process, 10) == "ok", f"{host}:{port}: UDP echo failed")
+        require(process.wait(10) == 0, f"{host}:{port}: UDP client failed")
+
+
+def await_reload(daemon, log, offset, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if daemon.poll() is not None:
+            raise BenchmarkError(daemon_hint(log))
+        if "configuration reloaded" in log.read_text()[offset:]:
+            return
+        time.sleep(0.05)
+    raise BenchmarkError("SIGHUP did not report a completed configuration reload")
+
+
+def run_checks(args, router, events, config, daemon, log, proxy_port):
+    peer_events = lambda: read_events(events)
+
+    before = local_counter(router)
+    before_events = event_count(peer_events(), "tcp", DIRECT4, TCP_PORT)
+    before_direct = witness_counter(router, "direct4")
+    before_redirect = witness_counter(router, "redirected")
+    run_tcp(router, args.router_cpu, DIRECT4, TCP_PORT, b"v4-direct", True)
+    require(local_counter(router) > before, "IPv4 DIRECT did not increment local_tcp_direct")
+    current = peer_events()
+    require(event_count(current, "tcp", DIRECT4, TCP_PORT) == before_events + 1,
+            "IPv4 DIRECT did not reach the peer exactly once")
+    require(event_sources(current, "tcp", DIRECT4, TCP_PORT)[-1] == ROUTER4,
+            "IPv4 DIRECT did not use the router's original source")
+    require(witness_counter(router, "direct4") > before_direct,
+            "the later foreign output filter did not see IPv4 DIRECT")
+    require(witness_counter(router, "redirected") == before_redirect,
+            "IPv4 DIRECT was unexpectedly redirected")
+
+    before = local_counter(router)
+    before_events = event_count(peer_events(), "tcp", DIRECT6, TCP_PORT)
+    before_direct = witness_counter(router, "direct6")
+    before_redirect = witness_counter(router, "redirected")
+    run_tcp(router, args.router_cpu, DIRECT6, TCP_PORT, b"v6-direct", True)
+    require(local_counter(router) > before, "IPv6 DIRECT did not increment local_tcp_direct")
+    current = peer_events()
+    require(event_count(current, "tcp", DIRECT6, TCP_PORT) == before_events + 1,
+            "IPv6 DIRECT did not reach the peer exactly once")
+    require(event_sources(current, "tcp", DIRECT6, TCP_PORT)[-1] == ROUTER6,
+            "IPv6 DIRECT did not use the router's original source")
+    require(witness_counter(router, "direct6") > before_direct,
+            "the later foreign output filter did not see IPv6 DIRECT")
+    require(witness_counter(router, "redirected") == before_redirect,
+            "IPv6 DIRECT was unexpectedly redirected")
+
+    for host, label in ((MISS4, "IPv4"), (MISS6, "IPv6")):
+        before = local_counter(router)
+        before_events = event_count(peer_events(), "tcp", host, TCP_PORT)
+        before_redirect = witness_counter(router, "redirected")
+        run_tcp(router, args.router_cpu, host, TCP_PORT, b"miss", False)
+        require(local_counter(router) == before,
+                f"{label} miss incremented the DIRECT admission counter")
+        require(event_count(peer_events(), "tcp", host, TCP_PORT) == before_events,
+                f"{label} miss reached the peer instead of the redirect")
+        require(witness_counter(router, "redirected") > before_redirect,
+                f"{label} miss did not traverse the output redirect")
+
+    for host, label, source in ((DIRECT4, "IPv4", ROUTER4), (DIRECT6, "IPv6", ROUTER6)):
+        before = local_counter(router)
+        before_events = event_count(peer_events(), "tcp", host, DNS_PORT)
+        before_redirect = witness_counter(router, "redirected")
+        run_tcp(router, args.router_cpu, host, DNS_PORT, b"dns-tcp", True)
+        require(local_counter(router) == before,
+                f"{label} TCP/53 incremented the DIRECT admission counter")
+        current = peer_events()
+        require(event_count(current, "tcp", host, DNS_PORT) == before_events + 1,
+                f"{label} TCP/53 no longer reaches the peer")
+        require(event_sources(current, "tcp", host, DNS_PORT)[-1] == source,
+                f"{label} TCP/53 source selection changed")
+        require(witness_counter(router, "redirected") == before_redirect,
+                f"{label} TCP/53 was unexpectedly redirected")
+
+    for host, label, source in ((DIRECT4, "IPv4", ROUTER4), (DIRECT6, "IPv6", ROUTER6)):
+        before = local_counter(router)
+        before_events = event_count(peer_events(), "udp", host, UDP_PORT)
+        run_udp(router, args.router_cpu, host, UDP_PORT, b"udp")
+        require(local_counter(router) == before,
+                f"{label} UDP incremented the DIRECT admission counter")
+        current = peer_events()
+        require(event_count(current, "udp", host, UDP_PORT) == before_events + 1,
+                f"{label} UDP no longer reaches the peer")
+        require(event_sources(current, "udp", host, UDP_PORT)[-1] == source,
+                f"{label} UDP source selection changed")
+
+    for host, label, source in ((DIRECT4, "IPv4", ROUTER4), (DIRECT6, "IPv6", ROUTER6)):
+        before = local_counter(router)
+        before_events = event_count(peer_events(), "udp", host, DNS_PORT)
+        run_udp(router, args.router_cpu, host, DNS_PORT, b"dns-udp")
+        require(local_counter(router) == before,
+                f"{label} UDP/53 incremented the DIRECT admission counter")
+        current = peer_events()
+        require(event_count(current, "udp", host, DNS_PORT) == before_events + 1,
+                f"{label} UDP/53 no longer reaches the peer")
+        require(event_sources(current, "udp", host, DNS_PORT)[-1] == source,
+                f"{label} UDP/53 source selection changed")
+
+    ready = config.parent / "held.ready"
+    go = config.parent / "held.go"
+    with clean_child(
+        exe_in(router, args.router_cpu, sys.executable, "-B", __file__,
+               "tcp-hold", DIRECT4, str(TCP_PORT), str(ready), str(go)),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    ) as held:
+        status = json.loads(read_line(held, 10))
+        require(status["mark"] == 0, "held client socket is marked")
+        require(not status["proxy_env"], "proxy environment leaked into the held client")
+        require(read_line(held, 10) == "ready", "held client did not establish its connection")
+
+        held_counter = local_counter(router)
+        held_events = event_count(peer_events(), "tcp", DIRECT4, TCP_PORT)
+        before_redirect = witness_counter(router, "redirected")
+        offset = len(log.read_text())
+        pid = daemon.pid
+        next_config = config.with_suffix(".next")
+        next_config.write_text(policy_text(True))
+        os.replace(next_config, config)
+        daemon.send_signal(signal.SIGHUP)
+        require(daemon.pid == pid, "SIGHUP restarted the daemon instead of reloading it")
+        await_reload(daemon, log, offset)
+
+        go.touch()
+        require(read_line(held, 10) == "done", "held TCP flow did not survive the reload")
+        require(held.wait(10) == 0, "held TCP client failed across reload")
+        require(local_counter(router) == held_counter,
+                "the existing TCP flow re-entered the local admission after reload")
+        require(event_count(peer_events(), "tcp", DIRECT4, TCP_PORT) == held_events,
+                "the existing TCP flow created a new peer connection after reload")
+        require(witness_counter(router, "redirected") == before_redirect,
+                "the existing TCP flow was redirected after reload")
+
+        for host, label in ((DIRECT4, "IPv4"), (DIRECT6, "IPv6")):
+            before = local_counter(router)
+            before_events = event_count(peer_events(), "tcp", host, TCP_PORT)
+            before_redirect = witness_counter(router, "redirected")
+            run_tcp(router, args.router_cpu, host, TCP_PORT, b"new-miss", False)
+            require(local_counter(router) == before,
+                    f"reloaded {label} miss incremented the DIRECT admission counter")
+            require(event_count(peer_events(), "tcp", host, TCP_PORT) == before_events,
+                    f"reloaded {label} miss reached the peer")
+            require(witness_counter(router, "redirected") > before_redirect,
+                    f"reloaded {label} miss did not traverse the output redirect")
+
+        for host, label, source, comment in (
+            (MISS4, "IPv4", ROUTER4, "miss4"),
+            (MISS6, "IPv6", ROUTER6, "miss6"),
+        ):
+            before = local_counter(router)
+            before_events = event_count(peer_events(), "tcp", host, TCP_PORT)
+            before_direct = witness_counter(router, comment)
+            run_tcp(router, args.router_cpu, host, TCP_PORT, b"new-direct", True)
+            require(local_counter(router) > before,
+                    f"reloaded {label} DIRECT did not increment local_tcp_direct")
+            current = peer_events()
+            require(event_count(current, "tcp", host, TCP_PORT) == before_events + 1,
+                    f"reloaded {label} DIRECT did not reach the peer")
+            require(event_sources(current, "tcp", host, TCP_PORT)[-1] == source,
+                    f"reloaded {label} DIRECT source selection changed")
+            require(witness_counter(router, comment) > before_direct,
+                    f"the later foreign output filter did not see reloaded {label} DIRECT")
+
+
+def table_names(router):
+    data = router.read_json("nft", "-j", "list", "tables")
+    return {entry["table"]["name"] for entry in data["nftables"] if entry.get("table")}
+
+
+def link_names(router):
+    data = router.read_json("ip", "-j", "link", "show")
+    return {entry["ifname"] for entry in data if entry.get("ifname")}
+
+
+def table_references(router, family, kind, extra=()):
+    data = router.read_json("ip", "-j", "-Numeric", family, kind, "show", *extra)
+    return [str(entry.get("table", "")) for entry in (data if isinstance(data, list) else [data])]
+
+
+def map_ids(router):
+    data = router.read_json("bpftool", "-j", "map", "show")
+    require(isinstance(data, list), "unexpected bpftool map output")
+    return {
+        entry["id"] for entry in data
+        if entry.get("name", "").startswith("XUDAO_")
+    }
+
+
+def program_ids(router):
+    data = router.read_json("bpftool", "-j", "prog", "show")
+    require(isinstance(data, list), "unexpected bpftool program output")
+    return {
+        entry["id"] for entry in data
+        if "xudao" in entry.get("name", "").lower()
+    }
+
+
+def cleanup_checks(router, proxy_port, owned_maps, owned_programs):
+    errors = []
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and "xudao" in table_names(router):
+        time.sleep(0.1)
+    tables = table_names(router)
+    if "xudao" in tables:
+        errors.append("the owned `inet xudao` table survived shutdown")
+    if WITNESS in tables:
+        errors.append("the test-owned witness table survived shutdown")
+    if TUN in link_names(router):
+        errors.append(f"the TUN device {TUN} survived shutdown")
+    for family in ("-4", "-6"):
+        for kind, extra in (("rule", ()), ("route", ("table", "all"))):
+            tables_used = table_references(router, family, kind, extra)
+            if any(table in ("2023", "2024") for table in tables_used):
+                errors.append(f"{family} xudao {kind} state survived shutdown")
+    listeners = router.run("ss", "-ltn")
+    if f":{proxy_port}" in listeners:
+        errors.append(f"the transparent listener port {proxy_port} survived shutdown")
+    remaining_maps = owned_maps & map_ids(router)
+    if remaining_maps:
+        errors.append(f"leaked eBPF map ids: {sorted(remaining_maps)}")
+    remaining_programs = owned_programs & program_ids(router)
+    if remaining_programs:
+        errors.append(f"leaked eBPF program ids: {sorted(remaining_programs)}")
+    return errors
+
+
+def run(args):
+    platform_prerequisites()
+    module_prerequisites(args.mode)
+    binary_prerequisite(args.mode, args.bin)
+    available = sorted(os.sched_getaffinity(0))
+    if args.cpus:
+        require(len(args.cpus) in (1, 2), "--cpus accepts one or two CPU ids")
+        require(set(args.cpus).issubset(available), f"--cpus must select allowed CPUs from {available}")
+        router_cpu = args.cpus[0]
+        peer_cpu = args.cpus[-1]
+    else:
+        router_cpu = available[0]
+        peer_cpu = available[-1]
+    args.router_cpu = router_cpu
+
+    with tempfile.TemporaryDirectory(prefix="xdlt-") as directory, ExitStack() as stack:
+        scratch = Path(directory)
+        router, peer = Netns(stack), Netns(stack)
+        configure_network(router, peer)
+        events = scratch / "peer.jsonl"
+        events.touch()
+        peer_process = stack.enter_context(clean_child(
+            exe_in(peer, peer_cpu, sys.executable, "-B", __file__, "peer", str(events)),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        ))
+        ready = read_line(peer_process, 10)
+        require(ready == "ready", f"peer echo server did not start: {ready}")
+
+        preexisting_maps = map_ids(router)
+        preexisting_programs = program_ids(router)
+        config = scratch / "xudao.yaml"
+        config.write_text(policy_text(False))
+        log = scratch / "daemon.log"
+        log_stream = log.open("w")
+        daemon = subprocess.Popen(
+            exe_in(router, router_cpu, str(args.bin), "run", "-f", str(config)),
+            env=CLEAN_ENV, text=True, stdout=log_stream, stderr=subprocess.STDOUT,
+        )
+        completed = False
+        try:
+            wait_for_daemon(daemon, log)
+            owned_maps = map_ids(router) - preexisting_maps
+            owned_programs = program_ids(router) - preexisting_programs
+            proxy_port = listener_port(log)
+            install_witness(router, scratch / "witness.nft", proxy_port)
+            run_checks(args, router, events, config, daemon, log, proxy_port)
+            require(stop_daemon(daemon) == 0, "daemon did not exit cleanly on SIGTERM")
+            try:
+                router.run("nft", "delete", "table", "inet", WITNESS)
+            except BenchmarkError:
+                pass
+            errors = cleanup_checks(router, proxy_port, owned_maps, owned_programs)
+            require(not errors, "; ".join(errors))
+            completed = True
+        finally:
+            log_stream.close()
+            if daemon.poll() is None:
+                daemon.kill()
+                daemon.wait()
+            try:
+                router.run("nft", "delete", "table", "inet", WITNESS)
+            except BenchmarkError:
+                pass
+            if not completed:
+                print(f"xudao log:\n{log.read_text()[-8192:]}", file=sys.stderr)
+
+
+def main():
+    command = sys.argv[1:2]
+    if command == ["peer"]:
+        return peer_main(sys.argv[2])
+    if command == ["tcp"]:
+        _, _, host, port, payload = sys.argv
+        try:
+            tcp_exchange(host, int(port), payload.encode())
+        except Exception as error:  # The parent distinguishes expected rejects.
+            print(f"client failed: {error}", flush=True)
+            return 1
+        return 0
+    if command == ["tcp-hold"]:
+        _, _, host, port, ready, go = sys.argv
+        try:
+            tcp_hold(host, int(port), ready, go)
+        except Exception as error:
+            print(f"client failed: {error}", flush=True)
+            return 1
+        return 0
+    if command == ["udp"]:
+        _, _, host, port, payload = sys.argv
+        try:
+            udp_exchange(host, int(port), payload.encode())
+        except Exception as error:
+            print(f"client failed: {error}", flush=True)
+            return 1
+        return 0
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", action="store_true", help="opt in to the privileged test")
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/xudao")
+    parser.add_argument("--cpus", type=int, nargs="+", metavar="CPU")
+    parser.add_argument(
+        "--mode", choices=("require", "optional"), default="require",
+        help="optional exits 77 only for missing platform/module prerequisites; "
+             "a missing local_tcp feature still fails",
+    )
+    args = parser.parse_args()
+    args.bin = args.bin.resolve()
+    if not args.run:
+        print("SKIP: pass --run to opt in to the privileged test", file=sys.stderr)
+        return 77
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda signum, _frame: sys.exit(128 + signum))
+    try:
+        run(args)
+    except Skip as error:
+        if args.mode == "require":
+            print(f"FAIL: {error}", file=sys.stderr)
+            return 1
+        print(f"SKIP: {error}", file=sys.stderr)
+        return 77
+    except (BenchmarkError, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    print("PASS: local-output TCP DIRECT admission, redirect, reload and cleanup", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

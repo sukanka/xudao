@@ -115,6 +115,8 @@ struct NativeEbpf {
     enable: Option<bool>,
     #[serde(default)]
     interfaces: Vec<String>,
+    #[serde(default, alias = "local-tcp")]
+    local_tcp: bool,
     #[serde(default)]
     require: bool,
     #[serde(default)]
@@ -919,6 +921,7 @@ fn convert_ebpf(
     EbpfConfig {
         enable: ebpf.enable.unwrap_or(default_enable),
         interfaces: ebpf.interfaces,
+        local_tcp: ebpf.local_tcp,
         require: ebpf.require,
         max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
     }
@@ -2818,6 +2821,42 @@ max_rules = 4096"#,
         let error = parse_ebpf_error("[ebpf]\nenable = true\nrequire = true");
         assert!(error.contains("ebpf.require is true"), "{error}");
         assert!(error.contains("ebpf.interfaces is empty"), "{error}");
+        assert!(error.contains("ebpf.local_tcp is false"), "{error}");
+    }
+
+    #[test]
+    fn parses_local_tcp_and_local_only_scope() {
+        for key in ["local_tcp", "local-tcp"] {
+            let config = ebpf_toml(&format!("[ebpf]\nenable = true\n{key} = true"));
+            let result = crate::parse_native(&config).expect("config should load");
+            let ebpf = &result.config.ebpf;
+            assert!(ebpf.local_tcp, "{key}");
+            assert!(ebpf.local_tcp_requested(), "{key}");
+            assert!(ebpf.any_attachment_requested(), "{key}");
+            assert!(ebpf.interfaces.is_empty(), "{key}");
+            assert!(!ebpf.attachment_requested(), "{key}");
+        }
+    }
+
+    #[test]
+    fn local_tcp_satisfies_require_without_interfaces() {
+        let config = ebpf_toml("[ebpf]\nenable = true\nlocal_tcp = true\nrequire = true");
+        assert!(crate::parse_native(&config).is_ok());
+    }
+
+    #[test]
+    fn disabled_local_tcp_is_inert_with_a_warning() {
+        let result = crate::parse_native(&ebpf_toml("[ebpf]\nenable = false\nlocal_tcp = true"))
+            .expect("config should load");
+        assert!(!result.config.ebpf.local_tcp_requested());
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("local-output admission is inert")),
+            "{:?}",
+            result.warnings
+        );
     }
 
     #[test]

@@ -229,7 +229,8 @@ Linux TUN 的 UDP 以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。未提供入
 
 Linux 守护进程构建默认启用 eBPF 快速路径，用于加速显式 LAN 接口上的转发入口流量。
 DIRECT 使用标记 `0x8`；`PROXY_UDP4` 通过临时标记 `0x10` 请求把流量送入现有 IPv4
-TUN 中继。[ADR 0010](../../adr/0010-ebpf-fast-path.md) · [ADR 0012](../../adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](../../adr/0038-ebpf-default-linux.md)
+TUN 中继。本机输出 TCP 是独立的已接受准入，不属于转发 TC 挂载；见下文。
+[ADR 0010](../../adr/0010-ebpf-fast-path.md) · [ADR 0012](../../adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](../../adr/0038-ebpf-default-linux.md) · [ADR 0039](../../adr/0039-local-output-tcp-direct.md)
 
 发布前先构建并校验对象，再构建二进制：
 
@@ -247,8 +248,9 @@ TPROXY/TUN。精简 CLI 构建（`--no-default-features`）不包含 `aya`、loa
 ```toml
 [ebpf]
 enable = true                  # Linux 上默认 true；false 表示退出
-interfaces = ["lan0", "eth0"]  # 挂载所必需
-require = false                # false：回退；true：启动失败
+interfaces = ["lan0", "eth0"]  # 转发 TC；本机单独请求时可留空
+local_tcp = false              # 已接受的本机输出 TCP；默认 false
+require = false                # false：回退；true：对请求范围启动失败
 max_rules = 16384              # 每个地址族的计划上限；1..=65536
 ```
 
@@ -256,28 +258,90 @@ mihomo YAML 前端接受同一组设置；`enable` 在 Linux 上默认为 true�
 
 ```yaml
 ebpf:
-  enable: true                  # Linux 上默认 true；false 表示退出
-  interfaces: [lan0, eth0]      # 挂载所必需
+  enable: true # Linux 上默认 true；false 表示退出
+  interfaces: [lan0, eth0] # 转发 TC；本机单独请求时可留空
+  local_tcp: false # 已接受的本机输出 TCP；默认 false
   require: false
   max_rules: 16384
 ```
 
-挂载仍需要一份已知、显式且通过校验的 LAN 入口列表，不会自动探测接口。默认
-`enable = true`、`require = false` 时，省略或留空列表是无操作：继续使用普通
-TPROXY/TUN 捕获，不安装 TC 或 nftables eBPF 状态，也不记录噪声错误。
-`require = true` 且没有列表时会在激活前拒绝配置。显式 `enable = false` 表示退出，
+转发 TC 挂载仍需要一份已知、显式且通过校验的 LAN 入口列表，不会自动探测接口。
+默认 `enable = true`、`require = false` 时，省略或留空列表对 TC 路径是无操作：
+继续使用普通 TPROXY/TUN 捕获，不安装 TC 状态，也不记录噪声错误。`require = true`
+且没有列表时，若只请求 TC 会在激活前拒绝配置；本机单独请求（`local_tcp = true`、
+`interfaces = []`）合法，按独立范围处理（见下）。显式 `enable = false` 表示退出，
 此时提供的列表不会生效。省略 `enable` 但提供列表时，Linux 上会自动尝试挂载。
+非空 `interfaces` 不会启用本机输出；`local_tcp = true` 且 `interfaces = []`
+是合法的本机单独请求（见下）。
 
 启用 eBPF 不会自动修改嗅探、fake-IP DNS、路由或转发。计划或主机条件不支持且
 `require = false` 时，回退到 TPROXY/TUN 并记录稳定的 `ebpf.*` 错误码；
 `require = true` 则按现有行为拒绝启动或重载。
 
 `interfaces` 中的名称必须是 1–15 个 Linux 接口名字符，且不能包含 `lo`、配置的
-TUN 设备或重复项。WAN 入口、本机输出和 TUN 设备永远不会被挂载。`max_rules`
-限制每个地址族编译出的计划大小，默认 16,384，硬上限 65,536。
+TUN 设备或重复项。TC 不会挂载 WAN 入口、本机输出或 TUN 设备；本机 TCP 使用
+独立的输出准入（见下）。
+
+`max_rules` 限制每个地址族编译出的计划大小，默认 16,384，硬上限 65,536。
 
 `[ebpf]` 拓扑变更需要重启；编译出的规则映射仍按现有发布协议在进程内重载。
 挂载状态与配置是否启用不同：重启后应看到带接口列表的 `eBPF fast path started`
 日志；不可用时记录 `eBPF fast path unavailable` 和稳定错误码。此前在 eBPF 关闭
 时写入的列表不会生效；新默认值下它会被自动尝试。若要继续让它不生效，请显式
 设置 `enable = false`。
+
+#### 本机输出 TCP DIRECT
+
+转发 TC 与本机输出是两条独立路径。本机输出在 `inet xudao` output NAT 链中运行，
+位于现有 mark/DNS/bypass/地址族门禁之后、TCP `redirect` 之前。受信任的内嵌对象
+提供无标记的 `SOCKET_FILTER` 程序，由 `nft_compat` `xt_bpf` revision 1 以
+`XT_BPF_MODE_FD_ELF` 执行；只持有程序 FD，不使用 pin 或任意路径。
+
+| 路径     | 钩子                          | 范围               | 激活项       |
+| -------- | ----------------------------- | ------------------ | ------------ |
+| 转发 TC  | LAN `clsact` ingress          | 转发流量           | `interfaces` |
+| 本机 TCP | `output_nat`，TCP redirect 前 | 本机生成的初始 SYN | `local_tcp`  |
+
+`local_tcp` 仅限 Linux，默认 false。它需要 `enable = true`；`enable = false` 时
+不生效。只接受字面 IPv4/IPv6 目标规则，且动作必须是无条件 DIRECT。报文必须是普通初始 SYN：IPv4 为 IHL 5、无选项和分片；IPv6 为固定
+头、下一头部 TCP、无扩展头，且不是 IPv4-mapped 或畸形报文。端口 53、UDP、Punt、
+Proxy、条件 TCP、域名、进程/UID、逻辑、translated、unknown、fake-IP、嗅探和首条
+规则屏障均回退。它不改变全局 `mode`、fake-IP 或嗅探；IPv6 沿用现有 IPv6 TCP
+捕获范围。
+
+该准入不设置 `SO_MARK` 或 skb mark，不添加策略路由，也不改变默认路由。
+
+`require` 只作用于实际请求的消费者。`local_tcp = true` 且 `interfaces = []` 合法；
+`require = true` 只约束本机准入，不把空列表当作缺少 TC。两者都请求时严格模式要求
+两者；`require = false` 时各自独立回退，本机回退为普通 redirect。
+
+```toml
+[ebpf]
+enable = true
+local_tcp = true
+interfaces = []  # 只请求本机准入
+require = true   # 严格约束本机输出
+```
+
+`nft_compat` 和 `xt_bpf` 可能是模块。若 `xt_bpf` 尚未加载，由管理员预加载；不要
+给守护进程 `CAP_SYS_MODULE`：
+
+```sh
+sudo modprobe xt_bpf
+```
+
+守护进程继续只使用 `CAP_BPF`/`CAP_NET_ADMIN`。`require = false` 时，缺少模块或
+准入失败回退到 redirect；`require = true` 时对请求范围按启动或重载失败处理。
+
+仅配置不是证据。产生流量后检查私有链：
+
+```sh
+sudo nft list chain inet xudao local_tcp_direct
+```
+
+已安装规则在 match 后带原生 counter。计数为正表示本机 SYN 已被接纳；规则存在但
+计数为零表示尚未看到匹配 SYN；空链表示未安装准入。`ebpf.*` 日志报告资格、回退
+和失败，但正向计数才是数据面观察。该准入不作性能声明。
+
+状态：ADR 0039 已接受；实现和产品 E2E 仍待完成，上述命令描述已接受契约，不代表
+当前构建已经安装该链。
