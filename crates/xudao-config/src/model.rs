@@ -736,16 +736,19 @@ pub const EBPF_MAX_RULES_DEFAULT: u32 = 16_384;
 /// Hard upper bound on the number of compiled fast-path rules.
 pub const EBPF_MAX_RULES_HARD: u32 = 65_536;
 
-/// Opt-in eBPF fast-path settings (ADR 0010).
+/// eBPF fast-path settings (ADR 0010, ADR 0038).
 ///
-/// All fields are topology: changing them requires a process restart. Only the
-/// compiled rule maps reload in process. The runtime loader owns kernel, BTF,
-/// capability, and interface existence checks; the config layer validates only
-/// shape and conflicts.
+/// Linux configuration defaults `enable` to true; attachment still requires an
+/// explicit non-empty ingress list. Android and non-Linux targets default it to
+/// false. All fields are topology: changing them requires a process restart.
+/// Only the compiled rule maps reload in process. The runtime loader owns
+/// kernel, BTF, capability, and interface existence checks; the config layer
+/// validates only shape and conflicts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EbpfConfig {
+    /// Eligible when true. Effective activation also needs an ingress interface.
     pub enable: bool,
-    /// Ingress interfaces the classifier attaches to. Required when enabled.
+    /// Ingress interfaces the classifier attaches to. Required for activation.
     pub interfaces: Vec<String>,
     /// Fail startup instead of falling back to TPROXY/TUN when eBPF is
     /// unavailable.
@@ -754,10 +757,22 @@ pub struct EbpfConfig {
     pub max_rules: u32,
 }
 
+impl EbpfConfig {
+    /// Default for an omitted `enable` key. Android and other targets stay
+    /// opted out; only Linux distribution builds default to eligible.
+    pub const DEFAULT_ENABLE: bool = cfg!(target_os = "linux");
+
+    /// Whether the configuration requests eBPF attachment. This is only a
+    /// request: the loader still validates capabilities and kernel state.
+    pub fn attachment_requested(&self) -> bool {
+        self.enable && !self.interfaces.is_empty()
+    }
+}
+
 impl Default for EbpfConfig {
     fn default() -> Self {
         Self {
-            enable: false,
+            enable: Self::DEFAULT_ENABLE,
             interfaces: Vec::new(),
             require: false,
             max_rules: EBPF_MAX_RULES_DEFAULT,

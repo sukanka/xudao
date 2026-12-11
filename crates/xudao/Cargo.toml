@@ -11,8 +11,11 @@ name = "xudao"
 path = "src/main.rs"
 
 [features]
-# Opt-in eBPF DIRECT fast path. Kept out of the default feature set because
-# aya requires a newer toolchain than the workspace MSRV.
+# The Linux daemon distribution ships the eBPF fast path by default. Lean
+# builds disable this with `--no-default-features`; aya requires Rust 1.98 or
+# newer, above the workspace MSRV. Libraries and Android builds keep their own
+# defaults and do not opt in.
+default = ["ebpf"]
 ebpf = ["xudao-core/ebpf"]
 ssh = ["xudao-core/ssh"]
 

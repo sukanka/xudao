@@ -112,7 +112,7 @@ struct NativeTun {
 #[derive(Debug, Default, Deserialize)]
 struct NativeEbpf {
     #[serde(default)]
-    enable: bool,
+    enable: Option<bool>,
     #[serde(default)]
     interfaces: Vec<String>,
     #[serde(default)]
@@ -842,7 +842,8 @@ pub(crate) fn parse_with_files(
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
-    let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
+    let default_ebpf_enable = !files.embedded() && EbpfConfig::DEFAULT_ENABLE;
+    let ebpf = convert_ebpf(raw.ebpf, default_ebpf_enable, &mut warnings);
     let mut config = Config {
         mode,
         log_level,
@@ -901,15 +902,22 @@ fn convert_tun(
     }))
 }
 
-fn convert_ebpf(ebpf: Option<NativeEbpf>, warnings: &mut Vec<String>) -> EbpfConfig {
+fn convert_ebpf(
+    ebpf: Option<NativeEbpf>,
+    default_enable: bool,
+    warnings: &mut Vec<String>,
+) -> EbpfConfig {
     let Some(ebpf) = ebpf else {
-        return EbpfConfig::default();
+        return EbpfConfig {
+            enable: default_enable,
+            ..EbpfConfig::default()
+        };
     };
     for key in ebpf.extra.keys() {
         warnings.push(format!("unknown key `{key}` in ebpf"));
     }
     EbpfConfig {
-        enable: ebpf.enable,
+        enable: ebpf.enable.unwrap_or(default_enable),
         interfaces: ebpf.interfaces,
         require: ebpf.require,
         max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
@@ -2727,13 +2735,65 @@ target = "DIRECT"
     }
 
     #[test]
-    fn ebpf_defaults_to_disabled() {
+    fn ebpf_defaults_follow_the_platform() {
         let result = crate::parse_native(MINIMAL).expect("config should load");
-        assert!(!result.config.ebpf.enable);
+        assert_eq!(result.config.ebpf.enable, EbpfConfig::DEFAULT_ENABLE);
         assert!(!result.config.ebpf.require);
         assert!(result.config.ebpf.interfaces.is_empty());
         assert_eq!(result.config.ebpf.max_rules, EBPF_MAX_RULES_DEFAULT);
         assert_eq!(result.config.ebpf, EbpfConfig::default());
+        assert!(!result.config.ebpf.attachment_requested());
+    }
+
+    #[test]
+    fn omitted_enable_with_interfaces_activates() {
+        let result = crate::parse_native(&ebpf_toml(
+            "[ebpf]\ninterfaces = [\"lan0\"]\nrequire = false",
+        ))
+        .expect("config should load");
+        let ebpf = &result.config.ebpf;
+        assert_eq!(ebpf.enable, EbpfConfig::DEFAULT_ENABLE);
+        assert_eq!(ebpf.interfaces, ["lan0"]);
+        assert!(!ebpf.require);
+        assert_eq!(ebpf.attachment_requested(), EbpfConfig::DEFAULT_ENABLE);
+        if EbpfConfig::DEFAULT_ENABLE {
+            assert!(
+                !result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("ebpf")),
+                "{:?}",
+                result.warnings
+            );
+        } else {
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("interface list is inert")),
+                "{:?}",
+                result.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_without_interfaces_stays_optional_and_quiet() {
+        let result = crate::parse_native(&ebpf_toml("[ebpf]\nenable = true\nrequire = false"))
+            .expect("config should load");
+        let ebpf = &result.config.ebpf;
+        assert!(ebpf.enable);
+        assert!(ebpf.interfaces.is_empty());
+        assert!(!ebpf.require);
+        assert!(!ebpf.attachment_requested());
+        assert!(
+            !result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ebpf")),
+            "{:?}",
+            result.warnings
+        );
     }
 
     #[test]
@@ -2754,8 +2814,9 @@ max_rules = 4096"#,
     }
 
     #[test]
-    fn rejects_enabled_ebpf_without_interfaces() {
-        let error = parse_ebpf_error("[ebpf]\nenable = true");
+    fn enabled_without_an_interface_cannot_require_attachment() {
+        let error = parse_ebpf_error("[ebpf]\nenable = true\nrequire = true");
+        assert!(error.contains("ebpf.require is true"), "{error}");
         assert!(error.contains("ebpf.interfaces is empty"), "{error}");
     }
 
@@ -2833,7 +2894,7 @@ target = "DIRECT"
     #[test]
     fn warns_when_disabled_ebpf_has_interfaces_or_require() {
         let result = crate::parse_native(&ebpf_toml(
-            "[ebpf]\ninterfaces = [\"lan0\"]\nrequire = true",
+            "[ebpf]\nenable = false\ninterfaces = [\"lan0\"]\nrequire = true",
         ))
         .expect("config should load");
         assert!(!result.config.ebpf.enable);

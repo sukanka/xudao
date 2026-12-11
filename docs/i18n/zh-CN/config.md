@@ -222,3 +222,62 @@ Linux TUN 的 UDP 以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。未提供入
 `token`。非空 `token` 优先于 Authorization 请求头。普通 HTTP 请求使用
 `Authorization: Bearer <secret>`。控制器未设置密钥时，两个快照 WebSocket 的跨源浏览器请求
 须匹配控制器的 CORS 允许列表，否则返回 403。 [English](../../config.md#58-control-api-compatibility)
+
+# eBPF 快速路径
+
+[English](../../config.md#41-ebpf-fast-path)
+
+Linux 守护进程构建默认启用 eBPF 快速路径，用于加速显式 LAN 接口上的转发入口流量。
+DIRECT 使用标记 `0x8`；`PROXY_UDP4` 通过临时标记 `0x10` 请求把流量送入现有 IPv4
+TUN 中继。[ADR 0010](../../adr/0010-ebpf-fast-path.md) · [ADR 0012](../../adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](../../adr/0038-ebpf-default-linux.md)
+
+发布前先构建并校验对象，再构建二进制：
+
+```sh
+cargo xtask ebpf build
+cargo xtask ebpf verify
+cargo build --locked --release -p xudao
+```
+
+没有对象的开发者构建仍可编译，运行时报告 `ebpf.unavailable.object` 并回退到
+TPROXY/TUN。精简 CLI 构建（`--no-default-features`）不包含 `aya`、loader 和对象。
+默认守护进程依赖 `aya`，需要 Rust 1.98+；`ssh` 依赖图需要 Rust 1.89+。对象构建
+需要 nightly cargo/rustc、匹配的 `rust-src` 和 `bpf-linker`。
+
+```toml
+[ebpf]
+enable = true                  # Linux 上默认 true；false 表示退出
+interfaces = ["lan0", "eth0"]  # 挂载所必需
+require = false                # false：回退；true：启动失败
+max_rules = 16384              # 每个地址族的计划上限；1..=65536
+```
+
+mihomo YAML 前端接受同一组设置；`enable` 在 Linux 上默认为 true：
+
+```yaml
+ebpf:
+  enable: true                  # Linux 上默认 true；false 表示退出
+  interfaces: [lan0, eth0]      # 挂载所必需
+  require: false
+  max_rules: 16384
+```
+
+挂载仍需要一份已知、显式且通过校验的 LAN 入口列表，不会自动探测接口。默认
+`enable = true`、`require = false` 时，省略或留空列表是无操作：继续使用普通
+TPROXY/TUN 捕获，不安装 TC 或 nftables eBPF 状态，也不记录噪声错误。
+`require = true` 且没有列表时会在激活前拒绝配置。显式 `enable = false` 表示退出，
+此时提供的列表不会生效。省略 `enable` 但提供列表时，Linux 上会自动尝试挂载。
+
+启用 eBPF 不会自动修改嗅探、fake-IP DNS、路由或转发。计划或主机条件不支持且
+`require = false` 时，回退到 TPROXY/TUN 并记录稳定的 `ebpf.*` 错误码；
+`require = true` 则按现有行为拒绝启动或重载。
+
+`interfaces` 中的名称必须是 1–15 个 Linux 接口名字符，且不能包含 `lo`、配置的
+TUN 设备或重复项。WAN 入口、本机输出和 TUN 设备永远不会被挂载。`max_rules`
+限制每个地址族编译出的计划大小，默认 16,384，硬上限 65,536。
+
+`[ebpf]` 拓扑变更需要重启；编译出的规则映射仍按现有发布协议在进程内重载。
+挂载状态与配置是否启用不同：重启后应看到带接口列表的 `eBPF fast path started`
+日志；不可用时记录 `eBPF fast path unavailable` 和稳定错误码。此前在 eBPF 关闭
+时写入的列表不会生效；新默认值下它会被自动尝试。若要继续让它不生效，请显式
+设置 `enable = false`。

@@ -4,7 +4,7 @@ ABI 3 is experimental. The 5% performance regression gate remains open pending
 dedicated-host measurements, forwarding CPU counters and physical NIC tests.
 [Measurements and remaining qualification](#historical-smoke-and-remaining-qualification)
 
-On Linux, an opt-in eBPF plan can use one conditional IPv4 fallback after
+On Linux, the default-enabled eBPF plan can use one conditional IPv4 fallback after
 the leading disjoint destination CIDRs. The first rule after those prefixes
 can be a literal `DST-PORT` or `NETWORK,tcp` targeting built-in `DIRECT`. The
 fallback applies to ordinary IPv4 TCP. Earlier prefixes have precedence and
@@ -30,7 +30,7 @@ release binary with the current embedded eBPF object.
 ```sh
 cargo xtask ebpf build
 cargo xtask ebpf verify
-cargo build --locked --release -p xudao --features ebpf
+cargo build --locked --release -p xudao
 
 sudo python3 tests/netns/ebpf_port_rules.py --run --bin target/release/xudao
 ```
@@ -114,7 +114,7 @@ built above for the first run.
 cargo xtask ebpf build --gki
 cargo xtask ebpf verify --gki
 XUDAO_EBPF_OBJECT="$PWD/target/ebpf/xudao-ebpf-gki.o" \
-  cargo build --locked --release -p xudao --features ebpf --target-dir target/gki-check
+  cargo build --locked --release -p xudao --target-dir target/gki-check
 
 sudo python3 tests/netns/ebpf_port_rules.py --run --bin target/release/xudao
 sudo python3 tests/netns/ebpf_port_rules.py --run --bin target/gki-check/release/xudao

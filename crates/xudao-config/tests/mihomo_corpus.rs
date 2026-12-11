@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use xudao_common::vless::{ClientFingerprint, VlessTlsProfile};
 use xudao_config::{
-    DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, LoadedConfig, LogLevel, Mode, Outbound,
-    ProxyProviderKind, SmuxProtocol, SnifferProtocol, StreamTransport, load_from_path_with_base,
+    DnsMode, EbpfConfig, FakeIpFilterMode, FindProcessMode, GroupKind, LoadedConfig, LogLevel,
+    Mode, Outbound, ProxyProviderKind, SmuxProtocol, SnifferProtocol, StreamTransport,
+    load_from_path_with_base,
 };
 use xudao_rules::{Engine, Flow, Network, Rule, RuleSetBehavior, RuleSetMatcher};
 
@@ -899,7 +900,11 @@ fn ebpf_fixture() {
     let loaded = load("ebpf");
     let config = &loaded.config;
 
-    assert!(config.ebpf.enable);
+    assert_eq!(config.ebpf.enable, EbpfConfig::DEFAULT_ENABLE);
+    assert_eq!(
+        config.ebpf.attachment_requested(),
+        EbpfConfig::DEFAULT_ENABLE
+    );
     assert_eq!(config.ebpf.interfaces, ["lan0", "eth1.100"]);
     assert!(config.ebpf.require);
     assert_eq!(config.ebpf.max_rules, 4096);
@@ -907,7 +912,11 @@ fn ebpf_fixture() {
         config.tun.as_ref().and_then(|tun| tun.device.as_deref()),
         Some("xudao0")
     );
-    assert_no_warning(&loaded, "inert");
+    if EbpfConfig::DEFAULT_ENABLE {
+        assert_no_warning(&loaded, "inert");
+    } else {
+        assert_warning(&loaded, "inert");
+    }
 }
 
 #[test]

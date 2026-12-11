@@ -21,10 +21,11 @@ use xudao_common::net::{IpFamily, OutboundSockets, ProtectError, SocketPath};
 use xudao_common::vless::VlessUdpMode;
 use xudao_config::{
     CacheAlgorithm as ConfigCacheAlgorithm, Config, ConfigError, DIRECT, DnsConfig,
-    DnsMode as ConfigDnsMode, DnsServerSpec, FakeIpFilterMode as ConfigFakeIpFilterMode,
-    FindProcessMode, GroupKind, Inbound, Mode, Outbound as ConfigOutbound, PreparedConfig,
-    PreparedProviderUpdate, ProviderCachePublication, ProviderCacheStatus, ProviderRefreshError,
-    ProviderSource, ProxyGroup, ProxyProviderKind, REJECT, StreamTransport as ConfigTransport,
+    DnsMode as ConfigDnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
+    FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GroupKind, Inbound, Mode,
+    Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate, ProviderCachePublication,
+    ProviderCacheStatus, ProviderRefreshError, ProviderSource, ProxyGroup, ProxyProviderKind,
+    REJECT, StreamTransport as ConfigTransport,
 };
 #[cfg(target_os = "linux")]
 use xudao_config::{InboundProtocols, PreparedGeoUpdate};
@@ -719,7 +720,7 @@ impl RunningGeneration {
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     fn prepare_fast_path_reload(&mut self, state: &EngineState) -> Result<bool, CoreError> {
-        if !state.config.ebpf.enable {
+        if !state.config.ebpf.attachment_requested() {
             return Ok(false);
         }
         let required = state.config.ebpf.require;
@@ -954,7 +955,10 @@ fn validate_embedded_config(config: &Config) -> Result<(), CoreError> {
     if !config.inbounds.is_empty() || config.api.is_some() {
         return Err(unsupported("configured inbound listeners or control API"));
     }
-    if config.ebpf != xudao_config::EbpfConfig::default() {
+    if !config.ebpf.interfaces.is_empty()
+        || config.ebpf.require
+        || config.ebpf.max_rules != EBPF_MAX_RULES_DEFAULT
+    {
         return Err(unsupported("eBPF settings"));
     }
     if config
@@ -1096,7 +1100,7 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
 #[cfg(all(target_os = "linux", not(feature = "ebpf")))]
 fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     let ebpf = &state.config.ebpf;
-    if !ebpf.enable {
+    if !ebpf.attachment_requested() {
         return Ok(());
     }
     if ebpf.require {
@@ -1123,7 +1127,7 @@ fn start_fast_path(
     hybrid: Option<&xudao_datapath::tun::HybridServer>,
 ) -> Result<Option<EbpfServer>, CoreError> {
     let ebpf = &state.config.ebpf;
-    if !ebpf.enable {
+    if !ebpf.attachment_requested() {
         return Ok(None);
     }
     let result = (|| {
@@ -1532,7 +1536,7 @@ impl EngineState {
         // Compile the kernel plan before any listener or reload state is
         // touched. A compiler limit is a fast-path-only failure: log it and
         // keep the userspace configuration authoritative.
-        let fast_path_plan = if config.ebpf.enable {
+        let fast_path_plan = if config.ebpf.attachment_requested() {
             compile_fast_path_plan(&rules, &config)
         } else {
             None
@@ -3677,6 +3681,110 @@ mod tests {
 
         let engine = Engine::new(Config::default()).expect("engine");
         assert_eq!(engine.current().outbound_mark, None);
+    }
+
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    fn running_generation(engine: Arc<Engine>) -> RunningGeneration {
+        RunningGeneration {
+            engine,
+            health_handles: Vec::new(),
+            embedded: false,
+            ebpf: None,
+            _tproxy: Vec::new(),
+            _hybrid: None,
+            _egress: None,
+            dns: None,
+            refresh: None,
+            geo_refresh: None,
+            observer: None,
+        }
+    }
+
+    #[test]
+    fn fast_path_plan_requires_an_explicit_interface() {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        config.rules = vec![
+            Rule::IpCidr {
+                value: "10.0.0.0/8".parse().expect("prefix"),
+                target: "DIRECT".to_string(),
+                no_resolve: false,
+            },
+            Rule::Match {
+                target: "DIRECT".to_string(),
+            },
+        ];
+        assert!(!config.ebpf.attachment_requested());
+        let engine = Engine::new(config).expect("engine");
+        assert!(engine.current().fast_path_plan.is_none());
+    }
+
+    #[cfg(all(not(feature = "ebpf"), target_os = "linux"))]
+    #[test]
+    fn optional_empty_ebpf_is_silent_without_the_feature() {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        let engine = Engine::new(config).expect("engine");
+        assert!(reject_unsupported_fast_path(&engine.current()).is_ok());
+    }
+
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[test]
+    fn optional_empty_ebpf_does_not_attach_with_the_feature() {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        let engine = Engine::new(config).expect("engine");
+        assert!(
+            start_fast_path(&engine.current(), None)
+                .expect("inactive eBPF must not attach")
+                .is_none()
+        );
+    }
+
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[test]
+    fn optional_empty_ebpf_does_not_stage_kernel_state_on_reload() {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let state = engine.current();
+        let mut live = running_generation(Arc::clone(&engine));
+        assert!(
+            !live
+                .prepare_fast_path_reload(&state)
+                .expect("inactive eBPF reload")
+        );
+        assert!(live.ebpf.is_none());
+    }
+
+    #[test]
+    fn embedded_accepts_inert_ebpf_defaults_but_rejects_topology() {
+        let mut enabled = Config::default();
+        enabled.ebpf.enable = true;
+        enabled.ebpf.interfaces.clear();
+        assert!(validate_embedded_config(&enabled).is_ok());
+
+        let mut disabled = Config::default();
+        disabled.ebpf.enable = false;
+        assert!(validate_embedded_config(&disabled).is_ok());
+
+        let mut interfaces = Config::default();
+        interfaces.ebpf.enable = false;
+        interfaces.ebpf.interfaces.push("lan0".into());
+        assert!(validate_embedded_config(&interfaces).is_err());
+
+        let mut required = Config::default();
+        required.ebpf.interfaces.push("lan0".into());
+        required.ebpf.require = true;
+        assert!(validate_embedded_config(&required).is_err());
+
+        let mut max_rules = Config::default();
+        max_rules.ebpf.max_rules = 1;
+        assert!(validate_embedded_config(&max_rules).is_err());
     }
 
     #[test]

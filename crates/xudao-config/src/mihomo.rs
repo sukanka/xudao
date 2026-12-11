@@ -443,10 +443,17 @@ struct MihomoTun {
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
+fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct MihomoEbpf {
-    #[serde(default)]
-    enable: bool,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    enable: Option<bool>,
     #[serde(default)]
     interfaces: Vec<String>,
     #[serde(default)]
@@ -872,7 +879,8 @@ pub(crate) fn parse_with_files(
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
-    let ebpf = convert_ebpf(raw.ebpf, &mut warnings);
+    let default_ebpf_enable = !files.embedded() && EbpfConfig::DEFAULT_ENABLE;
+    let ebpf = convert_ebpf(raw.ebpf, default_ebpf_enable, &mut warnings);
     let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
 
     let api = match raw.external_controller.as_deref() {
@@ -2518,13 +2526,20 @@ fn convert_tun(
     }))
 }
 
-fn convert_ebpf(ebpf: Option<MihomoEbpf>, warnings: &mut Vec<String>) -> EbpfConfig {
+fn convert_ebpf(
+    ebpf: Option<MihomoEbpf>,
+    default_enable: bool,
+    warnings: &mut Vec<String>,
+) -> EbpfConfig {
     let Some(ebpf) = ebpf else {
-        return EbpfConfig::default();
+        return EbpfConfig {
+            enable: default_enable,
+            ..EbpfConfig::default()
+        };
     };
     warn_extra(warnings, "ebpf", &ebpf.extra);
     EbpfConfig {
-        enable: ebpf.enable,
+        enable: ebpf.enable.unwrap_or(default_enable),
         interfaces: ebpf.interfaces,
         require: ebpf.require,
         max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
@@ -3337,12 +3352,63 @@ rules: ['MATCH,DIRECT']
     }
 
     #[test]
-    fn ebpf_extension_defaults_to_disabled() {
+    fn ebpf_extension_defaults_follow_the_platform() {
         let loaded = crate::parse_mihomo("mixed-port: 7890\nrules: ['MATCH,DIRECT']\n")
             .expect("config should load");
         assert_eq!(loaded.config.ebpf, EbpfConfig::default());
-        assert!(!loaded.config.ebpf.enable);
+        assert_eq!(loaded.config.ebpf.enable, EbpfConfig::DEFAULT_ENABLE);
         assert_eq!(loaded.config.ebpf.max_rules, EBPF_MAX_RULES_DEFAULT);
+        assert!(!loaded.config.ebpf.attachment_requested());
+    }
+
+    #[test]
+    fn omitted_enable_with_interfaces_activates() {
+        let loaded =
+            crate::parse_mihomo(&ebpf_yaml("ebpf:\n  interfaces: [lan0]\n  require: false"))
+                .expect("config should load");
+        let ebpf = &loaded.config.ebpf;
+        assert_eq!(ebpf.enable, EbpfConfig::DEFAULT_ENABLE);
+        assert_eq!(ebpf.interfaces, ["lan0"]);
+        assert!(!ebpf.require);
+        assert_eq!(ebpf.attachment_requested(), EbpfConfig::DEFAULT_ENABLE);
+        if EbpfConfig::DEFAULT_ENABLE {
+            assert!(
+                !loaded
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("ebpf")),
+                "{:?}",
+                loaded.warnings
+            );
+        } else {
+            assert!(
+                loaded
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("interface list is inert")),
+                "{:?}",
+                loaded.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_without_interfaces_stays_optional_and_quiet() {
+        let loaded = crate::parse_mihomo(&ebpf_yaml("ebpf:\n  enable: true\n  require: false"))
+            .expect("config should load");
+        let ebpf = &loaded.config.ebpf;
+        assert!(ebpf.enable);
+        assert!(ebpf.interfaces.is_empty());
+        assert!(!ebpf.require);
+        assert!(!ebpf.attachment_requested());
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ebpf")),
+            "{:?}",
+            loaded.warnings
+        );
     }
 
     #[test]
@@ -3359,9 +3425,19 @@ rules: ['MATCH,DIRECT']
     }
 
     #[test]
-    fn rejects_enabled_ebpf_without_interfaces() {
-        let error = parse_ebpf_error("ebpf:\n  enable: true");
+    fn enabled_without_an_interface_cannot_require_attachment() {
+        let error = parse_ebpf_error("ebpf:\n  enable: true\n  require: true");
+        assert!(error.contains("ebpf.require is true"), "{error}");
         assert!(error.contains("ebpf.interfaces is empty"), "{error}");
+    }
+
+    #[test]
+    fn rejects_null_or_non_boolean_enable_with_an_interface_list() {
+        for value in ["null", "'true'", "1"] {
+            let error =
+                parse_ebpf_error(&format!("ebpf:\n  enable: {value}\n  interfaces: [lan0]"));
+            assert!(error.contains("boolean"), "value {value}: {error}");
+        }
     }
 
     #[test]
@@ -3435,9 +3511,10 @@ rules: ['MATCH,DIRECT']
 
     #[test]
     fn warns_when_disabled_ebpf_has_interfaces() {
-        let loaded =
-            crate::parse_mihomo(&ebpf_yaml("ebpf:\n  interfaces: [lan0]\n  require: true"))
-                .expect("config should load");
+        let loaded = crate::parse_mihomo(&ebpf_yaml(
+            "ebpf:\n  enable: false\n  interfaces: [lan0]\n  require: true",
+        ))
+        .expect("config should load");
         assert!(!loaded.config.ebpf.enable);
         assert_eq!(loaded.config.ebpf.interfaces, ["lan0"]);
         assert!(

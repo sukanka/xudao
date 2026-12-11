@@ -89,7 +89,8 @@ flowchart LR
 
 ## 4. Linux fast path
 
-The Linux fast path is opt-in on configured LAN `clsact` ingress interfaces.
+The Linux fast path is enabled by default in daemon builds and attaches only
+to configured LAN `clsact` ingress interfaces.
 TC classifies a bounded leading CIDR plan with an optional IPv4 TCP fallback,
 then requests one of the following actions.
 [ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)

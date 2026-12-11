@@ -5,15 +5,17 @@ contains the rules that must not change.
 
 ## 1. Toolchain and repository
 
-- The default-feature workspace uses Rust edition 2024 and targets Rust 1.88.
-  The `msrv` CI job checks the locked default graph on Rust 1.88.0. The `check`
-  job runs on current stable Rust. Clippy reads the workspace minimum from
-  `Cargo.toml`.
+- The workspace baseline is Rust edition 2024 and Rust 1.88 for libraries and
+  the lean `xudao --no-default-features` graph. The `msrv` CI job checks that
+  lean graph on Rust 1.88.0. The `check` job runs on current stable Rust.
+  Clippy reads the workspace minimum from `Cargo.toml`.
+- The default `xudao` daemon graph enables eBPF and needs Rust 1.98+ for `aya`
+  0.16. A developer build without the embedded object still falls back at
+  runtime.
 - The opt-in `ssh` feature requires Rust 1.89 because of russh. The `ssh` CI job
   checks the enabled graph and runs the SSH tests on Rust 1.89.0.
 - The eBPF object build requires nightly Cargo and rustc with matching
-  `rust-src` and `bpf-linker`. The host `ebpf` feature needs Rust 1.98+
-  for `aya` 0.16.
+  `rust-src` and `bpf-linker`.
 - Commit `Cargo.lock`; this is an application.
 - Keep generated code, binaries, secrets, and large geo databases out of Git.
 
@@ -62,7 +64,8 @@ cargo xtask ebpf build         # target/ebpf/xudao-ebpf.o
 cargo xtask ebpf verify        # checks the object and its .BTF section
 cargo xtask ebpf build --gki   # target/ebpf/xudao-ebpf-gki.o
 cargo xtask ebpf verify --gki
-cargo build --release -p xudao --features ebpf
+cargo build --release -p xudao # default features include eBPF
+cargo build --release -p xudao --no-default-features  # lean, no aya
 ```
 
 - The object build requires a nightly cargo/rustc with a matching `rust-src`
@@ -70,20 +73,23 @@ cargo build --release -p xudao --features ebpf
   `cargo`/`rustc` from `PATH`, `CARGO`, or `RUSTC`, and `bpf-linker` from
   `CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER`, `PATH`, or `~/.cargo/bin`.
   `crates/xudao-ebpf/build-ebpf.sh` is the equivalent script for the generic
-  object and also honors `BPF_LINKER`. `llvm-readelf` and `bpftool` are
-  optional diagnostics; `verify` checks the `.BTF` section and fails when it is
-  absent.
+  object and also honors `BPF_LINKER`. `verify` uses `llvm-readelf` when
+  available and otherwise scans the section-name table; it fails when `.BTF` is
+  absent. `bpftool` is an optional diagnostic.
 - The build uses `bpfel-unknown-none`, `-Z build-std=core`, `panic=abort`,
-  `opt-level=3`, LTO, one codegen unit, and
-  `RUSTFLAGS=-C debuginfo=2 -C link-arg=--btf`. The output is a relocatable
-  object with `.BTF`, `.BTF.ext`, `.maps`, and the `classifier` section.
+  `opt-level=3`, LTO, and one codegen unit. `RUSTFLAGS` contains
+  `-C debuginfo=2 -C link-arg=--btf` and
+  `--remap-path-prefix=<workspace>=/xudao`; the remap keeps BTF/DWARF
+  independent of the checkout path. The output is a relocatable object with
+  `.BTF`, `.BTF.ext`, `.maps`, and the `classifier` section.
 - The object is not committed. `xudao-datapath/build.rs` embeds
-  `XUDAO_EBPF_OBJECT` when set, otherwise `target/ebpf/xudao-ebpf.o`, and only
-  when the `ebpf` feature is enabled. A missing conventional object produces a
-  zero-length fallback; an explicitly configured missing path fails the build.
-  The default workspace build excludes `aya` and the loader.
-- The embedded object is the only eBPF bytecode ever loaded. Use the `ebpf`
-  feature for the host binary; do not load objects from runtime paths.
+  `XUDAO_EBPF_OBJECT` when set, otherwise `target/ebpf/xudao-ebpf.o`. A missing
+  conventional object produces a zero-length fallback so developer builds still
+  link; an explicitly configured missing path fails the build. The default
+  `xudao` daemon enables eBPF; `--no-default-features` drops `aya` and the
+  loader.
+- The embedded object is the only eBPF bytecode ever loaded. Do not load objects
+  from runtime paths.
 
 Build the Android TCP/UDP/DNS forwarder and its JNI lifecycle with `cargo ndk`
 and `--features jni`. Check 16 KB `PT_LOAD` alignment for each ABI before
@@ -194,7 +200,7 @@ snapshots for configuration. Measure before optimizing.
   compile-only tests are insufficient.
 - On rooted Android, the root helper loads eBPF; the app process does not.
 
-The opt-in Linux TC ingress classifier uses experimental ABI 3. Both inner
+The Linux TC ingress classifier uses experimental ABI 3. Both inner
 LPM tries use 16-byte rule values with an operand for the conditional IPv4
 TCP fallback.
 The loader checks ELF version metadata, BTF map shapes and inner templates
@@ -242,8 +248,8 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
 
   ```sh
   cargo xtask ebpf build
-  cargo build -p xudao --features ebpf
-  sudo env XUDAO_NETNS_E2E=1 cargo test -p xudao-core --test netns_ebpf -- --ignored
+  cargo build -p xudao
+  sudo env XUDAO_NETNS_E2E=1 cargo test -p xudao-core --features ebpf --test netns_ebpf -- --ignored
   ```
 
   It requires root, Linux 6.18+ with BTF, `bpftool`, nftables, iproute2,
@@ -301,7 +307,9 @@ The workflow lives in `.github/workflows/ci.yml`.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, and `cargo bench --workspace --no-run`.
   It must never require root or a 6.18 kernel.
-- `msrv`: checks default-feature targets on Rust 1.88.0 with the committed lockfile.
+- `msrv`: checks the Rust 1.88.0 baseline with the committed lockfile for the
+  workspace crates and the lean CLI. The default `xudao` daemon graph needs Rust
+  1.98+ because of `aya`.
 - The `ssh` job checks workspace targets with `xudao/ssh` and `xudao-android/ssh`
   on Rust 1.89.0. It tests SSH configuration, pinned loopback forwarding, and
   the dashboard type names for SSH and TUIC.

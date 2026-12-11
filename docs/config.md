@@ -386,48 +386,64 @@ lose their connection. A VMess physical session also has the AEAD limit of
 
 [Chinese configuration reference](i18n/zh-CN/config.md)
 
-### 4.1 eBPF fast path (opt-in)
+<a id="41-ebpf-fast-path-opt-in"></a>
 
-The opt-in TC `cls_bpf` classifier accelerates forwarded ingress on explicit
-LAN interfaces. DIRECT uses mark `0x8`. The `PROXY_UDP4` action requests
-capture through the hybrid IPv4 TUN relay using temporary mark `0x10`.
-[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md)
+### 4.1 eBPF fast path
 
-The `ebpf` cargo feature is non-default and only available in Linux builds; the
-default workspace build does not include `aya` or the loader. Build the object
-and then the binary:
+The eBPF TC `cls_bpf` classifier is enabled by default in Linux daemon builds
+and accelerates forwarded ingress on explicit LAN interfaces. DIRECT uses mark
+`0x8`. The `PROXY_UDP4` action requests capture through the hybrid IPv4 TUN
+relay using temporary mark `0x10`.
+[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md)
+
+Build and verify the object before a release binary:
 
 ```sh
 cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
-cargo build --release -p xudao --features ebpf
+cargo xtask ebpf verify
+cargo build --locked --release -p xudao
 cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o (GKI 6.1)
+cargo xtask ebpf verify --gki
 ```
 
-The object build needs a nightly cargo/rustc with matching `rust-src` and
-`bpf-linker`; `rustup` is not required. `cargo xtask ebpf verify` checks the
-object and its `.BTF` section. `xudao-datapath` embeds `XUDAO_EBPF_OBJECT` or
-the conventional `target/ebpf/xudao-ebpf.o` only when the `ebpf` feature is
-enabled. Without an object, the binary still builds and reports
-`ebpf.unavailable.object` at runtime.
+A developer build without the object still compiles; `xudao-datapath` embeds
+`XUDAO_EBPF_OBJECT` or the conventional `target/ebpf/xudao-ebpf.o` when
+present, and the runtime reports `ebpf.unavailable.object` when it is absent.
+The lean CLI build (`--no-default-features`) omits `aya`, the loader, and the
+object. The default daemon graph needs Rust 1.98+ for `aya`; `ssh` needs Rust
+1.89+. The object build needs a nightly cargo/rustc with matching `rust-src`
+and `bpf-linker`; `rustup` is not required.
 
 ```toml
 [ebpf]
-enable = false                 # opt-in; default false
-interfaces = ["lan0", "eth0"]  # explicit LAN ingress interfaces
+enable = true                  # default on Linux; false opts out
+interfaces = ["lan0", "eth0"]  # required for attachment
 require = false                # false: fall back; true: fail startup
 max_rules = 16384              # per-family plan limit; 1..=65536
 ```
 
 The mihomo YAML frontend accepts the same mapping as a documented xudao
-extension; eBPF stays off unless `enable: true` is set explicitly:
+extension. `enable` defaults to true on Linux; set it to false to opt out:
 
 ```yaml
 ebpf:
-  enable: true
-  interfaces: [lan0, eth0]
+  enable: true                  # default on Linux; false opts out
+  interfaces: [lan0, eth0]      # required for attachment
   require: false
   max_rules: 16384
 ```
+
+Attachment requires a known, explicit LAN ingress list; there is no interface
+auto-detection. With the default `enable = true` and `require = false`, an
+omitted or empty list is a no-op: normal TPROXY/TUN capture continues, no TC or
+nftables eBPF state is installed, and no noisy error is logged. `require = true`
+without a list rejects the configuration before activation. An explicit
+`enable = false` opts out and makes any supplied list inert. A list with
+`enable` omitted is attempted automatically on Linux.
+
+Enabling eBPF does not change sniffing, fake-IP DNS, routing, or forwarding.
+Unsupported compiled plans or host capabilities fall back to TPROXY/TUN with a
+stable `ebpf.*` code unless `require = true` enforces startup or reload failure.
 
 In rule mode, the plan compiles the leading non-overlapping CIDR rules. The
 first rule after that run can add a guarded fallback for ordinary forwarded
@@ -448,9 +464,9 @@ shortcut accepts ordinary unicast packets without IP options, fragments,
 VLAN tags or segmentation metadata. TCP on a proxy prefix, DNS (either UDP
 port 53) and destination UDP port 443 follow normal capture.
 
-- `interfaces` lists the LAN ingress devices. Names use 1–15 ASCII letters,
-  digits, `_`, `-`, or `.`. `lo`, `.`, `..`, the configured TUN device and
-  duplicate entries are rejected.
+- `interfaces` lists the LAN ingress devices and is required for attachment.
+  Names use 1–15 ASCII letters, digits, `_`, `-`, or `.`. `lo`, `.`, `..`, the
+  configured TUN device and duplicate entries are rejected.
 - `max_rules` bounds entries per address family, including exceptions. The
   default is 16,384 and the hard cap is 65,536.
 - DIRECT uses the existing TUN or transparent inbound. `PROXY_UDP4` needs a
@@ -461,17 +477,23 @@ port 53) and destination UDP port 443 follow normal capture.
   The nft guard uses original conntrack direction, rejects NAT and respects
   the same IPv4 bypass set as ordinary capture. The kernel must support the
   global `membarrier` command for admission and teardown synchronization.
-- `require = false` uses the hybrid path when acceleration is unavailable.
-  `require = true` rejects startup or a new reload candidate. Stable codes
-  include `ebpf.redirect.route` and `ebpf.redirect.mark_conflict`.
+- `require` defaults to false and uses the hybrid path when acceleration is
+  unavailable. `require = true` rejects startup or a new reload candidate,
+  including an enabled topology without a list. Stable codes include
+  `ebpf.redirect.route` and `ebpf.redirect.mark_conflict`.
 - The `[ebpf]` settings require restart. SIGHUP stages complete maps and
   suspends new admissions around publication. Existing DIRECT conntrack
   decisions and relay sessions survive. New UDP DIRECT admissions stay in
   the hybrid relay after the first barrier until restart. Failure during
   final publication leaves the new userspace snapshot live and reports
   `ebpf.reload.degraded`.
-- Disabled interface or requirement settings are inert and generate a
-  warning. Unknown keys warn, and invalid values fail validation.
+- When `enable = false`, supplied interface or requirement settings are inert
+  and generate a warning. Unknown keys warn, and invalid values fail validation.
+- Configuration alone only makes eBPF eligible. After restart, the
+  `eBPF fast path started` log lists the attached interfaces; fallback logs
+  `eBPF fast path unavailable` with a stable code. A list written while eBPF
+  was disabled was previously inert and is now attempted; set `enable = false`
+  to keep it inert.
 
 The GKI object builds with the `gki` feature. Android GKI 6.1 device validation
 and the root helper are pending. The Linux benchmark measures forwarded traffic,
@@ -479,7 +501,7 @@ path counters, and daemon CPU time. ABI 3 is experimental. Dedicated-host
 repeatability, forwarding CPU cost and the 5% regression gate remain open.
 [ABI 3 measurements](ebpf-port-rules.md#measured-run) · [Historical ABI 2 results](ebpf-benchmarks.md#measured-three-mode-run)
 
-Translation status: the `zh-CN` update for this section is pending.
+[Chinese reference](i18n/zh-CN/config.md#ebpf-快速路径)
 
 ### Stream transports
 
@@ -1599,8 +1621,8 @@ settings, mode, geo data, provider definitions, and the eBPF rule-map plan
 apply in process. Connection tracking, health history, the real-IP-to-domain
 map, and selector choices survive a reload.
 
-With the `ebpf` feature, a new kernel generation is staged before the
-userspace snapshot swap and activated afterwards. See [section 4.1](#41-ebpf-fast-path-opt-in)
+When eBPF is attached, a new kernel generation is staged before the
+userspace snapshot swap and activated afterwards. See [section 4.1](#41-ebpf-fast-path)
 for prerequisites, failure behavior and flow retention.
 
 An invalid reload keeps the previous snapshot and logs the error. The following
@@ -1785,9 +1807,10 @@ them yet.
 - **Sniffing:** sniffing is advisory. A failed or skipped sniff falls back to
   the configured DNS mapping behavior and never discards or blocks traffic.
 - **TUN:** missing privileges fail at validation/startup, not mid-traffic.
-- **eBPF:** opt-in and best-effort by default; invalid topology fails closed,
-  and unavailable kernel support falls back to the userspace/nftables path
-  unless `ebpf.require` is true.
+- **eBPF:** enabled by default in Linux daemon builds and best-effort; an
+  explicit LAN interface list is still required for attachment. Invalid
+  topology fails closed, and unavailable kernel support falls back to the
+  userspace/nftables path unless `ebpf.require` is true.
 - **Transparent capture:** when the configured backend cannot preserve the
   original destination or cannot evaluate a rule type, the flow punts to
   userspace.

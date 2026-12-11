@@ -322,7 +322,7 @@ rules: ['RULE-SET,local,REJECT', 'MATCH,DIRECT']
 #[tokio::test]
 async fn embedded_rejects_linux_and_public_listen_settings() {
     let mut config = Config::default();
-    config.ebpf.enable = true;
+    config.ebpf.interfaces.push("lan0".to_string());
     let engine = Arc::new(Engine::new(config).expect("engine"));
     assert!(matches!(
         engine.start_embedded().await,

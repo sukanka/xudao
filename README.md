@@ -6,8 +6,10 @@ xudao is a high-performance transparent proxy for Linux and Android, written in
 Rust.
 
 **Status: early development.** The userspace proxy pipeline, the Linux
-hybrid TCP-TPROXY/UDP-TUN datapath, and the Linux eBPF forwarded-ingress fast path work; the Android app, the full eBPF datapath, and protocol breadth are
-still in progress.
+hybrid TCP-TPROXY/UDP-TUN datapath, and the Linux eBPF forwarded-ingress fast
+path work; Linux daemon builds enable the eBPF fast path by default, but
+attachment still requires an explicit LAN interface list. The Android app, the
+full eBPF datapath, and protocol breadth are still in progress.
 
 ## What works
 
@@ -20,9 +22,10 @@ still in progress.
   iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
   replies preserve the original destination. See
   [Transparent mode](#transparent-mode-linux).
-- Experimental ABI 3 eBPF fast path on configured Linux LAN ingress. DIRECT traffic can
-  bypass capture. Eligible forwarded IPv4 UDP for a fixed proxy uses a guarded
-  shortcut to the existing TUN relay. See [eBPF fast path](#ebpf-fast-path-linux).
+- Experimental ABI 3 eBPF fast path, enabled by default in Linux daemon builds,
+  on an explicit LAN ingress list. DIRECT traffic can bypass capture. Eligible
+  forwarded IPv4 UDP for a fixed proxy uses a guarded shortcut to the existing
+  TUN relay. See [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
   and DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
   real-IP-to-domain association for rules. UDP, TCP, DoT, DoH, and DoQ nameservers
@@ -150,24 +153,27 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-The default build excludes `aya` and the eBPF loader. To include the
-forwarded-ingress fast path in a release binary, build the object first and
-enable the `ebpf` feature.
+The Linux daemon build enables the eBPF fast path by default. Build and verify
+the object before a release binary:
 
 ```sh
 cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
-cargo build --release -p xudao --features ebpf
+cargo xtask ebpf verify           # checks the object and its .BTF section
+cargo build --locked --release -p xudao
 # Android GKI 6.1 object variant:
 cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o
+cargo xtask ebpf verify --gki
 ```
 
-`crates/xudao-ebpf/build-ebpf.sh` is an equivalent script for the generic
-object. The eBPF object build needs a nightly cargo/rustc with matching
-`rust-src` and `bpf-linker`; `rustup` is not required. `cargo xtask ebpf
-verify` checks the object and its `.BTF` section. `XUDAO_EBPF_OBJECT`
-overrides the embedded object path at host build time. Without an object, an
-`--features ebpf` build still succeeds, but the runtime reports
-`ebpf.unavailable.object` and falls back to TPROXY/TUN.
+A developer build that skips the object still compiles; the runtime reports
+`ebpf.unavailable.object` and falls back to TPROXY/TUN. The lean CLI build
+(`cargo build --release -p xudao --no-default-features`) omits `aya`, the
+loader, and the object and keeps the workspace Rust 1.88 baseline. The default
+daemon graph needs Rust 1.98+ for `aya`, and the `ssh` graph needs Rust 1.89+.
+The eBPF object build needs a nightly cargo/rustc with matching `rust-src` and
+`bpf-linker`; `rustup` is not required. `crates/xudao-ebpf/build-ebpf.sh` is an
+equivalent script for the generic object, and `XUDAO_EBPF_OBJECT` overrides the
+embedded object path at host build time.
 
 ## Benchmarks
 
@@ -191,9 +197,13 @@ The historical ABI 2 comparison can be reproduced with its original binaries.
 ## Packaging
 
 The distribution helpers build Debian, Arch, and RPM packages. The Debian and
-RPM helpers package `target/release/xudao`; the Arch package builds from source.
-The manual installation guide covers systemd capabilities and provider cache
-permissions. [Package builders](docs/packaging-linux.md) ·
+RPM helpers package a prebuilt `target/release/xudao` and require the exact
+trusted generic eBPF object (`target/ebpf/xudao-ebpf.o`), or point them at
+another object with `--ebpf-object PATH` / `XUDAO_EBPF_OBJECT`; they verify the
+object and its embedded bytes offline without executing the binary. The Arch
+package builds and verifies the object from clean source. The manual
+installation guide covers systemd capabilities and provider cache permissions.
+[Package builders](docs/packaging-linux.md) ·
 [Manual installation](packaging/README.md) · [Service unit](packaging/common/xudao.service)
 
 ## Run
@@ -261,7 +271,9 @@ link-local/unique-local/multicast, and `tun.route-exclude-address` destinations
 bypass capture; the daemon's own outbound sockets are marked `0x4` so they skip
 capture without being policy-routed to loopback.
 
-The optional eBPF fast path accelerates eligible forwarded traffic; see [eBPF fast path](#ebpf-fast-path-linux).
+The eBPF fast path is enabled by default in Linux daemon builds and
+accelerates eligible forwarded traffic when an explicit LAN interface list is
+configured; see [eBPF fast path](#ebpf-fast-path-linux).
 
 When an IPv6 listener is present, startup requires the IPv6
 `fwmark 0x1/0x1` policy rule and `local ::/0` route for forwarded IPv6 TCP.
@@ -311,14 +323,15 @@ hop set.
 
 ## eBPF fast path (Linux)
 
-The opt-in fast path requires Linux 6.18+ with BTF, root or `CAP_BPF` +
-`CAP_NET_ADMIN`, an existing capture path, and a binary built with the
-non-default `ebpf` feature. See [Build](#build).
+Linux daemon builds enable the fast path by default, but attachment still
+requires an explicit LAN interface list; there is no auto-detection. It
+requires Linux 6.18+ with BTF, root or `CAP_BPF` + `CAP_NET_ADMIN`, and an
+existing capture path. See [Build](#build).
 
 ```toml
 [ebpf]
-enable = true
-interfaces = ["lan0", "eth1"]  # explicit LAN ingress interfaces
+enable = true                  # default on Linux; false opts out
+interfaces = ["lan0", "eth1"]  # required for attachment
 require = false                # true: fail startup instead of falling back
 max_rules = 16384              # per-family plan limit, 1..=65536
 ```
@@ -328,17 +341,24 @@ extension:
 
 ```yaml
 ebpf:
-  enable: true
-  interfaces: [lan0, eth1]
+  enable: true                  # default on Linux; false opts out
+  interfaces: [lan0, eth1]      # required for attachment
   require: false
   max_rules: 16384
 ```
 
-`interfaces` must be non-empty when enabled, contain 1-15 character Linux
-interface names, and exclude `lo`, the configured TUN device, and duplicates.
-The list must name the LAN-side ingress interfaces. WAN ingress, local output,
-and the TUN device are never attached. `max_rules` bounds each address
-family's compiled plan; 65,536 is the hard cap.
+With the default `enable = true`, attachment requires a non-empty `interfaces`
+list of 1-15 character Linux interface names. The list must name the LAN-side
+ingress interfaces and must exclude `lo`, the configured TUN device, and
+duplicates. WAN ingress, local output, and the TUN device are never attached,
+and there is no interface auto-detection.
+
+An omitted or empty list with the default `require = false` is a no-op: normal
+TPROXY/TUN capture continues, no TC or nftables eBPF state is installed, and no
+noisy error is logged. `require = true` without a list rejects the configuration
+before activation. Set `enable = false` to opt out; a supplied list is then
+inert. An interface list with `enable` omitted is attempted automatically.
+`max_rules` bounds each address family's compiled plan; 65,536 is the hard cap.
 
 The kernel plan covers a leading non-overlapping run of `IP-CIDR` or `IP-CIDR6`
 rules in rule mode. The first rule after that run can add a guarded fallback
@@ -366,12 +386,18 @@ conntrack entries and relayed sessions keep their decisions. New UDP DIRECT
 admissions use the hybrid relay after a reload until restart. Late capture
 requests use the live userspace policy for new sessions.
 
-Changes to `[ebpf]` require restart. With `require = false`, unsupported plans
-or unavailable prerequisites use the hybrid path and log a stable `ebpf.*`
-code. `require = true` rejects startup or reload when the candidate cannot be
-activated. A failure during final publication leaves the new userspace
-snapshot live and logs `ebpf.reload.degraded`. See [configuration](docs/config.md#41-ebpf-fast-path-opt-in)
-and [ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md).
+Changes to `[ebpf]` require restart. After restart, the daemon logs `eBPF fast
+path started` with the attached interface list; configuration alone only makes
+eBPF eligible. With `require = false`, unsupported plans or unavailable
+prerequisites log `eBPF fast path unavailable` with a stable `ebpf.*` code and
+use the hybrid path. `require = true` rejects startup or reload when the
+candidate cannot be activated. A failure during final publication leaves the new
+userspace snapshot live and logs `ebpf.reload.degraded`.
+
+Migration: a list written while eBPF was disabled was previously inert. Under
+the new default it is attempted after restart. Set `enable = false` explicitly
+to keep it inert. See [configuration](docs/config.md#41-ebpf-fast-path) and
+[ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md).
 
 ## UDP support
 
@@ -751,7 +777,7 @@ new allocator. With persistence disabled, clients may need to resolve cached
 names again. A provider-only update shares the live allocator.
 [CLI profile persistence](docs/cli-profile.md)
 
-With the `ebpf` feature, the reload stages a complete kernel generation and
+When eBPF is attached, the reload stages a complete kernel generation and
 closes new admissions before publishing the userspace snapshot. The fast path
 section describes eligibility, degraded publication and flow retention.
 

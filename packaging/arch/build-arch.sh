@@ -3,9 +3,10 @@
 #
 # build-arch.sh archives the committed HEAD tree, replaces pkgver and sha256sums
 # in the PKGBUILD, and runs makepkg in a temporary staging directory. makepkg
-# compiles the crate from source; the result is inspected before it is copied to
-# target/packages and it is never installed. No source archive or prebuilt
-# package is committed.
+# compiles the crate and the generic eBPF object from source; the finished
+# package is inspected, including an exact-byte check that its daemon embeds the
+# object built in the source tree, before it is copied to target/packages. It is
+# never installed. No source archive or prebuilt package is committed.
 set -eu
 umask 022
 export TZ=UTC
@@ -246,5 +247,16 @@ for expected in \
     'd /var/lib/xudao 0700 xudao xudao -'; do
     printf '%s\n' "$tmpfiles" | grep -qxF "$expected" || fail "tmpfiles missing: $expected"
 done
+
+# Reject a package whose daemon was built without the ebpf feature or with an
+# empty/placeholder object. The object and the packaged binary are checked
+# offline, without executing the target binary.
+ebpf_object="$stage/src/$pkgname-$pkgver/target/ebpf/xudao-ebpf.o"
+[ -f "$ebpf_object" ] ||
+    fail "source build did not produce the generic eBPF object: $ebpf_object"
+payload_binary="$stage/xudao-payload"
+bsdtar -xOf "$pkg_file" usr/bin/xudao >"$payload_binary"
+sh "$script_dir/../common/verify-ebpf-object.sh" embedded \
+    "$ebpf_object" "$payload_binary"
 
 sh "$script_dir/../common/publish-package.sh" "$pkg_file" "$output_dir"

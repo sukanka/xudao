@@ -6,6 +6,13 @@
 # commit a release archive, so running makepkg directly in packaging/arch is not
 # supported. Runtime files come from packaging/common, which the Debian and RPM
 # recipes reuse.
+#
+# Linux daemon packages are built with the ebpf feature and a generic object
+# compiled from source. A stable cargo/rustc cannot run -Z build-std=core, so
+# the build requires nightly cargo/rustc with matching rust-src plus bpf-linker
+# (on Arch these are cargo-nightly, rust-src-nightly, and bpf-linker). The
+# object is verified with readelf and Python 3 before the host build, and its
+# exact bytes are verified again in the release binary before packaging.
 pkgname=xudao
 pkgver=0.1.0
 pkgrel=1
@@ -14,7 +21,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/sukanka/xudao"
 license=('GPL-3.0-only')
 depends=('glibc' 'gcc-libs')
-makedepends=('cargo')
+makedepends=('cargo-nightly' 'rust-src-nightly' 'bpf-linker' 'binutils' 'python')
 optdepends=(
     'nftables: transparent TPROXY/TUN capture'
     'iproute2: policy routing and TUN setup for transparent mode'
@@ -33,7 +40,19 @@ prepare() {
 
 build() {
     cd "$pkgname-$pkgver"
-    cargo build --release --frozen -p xudao
+
+    # Build and verify the trusted generic object with the actual source
+    # toolchain before the host build. The explicit XUDAO_EBPF_OBJECT below
+    # makes a missing object a hard build-script error instead of the
+    # development empty-object fallback.
+    cargo xtask ebpf build
+    sh packaging/common/verify-ebpf-object.sh object target/ebpf/xudao-ebpf.o
+
+    XUDAO_EBPF_OBJECT=target/ebpf/xudao-ebpf.o \
+        cargo build --release --frozen -p xudao --features ebpf
+
+    sh packaging/common/verify-ebpf-object.sh embedded \
+        target/ebpf/xudao-ebpf.o "${CARGO_TARGET_DIR:-target}/release/xudao"
 }
 
 package() {

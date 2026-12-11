@@ -996,9 +996,9 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
             ebpf.max_rules
         )));
     }
-    if ebpf.enable && ebpf.interfaces.is_empty() {
+    if ebpf.enable && ebpf.require && ebpf.interfaces.is_empty() {
         return Err(ConfigError::Invalid(
-            "ebpf.enable is true but ebpf.interfaces is empty; list at least one ingress interface"
+            "ebpf.require is true but ebpf.interfaces is empty; list at least one ingress interface"
                 .to_string(),
         ));
     }
@@ -1213,6 +1213,48 @@ rules:
         let yaml_config = parse_mihomo(YAML_CONFIG).expect("yaml");
         assert_eq!(toml_config.config.inbounds.len(), 1);
         assert_eq!(yaml_config.config.inbounds.len(), 1);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn private_profiles_default_ebpf_off_on_linux_hosts() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        for (name, text) in [
+            (
+                "config.toml",
+                "version = 1\n[inbounds.mixed]\nlisten = \"127.0.0.1:7890\"\n[[rules]]\ntype = \"match\"\ntarget = \"DIRECT\"\n",
+            ),
+            ("config.yaml", "mixed-port: 7890\nrules: ['MATCH,DIRECT']\n"),
+        ] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, text).expect("write private config");
+            let loaded =
+                load_private_config(&path, Arc::new(|path| std::fs::File::open(path)), |_, _| {
+                    Ok(())
+                })
+                .expect("load private config");
+            assert!(!loaded.config.ebpf.enable, "{name}");
+            assert!(!loaded.config.ebpf.attachment_requested(), "{name}");
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn private_profiles_keep_an_explicit_ebpf_opt_in() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "version = 1\n[inbounds.mixed]\nlisten = \"127.0.0.1:7890\"\n[ebpf]\nenable = true\ninterfaces = [\"lan0\"]\n[[rules]]\ntype = \"match\"\ntarget = \"DIRECT\"\n",
+        )
+        .expect("write private config");
+        let loaded =
+            load_private_config(&path, Arc::new(|path| std::fs::File::open(path)), |_, _| {
+                Ok(())
+            })
+            .expect("load private config");
+        assert!(loaded.config.ebpf.enable);
+        assert!(loaded.config.ebpf.attachment_requested());
     }
 
     #[cfg(target_os = "linux")]
