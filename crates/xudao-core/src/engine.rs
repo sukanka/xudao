@@ -1704,19 +1704,12 @@ impl EngineState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
 
-    async fn enrich_process(
-        &self,
-        meta: &mut ConnectionMeta,
-        network: Network,
-        mode: Mode,
-        target: &Target,
-        domain: Option<&str>,
-    ) -> Result<(), ProxyError> {
+    async fn enrich_process(&self, meta: &mut ConnectionMeta, network: Network) {
         if meta.process.is_some() {
-            return Ok(());
+            return;
         }
         let Some(client_remote) = meta.client_remote else {
-            return Ok(());
+            return;
         };
         let query = ProcessQuery {
             protocol: match network {
@@ -1729,26 +1722,12 @@ impl EngineState {
         };
         let deadline = Instant::now() + PROCESS_RESOLVE_TIMEOUT;
         let resolver = Arc::clone(&self.process_resolver);
-        let verified = process_worker(&self.shared.socket_workers, deadline, move || {
+        let Some(Some(socket)) = process_worker(&self.shared.socket_workers, deadline, move || {
             resolver.verify_socket(query)
         })
-        .await;
-        let socket = match verified {
-            Some(Some(socket)) => socket,
-            Some(None) => return Ok(()), // The kernel could not attribute this tuple.
-            None => {
-                // Worker overload is not evidence that a UID rule is false.
-                if mode == Mode::Rule
-                    && self
-                        .rules
-                        .reaches_uid(&rule_flow(target, domain, meta, network))
-                {
-                    return Err(ProxyError::Protocol(
-                        "socket verification unavailable [process-verify-busy]".into(),
-                    ));
-                }
-                return Ok(());
-            }
+        .await
+        else {
+            return;
         };
         meta.process = Some(Arc::new(socket.uid_only()));
         let resolver = Arc::clone(&self.process_resolver);
@@ -1760,7 +1739,6 @@ impl EngineState {
         {
             meta.process = Some(Arc::new(holder));
         }
-        Ok(())
     }
 
     async fn select<'a>(
@@ -1772,8 +1750,7 @@ impl EngineState {
     ) -> Result<Route<'a>, ProxyError> {
         let mode = self.mode();
         if self.process_resolution == FindProcessMode::Always {
-            self.enrich_process(meta, network, mode, target, domain)
-                .await?;
+            self.enrich_process(meta, network).await;
         }
         match mode {
             Mode::Direct => {
@@ -1820,8 +1797,7 @@ impl EngineState {
                     match self.rules.match_until_process(&flow) {
                         std::ops::ControlFlow::Continue(matched) => matched,
                         std::ops::ControlFlow::Break(remaining) => {
-                            self.enrich_process(meta, network, mode, target, domain)
-                                .await?;
+                            self.enrich_process(meta, network).await;
                             let enriched = rule_flow(target, domain, meta, network);
                             remaining.iter().find(|rule| rule.matches(&enriched))
                         }

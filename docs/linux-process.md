@@ -18,7 +18,9 @@ A service account can learn another UID from socket diagnostics. Reading that us
 
 Only a visible descriptor holder in the same user, network and PID namespaces can supply an executable. The scan checks at most 4,096 tasks and 16,384 descriptor entries in 50 ms. A second visible holder, a changed descriptor or socket, denied access, a missing observer or an exhausted budget leaves the name and path empty.
 
-The proxy records the verified socket UID before requesting the executable. Up to eight socket verifications and eight name lookups can run independently. A busy name worker or expiry of the 250 ms setup budget leaves the verified UID available for routing. If the proxy cannot schedule or finish the verification worker within that budget and rule evaluation reaches a UID condition, setup fails with `process-verify-busy`. A completed lookup that finds no attributable socket follows the normal rules with empty metadata. At most two descriptor scans run inside the proxy, and each login-user observer scans one request at a time. A packet arriving on an established flow uses the result recorded during setup. The debug codes `process-scan-busy` and `process-holder-unavailable` report cumulative counts at powers of two.
+The proxy records the verified socket UID before requesting the executable. Up to eight socket verifications and eight name lookups can run independently, with a shared 250 ms setup budget per flow. If verification is unavailable, times out, or finds no attributable socket, all process metadata is empty. If executable lookup is unavailable or times out after verification, the verified UID remains available and the executable fields stay empty. Attribution failure itself never aborts a flow. Rules evaluate the available metadata as usual, including when a matching rule selects `REJECT`.
+
+At most two descriptor scans run inside the proxy, and each login-user observer scans one request at a time. A packet arriving on an established flow uses the result recorded during setup. The debug codes `process-scan-busy` and `process-holder-unavailable` report cumulative counts at powers of two.
 
 ## Installation and verification
 

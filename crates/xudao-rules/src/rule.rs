@@ -652,10 +652,10 @@ impl Rule {
     }
 
     pub fn matches(&self, flow: &Flow<'_>) -> bool {
-        self.matches_with_process(flow, &mut |_| {})
+        self.matches_with_process(flow, &mut || {})
     }
 
-    fn matches_with_process(&self, flow: &Flow<'_>, find_process: &mut impl FnMut(&Rule)) -> bool {
+    fn matches_with_process(&self, flow: &Flow<'_>, find_process: &mut impl FnMut()) -> bool {
         match self {
             Self::Domain { value, .. } => flow
                 .domain
@@ -695,15 +695,15 @@ impl Rule {
                 flow.domain.is_some_and(|domain| matcher.matches(domain))
             }
             Self::ProcessName { value, .. } => {
-                find_process(self);
+                find_process();
                 flow.process_name.is_some_and(|process| process == value)
             }
             Self::ProcessPath { value, .. } => {
-                find_process(self);
+                find_process();
                 flow.process_path.is_some_and(|path| path == value)
             }
             Self::Uid { value, .. } => {
-                find_process(self);
+                find_process();
                 flow.uid.is_some_and(|uid| uid == *value)
             }
             Self::And { rules, .. } => {
@@ -1080,24 +1080,9 @@ impl Engine {
         &self,
         flow: &Flow<'_>,
     ) -> std::ops::ControlFlow<&[Rule], Option<&Rule>> {
-        self.match_until_metadata(flow, |_| true)
-    }
-
-    /// Does routing actually consult a UID before a match, respecting logical short circuits?
-    pub fn reaches_uid(&self, flow: &Flow<'_>) -> bool {
-        self.match_until_metadata(flow, |rule| matches!(rule, Rule::Uid { .. }))
-            .is_break()
-    }
-
-    fn match_until_metadata(
-        &self,
-        flow: &Flow<'_>,
-        requested_by: impl Fn(&Rule) -> bool,
-    ) -> std::ops::ControlFlow<&[Rule], Option<&Rule>> {
         for (index, rule) in self.rules.iter().enumerate() {
             let mut requested = false;
-            let matched = rule
-                .matches_with_process(flow, &mut |condition| requested |= requested_by(condition));
+            let matched = rule.matches_with_process(flow, &mut || requested = true);
             if requested {
                 return std::ops::ControlFlow::Break(&self.rules[index..]);
             }

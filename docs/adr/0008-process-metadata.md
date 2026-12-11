@@ -22,9 +22,13 @@ set**. The observer verifies the service UID on each accepted connection. Both
 sides check the client tuple in their own namespace and compare the kernel socket
 identity. The observer looks only for its own UID's descriptor and rechecks the
 tuple, UID, inode and cookie immediately before disclosing an executable. The
-proxy independently rechecks before using the reply. Socket verification has
-its own worker limit. A busy or timed-out executable lookup preserves the UID
-verified at flow setup.
+proxy independently rechecks before using the reply. Socket verification and
+executable lookup run in independently bounded worker pools and share one
+250 ms setup deadline per flow. Unavailable, timed-out or unsuccessful socket
+verification leaves all process metadata empty. A busy or timed-out executable
+lookup preserves the UID verified at flow setup. Attribution failure itself
+never aborts a flow. Routing evaluates the available metadata with ordinary
+rule semantics, and a matching rule can still select `REJECT`.
 
 For Linux, this amends the proposed cache, `comm` and rule-trigger details
 below. A new flow performs a fresh tuple lookup and checks for a single
@@ -456,7 +460,8 @@ None, path: None }` and stop. No `/proc` access is needed.
    (trim the newline; at most 15 bytes) and the `exe` symlink, and fill
    `pid`/`name`/`path`. If the scan is denied, times out, or exceeds a limit,
    return the UID-only metadata (or `None`) and cache the negative result.
-7. Never fail or delay the connection indefinitely because attribution failed.
+7. Continue rule evaluation with the available metadata when attribution fails.
+   A matching rule can still select `REJECT`.
 
 ### Cache and limits
 
