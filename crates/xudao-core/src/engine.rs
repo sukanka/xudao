@@ -400,6 +400,29 @@ struct RunningControl {
 struct KernelStage {
     tc: bool,
     local: bool,
+    touched: bool,
+}
+
+impl KernelStage {
+    /// Initial staging state for the requested scopes. No scope is resumable
+    /// yet, but the kernel is marked as touched as soon as a reload may stage
+    /// or quiesce it, independently of plan equality.
+    #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+    fn for_request(tc_requested: bool, local_requested: bool) -> Self {
+        Self {
+            tc: false,
+            local: false,
+            touched: tc_requested || local_requested,
+        }
+    }
+
+    /// Whether the kernel may have been staged or quiesced and therefore needs
+    /// restoring if the userspace publication fails. This is deliberately not
+    /// tied to plan equality: an identical plan still stages generations and
+    /// suspends admissions on reload.
+    fn requires_restore(self) -> bool {
+        self.touched
+    }
 }
 
 /// Control-plane ownership of resources that follow a published snapshot.
@@ -513,10 +536,9 @@ impl RunningServer {
             require_embedded_socket_protection(&live.engine.shared.sockets)?;
         }
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
-        let kernel_changed = current.fast_path_plan != state.fast_path_plan;
         let staged = live.prepare_kernel(&state)?;
         let _publication =
-            publish().inspect_err(|_| live.restore_kernel(&current, kernel_changed))?;
+            publish().inspect_err(|_| live.restore_kernel(&current, staged.requires_restore()))?;
         #[cfg(target_os = "linux")]
         if live.engine.profile.is_some()
             && (state.config.profile.store_fake_ip || current.config.profile.store_fake_ip)
@@ -605,7 +627,7 @@ impl RunningGeneration {
         let warnings = std::mem::take(&mut prepared.warnings);
         prepared
             .publish(|| self.install_data_state(current, &state, staged))
-            .inspect_err(|_| self.restore_kernel(current, plan_changed))?;
+            .inspect_err(|_| self.restore_kernel(current, staged.requires_restore()))?;
         for warning in warnings {
             tracing::warn!(code = "provider-candidate-warning", "{warning}");
         }
@@ -630,7 +652,7 @@ impl RunningGeneration {
         };
         prepared
             .publish(|| self.install_data_state(current, state, staged))
-            .inspect_err(|_| self.restore_kernel(current, plan_changed))?;
+            .inspect_err(|_| self.restore_kernel(current, staged.requires_restore()))?;
         Ok(true)
     }
 
@@ -689,14 +711,14 @@ impl RunningGeneration {
         }
     }
 
-    fn restore_kernel(&mut self, _previous: &EngineState, _changed: bool) {
+    fn restore_kernel(&mut self, _previous: &EngineState, _touched: bool) {
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        if _changed {
-            // The candidate is suspended. Only re-enable acceleration after the
-            // plan belonging to the still-live userspace snapshot is installed.
-            // Each scope is prepared and resumed independently: a scope that is
-            // still unavailable stays safely suspended instead of inheriting a
-            // stale staged plan.
+        if _touched {
+            // A reload stages generations and suspends admissions even when the
+            // plan value is unchanged, and an optional scope failure may have
+            // degraded an existing server. Restore whatever the previous
+            // snapshot owns, independently per scope, instead of assuming that
+            // plan equality means the kernel was left untouched.
             match self.prepare_fast_path_reload(_previous) {
                 Ok(stage) => self.resume_kernel(stage),
                 Err(error) => {
@@ -746,9 +768,17 @@ impl RunningGeneration {
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     fn prepare_fast_path_reload(&mut self, state: &EngineState) -> Result<KernelStage, CoreError> {
         let ebpf = &state.config.ebpf;
-        if !ebpf.enable || !ebpf.any_attachment_requested() {
+        if !ebpf.enable {
             return Ok(KernelStage::default());
         }
+        let mut stage =
+            KernelStage::for_request(ebpf.attachment_requested(), ebpf.local_tcp_requested());
+        if !stage.touched {
+            return Ok(stage);
+        }
+        // A reload may stage or quiesce at least one scope, even when the plan
+        // value is identical to the live one. A later userspace publication
+        // failure must restore the previous kernel state.
         let required = ebpf.require;
         let Some(plan) = state.fast_path_plan.as_ref() else {
             let error = EbpfError::PlanUnsupported {
@@ -771,10 +801,9 @@ impl RunningGeneration {
                     .map_err(|source| CoreError::Ebpf { source })?;
             }
             log_degraded_reload(&error);
-            return Ok(KernelStage::default());
+            return Ok(stage);
         };
 
-        let mut stage = KernelStage::default();
         if ebpf.attachment_requested() {
             stage.tc = self
                 .prepare_tc_scope(&ebpf.interfaces, plan, required)
@@ -3989,8 +4018,33 @@ mod tests {
             .prepare_fast_path_reload(&state)
             .expect("inactive eBPF reload");
         assert!(!staged.tc && !staged.local);
+        assert!(!staged.requires_restore());
         assert!(live.ebpf.is_none());
         assert!(live.local_ebpf.is_none());
+    }
+
+    #[test]
+    fn identical_plan_requested_scope_requires_restore_after_failed_publication() {
+        // A reload with the exact same plan still stages generations and
+        // suspends admissions. With no resumable scope yet, the touched flag
+        // must still request a previous-snapshot restore on publication
+        // failure. Local-only operation is enough to trigger it.
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        config.ebpf.local_tcp = true;
+        let staged = KernelStage::for_request(
+            config.ebpf.attachment_requested(),
+            config.ebpf.local_tcp_requested(),
+        );
+        assert!(!staged.tc && !staged.local);
+        assert!(staged.requires_restore());
+    }
+
+    #[test]
+    fn untouched_kernel_stage_is_not_restored() {
+        assert!(!KernelStage::for_request(false, false).requires_restore());
+        assert!(!KernelStage::default().requires_restore());
     }
 
     #[test]
