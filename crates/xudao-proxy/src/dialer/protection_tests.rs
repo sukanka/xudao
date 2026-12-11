@@ -201,20 +201,48 @@ async fn library_owned_sockets_are_blocked_even_with_an_active_service() {
         origin.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[tokio::test]
+async fn hysteria2_does_not_send_quic_when_protection_is_refused() {
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_nonblocking(true).unwrap();
     let hy2 = Outbound::Hysteria2(Hysteria2Outbound::new(
-        "localhost",
-        443,
+        "127.0.0.1",
+        peer.local_addr().unwrap().port(),
         "test",
         None,
         false,
         None,
     ));
     let target = Target::parse_authority("127.0.0.1:53").unwrap();
-    assert!(
-        matches!(hy2.connect(&target, &dialer).await, Err(ProxyError::Unsupported(message)) if message.contains("Hysteria2"))
-    );
-    assert!(
-        matches!(hy2.connect_udp(&target, &dialer).await, Err(ProxyError::Unsupported(message)) if message.contains("Hysteria2"))
+    let slot = Arc::new(ProtectorSlot::default());
+    let dialer = Dialer::default().with_socket_policy(OutboundSockets::protected(slot.clone()));
+    assert!(matches!(
+        hy2.connect(&target, &dialer).await,
+        Err(ProxyError::Protect(_))
+    ));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    slot.install({
+        let calls = calls.clone();
+        move |fd: BorrowedFd<'_>| {
+            let socket = SockRef::from(&fd);
+            assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
+            assert!(socket.peer_addr().is_err());
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(ProtectError)
+        }
+    })
+    .unwrap();
+    assert!(matches!(
+        hy2.connect_udp(&target, &dialer).await,
+        Err(ProxyError::Protect(_))
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        peer.recv_from(&mut [0u8; 1]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }
 

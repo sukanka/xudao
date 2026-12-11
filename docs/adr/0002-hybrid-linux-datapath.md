@@ -156,8 +156,10 @@ socket to a single default interface. Only defaults with one named device are
 eligible. Automatic selection excludes the capture TUN and fails a dial if
 a matching specific route points to that TUN. Sockets needing a default fail
 if none can be selected. Linux still applies policy routing within the bound
-interface. Library-owned sockets and pre-start downloads do not use this
-snapshot. The default setting uses the kernel route lookup for all sockets.
+interface. Hysteria2 receives the dialer's selected UDP socket for each new
+QUIC connection and reuses it across destination port hops. Pre-start
+downloads use kernel routing. The default setting uses the kernel route
+lookup for all sockets.
 
 ## Alternatives
 

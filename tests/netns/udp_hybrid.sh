@@ -98,8 +98,36 @@ proxies:
     type: socks5
     server: 127.0.0.1
     port: 11080
+  - name: hy2-v4-first
+    type: hysteria2
+    server: "192.0.2.80"
+    port: 19110
+    ports: 19111
+    password: netns-quic-test
+  - name: hy2-v6-first
+    type: hysteria2
+    server: "2001:db8:4::80"
+    port: 19110
+    ports: 19111
+    password: netns-quic-test
+  - name: hy2-v4-moved
+    type: hysteria2
+    server: "192.0.2.80"
+    port: 19110
+    ports: 19112
+    password: netns-quic-test
+  - name: hy2-v6-moved
+    type: hysteria2
+    server: "2001:db8:4::80"
+    port: 19110
+    ports: 19112
+    password: netns-quic-test
 
 rules:
+  - DOMAIN,hy2-v4-first.invalid,hy2-v4-first
+  - DOMAIN,hy2-v6-first.invalid,hy2-v6-first
+  - DOMAIN,hy2-v4-moved.invalid,hy2-v4-moved
+  - DOMAIN,hy2-v6-moved.invalid,hy2-v6-moved
   - DOMAIN,proxy.test,PROXY
   - IP-CIDR,203.0.113.0/24,PROXY
   - MATCH,DIRECT
@@ -338,6 +366,12 @@ NFT
         egress "$3" "$target_v4" "$egress_v6" || fail "expected IPv4 on $1 and IPv6 on $2"
 }
 
+assert_hy2_egress() {
+    # assert_egress already installed the expected peer-interface filters.
+    ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/hy2_egress.py" \
+        "$NS" "$egress_v4" "$egress_v6" "$1" "$2" || fail "Hysteria2 QUIC egress failed after $2"
+}
+
 check_outbound_routes() {
     egress_v4=192.0.2.80
     egress_v6=2001:db8:4::80
@@ -374,12 +408,23 @@ NFT
     stop_hybrid
     assert_hybrid_cleanup
 
+    # Drop unmarked QUIC before the hybrid output chain can capture or relay it.
+    ip netns exec "$NS" nft -f - <<NFT
+table inet xudao_hy2_egress {
+    chain output {
+        type filter hook output priority -151; policy accept;
+        ip daddr $egress_v4 udp dport { 19111, 19112 } meta mark != 0x4 drop
+        ip6 daddr $egress_v6 udp dport { 19111, 19112 } meta mark != 0x4 drop
+    }
+}
+NFT
     cp "$TMP/config.yaml" "$TMP/config-egress-disabled.yaml"
     sed 's/auto-detect-interface: false/auto-detect-interface: true/' \
         "$TMP/config-egress-disabled.yaml" >"$TMP/config.yaml"
     start_hybrid
     # Both links have IPv6 defaults. The enabled setting shares the preferred IPv4 uplink.
     assert_egress veth-e veth-e 19012
+    assert_hy2_egress 19111 first
 
     ip netns exec "$NS" ip -4 route add default via 198.51.100.2 dev veth-o metric 300
     ip netns exec "$NS" ip -4 route add "$explicit_v4/32" via 198.51.100.2 dev veth-o table 2025
@@ -392,6 +437,7 @@ NFT
         sleep 0.1
     done
     assert_egress veth-peer veth-peer 19013
+    assert_hy2_egress 19112 moved
     # The mark-specific host route still selects the original uplink.
     assert_egress veth-e veth-peer 19014 "$explicit_v4"
     ip netns exec "$NS" python3 "$ROOT/tests/netns/client.py" || fail "local, LAN, or DNS traffic failed after the uplink changed"
@@ -404,14 +450,16 @@ NFT
     start_hybrid
     # An explicit pin takes precedence over the newly monitored uplink.
     assert_egress veth-e veth-e 19015
+    assert_hy2_egress 19111 first
     stop_hybrid
     assert_hybrid_cleanup
 
     ip netns exec "$NS" ip -4 route del default via 198.51.100.2 dev veth-o metric 300
     ip netns exec "$NS" ip -6 route del default via 2001:db8:2::2 dev veth-o metric 200
     ip netns exec "$NS" ip link del veth-alt
+    ip netns exec "$NS" nft delete table inet xudao_hy2_egress
     mv "$TMP/config-egress-disabled.yaml" "$TMP/config.yaml"
-    echo "PASS: multihomed TUN egress, route updates, and explicit pin"
+    echo "PASS: multihomed TCP, UDP, and Hysteria2 QUIC egress"
 }
 
 # With the namespace defaults above (default=2, all=0), a TUN left at

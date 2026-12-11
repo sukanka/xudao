@@ -1,6 +1,7 @@
 mod certificate;
 
 use std::io;
+use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -26,9 +27,7 @@ fn check_socket_policy(dialer: &Dialer) -> Result<()> {
     if dialer.permits(xudao_common::net::SocketPath::Hysteria2) {
         return Ok(());
     }
-    Err(ProxyError::Unsupported(
-        "Hysteria2 cannot protect its library-owned UDP socket".into(),
-    ))
+    Err(xudao_common::net::ProtectError.into())
 }
 
 #[derive(Clone)]
@@ -260,8 +259,12 @@ impl SharedClient {
         // initializer leaves the cell empty so one surviving caller can take over.
         slot.result
             .get_or_init(|| async {
-                let config = self.resolved_config(&slot.dialer).await?;
-                let client = rsteria2::connect(&config).await.map_err(connect_error)?;
+                let peer = self.resolve_peer(&slot.dialer).await?;
+                let socket = slot.dialer.bind_udp(peer).await?;
+                let socket = socket.into_std().map_err(ProxyError::Io)?;
+                let client = rsteria2::connect_with_socket(&self.config, peer, socket)
+                    .await
+                    .map_err(connect_error)?;
                 self.cache().current = Some(Arc::clone(slot));
                 Ok(client)
             })
@@ -270,8 +273,8 @@ impl SharedClient {
             .map_err(ConnectFailure::to_proxy_error)
     }
 
-    async fn resolved_config(&self, dialer: &Dialer) -> Result<Config> {
-        let address = dialer
+    async fn resolve_peer(&self, dialer: &Dialer) -> Result<SocketAddr> {
+        dialer
             .resolve_proxy_addresses(&self.server, self.port)
             .await?
             .into_iter()
@@ -281,12 +284,7 @@ impl SharedClient {
                     "hysteria2: no addresses returned for `{}`",
                     self.server
                 ))
-            })?;
-        let mut config = self.config.clone();
-        // rsteria2 splits at the last colon and passes the host to Tokio's
-        // tuple lookup, which recognizes numeric IPv6 without brackets.
-        config.server_addr = format!("{}:{}", address.ip(), address.port());
-        Ok(config)
+            })
     }
 }
 
@@ -418,11 +416,13 @@ impl UdpSession for DatagramSession {
 mod tests {
     mod pins;
 
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::os::fd::BorrowedFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
     use tokio::io::AsyncWriteExt;
+    use xudao_common::net::{OutboundSockets, ProtectorSlot};
 
     use super::*;
     use crate::{HostResolver, Outbound};
@@ -452,6 +452,10 @@ mod tests {
 
     #[async_trait]
     impl HostResolver for ProxyResolver {
+        fn supports_socket_protection(&self) -> bool {
+            true
+        }
+
         async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>> {
             assert_eq!(host, SERVER);
             let index = self.lookups.fetch_add(1, Ordering::Relaxed);
@@ -485,8 +489,9 @@ mod tests {
                 interval_secs: 5..=15,
             }),
         );
-        let config = outbound.shared.resolved_config(&dialer).await?;
-        assert_eq!(config.server_addr, "2001:db8::1:443");
+        let peer = outbound.shared.resolve_peer(&dialer).await?;
+        assert_eq!(peer, "[2001:db8::1]:443".parse::<SocketAddr>()?);
+        let config = &outbound.shared.config;
         assert_eq!(config.server_name, SNI);
         assert_eq!(config.auth, AUTH);
         assert!(config.insecure);
@@ -504,9 +509,9 @@ mod tests {
         let dialer = Dialer::new(None, Some(resolver.clone()));
         for (server, ip) in [("192.0.2.1", "192.0.2.1"), ("::1", "::1"), ("[::1]", "::1")] {
             let outbound = Hysteria2Outbound::new(server, 443, AUTH, Some(""), false, None);
-            let config = outbound.shared.resolved_config(&dialer).await?;
-            assert_eq!(config.server_addr, format!("{ip}:443"));
-            assert_eq!(config.server_name, ip);
+            let peer = outbound.shared.resolve_peer(&dialer).await?;
+            assert_eq!(peer, SocketAddr::new(ip.parse()?, 443));
+            assert_eq!(outbound.shared.config.server_name, ip);
         }
         assert_eq!(resolver.lookups.load(Ordering::Relaxed), 0);
         Ok(())
@@ -761,14 +766,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_client_resolves_again_after_quic_closes() -> TestResult {
+    async fn shared_client_resolves_and_protects_again_after_quic_closes() -> TestResult {
         let first_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let second_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
         let first = endpoint(SocketAddr::new(first_ip, 0))?;
         let port = first.local_addr()?.port();
         let second = endpoint(SocketAddr::new(second_ip, port))?;
         let resolver = ProxyResolver::new(vec![vec![first_ip], vec![second_ip]]);
-        let dialer = Dialer::new(None, Some(resolver.clone()));
+        let protector = Arc::new(ProtectorSlot::default());
+        let approvals = Arc::new(AtomicUsize::new(0));
+        protector.install({
+            let approvals = approvals.clone();
+            move |_: BorrowedFd<'_>| {
+                approvals.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })?;
+        let dialer = Dialer::new(None, Some(resolver.clone()))
+            .with_socket_policy(OutboundSockets::protected(protector.clone()));
         let hysteria = Hysteria2Outbound::new(SERVER, port, AUTH, None, true, None);
         let outbound = Outbound::Hysteria2(hysteria.clone());
         let clone = outbound.clone();
@@ -804,6 +819,12 @@ mod tests {
             let client = hysteria.shared.client(&slot).await?;
             assert_eq!(client.connection().remote_address().ip(), second_ip);
             assert_eq!(resolver.lookups.load(Ordering::Relaxed), 2);
+            assert_eq!(approvals.load(Ordering::Relaxed), 2);
+            protector.revoke();
+            assert!(matches!(
+                clone.connect_udp(&target, &dialer).await,
+                Err(ProxyError::Protect(_))
+            ));
             Ok::<_, Box<dyn std::error::Error>>(())
         })
         .await??;

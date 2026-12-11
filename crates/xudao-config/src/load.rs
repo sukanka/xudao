@@ -912,15 +912,6 @@ pub(crate) fn validate(
                         .to_string(),
                 );
         }
-        #[cfg(target_os = "linux")]
-        if tun.auto_detect_interface == Some(true)
-            && config
-                .outbounds
-                .values()
-                .any(|outbound| matches!(outbound, Outbound::Hysteria2(_)))
-        {
-            warnings.push("[tun-egress-hysteria2] tun.auto-detect-interface cannot bind Hysteria2's library-owned QUIC sockets; they use Linux routing".to_string());
-        }
         let mut requests_dns = false;
         for entry in &tun.dns_hijack {
             match dns_hijack_entry(entry) {

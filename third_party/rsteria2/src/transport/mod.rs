@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicU64},
         Arc,
@@ -64,7 +64,7 @@ fn transport_config(brutal: Option<BrutalControl>, quic: &QuicParams) -> Transpo
     t
 }
 
-/// Create a client QUIC endpoint bound to an ephemeral local UDP port.
+/// Create a client QUIC endpoint using the supplied local socket.
 ///
 /// `canonical` is the address quinn will dial; it doubles as the fixed peer
 /// address presented to quinn when port hopping is active. When `obfs` and
@@ -76,6 +76,7 @@ pub(crate) fn build_endpoint(
     obfs: Option<Salamander>,
     hop: Option<HopConfig>,
     canonical: SocketAddr,
+    socket: UdpSocket,
 ) -> Result<Endpoint> {
     let mut client_config = ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
@@ -83,16 +84,8 @@ pub(crate) fn build_endpoint(
     ));
     client_config.transport_config(Arc::new(transport_config(brutal, quic)));
 
-    // Bind a local socket in the same address family as the server.
-    let bind_addr = if canonical.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let std_sock = std::net::UdpSocket::bind(bind_addr)?;
-
     let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
-    let inner = runtime.wrap_udp_socket(std_sock)?;
+    let inner = runtime.wrap_udp_socket(socket)?;
 
     let socket: Arc<dyn AsyncUdpSocket> =
         match ObfsHopSocket::new(inner.clone(), canonical, obfs, hop) {

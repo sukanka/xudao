@@ -1,13 +1,16 @@
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
 use tokio::io::AsyncReadExt;
 use tokio::net::{UdpSocket, lookup_host};
 use tokio::time::{sleep, timeout};
+use xudao_common::net::{OutboundSockets, ProtectorSlot};
 use xudao_proxy::probe::http_probe;
 use xudao_proxy::{Dialer, Hysteria2HopConfig, Hysteria2Outbound, Outbound, Target};
 
@@ -98,7 +101,7 @@ async fn serve(endpoint: &quinn::Endpoint) -> TestResult {
     Ok(())
 }
 
-async fn exercise(base_port: u16, hop_ports: &[u16], wait_for_hop: bool) -> TestResult {
+async fn exercise(ip: IpAddr, base_port: u16, hop_ports: &[u16], wait_for_hop: bool) -> TestResult {
     let hopping = (!hop_ports.is_empty()).then(|| Hysteria2HopConfig {
         ports: hop_ports
             .iter()
@@ -108,7 +111,7 @@ async fn exercise(base_port: u16, hop_ports: &[u16], wait_for_hop: bool) -> Test
         interval_secs: HOP_INTERVAL.as_secs()..=HOP_INTERVAL.as_secs(),
     });
     let outbound = Outbound::Hysteria2(Hysteria2Outbound::new_with_hopping(
-        "localhost",
+        &ip.to_string(),
         base_port,
         AUTH,
         Some(SNI),
@@ -116,7 +119,16 @@ async fn exercise(base_port: u16, hop_ports: &[u16], wait_for_hop: bool) -> Test
         None,
         hopping,
     ));
-    let dialer = Dialer::default();
+    let slot = Arc::new(ProtectorSlot::default());
+    let approvals = Arc::new(AtomicUsize::new(0));
+    slot.install({
+        let approvals = approvals.clone();
+        move |_: BorrowedFd<'_>| {
+            approvals.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    })?;
+    let dialer = Dialer::default().with_socket_policy(OutboundSockets::protected(slot));
     let target = Target::parse_authority("udp.example.invalid:53")?;
     let mut session = outbound.connect_udp(&target, &dialer).await?;
     session.send(b"before").await?;
@@ -136,6 +148,7 @@ async fn exercise(base_port: u16, hop_ports: &[u16], wait_for_hop: bool) -> Test
     )
     .await?;
     assert_eq!(probe.status, 204);
+    assert_eq!(approvals.load(Ordering::Relaxed), 1);
     Ok(())
 }
 
@@ -153,7 +166,7 @@ async fn base_port_and_deterministic_hop_ports() -> TestResult {
     let base = endpoint(ip)?;
     let base_port = base.local_addr()?.port();
     timeout(Duration::from_secs(5), async {
-        tokio::try_join!(serve(&base), exercise(base_port, &[], false))?;
+        tokio::try_join!(serve(&base), exercise(ip, base_port, &[], false))?;
         Ok::<(), Box<dyn Error>>(())
     })
     .await??;
@@ -165,7 +178,7 @@ async fn base_port_and_deterministic_hop_ports() -> TestResult {
         let hop = &hops[index % hops.len()];
         let ports = [hop.local_addr()?.port()];
         timeout(Duration::from_secs(5), async {
-            tokio::try_join!(serve(hop), exercise(base_port, &ports, false))?;
+            tokio::try_join!(serve(hop), exercise(ip, base_port, &ports, false))?;
             Ok::<(), Box<dyn Error>>(())
         })
         .await??;
@@ -212,7 +225,7 @@ async fn shared_quic_session_survives_the_hop_timer() -> TestResult {
     let base_port = unused_base.local_addr()?.port();
     timeout(Duration::from_secs(12), async {
         tokio::select! {
-            result = async { tokio::try_join!(serve(&server), exercise(base_port, &hop_ports, true)) } => {
+            result = async { tokio::try_join!(serve(&server), exercise(ip, base_port, &hop_ports, true)) } => {
                 result?;
                 Ok::<(), Box<dyn Error>>(())
             }

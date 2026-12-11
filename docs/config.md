@@ -223,8 +223,11 @@ the current port again. An interval range is sampled anew between hops. The
 server must route each candidate port to the same Hysteria2 service. TCP
 streams, UDP sessions, and health probes share the authenticated QUIC connection.
 Hysteria2 resolves the server hostname through the configured proxy-server
-resolver before `rsteria2` opens the QUIC connection. `rsteria2` handles
-hopping on one unmarked UDP socket with a fixed source port.
+resolver for each new QUIC connection. The proxy dialer opens a UDP socket
+for the resolved address and applies the outbound mark, Linux TUN interface
+selection or Android socket protection as configured. `rsteria2` uses that
+socket for the initial handshake and every hop, with a fixed source port.
+A reconnect opens a fresh socket using the current outbound policy.
 
 Translation pending (2026-12-09) for this configuration section.
 
@@ -1432,9 +1435,9 @@ Limitations:
 - A `UDP ASSOCIATE` request with port zero is matched by client IP. Only one
   such port-less association per client IP is unambiguous; additional port-less
   associations are ignored for datagram delivery until the first one closes.
-- Hysteria2 resolves its server hostname through the configured proxy-server
-  resolver, then uses `rsteria2`'s internal QUIC socket; the outbound mark is
-  not applied there. Other UDP outbound sockets are marked.
+- Hysteria2 uses the proxy dialer's UDP socket for its `rsteria2` QUIC transport.
+  TCP streams, UDP sessions, and health checks through the same Hysteria2
+  connection share that socket's mark and interface binding.
 - VMess UDP uses command 0x02 and one AEAD chunk per datagram. It cannot
   represent zero-length datagrams (an empty chunk terminates the session),
   caps payloads at 65,519 bytes, and its 16-bit chunk counter allows at most
@@ -1492,8 +1495,8 @@ Mapping and deviations:
   only main-table default is an ECMP route with no single device. A global
   pin or a more-specific kernel route can provide an egress in that topology.
   Existing connections keep their device. The option covers sockets created
-  by the proxy dialer or DNS resolver. Library-owned Hysteria2 sockets,
-  system name resolution, and pre-start downloads use their existing routes.
+  by the proxy dialer or DNS resolver, including Hysteria2 QUIC. System name
+  resolution and pre-start downloads use their existing routes.
   Per-node `interface-name` is unsupported. [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 - Forwarded `dns-hijack` requires `dns.enable`. `any:53` and `udp://any:53`
   select UDP/53. `tcp://any:53` selects TCP/53. Other selectors produce a warning.

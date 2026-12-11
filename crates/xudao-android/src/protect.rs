@@ -68,8 +68,8 @@ mod tests {
             assert!(!can_protect_socket(&slot, path));
         }
         assert!(sockets.permits(SocketPath::DirectDoq));
+        assert!(sockets.permits(SocketPath::Hysteria2));
         for path in [
-            SocketPath::Hysteria2,
             SocketPath::Tuic,
             SocketPath::SystemLookup,
             SocketPath::ProviderDownload,
