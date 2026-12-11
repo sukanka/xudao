@@ -24,6 +24,9 @@ Source3:        xudao.tmpfiles
 Source4:        config.toml.example
 Source5:        LICENSE
 Source6:        SOURCE-NOTICES.txt
+Source7:        xudao-process@.socket
+Source8:        xudao-process@.service
+Source9:        xudao-process-login.conf
 
 Requires(pre):  /usr/bin/getent
 Requires(pre):  /usr/sbin/groupadd
@@ -49,6 +52,9 @@ requires a binary built with the ebpf feature, a kernel with BTF at
 %install
 install -Dm0755 %{SOURCE0} %{buildroot}%{_bindir}/xudao
 install -Dm0644 %{SOURCE1} %{buildroot}%{_unitdir}/xudao.service
+install -Dm0644 %{SOURCE7} %{buildroot}%{_unitdir}/xudao-process@.socket
+install -Dm0644 %{SOURCE8} %{buildroot}%{_unitdir}/xudao-process@.service
+install -Dm0644 %{SOURCE9} %{buildroot}%{_unitdir}/user@.service.d/xudao-process.conf
 install -Dm0644 %{SOURCE2} %{buildroot}%{_sysusersdir}/xudao.conf
 install -Dm0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/xudao.conf
 install -Dm0644 %{SOURCE4} %{buildroot}%{_datadir}/xudao/config.toml.example
@@ -115,6 +121,9 @@ fi
 %defattr(-,root,root,-)
 %attr(0755,root,root) %{_bindir}/xudao
 %attr(0644,root,root) %{_unitdir}/xudao.service
+%attr(0644,root,root) %{_unitdir}/xudao-process@.socket
+%attr(0644,root,root) %{_unitdir}/xudao-process@.service
+%attr(0644,root,root) %{_unitdir}/user@.service.d/xudao-process.conf
 %attr(0644,root,root) %{_sysusersdir}/xudao.conf
 %attr(0644,root,root) %{_tmpfilesdir}/xudao.conf
 %attr(0644,root,root) %{_datadir}/xudao/config.toml.example

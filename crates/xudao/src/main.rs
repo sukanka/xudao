@@ -18,6 +18,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Serve the systemd-activated local process observer for one login user.
+    #[cfg(target_os = "linux")]
+    ProcessHelper,
     /// Run the proxy daemon.
     Run {
         /// Data directory for providers and CLI profile state (mihomo `-d`).
@@ -38,12 +41,12 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Run { directory, config } => run(config, directory).await,
-        Command::Check { directory, config } => check(config, directory).await,
+fn main() -> anyhow::Result<()> {
+    match Cli::parse().command {
+        #[cfg(target_os = "linux")]
+        Command::ProcessHelper => Ok(xudao_datapath::process::serve_process_observer()?),
+        Command::Run { directory, config } => run(config, directory),
+        Command::Check { directory, config } => check(config, directory),
     }
 }
 
@@ -57,6 +60,7 @@ fn base_directory(config: &Path, directory: Option<PathBuf>) -> PathBuf {
     })
 }
 
+#[tokio::main]
 async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
     let prepared = prepare_config(path.clone(), base.clone())
@@ -188,6 +192,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::main]
 async fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
     let profile = ProfileStore::new(&base);

@@ -4253,6 +4253,7 @@ dependencies = [
  "xudao-common",
  "xudao-config",
  "xudao-core",
+ "xudao-datapath",
 ]
 
 [[package]]
@@ -4375,8 +4376,10 @@ dependencies = [
  "aya-obj",
  "ipnet",
  "libc",
+ "nix",
  "object",
  "rustix",
+ "serde",
  "serde_json",
  "socket2",
  "thiserror 2.0.21",

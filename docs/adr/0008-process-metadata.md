@@ -11,6 +11,25 @@
   warnings/metrics, and IPv6 e2e coverage remain pending. See the checklist
   below.
 
+## Linux service amendment, 2026-12-11
+
+A packaged proxy runs as a dedicated service UID. Exact socket diagnostics can
+identify a desktop user's socket, but procfs denies the proxy access to that
+user's descriptor links and executable. For login users, the system manager
+owns a local socket and starts an observer as the socket owner's **ordinary
+UID with an empty capability set**. Each request supplies a client tuple. Both
+sides check it in their own namespace and compare the kernel socket identity.
+The observer looks only for its own UID's descriptor and reads the executable
+of its verified holder. A missing observer, a different namespace, permission
+denial or an exhausted budget leaves the process fields empty.
+
+For Linux, this amends the proposed cache, `comm` and rule-trigger details
+below. A new flow performs a fresh tuple lookup and checks for a single
+visible descriptor holder within the scan budget. The executable target
+and its basename supply the same process fields that mihomo exposes. Strict
+lookup follows rule evaluation order. Always requests identity for dashboard
+records regardless of rules. [Linux process attribution](../linux-process.md)
+
 ## Context
 
 `xudao-rules` parses and matches `PROCESS-NAME`, `PROCESS-PATH`, and `UID`, and

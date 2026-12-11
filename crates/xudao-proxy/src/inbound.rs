@@ -47,7 +47,7 @@ pub struct ProcessMetadata {
     pub uid: u32,
     /// Process ID that owns the socket, when known.
     pub pid: Option<u32>,
-    /// `/proc/<pid>/comm`, trimmed to the kernel's 15-character limit.
+    /// Basename of the verified executable on Linux.
     pub name: Option<Arc<str>>,
     /// Raw `/proc/<pid>/exe` target, including a ` (deleted)` suffix.
     pub path: Option<Arc<str>>,

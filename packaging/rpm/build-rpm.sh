@@ -164,6 +164,8 @@ mkdir -p "$top/BUILD" "$top/BUILDROOT" "$top/RPMS" "$top/SOURCES" \
 cp "$binary" "$top/SOURCES/xudao"
 chmod 0755 "$top/SOURCES/xudao"
 cp "$unit" "$top/SOURCES/xudao.service"
+cp "$script_dir/../common/xudao-process@.socket" "$script_dir/../common/xudao-process@.service" \
+    "$script_dir/../common/xudao-process-login.conf" "$top/SOURCES/"
 cp "$script_dir/../common/xudao.sysusers" "$top/SOURCES/xudao.sysusers"
 cp "$script_dir/../common/xudao.tmpfiles" "$top/SOURCES/xudao.tmpfiles"
 cp "$config" "$top/SOURCES/config.toml.example"
@@ -225,10 +227,13 @@ printf '%s\n' "$changelog" | grep -q "$version" ||
 
 file_list=$(rpmq -l "$rpm_file")
 file_count=$(printf '%s\n' "$file_list" | grep -c .)
-[ "$file_count" -eq 7 ] || fail "unexpected payload file count: $file_count"
+[ "$file_count" -eq 10 ] || fail "unexpected payload file count: $file_count"
 for path in \
     /usr/bin/xudao \
     /usr/lib/systemd/system/xudao.service \
+    /usr/lib/systemd/system/xudao-process@.socket \
+    /usr/lib/systemd/system/xudao-process@.service \
+    /usr/lib/systemd/system/user@.service.d/xudao-process.conf \
     /usr/lib/sysusers.d/xudao.conf \
     /usr/lib/tmpfiles.d/xudao.conf \
     /usr/share/xudao/config.toml.example \
@@ -246,6 +251,9 @@ file_meta=$(rpmq --qf \
 for path in \
     /usr/bin/xudao \
     /usr/lib/systemd/system/xudao.service \
+    /usr/lib/systemd/system/xudao-process@.socket \
+    /usr/lib/systemd/system/xudao-process@.service \
+    /usr/lib/systemd/system/user@.service.d/xudao-process.conf \
     /usr/lib/sysusers.d/xudao.conf \
     /usr/lib/tmpfiles.d/xudao.conf \
     /usr/share/xudao/config.toml.example \

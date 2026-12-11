@@ -257,15 +257,15 @@ compare kernel plans with userspace first match.
   An HTTP `proxy` selector uses the active engine's outbound transport. [Live provider updates](provider-live-updates.md) ·
   [ADR 0020](adr/0020-provider-fetch-routing.md) · [ADR 0025](adr/0025-provider-live-updates.md)
 - Process/UID metadata is attributed for Linux-local TCP connections and TUN UDP
-  flows through `NETLINK_SOCK_DIAG`, with a bounded `/proc` scan only when
-  process rules need it. Forwarded and container flows have no local socket in
-  the proxy namespace and cannot match process/UID conditions; the connection
-  continues. On Android API 29+, the native adapters can look up the UID of
+  flows through `NETLINK_SOCK_DIAG`. An evaluated process condition or `always`
+  requests a bounded executable lookup. The packaged service uses an unprivileged
+  login-user observer for cross-UID lookup. Forwarded flows continue with empty
+  process fields. On Android API 29+, the native adapters can look up the UID of
   an established TCP connection or an admitted UDP flow using the original
   local VPN tuple. eBPF process attribution remains pending. For the forwarded
   eBPF fast path and Linux process matching, see
-  [ADR 0012](adr/0012-ebpf-proxied-redirect.md) and
-  [ADR 0008](adr/0008-process-metadata.md).
+  [ADR 0012](adr/0012-ebpf-proxied-redirect.md),
+  [ADR 0008](adr/0008-process-metadata.md) and [Linux process attribution](linux-process.md).
 - Bound file size, nesting depth, and alias expansion.
 - See `docs/config.md`.
 

@@ -199,7 +199,12 @@ if [ "$strip_binary" -eq 1 ] && command -v strip >/dev/null 2>&1; then
     fi
 fi
 
-install -Dm0644 "$unit" "$pkgroot/usr/lib/systemd/system/xudao.service"
+unitdir="$pkgroot/usr/lib/systemd/system"
+install -Dm0644 "$unit" "$unitdir/xudao.service"
+for template in xudao-process@.socket xudao-process@.service; do
+    install -Dm0644 "$script_dir/../common/$template" "$unitdir/$template"
+done
+install -Dm0644 "$script_dir/../common/xudao-process-login.conf" "$unitdir/user@.service.d/xudao-process.conf"
 install -Dm0644 "$script_dir/../common/xudao.sysusers" \
     "$pkgroot/usr/lib/sysusers.d/xudao.conf"
 install -Dm0644 "$script_dir/../common/xudao.tmpfiles" \

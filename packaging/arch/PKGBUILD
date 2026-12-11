@@ -38,10 +38,15 @@ build() {
 
 package() {
     cd "$pkgname-$pkgver"
-    install -Dm0755 target/release/xudao \
+    install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/xudao" \
         "$pkgdir/usr/bin/xudao"
     install -Dm0644 packaging/common/xudao.service \
         "$pkgdir/usr/lib/systemd/system/xudao.service"
+    for template in xudao-process@.socket xudao-process@.service; do
+        install -Dm0644 "packaging/common/$template" "$pkgdir/usr/lib/systemd/system/$template"
+    done
+    install -Dm0644 packaging/common/xudao-process-login.conf \
+        "$pkgdir/usr/lib/systemd/system/user@.service.d/xudao-process.conf"
     install -Dm0644 packaging/common/xudao.sysusers \
         "$pkgdir/usr/lib/sysusers.d/xudao.conf"
     install -Dm0644 packaging/common/xudao.tmpfiles \

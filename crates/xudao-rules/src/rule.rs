@@ -651,7 +651,11 @@ impl Rule {
         }
     }
 
-    fn matches(&self, flow: &Flow<'_>) -> bool {
+    pub fn matches(&self, flow: &Flow<'_>) -> bool {
+        self.matches_with_process(flow, &mut || {})
+    }
+
+    fn matches_with_process(&self, flow: &Flow<'_>, find_process: &mut impl FnMut()) -> bool {
         match self {
             Self::Domain { value, .. } => flow
                 .domain
@@ -691,16 +695,28 @@ impl Rule {
                 flow.domain.is_some_and(|domain| matcher.matches(domain))
             }
             Self::ProcessName { value, .. } => {
+                find_process();
                 flow.process_name.is_some_and(|process| process == value)
             }
-            Self::ProcessPath { value, .. } => flow.process_path.is_some_and(|path| path == value),
-            Self::Uid { value, .. } => flow.uid.is_some_and(|uid| uid == *value),
-            Self::And { rules, .. } => {
-                !rules.is_empty() && rules.iter().all(|rule| rule.matches(flow))
+            Self::ProcessPath { value, .. } => {
+                find_process();
+                flow.process_path.is_some_and(|path| path == value)
             }
-            Self::Or { rules, .. } => rules.iter().any(|rule| rule.matches(flow)),
+            Self::Uid { value, .. } => {
+                find_process();
+                flow.uid.is_some_and(|uid| uid == *value)
+            }
+            Self::And { rules, .. } => {
+                !rules.is_empty()
+                    && rules
+                        .iter()
+                        .all(|rule| rule.matches_with_process(flow, find_process))
+            }
+            Self::Or { rules, .. } => rules
+                .iter()
+                .any(|rule| rule.matches_with_process(flow, find_process)),
             Self::Not { rules, .. } => match rules.as_slice() {
-                [rule] => !rule.matches(flow),
+                [rule] => !rule.matches_with_process(flow, find_process),
                 _ => false,
             },
             Self::Match { .. } => true,
@@ -1057,6 +1073,24 @@ impl Engine {
             .iter()
             .find(|rule| rule.matches(flow))
             .map(|rule| (rule.target(), rule))
+    }
+
+    /// First match, or the suffix to resume once the first evaluated process condition has data.
+    pub fn match_until_process(
+        &self,
+        flow: &Flow<'_>,
+    ) -> std::ops::ControlFlow<&[Rule], Option<&Rule>> {
+        for (index, rule) in self.rules.iter().enumerate() {
+            let mut requested = false;
+            let matched = rule.matches_with_process(flow, &mut || requested = true);
+            if requested {
+                return std::ops::ControlFlow::Break(&self.rules[index..]);
+            }
+            if matched {
+                return std::ops::ControlFlow::Continue(Some(rule));
+            }
+        }
+        std::ops::ControlFlow::Continue(None)
     }
 
     pub fn rules(&self) -> &[Rule] {
