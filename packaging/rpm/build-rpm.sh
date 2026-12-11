@@ -4,6 +4,10 @@
 # The recipe does not compile Rust code. It stages the binary, unit,
 # sysusers/tmpfiles files, sample config, and LICENSE as Source* entries,
 # builds in a temporary _topdir, inspects the result, and never installs it.
+# Before building it verifies that the binary embeds the exact trusted generic
+# eBPF object, and it repeats that check on the extracted payload. The check is
+# offline and does not execute the target binary, so cross-architecture
+# packages are supported.
 set -eu
 umask 022
 export TZ=UTC
@@ -15,6 +19,7 @@ repo_root=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 binary="$repo_root/target/release/xudao"
 config="$repo_root/examples/minimal.toml"
 unit="$repo_root/packaging/common/xudao.service"
+ebpf_object="${XUDAO_EBPF_OBJECT:-$repo_root/target/ebpf/xudao-ebpf.o}"
 output_dir="$repo_root/target/packages"
 version=""
 release="1"
@@ -30,6 +35,9 @@ Options:
   --binary PATH     Release binary (default: target/release/xudao)
   --config PATH     Example configuration (default: examples/minimal.toml)
   --unit PATH       systemd unit (default: packaging/common/xudao.service)
+  --ebpf-object PATH
+                    Trusted generic eBPF object to require (default:
+                    target/ebpf/xudao-ebpf.o, or XUDAO_EBPF_OBJECT)
   --output DIR      Output directory (default: target/packages)
   --version VERSION Package version (default: binary --version)
   --release REL     RPM release (default: 1)
@@ -40,6 +48,7 @@ Options:
 Environment:
   SOURCE_DATE_EPOCH Reproducible build timestamp (default: HEAD commit time)
   XUDAO_RPM_MAINTAINER
+  XUDAO_EBPF_OBJECT Trusted generic eBPF object (overridden by --ebpf-object)
 EOF
 }
 
@@ -55,6 +64,10 @@ while [ "$#" -gt 0 ]; do
         ;;
     --unit)
         unit=$2
+        shift 2
+        ;;
+    --ebpf-object)
+        ebpf_object=$2
         shift 2
         ;;
     --output)
@@ -96,6 +109,15 @@ done
 }
 [ -f "$unit" ] || {
     echo "error: systemd unit not found: $unit" >&2
+    exit 1
+}
+[ -n "$ebpf_object" ] || {
+    echo "error: --ebpf-object must not be empty" >&2
+    exit 1
+}
+[ -f "$ebpf_object" ] || {
+    echo "error: trusted eBPF object not found: $ebpf_object" >&2
+    echo "build it with: cargo xtask ebpf build" >&2
     exit 1
 }
 for tool in rpmbuild rpm rpm2cpio cpio; do
@@ -178,6 +200,11 @@ sed \
     -e "s|@CHANGELOG_DATE@|$changelog_date|g" \
     -e "s|@MAINTAINER@|$maintainer_escaped|g" \
     "$script_dir/xudao.spec" >"$top/SPECS/xudao.spec"
+
+# Fail before rpmbuild when the input daemon is featureless or embeds a
+# different/empty object. The extracted-payload check below is the final gate.
+sh "$script_dir/../common/verify-ebpf-object.sh" embedded \
+    "$ebpf_object" "$binary"
 
 rpmbuild -bb --define "_topdir $top" --define "_dbpath $rpmdb" \
     --define "_buildhost reproducible" \
@@ -301,6 +328,10 @@ mkdir -p "$extract"
     rpm2cpio "$rpm_file" | cpio -idm --quiet
 )
 unit_path="$extract/usr/lib/systemd/system/xudao.service"
+payload_binary="$extract/usr/bin/xudao"
+[ -f "$payload_binary" ] || fail "missing packaged daemon"
+sh "$script_dir/../common/verify-ebpf-object.sh" embedded \
+    "$ebpf_object" "$payload_binary"
 [ -f "$unit_path" ] || fail "missing packaged systemd unit"
 unit_text=$(cat "$unit_path")
 for expected in \

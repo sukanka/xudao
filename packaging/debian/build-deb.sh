@@ -17,6 +17,7 @@ repo_root=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 binary="$repo_root/target/release/xudao"
 config="$repo_root/examples/minimal.toml"
 unit="$repo_root/packaging/common/xudao.service"
+ebpf_object="${XUDAO_EBPF_OBJECT:-$repo_root/target/ebpf/xudao-ebpf.o}"
 output_dir="$repo_root/target/packages"
 version=""
 revision="1"
@@ -35,6 +36,8 @@ Options:
   --binary PATH       Release binary (default: target/release/xudao)
   --config PATH       Example configuration (default: examples/minimal.toml)
   --unit PATH         systemd unit (default: packaging/common/xudao.service)
+  --ebpf-object PATH  Trusted generic eBPF object to require (default:
+                      target/ebpf/xudao-ebpf.o, or XUDAO_EBPF_OBJECT)
   --output DIR        Output directory (default: target/packages)
   --version VERSION   Package version (default: binary --version)
   --revision REV      Debian revision (default: 1)
@@ -48,6 +51,7 @@ Environment:
   SOURCE_DATE_EPOCH   Reproducible build timestamp (default: HEAD commit time)
   XUDAO_DEB_MAINTAINER
   XUDAO_DEB_DEPENDS
+  XUDAO_EBPF_OBJECT   Trusted generic eBPF object (overridden by --ebpf-object)
 EOF
 }
 
@@ -63,6 +67,10 @@ while [ "$#" -gt 0 ]; do
         ;;
     --unit)
         unit=$2
+        shift 2
+        ;;
+    --ebpf-object)
+        ebpf_object=$2
         shift 2
         ;;
     --output)
@@ -116,6 +124,15 @@ done
 }
 [ -f "$unit" ] || {
     echo "error: systemd unit not found: $unit" >&2
+    exit 1
+}
+[ -n "$ebpf_object" ] || {
+    echo "error: --ebpf-object must not be empty" >&2
+    exit 1
+}
+[ -f "$ebpf_object" ] || {
+    echo "error: trusted eBPF object not found: $ebpf_object" >&2
+    echo "build it with: cargo xtask ebpf build" >&2
     exit 1
 }
 
@@ -198,6 +215,11 @@ if [ "$strip_binary" -eq 1 ] && command -v strip >/dev/null 2>&1; then
         echo "warning: strip failed; packaging the binary unstripped" >&2
     fi
 fi
+
+# Refuse a featureless or empty-object daemon. This is an offline exact-byte
+# check and never executes the binary, so cross-architecture packages work.
+sh "$script_dir/../common/verify-ebpf-object.sh" embedded \
+    "$ebpf_object" "$pkgroot/usr/bin/xudao"
 
 unitdir="$pkgroot/usr/lib/systemd/system"
 install -Dm0644 "$unit" "$unitdir/xudao.service"
