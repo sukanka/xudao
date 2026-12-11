@@ -285,25 +285,28 @@ TUN 设备或重复项。TC 不会挂载 WAN 入口、本机输出或 TUN 设备
 `max_rules` 限制每个地址族编译出的计划大小，默认 16,384，硬上限 65,536。
 
 `[ebpf]` 拓扑变更需要重启；编译出的规则映射仍按现有发布协议在进程内重载。
-挂载状态与配置是否启用不同：重启后应看到带接口列表的 `eBPF fast path started`
-日志；不可用时记录 `eBPF fast path unavailable` 和稳定错误码。此前在 eBPF 关闭
-时写入的列表不会生效；新默认值下它会被自动尝试。若要继续让它不生效，请显式
-设置 `enable = false`。
+重启后，转发 TC 作用域记录带接口列表的 `eBPF fast path started`；请求本机输出时
+记录带 generation 和 IPv4/IPv6 规则数的 `local-output TCP DIRECT admission started`。
+不可用时记录 `eBPF fast path unavailable` 或 `local-output TCP DIRECT admission
+unavailable` 和稳定错误码。此前在 eBPF 关闭时写入的列表不会生效；新默认值下它会被
+自动尝试。若要继续让它不生效，请显式设置 `enable = false`。
 
 #### 本机输出 TCP DIRECT
 
-转发 TC 与本机输出是两条独立路径。本机输出在 `inet xudao` output NAT 链中运行，
-位于现有 mark/DNS/bypass/地址族门禁之后、TCP `redirect` 之前。受信任的内嵌对象
-提供无标记的 `SOCKET_FILTER` 程序，由 `nft_compat` `xt_bpf` revision 1 以
-`XT_BPF_MODE_FD_ELF` 执行；只持有程序 FD，不使用 pin 或任意路径。
+转发 TC 与本机输出是两条独立路径。安装期间，本机 hook 在 `inet xudao` output NAT
+链中创建私有 `local_tcp_direct` 链和两条 jump，位于现有 mark/DNS/bypass/地址族
+门禁之后、TCP `redirect` 之前；移除 hook 会删除这些 jump 和链，恢复普通 redirect。
+受信任的内嵌对象提供无标记的 `SOCKET_FILTER` 程序，由 `nft_compat` `xt_bpf`
+revision 1 以 `XT_BPF_MODE_FD_ELF` 执行；只持有程序 FD，不使用 pin 或任意路径。
 
 | 路径     | 钩子                          | 范围               | 激活项       |
 | -------- | ----------------------------- | ------------------ | ------------ |
 | 转发 TC  | LAN `clsact` ingress          | 转发流量           | `interfaces` |
 | 本机 TCP | `output_nat`，TCP redirect 前 | 本机生成的初始 SYN | `local_tcp`  |
 
-`local_tcp` 仅限 Linux，默认 false。它需要 `enable = true`；`enable = false` 时
-不生效。只接受字面 IPv4/IPv6 目标规则，且动作必须是无条件 DIRECT。报文必须是普通初始 SYN：IPv4 为 IHL 5、无选项和分片；IPv6 为固定
+`local_tcp` 仅限 Linux，默认 false；Linux 的 `enable = true` 默认值不会自动启用它。
+它需要 `enable = true`；`enable = false` 时不生效。只接受字面 IPv4/IPv6 目标规则，
+且动作必须是无条件 DIRECT。报文必须是普通初始 SYN：IPv4 为 IHL 5、无选项和分片；IPv6 为固定
 头、下一头部 TCP、无扩展头，且不是 IPv4-mapped 或畸形报文。端口 53、UDP、Punt、
 Proxy、条件 TCP、域名、进程/UID、逻辑、translated、unknown、fake-IP、嗅探和首条
 规则屏障均回退。它不改变全局 `mode`、fake-IP 或嗅探；IPv6 沿用现有 IPv6 TCP
@@ -314,6 +317,13 @@ Proxy、条件 TCP、域名、进程/UID、逻辑、translated、unknown、fake-
 `require` 只作用于实际请求的消费者。`local_tcp = true` 且 `interfaces = []` 合法；
 `require = true` 只约束本机准入，不把空列表当作缺少 TC。两者都请求时严格模式要求
 两者；`require = false` 时各自独立回退，本机回退为普通 redirect。
+
+两个作用域从同一受信任对象加载各自独立的 map/state 实例。名称和 ABI 相同，但内核
+对象和 ID 不同；不要把某一个 `bpftool` map id 当作唯一权威。重载时，本机输出先在
+自己外层 map 的非活动槽中准备两族新内层 map，旧代仍可使用；随后把本机 publication
+word 写零并 drain，之后才切换用户态快照；快照可见后才写入新代并恢复。TC 独立完成
+自己的暂存与恢复。若在暂存前就已干净地校验拒绝，原先的活动作用域应保持不变；
+若暂存或屏障状态不确定，则写零/drain 并回退到 redirect。
 
 ```toml
 [ebpf]
@@ -333,15 +343,23 @@ sudo modprobe xt_bpf
 守护进程继续只使用 `CAP_BPF`/`CAP_NET_ADMIN`。`require = false` 时，缺少模块或
 准入失败回退到 redirect；`require = true` 时对请求范围按启动或重载失败处理。
 
-仅配置不是证据。产生流量后检查私有链：
+仅配置、已加载的 socket filter，或计数为零的规则都不是流量证据。产生流量后检查
+私有链：
 
 ```sh
 sudo nft list chain inet xudao local_tcp_direct
 ```
 
-已安装规则在 match 后带原生 counter。计数为正表示本机 SYN 已被接纳；规则存在但
-计数为零表示尚未看到匹配 SYN；空链表示未安装准入。`ebpf.*` 日志报告资格、回退
-和失败，但正向计数才是数据面观察。该准入不作性能声明。
+链不存在表示 hook 未安装；存在时其中恰好有一条规则。正向计数（以及 peer 观察）
+才表示本机 SYN 已被接纳；计数为零表示尚未看到匹配 SYN。守护进程会记录
+`local-output TCP DIRECT admission started`（含 generation 与 IPv4/IPv6 规则数）
+或带稳定 `ebpf.local_tcp.*` 错误码的 `local-output TCP DIRECT admission
+unavailable`；重载被拒时记录 `local-output TCP admission rejected`，前置条件
+丢失时记录 `... prerequisites changed`。日志和计数才是观察依据；不要从配置或
+已加载程序推断流量。该准入不作性能声明。
 
-状态：ADR 0039 已接受；实现和产品 E2E 仍待完成，上述命令描述已接受契约，不代表
-当前构建已经安装该链。
+本机特权 fixture 已在本内核通过，使用 `0f514800` 二进制与 fixture `2fb59c9`。
+它覆盖了 IPv4/IPv6 字面 DIRECT、不匹配 v4/v6 miss 走 redirect、TCP/53、UDP 与
+UDP/53 不进入本准入、跨策略交换重载的既有 TCP 流、后续外部 output filter，以及
+清理。它运行在一次性网络命名空间，不是主机部署，也不作性能声明。fixture 不加载
+或卸载可选模块；要求 `xt_bpf`/`nft_compat` 已加载，optional 模式在缺失时跳过。
