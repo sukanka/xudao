@@ -157,7 +157,7 @@ impl Drop for LocalTcpHook {
 }
 
 fn chain_create_script() -> String {
-    format!("add chain inet {TABLE_NAME} {LOCAL_CHAIN}\n")
+    format!("create chain inet {TABLE_NAME} {LOCAL_CHAIN}\n")
 }
 
 fn dispatch_script(redirect: u64) -> String {
@@ -1212,6 +1212,14 @@ mod tests {
     }
 
     #[test]
+    fn chain_create_script_is_exclusive() {
+        assert_eq!(
+            chain_create_script(),
+            format!("create chain inet {TABLE_NAME} {LOCAL_CHAIN}\n")
+        );
+    }
+
+    #[test]
     fn foreign_early_or_equal_output_hooks_are_rejected() {
         let own = json!({"chain": {"family": "inet", "table": "xudao", "name": "output_nat", "hook": "output", "prio": -100}});
         let early = json!({"chain": {"family": "inet", "table": "firewall", "hook": "output", "prio": -150}});
@@ -1334,6 +1342,16 @@ mod tests {
         assert!(foreign_chain_exists());
         assert_eq!(foreign_rule_count(), 1);
         let filter = load_socket_filter().expect("load socket filter");
+
+        // Exclusive create: the first create succeeds and a duplicate fails.
+        super::super::run_nft(&chain_create_script()).expect("exclusive chain create");
+        assert!(
+            super::super::run_nft(&chain_create_script()).is_err(),
+            "duplicate private chain creation must fail"
+        );
+        assert!(chain_exists(LOCAL_CHAIN).expect("exclusive chain exists"));
+        super::super::run_nft(&format!("delete chain inet {TABLE_NAME} {LOCAL_CHAIN}\n"))
+            .expect("remove exclusive chain");
 
         // A pre-existing private chain with a foreign rule is a collision and
         // must be left untouched, including its rule.
