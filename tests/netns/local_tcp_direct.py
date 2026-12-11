@@ -37,12 +37,16 @@ sys.dont_write_bytecode = True
 
 from ebpf_bench import BenchmarkError, Netns, ROOT, Skip, exe_in, read_line
 
+# Documentation destinations keep DIRECT proofs outside the pre-exempt bypass
+# ranges. The router's local source is private/ULA on purpose: peer replies then
+# match the existing bypass returns and reach the local socket instead of the
+# hybrid prerouting TPROXY.
 DIRECT4 = "198.51.100.2"
 DIRECT6 = "2001:db8:100::2"
 MISS4 = "203.0.113.2"
 MISS6 = "2001:db8:101::2"
-ROUTER4 = "198.51.100.1"
-ROUTER6 = "2001:db8:100::1"
+ROUTER4 = "10.99.0.1"
+ROUTER6 = "fd00:99::1"
 TCP_PORT = 19010
 UDP_PORT = 19010
 DNS_PORT = 53
@@ -188,6 +192,8 @@ def peer_main(events_path):
                 if kind == socket.SOCK_STREAM:
                     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 listener.bind((host, port))
+                if kind == socket.SOCK_STREAM:
+                    listener.listen(16)
                 listeners.append((listener, host, port, kind))
     except OSError as error:
         print(f"peer bind failed: {error}", flush=True)
@@ -250,6 +256,7 @@ def policy_text(swapped):
     reject4_net = ipaddress.ip_network(f"{reject4}/24", strict=False)
     reject6_net = ipaddress.ip_network(f"{reject6}/64", strict=False)
     return f"""mode: rule
+mixed-port: 17890
 log-level: debug
 tun:
   enable: true
@@ -293,6 +300,8 @@ def configure_network(router, peer):
     router.run("ip", "link", "set", "lt-route", "addrgenmode", "eui64")
     router.run("ip", "addr", "add", f"{ROUTER4}/24", "dev", "lt-route")
     router.run("ip", "-6", "addr", "add", f"{ROUTER6}/64", "dev", "lt-route", "nodad")
+    router.run("ip", "route", "add", "198.51.100.0/24", "dev", "lt-route", "src", ROUTER4)
+    router.run("ip", "-6", "route", "add", "2001:db8:100::/64", "dev", "lt-route", "src", ROUTER6)
     router.run("ip", "route", "add", "203.0.113.0/24", "dev", "lt-route", "src", ROUTER4)
     router.run("ip", "-6", "route", "add", "2001:db8:101::/64", "dev", "lt-route", "src", ROUTER6)
 
@@ -305,6 +314,8 @@ def configure_network(router, peer):
     peer.run("ip", "addr", "add", f"{MISS4}/32", "dev", "lt-peer")
     peer.run("ip", "-6", "addr", "add", f"{DIRECT6}/64", "dev", "lt-peer", "nodad")
     peer.run("ip", "-6", "addr", "add", f"{MISS6}/128", "dev", "lt-peer", "nodad")
+    peer.run("ip", "route", "add", "10.99.0.0/24", "dev", "lt-peer")
+    peer.run("ip", "-6", "route", "add", "fd00:99::/64", "dev", "lt-peer")
 
 
 @contextmanager
@@ -456,7 +467,8 @@ def run_tcp(router, cpu, host, port, payload, expect_ok):
         require(status["mark"] == 0, f"{host}:{port}: client socket SO_MARK is {status['mark']}, want 0")
         require(not status["proxy_env"], f"{host}:{port}: proxy environment leaked into the client")
         if expect_ok:
-            require(read_line(process, 10) == "ok", f"{host}:{port}: client did not receive its echo")
+            line = read_line(process, 10)
+            require(line == "ok", f"{host}:{port}: client did not receive its echo: {line}")
             require(process.wait(10) == 0, f"{host}:{port}: client failed")
         else:
             try:
@@ -476,7 +488,8 @@ def run_udp(router, cpu, host, port, payload):
         status = json.loads(read_line(process, 10))
         require(status["mark"] == 0, f"{host}:{port}: client socket SO_MARK is {status['mark']}, want 0")
         require(not status["proxy_env"], f"{host}:{port}: proxy environment leaked into the client")
-        require(read_line(process, 10) == "ok", f"{host}:{port}: UDP echo failed")
+        line = read_line(process, 10)
+        require(line == "ok", f"{host}:{port}: UDP echo failed: {line}")
         require(process.wait(10) == 0, f"{host}:{port}: UDP client failed")
 
 
@@ -759,6 +772,21 @@ def run(args):
             require(not errors, "; ".join(errors))
             completed = True
         finally:
+            if not completed:
+                try:
+                    if events.exists():
+                        print(f"peer events:\n{events.read_text()[-4096:]}", file=sys.stderr)
+                except OSError as error:
+                    print(f"cannot read peer events: {error}", file=sys.stderr)
+                for command in (
+                    ("nft", "-j", "list", "chain", "inet", "xudao", "local_tcp_direct"),
+                    ("nft", "-j", "list", "chain", "inet", "xudao", "output_nat"),
+                    ("ss", "-ltn"),
+                ):
+                    try:
+                        print(f"--- {' '.join(command)} ---\n{router.run(*command)}", file=sys.stderr)
+                    except Exception as error:
+                        print(f"cannot run {' '.join(command)}: {error}", file=sys.stderr)
             log_stream.close()
             if daemon.poll() is None:
                 daemon.kill()
