@@ -425,6 +425,13 @@ impl KernelStage {
     }
 }
 
+#[derive(Clone, Copy)]
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+enum KernelScope {
+    Tc,
+    Local,
+}
+
 /// Control-plane ownership of resources that follow a published snapshot.
 /// Traffic handlers never take this lock.
 pub(crate) struct RunningGeneration {
@@ -437,6 +444,12 @@ pub(crate) struct RunningGeneration {
     ebpf: Option<EbpfServer>,
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     local_ebpf: Option<LocalTcpServer>,
+    #[cfg(test)]
+    #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+    restore_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+    restore_scope_attempts: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(target_os = "linux")]
     _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
     #[cfg(target_os = "linux")]
@@ -536,7 +549,7 @@ impl RunningServer {
             require_embedded_socket_protection(&live.engine.shared.sockets)?;
         }
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
-        let staged = live.prepare_kernel(&state)?;
+        let staged = live.prepare_kernel(&current, &state)?;
         let _publication =
             publish().inspect_err(|_| live.restore_kernel(&current, staged.requires_restore()))?;
         #[cfg(target_os = "linux")]
@@ -615,7 +628,7 @@ impl RunningGeneration {
         }
         let plan_changed = current.fast_path_plan != state.fast_path_plan;
         let staged = if plan_changed {
-            self.prepare_kernel(&state).map_err(|_| {
+            self.prepare_kernel(current, &state).map_err(|_| {
                 ProviderRefreshError::new(
                     "provider-generation-rejected",
                     "kernel rejected the provider routing generation",
@@ -646,7 +659,7 @@ impl RunningGeneration {
         }
         let plan_changed = current.fast_path_plan != state.fast_path_plan;
         let staged = if plan_changed {
-            self.prepare_kernel(state)?
+            self.prepare_kernel(current, state)?
         } else {
             KernelStage::default()
         };
@@ -695,13 +708,17 @@ impl RunningGeneration {
         self.install_state(current, state, staged);
     }
 
-    fn prepare_kernel(&mut self, _state: &EngineState) -> Result<KernelStage, CoreError> {
+    fn prepare_kernel(
+        &mut self,
+        _previous: &EngineState,
+        _state: &EngineState,
+    ) -> Result<KernelStage, CoreError> {
         if self.embedded {
             return Ok(KernelStage::default());
         }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         {
-            self.prepare_fast_path_reload(_state)
+            self.prepare_fast_path_reload(_previous, _state)
         }
         #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
         {
@@ -716,15 +733,9 @@ impl RunningGeneration {
         if _touched {
             // A reload stages generations and suspends admissions even when the
             // plan value is unchanged, and an optional scope failure may have
-            // degraded an existing server. Restore whatever the previous
-            // snapshot owns, independently per scope, instead of assuming that
-            // plan equality means the kernel was left untouched.
-            match self.prepare_fast_path_reload(_previous) {
-                Ok(stage) => self.resume_kernel(stage),
-                Err(error) => {
-                    tracing::warn!(%error, "could not restore acceleration after failed publication")
-                }
-            }
+            // degraded an existing server. Restore the previous snapshot
+            // directly, per scope, without re-entering the candidate sequence.
+            self.restore_previous_plan(_previous);
         }
     }
 
@@ -742,6 +753,124 @@ impl RunningGeneration {
         {
             log_degraded_reload(&error);
         }
+    }
+
+    /// Restore the still-live userspace snapshot without publishing a candidate.
+    /// Each requested scope is prepared and resumed independently so a failure
+    /// in one never skips the other. Scope preparation never calls this method,
+    /// which keeps restoration free of recursion and retry loops.
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    fn restore_previous_plan(&mut self, previous: &EngineState) {
+        #[cfg(test)]
+        self.restore_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ebpf = &previous.config.ebpf;
+        if !ebpf.enable {
+            return;
+        }
+        let Some(plan) = previous.fast_path_plan.as_ref() else {
+            if let Err(error) = self.degrade_kernel_scopes() {
+                tracing::warn!(
+                    code = error.code(),
+                    %error,
+                    "could not quiesce eBPF scopes while restoring the previous snapshot"
+                );
+            }
+            return;
+        };
+
+        let mut stage = KernelStage::default();
+        if ebpf.attachment_requested() {
+            #[cfg(test)]
+            self.restore_scope_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match self.prepare_tc_scope(&ebpf.interfaces, plan, false) {
+                Ok(resumed) => stage.tc = resumed,
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code(),
+                        %error,
+                        "could not restore the forwarded eBPF scope"
+                    );
+                    if let Some(server) = self.ebpf.as_mut()
+                        && let Err(cleanup) = server.degrade()
+                    {
+                        tracing::warn!(
+                            code = cleanup.code(),
+                            %cleanup,
+                            "could not quiesce the forwarded eBPF scope after a restore failure"
+                        );
+                    }
+                }
+            }
+        }
+        if ebpf.local_tcp_requested() {
+            #[cfg(test)]
+            self.restore_scope_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match self.prepare_local_scope(plan, false) {
+                Ok(resumed) => stage.local = resumed,
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code(),
+                        %error,
+                        "could not restore the local-output TCP scope"
+                    );
+                    if let Some(server) = self.local_ebpf.as_mut()
+                        && let Err(cleanup) = server.degrade()
+                    {
+                        tracing::warn!(
+                            code = cleanup.code(),
+                            %cleanup,
+                            "could not quiesce the local-output TCP scope after a restore failure"
+                        );
+                    }
+                }
+            }
+        }
+        self.resume_kernel(stage);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    fn record_scope(
+        &mut self,
+        previous: &EngineState,
+        stage: &mut KernelStage,
+        scope: KernelScope,
+        result: Result<bool, EbpfError>,
+    ) -> Result<(), EbpfError> {
+        match result {
+            Ok(resumed) => {
+                match scope {
+                    KernelScope::Tc => stage.tc = resumed,
+                    KernelScope::Local => stage.local = resumed,
+                }
+                Ok(())
+            }
+            Err(error) => {
+                // A later scope failed after an earlier one may already have
+                // been staged or quiesced. Never publish the candidate; put
+                // every scope that the previous snapshot owns back first.
+                self.restore_previous_plan(previous);
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    fn degrade_kernel_scopes(&mut self) -> Result<(), EbpfError> {
+        let mut result = Ok(());
+        if let Some(server) = self.ebpf.as_mut()
+            && let Err(error) = server.degrade()
+        {
+            result = Err(error);
+        }
+        if let Some(server) = self.local_ebpf.as_mut()
+            && let Err(error) = server.degrade()
+        {
+            result = Err(error);
+        }
+        result
     }
 
     fn install_state(
@@ -766,7 +895,11 @@ impl RunningGeneration {
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    fn prepare_fast_path_reload(&mut self, state: &EngineState) -> Result<KernelStage, CoreError> {
+    fn prepare_fast_path_reload(
+        &mut self,
+        previous: &EngineState,
+        state: &EngineState,
+    ) -> Result<KernelStage, CoreError> {
         let ebpf = &state.config.ebpf;
         if !ebpf.enable {
             return Ok(KernelStage::default());
@@ -786,32 +919,28 @@ impl RunningGeneration {
             };
             if required {
                 tracing::error!(code = error.code(), %error, "eBPF reload rejected");
+                self.restore_previous_plan(previous);
                 return Err(CoreError::Ebpf { source: error });
             }
             // Nothing can be staged for either scope. Withdraw any existing
-            // kernel decision before the userspace snapshot is replaced.
-            if let Some(server) = self.ebpf.as_mut() {
-                server
-                    .degrade()
-                    .map_err(|source| CoreError::Ebpf { source })?;
-            }
-            if let Some(server) = self.local_ebpf.as_mut() {
-                server
-                    .degrade()
-                    .map_err(|source| CoreError::Ebpf { source })?;
+            // kernel decision before the userspace snapshot is replaced, but
+            // restore the previous snapshot if quiescing fails partway.
+            if let Err(source) = self.degrade_kernel_scopes() {
+                self.restore_previous_plan(previous);
+                return Err(CoreError::Ebpf { source });
             }
             log_degraded_reload(&error);
             return Ok(stage);
         };
 
         if ebpf.attachment_requested() {
-            stage.tc = self
-                .prepare_tc_scope(&ebpf.interfaces, plan, required)
+            let result = self.prepare_tc_scope(&ebpf.interfaces, plan, required);
+            self.record_scope(previous, &mut stage, KernelScope::Tc, result)
                 .map_err(|source| CoreError::Ebpf { source })?;
         }
         if ebpf.local_tcp_requested() {
-            stage.local = self
-                .prepare_local_scope(plan, required)
+            let result = self.prepare_local_scope(plan, required);
+            self.record_scope(previous, &mut stage, KernelScope::Local, result)
                 .map_err(|source| CoreError::Ebpf { source })?;
         }
         Ok(stage)
@@ -1472,6 +1601,10 @@ impl Engine {
                 ebpf: None,
                 #[cfg(all(target_os = "linux", feature = "ebpf"))]
                 local_ebpf: None,
+                #[cfg(test)]
+                restore_attempts: Default::default(),
+                #[cfg(test)]
+                restore_scope_attempts: Default::default(),
                 #[cfg(target_os = "linux")]
                 _tproxy: Vec::new(),
                 #[cfg(target_os = "linux")]
@@ -1656,6 +1789,10 @@ impl Engine {
                 ebpf,
                 #[cfg(feature = "ebpf")]
                 local_ebpf,
+                #[cfg(test)]
+                restore_attempts: Default::default(),
+                #[cfg(test)]
+                restore_scope_attempts: Default::default(),
                 _tproxy: tproxy,
                 _hybrid: hybrid,
                 _egress: egress,
@@ -3818,6 +3955,8 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    use xudao_config::ConfigError;
     use xudao_config::{
         HealthCheckConfig, Inbound, InboundProtocols, PortRange, ProxyProvider, ProxyProviderKind,
         SnifferConfig, SnifferProtocol, TunConfig, load_from_path,
@@ -3852,6 +3991,29 @@ mod tests {
             route_exclude_address: Vec::new(),
             mtu: None,
         }
+    }
+
+    /// A local-output request whose compiled plan has no literal DIRECT entry.
+    /// `LocalTcpServer` rejects it before probing or touching the kernel, which
+    /// makes reload sequencing tests deterministic for unprivileged runs.
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    fn local_ineligible_plan_config() -> Config {
+        let mut config = Config::default();
+        config.ebpf.enable = true;
+        config.ebpf.interfaces.clear();
+        config.ebpf.local_tcp = true;
+        config.rules =
+            vec![Rule::parse_mihomo("IP-CIDR,198.51.100.0/24,fixed").expect("valid rule")];
+        config.outbounds.insert(
+            "fixed".into(),
+            ConfigOutbound::Socks5(xudao_config::Socks5Outbound {
+                server: "192.0.2.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+            }),
+        );
+        config
     }
 
     #[test]
@@ -3892,6 +4054,10 @@ mod tests {
             embedded: false,
             ebpf: None,
             local_ebpf: None,
+            #[cfg(test)]
+            restore_attempts: Default::default(),
+            #[cfg(test)]
+            restore_scope_attempts: Default::default(),
             _tproxy: Vec::new(),
             _hybrid: None,
             _egress: None,
@@ -4015,7 +4181,7 @@ mod tests {
         let state = engine.current();
         let mut live = running_generation(Arc::clone(&engine));
         let staged = live
-            .prepare_fast_path_reload(&state)
+            .prepare_fast_path_reload(&state, &state)
             .expect("inactive eBPF reload");
         assert!(!staged.tc && !staged.local);
         assert!(!staged.requires_restore());
@@ -4045,6 +4211,89 @@ mod tests {
     fn untouched_kernel_stage_is_not_restored() {
         assert!(!KernelStage::for_request(false, false).requires_restore());
         assert!(!KernelStage::default().requires_restore());
+    }
+
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn identical_plan_failed_publication_restores_touched_scopes() {
+        let config = local_ineligible_plan_config();
+        let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+        assert!(
+            engine
+                .current()
+                .fast_path_plan
+                .as_ref()
+                .is_some_and(FastPathPlan::has_proxy_udp4)
+        );
+        let guard = engine.reserve_start().expect("start guard");
+        let mut server = RunningServer::new(
+            Vec::new(),
+            Vec::new(),
+            running_generation(Arc::clone(&engine)),
+            guard,
+        );
+        let before = server
+            .generation
+            .lock()
+            .unwrap()
+            .restore_attempts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let result = server.reload_with(config, || {
+            Err(ConfigError::Invalid("forced publication failure".into()))
+        });
+        assert!(matches!(result, Err(CoreError::Config(_))));
+        let after = server
+            .generation
+            .lock()
+            .unwrap()
+            .restore_attempts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after, before + 1);
+    }
+
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[test]
+    fn second_scope_failure_restores_first_staged_scope() {
+        let mut config = local_ineligible_plan_config();
+        config.ebpf.interfaces.push("lan0".into());
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let previous = engine.current();
+        let mut live = running_generation(engine);
+        let mut stage = KernelStage::for_request(true, true);
+
+        // Simulate the first scope staging successfully. The second scope then
+        // fails, so the sequence must restore the previous snapshot before
+        // returning the error; it must not proceed to publication.
+        live.record_scope(&previous, &mut stage, KernelScope::Tc, Ok(true))
+            .expect("first scope stages");
+        assert!(stage.tc);
+        let restore_before = live
+            .restore_attempts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let scope_before = live
+            .restore_scope_attempts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let error = live
+            .record_scope(
+                &previous,
+                &mut stage,
+                KernelScope::Local,
+                Err(EbpfError::LocalTcpPlan {
+                    message: "second scope".into(),
+                }),
+            )
+            .expect_err("second scope fails");
+        assert_eq!(error.code(), "ebpf.local_tcp.plan");
+        assert_eq!(
+            live.restore_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            restore_before + 1
+        );
+        assert_eq!(
+            live.restore_scope_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            scope_before + 2
+        );
     }
 
     #[test]
