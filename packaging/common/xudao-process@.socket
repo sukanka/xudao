@@ -1,0 +1,12 @@
+[Unit]
+Description=xudao process observer socket for login user %i
+PartOf=user@%i.service
+
+[Socket]
+ListenSequentialPacket=/run/xudao-process/%i.sock
+SocketUser=root
+SocketGroup=xudao
+SocketMode=0660
+DirectoryMode=0755
+Backlog=8
+RemoveOnStop=yes

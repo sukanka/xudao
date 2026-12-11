@@ -38,7 +38,7 @@ pub struct ConnectionInfo {
     pub rule: Option<String>,
     /// Best-effort UID of the socket that created the connection.
     pub uid: Option<u32>,
-    /// Best-effort process name from the kernel `comm` field.
+    /// Best-effort basename of the verified executable on Linux.
     pub process_name: Option<String>,
     /// Best-effort executable path from `/proc/<pid>/exe`.
     pub process_path: Option<String>,
@@ -58,7 +58,7 @@ pub struct ConnectionRecord {
     pub rule: Option<String>,
     /// Best-effort UID of the socket that created the connection.
     pub uid: Option<u32>,
-    /// Best-effort process name from the kernel `comm` field.
+    /// Best-effort basename of the verified executable on Linux.
     pub process_name: Option<String>,
     /// Best-effort executable path from `/proc/<pid>/exe`.
     pub process_path: Option<String>,

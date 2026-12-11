@@ -26,6 +26,9 @@ xudao-api = { path = "../xudao-api" }
 xudao-config = { path = "../xudao-config" }
 xudao-core = { path = "../xudao-core" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+xudao-datapath = { path = "../xudao-datapath" }
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile = "3"

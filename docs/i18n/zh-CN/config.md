@@ -1,3 +1,7 @@
+# Linux 进程归属
+
+`find-process-mode` 控制新连接和 UDP 流的进程查询时机。默认的 `strict` 在规则执行到进程或 UID 条件时查询，`always` 也为面板查询可执行文件，`off` 关闭查询。[Linux 连接进程归属](linux-process.md)
+
 # Hysteria2 证书固定
 
 在原生 TOML 出站、mihomo YAML 代理节点或代理提供者的节点中，将 `fingerprint` 设置为**整个 DER 编码证书**的 SHA-256 摘要。对于本地 PEM 证书，可用 `openssl x509 -in peer.pem -noout -fingerprint -sha256` 查看摘要，仅复制十六进制字节。两种配置均接受 64 位十六进制数字，大小写均可，可包含冒号和首尾空白。省略字段或使用空字符串时采用常规 TLS 策略。其他格式错误会导致配置校验失败，错误码为 `[hy2-fingerprint]`。mihomo 使用单独的 `client-fingerprint` 字段选择 ClientHello 特征。 [English](../../config.md#hysteria2-certificate-pinning) · [mihomo 实现](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/fingerprint.go)

@@ -1,0 +1,34 @@
+[Unit]
+Description=xudao process observer for login user %i
+BindsTo=xudao-process@%i.socket
+After=xudao-process@%i.socket
+
+[Service]
+ExecStart=/usr/bin/xudao process-helper
+User=%i
+StandardInput=socket
+StandardOutput=null
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=ptraceable
+TemporaryFileSystem=/run:ro
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@debug @mount @privileged connect
+LimitCORE=0
+TasksMax=1

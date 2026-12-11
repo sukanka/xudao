@@ -1568,59 +1568,17 @@ with TUN disabled, including mismatched binds, `bindv6only`, and ephemeral ports
 
 ### 5.6 Process and UID attribution (Linux)
 
-`UID`, `PROCESS-NAME`, and `PROCESS-PATH` are available through both the native
-TOML and mihomo YAML frontends; native TOML configures `find-process-mode` (or
-`find_process_mode`) under `[general]`. Attribution happens once per TCP
-connection or UDP flow, never per packet:
+Both frontends support `UID`, `PROCESS-NAME` and `PROCESS-PATH`. Set
+`find-process-mode` under `[general]` in native TOML, or at the top level in
+mihomo YAML. Native TOML also accepts `find_process_mode`. Strict mode (the
+default) requests identity when an evaluated rule condition needs it. Always
+mode also requests it for dashboard display independently of the routing rules.
+Off disables the Linux lookup. An unknown mode is a native TOML load error
+and produces a warning in the mihomo frontend.
 
-1. An exact `NETLINK_SOCK_DIAG` query maps the client's original tuple to the
-   client socket's UID and inode. For local TCP, the client tuple comes from the
-   mixed listener or the locally redirected transparent socket; for TUN UDP it
-   comes from the first datagram's original source/destination.
-2. When only `UID` rules exist, that UID is the result and `/proc` is never
-   scanned.
-3. When `PROCESS-NAME` or `PROCESS-PATH` rules exist, a bounded `/proc` scan
-   maps the inode to a process and reads `comm`/`exe`. The scan is limited to
-   4096 PIDs, 16,384 file-descriptor links, a 10 ms deadline, and two
-   concurrent scans; on denial, timeout, or exhaustion it returns UID-only
-   metadata.
-4. Results are cached with bounded TTL caches (5 seconds for tuples, 30
-   seconds for processes).
-
-`find-process-mode` controls the work:
-
-- `off`: attribution is disabled; `UID`/`PROCESS-*` conditions evaluate false.
-- `strict` (default): resolve only when a loaded rule needs UID or process
-  metadata, including inside logical rules.
-- `always`: resolve every TCP connection and TUN UDP flow; the `/proc` scan
-  still runs only when process rules exist.
-
-In native TOML an unknown `find-process-mode` value is a load error; the mihomo
-frontend warns and ignores it.
-
-Availability and limits:
-
-| Traffic                         | UID | PROCESS-NAME/PATH   |
-| ------------------------------- | --- | ------------------- |
-| Local TCP, mixed inbound        | yes | best-effort `/proc` |
-| Local TCP, transparent REDIRECT | yes | best-effort `/proc` |
-| Forwarded TCP, TPROXY           | no  | no                  |
-| Local UDP, TUN                  | yes | best-effort `/proc` |
-| Forwarded UDP, TUN              | no  | no                  |
-| SOCKS UDP                       | no  | no                  |
-| Container with a separate netns | no  | no                  |
-| Android API 29+, local VPN UDP  | yes | no                  |
-
-`UID` is the socket creator's UID from SOCK_DIAG and works across UIDs for local
-TCP and TUN UDP. Process name/path are best-effort and require `/proc`
-readability: the same UID by default, or root/`CAP_SYS_PTRACE`. Forwarded and
-container traffic has no local socket in the proxy namespace; SOCKS UDP has no
-attributable tuple. In those cases the conditions evaluate false and the
-connection continues; attribution never fails a connection and never guesses an
-identity. `PROCESS-NAME` is `comm`, truncated to 15 characters.
-`PROCESS-PATH` is the `/proc/<pid>/exe` target, including a ` (deleted)` suffix;
-scripts report their interpreter. Both are advisory and spoofable, not a
-security boundary. eBPF process attribution remains pending. [ADR 0008](adr/0008-process-metadata.md)
+The packaged service can identify a local login user's executable through a
+capability-free observer. Availability depends on the original socket tuple,
+namespace, procfs permissions and the search budget. [Linux process attribution](linux-process.md)
 
 On Android API 29+, the VPN service registers UID lookup for its assigned
 interface addresses. The forwarder queries `getConnectionOwnerUid` with the

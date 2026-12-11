@@ -179,6 +179,9 @@ actual_payload=$(printf '%s\n' "$listing" |
 expected_payload=$(printf '%s\n' \
     usr/bin/xudao \
     usr/lib/systemd/system/xudao.service \
+    usr/lib/systemd/system/xudao-process@.socket \
+    usr/lib/systemd/system/xudao-process@.service \
+    usr/lib/systemd/system/user@.service.d/xudao-process.conf \
     usr/lib/sysusers.d/xudao.conf \
     usr/lib/tmpfiles.d/xudao.conf \
     usr/share/xudao/config.toml.example \
@@ -195,6 +198,9 @@ case "$binary_line" in
 esac
 for path in \
     usr/lib/systemd/system/xudao.service \
+    usr/lib/systemd/system/xudao-process@.socket \
+    usr/lib/systemd/system/xudao-process@.service \
+    usr/lib/systemd/system/user@.service.d/xudao-process.conf \
     usr/lib/sysusers.d/xudao.conf \
     usr/lib/tmpfiles.d/xudao.conf \
     usr/share/xudao/config.toml.example \

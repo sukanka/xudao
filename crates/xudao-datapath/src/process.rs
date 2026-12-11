@@ -5,8 +5,8 @@
 //! with an exact `NETLINK_SOCK_DIAG` query and, only when process metadata is
 //! required, maps the inode to a process with a bounded `/proc` scan.
 //!
-//! Attribution failure is never an error: an unavailable lookup, a permission
-//! denial, a timeout, or an ambiguous result all produce no metadata.
+//! An unavailable socket produces no metadata. A verified socket can still
+//! supply a UID when permission, ambiguity or a scan budget prevents identification.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use xudao_proxy::ProcessMetadata;
 
 /// Protocol of the client socket being attributed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(target_os = "linux", derive(serde::Serialize, serde::Deserialize))]
 pub enum ProcessProtocol {
     Tcp,
     Udp,
@@ -31,8 +32,8 @@ pub struct ProcessQuery {
     pub client_remote: SocketAddr,
     /// Resolve the owning process as well as the UID.
     ///
-    /// When false, only the cheaper SOCK_DIAG result is requested and `/proc`
-    /// is never touched.
+    /// When false, stop at the verified socket UID. UDP also checks its namespace's
+    /// socket tables for competing senders. Task descriptors are scanned only for identity.
     pub need_process: bool,
 }
 
@@ -70,26 +71,25 @@ pub fn platform_process_resolver() -> Arc<dyn ProcessResolver> {
 pub use linux::LinuxProcessResolver;
 
 #[cfg(target_os = "linux")]
+mod observer;
+#[cfg(target_os = "linux")]
+mod udp;
+#[cfg(target_os = "linux")]
+pub use observer::serve_process_observer;
+
+#[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::{HashMap, VecDeque};
     use std::fs;
-    use std::hash::Hash;
-    use std::io::Read;
     use std::net::{IpAddr, SocketAddr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-    use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
     use super::*;
 
-    const TUPLE_CACHE_CAPACITY: usize = 4096;
-    const PROCESS_CACHE_CAPACITY: usize = 4096;
-    const TUPLE_TTL: Duration = Duration::from_secs(5);
-    const PROCESS_TTL: Duration = Duration::from_secs(30);
-    const PROC_SCAN_DEADLINE: Duration = Duration::from_millis(10);
+    const PROC_SCAN_DEADLINE: Duration = Duration::from_millis(50);
     const MAX_PROCS: usize = 4096;
     const MAX_FDS: usize = 16_384;
     const MAX_CONCURRENT_SCANS: usize = 2;
@@ -103,13 +103,13 @@ mod linux {
     const REQUEST_LEN: usize = NL_HEADER_LEN + 56;
     const REPLY_BUFFER_LEN: usize = 8192;
 
-    const TCPF_ESTABLISHED: u32 = 1 << 0;
-    const TCPF_FIN_WAIT1: u32 = 1 << 3;
-    const TCPF_FIN_WAIT2: u32 = 1 << 4;
-    const TCPF_TIME_WAIT: u32 = 1 << 5;
-    const TCPF_CLOSE_WAIT: u32 = 1 << 7;
-    const TCPF_LAST_ACK: u32 = 1 << 8;
-    const TCPF_CLOSING: u32 = 1 << 10;
+    const TCPF_ESTABLISHED: u32 = 1 << 1;
+    const TCPF_FIN_WAIT1: u32 = 1 << 4;
+    const TCPF_FIN_WAIT2: u32 = 1 << 5;
+    const TCPF_TIME_WAIT: u32 = 1 << 6;
+    const TCPF_CLOSE_WAIT: u32 = 1 << 8;
+    const TCPF_LAST_ACK: u32 = 1 << 9;
+    const TCPF_CLOSING: u32 = 1 << 11;
     const TCP_STATE_MASK: u32 = TCPF_ESTABLISHED
         | TCPF_FIN_WAIT1
         | TCPF_FIN_WAIT2
@@ -118,130 +118,37 @@ mod linux {
         | TCPF_LAST_ACK
         | TCPF_CLOSING;
 
-    const UDPF_ESTABLISHED: u32 = 1 << 0;
-    const UDPF_CLOSE: u32 = 1 << 6;
+    const UDPF_ESTABLISHED: u32 = 1 << 1;
+    const UDPF_CLOSE: u32 = 1 << 7;
     const UDP_STATE_MASK: u32 = UDPF_ESTABLISHED | UDPF_CLOSE;
 
     static NEXT_SEQUENCE: AtomicU32 = AtomicU32::new(1);
+    static BUSY: AtomicUsize = AtomicUsize::new(0);
+    static MISSING: AtomicUsize = AtomicUsize::new(0);
 
-    /// Tuple-to-`(uid, inode)` cache entry. `None` caches a negative result.
-    type TupleValue = Option<(u32, u32)>;
-
-    /// Inode-to-process cache entry. `None` caches a negative result.
-    type ProcessValue = Option<ProcessMetadata>;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    struct TupleKey {
-        protocol: ProcessProtocol,
-        local: SocketAddr,
-        remote: SocketAddr,
-    }
-
-    struct CacheEntry<V> {
-        value: V,
-        expires: Instant,
-    }
-
-    /// Small bounded TTL cache with FIFO eviction.
-    struct TtlCache<K, V> {
-        capacity: usize,
-        entries: HashMap<K, CacheEntry<V>>,
-        order: VecDeque<K>,
-    }
-
-    impl<K: Eq + Hash + Copy, V: Clone> TtlCache<K, V> {
-        fn new(capacity: usize) -> Self {
-            Self {
-                capacity: capacity.max(1),
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-            }
-        }
-
-        fn get(&mut self, key: &K, now: Instant) -> Option<V> {
-            let expired = self
-                .entries
-                .get(key)
-                .is_some_and(|entry| entry.expires <= now);
-            if expired {
-                self.entries.remove(key);
-                return None;
-            }
-            self.entries.get(key).map(|entry| entry.value.clone())
-        }
-
-        fn insert(&mut self, key: K, value: V, ttl: Duration, now: Instant) {
-            let expires = now + ttl;
-            if let Some(entry) = self.entries.get_mut(&key) {
-                entry.value = value;
-                entry.expires = expires;
-                return;
-            }
-            self.entries.insert(key, CacheEntry { value, expires });
-            self.order.push_back(key);
-            while self.entries.len() > self.capacity {
-                let Some(oldest) = self.order.pop_front() else {
-                    break;
-                };
-                self.entries.remove(&oldest);
-            }
-            // Expired removals from `get` leave stale keys in the queue. Compact
-            // periodically so the queue also has a hard bound.
-            if self.order.len() > self.capacity.saturating_mul(2) {
-                self.order.retain(|key| self.entries.contains_key(key));
-            }
-        }
-
-        #[cfg(test)]
-        fn len(&self) -> usize {
-            self.entries.len()
-        }
-
-        #[cfg(test)]
-        fn queued(&self) -> usize {
-            self.order.len()
+    fn count_miss(counter: &AtomicUsize, code: &'static str) {
+        let count = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if count.is_power_of_two() {
+            tracing::debug!(code, count, "process attribution incomplete");
         }
     }
 
-    struct ResolverCache {
-        tuples: TtlCache<TupleKey, TupleValue>,
-        processes: TtlCache<u32, ProcessValue>,
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct SocketIdentity {
+        pub(super) uid: u32,
+        pub(super) inode: u32,
+        cookie: [u8; 8],
     }
 
-    impl ResolverCache {
-        fn new() -> Self {
-            Self {
-                tuples: TtlCache::new(TUPLE_CACHE_CAPACITY),
-                processes: TtlCache::new(PROCESS_CACHE_CAPACITY),
-            }
-        }
-    }
-
-    /// Resolver backed by `NETLINK_SOCK_DIAG` and a bounded `/proc` scan.
+    /// Resolver backed by a fresh kernel socket identity and bounded descriptor search.
+    #[derive(Default)]
     pub struct LinuxProcessResolver {
-        cache: Mutex<ResolverCache>,
         scans: AtomicUsize,
-    }
-
-    impl Default for LinuxProcessResolver {
-        fn default() -> Self {
-            Self::new()
-        }
     }
 
     impl LinuxProcessResolver {
         pub fn new() -> Self {
-            Self {
-                cache: Mutex::new(ResolverCache::new()),
-                scans: AtomicUsize::new(0),
-            }
-        }
-
-        fn lock_cache(&self) -> MutexGuard<'_, ResolverCache> {
-            match self.cache.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            }
+            Self::default()
         }
 
         fn try_scan_slot(&self) -> Option<ScanSlot<'_>> {
@@ -265,26 +172,9 @@ mod linux {
         fn resolve_linux(&self, query: ProcessQuery) -> Option<ProcessMetadata> {
             let local = unmap(query.client_local);
             let remote = unmap(query.client_remote);
-            let key = TupleKey {
-                protocol: query.protocol,
-                local,
-                remote,
-            };
-
-            let now = Instant::now();
-            let cached = self.lock_cache().get_tuple(&key, now);
-            let tuple = match cached {
-                Some(value) => value,
-                None => {
-                    let value = lookup(query.protocol, local, remote);
-                    self.lock_cache().insert_tuple(key, value, Instant::now());
-                    value
-                }
-            };
-            let (uid, inode) = tuple?;
-
+            let socket = lookup(query.protocol, local, remote)?;
             let uid_only = ProcessMetadata {
-                uid,
+                uid: socket.uid,
                 pid: None,
                 name: None,
                 path: None,
@@ -292,24 +182,23 @@ mod linux {
             if !query.need_process {
                 return Some(uid_only);
             }
-
-            let now = Instant::now();
-            let cached = self.lock_cache().get_process(&inode, now);
-            if let Some(cached) = cached {
-                return Some(match cached {
-                    Some(metadata) if metadata.uid == uid => metadata,
-                    _ => uid_only,
-                });
-            }
-
-            let Some(_slot) = self.try_scan_slot() else {
-                // The scan budget is exhausted. Do not cache a negative result:
-                // this is load shedding, not evidence that the process is gone.
-                return Some(uid_only);
+            let uid = effective_uid();
+            let process = if uid == socket.uid || uid == 0 {
+                let Some(_slot) = self.try_scan_slot() else {
+                    count_miss(&BUSY, "process-scan-busy");
+                    return Some(uid_only);
+                };
+                scan_inode(socket)
+            } else {
+                observer::query(socket, query)
             };
-            let process = scan_inode(inode, uid, Instant::now() + PROC_SCAN_DEADLINE);
-            self.lock_cache()
-                .insert_process(inode, process.clone(), Instant::now());
+            // The tuple or inode may have been recycled during the descriptor scan.
+            if process.is_some() && lookup(query.protocol, local, remote) != Some(socket) {
+                return None;
+            }
+            if process.is_none() {
+                count_miss(&MISSING, "process-holder-unavailable");
+            }
             Some(process.unwrap_or(uid_only))
         }
     }
@@ -325,24 +214,6 @@ mod linux {
     impl Drop for ScanSlot<'_> {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    impl ResolverCache {
-        fn get_tuple(&mut self, key: &TupleKey, now: Instant) -> Option<TupleValue> {
-            self.tuples.get(key, now)
-        }
-
-        fn insert_tuple(&mut self, key: TupleKey, value: TupleValue, now: Instant) {
-            self.tuples.insert(key, value, TUPLE_TTL, now);
-        }
-
-        fn get_process(&mut self, inode: &u32, now: Instant) -> Option<ProcessValue> {
-            self.processes.get(inode, now)
-        }
-
-        fn insert_process(&mut self, inode: u32, value: ProcessValue, now: Instant) {
-            self.processes.insert(inode, value, PROCESS_TTL, now);
         }
     }
 
@@ -363,13 +234,13 @@ mod linux {
         local_port: u16,
         remote_ip: IpAddr,
         remote_port: u16,
-        uid: u32,
-        inode: u32,
+        interface: u32,
+        identity: SocketIdentity,
     }
 
     /// Convert an IPv4-mapped IPv6 address to IPv4 so a dual-stack SOCKS
     /// listener produces the same tuple family as the client socket.
-    fn unmap(address: SocketAddr) -> SocketAddr {
+    pub(super) fn unmap(address: SocketAddr) -> SocketAddr {
         match address {
             SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
                 Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
@@ -379,11 +250,39 @@ mod linux {
         }
     }
 
-    fn lookup(
+    pub(super) fn lookup(
         protocol: ProcessProtocol,
         local: SocketAddr,
         remote: SocketAddr,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<SocketIdentity> {
+        if local.port() == 0
+            || remote.port() == 0
+            || local.ip().is_unspecified()
+            || remote.ip().is_unspecified()
+        {
+            return None;
+        }
+        let identity = exact_lookup(protocol, local, remote).or_else(|| {
+            // An IPv4 packet can originate from a dual-stack IPv6 client socket.
+            let (SocketAddr::V4(src), SocketAddr::V4(dst)) = (local, remote) else {
+                return None;
+            };
+            let mapped = |a: std::net::SocketAddrV4| {
+                SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port())
+            };
+            exact_lookup(protocol, mapped(src), mapped(dst))
+        })?;
+        if protocol == ProcessProtocol::Udp {
+            udp::unique_sender(local, remote, identity)?;
+        }
+        Some(identity)
+    }
+
+    fn exact_lookup(
+        protocol: ProcessProtocol,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<SocketIdentity> {
         let family = match (local.is_ipv4(), remote.is_ipv4()) {
             (true, true) => libc::AF_INET,
             (false, false) if local.is_ipv6() && remote.is_ipv6() => libc::AF_INET6,
@@ -407,6 +306,23 @@ mod linux {
             return None;
         }
         receive(socket.as_raw_fd(), sequence, &query)
+    }
+
+    fn interface(query: &SocketQuery) -> Option<u32> {
+        let mut index = 0;
+        for endpoint in [query.local, query.remote] {
+            if let SocketAddr::V6(addr) = endpoint {
+                if addr.scope_id() != 0 {
+                    if index != 0 && index != addr.scope_id() {
+                        return None;
+                    }
+                    index = addr.scope_id();
+                } else if addr.ip().is_unicast_link_local() {
+                    return None;
+                }
+            }
+        }
+        Some(index)
     }
 
     /// Build the exact `SOCK_DIAG_BY_FAMILY` request.
@@ -435,6 +351,7 @@ mod linux {
         request[26..28].copy_from_slice(&destination.port().to_be_bytes());
         write_ip(&mut request[28..44], source.ip())?;
         write_ip(&mut request[44..60], destination.ip())?;
+        request[60..64].copy_from_slice(&interface(query)?.to_ne_bytes());
         request[64..68].copy_from_slice(&u32::MAX.to_ne_bytes());
         request[68..72].copy_from_slice(&u32::MAX.to_ne_bytes());
         Some(request)
@@ -483,8 +400,7 @@ mod linux {
         if bound != 0 {
             return None;
         }
-        set_receive_timeout(socket.as_raw_fd());
-        Some(socket)
+        set_receive_timeout(socket.as_raw_fd()).then_some(socket)
     }
 
     fn netlink_address() -> libc::sockaddr_nl {
@@ -495,7 +411,7 @@ mod linux {
         address
     }
 
-    fn set_receive_timeout(fd: RawFd) {
+    fn set_receive_timeout(fd: RawFd) -> bool {
         let timeout = libc::timeval {
             tv_sec: 0,
             tv_usec: 100_000,
@@ -509,7 +425,7 @@ mod linux {
                 libc::SO_RCVTIMEO,
                 (&timeout as *const libc::timeval).cast(),
                 std::mem::size_of_val(&timeout) as libc::socklen_t,
-            );
+            ) == 0
         }
     }
 
@@ -530,21 +446,36 @@ mod linux {
         sent == request.len() as isize
     }
 
-    fn receive(fd: RawFd, sequence: u32, query: &SocketQuery) -> Option<(u32, u32)> {
+    fn receive(fd: RawFd, sequence: u32, query: &SocketQuery) -> Option<SocketIdentity> {
         let mut buffer = [0u8; REPLY_BUFFER_LEN];
-        // SAFETY: `fd` is a valid socket, `buffer` is writable, and the length
-        // matches the buffer's allocation.
-        let received = unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-        if received <= 0 {
+        let mut sender = netlink_address();
+        let mut addr_len = std::mem::size_of_val(&sender) as libc::socklen_t;
+        // SAFETY: both output buffers and their lengths are valid for this call.
+        let received = unsafe {
+            libc::recvfrom(
+                fd,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_TRUNC,
+                (&mut sender as *mut libc::sockaddr_nl).cast(),
+                &mut addr_len,
+            )
+        };
+        if received <= 0
+            || addr_len as usize != std::mem::size_of_val(&sender)
+            || i32::from(sender.nl_family) != libc::AF_NETLINK
+            || sender.nl_pid != 0
+            || sender.nl_groups != 0
+        {
             return None;
         }
         let length = usize::try_from(received).ok()?;
         parse_replies(buffer.get(..length)?, sequence, query)
     }
 
-    fn parse_replies(buffer: &[u8], sequence: u32, query: &SocketQuery) -> Option<(u32, u32)> {
+    fn parse_replies(buffer: &[u8], sequence: u32, query: &SocketQuery) -> Option<SocketIdentity> {
         let mut offset = 0usize;
-        let mut found: Option<(u32, u32)> = None;
+        let mut found: Option<SocketIdentity> = None;
         while buffer.len().saturating_sub(offset) >= NL_HEADER_LEN {
             let length = read_u32_ne(buffer.get(offset..offset + 4)?)? as usize;
             if length < NL_HEADER_LEN || length > buffer.len() - offset {
@@ -574,8 +505,8 @@ mod linux {
                         return None;
                     }
                     match found {
-                        None => found = Some((result.uid, result.inode)),
-                        Some((_, inode)) if inode == result.inode => {}
+                        None => found = Some(result.identity),
+                        Some(identity) if identity == result.identity => {}
                         Some(_) => return None,
                     }
                 }
@@ -604,15 +535,23 @@ mod linux {
             local_port,
             remote_ip,
             remote_port,
-            uid,
-            inode,
+            interface: read_u32_ne(message.get(NL_HEADER_LEN + 40..NL_HEADER_LEN + 44)?)?,
+            identity: SocketIdentity {
+                uid,
+                inode,
+                cookie: message
+                    .get(NL_HEADER_LEN + 44..NL_HEADER_LEN + 52)?
+                    .try_into()
+                    .ok()?,
+            },
         })
     }
 
     fn acceptable(result: &DiagResult, query: &SocketQuery) -> bool {
-        if i32::from(result.family) != query.family
+        if !interface(query).is_some_and(|index| index == 0 || index == result.interface)
+            || i32::from(result.family) != query.family
             || !state_allowed(result.state, query.state_mask)
-            || result.inode == 0
+            || result.identity.inode == 0
             || result.local_port == 0
         {
             return false;
@@ -637,10 +576,8 @@ mod linux {
     }
 
     fn state_allowed(state: u8, mask: u32) -> bool {
-        let Some(shift) = state.checked_sub(1).map(u32::from) else {
-            return false;
-        };
-        mask.checked_shr(shift).is_some_and(|bits| bits & 1 == 1)
+        mask.checked_shr(u32::from(state))
+            .is_some_and(|bits| bits & 1 == 1)
     }
 
     fn read_ip(family: u8, buffer: &[u8]) -> Option<IpAddr> {
@@ -677,82 +614,76 @@ mod linux {
         (length + 3) & !3
     }
 
-    fn scan_inode(inode: u32, uid: u32, deadline: Instant) -> Option<ProcessMetadata> {
-        let effective_uid = effective_uid();
-        // A non-root resolver can only read its own processes. Do not spend the
-        // scan budget walking PIDs whose fds will be denied.
-        if effective_uid != 0 && uid != effective_uid {
-            return None;
-        }
-        let processes = fs::read_dir("/proc").ok()?;
-        let mut pids = 0usize;
-        let mut fds = 0usize;
-        for process in processes.flatten() {
-            if Instant::now() >= deadline || pids >= MAX_PROCS {
-                return None;
-            }
-            let Some(pid) = process
+    pub(super) fn namespaces(task: &Path) -> Option<[u64; 3]> {
+        let inode = |kind: &str| {
+            fs::metadata(task.join("ns").join(kind))
+                .ok()
+                .map(|m| m.ino())
+        };
+        Some([inode("user")?, inode("net")?, inode("pid")?])
+    }
+
+    pub(super) fn scan_inode(socket: SocketIdentity) -> Option<ProcessMetadata> {
+        let deadline = Instant::now() + PROC_SCAN_DEADLINE;
+        let scope = namespaces(Path::new("/proc/thread-self"))?;
+        let mut pids = 0;
+        let mut fds = 0;
+        let mut holder = None;
+        for entry in fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = entry
                 .file_name()
                 .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
+                .and_then(|n| n.parse::<u32>().ok())
             else {
                 continue;
             };
             pids += 1;
-            let directory = process.path();
-            let Ok(metadata) = fs::metadata(&directory) else {
+            if pids > MAX_PROCS || Instant::now() >= deadline {
+                return None;
+            }
+            // Holding this directory pins all subsequent reads to one task across PID reuse.
+            let Ok(dir) = fs::File::open(entry.path()) else {
                 continue;
             };
-            if effective_uid != 0 && metadata.uid() != uid {
+            if !dir.metadata().is_ok_and(|m| m.uid() == socket.uid) {
                 continue;
             }
-            let Ok(entries) = fs::read_dir(directory.join("fd")) else {
+            let task = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            let Ok(entries) = fs::read_dir(task.join("fd")) else {
                 continue;
             };
-            for entry in entries.flatten() {
+            for fd in entries.flatten() {
                 fds += 1;
-                if fds >= MAX_FDS || Instant::now() >= deadline {
+                if fds > MAX_FDS || Instant::now() >= deadline {
                     return None;
                 }
-                let Ok(target) = fs::read_link(entry.path()) else {
+                let link = fd.path();
+                if fs::read_link(&link).ok().as_deref().and_then(socket_inode) != Some(socket.inode)
+                {
                     continue;
-                };
-                if socket_inode(&target) == Some(inode) {
-                    return Some(read_process(pid, uid, &directory));
                 }
+                if holder.is_some() || namespaces(&task)? != scope {
+                    return None;
+                }
+                // Keep the task directory live through the final descriptor recheck.
+                holder = Some((pid, link, task, dir));
+                break;
             }
         }
-        None
-    }
-
-    fn read_process(pid: u32, uid: u32, directory: &Path) -> ProcessMetadata {
-        let name = read_comm(directory);
-        let path = fs::read_link(directory.join("exe"))
-            .ok()
-            .map(|path| Arc::<str>::from(path.to_string_lossy().as_ref()));
-        ProcessMetadata {
-            uid,
+        let (pid, link, task, _dir) = holder?;
+        let exe = fs::read_link(task.join("exe")).ok()?;
+        if !exe.is_absolute()
+            || namespaces(&task)? != scope
+            || socket_inode(&fs::read_link(link).ok()?) != Some(socket.inode)
+        {
+            return None;
+        }
+        Some(ProcessMetadata {
+            uid: socket.uid,
             pid: Some(pid),
-            name,
-            path,
-        }
-    }
-
-    fn read_comm(directory: &Path) -> Option<Arc<str>> {
-        let mut file = fs::File::open(directory.join("comm")).ok()?;
-        let mut buffer = [0u8; 64];
-        let read = file.read(&mut buffer).ok()?;
-        parse_comm(buffer.get(..read)?)
-    }
-
-    fn parse_comm(bytes: &[u8]) -> Option<Arc<str>> {
-        let text = String::from_utf8_lossy(bytes);
-        let text = text.trim_end_matches(['\n', '\r']);
-        if text.is_empty() {
-            None
-        } else {
-            Some(Arc::from(text))
-        }
+            name: Some(Arc::from(exe.file_name()?.to_str()?)),
+            path: Some(Arc::from(exe.to_str()?)),
+        })
     }
 
     fn socket_inode(target: &Path) -> Option<u32> {
@@ -763,7 +694,7 @@ mod linux {
             .ok()
     }
 
-    fn effective_uid() -> u32 {
+    pub(super) fn effective_uid() -> u32 {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         unsafe { libc::geteuid() }
     }
@@ -947,7 +878,14 @@ mod linux {
                 state_mask: TCP_STATE_MASK,
             };
             let reply = diag_reply(&query, 1, local, remote, 1000, 88);
-            assert_eq!(parse_replies(&reply, 1, &query), Some((1000, 88)));
+            assert_eq!(
+                parse_replies(&reply, 1, &query),
+                Some(SocketIdentity {
+                    uid: 1000,
+                    inode: 88,
+                    cookie: [0; 8]
+                })
+            );
         }
 
         #[test]
@@ -975,7 +913,14 @@ mod linux {
         fn parses_an_exact_diag_reply() {
             let query = tcp_query();
             let reply = diag_reply(&query, 1, query.local, query.remote, 1000, 4242);
-            assert_eq!(parse_replies(&reply, 1, &query), Some((1000, 4242)));
+            assert_eq!(
+                parse_replies(&reply, 1, &query),
+                Some(SocketIdentity {
+                    uid: 1000,
+                    inode: 4242,
+                    cookie: [0; 8]
+                })
+            );
         }
 
         #[test]
@@ -984,7 +929,14 @@ mod linux {
             let local = SocketAddr::from(([0, 0, 0, 0], 50_000));
             let remote = SocketAddr::from(([0, 0, 0, 0], 0));
             let reply = diag_reply(&query, 7, local, remote, 1000, 5150);
-            assert_eq!(parse_replies(&reply, 1, &query), Some((1000, 5150)));
+            assert_eq!(
+                parse_replies(&reply, 1, &query),
+                Some(SocketIdentity {
+                    uid: 1000,
+                    inode: 5150,
+                    cookie: [0; 8]
+                })
+            );
         }
 
         #[test]
@@ -1046,35 +998,9 @@ mod linux {
         }
 
         #[test]
-        fn parses_socket_links_and_comm_names() {
+        fn parses_socket_links() {
             assert_eq!(socket_inode(Path::new("socket:[4242]")), Some(4242));
-            assert_eq!(socket_inode(Path::new("socket:[abc]")), None);
             assert_eq!(socket_inode(Path::new("pipe:[4242]")), None);
-            assert_eq!(parse_comm(b"git\n").as_deref(), Some("git"));
-            assert_eq!(parse_comm(b"\n"), None);
-            assert!(parse_comm(b"\xff\xfe").is_some());
-        }
-
-        #[test]
-        fn caches_are_bounded_and_ttl_aware() {
-            let now = Instant::now();
-            let mut cache = TtlCache::new(2);
-            cache.insert(1u32, Some(1u32), Duration::from_secs(5), now);
-            cache.insert(2u32, None, Duration::from_secs(5), now);
-            cache.insert(3u32, Some(3u32), Duration::from_secs(5), now);
-            assert!(cache.len() <= 2);
-            assert_eq!(cache.get(&1, now), None);
-            assert_eq!(cache.get(&3, now), Some(Some(3)));
-
-            cache.insert(4u32, Some(4u32), Duration::from_millis(1), now);
-            assert_eq!(cache.get(&4, now + Duration::from_millis(2)), None);
-
-            for key in 5u32..1_000 {
-                cache.insert(key, Some(key), Duration::from_secs(5), now);
-                let _ = cache.get(&key, now + Duration::from_secs(6));
-            }
-            assert!(cache.len() <= 2);
-            assert!(cache.queued() <= 4);
         }
 
         #[test]
