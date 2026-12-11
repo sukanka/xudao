@@ -17,6 +17,7 @@ const IPV6_HEADER_LEN: usize = 40;
 const TCP_HEADER_LEN: usize = 20;
 /// Bytes needed to inspect the largest ordinary TCP SYN: a fixed IPv6 header
 /// followed by the first 20 bytes of the TCP header. TCP options are not read.
+#[cfg(test)]
 pub(crate) const HEADER_WINDOW: usize = IPV6_HEADER_LEN + TCP_HEADER_LEN;
 
 const IPPROTO_TCP: u8 = 6;
@@ -90,6 +91,7 @@ pub(crate) struct LocalTcp {
 ///
 /// `frame` is the leading bytes copied from packet data and `frame_len` is the
 /// complete skb length. All slicing is bounded by both.
+#[cfg(test)]
 pub(crate) fn parse_local_tcp(frame: &[u8], frame_len: usize) -> Result<LocalTcp, Reject> {
     if frame_len < frame.len() {
         return Err(Reject::Parse);
@@ -102,7 +104,7 @@ pub(crate) fn parse_local_tcp(frame: &[u8], frame_len: usize) -> Result<LocalTcp
     }
 }
 
-fn parse_ipv4(frame: &[u8], frame_len: usize) -> Result<LocalTcp, Reject> {
+pub(crate) fn parse_ipv4(frame: &[u8], frame_len: usize) -> Result<LocalTcp, Reject> {
     if frame_len < IPV4_HEADER_LEN + TCP_HEADER_LEN
         || frame.len() < IPV4_HEADER_LEN + TCP_HEADER_LEN
     {
@@ -136,24 +138,48 @@ fn parse_ipv4(frame: &[u8], frame_len: usize) -> Result<LocalTcp, Reject> {
     })
 }
 
+#[cfg(test)]
 fn parse_ipv6(frame: &[u8], frame_len: usize) -> Result<LocalTcp, Reject> {
     if frame_len < IPV6_HEADER_LEN + TCP_HEADER_LEN
         || frame.len() < IPV6_HEADER_LEN + TCP_HEADER_LEN
     {
         return Err(Reject::Parse);
     }
-    if frame[0] >> 4 != 6 {
+    parse_ipv6_parts(
+        &frame[..IPV6_HEADER_LEN],
+        &frame[IPV6_HEADER_LEN..],
+        frame_len,
+    )
+}
+
+/// Parse the fixed IPv6 header and copied TCP prefix separately.
+///
+/// The BPF path must not build a zero-initialized combined frame: LLVM lowers
+/// that to a `memset` subprogram, and the non-root verifier rejects the
+/// resulting variable stack-pointer arithmetic.
+pub(crate) fn parse_ipv6_parts(
+    header: &[u8],
+    tcp: &[u8],
+    frame_len: usize,
+) -> Result<LocalTcp, Reject> {
+    if header.len() < IPV6_HEADER_LEN
+        || tcp.len() < TCP_HEADER_LEN
+        || frame_len < IPV6_HEADER_LEN + TCP_HEADER_LEN
+    {
+        return Err(Reject::Parse);
+    }
+    if header[0] >> 4 != 6 {
         return Err(Reject::Parse);
     }
 
-    let payload_len = usize::from(u16::from_be_bytes([frame[4], frame[5]]));
+    let payload_len = usize::from(u16::from_be_bytes([header[4], header[5]]));
     // A zero payload length is a jumbogram or an empty packet; neither is an
     // ordinary TCP SYN. Extension headers are rejected below.
     if payload_len < TCP_HEADER_LEN || IPV6_HEADER_LEN + payload_len > frame_len {
         return Err(Reject::Parse);
     }
 
-    match frame[6] {
+    match header[6] {
         IPPROTO_TCP => {}
         IPV6_EXT_HOP_BY_HOP | IPV6_EXT_ROUTING | IPV6_EXT_FRAGMENT | IPV6_EXT_ESP | IPV6_EXT_AH
         | IPV6_EXT_DEST_OPTS | IPV6_EXT_MOBILITY | IPV6_EXT_HIP | IPV6_EXT_SHIM6 => {
@@ -163,18 +189,20 @@ fn parse_ipv6(frame: &[u8], frame_len: usize) -> Result<LocalTcp, Reject> {
     }
 
     let source: AddrV6 = [
-        frame[8], frame[9], frame[10], frame[11], frame[12], frame[13], frame[14], frame[15],
-        frame[16], frame[17], frame[18], frame[19], frame[20], frame[21], frame[22], frame[23],
+        header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+        header[15], header[16], header[17], header[18], header[19], header[20], header[21],
+        header[22], header[23],
     ];
     let destination: AddrV6 = [
-        frame[24], frame[25], frame[26], frame[27], frame[28], frame[29], frame[30], frame[31],
-        frame[32], frame[33], frame[34], frame[35], frame[36], frame[37], frame[38], frame[39],
+        header[24], header[25], header[26], header[27], header[28], header[29], header[30],
+        header[31], header[32], header[33], header[34], header[35], header[36], header[37],
+        header[38], header[39],
     ];
     if is_ipv4_mapped(&source) || is_ipv4_mapped(&destination) {
         return Err(Reject::MappedV6);
     }
 
-    let (src_port, dst_port) = parse_tcp(&frame[IPV6_HEADER_LEN..], payload_len)?;
+    let (src_port, dst_port) = parse_tcp(tcp, payload_len)?;
     Ok(LocalTcp {
         family: Family::V6(destination),
         src_port,
@@ -235,8 +263,7 @@ mod program {
     use crate::classifier::{XUDAO_RULES_V4, XUDAO_RULES_V6, read_generation};
 
     use super::{
-        Family, HEADER_WINDOW, IPV4_HEADER_LEN, IPV6_HEADER_LEN, Reject, TCP_HEADER_LEN,
-        parse_local_tcp, rule_admits,
+        Family, IPV6_HEADER_LEN, Reject, TCP_HEADER_LEN, parse_ipv4, parse_ipv6_parts, rule_admits,
     };
 
     /// Return one only for an admitted literal-DIRECT initial SYN.
@@ -261,20 +288,19 @@ mod program {
         }
 
         let frame_len = usize::try_from(ctx.len()).map_err(|_| Reject::Parse)?;
-        let mut frame = [0u8; HEADER_WINDOW];
-        // Fixed-size helper reads keep the verifier able to prove every access.
+        // Load the fixed header and TCP prefix directly. Building a zeroed
+        // combined window compiles to a memset subprogram whose stack pointer
+        // arithmetic the non-root verifier rejects.
         let header = ctx
             .load::<[u8; IPV6_HEADER_LEN]>(0)
             .map_err(|_| Reject::Helper)?;
-        frame[..IPV6_HEADER_LEN].copy_from_slice(&header);
         let packet = if header[0] >> 4 == 6 {
             let tcp = ctx
                 .load::<[u8; TCP_HEADER_LEN]>(IPV6_HEADER_LEN)
                 .map_err(|_| Reject::Helper)?;
-            frame[IPV6_HEADER_LEN..].copy_from_slice(&tcp);
-            parse_local_tcp(&frame[..HEADER_WINDOW], frame_len)?
+            parse_ipv6_parts(&header, &tcp, frame_len)?
         } else {
-            parse_local_tcp(&frame[..IPV4_HEADER_LEN + TCP_HEADER_LEN], frame_len)?
+            parse_ipv4(&header, frame_len)?
         };
 
         let slot = generation_slot(generation);
@@ -385,6 +411,19 @@ mod tests {
                 src_port: SRC_PORT,
                 dst_port: DST_PORT,
             })
+        );
+    }
+
+    #[test]
+    fn ipv6_parts_parse_without_a_combined_frame() {
+        let packet = ipv6_syn();
+        assert_eq!(
+            parse_ipv6_parts(
+                &packet[..IPV6_HEADER_LEN],
+                &packet[IPV6_HEADER_LEN..],
+                packet.len()
+            ),
+            parse_v6(&packet)
         );
     }
 

@@ -477,11 +477,18 @@ fn classify_program_error(error: ProgramError) -> EbpfError {
             io_error,
             verifier_log,
         } => {
-            if is_permission_denied(io_error) {
-                EbpfError::UnavailableCap
+            let verifier = verifier_log.to_string();
+            if verifier.trim().is_empty() {
+                if is_permission_denied(io_error) {
+                    EbpfError::UnavailableCap
+                } else {
+                    EbpfError::LoadVerifier {
+                        message: bounded(format!("{io_error}")),
+                    }
+                }
             } else {
                 EbpfError::LoadVerifier {
-                    message: bounded(format!("{io_error}: {verifier_log}")),
+                    message: bounded_tail(format!("{verifier}\n(load error: {io_error})")),
                 }
             }
         }
@@ -513,6 +520,20 @@ fn bounded(message: String) -> String {
     message
 }
 
+fn bounded_tail(message: String) -> String {
+    if message.len() <= MAX_DIAGNOSTIC {
+        return message;
+    }
+    let mut start = message.len() - MAX_DIAGNOSTIC;
+    while !message.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut output = String::with_capacity(MAX_DIAGNOSTIC + "... (truncated) ".len());
+    output.push_str("... (truncated) ");
+    output.push_str(&message[start..]);
+    output
+}
+
 // The userspace LPM key and aya key layouts are part of the ABI contract.
 const _: () = {
     assert!(size_of::<Key<AddrV4>>() == LPM_KEY_V4_SIZE);
@@ -524,6 +545,7 @@ mod tests {
     use std::io;
 
     use aya::maps::MapError;
+    use aya_obj::VerifierLog;
 
     use super::*;
 
@@ -733,5 +755,50 @@ mod tests {
     #[test]
     fn short_diagnostics_are_unchanged() {
         assert_eq!(bounded("short".to_owned()), "short");
+    }
+
+    #[test]
+    fn short_verifier_tails_are_unchanged() {
+        assert_eq!(bounded_tail("short".to_owned()), "short");
+    }
+
+    #[test]
+    fn verifier_rejection_keeps_tail_for_eacces() {
+        let error = classify_program_error(ProgramError::LoadError {
+            io_error: io::Error::from_raw_os_error(libc::EACCES),
+            verifier_log: VerifierLog::new(
+                "R5 tried to add from different maps, paths or scalars; processed 27 insns"
+                    .to_owned(),
+            ),
+        });
+        assert_eq!(error.code(), "ebpf.load.verifier");
+        assert!(error.to_string().contains("R5 tried to add"));
+    }
+
+    #[test]
+    fn permission_without_verifier_log_is_capability_failure() {
+        let error = classify_program_error(ProgramError::LoadError {
+            io_error: io::Error::from_raw_os_error(libc::EPERM),
+            verifier_log: VerifierLog::new(String::new()),
+        });
+        assert_eq!(error.code(), "ebpf.unavailable.cap");
+    }
+
+    #[test]
+    fn verifier_tail_is_bounded_and_preserved() {
+        let tail = "R5 tried to add from different maps, paths or scalars";
+        let message = format!("{}{}", "x".repeat(MAX_DIAGNOSTIC * 2), tail);
+        let bounded = bounded_tail(message);
+        assert!(bounded.starts_with("... (truncated) "));
+        assert!(bounded.ends_with(tail));
+        assert!(bounded.len() <= MAX_DIAGNOSTIC + "... (truncated) ".len());
+    }
+
+    #[test]
+    fn verifier_tail_respects_character_boundaries() {
+        let message = format!("{}{}", "é".repeat(MAX_DIAGNOSTIC), "tail");
+        let bounded = bounded_tail(message);
+        assert!(bounded.ends_with("tail"));
+        assert!(bounded.len() <= MAX_DIAGNOSTIC + "... (truncated) ".len());
     }
 }
