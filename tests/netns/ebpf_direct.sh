@@ -220,7 +220,8 @@ dns:
     - 127.0.0.1:15353
 
 ebpf:
-  enable: true
+  # Omitted enable: Linux defaults to eligible, and this explicit LAN list
+  # activates the fast path.
   interfaces:
     - veth-s
   require: true

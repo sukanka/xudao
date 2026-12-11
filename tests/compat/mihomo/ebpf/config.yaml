@@ -7,7 +7,6 @@ tun:
   device: xudao0
 
 ebpf:
-  enable: true
   interfaces: [lan0, eth1.100]
   require: true
   max_rules: 4096
