@@ -17,6 +17,35 @@ pub use error::EbpfError;
 pub use local_tcp::LocalTcpServer;
 pub use stats::FastPathStats;
 
+/// A failed scope staging attempt.
+///
+/// `touched` is true when the attempt may have changed active kernel state
+/// (published a generation, suspended admissions, changed the request chain,
+/// or a partial write). It is false when validation failed before any active
+/// state was changed, which lets the coordinator avoid reinstalling an
+/// otherwise unaffected live scope.
+#[derive(Debug)]
+pub struct StageFailure {
+    pub touched: bool,
+    pub error: EbpfError,
+}
+
+impl StageFailure {
+    fn untouched(error: EbpfError) -> Self {
+        Self {
+            touched: false,
+            error,
+        }
+    }
+
+    fn touched(error: EbpfError) -> Self {
+        Self {
+            touched: true,
+            error,
+        }
+    }
+}
+
 use aya::Ebpf;
 use xudao_common::FastPathPlan;
 use xudao_ebpf::abi::generation_slot;
@@ -127,39 +156,77 @@ impl EbpfServer {
 
     /// Prepare a complete candidate. All fallible validation and map staging
     /// happens while the old publication remains usable.
+    ///
+    /// This wrapper discards the failure disposition. Coordination uses
+    /// [`Self::stage_with_hybrid`] so an untouched active scope is not
+    /// reinstalled after an early validation failure.
     pub fn install_with_hybrid(
         &mut self,
         plan: &FastPathPlan,
         hybrid: Option<&HybridServer>,
     ) -> Result<(), EbpfError> {
-        check_usable(plan)?;
-        self.hook()?.revalidate()?;
-        interfaces::validate_and_probe(&self.interface_names)?;
-        if self.ingress != nft::interface_indices(&self.interface_names)? {
-            return Err(EbpfError::NftHook {
+        self.stage_with_hybrid(plan, hybrid)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Stage a candidate generation and report whether a failure may have
+    /// changed active kernel state. Validation failures before the first
+    /// mutation are reported as untouched.
+    pub fn stage_with_hybrid(
+        &mut self,
+        plan: &FastPathPlan,
+        hybrid: Option<&HybridServer>,
+    ) -> Result<(), StageFailure> {
+        check_usable(plan).map_err(StageFailure::untouched)?;
+        self.hook
+            .as_ref()
+            .ok_or_else(|| StageFailure::untouched(EbpfError::Shutdown))?
+            .revalidate()
+            .map_err(StageFailure::untouched)?;
+        interfaces::validate_and_probe(&self.interface_names).map_err(StageFailure::untouched)?;
+        if self.ingress
+            != nft::interface_indices(&self.interface_names).map_err(StageFailure::untouched)?
+        {
+            return Err(StageFailure::untouched(EbpfError::NftHook {
                 message: "ingress interface identity has changed".into(),
-            });
+            }));
         }
         let Some(next) = next_generation(self.last_epoch, self.generation) else {
-            self.suspend()?;
-            return Err(EbpfError::MapUpdate {
+            self.suspend().map_err(StageFailure::touched)?;
+            return Err(StageFailure::touched(EbpfError::MapUpdate {
                 message: "generation exhausted; restart the daemon".into(),
-            });
+            }));
         };
-        let compiled = plan::compile(plan, next)?;
-        check_guarded_plan(plan, hybrid, &self.interface_names, Some(self.program_id))?;
+        let compiled = plan::compile(plan, next).map_err(StageFailure::untouched)?;
+        // This validates the namespace reservation, forwarding path, and TUN
+        // delivery before any active state changes. A failure here must not
+        // trigger a previous-generation reinstall.
+        check_guarded_plan(plan, hybrid, &self.interface_names, Some(self.program_id))
+            .map_err(StageFailure::untouched)?;
+        let mut touched = false;
         if plan.has_proxy_udp4() {
+            touched = true;
             self.hook
                 .as_mut()
-                .ok_or(EbpfError::Shutdown)?
-                .install_request(&self.ingress)?;
+                .ok_or_else(|| StageFailure::untouched(EbpfError::Shutdown))?
+                .install_request(&self.ingress)
+                .map_err(StageFailure::touched)?;
         }
-        self.hook()?.check_admissions(plan, &self.ingress)?;
-        let v4 = loader::build_inner_v4(&compiled.v4.entries)?;
-        let v6 = loader::build_inner_v6(&compiled.v6.entries)?;
+        self.hook
+            .as_ref()
+            .ok_or_else(|| StageFailure::untouched(EbpfError::Shutdown))?
+            .check_admissions(plan, &self.ingress)
+            .map_err(|error| StageFailure { touched, error })?;
+        let v4 = loader::build_inner_v4(&compiled.v4.entries)
+            .map_err(|error| StageFailure { touched, error })?;
+        let v6 = loader::build_inner_v6(&compiled.v6.entries)
+            .map_err(|error| StageFailure { touched, error })?;
         self.last_epoch = next;
-        loader::publish(&mut self.maps, generation_slot(next), &v4, &v6)?;
-        self.suspend()?;
+        // Publishing writes the inactive slot and the following suspend closes
+        // admissions. From here on a failure is conservatively touched.
+        loader::publish(&mut self.maps, generation_slot(next), &v4, &v6)
+            .map_err(StageFailure::touched)?;
+        self.suspend().map_err(StageFailure::touched)?;
         self.generation = next;
         self.plan = plan.clone();
         Ok(())

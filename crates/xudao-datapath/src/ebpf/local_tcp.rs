@@ -17,7 +17,7 @@ use xudao_common::FastPathPlan;
 use xudao_ebpf::abi::{ACTION_DIRECT, ACTION_PUNT, AddrV4, AddrV6, RuleValue, generation_slot};
 
 use super::error::EbpfError;
-use super::{embed, loader, next_generation, plan, probe, synchronize_network};
+use super::{StageFailure, embed, loader, next_generation, plan, probe, synchronize_network};
 use crate::nft;
 
 /// One independent local-output admission server.
@@ -73,20 +73,39 @@ impl LocalTcpServer {
     /// Stage a complete new generation while the old publication remains
     /// usable, then quiesce admission before returning so the caller may swap
     /// the userspace snapshot.
+    ///
+    /// This wrapper discards the failure disposition. Coordination uses
+    /// [`Self::stage`] so an untouched active scope is not reinstalled after an
+    /// early validation failure.
     pub fn install(&mut self, plan: &FastPathPlan) -> Result<(), EbpfError> {
-        self.hook()?.revalidate()?;
+        self.stage(plan).map_err(|failure| failure.error)
+    }
+
+    /// Stage a candidate generation and report whether a failure may have
+    /// changed active state. Hook revalidation, plan validation, and off-side
+    /// map construction happen before any active change and are reported as
+    /// untouched; suspension and publication are conservatively touched.
+    pub fn stage(&mut self, plan: &FastPathPlan) -> Result<(), StageFailure> {
+        self.hook
+            .as_ref()
+            .ok_or_else(|| StageFailure::untouched(EbpfError::Shutdown))?
+            .revalidate()
+            .map_err(StageFailure::untouched)?;
         let Some(next) = next_generation(self.last_epoch, self.generation) else {
-            self.suspend()?;
-            return Err(EbpfError::MapUpdate {
+            self.suspend().map_err(StageFailure::touched)?;
+            return Err(StageFailure::touched(EbpfError::MapUpdate {
                 message: "local-output generation exhausted; restart the daemon".into(),
-            });
+            }));
         };
-        let compiled = compile(plan, next)?;
-        let v4 = loader::build_inner_v4(&compiled.v4).map_err(publish_error)?;
-        let v6 = loader::build_inner_v6(&compiled.v6).map_err(publish_error)?;
+        let compiled = compile(plan, next).map_err(StageFailure::untouched)?;
+        let v4 = loader::build_inner_v4(&compiled.v4)
+            .map_err(|error| StageFailure::untouched(publish_error(error)))?;
+        let v6 = loader::build_inner_v6(&compiled.v6)
+            .map_err(|error| StageFailure::untouched(publish_error(error)))?;
         self.last_epoch = next;
-        loader::publish(&mut self.maps, generation_slot(next), &v4, &v6).map_err(publish_error)?;
-        self.suspend()?;
+        loader::publish(&mut self.maps, generation_slot(next), &v4, &v6)
+            .map_err(|error| StageFailure::touched(publish_error(error)))?;
+        self.suspend().map_err(StageFailure::touched)?;
         self.generation = next;
         Ok(())
     }
