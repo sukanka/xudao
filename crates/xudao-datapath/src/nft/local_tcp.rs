@@ -8,9 +8,6 @@
 //! The rule is inserted while the classifier publication state is zero. The
 //! caller enables the generation only after userspace state is published.
 
-// The loader follow-up consumes this API; keep the module warning-clean until then.
-#![allow(dead_code)]
-
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
@@ -60,7 +57,6 @@ const NF_ACCEPT: u32 = 1;
 const XT_BPF_MODE_FD_ELF: u16 = 2;
 
 #[repr(C)]
-#[allow(dead_code)]
 struct XtBpfInfoV1 {
     mode: u16,
     bpf_program_num_elem: u16,
@@ -94,9 +90,16 @@ impl LocalTcpHook {
             )));
         }
         let redirect = redirect_handle()?;
-        let script = install_script(redirect);
-        if let Err(error) = run_nft(&script) {
-            let _ = cleanup_resources();
+        // Create the chain in its own transaction. If this fails, including a
+        // race that reveals a foreign chain, this attempt created nothing and
+        // must not clean anything up.
+        if let Err(error) = run_nft(&chain_create_script()) {
+            return Err(nft_error(error));
+        }
+        // The dispatch insert is atomic. On failure only the empty chain
+        // created above belongs to this attempt.
+        if let Err(error) = run_nft(&dispatch_script(redirect)) {
+            let _ = cleanup_empty_chain();
             return Err(nft_error(error));
         }
         if let Err(error) = add_match_rule(fd.as_raw_fd()) {
@@ -153,10 +156,13 @@ impl Drop for LocalTcpHook {
     }
 }
 
-fn install_script(redirect: u64) -> String {
+fn chain_create_script() -> String {
+    format!("create chain inet {TABLE_NAME} {LOCAL_CHAIN}\n")
+}
+
+fn dispatch_script(redirect: u64) -> String {
     format!(
-        "add chain inet {TABLE_NAME} {LOCAL_CHAIN}\n\
-         insert rule inet {TABLE_NAME} {OUTPUT_NAT_CHAIN} position {redirect} {v4} jump {LOCAL_CHAIN} comment \"{JUMP_V4_COMMENT}\"\n\
+        "insert rule inet {TABLE_NAME} {OUTPUT_NAT_CHAIN} position {redirect} {v4} jump {LOCAL_CHAIN} comment \"{JUMP_V4_COMMENT}\"\n\
          insert rule inet {TABLE_NAME} {OUTPUT_NAT_CHAIN} position {redirect} {v6} jump {LOCAL_CHAIN} comment \"{JUMP_V6_COMMENT}\"\n",
         v4 = gate("ipv4"),
         v6 = gate("ipv6"),
@@ -528,7 +534,11 @@ fn verify_references() -> Result<(), EbpfError> {
     }
     let json: Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| hook_error(format!("invalid nft ruleset output: {error}")))?;
-    let entries = json["nftables"]
+    validate_references(&json)
+}
+
+fn validate_references(nft: &Value) -> Result<(), EbpfError> {
+    let entries = nft["nftables"]
         .as_array()
         .ok_or_else(|| hook_error("invalid nft ruleset output"))?;
     let mut jumps = 0usize;
@@ -537,6 +547,11 @@ fn verify_references() -> Result<(), EbpfError> {
         let Some(rule) = entry.get("rule") else {
             continue;
         };
+        // nft chain names are scoped to one table. A jump or goto to a
+        // same-named chain in another table is unrelated to this hook.
+        if rule["family"] != "inet" || rule["table"] != TABLE_NAME {
+            continue;
+        }
         let Some(exprs) = rule["expr"].as_array() else {
             continue;
         };
@@ -562,6 +577,16 @@ fn verify_references() -> Result<(), EbpfError> {
         return Err(hook_error(format!(
             "private local TCP chain references are not the two owned jumps (jump={jumps}, goto={gotos})"
         )));
+    }
+    Ok(())
+}
+
+fn cleanup_empty_chain() -> Result<(), EbpfError> {
+    if let Some(rules) = rules_in_opt(LOCAL_CHAIN)? {
+        if !rules.is_empty() {
+            return Err(hook_error("private chain is not empty; left untouched"));
+        }
+        run_nft(&format!("delete chain inet {TABLE_NAME} {LOCAL_CHAIN}\n")).map_err(nft_error)?;
     }
     Ok(())
 }
@@ -653,10 +678,25 @@ fn build_rule_batch(fd: i32) -> Vec<u8> {
     put_expression(&mut buffer, b"match\0", |buffer| {
         put_attr(buffer, NFTA_MATCH_NAME, b"bpf\0");
         put_attr(buffer, NFTA_MATCH_REV, &1u32.to_be_bytes());
-        let mut info = [0u8; std::mem::size_of::<XtBpfInfoV1>()];
-        info[0..2].copy_from_slice(&XT_BPF_MODE_FD_ELF.to_ne_bytes());
-        info[4..8].copy_from_slice(&fd.to_ne_bytes());
-        put_attr(buffer, NFTA_MATCH_INFO, &info);
+        let info = XtBpfInfoV1 {
+            mode: XT_BPF_MODE_FD_ELF,
+            bpf_program_num_elem: 0,
+            fd,
+            program: [0; 512],
+            filter: [0; 8],
+        };
+        let mut bytes = [0u8; std::mem::size_of::<XtBpfInfoV1>()];
+        let mode = std::mem::offset_of!(XtBpfInfoV1, mode);
+        let count = std::mem::offset_of!(XtBpfInfoV1, bpf_program_num_elem);
+        let descriptor = std::mem::offset_of!(XtBpfInfoV1, fd);
+        let program = std::mem::offset_of!(XtBpfInfoV1, program);
+        let filter = std::mem::offset_of!(XtBpfInfoV1, filter);
+        bytes[mode..mode + 2].copy_from_slice(&info.mode.to_ne_bytes());
+        bytes[count..count + 2].copy_from_slice(&info.bpf_program_num_elem.to_ne_bytes());
+        bytes[descriptor..descriptor + 4].copy_from_slice(&info.fd.to_ne_bytes());
+        bytes[program..program + info.program.len()].copy_from_slice(&info.program);
+        bytes[filter..filter + info.filter.len()].copy_from_slice(&info.filter);
+        put_attr(buffer, NFTA_MATCH_INFO, &bytes);
     });
     put_expression(&mut buffer, b"counter\0", |_| {});
     put_expression(&mut buffer, b"immediate\0", |buffer| {
@@ -961,6 +1001,35 @@ mod tests {
         fd_array_cnt: u32,
     }
 
+    fn foreign_chain_exists() -> bool {
+        super::super::nft_command(&["-j", "list", "chain", "inet", "foreign", LOCAL_CHAIN])
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    fn foreign_rule_count() -> usize {
+        let Ok(output) =
+            super::super::nft_command(&["-j", "list", "chain", "inet", "foreign", "out"])
+        else {
+            return 0;
+        };
+        if !output.status.success() {
+            return 0;
+        }
+        let Ok(json): Result<Value, _> = serde_json::from_slice(&output.stdout) else {
+            return 0;
+        };
+        json["nftables"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.get("rule").is_some())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     fn load_socket_filter() -> std::io::Result<OwnedFd> {
         let instructions = [
             BpfInsn {
@@ -1143,6 +1212,14 @@ mod tests {
     }
 
     #[test]
+    fn chain_create_script_is_exclusive() {
+        assert_eq!(
+            chain_create_script(),
+            format!("create chain inet {TABLE_NAME} {LOCAL_CHAIN}\n")
+        );
+    }
+
+    #[test]
     fn foreign_early_or_equal_output_hooks_are_rejected() {
         let own = json!({"chain": {"family": "inet", "table": "xudao", "name": "output_nat", "hook": "output", "prio": -100}});
         let early = json!({"chain": {"family": "inet", "table": "firewall", "hook": "output", "prio": -150}});
@@ -1185,6 +1262,51 @@ mod tests {
     }
 
     #[test]
+    fn references_are_scoped_to_inet_xudao() {
+        let ours = |comment| {
+            json!({"rule": {"family": "inet", "table": "xudao", "chain": "output_nat",
+                "comment": comment, "expr": [{"jump": {"target": LOCAL_CHAIN}}]}})
+        };
+        let foreign_same_name = json!({"rule": {"family": "inet", "table": "foreign",
+            "chain": "out", "comment": "foreign", "expr": [{"jump": {"target": LOCAL_CHAIN}}]}});
+        let foreign_family = json!({"rule": {"family": "ip", "table": "xudao",
+            "chain": "out", "comment": "foreign", "expr": [{"jump": {"target": LOCAL_CHAIN}}]}});
+        assert!(
+            validate_references(&json!({"nftables": [
+                ours(JUMP_V4_COMMENT),
+                ours(JUMP_V6_COMMENT),
+                foreign_same_name,
+                foreign_family,
+            ]}))
+            .is_ok()
+        );
+
+        let extra_owned_jump = json!({"rule": {"family": "inet", "table": "xudao",
+            "chain": "other", "comment": JUMP_V4_COMMENT,
+            "expr": [{"jump": {"target": LOCAL_CHAIN}}]}});
+        assert!(
+            validate_references(&json!({"nftables": [
+                ours(JUMP_V4_COMMENT),
+                ours(JUMP_V6_COMMENT),
+                extra_owned_jump,
+            ]}))
+            .is_err()
+        );
+
+        let owned_goto = json!({"rule": {"family": "inet", "table": "xudao",
+            "chain": "output_nat", "comment": JUMP_V4_COMMENT,
+            "expr": [{"goto": {"target": LOCAL_CHAIN}}]}});
+        assert!(
+            validate_references(&json!({"nftables": [
+                ours(JUMP_V4_COMMENT),
+                ours(JUMP_V6_COMMENT),
+                owned_goto,
+            ]}))
+            .is_err()
+        );
+    }
+
+    #[test]
     #[ignore = "requires root, xt_bpf prerequisites, and a disposable network namespace"]
     fn netns_dispatch_shape_and_cleanup() {
         if std::env::var("XUDAO_LOCAL_TCP_NETNS").as_deref() != Ok("1") {
@@ -1207,18 +1329,52 @@ mod tests {
              meta l4proto tcp redirect to :7893 comment \"{TCP_REDIRECT_COMMENT}\"; }}\n"
         );
         super::super::run_nft(&setup).expect("create probe table");
+        let foreign = format!(
+            "add table inet foreign\n\
+             add chain inet foreign {LOCAL_CHAIN}\n\
+             add chain inet foreign out {{ type filter hook output priority 0; policy accept; }}\n\
+             add rule inet foreign out jump {LOCAL_CHAIN} comment foreign_same_name\n"
+        );
+        super::super::run_nft(&foreign).expect("create foreign same-name table");
         verify_table_owner().expect("ownership");
         validate_reservation().expect("reservation");
         assert!(!chain_exists(LOCAL_CHAIN).expect("chain absent"));
+        assert!(foreign_chain_exists());
+        assert_eq!(foreign_rule_count(), 1);
         let filter = load_socket_filter().expect("load socket filter");
 
-        // A pre-existing private chain is a collision and must be left untouched.
-        super::super::run_nft("add chain inet xudao local_tcp_direct\n")
-            .expect("pre-existing chain");
+        // Exclusive create: the first create succeeds and a duplicate fails.
+        super::super::run_nft(&chain_create_script()).expect("exclusive chain create");
+        assert!(
+            super::super::run_nft(&chain_create_script()).is_err(),
+            "duplicate private chain creation must fail"
+        );
+        assert!(chain_exists(LOCAL_CHAIN).expect("exclusive chain exists"));
+        super::super::run_nft(&format!("delete chain inet {TABLE_NAME} {LOCAL_CHAIN}\n"))
+            .expect("remove exclusive chain");
+
+        // A pre-existing private chain with a foreign rule is a collision and
+        // must be left untouched, including its rule.
+        super::super::run_nft(&format!(
+            "add chain inet {TABLE_NAME} {LOCAL_CHAIN}\n\
+             add rule inet {TABLE_NAME} {LOCAL_CHAIN} counter comment foreign_collision\n"
+        ))
+        .expect("pre-existing chain");
         assert!(LocalTcpHook::install(filter.as_fd()).is_err());
         assert!(chain_exists(LOCAL_CHAIN).expect("collision chain retained"));
-        super::super::run_nft("delete chain inet xudao local_tcp_direct\n")
-            .expect("remove collision chain");
+        assert_eq!(
+            rules_in(LOCAL_CHAIN)
+                .expect("collision chain readable")
+                .len(),
+            1
+        );
+        super::super::run_nft(&format!(
+            "flush chain inet {TABLE_NAME} {LOCAL_CHAIN}\n\
+             delete chain inet {TABLE_NAME} {LOCAL_CHAIN}\n"
+        ))
+        .expect("remove collision fixture");
+        assert!(foreign_chain_exists());
+        assert_eq!(foreign_rule_count(), 1);
 
         // A non-BPF descriptor makes the raw xt_bpf insertion fail; the
         // dispatch jumps and the empty chain must be rolled back.
@@ -1234,11 +1390,15 @@ mod tests {
                     Some(JUMP_V4_COMMENT | JUMP_V6_COMMENT)
                 ))
         );
+        assert!(foreign_chain_exists());
+        assert_eq!(foreign_rule_count(), 1);
 
         let mut hook = LocalTcpHook::install(filter.as_fd()).expect("install local TCP hook");
         hook.revalidate().expect("revalidate");
         verify_chain().expect("private chain rule");
         hook.shutdown().expect("shutdown");
         assert!(!chain_exists(LOCAL_CHAIN).expect("chain removed"));
+        assert!(foreign_chain_exists());
+        assert_eq!(foreign_rule_count(), 1);
     }
 }

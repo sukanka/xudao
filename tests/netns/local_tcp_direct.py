@@ -37,14 +37,24 @@ sys.dont_write_bytecode = True
 
 from ebpf_bench import BenchmarkError, Netns, ROOT, Skip, exe_in, read_line
 
+# Documentation destinations keep DIRECT proofs outside the pre-exempt bypass
+# ranges. The router's local source is private/ULA on purpose: peer replies then
+# match the existing bypass returns and reach the local socket instead of the
+# hybrid prerouting TPROXY.
 DIRECT4 = "198.51.100.2"
 DIRECT6 = "2001:db8:100::2"
 MISS4 = "203.0.113.2"
 MISS6 = "2001:db8:101::2"
-ROUTER4 = "198.51.100.1"
-ROUTER6 = "2001:db8:100::1"
+ROUTER4 = "10.99.0.1"
+ROUTER6 = "fd00:99::1"
 TCP_PORT = 19010
 UDP_PORT = 19010
+PUBLIC_TCP_PORT = 19012
+SOURCE4 = "198.51.100.1"
+SOURCE6 = "2001:db8:100::1"
+SOURCE_PORT4 = 19100
+SOURCE_PORT6 = 19101
+CAPTURE_SECONDS = 6
 DNS_PORT = 53
 TUN = "xdlt0"
 WITNESS = "xudao_local_tcp_witness"
@@ -73,9 +83,16 @@ def has_proxy_env():
     return any(key.lower() in PROXY_ENV for key in os.environ)
 
 
-def emit_status(sock):
-    mark = int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK))
-    print(json.dumps({"mark": mark, "proxy_env": has_proxy_env()}), flush=True)
+def emit_status(sock, expected_source=None):
+    status = {
+        "mark": int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK)),
+        "proxy_env": has_proxy_env(),
+    }
+    if expected_source is not None:
+        local = sock.getsockname()
+        status["local"] = local[0]
+        status["local_port"] = local[1]
+    print(json.dumps(status), flush=True)
 
 
 def roundtrip(connection, payload):
@@ -90,11 +107,13 @@ def roundtrip(connection, payload):
         raise AssertionError(f"echo mismatch: {received!r}")
 
 
-def tcp_exchange(host, port, payload):
+def tcp_exchange(host, port, payload, source=None, source_port=0):
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as client:
         client.settimeout(5)
-        emit_status(client)
+        if source is not None:
+            client.bind((source, source_port))
+        emit_status(client, source)
         client.connect((host, port))
         roundtrip(client, payload)
     print("ok", flush=True)
@@ -174,6 +193,8 @@ def peer_main(events_path):
         (DIRECT4, DNS_PORT),
         (DIRECT6, TCP_PORT),
         (DIRECT6, DNS_PORT),
+        (DIRECT4, PUBLIC_TCP_PORT),
+        (DIRECT6, PUBLIC_TCP_PORT),
         (MISS4, TCP_PORT),
         (MISS6, TCP_PORT),
     )
@@ -188,6 +209,8 @@ def peer_main(events_path):
                 if kind == socket.SOCK_STREAM:
                     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 listener.bind((host, port))
+                if kind == socket.SOCK_STREAM:
+                    listener.listen(16)
                 listeners.append((listener, host, port, kind))
     except OSError as error:
         print(f"peer bind failed: {error}", flush=True)
@@ -250,6 +273,7 @@ def policy_text(swapped):
     reject4_net = ipaddress.ip_network(f"{reject4}/24", strict=False)
     reject6_net = ipaddress.ip_network(f"{reject6}/64", strict=False)
     return f"""mode: rule
+mixed-port: 17890
 log-level: debug
 tun:
   enable: true
@@ -293,6 +317,10 @@ def configure_network(router, peer):
     router.run("ip", "link", "set", "lt-route", "addrgenmode", "eui64")
     router.run("ip", "addr", "add", f"{ROUTER4}/24", "dev", "lt-route")
     router.run("ip", "-6", "addr", "add", f"{ROUTER6}/64", "dev", "lt-route", "nodad")
+    router.run("ip", "addr", "add", f"{SOURCE4}/32", "dev", "lt-route")
+    router.run("ip", "-6", "addr", "add", f"{SOURCE6}/128", "dev", "lt-route", "nodad")
+    router.run("ip", "route", "add", "198.51.100.0/24", "dev", "lt-route", "src", ROUTER4)
+    router.run("ip", "-6", "route", "add", "2001:db8:100::/64", "dev", "lt-route", "src", ROUTER6)
     router.run("ip", "route", "add", "203.0.113.0/24", "dev", "lt-route", "src", ROUTER4)
     router.run("ip", "-6", "route", "add", "2001:db8:101::/64", "dev", "lt-route", "src", ROUTER6)
 
@@ -305,6 +333,8 @@ def configure_network(router, peer):
     peer.run("ip", "addr", "add", f"{MISS4}/32", "dev", "lt-peer")
     peer.run("ip", "-6", "addr", "add", f"{DIRECT6}/64", "dev", "lt-peer", "nodad")
     peer.run("ip", "-6", "addr", "add", f"{MISS6}/128", "dev", "lt-peer", "nodad")
+    peer.run("ip", "route", "add", "10.99.0.0/24", "dev", "lt-peer")
+    peer.run("ip", "-6", "route", "add", "fd00:99::/64", "dev", "lt-peer")
 
 
 @contextmanager
@@ -421,6 +451,8 @@ add rule inet {WITNESS} output meta nfproto ipv4 meta l4proto tcp ip daddr {DIRE
 add rule inet {WITNESS} output meta nfproto ipv6 meta l4proto tcp ip6 daddr {DIRECT6} tcp dport {TCP_PORT} counter comment "direct6"
 add rule inet {WITNESS} output meta nfproto ipv4 meta l4proto tcp ip daddr {MISS4} tcp dport {TCP_PORT} counter comment "miss4"
 add rule inet {WITNESS} output meta nfproto ipv6 meta l4proto tcp ip6 daddr {MISS6} tcp dport {TCP_PORT} counter comment "miss6"
+add rule inet {WITNESS} output meta nfproto ipv4 meta l4proto tcp ip daddr {DIRECT4} tcp dport {PUBLIC_TCP_PORT} counter comment "public4"
+add rule inet {WITNESS} output meta nfproto ipv6 meta l4proto tcp ip6 daddr {DIRECT6} tcp dport {PUBLIC_TCP_PORT} counter comment "public6"
 add rule inet {WITNESS} output meta l4proto tcp tcp dport {proxy_port} counter comment "redirected"
 """
     )
@@ -447,16 +479,40 @@ def event_sources(events, proto, target, port):
     ]
 
 
-def run_tcp(router, cpu, host, port, payload, expect_ok):
-    command = exe_in(
-        router, cpu, sys.executable, "-B", __file__, "tcp", host, str(port), payload.decode()
-    )
+def event_matches(events, proto, target, port, source, source_port):
+    return [
+        event for event in events
+        if event["proto"] == proto
+        and event["target"] == target
+        and event["port"] == port
+        and event["source"] == source
+        and event["source_port"] == source_port
+    ]
+
+
+def run_tcp(router, cpu, host, port, payload, expect_ok, source=None, source_port=0):
+    if source is None:
+        command = exe_in(
+            router, cpu, sys.executable, "-B", __file__, "tcp", host, str(port), payload.decode()
+        )
+    else:
+        command = exe_in(
+            router, cpu, sys.executable, "-B", __file__, "tcp-source",
+            host, str(port), payload.decode(), source, str(source_port),
+        )
     with clean_child(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
         status = json.loads(read_line(process, 10))
         require(status["mark"] == 0, f"{host}:{port}: client socket SO_MARK is {status['mark']}, want 0")
         require(not status["proxy_env"], f"{host}:{port}: proxy environment leaked into the client")
+        if source is not None:
+            require(
+                status.get("local") == source and status.get("local_port") == source_port,
+                f"{host}:{port}: bound source is {status.get('local')}:{status.get('local_port')}, "
+                f"want {source}:{source_port}",
+            )
         if expect_ok:
-            require(read_line(process, 10) == "ok", f"{host}:{port}: client did not receive its echo")
+            line = read_line(process, 10)
+            require(line == "ok", f"{host}:{port}: client did not receive its echo: {line}")
             require(process.wait(10) == 0, f"{host}:{port}: client failed")
         else:
             try:
@@ -476,8 +532,153 @@ def run_udp(router, cpu, host, port, payload):
         status = json.loads(read_line(process, 10))
         require(status["mark"] == 0, f"{host}:{port}: client socket SO_MARK is {status['mark']}, want 0")
         require(not status["proxy_env"], f"{host}:{port}: proxy environment leaked into the client")
-        require(read_line(process, 10) == "ok", f"{host}:{port}: UDP echo failed")
+        line = read_line(process, 10)
+        require(line == "ok", f"{host}:{port}: UDP echo failed: {line}")
         require(process.wait(10) == 0, f"{host}:{port}: UDP client failed")
+
+
+def parse_tcp_frame(frame, family):
+    if len(frame) < 14:
+        return None
+    ethertype = int.from_bytes(frame[12:14], "big")
+    if family == "4":
+        if ethertype != 0x0800 or len(frame) < 34:
+            return None
+        ihl = (frame[14] & 0x0F) * 4
+        if ihl < 20 or frame[23] != 6:
+            return None
+        l4 = 14 + ihl
+        if len(frame) < l4 + 20:
+            return None
+        return (
+            socket.AF_INET,
+            frame[26:30],
+            frame[30:34],
+            int.from_bytes(frame[l4:l4 + 2], "big"),
+            int.from_bytes(frame[l4 + 2:l4 + 4], "big"),
+            frame[l4 + 13],
+        )
+    if family == "6":
+        if ethertype != 0x86DD or len(frame) < 54:
+            return None
+        if frame[14] >> 4 != 6 or frame[20] != 6:
+            return None
+        l4 = 54
+        if len(frame) < l4 + 20:
+            return None
+        return (
+            socket.AF_INET6,
+            frame[22:38],
+            frame[38:54],
+            int.from_bytes(frame[l4:l4 + 2], "big"),
+            int.from_bytes(frame[l4 + 2:l4 + 4], "big"),
+            frame[l4 + 13],
+        )
+    return None
+
+
+def capture_main(interface, family, local, local_port, remote, remote_port, seconds):
+    capture = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+    try:
+        capture.bind((interface, 0))
+        capture.settimeout(0.2)
+        print("ready", flush=True)
+        counts = {"out": 0, "in": 0, "out_syn": 0, "in_synack": 0}
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                frame = capture.recv(65535)
+            except socket.timeout:
+                continue
+            parsed = parse_tcp_frame(frame, family)
+            if parsed is None:
+                continue
+            af, src, dst, sport, dport, flags = parsed
+            src_text = socket.inet_ntop(af, src)
+            dst_text = socket.inet_ntop(af, dst)
+            if (
+                src_text == local and dst_text == remote
+                and sport == local_port and dport == remote_port
+            ):
+                counts["out"] += 1
+                if flags & 0x02:
+                    counts["out_syn"] += 1
+            elif (
+                src_text == remote and dst_text == local
+                and sport == remote_port and dport == local_port
+            ):
+                counts["in"] += 1
+                if (flags & 0x12) == 0x12:
+                    counts["in_synack"] += 1
+        print(json.dumps(counts), flush=True)
+        return 0
+    finally:
+        capture.close()
+
+
+def read_capture(capture):
+    line = read_line(capture, CAPTURE_SECONDS + 5)
+    require(capture.wait(10) == 0, "return-path capture failed")
+    return json.loads(line)
+
+
+def run_public_tcp_source(args, router, events, family, host, source, source_port, label, comment):
+    before = local_counter(router)
+    before_events = len(
+        event_matches(read_events(events), "tcp", host, PUBLIC_TCP_PORT, source, source_port)
+    )
+    before_witness = witness_counter(router, comment)
+    command = exe_in(
+        router, args.router_cpu, sys.executable, "-B", __file__, "capture",
+        "lt-route", family, source, str(source_port), host, str(PUBLIC_TCP_PORT),
+        str(CAPTURE_SECONDS),
+    )
+    with clean_child(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as capture:
+        ready = read_line(capture, 10)
+        require(ready == "ready", f"{label}: return-path capture did not start: {ready}")
+        try:
+            run_tcp(
+                router, args.router_cpu, host, PUBLIC_TCP_PORT, label.encode(), True,
+                source=source, source_port=source_port,
+            )
+        except BenchmarkError as error:
+            counts = read_capture(capture)
+            raise BenchmarkError(f"{label}: {error}; return-path capture={counts}") from error
+        counts = read_capture(capture)
+    after = local_counter(router)
+    require(after > before, f"{label}: positive local admission counter did not increment")
+    matching = event_matches(read_events(events), "tcp", host, PUBLIC_TCP_PORT, source, source_port)
+    require(len(matching) == before_events + 1,
+            f"{label}: peer flow identity count {len(matching)} != {before_events + 1}")
+    after_witness = witness_counter(router, comment)
+    require(after_witness > before_witness,
+            f"{label}: later output filter did not see DIRECT")
+    require(counts["out"] > 0, f"{label}: no outbound SYN observed: {counts}")
+    require(counts["in"] > 0, f"{label}: no return packet observed: {counts}")
+    print(
+        f"ok {label} src={source}:{source_port} dst={host}:{PUBLIC_TCP_PORT} "
+        f"local_delta={after - before} witness_delta={after_witness - before_witness} "
+        f"peer={matching[0]} capture={counts}",
+        flush=True,
+    )
+
+
+def run_public_source_cases(args, router, events):
+    failures = []
+    for family, host, source, source_port, label, comment in (
+        ("4", DIRECT4, SOURCE4, SOURCE_PORT4, "public-source-v4", "public4"),
+        ("6", DIRECT6, SOURCE6, SOURCE_PORT6, "public-source-v6", "public6"),
+    ):
+        try:
+            run_public_tcp_source(
+                args, router, events, family, host, source, source_port, label, comment
+            )
+        except BenchmarkError as error:
+            failures.append(str(error))
+    if failures:
+        raise BenchmarkError(
+            "non-bypass documentation source return-path failures:\n" + "\n".join(failures)
+        )
 
 
 def await_reload(daemon, log, offset, timeout=10):
@@ -576,6 +777,8 @@ def run_checks(args, router, events, config, daemon, log, proxy_port):
                 f"{label} UDP/53 no longer reaches the peer")
         require(event_sources(current, "udp", host, DNS_PORT)[-1] == source,
                 f"{label} UDP/53 source selection changed")
+
+    run_public_source_cases(args, router, events)
 
     ready = config.parent / "held.ready"
     go = config.parent / "held.go"
@@ -759,6 +962,21 @@ def run(args):
             require(not errors, "; ".join(errors))
             completed = True
         finally:
+            if not completed:
+                try:
+                    if events.exists():
+                        print(f"peer events:\n{events.read_text()[-4096:]}", file=sys.stderr)
+                except OSError as error:
+                    print(f"cannot read peer events: {error}", file=sys.stderr)
+                for command in (
+                    ("nft", "-j", "list", "chain", "inet", "xudao", "local_tcp_direct"),
+                    ("nft", "-j", "list", "chain", "inet", "xudao", "output_nat"),
+                    ("ss", "-ltn"),
+                ):
+                    try:
+                        print(f"--- {' '.join(command)} ---\n{router.run(*command)}", file=sys.stderr)
+                    except Exception as error:
+                        print(f"cannot run {' '.join(command)}: {error}", file=sys.stderr)
             log_stream.close()
             if daemon.poll() is None:
                 daemon.kill()
@@ -783,6 +1001,19 @@ def main():
             print(f"client failed: {error}", flush=True)
             return 1
         return 0
+    if command == ["tcp-source"]:
+        _, _, host, port, payload, source, source_port = sys.argv
+        try:
+            tcp_exchange(host, int(port), payload.encode(), source, int(source_port))
+        except Exception as error:
+            print(f"client failed: {error}", flush=True)
+            return 1
+        return 0
+    if command == ["capture"]:
+        _, _, interface, family, local, local_port, remote, remote_port, seconds = sys.argv
+        return capture_main(
+            interface, family, local, int(local_port), remote, int(remote_port), int(seconds)
+        )
     if command == ["tcp-hold"]:
         _, _, host, port, ready, go = sys.argv
         try:

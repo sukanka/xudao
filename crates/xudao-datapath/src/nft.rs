@@ -32,7 +32,6 @@ pub(crate) use fast_path::{
     FastPathHook, interface_indices, validate_redirect, validate_transport_admission,
 };
 #[cfg(feature = "ebpf")]
-#[allow(unused_imports)]
 pub(crate) use local_tcp::LocalTcpHook;
 
 const BYPASS_V4: &[&str] = &[
