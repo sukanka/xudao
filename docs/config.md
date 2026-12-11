@@ -1710,9 +1710,31 @@ waits for an explicit check of the provider's nodes. Enabled schedules also
 probe nodes outside any group. Lazy schedules start on first use. A group can
 reuse compatible provider results as described in section 4. [Live provider updates](provider-live-updates.md)
 
-`GET /memory` returns a single bounded `{"inuse":<resident-bytes>,"oslimit":0}`
-snapshot from `/proc/self/status` on Linux and Android; it is not mihomo's
-once-per-second stream, and `inuse` is resident set size rather than heap use.
+`GET /connections` returns one snapshot with `downloadTotal`, `uploadTotal`,
+`memory`, and a `connections` array. Each entry contains a string ID, connection
+metadata, byte counters, a start timestamp, the selected outbound in `chains`,
+and rule information. The source and destination ports are strings.
+`metadata.type` is `Unknown` because the tracker stores the inbound name and
+network without recording the per-flow ingress protocol. WebSocket upgrades
+send a complete snapshot immediately and then every `interval` milliseconds.
+The default is 1,000 ms, and values outside 250–60,000 ms return 400. An empty
+tracker yields `connections: []`. The HTTP DELETE methods can still close all
+tracked connections or one by its ID.
+
+`GET /memory` returns one `{"inuse":<resident-bytes>,"oslimit":0}` snapshot on
+Linux and Android. WebSocket upgrades send that object immediately and then
+once per second. Both endpoints share a process RSS sample from
+`/proc/self/status` for up to 500 ms. If RSS is unavailable, `/connections`
+reports `memory: 0` and HTTP `/memory` reports an error.
+
+The two snapshot WebSockets share eight subscriber slots per controller. A
+busy controller returns 429 on new upgrades. With a controller secret,
+WebSocket clients for `/connections`, `/memory`, `/traffic`, and `/logs` may
+send a URL-encoded `token` query parameter. A nonempty token takes precedence
+over the bearer header during the upgrade. HTTP snapshots and mutations use
+`Authorization: Bearer <secret>`. With a secretless controller, a browser
+connecting to either snapshot WebSocket from another origin must match the
+controller CORS allowlist or the upgrade returns 403.
 
 `GET /dns/query?name=example.org&type=AAAA` exchanges an Internet-class question
 through the current resolver's upstream policy, fallback and cache. The

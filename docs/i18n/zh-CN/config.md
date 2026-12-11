@@ -195,3 +195,22 @@ DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclas
   则返回第一次响应及其完整耗时。
 
 这些选项从 mihomo 前端读取，原生 TOML 尚未暴露它们。
+
+# 仪表盘连接和内存快照
+
+`GET /connections` 返回受跟踪连接的快照，包含 `downloadTotal`、`uploadTotal`、`memory`
+和 `connections`。连接条目包含字符串 ID、连接元数据、字节计数、开始时间、出站和路由规则。
+源端口和目标端口以字符串表示。跟踪器记录入站名称和网络类型，因此 `metadata.type`
+使用 `Unknown`。没有活动连接时，`connections` 为 `[]`。升级到 WebSocket 后立即发送完整快照，
+之后每隔 `interval` 毫秒发送一次，默认 1,000 毫秒，超出 250–60,000 毫秒的请求返回 400。
+普通 HTTP DELETE 请求可关闭全部受跟踪连接，或按 ID 关闭单条连接。
+
+在 Linux 和 Android 上，`GET /memory` 返回一份 `{"inuse":<常驻字节>,"oslimit":0}` 快照。
+升级到 WebSocket 后立即发送第一份样本，之后每秒发送一次。两个端点最多共用同一份进程常驻内存样本
+500 毫秒。无法采样时，`/connections` 的 `memory` 为 `0`，HTTP `/memory` 返回错误。
+
+两个快照 WebSocket 共用八个订阅名额，名额已满时返回 429。如果设置了控制器密钥，浏览器可在
+`/connections`、`/memory`、`/traffic` 和 `/logs` 的 WebSocket 升级请求中发送 URL 编码的
+`token`。非空 `token` 优先于 Authorization 请求头。普通 HTTP 请求使用
+`Authorization: Bearer <secret>`。控制器未设置密钥时，两个快照 WebSocket 的跨源浏览器请求
+须匹配控制器的 CORS 允许列表，否则返回 403。 [English](../../config.md#58-control-api-compatibility)

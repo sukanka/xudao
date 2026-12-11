@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod dns;
+mod live;
 mod provider_update;
 
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use axum::http::header::{
     ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONNECTION, HOST, ORIGIN,
     SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE, VARY,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
@@ -27,7 +28,7 @@ use serde_json::{Map, Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use xudao_common::{LogEvent, log_bus};
@@ -40,10 +41,7 @@ use xudao_core::health::{
     DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_URL, MAX_CONCURRENT_HEALTH_PROBES,
     MAX_HEALTH_TIMEOUT_MS,
 };
-use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
-
-/// Bounded read for `/proc/self/status` on the control plane.
-const MAX_PROC_STATUS_BYTES: u64 = 64 * 1024;
+use xudao_core::tracker::format_rfc3339;
 
 static ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
     HeaderName::from_static("access-control-request-private-network");
@@ -60,11 +58,13 @@ struct ApiState {
     engine: Arc<Engine>,
     secret: Option<String>,
     dns_queries: Semaphore,
+    live: live::Snapshots,
 }
 
 pub struct ApiServer {
     address: SocketAddr,
     handle: JoinHandle<()>,
+    _snapshot_lifetime: watch::Sender<()>,
 }
 
 impl ApiServer {
@@ -82,10 +82,12 @@ impl Drop for ApiServer {
 pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, ApiError> {
     let listener = TcpListener::bind(config.listen).await?;
     let address = listener.local_addr()?;
+    let (snapshot_lifetime, snapshot_closed) = watch::channel(());
     let state = Arc::new(ApiState {
         engine,
         secret: config.secret,
         dns_queries: Semaphore::new(dns::MAX_CONCURRENT_QUERIES),
+        live: live::Snapshots::new(snapshot_closed),
     });
 
     let app = Router::new()
@@ -117,11 +119,14 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
             get(provider_rule).put(provider_update::rule),
         )
         .route("/rules", get(rules))
-        .route("/connections", get(connections).delete(close_connections))
+        .route(
+            "/connections",
+            get(live::connections).delete(close_connections),
+        )
         .route("/connections/{id}", delete(close_connection))
         .route("/traffic", get(traffic))
         .route("/logs", get(logs))
-        .route("/memory", get(memory))
+        .route("/memory", get(live::memory))
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(state, cors));
 
@@ -131,7 +136,11 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         }
     });
 
-    Ok(ApiServer { address, handle })
+    Ok(ApiServer {
+        address,
+        handle,
+        _snapshot_lifetime: snapshot_lifetime,
+    })
 }
 
 fn authorize(state: &ApiState, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -148,6 +157,47 @@ fn authorize(state: &ApiState, headers: &HeaderMap) -> Result<(), StatusCode> {
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+const MAX_WEBSOCKET_QUERY_BYTES: usize = 8 * 1024;
+
+fn websocket_query<T: serde::de::DeserializeOwned>(uri: &Uri) -> Result<T, StatusCode> {
+    if uri
+        .query()
+        .is_some_and(|query| query.len() > MAX_WEBSOCKET_QUERY_BYTES)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Query(query) = Query::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(query)
+}
+
+fn authorize_websocket(state: &ApiState, request: &Request) -> Result<(), StatusCode> {
+    #[derive(Deserialize)]
+    struct TokenQuery {
+        token: Option<String>,
+    }
+
+    if let Some(secret) = &state.secret
+        && is_websocket_upgrade(request)
+    {
+        let query: TokenQuery = websocket_query(request.uri())?;
+        if let Some(token) = query.token.filter(|token| !token.is_empty()) {
+            return if token == *secret {
+                Ok(())
+            } else {
+                Err(StatusCode::UNAUTHORIZED)
+            };
+        }
+    }
+    authorize(state, request.headers())
+}
+
+fn is_websocket_upgrade(request: &Request) -> bool {
+    request.method() == Method::GET
+        && request.version() == Version::HTTP_11
+        && header_contains(request.headers(), UPGRADE, "websocket")
+        && header_contains(request.headers(), CONNECTION, "upgrade")
 }
 
 /// Apply `external-controller-cors` to API responses.
@@ -248,6 +298,10 @@ async fn version(
 fn authorize_flush(state: &ApiState, headers: &HeaderMap) -> Result<(), StatusCode> {
     authorize(state, headers)?;
     // Browsers can send a bodyless cross-origin POST without a CORS preflight.
+    authorize_browser_origin(state, headers)
+}
+
+fn authorize_browser_origin(state: &ApiState, headers: &HeaderMap) -> Result<(), StatusCode> {
     if state.secret.is_none()
         && let Some(origin) = headers.get(ORIGIN)
     {
@@ -288,44 +342,6 @@ async fn flush_fake_ip(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn memory(
-    State(state): State<Arc<ApiState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    authorize(&state, &headers)?;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let rss = tokio::task::spawn_blocking(read_rss_bytes)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .map_err(|error| {
-                tracing::debug!(%error, "failed to read process memory");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        Ok(Json(json!({ "inuse": rss, "oslimit": 0 })))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        Err(StatusCode::NOT_IMPLEMENTED)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn read_rss_bytes() -> std::io::Result<u64> {
-    use std::io::Read;
-    let file = std::fs::File::open("/proc/self/status")?;
-    let mut status = String::new();
-    file.take(MAX_PROC_STATUS_BYTES)
-        .read_to_string(&mut status)?;
-    let kib = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .and_then(|value| value.trim().strip_suffix("kB"))
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "VmRSS is missing"))?;
-    Ok(kib.saturating_mul(1024))
 }
 
 async fn configs(
@@ -927,25 +943,6 @@ async fn rules(
     Ok(Json(json!({ "rules": rules })))
 }
 
-async fn connections(
-    State(state): State<Arc<ApiState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    authorize(&state, &headers)?;
-    let snapshot = state.engine.tracker().snapshot();
-    let connections: Vec<Value> = snapshot
-        .connections
-        .iter()
-        .map(|record| connection_json(record))
-        .collect();
-    Ok(Json(json!({
-        "downloadTotal": snapshot.download_total,
-        "uploadTotal": snapshot.upload_total,
-        "memory": 0,
-        "connections": connections,
-    })))
-}
-
 async fn close_connections(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
@@ -969,43 +966,12 @@ async fn close_connection(
     }
 }
 
-fn connection_json(record: &ConnectionRecord) -> Value {
-    let destination_ip = record
-        .destination_ip
-        .map(|address| address.to_string())
-        .unwrap_or_default();
-    json!({
-        "id": record.id.to_string(),
-        "metadata": {
-            "network": record.network.as_str(),
-            "sourceIP": record.source.ip().to_string(),
-            "sourcePort": record.source.port().to_string(),
-            "destinationIP": destination_ip,
-            "destinationPort": record.destination_port.to_string(),
-            "host": record.host.clone().unwrap_or_default(),
-            "remoteDestination": record.destination,
-            "inboundName": record.inbound,
-            "inboundPort": record.inbound_port,
-            "uid": record.uid.unwrap_or(0),
-            "process": record.process_name.as_deref().unwrap_or_default(),
-            "processPath": record.process_path.as_deref().unwrap_or_default(),
-        },
-        "upload": record.upload(),
-        "download": record.download(),
-        "start": format_rfc3339(record.started),
-        "chains": [record.outbound],
-        "rule": record.rule.clone().unwrap_or_default(),
-        "rulePayload": "",
-    })
-}
-
 async fn traffic(
     State(state): State<Arc<ApiState>>,
-    headers: HeaderMap,
     request: Request,
 ) -> Result<Response, StatusCode> {
-    authorize(&state, &headers)?;
-    let (response, request) = accept_websocket(&headers, request)?;
+    authorize_websocket(&state, &request)?;
+    let response = accept_websocket(&request)?;
 
     let engine = Arc::clone(&state.engine);
     tokio::spawn(async move {
@@ -1025,12 +991,11 @@ async fn traffic(
 
 async fn logs(
     State(state): State<Arc<ApiState>>,
-    headers: HeaderMap,
     request: Request,
 ) -> Result<Response, StatusCode> {
-    authorize(&state, &headers)?;
+    authorize_websocket(&state, &request)?;
     let receiver = log_bus().subscribe();
-    let (response, request) = accept_websocket(&headers, request)?;
+    let response = accept_websocket(&request)?;
 
     tokio::spawn(async move {
         match hyper::upgrade::on(request).await {
@@ -1047,19 +1012,18 @@ async fn logs(
     Ok(response)
 }
 
-fn accept_websocket(
-    headers: &HeaderMap,
-    request: Request,
-) -> Result<(Response, Request), StatusCode> {
-    if !header_contains(headers, CONNECTION, "upgrade")
-        || !header_contains(headers, UPGRADE, "websocket")
-    {
+fn accept_websocket(request: &Request) -> Result<Response, StatusCode> {
+    let headers = request.headers();
+    if !is_websocket_upgrade(request) {
         return Err(StatusCode::UPGRADE_REQUIRED);
     }
     let key = headers
         .get(SEC_WEBSOCKET_KEY)
         .and_then(|value| value.to_str().ok())
         .ok_or(StatusCode::BAD_REQUEST)?;
+    if base64::engine::general_purpose::STANDARD.decode_slice(key, &mut [0; 18]) != Ok(16) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if headers
         .get(SEC_WEBSOCKET_VERSION)
         .and_then(|value| value.to_str().ok())
@@ -1069,14 +1033,13 @@ fn accept_websocket(
     }
 
     let accept = websocket_accept(key);
-    let response = Response::builder()
+    Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(CONNECTION, "upgrade")
         .header(UPGRADE, "websocket")
         .header(SEC_WEBSOCKET_ACCEPT, accept)
         .body(Body::empty())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok((response, request))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn stream_logs<S>(
@@ -1273,7 +1236,7 @@ mod tests {
         }
     }
 
-    async fn request(address: SocketAddr, raw: &str) -> String {
+    pub(super) async fn request(address: SocketAddr, raw: &str) -> String {
         let mut stream = TcpStream::connect(address).await.expect("connect API");
         stream
             .write_all(raw.as_bytes())
@@ -2448,7 +2411,7 @@ mod tests {
         assert_eq!(rules[3]["type"], "Match");
     }
 
-    fn response_body(response: &str) -> &str {
+    pub(super) fn response_body(response: &str) -> &str {
         response
             .split_once("\r\n\r\n")
             .map(|(_, body)| body)
@@ -2690,7 +2653,7 @@ mod tests {
         assert_eq!(delays.values().filter(|&&delay| delay > 0).count(), 1);
     }
 
-    async fn read_head(stream: &mut TcpStream) -> Vec<u8> {
+    pub(super) async fn read_head(stream: &mut TcpStream) -> Vec<u8> {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         loop {

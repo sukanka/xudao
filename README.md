@@ -42,7 +42,7 @@ still in progress.
   `max-failed-times`, lazy activation, and selector switching through the API.
 - Clash-compatible API endpoints for dashboards and tooling: proxies and
   groups (including per-name reads and group delay probes), providers, rules,
-  connections, `/traffic` and `/logs` WebSockets, `/memory`, selector and mode
+  `/connections`, `/memory`, `/traffic`, and `/logs` WebSockets, selector and mode
   switching, provider updates, latency probes, DNS queries, cache flushes, and CORS.
 - `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
   `GEOIP,PRIVATE` use built-in ranges. See [Geo data](#geo-data).
@@ -651,8 +651,10 @@ expose Clash-compatible provider metadata, including per-node type, liveness,
 delay, history, and rule counts. `/rules` returns the configured rules, not
 their expanded provider entries: a `RULE-SET`, `GEOSITE`, or `GEOIP` entry is one
 rule whose payload is the provider name or geo code, matching mihomo.
-`/connections` lists active TCP connections with byte counters and routing
-metadata; `DELETE /connections` or `DELETE /connections/<id>` terminates them.
+`GET /connections` returns a snapshot of tracked connections with byte counters,
+routing metadata, and process RSS. A WebSocket upgrade streams the same snapshots
+immediately and then every `interval` milliseconds (250–60,000, default 1,000).
+`DELETE /connections` or `DELETE /connections/<id>` terminates tracked connections.
 `/traffic` is a WebSocket that sends Clash-style
 `{"up":<delta>,"down":<delta>}` messages once per second. `/logs` is a
 WebSocket that streams `{"type":"info","payload":"..."}` records from the
@@ -677,11 +679,13 @@ nodes on an independent schedule. Lazy providers start on first use. PUT on
 `/providers/proxies/<name>` or `/providers/rules/<name>` waits for the named
 update and returns 204 on success. [Live provider updates](docs/provider-live-updates.md)
 
-`GET /memory` returns one bounded snapshot,
-`{"inuse":<resident-bytes>,"oslimit":0}`, read from `/proc/self/status` on
-Linux and Android. `inuse` is process resident set size, not a garbage-collected
-heap; `oslimit` is always `0` because no soft limit is tracked. Unlike mihomo,
-the endpoint does not stream a new object every second.
+`GET /memory` returns one `{"inuse":<resident-bytes>,"oslimit":0}` snapshot on
+Linux and Android. A WebSocket upgrade sends the first sample immediately and
+then one sample per second. The controller shares process RSS samples between
+`/memory` and `/connections`. When a controller secret is configured, dashboards
+can pass it as a URL-encoded `token` on WebSocket upgrades. HTTP requests use
+`Authorization: Bearer <secret>`. With a secretless controller, cross-origin
+browser WebSockets for these two endpoints require an allowed origin.
 
 `PATCH /configs` changes the routing mode (`rule`, `global`, or `direct`) for
 new connections. Existing connections keep their outbound selection, and the

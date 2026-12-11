@@ -37,7 +37,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   `default-selected`、`timeout`、`expected-status`、`max-failed-times`、延迟启动
   检查，以及通过 API 切换 select 组。
 - 面向仪表盘和工具的 Clash 兼容 API：代理与代理组（包括按名称读取和组延迟
-  探测）、provider、规则、连接、`/traffic` 和 `/logs` WebSocket、`/memory`、
+  探测）、provider、规则、`/connections`、`/memory`、`/traffic` 和 `/logs` WebSocket、
   select 组与模式切换、提供者更新、延迟探测、DNS 查询与缓存清理，以及浏览器仪表盘的 CORS。
 - `GEOIP` 和 `GEOSITE` 路由使用本地 V2Ray 数据库。`GEOIP,LAN` 和
   `GEOIP,PRIVATE` 使用内置地址段。见 [GEO 数据](#geo-数据)。
@@ -552,9 +552,11 @@ curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 和 `/providers/rules/<name>` 提供 Clash 兼容的 provider 元数据，包括每个节点
 的类型、存活状态、延迟、历史和规则数量。`/rules` 返回配置的规则而非展开后的
 provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，其 payload
-是 provider 名称或 geo 代码，与 mihomo 一致。`/connections` 列出活动 TCP
-连接的字节计数和路由信息，`DELETE /connections` 或 `DELETE /connections/<id>`
-可终止连接；`/traffic` 是 WebSocket，每秒发送一次 Clash 风格的
+是 provider 名称或 geo 代码，与 mihomo 一致。`GET /connections` 返回受跟踪连接的快照，
+包括字节计数、路由信息和进程常驻内存。升级到 WebSocket 后会立即发送第一份快照，
+之后每隔 `interval` 毫秒发送一次（250–60,000，默认 1,000）。
+`DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的连接。
+`/traffic` 是 WebSocket，每秒发送一次 Clash 风格的
 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。
 
@@ -574,10 +576,12 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 向 `/providers/proxies/<name>` 或 `/providers/rules/<name>` 发送 PUT 会等待指定提供者更新，
 成功后返回 204。[单个提供者热更新](docs/i18n/zh-CN/provider-live-updates.md)
 
-`GET /memory` 返回一次有界快照 `{"inuse":<常驻字节>,"oslimit":0}`，在 Linux
-和 Android 上读取 `/proc/self/status`。`inuse` 是进程常驻内存，不是垃圾回收
-堆；`oslimit` 始终为 `0`，因为未跟踪软限制。与 mihomo 不同，该端点不会每秒
-持续推送新对象。
+在 Linux 和 Android 上，`GET /memory` 返回一份 `{"inuse":<常驻字节>,"oslimit":0}`
+快照。升级到 WebSocket 后会立即发送第一份样本，之后每秒发送一次。
+`/memory` 和 `/connections` 共用进程常驻内存采样。设置了控制器密钥时，
+仪表盘可在 WebSocket 升级请求中通过 URL 编码的 `token` 传入密钥。
+普通 HTTP 请求使用 `Authorization: Bearer <secret>`。控制器未设置密钥时，
+这两个端点仅接受来自允许来源的跨源浏览器 WebSocket 请求。
 
 `PATCH /configs` 可把路由模式切换为 `rule`、`global` 或 `direct`，仅影响新连接；
 已有连接保持原来的出站选择，切换结果不会写回配置文件。
