@@ -113,9 +113,9 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   rooted Android 的 root 辅助程序也仍待完成。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
-- 其他 VLESS REALITY 模式和 XTLS `flow`、旧版或非 AEAD VMess，以及在一条出站连接上复用多个 UDP 流。
+- 其他 VLESS REALITY 模式和 XTLS `flow`、旧版或非 AEAD VMess，以及在一条 VLESS XUDP 连接上复用多个 UDP 流。
 - Android 宿主 APK 打包和真机验证。保护模式会
-  阻止 Hysteria2、TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
+  阻止 TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 
 ## 构建
@@ -357,9 +357,9 @@ VMess UDP 使用命令 0x02，每个数据报对应一个 AEAD 分块。零长�
 （空分块会结束会话）；单个数据报上限为 65,519 字节；每个方向使用 16 位分块
 计数器，每个会话最多 65,536 个数据报。
 
-SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。Hysteria2 使用 `rsteria2` 内部未打 mark
-的 QUIC 套接字。端口跳跃会更改该套接字的目标端口，TCP 流与 UDP 会话共用同一个
-QUIC 连接。其他 UDP 出站套接字会应用出站 mark。
+SOCKS5 UDP 回复中 `FRAG != 0` 会被拒绝。每次建立 Hysteria2 QUIC 连接时，代理拨号器会在绑定
+UDP 套接字前应用配置的出站标记和 Linux 出口接口，或在 Android 上取得 VPN 服务的保护。
+端口跳跃会更改该套接字的目标端口。TCP 流和 UDP 会话共用已认证的 QUIC 连接。
 配置方法见 [Hysteria2 端口跳跃](docs/config.md#hysteria2-port-hopping)。
 
 透明 UDP 限制：会解析 IPv4/IPv6 头，但丢弃 IP 分片和 IPv6 扩展头；超大应答依赖

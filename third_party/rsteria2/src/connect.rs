@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,14 +29,63 @@ struct AuthResponse {
 
 /// Connect to a Hysteria2 server and perform the HTTP/3 auth handshake.
 pub async fn connect(config: &Config) -> Result<HysteriaClient> {
+    let port_spec = if config.hop_ports.is_empty() {
+        config
+            .server_addr
+            .rsplit_once(':')
+            .map(|(_, port)| port)
+            .ok_or_else(|| {
+                Error::Config(format!("server_addr missing port: {}", config.server_addr))
+            })?
+    } else {
+        &config.hop_ports
+    };
+    let ports = parse_port_spec(port_spec)?;
+    let host = config.host_part();
+    let peer = tokio::net::lookup_host((host.as_str(), ports[0]))
+        .await?
+        .next()
+        .ok_or_else(|| Error::Config(format!("could not resolve server host: {host}")))?;
+    let bind = if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind)?;
+    connect_endpoint(config, peer, &ports, socket).await
+}
+
+/// Connect to a resolved server using a bound, unconnected UDP socket supplied
+/// by the caller. Hopping reuses this socket for every candidate port.
+/// `peer` supplies the address and base port. An explicit hop set takes
+/// precedence over the base port. `config` still supplies the TLS server name.
+pub async fn connect_with_socket(
+    config: &Config,
+    peer: SocketAddr,
+    socket: UdpSocket,
+) -> Result<HysteriaClient> {
+    let ports = if config.hop_ports.is_empty() {
+        vec![peer.port()]
+    } else {
+        parse_port_spec(&config.hop_ports)?
+    };
+    connect_endpoint(config, peer, &ports, socket).await
+}
+
+async fn connect_endpoint(
+    config: &Config,
+    mut canonical: SocketAddr,
+    ports: &[u16],
+    socket: UdpSocket,
+) -> Result<HysteriaClient> {
     // Ensure a rustls crypto provider is installed (idempotent).
     #[allow(deprecated, reason = "The workspace selects ring for Quinn and rustls")]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let server_name = config.resolved_server_name();
 
-    // Resolve the server IP and the set of candidate ports (for port hopping).
-    let (canonical, hop) = resolve_endpoint(config).await?;
+    canonical.set_port(ports[0]);
+    let hop = hop_config(config, canonical, ports);
 
     // Optional Salamander obfuscation.
     let obfs = if config.obfs_password.is_empty() {
@@ -68,7 +117,15 @@ pub async fn connect(config: &Config) -> Result<HysteriaClient> {
     } else {
         None
     };
-    let endpoint = build_endpoint(crypto, brutal.clone(), &config.quic, obfs, hop, canonical)?;
+    let endpoint = build_endpoint(
+        crypto,
+        brutal.clone(),
+        &config.quic,
+        obfs,
+        hop,
+        canonical,
+        socket,
+    )?;
 
     let conn = endpoint.connect(canonical, &server_name)?.await?;
 
@@ -100,48 +157,27 @@ pub async fn connect(config: &Config) -> Result<HysteriaClient> {
     ))
 }
 
-/// Resolve the server address into a concrete `SocketAddr` and, if more than
-/// one port is in play, a [`HopConfig`].
-async fn resolve_endpoint(config: &Config) -> Result<(SocketAddr, Option<HopConfig>)> {
-    let host = config.host_part();
+fn parse_port_spec(spec: &str) -> Result<Vec<u16>> {
+    parse_ports(spec).ok_or_else(|| Error::Config(format!("invalid ports: {spec}")))
+}
 
-    // Port spec: explicit hop_ports wins; otherwise use the port from
-    // server_addr (which may itself be a range like `host:20000-50000`).
-    let port_spec = if !config.hop_ports.is_empty() {
-        config.hop_ports.clone()
-    } else {
-        config
-            .server_addr
-            .rsplit_once(':')
-            .map(|(_, p)| p.to_string())
-            .ok_or_else(|| {
-                Error::Config(format!("server_addr missing port: {}", config.server_addr))
-            })?
-    };
-
-    let ports = parse_ports(&port_spec)
-        .ok_or_else(|| Error::Config(format!("invalid ports: {port_spec}")))?;
-
-    // Resolve the host to an IP using the first port.
-    let first_port = ports[0];
-    let ip = tokio::net::lookup_host((host.as_str(), first_port))
-        .await?
-        .next()
-        .ok_or_else(|| Error::Config(format!("could not resolve server host: {host}")))?
-        .ip();
-
-    let canonical = SocketAddr::new(ip, first_port);
-
+fn hop_config(config: &Config, peer: SocketAddr, ports: &[u16]) -> Option<HopConfig> {
     if ports.len() <= 1 {
-        return Ok((canonical, None));
+        return None;
     }
 
-    let addrs: Vec<SocketAddr> = ports.iter().map(|&p| SocketAddr::new(ip, p)).collect();
+    let addrs = ports
+        .iter()
+        .map(|port| {
+            let mut addr = peer;
+            addr.set_port(*port);
+            addr
+        })
+        .collect();
     let min = if config.hop_interval_min_secs == 0 {
         DEFAULT_HOP_INTERVAL_SECS
     } else {
-        // Go enforces a 5s floor: the server needs time to acknowledge the new
-        // path, so hopping faster than that causes packet loss.
+        // Go enforces a 5s floor so the server can acknowledge the new path.
         config.hop_interval_min_secs.max(MIN_HOP_INTERVAL_SECS)
     };
     let max = if config.hop_interval_max_secs == 0 {
@@ -149,12 +185,11 @@ async fn resolve_endpoint(config: &Config) -> Result<(SocketAddr, Option<HopConf
     } else {
         config.hop_interval_max_secs.max(min)
     };
-    let hop = HopConfig {
+    Some(HopConfig {
         addrs,
         interval_min: Duration::from_secs(min),
         interval_max: Duration::from_secs(max),
-    };
-    Ok((canonical, Some(hop)))
+    })
 }
 
 /// Perform the `POST https://hysteria/auth` HTTP/3 request and validate it.

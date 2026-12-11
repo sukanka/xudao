@@ -363,7 +363,7 @@ fn tun_fixture() {
     assert_warning(&loaded, "tun.stack `system` is ignored");
     assert_warning(&loaded, "tun.auto-redirect=false is approximated");
     assert_warning(&loaded, "tun.strict-route is not enforced");
-    assert_warning(&loaded, "tun.auto-detect-interface is approximated");
+    assert_no_warning(&loaded, "tun.auto-detect-interface");
     assert!(tun.hijacks_dns(Network::Tcp));
     assert!(tun.hijacks_dns(Network::Udp));
     assert!(!has_warning(&loaded, "TCP DNS hijack"));

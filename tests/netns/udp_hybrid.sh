@@ -72,7 +72,7 @@ tun:
   stack: mips
   auto-route: true
   auto-redirect: true
-  auto-detect-interface: true
+  auto-detect-interface: false
   strict-route: false
   dns-hijack:
     - any:53
@@ -98,8 +98,36 @@ proxies:
     type: socks5
     server: 127.0.0.1
     port: 11080
+  - name: hy2-v4-first
+    type: hysteria2
+    server: "192.0.2.80"
+    port: 19110
+    ports: 19111
+    password: netns-quic-test
+  - name: hy2-v6-first
+    type: hysteria2
+    server: "2001:db8:4::80"
+    port: 19110
+    ports: 19111
+    password: netns-quic-test
+  - name: hy2-v4-moved
+    type: hysteria2
+    server: "192.0.2.80"
+    port: 19110
+    ports: 19112
+    password: netns-quic-test
+  - name: hy2-v6-moved
+    type: hysteria2
+    server: "2001:db8:4::80"
+    port: 19110
+    ports: 19112
+    password: netns-quic-test
 
 rules:
+  - DOMAIN,hy2-v4-first.invalid,hy2-v4-first
+  - DOMAIN,hy2-v6-first.invalid,hy2-v6-first
+  - DOMAIN,hy2-v4-moved.invalid,hy2-v4-moved
+  - DOMAIN,hy2-v6-moved.invalid,hy2-v6-moved
   - DOMAIN,proxy.test,PROXY
   - IP-CIDR,203.0.113.0/24,PROXY
   - MATCH,DIRECT
@@ -128,7 +156,7 @@ ip netns exec "$NS" sysctl -qw net.ipv6.conf.default.accept_dad=0
 ip netns exec "$NS" ip link add dummy0 type dummy
 ip netns exec "$NS" ip addr add 10.11.0.2/24 dev dummy0
 ip netns exec "$NS" ip link set dummy0 up
-ip netns exec "$NS" ip route add default dev dummy0
+ip netns exec "$NS" ip route add default dev dummy0 metric 4000
 ip netns exec "$NS" sysctl -qw net.ipv4.ip_forward=1
 ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.forwarding=1
 ip netns exec "$NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
@@ -325,6 +353,115 @@ fi
 printf '%s\n' "$output_nat" | grep -Fq "meta nfproto ipv6 tcp dport 53 return" ||
     fail "IPv6 TCP DNS bypass is missing from output_nat"
 
+assert_egress() {
+    target_v4=${4:-$egress_v4}
+    # The server accepts the off-link traffic only on the expected peer links.
+    # A route-get check alone would miss a socket using a different interface.
+    ip netns exec "$ECHO_NS" nft -f - <<NFT
+flush chain inet xudao_egress input
+add rule inet xudao_egress input ip daddr $target_v4 iifname != "$1" drop
+add rule inet xudao_egress input ip6 daddr $egress_v6 iifname != "$2" drop
+NFT
+    ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" \
+        egress "$3" "$target_v4" "$egress_v6" || fail "expected IPv4 on $1 and IPv6 on $2"
+}
+
+assert_hy2_egress() {
+    # assert_egress already installed the expected peer-interface filters.
+    ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/hy2_egress.py" \
+        "$NS" "$egress_v4" "$egress_v6" "$1" "$2" || fail "Hysteria2 QUIC egress failed after $2"
+}
+
+check_outbound_routes() {
+    egress_v4=192.0.2.80
+    egress_v6=2001:db8:4::80
+    explicit_v4=192.0.2.81
+    ip netns exec "$ECHO_NS" ip addr add "$egress_v4/32" dev lo
+    ip netns exec "$ECHO_NS" ip addr add "$explicit_v4/32" dev lo
+    ip netns exec "$ECHO_NS" ip -6 addr add "$egress_v6/128" dev lo
+    ip netns exec "$NS" ip link add veth-alt type veth peer name veth-peer
+    ip netns exec "$NS" ip link set veth-peer netns "$ECHO_NS"
+    ip netns exec "$NS" ip addr add 10.12.0.1/24 dev veth-alt
+    ip netns exec "$NS" ip -6 addr add 2001:db8:5::1/64 dev veth-alt
+    ip netns exec "$NS" ip link set veth-alt up
+    ip netns exec "$ECHO_NS" ip addr add 10.12.0.2/24 dev veth-peer
+    ip netns exec "$ECHO_NS" ip -6 addr add 2001:db8:5::2/64 dev veth-peer
+    ip netns exec "$ECHO_NS" ip link set veth-peer up
+    ip netns exec "$ECHO_NS" nft -f - <<'NFT'
+table inet xudao_egress {
+    chain input {
+        type filter hook input priority filter; policy accept;
+    }
+}
+NFT
+    ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" "$egress_v4" >"$TMP/egress-v4.log" 2>&1 &
+    ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" "$egress_v6" >"$TMP/egress-v6.log" 2>&1 &
+    ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" "$explicit_v4" >"$TMP/egress-explicit.log" 2>&1 &
+    sleep 1
+
+    ip netns exec "$NS" ip -4 route add default via 198.51.100.2 dev veth-o metric 100
+    ip netns exec "$NS" ip -4 route add default via 10.12.0.2 dev veth-alt metric 200
+    ip netns exec "$NS" ip -6 route add default via 2001:db8:2::2 dev veth-o metric 200
+    ip netns exec "$NS" ip -6 route add default via 2001:db8:5::2 dev veth-alt metric 100
+    # The disabled setting leaves the split defaults under kernel control.
+    assert_egress veth-e veth-peer 19011
+    stop_hybrid
+    assert_hybrid_cleanup
+
+    # Drop unmarked QUIC before the hybrid output chain can capture or relay it.
+    ip netns exec "$NS" nft -f - <<NFT
+table inet xudao_hy2_egress {
+    chain output {
+        type filter hook output priority -151; policy accept;
+        ip daddr $egress_v4 udp dport { 19111, 19112 } meta mark != 0x4 drop
+        ip6 daddr $egress_v6 udp dport { 19111, 19112 } meta mark != 0x4 drop
+    }
+}
+NFT
+    cp "$TMP/config.yaml" "$TMP/config-egress-disabled.yaml"
+    sed 's/auto-detect-interface: false/auto-detect-interface: true/' \
+        "$TMP/config-egress-disabled.yaml" >"$TMP/config.yaml"
+    start_hybrid
+    # Both links have IPv6 defaults. The enabled setting shares the preferred IPv4 uplink.
+    assert_egress veth-e veth-e 19012
+    assert_hy2_egress 19111 first
+
+    ip netns exec "$NS" ip -4 route add default via 198.51.100.2 dev veth-o metric 300
+    ip netns exec "$NS" ip -4 route add "$explicit_v4/32" via 198.51.100.2 dev veth-o table 2025
+    ip netns exec "$NS" ip -4 rule add pref 120 fwmark 0x4/0x4 lookup 2025
+    ip netns exec "$NS" ip -4 route del default via 198.51.100.2 dev veth-o metric 100
+    attempt=0
+    until grep -Eq 'Linux TUN egress updated.*ipv4="?veth-alt"? .*ipv6="?veth-alt"?' "$LOG"; do
+        [ "$attempt" -lt 100 ] || fail "the monitor did not detect the default uplink change"
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+    assert_egress veth-peer veth-peer 19013
+    assert_hy2_egress 19112 moved
+    # The mark-specific host route still selects the original uplink.
+    assert_egress veth-e veth-peer 19014 "$explicit_v4"
+    ip netns exec "$NS" python3 "$ROOT/tests/netns/client.py" || fail "local, LAN, or DNS traffic failed after the uplink changed"
+
+    ip netns exec "$NS" ip -4 rule del pref 120 fwmark 0x4/0x4 lookup 2025
+    ip netns exec "$NS" ip -4 route del "$explicit_v4/32" table 2025
+    stop_hybrid
+    assert_hybrid_cleanup
+    printf '\ninterface-name: veth-o\n' >>"$TMP/config.yaml"
+    start_hybrid
+    # An explicit pin takes precedence over the newly monitored uplink.
+    assert_egress veth-e veth-e 19015
+    assert_hy2_egress 19111 first
+    stop_hybrid
+    assert_hybrid_cleanup
+
+    ip netns exec "$NS" ip -4 route del default via 198.51.100.2 dev veth-o metric 300
+    ip netns exec "$NS" ip -6 route del default via 2001:db8:2::2 dev veth-o metric 200
+    ip netns exec "$NS" ip link del veth-alt
+    ip netns exec "$NS" nft delete table inet xudao_hy2_egress
+    mv "$TMP/config-egress-disabled.yaml" "$TMP/config.yaml"
+    echo "PASS: multihomed TCP, UDP, and Hysteria2 QUIC egress"
+}
+
 # With the namespace defaults above (default=2, all=0), a TUN left at
 # rp_filter=2 silently drops replies injected by the userspace UDP relay, so
 # the local and forwarded UDP checks below would time out.
@@ -339,9 +476,7 @@ ip netns exec "$NS" python3 "$ROOT/tests/netns/client_forwarded.py" local-tcp-dn
     fail "local TCP DNS failed"
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" ||
     fail "forwarded client failed"
-
-stop_hybrid
-assert_hybrid_cleanup
+check_outbound_routes
 [ "$(ip netns exec "$NS" ip -6 -j rule show pref 110)" = "$disjoint_rule" ] ||
     fail "hybrid startup or cleanup changed the disjoint IPv6 rule"
 ip netns exec "$NS" ip -6 rule del pref 110 fwmark 0x4/0x6 lookup main protocol static

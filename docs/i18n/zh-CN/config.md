@@ -129,8 +129,22 @@ tun:
 
 Linux 使用内核 TCP 协议栈和 nftables 处理透明 TCP，并通过三层 TUN 处理 UDP。
 `stack: mips` 可以载入，xudao 会提示忽略协议栈选择。混合数据路径会安装所需的
-nftables 规则和策略路由。`auto-detect-interface` 由系统路由和出站套接字的
-`0x4` 标记替代。`strict-route` 不会强制执行。
+nftables 规则和策略路由。`strict-route` 不会强制执行。
+
+`auto-detect-interface: true` 监测 xudao 所在 Linux 网络命名空间的路由和链路，
+为使用默认路由的新代理和 DNS 套接字绑定出站接口。IPv4 优先选择主路由表中度量值最低的默认路由。
+如果该接口也有 IPv6 默认路由，IPv6 复用该接口，否则选择 IPv6 主路由表中度量值最低的默认出口。
+直连局域网、回环、链路本地地址及更具体的路由交给内核。对于本地范围以外的单播流量，
+全局 `interface-name` 优先；`device` 指定的捕获 TUN 不作为出口。关闭或省略此选项时，
+由 Linux 选择出站接口。
+
+绑定保留用于绕过捕获的 `0x4` 标记。监测器刷新后，新建套接字使用更新后的接口，已有连接保持原接口。
+如果目标需要默认路由，而其地址族没有可用的默认出口，则连接失败。例如，主路由表只有无法确定单一接口的
+等价多路径默认路由时，可以设置全局出站接口或更具体的内核路由。此选项适用于代理拨号器和 DNS 解析器创建的套接字。
+Hysteria2 的 QUIC 套接字也由拨号器创建，采用同一出站标记和接口选择，或在 Android 上由 VPN 服务保护。
+同一 QUIC 连接跳端口时复用套接字，重连时按当前出站策略创建新套接字。系统名称解析和启动前下载沿用各自的路由。
+不支持节点级 `interface-name`。
+[Linux 混合数据路径](../../adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 
 启用 `dns.enable` 后，`any:53` 和 `udp://any:53` 匹配转发的 UDP/53，
 `tcp://any:53` 匹配转发的 TCP/53。其他选择器会产生警告。转发的 UDP DNS 通过

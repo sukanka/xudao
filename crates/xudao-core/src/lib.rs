@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod egress;
 mod engine;
 #[cfg(target_os = "linux")]
 mod geo_refresh;

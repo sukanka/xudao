@@ -6,8 +6,9 @@ DNS_TARGET = ("8.8.8.8", 53)
 V4_DNS_TARGET = ("198.51.100.2", 53)
 V6_DNS_TARGET = ("2001:db8:2::2", 53)
 UDP_ECHO_PORT = 19001
-V4_TCP_TARGET = ("198.51.100.2", 19003)
-V6_TCP_TARGET = ("2001:db8:2::2", 19003)
+TCP_ECHO_PORT = 19003
+V4_TCP_TARGET = ("198.51.100.2", TCP_ECHO_PORT)
+V6_TCP_TARGET = ("2001:db8:2::2", TCP_ECHO_PORT)
 
 
 def skip_name(message, offset):
@@ -105,6 +106,20 @@ def tcp_roundtrip(target, payload):
     connection.close()
 
 
+def egress_roundtrip(host, source_port):
+    tcp_roundtrip((host, TCP_ECHO_PORT), b"egress-tcp")
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    target = (host, UDP_ECHO_PORT)
+    with socket.socket(family, socket.SOCK_DGRAM) as client:
+        client.settimeout(5)
+        # Use a fresh relay flow for each routing phase.
+        client.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", source_port))
+        client.sendto(b"egress-udp", target)
+        data, peer = client.recvfrom(4096)
+        assert peer[:2] == target, peer
+        assert data == b"egress-udp", data
+
+
 def main():
     fake = query("echo.test", 0x2001)
     assert fake.startswith("198.18."), fake
@@ -145,7 +160,11 @@ if __name__ == "__main__":
         tcp_dns_roundtrip(V4_DNS_TARGET, [("echo.test", 0x2007, "192.0.2.53")])
     elif mode == "local-tcp-dns":
         tcp_dns_hijack(V4_DNS_TARGET)
+    elif mode == "egress":
+        source_port, ipv4, ipv6 = sys.argv[2:]
+        for host in (ipv4, ipv6):
+            egress_roundtrip(host, int(source_port))
     elif mode == "both":
         main()
     else:
-        raise ValueError(f"unknown DNS capture mode {mode}")
+        raise ValueError(f"unknown test mode {mode}")

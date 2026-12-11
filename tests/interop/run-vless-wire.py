@@ -610,12 +610,23 @@ def check_udp_inventory(suite, public_key):
         profile = 'safari' if index < 12 else 'ios'
         node = outbound(profile, 'raw', credentials=(public_key, SHORT_ID))
         nodes.append(dict(node, name=f'fixture-{index}', port=443, udp=True))
-    config.write_text(json.dumps({'mixed-port': 7890, 'proxies': nodes, 'rules': ['MATCH,fixture-0']}))
+    for index in range(95):
+        nodes.append({'name': f'hy2-{index}', 'type': 'hysteria2', 'server': LOOPBACK,
+                      'port': 8443, 'password': 'fixture', 'sni': SNI, 'fingerprint': 'ab' * 32})
+    subscription = suite.root / 'inventory-provider.yaml'
+    subscription.write_text(json.dumps({'proxies': nodes}))
+    config.write_text(json.dumps({
+        'mixed-port': 7890,
+        'proxy-providers': {'inventory': {'type': 'file', 'path': subscription.name}},
+        'proxy-groups': [{'name': 'all-nodes', 'type': 'select',
+                          'proxies': [node['name'] for node in nodes]}],
+        'rules': ['MATCH,all-nodes'],
+    }))
     result = subprocess.run([suite.xudao, 'check', '-d', suite.root, '-f', config],
                             capture_output=True, text=True, timeout=TIMEOUT, check=True)
     output = result.stdout + result.stderr
     assert 'configuration is valid' in output and 'WARN' not in output, output
-    print('xudao check accepted all 20 synthetic REALITY UDP nodes without warnings')
+    print('xudao check accepted 20 REALITY TCP/XUDP and 95 Hysteria2 provider nodes without warnings')
 
 
 def reality(suite, cert, key, udp_only):

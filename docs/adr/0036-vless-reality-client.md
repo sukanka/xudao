@@ -6,8 +6,9 @@
 
 ## Context
 
-The sanitized compatibility inventory contains 20 VLESS REALITY outbounds.
-All use raw TCP with `xtls-rprx-vision` and multiplexing disabled. They
+The compatibility inventory includes 20 VLESS REALITY outbounds and 95
+Hysteria2 outbounds. All 20 REALITY nodes enable TCP and UDP over raw TCP
+with `xtls-rprx-vision` and multiplexing disabled. They
 use X25519 and a short ID. Twelve select Safari 26.3 and eight select iOS 14.
 The ordinary VLESS TLS outbounds in the same inventory use Chrome 133,
 Safari 26.3, and iOS 14 across raw TCP and WebSocket.
@@ -84,8 +85,9 @@ for existing ordinary native TOML configurations. [XUDP codec](https://github.co
 
 ## Reference verification
 
-The release executable accepted 20 synthetic `udp: true` REALITY nodes
-without warnings. The loopback-only Linux namespace suite covers 20 TCP and
+The release fixture loads a synthetic subscription with 20 `udp: true`
+REALITY nodes and 95 Hysteria2 nodes. It requires all 115 group members to
+resolve and checks for warnings. The loopback-only Linux namespace suite covers 20 TCP and
 17 UDP cases per client using xudao and Mihomo 1.19.34. The peers use local
 credentials and echo targets.
 

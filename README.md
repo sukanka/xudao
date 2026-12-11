@@ -137,9 +137,9 @@ still in progress.
 - Mihomo's separate `masque` outbound. MASQUE defines CONNECT-UDP for datagrams.
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - Additional VLESS REALITY modes and XTLS flows, legacy/non-AEAD VMess, and
-  sharing an outbound connection among multiple UDP flows.
+  sharing one VLESS XUDP connection among multiple UDP flows.
 - Android host APK packaging and device validation. Protected mode blocks
-  Hysteria2, TUIC v5, and remote provider downloads. Proxied DNS needs a
+  TUIC v5 and remote provider downloads. Proxied DNS needs a
   dialer eligible for the selected route.
 - Full Clash dashboard parity.
 
@@ -421,10 +421,11 @@ datagrams cannot be represented (an empty chunk ends the session), payloads are
 limited to 65,519 bytes, and the 16-bit chunk counter caps each direction at
 65,536 datagrams per session.
 
-SOCKS5 UDP replies with `FRAG != 0` are rejected. Hysteria2 uses `rsteria2`'s
-internal, unmarked QUIC socket. Port hopping changes the destination port on
-that socket while TCP streams and UDP sessions share the QUIC connection.
-Other UDP outbound sockets honor the outbound mark.
+SOCKS5 UDP replies with `FRAG != 0` are rejected. For each Hysteria2 QUIC connection, the
+proxy dialer applies the configured outbound mark and Linux egress interface
+or obtains Android VPN protection before binding the UDP socket. Port hopping
+changes the destination port on that socket. TCP streams and UDP sessions
+share the authenticated connection.
 See [the Hysteria2 configuration reference](docs/config.md#hysteria2-port-hopping).
 
 Transparent UDP limitations: IPv4 and IPv6 headers are parsed, but IP fragments

@@ -38,7 +38,7 @@ mod udp;
 pub use client::HysteriaClient;
 pub use config::{Config, QuicParams};
 pub use congestion::{Brutal, BrutalFactory};
-pub use connect::connect;
+pub use connect::{connect, connect_with_socket};
 pub use error::{Error, Result};
 pub use reconnect::ReconnectableClient;
 pub use stream::DuplexStream;

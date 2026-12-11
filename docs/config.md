@@ -223,8 +223,11 @@ the current port again. An interval range is sampled anew between hops. The
 server must route each candidate port to the same Hysteria2 service. TCP
 streams, UDP sessions, and health probes share the authenticated QUIC connection.
 Hysteria2 resolves the server hostname through the configured proxy-server
-resolver before `rsteria2` opens the QUIC connection. `rsteria2` handles
-hopping on one unmarked UDP socket with a fixed source port.
+resolver for each new QUIC connection. The proxy dialer opens a UDP socket
+for the resolved address and applies the outbound mark, Linux TUN interface
+selection or Android socket protection as configured. `rsteria2` uses that
+socket for the initial handshake and every hop, with a fixed source port.
+A reconnect opens a fresh socket using the current outbound policy.
 
 Translation pending (2026-12-09) for this configuration section.
 
@@ -1127,8 +1130,9 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 frontend an unauthenticated off-loopback API is accepted with a prominent
 warning. Native TOML rejects that configuration. `tcp-concurrent`,
 `keep-alive-idle`, `keep-alive-interval`, and `unified-delay` drive outbound
-TCP dialing and health-check measurement (5.9). `interface-name` and
-`routing-mark` are stored for future runtimes. The control API applies
+TCP dialing and health-check measurement (5.9). `interface-name` pins
+outbound sockets when Linux TUN interface detection is enabled (5.5).
+`routing-mark` is stored for future runtimes. The control API applies
 `external-controller-cors` (5.8).
 `find-process-mode` drives Linux-local attribution (5.6); it is
 available as `find-process-mode` (or `find_process_mode`) under `[general]` in
@@ -1447,9 +1451,9 @@ Limitations:
 - A `UDP ASSOCIATE` request with port zero is matched by client IP. Only one
   such port-less association per client IP is unambiguous; additional port-less
   associations are ignored for datagram delivery until the first one closes.
-- Hysteria2 resolves its server hostname through the configured proxy-server
-  resolver, then uses `rsteria2`'s internal QUIC socket; the outbound mark is
-  not applied there. Other UDP outbound sockets are marked.
+- Hysteria2 uses the proxy dialer's UDP socket for its `rsteria2` QUIC transport.
+  TCP streams, UDP sessions, and health checks through the same Hysteria2
+  connection share that socket's mark and interface binding.
 - VMess UDP uses command 0x02 and one AEAD chunk per datagram. It cannot
   represent zero-length datagrams (an empty chunk terminates the session),
   caps payloads at 65,519 bytes, and its 16-bit chunk counter allows at most
@@ -1475,7 +1479,7 @@ Mark allocation:
 | ----- | ---------------------------------------------------------------------- | --------------------------------------------------------------- |
 | `0x1` | TPROXY delivery                                                        | `fwmark 0x1/0x1 lookup 2023` with a local default route on `lo` |
 | `0x2` | UDP captured into the TUN device                                       | `fwmark 0x2/0x2 lookup 2024` with a default route via the TUN   |
-| `0x4` | Accepted transparent TCP sockets and proxy-originated outbound sockets | None; the main table is used                                    |
+| `0x4` | Accepted transparent TCP sockets and marked proxy-originated outbound sockets | Linux policy routing, including the main table by default |
 
 `0x1` must not be applied to outbound or accepted sockets: its policy rule would
 route their traffic to loopback. The listening socket is unmarked; accepted
@@ -1491,10 +1495,26 @@ Mapping and deviations:
 - `stack` accepts strings such as `mips` and warns that the selection is
   ignored. The Linux hybrid uses the kernel TCP stack and a raw L3 TUN for UDP.
 - The hybrid always installs the nftables and policy routes it needs, including
-  with `auto-route: true` and `auto-redirect: true`. Outbound sockets use the
-  system route and the `0x4` mark for interface selection. Setting
-  `auto-detect-interface` leaves that behavior in place. The hybrid does not
-  enforce `strict-route`.
+  with `auto-route: true` and `auto-redirect: true`. The hybrid does not enforce
+  `strict-route`.
+- `auto-detect-interface: true` monitors routes and links in xudao's Linux
+  network namespace and binds new proxy and DNS sockets for default-routed
+  destinations. It prefers the lowest-metric IPv4 default in the main table.
+  IPv6 shares that interface when it has an IPv6 default, and otherwise uses
+  its own lowest-metric main-table default. Connected LAN, loopback,
+  link-local, and more-specific routes use kernel routing. A global
+  `interface-name` takes precedence for unicast traffic outside local scope.
+  `device` names the capture TUN and is excluded from outbound selection.
+  `false` or an omitted setting leaves interface selection to Linux.
+- Binding keeps the `0x4` capture-bypass mark. New sockets pick up route
+  changes after the monitor refreshes. A destination requiring a default
+  fails if there is no usable default for its family, for example when the
+  only main-table default is an ECMP route with no single device. A global
+  pin or a more-specific kernel route can provide an egress in that topology.
+  Existing connections keep their device. The option covers sockets created
+  by the proxy dialer or DNS resolver, including Hysteria2 QUIC. System name
+  resolution and pre-start downloads use their existing routes.
+  Per-node `interface-name` is unsupported. [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 - Forwarded `dns-hijack` requires `dns.enable`. `any:53` and `udp://any:53`
   select UDP/53. `tcp://any:53` selects TCP/53. Other selectors produce a warning.
   Forwarded UDP uses the TUN and requires a DNS socket reachable in the query

@@ -10,6 +10,8 @@
 pub mod nft;
 pub mod process;
 #[cfg(target_os = "linux")]
+pub mod route_events;
+#[cfg(target_os = "linux")]
 pub mod tproxy;
 #[cfg(target_os = "linux")]
 pub mod tun;

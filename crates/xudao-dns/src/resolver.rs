@@ -1585,6 +1585,8 @@ impl Resolver {
                     .set_mark(mark)
                     .map_err(|error| DnsError::SocketMark(Arc::new(error)))?;
             }
+            #[cfg(target_os = "linux")]
+            self.sockets.bind_egress(&socket, address)?;
             match socket.connect(&address.into()) {
                 Ok(()) => {}
                 Err(error)
@@ -1657,6 +1659,8 @@ fn bind_udp_socket(
             .set_mark(mark)
             .map_err(|error| DnsError::SocketMark(Arc::new(error)))?;
     }
+    #[cfg(target_os = "linux")]
+    sockets.bind_egress(&socket, address)?;
     let bind = if address.is_ipv4() {
         SocketAddr::from(([0u8; 4], 0))
     } else {

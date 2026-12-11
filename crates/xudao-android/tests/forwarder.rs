@@ -701,43 +701,95 @@ fn revoking_an_inflight_dns_approval_prevents_tcp_and_udp_connect() {
 }
 
 #[test]
-fn protected_forwarder_blocks_library_owned_quic_sockets_on_both_transports() {
+fn hysteria2_forwarder_sends_quic_only_after_socket_approval() {
     let root = tempfile::tempdir().unwrap();
     let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     upstream.set_nonblocking(true).unwrap();
     let port = upstream.local_addr().unwrap().port();
-    for (kind, extra) in [
-        ("hysteria2", ""),
-        ("tuic", ", uuid: 11111111-1111-4111-8111-111111111111"),
-    ] {
-        let path = profile(
-            root.path(),
-            &format!(
-                "dns: {{enable: false}}\nproxies: [{{name: relay, type: {kind}, server: 127.0.0.1, port: {port}, password: fixture{extra}}}]\nrules: ['MATCH,relay']\n"
-            ),
-        );
-        let (original, peer) = pair(true);
-        let (options, _, approvals) = options();
-        let mut engine =
-            AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options)
-                .unwrap();
-        let client = (CLIENT4, 40808).into();
-        let target = (REMOTE4, 443).into();
-        open_tcp(&peer, client, target, b"first");
-        send(
-            &peer,
-            &build_udp_packet(client, target, b"first", MTU).unwrap(),
-        );
-        wait_for_stats(&engine, |stats| {
-            stats.tcp.established == 1 && stats.tcp.live_flows == 0 && stats.udp.flows_failed == 1
-        });
-        assert_eq!(engine.stop().unwrap().stats.udp.egress_packets, 0);
-        assert_eq!(approvals.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            upstream.recv_from(&mut [0]).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-    }
+    let path = profile(
+        root.path(),
+        &format!(
+            "dns: {{enable: false}}\nproxies: [{{name: relay, type: hysteria2, server: 127.0.0.1, port: {port}, password: fixture}}]\nrules: ['MATCH,relay']\n"
+        ),
+    );
+    let slot = Arc::new(ProtectorSlot::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::clone(&calls);
+    slot.install(move |fd: BorrowedFd<'_>| {
+        let socket = SockRef::from(&fd);
+        assert_eq!(socket.r#type().unwrap(), Type::DGRAM);
+        assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
+        assert!(socket.peer_addr().is_err());
+        if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(ProtectError);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let options = ForwarderOptions {
+        sockets: OutboundSockets::protected(Arc::clone(&slot)),
+        ..Default::default()
+    };
+    let (original, peer) = pair(true);
+    let mut engine =
+        AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options).unwrap();
+    let client = (CLIENT4, 40808).into();
+    let target = (REMOTE4, 443).into();
+    open_tcp(&peer, client, target, b"first");
+    wait_for_stats(&engine, |stats| {
+        stats.tcp.established == 1 && stats.tcp.live_flows == 0
+    });
+    assert_eq!(slot.failures(), 1);
+    assert_eq!(
+        upstream.recv_from(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    send(
+        &peer,
+        &build_udp_packet(client, target, b"second", MTU).unwrap(),
+    );
+    wait_readable(&upstream);
+    let mut packet = [0; 1500];
+    let (size, _) = upstream.recv_from(&mut packet).unwrap();
+    assert!(size >= 1200);
+    assert_eq!(packet[0] & 0xc0, 0xc0);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    engine.stop().unwrap();
+}
+
+#[test]
+fn protected_forwarder_blocks_tuic_on_both_transports() {
+    let root = tempfile::tempdir().unwrap();
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let path = profile(
+        root.path(),
+        &format!(
+            "dns: {{enable: false}}\nproxies: [{{name: relay, type: tuic, server: 127.0.0.1, port: {port}, password: fixture, uuid: 11111111-1111-4111-8111-111111111111}}]\nrules: ['MATCH,relay']\n"
+        ),
+    );
+    let (original, peer) = pair(true);
+    let (options, _, approvals) = options();
+    let mut engine =
+        AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options).unwrap();
+    let client = (CLIENT4, 40808).into();
+    let target = (REMOTE4, 443).into();
+    open_tcp(&peer, client, target, b"first");
+    send(
+        &peer,
+        &build_udp_packet(client, target, b"first", MTU).unwrap(),
+    );
+    wait_for_stats(&engine, |stats| {
+        stats.tcp.established == 1 && stats.tcp.live_flows == 0 && stats.udp.flows_failed == 1
+    });
+    assert_eq!(engine.stop().unwrap().stats.udp.egress_packets, 0);
+    assert_eq!(approvals.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        upstream.recv_from(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[cfg(feature = "ssh")]

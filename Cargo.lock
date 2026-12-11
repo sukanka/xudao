@@ -4305,6 +4305,7 @@ name = "xudao-common"
 version = "0.1.0"
 dependencies = [
  "http",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4349,6 +4350,7 @@ dependencies = [
  "async-trait",
  "hickory-proto",
  "ipnet",
+ "libc",
  "rustix",
  "serde",
  "serde_json",
@@ -4374,6 +4376,7 @@ dependencies = [
  "ipnet",
  "libc",
  "object",
+ "rustix",
  "serde_json",
  "socket2",
  "thiserror 2.0.21",
