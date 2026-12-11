@@ -104,6 +104,26 @@ then requests one of the following actions.
   An accepted request gets `0x2` and follows the standard IPv4 TUN route.
 - **PUNT** preserves the normal hybrid path and full rule evaluation.
 
+Forwarded TC and local-output TCP are separate paths:
+
+| Path         | Hook                                          | Scope                         | Activation              |
+| ------------ | --------------------------------------------- | ----------------------------- | ----------------------- |
+| Forwarded TC | LAN `clsact` ingress                          | forwarded traffic             | configured `interfaces` |
+| Local TCP    | `inet xudao` `output_nat` before TCP redirect | locally generated initial SYN | `ebpf.local_tcp`        |
+
+The accepted local-output admission (ADR 0039) is not a TC attachment. It runs a
+mark-free `SOCKET_FILTER` from the trusted embedded object through `nft_compat`
+`xt_bpf` revision 1 (`FD_ELF`) in a private chain. It accepts only ordinary
+initial IPv4/IPv6 SYNs whose literal destination action is unconditional
+DIRECT. IPv6 extension headers, IPv4-mapped/malformed IPv6, port 53, UDP,
+fake-IP, sniffing, global mode changes, conditional/translated/unknown rules,
+and first-rule barriers punt. It sets no `SO_MARK` or skb mark and changes no
+policy or default route. The key
+defaults to false and works with an empty interface list; `require` is scoped to
+the requested consumers. It requires `nft_compat`/`xt_bpf` but no new daemon
+capability and makes no performance claim; implementation and product E2E
+remain. [ADR 0039](adr/0039-local-output-tcp-direct.md)
+
 The experimental ABI 3 classifier tags both address families with one
 generation. A zero publication word suspends TC decisions during reload. nftables closes new DIRECT admissions
 before the snapshot swap and rechecks delayed marks against the current plan.
@@ -112,8 +132,10 @@ late IPv4 UDP requests. The existing relay owns bounded UDP flow state.
 
 The namespace benchmark measures forwarded traffic on hybrid and eBPF paths.
 Dedicated-host repeatability, forwarding CPU cost and the 5% regression gate
-remain open. Local output, WAN ingress, raw TC redirect, TCP `bpf_sk_assign`, kernel
-UDP NAT, and rooted Android support remain future work. [Benchmark results](ebpf-benchmarks.md)
+remain open. The local-output TCP DIRECT admission is accepted (ADR 0039) but
+its product implementation and E2E remain; WAN ingress, raw TC redirect, TCP
+`bpf_sk_assign`, kernel UDP NAT, and rooted Android support remain future work.
+[Benchmark results](ebpf-benchmarks.md)
 
 ## 5. Android paths
 
@@ -177,12 +199,12 @@ the performance path. Benchmark against gVisor before locking the choice.
 
 ## 6. Datapath backends
 
-| Backend  | Platform              | Requires                                                      | Role                                                                                         |
-| -------- | --------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | Linux DIRECT bypass and guarded IPv4 UDP TUN delivery |
-| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP path; UDP uses the TUN capture; fallback when eBPF is unavailable      |
-| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback                   |
-| `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                                |
+| Backend  | Platform              | Requires                                                      | Role                                                                                                   |
+| -------- | --------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | Linux forwarded DIRECT, guarded IPv4 UDP TUN delivery, and accepted local-output TCP DIRECT (ADR 0039) |
+| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP path; UDP uses the TUN capture; fallback when eBPF is unavailable                |
+| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback                             |
+| `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                                          |
 
 The userspace paths dispatch connections through `TrafficHandler`.
 
@@ -245,7 +267,8 @@ compare kernel plans with userspace first match.
   restart-required error and the old snapshot stays live: the set, names,
   addresses, or protocols of non-transparent inbounds; the set, names, listen
   addresses, or `block_quic` of transparent inbounds; any `tun` change; any
-  `ebpf` topology change (`enable`, `interfaces`, `require`, `max_rules`);
+  `ebpf` topology change (`enable`, `interfaces`, `local_tcp`, `require`,
+  `max_rules`);
   enabling or disabling the DNS listener or changing its listen address; and
   changes to the derived outbound socket mark. API listen-address/secret changes
   are rejected before reload, and the tracing log-level filter is installed
@@ -334,10 +357,11 @@ and the Android TCP and UDP adapters can supply a UID on API 29+.
 [Linux attribution](adr/0008-process-metadata.md) · [Android UID lookup](android-owner-uid.md)
 
 The first Linux forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices
-are implemented, with a conditional IPv4 TCP fallback for DIRECT. TC redirect,
-local output, the full rule subset, flow/NAT state, Android GKI 6.1 device
-and root-helper support, and forwarding CPU qualification remain.
-[ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)
+are implemented, with a conditional IPv4 TCP fallback for DIRECT. Local-output
+TCP DIRECT is accepted in ADR 0039; its product implementation and E2E remain.
+TC redirect, the full rule subset, flow/NAT state, Android GKI 6.1 device and
+root-helper support, and forwarding CPU qualification remain.
+[ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md)
 
 ### Phase 0 — Bootstrap
 

@@ -40,10 +40,10 @@ chain output_nat {
 The private chain has exactly one rule while admission is installed:
 
 ```text
-<compat match "bpf" revision 1, XT_BPF_MODE_FD_ELF> accept
+<compat match "bpf" revision 1, XT_BPF_MODE_FD_ELF> counter accept
 ```
 
-The chain is referenced only by those two jumps; no other chain, table, or hook may jump or goto it. The empty chain is the stable fallback: an empty regular chain returns to `output_nat`, and the redirect continues. When the match succeeds, `accept` ends evaluation of the `output_nat` base chain only. It does not accept the packet globally; later base chains and tables (for example a foreign output filter) still see it. When the match misses, the `xt_bpf` match yields `NFT_BREAK`, no later rule exists in the private chain, and the packet returns to `output_nat` and follows the redirect.
+The installed rule includes a native `counter` after the match. It increments only when the match succeeds, so a positive count in `nft list chain inet xudao local_tcp_direct` is the positive datapath observation; a rule with zero packets means no matching SYN has been seen, and an empty chain means no admission is installed. The chain is referenced only by those two jumps; no other chain, table, or hook may jump or goto it. The empty chain is the stable fallback: an empty regular chain returns to `output_nat`, and the redirect continues. When the match succeeds, `accept` ends evaluation of the `output_nat` base chain only. It does not accept the packet globally; later base chains and tables (for example a foreign output filter) still see it. When the match misses, the `xt_bpf` match yields `NFT_BREAK`, no later rule exists in the private chain, and the packet returns to `output_nat` and follows the redirect.
 
 The jumps are IPv4 and IPv6 TCP only. The generic redirect remains for all TCP so non-admitted traffic in either family keeps the existing behavior. When the existing configuration disables IPv6 TCP capture, the existing family gate returns IPv6 before the jumps; the feature does not re-enable IPv6. When IPv6 TCP capture is enabled, the IPv6 jump is active.
 
@@ -51,7 +51,7 @@ The jumps are IPv4 and IPv6 TCP only. The generic redirect remains for all TCP s
 
 - The program is a `SOCKET_FILTER` section in the existing trusted generic host object built by `xudao-ebpf` and embedded with the verified release object ([ADR 0038](0038-ebpf-default-linux.md)). Aya loads it with the other host programs. No separate object, pinned path, or untrusted file is accepted.
 - The program is mark-free: it may read `skb->mark` to reject a non-zero value, but it writes no mark, socket option, route, packet, TC, or cgroup state. It calls no helper that mutates a packet or socket. Its return value is a boolean match: non-zero admits, zero punts.
-- The loader installs one `nft_compat` `match` expression through nf_tables netlink. The expression has `NFTA_MATCH_NAME = "bpf"`, `NFTA_MATCH_REV = 1`, and `NFTA_MATCH_INFO` containing `xt_bpf_info_v1` with `mode = XT_BPF_MODE_FD_ELF` and `fd` set to the Aya program's raw descriptor. Revision 1 is required for `FD_ELF`; revision 0 accepts classic bytecode only. `PATH_PINNED` is not used, so there is no bpffs pin, no pathname, and no configurable program name or path. The kernel takes a program reference during rule validation; the descriptor may be closed after successful insertion.
+- The loader installs one rule through nf_tables netlink, containing a `nft_compat` `match` expression followed by a native `counter` expression and an `accept` verdict. The match has `NFTA_MATCH_NAME = "bpf"`, `NFTA_MATCH_REV = 1`, and `NFTA_MATCH_INFO` containing `xt_bpf_info_v1` with `mode = XT_BPF_MODE_FD_ELF` and `fd` set to the Aya program's raw descriptor. Revision 1 is required for `FD_ELF`; revision 0 accepts classic bytecode only. `PATH_PINNED` is not used, so there is no bpffs pin, no pathname, and no configurable program name or path. The kernel takes a program reference during rule validation; the descriptor may be closed after successful insertion.
 - `nft` userspace cannot create compat expressions. A small, bounded nf_tables netlink helper owned by `xudao-datapath` inserts exactly this one expression into the existing chain, or the loader uses an existing netlink dependency for the same fixed message. The helper never accepts a program path, module name, table name, or match data from configuration. The UAPI layout is asserted at build time; a mismatch or netlink failure is a fallback, not an error that changes traffic.
 - A compat expression makes `nft` report the table as managed by `iptables-nft`. This is an ownership consequence, not a permission grant: xudao owns the table, flushes the private chain before deleting or recreating it, and never rewrites the table while a map-only reload is in progress. Topology changes restart the process ([ADR 0007](0007-zero-downtime-reload.md)); map contents reload through the existing generation protocol without touching the base chain.
 
@@ -65,8 +65,8 @@ The program returns match only when every condition holds:
 - It is TCP with an initial SYN: SYN set, ACK clear, FIN and RST clear.
 - Both source and destination ports are non-zero and neither is 53.
 - `skb->mark` is zero. Existing TPROXY, UDP, outbound, DIRECT, and foreign marks therefore punt.
-- `XUDAO_STATE.enabled` is one and the active generation is valid.
-- In the current ABI 3 value layout, the per-family LPM lookup in the active generation's inner map (`XUDAO_RULES_V4` for IPv4, `XUDAO_RULES_V6` for IPv6) returns a value whose action is exactly `ACTION_DIRECT` (1), operand zero, and generation equal to the active publication. `ACTION_PUNT` (0), `PROXY_UDP4` (2), conditional TCP DIRECT (3), and any unknown action or operand return zero.
+- `XUDAO_STATE[0]`, the single publication word, is nonzero and the active generation is valid.
+- In the current ABI 3 value layout, the per-family LPM lookup in the active generation's inner map (`XUDAO_RULES_V4` for IPv4, `XUDAO_RULES_V6` for IPv6) returns a value whose action is exactly `ACTION_DIRECT` (1), condition zero, and `generation` equal to `XUDAO_STATE[0]`. `ACTION_PUNT` (0), `PROXY_UDP4` (2), conditional TCP DIRECT (3), and any unknown action or condition return zero.
 - If the namespace cannot prove that no earlier output NAT or mangle hook can rewrite the tuple, local-output admission is not installed (see section 4).
 
 The `rule_id` field is diagnostic only. The program does not evaluate domains, processes, UIDs, endpoints, fake-IP mappings, or provider state, and it does not consult the userspace database. On any parse failure, missing header, stale generation, malformed value, or unsupported action it returns zero; it never guesses DIRECT.
@@ -85,11 +85,11 @@ For a new conntrack entry in either family, the current destination and the orig
 
 Local output consumes the same maps and the same publication protocol as the existing fast path ([ADR 0010](0010-ebpf-fast-path.md)):
 
-1. Set `XUDAO_STATE.enabled = 0` before building or swapping a generation. New local SYNs return zero and redirect. Established flows keep their conntrack and NAT decisions.
-2. Build both new complete per-family inner maps off to the side. Install them into the inactive outer slot, publish the new `active_gen`, publish the userspace `ArcSwap` snapshot, and only then set `enabled = 1`.
-3. On a failure before the userspace swap, restore the old generation and state and keep the old configuration. On a failure after the userspace swap, leave `enabled = 0` so all traffic redirects, keep the new configuration, and report the failure. A mixed plan is never published.
-4. If the new plan is not local-output eligible, do not publish `enabled = 1`; leave the rule inert or flush it before the swap. With `ebpf.require = true`, reject the reload and keep the old configuration.
-5. The compat rule stays installed across map-only reloads. `enabled` is the quiesce barrier; removing and reinserting the rule is a start/stop or topology operation, not a rule-map reload.
+1. Write zero to `XUDAO_STATE[0]` before building or swapping a generation. New local SYNs return zero and redirect. Established flows keep their conntrack and NAT decisions.
+2. Build both new complete per-family inner maps off to the side. Install them into the inactive outer map slot, publish the userspace `ArcSwap` snapshot, and only then write the new nonzero generation to `XUDAO_STATE[0]`.
+3. On a failure before the userspace swap, restore the old generation and state and keep the old configuration. On a failure after the userspace swap, leave `XUDAO_STATE[0] = 0` so all traffic redirects, keep the new configuration, and report the failure. A mixed plan is never published.
+4. If the new plan is not local-output eligible, do not write a nonzero `XUDAO_STATE[0]`; leave the rule inert or flush it before the swap. With `ebpf.require = true`, reject the reload and keep the old configuration.
+5. The compat rule stays installed across map-only reloads. A zero publication word is the quiesce barrier; removing and reinserting the rule is a start/stop or topology operation, not a rule-map reload.
 6. Existing TCP conntrack is sticky. Only the initial SYN consults the admission. A direct flow stays direct and a redirected flow stays redirected across reload, stop, and republish; a new connection follows the newly published policy.
 7. The active per-family value's generation is checked, so a value from a stale generation never admits.
 
@@ -111,12 +111,12 @@ Ownership is explicit. The rule is inserted only after the program and its map g
 
 ### Prior IPv4 plumbing experiment
 
-A prior disposable network namespace on Linux `7.3.7-zen1-1-zen` used `nft_compat` and `xt_bpf`, an `inet` table with the private chain and jump, and a minimal IPv4-only `SOCKET_FILTER` program. It exercised only the generic verdict plumbing: ordinary IPv4/TCP/SYN, mark, destination, and enabled-barrier checks. The rule was `xt match "bpf" accept`; `bpftool` showed a `socket_filter` program loaded by descriptor with no pin. This was not the xudao binary or the product E2E; it did not exercise IPv6, product plan compilation, or generation publication. The observed IPv4 behavior was:
+A prior disposable network namespace on Linux `7.3.7-zen1-1-zen` used `nft_compat` and `xt_bpf`, an `inet` table with the private chain and jump, and a minimal IPv4-only `SOCKET_FILTER` program. It exercised only the generic verdict plumbing: ordinary IPv4/TCP/SYN, mark, destination, and enabled-barrier checks. The rule was `xt match "bpf" accept` and omitted the counter; `bpftool` showed a `socket_filter` program loaded by descriptor with no pin. This was not the xudao binary or the product E2E; it did not exercise IPv6, product plan compilation, or generation publication. The observed IPv4 behavior was:
 
 - A connection to the literal-direct destination `203.0.113.2:19000` reached the controlled peer with the client source, with no redirect and no `SO_ORIGINAL_DST` substitution.
 - A connection to a non-matching destination `203.0.113.3:19000` reached the local redirect listener, which observed the original destination `203.0.113.3:19000`.
 - UDP to the peer was delivered unchanged; the IPv4 TCP rule had no effect on it.
-- Setting the harness's admission-enabled flag (standing in for `XUDAO_STATE.enabled`) to zero made a new connection to the direct destination redirect, while established direct and redirected connections continued to exchange payloads. Re-enabling made a new connection direct again.
+- Setting the harness's publication word (standing in for `XUDAO_STATE[0]`) to zero made a new connection to the direct destination redirect, while established direct and redirected connections continued to exchange payloads. Re-enabling made a new connection direct again.
 - Flushing the private chain returned a new connection to the redirect, proving ownership cleanup and the empty-chain fallback.
 - A separate `inet` output filter base chain still counted the accepted direct packets (14 packets in the run), proving that `accept` ended only the `output_nat` base chain and did not bypass later filtering.
 - Conntrack records carried `mark=0`, and `ip rule` was unchanged: the admission set no marks and added no policy routing.

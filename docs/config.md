@@ -350,7 +350,7 @@ warning. A disabled `smux` block is accepted.
 | Field (mihomo YAML)        | Behavior                                                                                                                                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`                  | Defaults to `false`.                                                                                                                                                                                          |
-| `protocol`                 | Omitted or empty selects `h2mux` in both formats. Explicit options are `h2mux`, `smux` (smux v1), and `yamux`.                                                                                                 |
+| `protocol`                 | Omitted or empty selects `h2mux` in both formats. Explicit options are `h2mux`, `smux` (smux v1), and `yamux`.                                                                                                |
 | `max-connections`          | Physical connections per outbound, from 1 to 16. Omitted or 0 uses the xudao safety limit of 16.                                                                                                              |
 | `min-streams`              | Open another connection when the least loaded session reaches this number of streams and the pool has room. Omitted or 0 uses 1, or the configured `max-streams` when `max-connections` is also omitted or 0. |
 | `max-streams`              | Concurrent stream cap per connection, from 1 to 64. Omitted or 0 uses 64. It must be at least `min-streams`.                                                                                                  |
@@ -393,8 +393,9 @@ lose their connection. A VMess physical session also has the AEAD limit of
 The eBPF TC `cls_bpf` classifier is enabled by default in Linux daemon builds
 and accelerates forwarded ingress on explicit LAN interfaces. DIRECT uses mark
 `0x8`. The `PROXY_UDP4` action requests capture through the hybrid IPv4 TUN
-relay using temporary mark `0x10`.
-[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md)
+relay using temporary mark `0x10`. A separate, accepted local-output TCP
+admission is not a TC attachment; it is described below.
+[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md)
 
 Build and verify the object before a release binary:
 
@@ -417,8 +418,9 @@ and `bpf-linker`; `rustup` is not required.
 ```toml
 [ebpf]
 enable = true                  # default on Linux; false opts out
-interfaces = ["lan0", "eth0"]  # required for attachment
-require = false                # false: fall back; true: fail startup
+interfaces = ["lan0", "eth0"]  # forwarded TC; may be empty for local-only
+local_tcp = false              # accepted local-output TCP; default false
+require = false                # false: fall back; true: fail the requested scope
 max_rules = 16384              # per-family plan limit; 1..=65536
 ```
 
@@ -427,19 +429,22 @@ extension. `enable` defaults to true on Linux; set it to false to opt out:
 
 ```yaml
 ebpf:
-  enable: true                  # default on Linux; false opts out
-  interfaces: [lan0, eth0]      # required for attachment
+  enable: true # default on Linux; false opts out
+  interfaces: [lan0, eth0] # forwarded TC; may be empty for local-only
+  local_tcp: false # accepted local-output TCP; default false
   require: false
   max_rules: 16384
 ```
 
-Attachment requires a known, explicit LAN ingress list; there is no interface
-auto-detection. With the default `enable = true` and `require = false`, an
-omitted or empty list is a no-op: normal TPROXY/TUN capture continues, no TC or
-nftables eBPF state is installed, and no noisy error is logged. `require = true`
-without a list rejects the configuration before activation. An explicit
-`enable = false` opts out and makes any supplied list inert. A list with
-`enable` omitted is attempted automatically on Linux.
+Forwarded TC attachment requires a known, explicit LAN ingress list; there is no
+interface auto-detection. With the default `enable = true` and `require = false`,
+an omitted or empty list is a no-op for TC: normal TPROXY/TUN capture continues,
+no TC state is installed, and no noisy error is logged. `require = true` without
+a list rejects a TC-only request before activation; a local-only request
+(`local_tcp = true`, `interfaces = []`) is valid and scoped separately (below).
+An explicit `enable = false` opts out and makes any supplied list inert. A list
+with `enable` omitted is attempted automatically on Linux. A non-empty
+`interfaces` list does not enable local output.
 
 Enabling eBPF does not change sniffing, fake-IP DNS, routing, or forwarding.
 Unsupported compiled plans or host capabilities fall back to TPROXY/TUN with a
@@ -464,9 +469,14 @@ shortcut accepts ordinary unicast packets without IP options, fragments,
 VLAN tags or segmentation metadata. TCP on a proxy prefix, DNS (either UDP
 port 53) and destination UDP port 443 follow normal capture.
 
-- `interfaces` lists the LAN ingress devices and is required for attachment.
+- `interfaces` lists the LAN ingress devices for the forwarded TC attachment.
   Names use 1–15 ASCII letters, digits, `_`, `-`, or `.`. `lo`, `.`, `..`, the
-  configured TUN device and duplicate entries are rejected.
+  configured TUN device and duplicate entries are rejected. It may be empty when
+  `local_tcp = true` requests only the local-output admission.
+- `local_tcp` defaults to false and is Linux-only. It enables the independent
+  local-output TCP admission described below and does not attach TC. Only literal
+  IPv4/IPv6 rules with unconditional DIRECT, ordinary initial SYNs, and no DNS
+  port 53 are admitted; UDP and every uncertain shape punt.
 - `max_rules` bounds entries per address family, including exceptions. The
   default is 16,384 and the hard cap is 65,536.
 - DIRECT uses the existing TUN or transparent inbound. `PROXY_UDP4` needs a
@@ -477,23 +487,94 @@ port 53) and destination UDP port 443 follow normal capture.
   The nft guard uses original conntrack direction, rejects NAT and respects
   the same IPv4 bypass set as ordinary capture. The kernel must support the
   global `membarrier` command for admission and teardown synchronization.
-- `require` defaults to false and uses the hybrid path when acceleration is
-  unavailable. `require = true` rejects startup or a new reload candidate,
-  including an enabled topology without a list. Stable codes include
-  `ebpf.redirect.route` and `ebpf.redirect.mark_conflict`.
+- `require` defaults to false and uses the fallback path when acceleration is
+  unavailable. It is scoped to the requested consumers: `require = true` rejects
+  startup or a new reload candidate for an enabled TC request without a list, for
+  a requested local-output admission that cannot install, or for both when both
+  are requested. `local_tcp = true` with `interfaces = []` is a valid local-only
+  request. Stable codes include `ebpf.redirect.route` and
+  `ebpf.redirect.mark_conflict`.
 - The `[ebpf]` settings require restart. SIGHUP stages complete maps and
   suspends new admissions around publication. Existing DIRECT conntrack
   decisions and relay sessions survive. New UDP DIRECT admissions stay in
   the hybrid relay after the first barrier until restart. Failure during
   final publication leaves the new userspace snapshot live and reports
   `ebpf.reload.degraded`.
-- When `enable = false`, supplied interface or requirement settings are inert
-  and generate a warning. Unknown keys warn, and invalid values fail validation.
+- When `enable = false`, supplied interface, `local_tcp`, or requirement
+  settings are inert and generate a warning. Unknown keys warn, and invalid
+  values fail validation.
 - Configuration alone only makes eBPF eligible. After restart, the
   `eBPF fast path started` log lists the attached interfaces; fallback logs
   `eBPF fast path unavailable` with a stable code. A list written while eBPF
   was disabled was previously inert and is now attempted; set `enable = false`
   to keep it inert.
+
+#### Local-output TCP DIRECT
+
+The forwarded TC path and the local-output TCP admission are independent. Local
+output runs in the `inet xudao` output NAT chain, after the existing
+mark/DNS/bypass/family gates and immediately before the TCP `redirect`. It uses
+a mark-free `SOCKET_FILTER` program from the trusted embedded object, executed by
+`nft_compat` `xt_bpf` revision 1 with `XT_BPF_MODE_FD_ELF`. It holds a program FD;
+it does not use pins or arbitrary paths.
+
+| Path         | Hook                             | Scope                         | Activation   |
+| ------------ | -------------------------------- | ----------------------------- | ------------ |
+| Forwarded TC | LAN `clsact` ingress             | forwarded traffic             | `interfaces` |
+| Local TCP    | `output_nat` before TCP redirect | locally generated initial SYN | `local_tcp`  |
+
+`local_tcp` is Linux-only and defaults to false. It requires `enable = true`;
+with `enable = false` it is inert. It accepts only literal IPv4/IPv6 destination
+rules whose action is unconditional DIRECT. The packet
+must be an ordinary initial SYN: IPv4 IHL 5 with no options or fragments, or
+IPv6 fixed header with next header TCP, no extension header, and not
+IPv4-mapped/malformed. Port 53, UDP, Punt, Proxy, conditional TCP, domain,
+process/UID, logical, translated, unknown, fake-IP, sniffing, and first-rule
+barrier plans punt. It does not change global `mode`, fake-IP, or sniffing.
+IPv6 follows the existing IPv6 TCP capture scope.
+
+The admission sets no `SO_MARK` or skb mark, adds no policy route and does not
+change the default route.
+
+`require` is scoped to the requested consumers. `local_tcp = true` with
+`interfaces = []` is valid and `require = true` enforces the local admission
+without treating the empty list as a missing TC consumer. With both requested,
+strict mode requires both; `require = false` allows independent fallback. The
+local fallback is the normal redirect.
+
+```toml
+[ebpf]
+enable = true
+local_tcp = true
+interfaces = []  # local-only request
+require = true   # strict for local output
+```
+
+`nft_compat` and `xt_bpf` may be modules. If `xt_bpf` is not loaded, preload it
+as an administrator; do not grant the daemon `CAP_SYS_MODULE`:
+
+```sh
+sudo modprobe xt_bpf
+```
+
+The daemon keeps its existing `CAP_BPF`/`CAP_NET_ADMIN`. A missing module or
+failed admission falls back to the redirect with `require = false`; with
+`require = true` it fails startup or reload for the requested scope.
+
+Configuration alone is not evidence. Inspect the private chain after traffic:
+
+```sh
+sudo nft list chain inet xudao local_tcp_direct
+```
+
+The installed rule has a native counter after the match. A positive count shows
+admitted local SYNs; zero packets means no matching SYN yet; an empty chain
+means no admission is installed. `ebpf.*` logs report eligibility, fallback and
+failure, but the positive counter is the datapath observation. This admission
+makes no performance claim.
+
+Status: ADR 0039 is accepted; implementation and product E2E are pending. These
+commands describe the accepted contract, not a completed datapath.
 
 The GKI object builds with the `gki` feature. Android GKI 6.1 device validation
 and the root helper are pending. The Linux benchmark measures forwarded traffic,
@@ -845,8 +926,8 @@ covers:
   and direct or proxied DoQ upstreams);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
-- `ebpf` as a documented xudao extension (`enable`, `interfaces`, `require`,
-  `max_rules`); it remains off unless explicitly enabled (4.1);
+- `ebpf` as a documented xudao extension (`enable`, `interfaces`, `local_tcp`,
+  `require`, `max_rules`); see 4.1 for Linux defaults and local-output scope;
 - `sniffer` (enable, DNS mapping, HTTP/TLS/QUIC port ranges, skipped domains
   and the xudao DNS question extension in section 5.3);
 - `listeners` is not implemented and remains an error when non-empty.
@@ -1441,18 +1522,18 @@ source-address rules behave as described in 5.6.
 
 UDP outbound support:
 
-| Outbound    | Status                                                                   |
-| ----------- | ------------------------------------------------------------------------ |
-| `DIRECT`    | Implemented: ephemeral marked socket, resolver-ordered targets           |
-| SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password |
-| Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)   |
-| Hysteria2   | Implemented through `rsteria2` QUIC datagrams                            |
-| TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Configuration and wire test](tuic-v5.md) |
-| VLESS       | Mihomo UDP uses XUDP on ordinary VLESS and REALITY Vision. Legacy native VLESS uses command 2.             |
-| VMess       | Implemented: command 0x02, one AEAD chunk per datagram                   |
-| Trojan      | Implemented: command 0x03 over the configured stream transport           |
-| HTTP        | TCP CONNECT only. UDP returns `Unsupported`                              |
-| SSH         | TCP `direct-tcpip` only. UDP returns `Unsupported`                        |
+| Outbound    | Status                                                                                         |
+| ----------- | ---------------------------------------------------------------------------------------------- |
+| `DIRECT`    | Implemented: ephemeral marked socket, resolver-ordered targets                                 |
+| SOCKS5      | Implemented: UDP ASSOCIATE (command 0x03), no-auth and username/password                       |
+| Shadowsocks | Implemented: legacy AEAD and 2022 (AES-128/256-GCM, ChaCha20-Poly1305)                         |
+| Hysteria2   | Implemented through `rsteria2` QUIC datagrams                                                  |
+| TUIC v5     | Native QUIC DATAGRAM with bounded fragmentation. [Configuration and wire test](tuic-v5.md)     |
+| VLESS       | Mihomo UDP uses XUDP on ordinary VLESS and REALITY Vision. Legacy native VLESS uses command 2. |
+| VMess       | Implemented: command 0x02, one AEAD chunk per datagram                                         |
+| Trojan      | Implemented: command 0x03 over the configured stream transport                                 |
+| HTTP        | TCP CONNECT only. UDP returns `Unsupported`                                                    |
+| SSH         | TCP `direct-tcpip` only. UDP returns `Unsupported`                                             |
 
 Trojan UDP sends one SOCKS5-addressed frame per datagram (address, big-endian
 length, CRLF, payload). Frames are capped at 8192 bytes and never split; larger
@@ -1463,9 +1544,9 @@ Limitations:
 
 - Transparent UDP capture is implemented on Linux through the hybrid TUN
   datapath (5.5). TPROXY-only UDP capture is not used because the output hook
-  cannot TPROXY local traffic. The eBPF fast path can bypass capture for
-  DIRECT or request guarded IPv4 TUN delivery for PROXY. Kernel UDP NAT
-  is pending.
+  cannot TPROXY local traffic. The forwarded eBPF TC path can bypass capture for
+  forwarded DIRECT or request guarded IPv4 TUN delivery for PROXY. The separate
+  local-output TCP admission is described in 4.1. Kernel UDP NAT is pending.
 - Transparent UDP fragments and IPv6 extension headers are dropped; oversized
   replies rely on kernel fragmentation. Strict rp_filter can drop forwarded
   replies (see 5.5).
@@ -1497,11 +1578,11 @@ uses the existing fake-IP and rule evaluation.
 
 Mark allocation:
 
-| Mark  | Purpose                                                                | Policy routing                                                  |
-| ----- | ---------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `0x1` | TPROXY delivery                                                        | `fwmark 0x1/0x1 lookup 2023` with a local default route on `lo` |
-| `0x2` | UDP captured into the TUN device                                       | `fwmark 0x2/0x2 lookup 2024` with a default route via the TUN   |
-| `0x4` | Accepted transparent TCP sockets and marked proxy-originated outbound sockets | Linux policy routing, including the main table by default |
+| Mark  | Purpose                                                                       | Policy routing                                                  |
+| ----- | ----------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `0x1` | TPROXY delivery                                                               | `fwmark 0x1/0x1 lookup 2023` with a local default route on `lo` |
+| `0x2` | UDP captured into the TUN device                                              | `fwmark 0x2/0x2 lookup 2024` with a default route via the TUN   |
+| `0x4` | Accepted transparent TCP sockets and marked proxy-originated outbound sockets | Linux policy routing, including the main table by default       |
 
 `0x1` must not be applied to outbound or accepted sockets: its policy rule would
 route their traffic to loopback. The listening socket is unmarked; accepted
@@ -1632,7 +1713,8 @@ while the old configuration stays live:
 - the set, names, listen addresses, or protocols of non-transparent inbounds;
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
 - any `tun` change;
-- any `[ebpf]` change (`enable`, `interfaces`, `require`, or `max_rules`);
+- any `[ebpf]` change (`enable`, `interfaces`, `local_tcp`, `require`, or
+  `max_rules`);
 - enabling or disabling the DNS listener or changing its listen address;
 - a change to the derived outbound socket mark.
 
@@ -1661,8 +1743,7 @@ inbound cannot distinguish REDIRECT from TPROXY.
 
 `GET /group` and `GET /group/` return `{"proxies":[...]}` with one object per
 configured group. `GET /group/<name>` and `GET /group/<name>/` return the same
-group object by its exact name. A missing group or a standalone outbound returns
-404. Mihomo v1.19.34 also creates an implicit `GLOBAL` selector. xudao exposes
+group object by its exact name. A missing group or a standalone outbound returns 404. Mihomo v1.19.34 also creates an implicit `GLOBAL` selector. xudao exposes
 `GLOBAL` when explicitly configured. `GET /proxies/<name>` returns one proxy
 or group. Group objects include
 `type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
@@ -1808,9 +1889,11 @@ them yet.
   the configured DNS mapping behavior and never discards or blocks traffic.
 - **TUN:** missing privileges fail at validation/startup, not mid-traffic.
 - **eBPF:** enabled by default in Linux daemon builds and best-effort; an
-  explicit LAN interface list is still required for attachment. Invalid
-  topology fails closed, and unavailable kernel support falls back to the
-  userspace/nftables path unless `ebpf.require` is true.
+  explicit LAN interface list is still required for forwarded TC attachment,
+  while `local_tcp = true` with an empty list is a valid local-only request.
+  Local output also needs `nft_compat`/`xt_bpf`. Invalid topology fails closed,
+  and unavailable kernel support falls back to the userspace/nftables path
+  unless `ebpf.require` is true for the requested scope.
 - **Transparent capture:** when the configured backend cannot preserve the
   original destination or cannot evaluate a rule type, the flow punts to
   userspace.
