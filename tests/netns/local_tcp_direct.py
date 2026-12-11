@@ -81,20 +81,42 @@ SERVICE_FORBIDDEN = (
     (38, "cap_perfmon"),
 )
 SECURE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
-SETPRIV = shutil.which("setpriv") or "/usr/bin/setpriv"
-PRLIMIT = shutil.which("prlimit") or "/usr/bin/prlimit"
+SETPRIV = shutil.which("setpriv", path=SECURE_PATH)
+PRLIMIT = shutil.which("prlimit", path=SECURE_PATH)
 
 
-def service_env(scratch):
+def service_env(service):
     env = dict(CLEAN_ENV)
     env.update(
         PATH=SECURE_PATH,
-        HOME=str(scratch),
-        TMPDIR=str(scratch),
+        HOME=str(service["home"]),
+        TMPDIR=str(service["tmp"]),
         USER="nobody",
         LOGNAME="nobody",
     )
     return env
+
+
+def prepare_service_layout(root):
+    os.chmod(root, 0o710)
+    os.chown(root, 0, SERVICE_GID)
+    state = root / "state"
+    home = root / "home"
+    tmp = root / "tmp"
+    for path in (state, home, tmp):
+        path.mkdir(mode=0o700)
+        os.chown(path, SERVICE_UID, SERVICE_GID)
+    config = root / "config.yaml"
+    config.write_text(policy_text(False))
+    os.chmod(config, 0o644)
+    os.chown(config, 0, 0)
+    return {
+        "root": root,
+        "state": state,
+        "home": home,
+        "tmp": tmp,
+        "config": config,
+    }
 
 
 def require(condition, message):
@@ -306,7 +328,7 @@ def file_capabilities(binary):
 def service_prerequisites(args):
     for tool in (SETPRIV, PRLIMIT):
         require(
-            Path(tool).is_file() and os.access(tool, os.X_OK),
+            tool is not None and Path(tool).is_file() and os.access(tool, os.X_OK),
             f"service profile requires executable {tool}",
         )
     for helper in ("nft", "ip", "tc"):
@@ -330,7 +352,7 @@ def max_locked_memory(limits_path):
     raise BenchmarkError(f"Max locked memory is missing from {limits_path}")
 
 
-def boundary_payload(status_path, limits_path, binary, config, scratch):
+def boundary_payload(status_path, limits_path, binary, config, state, home, tmp):
     status = {}
     for line in Path(status_path).read_text().splitlines():
         key, separator, value = line.partition(":")
@@ -348,13 +370,15 @@ def boundary_payload(status_path, limits_path, binary, config, scratch):
         "memlock": max_locked_memory(limits_path),
         "binary_exec": os.access(binary, os.X_OK),
         "config_read": os.access(config, os.R_OK),
-        "scratch_write": os.access(scratch, os.W_OK),
+        "state_write": os.access(state, os.W_OK),
+        "home_write": os.access(home, os.W_OK),
+        "tmp_write": os.access(tmp, os.W_OK),
     }
 
 
-def boundary_probe(binary, config, scratch):
+def boundary_probe(binary, config, state, home, tmp):
     payload = boundary_payload(
-        "/proc/self/status", "/proc/self/limits", binary, config, scratch
+        "/proc/self/status", "/proc/self/limits", binary, config, state, home, tmp
     )
     print(json.dumps(payload), flush=True)
     return 0
@@ -375,8 +399,12 @@ def verify_service_payload(payload, label):
         f"{label}: max locked memory is {payload['memlock']}",
     )
     require(
-        payload["binary_exec"] and payload["config_read"] and payload["scratch_write"],
-        f"{label}: binary/config/scratch access is {payload}",
+        payload["binary_exec"]
+        and payload["config_read"]
+        and payload["state_write"]
+        and payload["home_write"]
+        and payload["tmp_write"],
+        f"{label}: binary/config/state access is {payload}",
     )
     for bit, name in SERVICE_FORBIDDEN:
         for capability in ("eff", "amb", "bnd"):
@@ -402,14 +430,15 @@ def service_prefix():
     ]
 
 
-def verify_service_boundary(args, router, binary, config, scratch):
+def verify_service_boundary(args, router, binary, service):
     command = exe_in(
         router, args.router_cpu, *service_prefix(), sys.executable, "-B", __file__,
-        "boundary-probe", str(binary), str(config), str(scratch),
+        "boundary-probe", str(binary), str(service["config"]),
+        str(service["state"]), str(service["home"]), str(service["tmp"]),
     )
     with clean_child(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        env=service_env(scratch),
+        env=service_env(service),
     ) as process:
         line = read_line(process, 10)
         require(process.wait(10) == 0, f"service boundary probe failed: {line}")
@@ -423,7 +452,7 @@ def verify_service_boundary(args, router, binary, config, scratch):
     )
 
 
-def verify_service_process(pid, binary, config, scratch, timeout=5):
+def verify_service_process(pid, binary, service, timeout=5):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not Path(f"/proc/{pid}").exists():
@@ -436,7 +465,10 @@ def verify_service_process(pid, binary, config, scratch, timeout=5):
             except OSError:
                 same_binary = False
             if same_binary:
-                payload = boundary_payload(status_path, limits_path, binary, config, scratch)
+                payload = boundary_payload(
+                    status_path, limits_path, binary, service["config"],
+                    service["state"], service["home"], service["tmp"],
+                )
                 verify_service_payload(payload, "service daemon")
                 print(
                     f"ok service daemon uid={payload['uid'][0]} gid={payload['gid'][0]} "
@@ -1115,7 +1147,12 @@ def run(args):
 
     with tempfile.TemporaryDirectory(prefix="xdlt-") as directory, ExitStack() as stack:
         scratch = Path(directory)
-        os.chmod(scratch, 0o777)
+        service = None
+        if args.profile == "service":
+            service_directory = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="xdlt-service-")
+            )
+            service = prepare_service_layout(Path(service_directory))
         router, peer = Netns(stack), Netns(stack)
         configure_network(router, peer)
         events = scratch / "peer.jsonl"
@@ -1129,36 +1166,51 @@ def run(args):
 
         preexisting_maps = map_ids(router)
         preexisting_programs = program_ids(router)
-        config = scratch / "xudao.yaml"
-        config.write_text(policy_text(False))
-        os.chmod(config, 0o644)
-        if args.profile == "service":
-            verify_service_boundary(args, router, args.bin, config, scratch)
+        if service is not None:
+            config = service["config"]
+            verify_service_boundary(args, router, args.bin, service)
+        else:
+            config = scratch / "xudao.yaml"
+            config.write_text(policy_text(False))
+            os.chmod(config, 0o644)
         log = scratch / "daemon.log"
         log_stream = log.open("w")
-        if args.profile == "service":
+        if service is not None:
             daemon_command = exe_in(
-                router, router_cpu, *service_prefix(), str(args.bin), "run", "-f", str(config)
+                router, router_cpu, *service_prefix(), str(args.bin),
+                "run", "-f", str(config), "-d", str(service["state"]),
             )
-            daemon_env = service_env(scratch)
+            daemon_env = service_env(service)
+            daemon_cwd = service["state"]
         else:
             daemon_command = exe_in(router, router_cpu, str(args.bin), "run", "-f", str(config))
             daemon_env = CLEAN_ENV
+            daemon_cwd = scratch
         daemon = subprocess.Popen(
-            daemon_command, env=daemon_env, cwd=scratch,
+            daemon_command, env=daemon_env, cwd=daemon_cwd,
             text=True, stdout=log_stream, stderr=subprocess.STDOUT,
         )
         completed = False
+        daemon_verified = False
         try:
-            if args.profile == "service" and not verify_service_process(
-                daemon.pid, args.bin, config, scratch
-            ):
-                print(
-                    "service daemon exited before its process boundary could be inspected; "
-                    "the pre-daemon boundary probe remains authoritative",
-                    file=sys.stderr,
-                )
+            if service is not None:
+                daemon_verified = verify_service_process(daemon.pid, args.bin, service)
+                if not daemon_verified:
+                    if daemon.poll() is None:
+                        raise BenchmarkError(
+                            "service daemon is running but its boundary could not be verified"
+                        )
+                    print(
+                        "service daemon exited before its process boundary could be inspected; "
+                        "the pre-daemon boundary probe remains diagnostic only",
+                        file=sys.stderr,
+                    )
             wait_for_daemon(daemon, log)
+            if service is not None:
+                require(
+                    daemon_verified,
+                    "service daemon boundary was not verified before product admission",
+                )
             owned_maps = map_ids(router) - preexisting_maps
             owned_programs = program_ids(router) - preexisting_programs
             proxy_port = listener_port(log)
@@ -1226,8 +1278,10 @@ def main():
             interface, family, local, int(local_port), remote, int(remote_port), int(seconds)
         )
     if command == ["boundary-probe"]:
-        _, _, binary, config, scratch = sys.argv
-        return boundary_probe(Path(binary), Path(config), Path(scratch))
+        _, _, binary, config, state, home, tmp = sys.argv
+        return boundary_probe(
+            Path(binary), Path(config), Path(state), Path(home), Path(tmp)
+        )
     if command == ["tcp-hold"]:
         _, _, host, port, ready, go = sys.argv
         try:
