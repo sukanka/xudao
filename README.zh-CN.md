@@ -374,6 +374,21 @@ sudo modprobe xt_bpf
 xudao 只使用现有的 `CAP_BPF`/`CAP_NET_ADMIN`。`require = false` 时，缺少模块或
 准入失败回退到 redirect；`require = true` 时，对请求范围按启动或重载失败处理。
 
+服务能力检查：专用 service profile 以 UID/GID 65534 启动守护进程，仅持有
+`CAP_BPF`、`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`
+（`0x8000003400`），启用 `NoNewPrivileges`、无文件 capability，memlock 为 8 MiB。
+仅 root 运行不覆盖该边界。
+
+```sh
+sudo python3 tests/netns/local_tcp_direct.py --run --profile service --bin target/release/xudao
+```
+
+具备这些 capability 时，加载或 verifier 拒绝应记录有界（4 KiB）的
+`ebpf.load.verifier`，而不是无 capability 的 `ebpf.unavailable.cap` 回退。只有没有
+verifier 日志的权限失败才映射到 `ebpf.unavailable.cap`。不要通过增加 capability、
+提高 memlock 或放宽 systemd 单元来消除；保留正常的可选回退
+（redirect/TPROXY/用户态），`require = true` 仍会让请求作用域失败。
+
 仅配置、已加载的 socket filter，或计数为零的规则都不是流量证据。产生流量后检查
 私有链：
 

@@ -577,6 +577,20 @@ The daemon keeps its existing `CAP_BPF`/`CAP_NET_ADMIN`. A missing module or
 failed admission falls back to the redirect with `require = false`; with
 `require = true` it fails startup or reload for the requested scope.
 
+Service capability check: the dedicated service profile runs the daemon as
+UID/GID 65534 with exactly `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, and
+`CAP_NET_BIND_SERVICE` (`0x8000003400`), `NoNewPrivileges`, no file
+capabilities, and an 8 MiB memlock limit.
+
+```sh
+sudo python3 tests/netns/local_tcp_direct.py --run --profile service --bin target/release/xudao
+```
+
+A root-only run does not cover this boundary. With these capabilities, a load or
+verifier rejection is bounded `ebpf.load.verifier` (4 KiB tail), not
+`ebpf.unavailable.cap`; only a permission failure with no verifier log maps to
+the latter. Do not add capabilities, raise memlock, or weaken the systemd unit.
+
 Configuration alone, a loaded socket filter, or a rule with zero packets is not
 traffic proof. Inspect the private chain after traffic:
 

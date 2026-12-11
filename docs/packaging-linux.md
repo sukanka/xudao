@@ -399,6 +399,19 @@ All three packages install the existing
   datapath needs `/dev/net/tun` and writes the TUN `rp_filter`;
 - uses `StateDirectory=xudao` for `/var/lib/xudao`.
 
+The dedicated service-profile fixture models this non-root boundary: UID/GID
+65534, exactly the four capabilities above (`0x8000003400`), `NoNewPrivileges`,
+no file capabilities, and an 8 MiB memlock limit.
+
+```sh
+sudo python3 tests/netns/local_tcp_direct.py --run --profile service --bin target/release/xudao
+```
+
+A root-only run does not cover it. A load or verifier rejection with these
+capabilities is bounded `ebpf.load.verifier` (4 KiB tail), not
+`ebpf.unavailable.cap`; only a permission failure with no verifier log maps to
+the latter. Do not add capabilities, raise `LimitMEMLOCK`, or weaken the unit.
+
 Relative HTTP provider cache paths in a `/etc/xudao` data directory resolve
 below `/var/lib/xudao`, preserving subdirectories. File providers and local Geo
 databases are inputs below `/etc/xudao`. Absolute provider cache paths are used

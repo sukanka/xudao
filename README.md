@@ -445,6 +445,23 @@ xudao uses its existing `CAP_BPF`/`CAP_NET_ADMIN`. With `require = false`, a
 missing module or failed admission falls back to the redirect. With
 `require = true`, it is a startup or reload failure for the requested scope.
 
+Service capability check: the dedicated service profile runs the daemon as
+UID/GID 65534 with exactly `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, and
+`CAP_NET_BIND_SERVICE` (`0x8000003400`), `NoNewPrivileges`, no file
+capabilities, and an 8 MiB memlock limit. A root-only run does not cover this
+boundary.
+
+```sh
+sudo python3 tests/netns/local_tcp_direct.py --run --profile service --bin target/release/xudao
+```
+
+With those capabilities, a load or verifier rejection is a bounded (4 KiB)
+`ebpf.load.verifier` diagnostic, not the no-capability `ebpf.unavailable.cap`
+fallback. Only a permission failure with no verifier log maps to
+`ebpf.unavailable.cap`. Do not add capabilities, raise memlock, or weaken the
+systemd unit; keep the normal optional fallback (redirect/TPROXY/userspace),
+and `require = true` still fails the requested scope.
+
 Configuration alone, a loaded socket filter, or a rule with zero packets is not
 traffic proof. After traffic, inspect the private chain:
 

@@ -62,6 +62,29 @@ fn local_tcp_direct_netns() {
     });
 }
 
+/// Exercise the same local-output fixture at the non-root service boundary.
+///
+/// The daemon runs as an unprivileged UID with only CAP_BPF, CAP_NET_ADMIN,
+/// CAP_NET_RAW, and CAP_NET_BIND_SERVICE in its effective, ambient, and
+/// bounding sets, NoNewPrivileges enabled, and an 8 MiB memlock limit. The
+/// harness stays root so it can create namespaces; the fixture verifies the
+/// actual daemon UID, capabilities, and limits before exercising admission.
+#[test]
+#[ignore = "requires root, xt_bpf/nft_compat, setpriv/prlimit, bpftool, nftables, iproute2, python3, and network namespaces"]
+fn local_tcp_direct_service_netns() {
+    run_netns("local_tcp_direct.py", |script, binary| {
+        let mut command = Command::new("python3");
+        command
+            .arg(script)
+            .arg("--run")
+            .arg("--bin")
+            .arg(binary)
+            .arg("--profile")
+            .arg("service");
+        command
+    });
+}
+
 fn run_netns(harness: &str, command: impl FnOnce(&Path, &Path) -> Command) {
     if std::env::var_os("XUDAO_NETNS_E2E").is_none() {
         eprintln!("set XUDAO_NETNS_E2E=1 to run the network-namespace harness");
