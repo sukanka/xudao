@@ -7,6 +7,9 @@ use std::process::Command;
 /// reply tuple, ordinary TCP/DNS/QUIC punts, generation reloads and delayed
 /// marks, missing-TUN fallback, and owned-state cleanup after SIGTERM.
 ///
+/// The same target also contains [`local_tcp_direct_netns`], the mark-free
+/// local-output IPv4/IPv6 TCP DIRECT acceptance fixture.
+///
 /// This test is ignored because it needs root, Linux 6.18+ with BTF, bpftool,
 /// nftables, iproute2, python3, and network namespaces. The binary must embed
 /// an eBPF object and be built with the `ebpf` feature:
@@ -33,6 +36,26 @@ fn ebpf_forwarded_netns() {
 #[ignore = "requires root, eBPF, NFQUEUE, bpftool, nftables, iproute2, python3, and network namespaces"]
 fn ebpf_port_rules_netns() {
     run_netns("ebpf_port_rules.py", |script, binary| {
+        let mut command = Command::new("python3");
+        command.arg(script).arg("--run").arg("--bin").arg(binary);
+        command
+    });
+}
+
+/// Exercise mark-free local-output IPv4/IPv6 TCP DIRECT admission.
+///
+/// The fixture runs the real binary in a private router namespace with only
+/// `ebpf.local_tcp` enabled, no LAN interfaces, and `require = true`. It uses
+/// documentation addresses on a peer link, proves literal DIRECT and miss
+/// redirect behavior, checks the `inet xudao local_tcp_direct` counter, the
+/// later foreign output filter, unmarked client sockets, DNS/UDP stability, a
+/// same-PID SIGHUP plan swap, and managed-state cleanup. `xt_bpf` and
+/// `nft_compat` are explicit loaded-module prerequisites; the fixture never
+/// loads or unloads modules.
+#[test]
+#[ignore = "requires root, xt_bpf/nft_compat, bpftool, nftables, iproute2, python3, and network namespaces"]
+fn local_tcp_direct_netns() {
+    run_netns("local_tcp_direct.py", |script, binary| {
         let mut command = Command::new("python3");
         command.arg(script).arg("--run").arg("--bin").arg(binary);
         command

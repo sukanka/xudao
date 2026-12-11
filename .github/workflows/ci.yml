@@ -141,9 +141,10 @@ jobs:
 
   netns:
     # Privileged tests are opt-in and require a self-hosted Linux 6.18+ runner
-    # with BTF, root or passwordless sudo, nftables, iproute2, bpftool,
-    # python3, util-linux (unshare), and a rustup-managed nightly toolchain.
-    # GitHub-hosted runners are deliberately excluded.
+    # with BTF, root or passwordless sudo, nftables (including nft_compat and
+    # xt_bpf), iproute2, bpftool, python3, util-linux (unshare/nsenter), and a
+    # rustup-managed nightly toolchain. GitHub-hosted runners are deliberately
+    # excluded.
     if: github.event_name == 'workflow_dispatch' && inputs.netns
     runs-on: [self-hosted, linux, x64, xudao-netns]
     steps:
@@ -163,13 +164,26 @@ jobs:
             echo "kernel BTF (/sys/kernel/btf/vmlinux) is required" >&2
             exit 1
           }
-          for tool in bpftool ip nft python3 ss sudo tc unshare; do
+          for tool in bpftool ip nft nsenter python3 ss sudo sysctl taskset tc unshare; do
             command -v "$tool" >/dev/null || {
               echo "$tool is required" >&2
               exit 1
             }
           done
           sudo -n true
+      - name: Ensure xt_bpf and nft_compat are available
+        # Setup only: the fixture itself never loads or unloads shared modules.
+        run: |
+          set -eu
+          for module in nft_compat xt_bpf; do
+            if [ ! -d "/sys/module/$module" ]; then
+              sudo modprobe "$module"
+            fi
+            test -d "/sys/module/$module" || {
+              echo "$module is required for the local-output TCP DIRECT test" >&2
+              exit 1
+            }
+          done
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
@@ -185,12 +199,14 @@ jobs:
           cargo build --locked -p xudao
           sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf.o target/debug/xudao
       - name: Run privileged eBPF network-namespace tests
+        # The ignored target includes ebpf_forwarded_netns,
+        # ebpf_port_rules_netns, and local_tcp_direct_netns.
         run: |
           CARGO_BIN=$(command -v cargo)
           sudo --preserve-env=PATH,RUSTUP_HOME,CARGO_HOME \
             env XUDAO_NETNS_E2E=1 XUDAO_BIN="$PWD/target/debug/xudao" \
             "$CARGO_BIN" test -p xudao-core --features ebpf \
-            --test netns_ebpf -- --ignored --nocapture
+            --test netns_ebpf -- --ignored --nocapture --test-threads=1
           sudo --preserve-env=PATH,RUSTUP_HOME,CARGO_HOME \
             "$CARGO_BIN" test -p xudao-datapath --features ebpf \
-            --test ebpf_netns -- --ignored --nocapture
+            --test ebpf_netns -- --ignored --nocapture --test-threads=1
