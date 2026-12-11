@@ -169,15 +169,26 @@ pub fn android_protector() -> &'static Arc<ProtectorSlot> {
     SLOT.get_or_init(Arc::default)
 }
 
+/// Resolve the optional Linux socket device for a new outbound destination.
+#[cfg(target_os = "linux")]
+pub type EgressSelector =
+    dyn Fn(std::net::SocketAddr) -> io::Result<Option<Arc<str>>> + Send + Sync;
+
 /// Platform policy used at the point where a socket or a library transport opens.
 #[derive(Clone)]
 #[cfg_attr(not(target_os = "android"), derive(Default))]
-pub struct OutboundSockets(Option<Arc<ProtectorSlot>>);
+pub struct OutboundSockets {
+    protector: Option<Arc<ProtectorSlot>>,
+    #[cfg(target_os = "linux")]
+    egress: Option<Arc<EgressSelector>>,
+}
 
 #[cfg(target_os = "android")]
 impl Default for OutboundSockets {
     fn default() -> Self {
-        Self(Some(Arc::clone(android_protector())))
+        Self {
+            protector: Some(Arc::clone(android_protector())),
+        }
     }
 }
 
@@ -185,16 +196,44 @@ impl OutboundSockets {
     /// Enforce the same policy on a host using a local service registration.
     #[cfg(not(target_os = "android"))]
     pub fn protected(slot: Arc<ProtectorSlot>) -> Self {
-        Self(Some(slot))
+        Self {
+            protector: Some(slot),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_egress_selector(
+        mut self,
+        selector: impl Fn(std::net::SocketAddr) -> io::Result<Option<Arc<str>>> + Send + Sync + 'static,
+    ) -> Self {
+        self.egress = Some(Arc::new(selector));
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn bind_egress(
+        &self,
+        socket: &socket2::Socket,
+        remote: std::net::SocketAddr,
+    ) -> io::Result<()> {
+        if let Some(select) = &self.egress
+            && let Some(device) = select(remote)?
+        {
+            socket.bind_device(Some(device.as_bytes()))?;
+        }
+        Ok(())
     }
 
     /// Whether sockets require approval, even while no service is registered.
     pub fn requires_protection(&self) -> bool {
-        self.0.is_some()
+        self.protector.is_some()
     }
 
     pub fn permits(&self, path: SocketPath) -> bool {
-        self.0.as_ref().is_none_or(|slot| slot.can_protect(path))
+        self.protector
+            .as_ref()
+            .is_none_or(|slot| slot.can_protect(path))
     }
 
     /// A third-party resolver or dialer must enforce protection on every socket it opens.
@@ -202,7 +241,7 @@ impl OutboundSockets {
         &self,
         protects_sockets: impl FnOnce() -> bool,
     ) -> Result<(), ProtectError> {
-        if let Some(slot) = &self.0
+        if let Some(slot) = &self.protector
             && !(slot.active() && protects_sockets())
         {
             return Err(ProtectError);
@@ -211,14 +250,20 @@ impl OutboundSockets {
     }
 
     pub fn protect(&self, socket: &impl AsFd, mark: Option<u32>) -> Result<(), ProtectError> {
-        match &self.0 {
+        match &self.protector {
             Some(slot) => slot.protect(socket.as_fd(), mark),
             None => Ok(()),
         }
     }
 
     pub fn shares_policy(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        #[cfg(target_os = "linux")]
+        match (&self.egress, &other.egress) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => (),
+            (None, None) => (),
+            _ => return false,
+        }
+        match (&self.protector, &other.protector) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,

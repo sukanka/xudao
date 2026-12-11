@@ -133,16 +133,31 @@ sockets with `SO_BINDTODEVICE` and rejects a detected device matching its TUN.
 [Mihomo TUN finder](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/listener/sing_tun/server.go) · [Mihomo Linux socket binding](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/dialer/bind_linux.go) · [sing-tun Linux monitor](https://github.com/metacubex/sing-tun/blob/v0.4.29/monitor_linux_default.go)
 
 The hybrid puts its capture routes in tables selected by marks `0x1` and
-`0x2`. The proxy dialer and DNS resolver set `0x4` before connecting or sending.
+`0x2`. The proxy dialer and DNS resolver set `0x4` before binding or connecting.
 That mark matches neither capture route and causes the nftables capture chains
-to return. With a shared default uplink and ordinary connected routes, Linux
-therefore selects the same interfaces for these sockets. Per-family routing,
-more-specific routes, and administrator policy rules still apply. Retaining
-kernel route selection makes new connections follow route and link updates in
-their own namespace without an interface monitor or per-flow lookup. An
-administrator rule that explicitly routes `0x4` traffic into a capture device
-can break this arrangement. The option does not supply marks to transports
-that open their own unmarked sockets.
+to return.
+
+When Linux TUN interface detection is enabled, a namespace-local rtnetlink
+subscription triggers read-only `ip -j route` snapshots. Each address family
+has a 2 MiB output cap and a three-second timeout. The monitor coalesces
+notifications for one second and periodically resyncs to recover from loss. It
+publishes only the selected devices and a compact set of more-specific route
+prefixes. New sockets consult the snapshot before connecting or sending.
+The monitor owns one task and one notification socket for the running server.
+There is no route polling on a packet or dial path.
+
+A global pin takes precedence for eligible unicast destinations. Automatic
+binding preserves existing connected and more-specific routes by leaving the
+kernel lookup intact whenever a matching prefix exists in a routing table.
+An IPv6 socket shares the monitored IPv4 uplink when that link also has an
+IPv6 default, with a separate IPv6 default as fallback. These two choices
+preserve policy routes and family reachability where mihomo can constrain the
+socket to a single default interface. Only defaults with one named device are
+eligible. Automatic selection excludes the capture TUN and fails a dial if
+a matching specific route points to that TUN. Sockets needing a default fail
+if none can be selected. Linux still applies policy routing within the bound
+interface. Library-owned sockets and pre-start downloads do not use this
+snapshot. The default setting uses the kernel route lookup for all sockets.
 
 ## Alternatives
 

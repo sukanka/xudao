@@ -63,9 +63,17 @@ fn loads_full_desktop_fixture() {
         loaded
             .warnings
             .iter()
-            .all(|warning| !warning.contains("tun.auto-detect-interface")),
-        "unexpected TUN interface detection warning: {:?}",
+            .all(|warning| !warning.contains("tun.auto-detect-interface is approximated")),
+        "unexpected blanket TUN interface detection warning: {:?}",
         loaded.warnings
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("[tun-egress-hysteria2]")),
+        "missing Hysteria2 socket binding limitation"
     );
     assert_eq!(tun.dns_hijack, ["any:53", "tcp://any:53"]);
     assert_eq!(tun.route_exclude_address.len(), 2);

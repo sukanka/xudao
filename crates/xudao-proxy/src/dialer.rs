@@ -387,6 +387,8 @@ async fn connect_addr_until(
                 .set_mark(mark)
                 .map_err(|error| ProxyError::SocketMark(Arc::new(error)))?;
         }
+        #[cfg(target_os = "linux")]
+        sockets.bind_egress(&socket, address)?;
         apply_tcp_options(&socket, tcp)?;
         match socket.connect(&address.into()) {
             Ok(()) => {}
@@ -570,6 +572,8 @@ async fn bind_udp(
                 .set_mark(mark)
                 .map_err(|error| ProxyError::SocketMark(Arc::new(error)))?;
         }
+        #[cfg(target_os = "linux")]
+        sockets.bind_egress(&socket, remote)?;
         let local = if remote.is_ipv4() {
             SocketAddr::from(([0, 0, 0, 0], 0))
         } else {

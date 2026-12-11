@@ -1111,8 +1111,9 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 frontend an unauthenticated off-loopback API is accepted with a prominent
 warning. Native TOML rejects that configuration. `tcp-concurrent`,
 `keep-alive-idle`, `keep-alive-interval`, and `unified-delay` drive outbound
-TCP dialing and health-check measurement (5.9). `interface-name` and
-`routing-mark` are stored for future runtimes. The control API applies
+TCP dialing and health-check measurement (5.9). `interface-name` pins
+outbound sockets when Linux TUN interface detection is enabled (5.5).
+`routing-mark` is stored for future runtimes. The control API applies
 `external-controller-cors` (5.8).
 `find-process-mode` drives Linux-local attribution (5.6); it is
 available as `find-process-mode` (or `find_process_mode`) under `[general]` in
@@ -1476,17 +1477,24 @@ Mapping and deviations:
 - The hybrid always installs the nftables and policy routes it needs, including
   with `auto-route: true` and `auto-redirect: true`. The hybrid does not enforce
   `strict-route`.
-- `auto-detect-interface` is accepted for compatibility. For marked proxy and
-  DNS sockets, the Linux kernel selects egress from the current routes and
-  policy rules in xudao's network namespace. The `0x4` mark bypasses xudao's
-  capture and leaves connected LAN, loopback, and explicit routes available.
-  With a shared default uplink for the enabled IP families and ordinary
-  connected routes, this selects the same interfaces as mihomo. Mihomo can
-  bind a socket to a single monitored default device, so egress can differ
-  with split IPv4/IPv6 defaults, multiple uplinks, or policy routing. Fresh
-  connections follow route changes without a restart. The TUN `device` is
-  the capture interface. Keep routes for marked outbound traffic pointed at
-  their intended egress. [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
+- `auto-detect-interface: true` monitors routes and links in xudao's Linux
+  network namespace and binds new proxy and DNS sockets for default-routed
+  destinations. It prefers the lowest-metric IPv4 default in the main table.
+  IPv6 shares that interface when it has an IPv6 default, and otherwise uses
+  its own lowest-metric main-table default. Connected LAN, loopback,
+  link-local, and more-specific routes use kernel routing. A global
+  `interface-name` takes precedence for unicast traffic outside local scope.
+  `device` names the capture TUN and is excluded from outbound selection.
+  `false` or an omitted setting leaves interface selection to Linux.
+- Binding keeps the `0x4` capture-bypass mark. New sockets pick up route
+  changes after the monitor refreshes. A destination requiring a default
+  fails if there is no usable default for its family, for example when the
+  only main-table default is an ECMP route with no single device. A global
+  pin or a more-specific kernel route can provide an egress in that topology.
+  Existing connections keep their device. The option covers sockets created
+  by the proxy dialer or DNS resolver. Library-owned Hysteria2 sockets,
+  system name resolution, and pre-start downloads use their existing routes.
+  Per-node `interface-name` is unsupported. [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 - Forwarded `dns-hijack` requires `dns.enable`. `any:53` and `udp://any:53`
   select UDP/53. `tcp://any:53` selects TCP/53. Other selectors produce a warning.
   Forwarded UDP uses the TUN and requires a DNS socket reachable in the query

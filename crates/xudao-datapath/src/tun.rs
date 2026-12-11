@@ -30,7 +30,8 @@ use crate::nft::{self, UdpCapture};
 use crate::tproxy;
 use crate::{DataPathError, OUTBOUND_MARK};
 
-const DEFAULT_DEVICE: &str = "xudao0";
+/// Device name used when the hybrid TUN configuration omits one.
+pub const DEFAULT_DEVICE: &str = "xudao0";
 const DEFAULT_MTU: u16 = 1500;
 /// Upper bound for the UDP flow table.
 const FLOW_CAPACITY: usize = 8192;

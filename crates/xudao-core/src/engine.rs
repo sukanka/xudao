@@ -53,6 +53,8 @@ use xudao_rules::{
 };
 
 #[cfg(target_os = "linux")]
+use crate::egress::{Egress, EgressMonitor};
+#[cfg(target_os = "linux")]
 use crate::geo_refresh::GeoRefreshTask;
 use crate::health::{
     DEFAULT_HEALTH_TOLERANCE_MS, DEFAULT_MAX_FAILED_TIMES, HealthState,
@@ -97,6 +99,9 @@ pub enum CoreError {
         #[source]
         source: xudao_datapath::DataPathError,
     },
+    #[cfg(target_os = "linux")]
+    #[error("E_TUN_EGRESS: failed to start Linux default-uplink monitor: {0}")]
+    Egress(#[source] io::Error),
     #[error("failed to start DNS service: {source}")]
     Dns {
         #[source]
@@ -147,6 +152,9 @@ pub(crate) struct EngineState {
     generation_active: RwLock<bool>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
+    sockets: OutboundSockets,
+    #[cfg(target_os = "linux")]
+    egress: Option<Arc<Egress>>,
     resolver: Arc<Resolver>,
     process_resolver: Arc<dyn ProcessResolver>,
     process_resolution: ProcessResolution,
@@ -397,6 +405,8 @@ pub(crate) struct RunningGeneration {
     _tproxy: Vec<xudao_datapath::tproxy::TproxyServer>,
     #[cfg(target_os = "linux")]
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
+    #[cfg(target_os = "linux")]
+    _egress: Option<EgressMonitor>,
     dns: Option<DnsService>,
     refresh: Option<ProviderRefreshTask>,
     #[cfg(target_os = "linux")]
@@ -1261,6 +1271,8 @@ impl Engine {
                 _tproxy: Vec::new(),
                 #[cfg(target_os = "linux")]
                 _hybrid: None,
+                #[cfg(target_os = "linux")]
+                _egress: None,
                 dns,
                 refresh: None,
                 #[cfg(target_os = "linux")]
@@ -1302,6 +1314,10 @@ impl Engine {
         #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
         reject_unsupported_fast_path(&state)?;
 
+        let egress = match &state.egress {
+            Some(egress) => Some(egress.start().await.map_err(CoreError::Egress)?),
+            None => None,
+        };
         let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
 
         let mut bound = Vec::with_capacity(state.config.inbounds.len());
@@ -1435,6 +1451,7 @@ impl Engine {
                 ebpf,
                 _tproxy: tproxy,
                 _hybrid: hybrid,
+                _egress: egress,
                 dns,
                 refresh: None,
                 #[cfg(target_os = "linux")]
@@ -1510,6 +1527,9 @@ impl EngineState {
         process_resolution.enabled &= !shared.sockets.requires_protection();
         let groups = config.groups.clone();
         let outbound_mark = outbound_mark_for(&config);
+        let sockets = shared.sockets.clone();
+        #[cfg(target_os = "linux")]
+        let (egress, sockets) = linux_egress_policy(&config, previous, sockets);
 
         let initial_mode = config.mode;
         let dns_dialer = Arc::new(EngineDnsDialer::new());
@@ -1519,6 +1539,7 @@ impl EngineState {
             outbound_mark,
             Arc::clone(&dns_dialer) as Arc<dyn DnsDialer>,
             &shared,
+            sockets.clone(),
             previous.map(|state| state.resolver.as_ref()),
         )?);
         let dialer = Dialer::new(
@@ -1527,7 +1548,7 @@ impl EngineState {
                 resolver: Arc::clone(&resolver),
             })),
         )
-        .with_socket_policy(shared.sockets.clone())
+        .with_socket_policy(sockets.clone())
         .with_tcp_options(tcp_options_for(&config));
         let sniffer = SnifferSettings::from_config(&config.sniffer);
         tracing::debug!(mark = ?outbound_mark, sniffer = ?sniffer.is_some(), "engine configured");
@@ -1543,6 +1564,9 @@ impl EngineState {
             generation_active: RwLock::new(true),
             mode: RwLock::new(initial_mode),
             outbound_mark,
+            sockets,
+            #[cfg(target_os = "linux")]
+            egress,
             resolver,
             process_resolver: Arc::clone(&shared.process_resolver),
             process_resolution,
@@ -2230,7 +2254,7 @@ impl EngineState {
     fn dns_bootstrap_dialer(&self) -> Dialer {
         let resolver = Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver)));
         Dialer::new(self.outbound_mark, Some(resolver))
-            .with_socket_policy(self.shared.sockets.clone())
+            .with_socket_policy(self.sockets.clone())
             .with_tcp_options(tcp_options_for(&self.config))
     }
 
@@ -3164,12 +3188,51 @@ fn proxy_dns_error(error: DnsError, context: std::fmt::Arguments<'_>) -> ProxyEr
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_egress_policy(
+    config: &Config,
+    previous: Option<&EngineState>,
+    sockets: OutboundSockets,
+) -> (Option<Arc<Egress>>, OutboundSockets) {
+    let Some(tun) = config
+        .tun
+        .as_ref()
+        .filter(|tun| tun.enable && tun.auto_detect_interface == Some(true))
+    else {
+        return (None, sockets);
+    };
+    if sockets.requires_protection() {
+        return (None, sockets);
+    }
+    let previous = previous.filter(|state| state.config.tun == config.tun);
+    if let Some(state) =
+        previous.filter(|state| state.config.interface_name == config.interface_name)
+    {
+        return (state.egress.clone(), state.sockets.clone());
+    }
+    let egress = previous
+        .and_then(|state| state.egress.clone())
+        .unwrap_or_else(|| {
+            Arc::new(Egress::new(
+                tun.device
+                    .as_deref()
+                    .unwrap_or(xudao_datapath::tun::DEFAULT_DEVICE),
+            ))
+        });
+    let selector = Arc::clone(&egress);
+    let pin = config.interface_name.as_deref().map(Arc::from);
+    let sockets =
+        sockets.with_egress_selector(move |address| selector.device_for(address, pin.as_ref()));
+    (Some(egress), sockets)
+}
+
 fn build_resolver(
     config: &Config,
     rules: &[Rule],
     mark: Option<u32>,
     dialer: Arc<dyn DnsDialer>,
     shared: &SharedState,
+    sockets: OutboundSockets,
     previous: Option<&Resolver>,
 ) -> Result<Resolver, CoreError> {
     let dns = &config.dns;
@@ -3244,7 +3307,7 @@ fn build_resolver(
         ..ResolverOptions::default()
     };
     Resolver::new_with_fake_ip_from(options, previous)
-        .map(|resolver| resolver.with_socket_policy(shared.sockets.clone()))
+        .map(|resolver| resolver.with_socket_policy(sockets))
         .map_err(|source| CoreError::Dns { source })
 }
 
