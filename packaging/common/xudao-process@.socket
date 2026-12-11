@@ -4,9 +4,9 @@ PartOf=user@%i.service
 
 [Socket]
 ListenSequentialPacket=/run/xudao-process/%i.sock
-SocketUser=root
+SocketUser=xudao
 SocketGroup=xudao
-SocketMode=0660
+SocketMode=0600
 DirectoryMode=0755
 Backlog=8
 RemoveOnStop=yes

@@ -110,10 +110,21 @@ fn wildcard_udp_cannot_identify_a_forwarded_or_shared_source() {
         resolver.resolve(query).is_some(),
         "unique local unconnected socket"
     );
-    let _second = bind(port);
+    let second = bind(port);
     assert!(
         resolver.resolve(query).is_none(),
         "multiple plausible local senders"
+    );
+    drop(second);
+    let dual_stack = Socket::new(Domain::IPV6, Type::DGRAM, None).expect("IPv6 socket");
+    dual_stack.set_only_v6(false).expect("dual stack");
+    dual_stack.set_reuse_port(true).expect("reuseport");
+    dual_stack
+        .bind(&std::net::SocketAddr::from(([0u16; 8], port)).into())
+        .expect("bind shared port");
+    assert!(
+        resolver.resolve(query).is_none(),
+        "plausible wildcard sender in each UDP table"
     );
 }
 

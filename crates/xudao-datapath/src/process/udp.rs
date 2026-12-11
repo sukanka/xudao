@@ -4,24 +4,9 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use super::linux::SocketIdentity;
-
-fn local_address(ip: IpAddr) -> bool {
-    nix::ifaddrs::getifaddrs().is_ok_and(|mut addresses| {
-        addresses.any(|interface| {
-            interface.address.is_some_and(|address| {
-                address
-                    .as_sockaddr_in()
-                    .is_some_and(|a| IpAddr::V4(a.ip()) == ip)
-                    || address
-                        .as_sockaddr_in6()
-                        .is_some_and(|a| IpAddr::V6(a.ip()) == ip)
-            })
-        })
-    })
-}
+use super::{SocketIdentity, address};
 
 // procfs writes address words in native byte order and ports as hex integers.
 fn endpoint(value: &str) -> Option<SocketAddr> {
@@ -46,11 +31,9 @@ pub(super) fn unique_sender(
     local: SocketAddr,
     remote: SocketAddr,
     expected: SocketIdentity,
+    deadline: Instant,
 ) -> Option<()> {
-    if !local_address(local.ip()) {
-        return None;
-    }
-    let deadline = Instant::now() + Duration::from_millis(15);
+    address::assigned(local, deadline)?;
     let mut rows = 0;
     let mut found = false;
     for (path, ipv6) in [
@@ -59,6 +42,9 @@ pub(super) fn unique_sender(
     ] {
         if !ipv6 && local.is_ipv6() {
             continue;
+        }
+        if Instant::now() >= deadline {
+            return None;
         }
         let file = match File::open(path) {
             Ok(file) => file,
@@ -95,5 +81,5 @@ pub(super) fn unique_sender(
             found = true;
         }
     }
-    found.then_some(())
+    (found && Instant::now() < deadline).then_some(())
 }

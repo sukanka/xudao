@@ -32,7 +32,7 @@ xudao-ebpf = { path = "../xudao-ebpf", optional = true }
 xudao-proxy = { path = "../xudao-proxy" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", features = ["net"] }
+nix = { version = "0.31", features = ["user"] }
 rustix = { version = "1", features = ["net", "process"] }
 serde.workspace = true
 serde_json.workspace = true
