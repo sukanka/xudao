@@ -84,7 +84,7 @@ s.sendall(b'x'); sys.stdin.buffer.read(1)
 """
 
 
-def browser_flow(program, user, target):
+def browser_flow(program, user, target, *, reference=False):
     # Sandboxed children can still be exiting during cleanup. Namespace teardown
     # reclaims any remaining profile files on the private /run tmpfs.
     with tempfile.TemporaryDirectory(dir="/run", ignore_cleanup_errors=True) as profile:
@@ -165,13 +165,15 @@ def browser_flow(program, user, target):
                     except (FileNotFoundError, PermissionError):
                         continue
                 check(
-                    len(paths) == 1
+                    len(inodes) == 1
+                    and len(paths) == 1
+                    and (reference or meta.get("uid") == user.pw_uid)
                     and meta.get("processPath") == paths[0]
                     and meta.get("process") == Path(paths[0]).name,
                     f"BROWSER_FD_IDENTITY sockets={len(inodes)} holders={len(paths)} scope_matches={scope} name={int(bool(meta.get('process')))} uid_match={int(meta.get('uid') == user.pw_uid)}",
                 )
                 print(
-                    "BROWSER_HELD verified_unprivileged_holder=1 name=1 path=1",
+                    f"BROWSER_HELD verified_unprivileged_holder=1 name=1 path=1 uid={user.pw_uid}",
                     flush=True,
                 )
 
@@ -238,7 +240,7 @@ def scenario(
             )
         if browser:
             try:
-                browser_flow(browser, client_user, target)
+                browser_flow(browser, client_user, target, reference=reference)
             except CheckFailed:
                 log.seek(0)
                 data = log.read(65536)
