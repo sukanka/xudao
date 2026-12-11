@@ -63,16 +63,18 @@ type LpmTrieV4 = LpmTrie<AddrV4, RuleValue, { MAX_RULES_HARD as usize }>;
 type LpmTrieV6 = LpmTrie<AddrV6, RuleValue, { MAX_RULES_HARD as usize }>;
 
 #[btf_map]
-static XUDAO_STATE: Array<FastPathState, { STATE_MAX_ENTRIES as usize }> = Array::new();
+pub(crate) static XUDAO_STATE: Array<FastPathState, { STATE_MAX_ENTRIES as usize }> = Array::new();
 
 #[btf_map]
 static XUDAO_STATS: PerCpuArray<u64, { STATS_MAX_ENTRIES as usize }> = PerCpuArray::new();
 
 #[btf_map]
-static XUDAO_RULES_V4: ArrayOfMaps<LpmTrieV4, { RULE_SLOTS as usize }> = ArrayOfMaps::new();
+pub(crate) static XUDAO_RULES_V4: ArrayOfMaps<LpmTrieV4, { RULE_SLOTS as usize }> =
+    ArrayOfMaps::new();
 
 #[btf_map]
-static XUDAO_RULES_V6: ArrayOfMaps<LpmTrieV6, { RULE_SLOTS as usize }> = ArrayOfMaps::new();
+pub(crate) static XUDAO_RULES_V6: ArrayOfMaps<LpmTrieV6, { RULE_SLOTS as usize }> =
+    ArrayOfMaps::new();
 
 /// Reason a packet is punted to the userspace datapath.
 #[derive(Clone, Copy)]
@@ -191,7 +193,7 @@ fn classify(ctx: &TcContext) -> Result<(u32, u32), Punt> {
 }
 
 #[inline(always)]
-fn read_generation() -> u32 {
+pub(crate) fn read_generation() -> u32 {
     XUDAO_STATE.get_ptr(0).map_or(0, |value| {
         // SAFETY: The array lookup returns an aligned u32 valid for this TC
         // invocation. Volatile forces a fresh read across userspace updates.

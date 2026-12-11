@@ -6,10 +6,11 @@
 
 use std::io;
 use std::mem::size_of;
+use std::os::fd::AsFd;
 
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, ArrayOfMaps, IterableMap as _, Map, MapData, MapType, PerCpuArray};
-use aya::programs::{ProgramError, ProgramType, SchedClassifier};
+use aya::programs::{ProgramError, ProgramType, SchedClassifier, SocketFilter};
 use aya::{Ebpf, EbpfError as AyaEbpfError, EbpfLoader};
 use object::{Object as _, ObjectSection as _};
 use xudao_ebpf::abi::{
@@ -22,6 +23,8 @@ use crate::ebpf::error::{EbpfError, abi_mismatch, map_update};
 
 /// The ELF program name inside the embedded object.
 pub(crate) const PROGRAM_NAME: &str = "xudao_classify";
+/// The generic Linux object's on-demand LOCAL_OUT admission program.
+pub(crate) const LOCAL_TCP_PROGRAM_NAME: &str = "xudao_local_tcp";
 /// The kernel rejects LPM tries without `BPF_F_NO_PREALLOC`.
 const BPF_F_NO_PREALLOC: u32 = 1;
 /// Bound for verifier and load diagnostics kept in an error.
@@ -74,6 +77,76 @@ pub(crate) fn program_mut(bpf: &mut Ebpf) -> Result<&mut SchedClassifier, EbpfEr
         .try_into()
         .map_err(|_| abi_mismatch(format!("program `{PROGRAM_NAME}` is not a TC classifier")))?;
     Ok(program)
+}
+
+/// Load and type-check the generic object's local-output socket filter, then
+/// return its verified descriptor.
+///
+/// Forwarded-only operation never calls this function, so the optional local
+/// program is not loaded unless a caller needs the output admission. The
+/// program comes from the same embedded object and shares the already loaded
+/// state and rule maps.
+#[allow(dead_code)] // Loaded on demand by the local-output admission consumer.
+pub(crate) fn load_local_tcp(
+    bpf: &mut aya::Ebpf,
+) -> Result<std::os::fd::BorrowedFd<'_>, EbpfError> {
+    verify_local_tcp_program(bpf)?;
+    {
+        let program = local_tcp_program_mut(bpf)?;
+        match program.fd() {
+            Ok(_) => {}
+            Err(ProgramError::NotLoaded) => {
+                program.load().map_err(classify_program_error)?;
+            }
+            Err(error) => {
+                return Err(EbpfError::LoadVerifier {
+                    message: bounded(format!(
+                        "program `{LOCAL_TCP_PROGRAM_NAME}` has no descriptor: {error}"
+                    )),
+                });
+            }
+        }
+    }
+
+    let program: &SocketFilter = bpf
+        .program(LOCAL_TCP_PROGRAM_NAME)
+        .ok_or_else(|| abi_mismatch(format!("missing program `{LOCAL_TCP_PROGRAM_NAME}`")))?
+        .try_into()
+        .map_err(|_| {
+            abi_mismatch(format!(
+                "program `{LOCAL_TCP_PROGRAM_NAME}` is not a socket filter"
+            ))
+        })?;
+    let fd = program.fd().map_err(|error| EbpfError::LoadVerifier {
+        message: bounded(format!(
+            "program `{LOCAL_TCP_PROGRAM_NAME}` was not loaded: {error}"
+        )),
+    })?;
+    Ok(fd.as_fd())
+}
+
+fn verify_local_tcp_program(bpf: &Ebpf) -> Result<(), EbpfError> {
+    match bpf.program(LOCAL_TCP_PROGRAM_NAME) {
+        Some(program) if program.prog_type() == ProgramType::SocketFilter => Ok(()),
+        Some(program) => Err(abi_mismatch(format!(
+            "program `{LOCAL_TCP_PROGRAM_NAME}` has type {:?}, expected a socket filter",
+            program.prog_type()
+        ))),
+        None => Err(abi_mismatch(format!(
+            "missing program `{LOCAL_TCP_PROGRAM_NAME}`"
+        ))),
+    }
+}
+
+fn local_tcp_program_mut(bpf: &mut Ebpf) -> Result<&mut SocketFilter, EbpfError> {
+    bpf.program_mut(LOCAL_TCP_PROGRAM_NAME)
+        .ok_or_else(|| abi_mismatch(format!("missing program `{LOCAL_TCP_PROGRAM_NAME}`")))?
+        .try_into()
+        .map_err(|_| {
+            abi_mismatch(format!(
+                "program `{LOCAL_TCP_PROGRAM_NAME}` is not a socket filter"
+            ))
+        })
 }
 
 fn verify_program(bpf: &Ebpf) -> Result<(), EbpfError> {
@@ -467,6 +540,17 @@ mod tests {
         let bytes = crate::ebpf::embed::object();
         if !bytes.is_empty() {
             verify_object(bytes).expect("embedded object's ABI");
+            let parsed = aya_obj::Object::parse(bytes).expect("embedded aya object");
+            let program = parsed
+                .programs
+                .get(LOCAL_TCP_PROGRAM_NAME)
+                .expect("generic object must carry the local-output socket filter");
+            assert!(matches!(
+                program.section,
+                aya_obj::ProgramSection::SocketFilter
+            ));
+            assert_eq!(parsed.maps.len(), 4, "the ABI map set must stay unchanged");
+
             let mut wrong = bytes.to_vec();
             let file = object::File::parse(bytes).expect("embedded file");
             let (offset, _) = file
@@ -484,6 +568,122 @@ mod tests {
             verify_object(b"invalid ELF").unwrap_err().code(),
             "ebpf.abi.mismatch"
         );
+    }
+
+    #[test]
+    fn local_tcp_program_name_fits_the_kernel_limit() {
+        assert!(
+            LOCAL_TCP_PROGRAM_NAME.len() <= 15,
+            "BPF program names are limited to 15 bytes"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CAP_BPF/CAP_NET_ADMIN and a built embedded object; run in a disposable netns"]
+    fn local_tcp_program_loads_and_classifies_in_the_kernel() {
+        use std::os::fd::AsRawFd;
+
+        use aya::programs::{SocketFilter, TestRun, TestRunOptions};
+        use xudao_ebpf::abi::{ACTION_DIRECT, ACTION_PUNT, generation_slot};
+
+        let bytes = crate::ebpf::embed::object();
+        assert!(!bytes.is_empty(), "build the eBPF object first");
+
+        let generation = 7;
+        let direct_v4 = [203, 0, 113, 2];
+        let punt_v4 = [203, 0, 113, 3];
+        let direct_v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let punt_v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3];
+        let direct = RuleValue {
+            action: ACTION_DIRECT,
+            rule_id: 1,
+            generation,
+            condition: 0,
+        };
+        let punt = RuleValue {
+            action: ACTION_PUNT,
+            rule_id: 2,
+            generation,
+            condition: 0,
+        };
+
+        let (mut bpf, mut maps) = load(bytes).expect("load the embedded object");
+        let v4 = build_inner_v4(&[
+            (Key::new(32, direct_v4), direct),
+            (Key::new(32, punt_v4), punt),
+        ])
+        .expect("build the IPv4 generation");
+        let v6 = build_inner_v6(&[(Key::new(128, direct_v6), direct)])
+            .expect("build the IPv6 generation");
+        publish(&mut maps, generation_slot(generation), &v4, &v6).expect("publish the generation");
+        write_state(&mut maps, generation).expect("enable the generation");
+
+        let fd = load_local_tcp(&mut bpf).expect("load the local-output socket filter");
+        assert!(fd.as_raw_fd() >= 0);
+        let program: &SocketFilter = bpf
+            .program(LOCAL_TCP_PROGRAM_NAME)
+            .expect("local TCP program")
+            .try_into()
+            .expect("socket-filter type");
+
+        let run = |packet: &[u8]| {
+            program
+                .test_run(TestRunOptions {
+                    data_in: Some(packet),
+                    ..Default::default()
+                })
+                .expect("BPF_PROG_TEST_RUN")
+                .return_value
+        };
+
+        assert_eq!(run(&smoke_ipv4_syn(direct_v4)), 1);
+        assert_eq!(run(&smoke_ipv4_syn(punt_v4)), 0);
+        assert_eq!(run(&smoke_ipv6_syn(direct_v6)), 1);
+        assert_eq!(run(&smoke_ipv6_syn(punt_v6)), 0);
+
+        write_state(&mut maps, 0).expect("suspend the generation");
+        assert_eq!(run(&smoke_ipv4_syn(direct_v4)), 0);
+        assert_eq!(run(&smoke_ipv6_syn(direct_v6)), 0);
+    }
+
+    fn smoke_ipv4_syn(destination: AddrV4) -> Vec<u8> {
+        let mut packet = [0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        packet[16..20].copy_from_slice(&destination);
+        smoke_tcp(&mut packet[20..40]);
+        smoke_frame(0x0800, &packet)
+    }
+
+    fn smoke_ipv6_syn(destination: AddrV6) -> Vec<u8> {
+        let mut packet = [0u8; 60];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&20u16.to_be_bytes());
+        packet[6] = 6;
+        packet[8..24]
+            .copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        packet[24..40].copy_from_slice(&destination);
+        smoke_tcp(&mut packet[40..60]);
+        smoke_frame(0x86dd, &packet)
+    }
+
+    /// `BPF_PROG_TEST_RUN` for socket filters supplies an L2 frame; the
+    /// kernel strips this header before running the program, matching the
+    /// L3 starting point of the `xt_bpf` LOCAL_OUT hook.
+    fn smoke_frame(ether_type: u16, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0u8; 14 + payload.len()];
+        frame[12..14].copy_from_slice(&ether_type.to_be_bytes());
+        frame[14..].copy_from_slice(payload);
+        frame
+    }
+
+    fn smoke_tcp(segment: &mut [u8]) {
+        segment[0..2].copy_from_slice(&12_345u16.to_be_bytes());
+        segment[2..4].copy_from_slice(&19_000u16.to_be_bytes());
+        segment[12] = 0x50;
+        segment[13] = 0x02;
     }
 
     #[test]
