@@ -6,8 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-# The eBPF DIRECT fast path. Aya requires a newer toolchain than the workspace
-# MSRV, so this feature is off by default and release builds opt in.
+# The eBPF DIRECT fast path. The Linux CLI enables this by default; libraries
+# and Android builds keep their own defaults so the loaded graph stays lean.
 ebpf = ["xudao-datapath/ebpf"]
 ssh = ["xudao-config/ssh", "xudao-proxy/ssh"]
 

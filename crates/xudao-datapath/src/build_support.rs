@@ -89,6 +89,15 @@ pub(crate) fn select_object(
     }
 }
 
+/// Whether this target should resolve and embed an eBPF object.
+///
+/// The loader and aya are Linux-only. Other targets may enable the CLI's
+/// `ebpf` feature through its default set, but they must not require an
+/// object or emit a missing-object warning.
+pub(crate) fn embeds_object(target_os: &str, feature_enabled: bool) -> bool {
+    target_os == "linux" && feature_enabled
+}
+
 /// Write the module that embeds the copied object.
 ///
 /// The wrapper enforces eight-byte alignment because aya parses the object as
@@ -247,5 +256,15 @@ mod tests {
         write_empty_object(temp.path()).expect("write empty object");
         let metadata = fs::metadata(temp.path().join(EMBEDDED_FILE)).expect("object metadata");
         assert_eq!(metadata.len(), 0);
+    }
+
+    #[test]
+    fn object_embedding_requires_the_linux_target() {
+        assert!(embeds_object("linux", true));
+        assert!(!embeds_object("linux", false));
+        assert!(!embeds_object("android", true));
+        assert!(!embeds_object("macos", true));
+        assert!(!embeds_object("windows", true));
+        assert!(!embeds_object("", true));
     }
 }

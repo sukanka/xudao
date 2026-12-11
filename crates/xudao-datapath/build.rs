@@ -13,8 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use build_support::{
-    EMBEDDED_FILE, OBJECT_ENV, ObjectSelection, conventional_object_path, select_object,
-    write_binding, write_empty_object,
+    EMBEDDED_FILE, OBJECT_ENV, ObjectSelection, conventional_object_path, embeds_object,
+    select_object, write_binding, write_empty_object,
 };
 
 fn main() {
@@ -37,9 +37,13 @@ fn run() -> Result<(), String> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| manifest_dir.clone());
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let feature_enabled = env::var_os("CARGO_FEATURE_EBPF").is_some();
+    // The loader and aya are Linux-only. Another target may enable the CLI
+    // feature through its default set, but must not require an object or warn.
+    let embed = embeds_object(&target_os, feature_enabled);
 
-    let selection = if feature_enabled {
+    let selection = if embed {
         let conventional = conventional_object_path(&workspace_root);
         println!("cargo:rerun-if-changed={}", conventional.display());
 
@@ -80,7 +84,7 @@ fn run() -> Result<(), String> {
         ObjectSelection::Empty => {
             write_empty_object(&out_dir)
                 .map_err(|error| format!("cannot write empty eBPF object: {error}"))?;
-            if feature_enabled {
+            if embed {
                 println!(
                     "cargo:warning=no eBPF object found at {} (set {OBJECT_ENV} to override); \
                      the ebpf feature will report ebpf.unavailable.object and fall back",

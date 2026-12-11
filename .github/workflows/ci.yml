@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The default CLI enables eBPF; aya 0.16 requires Rust 1.98.
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -26,6 +27,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo bench --workspace --no-run
+      - name: Default CLI falls back without an embedded object
+        run: |
+          set -eu
+          mkdir -p target
+          rm -rf target/ebpf
+          cargo clean -p xudao-datapath
+          cargo build --locked -p xudao > target/no-object.log 2>&1
+          grep -q 'no eBPF object found' target/no-object.log
+          test ! -e target/ebpf/xudao-ebpf.o
 
   msrv:
     runs-on: ubuntu-latest
@@ -35,6 +45,22 @@ jobs:
         with:
           toolchain: 1.88.0
       - uses: Swatinem/rust-cache@v2
+      # Keep the baseline on the lean graph: the CLI default enables aya,
+      # which requires Rust 1.98.
+      - run: cargo check --locked --workspace --all-targets --no-default-features
+
+  default-graph:
+    # The Linux CLI enables eBPF by default. aya 0.16 declares
+    # rust-version = "1.98.0", the minimum for this graph.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: default-graph
       - run: cargo check --locked --workspace --all-targets
 
   ssh:
@@ -45,7 +71,8 @@ jobs:
         with:
           toolchain: 1.89.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked --workspace --all-targets --features xudao/ssh,xudao-android/ssh
+      # Lean graph: the CLI default enables aya, which requires Rust 1.98.
+      - run: cargo check --locked --workspace --all-targets --no-default-features --features xudao/ssh,xudao-android/ssh
       - run: cargo test --locked -p xudao-config -p xudao-proxy --features ssh --test ssh --test ssh_outbound
       - run: cargo test --locked -p xudao-api -p xudao-core --features xudao-core/ssh --lib tuic_and_ssh_type_names_match_mihomo
 
@@ -94,6 +121,23 @@ jobs:
       - run: cargo xtask ebpf verify
       - run: cargo xtask ebpf build --gki
       - run: cargo xtask ebpf verify --gki
+      - name: Verify the default CLI embeds the built object
+        run: |
+          cargo build --locked -p xudao
+          sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf.o target/debug/xudao
+      - name: Keep the no-default-features CLI lean
+        run: |
+          set -eu
+          cargo build --locked -p xudao --no-default-features
+          cargo tree -p xudao --no-default-features -e normal > target/lean-tree.txt
+          if grep -Eq 'aya v|xudao-ebpf' target/lean-tree.txt; then
+            echo 'eBPF loader dependencies leaked into the lean graph' >&2
+            exit 1
+          fi
+          if grep -aq 'XUDAO_RULES_V4' target/debug/xudao; then
+            echo 'loader strings leaked into the lean binary' >&2
+            exit 1
+          fi
 
   netns:
     # Privileged tests are opt-in and require a self-hosted Linux 6.18+ runner
@@ -136,13 +180,17 @@ jobs:
         with:
           tool: bpf-linker
       - run: cargo xtask ebpf build
-      - run: cargo build -p xudao --features ebpf
+      - name: Build the default CLI with the embedded object
+        run: |
+          cargo build --locked -p xudao
+          sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf.o target/debug/xudao
       - name: Run privileged eBPF network-namespace tests
         run: |
           CARGO_BIN=$(command -v cargo)
           sudo --preserve-env=PATH,RUSTUP_HOME,CARGO_HOME \
-            env XUDAO_NETNS_E2E=1 \
-            "$CARGO_BIN" test -p xudao-core --test netns_ebpf -- --ignored --nocapture
+            env XUDAO_NETNS_E2E=1 XUDAO_BIN="$PWD/target/debug/xudao" \
+            "$CARGO_BIN" test -p xudao-core --features ebpf \
+            --test netns_ebpf -- --ignored --nocapture
           sudo --preserve-env=PATH,RUSTUP_HOME,CARGO_HOME \
             "$CARGO_BIN" test -p xudao-datapath --features ebpf \
             --test ebpf_netns -- --ignored --nocapture

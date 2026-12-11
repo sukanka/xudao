@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [features]
 default = []
+# Enables the Linux loader. On non-Linux targets the feature is inert because
+# the aya dependencies and the `ebpf` module are target-gated.
 ebpf = [
     "dep:aya",
     "dep:aya-obj",
@@ -18,21 +20,24 @@ ebpf = [
 
 [dependencies]
 async-trait.workspace = true
-aya = { workspace = true, optional = true }
-aya-obj = { version = "0.6", optional = true }
-object = { version = "0.40", default-features = false, features = ["read_core", "elf"], optional = true }
 ipnet.workspace = true
 libc.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-xudao-common = { path = "../xudao-common", optional = true }
-xudao-ebpf = { path = "../xudao-ebpf", optional = true }
 xudao-proxy = { path = "../xudao-proxy" }
 
+# The loader and its aya dependencies are Linux-only. Enabling the `ebpf`
+# feature on another target leaves them out of the graph; `src/lib.rs` gates
+# the module the same way.
 [target.'cfg(target_os = "linux")'.dependencies]
+aya = { workspace = true, optional = true }
+aya-obj = { version = "0.6", optional = true }
+object = { version = "0.40", default-features = false, features = ["read_core", "elf"], optional = true }
 nix = { version = "0.31", features = ["user"] }
 rustix = { version = "1", features = ["net", "process"] }
 serde.workspace = true
 serde_json.workspace = true
+xudao-common = { path = "../xudao-common", optional = true }
+xudao-ebpf = { path = "../xudao-ebpf", optional = true }
