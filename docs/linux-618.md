@@ -35,7 +35,7 @@ ABI-compatible Linux system. Cargo prints the test executable's path. [eBPF tool
 ```sh
 cargo xtask ebpf build
 cargo xtask ebpf verify
-cargo build --locked -p xudao --features ebpf
+cargo build --locked -p xudao
 cargo test --locked -p xudao-datapath --features ebpf --test ebpf_netns --no-run
 ```
 

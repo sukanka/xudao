@@ -41,23 +41,26 @@ Runtime requirements are unchanged from the manual guide:
 - Transparent TPROXY/TUN mode needs the `nft` and `ip` binaries, a usable
   `/dev/net/tun`, and the kernel nftables/policy-routing options described in
   [`packaging/README.md`](../packaging/README.md).
-- The optional eBPF DIRECT path needs a binary built with the `ebpf` feature, a
+- The eBPF DIRECT path is enabled by default in the daemon build. It needs a
   kernel with BTF at `/sys/kernel/btf/vmlinux`, `CAP_BPF` plus `CAP_NET_ADMIN`,
-  and `tc` from iproute2.
+  `tc` from iproute2, and an explicit LAN interface list in the configuration.
 - Non-transparent SOCKS/HTTP mode needs no capabilities and no helper binaries.
 
 ## 2. Build the release binary
 
-The Debian and RPM packages do not compile Rust. Build the binary first, with
-or without the optional eBPF object:
+The Debian and RPM packages do not compile Rust. Build and verify the eBPF
+object, then build the release binary:
 
 ```sh
-cargo build --release -p xudao
-
-# Optional: build and embed the eBPF object.
 cargo xtask ebpf build
-cargo build --release -p xudao --features ebpf
+cargo xtask ebpf verify
+cargo build --locked --release -p xudao
 ```
+
+The default daemon graph needs Rust 1.98+ for `aya`; the lean graph keeps the
+Rust 1.88 baseline. A developer build without the object still compiles and
+falls back to TPROXY/TUN at runtime. Packages must ship a binary built with the
+verified object. `--no-default-features` produces the lean CLI without `aya`.
 
 The Debian and RPM builders default to `target/release/xudao`. Use
 `--binary PATH` to package a binary from another location, for example a

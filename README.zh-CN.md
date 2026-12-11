@@ -5,7 +5,8 @@
 xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
 **状态：早期开发阶段。** 用户态代理链路、Linux TCP-TPROXY/UDP-TUN 混合数据面
-（含 IPv6 TCP）以及 Linux eBPF 转发入口快速路径已可用。Android 应用、完整的
+（含 IPv6 TCP）以及 Linux eBPF 转发入口快速路径已可用；Linux 守护进程构建默认
+启用 eBPF 快速路径，但仍需显式 LAN 接口列表才会挂载。Android 应用、完整的
 eBPF 数据面和更广的协议覆盖仍在开发中。
 
 ## 已实现
@@ -18,9 +19,10 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
   见 [Linux 透明模式](#linux-透明模式)。
-- 实验性的 ABI 3 eBPF 快速路径可在指定的 Linux LAN 入口启用。符合条件的 DIRECT 流量由
-  内核直接转发。发往固定代理的 IPv4 UDP 流量经 nftables 校验后可送入已有的
-  TUN 中继。见 [eBPF 快速路径](#ebpf-快速路径linux)。
+- 实验性的 ABI 3 eBPF 快速路径在 Linux 守护进程构建中默认启用，但只挂载到
+  显式 LAN 入口列表。符合条件的 DIRECT 流量由内核直接转发。发往固定代理的
+  IPv4 UDP 流量经 nftables 校验后可送入已有的 TUN 中继。
+  见 [eBPF 快速路径](#ebpf-快速路径linux)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
   规则使用。UDP、TCP、DoT、DoH 和 DoQ 上游支持代理选择器。UDP 应答被截断时，
@@ -125,21 +127,24 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-默认构建不包含 `aya` 和 eBPF loader。要在 release 二进制中启用转发入口快速路径，
-请先构建对象，再启用 `ebpf` 特性。
+Linux 守护进程构建默认启用 eBPF 快速路径。发布二进制前请先构建并校验对象：
 
 ```sh
 cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
-cargo build --release -p xudao --features ebpf
+cargo xtask ebpf verify           # 检查对象及其 .BTF 段
+cargo build --locked --release -p xudao
 # Android GKI 6.1 对象变体：
 cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o
+cargo xtask ebpf verify --gki
 ```
 
-`crates/xudao-ebpf/build-ebpf.sh` 是构建通用对象的等效脚本。eBPF 对象构建
-需要 nightly cargo/rustc、匹配的 `rust-src` 和 `bpf-linker`；
-不需要 `rustup`。`cargo xtask ebpf verify` 会检查对象及其 `.BTF` 段。主机构建
-时可用 `XUDAO_EBPF_OBJECT` 覆盖嵌入对象路径。没有对象时，`--features ebpf`
-构建仍会成功，但运行时会报告 `ebpf.unavailable.object` 并回退到 TPROXY/TUN。
+跳过对象的开发者构建仍可编译；运行时会报告 `ebpf.unavailable.object` 并回退到
+TPROXY/TUN。精简 CLI 构建
+（`cargo build --release -p xudao --no-default-features`）不包含 `aya`、loader
+和对象，并保持工作区 Rust 1.88 基线。默认守护进程依赖 `aya`，需要 Rust 1.98+；
+`ssh` 依赖图需要 Rust 1.89+。eBPF 对象构建需要 nightly cargo/rustc、匹配的
+`rust-src` 和 `bpf-linker`；不需要 `rustup`。`crates/xudao-ebpf/build-ebpf.sh`
+是构建通用对象的等效脚本，主机构建时可用 `XUDAO_EBPF_OBJECT` 覆盖嵌入对象路径。
 
 ## 基准测试
 
@@ -258,21 +263,19 @@ UDP 应答带截断（TC）位时，
 （包括跳跃端口集合包含 `443` 的情况），配置校验要求透明入站设置
 `block_quic = false`。
 
-可选的 eBPF 快速路径可以为匹配小型 DIRECT 规则子集的转发流量绕过捕获；见
-[eBPF 快速路径](#ebpf-快速路径linux)。
+Linux 守护进程构建默认启用 eBPF 快速路径；配置显式 LAN 接口列表后，它可为匹配
+小型 DIRECT 规则子集的转发流量绕过捕获；见 [eBPF 快速路径](#ebpf-快速路径linux)。
 
 ## eBPF 快速路径（Linux）
 
-可选的 eBPF 快速路径加速转发入口上的 DIRECT 流量，并可将符合条件的 IPv4 UDP
-代理流量交给 TUN 中继。它需要
-Linux 6.18+ 与 BTF、root 或 `CAP_BPF` + `CAP_NET_ADMIN`，以及现有的捕获路径
-（`tun.enable` 或透明入站）。用非默认的 `ebpf` 特性构建二进制（见[构建](#构建)）；
-默认构建不包含 `aya` 依赖。
+Linux 守护进程构建默认启用 eBPF 快速路径，但仍需显式 LAN 接口列表才会挂载；
+不会自动探测接口。它需要 Linux 6.18+ 与 BTF、root 或 `CAP_BPF` +
+`CAP_NET_ADMIN`，以及现有的捕获路径（`tun.enable` 或透明入站）。见[构建](#构建)。
 
 ```toml
 [ebpf]
-enable = true
-interfaces = ["lan0", "eth1"]  # 显式的 LAN 入口接口
+enable = true                  # Linux 上默认 true；false 表示退出
+interfaces = ["lan0", "eth1"]  # 挂载所必需
 require = false                # true：无法启用时启动失败，而不是回退
 max_rules = 16384              # 每个地址族的计划上限，1..=65536
 ```
@@ -281,16 +284,21 @@ mihomo YAML 前端把同样的设置作为已记录的 xudao 扩展接受：
 
 ```yaml
 ebpf:
-  enable: true
-  interfaces: [lan0, eth1]
+  enable: true                  # Linux 上默认 true；false 表示退出
+  interfaces: [lan0, eth1]      # 挂载所必需
   require: false
   max_rules: 16384
 ```
 
-启用时 `interfaces` 必须非空，条目必须是 1-15 个字符的 Linux 接口名，并且
-不能包含 `lo`、配置的 TUN 设备或重复项。列表必须指定 LAN 侧入口接口。WAN
-入口、本机输出和 TUN 设备永远不会被挂载。`max_rules` 限制每个地址族编译出的
-计划大小；硬上限是 65,536。
+默认 `enable = true` 时，挂载需要非空的 `interfaces` 列表，条目必须是 1-15 个
+字符的 Linux 接口名。列表必须指定 LAN 侧入口接口，且不能包含 `lo`、配置的 TUN
+设备或重复项。WAN 入口、本机输出和 TUN 设备永远不会被挂载，也不会自动探测接口。
+
+默认 `require = false` 时，省略或留空列表是无操作：继续使用普通 TPROXY/TUN 捕获，
+不安装 TC 或 nftables eBPF 状态，也不记录噪声错误。`require = true` 且没有列表时
+会在激活前拒绝配置。显式 `enable = false` 表示退出，此时提供的列表不会生效；
+省略 `enable` 但提供列表时，Linux 上会自动尝试挂载。`max_rules` 限制每个地址族
+编译出的计划大小；硬上限是 65,536。
 
 在 rule 模式下，内核计划编译开头一段互不重叠的 `IP-CIDR` 或 `IP-CIDR6` 规则。
 紧随其后的第一条规则若为指向内置 `DIRECT` 的精确 `DST-PORT` 或 `NETWORK,tcp`，
@@ -311,11 +319,16 @@ SIGHUP 会准备两个地址族的规则映射，暂停接纳新流，并在新�
 同一代规则。已有的 DIRECT conntrack 决策和中继会话继续生效。重载后，新的 UDP
 DIRECT 流在进程重启前走混合中继。延迟到达的捕获请求按当前用户态规则建立新会话。
 
-修改 `[ebpf]` 配置需要重启。`require = false` 时，计划或运行条件不满足会回退到
-混合路径并记录 `ebpf.*` 错误码。`require = true` 时，无法激活候选计划会导致启动
-或重载失败。若在最终发布阶段失败，新的用户态快照继续生效，并记录 `ebpf.reload.degraded`。
-Linux 基准已记录路径计数及守护进程 CPU 时间，完整转发路径的 CPU 开销仍待验证。
-[配置](docs/config.md#41-ebpf-fast-path-opt-in) · [ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md) · [基准结果与限制](docs/ebpf-benchmarks.md)
+修改 `[ebpf]` 配置需要重启。重启后应看到带接口列表的 `eBPF fast path started`
+日志；仅启用配置只代表具备挂载资格。`require = false` 时，计划或运行条件不满足会
+记录 `eBPF fast path unavailable` 和稳定的 `ebpf.*` 错误码，并回退到混合路径。
+`require = true` 时，无法激活候选计划会导致启动或重载失败。若在最终发布阶段失败，
+新的用户态快照继续生效，并记录 `ebpf.reload.degraded`。
+
+迁移：此前在 eBPF 关闭时写入的接口列表不会生效；新默认值下重启后会自动尝试挂载。
+若要继续让它不生效，请显式设置 `enable = false`。Linux 基准已记录路径计数及守护
+进程 CPU 时间，完整转发路径的 CPU 开销仍待验证。
+[配置](docs/config.md#41-ebpf-fast-path) · [ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md) · [基准结果与限制](docs/ebpf-benchmarks.md)
 
 ## UDP 支持
 
@@ -640,7 +653,7 @@ kill -HUP "$(pidof xudao)"
 Fake-IP 映射和已清除地址的隔离期限转移到新分配器。关闭持久化时，使用缓存地址的客户端
 可能需要重新解析。单独更新提供者会沿用当前分配器。[CLI 配置状态持久化](docs/i18n/zh-CN/cli-profile.md)
 
-启用 `ebpf` 特性时，新的规则映射 generation 会在用户态快照交换之前安装，并在
+eBPF 已挂载时，新的规则映射 generation 会在用户态快照交换之前安装，并在
 交换之后恢复。如果新规则没有可挂载的 DIRECT 计划，内核快速路径会在应用新用户
 态配置时禁用，除非 `ebpf.require = true` 拒绝重载并保留旧配置。交换前的映射或
 安装失败保留旧配置；交换后的恢复失败让快速路径保持禁用并保留新配置。已有直连
