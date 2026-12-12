@@ -168,10 +168,12 @@ pub(crate) struct EngineState {
     fast_path_plan: Option<FastPathPlan>,
     outbounds: BTreeMap<String, ProxyOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
+    /// Each route walk pins one revision. Retired snapshots keep their last choices.
+    group_selection: ArcSwap<Selections>,
     group_health: BTreeMap<String, GroupHealthPlan>,
     provider_health: BTreeMap<String, ProviderHealthPlan>,
     provider_nodes: BTreeMap<String, String>,
-    /// Fence provider route selection and health writes against generation retirement.
+    /// Fence selector writes, provider routes and health writes against retirement.
     generation_active: RwLock<bool>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
@@ -209,15 +211,59 @@ fn rule_flow<'a>(
     }
 }
 
+#[derive(Clone)]
 struct SelectorChoice {
     member: String,
     explicit: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Selections {
     groups: HashMap<String, SelectorChoice>,
     revision: u64,
+}
+
+impl Selections {
+    fn for_groups(&self, groups: &BTreeMap<String, ProxyGroup>) -> Self {
+        let explicit: HashMap<_, _> = self
+            .groups
+            .iter()
+            .filter(|(_, choice)| choice.explicit)
+            .map(|(name, choice)| (name.to_ascii_lowercase(), choice.member.as_str()))
+            .collect();
+        let mut next = Self {
+            groups: HashMap::new(),
+            revision: self.revision,
+        };
+        for (name, group) in groups {
+            if group.kind != GroupKind::Select {
+                continue;
+            }
+            let retained = explicit.get(&name.to_ascii_lowercase()).and_then(|member| {
+                group
+                    .members
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(member))
+            });
+            if let Some(member) = retained.or_else(|| group.default_member()) {
+                next.groups.insert(
+                    name.clone(),
+                    SelectorChoice {
+                        member: member.clone(),
+                        explicit: retained.is_some(),
+                    },
+                );
+            }
+        }
+        next
+    }
+
+    fn member<'a>(&'a self, name: &str, group: &'a ProxyGroup) -> Option<&'a String> {
+        self.groups
+            .get(name)
+            .map(|choice| &choice.member)
+            .or_else(|| group.members.first())
+    }
 }
 
 /// State that survives a reload and is shared by every snapshot.
@@ -235,8 +281,6 @@ pub(crate) struct SharedState {
     socket_workers: Arc<Semaphore>,
     process_name_workers: Arc<Semaphore>,
     process_resolver: Arc<dyn ProcessResolver>,
-    /// Runtime selector choices, keyed by the canonical group name.
-    group_selection: RwLock<Selections>,
     /// Round-robin counters for load-balance groups.
     group_counters: RwLock<HashMap<String, AtomicU64>>,
     #[cfg(test)]
@@ -256,81 +300,27 @@ impl SharedState {
             socket_workers: Arc::new(Semaphore::new(SOCKET_WORKERS)),
             process_name_workers: Arc::new(Semaphore::new(PROCESS_NAME_WORKERS)),
             process_resolver: xudao_datapath::process::platform_process_resolver(),
-            group_selection: RwLock::default(),
             group_counters: RwLock::new(HashMap::new()),
             #[cfg(test)]
             health_task_peak: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    /// Seed selectors and load-balance counters for groups that do not have
-    /// runtime state yet. This is infallible; configuration validation happens
-    /// before it is called.
-    fn seed_groups(&self, groups: &BTreeMap<String, ProxyGroup>) {
-        let mut selection = match self.group_selection.write() {
-            Ok(selection) => selection,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mut counters = match self.group_counters.write() {
-            Ok(counters) => counters,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        for (name, group) in groups {
-            match group.kind {
-                GroupKind::Select => {
-                    if let Some(member) = group.default_member() {
-                        selection
-                            .groups
-                            .entry(name.clone())
-                            .or_insert_with(|| SelectorChoice {
-                                member: member.clone(),
-                                explicit: false,
-                            });
-                    }
-                }
-                GroupKind::LoadBalance => {
-                    counters
-                        .entry(name.clone())
-                        .or_insert_with(|| AtomicU64::new(0));
-                }
-                GroupKind::UrlTest | GroupKind::Fallback => {}
-            }
-        }
-    }
-
-    /// Drop selector/counter entries that no longer match the new group set.
-    fn retain_groups(&self, groups: &BTreeMap<String, ProxyGroup>) {
-        let mut selection = match self.group_selection.write() {
-            Ok(selection) => selection,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mut previous: HashMap<_, _> = selection
-            .groups
-            .drain()
-            .filter(|(_, choice)| choice.explicit)
-            .map(|(name, choice)| (name.to_ascii_lowercase(), choice))
-            .collect();
-        for (name, group) in groups {
-            if group.kind == GroupKind::Select
-                && let Some(mut choice) = previous.remove(&name.to_ascii_lowercase())
-                && let Some(member) = group
-                    .members
-                    .iter()
-                    .find(|candidate| candidate.eq_ignore_ascii_case(&choice.member))
-            {
-                choice.member.clone_from(member);
-                selection.groups.insert(name.clone(), choice);
-            }
-        }
-        let mut counters = match self.group_counters.write() {
-            Ok(counters) => counters,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    fn update_group_counters(&self, groups: &BTreeMap<String, ProxyGroup>) {
+        let mut counters = self
+            .group_counters
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         counters.retain(|name, _| {
             groups
                 .get(name)
                 .is_some_and(|group| group.kind == GroupKind::LoadBalance)
         });
+        for (name, group) in groups {
+            if group.kind == GroupKind::LoadBalance {
+                counters.entry(name.clone()).or_default();
+            }
+        }
     }
 
     /// Drop runtime health state for proxies and groups that no longer exist.
@@ -971,8 +961,9 @@ impl RunningGeneration {
         state: &Arc<EngineState>,
         _staged: KernelStage,
     ) {
-        self.engine.shared.retain_groups(&state.groups);
-        self.engine.shared.seed_groups(&state.groups);
+        // Provider and geo candidates may have been staged before the latest API
+        // selection. Both callers have fenced writes to the retiring generation.
+        state.initialize_groups(&current.group_selection.load());
         self.engine.shared.retain_health(state, current);
         #[cfg(target_os = "linux")]
         if !self.embedded {
@@ -1764,9 +1755,7 @@ impl Engine {
             Some(Arc::new(TcpAdmission::new(limit)))
         };
         let state = EngineState::build(config, Arc::clone(&shared), None)?;
-        // Seed after the snapshot is fully built so an invalid configuration
-        // cannot mutate runtime selector state.
-        shared.seed_groups(&state.groups);
+        state.initialize_groups(&Selections::default());
         Ok(Self {
             state: ArcSwap::from(state),
             running: RwLock::default(),
@@ -2185,6 +2174,7 @@ impl EngineState {
             fast_path_plan,
             outbounds,
             groups,
+            group_selection: ArcSwap::default(),
             group_health: BTreeMap::new(),
             provider_health: BTreeMap::new(),
             provider_nodes: BTreeMap::new(),
@@ -2302,6 +2292,12 @@ impl EngineState {
             );
         }
         Ok(())
+    }
+
+    fn initialize_groups(&self, previous: &Selections) {
+        self.group_selection
+            .store(Arc::new(previous.for_groups(&self.groups)));
+        self.shared.update_group_counters(&self.groups);
     }
 
     fn retire(&self) {
@@ -2426,11 +2422,11 @@ impl EngineState {
 
     // Start traffic and delay lookups at the implicit selector's member so
     // the extra runtime group does not consume a configured nesting level.
-    fn implicit_global_member(&self, name: &str) -> Option<String> {
+    fn implicit_global_member(&self, name: &str, selected: &Selections) -> Option<String> {
         if !name.eq_ignore_ascii_case(GLOBAL) || self.config.groups.contains_key(GLOBAL) {
             return None;
         }
-        self.choose_member(GLOBAL, self.groups.get(GLOBAL)?, false)
+        self.choose_member(GLOBAL, self.groups.get(GLOBAL)?, false, selected)
     }
 
     pub(crate) fn stage_provider(
@@ -2486,7 +2482,7 @@ impl EngineState {
         &self,
         selector: &str,
     ) -> Result<(&ProxyOutbound, &Dialer), ProviderRefreshError> {
-        // Pin the selector choice before publication prunes shared group state.
+        // Do not start a provider download for a retired generation.
         let active = self
             .generation_active
             .read()
@@ -2507,7 +2503,9 @@ impl EngineState {
     fn resolve_flow_route(&self, name: &str, rule: Option<&Rule>) -> Option<Route<'_>> {
         let mut groups = Vec::new();
         let (outbound_name, outbound) =
-            self.walk_route(name, 0, &mut |group| groups.push(group.to_owned()))?;
+            self.walk_route(name, 0, &self.group_selection.load(), &mut |group| {
+                groups.push(group.to_owned())
+            })?;
         Some(Route {
             outbound_name,
             outbound,
@@ -2521,19 +2519,20 @@ impl EngineState {
         name: &str,
         depth: usize,
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
-        self.walk_route(name, depth, &mut |_| {})
+        self.walk_route(name, depth, &self.group_selection.load(), &mut |_| {})
     }
 
     fn walk_route<'a>(
         &'a self,
         name: &str,
         depth: usize,
+        selected: &Selections,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
         if depth > 16 {
             return None;
         }
-        let global = self.implicit_global_member(name);
+        let global = self.implicit_global_member(name, selected);
         if global.is_some() {
             on_group(GLOBAL);
         }
@@ -2543,55 +2542,50 @@ impl EngineState {
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
-        let member = self.choose_member(canonical, group, true)?;
+        let member = self.choose_member(canonical, group, true, selected)?;
         on_group(canonical);
-        self.walk_route(&member, depth + 1, on_group)
+        self.walk_route(&member, depth + 1, selected, on_group)
     }
 
-    fn choose_member(&self, canonical: &str, group: &ProxyGroup, advance: bool) -> Option<String> {
-        let first = group.members.first()?.clone();
+    fn choose_member(
+        &self,
+        canonical: &str,
+        group: &ProxyGroup,
+        advance: bool,
+        selected: &Selections,
+    ) -> Option<String> {
+        let first = group.members.first()?;
         let health = self.group_health_view(canonical, group);
         self.activate_group(canonical);
         match group.kind {
-            GroupKind::Select => {
-                let selected = self
-                    .shared
-                    .group_selection
-                    .read()
-                    .ok()
-                    .and_then(|selection| {
-                        selection
-                            .groups
-                            .get(canonical)
-                            .map(|choice| choice.member.clone())
-                    });
-                Some(selected.unwrap_or(first))
-            }
+            GroupKind::Select => selected.member(canonical, group).cloned(),
             GroupKind::UrlTest => {
-                if let Some(selected) = self.shared.health.selected(canonical)
-                    && self.member_alive(&selected, 0, health)
+                if let Some(current) = self.shared.health.selected(canonical)
+                    && self.member_alive(&current, 0, health)
                 {
-                    return Some(selected);
+                    return Some(current);
                 }
                 let mut best: Option<(String, u32)> = None;
                 for member in &group.members {
                     if !self.member_alive(member, 0, health) {
                         continue;
                     }
-                    let delay = self.member_delay(member, 0, health).unwrap_or(u32::MAX);
+                    let delay = self
+                        .member_delay(member, 0, health, selected)
+                        .unwrap_or(u32::MAX);
                     if best.as_ref().is_none_or(|(_, current)| delay < *current) {
                         best = Some((member.clone(), delay));
                     }
                 }
-                Some(best.map(|(member, _)| member).unwrap_or(first))
+                Some(best.map_or_else(|| first.clone(), |(member, _)| member))
             }
             GroupKind::Fallback => Some(
                 group
                     .members
                     .iter()
                     .find(|member| self.member_alive(member, 0, health))
-                    .cloned()
-                    .unwrap_or(first),
+                    .unwrap_or(first)
+                    .clone(),
             ),
             GroupKind::LoadBalance => {
                 let alive: Vec<&String> = group
@@ -2696,11 +2690,17 @@ impl EngineState {
         })
     }
 
-    fn member_delay(&self, name: &str, depth: usize, health: HealthView<'_>) -> Option<u32> {
+    fn member_delay(
+        &self,
+        name: &str,
+        depth: usize,
+        health: HealthView<'_>,
+        selected: &Selections,
+    ) -> Option<u32> {
         if depth > 16 {
             return None;
         }
-        let global = self.implicit_global_member(name);
+        let global = self.implicit_global_member(name, selected);
         let name = global.as_deref().unwrap_or(name);
         if let Some((canonical, _)) = self.find_outbound(name) {
             return self
@@ -2713,36 +2713,25 @@ impl EngineState {
         }
         match group.kind {
             GroupKind::Select => {
-                let member = self
-                    .shared
-                    .group_selection
-                    .read()
-                    .ok()
-                    .and_then(|selection| {
-                        selection
-                            .groups
-                            .get(canonical)
-                            .map(|choice| choice.member.clone())
-                    })
-                    .or_else(|| group.members.first().cloned())?;
-                self.member_delay(&member, depth + 1, health)
+                let member = selected.member(canonical, group)?;
+                self.member_delay(member, depth + 1, health, selected)
             }
             GroupKind::Fallback => group
                 .members
                 .iter()
                 .find(|member| self.member_alive(member, depth + 1, health))
-                .and_then(|member| self.member_delay(member, depth + 1, health))
+                .and_then(|member| self.member_delay(member, depth + 1, health, selected))
                 .or_else(|| {
                     group
                         .members
                         .first()
-                        .and_then(|member| self.member_delay(member, depth + 1, health))
+                        .and_then(|member| self.member_delay(member, depth + 1, health, selected))
                 }),
             GroupKind::UrlTest | GroupKind::LoadBalance => group
                 .members
                 .iter()
                 .filter(|member| self.member_alive(member, depth + 1, health))
-                .filter_map(|member| self.member_delay(member, depth + 1, health))
+                .filter_map(|member| self.member_delay(member, depth + 1, health, selected))
                 .min(),
         }
     }
@@ -3005,7 +2994,7 @@ impl EngineState {
 
     fn group_now(&self, name: &str) -> Option<String> {
         let (canonical, group) = self.find_group(name)?;
-        self.choose_member(canonical, group, false)
+        self.choose_member(canonical, group, false, &self.group_selection.load())
     }
 
     fn activate_health(&self, name: &str) -> HealthView<'_> {
@@ -3030,7 +3019,12 @@ impl EngineState {
 
     /// Latest delay in milliseconds for an outbound or group.
     fn delay(&self, name: &str) -> Option<u32> {
-        self.member_delay(name, 0, self.activate_health(name))
+        self.member_delay(
+            name,
+            0,
+            self.activate_health(name),
+            &self.group_selection.load(),
+        )
     }
 
     /// Whether an outbound or group with this name exists.
@@ -3097,11 +3091,15 @@ impl EngineState {
             .iter()
             .find(|candidate| candidate.eq_ignore_ascii_case(member))
             .ok_or_else(|| format!("proxy group `{name}` has no member `{member}`"))?;
-        let mut selected = self
-            .shared
-            .group_selection
+        // Also serialize writers before a running server has been registered.
+        let active = self
+            .generation_active
             .write()
             .map_err(|_| "proxy group state is poisoned".to_string())?;
+        if !*active {
+            return Err("proxy group belongs to a retired generation".into());
+        }
+        let selected = self.group_selection.load();
         if selected
             .groups
             .get(canonical)
@@ -3109,6 +3107,7 @@ impl EngineState {
         {
             return Ok(());
         }
+        let mut selected = Selections::clone(&selected);
         selected.groups.insert(
             canonical.to_owned(),
             SelectorChoice {
@@ -3117,6 +3116,7 @@ impl EngineState {
             },
         );
         selected.revision = selected.revision.wrapping_add(1);
+        self.group_selection.store(Arc::new(selected));
         Ok(())
     }
 
@@ -3295,12 +3295,13 @@ impl EngineState {
         if !*active {
             return;
         }
+        let selected = self.group_selection.load();
         let fastest = group
             .members
             .iter()
             .filter(|member| self.member_alive(member, 0, health))
             .filter_map(|member| {
-                self.member_delay(member, 0, health)
+                self.member_delay(member, 0, health, &selected)
                     .map(|delay| (member.clone(), delay))
             })
             .min_by_key(|(_, delay)| *delay);
@@ -3317,7 +3318,9 @@ impl EngineState {
                 if !self.member_alive(&current, 0, health) {
                     return None;
                 }
-                let current_delay = self.member_delay(&current, 0, health).unwrap_or(u32::MAX);
+                let current_delay = self
+                    .member_delay(&current, 0, health, &selected)
+                    .unwrap_or(u32::MAX);
                 (current_delay <= fastest_delay.saturating_add(tolerance)).then_some(current)
             })
             .unwrap_or(fastest_member);

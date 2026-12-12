@@ -67,11 +67,7 @@ impl ProfileStore {
         let mut engine = Engine::new(prepared.loaded.config.clone())?;
         let state = engine.current();
         if state.config.profile.store_selected {
-            let mut selected = state
-                .shared
-                .group_selection
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut selected = state.group_selection.load_full();
             let mut restored = 0;
             for (name, group) in &state.groups {
                 if group.kind == GroupKind::Select
@@ -82,7 +78,7 @@ impl ProfileStore {
                         .iter()
                         .find(|member| member.eq_ignore_ascii_case(saved))
                     {
-                        selected.groups.insert(
+                        Arc::make_mut(&mut selected).groups.insert(
                             name.clone(),
                             SelectorChoice {
                                 member: member.clone(),
@@ -95,6 +91,7 @@ impl ProfileStore {
                     }
                 }
             }
+            state.group_selection.store(selected);
             let stale = prepared.selections.len() - restored;
             if stale != 0 {
                 tracing::warn!(
@@ -220,22 +217,11 @@ impl EngineState {
                 "download selector has no available outbound",
             )
         };
-        // A nested choice must come from one selector revision. choose_member
-        // reads selection state itself and advances each round-robin group once.
-        let revision = || {
-            self.shared
-                .group_selection
-                .read()
-                .map(|selection| selection.revision)
-                .map_err(|_| unavailable())
-        };
-        let initial_revision = revision()?;
+        // Pin one revision through the fallback checks and advance each counter once.
+        let selected = self.group_selection.load();
         let mut member = selector.to_owned();
         for depth in 0..=16 {
             if let Some((canonical, outbound)) = self.find_outbound(&member) {
-                if initial_revision != revision()? {
-                    return Err(unavailable());
-                }
                 self.activate_provider_node(canonical);
                 return Ok((outbound, &self.dialer));
             }
@@ -244,7 +230,7 @@ impl EngineState {
             }
             let (canonical, group) = self.find_group(&member).ok_or_else(unavailable)?;
             member = self
-                .choose_member(canonical, group, true)
+                .choose_member(canonical, group, true, &selected)
                 .ok_or_else(unavailable)?;
             if fallbacks.contains(canonical)
                 && group
@@ -265,19 +251,27 @@ impl EngineState {
         let Some(source) = &self.config.provider_source else {
             return;
         };
-        let mut selected = self
-            .shared
-            .group_selection
+        let active = self
+            .generation_active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (name, choice) in &mut selected.groups {
+        if !*active {
+            return;
+        }
+        let current = self.group_selection.load();
+        let mut selected = Arc::clone(&current);
+        for (name, choice) in &current.groups {
             if !choice.explicit
                 && source
                     .guarded_saved_selection(name)
                     .is_some_and(|saved| choice.member.eq_ignore_ascii_case(saved))
+                && let Some(recovered) = Arc::make_mut(&mut selected).groups.get_mut(name)
             {
-                choice.explicit = true;
+                recovered.explicit = true;
             }
+        }
+        if !Arc::ptr_eq(&current, &selected) {
+            self.group_selection.store(selected);
         }
     }
 }
@@ -402,11 +396,7 @@ fn explicit_choices(
     state: &EngineState,
     previous: Option<u64>,
 ) -> io::Result<Option<(u64, Choices)>> {
-    let selected = state
-        .shared
-        .group_selection
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let selected = state.group_selection.load();
     if previous == Some(selected.revision) {
         return Ok(None);
     }
