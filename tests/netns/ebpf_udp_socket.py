@@ -303,12 +303,56 @@ def path_counts(router):
     return socket_counts(chain(router, "xudao", "prerouting"), "udp")
 
 
-def tcx_ingress(router):
-    net = one_record(router.read_json("bpftool", "-j", "net", "show", "dev", "lo"))
+def observer_json(router, *command, pass_fds=()):
+    output = subprocess.check_output(
+        router.at(*command),
+        pass_fds=pass_fds,
+        env=dict(PATH=SECURE_PATH, LC_ALL="C"),
+        timeout=10,
+    )
+    return json.loads(output)
+
+
+def tcx_ingress(router, *prefix):
+    # Query exactly what status sees. A netfilter enumeration error is unrelated
+    # to the TC listing and cannot establish that TCX details are missing.
+    net = one_record(observer_json(router, *prefix, "bpftool", "-j", "net", "show"))
+    require(isinstance(net["tc"], list), f"invalid TC listing: {net}")
     return [entry for entry in net["tc"] if entry["kind"] == "tcx/ingress"]
 
 
-def status_snapshot(router):
+def service_tcx(privileged, restricted):
+    # IDs establish that both observers saw the same private links. Only the
+    # service's own device and program names can establish attachment for it.
+    links = {link["link_id"]: link for link in privileged}
+    require(
+        sorted(links) == sorted(link["link_id"] for link in restricted),
+        f"service TCX links differ: {restricted} vs {privileged}",
+    )
+    names = set()
+    missing = False
+    for link in restricted:
+        full = links[link["link_id"]]
+        require(
+            link["prog_id"] == full["prog_id"]
+            and link["ifindex"] == full["ifindex"]
+            and full["devname"] == "lo"
+            and link.get("devname") in (None, "lo")
+            and link.get("name") in (None, full["name"]),
+            f"inconsistent service TCX link: {link} vs {full}",
+        )
+        if link.get("devname") is None or link.get("name") is None:
+            missing = True
+        else:
+            names.add(link["name"])
+    unmatched = "unknown" if missing else "absent"
+    return {
+        protocol: "attached" if f"xudao_{protocol}_sock" in names else unmatched
+        for protocol in SOCKET_PATHS
+    }
+
+
+def status_snapshot(router, exercised):
     ruleset = router.read_json("nft", "-j", "-a", "-t", "list", "ruleset")
     totals = {}
     for item in ruleset["nftables"]:
@@ -327,56 +371,27 @@ def status_snapshot(router):
         total = totals.setdefault(key, dict(packets=0, bytes=0))
         for field in total:
             total[field] += counter[field]
-        # A closing stream can advance these counters between the three reads.
-        if key == ("tcp_socket", "established"):
-            counter.clear()
-    return (ruleset, tcx_ingress(router)), totals
+            # Only established traffic can advance while test streams close.
+            if exercised and key == ("tcp_socket", "established"):
+                del counter[field]
+    privileged = tcx_ingress(router)
+    restricted = tcx_ingress(router, *service_prefix())
+    return (ruleset, privileged, restricted), totals
 
 
-def read_status(router, binary):
-    # Use the daemon's restricted launcher even for the pre-start snapshot.
-    with binary.open("rb") as image:
-        fd = image.fileno()
-        command = router.at(
-            *service_prefix(), f"/proc/self/fd/{fd}", "status", "--json"
-        )
-        output = subprocess.check_output(
-            command, pass_fds=(fd,), env=dict(PATH=SECURE_PATH, LC_ALL="C"), timeout=10
-        )
-    return json.loads(output)
-
-
-def check_status(
-    router, binary, mode="off", *, pid=None, tun=None, tcp_socket=False, exercised=False
-):
-    before, low = status_snapshot(router)
-    report = read_status(router, binary)
-    after, high = status_snapshot(router)
-    require(before == after, "status changed nftables rules, counters or lo TCX links")
-    capture = "absent" if mode == "off" else "active-looking"
-    require(
-        (report["capture"], report["pid"], report["tun"]) == (capture, pid, tun)
-        and report["lan_interfaces"] == [],
-        f"{mode} unexpected capture status: {report}",
-    )
-    for name, enabled, paths in (
-        ("local_tcp", mode == "combined", ("direct",)),
-        ("tcp_socket", tcp_socket, SOCKET_PATHS["tcp"]),
-        ("udp_socket", mode in SOCKET_PROFILES, SOCKET_PATHS["udp"]),
-    ):
+def check_paths(label, report, sections, exercised, low, high):
+    for name, enabled, paths in sections:
         section = report[name]
         require(
-            section["rules"] == ("present" if enabled else "absent")
-            and (
-                name == "local_tcp"
-                or section["tcx"] == ("attached" if enabled else "absent")
-            ),
-            f"{mode} unexpected {name} state: {section}",
+            section["rules"] == ("present" if enabled else "absent"),
+            f"{label} unexpected {name} rules: {section}",
         )
         for path in paths:
             value = section[path]
             if not enabled:
-                require(value is None, f"unexpected {name}.{path} counter: {value}")
+                require(
+                    value is None, f"{label} unexpected {name}.{path} counter: {value}"
+                )
                 continue
             start, end = low[name, path], high[name, path]
             require(
@@ -386,13 +401,65 @@ def check_status(
                     and start[field] <= value[field] <= end[field]
                     for field in ("packets", "bytes")
                 ),
-                f"{name}.{path}: got {value}, expected between {start} and {end}",
+                f"{label} {name}.{path}: got {value}, expected between {start} and {end}",
             )
         if enabled:
-            require(
-                any(section[path]["packets"] for path in paths) == exercised,
-                f"{mode} unexpected traffic on {name}: {section}",
+            for field in ("packets", "bytes"):
+                require(
+                    any(section[path][field] for path in paths) == exercised,
+                    f"{label} unexpected {field} on {name}: {section}",
+                )
+
+
+def check_status(
+    router, binary, mode="off", *, pid=None, tun=None, tcp_socket=False, exercised=False
+):
+    capture = "absent" if mode == "off" else "active-looking"
+    sockets = {"tcp": tcp_socket, "udp": mode in SOCKET_PROFILES}
+    sections = (
+        ("local_tcp", mode == "combined", ("direct",)),
+        ("tcp_socket", sockets["tcp"], SOCKET_PATHS["tcp"]),
+        ("udp_socket", sockets["udp"], SOCKET_PATHS["udp"]),
+    )
+    before, low = status_snapshot(router, exercised)
+    _, privileged, restricted = before
+    full = {p: "attached" if enabled else "absent" for p, enabled in sockets.items()}
+    with binary.open("rb") as image:
+        fd = image.fileno()
+        for observer, prefix, expected in (
+            ("privileged", (), full),
+            ("service", service_prefix(), service_tcx(privileged, restricted)),
+        ):
+            label = f"{mode} {observer}"
+            report = observer_json(
+                router,
+                *prefix,
+                f"/proc/self/fd/{fd}",
+                "status",
+                "--json",
+                pass_fds=(fd,),
             )
+            after, high = status_snapshot(router, exercised)
+            require(
+                before == after,
+                f"{label} status changed nftables rules, counters or TCX links",
+            )
+            diagnostics = (
+                ["bpftool returned incomplete lo TCX details"]
+                if "unknown" in expected.values()
+                else []
+            )
+            require(
+                (report["capture"], report["pid"], report["tun"]) == (capture, pid, tun)
+                and report["lan_interfaces"] == []
+                and report["diagnostics"] == diagnostics,
+                f"{label} unexpected capture status: {report}",
+            )
+            actual = {p: report[f"{p}_socket"]["tcx"] for p in sockets}
+            require(actual == expected, f"{label} TCX {actual}, expected {expected}")
+            check_paths(label, report, sections, exercised, low, high)
+            print(f"ok {label} status TCX {actual}", flush=True)
+            before, low = after, high
 
 
 def check_topology(router, links, tun, mode, *, tcp_socket=False):
@@ -595,21 +662,20 @@ def running(router, binary, directory, tun, mode):
             started = SOCKET_STARTED if mode in SOCKET_PROFILES else HYBRID_STARTED
             require(started in log.read_text(), f"missing {started!r}")
             check_topology(router, links, tun, mode)
-        if mode == "combined":
+        if mode in SOCKET_PROFILES:
             state = directory / mode
             layout = dict(config=config, state=state, home=state, tmp=state)
             require(
                 verify_service_process(daemon.pid, binary, layout),
-                "could not verify combined service capabilities",
+                f"could not verify {mode} service capabilities",
             )
-        if mode not in SOCKET_PROFILES:
+            check_status(router, binary, mode, pid=daemon.pid)
+        else:
             text = log.read_text()
             require(
                 "ebpf.unavailable.cap" in text or "CAP_BPF" in text,
                 "daemon did not diagnose the missing BPF capability",
             )
-        else:
-            check_status(router, binary, mode, pid=daemon.pid)
         yield daemon, config, log
         if mode in SOCKET_PROFILES:
             check_status(router, binary, mode, pid=daemon.pid, exercised=True)
@@ -840,13 +906,23 @@ def socket_fixture(args, prefix):
         args.bin is not None and args.bin.is_absolute(),
         "--bin must be an absolute path",
     )
+    identity = args.bin.stat()
     binary_prerequisite("require", args.bin)
-    service_prerequisites(args)
     combined = args.profile == "combined"
     can_test_hybrid = kernel_prerequisites(combined)
     suffix = secrets.token_hex(4)
     tun = prefix + suffix
     with tempfile.TemporaryDirectory(prefix=prefix + "-") as tmp, ExitStack() as stack:
+        # Pin the trusted executable for the preflight, both observers and every
+        # daemon launch, even if a concurrent build replaces the original path.
+        image = stack.enter_context(args.bin.open("rb"))
+        require(
+            os.path.samestat(identity, os.fstat(image.fileno())),
+            "binary changed during preflight",
+        )
+        stack.callback(setattr, args, "bin", args.bin)
+        args.bin = Path(f"/proc/self/fd/{image.fileno()}")
+        service_prerequisites(args)
         directory = Path(tmp)
         os.chown(directory, 0, SERVICE_GID)
         directory.chmod(0o710)
