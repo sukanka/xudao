@@ -32,6 +32,10 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0033: Sing-mux Yamux for outbound TCP](0033-sing-mux-yamux.md)
 - [0036: VLESS REALITY client transport](0036-vless-reality-client.md)
 
+## Daemon
+
+- [0040: Reducing peak daemon RSS](0040-peak-memory.md)
+
 ## Template
 
 ```markdown
