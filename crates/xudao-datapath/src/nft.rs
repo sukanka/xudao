@@ -34,6 +34,8 @@ mod health;
 mod local_tcp;
 mod policy;
 #[cfg(feature = "ebpf")]
+mod udp_socket;
+#[cfg(feature = "ebpf")]
 pub(crate) use fast_path::{
     FastPathHook, interface_indices, validate_redirect, validate_transport_admission,
 };
@@ -194,10 +196,22 @@ pub(crate) struct UdpCapture<'a> {
     pub route_exclude: &'a [IpNet],
 }
 
+/// Ports of the transparent UDP listeners bound to 127.0.0.1 and optionally ::1.
+#[cfg(feature = "ebpf")]
+#[derive(Clone, Copy)]
+pub(crate) struct SocketCapture<'a> {
+    pub v4_port: u16,
+    pub v6_port: Option<u16>,
+    pub dns_targets: DnsTargets,
+    pub route_exclude: &'a [IpNet],
+}
+
 #[derive(Clone, Copy)]
 enum Capture<'a> {
     Tcp,
     Tun(UdpCapture<'a>),
+    #[cfg(feature = "ebpf")]
+    Socket(SocketCapture<'a>),
 }
 
 impl<'a> Capture<'a> {
@@ -205,13 +219,24 @@ impl<'a> Capture<'a> {
         match self {
             Self::Tcp => &[],
             Self::Tun(udp) => udp.route_exclude,
+            #[cfg(feature = "ebpf")]
+            Self::Socket(udp) => udp.route_exclude,
+        }
+    }
+
+    fn needs_ipv6_local_route(self, ipv6_tcp: bool) -> bool {
+        match self {
+            #[cfg(feature = "ebpf")]
+            Self::Socket(udp) => ipv6_tcp || udp.v6_port.is_some(),
+            Self::Tcp | Self::Tun(_) => ipv6_tcp,
         }
     }
 
     fn owner(self) -> String {
-        let tun = match self {
-            Self::Tun(udp) => udp.device,
-            Self::Tcp => "",
+        let tun = if let Self::Tun(udp) = self {
+            udp.device
+        } else {
+            ""
         };
         format!("{TABLE_OWNER} pid={} tun={tun}", std::process::id())
     }
@@ -415,6 +440,20 @@ pub(crate) fn apply(
     )
 }
 
+#[cfg(feature = "ebpf")]
+pub(crate) fn apply_udp_socket(
+    port: u16,
+    dns: Option<DnsRedirect>,
+    block_quic: bool,
+    ipv6_tcp: bool,
+    udp: SocketCapture<'_>,
+) -> Result<Guard, DataPathError> {
+    if udp.v4_port == 0 || udp.v6_port == Some(0) {
+        return Err(DataPathError::ZeroPort);
+    }
+    apply_capture(port, dns, block_quic, ipv6_tcp, Capture::Socket(udp))
+}
+
 fn apply_capture(
     port: u16,
     dns: Option<DnsRedirect>,
@@ -427,6 +466,11 @@ fn apply_capture(
     }
 
     reconcile_table()?;
+    let ipv6_local = capture.needs_ipv6_local_route(ipv6_tcp);
+    #[cfg(feature = "ebpf")]
+    if let Capture::Socket(_) = capture {
+        udp_socket::check_reservation(ipv6_local)?;
+    }
     let owner = capture.owner();
     // Claim the table exclusively before touching routes. Activate its hooks
     // only once every family they can mark has a policy route and rule.
@@ -445,9 +489,9 @@ fn apply_capture(
         ));
     }
     guard.handle = Some(installed.table.handle);
-    guard.rules = installed.capture_rules(!matches!(capture, Capture::Tcp), block_quic)?;
+    guard.rules = installed.capture_rules(capture, block_quic)?;
     for ipv6 in [false, true] {
-        if ipv6 && !ipv6_tcp {
+        if ipv6 && !ipv6_local {
             continue;
         }
         let route = PolicyRoute {
@@ -555,6 +599,15 @@ fn mark_number(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|value| value.try_into().ok())
 }
 
+#[derive(Default)]
+struct UdpRules {
+    direct_guard: &'static str,
+    loopback: String,
+    ingress_bypass: String,
+    forwarded: String,
+    extra_chains: String,
+}
+
 fn script(
     port: u16,
     dns: Option<DnsRedirect>,
@@ -586,20 +639,28 @@ fn script(
         ("", String::new())
     };
 
-    let (udp_prerouting, tun_return, udp_output) = match capture {
-        Capture::Tun(udp) => {
-            let family = if udp.ipv6 { "" } else { "meta nfproto ipv4 " };
-            let mark_udp = format!("{family}meta l4proto udp meta mark set {UDP_MARK:#x}");
-            let dns_prerouting = dns_prerouting_rules(udp.dns_targets, udp.ipv6);
-            (
-                format!("{dns_prerouting}        {mark_udp} accept\n"),
-                format!("        iifname \"{device}\" return\n", device = udp.device),
-                format!(
-                    "\n    chain output_udp {{\n        type route hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n{dns_bypass}        {mark_udp}\n    }}\n",
-                ),
-            )
+    let mut udp = UdpRules::default();
+    let udp_output = match capture {
+        Capture::Tcp => String::new(),
+        Capture::Tun(tun) => {
+            udp.ingress_bypass = format!("        iifname \"{}\" return\n", tun.device);
+            udp.forwarded = dns_prerouting_rules(tun.dns_targets, tun.ipv6, true);
+            let mark = udp_mark_rule(tun.ipv6, UDP_MARK);
+            udp.forwarded.push_str(&format!("        {mark} accept\n"));
+            udp_output_chain(&mark, &v4, &v6, &dns_bypass, "mangle", "")
         }
-        Capture::Tcp => (String::new(), String::new(), String::new()),
+        #[cfg(feature = "ebpf")]
+        Capture::Socket(socket) => {
+            udp = socket.rules();
+            // The QUIC drop at mangle must precede rerouting to loopback.
+            let mark = udp_mark_rule(socket.v6_port.is_some(), udp_socket::REQUEST);
+            let reserved = format!(
+                "        meta l4proto udp meta mark {:#x} drop\n",
+                udp_socket::REQUEST
+            );
+            let bypass = format!("{dns_bypass}{}", udp_socket::BYPASS_LOCAL);
+            udp_output_chain(&mark, &v4, &v6, &bypass, "mangle + 1", &reserved)
+        }
     };
 
     format!(
@@ -616,13 +677,13 @@ fn script(
     }}
 
     chain {DIRECT_CHAIN} {{
-{direct}    }}
+{direct_guard}{direct}    }}
 
     chain {PREROUTING_CHAIN} {{
         type filter hook prerouting priority mangle; policy accept;
-        meta mark {MARK:#x} return
+{loopback}        meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{tun_return}        ip daddr @{BYPASS4_SET} return
+{ingress_bypass}        ip daddr @{BYPASS4_SET} return
         ip6 daddr {{ {v6} }} return
 {quic_prerouting}{udp_prerouting}{tproxy}    }}
 
@@ -634,7 +695,39 @@ fn script(
         ip6 daddr {{ {v6} }} return
         meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
     }}
-{udp_output}{quic_output}}}
+{udp_output}{quic_output}{extra_chains}}}
+"#,
+        direct_guard = udp.direct_guard,
+        loopback = udp.loopback,
+        ingress_bypass = udp.ingress_bypass,
+        udp_prerouting = udp.forwarded,
+        extra_chains = udp.extra_chains,
+    )
+}
+
+fn udp_mark_rule(ipv6: bool, mark: u32) -> String {
+    let family = if ipv6 { "" } else { "meta nfproto ipv4 " };
+    format!("{family}meta l4proto udp meta mark set {mark:#x}")
+}
+
+fn udp_output_chain(
+    mark: &str,
+    v4: &str,
+    v6: &str,
+    bypass: &str,
+    priority: &str,
+    reserved: &str,
+) -> String {
+    format!(
+        r#"
+    chain output_udp {{
+        type route hook output priority {priority}; policy accept;
+        meta mark {MARK:#x} return
+        meta mark {OUTBOUND_MARK:#x} return
+{reserved}        ip daddr {{ {v4} }} return
+        ip6 daddr {{ {v6} }} return
+{bypass}        {mark}
+    }}
 "#,
     )
 }
@@ -684,13 +777,17 @@ fn dns_udp_bypass(dns: Option<DnsRedirect>) -> String {
 
 /// Only divert forwarded UDP queries when the relay has an endpoint for the
 /// query family. Replies to queries on the main route also bypass capture.
-fn dns_prerouting_rules(targets: DnsTargets, ipv6: bool) -> String {
+fn dns_prerouting_rules(targets: DnsTargets, ipv6: bool, tun: bool) -> String {
     let mut rules = "        meta l4proto udp udp sport 53 return\n".to_string();
     let capture = format!("meta mark set {UDP_MARK:#x} accept");
     for (family, eligible) in [
         ("ipv4", targets.ipv4.is_some()),
         ("ipv6", ipv6 && targets.ipv6.is_some()),
     ] {
+        if eligible && !tun {
+            // The family's ordinary UDP TPROXY rule also handles these queries.
+            continue;
+        }
         let action = if eligible { &capture } else { "return" };
         rules.push_str(&format!(
             "        meta nfproto {family} meta l4proto udp udp dport 53 {action}\n"
@@ -852,7 +949,7 @@ mod tests {
         }
     }
 
-    fn dns(port: u16, ipv6: bool) -> DnsRedirect {
+    pub(super) fn dns(port: u16, ipv6: bool) -> DnsRedirect {
         DnsRedirect {
             port,
             tcp_v4: true,
@@ -862,7 +959,7 @@ mod tests {
         }
     }
 
-    fn chain_body<'a>(script: &'a str, chain: &str) -> &'a str {
+    pub(super) fn chain_body<'a>(script: &'a str, chain: &str) -> &'a str {
         let needle = format!("chain {chain} ");
         let start = script.find(&needle).expect("chain present");
         let rest = &script[start..];
