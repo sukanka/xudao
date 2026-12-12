@@ -1,7 +1,8 @@
 #!/bin/sh
 # Network-namespace end-to-end test for ABI 3 CIDR DIRECT and IPv4 UDP delivery.
 # Exercises IPv4/IPv6 DIRECT, the PROXY_UDP4 consumer, TCP/DNS/QUIC punts,
-# generation reloads with delayed marks, missing TUN fallback, and cleanup.
+# generation reloads with delayed marks, dashboard switching, missing TUN
+# fallback, and cleanup.
 #
 # Requires root, Linux 6.18+ with BTF, bpftool, nftables, iproute2 (tc, ss),
 # Python 3, and an eBPF object embedded in the binary. Build the object before
@@ -181,6 +182,24 @@ assert_flow() {
     [ -n "$lines" ] || fail "missing $marker for $target"
     printf '%s\n' "$lines" | grep -Fq "outbound=$outbound" ||
         fail "$marker for $target did not select outbound $outbound"
+}
+
+dashboard() {
+    ip netns exec "$NS" python3 -B "$ROOT/tests/netns/ebpf_dashboard.py" "$@" ||
+        fail "dashboard $* failed"
+}
+
+dashboard_tcp() {
+    # The mock logs CONNECT before echoing. Count only this new flow.
+    pattern="socks connect $1 $TCP_PORT"
+    expected=$(grep -Fxc "$pattern" "$SOCKS_LOG" || true)
+    if [ "$2" = PROXY ]; then
+        expected=$((expected + 1))
+    fi
+    ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
+        tcp "$1" "$TCP_PORT" "dashboard-$2" || fail "dashboard TCP probe to $1 failed"
+    actual=$(grep -Fxc "$pattern" "$SOCKS_LOG" || true)
+    [ "$actual" -eq "$expected" ] || fail "$2 for $1 expected $expected SOCKS connections, saw $actual"
 }
 
 write_config() {
@@ -403,6 +422,11 @@ if grep -Fq "$DIRECT_IP" "$SOCKS_LOG"; then
     fail "direct UDP traffic reached the mock SOCKS server"
 fi
 echo "direct: forwarded TCP/UDP echoed without a userspace flow (DIRECT counter $direct_before -> $direct_after_udp)"
+
+# Required eBPF must retain both DIRECT and PROXY rules after a rejected switch.
+dashboard reject global
+dashboard reject direct
+assert_ids 1
 
 # 2b. Forwarded IPv6 TCP/UDP to the explicit IP-CIDR6 DIRECT prefix. The
 #     DIRECT IPv6 counter proves the classifier parsed the IPv6 header and the
@@ -756,14 +780,39 @@ if [ "$attempt" -eq 100 ]; then
     ids=$(scan_ids 1) || fail "optional reload did not recover after the reservation cleared"
 fi
 store_ids "$ids"
+
+# Exercise the recovered optional classifier before recreating the conflict.
+# Each GLOBAL choice overrides the opposite CIDR rule on a new connection.
+dashboard select DIRECT
+assert_ids 1
+dashboard mode global
+[ "$(generation)" = 0 ] || fail "global mode left TC decisions enabled"
+dashboard_tcp "$PROXIED_IP" DIRECT
+dashboard select PROXY
+dashboard_tcp "$DIRECT_IP" PROXY
+
+dashboard mode direct
+[ "$(generation)" = 0 ] || fail "direct mode left TC decisions enabled"
+dashboard_tcp "$PROXIED_IP" DIRECT
+
+dashboard mode rule
+[ "$(generation)" -gt 0 ] || fail "rule mode did not resume TC decisions"
+direct_before=$(stats_total 0)
+dashboard_tcp "$DIRECT_IP" DIRECT
+[ "$(stats_total 0)" -gt "$direct_before" ] || fail "restored DIRECT rule did not classify TCP"
+dashboard_tcp "$PROXIED_IP" PROXY
+echo "dashboard: GLOBAL selection and rule/global/direct/rule switching applied to new TCP flows"
+
+# Ignore any degradation already logged while leaving rule mode.
+log_start=$(wc -l <"$TMP/conflict.log")
 ip netns exec "$NS" ip -4 rule add fwmark 0x10/0x10 table 2023 priority 115
 kill -HUP "$XUDAO_PID"
 attempt=0
-while ! grep -q 'ebpf.reload.degraded' "$TMP/conflict.log" && [ "$attempt" -lt 100 ]; do
+until tail -n "+$((log_start + 1))" "$TMP/conflict.log" | grep -Fq 'ebpf.reload.degraded'; do
+    [ "$attempt" -lt 100 ] || fail "optional reload did not report degradation"
     attempt=$((attempt + 1))
     sleep 0.1
 done
-grep -q 'ebpf.reload.degraded' "$TMP/conflict.log" || fail "optional reload did not report degradation"
 [ "$(generation)" = "0" ] || fail "optional reload left its producer active"
 [ "$(proxy_commits)" = "" ] || fail "optional reload left the request delivery rule active"
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" udp "$PROXIED_IP" "$UDP_PORT" degraded-reload-fallback
