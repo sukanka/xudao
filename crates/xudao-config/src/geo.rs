@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use geosite_rs::domain::Type as DomainType;
-use geosite_rs::{GeoIpList, GeoSiteList, decode_geoip, decode_geosite};
+use geosite_rs::{GeoIp, GeoIpList, GeoSiteList, decode_geosite};
 use ipnet::IpNet;
+use prost::Message;
+use prost::encoding::{DecodeContext, decode_key};
 use xudao_rules::{DomainMatcher, IpMatcher, Rule};
 
 use crate::error::ConfigError;
@@ -38,7 +40,12 @@ pub(crate) fn expand_with_geo_paths(
 ) -> Result<Vec<Rule>, ConfigError> {
     expand_with_geo_data(
         rules,
-        || geoip_path().as_deref().map(load_geoip).transpose(),
+        |codes| {
+            geoip_path()
+                .as_deref()
+                .map(|path| load_geoip(path, codes))
+                .transpose()
+        },
         || geosite_path().as_deref().map(GeoSiteData::load).transpose(),
         warnings,
     )
@@ -46,15 +53,16 @@ pub(crate) fn expand_with_geo_paths(
 
 pub(crate) fn expand_with_geo_data(
     rules: Vec<Rule>,
-    load_ip: impl FnOnce() -> Result<Option<GeoIpList>, ConfigError>,
+    load_ip: impl FnOnce(&BTreeSet<String>) -> Result<Option<GeoIpEntries>, ConfigError>,
     load_site: impl FnOnce() -> Result<Option<GeoSiteData>, ConfigError>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Rule>, ConfigError> {
     let needs_geoip = rules.iter().any(|rule| rule_needs_geoip(rule, false));
     let needs_geosite = rules.iter().any(|rule| rule_needs_geosite(rule, false));
 
-    let geoip = if needs_geoip {
-        match load_ip()? {
+    let geoip_codes = collect_geoip_codes(&rules);
+    let mut geoip = if needs_geoip {
+        match load_ip(&geoip_codes)? {
             Some(data) => Some(data),
             None => {
                 let count = count_geoip(&rules);
@@ -67,6 +75,20 @@ pub(crate) fn expand_with_geo_data(
     } else {
         None
     };
+    let mut geoip_sets = BTreeMap::new();
+    let private = private_ip_matcher();
+    for code in geoip_codes {
+        let matcher = if is_private_code(&code) {
+            Arc::clone(&private)
+        } else if let Some(entries) = &mut geoip {
+            compile_geoip(entries, &code)?
+        } else {
+            continue;
+        };
+        geoip_sets.insert(code, matcher);
+    }
+    drop(geoip);
+
     let geosite = if needs_geosite {
         match load_site()? {
             Some(data) => Some(data),
@@ -88,19 +110,6 @@ pub(crate) fn expand_with_geo_data(
             let matcher = list.matcher_with_warnings(&code, warnings)?;
             geosite_sets.insert(code, matcher);
         }
-    }
-
-    let mut geoip_sets = BTreeMap::new();
-    let private = private_ip_matcher();
-    for code in collect_geoip_codes(&rules) {
-        let matcher = if is_private_code(&code) {
-            Arc::clone(&private)
-        } else if let Some(list) = geoip.as_ref() {
-            compile_geoip(list, &code)?
-        } else {
-            continue;
-        };
-        geoip_sets.insert(code, matcher);
     }
 
     let mut expanded = Vec::with_capacity(rules.len());
@@ -195,17 +204,38 @@ impl GeoSiteData {
     }
 }
 
-pub(crate) fn load_geoip(path: &Path) -> Result<GeoIpList, ConfigError> {
-    decode_geoip_data(&read_file(path)?, &path.display())
+pub(crate) type GeoIpEntries = BTreeMap<String, GeoIp>;
+
+pub(crate) fn load_geoip(
+    path: &Path,
+    codes: &BTreeSet<String>,
+) -> Result<GeoIpEntries, ConfigError> {
+    decode_geoip_data(&read_file(path)?, &path.display(), codes)
 }
 
 pub(crate) fn decode_geoip_data(
-    data: &[u8],
+    mut data: &[u8],
     label: &impl std::fmt::Display,
-) -> Result<GeoIpList, ConfigError> {
-    decode_geoip(data).map_err(|error| {
-        ConfigError::Invalid(format!("failed to parse geoip data {label}: {error}"))
-    })
+    codes: &BTreeSet<String>,
+) -> Result<GeoIpEntries, ConfigError> {
+    let invalid =
+        |error| ConfigError::Invalid(format!("failed to parse geoip data {label}: {error}"));
+    let mut selected = BTreeMap::new();
+    let mut list = GeoIpList::default();
+    // Merge one field at a time so Prost validates even unused entries and
+    // skips unknown fields without retaining the entire database.
+    while !data.is_empty() {
+        let (tag, wire_type) = decode_key(&mut data).map_err(invalid)?;
+        list.merge_field(tag, wire_type, &mut data, DecodeContext::default())
+            .map_err(invalid)?;
+        if let Some(mut entry) = list.entry.pop() {
+            entry.country_code.make_ascii_uppercase();
+            if !is_private_code(&entry.country_code) && codes.contains(&entry.country_code) {
+                selected.entry(entry.country_code.clone()).or_insert(entry);
+            }
+        }
+    }
+    Ok(selected)
 }
 
 pub(crate) type DnsGeoSites = HashMap<String, Arc<DomainMatcher>>;
@@ -376,7 +406,7 @@ fn collect_geoip_codes(rules: &[Rule]) -> BTreeSet<String> {
     for rule in rules {
         match rule {
             Rule::GeoIp { code, .. } => {
-                codes.insert(code.clone());
+                codes.insert(code.to_ascii_uppercase());
             }
             Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
                 codes.extend(collect_geoip_codes(rules));
@@ -434,11 +464,9 @@ fn compile_geosite(
     Ok(Arc::new(matcher))
 }
 
-fn compile_geoip(list: &GeoIpList, code: &str) -> Result<Arc<IpMatcher>, ConfigError> {
-    let entry = list
-        .entry
-        .iter()
-        .find(|entry| entry.country_code.eq_ignore_ascii_case(code))
+fn compile_geoip(entries: &mut GeoIpEntries, code: &str) -> Result<Arc<IpMatcher>, ConfigError> {
+    let entry = entries
+        .remove(code)
         .ok_or_else(|| ConfigError::Invalid(format!("unknown GEOIP code `{code}`")))?;
     if entry.reverse_match {
         return Err(ConfigError::Unsupported(format!(
@@ -447,7 +475,7 @@ fn compile_geoip(list: &GeoIpList, code: &str) -> Result<Arc<IpMatcher>, ConfigE
     }
 
     let mut matcher = IpMatcher::new();
-    for cidr in &entry.cidr {
+    for cidr in entry.cidr {
         let address = match cidr.ip.len() {
             4 => IpAddr::V4(Ipv4Addr::new(
                 cidr.ip[0], cidr.ip[1], cidr.ip[2], cidr.ip[3],
@@ -507,7 +535,7 @@ fn expand_top_level(
             target,
             no_resolve,
         } => {
-            if let Some(matcher) = geoip.get(&code) {
+            if let Some(matcher) = geoip.get(&code.to_ascii_uppercase()) {
                 expanded.push(Rule::GeoIpSet {
                     code,
                     matcher: Arc::clone(matcher),
@@ -577,7 +605,7 @@ fn expand_condition(
         Rule::GeoIp {
             code, no_resolve, ..
         } => {
-            if let Some(matcher) = geoip.get(&code) {
+            if let Some(matcher) = geoip.get(&code.to_ascii_uppercase()) {
                 return Ok(Rule::GeoIpSet {
                     code,
                     matcher: Arc::clone(matcher),
@@ -771,6 +799,86 @@ mod tests {
         std::fs::write(&geoip_path, geosite_rs::encode_geoip(geoip)).expect("write geoip");
         std::fs::write(&geosite_path, geosite_rs::encode_geosite(geosite)).expect("write geosite");
         (geoip_path, geosite_path)
+    }
+
+    #[test]
+    fn geoip_keeps_only_the_first_requested_entry_per_code() {
+        let entry = |code: &str, reverse_match| GeoIp {
+            country_code: code.into(),
+            reverse_match,
+            ..GeoIp::default()
+        };
+        let mut data = vec![0x10, 1]; // Unknown varint before the entries.
+        data.extend(geosite_rs::encode_geoip(GeoIpList {
+            entry: vec![
+                entry("unused", true),
+                entry("TeSt", false),
+                entry("TEST", true),
+                entry("private", true),
+            ],
+        }));
+        data.extend([0x1a, 1, 0xff]); // Unknown length-delimited field.
+        let codes = BTreeSet::from(["TEST".to_owned(), "PRIVATE".to_owned()]);
+        let selected = decode_geoip_data(&data, &"fixture", &codes).expect("valid GeoIP data");
+        assert_eq!(selected.len(), 1);
+        assert!(!selected["TEST"].reverse_match);
+    }
+
+    #[test]
+    fn geoip_validates_the_entire_wire_after_finding_all_codes() {
+        let data = geosite_rs::encode_geoip(GeoIpList {
+            entry: vec![GeoIp {
+                country_code: "A".into(),
+                ..GeoIp::default()
+            }],
+        });
+        let codes = BTreeSet::from(["A".to_owned()]);
+        for tail in [
+            &[0x80][..],                              // Truncated key.
+            &[0x12, 2, 0],                            // Truncated unknown field.
+            &[0x08, 1],                               // Wrong wire type for an entry.
+            &[0x0a, 4, 0x0a, 1, b'A'],                // Truncated duplicate.
+            &[0x0a, 3, 0x0a, 1, 0xff],                // Invalid UTF-8.
+            &[0x0a, 6, 0x0a, 1, b'B', 0x12, 1, 0x80], // Invalid CIDR in an unused entry.
+        ] {
+            let malformed = [data.as_slice(), tail].concat();
+            assert!(geosite_rs::decode_geoip(&malformed).is_err());
+            let error = decode_geoip_data(&malformed, &"fixture", &codes)
+                .expect_err("reject malformed GeoIP data");
+            assert!(
+                error
+                    .to_string()
+                    .contains("failed to parse geoip data fixture")
+            );
+        }
+    }
+
+    #[test]
+    fn missing_geoip_counts_nested_uses_but_still_compiles_private_ranges() {
+        let rules = [
+            "GEOIP,TEST,DIRECT",
+            "OR,((GEOIP,TEST,no-resolve),(GEOIP,LAN)),REJECT",
+        ]
+        .into_iter()
+        .map(|rule| Rule::parse_mihomo(rule).expect("parse rule"))
+        .collect();
+        let mut warnings = Vec::new();
+        let rules = expand_with_geo_paths(rules, || None, || None, &mut warnings)
+            .expect("missing database is a warning");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("geoip.dat was not found; 2 GEOIP rule(s)"));
+        assert!(matches!(&rules[0], Rule::GeoIp { .. }));
+        let Rule::Or { rules, .. } = &rules[1] else {
+            panic!("expected OR rule");
+        };
+        assert!(matches!(
+            &rules[0],
+            Rule::GeoIp {
+                no_resolve: true,
+                ..
+            }
+        ));
+        assert!(matches!(&rules[1], Rule::GeoIpSet { code, .. } if code == "LAN"));
     }
 
     #[test]
@@ -1015,7 +1123,7 @@ mod tests {
                     target: "DIRECT".to_string(),
                 },
                 Rule::GeoIp {
-                    code: "TEST".to_string(),
+                    code: "test".to_string(),
                     no_resolve: true,
                     target: "REJECT".to_string(),
                 },
@@ -1040,7 +1148,7 @@ mod tests {
             other => panic!("expected compiled GeoIP set, got {other:?}"),
         };
         let second_ip = match &rules[1] {
-            Rule::GeoIpSet { matcher, .. } => matcher,
+            Rule::GeoIpSet { code, matcher, .. } if code == "test" => matcher,
             other => panic!("expected compiled GeoIP set, got {other:?}"),
         };
         assert!(Arc::ptr_eq(first_ip, second_ip));

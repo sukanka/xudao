@@ -1,13 +1,13 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use geosite_rs::GeoIpList;
 use sha2::{Digest, Sha256};
 use url::{Position, Url};
 use xudao_rules::Rule;
 
-use crate::geo::{self, DnsGeoSites, GeoSiteData, MAX_GEO_FILE_BYTES};
+use crate::geo::{self, DnsGeoSites, GeoIpEntries, GeoSiteData, MAX_GEO_FILE_BYTES};
 use crate::geo_cache::{GeoBundle, GeoCache, GeoEntry, GeoStage};
 use crate::provider_files::CACHE_PUBLICATION;
 use crate::{Config, ConfigError};
@@ -275,12 +275,12 @@ impl ManagedGeo {
         }
     }
 
-    fn load_ip(&self) -> Result<Option<GeoIpList>, ConfigError> {
+    fn load_ip(&self, codes: &BTreeSet<String>) -> Result<Option<GeoIpEntries>, ConfigError> {
         if let Some(path) = &self.paths[Database::Ip.index()] {
-            return geo::load_geoip(path).map(Some);
+            return geo::load_geoip(path, codes).map(Some);
         }
         self.read(Database::Ip)?
-            .map(|bytes| geo::decode_geoip_data(&bytes, &"from the managed cache"))
+            .map(|bytes| geo::decode_geoip_data(&bytes, &"from the managed cache", codes))
             .transpose()
     }
 
@@ -298,7 +298,12 @@ impl ManagedGeo {
         rules: Vec<Rule>,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<Rule>, ConfigError> {
-        geo::expand_with_geo_data(rules, || self.load_ip(), || self.load_site(), warnings)
+        geo::expand_with_geo_data(
+            rules,
+            |codes| self.load_ip(codes),
+            || self.load_site(),
+            warnings,
+        )
     }
 
     pub(crate) fn prepare_dns(&mut self, config: &Config) -> Result<(), ConfigError> {
@@ -899,6 +904,28 @@ rules: ['RULE-SET,sites,DIRECT', 'MATCH,DIRECT']
         .err()
         .expect("candidate excludes DNS code");
         assert!(error.to_string().contains("dns geosite"));
+        assert_eq!(
+            fs::read(base.join(BUNDLE_FILE)).expect("kept bundle"),
+            previous
+        );
+        assert!(!base.join(".xudao-geo/.staged").exists());
+
+        let error = prepare(base, &changed, &|url, _| {
+            if url.path() == "/ip" {
+                let mut bytes = ip(3);
+                bytes.extend([0x0a, 2, 0x0a]); // Truncated entry after TEST.
+                Ok(bytes)
+            } else {
+                Ok(site("next.invalid", true))
+            }
+        })
+        .err()
+        .expect("candidate contains malformed GeoIP data");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse geoip data from the managed cache")
+        );
         assert_eq!(
             fs::read(base.join(BUNDLE_FILE)).expect("kept bundle"),
             previous

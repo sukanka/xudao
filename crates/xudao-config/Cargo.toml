@@ -17,6 +17,7 @@ http.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true
 libc = { workspace = true, optional = true }
+prost = "0.13"
 regex.workspace = true
 rustls-pki-types = "1"
 sha2.workspace = true
