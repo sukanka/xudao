@@ -157,3 +157,44 @@ async fn pending_udp_queries_leave_tcp_available_and_cancel_on_shutdown() -> io:
     })
     .await?
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tcp_recovers_from_emfile() -> io::Result<()> {
+    const CHILD: &str = "XUDAO_DNS_EMFILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 64 && exec \"$@\"", "dns-emfile"])
+            .arg(std::env::current_exe()?)
+            .args(["--exact", "tcp_recovers_from_emfile"])
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success(), "EMFILE child failed: {status}");
+        return Ok(());
+    }
+
+    let service = start(local_resolver()).await;
+    // Reserve the client socket before exhausting descriptors so only accept fails.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    let mut files = Vec::new();
+    loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => files.push(file),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                break;
+            }
+        }
+        assert!(files.len() <= 64, "child descriptor limit missing");
+    }
+    timeout(DEADLINE, async {
+        let start = tokio::time::Instant::now();
+        let mut stream = socket.connect(service.listen_addr()).await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(files);
+        tcp_query(&mut stream, 1).await?;
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        Ok(())
+    })
+    .await?
+}

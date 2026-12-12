@@ -9,7 +9,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::domain_map::DomainMap;
 use crate::resolver::{Resolver, ResolverOptions};
@@ -206,7 +206,44 @@ fn bind_tcp(address: SocketAddr, mark: Option<u32>) -> io::Result<std::net::TcpL
     Ok(socket.into())
 }
 
+#[derive(Default)]
+struct ListenerBackoff {
+    delay: Duration,
+    next_warning: Option<Instant>,
+}
+
+impl ListenerBackoff {
+    fn reset(&mut self) {
+        // Intermittent successes must not defeat the warning rate limit.
+        self.delay = Duration::ZERO;
+    }
+
+    fn record(&mut self, error: &io::Error, now: Instant) -> (Duration, bool) {
+        self.delay = match error.raw_os_error() {
+            #[cfg(unix)]
+            Some(libc::EMFILE | libc::ENFILE) => {
+                (self.delay * 2).clamp(Duration::from_millis(100), Duration::from_secs(1))
+            }
+            _ => Duration::from_millis(10),
+        };
+        let warn = self.next_warning.is_none_or(|next| now >= next);
+        if warn {
+            self.next_warning = Some(now + Duration::from_secs(5));
+        }
+        (self.delay, warn)
+    }
+
+    async fn wait(&mut self, error: io::Error, message: &'static str) {
+        let (retry, warn) = self.record(&error, Instant::now());
+        if warn {
+            tracing::warn!(%error, ?retry, "{message}");
+        }
+        sleep(retry).await;
+    }
+}
+
 async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>) {
+    let mut backoff = ListenerBackoff::default();
     let mut buffer = vec![0u8; 65_535];
     let mut requests = JoinSet::new();
     loop {
@@ -218,10 +255,11 @@ async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>) 
         let (length, peer, source) = match received {
             Ok(result) => result,
             Err(error) => {
-                tracing::warn!(%error, "DNS UDP receive failed");
+                backoff.wait(error, "DNS UDP receive failed").await;
                 continue;
             }
         };
+        backoff.reset();
         if length == 0 {
             continue;
         }
@@ -258,6 +296,7 @@ async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>) 
 }
 
 async fn tcp_loop(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>) {
+    let mut backoff = ListenerBackoff::default();
     let mut sessions = JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -268,10 +307,11 @@ async fn tcp_loop(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>) {
         let (stream, peer) = match accepted {
             Ok(result) => result,
             Err(error) => {
-                tracing::warn!(%error, "DNS TCP accept failed");
+                backoff.wait(error, "DNS TCP accept failed").await;
                 continue;
             }
         };
+        backoff.reset();
         // Do not queue a socket behind persistent sessions that may never close.
         if sessions.len() >= MAX_TCP_SESSIONS {
             continue;
@@ -521,6 +561,31 @@ mod tests {
             .expect("response timeout")
             .expect("client recv");
         Message::from_vec(&buffer[..length]).expect("response parse")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_backoff_resets_independently_of_warnings() {
+        let now = Instant::now();
+        for errno in [libc::EMFILE, libc::ENFILE] {
+            let mut backoff = ListenerBackoff::default();
+            let error = io::Error::from_raw_os_error(errno);
+            for millis in [100, 200, 400, 800, 1000, 1000] {
+                let (delay, warn) = backoff.record(&error, now);
+                assert_eq!(delay, Duration::from_millis(millis));
+                assert_eq!(warn, millis == 100);
+            }
+            backoff.reset();
+            assert_eq!(
+                backoff.record(&error, now),
+                (Duration::from_millis(100), false)
+            );
+            let transient = io::Error::from(io::ErrorKind::ConnectionAborted);
+            assert_eq!(
+                backoff.record(&transient, now + Duration::from_secs(5)),
+                (Duration::from_millis(10), true)
+            );
+        }
     }
 
     #[test]
