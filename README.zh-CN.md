@@ -173,9 +173,11 @@ Debian 和 RPM 软件包封装预构建的 `target/release/xudao`，并要求提
 eBPF 对象：默认 `target/ebpf/xudao-ebpf.o`，也可用 `--ebpf-object PATH` 或
 `XUDAO_EBPF_OBJECT` 指定。对象和内嵌字节的校验是离线的，不会执行目标二进制。Arch 软件包
 从干净源码构建并在内部校验对象。构建需要 nightly cargo/rustc、匹配的 `rust-src` 和
-`bpf-linker`；校验使用 `python3` 以及 `readelf` 或 `llvm-readelf`。详细步骤见英文
-[发行版打包指南](docs/packaging-linux.md)（中文翻译待补）。手动安装 systemd 服务所需的权限、
+`bpf-linker`；校验使用 `python3` 以及 `readelf` 或 `llvm-readelf`。Arch 的构建、安装和升级步骤见
+[打包指南第 4 节](docs/i18n/zh-CN/packaging-linux.md#4-arch-软件包)，其他发行版见
+[英文打包指南](docs/packaging-linux.md)。手动安装 systemd 服务所需的权限、
 provider 缓存设置及升级卸载步骤见[安装指南](packaging/README.md)和[服务单元](packaging/common/xudao.service)。
+[Arch Linux 日常使用与验收指南](docs/i18n/zh-CN/arch-linux.md)
 
 `xudao.service` 仅为该服务及其子进程设置 `MALLOC_MMAP_THRESHOLD_=1048576`。
 其他 C 库可能会忽略这个 glibc 环境变量。
