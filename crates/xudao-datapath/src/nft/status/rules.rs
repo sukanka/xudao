@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::super::{MARK, TABLE_NAME, TCP_REDIRECT_COMMENT, health, mark_number};
+use super::super::{MARK, TABLE_NAME, TCP_LABELS, TCP_REDIRECT_COMMENT, health, mark_number};
 use super::{CaptureStatus, Chains, Counter, LocalTcp, TcpSocket, UdpSocket};
 
 const LOCAL: &str = "local_tcp_direct";
@@ -53,7 +53,7 @@ impl Chain<'_> {
         &self,
         tag: &str,
         expected: usize,
-        shape: impl Fn(usize, &[Value]) -> bool,
+        mut shape: impl FnMut(usize, &[Value]) -> bool,
     ) -> (bool, Option<Counter>) {
         let mut rules = self.rules.iter().filter(|r| r["comment"] == tag);
         let mut total = Some(Counter::default());
@@ -91,11 +91,13 @@ fn expr(rule: &Value) -> &[Value] {
     rule["expr"].as_array().map_or(&[], Vec::as_slice)
 }
 
+fn meta_match(stmt: &Value, key: &str, op: &str, value: &str) -> bool {
+    let m = &stmt["match"];
+    m["left"]["meta"]["key"] == key && m["op"] == op && m["right"] == value
+}
+
 fn meta(gates: &[Value], key: &str, value: &str) -> bool {
-    gates
-        .iter()
-        .map(|s| &s["match"])
-        .any(|m| m["left"]["meta"]["key"] == key && m["op"] == "==" && m["right"] == value)
+    gates.iter().any(|s| meta_match(s, key, "==", value))
 }
 
 fn mark(gates: &[Value], expected: u32) -> bool {
@@ -111,53 +113,109 @@ fn set_mark(stmt: &Value, key: &str, value: u32) -> bool {
         && mark_number(&stmt["mangle"]["value"]) == Some(value)
 }
 
-fn tproxy(stmt: &Value) -> bool {
-    matches!(stmt["tproxy"]["addr"].as_str(), Some("127.0.0.1" | "::1"))
-        && stmt["tproxy"]["port"]
-            .as_u64()
-            .is_some_and(|port| (1..=65535).contains(&port))
+fn port(value: &Value) -> bool {
+    value.as_u64().is_some_and(|p| (1..=65535).contains(&p))
 }
 
-fn uid(stmt: &Value) -> bool {
-    stmt["match"]["left"]["meta"]["key"] == "skuid" && stmt["match"]["op"] == "=="
+fn tproxy(stmt: &Value) -> bool {
+    let proxy = &stmt["tproxy"];
+    matches!(
+        (proxy["family"].as_str(), proxy["addr"].as_str()),
+        (Some("ip"), Some("127.0.0.1")) | (Some("ip6"), Some("::1"))
+    ) && port(&proxy["port"])
+}
+
+fn uid(stmt: &Value, op: &str) -> Option<u64> {
+    let m = &stmt["match"];
+    let id = m["right"].as_u64()?;
+    (m["left"]["meta"]["key"] == "skuid" && m["op"] == op && id < u64::from(u32::MAX)).then_some(id)
+}
+
+fn original(gates: &[Value]) -> bool {
+    gates.iter().map(|s| &s["match"]).any(|m| {
+        m["left"]["ct"]["key"] == "direction" && m["op"] == "==" && m["right"] == "original"
+    })
+}
+
+fn signature(value: &Value) -> bool {
+    value["|"]
+        .as_array()
+        .is_some_and(|bits| bits.as_slice() == TCP_LABELS)
+}
+
+fn verified(stmt: &Value) -> bool {
+    let m = &stmt["match"];
+    m["op"] == "=="
+        && m["left"]["&"][0]["ct"]["key"] == "label"
+        && signature(&m["left"]["&"][1])
+        && signature(&m["right"])
+}
+
+fn owned(gates: &[Value]) -> bool {
+    original(gates) && gates.iter().any(verified)
 }
 
 fn syn(stmts: &[Value]) -> bool {
     stmts.iter().map(|s| &s["match"]).any(|m| {
-        m["left"]["&"][0]["payload"]["field"] == "flags" && m["op"] == "==" && m["right"] == "syn"
+        let payload = &m["left"]["&"][0]["payload"];
+        let mask = &m["left"]["&"][1];
+        payload["protocol"] == "tcp"
+            && payload["field"] == "flags"
+            && (mask == 0x17
+                || mask["|"].as_array().is_some_and(|flags| {
+                    flags.len() == 4
+                        && ["fin", "syn", "rst", "ack"]
+                            .iter()
+                            .all(|flag| flags.iter().any(|v| v == flag))
+                }))
+            && m["op"] == "=="
+            && m["right"] == "syn"
     })
 }
 
+// The mark alone is diagnostic. ADR 0049 commits to socket delivery only
+// after writing and reading back the complete label signature.
 fn selector(s: &[Value]) -> bool {
-    matches!(s, [g @ .., set, end] if syn(g) && set_mark(set, "ct", 0x40) && end.get("return").is_some())
+    matches!(s, [g @ .., zero, label, check, set, end] if syn(g) && original(g) && mark(g, 0)
+        && zero["match"]["left"]["ct"]["key"] == "mark" && zero["match"]["op"] == "=="
+        && mark_number(&zero["match"]["right"]) == Some(0)
+        && label["mangle"]["key"]["ct"]["key"] == "label" && signature(&label["mangle"]["value"])
+        && verified(check) && set_mark(set, "ct", 0x40) && end.get("return").is_some())
 }
 
 fn local_jump(rule: &Value, family: &str) -> bool {
     matches!(expr(rule), [gates @ .., jump] if jump["jump"]["target"] == LOCAL
         && gates.iter().all(|g| g.get("match").is_some())
-        && mark(gates, 0) && meta(gates, "nfproto", family)
-        && gates.iter().any(|g| g["match"]["left"]["ct"]["key"] == "protocol" && g["match"]["right"] == "tcp"))
+        && mark(gates, 0) && meta(gates, "nfproto", family) && original(gates)
+        && gates.iter().any(|g| g["match"]["left"]["ct"]["key"] == "protocol"
+            && g["match"]["op"] == "==" && g["match"]["right"] == "tcp"))
 }
 
-fn dispatch(nat: &Chain<'_>) -> bool {
-    let Some((redirect, mut before)) = nat.rules.split_last() else {
-        return false;
-    };
+// Before ADR 0049 both jumps immediately preceded REDIRECT. Since then
+// either or both families can select sockets between the jumps and REDIRECT.
+fn capture_anchor(nat: &Chain<'_>) -> Option<usize> {
+    let (redirect, mut before) = nat.rules.split_last()?;
     if redirect["comment"] != TCP_REDIRECT_COMMENT
-        || !expr(redirect).iter().any(|s| s.get("redirect").is_some())
+        || !matches!(expr(redirect), [protocol, action] if meta_match(protocol, "l4proto", "==", "tcp")
+            && port(&action["redirect"]["port"]))
     {
-        return false;
+        return None;
     }
-    // Before ADR 0049 both jumps immediately preceded REDIRECT.
     while let Some((last, rest)) = before.split_last()
         && selector(expr(last))
     {
         before = rest;
     }
-    matches!(before, [.., v4, v6] if local_jump(v4, "ipv4") && local_jump(v6, "ipv6"))
+    if before
+        .iter()
+        .any(|r| expr(r).iter().any(|s| s["mangle"]["key"]["ct"].is_object()))
+    {
+        return None;
+    }
+    Some(before.len())
 }
 
-fn local_tcp(nat: &Chain<'_>, local: &Chain<'_>, hooked: bool) -> LocalTcp {
+fn local_tcp(nat: &Chain<'_>, local: &Chain<'_>, hooked: bool, references: usize) -> LocalTcp {
     let counter = match local.rules.as_slice() {
         [rule] if local.private() => match expr(rule) {
             [xt, c, accept]
@@ -171,11 +229,13 @@ fn local_tcp(nat: &Chain<'_>, local: &Chain<'_>, hooked: bool) -> LocalTcp {
         },
         _ => None,
     };
-    let visible = local.header.is_some()
-        || nat.tagged("xudao local tcp direct ")
-        || nat.any(|s| s.iter().any(|g| g["jump"]["target"] == LOCAL));
+    let visible =
+        local.header.is_some() || nat.tagged("xudao local tcp direct ") || references != 0;
+    let dispatch = references == 2 && capture_anchor(nat).is_some_and(|anchor| {
+        matches!(&nat.rules[..anchor], [.., v4, v6] if local_jump(v4, "ipv4") && local_jump(v6, "ipv6"))
+    });
     LocalTcp {
-        rules: state(visible, hooked && counter.is_some() && dispatch(nat)),
+        rules: state(visible, hooked && counter.is_some() && dispatch),
         direct: counter.and_then(|c| Counter::default().add(c)),
     }
 }
@@ -193,24 +253,92 @@ fn delivery(s: &[Value]) -> Option<&[Value]> {
     }
 }
 
-fn udp_socket(pre: &Chain<'_>, output: &Chain<'_>, visible: bool, hooked: bool) -> UdpSocket {
+fn input_guard(rule: &Value, protocol: &str, proxy: &Value) -> bool {
+    let [addr, port, end] = expr(rule) else {
+        return false;
+    };
+    let addr = &addr["match"];
+    let port = &port["match"];
+    addr["left"]["payload"]["protocol"] == proxy["tproxy"]["family"]
+        && addr["left"]["payload"]["field"] == "daddr"
+        && addr["op"] == "=="
+        && addr["right"] == proxy["tproxy"]["addr"]
+        && port["left"]["payload"]["protocol"] == protocol
+        && port["left"]["payload"]["field"] == "dport"
+        && port["op"] == "=="
+        && port["right"] == proxy["tproxy"]["port"]
+        && end.get("drop").is_some()
+}
+
+fn postrouting(post: &Chain<'_>, protocol: &str, request: u32) -> bool {
+    let drops = |s: &[Value]| {
+        matches!(s, [out, proto, .., end] if meta_match(out, "oifname", "!=", "lo")
+            && meta_match(proto, "l4proto", "==", protocol) && end.get("drop").is_some())
+    };
+    let reserved = |s: &Value| {
+        let m = &s["match"];
+        m["left"]["meta"]["key"] == "mark"
+            && m["op"] == "=="
+            && m["right"]["set"].as_array().is_some_and(|set| {
+                set.len() == 2
+                    && [MARK, request]
+                        .iter()
+                        .all(|n| set.iter().any(|v| mark_number(v) == Some(*n)))
+            })
+    };
+    post.hook("filter", "postrouting", 0) == "present"
+        && post.any(|s| matches!(s, [_, _, marks, _] if drops(s) && reserved(marks)))
+        && (protocol != "tcp" || post.any(|s| drops(s) && owned(s)))
+}
+
+fn drops_request(chain: &Chain<'_>, protocol: &str, request: u32) -> bool {
+    chain.any(|s| {
+        matches!(s, [g @ .., end] if meta(g, "l4proto", protocol)
+        && mark(g, request) && end.get("drop").is_some())
+    })
+}
+
+fn udp_socket(
+    pre: &Chain<'_>,
+    output: &Chain<'_>,
+    input: &Chain<'_>,
+    visible: bool,
+    hooked: bool,
+) -> UdpSocket {
     let (assignment, assigned) = pre.counted("xudao udp socket assigned", 1, |_, s| {
         matches!(s, [g @ .., c, end] if meta(g, "iifname", "lo") && meta(g, "l4proto", "udp")
             && mark(g, MARK) && c.get("counter").is_some() && end.get("return").is_some())
     });
-    let request = |s: &[Value]| matches!(s, [g @ .., set] if meta(g, "l4proto", "udp") && set_mark(set, "meta", UDP_REQUEST));
-    let dual = output.any(|s| request(s) && !meta(s, "nfproto", "ipv4"))
-        || pre.any(|s| meta(s, "l4proto", "udp") && s.iter().any(|g| g["tproxy"]["addr"] == "::1"));
-    let deliveries = |tag, local| {
-        pre.counted(tag, if dual { 2 } else { 1 }, |i, s| {
+    let request = |s: &[Value], dual: bool| {
+        matches!(s, [g @ .., set] if meta(g, "l4proto", "udp") && set_mark(set, "meta", UDP_REQUEST)
+            && if dual { g.len() == 1 } else { g.len() == 2 && meta(g, "nfproto", "ipv4") })
+    };
+    let dual = output.any(|s| request(s, true))
+        || pre.any(|s| meta(s, "l4proto", "udp") && s.iter().any(|g| g["tproxy"]["addr"] == "::1"))
+        || input.any(|s| s.iter().any(|g| g["match"]["right"] == "::1"));
+    let families = if dual { 2 } else { 1 };
+    let mut guarded = input.rules.len() == families;
+    let mut owner = None;
+    let mut deliveries = |tag, local| {
+        pre.counted(tag, families, |i, s| {
             let Some([g @ .., proxy, user]) = delivery(s) else {
                 return false;
             };
+            let Some(id) = uid(user, "==") else {
+                return false;
+            };
+            // A lost INPUT guard damages the path, but an intact delivery
+            // rule still has an independently readable counter.
+            guarded &= input
+                .rules
+                .get(i)
+                .is_some_and(|rule| input_guard(rule, "udp", proxy))
+                && *owner.get_or_insert(id) == id;
             meta(g, "l4proto", "udp")
+                && meta(g, "nfproto", if i == 0 { "ipv4" } else { "ipv6" })
                 && meta(g, "iifname", "lo") == local
                 && (!local || mark(g, UDP_REQUEST))
                 && tproxy(proxy)
-                && uid(user)
                 && proxy["tproxy"]["addr"] == if i == 0 { "127.0.0.1" } else { "::1" }
         })
     };
@@ -219,7 +347,14 @@ fn udp_socket(pre: &Chain<'_>, output: &Chain<'_>, visible: bool, hooked: bool) 
     UdpSocket {
         rules: state(
             visible || pre.tagged("xudao udp socket "),
-            hooked && assignment && miss && lan && output.any(request),
+            hooked
+                && assignment
+                && miss
+                && lan
+                && guarded
+                && output.any(|s| request(s, dual))
+                && drops_request(output, "udp", UDP_REQUEST)
+                && drops_request(pre, "udp", UDP_REQUEST),
         ),
         tcx: "unknown",
         assigned,
@@ -228,17 +363,67 @@ fn udp_socket(pre: &Chain<'_>, output: &Chain<'_>, visible: bool, hooked: bool) 
     }
 }
 
+// Selection, lookup and the private listener guard are emitted in family
+// order. TCP can have either family alone. Never combine mismatched halves.
+fn tcp_listeners(nat: &Chain<'_>, pre: &Chain<'_>, input: &Chain<'_>) -> bool {
+    let Some(anchor) = capture_anchor(nat) else {
+        return false;
+    };
+    let selectors = &nat.rules[anchor..nat.rules.len() - 1];
+    if !(1..=2).contains(&selectors.len()) || selectors.len() != input.rules.len() {
+        return false;
+    }
+    let mut lookups = pre
+        .rules
+        .iter()
+        .map(|r| expr(r))
+        .filter(|s| s.last().is_some_and(|jump| jump["jump"]["target"] == OWNER));
+    let mut previous = None;
+    for (selection, guard) in selectors.iter().zip(&input.rules) {
+        let Some([g @ .., proxy, _]) = lookups.next() else {
+            return false;
+        };
+        let family = &proxy["tproxy"]["family"];
+        if !tproxy(proxy)
+            || previous == Some(family)
+            || !meta(g, "nfproto", if family == "ip" { "ipv4" } else { "ipv6" })
+            || !meta(g, "iifname", "lo")
+            || !meta(g, "l4proto", "tcp")
+            || !mark(g, TCP_REQUEST)
+            || !owned(g)
+            || !input_guard(guard, "tcp", proxy)
+            || !expr(selection)
+                .iter()
+                .any(|s| &s["match"]["left"]["payload"]["protocol"] == family)
+        {
+            return false;
+        }
+        previous = Some(family);
+    }
+    lookups.next().is_none()
+}
+
 fn tcp_socket(
     pre: &Chain<'_>,
     nat: &Chain<'_>,
     output: &Chain<'_>,
+    input: &Chain<'_>,
     owner: &Chain<'_>,
     visible: bool,
     hooked: bool,
 ) -> TcpSocket {
+    let owner_id = match owner.rules.as_slice() {
+        [guard, _, _] => match expr(guard) {
+            [user, end] if end.get("return").is_some() => uid(user, "!="),
+            _ => None,
+        },
+        _ => None,
+    };
+    let right_uid =
+        |s: &Value| uid(s, "==").is_some_and(|id| owner_id.is_none_or(|expected| expected == id));
     let (assignment, assigned) = pre.counted("xudao tcp socket assigned", 1, |_, s| {
         matches!(s, [g @ .., user, c, end] if meta(g, "iifname", "lo") && mark(g, MARK)
-            && syn(g) && uid(user) && c.get("counter").is_some() && end.get("accept").is_some())
+            && owned(g) && syn(g) && right_uid(user) && c.get("counter").is_some() && end.get("accept").is_some())
     });
     let (drops, drop) = pre.counted("xudao tcp socket drop", 2, |i, s| {
         let [g @ .., c, end] = s else { return false };
@@ -251,26 +436,26 @@ fn tcp_socket(
                 meta(g, "iifname", "lo") && mark(g, MARK)
             }
     });
-    let (miss, fallback) = owner.counted("xudao tcp socket fallback", 1, |_, s| {
-        delivery(s).is_some_and(|g| syn(g) && g.iter().any(uid))
-    });
+    let (miss, fallback) = owner.counted(
+        "xudao tcp socket fallback",
+        1,
+        |_, s| matches!(delivery(s), Some([g @ .., user]) if syn(g) && right_uid(user)),
+    );
     let (later, established) = owner.counted("xudao tcp socket established", 1, |_, s| {
-        delivery(s).is_some_and(|g| {
-            g.iter().any(|m| {
-                m["match"]["left"]["ct"]["key"] == "state" && m["match"]["right"] == "established"
-            })
-        })
+        matches!(delivery(s), Some([flags, state])
+            if flags["match"]["left"]["payload"]["protocol"] == "tcp"
+            && flags["match"]["left"]["payload"]["field"] == "flags"
+            && matches!(flags["match"]["op"].as_str(), Some("!" | "!=")) && flags["match"]["right"] == "syn"
+            && state["match"]["left"]["ct"]["key"] == "state"
+            && matches!(state["match"]["op"].as_str(), Some("in" | "==")) && state["match"]["right"] == "established")
     });
-    let request = output.any(|s| matches!(s, [g @ .., set] if meta(g, "l4proto", "tcp") && set_mark(set, "meta", TCP_REQUEST)));
-    let lookup = pre.any(|s| {
-        matches!(s, [g @ .., proxy, jump] if meta(g, "iifname", "lo") && meta(g, "l4proto", "tcp")
-        && mark(g, TCP_REQUEST) && tproxy(proxy) && jump["jump"]["target"] == OWNER)
-    });
+    let request = output.any(|s| matches!(s, [g @ .., set] if meta(g, "l4proto", "tcp") && owned(g) && set_mark(set, "meta", TCP_REQUEST)));
     let complete = hooked
         && owner.private()
-        && nat.any(selector)
+        && owner_id.is_some()
+        && tcp_listeners(nat, pre, input)
         && request
-        && lookup
+        && drops_request(output, "tcp", TCP_REQUEST)
         && assignment
         && drops
         && miss
@@ -315,14 +500,27 @@ fn index(entries: &[Value]) -> Option<HashMap<&str, Chain<'_>>> {
                 return None;
             }
         } else {
-            if expr(object).is_empty() {
+            let statements = expr(object);
+            if statements.is_empty() {
                 return None;
+            }
+            for stmt in statements {
+                let fields = stmt.as_object()?;
+                let (name, value) = fields.iter().next()?;
+                if fields.len() != 1
+                    || (matches!(name.as_str(), "accept" | "return" | "drop") && !value.is_null())
+                {
+                    return None;
+                }
             }
             let chain = chains.entry(object["chain"].as_str()?).or_default();
             chain.rules.push(object);
         }
     }
-    Some(chains)
+    chains
+        .values()
+        .all(|c| c.header.is_some())
+        .then_some(chains)
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Option<CaptureStatus> {
@@ -347,17 +545,32 @@ pub(super) fn parse(bytes: &[u8]) -> Option<CaptureStatus> {
     // the expected priority of a hybrid output hook or require a new one.
     let udp_visible = chains.contains_key("input_udp")
         || chains.contains_key("postrouting_udp")
-        || pre.any(|s| meta(s, "l4proto", "udp") && (mark(s, UDP_REQUEST) || s.iter().any(tproxy)))
+        || pre.any(|s| {
+            meta(s, "l4proto", "udp")
+                && (mark(s, UDP_REQUEST)
+                    || s.iter().any(tproxy)
+                    || (meta(s, "iifname", "lo") && mark(s, MARK)))
+        })
         || udp.any(|s| s.iter().any(|s| set_mark(s, "meta", UDP_REQUEST)));
     let tcp_visible = ["output_tcp", "input_tcp", "postrouting_tcp", OWNER]
         .iter()
         .any(|name| chains.contains_key(name))
         || pre.tagged("xudao tcp socket ")
-        || nat.tagged("xudao tcp socket ");
+        || nat.tagged("xudao tcp socket ")
+        || nat.any(selector)
+        || pre.any(|s| meta(s, "l4proto", "tcp") && mark(s, TCP_REQUEST));
     let core = Chains {
         prerouting: pre.hook("filter", "prerouting", -150),
         output_nat: nat.hook("nat", "output", -100),
-        output_udp: udp.hook("route", "output", if udp_visible { -149 } else { -150 }),
+        output_udp: udp.hook(
+            "route",
+            "output",
+            if tun.is_empty() && udp_visible {
+                -149
+            } else {
+                -150
+            },
+        ),
     };
     let capture = if table.dormant() {
         "dormant"
@@ -369,33 +582,37 @@ pub(super) fn parse(bytes: &[u8]) -> Option<CaptureStatus> {
     } else {
         "active-looking"
     };
-    let guards = |input: &str, post: &str, protocol: &str| {
-        core.prerouting == "present"
-            && [(input, "input"), (post, "postrouting")]
-                .into_iter()
-                .all(|(name, hook)| {
-                    chain(name).hook("filter", hook, 0) == "present"
-                        && chain(name).any(|s| {
-                            let [g @ .., end] = s else { return false };
-                            end.get("drop").is_some()
-                                && (meta(g, "l4proto", protocol)
-                                    || g.iter().any(|m| {
-                                        m["match"]["left"]["payload"]["protocol"] == protocol
-                                    }))
-                        })
-                })
-    };
-    let udp_hooks = core.output_udp == "present" && guards("input_udp", "postrouting_udp", "udp");
-    let tcp_hooks = core.output_nat == "present"
+    let references = chains
+        .values()
+        .flat_map(|c| &c.rules)
+        .flat_map(|r| expr(r))
+        .filter(|s| s["jump"]["target"] == LOCAL || s["goto"]["target"] == LOCAL)
+        .count();
+    let udp_hooks = tun.is_empty()
+        && core.prerouting == "present"
+        && core.output_udp == "present"
+        && chain("input_udp").hook("filter", "input", 0) == "present"
+        && postrouting(chain("postrouting_udp"), "udp", UDP_REQUEST);
+    let tcp_hooks = core.prerouting == "present"
+        && core.output_nat == "present"
         && tcp.hook("route", "output", -99) == "present"
-        && guards("input_tcp", "postrouting_tcp", "tcp");
+        && chain("input_tcp").hook("filter", "input", 0) == "present"
+        && postrouting(chain("postrouting_tcp"), "tcp", TCP_REQUEST);
     Some(CaptureStatus {
         capture,
         pid: Some(pid),
         tun: (!tun.is_empty()).then(|| tun.to_owned()),
-        local_tcp: local_tcp(nat, chain(LOCAL), core.output_nat == "present"),
-        udp_socket: udp_socket(pre, udp, udp_visible, udp_hooks),
-        tcp_socket: tcp_socket(pre, nat, tcp, chain(OWNER), tcp_visible, tcp_hooks),
+        local_tcp: local_tcp(nat, chain(LOCAL), core.output_nat == "present", references),
+        udp_socket: udp_socket(pre, udp, chain("input_udp"), udp_visible, udp_hooks),
+        tcp_socket: tcp_socket(
+            pre,
+            nat,
+            tcp,
+            chain("input_tcp"),
+            chain(OWNER),
+            tcp_visible,
+            tcp_hooks,
+        ),
         chains: Some(core),
         lan_interfaces: None,
         routes: Vec::new(),
