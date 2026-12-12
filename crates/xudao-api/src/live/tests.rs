@@ -345,7 +345,7 @@ async fn memory_websocket_streams_rss_and_http_returns_one_snapshot() {
 async fn live_websocket_auth_keeps_query_tokens_out_of_http() {
     let (_engine, server) = controller(Some(SECRET)).await;
     let address = server.address();
-    for path in ["/connections", "/memory"] {
+    for path in ["/connections", "/memory", "/traffic", "/logs"] {
         for (query, auth) in [("", ""), ("?token=wrong", ""), ("?token=wrong", BEARER)] {
             let response = request(address, &handshake(&format!("{path}{query}"), auth)).await;
             assert!(response.starts_with("HTTP/1.1 401"), "{response}");
@@ -488,10 +488,160 @@ async fn live_subscribers_are_bounded_and_close_without_waiting_for_a_tick() {
     assert_stream_ends(&mut replacement).await;
 }
 
+#[tokio::test]
+async fn traffic_and_logs_reserve_independent_capacity_and_release_on_disconnect() {
+    let (_engine, server) = controller(Some(SECRET)).await;
+    let address = server.address();
+    let state = Arc::clone(&server.state);
+    let mut streams = Vec::new();
+    for (path, subscribers) in [
+        ("/traffic", &state.live.traffic),
+        ("/logs", &state.live.logs),
+    ] {
+        for _ in 0..MAX_STREAMS {
+            streams.push(open_websocket(address, path, BEARER).await);
+        }
+        assert_eq!(subscribers.slots.available_permits(), 0);
+        let full = request(address, &handshake(path, BEARER)).await;
+        assert!(full.starts_with("HTTP/1.1 429"), "{full}");
+        let denied = request(address, &handshake(path, "")).await;
+        assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+        let invalid = handshake(path, BEARER).replace("dGhlIHNhbXBsZSBub25jZQ==", "invalid");
+        let invalid = request(address, &invalid).await;
+        assert!(invalid.starts_with("HTTP/1.1 400"), "{invalid}");
+        let http = request(
+            address,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{BEARER}\r\n"),
+        )
+        .await;
+        assert!(http.starts_with("HTTP/1.1 426"), "{http}");
+
+        let mut closing = streams.pop().expect("subscriber");
+        closing
+            .write_all(&[0x88, 0x80, 1, 2, 3, 4])
+            .await
+            .expect("masked close");
+        assert_stream_ends(&mut closing).await;
+        let mut replacement = open_websocket(address, path, BEARER).await;
+        replacement.shutdown().await.expect("send TCP EOF");
+        assert_stream_ends(&mut replacement).await;
+        streams.push(open_websocket(address, path, BEARER).await);
+    }
+
+    let mut connections = open_websocket(address, "/connections", BEARER).await;
+    assert_eq!(
+        read_snapshot(&mut connections).await["connections"],
+        json!([])
+    );
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut memory = open_websocket(address, "/memory", BEARER).await;
+        assert!(read_snapshot(&mut memory).await["inuse"].is_u64());
+    }
+    drop(server);
+    for mut stream in streams {
+        assert_stream_ends(&mut stream).await;
+    }
+    assert_eq!(state.live.traffic.slots.available_permits(), MAX_STREAMS);
+    assert_eq!(state.live.logs.slots.available_permits(), MAX_STREAMS);
+}
+
+// A single buffered byte stalls the writer within the first frame on every platform.
+async fn slow_client(
+    path: &str,
+    subscribers: &Subscribers,
+    subscribe: impl Fn() -> Feed,
+) -> tokio::io::DuplexStream {
+    let (mut client, server) = tokio::io::duplex(1);
+    let service = hyper::service::service_fn(|request| {
+        let response = subscribers.upgrade(request.map(axum::body::Body::new), &subscribe);
+        std::future::ready(Ok::<_, std::convert::Infallible>(
+            response.expect("upgrade"),
+        ))
+    });
+    let connection = hyper::server::conn::http1::Builder::new()
+        .serve_connection(hyper_util::rt::TokioIo::new(server), service)
+        .with_upgrades();
+    let handshake = async {
+        client
+            .write_all(handshake(path, "").as_bytes())
+            .await
+            .expect("handshake");
+        read_head(&mut client).await
+    };
+    let (result, head) = timeout(Duration::from_secs(2), async {
+        tokio::join!(connection, handshake)
+    })
+    .await
+    .expect("upgrade deadline");
+    result.expect("HTTP connection");
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    client
+}
+
+#[tokio::test]
+async fn stalled_writes_time_out_and_release_slots_and_log_subscription() {
+    check_stalled_writes(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_cancels_stalled_writes_before_the_deadline() {
+    check_stalled_writes(true).await;
+}
+
+async fn check_stalled_writes(shutdown: bool) {
+    let (engine, server) = controller(None).await;
+    let state = Arc::clone(&server.state);
+    let live = &state.live;
+    let (logs, _) = broadcast::channel(1);
+    let mut log_client = slow_client("/logs", &live.logs, || Feed::Logs(logs.subscribe())).await;
+    let mut traffic_client = slow_client("/traffic", &live.traffic, || {
+        Feed::Traffic(Arc::clone(&engine))
+    })
+    .await;
+    let started = tokio::time::Instant::now();
+    logs.send(LogEvent {
+        level: "info".into(),
+        message: "stalled".into(),
+    })
+    .expect("log subscriber");
+    timeout(Duration::from_secs(3), async {
+        for client in [&mut log_client, &mut traffic_client] {
+            assert_eq!(client.read_u8().await.expect("frame start"), 0x81);
+        }
+    })
+    .await
+    .expect("both writes started");
+    for subscribers in [&live.logs, &live.traffic] {
+        assert_eq!(subscribers.slots.available_permits(), MAX_STREAMS - 1);
+    }
+    let deadline = if shutdown {
+        drop(server);
+        Duration::from_secs(1)
+    } else {
+        WRITE_TIMEOUT + Duration::from_secs(2)
+    };
+    timeout(deadline, async {
+        for subscribers in [&live.logs, &live.traffic] {
+            let _all = subscribers
+                .slots
+                .acquire_many(MAX_STREAMS as u32)
+                .await
+                .expect("open semaphore");
+            if !shutdown {
+                assert!(started.elapsed() >= WRITE_TIMEOUT);
+            }
+        }
+    })
+    .await
+    .expect("stalled subscriber retained its slot");
+    assert_eq!(logs.receiver_count(), 0);
+}
+
 async fn assert_stream_ends(stream: &mut TcpStream) {
     let mut ending = Vec::new();
     timeout(Duration::from_secs(1), stream.read_to_end(&mut ending))
         .await
-        .expect("server should close without waiting for the next snapshot")
+        .expect("server should close without waiting for the next frame")
         .expect("read EOF");
 }

@@ -6,8 +6,11 @@ use axum::http::{StatusCode, Uri, header::UPGRADE};
 use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, watch};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
+use xudao_common::{LogEvent, log_bus};
+use xudao_core::Engine;
 use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
 
 use super::{
@@ -23,20 +26,44 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const RSS_MAX_AGE: Duration = Duration::from_millis(500);
 
-pub(super) struct Snapshots {
-    subscribers: Arc<Semaphore>,
+pub(super) struct Streams {
+    snapshots: Subscribers,
+    traffic: Subscribers,
+    logs: Subscribers,
     rss: RssSampler,
-    controller_closed: watch::Receiver<()>,
 }
 
-impl Snapshots {
+impl Streams {
     pub(super) fn new(controller_closed: watch::Receiver<()>) -> Self {
         Self {
-            subscribers: Arc::new(Semaphore::new(MAX_STREAMS)),
+            snapshots: Subscribers::new(controller_closed.clone()),
+            traffic: Subscribers::new(controller_closed.clone()),
+            logs: Subscribers::new(controller_closed),
             rss: RssSampler::default(),
-            controller_closed,
         }
     }
+}
+
+pub(super) async fn traffic(
+    State(state): State<Arc<ApiState>>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    authorize_websocket(&state, &request)?;
+    state
+        .live
+        .traffic
+        .upgrade(request, || Feed::Traffic(Arc::clone(&state.engine)))
+}
+
+pub(super) async fn logs(
+    State(state): State<Arc<ApiState>>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    authorize_websocket(&state, &request)?;
+    state
+        .live
+        .logs
+        .upgrade(request, || Feed::Logs(log_bus().subscribe()))
 }
 
 pub(super) async fn connections(
@@ -46,7 +73,7 @@ pub(super) async fn connections(
     if header_contains(request.headers(), UPGRADE, "websocket") {
         authorize_websocket(&state, &request)?;
         let interval = connection_interval(request.uri())?;
-        upgrade(state, request, Snapshot::Connections, interval)
+        upgrade_snapshot(&state, request, Snapshot::Connections, interval)
     } else {
         authorize(&state, request.headers())?;
         Ok(Json(Snapshot::Connections.read(&state).await?).into_response())
@@ -62,7 +89,7 @@ pub(super) async fn memory(
         if !cfg!(any(target_os = "linux", target_os = "android")) {
             return Err(StatusCode::NOT_IMPLEMENTED);
         }
-        upgrade(state, request, Snapshot::Memory, DEFAULT_INTERVAL)
+        upgrade_snapshot(&state, request, Snapshot::Memory, DEFAULT_INTERVAL)
     } else {
         authorize(&state, request.headers())?;
         Ok(Json(Snapshot::Memory.read(&state).await?).into_response())
@@ -86,66 +113,125 @@ fn connection_interval(uri: &Uri) -> Result<Duration, StatusCode> {
     Ok(Duration::from_millis(millis))
 }
 
-fn upgrade(
-    state: Arc<ApiState>,
+fn upgrade_snapshot(
+    state: &Arc<ApiState>,
     request: Request,
     snapshot: Snapshot,
     period: Duration,
 ) -> Result<Response, StatusCode> {
     // Browsers do not enforce HTTP CORS on WebSocket handshakes.
-    authorize_browser_origin(&state, request.headers())?;
-    let response = accept_websocket(&request)?;
-    let permit = Arc::clone(&state.live.subscribers)
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    authorize_browser_origin(state, request.headers())?;
+    state.live.snapshots.upgrade(request, || {
+        Feed::Snapshots(Arc::clone(state), snapshot, period)
+    })
+}
 
-    tokio::spawn(async move {
-        let _permit = permit;
-        let mut controller_closed = state.live.controller_closed.clone();
-        let upgraded = tokio::select! {
-            _ = controller_closed.changed() => return,
-            result = hyper::upgrade::on(request) => match result {
-                Ok(upgraded) => upgraded,
-                Err(error) => {
-                    tracing::debug!(%error, "WebSocket upgrade failed");
-                    return;
+struct Subscribers {
+    slots: Arc<Semaphore>,
+    controller_closed: watch::Receiver<()>,
+}
+
+impl Subscribers {
+    fn new(controller_closed: watch::Receiver<()>) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_STREAMS)),
+            controller_closed,
+        }
+    }
+
+    fn upgrade(
+        &self,
+        request: Request,
+        subscribe: impl FnOnce() -> Feed,
+    ) -> Result<Response, StatusCode> {
+        let response = accept_websocket(&request)?;
+        let permit = Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        // Subscribe after admission but before the client can act on the 101.
+        let feed = subscribe();
+        let mut controller_closed = self.controller_closed.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let run = async {
+                match hyper::upgrade::on(request).await {
+                    Ok(upgraded) => feed.serve(hyper_util::rt::TokioIo::new(upgraded)).await,
+                    Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
                 }
-            },
+            };
+            tokio::select! {
+                biased;
+                _ = controller_closed.changed() => {},
+                _ = run => {},
+            }
+        });
+        Ok(response)
+    }
+}
+
+enum Feed {
+    Snapshots(Arc<ApiState>, Snapshot, Duration),
+    Traffic(Arc<Engine>),
+    Logs(broadcast::Receiver<LogEvent>),
+}
+
+impl Feed {
+    async fn serve(self, stream: impl AsyncRead + AsyncWrite + Unpin) {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let result = tokio::select! {
+            result = read_websocket(&mut reader) => result,
+            result = self.send(&mut writer) => result,
         };
-        let (mut reader, mut writer) = tokio::io::split(hyper_util::rt::TokioIo::new(upgraded));
-        let send = async {
-            let mut ticks = interval(period);
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                ticks.tick().await;
-                let value = match snapshot.read(&state).await {
-                    Ok(value) => value,
-                    Err(status) => {
-                        tracing::debug!(%status, "WebSocket snapshot failed");
-                        break;
-                    }
-                };
-                let payload = value.to_string();
-                if !matches!(
-                    timeout(
-                        WRITE_TIMEOUT,
-                        write_text_frame(&mut writer, payload.as_bytes())
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    break;
+        if let Err(error) = result {
+            tracing::debug!(%error, "WebSocket closed");
+        }
+    }
+
+    async fn send(self, writer: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+        match self {
+            Self::Snapshots(state, snapshot, period) => {
+                let mut ticks = interval(period);
+                ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    ticks.tick().await;
+                    let value = match snapshot.read(&state).await {
+                        Ok(value) => value,
+                        Err(status) => {
+                            tracing::debug!(%status, "WebSocket snapshot failed");
+                            return Ok(());
+                        }
+                    };
+                    send_frame(writer, &value.to_string()).await?;
                 }
             }
-        };
-        tokio::select! {
-            _ = controller_closed.changed() => {},
-            _ = read_websocket(&mut reader) => {},
-            _ = send => {},
+            Self::Traffic(engine) => {
+                let mut last = engine.tracker().totals();
+                loop {
+                    tokio::time::sleep(DEFAULT_INTERVAL).await;
+                    let total = engine.tracker().totals();
+                    let upload = total.0.saturating_sub(last.0);
+                    let download = total.1.saturating_sub(last.1);
+                    last = total;
+                    let payload = format!("{{\"up\":{upload},\"down\":{download}}}");
+                    send_frame(writer, &payload).await?;
+                }
+            }
+            Self::Logs(mut receiver) => loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        let payload = json!({ "type": event.level, "payload": event.message });
+                        send_frame(writer, &payload.to_string()).await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            },
         }
-    });
+    }
+}
 
-    Ok(response)
+async fn send_frame(writer: &mut (impl AsyncWrite + Unpin), payload: &str) -> std::io::Result<()> {
+    timeout(WRITE_TIMEOUT, write_text_frame(writer, payload.as_bytes())).await?
 }
 
 enum Snapshot {
