@@ -24,6 +24,9 @@ const BYPASS4_SET: &str = "bypass4";
 const ADMISSION_CHAIN: &str = "ebpf_admit";
 const TABLE_OWNER: &str = "xudao-datapath";
 const TCP_REDIRECT_COMMENT: &str = "xudao local tcp redirect";
+// Reserve these label indices across restarts, including builds without
+// eBPF. nft's unqualified list test matches ANY bit.
+const TCP_LABELS: [u8; 12] = [47, 55, 63, 72, 79, 86, 93, 100, 104, 108, 115, 119];
 const ROUTE_PROTOCOL: &str = "242";
 const IPV6_ROUTE_METRIC: &str = "1024";
 
@@ -605,6 +608,55 @@ pub(crate) fn prepare_udp_socket(
     prepare_capture(port, dns, block_quic, ipv6_tcp, Capture::Socket(udp), None)
 }
 
+fn tcp_labels() -> String {
+    TCP_LABELS.map(|bit| bit.to_string()).join(" | ")
+}
+
+fn tcp_owner_match() -> String {
+    let bits = tcp_labels();
+    format!("ct label & ({bits}) == ({bits})")
+}
+
+// A confirmed SYN can outlive the table and its listener. Its empty DNAT
+// binding skips output_nat even on retransmission. Protect that connection
+// on every legacy capture path, including optional socket fallback.
+fn install_capture(
+    mut batch: String,
+    tcp_socket: bool,
+    mut install: impl FnMut(&str) -> Result<(), DataPathError>,
+) -> Result<bool, DataPathError> {
+    if tcp_socket {
+        install(&batch)?;
+        return Ok(false);
+    }
+    let base = batch.len();
+    let guard = format!(
+        "add rule inet {TABLE_NAME} stale_tcp meta l4proto tcp ct direction original {} drop",
+        tcp_owner_match()
+    );
+    batch.push_str(&format!(
+        "add chain inet {TABLE_NAME} stale_tcp {{ type filter hook output priority -99; }}\n{guard}\n"
+    ));
+    match install(&batch) {
+        Ok(()) => Ok(true),
+        // Without connlabel support this kernel cannot have selected a flow.
+        // Retry only a specific rejection of the read-only guard. nft rolls
+        // back the entire first batch, including the exclusive table claim.
+        Err(DataPathError::CommandFailed { stderr, .. })
+            if stderr
+                .lines()
+                .zip(stderr.lines().skip(1))
+                .any(|(message, line)| {
+                    message.ends_with("Operation not supported") && line.trim() == guard
+                }) =>
+        {
+            install(&batch[..base])?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn prepare_capture(
     port: u16,
     dns: Option<DnsRedirect>,
@@ -642,14 +694,15 @@ fn prepare_capture(
     let owner = capture.owner();
     // Claim the table exclusively before touching routes. Activate its hooks
     // only once every family they can mark has a policy route and rule.
-    run_nft(&capture_script(
+    let batch = capture_script(
         port,
         dns,
         block_quic,
         ipv6_tcp,
         capture,
         tcp.unwrap_or_default(),
-    ))?;
+    );
+    let stale_guard = install_capture(batch, tcp_socket, run_nft)?;
     let mut guard = Guard {
         owner,
         handle: None,
@@ -663,6 +716,7 @@ fn prepare_capture(
         #[cfg(feature = "ebpf")]
         udp_link: None,
     };
+
     // Record the dormant base rules before any eBPF scope can add its jumps.
     let installed = current_table(health::deadline())?;
     if !installed.table.owned_by(&guard.owner, None) {
@@ -671,7 +725,7 @@ fn prepare_capture(
         ));
     }
     guard.handle = Some(installed.table.handle);
-    guard.rules = installed.capture_rules(capture, block_quic, tcp_socket)?;
+    guard.rules = installed.capture_rules(capture, block_quic, tcp_socket, stale_guard)?;
     for ipv6 in [false, true] {
         if ipv6 && !ipv6_local {
             continue;
@@ -1055,7 +1109,8 @@ fn run_nft(script: &str) -> Result<(), DataPathError> {
 }
 
 fn run_nft_batch(args: &[&str], script: &str) -> Result<(), DataPathError> {
-    let mut child = Command::new("nft")
+    let mut child = Command::new(NFT_PROGRAM)
+        .env("LC_ALL", "C")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1326,6 +1381,38 @@ mod tests {
             (json!({"src": "all", "table": "main"}), false),
         ] {
             assert_eq!(rule_excludes_mark(&rule, UDP_MARK), disjoint, "{rule}");
+        }
+    }
+
+    #[test]
+    fn only_unsupported_connlabels_can_omit_the_legacy_guard() {
+        let base = script(7891, None, false, true, Tcp);
+        for (socket, reason, expected_retry) in [
+            (false, "Operation not supported", true),
+            (false, "Operation not permitted", false),
+            (false, "No buffer space available", false),
+            (true, "Operation not supported", false),
+        ] {
+            let mut calls = 0;
+            let result = install_capture(base.clone(), socket, |batch| {
+                calls += 1;
+                if calls > 1 {
+                    assert_eq!(batch, base);
+                    return Ok(());
+                }
+                let line = batch.lines().last().unwrap();
+                if !socket {
+                    assert!(line.contains(&tcp_owner_match()));
+                    assert!(!line.contains("ct mark"));
+                }
+                Err(DataPathError::CommandFailed {
+                    program: NFT_PROGRAM,
+                    args: "-f -".into(),
+                    stderr: format!("Error: Could not process rule: {reason}\n{line}\n^^^^"),
+                })
+            });
+            assert_eq!(matches!(result, Ok(false)), expected_retry);
+            assert_eq!(calls, if expected_retry { 2 } else { 1 });
         }
     }
 

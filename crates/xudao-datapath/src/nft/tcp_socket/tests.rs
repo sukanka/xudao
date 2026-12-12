@@ -1,12 +1,17 @@
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::os::fd::AsFd;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Socket, Type};
 
 use super::*;
 use crate::nft::tests::{chain_body, dns, packets};
-use crate::nft::{DnsTargets, capture_script, health, run_ip, run_nft, script};
+use crate::nft::{
+    DnsTargets, TCP_LABELS, apply, apply_udp_socket, capture_script, health, run_ip, run_nft,
+    script,
+};
 
 const TCP: TcpSocketCapture = TcpSocketCapture {
     v4_port: Some(34567),
@@ -78,7 +83,11 @@ fn socket_selection_preserves_exemptions_and_both_udp_backends() {
             "tcp sport != { 0, 53 }",
             "tcp dport != { 0, 53 }",
             SYN,
-            "ct mark 0 ct mark set 0x40 return",
+            &format!(
+                "ct mark 0 ct label set {} {} ct mark set 0x40 return",
+                tcp_labels(),
+                tcp_owner_match()
+            ),
         ] {
             assert_eq!(nat.matches(gate).count(), 2, "{gate}");
         }
@@ -113,9 +122,11 @@ fn only_verified_original_tcp_can_reach_the_owner_exception() {
     let route = chain_body(&rules, "output_tcp");
     assert!(route.contains("type route hook output priority -99;"));
     assert!(route.contains("meta mark 0x4 return"));
-    assert!(
-        route.contains("meta l4proto tcp ct direction original ct mark 0x40 meta mark set 0x41")
-    );
+    let owned = tcp_owner_match();
+    assert!(route.contains(&format!(
+        "meta l4proto tcp ct direction original {owned} meta mark set 0x41"
+    )));
+    assert!(!route.contains("ct mark"));
     assert!(!route.contains("flags"));
     let pre = chain_body(&rules, "prerouting");
     let uid = rustix::process::geteuid().as_raw();
@@ -123,7 +134,7 @@ fn only_verified_original_tcp_can_reach_the_owner_exception() {
     assert!(local.contains(&format!("meta mark 0x1 ct state new {SYN} meta skuid {uid} counter accept comment \"xudao tcp socket assigned\"")));
     for target in ["ip to 127.0.0.1:34567", "ip6 to [::1]:34568"] {
         let delivery = local.lines().find(|line| line.contains(target)).unwrap();
-        assert!(delivery.contains("iifname \"lo\" meta l4proto tcp ct direction original ct mark 0x40 ct status & (dnat | snat) == 0 meta mark 0x41"));
+        assert!(delivery.contains(&format!("iifname \"lo\" meta l4proto tcp ct direction original {owned} ct status & (dnat | snat) == 0 meta mark 0x41")));
         assert!(delivery.ends_with(&format!("tproxy {target} jump tcp_socket_owner")));
     }
     assert!(local.contains("meta mark 0x41 counter drop comment \"xudao tcp socket drop\""));
@@ -142,9 +153,10 @@ fn only_verified_original_tcp_can_reach_the_owner_exception() {
     assert!(input.contains("ip6 daddr ::1 tcp dport 34568 drop"));
     let post = chain_body(&rules, "postrouting_tcp");
     assert!(post.contains("oifname != \"lo\" meta l4proto tcp meta mark { 0x1, 0x41 } drop"));
-    assert!(
-        post.contains("oifname != \"lo\" meta l4proto tcp ct direction original ct mark 0x40 drop")
-    );
+    assert!(post.contains(&format!(
+        "oifname != \"lo\" meta l4proto tcp ct direction original {owned} drop"
+    )));
+    assert!(!post.contains("ct mark"));
 }
 
 #[test]
@@ -217,10 +229,19 @@ fn ip(command: &str) {
 
 fn namespace() {
     assert_eq!(std::env::var("XUDAO_TCP_SOCKET_NETNS").as_deref(), Ok("1"));
-    assert_ne!(
-        std::fs::read_link("/proc/self/ns/net").unwrap(),
-        std::fs::read_link("/proc/1/ns/net").unwrap()
-    );
+    // A service-capability child cannot read PID 1's namespace symlink.
+    // Its privileged launcher may pass an already-open init netns fd.
+    let init = std::fs::read_link("/proc/1/ns/net").unwrap_or_else(|error| {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let fd: u32 = std::env::var("XUDAO_INIT_NETNS_FD")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+        assert!(link.as_os_str().as_encoded_bytes().starts_with(b"net:["));
+        link
+    });
+    assert_ne!(std::fs::read_link("/proc/self/ns/net").unwrap(), init);
     for command in [
         "link set lo up",
         "link add name xu0 type veth peer name peer0",
@@ -274,6 +295,176 @@ fn exchange(listener: &TcpListener, remote: &str) {
 
 #[test]
 #[ignore = "requires sudo -n unshare -n with XUDAO_TCP_SOCKET_NETNS=1"]
+fn netns_existing_foreign_connections_keep_their_mark_and_path() {
+    namespace();
+    // One connection with just the mark and one missing each signature bit.
+    // The foreign writer is gone before either capture mode starts.
+    let mut batch = String::from(
+        "add table inet old_fw\n\
+         add chain inet old_fw out { type filter hook output priority -150; }\n\
+         add table inet observe\n\
+         add chain inet observe out { type filter hook output priority 10; }\n\
+         add rule inet observe out ct direction original ct mark 0x40 meta mark 0 counter comment \"foreign\"\n\
+         add rule inet observe out meta mark 0x41 counter comment \"stolen\"\n",
+    );
+    let mut listeners = Vec::new();
+    for missing in std::iter::once(None).chain(TCP_LABELS.map(Some)) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _ = write!(
+            batch,
+            "add rule inet old_fw out tcp dport {port} ct mark set 0x40"
+        );
+        if let Some(missing) = missing {
+            let partial = TCP_LABELS
+                .iter()
+                .filter(|bit| **bit != missing)
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let _ = write!(batch, " ct label set {partial}");
+        }
+        batch.push('\n');
+        listeners.push(listener);
+    }
+    run_nft(&batch).unwrap();
+    let mut connections = Vec::new();
+    for listener in listeners {
+        let client =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(2))
+                .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        connections.push((client, server));
+    }
+    run_nft("delete table inet old_fw\n").unwrap();
+    for socket in [true, false] {
+        let guard = if socket {
+            prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Tun(tun()), TCP)
+                .unwrap()
+                .activate()
+                .unwrap()
+        } else {
+            apply(7891, None, false, true, None).unwrap()
+        };
+        guard.check_capture().unwrap();
+        let before = packets("foreign");
+        for (client, server) in &mut connections {
+            client.write_all(b"live").unwrap();
+            let mut data = [0; 4];
+            server.read_exact(&mut data).unwrap();
+            assert_eq!(&data, b"live");
+        }
+        assert!(packets("foreign") >= before + connections.len() as u64);
+        assert_eq!(packets("stolen"), 0);
+    }
+}
+
+#[test]
+#[ignore = "requires sudo -n unshare -n with XUDAO_TCP_SOCKET_NETNS=1"]
+fn netns_clearing_the_mark_on_syn_ack_preserves_delivery() {
+    namespace();
+    let v4 = listener("127.0.0.1:0");
+    let v6 = listener("[::1]:0");
+    let tcp = TcpSocketCapture {
+        v4_port: Some(v4.local_addr().unwrap().port()),
+        v6_port: Some(v6.local_addr().unwrap().port()),
+    };
+    let guard = prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Tun(tun()), tcp)
+        .unwrap()
+        .activate()
+        .unwrap();
+    run_nft(
+        "add table inet late\n\
+         add chain inet late out { type filter hook output priority 10; }\n\
+         add rule inet late out ct direction reply tcp flags & (syn | ack) == (syn | ack) ct mark 0x40 ct mark set 0 counter comment \"cleared\"\n\
+         add rule inet late out ct direction original ct mark 0 meta mark 0x41 counter comment \"still owned\"\n\
+         add chain inet late wire { type filter hook postrouting priority 10; }\n\
+         add rule inet late wire oifname != \"lo\" meta l4proto tcp counter drop comment \"escaped\"\n",
+    ).unwrap();
+    exchange(&v4, "192.0.2.2");
+    exchange(&v6, "2001:db8::2");
+    assert_eq!(packets("cleared"), 2);
+    assert!(packets("still owned") >= 4);
+    assert_eq!(packets("escaped"), 0);
+    run_nft("delete table inet late\n").unwrap();
+    guard.check_capture().unwrap();
+}
+
+#[test]
+#[ignore = "requires sudo -n unshare -n with XUDAO_TCP_SOCKET_NETNS=1"]
+fn netns_pending_syn_cannot_escape_on_legacy_restart() {
+    namespace();
+    let private = listener("127.0.0.1:0");
+    let tcp = TcpSocketCapture {
+        v4_port: Some(private.local_addr().unwrap().port()),
+        v6_port: None,
+    };
+    // Keep the real client in SYN_SENT. Only a later INPUT hook drops the
+    // selected SYN, after conntrack confirmation and the empty NAT binding.
+    run_nft(
+        "add table inet observe\n\
+         add chain inet observe later { type filter hook input priority 11; }\n\
+         add rule inet observe later iifname \"lo\" tcp dport 19090 ct status confirmed meta mark 0x1 counter drop comment \"pending\"\n\
+         add chain inet observe before { type filter hook output priority -110; }\n\
+         add rule inet observe before tcp dport 19090 ct status confirmed ct mark 0x40 counter comment \"retry\"\n\
+         add chain inet observe after { type filter hook output priority 10; }\n\
+         add rule inet observe after tcp dport 19090 ct status confirmed counter comment \"uncaught retry\"\n\
+         add chain inet observe wire { type filter hook postrouting priority 10; }\n\
+         add rule inet observe wire oifname != \"lo\" tcp dport 19090 counter comment \"escaped\"\n",
+    ).unwrap();
+    let prepared =
+        prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Tun(tun()), tcp).unwrap();
+    let link = crate::ebpf::TcpSocketLink::attach(Some(private.as_fd()), None).unwrap();
+    let guard = prepared.activate_tcp_socket(link, None).unwrap();
+    let client = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    client.set_nonblocking(true).unwrap();
+    let remote: SocketAddr = "192.0.2.2:19090".parse().unwrap();
+    assert_eq!(
+        client.connect(&remote.into()).unwrap_err().raw_os_error(),
+        Some(libc::EINPROGRESS)
+    );
+    assert_eq!(packets("pending"), 1);
+    assert_eq!(packets("xudao tcp socket assigned"), 1);
+    assert_eq!(packets("escaped"), 0);
+    assert_eq!(packets("uncaught retry"), 0);
+    drop((guard, private));
+    assert!(health::table_listing(health::deadline()).unwrap().is_none());
+    run_nft("flush chain inet observe later\n").unwrap();
+    for udp_socket in [false, true] {
+        let legacy = if udp_socket {
+            apply_udp_socket(7891, None, false, true, sockets()).unwrap()
+        } else {
+            apply(7891, None, false, true, Some(tun())).unwrap()
+        };
+        legacy.check_capture().unwrap();
+        let before = packets("retry");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while packets("retry") == before {
+            assert!(
+                Instant::now() < deadline,
+                "pending client never retransmitted"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(packets("escaped"), 0);
+        assert_eq!(packets("uncaught retry"), 0);
+        assert!(client.take_error().unwrap().is_none());
+        run_nft("flush chain inet xudao stale_tcp\n").unwrap();
+        assert!(matches!(
+            legacy.check_capture(),
+            Err(DataPathError::NftCapture(_))
+        ));
+        drop(legacy);
+    }
+    drop(client);
+    assert!(health::table_listing(health::deadline()).unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires sudo -n unshare -n with XUDAO_TCP_SOCKET_NETNS=1"]
 fn netns_tcp_socket_conflicts_and_rollback() {
     namespace();
     let prepare = || prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Tun(tun()), TCP);
@@ -297,6 +488,7 @@ fn netns_tcp_socket_conflicts_and_rollback() {
     }
     for body in [
         "type filter hook output priority -150; ct mark set 0x40",
+        "type filter hook input priority 10; ct label set 47 | 63",
         "type filter hook prerouting priority 10; meta mark set ct mark",
         "type nat hook output priority -101; tcp dport 443 redirect to :8000",
         "type filter hook postrouting priority 0; tcp dport 443 tcp dport set 8443",

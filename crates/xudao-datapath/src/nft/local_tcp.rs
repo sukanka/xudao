@@ -273,9 +273,12 @@ fn capture_anchor(rules: &[Value]) -> Result<usize, EbpfError> {
     }
     if rules[..index].iter().any(|rule| {
         rule["expr"].as_array().is_some_and(|exprs| {
-            exprs
-                .iter()
-                .any(|expr| expr["mangle"]["key"]["ct"]["key"] == "mark")
+            exprs.iter().any(|expr| {
+                matches!(
+                    expr["mangle"]["key"]["ct"]["key"].as_str(),
+                    Some("mark" | "label")
+                )
+            })
         })
     }) {
         return Err(hook_error("untagged conntrack writer before TCP capture"));
@@ -284,12 +287,16 @@ fn capture_anchor(rules: &[Value]) -> Result<usize, EbpfError> {
 }
 
 fn socket_selector(rule: &Value, proto: &str) -> bool {
-    let Some([gates @ .., zero, set, verdict]) = rule["expr"].as_array().map(Vec::as_slice) else {
+    let Some([gates @ .., zero, label, verify, set, verdict]) =
+        rule["expr"].as_array().map(Vec::as_slice)
+    else {
         return false;
     };
     // nft can elide the explicit nfproto/l4proto tests when a payload match
     // already implies them. Check the family-specific header and TCP flags.
     let matches = gates.iter().map(|gate| &gate["match"]);
+    let signature = serde_json::json!({"|": super::TCP_LABELS});
+    let check = &verify["match"];
     gates.iter().all(|gate| gate.get("match").is_some())
         && matches
             .clone()
@@ -311,6 +318,12 @@ fn socket_selector(rule: &Value, proto: &str) -> bool {
         && zero["match"]["left"]["ct"]["key"] == "mark"
         && zero["match"]["op"] == "=="
         && zero["match"]["right"] == 0
+        && label["mangle"]["key"]["ct"]["key"] == "label"
+        && label["mangle"]["value"] == signature
+        && check["op"] == "=="
+        && check["left"]["&"][0]["ct"]["key"] == "label"
+        && check["left"]["&"][1] == signature
+        && check["right"] == signature
         && set["mangle"]["key"]["ct"]["key"] == "mark"
         && set["mangle"]["value"] == tcp_socket::CONNTRACK_MARK
         && verdict.get("return").is_some()
@@ -1275,6 +1288,8 @@ mod tests {
                 {"match":{"left":{"ct":{"key":"direction"}},"op":"==","right":"original"}},
                 {"match":{"left":{"&":[{"payload":{"protocol":"tcp","field":"flags"}},15]},"op":"==","right":"syn"}},
                 {"match":{"left":{"ct":{"key":"mark"}},"op":"==","right":0}},
+                {"mangle":{"key":{"ct":{"key":"label"}},"value":{"|":super::super::TCP_LABELS}}},
+                {"match":{"left":{"&":[{"ct":{"key":"label"}},{"|":super::super::TCP_LABELS}]},"op":"==","right":{"|":super::super::TCP_LABELS}}},
                 {"mangle":{"key":{"ct":{"key":"mark"}},"value":64}},
                 {"return":null}
             ]})
@@ -1292,11 +1307,17 @@ mod tests {
             assert_eq!(capture_anchor(&rules).unwrap(), 1);
         }
         let mut wrong_mark = v4.clone();
-        wrong_mark["expr"][6]["mangle"]["value"] = json!(8);
+        wrong_mark["expr"][8]["mangle"]["value"] = json!(8);
+        let mut wrong_labels = v4.clone();
+        wrong_labels["expr"][6]["mangle"]["value"] = json!(47);
+        let mut any_bit = v4.clone();
+        any_bit["expr"][7]["match"]["op"] = json!("in");
         let mut untagged = v4.clone();
         untagged["comment"] = json!("other");
         for rules in [
             vec![wrong_mark, redirect.clone()],
+            vec![wrong_labels, redirect.clone()],
+            vec![any_bit, redirect.clone()],
             vec![untagged, redirect.clone()],
             vec![v4.clone(), json!({}), redirect.clone()],
             vec![v4.clone(), v4.clone(), redirect.clone()],

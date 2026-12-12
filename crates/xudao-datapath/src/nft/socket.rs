@@ -91,6 +91,11 @@ impl Mode {
         {
             let key = &stmt["mangle"]["key"];
             let xt = stmt["xt"]["name"].as_str();
+            if self.tcp && (key["ct"]["key"] == "label" || xt == Some("connlabel")) {
+                return Err(DataPathError::NftOwnership(
+                    "a conntrack label writer can conflict with TCP socket ownership".into(),
+                ));
+            }
             if self.tcp && (key["ct"]["key"] == "mark" || xt == Some("CONNMARK")) {
                 return Err(DataPathError::NftOwnership(format!(
                     "a conntrack mark writer can conflict with TCP socket mark {:#x}",
@@ -385,6 +390,8 @@ mod tests {
             json!({"mangle":{"key":{"meta":{"key":"mark"}},"value":{"ct":{"key":"mark"}}}}),
             json!({"mangle":{"key":{"ct":{"key":"mark"}},"value":64}}),
             json!({"xt":{"name":"CONNMARK"}}),
+            json!({"mangle":{"key":{"ct":{"key":"label"}},"value":119}}),
+            json!({"xt":{"name":"connlabel"}}),
             json!({"mangle":{"key":{"payload":{"protocol":"tcp","field":"dport"}},"value":8080}}),
             json!({"mangle":{"key":{"payload":{"protocol":"ip6","field":"daddr"}},"value":"::1"}}),
             json!({"mangle":{"key":{"payload":{"base":"th","offset":16,"len":16}},"value":443}}),
