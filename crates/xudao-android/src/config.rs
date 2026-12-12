@@ -98,7 +98,11 @@ fn normalize(config: &mut Config, warnings: &mut Vec<String>, mtu: u16) -> Resul
             "Android VPN does not support routing marks".into(),
         ));
     }
-    if config.ebpf.enable || config.ebpf.local_tcp || config.ebpf.udp_socket || config.ebpf.require
+    if config.ebpf.enable
+        || config.ebpf.local_tcp
+        || config.ebpf.tcp_socket
+        || config.ebpf.udp_socket
+        || config.ebpf.require
     {
         return Err(ConfigError::Unsupported(
             "eBPF requires a rooted Android datapath".into(),

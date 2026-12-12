@@ -7,8 +7,8 @@ use std::process::Command;
 /// reply tuple, ordinary TCP/DNS/QUIC punts, generation reloads and delayed
 /// marks, missing-TUN fallback, and owned-state cleanup after SIGTERM.
 ///
-/// This target also covers [`local_tcp_direct_netns`], [`ebpf_udp_socket_netns`]
-/// and their combined service profile [`ebpf_udp_socket_local_tcp_netns`].
+/// This target also covers [`local_tcp_direct_netns`], [`ebpf_udp_socket_netns`],
+/// [`ebpf_tcp_socket_netns`] and their combined service profiles.
 ///
 /// This test is ignored because it needs root, Linux 6.18+ with BTF, bpftool,
 /// nftables, iproute2, python3, and network namespaces. The binary must embed
@@ -82,10 +82,27 @@ fn ebpf_udp_socket_local_tcp_netns() {
     run_python_netns("ebpf_udp_socket.py", &["--profile", "combined"]);
 }
 
+/// Exercise dual-stack local TCP assignment, TPROXY and REDIRECT with TUN UDP.
+/// No LAN or compiled DIRECT plan is required. Check reload and missing CAP_BPF.
+#[test]
+#[ignore = "requires root, TUN, TCX, bpftool, nftables, iproute2, setpriv/prlimit, Python 3.12+ and network namespaces"]
+fn ebpf_tcp_socket_netns() {
+    run_python_netns("ebpf_tcp_socket.py", &[]);
+}
+
+/// Exercise TCP and UDP assignment alongside local TCP DIRECT without a TUN.
+/// Check TCP link loss, required rollback and independent optional fallback.
+#[test]
+#[ignore = "requires root, TCX, xt_bpf/nft_compat, bpftool, nftables, iproute2, setpriv/prlimit, Python 3.12+ and network namespaces"]
+fn ebpf_tcp_socket_combined_netns() {
+    run_python_netns("ebpf_tcp_socket.py", &["--profile", "combined"]);
+}
+
 fn run_python_netns(harness: &str, args: &[&str]) {
     run_netns(harness, |script, binary| {
         let mut command = Command::new("python3");
         command
+            .arg("-B")
             .arg(script)
             .arg("--run")
             .arg("--bin")
@@ -96,7 +113,7 @@ fn run_python_netns(harness: &str, args: &[&str]) {
 }
 
 fn run_netns(harness: &str, command: impl FnOnce(&Path, &Path) -> Command) {
-    if std::env::var_os("XUDAO_NETNS_E2E").is_none() {
+    if std::env::var("XUDAO_NETNS_E2E").as_deref() != Ok("1") {
         eprintln!("set XUDAO_NETNS_E2E=1 to run the network-namespace harness");
         return;
     }

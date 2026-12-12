@@ -16,6 +16,6 @@ fi
 
 cd "$repo_root"
 
-# Share both compilation passes and the final object checks with cargo xtask.
+# Share all compilation passes and the final object checks with cargo xtask.
 export CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER="$linker"
 exec cargo run --locked --package xtask -- ebpf build

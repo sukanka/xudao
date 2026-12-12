@@ -1,9 +1,9 @@
 //! Local-output TCP DIRECT admission through `nft_compat` `xt_bpf`.
 //!
 //! The private `local_tcp_direct` chain is reachable only from two jumps in
-//! `output_nat`, immediately before the generic TCP redirect. It contains one
+//! `output_nat`, immediately before TCP socket selection or REDIRECT. It contains one
 //! `xt_bpf` revision 1 `FD_ELF` match, a counter, and `accept`. A successful
-//! match ends the `output_nat` base chain; a miss falls through to the redirect.
+//! match ends the `output_nat` base chain. A miss falls through to capture.
 //!
 //! The rule is inserted while the classifier publication state is zero. The
 //! caller enables the generation only after userspace state is published.
@@ -17,6 +17,7 @@ use crate::ebpf::EbpfError;
 
 use super::{
     TABLE_NAME, TCP_REDIRECT_COMMENT, is_missing_object, nft_command, owned_table_handle, run_nft,
+    tcp_socket,
 };
 
 const LOCAL_CHAIN: &str = "local_tcp_direct";
@@ -71,6 +72,7 @@ const _: () = assert!(std::mem::offset_of!(XtBpfInfoV1, filter) == 520);
 /// Owned local-output TCP DIRECT hook.
 pub(crate) struct LocalTcpHook {
     table_handle: u64,
+    capture_tail: Vec<Value>,
     installed: bool,
 }
 
@@ -89,7 +91,12 @@ impl LocalTcpHook {
                 "private chain `{LOCAL_CHAIN}` already exists"
             )));
         }
-        let redirect = redirect_handle()?;
+        let mut rules = rules_in(OUTPUT_NAT_CHAIN)?;
+        let index = capture_anchor(&rules)?;
+        let anchor = rules[index]["handle"]
+            .as_u64()
+            .ok_or_else(|| hook_error("missing TCP capture rule handle"))?;
+        let capture_tail = rules.split_off(index);
         // Create the chain in its own transaction. If this fails, including a
         // race that reveals a foreign chain, this attempt created nothing and
         // must not clean anything up.
@@ -98,7 +105,7 @@ impl LocalTcpHook {
         }
         // The dispatch insert is atomic. On failure only the empty chain
         // created above belongs to this attempt.
-        if let Err(error) = run_nft(&dispatch_script(redirect)) {
+        if let Err(error) = run_nft(&dispatch_script(anchor)) {
             let _ = cleanup_empty_chain();
             return Err(nft_error(error));
         }
@@ -108,6 +115,7 @@ impl LocalTcpHook {
         }
         let mut hook = Self {
             table_handle,
+            capture_tail,
             installed: true,
         };
         if let Err(error) = hook.revalidate() {
@@ -125,7 +133,7 @@ impl LocalTcpHook {
         }
         self.verify_table_owner()?;
         validate_reservation()?;
-        verify_dispatch()?;
+        verify_dispatch(&rules_in(OUTPUT_NAT_CHAIN)?, &self.capture_tail)?;
         verify_chain()?;
         verify_references()
     }
@@ -171,10 +179,10 @@ fn chain_create_script() -> String {
     format!("create chain inet {TABLE_NAME} {LOCAL_CHAIN}\n")
 }
 
-fn dispatch_script(redirect: u64) -> String {
+fn dispatch_script(anchor: u64) -> String {
     format!(
-        "insert rule inet {TABLE_NAME} {OUTPUT_NAT_CHAIN} position {redirect} {v4} jump {LOCAL_CHAIN} comment \"{JUMP_V4_COMMENT}\"\n\
-         insert rule inet {TABLE_NAME} {OUTPUT_NAT_CHAIN} position {redirect} {v6} jump {LOCAL_CHAIN} comment \"{JUMP_V6_COMMENT}\"\n",
+        "insert rule inet {TABLE_NAME} {OUTPUT_NAT_CHAIN} position {anchor} {v4} jump {LOCAL_CHAIN} comment \"{JUMP_V4_COMMENT}\"\n\
+         insert rule inet {TABLE_NAME} {OUTPUT_NAT_CHAIN} position {anchor} {v6} jump {LOCAL_CHAIN} comment \"{JUMP_V6_COMMENT}\"\n",
         v4 = gate("ipv4"),
         v6 = gate("ipv6"),
     )
@@ -237,34 +245,95 @@ fn rules_in(chain: &str) -> Result<Vec<Value>, EbpfError> {
     rules_in_opt(chain)?.ok_or_else(|| hook_error(format!("nft chain `{chain}` is missing")))
 }
 
-fn redirect_handle() -> Result<u64, EbpfError> {
-    let rules = rules_in(OUTPUT_NAT_CHAIN)?;
-    let mut found = None;
-    for rule in &rules {
-        if rule["comment"] == TCP_REDIRECT_COMMENT {
-            if found.is_some() {
-                return Err(hook_error("multiple tagged TCP redirect rules"));
-            }
-            found = Some(rule);
+// The only valid tail is [v4 selection] [v6 selection] generic redirect.
+// Inserting at REDIRECT unconditionally would let socket selection steal DIRECT.
+fn capture_anchor(rules: &[Value]) -> Result<usize, EbpfError> {
+    let mut index = index_of_comment(rules, TCP_REDIRECT_COMMENT)?;
+    let redirect = rules[index]["expr"].as_array().map(Vec::as_slice);
+    if index + 1 != rules.len()
+        || !matches!(redirect, Some([protocol, action])
+        if protocol["match"]["left"]["meta"]["key"] == "l4proto"
+        && protocol["match"]["op"] == "==" && protocol["match"]["right"] == "tcp"
+        && action["redirect"]["port"].as_u64().is_some_and(|p| (1..=65535).contains(&p)))
+    {
+        return Err(hook_error("invalid terminal TCP redirect"));
+    }
+    for (tag, proto) in [
+        (tcp_socket::SELECT_V6, "ip6"),
+        (tcp_socket::SELECT_V4, "ip"),
+    ] {
+        if count_comment(rules, tag) == 0 {
+            continue;
         }
+        let position = index_of_comment(rules, tag)?;
+        if position + 1 != index || !socket_selector(&rules[position], proto) {
+            return Err(hook_error("invalid TCP socket selection before redirect"));
+        }
+        index = position;
     }
-    let rule = found.ok_or_else(|| hook_error("tagged generic TCP redirect rule is missing"))?;
-    let handle = rule["handle"]
-        .as_u64()
-        .ok_or_else(|| hook_error("TCP redirect rule handle is missing"))?;
-    let is_redirect = rule["expr"]
-        .as_array()
-        .is_some_and(|exprs| exprs.iter().any(|expr| expr.get("redirect").is_some()));
-    if !is_redirect {
-        return Err(hook_error("tagged TCP redirect rule is not a redirect"));
+    if rules[..index].iter().any(|rule| {
+        rule["expr"].as_array().is_some_and(|exprs| {
+            exprs
+                .iter()
+                .any(|expr| expr["mangle"]["key"]["ct"]["key"] == "mark")
+        })
+    }) {
+        return Err(hook_error("untagged conntrack writer before TCP capture"));
     }
-    Ok(handle)
+    Ok(index)
+}
+
+fn socket_selector(rule: &Value, proto: &str) -> bool {
+    let Some([gates @ .., zero, set, verdict]) = rule["expr"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    // nft can elide the explicit nfproto/l4proto tests when a payload match
+    // already implies them. Check the family-specific header and TCP flags.
+    let matches = gates.iter().map(|gate| &gate["match"]);
+    gates.iter().all(|gate| gate.get("match").is_some())
+        && matches
+            .clone()
+            .any(|m| m["left"]["payload"]["protocol"] == proto)
+        && matches
+            .clone()
+            .any(|m| m["left"]["meta"]["key"] == "mark" && m["op"] == "==" && m["right"] == 0)
+        && matches
+            .clone()
+            .any(|m| m["left"]["ct"]["key"] == "state" && m["right"] == "new")
+        && matches.clone().any(|m| {
+            m["left"]["ct"]["key"] == "direction" && m["op"] == "==" && m["right"] == "original"
+        })
+        && matches.clone().any(|m| {
+            m["left"]["&"][0]["payload"]["field"] == "flags"
+                && m["op"] == "=="
+                && m["right"] == "syn"
+        })
+        && zero["match"]["left"]["ct"]["key"] == "mark"
+        && zero["match"]["op"] == "=="
+        && zero["match"]["right"] == 0
+        && set["mangle"]["key"]["ct"]["key"] == "mark"
+        && set["mangle"]["value"] == tcp_socket::CONNTRACK_MARK
+        && verdict.get("return").is_some()
 }
 
 fn validate_reservation() -> Result<(), EbpfError> {
     // nftables cannot compare the current tuple to `ct original` (there is no
     // register-to-register comparison), so enforce the ADR 0039 control-plane
     // reservation instead of pretending to prove tuple equality per packet.
+    check_legacy_xtables()?;
+    let output = nft_command(&["-j", "list", "ruleset"]).map_err(nft_error)?;
+    if !output.status.success() {
+        return Err(hook_error(format!(
+            "cannot inspect nft ruleset: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| hook_error(format!("invalid nft ruleset output: {error}")))?;
+    validate_reservation_ruleset(&json)
+}
+
+pub(super) fn check_legacy_xtables() -> Result<(), EbpfError> {
     for path in ["/proc/net/ip_tables_names", "/proc/net/ip6_tables_names"] {
         match std::fs::read_to_string(path) {
             Ok(tables) if !tables.trim().is_empty() => {
@@ -279,16 +348,7 @@ fn validate_reservation() -> Result<(), EbpfError> {
             }
         }
     }
-    let output = nft_command(&["-j", "list", "ruleset"]).map_err(nft_error)?;
-    if !output.status.success() {
-        return Err(hook_error(format!(
-            "cannot inspect nft ruleset: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let json: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| hook_error(format!("invalid nft ruleset output: {error}")))?;
-    validate_reservation_ruleset(&json)
+    Ok(())
 }
 
 fn validate_reservation_ruleset(nft: &Value) -> Result<(), EbpfError> {
@@ -318,21 +378,20 @@ fn owns(object: &Value) -> bool {
     object["family"] == "inet" && object["table"] == TABLE_NAME
 }
 
-fn verify_dispatch() -> Result<(), EbpfError> {
-    let rules = rules_in(OUTPUT_NAT_CHAIN)?;
-    let redirect = index_of_comment(&rules, TCP_REDIRECT_COMMENT)?;
-    if redirect < 2 {
+fn verify_dispatch(rules: &[Value], capture_tail: &[Value]) -> Result<(), EbpfError> {
+    let anchor = capture_anchor(rules)?;
+    if anchor < 2 || &rules[anchor..] != capture_tail {
         return Err(hook_error(
-            "local TCP dispatch is not immediately before the redirect",
+            "local TCP capture rules changed after dispatch installation",
         ));
     }
-    if count_comment(&rules, JUMP_V4_COMMENT) != 1 || count_comment(&rules, JUMP_V6_COMMENT) != 1 {
+    if count_comment(rules, JUMP_V4_COMMENT) != 1 || count_comment(rules, JUMP_V6_COMMENT) != 1 {
         return Err(hook_error(
             "local TCP dispatch rules are missing or duplicated",
         ));
     }
-    verify_jump(&rules[redirect - 2], JUMP_V4_COMMENT, "ipv4")?;
-    verify_jump(&rules[redirect - 1], JUMP_V6_COMMENT, "ipv6")
+    verify_jump(&rules[anchor - 2], JUMP_V4_COMMENT, "ipv4")?;
+    verify_jump(&rules[anchor - 1], JUMP_V6_COMMENT, "ipv6")
 }
 
 fn index_of_comment(rules: &[Value], comment: &str) -> Result<usize, EbpfError> {
@@ -367,8 +426,11 @@ fn verify_jump(rule: &Value, comment: &str, family: &str) -> Result<(), EbpfErro
     }
     let required = [
         (
-            "jump target",
-            has(exprs, |expr| expr["jump"]["target"] == LOCAL_CHAIN),
+            "terminal jump target",
+            exprs.split_last().is_some_and(|(last, gates)| {
+                last["jump"]["target"] == LOCAL_CHAIN
+                    && gates.iter().all(|expr| expr.get("match").is_some())
+            }),
         ),
         (
             "zero mark",
@@ -1200,6 +1262,53 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_targets_the_first_contiguous_socket_selector_or_redirect() {
+        let redirect = json!({"comment":TCP_REDIRECT_COMMENT,"expr":[
+            {"match":{"left":{"meta":{"key":"l4proto"}},"op":"==","right":"tcp"}},
+            {"redirect":{"port":7891}}
+        ]});
+        let selector = |tag: &str, family: &str| {
+            json!({"comment":tag,"expr":[
+                {"match":{"left":{"payload":{"protocol":family}}}},
+                {"match":{"left":{"meta":{"key":"mark"}},"op":"==","right":0}},
+                {"match":{"left":{"ct":{"key":"state"}},"op":"in","right":"new"}},
+                {"match":{"left":{"ct":{"key":"direction"}},"op":"==","right":"original"}},
+                {"match":{"left":{"&":[{"payload":{"protocol":"tcp","field":"flags"}},15]},"op":"==","right":"syn"}},
+                {"match":{"left":{"ct":{"key":"mark"}},"op":"==","right":0}},
+                {"mangle":{"key":{"ct":{"key":"mark"}},"value":64}},
+                {"return":null}
+            ]})
+        };
+        let v4 = selector(tcp_socket::SELECT_V4, "ip");
+        let v6 = selector(tcp_socket::SELECT_V6, "ip6");
+        for mut rules in [
+            vec![],
+            vec![v4.clone()],
+            vec![v6.clone()],
+            vec![v4.clone(), v6.clone()],
+        ] {
+            rules.insert(0, json!({"expr":[{"return":null}]}));
+            rules.push(redirect.clone());
+            assert_eq!(capture_anchor(&rules).unwrap(), 1);
+        }
+        let mut wrong_mark = v4.clone();
+        wrong_mark["expr"][6]["mangle"]["value"] = json!(8);
+        let mut untagged = v4.clone();
+        untagged["comment"] = json!("other");
+        for rules in [
+            vec![wrong_mark, redirect.clone()],
+            vec![untagged, redirect.clone()],
+            vec![v4.clone(), json!({}), redirect.clone()],
+            vec![v4.clone(), v4.clone(), redirect.clone()],
+            vec![v6.clone(), v4, redirect.clone()],
+            vec![redirect.clone(), v6],
+            vec![redirect.clone(), redirect],
+        ] {
+            assert!(capture_anchor(&rules).is_err(), "{rules:?}");
+        }
+    }
+
+    #[test]
     fn opt_out_base_script_has_no_private_chain_or_dispatch() {
         let script = super::super::script(7891, None, false, true, super::super::Capture::Tcp);
         assert!(script.contains(&format!(
@@ -1397,6 +1506,57 @@ mod tests {
         hook.shutdown().expect("shutdown");
         assert!(!chain_exists(LOCAL_CHAIN).expect("chain removed"));
         assert!(foreign_chain_exists());
+        assert_eq!(foreign_rule_count(), 1);
+
+        use crate::nft::{
+            DnsTargets, FastPathHook, SocketCapture, TcpSocketCapture, TcpSocketUdp,
+            prepare_tcp_socket,
+        };
+        run_nft("delete table inet xudao\n").unwrap();
+        super::super::run_ip(&["link", "set", "lo", "up"]).unwrap();
+        for (v4_port, v6_port) in [
+            (Some(31001), None),
+            (None, Some(31002)),
+            (Some(31001), Some(31002)),
+        ] {
+            let tcp = TcpSocketCapture { v4_port, v6_port };
+            let udp = TcpSocketUdp::Socket(SocketCapture {
+                v4_port: 31003,
+                v6_port: None,
+                dns_targets: DnsTargets::default(),
+                route_exclude: &[],
+            });
+            let guard = prepare_tcp_socket(7891, None, false, v6_port.is_some(), udp, tcp)
+                .unwrap()
+                .activate()
+                .unwrap();
+            let mut lan = FastPathHook::install(None).unwrap();
+            let mut hook = LocalTcpHook::install(filter.as_fd()).unwrap();
+            hook.revalidate().unwrap();
+            lan.revalidate().unwrap();
+            guard.check_capture().unwrap();
+            let rules = rules_in(OUTPUT_NAT_CHAIN).unwrap();
+            let anchor = capture_anchor(&rules).unwrap();
+            assert_eq!(rules[anchor - 2]["comment"], JUMP_V4_COMMENT);
+            assert_eq!(rules[anchor - 1]["comment"], JUMP_V6_COMMENT);
+            assert_eq!(
+                rules[anchor]["comment"],
+                if v4_port.is_some() {
+                    tcp_socket::SELECT_V4
+                } else {
+                    tcp_socket::SELECT_V6
+                }
+            );
+            let handle = rules[anchor]["handle"].as_u64().unwrap();
+            run_nft(&format!(
+                "insert rule inet xudao output_nat position {handle} counter\n"
+            ))
+            .unwrap();
+            assert!(hook.revalidate().is_err());
+            hook.shutdown().unwrap();
+            lan.shutdown(true).unwrap();
+            drop(guard);
+        }
         assert_eq!(foreign_rule_count(), 1);
     }
 }

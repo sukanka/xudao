@@ -43,7 +43,7 @@ const EBPF_USAGE: &str = "\
 Usage: cargo xtask ebpf <build|verify> [--release] [--gki]
 
     build    Build the eBPF object with -Z build-std=core
-    verify   Check the classifier and BTF, including the UDP ELF on generic Linux
+    verify   Check the classifier and BTF, including both socket ELFs on generic Linux
 
 Options:
     --release  Accepted for compatibility; builds are always release
@@ -73,6 +73,11 @@ const EBPF_OUTPUT_DIR: &str = "target/ebpf";
 const GENERIC_OBJECT: &str = "xudao-ebpf.o";
 const GKI_OBJECT: &str = "xudao-ebpf-gki.o";
 const UDP_SECTION: &str = "xudao_udp_elf";
+const TCP_SECTION: &str = "xudao_tcp_elf";
+const SOCKET_SECTIONS: [(&str, &str); 2] = [
+    (UDP_SECTION, "xudao_udp_abi"),
+    (TCP_SECTION, "xudao_tcp_abi"),
+];
 const LINKER_ENV: &str = "CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,12 +644,27 @@ fn build(options: EbpfOptions) -> Result<(), String> {
     if options.gki {
         run_ebpf_build(compile().args(["--features", "gki"]))?;
     } else {
-        // Both passes produce the same cdylib path. Preserve the first one
-        // beside Cargo's intermediate files before building the classifier.
-        run_ebpf_build(compile().args(["--features", "udp-socket-object"]))?;
-        let udp = artifact.with_file_name("xudao-udp-socket.o");
-        install_object(&artifact, &udp)?;
-        run_ebpf_build(compile().env("XUDAO_UDP_SOCKET_ELF", &udp))?;
+        // Each pass writes the same cdylib. Save each socket ELF beside Cargo's
+        // intermediate files before embedding both in the generic classifier.
+        let mut classifier = compile();
+        for (feature, name, variable) in [
+            (
+                "udp-socket-object",
+                "xudao-udp-socket.o",
+                "XUDAO_UDP_SOCKET_ELF",
+            ),
+            (
+                "tcp-socket-object",
+                "xudao-tcp-socket.o",
+                "XUDAO_TCP_SOCKET_ELF",
+            ),
+        ] {
+            run_ebpf_build(compile().args(["--features", feature]))?;
+            let socket = artifact.with_file_name(name);
+            install_object(&artifact, &socket)?;
+            classifier.env(variable, socket);
+        }
+        run_ebpf_build(&mut classifier)?;
     }
     let output = object_path(&workspace_root, options.gki);
     let size = install_object(&artifact, &output)?;
@@ -831,34 +851,44 @@ fn verify_object(path: &Path, options: EbpfOptions) -> Result<(), String> {
 }
 
 fn verify_sections(bytes: &[u8], options: EbpfOptions) -> Result<(), String> {
-    verify_program_sections(bytes, "xudao_abi")?;
-    if elf_section(bytes, "xudao_udp_abi").is_some() {
-        return Err("UDP socket ABI must be confined to the nested ELF".into());
+    verify_program_sections(bytes, "xudao_abi", 3)?;
+    match (options.gki, elf_section(bytes, "socket")) {
+        (true, Some(_)) => return Err("GKI must contain only the LAN classifier".into()),
+        (false, None) => return Err("missing local TCP `socket` section".into()),
+        _ => {}
     }
-    let udp = elf_section(bytes, UDP_SECTION);
-    let local_tcp = elf_section(bytes, "socket");
-    if options.gki {
-        if udp.is_some() || local_tcp.is_some() {
-            return Err("GKI must contain only the LAN classifier".into());
+    for (section, abi) in SOCKET_SECTIONS {
+        if elf_section(bytes, abi).is_some() {
+            return Err(format!("`{abi}` must be confined to `{section}`"));
         }
-        return Ok(());
+        let nested = elf_section(bytes, section);
+        if options.gki {
+            if nested.is_some() {
+                return Err(format!("GKI must not contain `{section}`"));
+            }
+            continue;
+        }
+        let nested = nested
+            .ok_or_else(|| format!("missing `{section}` section; run `cargo xtask ebpf build`"))?;
+        verify_program_sections(nested, abi, 1).map_err(|error| format!("`{section}`: {error}"))?;
+        if elf_section(nested, "xudao_abi").is_some()
+            || SOCKET_SECTIONS
+                .iter()
+                .any(|&(_, other)| other != abi && elf_section(nested, other).is_some())
+        {
+            return Err(format!("`{section}` must contain only `{abi}`"));
+        }
     }
-    let udp = udp
-        .ok_or_else(|| format!("missing `{UDP_SECTION}` section; run `cargo xtask ebpf build`"))?;
-    if local_tcp.is_none() {
-        return Err("missing local TCP `socket` section".into());
-    }
-    verify_program_sections(udp, "xudao_udp_abi")
-        .map_err(|error| format!("`{UDP_SECTION}`: {error}"))
+    Ok(())
 }
 
-fn verify_program_sections(bytes: &[u8], abi: &str) -> Result<(), String> {
+fn verify_program_sections(bytes: &[u8], abi: &str, version: u32) -> Result<(), String> {
     if !elf_section(bytes, ".BTF")
         .is_some_and(|btf| btf.len() >= 24 && btf.starts_with(b"\x9f\xeb\x01"))
     {
         return Err("missing or invalid `.BTF` section; rebuild with `-C link-arg=--btf`".into());
     }
-    if elf_section(bytes, abi).map(<[u8]>::len) != Some(4) {
+    if elf_section(bytes, abi) != Some(version.to_le_bytes().as_slice()) {
         return Err(format!("missing or invalid `{abi}` section"));
     }
     for section in ["classifier", ".maps"] {
@@ -1143,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_verification_requires_a_separate_udp_elf_and_btf_in_both() {
+    fn generic_verification_requires_separate_versioned_socket_elfs_and_btf() {
         let generic = EbpfOptions { gki: false };
         let gki = EbpfOptions { gki: true };
         let mut btf = [0u8; 24];
@@ -1166,16 +1196,42 @@ mod tests {
 
         let mut udp = sections[..3].to_vec();
         udp.push(("xudao_udp_abi", &[1, 0, 0, 0]));
-        let nested = elf_fixture(&udp);
-        sections.push((UDP_SECTION, &nested));
+        let udp_elf = elf_fixture(&udp);
+        sections.push((UDP_SECTION, &udp_elf));
+        assert!(
+            verify_sections(&elf_fixture(&sections), generic)
+                .unwrap_err()
+                .contains(TCP_SECTION)
+        );
+        let mut tcp = sections[..3].to_vec();
+        tcp.push(("xudao_tcp_abi", &[1, 0, 0, 0]));
+        let tcp_elf = elf_fixture(&tcp);
+        sections.push((TCP_SECTION, &tcp_elf));
         let full = elf_fixture(&sections);
-        verify_sections(&full, generic).expect("generic classifier with UDP");
+        verify_sections(&full, generic).expect("generic classifier with UDP and TCP");
         assert!(verify_sections(&full, gki).is_err());
         assert!(verify_sections(&elf_fixture(&sections[1..]), generic).is_err());
-        let missing_btf = elf_fixture(&udp[1..]);
-        sections.pop();
-        sections.push((UDP_SECTION, &missing_btf));
-        assert!(verify_sections(&elf_fixture(&sections), generic).is_err());
+        for (index, nested, swapped) in [(5, &udp, &tcp_elf), (6, &tcp, &udp_elf)] {
+            let (name, _) = sections[index];
+            let mut gki_sections = sections[..4].to_vec();
+            gki_sections.push(sections[index]);
+            assert!(verify_sections(&elf_fixture(&gki_sections), gki).is_err());
+            let mut wrong_version = nested.clone();
+            wrong_version[3].1 = &[2, 0, 0, 0];
+            for invalid in [
+                elf_fixture(&nested[1..]),
+                elf_fixture(&wrong_version),
+                swapped.clone(),
+            ] {
+                let mut broken = sections.clone();
+                broken[index] = (name, &invalid);
+                assert!(
+                    verify_sections(&elf_fixture(&broken), generic)
+                        .unwrap_err()
+                        .contains(name)
+                );
+            }
+        }
         for end in 0..full.len() {
             assert!(verify_sections(&full[..end], generic).is_err());
         }

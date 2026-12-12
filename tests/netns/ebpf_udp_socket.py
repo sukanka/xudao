@@ -87,7 +87,16 @@ FAMILIES = (
 )
 
 
-def policy(tun, *, required=True, target="RELAY", udp_socket=True, local_tcp=False):
+def policy(
+    tun,
+    *,
+    required=True,
+    target="RELAY",
+    udp_socket=True,
+    local_tcp=False,
+    tcp_socket=None,
+):
+    tcp = "" if tcp_socket is None else f"tcp_socket = {str(tcp_socket).lower()}\n"
     # Only the combined profile has a plan before the source-port barrier.
     direct = ""
     if local_tcp:
@@ -124,7 +133,7 @@ interfaces = []
 require = {str(required).lower()}
 udp_socket = {str(udp_socket).lower()}
 local_tcp = {str(local_tcp).lower()}
-
+{tcp}
 [dns]
 enable = true
 listen = "127.0.0.1:11053"
@@ -270,13 +279,12 @@ def inside(namespace):
             os.setns(previous.fileno(), os.CLONE_NEWNET)
 
 
-def path_counts(router):
-    rules = chain(router, "xudao", "prerouting")
+def socket_counts(rules, protocol, paths):
     counts = {}
-    for path in PATHS:
-        comment = f"xudao udp socket {path}"
+    for path in paths:
+        comment = f"xudao {protocol} socket {path}"
         matching = [rule for rule in rules if rule.get("comment") == comment]
-        require(matching, f"missing prerouting rule {comment!r}")
+        require(matching, f"missing counter rule {comment!r}")
         counts[path] = 0
         for rule in matching:
             packets = [
@@ -287,7 +295,11 @@ def path_counts(router):
     return counts
 
 
-def check_topology(router, links, tun, mode):
+def path_counts(router):
+    return socket_counts(chain(router, "xudao", "prerouting"), "udp", PATHS)
+
+
+def check_topology(router, links, tun, mode, *, tcp_socket=False):
     active, hybrid = mode != "off", mode == "hybrid"
     expected_links = links | ({tun} if hybrid else set())
     actual = link_names(router)
@@ -300,14 +312,14 @@ def check_topology(router, links, tun, mode):
     )
     net = one_record(router.read_json("bpftool", "-j", "net", "show", "dev", "lo"))
     ingress = [entry for entry in net["tc"] if entry["kind"] == "tcx/ingress"]
-    link = one_record(ingress) if mode in SOCKET_PROFILES else None
-    if link is not None:
-        require(
-            link["devname"] == "lo" and link["name"] == "xudao_udp_sock",
-            f"unexpected lo TCX program {link}",
-        )
-    else:
-        require(not ingress, f"{mode} leaked lo TCX link: {ingress}")
+    programs = {"xudao_udp_sock"} if mode in SOCKET_PROFILES else set()
+    if tcp_socket:
+        programs.add("xudao_tcp_sock")
+    require(
+        all(link["devname"] == "lo" for link in ingress)
+        and sorted(link["name"] for link in ingress) == sorted(programs),
+        f"{mode} expected lo TCX programs {programs}, got {ingress}",
+    )
     for family in ("-4", "-6"):
         expected = ["2023", "2024"] if hybrid else (["2023"] if active else [])
         for kind, extra in (("rule", ()), ("route", ("table", "all"))):
@@ -350,10 +362,10 @@ def check_topology(router, links, tun, mode):
                     not listeners,
                     f"{protocol} sockets survived daemon exit: {listeners}",
                 )
-    return link
+    return {link["name"]: link for link in ingress}
 
 
-def check_link_loss(router, daemon, log, link):
+def detach_owned_link(router, daemon, link):
     # Link IDs are global. Only detach the private lo ingress link if the
     # live daemon in this namespace holds that exact TCX link and program.
     proc = Path(f"/proc/{daemon.pid}")
@@ -373,6 +385,10 @@ def check_link_loss(router, daemon, log, link):
         raise BenchmarkError("cannot prove daemon ownership of lo TCX link")
     require(daemon.poll() is None, "daemon exited before TCX loss")
     router.run("bpftool", "link", "detach", "id", expected["link_id"])
+
+
+def check_link_loss(router, daemon, log, link):
+    detach_owned_link(router, daemon, link)
     require(daemon.wait(timeout=16) > 0, "TCX loss did not fail the health check")
     require("E_UDP_SOCKET_LINK" in log.read_text(), "missing TCX loss diagnosis")
     print("ok owned TCX link loss detected", flush=True)
@@ -410,18 +426,15 @@ def reload_config(daemon, config, log, text, accepted):
 
 
 @contextmanager
-def running(router, binary, directory, tun, mode):
-    links = link_names(router)
+def service(router, binary, directory, mode, text, *, bpf):
     state = directory / mode
     state.mkdir(mode=0o700)
     os.chown(state, SERVICE_UID, SERVICE_GID)
     config, log = directory / "config.toml", directory / f"{mode}.log"
-    config.write_text(
-        policy(tun, required=mode != "hybrid", local_tcp=mode == "combined")
-    )
+    config.write_text(text)
     config.chmod(0o644)
     prefix = service_prefix()
-    if mode not in SOCKET_PROFILES:
+    if not bpf:
         # Remove BPF from inheritable, ambient and bounding sets. The service
         # profile already excludes SYS_ADMIN, so only the hybrid can start.
         prefix = [arg.replace(",+bpf", "") for arg in prefix]
@@ -456,42 +469,7 @@ def running(router, binary, directory, tun, mode):
                 stderr=subprocess.STDOUT,
             ) as daemon,
         ):
-            if mode == "required-failure":
-                require(
-                    daemon.wait(timeout=8) > 0,
-                    "required socket delivery did not fail startup",
-                )
-                require(
-                    "xudao is running" not in log.read_text(),
-                    "required failure reached readiness",
-                )
-            else:
-                wait_log(daemon, log, "xudao is running")
-                started = SOCKET_STARTED if mode in SOCKET_PROFILES else HYBRID_STARTED
-                require(started in log.read_text(), f"missing {started!r}")
-                check_topology(router, links, tun, mode)
-            if mode == "combined":
-                service = dict(config=config, state=state, home=state, tmp=state)
-                require(
-                    verify_service_process(daemon.pid, binary, service),
-                    "could not verify combined service capabilities",
-                )
-            if mode not in SOCKET_PROFILES:
-                text = log.read_text()
-                require(
-                    "ebpf.unavailable.cap" in text or "CAP_BPF" in text,
-                    "daemon did not diagnose the missing BPF capability",
-                )
             yield daemon, config, log
-            if mode in SOCKET_PROFILES:
-                link = check_topology(router, links, tun, mode)
-                if mode == "combined":
-                    check_link_loss(router, daemon, log, link)
-            if mode in ("no-plan", "hybrid"):
-                require(daemon.poll() is None, f"{mode} daemon exited before SIGTERM")
-                daemon.terminate()
-                require(daemon.wait(timeout=8) == 0, f"{mode} SIGTERM shutdown failed")
-        check_topology(router, links, tun, "off")
     except BaseException:
         if log.exists():
             print(
@@ -499,6 +477,52 @@ def running(router, binary, directory, tun, mode):
                 file=sys.stderr,
             )
         raise
+
+
+@contextmanager
+def running(router, binary, directory, tun, mode):
+    links = link_names(router)
+    text = policy(tun, required=mode != "hybrid", local_tcp=mode == "combined")
+    with service(
+        router, binary, directory, mode, text, bpf=mode in SOCKET_PROFILES
+    ) as (daemon, config, log):
+        if mode == "required-failure":
+            require(
+                daemon.wait(timeout=8) > 0,
+                "required socket delivery did not fail startup",
+            )
+            require(
+                "xudao is running" not in log.read_text(),
+                "required failure reached readiness",
+            )
+        else:
+            wait_log(daemon, log, "xudao is running")
+            started = SOCKET_STARTED if mode in SOCKET_PROFILES else HYBRID_STARTED
+            require(started in log.read_text(), f"missing {started!r}")
+            check_topology(router, links, tun, mode)
+        if mode == "combined":
+            state = directory / mode
+            layout = dict(config=config, state=state, home=state, tmp=state)
+            require(
+                verify_service_process(daemon.pid, binary, layout),
+                "could not verify combined service capabilities",
+            )
+        if mode not in SOCKET_PROFILES:
+            text = log.read_text()
+            require(
+                "ebpf.unavailable.cap" in text or "CAP_BPF" in text,
+                "daemon did not diagnose the missing BPF capability",
+            )
+        yield daemon, config, log
+        if mode in SOCKET_PROFILES:
+            programs = check_topology(router, links, tun, mode)
+            if mode == "combined":
+                check_link_loss(router, daemon, log, programs["xudao_udp_sock"])
+        if mode in ("no-plan", "hybrid"):
+            require(daemon.poll() is None, f"{mode} daemon exited before SIGTERM")
+            daemon.terminate()
+            require(daemon.wait(timeout=8) == 0, f"{mode} SIGTERM shutdown failed")
+    check_topology(router, links, tun, "off")
 
 
 @contextmanager
@@ -703,7 +727,9 @@ def exercise(traffic, client, tun, daemon, config, log):
     return witness
 
 
-def run(args):
+@contextmanager
+def socket_fixture(args, prefix):
+    require(args.run, "pass --run to opt in to the privileged test")
     require(
         sys.platform == "linux" and os.geteuid() == 0,
         "run as root on Linux in a trusted checkout",
@@ -721,8 +747,8 @@ def run(args):
     combined = args.profile == "combined"
     can_test_hybrid = kernel_prerequisites(combined)
     suffix = secrets.token_hex(4)
-    tun = "xdus" + suffix
-    with tempfile.TemporaryDirectory(prefix="xdus-") as tmp, ExitStack() as stack:
+    tun = prefix + suffix
+    with tempfile.TemporaryDirectory(prefix=prefix + "-") as tmp, ExitStack() as stack:
         directory = Path(tmp)
         os.chown(directory, 0, SERVICE_GID)
         directory.chmod(0o710)
@@ -750,15 +776,22 @@ def run(args):
             read_line(echo, 5) == str(SOCKS_PORT),
             "private SOCKS/echo peer failed to bind",
         )
+        yield router, client, peer, control, tun, can_test_hybrid
+
+
+def run(args):
+    with socket_fixture(args, "xdus") as fixture, ExitStack() as stack:
+        router, client, peer, control, tun, can_test_hybrid = fixture
+        directory = control.parent
         traffic = Traffic(router, control, args.profile)
-        if combined:
+        if args.profile == "combined":
             with running(router, args.bin, directory, tun, args.profile) as (
                 daemon,
                 _,
                 _,
             ):
                 exercise_combined(traffic, daemon)
-            return
+            return "local TCP DIRECT and UDP assignment, TCX health and cleanup"
         for host in (DIRECT4, DIRECT6):
             dns = stack.enter_context(
                 clean_child(
@@ -797,15 +830,15 @@ def run(args):
                 "SKIP optional hybrid fallback (TUN support not already available)",
                 flush=True,
             )
+    return "dual-stack eBPF UDP socket delivery, reload and cleanup"
 
 
-def timed_out(_signum, _frame):
-    raise BenchmarkError("UDP socket fixture exceeded 60 seconds")
+def socket_main(description, run, *, timeout=60):
+    def timed_out(_signum, _frame):
+        raise BenchmarkError(f"socket fixture exceeded {timeout} seconds")
 
-
-def main():
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=description, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
         "--run", action="store_true", help="opt in to the privileged test"
@@ -821,9 +854,9 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, interrupt)
     signal.signal(signal.SIGALRM, timed_out)
-    signal.alarm(60)
+    signal.alarm(timeout)
     try:
-        run(args)
+        result = run(args)
     except (
         BenchmarkError,
         Skip,
@@ -838,12 +871,9 @@ def main():
         return 1
     finally:
         signal.alarm(0)
-    if args.profile == "combined":
-        print("PASS: local TCP DIRECT and UDP assignment, TCX health and cleanup")
-    else:
-        print("PASS: dual-stack eBPF UDP socket delivery, reload and cleanup")
+    print(f"PASS: {result}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(socket_main(__doc__, run))

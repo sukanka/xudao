@@ -314,9 +314,10 @@ async fn topology_changes_require_a_restart() {
             "unexpected error: {error}"
         );
 
-        let ebpf_changes: [fn(&mut Config); 5] = [
+        let ebpf_changes: [fn(&mut Config); 6] = [
             |config| config.ebpf.enable = !config.ebpf.enable,
             |config| config.ebpf.interfaces.push("lan0".to_string()),
+            |config| config.ebpf.tcp_socket = true,
             |config| config.ebpf.udp_socket = true,
             |config| config.ebpf.require = true,
             |config| config.ebpf.max_rules = config.ebpf.max_rules.saturating_sub(1),

@@ -83,6 +83,12 @@ pub enum DataPathError {
     #[error("TUN device error: {0}")]
     Tun(String),
     #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[error("E_TCP_SOCKET_CAPTURE: transparent TCP socket capture unavailable: {0}")]
+    TcpSocketCapture(#[source] std::io::Error),
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[error("E_TCP_SOCKET_LINK: eBPF TCP socket assignment unavailable: {0}")]
+    TcpSocketLink(#[source] ebpf::EbpfError),
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
     #[error("E_UDP_SOCKET_CAPTURE: transparent socket capture unavailable: {0}")]
     UdpSocketCapture(#[source] std::io::Error),
     #[cfg(all(feature = "ebpf", target_os = "linux"))]

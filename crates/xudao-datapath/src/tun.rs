@@ -7,7 +7,8 @@
 //! device, and reconstructs replies from the original destination in the IP
 //! header. The opt-in eBPF backend uses loopback assignment and prerouting
 //! TPROXY to receive intact UDP datagrams on sockets instead. Both backends
-//! share the UDP relay and keep TCP on TPROXY/redirect.
+//! share the UDP relay. Local TCP can also use private transparent sockets,
+//! retaining the configured listener for REDIRECT and forwarded TPROXY.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -83,6 +84,8 @@ pub struct HybridServer {
     // The kernel guard stops capture and detaches TCX before the listeners
     // and their sockets (or the TUN device) are released.
     kernel: nft::Guard,
+    #[cfg(feature = "ebpf")]
+    tcp_sockets: Vec<tproxy::socket::AcceptTask>,
     tasks: ListenerTasks,
     udp: UdpBackend,
 }
@@ -140,6 +143,10 @@ impl HybridServer {
     /// Blocking check of installed rules, policy routing and socket delivery.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
         self.kernel.check_capture()?;
+        #[cfg(feature = "ebpf")]
+        for task in &self.tcp_sockets {
+            task.check().map_err(DataPathError::TcpSocketCapture)?;
+        }
         match &self.udp {
             UdpBackend::Tun(_) => self.tasks.check()?,
             #[cfg(feature = "ebpf")]
@@ -175,10 +182,15 @@ impl HybridServer {
     }
 }
 
-enum UdpMode {
-    Tun,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Hybrid,
     #[cfg(feature = "ebpf")]
-    Socket,
+    UdpSocket,
+    #[cfg(feature = "ebpf")]
+    TcpSocket,
+    #[cfg(feature = "ebpf")]
+    BothSockets,
 }
 
 /// Start the hybrid datapath.
@@ -195,7 +207,7 @@ pub async fn start_with_dns_socket_modes(
     options: HybridOptions,
     ipv6_only: (bool, bool),
 ) -> Result<HybridServer, DataPathError> {
-    start_inner(&options, ipv6_only, UdpMode::Tun)
+    start_inner(&options, ipv6_only, CaptureMode::Hybrid)
 }
 
 /// Try transparent UDP sockets with loopback eBPF assignment. If optional,
@@ -206,7 +218,7 @@ pub async fn start_with_udp_socket(
     ipv6_only: (bool, bool),
     required: bool,
 ) -> Result<HybridServer, DataPathError> {
-    match start_inner(&options, ipv6_only, UdpMode::Socket) {
+    match start_inner(&options, ipv6_only, CaptureMode::UdpSocket) {
         Err(error) if !required => {
             tracing::warn!(
                 code = "ebpf.udp_socket.fallback",
@@ -219,10 +231,152 @@ pub async fn start_with_udp_socket(
     }
 }
 
+/// Request private local TCP listeners alongside the configured transparent
+/// listener. Optional socket paths fall back independently to REDIRECT or TUN.
+#[cfg(feature = "ebpf")]
+pub async fn start_with_tcp_socket(
+    options: HybridOptions,
+    ipv6_only: (bool, bool),
+    udp_socket: bool,
+    required: bool,
+) -> Result<HybridServer, DataPathError> {
+    start_tcp_socket(udp_socket, required, |mode| {
+        start_inner(&options, ipv6_only, mode)
+    })
+}
+
+#[cfg(feature = "ebpf")]
+fn start_tcp_socket<T>(
+    udp_socket: bool,
+    required: bool,
+    mut start: impl FnMut(CaptureMode) -> Result<T, DataPathError>,
+) -> Result<T, DataPathError> {
+    use CaptureMode::{BothSockets, Hybrid, TcpSocket, UdpSocket};
+
+    let mode = if udp_socket { BothSockets } else { TcpSocket };
+    let mut failure = match start(mode) {
+        Err(error) if !required => error,
+        result => return result,
+    };
+    let fallback_tcp = |error: &DataPathError| {
+        tracing::warn!(
+            code = "ebpf.tcp_socket.fallback",
+            %error,
+            "eBPF TCP socket datapath unavailable, falling back to TCP REDIRECT"
+        );
+    };
+    if udp_socket {
+        // Ownership and policy conflicts can come from either scope. Try the
+        // TUN-free subset first unless UDP itself is known to be unavailable.
+        let fallback_udp = |error: &DataPathError| {
+            tracing::warn!(
+                code = "ebpf.udp_socket.fallback",
+                %error,
+                "eBPF UDP socket datapath unavailable, falling back to UDP TUN"
+            );
+        };
+        match &failure {
+            DataPathError::UdpSocketCapture(_) | DataPathError::UdpSocketLink(_) => {
+                fallback_udp(&failure)
+            }
+            _ => match start(UdpSocket) {
+                Ok(server) => {
+                    fallback_tcp(&failure);
+                    return Ok(server);
+                }
+                Err(error) => fallback_udp(&error),
+            },
+        }
+        if !matches!(
+            failure,
+            DataPathError::TcpSocketCapture(_) | DataPathError::TcpSocketLink(_)
+        ) {
+            failure = match start(TcpSocket) {
+                Ok(server) => return Ok(server),
+                Err(error) => error,
+            };
+        }
+    }
+    fallback_tcp(&failure);
+    start(Hybrid)
+}
+
+struct Capture {
+    port: u16,
+    dns: Option<nft::DnsRedirect>,
+    block_quic: bool,
+    ipv6_tcp: bool,
+    #[cfg(feature = "ebpf")]
+    tcp: Option<tproxy::socket::Listeners>,
+}
+
+impl Capture {
+    fn with_tun(&self, udp: UdpCapture<'_>) -> Result<nft::Guard, DataPathError> {
+        #[cfg(feature = "ebpf")]
+        if let Some(tcp) = &self.tcp {
+            let (guard, link) = self.prepare_tcp(tcp, nft::TcpSocketUdp::Tun(udp))?;
+            return guard.activate_tcp_socket(link, None);
+        }
+        nft::apply(
+            self.port,
+            self.dns,
+            self.block_quic,
+            self.ipv6_tcp,
+            Some(udp),
+        )
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn with_udp_socket(
+        &self,
+        udp: nft::SocketCapture<'_>,
+        sockets: &socket::Sockets,
+    ) -> Result<nft::Guard, DataPathError> {
+        let (guard, tcp_link) = if let Some(tcp) = &self.tcp {
+            let (guard, link) = self.prepare_tcp(tcp, nft::TcpSocketUdp::Socket(udp))?;
+            (guard, Some(link))
+        } else {
+            let guard =
+                nft::prepare_udp_socket(self.port, self.dns, self.block_quic, self.ipv6_tcp, udp)?;
+            (guard, None)
+        };
+        let (v4, v6) = sockets.listeners();
+        let udp_link =
+            crate::ebpf::UdpSocketLink::attach(v4, v6).map_err(DataPathError::UdpSocketLink)?;
+        match tcp_link {
+            Some(link) => guard.activate_tcp_socket(link, Some(udp_link)),
+            None => guard.activate_udp_socket(udp_link),
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn prepare_tcp(
+        &self,
+        tcp: &tproxy::socket::Listeners,
+        udp: nft::TcpSocketUdp<'_>,
+    ) -> Result<(nft::Guard, crate::ebpf::TcpSocketLink), DataPathError> {
+        let (v4_port, v6_port) = tcp.ports();
+        let guard = nft::prepare_tcp_socket(
+            self.port,
+            self.dns,
+            self.block_quic,
+            self.ipv6_tcp,
+            udp,
+            nft::TcpSocketCapture { v4_port, v6_port },
+        )?;
+        // TCX starts consuming requests on attach. Hold the dormant reservation
+        // across both attachments, including rollback if the second one fails.
+        let (v4, v6) = tcp.fds();
+        let link =
+            crate::ebpf::TcpSocketLink::attach(v4, v6).map_err(DataPathError::TcpSocketLink)?;
+        Ok((guard, link))
+    }
+}
+
 fn start_inner(
     options: &HybridOptions,
     ipv6_only: (bool, bool),
-    mode: UdpMode,
+    mode: CaptureMode,
 ) -> Result<HybridServer, DataPathError> {
     // A new TUN can inherit IPv6 settings different from all existing links.
     let ipv6_udp = ipv6_enabled()?;
@@ -261,6 +415,17 @@ fn start_inner(
         .map(nft::DnsListener::udp_targets)
         .unwrap_or_default();
 
+    let capture = Capture {
+        port: tcp_port,
+        dns: dns_redirect,
+        block_quic: options.block_quic,
+        ipv6_tcp,
+        #[cfg(feature = "ebpf")]
+        tcp: matches!(mode, CaptureMode::TcpSocket | CaptureMode::BothSockets)
+            .then(|| tproxy::socket::Listeners::bind(local_addr, listener_v6.is_some()))
+            .transpose()
+            .map_err(DataPathError::TcpSocketCapture)?,
+    };
     let inbound: Arc<str> = Arc::from(options.inbound.as_str());
     let (relay, replies) = UdpRelay::new(
         Arc::clone(&inbound),
@@ -271,7 +436,25 @@ fn start_inner(
     // No listener task may outlive a failed attempt. Register descriptors
     // and finish all fallible setup before spawning even the first task.
     let (kernel, udp, reader, writer) = match mode {
-        UdpMode::Tun => {
+        #[cfg(feature = "ebpf")]
+        CaptureMode::UdpSocket | CaptureMode::BothSockets => {
+            let sockets =
+                Arc::new(socket::Sockets::bind(ipv6_udp).map_err(DataPathError::UdpSocketCapture)?);
+            let (v4_port, v6_port) = sockets.ports();
+            let kernel = capture.with_udp_socket(
+                nft::SocketCapture {
+                    v4_port,
+                    v6_port,
+                    dns_targets,
+                    route_exclude: &options.route_exclude,
+                },
+                &sockets,
+            )?;
+            let writer = tokio::spawn(Arc::clone(&sockets).writer(replies));
+            let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));
+            (kernel, UdpBackend::Socket(sockets), reader, writer)
+        }
+        _ => {
             let mut tun = TunDevice::create(
                 options.tun_device.as_deref(),
                 options.tun_mtu.unwrap_or(DEFAULT_MTU),
@@ -285,48 +468,21 @@ fn start_inner(
                 Arc::new(unsafe { AsyncFd::register(file) }.map_err(|error| {
                     DataPathError::Tun(format!("cannot register TUN fd: {error}"))
                 })?);
-            let kernel = nft::apply(
-                tcp_port,
-                dns_redirect,
-                options.block_quic,
-                ipv6_tcp,
-                Some(UdpCapture {
-                    device: &tun.name,
-                    ipv6: ipv6_udp,
-                    dns_targets,
-                    route_exclude: &options.route_exclude,
-                }),
-            )?;
+            let kernel = capture.with_tun(UdpCapture {
+                device: &tun.name,
+                ipv6: ipv6_udp,
+                dns_targets,
+                route_exclude: &options.route_exclude,
+            })?;
             let writer = tokio::spawn(writer_loop(Arc::clone(&fd), replies));
             let reader = tokio::spawn(reader_loop(fd, relay));
             (kernel, UdpBackend::Tun(tun), reader, writer)
         }
-        #[cfg(feature = "ebpf")]
-        UdpMode::Socket => {
-            let sockets =
-                Arc::new(socket::Sockets::bind(ipv6_udp).map_err(DataPathError::UdpSocketCapture)?);
-            let (v4_port, v6_port) = sockets.ports();
-            let kernel = nft::prepare_udp_socket(
-                tcp_port,
-                dns_redirect,
-                options.block_quic,
-                ipv6_tcp,
-                nft::SocketCapture {
-                    v4_port,
-                    v6_port,
-                    dns_targets,
-                    route_exclude: &options.route_exclude,
-                },
-            )?;
-            let (v4, v6) = sockets.listeners();
-            let link =
-                crate::ebpf::UdpSocketLink::attach(v4, v6).map_err(DataPathError::UdpSocketLink)?;
-            let kernel = kernel.activate_udp_socket(link)?;
-            let writer = tokio::spawn(Arc::clone(&sockets).writer(replies));
-            let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));
-            (kernel, UdpBackend::Socket(sockets), reader, writer)
-        }
     };
+    #[cfg(feature = "ebpf")]
+    let tcp_sockets = capture.tcp.map_or_else(Vec::new, |listeners| {
+        listeners.spawn(&inbound, tcp_port, &options.handler)
+    });
     let tcp = tokio::spawn(tproxy::accept_loop(
         listener,
         Arc::clone(&inbound),
@@ -344,6 +500,16 @@ fn start_inner(
         ))
     });
 
+    #[cfg(feature = "ebpf")]
+    if !tcp_sockets.is_empty() {
+        tracing::info!(
+            tcp_port,
+            ipv4_tcp = local_addr.is_ipv4(),
+            ipv6_tcp,
+            udp_socket = matches!(udp, UdpBackend::Socket(_)),
+            "eBPF TCP socket datapath started"
+        );
+    }
     match &udp {
         UdpBackend::Tun(tun) => tracing::info!(
             device = %tun.name,
@@ -369,6 +535,8 @@ fn start_inner(
     Ok(HybridServer {
         local_addr,
         kernel,
+        #[cfg(feature = "ebpf")]
+        tcp_sockets,
         tasks: ListenerTasks {
             tcp,
             tcp_v6,
@@ -1336,17 +1504,95 @@ mod tests {
     }
 
     #[cfg(feature = "ebpf")]
-    #[tokio::test]
-    #[ignore = "requires XUDAO_UDP_SOCKET_NETNS=1 in unshare -n with setpriv --bounding-set=-bpf,-sys_admin"]
-    async fn netns_udp_socket_conflicts_precede_attachment_and_link_failure_rolls_back() {
-        assert_eq!(std::env::var("XUDAO_UDP_SOCKET_NETNS").as_deref(), Ok("1"));
-        assert_ne!(
-            fs::read_link("/proc/self/ns/net").unwrap(),
-            fs::read_link("/proc/1/ns/net").unwrap()
-        );
-        nft::run_ip(&["link", "set", "lo", "up"]).unwrap();
+    #[test]
+    fn tcp_socket_required_returns_the_first_error_without_retry() {
+        use CaptureMode::{BothSockets, TcpSocket};
+
+        for (udp, requested) in [(false, TcpSocket), (true, BothSockets)] {
+            let mut attempts = Vec::new();
+            let result = start_tcp_socket(udp, true, |mode| {
+                attempts.push(mode);
+                Err::<(), _>(DataPathError::NftCapture("conflict"))
+            });
+            assert!(matches!(result, Err(DataPathError::NftCapture("conflict"))));
+            assert_eq!(attempts, [requested]);
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[test]
+    fn tcp_socket_fallback_keeps_each_viable_scope_after_shared_conflicts() {
+        use CaptureMode::{BothSockets, Hybrid, TcpSocket, UdpSocket};
+
+        for (udp, viable, expected) in [
+            (false, TcpSocket, vec![TcpSocket]),
+            (false, Hybrid, vec![TcpSocket, Hybrid]),
+            (true, BothSockets, vec![BothSockets]),
+            (true, UdpSocket, vec![BothSockets, UdpSocket]),
+            (true, TcpSocket, vec![BothSockets, UdpSocket, TcpSocket]),
+            (
+                true,
+                Hybrid,
+                vec![BothSockets, UdpSocket, TcpSocket, Hybrid],
+            ),
+        ] {
+            let mut attempts = Vec::new();
+            let selected = start_tcp_socket(udp, false, |mode| {
+                attempts.push(mode);
+                if mode == viable {
+                    Ok(mode)
+                } else {
+                    Err(DataPathError::NftOwnership("conflict".into()))
+                }
+            });
+            assert_eq!(selected.unwrap(), viable);
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[test]
+    fn tcp_socket_fallback_does_not_retry_a_failed_listener_or_link() {
+        use crate::ebpf::EbpfError;
+        use CaptureMode::{BothSockets, Hybrid, TcpSocket, UdpSocket};
+
+        for (failure, retry) in [
+            (
+                DataPathError::TcpSocketCapture(io::Error::other("bind")),
+                UdpSocket,
+            ),
+            (
+                DataPathError::TcpSocketLink(EbpfError::UnavailableCap),
+                UdpSocket,
+            ),
+            (
+                DataPathError::UdpSocketCapture(io::Error::other("bind")),
+                TcpSocket,
+            ),
+            (
+                DataPathError::UdpSocketLink(EbpfError::UnavailableCap),
+                TcpSocket,
+            ),
+        ] {
+            let mut failure = Some(failure);
+            let mut attempts = Vec::new();
+            let result = start_tcp_socket(true, false, |mode| {
+                attempts.push(mode);
+                match mode {
+                    BothSockets => Err(failure.take().unwrap()),
+                    Hybrid => Err(DataPathError::Tun("unavailable".into())),
+                    _ => Err::<(), _>(DataPathError::RouteCapture("conflict".into())),
+                }
+            });
+            assert!(matches!(result, Err(DataPathError::Tun(_))));
+            assert_eq!(attempts, [BothSockets, retry, Hybrid]);
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn socket_options() -> HybridOptions {
         let (record, _flows) = mpsc::channel(1);
-        let options = HybridOptions {
+        HybridOptions {
             inbound: "transparent".into(),
             tcp_listen: "0.0.0.0:17893".parse().unwrap(),
             tcp_port_fallback: false,
@@ -1356,8 +1602,44 @@ mod tests {
             block_quic: false,
             route_exclude: Vec::new(),
             handler: Arc::new(RecordFlow(record)),
-        };
-        let start = || start_inner(&options, (true, true), UdpMode::Socket);
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[tokio::test]
+    #[ignore = "requires XUDAO_TCP_SOCKET_NETNS=1 in unshare -n with setpriv --bounding-set=-net_raw"]
+    async fn netns_required_udp_failure_releases_all_tcp_listeners() {
+        assert_eq!(std::env::var("XUDAO_TCP_SOCKET_NETNS").as_deref(), Ok("1"));
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap(),
+            fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        nft::run_ip(&["link", "set", "lo", "up"]).unwrap();
+        // CAP_NET_ADMIN allows the transparent TCP binds and marks, but the
+        // UDP reply socket cannot open without CAP_NET_RAW.
+        let listeners = || ["/proc/net/tcp", "/proc/net/tcp6"].map(|path| fs::read(path).unwrap());
+        let before = listeners();
+        let options = socket_options();
+        let handler = Arc::clone(&options.handler);
+        let result = start_with_tcp_socket(options, (true, true), true, true).await;
+        assert!(matches!(result, Err(DataPathError::UdpSocketCapture(error))
+            if error.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(Arc::strong_count(&handler), 1);
+        assert_eq!(listeners(), before);
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[tokio::test]
+    #[ignore = "requires XUDAO_UDP_SOCKET_NETNS=1 in unshare -n with setpriv --bounding-set=-bpf,-sys_admin"]
+    async fn netns_udp_socket_conflicts_precede_attachment_and_link_failure_rolls_back() {
+        assert_eq!(std::env::var("XUDAO_UDP_SOCKET_NETNS").as_deref(), Ok("1"));
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap(),
+            fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        nft::run_ip(&["link", "set", "lo", "up"]).unwrap();
+        let options = socket_options();
+        let start = || start_inner(&options, (true, true), CaptureMode::UdpSocket);
         // Without CAP_BPF or CAP_SYS_ADMIN even attempting attachment would
         // return UdpSocketLink, masking either of these conflicts.
         let owner = nft::apply(7891, None, false, true, None).unwrap();
