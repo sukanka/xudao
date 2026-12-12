@@ -106,13 +106,14 @@ pub struct TrackerSnapshot {
 struct Inner {
     next_id: u64,
     active: BTreeMap<u64, Arc<ConnectionRecord>>,
+    // Removing a flow and crediting both totals must be one operation for readers.
+    finished_upload: u64,
+    finished_download: u64,
 }
 
 pub struct Tracker {
     inner: Mutex<Inner>,
     max_connections: usize,
-    finished_upload: AtomicU64,
-    finished_download: AtomicU64,
 }
 
 impl Tracker {
@@ -121,10 +122,10 @@ impl Tracker {
             inner: Mutex::new(Inner {
                 next_id: 1,
                 active: BTreeMap::new(),
+                finished_upload: 0,
+                finished_download: 0,
             }),
             max_connections: max_connections.max(1),
-            finished_upload: AtomicU64::new(0),
-            finished_download: AtomicU64::new(0),
         }
     }
 
@@ -197,8 +198,8 @@ impl Tracker {
     pub fn snapshot(&self) -> TrackerSnapshot {
         let inner = lock(&self.inner);
         let connections: Vec<_> = inner.active.values().cloned().collect();
-        let mut upload_total = self.finished_upload.load(Ordering::Relaxed);
-        let mut download_total = self.finished_download.load(Ordering::Relaxed);
+        let mut upload_total = inner.finished_upload;
+        let mut download_total = inner.finished_download;
         for record in &connections {
             upload_total = upload_total.saturating_add(record.upload());
             download_total = download_total.saturating_add(record.download());
@@ -212,8 +213,8 @@ impl Tracker {
 
     pub fn totals(&self) -> (u64, u64) {
         let inner = lock(&self.inner);
-        let mut upload = self.finished_upload.load(Ordering::Relaxed);
-        let mut download = self.finished_download.load(Ordering::Relaxed);
+        let mut upload = inner.finished_upload;
+        let mut download = inner.finished_download;
         for record in inner.active.values() {
             upload = upload.saturating_add(record.upload());
             download = download.saturating_add(record.download());
@@ -273,17 +274,10 @@ impl TrackedConnection {
 
 impl Drop for TrackedConnection {
     fn drop(&mut self) {
-        let removed = {
-            let mut inner = lock(&self.tracker.inner);
-            inner.active.remove(&self.record.id)
-        };
-        if let Some(record) = removed {
-            self.tracker
-                .finished_upload
-                .fetch_add(record.upload(), Ordering::Relaxed);
-            self.tracker
-                .finished_download
-                .fetch_add(record.download(), Ordering::Relaxed);
+        let mut inner = lock(&self.tracker.inner);
+        if let Some(record) = inner.active.remove(&self.record.id) {
+            inner.finished_upload = inner.finished_upload.saturating_add(record.upload());
+            inner.finished_download = inner.finished_download.saturating_add(record.download());
         }
     }
 }
@@ -361,6 +355,40 @@ mod tests {
         drop(second);
         assert_eq!(tracker.totals(), (10, 20));
         assert!(tracker.snapshot().connections.is_empty());
+    }
+
+    #[test]
+    fn closing_flows_preserves_totals_for_concurrent_readers() {
+        const FLOWS: usize = 1024;
+        let tracker = Arc::new(Tracker::new(FLOWS));
+        let flows: Vec<_> = (0..FLOWS)
+            .map(|_| {
+                let flow = tracker.track(info("example.org")).expect("track");
+                flow.upload_counter().store(3, Ordering::Relaxed);
+                flow.download_counter().store(7, Ordering::Relaxed);
+                flow
+            })
+            .collect();
+        let expected = (3 * FLOWS as u64, 7 * FLOWS as u64);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let closer = scope.spawn(|| {
+                start.wait();
+                drop(flows);
+            });
+            start.wait();
+            loop {
+                assert_eq!(tracker.totals(), expected);
+                let snapshot = tracker.snapshot();
+                assert_eq!((snapshot.upload_total, snapshot.download_total), expected);
+                if closer.is_finished() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+        assert!(tracker.snapshot().connections.is_empty());
+        assert_eq!(tracker.totals(), expected);
     }
 
     #[tokio::test]
