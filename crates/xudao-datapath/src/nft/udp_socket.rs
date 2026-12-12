@@ -1,6 +1,7 @@
 //! Loopback delivery for ADR 0048. Only the route-output hook produces a
 //! request. TCX consumes it on success, and prerouting consumes every miss.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use serde_json::Value;
@@ -139,7 +140,120 @@ pub(super) fn check_reservation(ipv6: bool) -> Result<(), DataPathError> {
             "a packet mark writer can conflict with UDP socket mark {REQUEST:#x}"
         )));
     }
+    check_firewall(entries, ipv6)
+}
+
+// TUN traffic traverses FORWARD, but transparent sockets use INPUT. Also,
+// the FIB exemptions run before destination NAT can change the local tuple.
+fn check_firewall(entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
+    let dormant: HashSet<_> = entries
+        .iter()
+        .filter_map(|entry| entry.get("table"))
+        .filter(|table| {
+            table["flags"]
+                .as_array()
+                .is_some_and(|flags| flags.iter().any(|flag| flag == "dormant"))
+        })
+        .filter_map(|table| Some((table["family"].as_str()?, table["name"].as_str()?)))
+        .collect();
+    let mut rules = HashMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    let forward_conflict = |family: &str, table: &str, chain: &str| {
+        DataPathError::NftOwnership(format!(
+            "UDP socket delivery via INPUT would bypass FORWARD filtering in {family} {table} {chain}"
+        ))
+    };
+    for entry in entries {
+        let Some(item) = entry.get("chain").or_else(|| entry.get("rule")) else {
+            continue;
+        };
+        let field = |key: &str| {
+            item[key]
+                .as_str()
+                .ok_or(DataPathError::NftCapture("invalid nft chain or rule"))
+        };
+        let family = field("family")?;
+        let table = field("table")?;
+        if !(matches!(family, "ip" | "inet") || ipv6 && family == "ip6")
+            || dormant.contains(&(family, table))
+        {
+            continue;
+        }
+        if entry.get("rule").is_some() {
+            let expr = item["expr"]
+                .as_array()
+                .ok_or(DataPathError::NftCapture("invalid nft rule expressions"))?;
+            rules
+                .entry((family, table, field("chain")?))
+                .or_default()
+                .push(expr);
+            continue;
+        }
+        let name = field("name")?;
+        let Some(hook) = item["hook"].as_str() else {
+            continue;
+        };
+        match hook {
+            "forward" if item["policy"] != "accept" => {
+                return Err(forward_conflict(family, table, name));
+            }
+            "forward" | "prerouting" | "output" => (),
+            _ => continue,
+        }
+        pending.push((family, table, name, hook, item["type"] == "nat"));
+    }
+
+    // Follow only helper chains reachable from the hooks that can conflict.
+    let mut seen = HashSet::new();
+    while let Some((family, table, chain, hook, nat)) = pending.pop() {
+        if !seen.insert((family, table, chain, hook, nat)) {
+            continue;
+        }
+        for expr in rules.get(&(family, table, chain)).into_iter().flatten() {
+            for stmt in expr.iter() {
+                let test = &stmt["match"];
+                if test["left"]["payload"]["protocol"] == "tcp"
+                    || (test["left"]["meta"]["key"] == "l4proto"
+                        && test["op"] == "=="
+                        && test["right"] == "tcp")
+                {
+                    break;
+                }
+                if let Some(target) = stmt.get("jump").or_else(|| stmt.get("goto")) {
+                    let target = target["target"]
+                        .as_str()
+                        .ok_or(DataPathError::NftCapture("invalid nft jump target"))?;
+                    pending.push((family, table, target, hook, nat));
+                } else if hook == "forward" {
+                    if !["match", "counter", "log", "accept", "return", "continue"]
+                        .iter()
+                        .any(|key| stmt.get(key).is_some())
+                    {
+                        return Err(forward_conflict(family, table, chain));
+                    }
+                } else if rewrites_destination(stmt, nat) {
+                    return Err(DataPathError::NftOwnership(format!(
+                        "UDP socket locality check precedes possible DNAT or redirect at {hook} in {family} {table} {chain}"
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+fn rewrites_destination(stmt: &Value, nat: bool) -> bool {
+    // Terse listings omit named verdict map elements. A NAT chain can
+    // delegate DNAT via such a map. Ordinary filter verdicts are harmless.
+    let payload = &stmt["mangle"]["key"]["payload"];
+    stmt.get("dnat").is_some()
+        || stmt.get("redirect").is_some()
+        || (nat && stmt.get("vmap").is_some())
+        || matches!(stmt["xt"]["name"].as_str(), Some("DNAT" | "REDIRECT"))
+        || matches!(
+            (payload["protocol"].as_str(), payload["field"].as_str()),
+            (Some("ip" | "ip6"), Some("daddr")) | (Some("udp" | "th"), Some("dport"))
+        )
 }
 
 fn policy_conflict(rule: &Value) -> bool {
@@ -384,6 +498,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn firewall_checks_follow_only_active_udp_paths() {
+        let mut entries = vec![
+            json!({"table":{"family":"ip","name":"fw","flags":["dormant"]}}),
+            json!({"chain":{"family":"ip","table":"fw","name":"f","hook":"forward","policy":"drop"}}),
+            json!({"chain":{"family":"bridge","table":"fw","name":"f","hook":"forward","policy":"drop"}}),
+            json!({"chain":{"family":"inet","table":"fw","name":"f","hook":"forward","policy":"accept"}}),
+            json!({"rule":{"family":"inet","table":"fw","chain":"f","expr":[{"counter":{}},{"accept":null}]}}),
+            json!({"chain":{"family":"inet","table":"fw","name":"o","type":"nat","hook":"output"}}),
+            json!({"rule":{"family":"inet","table":"fw","chain":"o","expr":[
+                {"match":{"left":{"payload":{"protocol":"tcp","field":"dport"}},"op":"==","right":443}},
+                {"redirect":{"port":9090}}
+            ]}}),
+            json!({"rule":{"family":"inet","table":"fw","chain":"helper","expr":[{"redirect":null}]}}),
+            json!({"rule":{"family":"ip","table":"fw","chain":"f","expr":[{"drop":null}]}}),
+        ];
+        assert!(check_firewall(&entries, true).is_ok());
+        entries.push(json!({"rule":{"family":"inet","table":"fw","chain":"o","expr":[{"goto":{"target":"helper"}}]}}));
+        assert!(
+            matches!(check_firewall(&entries, true), Err(DataPathError::NftOwnership(reason)) if reason.contains("redirect"))
+        );
+        entries.pop();
+        entries.push(json!({"chain":{"family":"ip6","table":"fw","name":"f","hook":"forward","policy":"accept"}}));
+        entries.push(json!({"rule":{"family":"ip6","table":"fw","chain":"f","expr":[{"jump":{"target":"block"}}]}}));
+        entries.push(
+            json!({"rule":{"family":"ip6","table":"fw","chain":"block","expr":[{"reject":null}]}}),
+        );
+        assert!(check_firewall(&entries, false).is_ok());
+        assert!(
+            matches!(check_firewall(&entries, true), Err(DataPathError::NftOwnership(reason)) if reason.contains("FORWARD"))
+        );
+    }
+
     fn transparent_listener(address: IpAddr) -> UdpSocket {
         let addr = SocketAddr::new(address, 0);
         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None).unwrap();
@@ -479,6 +626,49 @@ mod tests {
         assert!(matches!(start(), Err(DataPathError::RouteCapture(_))));
         ip("route del blackhole 198.51.100.0/24 table 2023");
         ip("rule add pref 100 fwmark 0x80 lookup main");
+        for (family, chain, reason) in [
+            (
+                "ip",
+                "type filter hook forward priority filter; policy drop;",
+                "FORWARD",
+            ),
+            (
+                "ip6",
+                "type filter hook forward priority filter; udp dport 19000 drop",
+                "FORWARD",
+            ),
+            (
+                "inet",
+                "type filter hook forward priority filter; drop",
+                "FORWARD",
+            ),
+            (
+                "ip",
+                "type nat hook prerouting priority dstnat; udp dport 19000 dnat to 127.0.0.1",
+                "DNAT",
+            ),
+            (
+                "inet",
+                "type nat hook output priority dstnat; udp dport 19000 redirect to :9000",
+                "redirect",
+            ),
+            (
+                "inet",
+                "type filter hook prerouting priority filter; udp dport 19000 ip6 daddr set ::1",
+                "DNAT",
+            ),
+        ] {
+            run_nft(&format!(
+                "table {family} conflict {{\n chain test {{\n {chain}\n }}\n}}\n"
+            ))
+            .unwrap();
+            assert!(
+                matches!(start(), Err(DataPathError::NftOwnership(message)) if message.contains(reason)),
+                "{family} {chain}"
+            );
+            assert!(health::table_listing(health::deadline()).unwrap().is_none());
+            run_nft(&format!("delete table {family} conflict\n")).unwrap();
+        }
         run_nft(
             "add table inet probe\n\
              add chain inet probe late { type filter hook prerouting priority filter; }\n\
@@ -488,6 +678,13 @@ mod tests {
         assert!(matches!(start(), Err(DataPathError::NftOwnership(_))));
         run_nft(
             "flush chain inet probe late\n\
+             add chain inet probe input { type filter hook input priority filter; }\n\
+             add chain inet probe output { type filter hook output priority filter; }\n\
+             add chain inet probe forward { type filter hook forward priority filter; }\n\
+             add rule inet probe input udp dport 19003 drop\n\
+             add rule inet probe output udp dport 19003 drop\n\
+             add rule inet probe forward counter\n\
+             add rule inet probe late iifname \"lo\" udp dport 19003 counter drop\n\
              add rule inet probe late udp dport 19001 counter comment \"leaked\"\n\
              add rule inet probe late iifname \"vrx\" udp dport 1053 counter comment \"lan\"\n\
              add rule inet probe late iifname \"vrx\" udp dport 19002 meta mark 0x4 counter comment \"bypass\"\n",
