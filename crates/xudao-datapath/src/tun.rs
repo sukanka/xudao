@@ -80,8 +80,8 @@ pub struct HybridOptions {
 
 pub struct HybridServer {
     local_addr: SocketAddr,
-    // Field drop order stops capture first, then the listeners, then the TCX
-    // link and its sockets (or the TUN device).
+    // The kernel guard stops capture and detaches TCX before the listeners
+    // and their sockets (or the TUN device) are released.
     kernel: nft::Guard,
     tasks: ListenerTasks,
     udp: UdpBackend,
@@ -90,10 +90,7 @@ pub struct HybridServer {
 enum UdpBackend {
     Tun(TunDevice),
     #[cfg(feature = "ebpf")]
-    Socket {
-        link: Box<crate::ebpf::UdpSocketLink>,
-        sockets: Arc<socket::Sockets>,
-    },
+    Socket(Arc<socket::Sockets>),
 }
 
 struct ListenerTasks {
@@ -146,12 +143,11 @@ impl HybridServer {
         match &self.udp {
             UdpBackend::Tun(_) => self.tasks.check()?,
             #[cfg(feature = "ebpf")]
-            UdpBackend::Socket { link, sockets } => {
+            UdpBackend::Socket(sockets) => {
                 self.tasks
                     .check()
                     .map_err(DataPathError::UdpSocketCapture)?;
                 sockets.check().map_err(DataPathError::UdpSocketCapture)?;
-                link.check().map_err(DataPathError::UdpSocketLink)?;
             }
         }
         Ok(())
@@ -174,7 +170,7 @@ impl HybridServer {
         match &self.udp {
             UdpBackend::Tun(tun) => &tun.name,
             #[cfg(feature = "ebpf")]
-            UdpBackend::Socket { .. } => "",
+            UdpBackend::Socket(_) => "",
         }
     }
 }
@@ -309,12 +305,8 @@ fn start_inner(
         UdpMode::Socket => {
             let sockets =
                 Arc::new(socket::Sockets::bind(ipv6_udp).map_err(DataPathError::UdpSocketCapture)?);
-            let (v4, v6) = sockets.listeners();
-            let link =
-                crate::ebpf::UdpSocketLink::attach(v4, v6).map_err(DataPathError::UdpSocketLink)?;
-            link.check().map_err(DataPathError::UdpSocketLink)?;
             let (v4_port, v6_port) = sockets.ports();
-            let kernel = nft::apply_udp_socket(
+            let kernel = nft::prepare_udp_socket(
                 tcp_port,
                 dns_redirect,
                 options.block_quic,
@@ -326,17 +318,13 @@ fn start_inner(
                     route_exclude: &options.route_exclude,
                 },
             )?;
+            let (v4, v6) = sockets.listeners();
+            let link =
+                crate::ebpf::UdpSocketLink::attach(v4, v6).map_err(DataPathError::UdpSocketLink)?;
+            let kernel = kernel.activate_udp_socket(link)?;
             let writer = tokio::spawn(Arc::clone(&sockets).writer(replies));
             let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));
-            (
-                kernel,
-                UdpBackend::Socket {
-                    link: Box::new(link),
-                    sockets,
-                },
-                reader,
-                writer,
-            )
+            (kernel, UdpBackend::Socket(sockets), reader, writer)
         }
     };
     let tcp = tokio::spawn(tproxy::accept_loop(
@@ -368,7 +356,7 @@ fn start_inner(
             "hybrid TPROXY/TUN datapath started"
         ),
         #[cfg(feature = "ebpf")]
-        UdpBackend::Socket { .. } => tracing::info!(
+        UdpBackend::Socket(_) => tracing::info!(
             tcp_port,
             ipv6_tcp,
             ipv6_udp,
