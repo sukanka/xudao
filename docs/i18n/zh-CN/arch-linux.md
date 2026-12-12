@@ -55,7 +55,10 @@ sudo nft list tables
 eBPF 需要 `/sys/kernel/btf/vmlinux` 提供 BTF。只有手动开启 `ebpf.local_tcp` 时，
 才需要 `xt_bpf` 和 `nft_compat`。用 `modinfo -F filename xt_bpf nft_compat` 检查模块是否可用，
 用 `ls -d /sys/module/xt_bpf /sys/module/nft_compat` 检查加载情况。内建模块无需另行加载。
-保留 `ebpf.require = false`，以便回退到混合模式。不要给守护进程授予 `CAP_SYS_MODULE`。
+打包的 systemd 单元在每次启动和重启时通过特权辅助进程尝试加载这两个模块。
+只有使用 `ebpf.local_tcp` 时，直接运行才需要预先加载它们。保留
+`ebpf.require = false`，以便回退到混合模式。不要给守护进程授予
+`CAP_SYS_MODULE`。
 
 检查其他 VPN、防火墙管理工具和同名设备（默认 `xudao0`）。为 xudao 保留 `inet xudao` 表。
 IPv4 和 IPv6 下，TCP 使用优先级 100、标记 `0x1` 和路由表 2023，UDP 使用优先级 110、

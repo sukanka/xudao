@@ -318,6 +318,11 @@ capabilities:
 datapath executes `nft` and `ip` as child processes; those helpers inherit the
 ambient set across `execve`.
 
+A separate fully privileged `ExecStartPre=` helper tries to preload optional
+kernel modules. The daemon process itself stays on the non-root user with only the
+capabilities above and keeps `ProtectKernelModules=yes` without
+`CAP_SYS_MODULE`.
+
 Non-transparent SOCKS/HTTP mode needs no capabilities. Remove them with a
 systemd drop-in (`sudo systemctl edit xudao.service`):
 
@@ -325,11 +330,15 @@ systemd drop-in (`sudo systemctl edit xudao.service`):
 [Service]
 AmbientCapabilities=
 CapabilityBoundingSet=
+ExecStartPre=
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ```
 
-Remove the drop-in (or restore the capability lines) before enabling
+The empty `ExecStartPre=` skips the privileged helper for this SOCKS/HTTP
+deployment.
+
+Remove the drop-in to restore the capabilities and helper before enabling
 transparent mode again.
 
 The eBPF DIRECT fast path is enabled by default in the daemon build. When
@@ -367,6 +376,14 @@ Most distribution kernels ship these as modules and load them on demand. Do
 not blacklist `nft_tproxy`, `nft_nat`, `nft_redir`, or `tun`. The userspace
 `nft` and `ip` binaries must also be installed, as noted above; the eBPF path
 also needs `tc`.
+
+The packaged unit tries to load `nft_compat` and `xt_bpf` with
+`ExecStartPre=-+/sbin/modprobe -a nft_compat xt_bpf` on every start and restart,
+even when `ebpf.local_tcp` is disabled. Failure is nonfatal. If
+`ebpf.local_tcp` is requested but the local-output hook is unavailable, the
+opt-in local-output TCP DIRECT admission falls back to the normal local TCP
+redirect. `require = true` instead fails startup, or keeps the old
+configuration on reload.
 
 For forwarded UDP, `net.ipv4.conf.all.rp_filter=1` (strict) can drop replies
 injected from the TUN. The daemon disables `rp_filter` on its own TUN interface

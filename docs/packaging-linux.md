@@ -55,15 +55,18 @@ Runtime requirements:
   `CAP_NET_ADMIN`, `tc` from iproute2, and an explicit LAN interface list in the
   configuration.
 - The implemented local-output TCP DIRECT admission (ADR 0039) is independent
-  of the forwarded TC path. It needs `nft_compat` and `xt_bpf`; if `xt_bpf` is
-  modular and not already loaded, preload it as an administrator, for example
-  `sudo modprobe xt_bpf`. Do not grant the daemon `CAP_SYS_MODULE`: it keeps only
-  its existing `CAP_BPF`/`CAP_NET_ADMIN`. `ebpf.local_tcp = true` with an empty
-  `interfaces` list is valid, and `require` is scoped to the requested consumers.
-  A missing module or failed admission falls back to the normal local TCP
-  redirect unless `require = true`. The privileged netns fixture passed; it
-  requires preloaded modules and does not load or unload them, and exercises
-  IPv4/IPv6 DIRECT, misses, TCP/UDP/53, reload retention, and cleanup.
+  of the forwarded TC path. It needs `nft_compat` and `xt_bpf`, which the
+  packaged unit tries to load with a privileged `ExecStartPre=` helper on every
+  start and restart, even when `ebpf.local_tcp` is disabled. Failure is
+  nonfatal. The daemon keeps `ProtectKernelModules=yes` and never receives
+  `CAP_SYS_MODULE`. `ebpf.local_tcp = true` with an empty `interfaces` list is
+  valid, and `require` is scoped to the requested consumers. If
+  `ebpf.local_tcp` is requested but the local-output hook is unavailable, it
+  falls back to the normal local TCP redirect. `require = true` instead fails
+  startup, or keeps the old configuration on reload. The privileged netns
+  fixture passed. It requires preloaded modules and does not load or unload
+  them, and exercises IPv4/IPv6 DIRECT, misses, TCP/UDP/53, reload retention,
+  and cleanup.
 - Non-transparent SOCKS/HTTP mode needs no capabilities and no helper binaries.
 
 ## 2. Build the release binary
@@ -474,6 +477,10 @@ All three packages install the existing
 - sets `NoNewPrivileges=yes`, `ProtectSystem=strict`, and `UMask=0077`;
 - keeps `PrivateDevices=no` and `ProtectKernelTunables=no` because the TUN
   datapath needs `/dev/net/tun` and writes the TUN `rp_filter`;
+- preloads `nft_compat` and `xt_bpf` on every start and restart with a fully
+  privileged `ExecStartPre=-+/sbin/modprobe -a nft_compat xt_bpf` helper, even
+  when `ebpf.local_tcp` is disabled. Helper failure is nonfatal. The daemon
+  keeps `ProtectKernelModules=yes` and no `CAP_SYS_MODULE`.
 - uses `StateDirectory=xudao` for `/var/lib/xudao`.
 
 The dedicated service-profile fixture models this non-root boundary: UID/GID
@@ -502,9 +509,10 @@ as written. Mihomo profiles with managed Geo sources use
 state directory is missing, acquisitions can create it with write access to
 `/var/lib`. [Geo acquisition settings](config.md#automatic-acquisition-on-linux) · [ADR 0035](adr/0035-managed-mihomo-geo-data.md)
 
-For SOCKS/HTTP-only deployments, remove the capabilities with a systemd
-drop-in as described in [`packaging/README.md`](../packaging/README.md). The
-packages do not add SELinux or AppArmor policy.
+For SOCKS/HTTP-only deployments, remove the capabilities and reset the module
+preload helper with a systemd drop-in as described in
+[`packaging/README.md`](../packaging/README.md). The packages do not add
+SELinux or AppArmor policy.
 
 ## 7. Reproducibility
 
