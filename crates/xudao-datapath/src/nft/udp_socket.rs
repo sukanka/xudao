@@ -1,17 +1,16 @@
 //! Loopback delivery for ADR 0048. Only the route-output hook produces a
 //! request. TCX consumes it on success, and prerouting consumes every miss.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use serde_json::Value;
+pub(super) use xudao_ebpf::abi::udp_socket::REQUEST_MARK as REQUEST;
 
 use super::{
-    DataPathError, MARK, NFT_PROGRAM, RULE_PRIORITY, SocketCapture, TCP_ROUTE_TABLE, UdpRules,
-    dns_prerouting_rules, health, mark_number, policy, rule_excludes_mark,
+    DataPathError, MARK, NFT_PROGRAM, OUTBOUND_MARK, RULE_PRIORITY, SocketCapture, TCP_ROUTE_TABLE,
+    UdpRules, dns_prerouting_rules, health, mark_number, policy, rule_excludes_mark,
 };
-
-// The low bit selects the existing local default in table 2023.
-pub(super) const REQUEST: u32 = 0x21;
 
 // The hybrid's priority-zero local table wins before its TUN policy. Socket
 // assignment happens earlier, so explicitly spare local services and replies
@@ -22,6 +21,7 @@ pub(super) const BYPASS_LOCAL: &str =
 impl SocketCapture<'_> {
     pub(super) fn rules(self) -> UdpRules {
         let ipv6 = self.v6_port.is_some();
+        let uid = rustix::process::geteuid().as_raw();
         let mut loopback = format!(
             "        iifname \"lo\" meta l4proto udp meta mark {MARK:#x} counter return comment \"xudao udp socket assigned\"\n"
         );
@@ -33,10 +33,11 @@ impl SocketCapture<'_> {
             ("ipv6", "ip6", "::1", "[::1]", self.v6_port),
         ] {
             let Some(port) = port else { continue };
-            // TPROXY breaks the rule if socket lookup fails. Count and commit
-            // the delivery mark only after it succeeds, then end this hook.
+            // TPROXY prefers a connected transparent socket for the original
+            // tuple. Check the selected owner before counting or marking. A
+            // lookup miss or a foreign UID falls through to the drop below.
             let deliver = format!(
-                "meta nfproto {family} meta l4proto udp tproxy {proto} to {target}:{port} counter meta mark set {MARK:#x} accept"
+                "meta nfproto {family} meta l4proto udp tproxy {proto} to {target}:{port} meta skuid {uid} counter meta mark set {MARK:#x} accept"
             );
             let _ = writeln!(
                 loopback,
@@ -109,9 +110,10 @@ pub(super) fn check_reservation(ipv6: bool) -> Result<(), DataPathError> {
         let rules: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| {
             DataPathError::RouteCapture(format!("invalid ip {family} policy routing listing"))
         })?;
-        if rules.iter().any(policy_conflict) {
+        if let Some(rule) = rules.iter().find(|rule| policy_conflict(rule)) {
             return Err(DataPathError::RouteCapture(format!(
-                "UDP socket routing conflict: ip {family} policy uses table {TCP_ROUTE_TABLE} or can intercept marks {REQUEST:#x} or {MARK:#x}"
+                "UDP socket routing conflict: ip {family} rule at priority {} can divert raw replies marked {OUTBOUND_MARK:#x} or overlap capture (request {REQUEST:#x}, fwmark {MARK:#x}/{MARK:#x} lookup {TCP_ROUTE_TABLE})",
+                rule["priority"]
             )));
         }
     }
@@ -140,7 +142,120 @@ pub(super) fn check_reservation(ipv6: bool) -> Result<(), DataPathError> {
             "a packet mark writer can conflict with UDP socket mark {REQUEST:#x}"
         )));
     }
+    check_firewall(entries, ipv6)
+}
+
+// TUN traffic traverses FORWARD, but transparent sockets use INPUT. Also,
+// the FIB exemptions run before destination NAT can change the local tuple.
+fn check_firewall(entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
+    let dormant: HashSet<_> = entries
+        .iter()
+        .filter_map(|entry| entry.get("table"))
+        .filter(|table| {
+            table["flags"]
+                .as_array()
+                .is_some_and(|flags| flags.iter().any(|flag| flag == "dormant"))
+        })
+        .filter_map(|table| Some((table["family"].as_str()?, table["name"].as_str()?)))
+        .collect();
+    let mut rules = HashMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    let forward_conflict = |family: &str, table: &str, chain: &str| {
+        DataPathError::NftOwnership(format!(
+            "UDP socket delivery via INPUT would bypass FORWARD filtering in {family} {table} {chain}"
+        ))
+    };
+    for entry in entries {
+        let Some(item) = entry.get("chain").or_else(|| entry.get("rule")) else {
+            continue;
+        };
+        let field = |key: &str| {
+            item[key]
+                .as_str()
+                .ok_or(DataPathError::NftCapture("invalid nft chain or rule"))
+        };
+        let family = field("family")?;
+        let table = field("table")?;
+        if !(matches!(family, "ip" | "inet") || ipv6 && family == "ip6")
+            || dormant.contains(&(family, table))
+        {
+            continue;
+        }
+        if entry.get("rule").is_some() {
+            let expr = item["expr"]
+                .as_array()
+                .ok_or(DataPathError::NftCapture("invalid nft rule expressions"))?;
+            rules
+                .entry((family, table, field("chain")?))
+                .or_default()
+                .push(expr);
+            continue;
+        }
+        let name = field("name")?;
+        let Some(hook) = item["hook"].as_str() else {
+            continue;
+        };
+        match hook {
+            "forward" if item["policy"] != "accept" => {
+                return Err(forward_conflict(family, table, name));
+            }
+            "forward" | "prerouting" | "output" => (),
+            _ => continue,
+        }
+        pending.push((family, table, name, hook, item["type"] == "nat"));
+    }
+
+    // Follow only helper chains reachable from the hooks that can conflict.
+    let mut seen = HashSet::new();
+    while let Some((family, table, chain, hook, nat)) = pending.pop() {
+        if !seen.insert((family, table, chain, hook, nat)) {
+            continue;
+        }
+        for expr in rules.get(&(family, table, chain)).into_iter().flatten() {
+            for stmt in expr.iter() {
+                let test = &stmt["match"];
+                if test["left"]["payload"]["protocol"] == "tcp"
+                    || (test["left"]["meta"]["key"] == "l4proto"
+                        && test["op"] == "=="
+                        && test["right"] == "tcp")
+                {
+                    break;
+                }
+                if let Some(target) = stmt.get("jump").or_else(|| stmt.get("goto")) {
+                    let target = target["target"]
+                        .as_str()
+                        .ok_or(DataPathError::NftCapture("invalid nft jump target"))?;
+                    pending.push((family, table, target, hook, nat));
+                } else if hook == "forward" {
+                    if !["match", "counter", "log", "accept", "return", "continue"]
+                        .iter()
+                        .any(|key| stmt.get(key).is_some())
+                    {
+                        return Err(forward_conflict(family, table, chain));
+                    }
+                } else if rewrites_destination(stmt, nat) {
+                    return Err(DataPathError::NftOwnership(format!(
+                        "UDP socket locality check precedes possible DNAT or redirect at {hook} in {family} {table} {chain}"
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+fn rewrites_destination(stmt: &Value, nat: bool) -> bool {
+    // Terse listings omit named verdict map elements. A NAT chain can
+    // delegate DNAT via such a map. Ordinary filter verdicts are harmless.
+    let payload = &stmt["mangle"]["key"]["payload"];
+    stmt.get("dnat").is_some()
+        || stmt.get("redirect").is_some()
+        || (nat && stmt.get("vmap").is_some())
+        || matches!(stmt["xt"]["name"].as_str(), Some("DNAT" | "REDIRECT"))
+        || matches!(
+            (payload["protocol"].as_str(), payload["field"].as_str()),
+            (Some("ip" | "ip6"), Some("daddr")) | (Some("udp" | "th"), Some("dport"))
+        )
 }
 
 fn policy_conflict(rule: &Value) -> bool {
@@ -152,19 +267,27 @@ fn policy_conflict(rule: &Value) -> bool {
         return true;
     }
     if rule.get("fwmark").is_none() && rule.get("fwmask").is_none() {
-        // Only the kernel local lookup may precede us without a mark gate.
-        return priority <= ours && !(priority == 0 && policy::id(&rule["table"], "255"));
+        // Only the kernel local lookup may precede capture. Raw replies then
+        // need the normal main lookup, even for clients outside this host.
+        const MAIN_PRIORITY: u32 = 32766;
+        if priority <= ours {
+            return !(priority == 0 && policy::id(&rule["table"], "255"));
+        }
+        return priority <= MAIN_PRIORITY && !policy::id(&rule["table"], "254");
     }
-    // Our 1/1 rule would also take over a later rule explicitly selecting
-    // other odd marks, even if it cannot match either handoff value itself.
-    if priority > ours
-        && rule.get("not").is_none_or(|value| value == false)
-        && mark_number(&rule["fwmark"]).is_some_and(|mark| mark & MARK != 0)
-        && mark_number(&rule["fwmask"]).unwrap_or(u32::MAX) & MARK != 0
-    {
+    if !rule_excludes_mark(rule, OUTBOUND_MARK) {
         return true;
     }
-    !rule_excludes_mark(rule, REQUEST) || !rule_excludes_mark(rule, MARK)
+    if priority <= ours {
+        return !rule_excludes_mark(rule, REQUEST) || !rule_excludes_mark(rule, MARK);
+    }
+    // Our 1/1 lookup would shadow any later selector that admits an odd
+    // mark. Hold the low bit set and try matching every other bit, then
+    // differing on every other bit for an inverted selector (any mask).
+    let Some(mark) = mark_number(&rule["fwmark"]) else {
+        return true;
+    };
+    !rule_excludes_mark(rule, mark | MARK) || !rule_excludes_mark(rule, !mark | MARK)
 }
 
 #[cfg(test)]
@@ -272,8 +395,10 @@ mod tests {
                 .count(),
             2
         );
+        let uid = rustix::process::geteuid().as_raw();
         for target in ["ip to 127.0.0.1:34567", "ip6 to [::1]:34568"] {
-            let deliver = format!("tproxy {target} counter meta mark set 0x1 accept");
+            let deliver =
+                format!("tproxy {target} meta skuid {uid} counter meta mark set 0x1 accept");
             assert!(local.contains(&deliver));
             assert!(lan.contains(&deliver));
         }
@@ -342,16 +467,27 @@ mod tests {
         for rule in [
             json!({"priority": 0, "src": "all", "table": "255", "protocol": "2"}),
             json!({"priority": 32766, "table": "254"}),
-            json!({"priority": 100, "fwmark": "0x4", "fwmask": "0x4"}),
+            json!({"priority": 32767, "table": "253"}),
+            json!({"priority": 200, "table": 254}),
+            json!({"priority": 100, "fwmark": "0x80", "fwmask": "0x80"}),
             json!({"priority": 90, "fwmark": 128}),
             json!({"priority": 110, "fwmark": 128}),
             json!({"priority": 90, "fwmark": "0x81"}),
-            json!({"priority": 80, "fwmark": "0x1", "fwmask": "0x1", "not": null}),
+            json!({"priority": 150, "fwmark": "0x80", "fwmask": "0x81"}),
+            json!({"priority": 80, "fwmark": "0x0", "fwmask": "0x80", "not": null}),
         ] {
             assert!(!policy_conflict(&rule), "{rule}");
         }
         for rule in [
             json!({"priority": 50, "src": "all", "table": "254"}),
+            json!({"priority": 200, "table": "1000"}),
+            json!({"priority": 101, "action": "6"}),
+            json!({"priority": 90, "fwmark": "0x4"}),
+            json!({"priority": 100, "fwmark": "0x4", "fwmask": "0x4"}),
+            json!({"priority": 40000, "fwmark": 4}),
+            json!({"priority": 80, "fwmark": "0x1", "fwmask": "0x1", "not": null}),
+            json!({"priority": 150, "fwmark": "0x80", "fwmask": "0x80"}),
+            json!({"priority": 150, "fwmark": 0, "fwmask": 2, "not": null}),
             json!({"priority": 100, "fwmark": "0x1"}),
             json!({"priority": 100, "fwmark": "0x20", "fwmask": "0x20"}),
             json!({"priority": 150, "fwmark": "0x21"}),
@@ -364,6 +500,39 @@ mod tests {
         ] {
             assert!(policy_conflict(&rule), "{rule}");
         }
+    }
+
+    #[test]
+    fn firewall_checks_follow_only_active_udp_paths() {
+        let mut entries = vec![
+            json!({"table":{"family":"ip","name":"fw","flags":["dormant"]}}),
+            json!({"chain":{"family":"ip","table":"fw","name":"f","hook":"forward","policy":"drop"}}),
+            json!({"chain":{"family":"bridge","table":"fw","name":"f","hook":"forward","policy":"drop"}}),
+            json!({"chain":{"family":"inet","table":"fw","name":"f","hook":"forward","policy":"accept"}}),
+            json!({"rule":{"family":"inet","table":"fw","chain":"f","expr":[{"counter":{}},{"accept":null}]}}),
+            json!({"chain":{"family":"inet","table":"fw","name":"o","type":"nat","hook":"output"}}),
+            json!({"rule":{"family":"inet","table":"fw","chain":"o","expr":[
+                {"match":{"left":{"payload":{"protocol":"tcp","field":"dport"}},"op":"==","right":443}},
+                {"redirect":{"port":9090}}
+            ]}}),
+            json!({"rule":{"family":"inet","table":"fw","chain":"helper","expr":[{"redirect":null}]}}),
+            json!({"rule":{"family":"ip","table":"fw","chain":"f","expr":[{"drop":null}]}}),
+        ];
+        assert!(check_firewall(&entries, true).is_ok());
+        entries.push(json!({"rule":{"family":"inet","table":"fw","chain":"o","expr":[{"goto":{"target":"helper"}}]}}));
+        assert!(
+            matches!(check_firewall(&entries, true), Err(DataPathError::NftOwnership(reason)) if reason.contains("redirect"))
+        );
+        entries.pop();
+        entries.push(json!({"chain":{"family":"ip6","table":"fw","name":"f","hook":"forward","policy":"accept"}}));
+        entries.push(json!({"rule":{"family":"ip6","table":"fw","chain":"f","expr":[{"jump":{"target":"block"}}]}}));
+        entries.push(
+            json!({"rule":{"family":"ip6","table":"fw","chain":"block","expr":[{"reject":null}]}}),
+        );
+        assert!(check_firewall(&entries, false).is_ok());
+        assert!(
+            matches!(check_firewall(&entries, true), Err(DataPathError::NftOwnership(reason)) if reason.contains("FORWARD"))
+        );
     }
 
     fn transparent_listener(address: IpAddr) -> UdpSocket {
@@ -379,6 +548,39 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         socket.into()
+    }
+
+    fn check_competing_socket(sender: &UdpSocket, destination: &str, port: u16) {
+        let target = SocketAddr::new(destination.parse().unwrap(), port);
+        // meta skuid uses the credentials at socket creation. Confine the
+        // foreign file credentials to a short-lived thread in this netns.
+        let socket = std::thread::spawn(move || {
+            // SAFETY: setfsuid takes a numeric UID and affects only this thread.
+            unsafe { libc::setfsuid(65534) };
+            Socket::new(Domain::for_address(target), Type::DGRAM, None)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        if target.is_ipv4() {
+            socket.set_ip_transparent_v4(true).unwrap();
+        } else {
+            socket.set_ip_transparent_v6(true).unwrap();
+        }
+        socket.bind(&target.into()).unwrap();
+        socket
+            .connect(&sender.local_addr().unwrap().into())
+            .unwrap();
+        let competing = UdpSocket::from(socket);
+        competing
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        sender.send_to(b"foreign", target).unwrap();
+        assert_eq!(
+            competing.recv(&mut [0; 16]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{target}"
+        );
     }
 
     fn ip(command: &str) {
@@ -436,6 +638,23 @@ mod tests {
             ..sockets()
         };
         let start = || apply_udp_socket(7891, Some(dns(1053, true)), true, false, udp);
+        for family in ["-4", "-6"] {
+            for selector in [
+                "pref 90 fwmark 0x4",
+                "pref 200 fwmark 0x4/0xff",
+                "pref 200",
+                "pref 200 fwmark 0x80/0x80",
+                "pref 200 not fwmark 0/2",
+            ] {
+                ip(&format!("{family} rule add {selector} blackhole"));
+                assert!(
+                    matches!(start(), Err(DataPathError::RouteCapture(reason))
+                    if reason.contains(family) && reason.contains("0x4")),
+                    "{family} {selector}"
+                );
+                ip(&format!("{family} rule del {selector} blackhole"));
+            }
+        }
         ip("-6 rule add pref 200 fwmark 0x21 lookup main");
         assert!(matches!(start(), Err(DataPathError::RouteCapture(_))));
         assert!(health::table_listing(health::deadline()).unwrap().is_none());
@@ -444,6 +663,49 @@ mod tests {
         assert!(matches!(start(), Err(DataPathError::RouteCapture(_))));
         ip("route del blackhole 198.51.100.0/24 table 2023");
         ip("rule add pref 100 fwmark 0x80 lookup main");
+        for (family, chain, reason) in [
+            (
+                "ip",
+                "type filter hook forward priority filter; policy drop;",
+                "FORWARD",
+            ),
+            (
+                "ip6",
+                "type filter hook forward priority filter; udp dport 19000 drop",
+                "FORWARD",
+            ),
+            (
+                "inet",
+                "type filter hook forward priority filter; drop",
+                "FORWARD",
+            ),
+            (
+                "ip",
+                "type nat hook prerouting priority dstnat; udp dport 19000 dnat to 127.0.0.1",
+                "DNAT",
+            ),
+            (
+                "inet",
+                "type nat hook output priority dstnat; udp dport 19000 redirect to :9000",
+                "redirect",
+            ),
+            (
+                "inet",
+                "type filter hook prerouting priority filter; udp dport 19000 ip6 daddr set ::1",
+                "DNAT",
+            ),
+        ] {
+            run_nft(&format!(
+                "table {family} conflict {{\n chain test {{\n {chain}\n }}\n}}\n"
+            ))
+            .unwrap();
+            assert!(
+                matches!(start(), Err(DataPathError::NftOwnership(message)) if message.contains(reason)),
+                "{family} {chain}"
+            );
+            assert!(health::table_listing(health::deadline()).unwrap().is_none());
+            run_nft(&format!("delete table {family} conflict\n")).unwrap();
+        }
         run_nft(
             "add table inet probe\n\
              add chain inet probe late { type filter hook prerouting priority filter; }\n\
@@ -453,6 +715,13 @@ mod tests {
         assert!(matches!(start(), Err(DataPathError::NftOwnership(_))));
         run_nft(
             "flush chain inet probe late\n\
+             add chain inet probe input { type filter hook input priority filter; }\n\
+             add chain inet probe output { type filter hook output priority filter; }\n\
+             add chain inet probe forward { type filter hook forward priority filter; }\n\
+             add rule inet probe input udp dport 19003 drop\n\
+             add rule inet probe output udp dport 19003 drop\n\
+             add rule inet probe forward counter\n\
+             add rule inet probe late iifname \"lo\" udp dport 19003 counter drop\n\
              add rule inet probe late udp dport 19001 counter comment \"leaked\"\n\
              add rule inet probe late iifname \"vrx\" udp dport 1053 counter comment \"lan\"\n\
              add rule inet probe late iifname \"vrx\" udp dport 19002 meta mark 0x4 counter comment \"bypass\"\n",
@@ -512,6 +781,9 @@ mod tests {
             let (len, peer) = listener.recv_from(&mut bytes).unwrap();
             assert_eq!(&bytes[..len], b"forwarded");
             assert_eq!(peer, lan.local_addr().unwrap());
+
+            check_competing_socket(&client, dest, 19000);
+            check_competing_socket(&lan, dest, 1053);
         }
         drop((v4, v6));
         let local = UdpSocket::bind("192.0.2.1:0").unwrap();

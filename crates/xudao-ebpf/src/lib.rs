@@ -14,15 +14,40 @@
 
 pub mod abi;
 
-#[cfg(target_arch = "bpf")]
+#[cfg(all(target_arch = "bpf", feature = "gki", feature = "udp-socket-object"))]
+compile_error!("the GKI and UDP socket objects must be built separately");
+
+#[cfg(all(target_arch = "bpf", not(feature = "udp-socket-object")))]
 pub mod classifier;
 
-// Keep the local-output socket filter and loopback TCX program out of GKI.
-// Host tests compile both packet parsers.
-#[cfg(any(all(target_arch = "bpf", not(feature = "gki")), test))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "bpf",
+        not(any(feature = "gki", feature = "udp-socket-object"))
+    )
+))]
 pub mod local_tcp;
-#[cfg(any(all(target_arch = "bpf", not(feature = "gki")), test))]
+#[cfg(any(test, all(target_arch = "bpf", feature = "udp-socket-object")))]
 mod udp_socket;
+
+// Aya creates every map in an ELF at load time. Keep the UDP ELF opaque to
+// the classifier loader and aligned for zero-copy parsing when requested.
+#[cfg(all(
+    target_arch = "bpf",
+    not(any(feature = "gki", feature = "udp-socket-object"))
+))]
+mod embedded_udp {
+    const LEN: usize = include_bytes!(env!("XUDAO_UDP_SOCKET_ELF")).len();
+
+    #[repr(C, align(8))]
+    struct Object([u8; LEN]);
+
+    #[used]
+    #[unsafe(link_section = "xudao_udp_elf")]
+    #[unsafe(no_mangle)]
+    static XUDAO_UDP_ELF: Object = Object(*include_bytes!(env!("XUDAO_UDP_SOCKET_ELF")));
+}
 
 #[cfg(target_arch = "bpf")]
 #[panic_handler]

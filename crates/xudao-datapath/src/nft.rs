@@ -247,33 +247,136 @@ pub(crate) struct Guard {
     handle: Option<u64>,
     rules: Vec<health::Rule>,
     routes: Vec<PolicyRoute>,
+    // A dormant UDP claim can be held until policy cleanup finishes.
+    hold_reservation: bool,
+    #[cfg(feature = "ebpf")]
+    udp_link: Option<Box<crate::ebpf::UdpSocketLink>>,
 }
 
 impl Guard {
+    #[cfg(feature = "ebpf")]
+    pub(crate) fn activate_udp_socket(
+        mut self,
+        link: crate::ebpf::UdpSocketLink,
+    ) -> Result<Self, DataPathError> {
+        self.udp_link = Some(Box::new(link));
+        self.activate()
+    }
+
+    fn activate(mut self) -> Result<Self, DataPathError> {
+        if self.hold_reservation {
+            // The table may have been replaced during TCX attachment.
+            self.verify_owner()?;
+            // An I/O error can leave the result of the transaction unknown.
+            // From here on, stop potentially active hooks before detaching.
+            self.hold_reservation = false;
+        }
+        run_nft(&format!("add table inet {TABLE_NAME}\n"))?;
+        Ok(self)
+    }
+
     pub(crate) fn check_capture(&self) -> Result<(), DataPathError> {
         let deadline = health::deadline();
         current_table(deadline)?.check(&self.owner, self.handle, &self.rules)?;
-        policy::check(&self.routes, deadline)
-    }
-
-    fn remove_table(&self) -> Result<(), DataPathError> {
-        if let Some(text) = table_listing(health::deadline())? {
-            let table = Listing::parse(&text)?.table;
-            if table.owned_by(&self.owner, self.handle) {
-                // A replacement between verification and deletion has a new handle.
-                run_nft(&format!("delete table inet handle {}\n", table.handle))?;
-            }
+        policy::check(&self.routes, deadline)?;
+        #[cfg(feature = "ebpf")]
+        if let Some(link) = &self.udp_link {
+            link.check().map_err(DataPathError::UdpSocketLink)?;
         }
         Ok(())
+    }
+
+    fn owned_handle(&self) -> Result<Option<u64>, DataPathError> {
+        let Some(text) = table_listing(health::deadline())? else {
+            return Ok(None);
+        };
+        let table = Listing::parse(&text)?.table;
+        Ok(table
+            .owned_by(&self.owner, self.handle)
+            .then_some(table.handle))
+    }
+
+    fn verify_owner(&self) -> Result<(), DataPathError> {
+        if self.owned_handle()?.is_none() {
+            return Err(DataPathError::NftOwnership(
+                "inet xudao changed during setup".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn stop_udp_socket(&mut self) -> Result<(), DataPathError> {
+        let Some(handle) = self.owned_handle()? else {
+            // The old hooks are already gone. Never toggle a replacement by name.
+            self.hold_reservation = true;
+            return Ok(());
+        };
+        // nft can delete by handle but can only change flags by name. Swap in
+        // an empty reservation atomically so a concurrent restart cannot claim
+        // the table while TCX and the policy routes are still being removed.
+        let batch = format!(
+            "delete table inet handle {handle}\n\
+             create table inet {TABLE_NAME} {{ flags dormant; comment \"{}\"; }}\n",
+            self.owner
+        );
+        let echo = health::listing(
+            NFT_PROGRAM,
+            &["-a", "-e", "-j", "-f", "-"],
+            Some(&batch),
+            16 * 1024,
+            health::deadline(),
+        )?;
+        // Only the transaction echo can identify the new handle without a race.
+        let response: Value = serde_json::from_slice(&echo)
+            .map_err(|_| DataPathError::NftCapture("invalid nft reservation response"))?;
+        let created = response["nftables"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find_map(|item| item["create"]["table"]["handle"].as_u64())
+            })
+            .ok_or(DataPathError::NftCapture("missing nft reservation handle"))?;
+        self.handle = Some(created);
+        self.hold_reservation = true;
+        Ok(())
+    }
+
+    fn release_table(&self) {
+        let result = self.owned_handle().and_then(|handle| {
+            // A replacement between verification and deletion has a new handle.
+            if let Some(handle) = handle {
+                run_nft(&format!("delete table inet handle {handle}\n"))?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not verify or remove owned nftables table");
+        }
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Err(error) = self.remove_table() {
-            tracing::warn!(%error, "could not verify or remove owned nftables table");
+        #[cfg(feature = "ebpf")]
+        if !self.hold_reservation
+            && self.udp_link.is_some()
+            && let Err(error) = self.stop_udp_socket()
+        {
+            tracing::warn!(%error, "could not retain dormant UDP socket reservation");
         }
+        // Ordinary capture and a failed reservation swap still require an
+        // immediate handle-checked delete before any consumers go away.
+        if !self.hold_reservation {
+            self.release_table();
+        }
+        #[cfg(feature = "ebpf")]
+        drop(self.udp_link.take());
         policy::remove(&self.routes);
+        if self.hold_reservation {
+            self.release_table();
+        }
     }
 }
 
@@ -431,17 +534,30 @@ pub(crate) fn apply(
     ipv6_tcp: bool,
     udp: Option<UdpCapture<'_>>,
 ) -> Result<Guard, DataPathError> {
-    apply_capture(
+    prepare_capture(
         port,
         dns,
         block_quic,
         ipv6_tcp,
         udp.map_or(Capture::Tcp, Capture::Tun),
-    )
+    )?
+    .activate()
+}
+
+#[cfg(all(feature = "ebpf", test))]
+pub(crate) fn apply_udp_socket(
+    port: u16,
+    dns: Option<DnsRedirect>,
+    block_quic: bool,
+    ipv6_tcp: bool,
+    udp: SocketCapture<'_>,
+) -> Result<Guard, DataPathError> {
+    // Exercise nftables fallback delivery without attaching a classifier.
+    prepare_udp_socket(port, dns, block_quic, ipv6_tcp, udp)?.activate()
 }
 
 #[cfg(feature = "ebpf")]
-pub(crate) fn apply_udp_socket(
+pub(crate) fn prepare_udp_socket(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
@@ -451,10 +567,13 @@ pub(crate) fn apply_udp_socket(
     if udp.v4_port == 0 || udp.v6_port == Some(0) {
         return Err(DataPathError::ZeroPort);
     }
-    apply_capture(port, dns, block_quic, ipv6_tcp, Capture::Socket(udp))
+    let guard = prepare_capture(port, dns, block_quic, ipv6_tcp, Capture::Socket(udp))?;
+    // The classifier starts consuming requests as soon as it attaches.
+    guard.verify_owner()?;
+    Ok(guard)
 }
 
-fn apply_capture(
+fn prepare_capture(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
@@ -467,10 +586,14 @@ fn apply_capture(
 
     reconcile_table()?;
     let ipv6_local = capture.needs_ipv6_local_route(ipv6_tcp);
-    #[cfg(feature = "ebpf")]
-    if let Capture::Socket(_) = capture {
-        udp_socket::check_reservation(ipv6_local)?;
-    }
+    let hold_reservation = match capture {
+        #[cfg(feature = "ebpf")]
+        Capture::Socket(_) => {
+            udp_socket::check_reservation(ipv6_local)?;
+            true
+        }
+        Capture::Tcp | Capture::Tun(_) => false,
+    };
     let owner = capture.owner();
     // Claim the table exclusively before touching routes. Activate its hooks
     // only once every family they can mark has a policy route and rule.
@@ -480,6 +603,9 @@ fn apply_capture(
         handle: None,
         rules: Vec::new(),
         routes: Vec::new(),
+        hold_reservation,
+        #[cfg(feature = "ebpf")]
+        udp_link: None,
     };
     // Record the dormant base rules before any eBPF scope can add its jumps.
     let installed = current_table(health::deadline())?;
@@ -519,7 +645,6 @@ fn apply_capture(
             guard.routes.push(route);
         }
     }
-    run_nft(&format!("add table inet {TABLE_NAME}\n"))?;
     Ok(guard)
 }
 
@@ -965,6 +1090,87 @@ mod tests {
         let rest = &script[start..];
         let end = rest.find("\n    }").expect("chain end");
         &rest[..end]
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[test]
+    #[ignore = "requires sudo -n unshare -n with XUDAO_UDP_SOCKET_NETNS=1"]
+    fn netns_udp_socket_reservation_lifetime() {
+        assert_eq!(std::env::var("XUDAO_UDP_SOCKET_NETNS").as_deref(), Ok("1"));
+        assert_ne!(
+            std::fs::read_link("/proc/self/ns/net").unwrap(),
+            std::fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        run_ip(&["link", "set", "lo", "up"]).unwrap();
+        let prepare = || {
+            prepare_udp_socket(
+                7891,
+                None,
+                false,
+                false,
+                SocketCapture {
+                    v4_port: 34567,
+                    v6_port: Some(34568),
+                    dns_targets: DnsTargets::default(),
+                    route_exclude: &[],
+                },
+            )
+            .unwrap()
+        };
+        let listing = || table_listing(health::deadline()).unwrap();
+        let dormant = |guard: &Guard| {
+            assert_eq!(guard.owned_handle().unwrap(), guard.handle);
+            assert!(matches!(
+                guard.check_capture(),
+                Err(DataPathError::NftCapture("table is dormant"))
+            ));
+            assert_eq!(guard.routes.len(), 2);
+            policy::check(&guard.routes, health::deadline()).unwrap();
+        };
+        let prepared = prepare();
+        dormant(&prepared);
+        drop(prepared);
+        assert!(listing().is_none());
+        udp_socket::check_reservation(true).unwrap();
+
+        let mut active = prepare().activate().unwrap();
+        active.check_capture().unwrap();
+        let original = active.handle;
+        active.stop_udp_socket().unwrap();
+        assert_ne!(active.handle, original);
+        dormant(&active);
+        drop(active);
+        assert!(listing().is_none());
+        udp_socket::check_reservation(true).unwrap();
+
+        // A restored table can copy our exact comment, but not our handle.
+        for shutdown in [false, true] {
+            let guard = prepare();
+            let mut guard = if shutdown {
+                guard.activate().unwrap()
+            } else {
+                guard
+            };
+            let flags = if shutdown { "" } else { "flags dormant;" };
+            run_nft(&format!(
+                "delete table inet xudao\ncreate table inet xudao {{ {flags} comment \"{}\"; }}\n",
+                guard.owner
+            ))
+            .unwrap();
+            let replacement = listing().unwrap();
+            if shutdown {
+                guard.stop_udp_socket().unwrap();
+                drop(guard);
+            } else {
+                assert!(matches!(
+                    guard.activate(),
+                    Err(DataPathError::NftOwnership(_))
+                ));
+            }
+            assert_eq!(listing().unwrap(), replacement);
+            run_nft("delete table inet xudao\n").unwrap();
+            udp_socket::check_reservation(true).unwrap();
+        }
     }
 
     #[test]
