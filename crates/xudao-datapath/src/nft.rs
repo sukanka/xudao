@@ -34,6 +34,8 @@ mod health;
 mod local_tcp;
 mod policy;
 #[cfg(feature = "ebpf")]
+mod socket;
+#[cfg(feature = "ebpf")]
 mod udp_socket;
 #[cfg(feature = "ebpf")]
 pub(crate) use fast_path::{
@@ -589,7 +591,7 @@ fn prepare_capture(
     let hold_reservation = match capture {
         #[cfg(feature = "ebpf")]
         Capture::Socket(_) => {
-            udp_socket::check_reservation(ipv6_local)?;
+            socket::check_reservation(ipv6_local)?;
             true
         }
         Capture::Tcp | Capture::Tun(_) => false,
@@ -1131,7 +1133,7 @@ mod tests {
         dormant(&prepared);
         drop(prepared);
         assert!(listing().is_none());
-        udp_socket::check_reservation(true).unwrap();
+        socket::check_reservation(true).unwrap();
 
         let mut active = prepare().activate().unwrap();
         active.check_capture().unwrap();
@@ -1141,7 +1143,7 @@ mod tests {
         dormant(&active);
         drop(active);
         assert!(listing().is_none());
-        udp_socket::check_reservation(true).unwrap();
+        socket::check_reservation(true).unwrap();
 
         // A restored table can copy our exact comment, but not our handle.
         for shutdown in [false, true] {
@@ -1169,7 +1171,7 @@ mod tests {
             }
             assert_eq!(listing().unwrap(), replacement);
             run_nft("delete table inet xudao\n").unwrap();
-            udp_socket::check_reservation(true).unwrap();
+            socket::check_reservation(true).unwrap();
         }
     }
 
