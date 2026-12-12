@@ -10,6 +10,8 @@ use serde_json::Value;
 use super::{DataPathError, NFT_PROGRAM, PolicyRoute, health, policy};
 
 mod rules;
+#[cfg(test)]
+mod tests;
 
 /// Kernel evidence only. The queries can race and do not establish daemon
 /// health, the active configuration, or the outcome of any flow.
