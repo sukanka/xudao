@@ -4,8 +4,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
-xudao is a high-performance transparent proxy for Linux and Android, written in
-Rust.
+xudao, means tunnel (隧道 in Chinese), is a high-performance transparent proxy
+for Linux and Android, written in Rust.
 
 **Status: early development.** The userspace proxy pipeline, the Linux
 hybrid TCP-TPROXY/UDP-TUN datapath, and the Linux eBPF forwarded-ingress fast

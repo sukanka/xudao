@@ -4,7 +4,7 @@
 
 [English](README.md) | 简体中文
 
-xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
+xudao，即隧道，是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
 **状态：早期开发阶段。** 用户态代理链路、Linux TCP-TPROXY/UDP-TUN 混合数据面
 （含 IPv6 TCP）以及 Linux eBPF 转发入口快速路径已可用；Linux 守护进程构建默认
