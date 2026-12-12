@@ -338,10 +338,12 @@ for expected in \
     'User=xudao' \
     'Group=xudao' \
     'ExecStart=/usr/bin/xudao run --directory /etc/xudao --config /etc/xudao/config.toml' \
+    'ExecStartPre=-+/sbin/modprobe -a nft_compat xt_bpf' \
     'NoNewPrivileges=yes' \
     'ProtectSystem=strict' \
     'PrivateDevices=no' \
     'ProtectKernelTunables=no' \
+    'ProtectKernelModules=yes' \
     'StateDirectory=xudao' \
     'StateDirectoryMode=0700' \
     'AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF' \

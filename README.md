@@ -467,16 +467,15 @@ capture scope; a disabled family gate returns before it and is not re-enabled.
 The admission sets no `SO_MARK` or skb mark, adds no policy route and does not
 change the default route. It only returns an nft verdict for the packet.
 
-`xt_bpf` and `nft_compat` may be modular. If `xt_bpf` is not already loaded,
-preload it as an administrator; do not grant the daemon `CAP_SYS_MODULE`:
+The packaged `xudao.service` tries to load `nft_compat` and `xt_bpf` on every
+start or restart, even when `ebpf.local_tcp` is off. Only the `modprobe` helper
+runs privileged. If loading fails, xudao still runs and applies `ebpf.require`.
+When you run xudao directly, you may need to run
+`sudo modprobe -a nft_compat xt_bpf` first.
 
-```sh
-sudo modprobe xt_bpf
-```
-
-xudao uses its existing `CAP_BPF`/`CAP_NET_ADMIN`. With `require = false`, a
-missing module or failed admission falls back to the redirect. With
-`require = true`, it is a startup or reload failure for the requested scope.
+With `require = false`, a missing module or failed admission falls back to the
+redirect. With `require = true`, it is a startup or reload failure for the
+requested scope.
 
 Service capability check: the dedicated service profile runs the daemon as
 UID/GID 65534 with exactly `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, and

@@ -59,7 +59,10 @@ kernel and recheck. eBPF needs BTF at `/sys/kernel/btf/vmlinux`. Only the opt-in
 `ebpf.local_tcp` hook needs `xt_bpf` and `nft_compat`. Check availability with
 `modinfo -F filename xt_bpf nft_compat` and loaded modules with
 `ls -d /sys/module/xt_bpf /sys/module/nft_compat`. Built-ins need no loading.
-Keep `ebpf.require = false` for hybrid fallback. Never grant the daemon `CAP_SYS_MODULE`.
+The packaged unit tries to load both on each start and restart with a
+privileged helper. A direct run only needs them preloaded when `ebpf.local_tcp`
+is used. Keep `ebpf.require = false` for hybrid fallback. Never grant the
+daemon `CAP_SYS_MODULE`.
 
 Check other VPNs and firewalls for conflicts with `inet xudao`, the default TUN
 `xudao0` and both families' policy rules. TCP uses `0x1` (priority 100, table 2023)

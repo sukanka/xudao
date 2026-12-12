@@ -16,6 +16,9 @@ Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # Keep transient multi-MiB QUIC buffers from raising glibc's mmap threshold.
 Environment=MALLOC_MMAP_THRESHOLD_=1048576
 
+# Only modprobe runs with full privileges (+). Ignore preload failures (-) so
+# the daemon can apply ebpf.require to the requested fast paths.
+ExecStartPre=-+/sbin/modprobe -a nft_compat xt_bpf
 ExecStart=/usr/bin/xudao run --directory /etc/xudao --config /etc/xudao/config.toml
 # SIGHUP validates the configuration and swaps the routing snapshot in-process.
 ExecReload=/bin/kill -HUP $MAINPID

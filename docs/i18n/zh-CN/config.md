@@ -411,15 +411,13 @@ interfaces = []  # 只请求本机准入
 require = true   # 严格约束本机输出
 ```
 
-`nft_compat` 和 `xt_bpf` 可能是模块。若 `xt_bpf` 尚未加载，由管理员预加载；不要
-给守护进程 `CAP_SYS_MODULE`：
+随包提供的 `xudao.service` 在每次启动或重启时都会尝试加载 `nft_compat` 和
+`xt_bpf`，即使 `ebpf.local_tcp` 关闭也如此。只有 `modprobe` 这一步以特权执行。
+加载失败时 xudao 仍会运行，并继续应用 `ebpf.require`。直接运行 xudao 时，可能需要
+先执行 `sudo modprobe -a nft_compat xt_bpf`。
 
-```sh
-sudo modprobe xt_bpf
-```
-
-守护进程继续只使用 `CAP_BPF`/`CAP_NET_ADMIN`。`require = false` 时，缺少模块或
-准入失败回退到 redirect；`require = true` 时对请求范围按启动或重载失败处理。
+`require = false` 时，缺少模块或准入失败回退到 redirect。`require = true` 时，
+对请求范围按启动或重载失败处理。
 
 服务能力检查：专用 service profile 以 UID/GID 65534 启动守护进程，仅持有
 `CAP_BPF`、`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`
