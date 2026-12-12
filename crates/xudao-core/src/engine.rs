@@ -1821,8 +1821,10 @@ impl Engine {
         // Reject unavailable required attachments before binding listeners.
         reject_unsupported_fast_path(&state)?;
 
-        let egress = match &state.egress {
-            Some(egress) => Some(egress.start().await.map_err(CoreError::Egress)?),
+        // Keep the selector active until capture has been torn down, including on startup errors.
+        let mut egress = None;
+        let pending_egress = match &state.egress {
+            Some(egress) => Some(egress.prepare().await.map_err(CoreError::Egress)?),
             None => None,
         };
         let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
@@ -1898,6 +1900,7 @@ impl Engine {
                 name: name.clone(),
                 source,
             })?;
+            egress = pending_egress.map(|pending| pending.start(server.device()));
             addresses.push((name, server.local_addr()));
             hybrid = Some(server);
         } else {
