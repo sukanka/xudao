@@ -666,6 +666,8 @@ TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口、IPv6 链路�
 - `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
 - `examples/tun.toml` 使用原生 TOML 启动 Linux 混合数据面。
 - 如需用原生 TOML 覆盖本地 mihomo 配置，见[引用单个 mihomo YAML 文件](docs/i18n/zh-CN/config.md#引用单个-mihomo-yaml-文件)。
+- Linux 上可在 TOML 的 `[general]` 下设置 `interface_name`，或在 YAML 顶层设置 `interface-name`，
+  为代理和 DNS 套接字[指定出站接口](docs/i18n/zh-CN/config.md#linux-出站接口)。无需启用 TUN，重载后对新流生效。
 - 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
 - mihomo 兼容性语料位于 `tests/compat/mihomo/`，覆盖已记录的前端子集，包括
   `hosts` 映射。使用 `cargo xtask compat --suite mihomo` 运行。语料自包含
@@ -939,11 +941,13 @@ kill -HUP "$(pidof xudao)"
 使用其启动时的快照。规则、出站、代理组、同一监听地址上的 DNS nameserver 和
 策略、嗅探设置、模式、geo 数据、provider 定义以及 eBPF 规则映射计划都在进程
 内生效。连接跟踪、健康历史、真实 IP 到域名的映射和仍然有效的 select 组选择
-都会保留。若重载前后任一配置启用 `profile.store-fake-ip`，Linux CLI 会将符合条件的
-Fake-IP 映射和已清除地址的隔离期限转移到新分配器。关闭持久化时，使用缓存地址的客户端
-可能需要重新解析。单独更新提供者会沿用当前分配器。[CLI 配置状态持久化](docs/i18n/zh-CN/cli-profile.md)
+都会保留。
 
-重载会在发布用户态快照前暂停转发 TC 和本机 TCP 对新流的准入。只有在 `rule`
+重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，Linux 守护进程会保留符合条件的映射、
+分配游标和清空映射后尚未到期的地址保留期限。`profile.store-fake-ip` 只控制磁盘持久化。
+单独更新提供者会沿用当前分配器。[重载详情](docs/i18n/zh-CN/config.md#linux-配置重载)
+
+重载会在发布用户态快照前暂停转发 TC 和本机 TCP DIRECT 对新流的准入。只有在 `rule`
 模式下才会启用符合条件的内核计划。若新配置不支持必需的快速路径，`ebpf.require = true`
 会拒绝重载并保留旧配置。交换前的映射或安装失败会保留旧配置。交换后若恢复失败，
 快速路径保持禁用，新配置继续生效。已有直连流的 conntrack 决策保持不变。

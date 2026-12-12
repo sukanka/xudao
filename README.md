@@ -759,6 +759,9 @@ and shutdown cleanup. The same harness is available as the ignored Cargo test
 - `examples/tun.toml` starts the Linux hybrid datapath from native TOML.
 - `include = "mihomo.yaml"` layers native TOML over one local mihomo profile.
   See [Mihomo YAML include](docs/config.md#including-one-mihomo-yaml-file).
+- On Linux, set `interface_name` under `[general]` in TOML or top-level
+  `interface-name` in YAML to [pin outbound proxy and DNS sockets](docs/config.md#linux-outbound-interface).
+  Pin changes apply to new flows on reload, even without a TUN.
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
 - The mihomo compatibility corpus lives in `tests/compat/mihomo/` and covers
   the documented frontend subset, including `hosts` maps. Run it with
@@ -1076,13 +1079,14 @@ flows keep the snapshot they started with. Rules, outbounds, proxy groups, DNS
 nameservers and policies on the same listen address, sniffer settings, mode, geo
 data, provider definitions, and the eBPF rule-map plan apply in process.
 Connection tracking, health history, real-IP associations and valid selector
-choices survive. If either the old or new configuration enables `profile.store-fake-ip`,
-the Linux CLI transfers eligible fake-IP mappings and flush reservations to the
-new allocator. With persistence disabled, clients may need to resolve cached
-names again. A provider-only update shares the live allocator.
-[CLI profile persistence](docs/cli-profile.md)
+choices survive.
 
-Reload pauses new forwarded TC and local TCP admissions before publishing the
+When both configurations use fake-IP with the same IPv4 network and prefix
+length, the Linux daemon keeps eligible mappings, the allocation cursor and
+unexpired flush reservations. `profile.store-fake-ip` controls disk persistence only.
+A provider-only update shares the live allocator. [Reload details](docs/config.md#57-in-process-reload)
+
+Reload pauses new forwarded TC and local TCP DIRECT decisions before publishing the
 userspace snapshot. Only `rule` mode can activate an eligible kernel plan.
 UDP socket delivery stays active across [rule reloads](docs/config.md#57-in-process-reload).
 The fast path section describes eligibility, degraded publication and flow retention.

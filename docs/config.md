@@ -1159,6 +1159,29 @@ initial HTTP or SOCKS5 handshake has one 10-second deadline from acceptance,
 including the first byte. Partial reads cannot extend it. Established relays
 have no such deadline. [ADR 0051](adr/0051-linux-admission.md) · [zh-CN](i18n/zh-CN/config.md#linux-tcp-准入)
 
+### Linux outbound interface
+
+Set `interface_name = "wan0"` under `[general]` in TOML or `interface-name: wan0`
+at the top level in mihomo YAML. TOML also accepts `interface-name`. A blank
+value such as `interface_name = ""` clears an inherited pin. Names must be
+1–15 bytes. `check` rejects `.`, `..`, NUL, ASCII whitespace, `/` and `:`
+without probing the device.
+
+The running proxy dialer and DNS resolver use `SO_BINDTODEVICE` for new TCP
+and UDP sockets to nonlocal unicast destinations, including connected LANs.
+The pin overrides [TUN auto-detection](#55-tun-datapath-mapping-linux) and
+works even with detection disabled or no TUN, including mixed and standalone
+transparent listeners. Loopback, link-local, unspecified, multicast and limited broadcast
+addresses stay unbound. A missing device, a failed bind or a pin to the live
+capture TUN fails the affected dial without an unbound retry. Pinning alone
+adds no mark. Transparent capture keeps its `0x4` bypass mark.
+
+Add, change or clear the pin on reload. New flows use the new policy, existing
+sockets keep their device and a rejected reload leaves the old policy in force.
+Kernel DIRECT bypass, system lookups outside the engine and pre-start downloads
+keep their own routing. Per-node pins are unsupported. Android VPN uses
+`VpnService.protect()`. [ADR 0053](adr/0053-linux-interface-pin.md) · [zh-CN](i18n/zh-CN/config.md#linux-出站接口)
+
 ### Including one mihomo YAML file
 
 Native TOML version 1 accepts one optional top-level `include` key before any
@@ -1546,8 +1569,8 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 See [controller and proxy access](#controller-and-proxy-access) for listener
 addresses, API secrets and unsupported inbound controls. `tcp-concurrent`,
 `keep-alive-idle`, `keep-alive-interval`, and `unified-delay` drive outbound
-TCP dialing and health-check measurement (5.9). `interface-name` pins
-outbound sockets when Linux TUN interface detection is enabled (5.5).
+TCP dialing and health-check measurement (5.9). Linux supports an explicit
+[outbound interface](#linux-outbound-interface) with or without TUN capture.
 `routing-mark` is stored for future runtimes. The control API applies
 `external-controller-cors` (5.8).
 `find-process-mode` drives Linux-local attribution (5.6); it is
@@ -1754,8 +1777,8 @@ selectors are unsupported as hosts patterns. Alias targets must be concrete
 domains. The special mihomo `lan` value and lists of aliases or mixed aliases
 and IP addresses are unsupported.
 
-Translation pending for the DNS section in `zh-CN`, including hosts patterns
-and aliases.
+The [Chinese guide](i18n/zh-CN/config.md#linux-混合-tun-与-dns-劫持) covers listener
+limits. Translation of hosts patterns and aliases is pending.
 
 ### 5.3 Domain sniffing and plain HTTP forwarding
 
@@ -1913,25 +1936,24 @@ their traffic to loopback.
   ignored. Linux uses the kernel TCP stack.
 - Both paths install the nftables rules and policy routes they need regardless
   of `auto-route` and `auto-redirect`. Linux does not enforce `strict-route`.
-- `auto-detect-interface: true` monitors routes and links in xudao's Linux
-  network namespace and binds new proxy and DNS sockets for default-routed
-  destinations. It prefers the lowest-metric IPv4 default in the main table.
+- `auto-detect-interface: true` (`auto_detect_interface = true` under `[tun]`
+  in TOML) monitors routes and links in xudao's Linux network namespace.
+  Without an [explicit pin](#linux-outbound-interface), it binds
+  new proxy and DNS sockets for default-routed destinations. It prefers the
+  lowest-metric IPv4 default in the main table.
   IPv6 shares that interface when it has an IPv6 default, and otherwise uses
   its own lowest-metric main-table default. Connected LAN, loopback,
-  link-local, and more-specific routes use kernel routing. A global
-  `interface-name` takes precedence for unicast traffic outside local scope.
-  Only a live capture TUN is excluded from outbound selection. Socket mode
-  leaves an interface named by `device` available for egress.
-  `false` or an omitted setting leaves interface selection to Linux.
+  link-local, and more-specific routes use kernel routing. With neither a pin
+  nor auto-detection, Linux chooses the interface. Only a live capture TUN is
+  excluded. Socket mode leaves an interface named by `device` available for egress.
 - Binding keeps the `0x4` capture-bypass mark. New sockets pick up route
   changes after the monitor refreshes. A destination requiring a default
   fails if there is no usable default for its family, for example when the
   only main-table default is an ECMP route with no single device. A global
   pin or a more-specific kernel route can provide an egress in that topology.
   Existing connections keep their device. The option covers sockets created
-  by the proxy dialer or DNS resolver, including Hysteria2 QUIC. System name
-  resolution and pre-start downloads use their existing routes.
-  Per-node `interface-name` is unsupported. [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
+  by the proxy dialer or DNS resolver, including Hysteria2 QUIC.
+  [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 - Forwarded `dns-hijack` requires `dns.enable`. `any:53` and `udp://any:53`
   select UDP/53. `tcp://any:53` selects TCP/53. Other selectors produce a warning.
   Both UDP paths require a DNS socket reachable in the query family.
@@ -2035,15 +2057,24 @@ rejects changes to `max_tcp_connections` and the following settings until restar
 
 API listen-address or secret changes are rejected before reload. The tracing
 log-level filter is installed once; a `log_level` change is reflected through
-the API but takes effect only after a process restart. A full configuration
-reload creates a fresh resolver. When `store-fake-ip` is enabled before or after reload, the CLI transfers eligible assignments and flush reservations in the same pool. Other clients with cached fake IPs may need to resolve their names again. [CLI profile persistence](cli-profile.md)
+the API but takes effect only after a process restart. Changes to the
+[outbound interface pin](#linux-outbound-interface) apply to new flows on reload.
+
+On a full Linux daemon reload, both resolvers must use fake-IP with the same
+IPv4 network and prefix length to transfer state. The new resolver inherits
+eligible mappings in both directions, the allocation cursor and unexpired
+flush reservations. It applies the new filters, hosts, TTL and capacity limits
+and reserves discarded addresses until outstanding A answers expire. Changing
+the pool or switching fake-IP on or off starts fresh. `profile.store_fake_ip`
+(YAML `profile.store-fake-ip`) controls disk persistence only. The handoff works
+even without a profile store. [ADR 0052](adr/0052-fake-ip-reload.md)
 
 A named provider update takes the same generation lock. It preserves listeners
 and peer polling deadlines. A changed payload rebuilds DNS policy, dialers
 and health loops. The new resolver shares the fake-IP allocator, so valid
 mappings and flush reservations survive publication. [Live provider updates](provider-live-updates.md)
 
-Translation status: the `zh-CN` update for this section is pending.
+[Linux reload in Chinese](i18n/zh-CN/config.md#linux-配置重载)
 
 ### 5.8 Control API compatibility
 

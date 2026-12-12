@@ -55,6 +55,24 @@ Android VPN 会忽略该设置并发出警告。
 分段发送无法延长时限，已建立的中继不受该时限影响。
 [ADR 0051](../../adr/0051-linux-admission.md) · [English](../../config.md#linux-tcp-admission)
 
+# Linux 出站接口
+
+在 TOML 的 `[general]` 下设置 `interface_name = "wan0"`，或在 mihomo YAML 顶层设置
+`interface-name: wan0`。TOML 也接受 `interface-name`。空白值（如 `interface_name = ""`）
+可清除从 YAML 继承的接口。接口名长度为 1–15 字节，不能是 `.` 或 `..`，也不能包含 NUL、
+ASCII 空白字符、`/` 或 `:`。`check` 只校验名称，不探测设备。
+
+运行时，代理拨号器和 DNS 解析器通过 `SO_BINDTODEVICE` 为新建的 TCP 和 UDP 套接字绑定接口，
+适用于本地范围以外的单播目标，包括直连局域网。显式指定的接口优先于 [TUN 自动检测](#linux-混合-tun-与-dns-劫持)，
+在关闭自动检测、仅使用混合监听器或单独启用透明入站时也生效。回环、链路本地、未指定、组播和
+有限广播地址不绑定接口。设备不存在、绑定失败或指定了正在捕获流量的 TUN 时，本次拨号失败，
+不会改用未绑定接口的套接字重试。单独指定接口不会添加标记，透明捕获仍保留 `0x4` 绕过标记。
+
+重载时可添加、更改或清除指定的接口。新流使用新策略，已有套接字沿用原接口，重载失败时旧策略
+继续生效。内核直接放行的 DIRECT 流量、引擎外的系统解析和启动前下载沿用各自的路由。
+不支持节点级接口设置。Android VPN 使用 `VpnService.protect()`。
+[ADR 0053](../../adr/0053-linux-interface-pin.md) · [English](../../config.md#linux-outbound-interface)
+
 # Linux 进程归属
 
 `find-process-mode` 控制新连接和 UDP 流的进程查询时机。默认的 `strict` 在规则执行到进程或 UID 条件时查询，`always` 也为面板查询可执行文件，`off` 关闭查询。[Linux 连接进程归属](linux-process.md)
@@ -195,19 +213,19 @@ tun:
 同名接口会导致 TUN 创建失败。`stack: mips` 可以载入，xudao 会提示忽略协议栈选择。
 两种路径都会安装所需的 nftables 规则和策略路由。`strict-route` 不会强制执行。
 
-`auto-detect-interface: true` 监测 xudao 所在 Linux 网络命名空间的路由和链路，
-为使用默认路由的新代理和 DNS 套接字绑定出站接口。IPv4 优先选择主路由表中度量值最低的默认路由。
+`auto-detect-interface: true`（TOML 在 `[tun]` 下设置 `auto_detect_interface = true`）
+监测 xudao 所在 Linux 网络命名空间的路由和链路。
+未[指定出站接口](#linux-出站接口)时，自动检测会为使用默认路由的新代理和 DNS 套接字绑定接口。
+IPv4 优先选择主路由表中度量值最低的默认路由。
 如果该接口也有 IPv6 默认路由，IPv6 复用该接口，否则选择 IPv6 主路由表中度量值最低的默认出口。
-直连局域网、回环、链路本地地址及更具体的路由交给内核。对于本地范围以外的单播流量，
-全局 `interface-name` 优先。仅实际用于捕获的 TUN 会被排除，套接字模式仍可使用与
-`device` 同名的接口作为出口。关闭或省略此选项时，由 Linux 选择出站接口。
+自动检测将直连局域网、回环、链路本地地址及更具体的路由交给内核。未指定接口且未开启自动检测时，
+由 Linux 选择出站接口。仅实际用于捕获的 TUN 会被排除，套接字模式仍可使用与 `device` 同名的接口作为出口。
 
 绑定保留用于绕过捕获的 `0x4` 标记。监测器刷新后，新建套接字使用更新后的接口，已有连接保持原接口。
 如果目标需要默认路由，而其地址族没有可用的默认出口，则连接失败。例如，主路由表只有无法确定单一接口的
 等价多路径默认路由时，可以设置全局出站接口或更具体的内核路由。此选项适用于代理拨号器和 DNS 解析器创建的套接字。
 Hysteria2 的 QUIC 套接字也由拨号器创建，采用同一出站标记和接口选择，或在 Android 上由 VPN 服务保护。
-同一 QUIC 连接跳端口时复用套接字，重连时按当前出站策略创建新套接字。系统名称解析和启动前下载沿用各自的路由。
-不支持节点级 `interface-name`。
+同一 QUIC 连接跳端口时复用套接字，重连时按当前出站策略创建新套接字。
 [Linux 混合数据路径](../../adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 
 启用 `dns.enable` 后，`any:53` 和 `udp://any:53` 匹配转发的 UDP/53，
@@ -264,6 +282,19 @@ DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclas
   则返回第一次响应及其完整耗时。
 
 这些选项从 mihomo 前端读取，原生 TOML 尚未暴露它们。
+
+# Linux 配置重载
+
+收到 SIGHUP 后，守护进程校验并原子发布新配置。新流使用新快照，已有 TCP 连接和 UDP 流保留原快照。
+可重载[出站接口](#linux-出站接口)，更改 `max_tcp_connections`、监听地址或 `tun` 设置需要重启。
+重载失败时继续使用原配置和原分配器。[完整重启条件](../../../README.zh-CN.md#重载)
+
+重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，新解析器会接收符合条件的双向映射、
+分配游标和清空映射后尚未到期的地址保留期限。新过滤规则、`hosts`、TTL 和容量限制会立即生效。
+舍弃的映射仍保留地址，直到已发出的 A 记录过期。更换地址池或切换 fake-IP 开关时不移交状态。
+`profile.store_fake_ip`（YAML 为 `profile.store-fake-ip`）只控制磁盘持久化。
+即使未使用 profile 存储，也会在内存中移交状态。单独更新提供者时沿用当前分配器。
+[ADR 0052](../../adr/0052-fake-ip-reload.md) · [English](../../config.md#57-in-process-reload)
 
 # 控制接口与代理端口的访问控制
 

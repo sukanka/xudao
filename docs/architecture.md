@@ -322,6 +322,14 @@ compare kernel plans with userspace first match.
   use the new snapshot while established TCP connections and UDP flows keep the
   snapshot they started with. See
   [ADR 0007](adr/0007-zero-downtime-reload.md).
+- After publication checks, a Linux daemon reload transfers eligible fake-IP
+  mappings, the cursor and live flush reservations between resolvers using the
+  same network and prefix length. This works without disk persistence.
+  [ADR 0052](adr/0052-fake-ip-reload.md)
+- Each snapshot carries the explicit Linux outbound interface pin. The dialer
+  and resolver apply it to eligible new sockets independently of TUN detection.
+  The live capture device and optional route monitor survive pin changes.
+  [ADR 0053](adr/0053-linux-interface-pin.md)
 - Linux rejects changes to `max_tcp_connections` on reload. Restart to add,
   remove, rename or rebind inbounds, change their protocols or `block_quic`,
   modify any `tun` or `ebpf` setting, enable, disable or rebind DNS, or change
