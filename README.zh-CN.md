@@ -476,9 +476,9 @@ nftables 清除请求标记，保留已有的 DIRECT conntrack 决策，检查�
 分片等流量走普通捕获路径。代理快速路径要求已启用 IPv4 转发、TUN 中继和策略路由，
 且网络命名空间内的 `0x10` 请求位由 xudao 独占。
 
-SIGHUP 会准备两个地址族的规则映射，暂停接纳新流，并在新的用户态快照就绪后发布
-同一代规则。已有的 DIRECT conntrack 决策和中继会话继续生效。重载后，新的 UDP
-DIRECT 流在进程重启前走混合中继。延迟到达的捕获请求按当前用户态规则建立新会话。
+在 `rule` 模式下，若计划符合加速条件，SIGHUP 会准备两个地址族的规则映射，暂停接纳新流，
+并在新的用户态快照就绪后发布同一代规则。已有的 DIRECT conntrack 决策和中继会话继续生效。
+重载后，新的 UDP DIRECT 流在进程重启前走混合中继。延迟到达的捕获请求按当前用户态规则建立新会话。
 
 修改 `[ebpf]` 配置需要重启。重启后，转发 TC 作用域记录带接口列表的
 `eBPF fast path started`；请求本机输出时记录带 generation 和 IPv4/IPv6 规则数的
@@ -704,6 +704,9 @@ curl -X POST http://127.0.0.1:9090/cache/fakeip/flush
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
+curl http://127.0.0.1:9090/proxies/GLOBAL
+curl -X PUT -H 'Content-Type: text/plain;charset=UTF-8' \
+  -d '{"name":"auto"}' http://127.0.0.1:9090/proxies/GLOBAL
 curl -X PATCH -H 'Content-Type: application/json' \
   -d '{"mode":"global"}' http://127.0.0.1:9090/configs
 curl 'http://127.0.0.1:9090/proxies/DIRECT/delay?url=http://www.gstatic.com/generate_204'
@@ -718,8 +721,8 @@ curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 永远不会返回。`tun`、`redir-port` 和 `tproxy-port` 不返回，因为引擎不暴露
 运行时 TUN 状态，混合透明入站也无法区分 REDIRECT 和 TPROXY。
 
-`GET /group` 的 `proxies` 数组列出当前配置的代理组。`GET /group/<name>` 按名称精确匹配并返回单个组。
-两个接口都接受末尾的斜杠。只有配置中显式定义了 `GLOBAL` 组时，xudao 才会列出它。
+`GET /group` 的 `proxies` 数组列出当前生效的代理组。`GET /group/<name>` 按名称精确匹配并返回单个组。
+两个接口都接受末尾的斜杠。
 `/proxies` 与 `/providers/proxies` 为同一 provider 节点返回相同的 `alive`、
 `delay` 和最近的 `history`。`/proxies` 也会返回代理组配置的 `icon`。代理组还包含
 `type`、`now`、`all`、`alive`、`delay` 和 `history`。由于健康状态按出站记录，代理组的
@@ -759,8 +762,20 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 普通 HTTP 请求使用 `Authorization: Bearer <secret>`。控制器未设置密钥时，
 这两个端点仅接受来自允许来源的跨源浏览器 WebSocket 请求。
 
-`PATCH /configs` 可把路由模式切换为 `rule`、`global` 或 `direct`，仅影响新连接；
-已有连接保持原来的出站选择，切换结果不会写回配置文件。
+在 `global` 模式下，新流量使用 `GET /proxies/GLOBAL` 返回的路由目标。显式配置的
+`GLOBAL` 代理组或出站保留原有策略。若未配置，xudao 会在运行时创建一个 `Selector`，
+成员包括其他所有代理组和全部出站（含 `DIRECT` 和 `REJECT`）。在手动选择成员或恢复有效
+选择之前，仍优先使用第一个代理组。没有代理组时使用第一个代理节点，两者都没有时才用 `DIRECT`。
+
+仅当 `type` 为 `Selector` 时，才能用 `PUT /proxies/GLOBAL` 选择 `all` 中的成员。
+选择成功后，`now` 显示当前成员，路由模式保持不变，接口返回 `200` 和 `{}`。
+`PATCH /configs` 可将新连接和 UDP 流的路由模式切换为 `rule`、`global` 或 `direct`。
+切换成功或重复设置当前模式均返回 `204`。已有流量沿用原来的路由，切换结果不会写回配置文件。
+
+可选的 eBPF 快速路径回退后仍可切换模式。若目标模式与 `ebpf.require = true` 冲突，或无法安全切换，
+PATCH 返回 `409 Conflict`，当前路由保持不变。两个写接口都接受有大小限制的 JSON 请求体，
+可使用 `application/json`、MetaCubeXD 使用的 `text/plain`，也可省略 `Content-Type`。
+无需关闭 Bearer 认证或放宽 CORS 允许列表。[仪表盘代理选择与模式切换](docs/i18n/zh-CN/config.md#仪表盘代理选择与模式切换)
 
 浏览器仪表盘可使用 mihomo YAML 的 `external-controller-cors` 配置块：
 
@@ -811,16 +826,15 @@ kill -HUP "$(pidof xudao)"
 重新 exec，也不会重启进程。新的 TCP 连接和 UDP 流使用新快照；已建立的流继续
 使用其启动时的快照。规则、出站、代理组、同一监听地址上的 DNS nameserver 和
 策略、嗅探设置、模式、geo 数据、provider 定义以及 eBPF 规则映射计划都在进程
-内生效。运行时状态会保留：连接跟踪、健康历史、真实 IP 到域名的映射和 select
-组选择。若重载前后任一配置启用 `profile.store-fake-ip`，Linux CLI 会将符合条件的
+内生效。连接跟踪、健康历史、真实 IP 到域名的映射和仍然有效的 select 组选择
+都会保留。若重载前后任一配置启用 `profile.store-fake-ip`，Linux CLI 会将符合条件的
 Fake-IP 映射和已清除地址的隔离期限转移到新分配器。关闭持久化时，使用缓存地址的客户端
 可能需要重新解析。单独更新提供者会沿用当前分配器。[CLI 配置状态持久化](docs/i18n/zh-CN/cli-profile.md)
 
-eBPF 已挂载时，新的规则映射 generation 会在用户态快照交换之前安装，并在
-交换之后恢复。如果新规则没有可挂载的 DIRECT 计划，内核快速路径会在应用新用户
-态配置时禁用，除非 `ebpf.require = true` 拒绝重载并保留旧配置。交换前的映射或
-安装失败保留旧配置；交换后的恢复失败让快速路径保持禁用并保留新配置。已有直连
-conntrack mark 保持其流决策。
+eBPF 已挂载时，重载会在发布用户态快照前暂停快速路径对新流的准入。只有在 `rule`
+模式下才会启用符合条件的内核计划。若新配置不支持必需的快速路径，`ebpf.require = true`
+会拒绝重载并保留旧配置。交换前的映射或安装失败会保留旧配置。交换后若恢复失败，
+快速路径保持禁用，新配置继续生效。已有直连流的 conntrack 决策保持不变。
 
 无效重载会保留上一份快照并记录错误。以下变更需要新的内核状态，会被拒绝并返回
 需要重启的错误，同时旧配置继续运行：

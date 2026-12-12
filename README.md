@@ -542,11 +542,11 @@ fragments and unsupported packet shapes follow normal capture rules. The proxy
 shortcut requires IPv4 forwarding, a live TUN relay and policy route, and
 exclusive use of the request bit in the network namespace.
 
-SIGHUP stages both address families, suspends new decisions, and publishes a
-single generation after installing the new userspace snapshot. Existing DIRECT
-conntrack entries and relayed sessions keep their decisions. New UDP DIRECT
-admissions use the hybrid relay after a reload until restart. Late capture
-requests use the live userspace policy for new sessions.
+For an eligible `rule` plan, SIGHUP stages both address families, suspends new
+decisions, and publishes a single generation after installing the new userspace
+snapshot. Existing DIRECT conntrack entries and relayed sessions keep their
+decisions. New UDP DIRECT admissions use the hybrid relay after a reload until
+restart. Late capture requests use the live userspace policy for new sessions.
 
 Changes to `[ebpf]` require restart. After restart, the forwarded TC scope logs
 `eBPF fast path started` with the attached interface list, and a requested
@@ -812,6 +812,9 @@ curl -X POST http://127.0.0.1:9090/cache/fakeip/flush
 curl -X DELETE http://127.0.0.1:9090/connections
 curl -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"proxy"}' http://127.0.0.1:9090/proxies/auto
+curl http://127.0.0.1:9090/proxies/GLOBAL
+curl -X PUT -H 'Content-Type: text/plain;charset=UTF-8' \
+  -d '{"name":"auto"}' http://127.0.0.1:9090/proxies/GLOBAL
 curl -X PATCH -H 'Content-Type: application/json' \
   -d '{"mode":"global"}' http://127.0.0.1:9090/configs
 curl 'http://127.0.0.1:9090/proxies/DIRECT/delay?url=http://www.gstatic.com/generate_204'
@@ -828,9 +831,9 @@ port, `socks-port`, `mixed-port`, `allow-lan`, `bind-address`, `ipv6`,
 expose runtime TUN state and the hybrid transparent inbound cannot distinguish
 REDIRECT from TPROXY.
 
-`GET /group` lists the configured proxy groups in a `proxies` array.
+`GET /group` lists the active proxy groups in a `proxies` array.
 `GET /group/<name>` returns one group by its exact name. Both routes accept a
-trailing slash. xudao lists `GLOBAL` only when the configuration defines it.
+trailing slash.
 `/proxies` and `/providers/proxies` report the same `alive`, `delay`, and
 recent `history` for each provider node. `/proxies` includes `icon` for groups
 that set one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and
@@ -878,9 +881,24 @@ can pass it as a URL-encoded `token` on WebSocket upgrades. HTTP requests use
 `Authorization: Bearer <secret>`. With a secretless controller, cross-origin
 browser WebSockets for these two endpoints require an allowed origin.
 
-`PATCH /configs` changes the routing mode (`rule`, `global`, or `direct`) for
-new connections. Existing connections keep their outbound selection, and the
-change is not written back to the config file.
+In `global` mode, new flows use the target shown by `GET /proxies/GLOBAL`.
+A configured `GLOBAL` group or outbound keeps its own policy. Otherwise xudao
+creates a runtime-only `Selector` containing all other groups and all outbounds,
+including `DIRECT` and `REJECT`. Until you choose a member or restore a valid
+choice, it uses the first group, then the first proxy, then `DIRECT`.
+
+`PUT /proxies/GLOBAL` works only when `type` is `Selector`. Pick a name
+from `all` to change the current member (`now`) without switching modes.
+Success returns `200` with `{}`. `PATCH /configs` sets `rule`, `global`, or
+`direct` for new flows and returns `204` even if the mode is already active.
+Existing flows keep their routes and the configuration file stays unchanged.
+
+Mode changes work after optional eBPF fallback. If the requested mode conflicts
+with `ebpf.require = true` or xudao cannot switch safely, PATCH returns
+`409 Conflict` and leaves active routing unchanged. Both writes accept
+size-limited JSON with `application/json`, `text/plain` (as sent by MetaCubeXD),
+or no `Content-Type`. Keep bearer authentication and the CORS allowlist in place.
+[Dashboard switching](docs/config.md#dashboard-proxy-selection-and-mode-switching)
 
 Browser dashboards can use the mihomo YAML `external-controller-cors` block:
 
@@ -935,16 +953,16 @@ the process. New TCP connections and UDP flows use the new snapshot; established
 flows keep the snapshot they started with. Rules, outbounds, proxy groups, DNS
 nameservers and policies on the same listen address, sniffer settings, mode, geo
 data, provider definitions, and the eBPF rule-map plan apply in process.
-Connection tracking, health history, real-IP associations and selector choices
-survive. If either the old or new configuration enables `profile.store-fake-ip`,
+Connection tracking, health history, real-IP associations and valid selector
+choices survive. If either the old or new configuration enables `profile.store-fake-ip`,
 the Linux CLI transfers eligible fake-IP mappings and flush reservations to the
 new allocator. With persistence disabled, clients may need to resolve cached
 names again. A provider-only update shares the live allocator.
 [CLI profile persistence](docs/cli-profile.md)
 
-When eBPF is attached, the reload stages a complete kernel generation and
-closes new admissions before publishing the userspace snapshot. The fast path
-section describes eligibility, degraded publication and flow retention.
+When eBPF is attached, a reload closes new admissions before publishing the
+userspace snapshot. Only `rule` mode can activate an eligible kernel plan.
+The fast path section describes eligibility, degraded publication and flow retention.
 
 Invalid reloads keep the previous snapshot and log the error. Changes that need
 new kernel state are rejected with a restart-required error while the old

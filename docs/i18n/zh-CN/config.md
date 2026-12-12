@@ -223,6 +223,46 @@ xudao 暂不支持 mihomo 顶层的 `authentication`、`lan-allowed-ips` 和 `la
 重载校验失败时，原配置继续生效。更改监听地址或控制接口密钥后须重启守护进程。
 [English](../../config.md#controller-and-proxy-access) · [ADR 0042](../../adr/0042-controller-and-inbound-access.md)
 
+# 仪表盘代理选择与模式切换
+
+`GET /proxies` 列出 `GLOBAL`，`GET /proxies/GLOBAL` 返回 `global` 模式使用的路由目标。
+显式配置的 `GLOBAL` 代理组保留原有成员和选择策略。若 `GLOBAL` 是独立出站，则保留其类型和路由。
+
+若未配置同名目标，xudao 会在运行时创建名为 `GLOBAL` 的 `Selector`。`all` 列出其他所有代理组和全部出站，
+包括 `DIRECT` 和 `REJECT`。`now` 表示当前成员。没有显式选择时，沿用原来的默认路由。
+代理组和代理节点分别按名称排序，配置文件中的排列顺序不影响选择。优先使用排序后的第一个代理组，
+没有代理组时使用排序后的第一个代理节点，两者都没有时才用 `DIRECT`。
+重载会保留仍有效的选择。Linux CLI 启用 [`profile.store-selected`](cli-profile.md#代理组选择)
+后也能在重启时恢复这些选择。
+
+`GET /group` 列出配置中的代理组和运行时生成的代理组。`GET /group/<name>` 和
+`GET /group/<name>/` 按组名精确匹配，只有 `GLOBAL` 别名不区分大小写。
+`GET /group/GLOBAL` 返回该组的详情。如果 `GLOBAL` 是独立出站，该接口返回 `404`。
+
+- `PUT /proxies/{name}` 只更换组成员，不切换路由模式。仅当 `type` 为 `Selector` 时，
+  才能用 `PUT /proxies/GLOBAL` 选择 `all` 中的成员，例如发送 `{"name":"auto"}`。
+  成功返回 `200 OK` 和 `{}`。
+- `PATCH /configs` 接受 `{"mode":"global"}`、`{"mode":"rule"}` 或 `{"mode":"direct"}`。
+  切换成功或重复设置当前模式均返回 `204 No Content`。只有新建的 TCP 连接和 UDP 流使用新路由，
+  切换结果不会写回配置文件。
+
+两个接口都先校验已配置的 Bearer 密钥，再读取最大为 8 KiB 的 JSON 请求体。每个控制器上，
+这两个接口排队和执行中的写请求合计最多 8 个。超出限制的请求返回 `429 Too Many Requests`。
+
+两个接口的 `Content-Type` 均可为
+`application/json` 或 `text/plain`（包括 MetaCubeXD 使用的 `text/plain;charset=UTF-8`），
+也可省略。无需移除控制器密钥或放宽 CORS 允许列表。错误响应包含稳定的 `code` 和脱敏的英文 `message`。
+
+模式切换与配置重载、提供者更新的发布串行执行。切出 `rule` 模式前，xudao 先暂停可选的转发 TC
+和本机 TCP 快速路径。在 `global` 和 `direct` 模式下，即使发生回滚也不会重新启用这些路径。
+切回 `rule` 时，xudao 会在条件允许时按当前规则恢复内核计划。与重载一样，一旦暂停了正在生效的
+eBPF 计划，新建的 UDP `DIRECT` 流就会走混合中继，直到守护进程重启。切回 `rule` 后也一样。
+
+可选的 eBPF 快速路径回退后，即使没有挂载任何程序，也能切换模式。
+若目标模式与 `ebpf.require = true` 冲突，或无法安全切换，
+PATCH 返回 `409 Conflict`。请求被拒绝时，当前模式和路由保持不变。
+[English](../../config.md#dashboard-proxy-selection-and-mode-switching) · [ADR 0045](../../adr/0045-dashboard-switching.md)
+
 # 仪表盘连接和内存快照
 
 `GET /connections` 返回受跟踪连接的快照，包含 `downloadTotal`、`uploadTotal`、`memory`
@@ -299,7 +339,8 @@ ebpf:
 
 启用 eBPF 不会自动修改嗅探、fake-IP DNS、路由或转发。计划或主机条件不支持且
 `require = false` 时，回退到 TPROXY/TUN 并记录稳定的 `ebpf.*` 错误码；
-`require = true` 则按现有行为拒绝启动或重载。
+`require = true` 则按现有行为拒绝启动或重载。即使内核计划已经编译，也可在
+[仪表盘切换模式](#仪表盘代理选择与模式切换)，前提是能安全切换且满足 eBPF 要求。
 
 `interfaces` 中的名称必须是 1–15 个 Linux 接口名字符，且不能包含 `lo`、配置的
 TUN 设备或重复项。TC 不会挂载 WAN 入口、本机输出或 TUN 设备；本机 TCP 使用

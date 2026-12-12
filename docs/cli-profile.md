@@ -12,7 +12,9 @@ profile:
 
 ## Select groups
 
-`PUT /proxies/{group}` records an explicit choice. At startup the CLI matches saved group and member names ignoring ASCII case. The group must still be a `select` and the member must occur in its current expanded membership. Removed choices fall back to `default-selected` or the first member. Other group types continue to use their own selection policy.
+`PUT /proxies/{group}` records an explicit choice. At startup the CLI matches saved group and member names ignoring ASCII case. The group must still be a `select` and the member must occur in its current expanded membership. Other group types continue to use their own selection policy.
+
+When a saved member disappears, a configured `select` group falls back to `default-selected` or its first member. The runtime-only [`GLOBAL` selector](config.md#dashboard-proxy-selection-and-mode-switching) falls back to the first group, then the first proxy, then `DIRECT`.
 
 `check` and `run` read the same choice table before downloading provider seeds. A valid saved choice takes precedence at every level of a nested group, including groups used by the startup DNS dialer. Bootstrap can use provider members expanded from local files, caches, or subscriptions already staged during the load. If the saved choice is waiting for an unavailable subscription, the group selects `REJECT` until that member appears and a download that depends on the choice can remain pending. An unreadable selector snapshot requires a seed when it prevents resolving the download route. Refreshes use the live selection. [Provider routing](provider-fetch-routing.md)
 

@@ -459,7 +459,8 @@ uses hybrid capture, and `NETWORK,udp` ends compilation.
 
 A terminal `MATCH,DIRECT` preserves the earlier exceptions. An unsupported or
 overlapping predicate ends compilation. Sniffing and fake-IP DNS suspend
-this subset. To change modes with a compiled plan, reload the configuration.
+this subset. A compiled plan alone does not block
+[dashboard mode changes](#dashboard-proxy-selection-and-mode-switching).
 
 A non-default IPv4 CIDR can use `PROXY_UDP4` when its target is a fixed
 UDP-capable outbound and the prefix excludes all configured proxy endpoints.
@@ -805,8 +806,11 @@ tolerance = 50                               # milliseconds, url-test only
 `url-test` chooses the member with the lowest observed latency, keeping the
 current member when it is within `tolerance`. `fallback` chooses the first
 healthy member. `load-balance` rotates over healthy members. A group with no
-healthy member falls back to its first member. `select` groups start at
-`default-selected` when it names a member, otherwise at their first member.
+healthy member falls back to its first member. Without a saved choice,
+configured `select` groups start at `default-selected` when it names a
+member, otherwise at their first member. The runtime-only
+[`GLOBAL` selector](#dashboard-proxy-selection-and-mode-switching) preserves
+the previous global routing order.
 
 `max-failed-times` tracks consecutive failed checks per member; a success resets
 the count. A member is dead once the threshold is reached, and `fallback`,
@@ -1772,11 +1776,12 @@ established flows keep the snapshot they started with. Rules, outbounds, proxy
 groups, DNS nameservers and policies on the same listen address, sniffer
 settings, mode, geo data, provider definitions, and the eBPF rule-map plan
 apply in process. Connection tracking, health history, the real-IP-to-domain
-map, and selector choices survive a reload.
+map, and valid selector choices survive a reload.
 
-When eBPF is attached, a new kernel generation is staged before the
-userspace snapshot swap and activated afterwards. See [section 4.1](#41-ebpf-fast-path)
-for prerequisites, failure behavior and flow retention.
+When eBPF is attached, xudao stages an eligible kernel plan before the
+userspace snapshot swap and activates it afterwards only in `rule` mode.
+See [section 4.1](#41-ebpf-fast-path) for prerequisites, failure behavior
+and flow retention.
 
 An invalid reload keeps the previous snapshot and logs the error. The following
 changes need new kernel state and are rejected with a restart-required error
@@ -1814,10 +1819,9 @@ omitted because TUN runtime state is not exposed and the hybrid transparent
 inbound cannot distinguish REDIRECT from TPROXY.
 
 `GET /group` and `GET /group/` return `{"proxies":[...]}` with one object per
-configured group. `GET /group/<name>` and `GET /group/<name>/` return the same
-group object by its exact name. A missing group or a standalone outbound returns 404. Mihomo v1.19.34 also creates an implicit `GLOBAL` selector. xudao exposes
-`GLOBAL` when explicitly configured. `GET /proxies/<name>` returns one proxy
-or group. Group objects include
+active group. `GET /group/<name>` and `GET /group/<name>/` match group names
+exactly, except for the case-insensitive `GLOBAL` alias. A missing group or
+a standalone outbound returns 404. `GET /proxies/<name>` returns one proxy or group. Group objects include
 `type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
 history reflect the currently selected member because the engine stores health
 per outbound. `GET /proxies/<name>/delay` probes the selected route and returns
@@ -1917,7 +1921,59 @@ allowed origins, preflight handling that does not require the secret, and no
 `Access-Control-Allow-Credentials`. CORS is off when the block is absent.
 Native TOML does not expose CORS yet.
 
-Translation status: the `zh-CN` update for this section is pending.
+#### Dashboard proxy selection and mode switching
+
+`GET /proxies` lists `GLOBAL`. `GET /proxies/GLOBAL` returns the target used
+in `global` mode. A configured `GLOBAL` group keeps its members and selection
+policy. A standalone `GLOBAL` outbound keeps its type and route.
+
+If neither exists, xudao creates a runtime-only `Selector` named `GLOBAL`.
+Its `all` list contains every other group and every outbound, including
+`DIRECT` and `REJECT`. `now` shows the current member. Without an explicit
+choice, xudao keeps the previous default. It sorts groups and proxies
+separately by name, regardless of their order in the configuration file.
+It uses the first group, the first proxy if there are no groups, or `DIRECT`
+if neither exists. Valid choices survive reload. The Linux CLI can restore
+them on restart with [`profile.store-selected`](cli-profile.md#select-groups).
+
+`GET /group` lists both configured and runtime groups. `GET /group/GLOBAL`
+returns the group or `404` if `GLOBAL` is a standalone outbound.
+
+- `PUT /proxies/{name}` changes the selected member without switching modes.
+  `PUT /proxies/GLOBAL` works only when `type` is `Selector`. Send a name
+  from `all`, for example `{"name":"auto"}`. Success returns `200 OK` with `{}`.
+- `PATCH /configs` accepts `{"mode":"global"}`, `{"mode":"rule"}` or
+  `{"mode":"direct"}`. Success returns `204 No Content`, including when the
+  requested mode is already active. Only new TCP connections and UDP flows
+  use the changed route. The configuration file stays unchanged.
+
+Both endpoints check the configured bearer secret before reading the JSON
+request body, which is limited to 8 KiB. Each controller allows up to 8 queued
+or running dashboard mutations in total across these two endpoints. Excess
+requests receive `429 Too Many Requests`.
+
+Both endpoints accept `application/json`, `text/plain` (including MetaCubeXD's
+`text/plain;charset=UTF-8`) and requests without `Content-Type`. Keep the
+controller secret and CORS allowlist in place. Errors include a stable `code`
+and a redacted English `message`.
+
+xudao serializes mode changes with reloads and publication of provider updates.
+Before leaving `rule`, it suspends optional forwarded TC and local TCP fast
+paths. They stay inactive in `global` and `direct`, even during rollback.
+On return to `rule`, xudao restores an eligible plan for the current rules
+when possible. As with reload, once xudao suspends an active eBPF plan,
+new UDP `DIRECT` flows use the hybrid relay until the daemon restarts, even
+after switching back to `rule`.
+
+Switching also works after optional eBPF fallback with no attachments.
+If the requested mode conflicts with `ebpf.require = true` or
+xudao cannot switch safely, PATCH returns `409 Conflict`. Rejected requests
+leave the active mode and routing unchanged.
+[ADR 0045](adr/0045-dashboard-switching.md)
+
+The Chinese translation covers [dashboard switching](i18n/zh-CN/config.md#仪表盘代理选择与模式切换)
+and [connection and memory snapshots](i18n/zh-CN/config.md#仪表盘连接和内存快照).
+The rest of section 5.8 is pending translation.
 
 ### 5.9 Outbound TCP dialing
 
