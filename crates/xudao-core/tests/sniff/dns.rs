@@ -309,7 +309,7 @@ async fn real_ip_mapping_precedence_and_skipped_question_fallback() {
             let upstream = spawn_udp_dns_upstream([127, 0, 0, 1], 1).await;
             config.dns = DnsConfig {
                 enable: true,
-                listen: Some(free_local_addr()),
+                listen: Some("127.0.0.1:0".parse().expect("dns listen")),
                 nameservers: vec![DnsServerSpec::parse(&format!("udp://{upstream}"))],
                 use_system_hosts: false,
                 use_hosts: false,
@@ -339,7 +339,7 @@ async fn explicit_and_fake_ip_targets_keep_the_resolver_domain() {
         let mut config = sniff_config(tcp, udp);
         config.dns = DnsConfig {
             enable: true,
-            listen: Some(free_local_addr()),
+            listen: Some("127.0.0.1:0".parse().expect("dns listen")),
             mode: DnsMode::FakeIp,
             fake_ip_range: Some("198.18.0.0/24".parse().expect("fake range")),
             nameservers: vec![DnsServerSpec::parse(&format!("udp://{upstream}"))],
