@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build an Arch source package from the committed repository tree.
 #
-# build-arch.sh archives the committed HEAD tree, replaces pkgver and sha256sums
-# in the PKGBUILD, and runs makepkg in a temporary staging directory. makepkg
+# build-arch.sh archives the committed HEAD tree, fills in the PKGBUILD version,
+# release and checksum, and runs makepkg in a temporary staging directory. makepkg
 # compiles the crate and the generic eBPF object from source; the finished
 # package is inspected, including an exact-byte check that its daemon embeds the
 # object built in the source tree, before it is copied to target/packages. It is
@@ -16,8 +16,10 @@ script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 
 pkgname=xudao
+template="$script_dir/PKGBUILD"
 output_dir="$repo_root/target/packages"
 version=""
+pkgrel=$(sed -n 's/^pkgrel=//p' "$template")
 
 usage() {
     cat <<'EOF'
@@ -29,6 +31,7 @@ archives the committed HEAD tree and compiles it inside makepkg.
 Options:
   --output DIR      Output directory (default: target/packages)
   --version VERSION Package version (default: cargo pkgid -p xudao)
+  --pkgrel N        Positive package release number (default: PKGBUILD)
   -h, --help        Show this help
 
 Environment:
@@ -40,12 +43,18 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --output)
-        output_dir=$2
-        shift 2
-        ;;
-    --version)
-        version=$2
+    --output | --version | --pkgrel)
+        case "${2:-}" in
+        '' | --* | -h)
+            echo "error: $1 requires a value" >&2
+            exit 2
+            ;;
+        esac
+        case "$1" in
+        --output) output_dir=$2 ;;
+        --version) version=$2 ;;
+        --pkgrel) pkgrel=$2 ;;
+        esac
         shift 2
         ;;
     -h | --help)
@@ -60,6 +69,29 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+case "$pkgrel" in
+'' | 0* | *[!0-9]*)
+    echo "error: pkgrel must be a positive integer without leading zeros" >&2
+    exit 2
+    ;;
+esac
+
+if [ -z "$version" ]; then
+    pkgid=$(cd "$repo_root" && cargo pkgid --locked -p xudao) || {
+        echo "error: cannot determine the package version. Specify --version" >&2
+        exit 1
+    }
+    version=${pkgid##*#}
+fi
+# The normalized version becomes an archive path and an unquoted Bash assignment.
+case "$version" in
+'' | [!A-Za-z0-9]* | *[!A-Za-z0-9._+-]*)
+    echo "error: version must start with an ASCII letter or digit and contain only letters, digits, '.', '_', '+' or '-'" >&2
+    exit 2
+    ;;
+esac
+pkgver=$(printf '%s' "$version" | tr '-' '_')
+
 for tool in makepkg bsdtar cargo; do
     command -v "$tool" >/dev/null 2>&1 || {
         echo "error: $tool is required" >&2
@@ -70,15 +102,6 @@ if [ "$(id -u)" -eq 0 ]; then
     echo "error: makepkg must not run as root" >&2
     exit 1
 fi
-
-if [ -z "$version" ]; then
-    version=$(cd "$repo_root" && cargo pkgid -p xudao 2>/dev/null | sed 's/.*#//')
-fi
-[ -n "$version" ] || {
-    echo "error: cannot determine version; pass --version" >&2
-    exit 1
-}
-pkgver=$(printf '%s' "$version" | tr '-' '_')
 
 if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
     SOURCE_DATE_EPOCH=$(git -C "$repo_root" log -1 --format=%ct 2>/dev/null || date +%s)
@@ -125,21 +148,22 @@ tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 \
     --numeric-owner -czf "$stage/$pkgname-$pkgver.tar.gz" \
     -C "$stage/source" "$pkgname-$pkgver"
 
-cp "$script_dir/PKGBUILD" "$stage/PKGBUILD"
-archive_sha=$(sha256sum "$stage/$pkgname-$pkgver.tar.gz" | awk '{ print $1 }')
-sed -i.bak "s|^pkgver=.*|pkgver=$pkgver|" "$stage/PKGBUILD"
-sed -i.bak "s|^sha256sums=.*|sha256sums=('$archive_sha')|" "$stage/PKGBUILD"
-rm -f "$stage/PKGBUILD.bak"
+archive_sha=$(sha256sum <"$stage/$pkgname-$pkgver.tar.gz" | awk '{ print $1 }')
+sed -e "s|^pkgver=.*|pkgver=$pkgver|" \
+    -e "s|^pkgrel=.*|pkgrel=$pkgrel|" \
+    -e "s|^sha256sums=.*|sha256sums=('$archive_sha')|" \
+    "$template" >"$stage/PKGBUILD"
 
 (
     cd "$stage"
     PKGDEST="$PWD" SRCDEST="$PWD" BUILDDIR="$PWD" LOGDEST="$PWD" SRCPKGDEST="$PWD" \
-        makepkg --nodeps --nocheck --noconfirm --nosign
+        makepkg --check --nosign
 )
 
-pkg_file=$(find "$stage" -maxdepth 1 -type f -name '*.pkg.tar.*' -print -quit)
-[ -n "$pkg_file" ] || {
-    echo "error: makepkg produced no package" >&2
+arch=$(uname -m)
+pkg_file="$stage/$pkgname-$pkgver-$pkgrel-$arch$PKGEXT"
+[ -f "$pkg_file" ] || {
+    echo "error: makepkg did not produce $pkg_file" >&2
     exit 1
 }
 
@@ -151,8 +175,8 @@ fail() {
 pkg_info=$(bsdtar -xOf "$pkg_file" .PKGINFO)
 for expected in \
     'pkgname = xudao' \
-    'pkgver = '"$pkgver"'-1' \
-    'arch = '"$(uname -m)" \
+    "pkgver = $pkgver-$pkgrel" \
+    "arch = $arch" \
     'url = https://github.com/sukanka/xudao' \
     'license = GPL-3.0-only' \
     'depend = glibc' \
@@ -214,8 +238,9 @@ for path in \
     esac
 done
 
-magic=$(bsdtar -xOf "$pkg_file" usr/bin/xudao | head -c 4 |
-    od -An -tx1 | tr -d ' \n')
+payload_binary="$stage/xudao-payload"
+bsdtar -xOf "$pkg_file" usr/bin/xudao >"$payload_binary"
+magic=$(od -An -N4 -tx1 "$payload_binary" | tr -d ' \n')
 [ "$magic" = "7f454c46" ] || fail "usr/bin/xudao is not an ELF binary"
 
 unit_text=$(bsdtar -xOf "$pkg_file" usr/lib/systemd/system/xudao.service)
@@ -254,8 +279,6 @@ done
 ebpf_object="$stage/src/$pkgname-$pkgver/target/ebpf/xudao-ebpf.o"
 [ -f "$ebpf_object" ] ||
     fail "source build did not produce the generic eBPF object: $ebpf_object"
-payload_binary="$stage/xudao-payload"
-bsdtar -xOf "$pkg_file" usr/bin/xudao >"$payload_binary"
 sh "$script_dir/../common/verify-ebpf-object.sh" embedded \
     "$ebpf_object" "$payload_binary"
 

@@ -1,7 +1,7 @@
 # Maintainer: sukanka <su975853527@gmail.com>
 #
 # Source package template. Drive it through build-arch.sh: the script archives
-# the repository tree as $pkgname-$pkgver.tar.gz, replaces pkgver and
+# the repository tree as $pkgname-$pkgver.tar.gz, fills in pkgver, pkgrel and
 # sha256sums, and runs makepkg in a temporary directory. The repository does not
 # commit a release archive, so running makepkg directly in packaging/arch is not
 # supported. Runtime files come from packaging/common, which the Debian and RPM
@@ -41,18 +41,38 @@ prepare() {
 build() {
     cd "$pkgname-$pkgver"
 
-    # Build and verify the trusted generic object with the actual source
-    # toolchain before the host build. The explicit XUDAO_EBPF_OBJECT below
-    # makes a missing object a hard build-script error instead of the
-    # development empty-object fallback.
-    cargo xtask ebpf build
+    # xtask bakes in CARGO_MANIFEST_DIR, so never reuse it from a previous stage.
+    # Trim temporary source paths from the embedded BTF and DWARF.
+    CARGO_TARGET_DIR="$PWD/target" CARGO_PROFILE_RELEASE_TRIM_PATHS=all \
+        cargo xtask ebpf build
     sh packaging/common/verify-ebpf-object.sh object target/ebpf/xudao-ebpf.o
 
+    # Require the verified object so a missing file cannot trigger the developer fallback.
     XUDAO_EBPF_OBJECT=target/ebpf/xudao-ebpf.o \
-        cargo build --release --frozen -p xudao --features ebpf
+        cargo build --release --frozen -p xudao --features ebpf \
+            --target-dir "${CARGO_TARGET_DIR:-target}"
 
     sh packaging/common/verify-ebpf-object.sh embedded \
         target/ebpf/xudao-ebpf.o "${CARGO_TARGET_DIR:-target}/release/xudao"
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    local daemon="${CARGO_TARGET_DIR:-target}/release/xudao" data status=0
+    data=$(mktemp -d "$srcdir/xudao-check.XXXXXX")
+
+    # The shipped example has no external providers. Keep all state in the build tree.
+    "$daemon" --version
+    "$daemon" check -d "$data" -f examples/minimal.toml
+
+    printf 'version = 0\n' >"$data/invalid.toml"
+    "$daemon" check -d "$data" -f "$data/invalid.toml" 2>"$data/error" || status=$?
+    if (( status != 1 )) || ! grep -qF 'config version 0 is not supported' "$data/error"; then
+        cat "$data/error" >&2
+        echo 'Expected xudao check to reject config version 0' >&2
+        return 1
+    fi
+    rm -rf -- "$data"
 }
 
 package() {
