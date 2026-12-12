@@ -21,6 +21,7 @@ pub(super) const BYPASS_LOCAL: &str =
 impl SocketCapture<'_> {
     pub(super) fn rules(self) -> UdpRules {
         let ipv6 = self.v6_port.is_some();
+        let uid = rustix::process::geteuid().as_raw();
         let mut loopback = format!(
             "        iifname \"lo\" meta l4proto udp meta mark {MARK:#x} counter return comment \"xudao udp socket assigned\"\n"
         );
@@ -32,10 +33,11 @@ impl SocketCapture<'_> {
             ("ipv6", "ip6", "::1", "[::1]", self.v6_port),
         ] {
             let Some(port) = port else { continue };
-            // TPROXY breaks the rule if socket lookup fails. Count and commit
-            // the delivery mark only after it succeeds, then end this hook.
+            // TPROXY prefers a connected transparent socket for the original
+            // tuple. Check the selected owner before counting or marking. A
+            // lookup miss or a foreign UID falls through to the drop below.
             let deliver = format!(
-                "meta nfproto {family} meta l4proto udp tproxy {proto} to {target}:{port} counter meta mark set {MARK:#x} accept"
+                "meta nfproto {family} meta l4proto udp tproxy {proto} to {target}:{port} meta skuid {uid} counter meta mark set {MARK:#x} accept"
             );
             let _ = writeln!(
                 loopback,
@@ -393,8 +395,10 @@ mod tests {
                 .count(),
             2
         );
+        let uid = rustix::process::geteuid().as_raw();
         for target in ["ip to 127.0.0.1:34567", "ip6 to [::1]:34568"] {
-            let deliver = format!("tproxy {target} counter meta mark set 0x1 accept");
+            let deliver =
+                format!("tproxy {target} meta skuid {uid} counter meta mark set 0x1 accept");
             assert!(local.contains(&deliver));
             assert!(lan.contains(&deliver));
         }
@@ -544,6 +548,39 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         socket.into()
+    }
+
+    fn check_competing_socket(sender: &UdpSocket, destination: &str, port: u16) {
+        let target = SocketAddr::new(destination.parse().unwrap(), port);
+        // meta skuid uses the credentials at socket creation. Confine the
+        // foreign file credentials to a short-lived thread in this netns.
+        let socket = std::thread::spawn(move || {
+            // SAFETY: setfsuid takes a numeric UID and affects only this thread.
+            unsafe { libc::setfsuid(65534) };
+            Socket::new(Domain::for_address(target), Type::DGRAM, None)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        if target.is_ipv4() {
+            socket.set_ip_transparent_v4(true).unwrap();
+        } else {
+            socket.set_ip_transparent_v6(true).unwrap();
+        }
+        socket.bind(&target.into()).unwrap();
+        socket
+            .connect(&sender.local_addr().unwrap().into())
+            .unwrap();
+        let competing = UdpSocket::from(socket);
+        competing
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        sender.send_to(b"foreign", target).unwrap();
+        assert_eq!(
+            competing.recv(&mut [0; 16]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{target}"
+        );
     }
 
     fn ip(command: &str) {
@@ -744,6 +781,9 @@ mod tests {
             let (len, peer) = listener.recv_from(&mut bytes).unwrap();
             assert_eq!(&bytes[..len], b"forwarded");
             assert_eq!(peer, lan.local_addr().unwrap());
+
+            check_competing_socket(&client, dest, 19000);
+            check_competing_socket(&lan, dest, 1053);
         }
         drop((v4, v6));
         let local = UdpSocket::bind("192.0.2.1:0").unwrap();
