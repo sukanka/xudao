@@ -1987,6 +1987,39 @@ async fn process_worker<T: Send + 'static>(
     timeout_at(deadline, worker).await.ok()?.ok()?
 }
 
+const GLOBAL: &str = "GLOBAL";
+
+fn runtime_groups(config: &Config) -> BTreeMap<String, ProxyGroup> {
+    let mut groups = config.groups.clone();
+    // A cold provider projection can omit a referenced group. Never turn a
+    // missing GLOBAL into a back edge or resolve a pending bootstrap route.
+    if config.startup_pending_dns_groups.contains("global")
+        || groups
+            .keys()
+            .chain(config.outbounds.keys())
+            .chain(groups.values().flat_map(|group| &group.members))
+            .any(|name| name.eq_ignore_ascii_case(GLOBAL))
+    {
+        return groups;
+    }
+
+    // A selector with no explicit choice follows its first member. Keep the
+    // old global route preference even when a reload changes that default.
+    let members = groups
+        .keys()
+        .chain(config.outbounds.keys().filter(|name| {
+            !name.eq_ignore_ascii_case(DIRECT) && !name.eq_ignore_ascii_case(REJECT)
+        }))
+        .cloned()
+        .chain([DIRECT.to_owned(), REJECT.to_owned()])
+        .collect();
+    groups.insert(
+        GLOBAL.into(),
+        ProxyGroup::new(GLOBAL, GroupKind::Select, members),
+    );
+    groups
+}
+
 impl EngineState {
     /// Build and fully validate one immutable routing snapshot.
     fn build(
@@ -2034,7 +2067,7 @@ impl EngineState {
         {
             process_resolution = FindProcessMode::Off;
         }
-        let groups = config.groups.clone();
+        let groups = runtime_groups(&config);
         let outbound_mark = outbound_mark_for(&config);
         let sockets = shared.sockets.clone();
         #[cfg(target_os = "linux")]
@@ -2253,24 +2286,9 @@ impl EngineState {
                 })
             }
             Mode::Global => {
-                let name = self
-                    .groups
-                    .keys()
-                    .next()
-                    .map(String::as_str)
-                    .or_else(|| {
-                        self.outbounds
-                            .keys()
-                            .find(|name| {
-                                !name.eq_ignore_ascii_case(DIRECT)
-                                    && !name.eq_ignore_ascii_case(REJECT)
-                            })
-                            .map(String::as_str)
-                    })
-                    .unwrap_or(DIRECT);
                 let (outbound_name, outbound) = self
-                    .resolve_route(name, 0)
-                    .ok_or_else(|| ProxyError::Protocol(format!("outbound `{name}` is missing")))?;
+                    .resolve_route(GLOBAL, 0)
+                    .ok_or_else(|| ProxyError::Protocol("GLOBAL has no available route".into()))?;
                 Ok(Route {
                     outbound_name,
                     outbound,
@@ -2323,9 +2341,22 @@ impl EngineState {
 
     fn find_group<'a>(&'a self, name: &str) -> Option<(&'a str, &'a ProxyGroup)> {
         self.groups
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .get_key_value(name)
+            .or_else(|| {
+                self.groups
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            })
             .map(|(key, group)| (key.as_str(), group))
+    }
+
+    // Start traffic and delay lookups at the implicit selector's member so
+    // the extra runtime group does not consume a configured nesting level.
+    fn implicit_global_member(&self, name: &str) -> Option<String> {
+        if !name.eq_ignore_ascii_case(GLOBAL) || self.config.groups.contains_key(GLOBAL) {
+            return None;
+        }
+        self.choose_member(GLOBAL, self.groups.get(GLOBAL)?, false)
     }
 
     pub(crate) fn stage_provider(
@@ -2407,6 +2438,8 @@ impl EngineState {
         if depth > 16 {
             return None;
         }
+        let global = self.implicit_global_member(name);
+        let name = global.as_deref().unwrap_or(name);
         if let Some(outbound) = self.find_outbound(name) {
             self.activate_provider_node(outbound.0);
             return Some(outbound);
@@ -2568,6 +2601,8 @@ impl EngineState {
         if depth > 16 {
             return None;
         }
+        let global = self.implicit_global_member(name);
+        let name = global.as_deref().unwrap_or(name);
         if let Some((canonical, _)) = self.find_outbound(name) {
             return self
                 .outbound_health(canonical, health)
@@ -3189,6 +3224,23 @@ impl EngineState {
     }
 }
 
+/// Outbounds and runtime groups from one published routing snapshot.
+pub struct ProxyView(Arc<EngineState>);
+
+impl ProxyView {
+    pub fn config(&self) -> &Config {
+        &self.0.config
+    }
+
+    pub fn groups(&self) -> &BTreeMap<String, ProxyGroup> {
+        &self.0.groups
+    }
+
+    pub fn find_group(&self, name: &str) -> Option<(&str, &ProxyGroup)> {
+        self.0.find_group(name)
+    }
+}
+
 impl Engine {
     fn running(&self) -> Option<Arc<Mutex<RunningGeneration>>> {
         self.running
@@ -3222,6 +3274,11 @@ impl Engine {
     /// Current validated configuration snapshot.
     pub fn config(&self) -> Arc<Config> {
         Arc::clone(&self.current().config)
+    }
+
+    /// Pin the configured outbounds and effective groups, including the implicit GLOBAL.
+    pub fn proxy_view(&self) -> ProxyView {
+        ProxyView(self.current())
     }
 
     /// Pin the configured DNS resolver and its enable flag to one published snapshot.
@@ -6153,6 +6210,194 @@ proxy-groups:
         assert!(entry.alive);
         assert_eq!(entry.delay, Some(42));
         assert_eq!(engine.delay("DIRECT"), Some(42));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod global_tests {
+    use super::*;
+
+    fn global_config() -> Config {
+        Config {
+            mode: Mode::Global,
+            rules: vec![Rule::parse_mihomo("MATCH,REJECT").unwrap()],
+            ..Config::default()
+        }
+    }
+
+    fn selector(config: &mut Config, name: &str, members: &[&str]) {
+        let members = members.iter().map(|member| (*member).to_owned()).collect();
+        config.groups.insert(
+            name.into(),
+            ProxyGroup::new(name, GroupKind::Select, members),
+        );
+    }
+
+    async fn assert_route(engine: &Engine, expected: &str) {
+        let state = engine.current();
+        let target = Target::parse_authority("example.test:443").unwrap();
+        let mut meta = ConnectionMeta {
+            inbound: Arc::from("mixed"),
+            inbound_port: 7890,
+            source: "192.0.2.1:1234".parse().unwrap(),
+            client_remote: None,
+            process: None,
+        };
+        for network in [Network::Tcp, Network::Udp] {
+            let route = state
+                .select(&target, None, &mut meta, network)
+                .await
+                .unwrap();
+            assert_eq!(route.outbound_name, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn implicit_global_preserves_defaults_and_follows_nested_selectors() {
+        let mut config = global_config();
+        assert_route(&Engine::new(config.clone()).unwrap(), DIRECT).await;
+        config
+            .outbounds
+            .insert("zulu".into(), ConfigOutbound::Direct);
+        config
+            .outbounds
+            .insert("alpha".into(), ConfigOutbound::Direct);
+        assert_route(&Engine::new(config.clone()).unwrap(), "alpha").await;
+
+        selector(&mut config, "first", &[REJECT]);
+        selector(&mut config, "outer", &["inner"]);
+        selector(&mut config, "inner", &[DIRECT, "zulu"]);
+        let engine = Engine::new(config).unwrap();
+        assert!(!engine.config().groups.contains_key(GLOBAL));
+        assert_eq!(engine.group_now(GLOBAL).as_deref(), Some("first"));
+        assert_route(&engine, REJECT).await;
+        assert!(engine.select_group(GLOBAL, "global").is_err());
+        engine.select_group("global", "OUTER").unwrap();
+        assert_route(&engine, DIRECT).await;
+        engine.select_group("inner", "zulu").unwrap();
+        assert_route(&engine, "zulu").await;
+        engine.set_mode(Mode::Direct).unwrap();
+        assert_route(&engine, DIRECT).await;
+        engine.set_mode(Mode::Rule).unwrap();
+        assert_route(&engine, REJECT).await;
+    }
+
+    #[tokio::test]
+    async fn implicit_global_preserves_the_full_configured_nesting_limit() {
+        let mut config = global_config();
+        let mut member = REJECT.to_owned();
+        for index in (0..16).rev() {
+            let name = format!("group-{index}");
+            selector(&mut config, &name, &[&member]);
+            member = name;
+        }
+        let engine = Engine::new(config).unwrap();
+        assert_route(&engine, REJECT).await;
+        let state = engine.current();
+        assert_eq!(
+            state.resolve_route(GLOBAL, 0).map(|route| route.0),
+            Some(REJECT)
+        );
+        engine.health().record(REJECT, Some(37));
+        assert_eq!(engine.delay(GLOBAL), Some(37));
+    }
+
+    #[tokio::test]
+    async fn configured_global_group_or_outbound_takes_precedence_over_first_group() {
+        let mut config = global_config();
+        selector(&mut config, "A", &[DIRECT]);
+        selector(&mut config, "Global", &[REJECT, "A"]);
+        let engine = Engine::new(config.clone()).unwrap();
+        assert_eq!(engine.proxy_view().groups(), &config.groups);
+        assert_route(&engine, REJECT).await;
+        engine.select_group(GLOBAL, "A").unwrap();
+        assert_route(&engine, DIRECT).await;
+
+        config.groups.remove("Global");
+        config
+            .outbounds
+            .insert("gLoBaL".into(), ConfigOutbound::Reject);
+        let engine = Engine::new(config).unwrap();
+        assert!(engine.proxy_view().find_group(GLOBAL).is_none());
+        assert_route(&engine, "gLoBaL").await;
+    }
+
+    #[test]
+    fn implicit_global_cannot_close_a_cycle_in_an_incomplete_group_table() {
+        let mut config = global_config();
+        selector(&mut config, "outer", &["inner"]);
+        selector(&mut config, "inner", &["Global"]);
+        let engine = Engine::new(config).unwrap();
+        assert!(!engine.knows_proxy(GLOBAL));
+    }
+
+    #[tokio::test]
+    async fn global_selection_survives_reload_and_tracks_provider_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let nodes = dir.path().join("nodes.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mode: global
+mixed-port: 7890
+profile: {store-selected: true}
+proxy-providers:
+  pool: {type: file, path: nodes.yaml}
+proxy-groups:
+  - {name: manual, type: select, proxies: [REJECT]}
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let original = "proxies: [{name: supplied, type: direct}]\n";
+        std::fs::write(&nodes, original).unwrap();
+        let prepare = || crate::prepare_config_offline(path.clone(), dir.path().to_owned());
+        let store = profile::ProfileStore::new(dir.path());
+        let mut prepared = prepare().await.unwrap();
+        prepared.loaded.config.inbounds[0].listen.set_port(0);
+        let engine = Arc::new(store.build_engine(&prepared).unwrap());
+        let mut server = Arc::clone(&engine).start().await.unwrap();
+        let initial = engine.proxy_view();
+        assert_eq!(
+            initial.groups()[GLOBAL].members,
+            ["manual", "supplied", DIRECT, REJECT]
+        );
+        assert_route(&engine, REJECT).await;
+        engine.checkpoint_profile().await.unwrap();
+        assert!(store.load_selections().unwrap().is_empty());
+        engine.select_group(GLOBAL, "SUPPLIED").unwrap();
+        assert_route(&engine, "supplied").await;
+        engine.checkpoint_profile().await.unwrap();
+        let restored = store.build_engine(&prepare().await.unwrap()).unwrap();
+        assert_route(&restored, "supplied").await;
+
+        server.reload(prepared.loaded.config).unwrap();
+        assert_route(&engine, "supplied").await;
+        assert_eq!(engine.proxy_view().groups(), initial.groups());
+        for (contents, node) in [
+            (
+                "proxies: [{name: replacement, type: direct}]\n",
+                "replacement",
+            ),
+            (original, "supplied"),
+        ] {
+            std::fs::write(&nodes, contents).unwrap();
+            engine
+                .refresh_provider(ProviderSource::Proxy, "pool")
+                .await
+                .unwrap();
+            let view = engine.proxy_view();
+            assert_eq!(view.config().groups, initial.config().groups);
+            assert_eq!(
+                view.groups()[GLOBAL].members,
+                ["manual", node, DIRECT, REJECT]
+            );
+            assert_eq!(engine.group_now(GLOBAL).as_deref(), Some("manual"));
+            assert_route(&engine, REJECT).await;
+            engine.checkpoint_profile().await.unwrap();
+            assert!(store.load_selections().unwrap().is_empty());
+        }
     }
 }
 

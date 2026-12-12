@@ -55,10 +55,21 @@ async fn api(engine: &Arc<Engine>, secret: Option<&str>) -> ApiServer {
 }
 
 async fn call(address: SocketAddr, method: &str, path: &str, headers: &str, status: u16) -> String {
+    call_with_body(address, method, path, headers, "", status).await
+}
+
+async fn call_with_body(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+    status: u16,
+) -> String {
     let response = timeout(Duration::from_secs(8), async {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n{body}"
         );
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
@@ -385,8 +396,12 @@ async fn singular_group_route_lists_only_group_objects() {
     let group = get(addr, "/proxies/manual").await;
     assert_eq!(group["type"], "Selector");
     assert_eq!(group["all"], json!(["DIRECT"]));
+    let global = get(addr, "/proxies/GLOBAL").await;
+    assert_eq!(global["type"], "Selector");
+    assert_eq!(global["now"], "manual");
+    assert_eq!(global["all"], json!(["manual", "DIRECT", "REJECT"]));
     for path in ["/group", "/group/"] {
-        assert_eq!(get(addr, path).await, json!({"proxies":[group]}));
+        assert_eq!(get(addr, path).await, json!({"proxies":[global, group]}));
     }
     for path in ["/group/manual", "/group/manual/"] {
         assert_eq!(get(addr, path).await, group);
@@ -400,6 +415,93 @@ async fn singular_group_route_lists_only_group_objects() {
         );
     }
     call(addr, "GET", "/groups", BEARER, 404).await;
+}
+
+#[tokio::test]
+async fn global_selection_is_shared_by_proxy_and_group_reads_and_delays() {
+    let mut config = Config::default();
+    config
+        .outbounds
+        .insert("node".into(), xudao_config::Outbound::Direct);
+    config.groups.insert(
+        "manual".into(),
+        ProxyGroup::new("manual", GroupKind::Select, vec!["REJECT".into()]),
+    );
+    let engine = Arc::new(Engine::new(config).unwrap());
+    let server = api(&engine, Some("secret")).await;
+    let addr = server.address();
+    let initial = get(addr, "/group/GLOBAL").await;
+    assert_eq!(initial["now"], "manual");
+    assert_eq!(
+        initial["all"],
+        json!(["manual", "node", "DIRECT", "REJECT"])
+    );
+    assert_eq!(get(addr, "/proxies").await["proxies"]["GLOBAL"], initial);
+
+    let body = r#"{"name":"node"}"#;
+    let headers = format!(
+        "{BEARER}Content-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    let response = call_with_body(addr, "PUT", "/proxies/GLOBAL", &headers, body, 200).await;
+    assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), json!({}));
+    assert_eq!(engine.group_now("GLOBAL").as_deref(), Some("node"));
+    let selected = get(addr, "/proxies/GLOBAL").await;
+    assert_eq!(selected["now"], "node");
+    assert_eq!(get(addr, "/group/GLOBAL").await, selected);
+    assert_eq!(get(addr, "/proxies").await["proxies"]["GLOBAL"], selected);
+    assert_eq!(get(addr, "/group").await["proxies"][0], selected);
+
+    // The test controller itself returns 401 to unauthenticated probes.
+    let query = format!("url=http://{addr}/version&expected=401");
+    let delay = get(addr, &format!("/proxies/GLOBAL/delay?{query}")).await;
+    assert!(delay["delay"].as_u64().unwrap() > 0);
+    let delays = get(addr, &format!("/group/GLOBAL/delay?{query}")).await;
+    assert_eq!(delays.as_object().unwrap().len(), 4);
+    assert!(delays["node"].as_u64().unwrap() > 0);
+    assert!(delays["DIRECT"].as_u64().unwrap() > 0);
+    assert_eq!(delays["REJECT"], 0);
+    assert_eq!(delays["manual"], 0);
+}
+
+#[tokio::test]
+async fn global_alias_preserves_the_configured_name_and_kind() {
+    let mut config = Config::default();
+    config.groups.insert(
+        "Global".into(),
+        ProxyGroup::new("Global", GroupKind::Fallback, vec!["REJECT".into()]),
+    );
+    let engine = Arc::new(Engine::new(config).unwrap());
+    let server = api(&engine, Some("secret")).await;
+    let addr = server.address();
+    let global = get(addr, "/group/GLOBAL").await;
+    assert_eq!(global["name"], "Global");
+    assert_eq!(global["type"], "Fallback");
+    assert_eq!(global["all"], json!(["REJECT"]));
+    assert_eq!(get(addr, "/proxies/GLOBAL").await, global);
+    assert_eq!(get(addr, "/group").await["proxies"], json!([global]));
+    let proxies = get(addr, "/proxies").await;
+    assert_eq!(proxies["proxies"]["Global"], global);
+    assert!(proxies["proxies"].get("GLOBAL").is_none());
+}
+
+#[tokio::test]
+async fn configured_global_outbound_is_only_a_proxy() {
+    let mut config = Config::default();
+    config
+        .outbounds
+        .insert("global".into(), xudao_config::Outbound::Reject);
+    let engine = Arc::new(Engine::new(config).unwrap());
+    let server = api(&engine, Some("secret")).await;
+    let addr = server.address();
+    let outbound = get(addr, "/proxies/GLOBAL").await;
+    assert_eq!(outbound["name"], "global");
+    assert_eq!(outbound["type"], "Reject");
+    let proxies = get(addr, "/proxies").await;
+    assert_eq!(proxies["proxies"]["global"], outbound);
+    assert!(proxies["proxies"].get("GLOBAL").is_none());
+    assert_eq!(get(addr, "/group").await["proxies"], json!([]));
+    call(addr, "GET", "/group/GLOBAL", BEARER, 404).await;
 }
 
 #[tokio::test]

@@ -424,13 +424,13 @@ async fn proxies(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
+    let view = state.engine.proxy_view();
     let mut proxies = Map::new();
 
-    for (name, outbound) in &config.outbounds {
+    for (name, outbound) in &view.config().outbounds {
         proxies.insert(name.clone(), outbound_json(&state, name, Some(outbound)));
     }
-    for (name, group) in &config.groups {
+    for (name, group) in view.groups() {
         proxies.insert(name.clone(), group_json(&state, name, group));
     }
 
@@ -442,9 +442,9 @@ async fn groups(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
-    let groups: Vec<_> = config
-        .groups
+    let view = state.engine.proxy_view();
+    let groups: Vec<_> = view
+        .groups()
         .iter()
         .map(|(name, group)| group_json(&state, name, group))
         .collect();
@@ -457,9 +457,13 @@ async fn group(
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
-    Ok(match config.groups.get(&name) {
-        Some(group) => Json(group_json(&state, &name, group)).into_response(),
+    let view = state.engine.proxy_view();
+    // The singular group endpoint otherwise requires the exact configured spelling.
+    let found = view
+        .find_group(&name)
+        .filter(|(canonical, _)| *canonical == name || name.eq_ignore_ascii_case("GLOBAL"));
+    Ok(match found {
+        Some((canonical, group)) => Json(group_json(&state, canonical, group)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "message": "Resource not found" })),
@@ -474,18 +478,12 @@ async fn proxy(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
-    proxy_json(&state, &config, &name)
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
-}
-
-fn proxy_json(state: &ApiState, config: &Config, name: &str) -> Option<Value> {
-    if let Some((canonical, outbound)) = find_outbound(config, name) {
-        return Some(outbound_json(state, canonical, Some(outbound)));
+    let view = state.engine.proxy_view();
+    if let Some((canonical, outbound)) = find_outbound(view.config(), &name) {
+        return Ok(Json(outbound_json(&state, canonical, Some(outbound))));
     }
-    let (canonical, group) = find_group(config, name)?;
-    Some(group_json(state, canonical, group))
+    let (canonical, group) = view.find_group(&name).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(group_json(&state, canonical, group)))
 }
 
 fn outbound_json(state: &ApiState, name: &str, outbound: Option<&Outbound>) -> Value {
@@ -543,14 +541,6 @@ fn find_outbound<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a Out
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
         })
         .map(|(key, outbound)| (key.as_str(), outbound))
-}
-
-fn find_group<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a ProxyGroup)> {
-    config
-        .groups
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(key, group)| (key.as_str(), group))
 }
 
 fn find_proxy_provider<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'a ProxyProvider)> {
@@ -881,8 +871,8 @@ async fn group_delay(
     headers: HeaderMap,
 ) -> Result<Json<BTreeMap<String, u32>>, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
-    let Some((_, group)) = find_group(&config, &name) else {
+    let view = state.engine.proxy_view();
+    let Some((_, group)) = view.find_group(&name) else {
         return Err(StatusCode::NOT_FOUND);
     };
     let (url, options) = DelayQuery::parse(&uri)?;
