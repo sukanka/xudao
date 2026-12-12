@@ -508,30 +508,16 @@ impl ProviderConfigSource {
             ConfigFormat::MihomoYaml => {
                 let mut rounds = 0;
                 loop {
-                    let mut result = match mihomo::parse_with_files(&self.text, base, files) {
-                        Ok(result) => result,
-                        Err(error) => {
-                            let projected = crate::provider_routes::deferred_group_fallbacks(
-                                &self.text,
-                                files.inputs.get_mut(),
-                                Some(&error),
-                            )?;
-                            let Some(projected) = projected else {
-                                return Err(error);
-                            };
-                            files.restart_parse();
-                            mihomo::parse_with_files(&projected, base, files)?
-                        }
-                    };
+                    let (mut result, groups) = mihomo::parse_with_files(&self.text, base, files)?;
                     crate::provider_routes::guard_deferred_selections(
-                        &self.text,
+                        &groups,
                         &mut result.config,
                         files.inputs.get_mut(),
                         files.selections.as_ref(),
                         None,
-                    )?;
+                    );
                     if rounds == MAX_ROUTED_SEED_ROUNDS
-                        || !files.resume_routed_seeds(&self.text, &result.config)?
+                        || !files.resume_routed_seeds(&groups, &result.config)?
                     {
                         break result;
                     }

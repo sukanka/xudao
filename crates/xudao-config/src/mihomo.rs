@@ -135,12 +135,12 @@ struct MihomoCors {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct MihomoGroup {
-    name: String,
+pub(crate) struct MihomoGroup {
+    pub(crate) name: String,
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
-    proxies: Vec<String>,
+    pub(crate) proxies: Vec<String>,
     #[serde(default, rename = "use")]
     providers: Vec<String>,
     #[serde(default)]
@@ -156,7 +156,7 @@ struct MihomoGroup {
     #[serde(default)]
     exclude_filter: Option<String>,
     #[serde(default)]
-    default_selected: Option<String>,
+    pub(crate) default_selected: Option<String>,
     #[serde(default)]
     empty_fallback: Option<String>,
     #[serde(default)]
@@ -555,14 +555,14 @@ fn parse(text: &str) -> Result<BuildResult, ConfigError> {
 
 #[cfg(test)]
 pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, ConfigError> {
-    parse_with_files(text, base, &mut ProviderFiles::load(None))
+    parse_with_files(text, base, &mut ProviderFiles::load(None)).map(|(result, _)| result)
 }
 
 pub(crate) fn parse_with_files(
     text: &str,
     base: Option<&Path>,
     files: &mut ProviderFiles<'_>,
-) -> Result<BuildResult, ConfigError> {
+) -> Result<(BuildResult, Vec<MihomoGroup>), ConfigError> {
     let raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
     if files.embedded() && raw.extra.contains_key("routing_mark") {
         return Err(ConfigError::Unsupported(
@@ -752,8 +752,13 @@ pub(crate) fn parse_with_files(
     )?;
 
     let mut groups: BTreeMap<String, ProxyGroup> = BTreeMap::new();
-    for group in raw.proxy_groups {
-        let expanded = expand_group(group, &proxy_providers, &mut warnings)?;
+    for group in &raw.proxy_groups {
+        let expanded = expand_group(
+            group,
+            &proxy_providers,
+            files.inputs.get_mut(),
+            &mut warnings,
+        )?;
         if groups
             .keys()
             .any(|existing| existing.eq_ignore_ascii_case(&expanded.name))
@@ -947,11 +952,14 @@ pub(crate) fn parse_with_files(
     };
     config.ensure_builtins();
 
-    Ok(BuildResult {
-        config,
-        warnings,
-        unsupported_inbound_access,
-    })
+    Ok((
+        BuildResult {
+            config,
+            warnings,
+            unsupported_inbound_access,
+        },
+        raw.proxy_groups,
+    ))
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -2209,14 +2217,13 @@ fn convert_proxy_providers(
 
 /// Re-expand only the selected subscription and the groups that consume it.
 pub(crate) fn replace_proxy_provider(
-    text: &str,
-    base: Option<&Path>,
+    source: &crate::ProviderConfigSource,
     files: &mut ProviderFiles<'_>,
     name: &str,
     config: &mut Config,
     warnings: &mut Vec<String>,
-) -> Result<(), ConfigError> {
-    let mut raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
+) -> Result<Vec<MihomoGroup>, ConfigError> {
+    let mut raw: MihomoConfig = serde_yaml_ng::from_str(&source.text)?;
     let definition = raw.proxy_providers.remove(name).ok_or_else(|| {
         ConfigError::Invalid(format!(
             "proxy provider `{name}` is absent from the loaded source"
@@ -2230,7 +2237,7 @@ pub(crate) fn replace_proxy_provider(
     let mut stats = ProxyStats::default();
     let updated = convert_proxy_providers(
         BTreeMap::from([(name.to_string(), definition)]),
-        base,
+        source.base.as_deref(),
         files,
         raw.global_client_fingerprint.as_ref(),
         &mut config.outbounds,
@@ -2239,21 +2246,22 @@ pub(crate) fn replace_proxy_provider(
     )?;
     config.proxy_providers.extend(updated);
     stats.finish(warnings);
-    for group in raw.proxy_groups {
+    for group in &raw.proxy_groups {
         if group.providers.iter().any(|provider| provider == name) {
-            let expanded = expand_group(group, &config.proxy_providers, warnings)?;
+            let expanded = expand_group(group, &config.proxy_providers, &source.inputs, warnings)?;
             config.groups.insert(expanded.name.clone(), expanded);
         }
     }
-    Ok(())
+    Ok(raw.proxy_groups)
 }
 
 fn expand_group(
-    group: MihomoGroup,
+    group: &MihomoGroup,
     providers: &BTreeMap<String, ProxyProvider>,
+    inputs: &crate::provider_update::ProviderInputs,
     warnings: &mut Vec<String>,
 ) -> Result<ProxyGroup, ConfigError> {
-    let name = group.name;
+    let name = group.name.clone();
     require_proxy_name(&name, "proxy group")?;
     if is_reserved(&name) {
         return Err(ConfigError::Invalid(format!(
@@ -2320,14 +2328,14 @@ fn expand_group(
     }
 
     let mut members = Vec::new();
-    for member in group.proxies {
+    for member in &group.proxies {
         if member.trim().is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "proxy group `{name}` has an empty member"
             )));
         }
-        if !members.contains(&member) {
-            members.push(member);
+        if !members.contains(member) {
+            members.push(member.clone());
         }
     }
     for node in derived {
@@ -2335,8 +2343,19 @@ fn expand_group(
             members.push(node);
         }
     }
+    let mut fallback = group.empty_fallback.clone();
     if members.is_empty() {
-        match group.empty_fallback.as_deref() {
+        // Only an unavailable subscription can supply a temporary fallback.
+        // Keep its declaration unchanged so recovery restores normal expansion.
+        if fallback.is_none()
+            && group
+                .providers
+                .iter()
+                .any(|provider| inputs.is_deferred(crate::ProviderSource::Proxy, provider))
+        {
+            fallback = Some(REJECT.to_owned());
+        }
+        match fallback.as_deref() {
             Some(fallback) if !fallback.trim().is_empty() => members.push(fallback.to_string()),
             _ => {
                 return Err(ConfigError::Invalid(format!(
@@ -2346,7 +2365,7 @@ fn expand_group(
         }
     }
 
-    let mut url = group.url;
+    let mut url = group.url.clone();
     let mut interval_secs = group.interval;
     let mut timeout_ms = group.timeout;
     let mut lazy = group.lazy;
@@ -2372,7 +2391,7 @@ fn expand_group(
         expected_status = expected_status.or(health.expected_status);
     }
 
-    let mut default_selected = group.default_selected;
+    let mut default_selected = group.default_selected.clone();
     if let Some(selected) = default_selected.as_deref()
         && !members
             .iter()
@@ -2388,16 +2407,16 @@ fn expand_group(
     parsed.url = url;
     parsed.interval_secs = interval_secs;
     parsed.tolerance_ms = group.tolerance;
-    parsed.providers = group.providers;
-    parsed.filter = group.filter;
-    parsed.exclude_filter = group.exclude_filter;
+    parsed.providers = group.providers.clone();
+    parsed.filter = group.filter.clone();
+    parsed.exclude_filter = group.exclude_filter.clone();
     parsed.default_selected = default_selected;
-    parsed.empty_fallback = group.empty_fallback;
+    parsed.empty_fallback = fallback;
     parsed.expected_status = expected_status;
     parsed.max_failed_times = group.max_failed_times;
     parsed.timeout_ms = timeout_ms;
     parsed.lazy = lazy;
-    parsed.icon = group.icon;
+    parsed.icon = group.icon.clone();
     Ok(parsed)
 }
 
