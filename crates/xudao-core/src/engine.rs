@@ -35,7 +35,7 @@ use xudao_datapath::ebpf::{EbpfError, EbpfServer, LocalTcpServer, StageFailure};
 use xudao_datapath::nft::DnsListener;
 use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
 #[cfg(target_os = "linux")]
-use xudao_datapath::tun::{DnsCapture, HybridOptions};
+use xudao_datapath::tun::{self, DnsCapture, HybridOptions};
 use xudao_dns::{
     BoxedIo, DnsDatagramSession, DnsDialer, DnsError, DnsMode, DnsService, DomainMap,
     ListenerOptions, Resolver, ResolverOptions, start_with_resolver,
@@ -1378,6 +1378,7 @@ fn validate_embedded_config(config: &Config) -> Result<(), CoreError> {
     }
     if !config.ebpf.interfaces.is_empty()
         || config.ebpf.local_tcp
+        || config.ebpf.udp_socket
         || config.ebpf.require
         || config.ebpf.max_rules != EBPF_MAX_RULES_DEFAULT
     {
@@ -1420,6 +1421,11 @@ fn require_embedded_socket_protection(sockets: &OutboundSockets) -> Result<(), C
         return Err(ProtectError.into());
     }
     Ok(())
+}
+
+/// UDP socket delivery is part of capture and never consumes a rule plan.
+fn needs_fast_path_plan(config: &Config) -> bool {
+    config.ebpf.attachment_requested() || config.ebpf.local_tcp_requested()
 }
 
 /// Compile the subset whose decisions depend only on the forwarded tuple.
@@ -1476,8 +1482,10 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
     }
 
     let max_rules = config.ebpf.max_rules;
+    // PROXY_UDP4 requires a TUN route. Keep the prefix as a punt in socket mode.
     let eligible = |prefix: &ipnet::Ipv4Net, target: &str| {
-        endpoints_known
+        !config.ebpf.udp_socket_requested()
+            && endpoints_known
             && targets.contains(&target.to_ascii_lowercase())
             && endpoints
                 .range(prefix.network()..=prefix.broadcast())
@@ -1509,35 +1517,45 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
                 code = "ebpf.plan.unsupported",
                 max_rules,
                 %error,
-                "eBPF fast path plan compilation failed; continuing on TPROXY/TUN"
+                "eBPF fast path plan compilation failed; continuing with userspace routing"
             );
             None
         }
     }
 }
 
-#[cfg(all(target_os = "linux", not(feature = "ebpf")))]
+#[cfg(target_os = "linux")]
 fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     let ebpf = &state.config.ebpf;
-    if !ebpf.attachment_requested() && !ebpf.local_tcp_requested() {
+    if !ebpf.any_attachment_requested() {
         return Ok(());
     }
+    let reason = if !cfg!(feature = "ebpf") {
+        "this build was compiled without the `ebpf` cargo feature"
+    } else if ebpf.udp_socket_requested()
+        && !state.config.tun.as_ref().is_some_and(|tun| tun.enable)
+    {
+        // Programmatic callers can construct Config without the file loader's checks.
+        "ebpf.udp_socket requires tun.enable"
+    } else {
+        return Ok(());
+    };
     if ebpf.require {
         return Err(CoreError::EbpfUnavailable {
-            reason: "this build was compiled without the `ebpf` cargo feature".to_string(),
+            reason: reason.to_string(),
         });
     }
     tracing::warn!(
         code = "ebpf.unavailable.unsupported",
         plan_attachable = state.effective_plan().is_some(),
-        "eBPF fast path is enabled but this build does not include the `ebpf` feature; \
-         continuing on TPROXY/TUN"
+        reason,
+        "requested eBPF support is unavailable; continuing with the configured capture path"
     );
     Ok(())
 }
 
-/// Start each requested eBPF scope independently after the TPROXY/TUN server
-/// created its nft table.
+/// Start LAN TC and local TCP admission after the capture server creates its
+/// nft table. The hybrid server already owns any UDP socket attachment.
 ///
 /// A `require = true` failure drops the bound listeners and the hybrid owner,
 /// which stops its relay tasks and removes the capture state. An optional
@@ -1551,7 +1569,7 @@ fn start_kernel_servers(
     let tc_requested = ebpf.attachment_requested();
     let local_requested = ebpf.local_tcp_requested();
     if !tc_requested && !local_requested {
-        if ebpf.require && ebpf.enable {
+        if ebpf.require && ebpf.enable && !ebpf.udp_socket_requested() {
             return Err(CoreError::EbpfUnavailable {
                 reason: "ebpf.require is true but no eBPF scope is configured".into(),
             });
@@ -1795,9 +1813,7 @@ impl Engine {
             return Err(CoreError::NoInbounds);
         }
 
-        // Fail before binding listeners when a required fast path cannot exist
-        // in this build. Without `require`, keep running on TPROXY/TUN.
-        #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+        // Reject unavailable required attachments before binding listeners.
         reject_unsupported_fast_path(&state)?;
 
         let egress = match &state.egress {
@@ -1853,22 +1869,27 @@ impl Engine {
                 hijack_tcp: tun.hijacks_dns(Network::Tcp),
             });
             let handler: Arc<dyn TrafficHandler> = self.clone();
-            let server = xudao_datapath::tun::start_with_dns_socket_modes(
-                HybridOptions {
-                    inbound: name.clone(),
-                    tcp_listen: listen,
-                    tcp_port_fallback: fallback,
-                    tun_device: tun.device.clone(),
-                    tun_mtu: tun.mtu,
-                    dns: dns_capture,
-                    block_quic,
-                    route_exclude: tun.route_exclude_address.clone(),
-                    handler,
-                },
-                dns.as_ref().map(DnsService::ipv6_only).unwrap_or_default(),
-            )
-            .await
-            .map_err(|source| CoreError::DataPath {
+            let options = HybridOptions {
+                inbound: name.clone(),
+                tcp_listen: listen,
+                tcp_port_fallback: fallback,
+                tun_device: tun.device.clone(),
+                tun_mtu: tun.mtu,
+                dns: dns_capture,
+                block_quic,
+                route_exclude: tun.route_exclude_address.clone(),
+                handler,
+            };
+            let ipv6_only = dns.as_ref().map(DnsService::ipv6_only).unwrap_or_default();
+            #[cfg(feature = "ebpf")]
+            let server = if state.config.ebpf.udp_socket_requested() {
+                tun::start_with_udp_socket(options, ipv6_only, state.config.ebpf.require).await
+            } else {
+                tun::start_with_dns_socket_modes(options, ipv6_only).await
+            };
+            #[cfg(not(feature = "ebpf"))]
+            let server = tun::start_with_dns_socket_modes(options, ipv6_only).await;
+            let server = server.map_err(|source| CoreError::DataPath {
                 name: name.clone(),
                 source,
             })?;
@@ -1900,7 +1921,7 @@ impl Engine {
             }
         }
 
-        // The hybrid relay and capture state must be ready before eBPF attaches.
+        // The hybrid relay and capture state must be ready before rule-based admission.
         // On a required failure the hybrid owner takes care of teardown.
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         let (ebpf, local_ebpf) = start_kernel_servers(&state, hybrid.as_ref())?;
@@ -2055,7 +2076,7 @@ impl EngineState {
         // Compile the kernel plan before any listener or reload state is
         // touched. A compiler limit is a fast-path-only failure: log it and
         // keep the userspace configuration authoritative.
-        let fast_path_plan = if config.ebpf.any_attachment_requested() {
+        let fast_path_plan = if needs_fast_path_plan(&config) {
             compile_fast_path_plan(&rules, &config)
         } else {
             None
@@ -2887,8 +2908,10 @@ impl EngineState {
         if current == mode {
             return Ok(());
         }
-        let ebpf = &self.config.ebpf;
-        if ebpf.enable && ebpf.require && self.plan_for_mode(mode).is_none() {
+        if self.config.ebpf.require
+            && needs_fast_path_plan(&self.config)
+            && self.plan_for_mode(mode).is_none()
+        {
             return Err("The requested mode is incompatible with required eBPF.".into());
         }
 
@@ -4687,6 +4710,14 @@ mod tests {
         let mut local_tcp = Config::default();
         local_tcp.ebpf.local_tcp = true;
         assert!(validate_embedded_config(&local_tcp).is_err());
+
+        for mut config in [enabled, disabled] {
+            config.ebpf.udp_socket = true;
+            assert!(matches!(
+                validate_embedded_config(&config),
+                Err(CoreError::Unsupported(_))
+            ));
+        }
     }
 
     #[test]
@@ -4877,6 +4908,32 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_socket_punts_proxy_prefixes_and_preserves_direct_rules() {
+        use xudao_common::fast_path::FastPathAction;
+
+        let mut config = local_ineligible_plan_config();
+        config.ebpf.interfaces.push("lan0".into());
+        config.tun = Some(test_tun());
+        config
+            .rules
+            .push(Rule::parse_mihomo("MATCH,DIRECT").unwrap());
+        let legacy = Engine::new(config.clone()).unwrap();
+        assert!(legacy.current().effective_plan().unwrap().has_proxy_udp4());
+
+        config.ebpf.udp_socket = true;
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        let plan = state
+            .effective_plan()
+            .expect("DIRECT with a punt exception");
+        assert!(!plan.has_proxy_udp4());
+        assert_eq!(plan.v4_rules()[0].action, FastPathAction::Punt);
+        assert_eq!(plan.v4_rules()[1].action, FastPathAction::Direct);
+        assert_eq!(plan.v6_rules()[0].action, FastPathAction::Direct);
     }
 
     #[test]
