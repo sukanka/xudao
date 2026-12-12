@@ -6,6 +6,8 @@
 //! capture (TUN/TPROXY/eBPF) is a separate package; this module only defines
 //! the userspace contract.
 
+mod queues;
+
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
@@ -19,6 +21,8 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
+
+pub use queues::{Queued, UdpBudgetSnapshot, UdpQueueSnapshot, UdpQueues};
 
 use crate::error::{ProxyError, Result};
 use crate::inbound::ConnectionMeta;
