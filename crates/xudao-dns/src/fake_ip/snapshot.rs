@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{FakeIpAllocator, FlushedAddresses, ForwardEntry, MAX_ENTRIES_LIMIT, ReverseEntry};
+use super::{FakeIpAllocator, FlushedAddresses, MAX_ENTRIES_LIMIT};
 use crate::DnsError;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,34 +101,50 @@ impl FakeIpAllocator {
             })
     }
 
-    pub(crate) fn snapshot(&self, now: Instant, wall: u64, answer_ttl: Duration) -> FakeIpSnapshot {
+    pub(crate) fn snapshot(&self, now: Instant, wall: u64) -> FakeIpSnapshot {
         let deadline = |expires: Instant| {
             wall.saturating_add(expires.saturating_duration_since(now).as_millis() as u64)
         };
+        let mut flushed = self
+            .flushed
+            .as_ref()
+            .filter(|set| set.reuse_after > now)
+            .cloned();
+        let mut mappings = Vec::new();
+        for (&address, entry) in self.reverse.iter() {
+            if entry.expires <= now || entry.domain.len() > 253 {
+                FlushedAddresses::reserve(
+                    &mut flushed,
+                    self.max_entries,
+                    address,
+                    now,
+                    entry.answer_until,
+                );
+                continue;
+            }
+            mappings.push(Mapping {
+                domain: entry.domain.to_string(),
+                address,
+                expires_ms: deadline(entry.expires),
+                answer_until_ms: deadline(entry.answer_until),
+            });
+        }
         FakeIpSnapshot {
             range: self.range.trunc().to_string(),
             saved_ms: wall,
             next_offset: self.next_offset,
-            mappings: self
-                .forward
-                .iter()
-                .filter(|(domain, entry)| entry.expires > now && domain.len() <= 253)
-                .map(|(domain, entry)| Mapping {
-                    domain: domain.clone(),
-                    address: entry.address,
-                    expires_ms: deadline(entry.expires),
-                    answer_until_ms: deadline(entry.last_used + answer_ttl),
-                })
-                .collect(),
-            flushed: self
-                .flushed
-                .as_ref()
-                .filter(|set| set.reuse_after > now)
-                .map(|set| Reservation {
-                    until_ms: deadline(set.reuse_after),
-                    whole_pool: set.addresses.is_none(),
-                    addresses: set.addresses.iter().flatten().copied().collect(),
-                }),
+            mappings,
+            flushed: flushed.map(|set| Reservation {
+                until_ms: deadline(set.reuse_after),
+                whole_pool: set.addresses.is_none(),
+                addresses: set
+                    .addresses
+                    .as_deref()
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect(),
+            }),
         }
     }
 
@@ -139,7 +156,7 @@ impl FakeIpAllocator {
         wall: u64,
         eligible: impl Fn(&str) -> bool,
     ) -> Result<(), DnsError> {
-        if self.revision != 0 {
+        if self.retired || self.revision != 0 {
             return Err(invalid());
         }
         if snapshot.range != self.range.trunc().to_string() {
@@ -150,7 +167,8 @@ impl FakeIpAllocator {
         {
             return Err(invalid());
         }
-        let mut next = Self::new(self.range, self.max_entries, self.mapping_ttl.as_secs())?;
+        let mut next = Self::new(self.range, self.max_entries, self.mapping_ttl.as_secs())?
+            .with_answer_ttl(self.answer_ttl);
         next.next_offset = snapshot.next_offset;
         if let Some(set) = snapshot.flushed.filter(|set| set.until_ms > wall) {
             if set.until_ms - snapshot.saved_ms > 60_000
@@ -162,7 +180,7 @@ impl FakeIpAllocator {
             let addresses = if set.whole_pool || set.addresses.len() > next.max_entries {
                 None
             } else {
-                Some(set.addresses.into_iter().collect::<HashSet<_>>())
+                Some(Arc::new(set.addresses.into_iter().collect::<HashSet<_>>()))
             };
             next.flushed = Some(FlushedAddresses {
                 addresses,
@@ -178,13 +196,13 @@ impl FakeIpAllocator {
             answer_until_ms,
         } in mappings
         {
-            if expires_ms <= wall || !next.usable(address) {
+            if !next.usable(address) || (expires_ms <= wall && answer_until_ms <= wall) {
                 continue;
             }
-            if expires_ms - snapshot.saved_ms > next.mapping_ttl.as_millis() as u64
+            if expires_ms.saturating_sub(snapshot.saved_ms) > next.mapping_ttl.as_millis() as u64
                 || answer_until_ms.saturating_sub(snapshot.saved_ms) > 60_000
-                || next.forward.contains_key(&domain)
-                || next.reverse.contains_key(&address)
+                || next.forward.contains_key(domain.as_str())
+                || next.reverse.get(address).is_some()
                 || next
                     .flushed
                     .as_ref()
@@ -193,50 +211,28 @@ impl FakeIpAllocator {
             {
                 return Err(invalid());
             }
-            if !valid_domain(&domain)
+            let answer_until = now + Duration::from_millis(answer_until_ms.saturating_sub(wall));
+            if expires_ms <= wall
+                || !valid_domain(&domain)
                 || !eligible(&domain)
                 || next.forward.len() == next.max_entries
             {
-                if answer_until_ms > wall {
-                    next.reserve_until(
-                        address,
-                        now + Duration::from_millis(answer_until_ms - wall),
-                    );
-                }
+                FlushedAddresses::reserve(
+                    &mut next.flushed,
+                    next.max_entries,
+                    address,
+                    now,
+                    answer_until,
+                );
                 continue;
             }
-            let remaining = Duration::from_millis(expires_ms - wall);
-            let expires = now + remaining;
-            next.next_sequence += 1;
-            next.forward.insert(
-                domain.clone(),
-                ForwardEntry {
-                    address,
-                    expires,
-                    last_used: expires.checked_sub(next.mapping_ttl).unwrap_or(now),
-                    sequence: next.next_sequence,
-                },
-            );
-            next.reverse
-                .insert(address, ReverseEntry { domain, expires });
+            let expires = now + Duration::from_millis(expires_ms - wall);
+            let last_used = expires.checked_sub(next.mapping_ttl).unwrap_or(now);
+            next.insert(domain, address, last_used, expires, answer_until);
         }
         next.revision = 1;
         *self = next;
         Ok(())
-    }
-
-    fn reserve_until(&mut self, address: Ipv4Addr, deadline: Instant) {
-        let set = self.flushed.get_or_insert_with(|| FlushedAddresses {
-            reuse_after: deadline,
-            addresses: Some(HashSet::new()),
-        });
-        set.reuse_after = set.reuse_after.max(deadline);
-        if let Some(addresses) = &mut set.addresses {
-            addresses.insert(address);
-            if addresses.len() > self.max_entries {
-                set.addresses = None;
-            }
-        }
     }
 
     /// Commit a full reload under the old allocator lock. Queries pinned to the retired
@@ -245,14 +241,21 @@ impl FakeIpAllocator {
         &mut self,
         next: Option<&mut Self>,
         now: Instant,
-        answer_ttl: Duration,
         eligible: impl Fn(&str) -> bool,
     ) {
+        if self.retired {
+            return;
+        }
         self.retired = true;
+        // Only the live allocator answers DNS. Move its forward index, leaving
+        // pinned resolvers a read-only view of the original reverse mappings.
+        let forward = std::mem::take(&mut self.forward);
         let Some(next) = next else { return };
         if self.range.trunc() != next.range.trunc() {
             return;
         }
+        next.forward = forward;
+        next.reverse = self.reverse.clone();
         next.next_offset = self.next_offset;
         next.next_sequence = self.next_sequence;
         next.flushed = self
@@ -268,29 +271,22 @@ impl FakeIpAllocator {
         {
             set.addresses = None;
         }
-        for (domain, entry) in &self.forward {
+        let mut kept = 0;
+        for (&address, entry) in self.reverse.iter() {
             let expires = entry.expires.min(entry.last_used + next.mapping_ttl);
-            if expires <= now || next.forward.len() == next.max_entries || !eligible(domain) {
-                let until = entry.last_used + answer_ttl;
-                if until > now {
-                    next.reserve_until(entry.address, until);
-                }
+            if expires <= now || kept == next.max_entries || !eligible(&entry.domain) {
+                next.remove(address, now);
                 continue;
             }
-            next.forward.insert(
-                domain.clone(),
-                ForwardEntry {
-                    expires,
-                    ..entry.clone()
-                },
-            );
-            next.reverse.insert(
-                entry.address,
-                ReverseEntry {
-                    domain: domain.clone(),
-                    expires,
-                },
-            );
+            kept += 1;
+            if expires != entry.expires
+                && let Some(updated) = next.reverse.get_mut(address)
+            {
+                updated.expires = expires;
+            }
+        }
+        if next.max_entries < self.max_entries {
+            next.forward.shrink_to_fit();
         }
         next.revision = 1;
     }

@@ -136,6 +136,13 @@ pub trait TrafficHandler: Send + Sync {
         self.handle_tcp(target, stream, meta).await
     }
 
+    /// Opt into shared byte accounting for Linux transparent UDP capture.
+    /// Legacy handlers keep the plain channels used by [`Self::handle_udp`].
+    #[cfg(target_os = "linux")]
+    fn queued_udp(self: Arc<Self>) -> Option<Arc<dyn crate::udp::QueuedUdpHandler>> {
+        None
+    }
+
     /// Handle one UDP flow.
     ///
     /// Implementations that only support TCP keep this default, which reports a

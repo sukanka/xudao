@@ -36,6 +36,71 @@ async fn cached_destination_survives_reload_without_a_profile_store() {
     assert!(original.map_target(target).is_ok());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_only_issues_new_fake_ips_after_the_engine_can_route_them() {
+    use hickory_proto::op::{MessageType, Query};
+    use hickory_proto::rr::Name;
+
+    let mut config = config("198.18.0.0/24");
+    config.profile.store_fake_ip = false;
+    config.dns.listen = Some(EMBEDDED_DNS_LISTEN);
+    config.dns.use_hosts = true;
+    let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    config.dns.hosts.insert("fresh.test".into(), vec![local]);
+    let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+    let mut server = Arc::clone(&engine).start().await.expect("server");
+    let dns = server
+        .addresses()
+        .iter()
+        .find(|(name, _)| name == "dns")
+        .expect("DNS")
+        .1;
+    let client = std::net::UdpSocket::bind(EMBEDDED_DNS_LISTEN).expect("client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let query = || {
+        let mut message = Message::new(7, MessageType::Query, OpCode::Query);
+        message.add_query(Query::query(
+            Name::from_ascii("fresh.test.").unwrap(),
+            RecordType::A,
+        ));
+        client.send_to(&message.to_vec().unwrap(), dns).unwrap();
+        let mut buf = [0; 512];
+        let (len, _) = client.recv_from(&mut buf).expect("DNS answer");
+        let response = Message::from_vec(&buf[..len]).unwrap();
+        let RData::A(ip) = &response.answers[0].data else {
+            panic!("expected A")
+        };
+        IpAddr::V4(ip.0)
+    };
+
+    config.dns.hosts.clear();
+    let reload = {
+        // retain_groups takes the selector lock before the counter lock. Hold the
+        // latter so the listener can answer while the engine still uses the old state.
+        let _hold = engine.shared.group_counters.read().unwrap();
+        let reload = tokio::task::spawn_blocking(move || {
+            server.reload(config).expect("reload");
+            server
+        });
+        let start = Instant::now();
+        while engine.shared.group_selection.try_read().is_ok() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "reload did not reach group update"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(query(), local);
+        reload
+    };
+    let _server = reload.await.expect("reload worker");
+    let target = Target::new(TargetHost::Ip(query()), 443).expect("target");
+    let (mapped, _) = engine.current().map_target(target).expect("new mapping");
+    assert_eq!(mapped.authority(), "fresh.test:443");
+}
+
 #[tokio::test]
 async fn reload_preserves_flush_reservations_across_pool_wrap() {
     let mut config = config("198.18.0.0/30");

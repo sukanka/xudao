@@ -74,6 +74,8 @@ pub mod profile;
 
 /// Shared by socket verification and optional executable lookup during flow setup.
 const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Bound resolution, dialing and negotiation together, preserving shorter phase deadlines.
+const OUTBOUND_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKET_WORKERS: usize = 8;
 const PROCESS_NAME_WORKERS: usize = 8;
 const EMBEDDED_DNS_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -576,11 +578,6 @@ impl RunningServer {
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
         let staged = live.prepare_kernel(&current, &state)?;
         let _publication = live.publish_reload(&current, staged, publish)?;
-        #[cfg(target_os = "linux")]
-        if !live.embedded {
-            // Handoff retires the old allocator, so it must follow the last fallible check.
-            state.resolver.inherit_fake_ip(&current.resolver);
-        }
         current.retire();
         live.install_state(&current, &state, staged);
         live.start_updates(&state.config, Arc::downgrade(&self.generation));
@@ -972,13 +969,20 @@ impl RunningGeneration {
         state: &Arc<EngineState>,
         _staged: KernelStage,
     ) {
-        if let Some(dns) = &self.dns {
-            dns.replace_resolver(Arc::clone(&state.resolver));
-        }
         self.engine.shared.retain_groups(&state.groups);
         self.engine.shared.seed_groups(&state.groups);
         self.engine.shared.retain_health(state, current);
+        #[cfg(target_os = "linux")]
+        if !self.embedded {
+            // Retire the old allocator only after all fallible checks and group work.
+            // Provider and geo updates already share it, so handoff is a no-op there.
+            state.resolver.inherit_fake_ip(&current.resolver);
+        }
+        // New flows must see the reverse map before DNS can issue its first new answer.
         self.engine.state.store(Arc::clone(state));
+        if let Some(dns) = &self.dns {
+            dns.replace_resolver(Arc::clone(&state.resolver));
+        }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         self.resume_kernel(_staged);
         for handle in self.health_handles.drain(..) {
@@ -2462,7 +2466,7 @@ impl EngineState {
     pub(crate) fn stage_geo_refresh(
         &self,
     ) -> Result<Option<(PreparedGeoUpdate, Arc<Self>)>, CoreError> {
-        let prepared = crate::with_geo_fetcher(|fetch| {
+        let prepared = crate::with_geo_fetcher(Some(self), |fetch| {
             self.config.prepare_geo_refresh(self.rules.rules(), fetch)
         })?;
         let Some(mut prepared) = prepared else {
@@ -2901,7 +2905,7 @@ impl EngineState {
         }))
     }
 
-    fn dns_bootstrap_dialer(&self) -> Dialer {
+    pub(crate) fn dns_bootstrap_dialer(&self) -> Dialer {
         let resolver = Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver)));
         Dialer::new(self.outbound_mark, Some(resolver))
             .with_socket_policy(self.sockets.clone())
@@ -3548,6 +3552,14 @@ impl Engine {
     }
 }
 
+async fn setup_outbound<T>(
+    connect: impl Future<Output = xudao_proxy::Result<T>>,
+) -> xudao_proxy::Result<T> {
+    tokio::time::timeout(OUTBOUND_SETUP_TIMEOUT, connect)
+        .await
+        .map_err(|_| ProxyError::Timeout("outbound setup [outbound-setup-timeout]".into()))?
+}
+
 impl EngineState {
     async fn handle_tcp(
         &self,
@@ -3592,23 +3604,29 @@ impl EngineState {
             route.groups,
         );
         tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
-        let remote = route.outbound.connect(&target, &self.dialer).await?;
+        let connect = setup_outbound(route.outbound.connect(&target, &self.dialer));
         let (uplink, downlink) = match &tracked {
             Some(connection) => {
-                tokio::select! {
-                    result = xudao_proxy::relay::relay_counted(
+                let relay = async {
+                    let remote = connect.await?;
+                    xudao_proxy::relay::relay_counted(
                         stream,
                         remote,
                         connection.upload_counter(),
                         connection.download_counter(),
-                    ) => result?,
+                    )
+                    .await
+                };
+                tokio::select! {
+                    biased;
                     _ = connection.closed() => {
                         tracing::debug!(%target, outbound = %route.outbound_name, "connection closed through the API");
                         (0, 0)
                     }
+                    result = relay => result?,
                 }
             }
-            None => xudao_proxy::relay::relay(stream, remote).await?,
+            None => xudao_proxy::relay::relay(stream, connect.await?).await?,
         };
         drop(tracked);
         tracing::debug!(%target, outbound = %route.outbound_name, uplink, downlink, "connection closed");
@@ -3694,27 +3712,24 @@ impl EngineState {
         );
         tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
-        let session = match route.outbound.connect_udp(&target, &self.dialer).await {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP outbound unavailable");
-                return Err(error);
-            }
+        let relay = async {
+            let session = setup_outbound(route.outbound.connect_udp(&target, &self.dialer)).await?;
+            let counters = tracked.as_ref().map(|connection| UdpCounters {
+                upload: connection.upload_counter(),
+                download: connection.download_counter(),
+            });
+            udp::run_with_first_packet(session, packets, replies, idle, counters, first_packet)
+                .await
         };
-        let counters = tracked.as_ref().map(|connection| UdpCounters {
-            upload: connection.upload_counter(),
-            download: connection.download_counter(),
-        });
-        let relay =
-            udp::run_with_first_packet(session, packets, replies, idle, counters, first_packet);
         let result = match &tracked {
             Some(connection) => {
                 tokio::select! {
-                    result = relay => result,
+                    biased;
                     _ = connection.closed() => {
                         tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed through the API");
                         Ok(())
                     }
+                    result = relay => result,
                 }
             }
             None => relay.await,
