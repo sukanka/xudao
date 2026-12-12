@@ -153,6 +153,8 @@ pub struct Engine {
     profile: Option<Arc<profile::ProfileRuntime>>,
     #[cfg(target_os = "linux")]
     tcp_admission: Option<Arc<TcpAdmission>>,
+    #[cfg(target_os = "linux")]
+    udp_queues: Arc<udp::UdpQueues>,
     shared: Arc<SharedState>,
     start_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -1772,6 +1774,8 @@ impl Engine {
             profile: None,
             #[cfg(target_os = "linux")]
             tcp_admission,
+            #[cfg(target_os = "linux")]
+            udp_queues: Arc::default(),
             shared,
             start_lock: Arc::default(),
         })
@@ -3471,6 +3475,12 @@ impl Engine {
         }
     }
 
+    /// Transparent UDP queue reservations and cumulative drops across reloads.
+    #[cfg(target_os = "linux")]
+    pub fn udp_queue_snapshot(&self) -> udp::UdpQueueSnapshot {
+        self.udp_queues.snapshot()
+    }
+
     /// Register a connection manually; primarily useful for tests and embedded
     /// users that relay traffic outside the built-in inbounds.
     pub fn track_connection(
@@ -3636,8 +3646,8 @@ impl EngineState {
     async fn handle_udp(
         &self,
         flow: UdpFlow,
-        mut packets: mpsc::Receiver<Vec<u8>>,
-        replies: mpsc::Sender<Vec<u8>>,
+        mut packets: udp::InboundPackets,
+        replies: udp::OutboundReplies,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
         let original_ip = flow.target.ip();
@@ -3718,8 +3728,7 @@ impl EngineState {
                 upload: connection.upload_counter(),
                 download: connection.download_counter(),
             });
-            udp::run_with_first_packet(session, packets, replies, idle, counters, first_packet)
-                .await
+            udp::run_queued(session, packets, replies, idle, counters, first_packet).await
         };
         let result = match &tracked {
             Some(connection) => {
@@ -3750,6 +3759,14 @@ impl TrafficHandler for Engine {
     #[cfg(target_os = "linux")]
     fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
         self.tcp_admission.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queued_udp(self: Arc<Self>) -> Option<Arc<dyn udp::QueuedUdpHandler>> {
+        if self.state.load().config.inbounds.is_empty() {
+            return None;
+        }
+        Some(self)
     }
 
     async fn handle_tcp(
@@ -3791,7 +3808,33 @@ impl TrafficHandler for Engine {
         replies: mpsc::Sender<Vec<u8>>,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
-        // A UDP flow also keeps the snapshot it started with.
+        let state = self.current();
+        state
+            .handle_udp(
+                flow,
+                udp::InboundPackets::Plain(packets),
+                udp::OutboundReplies::Plain(replies),
+                inbound_type,
+            )
+            .await
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl udp::QueuedUdpHandler for Engine {
+    fn queues(&self) -> Arc<udp::UdpQueues> {
+        Arc::clone(&self.udp_queues)
+    }
+
+    async fn handle_queued_udp(
+        &self,
+        flow: UdpFlow,
+        packets: udp::InboundPackets,
+        replies: udp::OutboundReplies,
+        inbound_type: InboundType,
+    ) -> xudao_proxy::Result<()> {
+        // The relay survives reloads. Pin the routing snapshot per flow.
         let state = self.current();
         state.handle_udp(flow, packets, replies, inbound_type).await
     }
