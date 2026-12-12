@@ -193,35 +193,94 @@ async fn pending_udp_queries_leave_tcp_available_and_cancel_on_shutdown() -> io:
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn tcp_recovers_from_emfile() -> io::Result<()> {
-    const CHILD: &str = "XUDAO_DNS_EMFILE_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new("sh")
-            .args(["-c", "ulimit -n 64 && exec \"$@\"", "dns-emfile"])
-            .arg(std::env::current_exe()?)
-            .args(["--exact", "tcp_recovers_from_emfile"])
-            .env(CHILD, "1")
+fn with_nofile(
+    test: &str,
+    limit: libc::rlim_t,
+    check: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    // The soft limit is process-wide. Change it only in a dedicated test child.
+    const CHILD: &str = "XUDAO_DNS_CAPACITY_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok(test) {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test])
+            .env(CHILD, test)
             .status()?;
-        assert!(status.success(), "EMFILE child failed: {status}");
+        assert!(status.success(), "{test} child failed: {status}");
         return Ok(());
     }
+    let (_, hard) = resource::getrlimit(RLIMIT_NOFILE)?;
+    resource::setrlimit(RLIMIT_NOFILE, limit.min(hard), hard)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async { timeout(DEADLINE, check).await? })
+}
 
-    let service = start(local_resolver()).await;
-    // Reserve the client socket before exhausting descriptors so only accept fails.
-    let socket = tokio::net::TcpSocket::new_v4()?;
-    let mut files = Vec::new();
-    loop {
-        match std::fs::File::open("/dev/null") {
-            Ok(file) => files.push(file),
-            Err(error) => {
-                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
-                break;
-            }
+#[cfg(target_os = "linux")]
+#[test]
+fn saturated_dns_preserves_headroom() -> io::Result<()> {
+    with_nofile("saturated_dns_preserves_headroom", 512, async {
+        let (soft, _) = resource::getrlimit(RLIMIT_NOFILE)?;
+        let limit = if soft == 512 { 32 } else { expected_capacity() };
+        let service = start(local_resolver()).await;
+        let addr = service.listen_addr();
+        let mut sessions = fill_tcp(addr, limit).await?;
+        let upstream = UdpSocket::bind(LOOPBACK).await?;
+        service.replace_resolver(upstream_resolver(&upstream)?);
+        let (client, _) = fill_udp(addr, &upstream, limit).await?;
+        client.send(&probe(limit)).await?;
+
+        // Model one inbound and one outbound per admitted proxy connection. At tiny
+        // hard limits, reserve 24 descriptors for the runtime, DNS sockets and probe.
+        let pairs = (soft / 4).min(soft.saturating_sub(24) / 2);
+        let listener = tokio::net::TcpListener::bind(LOOPBACK).await?;
+        let probe_addr = listener.local_addr()?;
+        let mut connections = Vec::new();
+        for _ in 0..pairs {
+            let outbound = TcpStream::connect(probe_addr).await?;
+            let (inbound, _) = listener.accept().await?;
+            connections.push((inbound, outbound));
         }
-        assert!(files.len() <= 64, "child descriptor limit missing");
-    }
-    timeout(DEADLINE, async {
+
+        // A fresh health probe can still connect and receive a response.
+        let mut probe_client = TcpStream::connect(probe_addr).await?;
+        let (mut peer, _) = listener.accept().await?;
+        peer.write_all(b"OK").await?;
+        let mut reply = [0; 2];
+        probe_client.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"OK");
+
+        // Only the TCP session can start another upstream exchange while UDP is full.
+        let answer = async {
+            let mut buffer = [0; 512];
+            let (n, peer) = upstream.recv_from(&mut buffer).await?;
+            assert_eq!(buffer[..n], probe(limit + 1));
+            let response = support::response_bytes(&buffer[..n], ANSWER);
+            upstream.send_to(&response, peer).await
+        };
+        tokio::try_join!(tcp_query(&mut sessions[0], limit + 1), answer)?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_recovers_from_emfile() -> io::Result<()> {
+    with_nofile("tcp_recovers_from_emfile", 64, async {
+        let service = start(local_resolver()).await;
+        // Reserve the client socket before exhausting descriptors so only accept fails.
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        let mut files = Vec::new();
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(file) => files.push(file),
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                    break;
+                }
+            }
+            assert!(files.len() <= 64, "child descriptor limit missing");
+        }
         let start = tokio::time::Instant::now();
         let mut stream = socket.connect(service.listen_addr()).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -230,5 +289,4 @@ async fn tcp_recovers_from_emfile() -> io::Result<()> {
         assert!(start.elapsed() >= Duration::from_millis(100));
         Ok(())
     })
-    .await?
 }
