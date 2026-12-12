@@ -1,13 +1,118 @@
 //! Policy and firewall reservations shared by transparent socket delivery.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use serde_json::Value;
 
 use super::{
-    DataPathError, MARK, NFT_PROGRAM, OUTBOUND_MARK, RULE_PRIORITY, TCP_ROUTE_TABLE, health,
-    mark_number, policy, rule_excludes_mark, tcp_socket, udp_socket,
+    DataPathError, Guard, MARK, NFT_PROGRAM, OUTBOUND_MARK, RULE_PRIORITY, TABLE_NAME,
+    TCP_ROUTE_TABLE, fast_path, health, mark_number, policy, rule_excludes_mark, tcp_socket,
+    udp_socket,
 };
+
+pub(super) type BaseRules = HashMap<u64, Value>;
+
+fn entries(bytes: &[u8]) -> Result<Vec<Value>, DataPathError> {
+    if bytes.len() > health::MAX_LISTING {
+        return Err(DataPathError::NftCapture("oversized nft ruleset listing"));
+    }
+    #[derive(serde::Deserialize)]
+    struct Dump {
+        nftables: Vec<Value>,
+    }
+    serde_json::from_slice::<Dump>(bytes)
+        .map(|dump| dump.nftables)
+        .map_err(|_| DataPathError::NftCapture("invalid nft ruleset listing"))
+}
+
+fn table_handle(table: &Value, owner: &str) -> Option<u64> {
+    (table["family"] == "inet" && table["name"] == TABLE_NAME && table["comment"] == owner)
+        .then(|| table["handle"].as_u64())
+        .flatten()
+}
+
+// nft echoes literal sets in source order but lists them in kernel order.
+// Keep expression order significant, including the ownership read-back.
+fn normalize_sets(rule: &mut Value) {
+    if let Some(expr) = rule.get_mut("expr").and_then(Value::as_array_mut) {
+        for stmt in expr {
+            if let Some(set) = stmt
+                .get_mut("match")
+                .and_then(|m| m.get_mut("right"))
+                .and_then(|rhs| rhs.get_mut("set"))
+                .and_then(Value::as_array_mut)
+            {
+                set.sort_by_cached_key(Value::to_string);
+            }
+        }
+    }
+}
+
+pub(super) fn base_rules(bytes: &[u8], owner: &str) -> Result<(u64, BaseRules), DataPathError> {
+    let mut handle = None;
+    let mut rules = BaseRules::new();
+    for mut entry in entries(bytes)? {
+        if let Some(table) = entry["create"].get("table") {
+            handle = table_handle(table, owner);
+        }
+        if let Some(rule) = entry.get_mut("add").and_then(|item| item.get_mut("rule")) {
+            let id = rule["handle"]
+                .as_u64()
+                .ok_or(DataPathError::NftCapture("missing socket rule handle"))?;
+            normalize_sets(rule);
+            if rules.insert(id, rule.take()).is_some() {
+                return Err(DataPathError::NftCapture("duplicate socket rule handle"));
+            }
+        }
+    }
+    match handle {
+        Some(handle) if !rules.is_empty() => Ok((handle, rules)),
+        _ => Err(DataPathError::NftCapture(
+            "missing socket table transaction echo",
+        )),
+    }
+}
+
+fn exclude_owned(entries: &mut Vec<Value>, guard: &Guard) -> Result<(), DataPathError> {
+    if !entries.iter().any(|entry| {
+        table_handle(&entry["table"], &guard.owner)
+            .is_some_and(|handle| Some(handle) == guard.handle)
+    }) {
+        return Err(DataPathError::NftOwnership(
+            "socket table changed during reservation check".into(),
+        ));
+    }
+    let mut matched = 0;
+    entries.retain_mut(|entry| {
+        // Check any additions inside the dormant reservation as if active.
+        if table_handle(&entry["table"], &guard.owner).is_some() {
+            return false;
+        }
+        let Some(rule) = entry.get_mut("rule") else {
+            return true;
+        };
+        if rule["family"] != "inet" || rule["table"] != TABLE_NAME {
+            return true;
+        }
+        // nft replace preserves handles. Compare stateless expressions too.
+        if let Some(expected) = rule["handle"]
+            .as_u64()
+            .and_then(|id| guard.socket_rules.get(&id))
+        {
+            normalize_sets(rule);
+            if rule == expected {
+                matched += 1;
+                return false;
+            }
+        }
+        !fast_path::is_lan_writer(rule)
+    });
+    if matched != guard.socket_rules.len() {
+        return Err(DataPathError::NftCapture("socket capture rule changed"));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Mode {
@@ -19,7 +124,23 @@ impl Mode {
     /// Check both families before installing even the first route. A foreign rule
     /// referencing the empty table would start using our default on activation.
     pub(super) fn check_reservation(self, ipv6: bool) -> Result<(), DataPathError> {
-        let deadline = health::deadline();
+        self.check(ipv6, None, health::deadline())
+    }
+
+    pub(super) fn recheck(self, guard: &Guard, deadline: Instant) -> Result<(), DataPathError> {
+        if !self.tcp && !self.udp {
+            return Ok(());
+        }
+        let ipv6 = guard.routes.iter().any(|route| route.ipv6 && !route.udp);
+        self.check(ipv6, Some(guard), deadline)
+    }
+
+    fn check(
+        self,
+        ipv6: bool,
+        guard: Option<&Guard>,
+        deadline: Instant,
+    ) -> Result<(), DataPathError> {
         let scope = match (self.tcp, self.udp) {
             (true, true) => "TCP/UDP",
             (true, false) => "TCP",
@@ -36,21 +157,40 @@ impl Mode {
             let query = |args: &[&str]| {
                 health::listing("ip", args, None, policy::MAX_BATCH_OUTPUT, deadline)
             };
-            match query(&[family, "route", "show", "table", TCP_ROUTE_TABLE]) {
-                Ok(bytes) if bytes.is_empty() => {}
-                Ok(_) => {
-                    return Err(DataPathError::RouteCapture(format!(
-                        "{scope} socket routing conflict: ip {family} table {TCP_ROUTE_TABLE} already contains routes"
-                    )));
-                }
+            let decode = |bytes: &[u8]| -> Result<Vec<Value>, _> {
+                serde_json::from_slice(bytes).map_err(|_| {
+                    DataPathError::RouteCapture(format!(
+                        "invalid ip {family} policy routing listing"
+                    ))
+                })
+            };
+            let mut local = match query(&[
+                family,
+                "-N",
+                "-j",
+                "-d",
+                "route",
+                "show",
+                "table",
+                TCP_ROUTE_TABLE,
+            ]) {
+                Ok(bytes) => decode(&bytes)?,
                 Err(DataPathError::CommandFailed { stderr, .. })
-                    if stderr.contains("FIB table does not exist") => {}
+                    if stderr.contains("FIB table does not exist") && guard.is_none() =>
+                {
+                    Vec::new()
+                }
                 Err(error) => return Err(error),
+            };
+            let mut rules = decode(&query(&[family, "-N", "-j", "-d", "rule", "show"])?)?;
+            if let Some(guard) = guard {
+                policy::exclude_owned(&guard.routes, family == "-6", &mut rules, &mut local);
             }
-            let bytes = query(&[family, "-N", "-j", "-d", "rule", "show"])?;
-            let rules: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| {
-                DataPathError::RouteCapture(format!("invalid ip {family} policy routing listing"))
-            })?;
+            if !local.is_empty() {
+                return Err(DataPathError::RouteCapture(format!(
+                    "{scope} socket routing conflict: ip {family} table {TCP_ROUTE_TABLE} contains foreign routes"
+                )));
+            }
             for (enabled, request) in [
                 (self.tcp, tcp_socket::REQUEST_MARK),
                 (self.udp, udp_socket::REQUEST),
@@ -68,17 +208,16 @@ impl Mode {
 
         let bytes = health::listing(
             NFT_PROGRAM,
-            &["-j", "-t", "list", "ruleset"],
+            &["-j", "-a", "-s", "-t", "list", "ruleset"],
             None,
             health::MAX_LISTING,
             deadline,
         )?;
-        let nft: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| DataPathError::NftCapture("invalid nft ruleset listing"))?;
-        let entries = nft["nftables"]
-            .as_array()
-            .ok_or(DataPathError::NftCapture("invalid nft ruleset listing"))?;
-        self.check_ruleset(entries, ipv6)
+        let mut entries = entries(&bytes)?;
+        if let Some(guard) = guard {
+            exclude_owned(&mut entries, guard)?;
+        }
+        self.check_ruleset(&entries, ipv6)
     }
 
     fn check_ruleset(self, entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
@@ -301,6 +440,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn transaction_echo_normalizes_only_unordered_sets() {
+        let echo = json!({"nftables":[
+            {"create":{"table":{"family":"inet","name":TABLE_NAME,"handle":14,"comment":"owner"}}},
+            {"add":{"rule":{"chain":"prerouting","handle":18,"expr":[
+                {"match":{"right":{"set":["new","established"]}}}, {"accept":null}
+            ]}}}
+        ]});
+        let bytes = serde_json::to_vec(&echo).unwrap();
+        assert!(base_rules(&bytes, "wrong").is_err());
+        let (handle, rules) = base_rules(&bytes, "owner").unwrap();
+        assert_eq!(handle, 14);
+        assert_eq!(
+            rules[&18]["expr"][0]["match"]["right"]["set"],
+            json!(["established", "new"])
+        );
+        assert_eq!(rules[&18]["expr"][1], json!({"accept":null}));
+    }
 
     #[test]
     fn reserve_the_exact_handoff_and_delivery_marks_and_the_shared_table() {

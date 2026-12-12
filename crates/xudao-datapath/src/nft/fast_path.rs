@@ -177,6 +177,55 @@ impl FastPathHook {
     }
 }
 
+// These LAN writers can appear and disappear during reload after the socket
+// guard has recorded its base rules. Verify every mutation in the private
+// chains so a copied comment cannot hide a request or connlabel writer.
+pub(super) fn is_lan_writer(rule: &Value) -> bool {
+    let Some(expr) = rule["expr"].as_array() else {
+        return false;
+    };
+    let lan_gates = |gates: &[Value]| {
+        let tests = gates.iter().map(|gate| &gate["match"]);
+        tests.clone().all(Value::is_object)
+            && tests
+                .clone()
+                .any(|test| test["left"]["meta"]["key"] == "iif" && test["op"] == "==")
+            && tests.clone().any(|test| {
+                test["left"]["ct"]["key"] == "direction"
+                    && test["op"] == "=="
+                    && test["right"] == "original"
+            })
+    };
+    let mark = |stmt: &Value, value: u32| {
+        stmt["mangle"]["key"]["meta"]["key"] == "mark" && stmt["mangle"]["value"] == value
+    };
+    match (
+        rule["chain"].as_str(),
+        rule["comment"].as_str(),
+        expr.as_slice(),
+    ) {
+        (Some(REQUEST_CHAIN), Some(CLEAR_RULE), [clear]) => mark(clear, 0),
+        (Some(REQUEST_CHAIN), Some(COMMIT_RULE), [gates @ .., counter, set, accept]) => {
+            lan_gates(gates)
+                && gates
+                    .iter()
+                    .any(|gate| gate["match"]["left"]["payload"]["protocol"] == "udp")
+                && counter.get("counter").is_some()
+                && mark(set, UDP_MARK)
+                && accept.get("accept").is_some()
+        }
+        (Some(ADMISSION_CHAIN), Some(ADMIT_RULE), [gates @ .., set, clear, accept]) => {
+            lan_gates(gates)
+                && set["mangle"]["key"]["ct"]["key"] == "mark"
+                && set["mangle"]["value"]
+                    == serde_json::json!({"|": [{"ct":{"key":"mark"}}, DIRECT_MARK]})
+                && mark(clear, 0)
+                && accept.get("accept").is_some()
+        }
+        _ => false,
+    }
+}
+
 fn request_dispatch() -> String {
     format!(
         "add chain inet {TABLE_NAME} {REQUEST_CHAIN}\n\

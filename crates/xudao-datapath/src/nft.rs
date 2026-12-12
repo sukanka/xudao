@@ -261,6 +261,8 @@ pub(crate) struct Guard {
     #[cfg(feature = "ebpf")]
     sockets: socket::Mode,
     #[cfg(feature = "ebpf")]
+    socket_rules: socket::BaseRules,
+    #[cfg(feature = "ebpf")]
     tcp_link: Option<Box<crate::ebpf::TcpSocketLink>>,
     #[cfg(feature = "ebpf")]
     udp_link: Option<Box<crate::ebpf::UdpSocketLink>>,
@@ -308,7 +310,10 @@ impl Guard {
             let deadline = health::deadline();
             policy::check(&self.routes, deadline)?;
             #[cfg(feature = "ebpf")]
-            self.check_links()?;
+            {
+                self.check_links()?;
+                self.sockets.recheck(&self, deadline)?;
+            }
             current_table(deadline)?.check_dormant(&self.owner, self.handle, &self.rules)?;
         }
         run_nft(&format!("add table inet {TABLE_NAME}\n"))?;
@@ -320,7 +325,10 @@ impl Guard {
         current_table(deadline)?.check(&self.owner, self.handle, &self.rules)?;
         policy::check(&self.routes, deadline)?;
         #[cfg(feature = "ebpf")]
-        self.check_links()?;
+        {
+            self.check_links()?;
+            self.sockets.recheck(self, deadline)?;
+        }
         Ok(())
     }
 
@@ -702,7 +710,18 @@ fn prepare_capture(
         capture,
         tcp.unwrap_or_default(),
     );
-    let stale_guard = install_capture(batch, tcp_socket, run_nft)?;
+    #[cfg(feature = "ebpf")]
+    let mut receipt = Vec::new();
+    let stale_guard = install_capture(batch, tcp_socket, |batch| {
+        // Capture the rules from our transaction. A later listing alone could
+        // include foreign writes that raced with the dormant table setup.
+        #[cfg(feature = "ebpf")]
+        if hold_reservation {
+            receipt = nft_batch_output(&["-a", "-e", "-s", "-j", "-f", "-"], batch)?;
+            return Ok(());
+        }
+        run_nft(batch)
+    })?;
     let mut guard = Guard {
         owner,
         handle: None,
@@ -712,14 +731,22 @@ fn prepare_capture(
         #[cfg(feature = "ebpf")]
         sockets,
         #[cfg(feature = "ebpf")]
+        socket_rules: socket::BaseRules::new(),
+        #[cfg(feature = "ebpf")]
         tcp_link: None,
         #[cfg(feature = "ebpf")]
         udp_link: None,
     };
 
     // Record the dormant base rules before any eBPF scope can add its jumps.
+    #[cfg(feature = "ebpf")]
+    if hold_reservation {
+        let (handle, rules) = socket::base_rules(&receipt, &guard.owner)?;
+        guard.handle = Some(handle);
+        guard.socket_rules = rules;
+    }
     let installed = current_table(health::deadline())?;
-    if !installed.table.owned_by(&guard.owner, None) {
+    if !installed.table.owned_by(&guard.owner, guard.handle) {
         return Err(DataPathError::NftOwnership(
             "inet xudao changed during setup".into(),
         ));
@@ -1109,6 +1136,10 @@ fn run_nft(script: &str) -> Result<(), DataPathError> {
 }
 
 fn run_nft_batch(args: &[&str], script: &str) -> Result<(), DataPathError> {
+    nft_batch_output(args, script).map(drop)
+}
+
+fn nft_batch_output(args: &[&str], script: &str) -> Result<Vec<u8>, DataPathError> {
     let mut child = Command::new(NFT_PROGRAM)
         .env("LC_ALL", "C")
         .args(args)
@@ -1133,7 +1164,7 @@ fn run_nft_batch(args: &[&str], script: &str) -> Result<(), DataPathError> {
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    Ok(())
+    Ok(output.stdout)
 }
 
 /// nft reports missing tables or chains with this message. Under `LC_ALL=C` it

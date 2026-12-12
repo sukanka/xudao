@@ -389,6 +389,9 @@ fn netns_clearing_the_mark_on_syn_ack_preserves_delivery() {
     assert_eq!(packets("cleared"), 2);
     assert!(packets("still owned") >= 4);
     assert_eq!(packets("escaped"), 0);
+    assert!(
+        matches!(guard.check_capture(), Err(DataPathError::NftOwnership(reason)) if reason.contains("conntrack mark"))
+    );
     run_nft("delete table inet late\n").unwrap();
     guard.check_capture().unwrap();
 }
@@ -459,7 +462,48 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
         ));
         drop(legacy);
     }
-    drop(client);
+    // The next confirmed retry can be reclaimed by a different listener.
+    let retries = packets("retry");
+    let replacement = listener("127.0.0.1:0");
+    let resumed = prepare_tcp_socket(
+        7891,
+        None,
+        false,
+        true,
+        TcpSocketUdp::Tun(tun()),
+        TcpSocketCapture {
+            v4_port: Some(replacement.local_addr().unwrap().port()),
+            v6_port: None,
+        },
+    )
+    .unwrap()
+    .activate()
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let (mut server, peer) = loop {
+        match replacement.accept() {
+            Ok(pair) => break pair,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(30))
+            }
+            Err(error) => panic!("could not reclaim pending client: {error}"),
+        }
+    };
+    assert!(packets("retry") > retries);
+    let mut client = TcpStream::from(client);
+    assert_eq!(peer, client.local_addr().unwrap());
+    assert_eq!(server.local_addr().unwrap(), remote);
+    client.write_all(b"back").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut payload = [0; 4];
+    server.read_exact(&mut payload).unwrap();
+    assert_eq!(&payload, b"back");
+    assert_eq!(packets("escaped"), 0);
+    drop((client, server, resumed));
     assert!(health::table_listing(health::deadline()).unwrap().is_none());
 }
 
@@ -504,6 +548,26 @@ fn netns_tcp_socket_conflicts_and_rollback() {
         clean();
         run_nft("delete table inet foreign\n").unwrap();
     }
+    let guard = prepare().unwrap();
+    run_nft(
+        "add table inet late\n\
+         add chain inet late input { type filter hook input priority 11; }\n\
+         add rule inet late input ct label set 119\n",
+    )
+    .unwrap();
+    assert!(
+        matches!(guard.activate(), Err(DataPathError::NftOwnership(reason)) if reason.contains("label"))
+    );
+    clean();
+    run_nft("delete table inet late\n").unwrap();
+    let guard = prepare().unwrap();
+    ip("-4 rule add pref 90 fwmark 0x41 blackhole");
+    assert!(matches!(
+        guard.activate(),
+        Err(DataPathError::RouteCapture(_))
+    ));
+    clean();
+    ip("-4 rule del pref 90 fwmark 0x41 blackhole");
     // A failure after the TCP defaults were installed must unwind both families.
     ip("-6 route add blackhole 2001:db8:1::/48 table 2024");
     assert!(matches!(
@@ -528,6 +592,115 @@ fn netns_tcp_socket_conflicts_and_rollback() {
     clean();
     drop(prepare().unwrap());
     clean();
+}
+
+#[test]
+#[ignore = "requires sudo -n unshare -n with XUDAO_TCP_SOCKET_NETNS=1"]
+fn netns_health_tracks_foreign_reservations_during_lan_reload() {
+    use crate::nft::{FastPathHook, interface_indices};
+    use xudao_common::{FastPathAction, FastPathPlan, FastPathPrefix, FastPathRule};
+
+    namespace();
+    let ingress = interface_indices(&["peer0".into()]).unwrap();
+    let plan = FastPathPlan::new(
+        vec![FastPathRule {
+            prefix: FastPathPrefix::v4([203, 0, 113, 0], 24).unwrap(),
+            action: FastPathAction::Direct,
+            rule_id: 0,
+        }],
+        vec![],
+    );
+    run_nft(
+        "add table inet watch\n\
+         add chain inet watch out { type filter hook output priority 10; }\n\
+         add rule inet watch out ct mark 0x40 meta mark 0x41 ct label 47 counter\n\
+         add chain inet watch input { type filter hook input priority 10; }\n\
+         add rule inet watch input meta mark 0x1 tcp dport 19091 counter drop\n",
+    )
+    .unwrap();
+    let route_exclude = [
+        "198.51.100.42/32".parse().unwrap(),
+        "2001:db8:1::2/128".parse().unwrap(),
+    ];
+    for udp in [
+        TcpSocketUdp::Tun(UdpCapture {
+            route_exclude: &route_exclude,
+            ..tun()
+        }),
+        TcpSocketUdp::Socket(SocketCapture {
+            route_exclude: &route_exclude,
+            ..sockets()
+        }),
+    ] {
+        let guard = prepare_tcp_socket(7891, None, false, true, udp, TCP)
+            .unwrap()
+            .activate()
+            .unwrap();
+        let tun = matches!(udp, TcpSocketUdp::Tun(_));
+        let mut lan = FastPathHook::install(tun.then_some(ingress.as_slice())).unwrap();
+        lan.set_admissions(&plan, &ingress, true).unwrap();
+        guard.check_capture().unwrap();
+        lan.suspend_admissions().unwrap();
+        guard.check_capture().unwrap();
+        lan.set_admissions(&plan, &ingress, false).unwrap();
+        guard.check_capture().unwrap();
+        lan.shutdown(true).unwrap();
+        guard.check_capture().unwrap();
+
+        ip("-6 route add blackhole 2001:db8:2::/48 table 2023");
+        assert!(matches!(
+            guard.check_capture(),
+            Err(DataPathError::RouteCapture(_))
+        ));
+        ip("-6 route del blackhole 2001:db8:2::/48 table 2023");
+        ip("-4 rule add pref 90 fwmark 4 blackhole");
+        assert!(matches!(
+            guard.check_capture(),
+            Err(DataPathError::RouteCapture(_))
+        ));
+        ip("-4 rule del pref 90 fwmark 4 blackhole");
+        for mutation in [
+            "ct label set 119",
+            "meta mark set 0x41",
+            "tcp dport 443 tcp dport set 8443",
+        ] {
+            run_nft(&format!(
+                "add table ip xudao\n\
+                add chain ip xudao out {{ type filter hook output priority 20; }}\n\
+                add rule ip xudao out {mutation}\n"
+            ))
+            .unwrap();
+            assert!(
+                matches!(guard.check_capture(), Err(DataPathError::NftOwnership(_))),
+                "{mutation}"
+            );
+            run_nft("delete table ip xudao\n").unwrap();
+        }
+        run_nft(
+            "add rule inet xudao ebpf_admit ct mark set 0x40 comment \"xudao eBPF admission\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            guard.check_capture(),
+            Err(DataPathError::NftOwnership(_))
+        ));
+        run_nft("flush chain inet xudao ebpf_admit\n").unwrap();
+        guard.check_capture().unwrap();
+        let rule = guard
+            .socket_rules
+            .values()
+            .find(|rule| rule["chain"] == "output_tcp")
+            .unwrap();
+        run_nft(&format!(
+            "replace rule inet xudao output_tcp handle {} counter\n",
+            rule["handle"]
+        ))
+        .unwrap();
+        assert!(matches!(
+            guard.check_capture(),
+            Err(DataPathError::NftCapture(_))
+        ));
+    }
 }
 
 #[test]
