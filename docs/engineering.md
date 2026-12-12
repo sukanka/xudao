@@ -242,18 +242,29 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
   Section 14 covers the separate network-namespace datapath benchmark.
 - **Property tests:** rule-compiler equivalence, DNS cache TTL, framing.
 - **Integration:** protocol peers over in-memory duplex streams.
-- **E2E:** network namespaces with TUN/TPROXY/eBPF; direct, proxied, rejected, DNS,
-  UDP, IPv6, reload. The eBPF netns e2e is root-only and ignored; CI runs it
-  only in the manual self-hosted `netns` job:
+- **Linux E2E** runs only in the manual `netns` job. To reproduce it, use a
+  trusted checkout on a dedicated runner meeting the [CI requirements](#13-ci-matrix).
+  Run these commands as an ordinary user from the repository root.
 
   ```sh
   cargo xtask ebpf build
-  cargo build -p xudao
-  sudo env XUDAO_NETNS_E2E=1 cargo test -p xudao-core --features ebpf --test netns_ebpf -- --ignored
+  cargo xtask ebpf verify
+  cargo build --locked -p xudao --target-dir target
+  sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf.o target/debug/xudao
+  cargo test --locked -p xudao-core --features ebpf --test process_uid
+  python3 tests/netns/run_ci.py
   ```
 
-  It requires root, Linux 6.18+ with BTF, `bpftool`, nftables, iproute2,
-  python3, and network namespaces. It covers IPv4/IPv6 DIRECT, forwarded
+  The helper builds the ignored tests with `cargo test --no-run`, checks the
+  test names and runs them serially with `XUDAO_NETNS_E2E=1` and `XUDAO_BIN`
+  pointing at the verified daemon. User namespaces cover hybrid TCP/UDP and
+  DNS, standalone TPROXY DNS, live SIGHUP reload and `capture_health_netns`
+  (loss of nftables capture, failure exit and cleanup). Only `process_uid_netns`
+  and the eBPF tests need `sudo -n` in private namespaces. The UID fixture
+  checks local attribution and forwarded traffic without a local socket.
+  The separate `process_uid` tests cover unprivileged SOCKS clients.
+
+  The eBPF suite covers the `ebpf_netns` lifecycle, IPv4/IPv6 DIRECT, forwarded
   IPv4 UDP delivery through the guarded TUN route, TCP/DNS/QUIC punts,
   delayed marks across slot reuse, missing delivery prerequisites, and
   cleanup of owned state.
@@ -320,7 +331,10 @@ The workflow lives in `.github/workflows/ci.yml`.
 - `check` (GitHub-hosted): `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, and `cargo bench --workspace --no-run`.
-  It must never require root or a 6.18 kernel.
+  On pushes and pull requests it also runs `bash -n packaging/arch/PKGBUILD`,
+  `sh packaging/arch/build-arch.test.sh` and
+  `sh packaging/common/verify-ebpf-object.test.sh`. The staging test uses
+  stand-ins for Cargo and `makepkg`. These checks need neither root nor Linux 6.18.
 - `msrv`: checks the Rust 1.88.0 baseline with the committed lockfile for the
   workspace crates and the lean CLI. The default `xudao` daemon graph needs Rust
   1.98+ because of `aya`.
@@ -336,11 +350,15 @@ The workflow lives in `.github/workflows/ci.yml`.
   warnings are reported without failing.
 - `ebpf` (GitHub-hosted, nightly): installs `rust-src` and `bpf-linker`, then
   runs `cargo xtask ebpf build`/`verify` and the `--gki` variants.
-- `netns` (manual): only runs on `workflow_dispatch` with the `netns` input and
-  a self-hosted runner labelled `xudao-netns`. It requires root or passwordless
-  sudo, Linux 6.18+ with BTF, nftables, iproute2, bpftool, and python3. It runs
-  the ignored `netns_ebpf` and `ebpf_netns` tests. GitHub-hosted runners are
-  deliberately excluded.
+- Dispatch `netns` manually with `workflow_dispatch` and `netns` enabled on a
+  trusted revision. The `xudao-netns` self-hosted Linux x64 runner needs a
+  non-root account with passwordless sudo, Linux 6.18+ with BTF, IPv6, TUN,
+  unprivileged user namespaces, nftables with TPROXY and NFQUEUE, and preloaded
+  `nft_compat` and `xt_bpf`. Provide at least three available CPUs, iproute2,
+  `bpftool`, `ethtool`, Python 3, util-linux, `sysctl`, `timeout` and a local
+  `nobody` account. UID 65534 must be able to execute the built daemon for the
+  service profile. Missing prerequisites or ignored tests fail the job.
+  The zh-CN translation of the Arch and namespace CI updates is pending.
 - Linux aarch64 and musl static cross-builds remain to be added.
 - Android ABI builds, Kotlin tests, emulator instrumentation, and nightly
   fuzzing are planned CI jobs.

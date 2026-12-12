@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       netns:
-        description: Run the privileged Linux 6.18+ network-namespace eBPF tests
+        description: Run Linux 6.18+ capture and eBPF tests on the trusted netns runner
         type: boolean
         default: false
 
@@ -18,6 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check the Arch recipe, staging and eBPF object verifier
+        run: |
+          test "$(id -u)" -ne 0
+          bash -n packaging/arch/PKGBUILD
+          sh packaging/arch/build-arch.test.sh
+          sh packaging/common/verify-ebpf-object.test.sh
       # The default CLI enables eBPF; aya 0.16 requires Rust 1.98.
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -140,11 +146,7 @@ jobs:
           fi
 
   netns:
-    # Privileged tests are opt-in and require a self-hosted Linux 6.18+ runner
-    # with BTF, root or passwordless sudo, nftables (including nft_compat and
-    # xt_bpf), iproute2, bpftool, python3, util-linux (unshare/nsenter), and a
-    # rustup-managed nightly toolchain. GitHub-hosted runners are deliberately
-    # excluded.
+    # Dispatch only trusted revisions. Some fixtures run as root inside unshare.
     if: github.event_name == 'workflow_dispatch' && inputs.netns
     runs-on: [self-hosted, linux, x64, xudao-netns]
     steps:
@@ -152,6 +154,7 @@ jobs:
       - name: Check privileged prerequisites
         run: |
           set -eu
+          test "$(id -u)" -ne 0 || { echo 'Run Cargo as a non-root user' >&2; exit 1; }
           kernel=$(uname -r)
           major=${kernel%%.*}
           rest=${kernel#*.}
@@ -164,23 +167,18 @@ jobs:
             echo "kernel BTF (/sys/kernel/btf/vmlinux) is required" >&2
             exit 1
           }
-          for tool in bpftool ip nft nsenter prlimit python3 setpriv ss sudo sysctl taskset tc unshare; do
+          test -c /dev/net/tun || { echo '/dev/net/tun is required' >&2; exit 1; }
+          for tool in bpftool ethtool ip mount nft nsenter prlimit python3 setpriv \
+                      ss sudo sysctl taskset tc timeout unshare; do
             command -v "$tool" >/dev/null || {
               echo "$tool is required" >&2
               exit 1
             }
           done
-          sudo -n true
-      - name: Ensure xt_bpf and nft_compat are available
-        # Setup only: the fixture itself never loads or unloads shared modules.
-        run: |
-          set -eu
+          unshare --map-root-user --net -- true
           for module in nft_compat xt_bpf; do
-            if [ ! -d "/sys/module/$module" ]; then
-              sudo modprobe "$module"
-            fi
             test -d "/sys/module/$module" || {
-              echo "$module is required for the local-output TCP DIRECT test" >&2
+              echo "$module must be loaded before running the local-output TCP DIRECT test" >&2
               exit 1
             }
           done
@@ -194,20 +192,11 @@ jobs:
         with:
           tool: bpf-linker
       - run: cargo xtask ebpf build
+      - run: cargo xtask ebpf verify
       - name: Build the default CLI with the embedded object
         run: |
-          cargo build --locked -p xudao
+          cargo build --locked -p xudao --target-dir target
           sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf.o target/debug/xudao
-      - name: Run privileged eBPF network-namespace tests
-        # The ignored target includes ebpf_forwarded_netns,
-        # ebpf_port_rules_netns, local_tcp_direct_netns, and the non-root
-        # service-boundary profile local_tcp_direct_service_netns.
-        run: |
-          CARGO_BIN=$(command -v cargo)
-          sudo --preserve-env=PATH,RUSTUP_HOME,CARGO_HOME \
-            env XUDAO_NETNS_E2E=1 XUDAO_BIN="$PWD/target/debug/xudao" \
-            "$CARGO_BIN" test -p xudao-core --features ebpf \
-            --test netns_ebpf -- --ignored --nocapture --test-threads=1
-          sudo --preserve-env=PATH,RUSTUP_HOME,CARGO_HOME \
-            "$CARGO_BIN" test -p xudao-datapath --features ebpf \
-            --test ebpf_netns -- --ignored --nocapture --test-threads=1
+      - run: cargo test --locked -p xudao-core --features ebpf --test process_uid
+      - name: Run hybrid, TPROXY DNS, reload, capture health, UID and eBPF namespace tests
+        run: python3 tests/netns/run_ci.py
