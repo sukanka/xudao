@@ -1,7 +1,7 @@
 //! A table-scoped control-plane snapshot. Only deserialize identity and rule
 //! handles, even when nft expands large anonymous prefix sets in expressions.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -132,60 +132,94 @@ impl Listing {
     }
 }
 
-pub(super) fn table_listing() -> Result<Option<String>, DataPathError> {
+pub(super) fn deadline() -> Instant {
+    Instant::now() + LIST_TIMEOUT
+}
+
+pub(super) fn table_listing(deadline: Instant) -> Result<Option<String>, DataPathError> {
     let args = ["-j", "-a", "-t", "list", "table", "inet", TABLE_NAME];
-    let mut child = Command::new(NFT_PROGRAM)
+    match listing(NFT_PROGRAM, &args, None, MAX_LISTING, deadline) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| DataPathError::NftCapture("invalid nft table encoding")),
+        Err(DataPathError::CommandFailed { stderr, .. }) if is_missing_object(&stderr) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn listing(
+    program: &'static str,
+    args: &[&str],
+    batch: Option<&str>,
+    limit: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, DataPathError> {
+    let command_error = |source| DataPathError::Command {
+        program,
+        args: args.join(" "),
+        source,
+    };
+    if Instant::now() >= deadline {
+        return Err(command_error(io::ErrorKind::TimedOut.into()));
+    }
+    let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(if batch.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|source| DataPathError::Command {
-            program: NFT_PROGRAM,
-            args: args.join(" "),
-            source,
-        })?;
-    let output = read_listing(&mut child).inspect_err(|_| {
+        .map_err(command_error)?;
+    let output = read_listing(&mut child, batch, limit, deadline).map_err(|source| {
         let _ = child.kill();
         let _ = child.wait();
+        command_error(source)
     })?;
-    if output.status.success() {
-        return String::from_utf8(output.stdout)
-            .map(Some)
-            .map_err(|_| DataPathError::NftCapture("invalid nft table encoding"));
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if is_missing_object(&stderr) {
-        Ok(None)
-    } else {
-        Err(DataPathError::CommandFailed {
-            program: NFT_PROGRAM,
+    if !output.status.success() {
+        return Err(DataPathError::CommandFailed {
+            program,
             args: args.join(" "),
-            stderr: stderr.into_owned(),
-        })
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
     }
+    Ok(output.stdout)
 }
 
 // Startup, the blocking health worker and synchronous Drop share this bound.
 // Drain both pipes so a warning (e.g. nft_compat) cannot stall the listing.
-fn read_listing(child: &mut Child) -> io::Result<Output> {
-    let deadline = Instant::now() + LIST_TIMEOUT;
+fn read_listing(
+    child: &mut Child,
+    batch: Option<&str>,
+    limit: usize,
+    deadline: Instant,
+) -> io::Result<Output> {
+    if let Some(batch) = batch {
+        // At most four fixed ip queries fit in an empty pipe. Close it before reading.
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?
+            .write_all(batch.as_bytes())?;
+    }
     let mut out = child
         .stdout
         .take()
-        .ok_or_else(|| io::Error::other("missing nft stdout"))?;
+        .ok_or_else(|| io::Error::other("missing stdout"))?;
     let mut err = child
         .stderr
         .take()
-        .ok_or_else(|| io::Error::other("missing nft stderr"))?;
+        .ok_or_else(|| io::Error::other("missing stderr"))?;
     rustix::io::ioctl_fionbio(&out, true)?;
     rustix::io::ioctl_fionbio(&err, true)?;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     while Instant::now() < deadline {
         let before = stdout.len() + stderr.len();
-        let out_done = drain(&mut out, &mut stdout, MAX_LISTING)?;
+        let out_done = drain(&mut out, &mut stdout, limit)?;
         let err_done = drain(&mut err, &mut stderr, 16 * 1024)?;
         if out_done
             && err_done
@@ -203,7 +237,7 @@ fn read_listing(child: &mut Child) -> io::Result<Output> {
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        "nft table listing timed out",
+        "capture listing timed out",
     ))
 }
 
@@ -212,9 +246,7 @@ fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>, limit: usize) -> io::Result<
         .take((limit + 1 - bytes.len()) as u64)
         .read_to_end(bytes)
     {
-        Ok(_) if bytes.len() > limit => {
-            Err(io::Error::other("nft table listing exceeds size limit"))
-        }
+        Ok(_) if bytes.len() > limit => Err(io::Error::other("capture listing exceeds size limit")),
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
         Err(error) => Err(error),

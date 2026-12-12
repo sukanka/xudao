@@ -84,7 +84,7 @@ impl HybridServer {
         self.local_addr
     }
 
-    /// Blocking control-plane check of the installed nftables capture rules.
+    /// Blocking check of installed nftables rules and TCP/UDP capture policy routing.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
         self.kernel.check_capture()
     }

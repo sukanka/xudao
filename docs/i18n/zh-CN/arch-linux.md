@@ -85,8 +85,12 @@ sudo journalctl -b -u xudao.service -n 40 --no-pager
 - 调整规则后运行 `sudo systemctl reload xudao.service` 并核对日志。重载被拒时旧策略继续生效。
   更改监听器、API 密钥、TUN、eBPF 配置或更换程序后，需执行 `sudo systemctl restart xudao.service`，
   这会中断现有连接。
-- [每 10 秒执行的接管检查](../../adr/0041-linux-capture-health.md)能发现 nftables 规则丢失，
-  无法发现路由变化。出现 `E_NFT_CAPTURE` 时，守护进程清理自身状态后退出，systemd 会尝试重启。
+- 独立 TPROXY 和混合模式每 10 秒检查 [nftables](../../adr/0041-linux-capture-health.md)
+  （`E_NFT_CAPTURE`）与[接管所需的策略路由](../../adr/0044-linux-capture-policy-routing.md)
+  （`E_ROUTE_CAPTURE`），即使关闭 eBPF 也会检查。出现路由错误时，核对相应地址族中协议号为 242
+  的规则与默认路由。TCP 需要表 2023 中的 `local default dev lo`，混合模式下的 UDP 需要表 2024
+  中的 `default dev <tun>`。更早的规则或更具体的路由仍可能优先生效。状态丢失或无法验证时，
+  守护进程清理自身状态并以非零状态码退出，systemd 通过 `Restart=on-failure` 尝试重启。
   恢复前流量可能绕过代理。
 - 升级前保留旧包，备份 `/etc/xudao` 和 `/var/lib/xudao`。以 `xudao` 账号运行候选包内程序的
   `check --offline` 命令。该检查只读取本地文件和已有缓存，缺少必需的数据时会失败。

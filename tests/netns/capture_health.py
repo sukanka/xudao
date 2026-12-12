@@ -54,13 +54,14 @@ def check_traffic(listener, captured):
 
 
 @contextmanager
-def daemon(directory, hybrid, conflict=False):
+def daemon(directory, hybrid, conflict=False, *, dual_tcp=False, loss=None):
     config = directory / "config.toml"
-    config.write_text('''version = 1
+    listen = "0.0.0.0" if dual_tcp else "127.0.0.1"
+    config.write_text(f'''version = 1
 [general]
 log_level = "info"
 [inbounds.tproxy]
-listen = "127.0.0.1:17893"
+listen = "{listen}:17893"
 transparent = true
 [ebpf]
 enable = false
@@ -81,15 +82,26 @@ target = "REJECT"
                     time.sleep(0.05)
                 assert tun_present() == hybrid
                 installed = {
-                    (kind, str(row["table"])) for family, kind, row in routing()
-                    if family == "-4" and str(row.get("protocol")) == "242"
+                    (family, kind, str(row["table"])) for family, kind, row in routing()
+                    if str(row.get("protocol")) == "242"
                 }
-                tables = ["2023", "2024"] if hybrid else ["2023"]
-                assert installed == {(kind, table) for kind in ("rule", "route") for table in tables}
+                tables = {("-4", "2023")}
+                if dual_tcp:
+                    tables.add(("-6", "2023"))
+                if hybrid:
+                    tables.update({("-4", "2024"), ("-6", "2024")})
+                assert installed == {
+                    (family, kind, table) for family, table in tables for kind in ("rule", "route")
+                }, installed
             yield child
             assert child.wait(timeout=16) > 0, "expected a nonzero daemon exit"
-            expected = "nftables ownership conflict" if conflict else "E_NFT_CAPTURE"
-            assert expected in log.read_text(), f"missing {expected}"
+            text = log.read_text()
+            if loss:
+                assert "E_ROUTE_CAPTURE" in text and loss in text, f"missing {loss} diagnosis"
+                assert "E_NFT_CAPTURE" not in text
+            else:
+                expected = "nftables ownership conflict" if conflict else "E_NFT_CAPTURE"
+                assert expected in text, f"missing {expected}"
         except BaseException:
             print(log.read_text(), flush=True)
             raise
@@ -109,6 +121,7 @@ def exercise(directory, listener):
     run("nft", "add rule inet keep sentinel return")
     run("ip", "rule", "add", "priority", "100", "fwmark", "0x80", "table", "2023", "protocol", "99")
     run("ip", "route", "add", "blackhole", "192.0.2.0/24", "table", "2023", "proto", "99")
+    run("ip", "-6", "rule", "add", "pref", "110", "fwmark", "0x80", "table", "2024", "protocol", "99")
     foreign = table("keep"), routing()
 
     def cleaned(replacement=None):
@@ -120,7 +133,7 @@ def exercise(directory, listener):
             assert table("xudao") == replacement, "foreign replacement changed"
 
     check_traffic(listener, False)
-    with daemon(directory, hybrid=True):
+    with daemon(directory, hybrid=True, dual_tcp=True):
         check_traffic(listener, True)
         run("nft", "delete table inet xudao")
     cleaned()
@@ -128,16 +141,50 @@ def exercise(directory, listener):
 
     # Simulate Restart=on-failure with the same config and namespace. Wait for
     # one healthy sample before removing just the UDP output rules.
-    with daemon(directory, hybrid=True) as child:
+    lower = ("local", "::/0", "dev", "lo", "table", "2023", "proto", "242", "metric", "8")
+    with daemon(directory, hybrid=True, dual_tcp=True) as child:
+        run("ip", "-6", "route", "add", *lower)
         time.sleep(11)
         assert child.poll() is None
         check_traffic(listener, True)
         run("nft", "flush chain inet xudao output_udp")
+    run("ip", "-6", "route", "del", *lower)
     cleaned()
 
     with daemon(directory, hybrid=False):
         check_traffic(listener, True)
         run("nft", "add table inet xudao { flags dormant; }")
+    cleaned()
+
+    # A narrower rule can match a deletion that omits iif, even with protocol 242.
+    tcp = ("pref", "100", "fwmark", "1/1", "table", "2023", "protocol", "242")
+    with daemon(directory, hybrid=False, loss="IPv4 TCP capture policy rule") as child:
+        time.sleep(11)
+        assert child.poll() is None
+        run("ip", "-4", "rule", "del", *tcp)
+        run("ip", "-4", "rule", "add", *tcp, "iif", "lo")
+    run("ip", "-4", "rule", "del", *tcp, "iif", "lo")
+    cleaned()
+
+    # A foreign replacement must survive cleanup even with the same device,
+    # destination, table and route type. The other family stays healthy.
+    local = ("local", "::/0", "dev", "lo", "table", "2023", "proto")
+    with daemon(directory, hybrid=False, dual_tcp=True, loss="IPv6 TCP capture default route"):
+        run("ip", "-6", "route", "del", *local, "242")
+        run("ip", "-6", "route", "add", *local, "99")
+    run("ip", "-6", "route", "del", *local, "99")
+    cleaned()
+
+    with daemon(directory, hybrid=True, loss="IPv4 UDP capture default route"):
+        run("ip", "-4", "route", "del", "default", "dev", TUN, "table", "2024", "proto", "242")
+    cleaned()
+
+    # This listener has IPv6 UDP capture without an IPv6 TCP sibling.
+    udp = ("pref", "110", "fwmark", "2/2", "table", "2024", "protocol")
+    with daemon(directory, hybrid=True, loss="IPv6 UDP capture policy rule"):
+        run("ip", "-6", "rule", "del", *udp, "242")
+        run("ip", "-6", "rule", "add", *udp, "99")
+    run("ip", "-6", "rule", "del", *udp, "99")
     cleaned()
 
     # Even the exact owner string on a chain cannot authorize deletion or

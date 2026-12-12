@@ -47,6 +47,8 @@ pub enum DataPathError {
     NftOwnership(String),
     #[error("{0}")]
     NftCapture(&'static str),
+    #[error("{0}")]
+    RouteCapture(String),
     #[error("IPv6 UDP policy routing conflict: {0}")]
     Ipv6UdpRoutingConflict(String),
     #[error("failed to run {program} {args}: {source}")]

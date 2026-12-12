@@ -91,9 +91,14 @@ sudo journalctl -b -u xudao.service -n 40 --no-pager
 - For rule changes, run `sudo systemctl reload xudao.service` and verify the
   journal. Rejected reloads keep the old policy. Listener, API secret, TUN, eBPF
   or binary changes need `sudo systemctl restart xudao.service`, interrupting flows.
-- The [10-second capture check](adr/0041-linux-capture-health.md) detects lost
-  nftables rules, but misses route changes. `E_NFT_CAPTURE` triggers cleanup and
-  exit. The unit retries on failure. Traffic may bypass capture until recovery.
+- Every 10 seconds standalone TPROXY and hybrid check [nftables](adr/0041-linux-capture-health.md)
+  (`E_NFT_CAPTURE`) and [capture routing](adr/0044-linux-capture-policy-routing.md)
+  (`E_ROUTE_CAPTURE`), even with eBPF off. For a routing error, check the affected
+  family's protocol 242 rule and default route. TCP needs `local default dev lo`
+  in table 2023. Hybrid UDP needs `default dev <tun>` in table 2024. Earlier
+  rules or more specific routes can still override these entries. Missing or
+  unverifiable state triggers cleanup and a nonzero exit. The unit retries with
+  `Restart=on-failure`. Traffic may bypass capture until recovery.
 - Before [upgrading](packaging-linux.md#4-arch-package), keep the old package and
   back up `/etc/xudao` and `/var/lib/xudao`. Run the candidate's `check --offline`
   as `xudao`. This read-only check fails if required local files or caches are missing.

@@ -292,15 +292,17 @@ link-local/unique-local/multicast, and `tun.route-exclude-address` destinations
 bypass capture; the daemon's own outbound sockets are marked `0x4` so they skip
 capture without being policy-routed to loopback.
 
-With standalone TPROXY or hybrid capture, the daemon checks `inet xudao`
-every 10 seconds, including when eBPF is off. If a firewall reload removes,
-replaces or disables the table, flushes capture rules, or leaves capture
-unverifiable, xudao reports `E_NFT_CAPTURE`, cleans up its own state and exits
-nonzero. The packaged systemd unit restarts it with `Restart=on-failure`.
-Traffic can bypass capture until recovery, and the restart interrupts active
-flows. Keep firewall reloads scoped to their own tables. If a different owner
-holds `inet xudao`, resolve the name conflict before restarting xudao.
-[Capture health](docs/adr/0041-linux-capture-health.md)
+Every 10 seconds, standalone TPROXY and hybrid capture check `inet xudao` and
+the IPv4/IPv6 policy rules and default routes they installed for TCP and, in
+hybrid mode, UDP. The check runs with eBPF off and skips mixed-only servers.
+It detects missing or unverifiable [nftables capture](docs/adr/0041-linux-capture-health.md)
+(`E_NFT_CAPTURE`) and [capture routing](docs/adr/0044-linux-capture-policy-routing.md)
+(`E_ROUTE_CAPTURE`). Earlier rules or more specific routes can still take precedence.
+
+On either error xudao cleans up its own state and exits nonzero. The packaged
+systemd unit retries with `Restart=on-failure`. Traffic can bypass capture until
+recovery, and a restart interrupts active flows. Limit firewall reloads to their
+own tables and resolve ownership conflicts before restarting xudao.
 
 The eBPF fast path is enabled by default in Linux daemon builds and
 accelerates eligible forwarded traffic when an explicit LAN interface list is

@@ -25,12 +25,14 @@ const ADMISSION_CHAIN: &str = "ebpf_admit";
 const TABLE_OWNER: &str = "xudao-datapath";
 const TCP_REDIRECT_COMMENT: &str = "xudao local tcp redirect";
 const ROUTE_PROTOCOL: &str = "242";
+const IPV6_ROUTE_METRIC: &str = "1024";
 
 #[cfg(feature = "ebpf")]
 mod fast_path;
 mod health;
 #[cfg(feature = "ebpf")]
 mod local_tcp;
+mod policy;
 #[cfg(feature = "ebpf")]
 pub(crate) use fast_path::{
     FastPathHook, interface_indices, validate_redirect, validate_transport_admission,
@@ -201,11 +203,13 @@ pub(crate) struct Guard {
 
 impl Guard {
     pub(crate) fn check_capture(&self) -> Result<(), DataPathError> {
-        current_table()?.check(&self.owner, self.handle, &self.rules)
+        let deadline = health::deadline();
+        current_table(deadline)?.check(&self.owner, self.handle, &self.rules)?;
+        policy::check(&self.routes, deadline)
     }
 
     fn remove_table(&self) -> Result<(), DataPathError> {
-        if let Some(text) = table_listing()? {
+        if let Some(text) = table_listing(health::deadline())? {
             let table = Listing::parse(&text)?.table;
             if table.owned_by(&self.owner, self.handle) {
                 // A replacement between verification and deletion has a new handle.
@@ -221,9 +225,7 @@ impl Drop for Guard {
         if let Err(error) = self.remove_table() {
             tracing::warn!(%error, "could not verify or remove owned nftables table");
         }
-        for route in self.routes.iter().rev() {
-            route.remove();
-        }
+        policy::remove(&self.routes);
     }
 }
 
@@ -242,14 +244,21 @@ impl PolicyRoute {
         }
     }
 
-    fn route(&self, command: &str) -> Result<(), DataPathError> {
-        let (prefix, table) = if self.udp {
-            ("default", UDP_ROUTE_TABLE)
-        } else if self.ipv6 {
-            ("::/0", TCP_ROUTE_TABLE)
+    fn selectors(&self) -> (u32, &'static str, &'static str) {
+        if self.udp {
+            (UDP_MARK, UDP_ROUTE_TABLE, UDP_RULE_PRIORITY)
         } else {
-            ("0.0.0.0/0", TCP_ROUTE_TABLE)
-        };
+            (MARK, TCP_ROUTE_TABLE, RULE_PRIORITY)
+        }
+    }
+
+    fn prefix(&self) -> &'static str {
+        if self.ipv6 { "::/0" } else { "0.0.0.0/0" }
+    }
+
+    fn route(&self, command: &str) -> Result<(), DataPathError> {
+        let (_, table, _) = self.selectors();
+        let prefix = if self.udp { "default" } else { self.prefix() };
         let mut args = vec!["route", command];
         if !self.udp {
             args.push("local");
@@ -263,15 +272,15 @@ impl PolicyRoute {
             "proto",
             ROUTE_PROTOCOL,
         ]);
+        if self.ipv6 {
+            // Pin the kernel default so deletion cannot take a lower-metric route.
+            args.extend(["metric", IPV6_ROUTE_METRIC]);
+        }
         self.run(&args)
     }
 
     fn rule(&self, command: &str) -> Result<(), DataPathError> {
-        let (mark, table, priority) = if self.udp {
-            (UDP_MARK, UDP_ROUTE_TABLE, UDP_RULE_PRIORITY)
-        } else {
-            (MARK, TCP_ROUTE_TABLE, RULE_PRIORITY)
-        };
+        let (mark, table, priority) = self.selectors();
         self.run(&[
             "rule",
             command,
@@ -294,28 +303,17 @@ impl PolicyRoute {
         }
         Ok(())
     }
-
-    fn remove(&self) {
-        for result in [self.rule("del"), self.route("del")] {
-            if let Err(error) = result {
-                let missing = matches!(&error, DataPathError::CommandFailed { stderr, .. }
-                    if is_missing_object(stderr) || stderr.contains("No such process") || stderr.contains("Cannot find device"));
-                if !missing {
-                    tracing::warn!(code = "datapath.route.cleanup", %error, "could not remove owned policy routing state");
-                }
-            }
-        }
-    }
 }
 
-fn current_table() -> Result<Listing, DataPathError> {
-    let text = table_listing()?.ok_or(DataPathError::NftCapture("inet xudao is missing"))?;
+fn current_table(deadline: std::time::Instant) -> Result<Listing, DataPathError> {
+    let text =
+        table_listing(deadline)?.ok_or(DataPathError::NftCapture("inet xudao is missing"))?;
     Listing::parse(&text)
 }
 
 #[cfg(feature = "ebpf")]
 fn owned_table_handle() -> Result<u64, DataPathError> {
-    let table = current_table()?.table;
+    let table = current_table(health::deadline())?.table;
     if table
         .owner()
         .is_some_and(|(pid, _)| pid == std::process::id())
@@ -329,7 +327,7 @@ fn owned_table_handle() -> Result<u64, DataPathError> {
 }
 
 fn reconcile_table() -> Result<(), DataPathError> {
-    let Some(listing) = table_listing()? else {
+    let Some(listing) = table_listing(health::deadline())? else {
         return Ok(());
     };
     let table = Listing::parse(&listing)?.table;
@@ -359,22 +357,22 @@ fn reconcile_table() -> Result<(), DataPathError> {
     ))?;
     // Match the exact routes and routing protocol from the stale owner's
     // record. Other routes in the reserved tables survive reconciliation.
+    let mut routes = Vec::new();
     for ipv6 in [false, true] {
-        PolicyRoute {
+        routes.push(PolicyRoute {
             ipv6,
             udp: false,
             device: "lo".into(),
-        }
-        .remove();
+        });
         if !tun.is_empty() {
-            PolicyRoute {
+            routes.push(PolicyRoute {
                 ipv6,
                 udp: true,
                 device: tun.into(),
-            }
-            .remove();
+            });
         }
     }
+    policy::remove(&routes);
     run_nft(&format!("delete table inet handle {}\n", table.handle))
 }
 
@@ -401,7 +399,7 @@ pub(crate) fn apply(
         routes: Vec::new(),
     };
     // Record the dormant base rules before any eBPF scope can add its jumps.
-    let installed = current_table()?;
+    let installed = current_table(health::deadline())?;
     if !installed.table.owned_by(&guard.owner, None) {
         return Err(DataPathError::NftOwnership(
             "inet xudao changed during setup".into(),

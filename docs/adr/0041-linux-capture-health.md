@@ -29,9 +29,11 @@ active and that the rule handles recorded before eBPF attachment remain in
 private admission chains are valid. The [engine](../../crates/xudao-core/src/engine.rs)
 retains its separate eBPF revalidation and degradation policy.
 
-Loss of capture or failure to verify it reports `E_NFT_CAPTURE` and exits
-nonzero. Unwind the normal guards, removing the owned routes and TUN even if
-the table disappeared. Delete only a verified table by handle. Chain and rule
+Loss of nftables capture or failure to verify it reports `E_NFT_CAPTURE` and
+exits nonzero. [ADR 0044](0044-linux-capture-policy-routing.md) extends the same
+check to installed policy rules and defaults with `E_ROUTE_CAPTURE`. Unwind the
+normal guards, removing the owned routes and TUN even if the table disappeared.
+Delete only a verified table by handle. Chain and rule
 comments can never establish table ownership, including during stale-owner
 reconciliation. Leave a conflicting table for the administrator to resolve.
 

@@ -259,7 +259,8 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
   test names and runs them serially with `XUDAO_NETNS_E2E=1` and `XUDAO_BIN`
   pointing at the verified daemon. User namespaces cover hybrid TCP/UDP and
   DNS, standalone TPROXY DNS, live SIGHUP reload and `capture_health_netns`
-  (loss of nftables capture, failure exit and cleanup). Only `process_uid_netns`
+  (loss of nftables rules, policy rules or defaults, failure exit and cleanup
+  that preserves foreign entries). Only `process_uid_netns`
   and the eBPF tests need `sudo -n` in private namespaces. The UID fixture
   checks local attribution and forwarded traffic without a local socket.
   The separate `process_uid` tests cover unprivileged SOCKS clients.

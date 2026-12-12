@@ -108,6 +108,11 @@ pub enum CoreError {
         "E_NFT_CAPTURE: cannot verify transparent capture in inet xudao. Check firewall reloads and table ownership, then restart xudao"
     )]
     Capture(#[source] xudao_datapath::DataPathError),
+    #[cfg(target_os = "linux")]
+    #[error(
+        "E_ROUTE_CAPTURE: cannot verify transparent capture policy routing. Check ip rules and capture table defaults, then restart xudao"
+    )]
+    RouteCapture(#[source] xudao_datapath::DataPathError),
     #[error("datapath check worker failed: {0}")]
     DatapathWorker(#[source] tokio::task::JoinError),
     #[cfg(target_os = "linux")]
@@ -596,11 +601,17 @@ impl RunningServer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             #[cfg(target_os = "linux")]
             {
+                let capture_error = |error| match error {
+                    xudao_datapath::DataPathError::RouteCapture(_) => {
+                        CoreError::RouteCapture(error)
+                    }
+                    _ => CoreError::Capture(error),
+                };
                 if let Some(hybrid) = &live._hybrid {
-                    hybrid.check_capture().map_err(CoreError::Capture)?;
+                    hybrid.check_capture().map_err(capture_error)?;
                 }
                 for server in &live._tproxy {
-                    server.check_capture().map_err(CoreError::Capture)?;
+                    server.check_capture().map_err(capture_error)?;
                 }
             }
             live.check_fast_path()

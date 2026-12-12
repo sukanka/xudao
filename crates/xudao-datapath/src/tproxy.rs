@@ -22,7 +22,7 @@ impl TproxyServer {
         self.local_addr
     }
 
-    /// Blocking control-plane check of the installed nftables capture rules.
+    /// Blocking check of installed nftables rules and TCP capture policy routing.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
         self.guard.check_capture()
     }
