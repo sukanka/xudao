@@ -1,0 +1,165 @@
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use xudao_config::{LoadedConfig, Outbound, load_from_path};
+use xudao_rules::Rule;
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    fs::write(dir.join(name), text).expect("write fixture");
+    dir.join(name)
+}
+
+fn load(dir: &Path, include: &str, body: &str) -> LoadedConfig {
+    let text = format!("version = 1\ninclude = {include:?}\n{body}");
+    load_from_path(&write(dir, "config.toml", &text)).expect("compose include")
+}
+
+#[test]
+fn include_accepts_relative_and_absolute_yaml_and_yml() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, port, absolute) in [
+        ("relative.yaml", 7890, false),
+        ("relative.yml", 7891, false),
+        ("absolute.yaml", 7892, true),
+        ("absolute.yml", 7893, true),
+    ] {
+        let profile = write(
+            dir.path(),
+            name,
+            &format!("mixed-port: {port}\nrules: ['MATCH,DIRECT']\n"),
+        );
+        let include = if absolute {
+            profile.to_str().expect("utf-8 path")
+        } else {
+            name
+        };
+        let config = load(dir.path(), include, "").config;
+        assert_eq!(config.inbounds[0].listen.port(), port);
+    }
+}
+
+#[test]
+fn native_named_entries_replace_or_add_and_rules_keep_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        r#"mixed-port: 7890
+proxies:
+  - {name: yaml-node, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [yaml-node, DIRECT]}
+rules: ['DOMAIN,old.test,DIRECT', 'MATCH,PROXY']
+"#,
+    );
+    let config = load(
+        dir.path(),
+        "profile.yaml",
+        r#"rules = [
+  { type = 'domain', value = 'native.test', target = 'DIRECT' },
+  { type = 'match', target = 'PROXY' },
+]
+
+[inbounds]
+mixed = { listen = '127.0.0.1:7000' }
+extra = { listen = '127.0.0.1:7001' }
+[outbounds]
+yaml-node = { type = 'direct' }
+extra-node = { type = 'direct' }
+[proxy-groups]
+PROXY = { type = 'select', proxies = ['extra-node', 'yaml-node'] }
+EXTRA = { type = 'select', proxies = ['extra-node', 'DIRECT'] }
+"#,
+    )
+    .config;
+
+    let port = |name: &str| {
+        config
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.name == name)
+            .expect("inbound")
+            .listen
+            .port()
+    };
+    assert_eq!((port("mixed"), port("extra")), (7000, 7001));
+    assert!(matches!(config.outbounds["yaml-node"], Outbound::Direct));
+    assert!(matches!(config.outbounds["extra-node"], Outbound::Direct));
+    assert_eq!(config.groups["PROXY"].members, ["extra-node", "yaml-node"]);
+    assert_eq!(config.groups["EXTRA"].members, ["extra-node", "DIRECT"]);
+    assert!(matches!(
+        &config.rules[0],
+        Rule::Domain { value, target } if value == "native.test" && target == "DIRECT"
+    ));
+    assert!(matches!(&config.rules[1], Rule::Match { target } if target == "PROXY"));
+}
+
+#[test]
+fn top_level_hosts_and_partial_nested_values_overlay_explicit_defaults() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        r#"mixed-port: 7890
+dns:
+  enable: true
+  fallback: ['8.8.8.8']
+hosts:
+  alias.test: old-alias.test
+  keep.test: [192.0.2.20]
+tun:
+  enable: true
+  device: yaml-tun
+  auto-route: true
+  mtu: 1500
+"#,
+    );
+    let config = load(
+        dir.path(),
+        "profile.yaml",
+        r#"[dns]
+enable = false
+fallback = []
+[dns.hosts]
+'alias.test' = 'new-alias.test'
+[tun]
+enable = false
+device = 'toml-tun'
+mtu = 1400
+"#,
+    )
+    .config;
+
+    let dns = &config.dns;
+    assert!(!dns.enable && dns.fallback.is_empty());
+    let ip = |value: &str| vec![value.parse::<IpAddr>().expect("ip")];
+    assert_eq!(dns.host_aliases["alias.test"], "new-alias.test");
+    assert_eq!(dns.hosts["keep.test"], ip("192.0.2.20"));
+    let tun = config.tun.as_ref().expect("tun");
+    assert!(!tun.enable);
+    assert_eq!(tun.device.as_deref(), Some("toml-tun"));
+    assert_eq!((tun.auto_route, tun.mtu), (Some(true), Some(1400)));
+}
+
+#[test]
+fn empty_rules_and_yaml_only_values_survive_with_warnings() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        r#"mixed-port: 7890
+ipv6: true
+unified-delay: true
+external-controller: '0.0.0.0:9090'
+mystery-option: true
+rules: ['MATCH,DIRECT']
+"#,
+    );
+    let loaded = load(dir.path(), "profile.yaml", "rules = []\n");
+    assert!(loaded.config.rules.is_empty());
+    assert!(loaded.config.ipv6 && loaded.config.unified_delay == Some(true));
+    let warned = |needle: &str| loaded.warnings.iter().any(|w| w.contains(needle));
+    assert!(warned("mystery-option"));
+    assert!(warned("[api-secret-blank]"));
+}
