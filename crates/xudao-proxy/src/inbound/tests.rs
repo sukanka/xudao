@@ -11,6 +11,7 @@ const MIXED: Protocols = Protocols {
     http: true,
 };
 const WAIT: Duration = Duration::from_secs(2);
+const UDP_ASSOCIATE: &[u8] = &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0];
 const CONNECT: &[u8] = b"CONNECT example.test:443 HTTP/1.1\r\n\r\n";
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 
@@ -48,17 +49,30 @@ impl TrafficHandler for Unmanaged {
     }
 }
 
+async fn bind_socks() -> (TcpListener, UdpSocket) {
+    // The kernel can choose a TCP port that another test already uses for UDP.
+    for _ in 0..8 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        match UdpSocket::bind(listener.local_addr().unwrap()).await {
+            Ok(socket) => return (listener, socket),
+            Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("UDP bind failed with {error}"),
+        }
+    }
+    panic!("could not bind a shared TCP and UDP port");
+}
+
 async fn listen(
     handler: Arc<dyn TrafficHandler>,
     udp: bool,
 ) -> (SocketAddr, JoinHandle<Result<()>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let udp = if udp {
-        Some(UdpSocket::bind(address).await.unwrap())
+    let (listener, udp) = if udp {
+        let (listener, socket) = bind_socks().await;
+        (listener, Some(socket))
     } else {
-        None
+        (TcpListener::bind("127.0.0.1:0").await.unwrap(), None)
     };
+    let address = listener.local_addr().unwrap();
     let task = tokio::spawn(serve(listener, udp, Arc::from("test"), MIXED, handler));
     (address, task)
 }
@@ -319,18 +333,112 @@ async fn protocol_failure_releases_capacity_and_socks_connect_survives_idle() {
     assert_eq!(snapshot.handshake_timeouts, 0);
 }
 
+async fn associate(control: &mut TcpStream, address: SocketAddr) {
+    control.write_all(UDP_ASSOCIATE).await.unwrap();
+    let [high, low] = address.port().to_be_bytes();
+    expect_bytes(control, &[5, 0, 0, 1, 127, 0, 0, 1, high, low]).await;
+}
+
+#[tokio::test]
+async fn unmanaged_udp_associate_can_finish_after_the_managed_deadline() {
+    let (address, _task) = listen(Arc::new(Unmanaged), true).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    greet(&mut client).await;
+    elapse(15).await;
+    associate(&mut client, address).await;
+}
+
+#[tokio::test]
+async fn udp_registration_uses_the_remaining_handshake_budget_and_releases_capacity() {
+    let admission = Arc::new(TcpAdmission::new(1));
+    let (listener, socket) = bind_socks().await;
+    let address = listener.local_addr().unwrap();
+    let (mut relay, handle) = Relay::new(socket).unwrap();
+    let task = tokio::spawn(accept_loop(
+        listener,
+        Arc::from("test"),
+        MIXED,
+        Arc::new(Echo(admission.clone())),
+        Some(handle),
+        InboundOptions::default(),
+    ));
+    let mut client = TcpStream::connect(address).await.unwrap();
+    greet(&mut client).await;
+    elapse(8).await;
+    client.write_all(UDP_ASSOCIATE).await.unwrap();
+    let register = timeout(WAIT, relay.pending_registration()).await.unwrap();
+    // Only two seconds remain, less than the relay's own five-second timeout.
+    elapse(3).await;
+    expect_closed(client).await;
+    assert_eq!(wait_active(&admission, 0).await.handshake_timeouts, 1);
+    assert!(!register(), "late registration survived the deadline");
+
+    let relay = tokio::spawn(relay.run());
+    let mut client = TcpStream::connect(address).await.unwrap();
+    greet(&mut client).await;
+    associate(&mut client, address).await;
+    assert_eq!(admission.snapshot().active, 1);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    expect_closed(client).await;
+    let snapshot = wait_active(&admission, 0).await;
+    assert_eq!((snapshot.accepted, snapshot.handshake_timeouts), (2, 1));
+    timeout(WAIT, relay)
+        .await
+        .expect("relay shutdown")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_ack_at_deadline_and_blocked_success_reply_both_unregister() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (mut relay, handle) = Relay::new(socket).unwrap();
+    let source = handle.local_addr();
+    let admission = Arc::new(TcpAdmission::new(1));
+    for (index, ack_at_deadline) in [true, false].into_iter().enumerate() {
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        advance(Duration::from_secs(9)).await;
+        // Leave space for just the version byte of the success reply.
+        let (mut control, mut client) = tokio::io::duplex(1);
+        let handshake = async {
+            handle
+                .clone()
+                .associate(&mut control, source.ip(), 0, None)
+                .await
+                .map(Request::UdpAssociate)
+        };
+        let mut setup = Box::pin(complete_handshake(
+            handshake,
+            Some((admission.clone(), deadline)),
+        ));
+        let register = tokio::select! {
+            _ = &mut setup => panic!("registered without an acknowledgement"),
+            register = relay.pending_registration() => register,
+        };
+        if ack_at_deadline {
+            // Make both branches ready before polling the handshake again.
+            sleep_until(deadline).await;
+        }
+        assert!(register());
+        assert!(matches!(setup.await, Ok(Request::Closed)));
+        assert!(Instant::now() <= deadline + Duration::from_millis(1));
+        assert_eq!(admission.snapshot().handshake_timeouts, index as u64 + 1);
+        relay.assert_unregistered(source);
+        drop(control);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, if ack_at_deadline { &[][..] } else { &[5][..] });
+    }
+}
+
 #[tokio::test]
 async fn udp_association_holds_capacity_until_control_close() {
     let admission = Arc::new(TcpAdmission::new(1));
     let (address, _task) = listen(Arc::new(Echo(admission.clone())), true).await;
     let mut control = TcpStream::connect(address).await.unwrap();
     greet(&mut control).await;
-    control
-        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-        .await
-        .unwrap();
-    let [high, low] = address.port().to_be_bytes();
-    expect_bytes(&mut control, &[5, 0, 0, 1, 127, 0, 0, 1, high, low]).await;
+    associate(&mut control, address).await;
     elapse(30).await;
     expect_closed(TcpStream::connect(address).await.unwrap()).await;
     assert_eq!(admission.snapshot().active, 1);

@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,7 +12,7 @@ use crate::BoxedPeekableStream;
 use crate::admission::{AcceptBackoff, TcpAdmission};
 use crate::error::{ProxyError, Result};
 use crate::http;
-use crate::socks5_udp::{self, Relay, RelayHandle, UdpAssociateRequest};
+use crate::socks5_udp::{Registration, Relay, RelayHandle};
 use crate::target::{Target, TargetHost};
 use crate::udp::{UDP_IDLE_TIMEOUT, UdpFlow};
 
@@ -322,28 +322,17 @@ async fn handle_connection(
     options: InboundOptions,
     deadline: Option<(Arc<TcpAdmission>, Instant)>,
 ) -> Result<()> {
-    let handshake = handshake(&mut stream, protocols, relay);
-    let request = match deadline {
-        Some((admission, deadline)) => tokio::select! {
-            // If the HTTP head timer also expires, count the shared deadline once.
-            biased;
-            _ = sleep_until(deadline) => {
-                admission.record_handshake_timeout();
-                return Ok(());
-            }
-            result = handshake => result?,
-        },
-        None => handshake.await?,
-    };
-    match request {
+    let handshake = handshake(&mut stream, protocols, relay, meta.source.ip());
+    match complete_handshake(handshake, deadline).await? {
         Request::Closed => Ok(()),
         Request::Connect(target, inbound_type) => {
             handler
                 .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
                 .await
         }
-        Request::UdpAssociate(request, relay) => {
-            socks5_udp::serve_association(stream, meta, request, relay, handler, options.udp_idle)
+        Request::UdpAssociate(registration) => {
+            registration
+                .serve(stream, meta, handler, options.udp_idle)
                 .await
         }
     }
@@ -352,13 +341,32 @@ async fn handle_connection(
 enum Request {
     Closed,
     Connect(Target, InboundType),
-    UdpAssociate(UdpAssociateRequest, RelayHandle),
+    UdpAssociate(Registration),
+}
+
+async fn complete_handshake(
+    handshake: impl Future<Output = Result<Request>>,
+    deadline: Option<(Arc<TcpAdmission>, Instant)>,
+) -> Result<Request> {
+    let Some((admission, deadline)) = deadline else {
+        return handshake.await;
+    };
+    tokio::select! {
+        // Count the shared deadline once, even if the HTTP timer or UDP ack is ready.
+        biased;
+        _ = sleep_until(deadline) => {
+            admission.record_handshake_timeout();
+            Ok(Request::Closed)
+        }
+        result = handshake => result,
+    }
 }
 
 async fn handshake(
     stream: &mut TcpStream,
     protocols: Protocols,
     relay: Option<RelayHandle>,
+    source: IpAddr,
 ) -> Result<Request> {
     let mut first = [0u8; 1];
     if stream.peek(&mut first).await? == 0 {
@@ -380,10 +388,14 @@ async fn handshake(
             "SOCKS is disabled on this inbound".to_string(),
         ));
     }
-    socks5_handshake(stream, relay).await
+    socks5_handshake(stream, relay, source).await
 }
 
-async fn socks5_handshake(stream: &mut TcpStream, relay: Option<RelayHandle>) -> Result<Request> {
+async fn socks5_handshake(
+    stream: &mut TcpStream,
+    relay: Option<RelayHandle>,
+    source: IpAddr,
+) -> Result<Request> {
     let mut header = [0u8; 2];
     stream.read_exact(&mut header).await?;
     if header[0] != 0x05 {
@@ -451,7 +463,9 @@ async fn socks5_handshake(stream: &mut TcpStream, relay: Option<RelayHandle>) ->
                     "SOCKS5 UDP ASSOCIATE is not available on this inbound".to_string(),
                 ));
             };
-            Ok(Request::UdpAssociate(UdpAssociateRequest { port }, relay))
+            let local = stream.local_addr().ok();
+            let registration = relay.associate(stream, source, port, local).await?;
+            Ok(Request::UdpAssociate(registration))
         }
         other => {
             socks5_reply(stream, 0x07).await;

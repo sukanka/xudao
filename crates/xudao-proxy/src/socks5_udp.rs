@@ -16,10 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::mpsc;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -42,20 +41,8 @@ const RELAY_QUEUE_CAPACITY: usize = 64;
 /// Capacity of the association event queue (reply activity and flow closes).
 const ASSOCIATION_EVENT_CAPACITY: usize = 128;
 
-/// Upper bound for queueing a relay registration or unregistration.
+/// Upper bound for queueing a relay registration or awaiting its acknowledgement.
 const RELAY_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// A parsed `UDP ASSOCIATE` request.
-///
-/// Only the client-declared source port is retained. The relay always binds the
-/// association to the TCP peer's IP address so a client cannot register another
-/// peer's datagrams by claiming their address.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct UdpAssociateRequest {
-    /// Client-declared UDP source port, or zero when the client does not know
-    /// which port it will use yet.
-    pub port: u16,
-}
 
 /// Lookup key used by the shared relay to find the association that owns a
 /// client UDP source address.
@@ -101,6 +88,7 @@ enum RelayCommand {
 
 enum RelayEvent {
     Command(Option<RelayCommand>),
+    ReapClosed,
     Datagram(io::Result<(usize, SocketAddr)>),
 }
 
@@ -112,6 +100,7 @@ enum RelayEvent {
 pub(crate) struct Relay {
     socket: Arc<UdpSocket>,
     commands: mpsc::Receiver<RelayCommand>,
+    reap_closed: Arc<Notify>,
     entries: HashMap<u64, RelayEntry>,
     by_ip: HashMap<IpAddr, Vec<u64>>,
     buffer: Vec<u8>,
@@ -123,6 +112,7 @@ pub(crate) struct RelayHandle {
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     commands: mpsc::Sender<RelayCommand>,
+    reap_closed: Arc<Notify>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -132,16 +122,19 @@ impl Relay {
         let local_addr = socket.local_addr()?;
         let socket = Arc::new(socket);
         let (commands, command_rx) = mpsc::channel(RELAY_QUEUE_CAPACITY);
+        let reap_closed = Arc::new(Notify::new());
         let next_id = Arc::new(AtomicU64::new(1));
         let handle = RelayHandle {
             socket: Arc::clone(&socket),
             local_addr,
             commands,
+            reap_closed: Arc::clone(&reap_closed),
             next_id: Arc::clone(&next_id),
         };
         let relay = Self {
             socket,
             commands: command_rx,
+            reap_closed,
             entries: HashMap::new(),
             by_ip: HashMap::new(),
             buffer: vec![0u8; MAX_UDP_DATAGRAM],
@@ -151,6 +144,9 @@ impl Relay {
 
     /// Run the receive loop until every [`RelayHandle`] is gone.
     pub(crate) async fn run(mut self) -> Result<()> {
+        // Keep the overflow waiter registered across datagrams.
+        let reap = Arc::clone(&self.reap_closed).notified_owned();
+        tokio::pin!(reap);
         loop {
             let event = {
                 let command = self.commands.recv();
@@ -159,6 +155,7 @@ impl Relay {
                 tokio::pin!(received);
                 tokio::select! {
                     command = &mut command => RelayEvent::Command(command),
+                    _ = &mut reap => RelayEvent::ReapClosed,
                     received = &mut received => RelayEvent::Datagram(received),
                 }
             };
@@ -174,6 +171,14 @@ impl Relay {
                     self.unregister(id);
                 }
                 RelayEvent::Command(None) => return Ok(()),
+                RelayEvent::ReapClosed => {
+                    reap.set(Arc::clone(&self.reap_closed).notified_owned());
+                    self.entries.retain(|_, entry| !entry.datagrams.is_closed());
+                    self.by_ip.retain(|_, ids| {
+                        ids.retain(|id| self.entries.contains_key(id));
+                        !ids.is_empty()
+                    });
+                }
                 RelayEvent::Datagram(Ok((length, source))) => {
                     if length > MAX_UDP_DATAGRAM {
                         tracing::debug!(
@@ -201,10 +206,15 @@ impl Relay {
         datagrams: mpsc::Sender<ClientDatagram>,
         registered: oneshot::Sender<()>,
     ) {
+        if datagrams.is_closed() {
+            return;
+        }
         let ip = key.ip();
         self.entries.insert(id, RelayEntry { key, datagrams });
         self.by_ip.entry(ip).or_default().push(id);
-        let _ = registered.send(());
+        if registered.send(()).is_err() {
+            self.unregister(id);
+        }
     }
 
     fn unregister(&mut self, id: u64) {
@@ -230,7 +240,11 @@ impl Relay {
         let mut fallback = None;
         let mut fallback_count = 0usize;
         for id in ids {
-            match self.entries.get(id).map(|entry| &entry.key) {
+            let entry = self
+                .entries
+                .get(id)
+                .filter(|entry| !entry.datagrams.is_closed());
+            match entry.map(|entry| &entry.key) {
                 Some(ClientKey::Exact(address)) if *address == source => return Some(*id),
                 Some(ClientKey::AnyPort(_)) => {
                     fallback = Some(*id);
@@ -293,12 +307,9 @@ impl RelayHandle {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn register(
-        &self,
-        id: u64,
-        key: ClientKey,
-        datagrams: mpsc::Sender<ClientDatagram>,
-    ) -> Result<()> {
+    async fn register(self, key: ClientKey) -> Result<Registration> {
+        let id = self.next_id();
+        let (datagrams, receiver) = mpsc::channel(RELAY_QUEUE_CAPACITY);
         let (registered, ack) = oneshot::channel();
         timeout(
             RELAY_COMMAND_TIMEOUT,
@@ -312,6 +323,13 @@ impl RelayHandle {
         .await
         .map_err(|_| ProxyError::Timeout("SOCKS5 UDP relay registration timed out".to_string()))?
         .map_err(|_| ProxyError::Unsupported("SOCKS5 UDP relay is not running".to_string()))?;
+        // Cancellation can win even after the relay successfully sends its ack.
+        // Own cleanup before polling the ack, through the reply and control loop.
+        let registration = Registration {
+            relay: self,
+            id,
+            datagrams: receiver,
+        };
         timeout(RELAY_COMMAND_TIMEOUT, ack)
             .await
             .map_err(|_| {
@@ -319,18 +337,38 @@ impl RelayHandle {
             })?
             .map_err(|_| {
                 ProxyError::Unsupported("SOCKS5 UDP relay stopped during registration".to_string())
-            })
+            })?;
+        Ok(registration)
     }
 
-    async fn unregister(&self, id: u64) {
-        // The association is going away either way. Do not block teardown for
-        // long if the relay task is wedged; a stale entry is dropped on the next
-        // datagram when its channel is closed.
-        let _ = timeout(
-            RELAY_COMMAND_TIMEOUT,
-            self.commands.send(RelayCommand::Unregister { id }),
-        )
-        .await;
+    pub(crate) async fn associate(
+        self,
+        control: &mut (impl AsyncWrite + Unpin),
+        source: IpAddr,
+        port: u16,
+        local: Option<SocketAddr>,
+    ) -> Result<Registration> {
+        // Only trust the declared port. The IP must belong to the TCP peer.
+        let key = if port == 0 {
+            ClientKey::AnyPort(source)
+        } else {
+            ClientKey::Exact(SocketAddr::new(source, port))
+        };
+        let registration = match self.register(key).await {
+            Ok(registration) => registration,
+            Err(error) => {
+                write_reply_code(control, 0x01).await;
+                return Err(error);
+            }
+        };
+        let mut bound = registration.relay.local_addr();
+        if bound.ip().is_unspecified()
+            && let Some(local) = local
+        {
+            bound = SocketAddr::new(local.ip(), bound.port());
+        }
+        write_udp_associate_reply(control, bound).await?;
+        Ok(registration)
     }
 }
 
@@ -380,51 +418,43 @@ fn encode_datagram(target: &Target, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(datagram)
 }
 
-/// Serve one `UDP ASSOCIATE` TCP control connection.
-///
-/// The caller has already completed the SOCKS5 greeting and command request.
-/// This function registers the association with the relay, replies with the
-/// relay address, and relays datagrams until the control connection closes or
-/// the association is idle for `idle`.
-pub(crate) async fn serve_association(
-    mut control: TcpStream,
-    meta: ConnectionMeta,
-    request: UdpAssociateRequest,
+/// Owns the relay entry from the queued request through control stream teardown.
+pub(crate) struct Registration {
     relay: RelayHandle,
-    handler: Arc<dyn TrafficHandler>,
-    idle: Duration,
-) -> Result<()> {
-    let key = if request.port == 0 {
-        ClientKey::AnyPort(meta.source.ip())
-    } else {
-        ClientKey::Exact(SocketAddr::new(meta.source.ip(), request.port))
-    };
-    let id = relay.next_id();
-    let (datagrams, datagram_rx) = mpsc::channel(RELAY_QUEUE_CAPACITY);
-    if let Err(error) = relay.register(id, key, datagrams).await {
-        write_reply_code(&mut control, 0x01).await;
-        return Err(error);
-    }
-
-    let result = async {
-        let local_ip = control.local_addr().map(|local| local.ip()).ok();
-        let relay_addr = relay.local_addr();
-        let bound = match local_ip {
-            Some(ip) if relay_addr.ip().is_unspecified() => SocketAddr::new(ip, relay_addr.port()),
-            _ => relay_addr,
-        };
-        write_udp_associate_reply(&mut control, bound).await?;
-        Association::new(control, meta, relay.socket(), handler, idle)
-            .run(datagram_rx)
-            .await
-    }
-    .await;
-
-    relay.unregister(id).await;
-    result
+    id: u64,
+    datagrams: mpsc::Receiver<ClientDatagram>,
 }
 
-async fn write_udp_associate_reply(control: &mut TcpStream, address: SocketAddr) -> Result<()> {
+impl Registration {
+    pub(crate) async fn serve(
+        mut self,
+        control: TcpStream,
+        meta: ConnectionMeta,
+        handler: Arc<dyn TrafficHandler>,
+        idle: Duration,
+    ) -> Result<()> {
+        Association::new(control, meta, self.relay.socket(), handler, idle)
+            .run(&mut self.datagrams)
+            .await
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.datagrams.close();
+        let command = RelayCommand::Unregister { id: self.id };
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.relay.commands.try_send(command) {
+            // A full queue must not block teardown or strand a port-less entry.
+            // One wakeup covers all receivers closed during the backlog.
+            self.relay.reap_closed.notify_one();
+        }
+    }
+}
+
+async fn write_udp_associate_reply(
+    control: &mut (impl AsyncWrite + Unpin),
+    address: SocketAddr,
+) -> Result<()> {
     let mut reply = Vec::with_capacity(22);
     reply.extend_from_slice(&[0x05, 0x00, 0x00]);
     encode_socket_addr(address, &mut reply);
@@ -432,7 +462,7 @@ async fn write_udp_associate_reply(control: &mut TcpStream, address: SocketAddr)
     Ok(())
 }
 
-async fn write_reply_code(control: &mut TcpStream, code: u8) {
+async fn write_reply_code(control: &mut (impl AsyncWrite + Unpin), code: u8) {
     let _ = control
         .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await;
@@ -500,7 +530,7 @@ impl Association {
         }
     }
 
-    async fn run(mut self, mut datagrams: mpsc::Receiver<ClientDatagram>) -> Result<()> {
+    async fn run(mut self, datagrams: &mut mpsc::Receiver<ClientDatagram>) -> Result<()> {
         let mut control_buffer = [0u8; 1];
         loop {
             let idle_timer = sleep(self.idle);
@@ -725,6 +755,62 @@ mod tests {
 
     use super::*;
     use crate::target::TargetHost;
+
+    impl Relay {
+        // Let the test decide exactly when the relay acknowledges the request.
+        pub(crate) async fn pending_registration(&mut self) -> impl FnOnce() -> bool + '_ {
+            let Some(RelayCommand::Register {
+                id,
+                key,
+                datagrams,
+                registered,
+            }) = self.commands.recv().await
+            else {
+                panic!("expected a registration");
+            };
+            move || {
+                self.register(id, key, datagrams, registered);
+                self.entries.contains_key(&id)
+            }
+        }
+
+        pub(crate) fn assert_unregistered(&mut self, source: SocketAddr) {
+            assert_eq!(self.match_association(source), None);
+            let RelayCommand::Unregister { id } = self.commands.try_recv().unwrap() else {
+                panic!("missing cleanup");
+            };
+            self.unregister(id);
+            assert!(self.entries.is_empty() && self.by_ip.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_with_a_full_command_queue_wakes_the_relay() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut relay, handle) = Relay::new(socket).unwrap();
+        let source = handle.local_addr();
+        let mut setup = Box::pin(handle.clone().register(ClientKey::AnyPort(source.ip())));
+        let register = tokio::select! {
+            _ = &mut setup => panic!("registered without an acknowledgement"),
+            register = relay.pending_registration() => register,
+        };
+        assert!(register());
+        let registration = setup.await.unwrap();
+        let sender = relay.entries[&registration.id].datagrams.downgrade();
+        let permits = handle
+            .commands
+            .reserve_many(RELAY_QUEUE_CAPACITY)
+            .await
+            .unwrap();
+        drop(registration);
+        assert_eq!(relay.match_association(source), None);
+        let task = tokio::spawn(relay.run());
+        sleep(Duration::from_millis(1)).await;
+        assert!(sender.upgrade().is_none(), "closed entry retained by relay");
+        drop(permits);
+        drop(handle);
+        task.await.unwrap().unwrap();
+    }
 
     fn ipv4_target() -> Target {
         Target::new(TargetHost::Ip(Ipv4Addr::new(192, 0, 2, 7).into()), 5353).expect("target")
