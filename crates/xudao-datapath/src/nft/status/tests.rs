@@ -536,6 +536,13 @@ fn query_failures_are_sanitized_and_distinct_from_absence() {
         failed("Operation not permitted SECRET"),
         failed(&format!("Permission denied SECRET\n{absence}")),
         failed("loader SECRET: No such file or directory"),
+        failed("Error: No such file or directory\nother command\nlist table inet xudao"),
+        failed("Error: No such file or directory SECRET\nlist table inet xudao"),
+        Err(DataPathError::Command {
+            program: "nft",
+            args: "SECRET".into(),
+            source: ErrorKind::TimedOut.into(),
+        }),
         Ok(br#"{"nftables":["#.to_vec()),
         Ok(b"{}".to_vec()),
         Err(DataPathError::Command {
@@ -666,7 +673,7 @@ fn routes_distinguish_exact_presence_absence_and_parse_failure() {
         device: "lo".into(),
     };
     let check = |s: &str| {
-        presence(Ok(s.as_bytes().to_vec()), "priority", |row| {
+        presence(Ok(s.as_bytes().to_vec()), rule_row, |row| {
             policy.matches_rule(row)
         })
     };
@@ -682,4 +689,40 @@ fn routes_distinguish_exact_presence_absence_and_parse_failure() {
     assert_eq!(check("["), "unknown");
     assert_eq!(check("[null]"), "unknown");
     assert_eq!(check("[{}]"), "unknown");
+    assert_eq!(check(r#"[{"priority":100}]"#), "unknown");
+    assert_eq!(
+        check(r#"[{"priority":100,"protocol":"0","action":"6"}]"#),
+        "absent"
+    );
+    assert_eq!(
+        check(r#"[{"priority":100,"protocol":242,"table":2023,"fwmark":{}}]"#),
+        "unknown"
+    );
+    assert_eq!(
+        check(r#"[null,{"priority":100,"table":2023,"protocol":242,"fwmark":1,"fwmask":1}]"#),
+        "present"
+    );
+
+    let default = |s: &str| {
+        presence(Ok(s.as_bytes().to_vec()), default_row, |row| {
+            policy.matches_default(row)
+        })
+    };
+    assert_eq!(default(r#"[{"dst":"default"}]"#), "unknown");
+    assert_eq!(
+        default(r#"[{"type":"6","dst":"default","protocol":"3","scope":"0","flags":[]}]"#),
+        "absent"
+    );
+    assert_eq!(
+        default(
+            r#"[{"type":"2","dst":"default","dev":"lo","protocol":"242","scope":"254","flags":null}]"#
+        ),
+        "unknown"
+    );
+    assert_eq!(
+        default(
+            r#"[{"type":"2","dst":"default","dev":"lo","protocol":"242","scope":"254","flags":[]}]"#
+        ),
+        "present"
+    );
 }

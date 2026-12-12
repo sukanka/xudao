@@ -209,11 +209,18 @@ fn missing_table(stderr: &str) -> bool {
     !denied(stderr)
         && stderr
             .lines()
-            .any(|line| line.trim() == "list table inet xudao")
-        && stderr.lines().any(|line| {
-            line.starts_with("Error: No such file or directory")
-                || line.starts_with("Error: Could not process rule: No such file or directory")
-        })
+            .zip(stderr.lines().skip(1))
+            .any(|(error, query)| {
+                let message = error
+                    .split_once("; did you mean")
+                    .map_or(error, |(msg, _)| msg);
+                query.trim() == "list table inet xudao"
+                    && matches!(
+                        message,
+                        "Error: No such file or directory"
+                            | "Error: Could not process rule: No such file or directory"
+                    )
+            })
 }
 
 fn denied(stderr: &str) -> bool {
@@ -325,38 +332,78 @@ fn route(ipv6: bool, udp: bool, device: &str, deadline: Instant) -> Route {
     Route {
         family: if ipv6 { "ipv6" } else { "ipv4" },
         table,
-        rule: presence(rule, "priority", |row| policy.matches_rule(row)),
+        rule: presence(rule, rule_row, |row| policy.matches_rule(row)),
         default: match default {
             Err(DataPathError::CommandFailed { stderr, .. })
-                if !denied(&stderr) && stderr.contains("FIB table does not exist") =>
+                if !denied(&stderr)
+                    && stderr.lines().next().is_some_and(|line| {
+                        matches!(
+                            line.trim_end_matches('.'),
+                            "Error: ipv4: FIB table does not exist"
+                                | "Error: ipv6: FIB table does not exist"
+                                | "Error: FIB table does not exist"
+                        )
+                    }) =>
             {
                 "absent"
             }
-            result => presence(result, "dst", |row| policy.matches_default(row)),
+            result => presence(result, default_row, |row| policy.matches_default(row)),
         },
         device: policy.device,
     }
 }
 
+// Numeric, detailed ip output includes a protocol even on foreign entries.
+// A rule without a mark or an explicit mask is a valid non-match. A rule
+// without a table must have another action (e.g. blackhole or goto).
+fn rule_row(row: &Value) -> bool {
+    let numeric = |v: &Value| super::mark_number(v).is_some();
+    numeric(&row["priority"])
+        && numeric(&row["protocol"])
+        && (numeric(&row["table"])
+            || numeric(&row["goto"])
+            || row["action"].is_string()
+            || row["action"].is_u64())
+        && row.get("fwmark").is_none_or(numeric)
+        && row.get("fwmask").is_none_or(numeric)
+}
+
+fn default_row(row: &Value) -> bool {
+    matches!(row["dst"].as_str(), Some("default" | "0.0.0.0/0" | "::/0"))
+        && super::mark_number(&row["protocol"]).is_some()
+        && (row["dev"].as_str().is_some_and(|s| !s.is_empty())
+            || row["nexthops"].is_array()
+            || matches!(
+                row["type"].as_str(),
+                Some("blackhole" | "unreachable" | "prohibit" | "throw")
+            )
+            || matches!(super::mark_number(&row["type"]), Some(6..=9)))
+        && row.get("flags").is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|flags| flags.iter().all(Value::is_string))
+        })
+}
+
 fn presence(
     result: Result<Vec<u8>, DataPathError>,
-    field: &str,
+    valid: impl Fn(&Value) -> bool,
     matches: impl Fn(&Value) -> bool,
 ) -> &'static str {
-    match result
+    let Some(rows) = result
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
-    {
-        Some(rows) if rows.iter().any(matches) => "present",
-        Some(rows)
-            if rows
-                .iter()
-                .all(|row| row[field].is_number() || row[field].is_string()) =>
-        {
-            "absent"
+    else {
+        return "unknown";
+    };
+    let mut state = "absent";
+    for row in &rows {
+        if !valid(row) {
+            state = "unknown";
+        } else if matches(row) {
+            return "present";
         }
-        _ => "unknown",
     }
+    state
 }
 
 fn counts(f: &mut fmt::Formatter<'_>, counters: &[(&str, &Option<Counter>)]) -> fmt::Result {
