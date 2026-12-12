@@ -1,6 +1,6 @@
 # 0051. Bound Linux daemon admission under load
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-13
 - Related: [0040](0040-peak-memory.md), [0049](0049-ebpf-tcp-socket.md)
 
@@ -13,10 +13,9 @@ controller.
 
 ## Decision
 
-Give each running Linux daemon `Engine` one TCP admission object across rule
-reloads. Expose it through an optional `TrafficHandler` method that
-defaults to `None`. Existing handlers need no changes. Keep the Android private
-VPN configuration and behavior unchanged.
+Each Linux daemon `Engine` keeps one [TCP admission limit](../../crates/xudao-proxy/src/admission.rs)
+across reloads. `TrafficHandler::tcp_admission` defaults to `None`.
+Android VPN ignores the setting and warns when it is present.
 
 After each accept, [mixed](../../crates/xudao-proxy/src/inbound.rs),
 [transparent, forwarded and private TCP listeners](../../crates/xudao-datapath/src/tproxy.rs)
@@ -36,25 +35,21 @@ including the first peek. Partial progress never resets it. Add no idle or
 lifetime limit to established streams. On `EMFILE` or `ENFILE`, retry accepts
 with bounded, shutdown-aware backoff.
 
-On Linux, extend the existing authenticated `GET /connections` response with
-`tcpAdmission`. Report the shared limit and active permit count. Across all
-proxy listeners, count accepted and rejected connections, handshake timeouts
-and separate `EMFILE` and `ENFILE` accept failures.
+Linux `/connections` HTTP and WebSocket snapshots expose `tcpAdmission` under
+existing access controls. Count active permits, admissions, rejections,
+handshake timeouts and each descriptor error across all proxy listeners.
 
-Give DNS TCP and UDP independent bounded capacity so either can make progress
-when the other is full. Retry DNS TCP accepts with the same backoff. Bound
-controller WebSocket subscribers on `/traffic` and `/logs`, disconnect slow
-readers on send timeout and cancel outstanding work on shutdown. Release all
-permits and subscriptions on every exit.
+The [DNS listener](../../crates/xudao-dns/src/server.rs) independently caps
+UDP at 256 concurrent requests and TCP at 256 sessions. Each [controller](../../crates/xudao-api/src/live.rs)
+allows eight WebSockets for `/traffic`, eight for `/logs` and eight shared by
+`/connections` and `/memory`. Return HTTP 429 on excess upgrades, disconnect
+on a five-second write timeout and cancel subscriptions on shutdown.
 
-## Required tests
+## Verification
 
-- Check both config formats, range validation, low soft limits, clamping and
-  restart-only reloads. Verify authenticated counters and unchanged handlers.
-- With one permit, stall the first peek and trickle HTTP and SOCKS5 requests.
-  Verify prompt rejection, timeout recovery and idle relay survival past 10 s.
-- In a network namespace, saturate mixed, forwarded and private TCP paths
-  against the same limit. Verify original destinations and reuse after close.
-- Force descriptor exhaustion, verify bounded retries and resume after release.
-  Saturate each DNS transport and slow WebSocket readers independently. Check
-  continued service, send timeouts and leak-free shutdown.
+[Listener tests](../../crates/xudao-proxy/src/inbound/tests.rs) cover stalled
+handshakes, idle relays and descriptor recovery. [DNS](../../crates/xudao-dns/tests/capacity.rs)
+and [WebSocket tests](../../crates/xudao-api/src/live/tests.rs) check isolation
+and shutdown. [linux_admission.py](../../tests/netns/linux_admission.py) passed
+on Linux 7.3.8 with mixed, forwarded and private TCP sharing two permits,
+including reload at capacity and a separate low `RLIMIT_NOFILE` run.

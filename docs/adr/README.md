@@ -46,6 +46,8 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0044: Detect loss of Linux capture policy routing](0044-linux-capture-policy-routing.md)
 - [0050: Inspect Linux capture with `xudao status`](0050-linux-capture-status.md)
 - [0051: Bound Linux daemon admission under load](0051-linux-admission.md)
+- [0052: Preserve fake-IP assignments across Linux configuration reloads](0052-fake-ip-reload.md)
+- [0053: Honor explicit Linux outbound interface pins independently of TUN detection](0053-linux-interface-pin.md)
 
 ## Template
 
