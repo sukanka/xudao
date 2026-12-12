@@ -348,27 +348,31 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 
 [English](../../config.md#41-ebpf-fast-path)
 
-Linux 守护进程默认启用 eBPF。三条路径可独立配置。
+Linux 守护进程默认启用 eBPF。四条路径可独立配置。
 
-| 设置         | 路径                                                        | `require = false` 时的回退方式 |
-| ------------ | ----------------------------------------------------------- | ------------------------------ |
-| `interfaces` | 在列出的 LAN 接口上挂载转发 TC                              | 常规捕获和用户态路由           |
-| `local_tcp`  | OUTPUT REDIRECT 前的[本机 TCP DIRECT](#本机输出-tcp-direct) | 常规 TCP 重定向                |
-| `udp_socket` | 使用 `lo` 上的 TCX 投递到 [UDP 套接字](#udp-套接字数据面)   | 尝试启动 TPROXY/TUN 混合数据面 |
+| 设置         | 路径                                                      | `require = false` 时的回退方式 |
+| ------------ | --------------------------------------------------------- | ------------------------------ |
+| `interfaces` | 在列出的 LAN 接口上挂载转发 TC                            | 常规捕获和用户态路由           |
+| `local_tcp`  | TCP 套接字选择前的[本机 TCP DIRECT](#本机输出-tcp-direct) | 常规 TCP 重定向                |
+| `udp_socket` | 使用 `lo` 上的 TCX 投递到 [UDP 套接字](#udp-套接字数据面) | 尝试启动 TPROXY/TUN 混合数据面 |
+| `tcp_socket` | 使用 `lo` 上的 TCX 投递到 [TCP 套接字](#tcp-套接字数据面) | 常规 TCP 重定向                |
 
-[ADR 0010](../../adr/0010-ebpf-fast-path.md) · [ADR 0012](../../adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](../../adr/0038-ebpf-default-linux.md) · [ADR 0039](../../adr/0039-local-output-tcp-direct.md) · [ADR 0048](../../adr/0048-ebpf-udp-socket.md)
+[ADR 0010](../../adr/0010-ebpf-fast-path.md) · [ADR 0012](../../adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](../../adr/0038-ebpf-default-linux.md) · [ADR 0039](../../adr/0039-local-output-tcp-direct.md) · [ADR 0048](../../adr/0048-ebpf-udp-socket.md) · [ADR 0049](../../adr/0049-ebpf-tcp-socket.md)
+
+可选的 `local_tcp` 准入先于 `tcp_socket` 选择运行。未获准入的 SYN 在启用
+`tcp_socket` 时仍会进入 TCP 套接字投递，否则回退到普通 redirect。
 
 先构建并校验通用 Linux 对象，再编译守护进程。
 
 ```sh
 cargo xtask ebpf build
-cargo xtask ebpf verify
+cargo xtask ebpf verify        # 检查外层对象与两个内嵌 ELF
 cargo build --locked --release -p xudao
 ```
 
 构建时嵌入 `XUDAO_EBPF_OBJECT` 指定的对象，默认使用 `target/ebpf/xudao-ebpf.o`。
 缺少默认对象时仍可编译，启动时按配置回退。仅含四张映射表的旧 ABI 3 对象仍支持分类。
-使用 UDP 套接字前需重新构建对象和守护进程。[构建与校验](../../engineering.md#2-commands)
+使用 UDP 或 TCP 套接字前需重新构建对象和守护进程。[构建与校验](../../engineering.md#2-commands)
 
 精简 CLI 构建（`--no-default-features`）不包含 `aya`、加载器和对象。
 默认守护进程依赖 `aya`，需要 Rust 1.98+；`ssh` 依赖图需要 Rust 1.89+。对象构建
@@ -380,6 +384,7 @@ enable = true
 interfaces = ["lan0", "eth0"]  # LAN 入口示例
 local_tcp = false
 udp_socket = false
+tcp_socket = false
 require = false
 max_rules = 16384
 ```
@@ -392,14 +397,15 @@ ebpf:
   interfaces: [lan0, eth0]
   local_tcp: false
   udp_socket: false
+  tcp_socket: false
   require: false
   max_rules: 16384
 ```
 
 `interfaces` 默认为 `[]`。空列表只跳过 LAN 分类。xudao 不会自动探测 LAN 接口。
 接口名由 1–15 个 ASCII 字母、数字、`_`、`-` 或 `.` 组成，不能是 `lo`、`.`、`..`、
-配置的 TUN 设备或重复项。`local_tcp` 和 `udp_socket` 默认均为 `false`。设置
-`enable = false` 会停用全部三条路径，仍请求启用的设置会产生警告。
+配置的 TUN 设备或重复项。`local_tcp`、`udp_socket` 和 `tcp_socket` 默认均为
+`false`。设置 `enable = false` 会停用全部四条路径，仍请求启用的设置会产生警告。
 
 默认 `require = false`，各路径可独立回退。启用 eBPF 后，若设置 `require = true`，
 必须至少请求一条路径，且**所有请求的路径都必须启动成功**。如果重载会使必需的规则
@@ -555,3 +561,70 @@ PREROUTING TPROXY 接管的回环报文。`forwarded` 统计由 TPROXY 投递的
 `ebpf.udp_socket.reply`。重载规则会保留套接字和活动会话。TCX 链接丢失
 （`E_UDP_SOCKET_LINK`）或套接字捕获失效（`E_UDP_SOCKET_CAPTURE`）时，守护进程
 以非零状态码退出。[实现与生命周期](../../adr/0048-ebpf-udp-socket.md)
+
+#### TCP 套接字数据面
+
+在已有的 Linux 桌面配置中，保留原有入站、出站和规则，将以下设置合并到对应的 TOML
+表后重启。
+
+```toml
+[tun]
+enable = true
+
+[ebpf]
+enable = true
+tcp_socket = true
+udp_socket = true   # 可选，同时让 UDP 也无需 TUN
+interfaces = []
+local_tcp = false
+require = false
+```
+
+`tun.enable` 是透明捕获开关。启用 eBPF 并请求 `tcp_socket` 时，关闭此开关会导致
+校验失败。TOML 和 mihomo YAML 均接受别名 `tcp-socket`。显式写入的 TOML 值（包括
+`false`）优先于引入的 YAML。`ebpf.enable` 关闭时该选项不生效。
+
+TCP 投递无需 LAN 接口或编译后的规则计划，且与 `local_tcp` 和 `udp_socket` 独立。
+仅启用 TCP 套接字时仍会创建混合 UDP TUN。同时设置 `udp_socket = true` 可让 UDP
+也无需 TUN。设置 `require = true` 后，所有请求的路径都必须启动成功。
+
+符合条件的本机初始 TCP SYN 会经 `lo` 转发。`lo` 上的 TCX ingress 程序对该 SYN
+调用 `bpf_sk_assign`，将其投递给透明监听器。后续报文段和未命中由 prerouting
+TPROXY 处理。套接字启动失败时，本机 TCP 回退到现有的 output REDIRECT。带有不支持的
+IPv4 选项或 IPv6 扩展头的 SYN 会使用该 REDIRECT，而不是 TCX 分配。启用
+`local_tcp = true` 时，其 DIRECT 准入先运行。未获准入的 SYN 仍会进入此 TCP
+套接字选择。被接受的套接字提供原始四元组，两条路径都把逻辑 `IN-TYPE` 记为
+`Redir`。`IN-NAME` 和 `IN-PORT` 保留透明入站名称和监听端口。
+
+**启动前**请确认 Linux 6.18+ 支持 BTF、TCX、`bpf_sk_assign` 和 nftables TPROXY，且
+`lo` 已启用。守护进程需要 `CAP_BPF`、`CAP_NET_ADMIN` 和 `CAP_NET_RAW`。用
+`nft list ruleset`、`ip rule` 和 `ip -6 rule` 检查所在网络命名空间。
+
+- 套接字设置会拒绝与之冲突的 skb 或 conntrack 标记写入、四元组改写、策略路由和
+  监听器冲突。
+- 用 `ip route show table 2023` 和 `ip -6 route show table 2023` 检查表 `2023`。
+  启动前该表必须为空且未被引用。策略规则不能与优先级 `100` 的 `0x1/0x1`
+  查表规则、保留的 `0x40` conntrack 与 `0x41` skb 请求标记或 `0x4` 应答标记冲突，
+  也要检查掩码重叠。
+
+**启动后**查看日志中是否出现 `eBPF TCP socket datapath started`。套接字投递保留
+Linux TCP 状态且不创建 TUN。TCX 程序名为 `xudao_tcp_sock`。产生 TCP 流量后检查
+它和 nftables 注释。
+
+```sh
+sudo bpftool net show dev lo
+sudo nft list table inet xudao
+```
+
+`xudao tcp socket assigned` 统计以 `bpf_sk_assign` 投递的初始 SYN。
+`xudao tcp socket fallback` 统计交给 TPROXY 的 SYN，`xudao tcp socket established`
+统计由 Linux 解析的非 SYN 报文段。`xudao tcp socket drop` 统计被丢弃的请求。后续
+过滤规则仍能丢弃报文。
+
+`require = false` 时，启动失败只回滚 TCP 作用域，记录 `ebpf.tcp_socket.fallback`
+并改用 REDIRECT。`require = true` 时，任一请求作用域失败都会终止启动并回滚全部
+自有状态。修改 `tcp_socket` 需要重启。重载规则会保留链接、套接字和已建立的流。
+TCX 链接丢失（`E_TCP_SOCKET_LINK`）时守护进程以非零状态码退出。
+[实现与生命周期](../../adr/0049-ebpf-tcp-socket.md)
+
+[English](../../config.md#tcp-socket-datapath)

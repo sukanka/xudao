@@ -394,19 +394,24 @@ lose their connection. A VMess physical session also has the AEAD limit of
 
 Linux daemon builds enable eBPF by default. Request each path separately.
 
-| Setting      | Path                                                                | Fallback with `require = false`               |
-| ------------ | ------------------------------------------------------------------- | --------------------------------------------- |
-| `interfaces` | Forwarded TC on the listed LAN interfaces                           | Normal capture and userspace routing          |
-| `local_tcp`  | [Local TCP DIRECT](#local-output-tcp-direct) before OUTPUT REDIRECT | Normal TCP redirect                           |
-| `udp_socket` | [UDP sockets](#udp-socket-datapath) with TCX on `lo`                | Retry startup with the hybrid TPROXY/TUN path |
+| Setting      | Path                                                                     | Fallback with `require = false`               |
+| ------------ | ------------------------------------------------------------------------ | --------------------------------------------- |
+| `interfaces` | Forwarded TC on the listed LAN interfaces                                | Normal capture and userspace routing          |
+| `local_tcp`  | [Local TCP DIRECT](#local-output-tcp-direct) before TCP socket selection | Normal TCP redirect                           |
+| `udp_socket` | [UDP sockets](#udp-socket-datapath) with TCX on `lo`                     | Retry startup with the hybrid TPROXY/TUN path |
+| `tcp_socket` | [TCP sockets](#tcp-socket-datapath) with TCX on `lo`                     | Normal TCP redirect                           |
 
-[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md) · [ADR 0048](adr/0048-ebpf-udp-socket.md)
+[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md) · [ADR 0048](adr/0048-ebpf-udp-socket.md) · [ADR 0049](adr/0049-ebpf-tcp-socket.md)
+
+The optional `local_tcp` admission runs before `tcp_socket` selection. A SYN
+that is not admitted there still reaches TCP socket delivery when `tcp_socket`
+is enabled. Otherwise it uses the normal redirect.
 
 Build and verify the generic Linux object before building the daemon.
 
 ```sh
 cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
-cargo xtask ebpf verify
+cargo xtask ebpf verify        # checks the outer object and both nested ELFs
 cargo build --locked --release -p xudao
 cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o (GKI 6.1)
 cargo xtask ebpf verify --gki
@@ -415,7 +420,7 @@ cargo xtask ebpf verify --gki
 `xudao-datapath` embeds `XUDAO_EBPF_OBJECT` or `target/ebpf/xudao-ebpf.o` at
 build time. A developer build without the default object still compiles and
 applies the fallback policy at startup. Older four-map ABI 3 objects still
-support classification. Rebuild the object and daemon for UDP socket delivery.
+support classification. Rebuild the object and daemon for UDP or TCP socket delivery.
 [Build and verification](engineering.md#2-commands)
 
 The lean CLI build (`--no-default-features`) omits `aya`, the loader, and the
@@ -429,6 +434,7 @@ enable = true
 interfaces = ["lan0", "eth0"]  # example LAN ingress list
 local_tcp = false
 udp_socket = false
+tcp_socket = false
 require = false
 max_rules = 16384
 ```
@@ -441,6 +447,7 @@ ebpf:
   interfaces: [lan0, eth0]
   local_tcp: false
   udp_socket: false
+  tcp_socket: false
   require: false
   max_rules: 16384
 ```
@@ -448,8 +455,9 @@ ebpf:
 `interfaces` defaults to `[]`. An empty list skips only the LAN classifier.
 There is no interface discovery. Use 1–15 ASCII letters, digits, `_`, `-` or
 `.` per name. `lo`, `.`, `..`, the configured TUN device and duplicates are
-invalid. Both `local_tcp` and `udp_socket` default to false. Set `enable = false`
-to disable all three paths. Requests left in place generate warnings.
+invalid. `local_tcp`, `udp_socket` and `tcp_socket` default to false. Set
+`enable = false` to disable all four paths. Requests left in place generate
+warnings.
 
 Each path falls back independently by default (`require = false`). With eBPF
 enabled, `require = true` needs at least one request and **every requested
@@ -668,6 +676,81 @@ Rule reloads keep the sockets and live sessions. Losing the TCX link
 nonzero exit. [Implementation and lifecycle](adr/0048-ebpf-udp-socket.md)
 
 [Chinese reference](i18n/zh-CN/config.md#ebpf-快速路径)
+
+#### TCP socket datapath
+
+For an existing Linux desktop configuration, keep your inbound, outbounds and
+rules. Merge these settings into the corresponding TOML tables and restart.
+
+```toml
+[tun]
+enable = true
+
+[ebpf]
+enable = true
+tcp_socket = true
+udp_socket = true   # optional, keeps UDP off the TUN as well
+interfaces = []
+local_tcp = false
+require = false
+```
+
+`tun.enable` is the capture switch. With eBPF enabled, requesting `tcp_socket`
+without it fails validation. TOML and mihomo YAML also accept `tcp-socket`. An
+explicit TOML value, including `false`, overrides included YAML. The option is
+inert when `ebpf.enable` is off.
+
+TCP sockets need no LAN interface or compiled rule plan and are independent of
+`local_tcp` and `udp_socket`. TCP-only socket mode still creates the hybrid UDP
+TUN. Set `udp_socket = true` as well to keep UDP off the TUN. With
+`require = true`, xudao starts only if every requested path succeeds.
+
+Eligible initial local TCP SYNs are routed through `lo`. A TCX ingress program
+on `lo` calls `bpf_sk_assign` to deliver them to a transparent listener. Later
+segments and misses use prerouting TPROXY. If socket setup fails, local TCP
+falls back to the existing output REDIRECT. SYNs with unsupported IPv4 options
+or IPv6 extension headers use that REDIRECT instead of TCX assignment. When
+`local_tcp = true`, its DIRECT admission runs first. A SYN that is not admitted
+there still reaches this TCP socket selection. The accepted socket supplies the
+original tuple and both paths report the logical `IN-TYPE` as `Redir`. `IN-NAME`
+and `IN-PORT` keep the transparent inbound name and listen port.
+
+**Before startup**, check Linux 6.18+ with BTF, TCX, `bpf_sk_assign`,
+nftables TPROXY and an active `lo`. The daemon needs `CAP_BPF`, `CAP_NET_ADMIN`
+and `CAP_NET_RAW`. Inspect the namespace with `nft list ruleset`, `ip rule` and
+`ip -6 rule`.
+
+- TCP socket setup rejects conflicting skb or conntrack mark writers, tuple
+  rewrites, policy routes and listener conflicts.
+- Check `ip route show table 2023` and `ip -6 route show table 2023`. The table
+  must be empty and unreferenced before startup. Policy rules must leave the
+  priority `100` `0x1/0x1` lookup, the reserved `0x40` conntrack and `0x41` skb
+  request marks and the `0x4` reply mark free of conflicts, including
+  overlapping masks.
+
+**After startup**, look for `eBPF TCP socket datapath started`. Socket delivery
+keeps Linux TCP state and creates no TUN. The TCX program is named
+`xudao_tcp_sock`. Check it and the nftables comments.
+
+```sh
+sudo bpftool net show dev lo
+sudo nft list table inet xudao
+```
+
+`xudao tcp socket assigned` counts `bpf_sk_assign` deliveries of initial SYNs.
+`xudao tcp socket fallback` counts SYNs handed to TPROXY and
+`xudao tcp socket established` counts non-SYN segments resolved by Linux.
+`xudao tcp socket drop` counts dropped requests. Later filters can still drop
+packets.
+
+With `require = false`, failed setup rolls back only the TCP scope, logs
+`ebpf.tcp_socket.fallback` and uses REDIRECT. With `require = true`, any
+requested scope failure aborts startup and rolls back all owned state. Changing
+`tcp_socket` requires a restart. Rule reloads keep the link, sockets and
+established flows. Losing the TCX link (`E_TCP_SOCKET_LINK`) causes a nonzero
+exit. [Implementation and lifecycle](adr/0049-ebpf-tcp-socket.md)
+
+[Chinese reference](i18n/zh-CN/config.md#tcp-套接字数据面)
 
 ### Stream transports
 
