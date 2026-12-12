@@ -1,49 +1,56 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"
-     role="img" aria-labelledby="xudao-title" aria-describedby="xudao-desc">
-  <title id="xudao-title">xudao</title>
-  <desc id="xudao-desc">A mint request path crosses over an ice-blue return path to form an X inside a tunnel.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 1000 1000"
+     role="img" aria-labelledby="xudao-icon-title" aria-describedby="xudao-icon-desc">
+  <title id="xudao-icon-title">xudao</title>
+  <desc id="xudao-icon-desc">Two blue streams flow from a white X and fade into a blue D on a rounded navy square.</desc>
 
   <defs>
-    <linearGradient id="xudao-portal" x1="0.15" y1="0" x2="0.78" y2="1">
-      <stop stop-color="#39c8ff"/>
-      <stop offset=".42" stop-color="#1668ff"/>
-      <stop offset="1" stop-color="#3328e7"/>
+    <linearGradient id="xudao-icon-wave-upper" gradientUnits="userSpaceOnUse" x1="510" y1="0" x2="770" y2="0">
+      <stop stop-color="#c5ddfe"/>
+      <stop offset=".24" stop-color="#85b7fd"/>
+      <stop offset=".54" stop-color="#598bfa"/>
+      <stop offset=".72" stop-color="#4778f3" stop-opacity=".82"/>
+      <stop offset=".88" stop-color="#3867ee" stop-opacity=".48"/>
+      <stop offset=".94" stop-color="#355fe5" stop-opacity=".30"/>
+      <stop offset="1" stop-color="#355fe5" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="xudao-vault" x2="0" y2="1">
-      <stop stop-color="#112297"/>
-      <stop offset="1" stop-color="#118bff"/>
-    </linearGradient>
-    <linearGradient id="xudao-exit" x2="0" y2="1">
-      <stop stop-color="#f2fbff"/>
-      <stop offset="1" stop-color="#3d97ff"/>
-    </linearGradient>
-    <linearGradient id="xudao-entry" x2="0" y2="1">
-      <stop stop-color="#85ffdc"/>
-      <stop offset=".52" stop-color="#34f3d3"/>
-      <stop offset="1" stop-color="#00b9ce"/>
+    <linearGradient id="xudao-icon-wave-lower" gradientUnits="userSpaceOnUse" x1="489" y1="0" x2="769" y2="0">
+      <stop stop-color="#d8e8ff"/>
+      <stop offset=".29" stop-color="#8ebcfd"/>
+      <stop offset=".58" stop-color="#598ff9"/>
+      <stop offset=".76" stop-color="#497af3" stop-opacity=".82"/>
+      <stop offset=".91" stop-color="#3969ec" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#355fe5" stop-opacity="0"/>
     </linearGradient>
   </defs>
 
-  <!-- Inset the hidden edges by one unit to keep the floor's antialiased edge clean. -->
-  <path fill="url(#xudao-portal)"
-        d="M10 209 V128 a118 118 0 1 1 236 0 v81 q0 7-7 7 H216 v-1 H40 v1 H17 q-7 0-7-7 Z"/>
-  <path fill="url(#xudao-vault)" d="M35 216 V128 a93 93 0 1 1 186 0 v88 H216 v-1 H40 v1 Z"/>
-  <path fill="#081544" d="M35 216 l16-36 v-49 a77 77 0 1 1 154 0 v49 l16 36 H216 v-1 H40 v1 Z"/>
-  <path fill="#050e30" d="M35 216 l16-36 h154 l16 36 Z"/>
+  <rect width="1000" height="1000" rx="220" fill="#090e22"/>
+  <g transform="translate(500 500) scale(1.58950617284) translate(-601 -326.5)">
+    <path fill="#3e89fe"
+          d="M599.8 254.7 643.4 200.9 H725
+             A111 124.6 0 0 1 836 325.5 117 126.6 0 0 1 719 452.1
+             H640.2 L594.1 398 H706 C744 398 776.5 364.8 776.5 325.2
+             A66.5 70.5 0 0 0 710 254.7 Z"/>
+    <path fill="url(#xudao-icon-wave-upper)"
+          d="M526.8 329.1 C543.6 329.1 555.3 324.5 568.3 314.1
+             581.6 303.6 594 298.9 612 298.9 H770 V319.1 H618
+             C599.5 319.1 588.1 324.5 575.1 334.7
+             561.2 345.7 547.5 351.3 528.6 351.3 H509 Z"/>
+    <path fill="url(#xudao-icon-wave-lower)"
+          d="M488.2 376.7 494 370.1 H537 C554.8 370.1 567.1 364 580.4 353.3
+             593.8 342.5 606 338 625 338 H769 V358.3 H628
+             C611.7 358.3 600.3 364.3 587.1 376
+             566.7 393.4 552.3 396.4 507.9 399.4 Z"/>
 
-  <g fill="#f2fcff">
-    <path d="M102.6 92.2 Q108.6 109.6 120.5 124.9 Q121.6 126.3 120.4 127.6
-             Q114.3 134.7 107.3 141.8 Q106.1 143 105.1 141.5 Q93.1 122.9 84.8 103.8 Z"/>
-    <circle cx="90" cy="96" r="17"/>
+    <g fill="#f4f7fe">
+      <path d="M375 202.2 H423.1 C435 202.2 442.1 206 450.4 215.5
+               L500.8 273.8 547.5 218 C556.8 206.8 567 201.6 582.6 201.6
+               H626.3 L548.5 295.2 C539.9 305.5 531.8 310 518.5 310
+               H459 L371.4 210.8 C367.6 206.5 368.9 202.2 375 202.2 Z"/>
+      <path d="M478.9 329.1 H527.9 L442.1 438.2 C434.5 447.7 426.1 451.3 414.5 451.3
+               H373.2 C366.4 451.3 364.5 447.4 369.1 440.9
+               L448 344 C456.6 333.6 465.6 329.1 478.9 329.1 Z"/>
+      <path d="M507.9 399.4 H578.4 L622.9 451.3 H569.1
+               C556.4 451.3 549.6 447.9 540.8 437.5 Z"/>
+    </g>
   </g>
-  <path fill="url(#xudao-exit)"
-        d="M224.5 242.4 C205.5 209.1 177.6 184.1 152.8 160 Q151.5 158.8 150.5 160.3
-           Q142.9 171.6 135.1 182.8 Q134.1 184.3 135.1 185.8
-           C147.7 204.4 159.8 223.2 168.1 242.8 Q169 245 172 245 H221.9
-           Q226 245 224.5 242.4 Z"/>
-  <path fill="url(#xudao-entry)"
-        d="M31.5 242.4 C63.8 186 121.4 153.3 146 109 Q147 107 145 106 L132 101
-           Q128 99 132 97 L171 80 Q176 78 176 83 L180 126 Q180 131 176 128 L166 119
-           Q165 118 164 119 C142.4 160.3 106.2 199.7 87.9 242.8 Q87 245 84 245 H34
-           Q30 245 31.5 242.4 Z"/>
 </svg>

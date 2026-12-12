@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="486" height="267" viewBox="358 193 486 267"
+     role="img" aria-labelledby="xudao-transparent-title" aria-describedby="xudao-transparent-desc">
+  <title id="xudao-transparent-title">xudao</title>
+  <desc id="xudao-transparent-desc">Two blue streams flow from a white X and fade into a blue D.</desc>
+
+  <defs>
+    <linearGradient id="xudao-transparent-wave-upper" gradientUnits="userSpaceOnUse" x1="510" y1="0" x2="770" y2="0">
+      <stop stop-color="#c5ddfe"/>
+      <stop offset=".24" stop-color="#85b7fd"/>
+      <stop offset=".54" stop-color="#598bfa"/>
+      <stop offset=".72" stop-color="#4778f3" stop-opacity=".82"/>
+      <stop offset=".88" stop-color="#3867ee" stop-opacity=".48"/>
+      <stop offset=".94" stop-color="#355fe5" stop-opacity=".30"/>
+      <stop offset="1" stop-color="#355fe5" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="xudao-transparent-wave-lower" gradientUnits="userSpaceOnUse" x1="489" y1="0" x2="769" y2="0">
+      <stop stop-color="#d8e8ff"/>
+      <stop offset=".29" stop-color="#8ebcfd"/>
+      <stop offset=".58" stop-color="#598ff9"/>
+      <stop offset=".76" stop-color="#497af3" stop-opacity=".82"/>
+      <stop offset=".91" stop-color="#3969ec" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#355fe5" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <path fill="#3e89fe"
+        d="M599.8 254.7 643.4 200.9 H725
+           A111 124.6 0 0 1 836 325.5 117 126.6 0 0 1 719 452.1
+           H640.2 L594.1 398 H706 C744 398 776.5 364.8 776.5 325.2
+           A66.5 70.5 0 0 0 710 254.7 Z"/>
+  <path fill="url(#xudao-transparent-wave-upper)"
+        d="M526.8 329.1 C543.6 329.1 555.3 324.5 568.3 314.1
+           581.6 303.6 594 298.9 612 298.9 H770 V319.1 H618
+           C599.5 319.1 588.1 324.5 575.1 334.7
+           561.2 345.7 547.5 351.3 528.6 351.3 H509 Z"/>
+  <path fill="url(#xudao-transparent-wave-lower)"
+        d="M488.2 376.7 494 370.1 H537 C554.8 370.1 567.1 364 580.4 353.3
+           593.8 342.5 606 338 625 338 H769 V358.3 H628
+           C611.7 358.3 600.3 364.3 587.1 376
+           566.7 393.4 552.3 396.4 507.9 399.4 Z"/>
+
+  <g fill="#f4f7fe">
+    <path d="M375 202.2 H423.1 C435 202.2 442.1 206 450.4 215.5
+             L500.8 273.8 547.5 218 C556.8 206.8 567 201.6 582.6 201.6
+             H626.3 L548.5 295.2 C539.9 305.5 531.8 310 518.5 310
+             H459 L371.4 210.8 C367.6 206.5 368.9 202.2 375 202.2 Z"/>
+    <path d="M478.9 329.1 H527.9 L442.1 438.2 C434.5 447.7 426.1 451.3 414.5 451.3
+             H373.2 C366.4 451.3 364.5 447.4 369.1 440.9
+             L448 344 C456.6 333.6 465.6 329.1 478.9 329.1 Z"/>
+    <path d="M507.9 399.4 H578.4 L622.9 451.3 H569.1
+             C556.4 451.3 549.6 447.9 540.8 437.5 Z"/>
+  </g>
+</svg>
