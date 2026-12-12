@@ -1140,6 +1140,48 @@ An invalid reload leaves the running configuration in place. Restart the daemon
 after changing a listen address or the API secret.
 [ADR 0042](adr/0042-controller-and-inbound-access.md) · [zh-CN](i18n/zh-CN/config.md)
 
+### Linux TCP admission
+
+Set `max_tcp_connections = 4096` under `[general]` in TOML or
+`max-tcp-connections: 4096` at the top level in mihomo YAML. TOML also accepts
+`max-tcp-connections`. An explicit TOML value overrides [included YAML](#including-one-mihomo-yaml-file).
+The setting accepts integers from 1 to 65536 and defaults to 8192. At startup
+the daemon caps the value at `max(1, floor(soft RLIMIT_NOFILE / 4))`.
+For example, a soft limit of 1024 allows at most 256 sessions. Adding, changing
+or removing the setting requires a restart. Android VPN ignores it with a warning.
+
+Mixed, HTTP, SOCKS5 and transparent TCP listeners share one limit, including
+forwarded TPROXY, local REDIRECT and private TCP sockets. Each accepted socket
+needs a slot before its handler starts. At capacity the daemon closes excess
+sockets immediately and leaves existing streams alone. A slot lasts through
+relay or the lifetime of a SOCKS5 `UDP ASSOCIATE` control connection. The
+initial HTTP or SOCKS5 handshake has one 10-second deadline from acceptance,
+including the first byte. Partial reads cannot extend it. Established relays
+have no such deadline. [ADR 0051](adr/0051-linux-admission.md) · [zh-CN](i18n/zh-CN/config.md#linux-tcp-准入)
+
+### Linux outbound interface
+
+Set `interface_name = "wan0"` under `[general]` in TOML or `interface-name: wan0`
+at the top level in mihomo YAML. TOML also accepts `interface-name`. A blank
+value such as `interface_name = ""` clears an inherited pin. Names must be
+1–15 bytes. `check` rejects `.`, `..`, NUL, ASCII whitespace, `/` and `:`
+without probing the device.
+
+The running proxy dialer and DNS resolver use `SO_BINDTODEVICE` for new TCP
+and UDP sockets to nonlocal unicast destinations, including connected LANs.
+The pin overrides [TUN auto-detection](#55-tun-datapath-mapping-linux) and
+works even with detection disabled or no TUN, including mixed and standalone
+transparent listeners. Loopback, link-local, unspecified, multicast and limited broadcast
+addresses stay unbound. A missing device, a failed bind or a pin to the live
+capture TUN fails the affected dial without an unbound retry. Pinning alone
+adds no mark. Transparent capture keeps its `0x4` bypass mark.
+
+Add, change or clear the pin on reload. New flows use the new policy, existing
+sockets keep their device and a rejected reload leaves the old policy in force.
+Kernel DIRECT bypass, system lookups outside the engine and pre-start downloads
+keep their own routing. Per-node pins are unsupported. Android VPN uses
+`VpnService.protect()`. [ADR 0053](adr/0053-linux-interface-pin.md) · [zh-CN](i18n/zh-CN/config.md#linux-出站接口)
+
 ### Including one mihomo YAML file
 
 Native TOML version 1 accepts one optional top-level `include` key before any
@@ -1206,7 +1248,8 @@ covers:
 
 - general settings: `mode`, `log-level`, `ipv6`, `allow-lan`, `bind-address`,
   `mixed-port`, `port`, `socks-port`, `unified-delay`, `tcp-concurrent`,
-  `find-process-mode`, `keep-alive-idle`, `keep-alive-interval`,
+  `max-tcp-connections` (xudao extension), `find-process-mode`,
+  `keep-alive-idle`, `keep-alive-interval`,
   `interface-name`, `routing-mark`, `external-controller`,
   `external-controller-cors`, `secret`, `profile`, `geodata-mode`,
   `geodata-loader`, `geo-auto-update`, `geo-update-interval`, and `geox-url`;
@@ -1526,8 +1569,8 @@ upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 See [controller and proxy access](#controller-and-proxy-access) for listener
 addresses, API secrets and unsupported inbound controls. `tcp-concurrent`,
 `keep-alive-idle`, `keep-alive-interval`, and `unified-delay` drive outbound
-TCP dialing and health-check measurement (5.9). `interface-name` pins
-outbound sockets when Linux TUN interface detection is enabled (5.5).
+TCP dialing and health-check measurement (5.9). Linux supports an explicit
+[outbound interface](#linux-outbound-interface) with or without TUN capture.
 `routing-mark` is stored for future runtimes. The control API applies
 `external-controller-cors` (5.8).
 `find-process-mode` drives Linux-local attribution (5.6); it is
@@ -1581,6 +1624,12 @@ starts the UDP/TCP listener with `start_with_resolver`. The resolver owns the
 real-IP-to-domain map used for rule matching. If DNS is disabled, a normal-mode
 resolver is still built for proxy-server hostnames: configured nameservers are
 used when present, otherwise the system resolver with public fallback.
+
+The DNS listener pauses UDP reads at 256 concurrent requests. Independently,
+it closes excess TCP connections at 256 sessions. Forwarded TCP DNS still
+passes through the [transparent TCP listener](#linux-tcp-admission) first.
+DNS and proxy listeners back off from 100 ms to 1 s on repeated `EMFILE` or
+`ENFILE` errors.
 
 All outbound dialing takes a `xudao-proxy::Dialer` carrying the socket mark and
 the engine resolver. Proxy server hostnames, including Hysteria2 server names,
@@ -1728,8 +1777,8 @@ selectors are unsupported as hosts patterns. Alias targets must be concrete
 domains. The special mihomo `lan` value and lists of aliases or mixed aliases
 and IP addresses are unsupported.
 
-Translation pending for the DNS section in `zh-CN`, including hosts patterns
-and aliases.
+The [Chinese guide](i18n/zh-CN/config.md#linux-混合-tun-与-dns-劫持) covers listener
+limits. Translation of hosts patterns and aliases is pending.
 
 ### 5.3 Domain sniffing and plain HTTP forwarding
 
@@ -1887,25 +1936,24 @@ their traffic to loopback.
   ignored. Linux uses the kernel TCP stack.
 - Both paths install the nftables rules and policy routes they need regardless
   of `auto-route` and `auto-redirect`. Linux does not enforce `strict-route`.
-- `auto-detect-interface: true` monitors routes and links in xudao's Linux
-  network namespace and binds new proxy and DNS sockets for default-routed
-  destinations. It prefers the lowest-metric IPv4 default in the main table.
+- `auto-detect-interface: true` (`auto_detect_interface = true` under `[tun]`
+  in TOML) monitors routes and links in xudao's Linux network namespace.
+  Without an [explicit pin](#linux-outbound-interface), it binds
+  new proxy and DNS sockets for default-routed destinations. It prefers the
+  lowest-metric IPv4 default in the main table.
   IPv6 shares that interface when it has an IPv6 default, and otherwise uses
   its own lowest-metric main-table default. Connected LAN, loopback,
-  link-local, and more-specific routes use kernel routing. A global
-  `interface-name` takes precedence for unicast traffic outside local scope.
-  Only a live capture TUN is excluded from outbound selection. Socket mode
-  leaves an interface named by `device` available for egress.
-  `false` or an omitted setting leaves interface selection to Linux.
+  link-local, and more-specific routes use kernel routing. With neither a pin
+  nor auto-detection, Linux chooses the interface. Only a live capture TUN is
+  excluded. Socket mode leaves an interface named by `device` available for egress.
 - Binding keeps the `0x4` capture-bypass mark. New sockets pick up route
   changes after the monitor refreshes. A destination requiring a default
   fails if there is no usable default for its family, for example when the
   only main-table default is an ECMP route with no single device. A global
   pin or a more-specific kernel route can provide an egress in that topology.
   Existing connections keep their device. The option covers sockets created
-  by the proxy dialer or DNS resolver, including Hysteria2 QUIC. System name
-  resolution and pre-start downloads use their existing routes.
-  Per-node `interface-name` is unsupported. [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
+  by the proxy dialer or DNS resolver, including Hysteria2 QUIC.
+  [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 - Forwarded `dns-hijack` requires `dns.enable`. `any:53` and `udp://any:53`
   select UDP/53. `tcp://any:53` selects TCP/53. Other selectors produce a warning.
   Both UDP paths require a DNS socket reachable in the query family.
@@ -1996,9 +2044,8 @@ mode. UDP socket delivery stays active independently of the rule plan.
 See [section 4.1](#41-ebpf-fast-path) for prerequisites, failure behavior
 and flow retention.
 
-An invalid reload keeps the previous snapshot and logs the error. The following
-changes need new kernel state and are rejected with a restart-required error
-while the old configuration stays live:
+An invalid reload keeps the previous snapshot and logs the error. The daemon
+rejects changes to `max_tcp_connections` and the following settings until restart.
 
 - the set, names, listen addresses, or protocols of non-transparent inbounds;
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
@@ -2010,15 +2057,24 @@ while the old configuration stays live:
 
 API listen-address or secret changes are rejected before reload. The tracing
 log-level filter is installed once; a `log_level` change is reflected through
-the API but takes effect only after a process restart. A full configuration
-reload creates a fresh resolver. When `store-fake-ip` is enabled before or after reload, the CLI transfers eligible assignments and flush reservations in the same pool. Other clients with cached fake IPs may need to resolve their names again. [CLI profile persistence](cli-profile.md)
+the API but takes effect only after a process restart. Changes to the
+[outbound interface pin](#linux-outbound-interface) apply to new flows on reload.
+
+On a full Linux daemon reload, both resolvers must use fake-IP with the same
+IPv4 network and prefix length to transfer state. The new resolver inherits
+eligible mappings in both directions, the allocation cursor and unexpired
+flush reservations. It applies the new filters, hosts, TTL and capacity limits
+and reserves discarded addresses until outstanding A answers expire. Changing
+the pool or switching fake-IP on or off starts fresh. `profile.store_fake_ip`
+(YAML `profile.store-fake-ip`) controls disk persistence only. The handoff works
+even without a profile store. [ADR 0052](adr/0052-fake-ip-reload.md)
 
 A named provider update takes the same generation lock. It preserves listeners
 and peer polling deadlines. A changed payload rebuilds DNS policy, dialers
 and health loops. The new resolver shares the fake-IP allocator, so valid
 mappings and flush reservations survive publication. [Live provider updates](provider-live-updates.md)
 
-Translation status: the `zh-CN` update for this section is pending.
+[Linux reload in Chinese](i18n/zh-CN/config.md#linux-配置重载)
 
 ### 5.8 Control API compatibility
 
@@ -2077,6 +2133,14 @@ The default is 1,000 ms, and values outside 250–60,000 ms return 400. An empty
 tracker yields `connections: []`. The HTTP DELETE methods can still close all
 tracked connections or one by its ID.
 
+On Linux, `/connections` HTTP and WebSocket snapshots include a top-level `tcpAdmission`
+object. `limit` is the [effective TCP limit](#linux-tcp-admission). `active`
+counts occupied slots, including pending handshakes absent from `connections`.
+`accepted` counts successful slot acquisitions, `rejected` counts sockets
+closed at capacity and `handshakeTimeouts` counts expired handshakes.
+`emfile` and `enfile` count proxy accept failures due to process and system
+file limits respectively. Counters survive reloads.
+
 `chains` records the route taken when the flow was selected. The first element
 is the leaf outbound and the remaining elements are the innermost through
 outermost groups. Route resolution records canonical group names, including an
@@ -2093,8 +2157,11 @@ once per second. Both endpoints share a process RSS sample from
 `/proc/self/status` for up to 500 ms. If RSS is unavailable, `/connections`
 reports `memory: 0` and HTTP `/memory` reports an error.
 
-The two snapshot WebSockets share eight subscriber slots per controller. A
-busy controller returns 429 on new upgrades. With a controller secret,
+Each controller shares eight WebSocket slots between `/connections` and
+`/memory`. `/traffic` and `/logs` each have eight separate slots. A full pool
+returns HTTP 429 on further upgrades. The controller disconnects subscribers
+after a five-second frame write timeout. HTTP snapshots use no slots.
+With a controller secret,
 WebSocket clients for `/connections`, `/memory`, `/traffic`, and `/logs` may
 send a URL-encoded `token` query parameter. A nonempty token takes precedence
 over the bearer header during the upgrade. HTTP snapshots and mutations use
@@ -2246,8 +2313,8 @@ them yet.
   missing or invalid original-destination metadata are dropped.
 - **Reload:** new flows use the atomically published snapshot; existing TCP
   connections and UDP flows keep the snapshot they started with. Listener,
-  TUN, eBPF topology, DNS-listen, outbound-mark, API, and log-filter changes
-  require a process restart (5.7). With eBPF enabled, the compiled rule maps
+  TCP limit, TUN, eBPF topology, DNS-listen, outbound-mark, API, and log-filter
+  changes require a process restart (5.7). With eBPF enabled, the compiled rule maps
   reload in process; the `[ebpf]` topology itself does not.
 - **Runtime mode:** `PATCH /configs` changes `mode` for new connections through
   the control API. Existing connections keep their outbound selection, and the

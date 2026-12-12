@@ -8,7 +8,8 @@ use std::process::Command;
 /// marks, missing-TUN fallback, and owned-state cleanup after SIGTERM.
 ///
 /// This target also covers [`local_tcp_direct_netns`], [`ebpf_udp_socket_netns`],
-/// [`ebpf_tcp_socket_netns`] and their combined service profiles.
+/// [`ebpf_tcp_socket_netns`], their combined service profiles, UDP segmentation,
+/// shared TCP admission and outbound interface pinning.
 ///
 /// This test is ignored because it needs root, Linux 6.18+ with BTF, bpftool,
 /// nftables, iproute2, python3, and network namespaces. The binary must embed
@@ -16,7 +17,7 @@ use std::process::Command;
 ///
 /// ```sh
 /// ./crates/xudao-ebpf/build-ebpf.sh && cargo build -p xudao --features ebpf
-/// sudo env XUDAO_NETNS_E2E=1 cargo test -p xudao-core --test netns_ebpf -- --ignored --nocapture
+/// python3 tests/netns/run_ci.py
 /// ```
 #[test]
 #[ignore = "requires root, eBPF, bpftool, nftables, iproute2, python3, and network namespaces"]
@@ -82,6 +83,14 @@ fn ebpf_udp_socket_local_tcp_netns() {
     run_python_netns("ebpf_udp_socket.py", &["--profile", "combined"]);
 }
 
+/// Check IPv4 and IPv6 UDP_SEGMENT boundaries through socket and TUN capture
+/// with client UDP_GRO disabled and enabled under the service profile.
+#[test]
+#[ignore = "requires root, TUN, TCX, UDP_SEGMENT/UDP_GRO, bpftool, nftables, iproute2, setpriv/prlimit, Python 3.12+ and network namespaces"]
+fn ebpf_udp_socket_gso_netns() {
+    run_python_netns("ebpf_udp_socket.py", &["--profile", "gso"]);
+}
+
 /// Exercise dual-stack local TCP assignment, TPROXY and REDIRECT with TUN UDP.
 /// No LAN or compiled DIRECT plan is required. Check reload and missing CAP_BPF.
 #[test]
@@ -96,6 +105,21 @@ fn ebpf_tcp_socket_netns() {
 #[ignore = "requires root, TCX, xt_bpf/nft_compat, bpftool, nftables, iproute2, setpriv/prlimit, Python 3.12+ and network namespaces"]
 fn ebpf_tcp_socket_combined_netns() {
     run_python_netns("ebpf_tcp_socket.py", &["--profile", "combined"]);
+}
+
+/// Verify shared admission across mixed, forwarded and private TCP listeners,
+/// handshake deadlines, reload and descriptor limits under service capabilities.
+#[test]
+#[ignore = "requires root, TCX, bpftool, nftables, iproute2, setpriv/prlimit, Python 3.12+ and network namespaces"]
+fn linux_admission_netns() {
+    run_python_netns("linux_admission.py", &[]);
+}
+
+/// Check TCP, UDP and DNS egress across two uplinks, pin changes and link loss.
+#[test]
+#[ignore = "requires root, TUN, veth, nftables, iproute2, Python 3.12+ and network namespaces"]
+fn linux_interface_pin_netns() {
+    run_python_netns("linux_interface_pin.py", &[]);
 }
 
 fn run_python_netns(harness: &str, args: &[&str]) {

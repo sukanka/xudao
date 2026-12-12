@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 
 
@@ -16,7 +17,9 @@ TESTS = {
         "ebpf_forwarded_netns", "ebpf_port_rules_netns",
         "local_tcp_direct_netns", "local_tcp_direct_service_netns",
         "ebpf_udp_socket_netns", "ebpf_udp_socket_local_tcp_netns",
+        "ebpf_udp_socket_gso_netns",
         "ebpf_tcp_socket_netns", "ebpf_tcp_socket_combined_netns",
+        "linux_admission_netns", "linux_interface_pin_netns",
     ],
     "ebpf_netns": ["ebpf_direct_lifecycle_in_netns"],
 }
@@ -45,21 +48,50 @@ def namespace(target, name, daemon):
     ]
 
 
+def check_prerequisites():
+    if not hasattr(os, "setns") or not hasattr(os, "CLONE_NEWNET"):
+        raise SystemExit(
+            "Linux fixtures require Python 3.12+ with os.setns and os.CLONE_NEWNET"
+        )
+    # Check before any fixture can trigger a host-wide module load. The GSO
+    # profile requires TUN and interface pinning would skip hybrid cases without it.
+    from ebpf_bench import BenchmarkError
+    from ebpf_udp_socket import SEGMENT_SIZE, UDP_GRO, UDP_SEGMENT, kernel_prerequisites
+
+    try:
+        tun = kernel_prerequisites(combined=True)
+    except BenchmarkError as error:
+        raise SystemExit(str(error)) from error
+    if not tun:
+        raise SystemExit(
+            "UDP GSO and interface pinning require /dev/net/tun with TUN built in or already loaded"
+        )
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.setsockopt(socket.IPPROTO_UDP, UDP_SEGMENT, SEGMENT_SIZE)
+                sock.setsockopt(socket.IPPROTO_UDP, UDP_GRO, 1)
+        except OSError as error:
+            raise SystemExit(
+                f"UDP GSO requires UDP_SEGMENT and UDP_GRO for {family.name}: {error}"
+            ) from error
+
+
 def main():
     if os.geteuid() == 0:
         raise SystemExit("Run Cargo as a non-root user")
     daemon = Path("target/debug/xudao").resolve()
     if not daemon.is_file() or not os.access(daemon, os.X_OK):
         raise SystemExit(f"Expected an executable daemon at {daemon}")
-    # Rust starts python3 from the clean namespace PATH, which can differ from
-    # the interpreter running this script. Check it before any privileged test.
-    probe = ["python3", "-B", "-c", "from os import CLONE_NEWNET, setns"]
+    # Probe with the same Python as the fixtures, in a private network namespace.
+    probe = [
+        "unshare", "--map-root-user", "--net", "--", "python3", "-B", "-c",
+        "import run_ci; run_ci.check_prerequisites()",
+    ]
     if subprocess.run(
-        probe, env={"PATH": NETNS_PATH}, capture_output=True, timeout=5
+        probe, cwd=Path(__file__).parent, env={"PATH": NETNS_PATH}, timeout=5
     ).returncode:
-        raise SystemExit(
-            "TCP and UDP socket fixtures require Python 3.12+ with os.setns and os.CLONE_NEWNET"
-        )
+        raise SystemExit("Linux namespace prerequisite check failed")
     build = [
         "cargo", "test", "--locked", "-p", "xudao-core", "-p", "xudao-datapath",
         "--features", "ebpf", "--target-dir", "target", "--no-run", "--message-format=json-render-diagnostics",
