@@ -3,10 +3,14 @@
 
 sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --bin /absolute/path/to/xudao
 
+The default profile needs no CIDR plan. Add --profile combined to exercise
+local TCP DIRECT alongside UDP assignment and check TCX link loss.
+
 Requires Python 3.12+, BTF, bpftool with TCX support, nftables, iproute2 and
-util-linux. Veth and nftables support must already be available. Use a
-trusted build with the embedded Linux object. All links,
-firewall rules, routes and Internet sockets live in anonymous network namespaces.
+util-linux. Veth and nftables support must already be available, including
+nft_compat and xt_bpf for the combined profile. Use a trusted build with the
+embedded Linux object. All links, firewall rules, routes and Internet sockets
+live in anonymous network namespaces.
 """
 
 import argparse
@@ -63,13 +67,16 @@ from local_tcp_direct import (
     chain,
     clean_child,
     link_names,
+    local_counter,
     require,
     roundtrip,
     service_prefix,
     service_prerequisites,
     table_names,
+    verify_service_process,
 )
 
+SOCKET_PROFILES = ("no-plan", "combined")
 SOCKET_STARTED = "eBPF UDP socket datapath started"
 HYBRID_STARTED = "hybrid TPROXY/TUN datapath started"
 PATHS = ("assigned", "fallback", "forwarded")
@@ -80,9 +87,20 @@ FAMILIES = (
 )
 
 
-def policy(tun, *, required=True, target="RELAY", udp_socket=True):
-    # No leading CIDR plan. A missing or incorrect transparent inbound must
-    # reach REJECT, even if the relay otherwise preserves the target tuple.
+def policy(tun, *, required=True, target="RELAY", udp_socket=True, local_tcp=False):
+    # Only the combined profile has a plan before the source-port barrier.
+    direct = ""
+    if local_tcp:
+        direct = f'''[[rules]]
+type = "ip-cidr"
+value = "{DIRECT4}/32"
+target = "DIRECT"
+[[rules]]
+type = "ip-cidr"
+value = "{DIRECT6}/128"
+target = "DIRECT"
+'''
+    # A missing or incorrect transparent inbound must reach REJECT.
     return f'''version = 1
 [general]
 mode = "rule"
@@ -105,6 +123,7 @@ enable = true
 interfaces = []
 require = {str(required).lower()}
 udp_socket = {str(udp_socket).lower()}
+local_tcp = {str(local_tcp).lower()}
 
 [dns]
 enable = true
@@ -119,7 +138,7 @@ type = "socks5"
 server = "{SOCKS_IP}"
 port = {SOCKS_PORT}
 
-[[rules]]
+{direct}[[rules]]
 type = "src-port"
 value = {DIRECT_SOURCE}
 target = "DIRECT"
@@ -137,14 +156,32 @@ target = "REJECT"
 '''
 
 
-def kernel_prerequisites():
+def kernel_prerequisites(combined):
+    version = re.match(r"(\d+)\.(\d+)", os.uname().release)
+    require(
+        version and tuple(map(int, version.groups())) >= (6, 18),
+        "Linux 6.18+ is required",
+    )
+    require(os.access("/sys/kernel/btf/vmlinux", os.R_OK), "kernel BTF is required")
     # A netlink request can trigger a host-wide module load even in a netns.
     # Accept built-ins on kernels that omit their entries from /sys/module.
     available = {path.name for path in Path("/sys/module").iterdir()}
     builtin = Path("/lib/modules") / os.uname().release / "modules.builtin"
     if builtin.is_file():
         available.update(Path(line).stem for line in builtin.read_text().splitlines())
-    needed = {"veth", "nf_tables", "nft_ct", "nft_chain_nat", "nft_redir", "nft_tproxy"}
+    needed = {
+        "veth",
+        "nf_tables",
+        "nft_ct",
+        "nft_chain_nat",
+        "nft_redir",
+        "nft_tproxy",
+        "nft_fib_inet",
+        "nft_fib_ipv4",
+        "nft_fib_ipv6",
+    }
+    if combined:
+        needed.update(("nft_compat", "xt_bpf"))
     missing = sorted(needed - available)
     require(
         not missing, f"kernel support must be built in or already loaded: {missing}"
@@ -261,23 +298,16 @@ def check_topology(router, links, tun, mode):
         ("xudao" in table_names(router)) == active,
         f"{mode} unexpected inet xudao state",
     )
-    attachments = router.run("bpftool", "net", "show", "dev", "lo")
-    if mode == "socket":
-        ids = re.findall(r"tcx/ingress.*?\bprog_id\s+(\d+)", attachments)
+    net = one_record(router.read_json("bpftool", "-j", "net", "show", "dev", "lo"))
+    ingress = [entry for entry in net["tc"] if entry["kind"] == "tcx/ingress"]
+    link = one_record(ingress) if mode in SOCKET_PROFILES else None
+    if link is not None:
         require(
-            len(ids) == 1, f"expected one lo TCX ingress attachment, got {attachments}"
-        )
-        program = one_record(
-            router.read_json("bpftool", "-j", "prog", "show", "id", ids[0])
-        )
-        require(
-            program.get("name") == "xudao_udp_sock", f"unexpected lo program {program}"
+            link["devname"] == "lo" and link["name"] == "xudao_udp_sock",
+            f"unexpected lo TCX program {link}",
         )
     else:
-        require(
-            "tcx/ingress" not in attachments,
-            f"{mode} leaked lo TCX link: {attachments}",
-        )
+        require(not ingress, f"{mode} leaked lo TCX link: {ingress}")
     for family in ("-4", "-6"):
         expected = ["2023", "2024"] if hybrid else (["2023"] if active else [])
         for kind, extra in (("rule", ()), ("route", ("table", "all"))):
@@ -320,6 +350,32 @@ def check_topology(router, links, tun, mode):
                     not listeners,
                     f"{protocol} sockets survived daemon exit: {listeners}",
                 )
+    return link
+
+
+def check_link_loss(router, daemon, log, link):
+    # Link IDs are global. Only detach the private lo ingress link if the
+    # live daemon in this namespace holds that exact TCX link and program.
+    proc = Path(f"/proc/{daemon.pid}")
+    require(router.path.samefile(proc / "ns/net"), "daemon left router namespace")
+    expected = {key: str(link[key]) for key in ("link_id", "prog_id", "ifindex")}
+    expected["link_type"] = "tcx"
+    for path in (proc / "fdinfo").iterdir():
+        try:
+            fields = dict(
+                re.findall(r"^(\w+):\s+(\S+)", path.read_text(), re.MULTILINE)
+            )
+        except FileNotFoundError:
+            continue  # A transient daemon fd closed during enumeration.
+        if expected.items() <= fields.items():
+            break
+    else:
+        raise BenchmarkError("cannot prove daemon ownership of lo TCX link")
+    require(daemon.poll() is None, "daemon exited before TCX loss")
+    router.run("bpftool", "link", "detach", "id", expected["link_id"])
+    require(daemon.wait(timeout=16) > 0, "TCX loss did not fail the health check")
+    require("E_UDP_SOCKET_LINK" in log.read_text(), "missing TCX loss diagnosis")
+    print("ok owned TCX link loss detected", flush=True)
 
 
 def wait_log(daemon, log, message, offset=0):
@@ -360,10 +416,12 @@ def running(router, binary, directory, tun, mode):
     state.mkdir(mode=0o700)
     os.chown(state, SERVICE_UID, SERVICE_GID)
     config, log = directory / "config.toml", directory / f"{mode}.log"
-    config.write_text(policy(tun, required=mode != "hybrid"))
+    config.write_text(
+        policy(tun, required=mode != "hybrid", local_tcp=mode == "combined")
+    )
     config.chmod(0o644)
     prefix = service_prefix()
-    if mode != "socket":
+    if mode not in SOCKET_PROFILES:
         # Remove BPF from inheritable, ambient and bounding sets. The service
         # profile already excludes SYS_ADMIN, so only the hybrid can start.
         prefix = [arg.replace(",+bpf", "") for arg in prefix]
@@ -409,19 +467,27 @@ def running(router, binary, directory, tun, mode):
                 )
             else:
                 wait_log(daemon, log, "xudao is running")
-                started = SOCKET_STARTED if mode == "socket" else HYBRID_STARTED
+                started = SOCKET_STARTED if mode in SOCKET_PROFILES else HYBRID_STARTED
                 require(started in log.read_text(), f"missing {started!r}")
                 check_topology(router, links, tun, mode)
-            if mode != "socket":
+            if mode == "combined":
+                service = dict(config=config, state=state, home=state, tmp=state)
+                require(
+                    verify_service_process(daemon.pid, binary, service),
+                    "could not verify combined service capabilities",
+                )
+            if mode not in SOCKET_PROFILES:
                 text = log.read_text()
                 require(
                     "ebpf.unavailable.cap" in text or "CAP_BPF" in text,
                     "daemon did not diagnose the missing BPF capability",
                 )
             yield daemon, config, log
-            if mode == "socket":
-                check_topology(router, links, tun, mode)
-            if mode != "required-failure":
+            if mode in SOCKET_PROFILES:
+                link = check_topology(router, links, tun, mode)
+                if mode == "combined":
+                    check_link_loss(router, daemon, log, link)
+            if mode in ("no-plan", "hybrid"):
                 require(daemon.poll() is None, f"{mode} daemon exited before SIGTERM")
                 daemon.terminate()
                 require(daemon.wait(timeout=8) == 0, f"{mode} SIGTERM shutdown failed")
@@ -450,13 +516,15 @@ def udp_socket(host, source_port=0):
 
 
 class Traffic:
-    def __init__(self, router, control, hybrid=False):
+    def __init__(self, router, control, mode):
         self.router = router
         self.control = control
-        self.hybrid = hybrid
+        self.mode = mode
 
     def snapshot(self):
-        paths = {} if self.hybrid else path_counts(self.router)
+        paths = {} if self.mode == "hybrid" else path_counts(self.router)
+        if self.mode == "combined":
+            paths["local_tcp_direct"] = local_counter(self.router)
         return {**paths, **peer_snapshot(self.control)}
 
     @contextmanager
@@ -471,7 +539,7 @@ class Traffic:
         diff = counter_delta(before, self.snapshot())
         actual = {key: value for key, value in diff.items() if value}
         expected = {peer: 1} if peer else {}
-        if path and not self.hybrid:
+        if path and self.mode != "hybrid":
             expected[path] = 1
         require(actual == expected, f"{label}: observed {actual}, expected {expected}")
         print(f"ok {label} {actual}", flush=True)
@@ -506,9 +574,11 @@ class Traffic:
                 f"{label}: unexpected or duplicate UDP reply",
             )
 
-    def tcp(self, stack, host, label):
+    def tcp(self, stack, host, label, *, source=None):
         target = (host, TCP_PORT)
-        with self.observe(label, None, peer_key("socks_tcp", *target)):
+        path = "local_tcp_direct" if source else None
+        peer = peer_key("wan_tcp" if source else "socks_tcp", *target, source)
+        with self.observe(label, path, peer):
             client = stack.enter_context(socket.create_connection(target, timeout=3))
             require(client.getpeername()[:2] == target, f"{label}: wrong TCP target")
             roundtrip(client, label.encode())
@@ -539,6 +609,21 @@ class Traffic:
             f"{label}: unexpected UDP capture or peer traffic {diff}",
         )
         print(f"ok {label} {expected}", flush=True)
+
+
+def exercise_combined(traffic, daemon):
+    # Let the first ten-second capture and admission check run before probing.
+    time.sleep(11)
+    require(daemon.poll() is None, "combined daemon failed its first health check")
+    with inside(traffic.router), ExitStack() as stack:
+        for proxy, direct, _, _, gateway in FAMILIES:
+            traffic.tcp(stack, direct, f"local TCP DIRECT {direct}", source=gateway)
+            traffic.tcp(stack, proxy, f"local TCP miss {proxy}")
+            with udp_socket(proxy) as sock:
+                traffic.udp(
+                    sock, direct, UDP_PORT, f"assigned DIRECT {direct}", source=gateway
+                )
+                traffic.udp(sock, proxy, UDP_PORT, f"assigned SOCKS {proxy}")
 
 
 def exercise(traffic, client, tun, daemon, config, log):
@@ -623,14 +708,18 @@ def run(args):
         sys.platform == "linux" and os.geteuid() == 0,
         "run as root on Linux in a trusted checkout",
     )
-    require(hasattr(os, "setns"), "Python 3.12+ with os.setns is required")
+    require(
+        hasattr(os, "setns") and hasattr(os, "CLONE_NEWNET"),
+        "Python 3.12+ with os.setns and os.CLONE_NEWNET is required",
+    )
     require(
         args.bin is not None and args.bin.is_absolute(),
         "--bin must be an absolute path",
     )
     binary_prerequisite("require", args.bin)
     service_prerequisites(args)
-    can_test_hybrid = kernel_prerequisites()
+    combined = args.profile == "combined"
+    can_test_hybrid = kernel_prerequisites(combined)
     suffix = secrets.token_hex(4)
     tun = "xdus" + suffix
     with tempfile.TemporaryDirectory(prefix="xdus-") as tmp, ExitStack() as stack:
@@ -661,6 +750,15 @@ def run(args):
             read_line(echo, 5) == str(SOCKS_PORT),
             "private SOCKS/echo peer failed to bind",
         )
+        traffic = Traffic(router, control, args.profile)
+        if combined:
+            with running(router, args.bin, directory, tun, args.profile) as (
+                daemon,
+                _,
+                _,
+            ):
+                exercise_combined(traffic, daemon)
+            return
         for host in (DIRECT4, DIRECT6):
             dns = stack.enter_context(
                 clean_child(
@@ -678,8 +776,8 @@ def run(args):
                 "mock DNS listening" in read_line(dns, 5),
                 f"private DNS peer failed on {host}",
             )
-        with running(router, args.bin, directory, tun, "socket") as server:
-            witness = exercise(Traffic(router, control), client, tun, *server)
+        with running(router, args.bin, directory, tun, args.profile) as server:
+            witness = exercise(traffic, client, tun, *server)
         require(
             witness in table_names(router),
             "shutdown removed the foreign firewall table",
@@ -688,7 +786,7 @@ def run(args):
             print("ok required startup failed without CAP_BPF", flush=True)
         if can_test_hybrid:
             with running(router, args.bin, directory, tun, "hybrid"), inside(router):
-                traffic = Traffic(router, control, hybrid=True)
+                traffic = Traffic(router, control, "hybrid")
                 for host in (PROXY4, PROXY6):
                     with udp_socket(host) as sock:
                         traffic.udp(
@@ -715,6 +813,7 @@ def main():
     parser.add_argument(
         "--bin", type=Path, help="absolute path to a trusted xudao executable"
     )
+    parser.add_argument("--profile", choices=SOCKET_PROFILES, default="no-plan")
     args = parser.parse_args()
     if not args.run:
         print("SKIP: pass --run to opt in to the privileged test", file=sys.stderr)
@@ -739,7 +838,10 @@ def main():
         return 1
     finally:
         signal.alarm(0)
-    print("PASS: dual-stack eBPF UDP socket delivery, reload and cleanup")
+    if args.profile == "combined":
+        print("PASS: local TCP DIRECT and UDP assignment, TCX health and cleanup")
+    else:
+        print("PASS: dual-stack eBPF UDP socket delivery, reload and cleanup")
     return 0
 
 
