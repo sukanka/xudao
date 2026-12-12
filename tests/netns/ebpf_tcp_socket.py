@@ -45,7 +45,6 @@ from local_tcp_direct import (
 
 STARTED = "eBPF TCP socket datapath started"
 FALLBACK = "ebpf.tcp_socket.fallback"
-PATHS = ("assigned", "fallback", "established", "drop")
 INBOUND_PORT = 17893
 OUTPUT_BLOCK, INPUT_RETRY = 21101, 21102
 
@@ -139,7 +138,7 @@ class Traffic:
     def snapshot(self):
         entries = rules(self.router, "xudao")
         if self.active:
-            counts = udp.socket_counts(entries, "tcp", PATHS)
+            counts = udp.socket_counts(entries, "tcp")
         else:
             require(
                 not any(
@@ -457,7 +456,12 @@ def run(args):
             )
             programs = udp.check_topology(router, links, tun, mode, tcp_socket=True)
             traffic = Traffic(router, control, witness, combined)
+            status = dict(
+                pid=daemon.pid, tun=None if combined else tun, tcp_socket=True
+            )
+            udp.check_status(router, args.bin, mode, **status)
             exercise(traffic, client, dns, tun, *server)
+            udp.check_status(router, args.bin, mode, exercised=True, **status)
             if combined:
                 # A pre-existing health failure must not pass the link-loss test.
                 time.sleep(max(0, ready + 11 - time.monotonic()))

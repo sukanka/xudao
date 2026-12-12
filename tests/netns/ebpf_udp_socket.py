@@ -9,12 +9,13 @@ local TCP DIRECT alongside UDP assignment and check TCX link loss.
 Requires Python 3.12+, BTF, bpftool with TCX support, nftables, iproute2 and
 util-linux. Veth and nftables support must already be available, including
 nft_compat and xt_bpf for the combined profile. Use a trusted build with the
-embedded Linux object. All links, firewall rules, routes and Internet sockets
-live in anonymous network namespaces.
+embedded Linux object and status --json (ADR 0050). All links, firewall rules,
+routes and Internet sockets live in anonymous network namespaces.
 """
 
 import argparse
 import errno
+import json
 import os
 import re
 import secrets
@@ -79,7 +80,10 @@ from local_tcp_direct import (
 SOCKET_PROFILES = ("no-plan", "combined")
 SOCKET_STARTED = "eBPF UDP socket datapath started"
 HYBRID_STARTED = "hybrid TPROXY/TUN datapath started"
-PATHS = ("assigned", "fallback", "forwarded")
+SOCKET_PATHS = {
+    "udp": ("assigned", "fallback", "forwarded"),
+    "tcp": ("assigned", "fallback", "established", "drop"),
+}
 DIRECT_SOURCE, REJECT_SOURCE, DROP_SOURCE = 21001, 21002, 21003
 FAMILIES = (
     (PROXY4, DIRECT4, TRANSPORT4, CLIENT4, ROUTER_WAN4),
@@ -279,24 +283,116 @@ def inside(namespace):
             os.setns(previous.fileno(), os.CLONE_NEWNET)
 
 
-def socket_counts(rules, protocol, paths):
+def rule_counter(rule):
+    counters = [expr["counter"] for expr in rule["expr"] if "counter" in expr]
+    require(len(counters) == 1, f"expected one counter in {rule}")
+    return counters[0]
+
+
+def socket_counts(rules, protocol):
     counts = {}
-    for path in paths:
+    for path in SOCKET_PATHS[protocol]:
         comment = f"xudao {protocol} socket {path}"
         matching = [rule for rule in rules if rule.get("comment") == comment]
         require(matching, f"missing counter rule {comment!r}")
-        counts[path] = 0
-        for rule in matching:
-            packets = [
-                expr["counter"]["packets"] for expr in rule["expr"] if "counter" in expr
-            ]
-            require(len(packets) == 1, f"expected a packet counter in {rule}")
-            counts[path] += packets[0]
+        counts[path] = sum(rule_counter(rule)["packets"] for rule in matching)
     return counts
 
 
 def path_counts(router):
-    return socket_counts(chain(router, "xudao", "prerouting"), "udp", PATHS)
+    return socket_counts(chain(router, "xudao", "prerouting"), "udp")
+
+
+def tcx_ingress(router):
+    net = one_record(router.read_json("bpftool", "-j", "net", "show", "dev", "lo"))
+    return [entry for entry in net["tc"] if entry["kind"] == "tcx/ingress"]
+
+
+def status_snapshot(router):
+    ruleset = router.read_json("nft", "-j", "-a", "-t", "list", "ruleset")
+    totals = {}
+    for item in ruleset["nftables"]:
+        rule = item.get("rule", {})
+        if rule.get("table") != "xudao":
+            continue
+        if rule["chain"] == "local_tcp_direct":
+            key = ("local_tcp", "direct")
+        elif match := re.fullmatch(
+            r"xudao (tcp|udp) socket (\w+)", rule.get("comment", "")
+        ):
+            key = (f"{match[1]}_socket", match[2])
+        else:
+            continue
+        counter = rule_counter(rule)
+        total = totals.setdefault(key, dict(packets=0, bytes=0))
+        for field in total:
+            total[field] += counter[field]
+        # A closing stream can advance these counters between the three reads.
+        if key == ("tcp_socket", "established"):
+            counter.clear()
+    return (ruleset, tcx_ingress(router)), totals
+
+
+def read_status(router, binary):
+    # Use the daemon's restricted launcher even for the pre-start snapshot.
+    with binary.open("rb") as image:
+        fd = image.fileno()
+        command = router.at(
+            *service_prefix(), f"/proc/self/fd/{fd}", "status", "--json"
+        )
+        output = subprocess.check_output(
+            command, pass_fds=(fd,), env=dict(PATH=SECURE_PATH, LC_ALL="C"), timeout=10
+        )
+    return json.loads(output)
+
+
+def check_status(
+    router, binary, mode="off", *, pid=None, tun=None, tcp_socket=False, exercised=False
+):
+    before, low = status_snapshot(router)
+    report = read_status(router, binary)
+    after, high = status_snapshot(router)
+    require(before == after, "status changed nftables rules, counters or lo TCX links")
+    capture = "absent" if mode == "off" else "active-looking"
+    require(
+        (report["capture"], report["pid"], report["tun"]) == (capture, pid, tun)
+        and report["lan_interfaces"] == [],
+        f"{mode} unexpected capture status: {report}",
+    )
+    for name, enabled, paths in (
+        ("local_tcp", mode == "combined", ("direct",)),
+        ("tcp_socket", tcp_socket, SOCKET_PATHS["tcp"]),
+        ("udp_socket", mode in SOCKET_PROFILES, SOCKET_PATHS["udp"]),
+    ):
+        section = report[name]
+        require(
+            section["rules"] == ("present" if enabled else "absent")
+            and (
+                name == "local_tcp"
+                or section["tcx"] == ("attached" if enabled else "absent")
+            ),
+            f"{mode} unexpected {name} state: {section}",
+        )
+        for path in paths:
+            value = section[path]
+            if not enabled:
+                require(value is None, f"unexpected {name}.{path} counter: {value}")
+                continue
+            start, end = low[name, path], high[name, path]
+            require(
+                isinstance(value, dict)
+                and all(
+                    type(value[field]) is int
+                    and start[field] <= value[field] <= end[field]
+                    for field in ("packets", "bytes")
+                ),
+                f"{name}.{path}: got {value}, expected between {start} and {end}",
+            )
+        if enabled:
+            require(
+                any(section[path]["packets"] for path in paths) == exercised,
+                f"{mode} unexpected traffic on {name}: {section}",
+            )
 
 
 def check_topology(router, links, tun, mode, *, tcp_socket=False):
@@ -310,8 +406,7 @@ def check_topology(router, links, tun, mode, *, tcp_socket=False):
         ("xudao" in table_names(router)) == active,
         f"{mode} unexpected inet xudao state",
     )
-    net = one_record(router.read_json("bpftool", "-j", "net", "show", "dev", "lo"))
-    ingress = [entry for entry in net["tc"] if entry["kind"] == "tcx/ingress"]
+    ingress = tcx_ingress(router)
     programs = {"xudao_udp_sock"} if mode in SOCKET_PROFILES else set()
     if tcp_socket:
         programs.add("xudao_tcp_sock")
@@ -513,8 +608,11 @@ def running(router, binary, directory, tun, mode):
                 "ebpf.unavailable.cap" in text or "CAP_BPF" in text,
                 "daemon did not diagnose the missing BPF capability",
             )
+        else:
+            check_status(router, binary, mode, pid=daemon.pid)
         yield daemon, config, log
         if mode in SOCKET_PROFILES:
+            check_status(router, binary, mode, pid=daemon.pid, exercised=True)
             programs = check_topology(router, links, tun, mode)
             if mode == "combined":
                 check_link_loss(router, daemon, log, programs["xudao_udp_sock"])
@@ -758,6 +856,7 @@ def socket_fixture(args, prefix):
             "network namespace anchors must be distinct",
         )
         network(router, client, peer, suffix)
+        check_status(router, args.bin)
         control = directory / "peer.sock"
         echo = stack.enter_context(
             clean_child(
