@@ -118,6 +118,8 @@ pub(crate) struct NativeGeneral {
 pub(crate) struct NativeApi {
     pub(crate) listen: Option<String>,
     pub(crate) secret: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -517,6 +519,8 @@ pub(crate) struct NativeDns {
     pub(crate) cache_algorithm: Option<String>,
     #[serde(default)]
     pub(crate) hosts: BTreeMap<String, HostsValue>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[cfg(test)]
@@ -593,6 +597,16 @@ pub(crate) fn parse_input(
 
     for key in raw.extra.keys() {
         warnings.push(format!("unknown top-level config key `{key}`"));
+    }
+    // A composed overlay only contributes fields it declares, so a typo here
+    // silently keeps the included YAML value. Standalone TOML keeps its
+    // historical behavior (see ADR 0047).
+    if included {
+        crate::warn_extra(warnings, "general", &raw.general.extra);
+        if let Some(api) = raw.api.as_ref() {
+            crate::warn_extra(warnings, "api", &api.extra);
+        }
+        crate::warn_extra(warnings, "dns", &raw.dns.extra);
     }
 
     Ok(raw)
@@ -2951,6 +2965,77 @@ target = "DIRECT"
                 .iter()
                 .any(|warning| warning.contains("requirement is inert")),
             "{:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn composed_overlay_warns_about_unknown_section_keys_without_values() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("profile.yaml"),
+            "mixed-port: 7890\nexternal-controller: 127.0.0.1:9090\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("write profile");
+        let secret = "dropin-hidden-value";
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "version = 1\ninclude = \"profile.yaml\"\n\
+                 [general]\nlog_leve = \"debug\"\n\
+                 [dns]\nnameserver = [\"{secret}\"]\n\
+                 [api]\nlistenn = \"{secret}\"\n"
+            ),
+        )
+        .expect("write config");
+
+        let loaded =
+            crate::load_from_path(&dir.path().join("config.toml")).expect("compose config");
+        for needle in [
+            "general has unsupported keys: log_leve",
+            "dns has unsupported keys: nameserver",
+            "api has unsupported keys: listenn",
+        ] {
+            assert!(
+                loaded
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(needle)),
+                "missing `{needle}` in {:?}",
+                loaded.warnings
+            );
+        }
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(secret)),
+            "warnings leaked a value: {:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn standalone_toml_does_not_warn_about_unknown_section_keys() {
+        let config = r#"
+version = 1
+[general]
+log_leve = "debug"
+[dns]
+nameserver = ["1.1.1.1"]
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should load");
+        assert!(
+            !result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("log_leve") || warning.contains("nameserver")),
+            "standalone warnings changed: {:?}",
             result.warnings
         );
     }
