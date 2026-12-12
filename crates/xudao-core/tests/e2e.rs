@@ -1407,6 +1407,124 @@ async fn socks5_roundtrip(proxy: SocketAddr, target: SocketAddr) {
     assert_eq!(&payload, b"ping");
 }
 
+async fn stalled_socks_engine() -> (Arc<Engine>, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let mut config = test_config();
+    config.max_tcp_connections = Some(1);
+    config.outbounds.insert(
+        "stalled".into(),
+        ConfigOutbound::Socks5(Socks5Outbound {
+            server: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            username: None,
+            password: None,
+        }),
+    );
+    config.rules = vec![Rule::parse_mihomo("MATCH,stalled").unwrap()];
+    (Arc::new(Engine::new(config).expect("engine")), listener)
+}
+
+async fn accept_greeting(listener: &TcpListener) -> TcpStream {
+    let (mut peer, _) = listener.accept().await.expect("upstream accept");
+    let mut greeting = [0; 3];
+    peer.read_exact(&mut greeting).await.expect("greeting");
+    assert_eq!(greeting, [5, 1, 0]);
+    peer
+}
+
+async fn advance_past_setup_deadline() {
+    // Keep real time running for loopback I/O on either side of this jump.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn stalled_tcp_setup_releases_the_only_slot_on_api_close_timeout_and_shutdown() {
+    let (engine, listener) = stalled_socks_engine().await;
+    let server = Arc::clone(&engine).start().await.expect("server");
+    let proxy = server.addresses()[0].1;
+    let stall = || async {
+        let client = socks5_connect(proxy, "127.0.0.1:443".parse().unwrap()).await;
+        let peer = accept_greeting(&listener).await;
+        assert_eq!(engine.tcp_admission_snapshot().active, 1);
+        (client, peer)
+    };
+    let wait = Duration::from_secs(2);
+    let released = |mut client: TcpStream, mut peer: TcpStream| {
+        let engine = Arc::clone(&engine);
+        async move {
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert!(engine.tracker().snapshot().connections.is_empty());
+            let admission = engine.tcp_admission_snapshot();
+            assert_eq!((admission.active, admission.handshake_timeouts), (0, 0));
+        }
+    };
+
+    let (client, peer) = timeout(wait, stall()).await.expect("first setup");
+    let id = engine.tracker().snapshot().connections[0].id;
+    assert!(engine.tracker().close(id));
+    timeout(wait, released(client, peer))
+        .await
+        .expect("API close");
+
+    let (client, peer) = timeout(wait, stall()).await.expect("reuse after close");
+    advance_past_setup_deadline().await;
+    timeout(wait, released(client, peer))
+        .await
+        .expect("outbound timeout");
+
+    let (client, peer) = timeout(wait, stall()).await.expect("reuse after timeout");
+    server.shutdown();
+    timeout(wait, released(client, peer))
+        .await
+        .expect("cancelled handler");
+}
+
+#[tokio::test]
+async fn api_close_cancels_stalled_udp_setup_before_the_protocol_deadline() {
+    timeout(Duration::from_secs(2), async {
+        let (engine, listener) = stalled_socks_engine().await;
+        let (packets, input) = mpsc::channel(1);
+        let (output, mut replies) = mpsc::channel(1);
+        let flow = udp_flow("127.0.0.1:443".parse().unwrap());
+        let handler = Arc::clone(&engine);
+        let task = tokio::spawn(async move { handler.handle_udp(flow, input, output).await });
+        let mut peer = accept_greeting(&listener).await;
+        assert_eq!(engine.tracker().snapshot().connections.len(), 1);
+        engine.tracker().close_all();
+        task.await.expect("UDP handler").expect("API close");
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        assert!(packets.is_closed());
+        assert!(replies.recv().await.is_none());
+        assert!(engine.tracker().snapshot().connections.is_empty());
+    })
+    .await
+    .expect("UDP setup must stop promptly");
+}
+
+#[tokio::test]
+async fn outbound_setup_deadline_leaves_established_tcp_relays_open() {
+    let (proxy, server) = start_proxy().await;
+    let mut client = timeout(Duration::from_secs(2), async {
+        let mut client = socks5_connect(proxy, echo_server().await).await;
+        client.write_u8(1).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 1);
+        client
+    })
+    .await
+    .expect("establish relay");
+    advance_past_setup_deadline().await;
+    client.write_u8(2).await.unwrap();
+    let echo = timeout(Duration::from_secs(2), client.read_u8())
+        .await
+        .expect("idle relay");
+    assert_eq!(echo.unwrap(), 2);
+    server.shutdown();
+}
+
 #[tokio::test]
 async fn tracks_active_connection_bytes() {
     timeout(Duration::from_secs(10), async {
