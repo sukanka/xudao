@@ -123,6 +123,30 @@ async fn standalone_and_tun_capture_check_the_live_device_when_a_pin_is_added() 
 }
 
 #[tokio::test]
+async fn live_download_lookup_does_not_contact_default_bootstrap_servers() {
+    // Stop any engine DNS socket before connect or send, including public defaults.
+    let sockets = OutboundSockets::default().with_egress_selector(|remote| {
+        panic!("download lookup tried to contact engine DNS at {remote}")
+    });
+    let shared = Arc::new(SharedState {
+        sockets,
+        ..SharedState::new()
+    });
+    let mut config = Config::default();
+    add_test_inbound(&mut config);
+    config.dns.use_system_hosts = false;
+    assert!(config.dns.default_nameservers.is_empty());
+    let engine = Engine::with_shared(config, shared).unwrap();
+    let dialer = crate::download_dialer(Some(&engine.current()), false);
+    let addresses = dialer
+        .resolve_direct_addresses("localhost", 443)
+        .await
+        .unwrap();
+    assert!(!addresses.is_empty());
+    assert!(addresses.iter().all(|address| address.ip().is_loopback()));
+}
+
+#[tokio::test]
 async fn reload_provider_and_geo_downloads_cannot_bypass_the_live_socket_policy() {
     let origin = TcpListener::bind(EMBEDDED_DNS_LISTEN).await.unwrap();
     let address = origin.local_addr().unwrap();
@@ -178,8 +202,8 @@ rules: ['GEOSITE,ROUTE,REJECT', 'MATCH,DIRECT']"#
     assert!(!base.join(".xudao-geo/databases.v1").exists());
 }
 
-#[test]
-fn protected_sockets_keep_the_service_policy() {
+#[tokio::test]
+async fn protected_sockets_keep_the_service_policy() {
     let shared = SharedState {
         sockets: OutboundSockets::protected(Arc::default()),
         ..SharedState::new()
@@ -192,4 +216,11 @@ fn protected_sockets_keep_the_service_policy() {
     assert!(egress.is_none());
     assert!(sockets.shares_policy(&shared.sockets));
     assert!(validate_embedded_config(&config).is_err());
+
+    let engine = Engine::with_shared(Config::default(), Arc::new(shared)).unwrap();
+    let download = crate::download_dialer(Some(&engine.current()), false);
+    assert!(matches!(
+        download.resolve_direct_addresses("localhost", 443).await,
+        Err(ProxyError::Unsupported(_))
+    ));
 }

@@ -412,6 +412,15 @@ workspace Clippy, the workspace tests and the lean CLI build. Both default
 TCP capacity profiles held 128 active clients across reload and recovered to
 zero tracked flows.
 
+Local TCP capacity runs used the release build at `f424002`, before
+[ADR 0054](adr/0054-linux-udp-memory.md), with 1,024 and 2,048 concurrent
+clients. At 2,048 clients, the `socket` and `hybrid` profiles each ran for
+about 365 seconds, handled 2,096 connections including replacements at reload
+and completed 737,280 steady-state echoes with no timeouts. Three seconds after
+close, open file descriptor counts matched idle values (23 for `socket`, 16 for
+`hybrid`). RSS stayed above idle on both paths. These results cover TCP
+continuity under this load. Dedicated-host comparisons remain pending.
+
 #### HTTP/3 and UDP pressure
 
 These optional checks use the same trusted daemon and namespace runner.

@@ -36,6 +36,83 @@ async fn cached_destination_survives_reload_without_a_profile_store() {
     assert!(original.map_target(target).is_ok());
 }
 
+#[tokio::test]
+async fn in_flight_dns_and_flows_keep_the_selected_proxy_after_reload() {
+    let mut config = config("198.18.0.0/24");
+    config.outbounds.insert(
+        "P".into(),
+        ConfigOutbound::Socks5(xudao_config::Socks5Outbound {
+            server: "127.0.0.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+        }),
+    );
+    config.groups.insert(
+        "G".into(),
+        ProxyGroup::new("G", GroupKind::Select, vec![DIRECT.into(), "P".into()]),
+    );
+    config.dns.nameservers = vec![DnsServerSpec::parse("udp://127.0.0.1:53#G")];
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let mut server = server_without_listeners(&engine);
+    engine.select_group("g", "p").unwrap();
+    let old = engine.current();
+    let dns_route = |state: &EngineState| {
+        let proxy = state.config.dns.nameservers[0].proxy.as_deref().unwrap();
+        let (name, _, _) = state.dns_proxy_route(proxy, "127.0.0.1", 53).unwrap();
+        name.to_owned()
+    };
+    assert_eq!(dns_route(&old), "P");
+
+    let mut next = config.clone();
+    next.groups.clear();
+    next.dns.nameservers = vec![DnsServerSpec::parse("udp://127.0.0.1:53#P")];
+    server.reload(next).unwrap();
+    assert_eq!(engine.group_now("G"), None);
+    assert_eq!(dns_route(&engine.current()), "P");
+    // An old DNS request or a flow paused in sniffing can choose its route this late.
+    assert_eq!(dns_route(&old.dns_dialer.engine().unwrap()), "P");
+    assert_eq!(
+        old.resolve_flow_route("G", None).unwrap().outbound_name,
+        "P"
+    );
+
+    server.reload(config).unwrap();
+    assert_eq!(engine.group_now("G").as_deref(), Some(DIRECT));
+    assert_eq!(dns_route(&old), "P");
+}
+
+#[tokio::test]
+async fn staged_update_inherits_the_last_live_choice_and_fences_retired_writes() {
+    let mut config = config("198.18.0.0/24");
+    config.groups.insert(
+        "G".into(),
+        ProxyGroup::new("G", GroupKind::Select, vec![DIRECT.into(), REJECT.into()]),
+    );
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let server = server_without_listeners(&engine);
+    let old = engine.current();
+    config.groups.clear();
+    config.groups.insert(
+        "g".into(),
+        ProxyGroup::new("g", GroupKind::Select, vec![DIRECT.into(), "reject".into()]),
+    );
+    let staged = EngineState::build(config, Arc::clone(&engine.shared), Some(&old)).unwrap();
+    engine.select_group("G", REJECT).unwrap();
+    server
+        .generation
+        .lock()
+        .unwrap()
+        .install_data_state(&old, &staged, KernelStage::default());
+    assert_eq!(engine.group_now("G").as_deref(), Some("reject"));
+    assert!(old.select_group("G", DIRECT).is_err());
+    assert_eq!(engine.current().resolve_route(GLOBAL, 0).unwrap().0, REJECT);
+
+    engine.select_group("g", DIRECT).unwrap();
+    assert_eq!(engine.current().resolve_route(GLOBAL, 0).unwrap().0, DIRECT);
+    assert_eq!(old.resolve_route(GLOBAL, 0).unwrap().0, REJECT);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listener_only_issues_new_fake_ips_after_the_engine_can_route_them() {
     use hickory_proto::op::{MessageType, Query};
@@ -77,15 +154,15 @@ async fn listener_only_issues_new_fake_ips_after_the_engine_can_route_them() {
 
     config.dns.hosts.clear();
     let reload = {
-        // retain_groups takes the selector lock before the counter lock. Hold the
-        // latter so the listener can answer while the engine still uses the old state.
+        // Pause publication after retirement but before the allocator handoff.
+        let old = engine.current();
         let _hold = engine.shared.group_counters.read().unwrap();
         let reload = tokio::task::spawn_blocking(move || {
             server.reload(config).expect("reload");
             server
         });
         let start = Instant::now();
-        while engine.shared.group_selection.try_read().is_ok() {
+        while *old.generation_active.read().unwrap() {
             assert!(
                 start.elapsed() < Duration::from_secs(3),
                 "reload did not reach group update"

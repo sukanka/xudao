@@ -268,8 +268,9 @@ before spawning each handler and release it when the handler exits. DNS UDP
 requests, DNS TCP sessions and controller WebSockets have independent limits.
 [ADR 0051](adr/0051-linux-admission.md)
 
-Linux TUN and transparent UDP sockets share one relay implementation. A
-`QueuedUdpHandler` supplies byte budgets outside the reloadable snapshot.
+Linux TUN and transparent UDP sockets share one relay implementation. The
+daemon's `Engine` implements `QueuedUdpHandler` and owns the byte budgets
+outside the reloadable snapshot.
 The [queue limits](config.md#linux-transparent-udp-queues) cover 32 MiB of
 ingress and 16 MiB of replies, including captured DNS. Each reply keeps its
 reservation through writer handoff. Plain per-flow channels remain available
@@ -339,7 +340,8 @@ compare kernel plans with userspace first match.
   and resolver apply it to eligible new sockets independently of TUN detection.
   The live capture device and optional route monitor survive pin changes.
   SIGHUP uses the published socket policy for literal-IP `proxy: DIRECT` seeds
-  and managed geo downloads. Scheduled geo refreshes use the same policy.
+  and TCP connections for managed geo downloads. Scheduled geo refreshes use
+  the same policy. The system resolver handles geo origin and redirect hostnames.
   [Cold-start exceptions](config.md#linux-outbound-interface) · [ADR 0053](adr/0053-linux-interface-pin.md)
 - Linux rejects changes to `max_tcp_connections` on reload. Restart to add,
   remove, rename or rebind inbounds, change their protocols or `block_quic`,

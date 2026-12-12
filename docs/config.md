@@ -1067,9 +1067,11 @@ The candidate must pass routing, DNS and engine validation before publication.
 A failed load leaves the last accepted cache in place. Failed SIGHUP and
 scheduled attempts keep the running snapshot in place as well.
 
-Geo downloads use direct HTTP(S). Cold `run` and online `check` use system DNS.
-SIGHUP and scheduled refreshes use the running engine's bootstrap resolver for
-origins and redirects, with its [active socket policy](#linux-outbound-interface).
+Geo downloads use direct HTTP(S) and system DNS for origin and redirect
+hostnames. Lookups follow system routing even when the download socket is
+pinned. During SIGHUP and scheduled refreshes, each TCP connection uses the
+[active socket policy](#linux-outbound-interface), including any applicable
+interface pin and bypass mark. Cold `run` and online `check` omit the global pin.
 HTTPS verifies certificates against public roots. Requests accept up to ten
 redirects and reject URL user information and HTTPS downgrades. Each database
 has a 256 MiB body limit and a 180-second total deadline covering DNS,
@@ -1187,7 +1189,7 @@ adds no mark. Transparent capture keeps its `0x4` bypass mark.
 
 Add, change or clear the pin on reload. New flows use the new policy, existing
 sockets keep their device and a rejected reload leaves the old policy in force.
-While staging SIGHUP, literal-IP provider downloads with `proxy: DIRECT` and
+During SIGHUP, TCP sockets for literal-IP `proxy: DIRECT` provider seeds and
 [managed geo downloads](#automatic-acquisition-on-linux) use the **current**
 interface policy, bypass mark and TCP options. A new pin takes effect only
 once the reload succeeds. Scheduled geo updates and live provider refreshes
@@ -1932,9 +1934,9 @@ of the protocol-specific limits is pending.
 
 The TUN and transparent socket backends use the same limits, including on
 fallback. The relay admits up to 8,192 flows, with 256 slots per direction
-per flow and 1,024 slots in the shared writer. With engine queue accounting,
-local and forwarded IPv4/IPv6 traffic and captured DNS share two fixed budgets
-across reloads. Neither budget guarantees space to any one flow.
+per flow and 1,024 slots in the shared writer. Local and forwarded IPv4/IPv6
+traffic and captured DNS share two fixed budgets across reloads. Neither
+budget guarantees space to any one flow.
 
 - **Ingress (32 MiB)** charges `max(64, payload.len())` bytes before copying.
   The first dequeue by the sniffer or relay releases the charge.
@@ -2185,15 +2187,15 @@ closed at capacity and `handshakeTimeouts` counts only expired inbound handshake
 `emfile` and `enfile` count proxy accept failures due to process and system
 file limits respectively. Counters survive reloads.
 
-Linux builds with [transparent UDP queue accounting](#linux-transparent-udp-queues)
-report a top-level `udpQueues` object in the same HTTP and WebSocket snapshots
-under the same access controls. Each of `ingress` and `replies` reports the
+Linux HTTP and WebSocket snapshots also include a top-level `udpQueues` object
+for [transparent UDP queues](#linux-transparent-udp-queues), even with no active
+flows. The same access controls apply. `ingress` and `replies` each report the
 budget (`limitBytes`), current reservations (`chargedBytes`), high-water mark
 (`peakBytes`) and cumulative byte refusals (`byteDrops`). At the `udpQueues`
 level, `flowDrops`, `ingressSlotDrops` and `writerSlotDrops` count datagrams
 dropped at a full flow table, per-flow ingress queue or shared writer queue,
 respectively. Channel closure is excluded. Fields are sampled independently.
-Peaks and drop counts survive reloads. An absent object means no data is available.
+Peaks and drop counts survive reloads.
 
 `chains` records the route taken when the flow was selected. The first element
 is the leaf outbound and the remaining elements are the innermost through
