@@ -1,0 +1,158 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use tempfile::tempdir;
+use xudao_config::{
+    ConfigLoadOptions, Outbound, ProviderSource, load_from_path_with_base,
+    prepare_from_path_with_options, prepare_from_path_with_profile,
+};
+use xudao_rules::{Rule, RuleSetMatcher};
+
+fn write_dropin(dir: &Path, native: &str, yaml: &str) -> PathBuf {
+    let path = dir.join("config.toml");
+    fs::write(dir.join("mihomo.yaml"), yaml).unwrap();
+    let header = "version = 1\ninclude = 'mihomo.yaml'\ninbounds.mixed.listen = '127.0.0.1:7890'";
+    fs::write(&path, format!("{header}\n{native}")).unwrap();
+    path
+}
+
+fn assert_ads_rule(rule: &Rule, target: &str, domain: &str) {
+    assert_eq!(rule.target(), target);
+    assert!(matches!(
+        rule,
+        Rule::RuleSet { name, matcher: RuleSetMatcher::Domain(set), .. }
+            if name == "ads" && set.matches(domain)
+    ));
+}
+
+#[test]
+fn native_rules_follow_included_provider_updates_in_the_data_directory() {
+    let configs = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let domains = data.path().join("domains.yaml");
+    fs::write(&domains, "payload: [ads.example]\n").unwrap();
+    let native = "rules = [{ type = 'rule-set', provider = 'ads', target = 'REJECT' }]";
+    let yaml = r"
+rule-providers:
+  ads: {type: file, behavior: domain, path: domains.yaml}
+rules: ['RULE-SET,unused,DIRECT']
+";
+    let path = write_dropin(configs.path(), native, yaml);
+    let config = load_from_path_with_base(&path, data.path()).unwrap().config;
+    assert_eq!(config.rule_provider_caches["ads"].path, domains);
+    assert_eq!(config.rules.len(), 1);
+    assert_ads_rule(&config.rules[0], "REJECT", "ads.example");
+
+    fs::write(&domains, "payload: [new.example, other.example]\n").unwrap();
+    let next = config
+        .prepare_provider_update(&config.rules, ProviderSource::Rule, "ads", None)
+        .unwrap()
+        .config
+        .expect("changed rules");
+    assert_eq!(next.rule_providers["ads"].rule_count, 2);
+    assert_ads_rule(&next.rules[0], "REJECT", "new.example");
+}
+
+#[test]
+fn included_rules_use_native_providers_before_remote_lookup() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("ads.yaml"), "payload: [local.example]\n").unwrap();
+    let native = "rule-providers.ads = { type = 'file', behavior = 'domain', path = 'ads.yaml' }";
+    let remote = r"
+rule-providers:
+  ads: {type: http, behavior: domain, path: missing.yaml, url: 'http://127.0.0.1:1/ads'}
+";
+    let offline = ConfigLoadOptions {
+        allow_network: false,
+    };
+    for providers in ["", remote] {
+        let yaml = format!("{providers}\nrules: ['RULE-SET,ads,DIRECT']");
+        let path = write_dropin(dir.path(), native, &yaml);
+        let prepared = prepare_from_path_with_options(&path, dir.path(), None, offline).unwrap();
+        assert_ads_rule(&prepared.loaded.config.rules[0], "DIRECT", "local.example");
+    }
+}
+
+#[test]
+fn proxy_refresh_and_http_publication_keep_the_accepted_routes_until_reload() {
+    let configs = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let nodes = data.path().join("nodes.yaml");
+    fs::write(&nodes, "proxies: [{name: old, type: direct}]\n").unwrap();
+    let native = r"
+profile.store-selected = true
+outbounds.via = { type = 'direct' }
+proxy-groups.route = { type = 'select', proxies = ['REJECT', 'via'] }
+[rule-providers.ads]
+type = 'http'
+behavior = 'domain'
+url = 'http://127.0.0.1:1/ads'
+path = 'ads.yaml'
+proxy = 'route'
+interval = '1h'
+";
+    let yaml = r"
+profile: {store-selected: false}
+proxy-providers:
+  feed: {type: file, path: nodes.yaml, override: {additional-prefix: 'live-'}}
+proxy-groups:
+  - {name: pool, type: select, use: [feed]}
+  - {name: route, type: select, use: [feed]}
+rule-providers:
+  ads: {type: http, behavior: domain, path: unused, url: invalid}
+  peer: {type: http, behavior: domain, proxy: route, path: peer.yaml, url: 'http://127.0.0.1:1/peer'}
+rules: ['RULE-SET,ads,pool', 'RULE-SET,peer,route', 'MATCH,route']
+";
+    let path = write_dropin(configs.path(), native, yaml);
+    let prepared = prepare_from_path_with_profile(
+        &path,
+        data.path(),
+        &|config, outbound, _, _| {
+            assert!(config.profile.store_selected);
+            assert_eq!(outbound, "via");
+            assert_eq!(config.outbounds["via"], Outbound::Direct);
+            Ok(b"payload: [ads.example]\n".to_vec())
+        },
+        Some(&|| Ok(BTreeMap::from([("route".into(), "via".into())]))),
+    )
+    .unwrap();
+    assert_eq!(prepared.selections["route"], "via");
+    let config = prepared.publish().unwrap().config;
+    assert_eq!(config.rule_provider_caches["ads"].interval_secs, Some(3600));
+    assert_eq!(config.rule_providers["peer"].rule_count, 1);
+    assert_ads_rule(&config.rules[0], "pool", "ads.example");
+    assert_eq!(config.groups["pool"].members, ["live-old"]);
+    assert_eq!(config.groups["route"].members, ["REJECT", "via"]);
+
+    let edited_native = native.replace("REJECT", "DIRECT");
+    let edited_yaml = yaml.replace("live-", "pending-");
+    write_dropin(configs.path(), &edited_native, &edited_yaml);
+    fs::write(&nodes, "proxies: [{name: new, type: direct}]\n").unwrap();
+    let next = config
+        .prepare_provider_update(&config.rules, ProviderSource::Proxy, "feed", None)
+        .unwrap()
+        .config
+        .expect("changed subscription");
+    assert_eq!(next.groups["pool"].members, ["live-new"]);
+    assert_eq!(next.groups["route"].members, ["REJECT", "via"]);
+    assert_eq!(next.rule_provider_caches, config.rule_provider_caches);
+    assert!(!next.outbounds.contains_key("live-old"));
+
+    let cache = data.path().join("ads.yaml");
+    let body = b"payload: [changed.example]\n";
+    let source = next.provider_source.as_ref().unwrap();
+    source
+        .publish_candidate(&cache, body.to_vec(), |candidate| {
+            assert_eq!(candidate.groups, next.groups);
+            assert_eq!(candidate.rule_provider_caches, config.rule_provider_caches);
+            assert_ads_rule(&candidate.rules[0], "pool", "changed.example");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fs::read(cache).unwrap(), body);
+
+    let reloaded = load_from_path_with_base(&path, data.path()).unwrap().config;
+    assert_eq!(reloaded.groups["pool"].members, ["pending-new"]);
+    assert_eq!(reloaded.groups["route"].members, ["DIRECT", "via"]);
+}
