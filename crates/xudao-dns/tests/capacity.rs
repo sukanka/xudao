@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use hickory_proto::op::Message;
 use hickory_proto::rr::{RData, RecordType};
+#[cfg(target_os = "linux")]
+use nix::sys::resource::{self, Resource::RLIMIT_NOFILE};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -15,6 +17,18 @@ use xudao_dns::{DnsService, ListenerOptions, Resolver, ResolverOptions, start_wi
 const LOOPBACK: &str = "127.0.0.1:0";
 const ANSWER: [u8; 4] = [192, 0, 2, 42];
 const DEADLINE: Duration = Duration::from_secs(2);
+
+fn expected_capacity() -> u16 {
+    #[cfg(target_os = "linux")]
+    {
+        let (soft, _) = resource::getrlimit(RLIMIT_NOFILE).expect("soft descriptor limit");
+        (soft / 16).clamp(1, 256) as u16
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        256
+    }
+}
 
 fn local_resolver() -> Arc<Resolver> {
     let options = ResolverOptions {
@@ -69,27 +83,33 @@ async fn udp_query(addr: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
+async fn fill_tcp(addr: SocketAddr, limit: u16) -> io::Result<Vec<TcpStream>> {
+    let mut held = Vec::new();
+    for id in 0..limit {
+        let mut stream = TcpStream::connect(addr).await?;
+        // A completed handshake alone could still be in the kernel backlog.
+        tcp_query(&mut stream, id).await?;
+        held.push(stream);
+    }
+    let mut excess = TcpStream::connect(addr).await?;
+    assert_eq!(excess.read(&mut [0]).await?, 0);
+    Ok(held)
+}
+
 #[tokio::test]
 async fn idle_tcp_sessions_leave_udp_available_and_release_on_close() -> io::Result<()> {
     let service = start(local_resolver()).await;
     let addr = service.listen_addr();
+    let limit = expected_capacity();
     timeout(DEADLINE, async {
-        let mut held = Vec::new();
-        for id in 0..256 {
-            let mut stream = TcpStream::connect(addr).await?;
-            // A completed handshake alone could still be in the kernel backlog.
-            tcp_query(&mut stream, id).await?;
-            held.push(stream);
-        }
+        let mut held = fill_tcp(addr, limit).await?;
         udp_query(addr).await?;
-        let mut excess = TcpStream::connect(addr).await?;
-        assert_eq!(excess.read(&mut [0]).await?, 0);
 
         let mut released = held.pop().expect("held session");
         released.shutdown().await?;
         assert_eq!(released.read(&mut [0]).await?, 0);
         let mut replacement = TcpStream::connect(addr).await?;
-        tcp_query(&mut replacement, 256).await?;
+        tcp_query(&mut replacement, limit).await?;
         held.push(replacement);
 
         drop(service);
@@ -101,49 +121,63 @@ async fn idle_tcp_sessions_leave_udp_available_and_release_on_close() -> io::Res
     .await?
 }
 
+fn upstream_resolver(upstream: &UdpSocket) -> io::Result<Arc<Resolver>> {
+    let options = ResolverOptions::new([format!("udp://{}", upstream.local_addr()?)]);
+    Ok(Arc::new(Resolver::new(options).expect("upstream resolver")))
+}
+
+async fn fill_udp(
+    addr: SocketAddr,
+    upstream: &UdpSocket,
+    limit: u16,
+) -> io::Result<(UdpSocket, SocketAddr)> {
+    let client = UdpSocket::bind(LOOPBACK).await?;
+    client.connect(addr).await?;
+    let mut buffer = [0; 512];
+    let mut last_peer = None;
+    for id in 0..limit {
+        let request = probe(id);
+        client.send(&request).await?;
+        let (n, peer) = upstream.recv_from(&mut buffer).await?;
+        assert_eq!(buffer[..n], request);
+        last_peer = Some(peer);
+    }
+    Ok((client, last_peer.expect("pending UDP request")))
+}
+
 #[tokio::test]
 async fn pending_udp_queries_leave_tcp_available_and_cancel_on_shutdown() -> io::Result<()> {
     let upstream = UdpSocket::bind(LOOPBACK).await?;
-    let options = ResolverOptions::new([format!("udp://{}", upstream.local_addr()?)]);
-    let resolver = Arc::new(Resolver::new(options).expect("upstream resolver"));
+    let resolver = upstream_resolver(&upstream)?;
     let pending = Arc::downgrade(&resolver);
     let service = start(resolver).await;
     let addr = service.listen_addr();
-    let client = UdpSocket::bind(LOOPBACK).await?;
-    client.connect(addr).await?;
+    let limit = expected_capacity();
     timeout(DEADLINE, async {
+        let (client, last_peer) = fill_udp(addr, &upstream, limit).await?;
         let mut buffer = [0; 512];
-        let mut held = Vec::new();
-        for id in 0..256 {
-            let request = probe(id);
-            client.send(&request).await?;
-            let (n, peer) = upstream.recv_from(&mut buffer).await?;
-            assert_eq!(buffer[..n], request);
-            held.push((request, peer));
-        }
 
         let mut stream = TcpStream::connect(addr).await?;
         let reload = async {
             let (n, peer) = upstream.recv_from(&mut buffer).await?;
-            assert_eq!(buffer[..n], probe(257));
+            assert_eq!(buffer[..n], probe(limit + 1));
             service.replace_resolver(local_resolver());
             let response = support::response_bytes(&buffer[..n], ANSWER);
             upstream.send_to(&response, peer).await
         };
-        tokio::try_join!(tcp_query(&mut stream, 257), reload)?;
+        tokio::try_join!(tcp_query(&mut stream, limit + 1), reload)?;
 
         // The same TCP session sees the new hosts entry. UDP still has no free slot.
-        client.send(&probe(256)).await?;
-        tcp_query(&mut stream, 258).await?;
+        client.send(&probe(limit)).await?;
+        tcp_query(&mut stream, limit + 2).await?;
         assert_eq!(
             client.try_recv(&mut buffer).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
 
-        let (request, peer) = held.pop().expect("pending UDP request");
-        let response = support::response_bytes(&request, ANSWER);
-        upstream.send_to(&response, peer).await?;
-        for id in [255, 256] {
+        let response = support::response_bytes(&probe(limit - 1), ANSWER);
+        upstream.send_to(&response, last_peer).await?;
+        for id in [limit - 1, limit] {
             let n = client.recv(&mut buffer).await?;
             check_answer(&buffer[..n], id);
         }

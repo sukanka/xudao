@@ -19,8 +19,7 @@ pub use crate::error::DnsError;
 mod udp;
 
 const EPHEMERAL_BIND_RETRIES: usize = 8;
-const MAX_UDP_REQUESTS: usize = 256;
-const MAX_TCP_SESSIONS: usize = 256;
+const MAX_PER_TRANSPORT: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -119,7 +118,22 @@ pub async fn start(options: Options, map: Arc<DomainMap>) -> Result<DnsService, 
     .await
 }
 
+#[cfg(target_os = "linux")]
+fn limit_from_nofile(soft: libc::rlim_t) -> usize {
+    // Both pools can fill at once. Leave room for inbounds, outbound dials and probes.
+    (soft / 16).clamp(1, MAX_PER_TRANSPORT as libc::rlim_t) as usize
+}
+
 pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService, DnsError> {
+    #[cfg(target_os = "linux")]
+    let per_transport = {
+        use nix::sys::resource::{Resource, getrlimit};
+        let (soft, _) = getrlimit(Resource::RLIMIT_NOFILE).map_err(io::Error::from)?;
+        limit_from_nofile(soft)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let per_transport = MAX_PER_TRANSPORT;
+
     let (listen, udp, tcp) = bind_pair(
         options.listen,
         |address| bind_udp(address, options.mark),
@@ -138,8 +152,12 @@ pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService,
     let tcp = TcpListener::from_std(tcp)?;
 
     let resolver = Arc::new(ArcSwap::from(options.resolver));
-    let udp_handle = tokio::spawn(udp_loop(Arc::new(udp), Arc::clone(&resolver)));
-    let tcp_handle = tokio::spawn(tcp_loop(tcp, Arc::clone(&resolver)));
+    let udp_handle = tokio::spawn(udp_loop(
+        Arc::new(udp),
+        Arc::clone(&resolver),
+        per_transport,
+    ));
+    let tcp_handle = tokio::spawn(tcp_loop(tcp, Arc::clone(&resolver), per_transport));
 
     Ok(DnsService {
         listen,
@@ -242,7 +260,7 @@ impl ListenerBackoff {
     }
 }
 
-async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>) {
+async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>, limit: usize) {
     let mut backoff = ListenerBackoff::default();
     let mut buffer = vec![0u8; 65_535];
     let mut requests = JoinSet::new();
@@ -250,7 +268,7 @@ async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>) 
         let received = tokio::select! {
             biased;
             _ = requests.join_next(), if !requests.is_empty() => continue,
-            received = socket.recv(&mut buffer), if requests.len() < MAX_UDP_REQUESTS => received,
+            received = socket.recv(&mut buffer), if requests.len() < limit => received,
         };
         let (length, peer, source) = match received {
             Ok(result) => result,
@@ -295,7 +313,7 @@ async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>) 
     }
 }
 
-async fn tcp_loop(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>) {
+async fn tcp_loop(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>, limit: usize) {
     let mut backoff = ListenerBackoff::default();
     let mut sessions = JoinSet::new();
     loop {
@@ -313,7 +331,7 @@ async fn tcp_loop(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>) {
         };
         backoff.reset();
         // Do not queue a socket behind persistent sessions that may never close.
-        if sessions.len() >= MAX_TCP_SESSIONS {
+        if sessions.len() >= limit {
             continue;
         }
         let resolver = Arc::clone(&resolver);
@@ -561,6 +579,18 @@ mod tests {
             .expect("response timeout")
             .expect("client recv");
         Message::from_vec(&buffer[..length]).expect("response parse")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transport_limit_reserves_descriptors_and_caps_large_limits() {
+        assert_eq!(limit_from_nofile(0), 1);
+        assert_eq!(limit_from_nofile(31), 1);
+        assert_eq!(limit_from_nofile(32), 2);
+        assert_eq!(limit_from_nofile(512), 32);
+        assert_eq!(limit_from_nofile(4095), 255);
+        assert_eq!(limit_from_nofile(4096), 256);
+        assert_eq!(limit_from_nofile(libc::RLIM_INFINITY), 256);
     }
 
     #[cfg(unix)]
