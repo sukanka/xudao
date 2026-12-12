@@ -8,7 +8,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
-use xudao_proxy::{ConnectionMeta, Dialer, InboundType, Target, TargetHost, TrafficHandler};
+use xudao_proxy::{
+    AcceptBackoff, ConnectionMeta, Dialer, InboundType, Target, TargetHost, TrafficHandler,
+};
 
 use crate::DataPathError;
 use crate::nft;
@@ -338,13 +340,26 @@ async fn accept(
     // Only this accept loop owns the sender. Startup rollback aborts the loop
     // and closes every handler's receiver, while rule reloads keep it alive.
     let (lifetime, _) = watch::channel(());
+    let admission = handler.tcp_admission();
+    let mut backoff = AcceptBackoff::default();
+    let mut accept_errors = 0u64;
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                backoff.reset();
+                let permit = if let Some(admission) = &admission {
+                    let Some(permit) = admission.try_acquire() else {
+                        continue;
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
                 let mut shutdown = lifetime.subscribe();
                 let handler = Arc::clone(&handler);
                 let inbound = Arc::clone(&inbound);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let meta = ConnectionMeta {
                         inbound,
                         inbound_port: proxy_port,
@@ -363,8 +378,14 @@ async fn accept(
                 });
             }
             Err(error) => {
-                tracing::warn!(%error, "tproxy accept failed");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if let Some(admission) = &admission {
+                    admission.record_accept_error(&error);
+                }
+                accept_errors = accept_errors.saturating_add(1);
+                if accept_errors.is_power_of_two() {
+                    tracing::warn!(%error, accept_errors, "tproxy accept failed");
+                }
+                tokio::time::sleep(backoff.delay(&error)).await;
             }
         }
     }
