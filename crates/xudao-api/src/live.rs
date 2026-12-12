@@ -267,6 +267,22 @@ impl Snapshot {
                         "emfile": admission.emfile,
                         "enfile": admission.enfile,
                     });
+                    let queues = state.engine.udp_queue_snapshot();
+                    let mut udp = json!({
+                        "flowDrops": queues.flow_drops,
+                        "ingressSlotDrops": queues.ingress_slot_drops,
+                        "writerSlotDrops": queues.writer_slot_drops,
+                    });
+                    for (name, budget) in [("ingress", queues.ingress), ("replies", queues.replies)]
+                    {
+                        udp[name] = json!({
+                            "limitBytes": budget.limit_bytes,
+                            "chargedBytes": budget.charged_bytes,
+                            "peakBytes": budget.peak_bytes,
+                            "byteDrops": budget.byte_drops,
+                        });
+                    }
+                    response["udpQueues"] = udp;
                 }
                 Ok(response)
             }
