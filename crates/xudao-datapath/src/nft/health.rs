@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{DataPathError, NFT_PROGRAM, TABLE_NAME, TABLE_OWNER, is_missing_object};
+use super::{Capture, DataPathError, NFT_PROGRAM, TABLE_NAME, TABLE_OWNER, is_missing_object};
 
-const MAX_LISTING: usize = 16 * 1024 * 1024;
+pub(super) const MAX_LISTING: usize = 16 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
@@ -79,7 +79,12 @@ impl Listing {
             if let Some(rule) = entry.rule
                 && matches!(
                     rule.chain.as_str(),
-                    "prerouting" | "output_nat" | "output_udp" | "output_filter"
+                    "prerouting"
+                        | "output_nat"
+                        | "output_udp"
+                        | "output_filter"
+                        | "input_udp"
+                        | "postrouting_udp"
                 )
             {
                 rules.push(rule);
@@ -91,11 +96,22 @@ impl Listing {
         })
     }
 
-    pub fn capture_rules(self, hybrid: bool, block_quic: bool) -> Result<Vec<Rule>, DataPathError> {
+    pub fn capture_rules(
+        self,
+        capture: Capture<'_>,
+        block_quic: bool,
+    ) -> Result<Vec<Rule>, DataPathError> {
+        let socket = match capture {
+            #[cfg(feature = "ebpf")]
+            Capture::Socket(_) => true,
+            Capture::Tcp | Capture::Tun(_) => false,
+        };
         for (chain, required) in [
             ("prerouting", true),
             ("output_nat", true),
-            ("output_udp", hybrid),
+            ("output_udp", !matches!(capture, Capture::Tcp)),
+            ("input_udp", socket),
+            ("postrouting_udp", socket),
             ("output_filter", block_quic),
         ] {
             if required && !self.rules.iter().any(|rule| rule.chain == chain) {
@@ -261,6 +277,15 @@ mod tests {
 
     const OWNER: &str = "xudao-datapath pid=23 tun=xu0";
 
+    fn hybrid() -> Capture<'static> {
+        Capture::Tun(super::super::UdpCapture {
+            device: "xu0",
+            ipv6: true,
+            dns_targets: Default::default(),
+            route_exclude: &[],
+        })
+    }
+
     fn listing() -> Value {
         json!({"nftables": [
             {"metainfo": {"json_schema_version": 1}},
@@ -301,7 +326,7 @@ mod tests {
     #[test]
     fn a_replacement_or_dormant_table_loses_capture() {
         let mut json = listing();
-        let rules = parse(&json).capture_rules(true, false).expect("rules");
+        let rules = parse(&json).capture_rules(hybrid(), false).expect("rules");
         assert!(parse(&json).check(OWNER, Some(18), &rules).is_err());
         assert!(!parse(&json).table.owned_by(OWNER, Some(18)));
         json["nftables"][1]["table"]["flags"] = json!(["dormant"]);
@@ -316,7 +341,7 @@ mod tests {
     #[test]
     fn extra_ebpf_rules_are_valid_but_cannot_mask_flushed_capture() {
         let mut json = listing();
-        let rules = parse(&json).capture_rules(true, false).expect("hybrid");
+        let rules = parse(&json).capture_rules(hybrid(), false).expect("hybrid");
         let entries = json["nftables"].as_array_mut().expect("entries");
         entries.extend([
             json!({"rule": {"chain": "prerouting", "handle": 20, "comment": "xudao eBPF direct"}}),
@@ -340,9 +365,9 @@ mod tests {
     fn standalone_does_not_require_udp_or_quic_filter() {
         let mut json = listing();
         json["nftables"].as_array_mut().expect("entries").pop();
-        assert!(parse(&json).capture_rules(false, false).is_ok());
-        assert!(parse(&json).capture_rules(true, false).is_err());
-        assert!(parse(&json).capture_rules(false, true).is_err());
+        assert!(parse(&json).capture_rules(Capture::Tcp, false).is_ok());
+        assert!(parse(&json).capture_rules(hybrid(), false).is_err());
+        assert!(parse(&json).capture_rules(Capture::Tcp, true).is_err());
     }
 
     #[test]

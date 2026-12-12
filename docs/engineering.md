@@ -57,11 +57,12 @@ in the workspace suite.
 Do not run `--all-features` blindly: platform-specific and eBPF features are not
 compatible with every target. Use the CI feature matrix.
 
-eBPF build and verification:
+Build and verify the generic Linux object before building the daemon. Use
+`--gki` for the separate Android GKI 6.1 object.
 
 ```sh
 cargo xtask ebpf build         # target/ebpf/xudao-ebpf.o
-cargo xtask ebpf verify        # checks the object and its .BTF section
+cargo xtask ebpf verify        # checks both the outer and nested ELF sections
 cargo xtask ebpf build --gki   # target/ebpf/xudao-ebpf-gki.o
 cargo xtask ebpf verify --gki
 cargo build --release -p xudao # default features include eBPF
@@ -73,14 +74,18 @@ cargo build --release -p xudao --no-default-features  # lean, no aya
   `cargo`/`rustc` from `PATH`, `CARGO`, or `RUSTC`, and `bpf-linker` from
   `CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER`, `PATH`, or `~/.cargo/bin`.
   `crates/xudao-ebpf/build-ebpf.sh` is the equivalent script for the generic
-  object and also honors `BPF_LINKER`. `verify` uses `llvm-readelf` when
-  available and otherwise scans the section-name table; it fails when `.BTF` is
-  absent. `bpftool` is an optional diagnostic.
+  object and also honors `BPF_LINKER`.
+- The generic build embeds a UDP-only ELF in `xudao_udp_elf` on its second
+  pass. `cargo xtask ebpf verify` reads both ELF section tables directly. It
+  checks `classifier`, `.maps`, `.BTF` and the respective ABI section in each
+  ELF, plus `socket` in the outer object. `verify --gki` expects only the LAN
+  classifier and rejects the local TCP and nested UDP sections.
+- A legacy four-map ABI 3 object still works for classification. Generic
+  verification requires the nested ELF. Rebuild the object and then the daemon
+  for UDP socket support. [Object layout](../crates/xudao-ebpf/README.md#ebpf-object)
 - The build uses `bpfel-unknown-none`, `-Z build-std=core`, `panic=abort`,
-  `opt-level=3`, LTO, and one codegen unit. `RUSTFLAGS` contains
-  `-C debuginfo=2 -C link-arg=--btf` and
-  `--remap-path-prefix=<workspace>=/xudao`; the remap keeps BTF/DWARF
-  independent of the checkout path. The output is a relocatable object with
+  `opt-level=3`, LTO, and one codegen unit. `xtask` sets `RUSTFLAGS` to
+  `-C debuginfo=2 -C link-arg=--btf`. The output is a relocatable object with
   `.BTF`, `.BTF.ext`, `.maps`, and the `classifier` section.
 - The object is not committed. `xudao-datapath/build.rs` embeds
   `XUDAO_EBPF_OBJECT` when set, otherwise `target/ebpf/xudao-ebpf.o`. A missing
@@ -182,8 +187,8 @@ snapshots for configuration. Measure before optimizing.
 ## 10. eBPF
 
 - `aya` + CO-RE; no kernel headers at runtime.
-- BTF is required for the Linux fast path and CO-RE features; if unavailable,
-  log clearly and fall back to TPROXY.
+- BTF is required for Linux eBPF. Log unavailable paths and apply the
+  [configured fallback policy](config.md#41-ebpf-fast-path).
 - Build separate profiles when necessary:
   - modern Linux: netkit/`bpf_redirect_peer` when the kernel has the relevant
     fixes;
@@ -217,6 +222,11 @@ to validate delayed DIRECT marks. Keep existing conntrack marks and the UDP
 request consumer reachable through the transition. The transport fallback
 also reserves netfilter ingress and prerouting to protect the tuple checked
 at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)
+
+Only `ebpf.udp_socket` loads `xudao_udp_elf`. The `XUDAO_UDP_SOCKS` sockmap
+has its own ABI version in `xudao_udp_abi`. Reserve nftables and
+policy routing before attaching TCX ingress on `lo`. Keep both the link and
+sockets alive across rule reloads. [ADR 0048](adr/0048-ebpf-udp-socket.md)
 
 ## 11. Android and JNI
 
@@ -288,6 +298,23 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
   permission failure with no verifier log maps to the latter. Do not add
   capabilities, raise memlock, or weaken the unit.
 
+  The manual job runs both [UDP socket profiles](../tests/netns/ebpf_udp_socket.py).
+  For a standalone run, use Python 3.12+ with `os.setns` and `os.CLONE_NEWNET`,
+  a TCX-aware `bpftool` and an absolute path to the trusted Linux daemon built
+  above. The kernel needs TCX, `bpf_sk_assign`, veth and nftables TPROXY and FIB
+  support. Have `nft_compat` and `xt_bpf` available before the combined run.
+
+  ```sh
+  sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --bin /absolute/path/to/xudao
+  sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --profile combined --bin /absolute/path/to/xudao
+  ```
+
+  The default `no-plan` profile checks dual-stack assignment, TPROXY delivery
+  of TCX misses and forwarded UDP, reply tuples, reload, required startup
+  failure and cleanup. It tests hybrid fallback when TUN is already available.
+  `combined` tests local TCP DIRECT alongside UDP delivery and checks that
+  losing the owned TCX link causes a nonzero exit. Both use an empty LAN list.
+
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the
   `tun_netns`, `udp_netns`, `tcp_netns`, and `forwarder` ignored fixtures for
@@ -353,12 +380,14 @@ The workflow lives in `.github/workflows/ci.yml`.
   runs `cargo xtask ebpf build`/`verify` and the `--gki` variants.
 - Dispatch `netns` manually with `workflow_dispatch` and `netns` enabled on a
   trusted revision. The `xudao-netns` self-hosted Linux x64 runner needs a
-  non-root account with passwordless sudo, Linux 6.18+ with BTF, IPv6, TUN,
-  unprivileged user namespaces, nftables with TPROXY and NFQUEUE, and preloaded
-  `nft_compat` and `xt_bpf`. Provide at least three available CPUs, iproute2,
-  `bpftool`, `ethtool`, Python 3, util-linux, `sysctl`, `timeout` and a local
-  `nobody` account. UID 65534 must be able to execute the built daemon for the
-  service profile. Missing prerequisites or ignored tests fail the job.
+  non-root account with passwordless sudo, Linux 6.18+ with BTF, IPv6, TUN, TCX
+  and `bpf_sk_assign`, unprivileged user namespaces, nftables with TPROXY and
+  NFQUEUE, and preloaded `nft_compat` and `xt_bpf`. Provide at least three
+  available CPUs, iproute2, TCX-aware `bpftool`, `ethtool`, Python 3.12+ with
+  `os.setns` and `os.CLONE_NEWNET` on the namespace `PATH`, util-linux,
+  `sysctl`, `timeout` and a local `nobody` account. UID 65534 must be able to
+  execute the built daemon for the service profile. Missing prerequisites or
+  ignored tests fail the job.
   The zh-CN translation of the Arch and namespace CI updates is pending.
 - Linux aarch64 and musl static cross-builds remain to be added.
 - Android ABI builds, Kotlin tests, emulator instrumentation, and nightly

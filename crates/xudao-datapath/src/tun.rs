@@ -1,16 +1,18 @@
-//! Hybrid Linux datapath: nftables TPROXY for TCP plus a TUN device for UDP.
+//! Hybrid Linux datapath: TCP TPROXY plus UDP via TUN or transparent sockets.
 //!
 //! UDP cannot use TPROXY for locally generated datagrams because the kernel
 //! rejects `tproxy` in the output hook. REDIRECT loses the original destination
 //! for UDP. The hybrid therefore marks UDP in a route-type nftables output
 //! chain (and in prerouting for forwarded traffic), policy-routes it into a TUN
 //! device, and reconstructs replies from the original destination in the IP
-//! header. TCP keeps using the existing TPROXY/redirect backend.
+//! header. The opt-in eBPF backend uses loopback assignment and prerouting
+//! TPROXY to receive intact UDP datagrams on sockets instead. Both backends
+//! share the UDP relay and keep TCP on TPROXY/redirect.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,14 +32,19 @@ use crate::nft::{self, UdpCapture};
 use crate::tproxy;
 use crate::{DataPathError, OUTBOUND_MARK};
 
+#[cfg(any(feature = "ebpf", test))]
+mod socket;
+
 /// Device name used when the hybrid TUN configuration omits one.
 pub const DEFAULT_DEVICE: &str = "xudao0";
 const DEFAULT_MTU: u16 = 1500;
 /// Upper bound for the UDP flow table.
 const FLOW_CAPACITY: usize = 8192;
-/// Bounded queue between UDP flows and the TUN writer.
+/// Bounded queue between UDP flows and the packet writer.
 const WRITE_QUEUE_CAPACITY: usize = 1024;
 const READ_BUFFER: usize = 65_536;
+/// IPv6 excludes the fixed header from its 16-bit payload length.
+const MAX_IP_PACKET: usize = 40 + u16::MAX as usize;
 const READY_RETRIES: usize = 16;
 /// Bounded settle window for udev's per-interface sysctl job after TUN creation.
 const RP_FILTER_SETTLE: Duration = Duration::from_secs(3);
@@ -73,10 +80,56 @@ pub struct HybridOptions {
 
 pub struct HybridServer {
     local_addr: SocketAddr,
-    device: String,
-    handles: Vec<JoinHandle<()>>,
+    // The kernel guard stops capture and detaches TCX before the listeners
+    // and their sockets (or the TUN device) are released.
     kernel: nft::Guard,
-    _tun: TunDevice,
+    tasks: ListenerTasks,
+    udp: UdpBackend,
+}
+
+enum UdpBackend {
+    Tun(TunDevice),
+    #[cfg(feature = "ebpf")]
+    Socket(Arc<socket::Sockets>),
+}
+
+struct ListenerTasks {
+    tcp: JoinHandle<()>,
+    tcp_v6: Option<JoinHandle<()>>,
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
+impl ListenerTasks {
+    fn udp_running(&self) -> bool {
+        !self.reader.is_finished() && !self.writer.is_finished()
+    }
+
+    #[cfg(any(feature = "ebpf", test))]
+    fn ipv4_tcp_running(&self, local_addr: SocketAddr) -> bool {
+        local_addr.is_ipv4() && !self.tcp.is_finished()
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.tcp.is_finished() || self.tcp_v6.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err(io::Error::other("transparent TCP accept loop stopped"));
+        }
+        if !self.udp_running() {
+            return Err(io::Error::other("transparent UDP reader or writer stopped"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ListenerTasks {
+    fn drop(&mut self) {
+        self.tcp.abort();
+        if let Some(task) = &self.tcp_v6 {
+            task.abort();
+        }
+        self.reader.abort();
+        self.writer.abort();
+    }
 }
 
 impl HybridServer {
@@ -84,36 +137,48 @@ impl HybridServer {
         self.local_addr
     }
 
-    /// Blocking check of installed nftables rules and TCP/UDP capture policy routing.
+    /// Blocking check of installed rules, policy routing and socket delivery.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
-        self.kernel.check_capture()
+        self.kernel.check_capture()?;
+        match &self.udp {
+            UdpBackend::Tun(_) => self.tasks.check()?,
+            #[cfg(feature = "ebpf")]
+            UdpBackend::Socket(sockets) => {
+                self.tasks
+                    .check()
+                    .map_err(DataPathError::UdpSocketCapture)?;
+                sockets.check().map_err(DataPathError::UdpSocketCapture)?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "ebpf")]
     pub(crate) fn udp_relay_is_running(&self) -> bool {
-        // Both the writer and reader are spawned before any TCP accept loops.
-        self.handles
-            .get(..2)
-            .is_some_and(|tasks| tasks.iter().all(|task| !task.is_finished()))
+        // PROXY_UDP4 requires a live TUN and table 2024, even if the socket
+        // backend is successfully serving UDP on the same relay.
+        matches!(self.udp, UdpBackend::Tun(_)) && self.tasks.udp_running()
     }
 
     #[cfg(feature = "ebpf")]
     pub(crate) fn ipv4_tcp_capture_is_running(&self) -> bool {
-        // The primary accept loop follows the TUN writer and reader.
-        self.local_addr.is_ipv4() && self.handles.get(2).is_some_and(|task| !task.is_finished())
+        self.tasks.ipv4_tcp_running(self.local_addr)
     }
 
+    /// Name of the owned TUN, or the empty string for socket capture.
     pub fn device(&self) -> &str {
-        &self.device
+        match &self.udp {
+            UdpBackend::Tun(tun) => &tun.name,
+            #[cfg(feature = "ebpf")]
+            UdpBackend::Socket(_) => "",
+        }
     }
 }
 
-impl Drop for HybridServer {
-    fn drop(&mut self) {
-        for handle in &self.handles {
-            handle.abort();
-        }
-    }
+enum UdpMode {
+    Tun,
+    #[cfg(feature = "ebpf")]
+    Socket,
 }
 
 /// Start the hybrid datapath.
@@ -130,12 +195,37 @@ pub async fn start_with_dns_socket_modes(
     options: HybridOptions,
     ipv6_only: (bool, bool),
 ) -> Result<HybridServer, DataPathError> {
+    start_inner(&options, ipv6_only, UdpMode::Tun)
+}
+
+/// Try transparent UDP sockets with loopback eBPF assignment. If optional,
+/// retry with the hybrid only after all resources from the attempt have dropped.
+#[cfg(feature = "ebpf")]
+pub async fn start_with_udp_socket(
+    options: HybridOptions,
+    ipv6_only: (bool, bool),
+    required: bool,
+) -> Result<HybridServer, DataPathError> {
+    match start_inner(&options, ipv6_only, UdpMode::Socket) {
+        Err(error) if !required => {
+            tracing::warn!(
+                code = "ebpf.udp_socket.fallback",
+                %error,
+                "eBPF UDP socket datapath unavailable, falling back to hybrid TPROXY/TUN"
+            );
+            start_with_dns_socket_modes(options, ipv6_only).await
+        }
+        result => result,
+    }
+}
+
+fn start_inner(
+    options: &HybridOptions,
+    ipv6_only: (bool, bool),
+    mode: UdpMode,
+) -> Result<HybridServer, DataPathError> {
     // A new TUN can inherit IPv6 settings different from all existing links.
     let ipv6_udp = ipv6_enabled()?;
-    let mut tun = TunDevice::create(
-        options.tun_device.as_deref(),
-        options.tun_mtu.unwrap_or(DEFAULT_MTU),
-    )?;
     let (listener, listener_v6) =
         tproxy::bind_transparent_pair(options.tcp_listen, options.tcp_port_fallback, ipv6_udp)?;
     let local_addr = listener.local_addr()?;
@@ -171,79 +261,121 @@ pub async fn start_with_dns_socket_modes(
         .map(nft::DnsListener::udp_targets)
         .unwrap_or_default();
 
-    let kernel = nft::apply(
-        tcp_port,
-        dns_redirect,
-        options.block_quic,
-        ipv6_tcp,
-        Some(UdpCapture {
-            device: &tun.name,
-            ipv6: ipv6_udp,
-            dns_targets,
-            route_exclude: &options.route_exclude,
-        }),
-    )?;
-
-    let file = tun
-        .take_file()
-        .ok_or_else(|| DataPathError::Tun("TUN descriptor is missing".to_string()))?;
-    // SAFETY: `file` is a newly opened `/dev/net/tun` descriptor. Ownership is
-    // transferred to `AsyncFd`, nothing else registers or closes it, and the
-    // descriptor stays open until the `AsyncFd` is dropped.
-    let tun_fd = Arc::new(
-        unsafe { AsyncFd::register(file) }
-            .map_err(|error| DataPathError::Tun(format!("cannot register TUN fd: {error}")))?,
-    );
-
-    let (writer_tx, writer_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
-    let mut handles = Vec::with_capacity(4);
-    handles.push(tokio::spawn(writer_loop(Arc::clone(&tun_fd), writer_rx)));
-
-    let table = Arc::new(Mutex::new(FlowTable::default()));
     let inbound: Arc<str> = Arc::from(options.inbound.as_str());
-    handles.push(tokio::spawn(reader_loop(
-        tun_fd,
-        Arc::clone(&table),
+    let (relay, replies) = UdpRelay::new(
         Arc::clone(&inbound),
         tcp_port,
         dns_targets,
         Arc::clone(&options.handler),
-        writer_tx,
-    )));
-    handles.push(tokio::spawn(tproxy::accept_loop(
+    );
+    // No listener task may outlive a failed attempt. Register descriptors
+    // and finish all fallible setup before spawning even the first task.
+    let (kernel, udp, reader, writer) = match mode {
+        UdpMode::Tun => {
+            let mut tun = TunDevice::create(
+                options.tun_device.as_deref(),
+                options.tun_mtu.unwrap_or(DEFAULT_MTU),
+            )?;
+            let file = tun
+                .take_file()
+                .ok_or_else(|| DataPathError::Tun("TUN descriptor is missing".into()))?;
+            // SAFETY: AsyncFd takes sole ownership of the newly opened,
+            // nonblocking TUN descriptor until deregistration and close.
+            let fd =
+                Arc::new(unsafe { AsyncFd::register(file) }.map_err(|error| {
+                    DataPathError::Tun(format!("cannot register TUN fd: {error}"))
+                })?);
+            let kernel = nft::apply(
+                tcp_port,
+                dns_redirect,
+                options.block_quic,
+                ipv6_tcp,
+                Some(UdpCapture {
+                    device: &tun.name,
+                    ipv6: ipv6_udp,
+                    dns_targets,
+                    route_exclude: &options.route_exclude,
+                }),
+            )?;
+            let writer = tokio::spawn(writer_loop(Arc::clone(&fd), replies));
+            let reader = tokio::spawn(reader_loop(fd, relay));
+            (kernel, UdpBackend::Tun(tun), reader, writer)
+        }
+        #[cfg(feature = "ebpf")]
+        UdpMode::Socket => {
+            let sockets =
+                Arc::new(socket::Sockets::bind(ipv6_udp).map_err(DataPathError::UdpSocketCapture)?);
+            let (v4_port, v6_port) = sockets.ports();
+            let kernel = nft::prepare_udp_socket(
+                tcp_port,
+                dns_redirect,
+                options.block_quic,
+                ipv6_tcp,
+                nft::SocketCapture {
+                    v4_port,
+                    v6_port,
+                    dns_targets,
+                    route_exclude: &options.route_exclude,
+                },
+            )?;
+            let (v4, v6) = sockets.listeners();
+            let link =
+                crate::ebpf::UdpSocketLink::attach(v4, v6).map_err(DataPathError::UdpSocketLink)?;
+            let kernel = kernel.activate_udp_socket(link)?;
+            let writer = tokio::spawn(Arc::clone(&sockets).writer(replies));
+            let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));
+            (kernel, UdpBackend::Socket(sockets), reader, writer)
+        }
+    };
+    let tcp = tokio::spawn(tproxy::accept_loop(
         listener,
         Arc::clone(&inbound),
         tcp_port,
         dns_tcp_target,
         Arc::clone(&options.handler),
-    )));
-    if let Some(listener) = listener_v6 {
-        handles.push(tokio::spawn(tproxy::accept_loop(
+    ));
+    let tcp_v6 = listener_v6.map(|listener| {
+        tokio::spawn(tproxy::accept_loop(
             listener,
             inbound,
             tcp_port,
             dns_tcp_target,
-            options.handler,
-        )));
-    }
+            Arc::clone(&options.handler),
+        ))
+    });
 
-    tracing::info!(
-        device = %tun.name,
-        tcp_port,
-        ipv6_tcp,
-        ipv6_udp,
-        local_addr_v6 = ?local_addr_v6,
-        dns_hijack_tcp = dns_tcp_target.is_some(),
-        dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
-        "hybrid TPROXY/TUN datapath started"
-    );
+    match &udp {
+        UdpBackend::Tun(tun) => tracing::info!(
+            device = %tun.name,
+            tcp_port,
+            ipv6_tcp,
+            ipv6_udp,
+            local_addr_v6 = ?local_addr_v6,
+            dns_hijack_tcp = dns_tcp_target.is_some(),
+            dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
+            "hybrid TPROXY/TUN datapath started"
+        ),
+        #[cfg(feature = "ebpf")]
+        UdpBackend::Socket(_) => tracing::info!(
+            tcp_port,
+            ipv6_tcp,
+            ipv6_udp,
+            dns_hijack_tcp = dns_tcp_target.is_some(),
+            dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
+            "eBPF UDP socket datapath started"
+        ),
+    }
 
     Ok(HybridServer {
         local_addr,
-        device: tun.name.clone(),
-        handles,
         kernel,
-        _tun: tun,
+        tasks: ListenerTasks {
+            tcp,
+            tcp_v6,
+            reader,
+            writer,
+        },
+        udp,
     })
 }
 
@@ -300,8 +432,12 @@ fn lock_table(table: &Mutex<FlowTable>) -> MutexGuard<'_, FlowTable> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-async fn writer_loop(tun: Arc<AsyncFd<File>>, mut packets: mpsc::Receiver<Vec<u8>>) {
-    while let Some(packet) = packets.recv().await {
+async fn writer_loop(tun: Arc<AsyncFd<File>>, mut replies: mpsc::Receiver<Reply>) {
+    let mut buffer = vec![0; MAX_IP_PACKET];
+    while let Some(reply) = replies.recv().await {
+        let Some(packet) = reply.encode(&mut buffer) else {
+            continue;
+        };
         let mut attempts = 0;
         loop {
             let mut readiness = match tun.writable().await {
@@ -313,7 +449,7 @@ async fn writer_loop(tun: Arc<AsyncFd<File>>, mut packets: mpsc::Receiver<Vec<u8
             };
             match readiness.try_io(|inner| {
                 let mut file = inner.get_ref();
-                file.write(&packet)
+                file.write(packet)
             }) {
                 Ok(Ok(written)) if written == packet.len() => break,
                 Ok(Ok(written)) => {
@@ -334,15 +470,7 @@ async fn writer_loop(tun: Arc<AsyncFd<File>>, mut packets: mpsc::Receiver<Vec<u8
     }
 }
 
-async fn reader_loop(
-    tun: Arc<AsyncFd<File>>,
-    table: Arc<Mutex<FlowTable>>,
-    inbound: Arc<str>,
-    tcp_port: u16,
-    dns_targets: nft::DnsTargets,
-    handler: Arc<dyn TrafficHandler>,
-    writer: mpsc::Sender<Vec<u8>>,
-) {
+async fn reader_loop(tun: Arc<AsyncFd<File>>, relay: UdpRelay) {
     let mut buffer = vec![0u8; READ_BUFFER];
     let mut attempts = 0;
     loop {
@@ -363,15 +491,9 @@ async fn reader_loop(
             }
             Ok(Ok(length)) => {
                 attempts = 0;
-                dispatch(
-                    &buffer[..length],
-                    &table,
-                    &inbound,
-                    tcp_port,
-                    dns_targets,
-                    &handler,
-                    &writer,
-                );
+                if let Some(packet) = parse_udp(&buffer[..length]) {
+                    relay.dispatch(packet);
+                }
             }
             Ok(Err(error)) => {
                 tracing::debug!(%error, "TUN read failed");
@@ -389,167 +511,173 @@ async fn reader_loop(
     }
 }
 
-fn dispatch(
-    packet: &[u8],
-    table: &Arc<Mutex<FlowTable>>,
-    inbound: &Arc<str>,
-    tcp_port: u16,
-    dns_targets: nft::DnsTargets,
-    handler: &Arc<dyn TrafficHandler>,
-    writer: &mpsc::Sender<Vec<u8>>,
-) {
-    let Some(parsed) = parse_udp(packet) else {
-        return;
-    };
-    let key = FlowKey {
-        client: parsed.src,
-        target: parsed.dst,
-    };
-
-    let mut new_flow = None;
-    let mut full = false;
-    let sender = {
-        let mut table = lock_table(table);
-        if let Some(entry) = table.entries.get(&key) {
-            Some(entry.sender.clone())
-        } else if table.entries.len() >= FLOW_CAPACITY {
-            full = !table.full_warned;
-            table.full_warned = true;
-            None
-        } else {
-            let (sender, receiver) = mpsc::channel(UDP_CHANNEL_CAPACITY);
-            table.entries.insert(
-                key,
-                FlowEntry {
-                    sender: sender.clone(),
-                },
-            );
-            table.full_warned = false;
-            new_flow = Some(receiver);
-            Some(sender)
-        }
-    };
-    if full {
-        tracing::warn!(
-            capacity = FLOW_CAPACITY,
-            "UDP flow table is full; dropping new flows"
-        );
-    }
-
-    if let Some(receiver) = new_flow {
-        spawn_flow(
-            key,
-            dns_targets
-                .for_family(key.target.is_ipv6())
-                .filter(|_| key.target.port() == 53),
-            Arc::clone(inbound),
-            tcp_port,
-            Arc::clone(handler),
-            Arc::clone(table),
-            writer.clone(),
-            receiver,
-        );
-    }
-
-    let Some(sender) = sender else {
-        return;
-    };
-    if sender.try_send(parsed.payload.to_vec()).is_err() {
-        // The flow is closing or its bounded queue is full. UDP drops are
-        // expected under overload and are not logged per packet.
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_flow(
-    key: FlowKey,
-    dns_target: Option<SocketAddr>,
+struct UdpRelay {
+    table: Arc<Mutex<FlowTable>>,
     inbound: Arc<str>,
     tcp_port: u16,
+    dns_targets: nft::DnsTargets,
     handler: Arc<dyn TrafficHandler>,
-    table: Arc<Mutex<FlowTable>>,
-    writer: mpsc::Sender<Vec<u8>>,
-    packets: mpsc::Receiver<Vec<u8>>,
-) {
-    tokio::spawn(async move {
-        let (replies_tx, mut replies_rx) = mpsc::channel::<Vec<u8>>(UDP_CHANNEL_CAPACITY);
-        let handler_tx = replies_tx.clone();
-        let future = async move {
-            match dns_target {
-                Some(dns) => match DnsForwardSession::connect(dns) {
-                    Ok(session) => {
-                        udp::run(
-                            Box::new(session),
-                            packets,
-                            handler_tx,
-                            UDP_IDLE_TIMEOUT,
-                            None,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(ProxyError::Io(error)),
-                },
-                None => {
-                    let target = Target::new(TargetHost::Ip(key.target.ip()), key.target.port())?;
-                    let flow = UdpFlow {
-                        target,
-                        client: key.client,
-                        meta: ConnectionMeta {
-                            inbound,
-                            inbound_port: tcp_port,
-                            source: key.client,
-                            client_remote: Some(key.target),
-                            process: None,
-                        },
-                    };
-                    handler
-                        .handle_udp_with_inbound_type(flow, packets, handler_tx, InboundType::Tun)
-                        .await
-                }
-            }
-        };
-        tokio::pin!(future);
+    writer: mpsc::Sender<Reply>,
+}
 
-        let result = loop {
-            tokio::select! {
-                reply = replies_rx.recv() => {
-                    if let Some(payload) = reply {
-                        if let Some(packet) = build_udp_packet(key.target, key.client, &payload) {
-                            let _ = writer.try_send(packet);
-                        }
-                    } else {
-                        break Ok(());
-                    }
-                }
-                result = &mut future => break result,
+impl UdpRelay {
+    fn new(
+        inbound: Arc<str>,
+        tcp_port: u16,
+        dns_targets: nft::DnsTargets,
+        handler: Arc<dyn TrafficHandler>,
+    ) -> (Self, mpsc::Receiver<Reply>) {
+        let (writer, replies) = mpsc::channel(WRITE_QUEUE_CAPACITY);
+        (
+            Self {
+                table: Arc::default(),
+                inbound,
+                tcp_port,
+                dns_targets,
+                handler,
+                writer,
+            },
+            replies,
+        )
+    }
+
+    fn dispatch(&self, parsed: UdpPacket<'_>) {
+        let key = FlowKey {
+            client: parsed.src,
+            target: parsed.dst,
+        };
+
+        let mut new_flow = None;
+        let mut full = false;
+        let sender = {
+            let mut table = lock_table(&self.table);
+            if let Some(entry) = table.entries.get(&key) {
+                Some(entry.sender.clone())
+            } else if table.entries.len() >= FLOW_CAPACITY {
+                full = !table.full_warned;
+                table.full_warned = true;
+                None
+            } else {
+                let (sender, receiver) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+                table.entries.insert(
+                    key,
+                    FlowEntry {
+                        sender: sender.clone(),
+                    },
+                );
+                table.full_warned = false;
+                new_flow = Some(receiver);
+                Some(sender)
             }
         };
-        while let Ok(payload) = replies_rx.try_recv() {
-            if let Some(packet) = build_udp_packet(key.target, key.client, &payload) {
-                let _ = writer.try_send(packet);
-            }
+        if full {
+            tracing::warn!(
+                capacity = FLOW_CAPACITY,
+                "UDP flow table is full; dropping new flows"
+            );
         }
-        drop(replies_tx);
 
+        if let Some(receiver) = new_flow {
+            self.spawn_flow(key, receiver);
+        }
+
+        // Reserve before copying so a full or closing flow costs no payload allocation.
+        if let Some(sender) = sender
+            && let Ok(slot) = sender.try_reserve()
         {
-            let mut table = lock_table(&table);
-            table.entries.remove(&key);
-            table.full_warned = false;
+            slot.send(parsed.payload.to_vec());
         }
-        match result {
-            Ok(()) => tracing::debug!(
-                client = %key.client,
-                target = %key.target,
-                "UDP flow closed"
-            ),
-            Err(error) => tracing::debug!(
-                client = %key.client,
-                target = %key.target,
-                %error,
-                "UDP flow closed with error"
-            ),
-        }
-    });
+    }
+
+    fn spawn_flow(&self, key: FlowKey, packets: mpsc::Receiver<Vec<u8>>) {
+        let dns_target = self
+            .dns_targets
+            .for_family(key.target.is_ipv6())
+            .filter(|_| key.target.port() == 53);
+        let inbound = Arc::clone(&self.inbound);
+        let tcp_port = self.tcp_port;
+        let handler = Arc::clone(&self.handler);
+        let table = Arc::clone(&self.table);
+        let writer = self.writer.clone();
+        tokio::spawn(async move {
+            let (handler_tx, mut replies_rx) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+            let future = async move {
+                match dns_target {
+                    Some(dns) => match DnsForwardSession::connect(dns) {
+                        Ok(session) => {
+                            udp::run(
+                                Box::new(session),
+                                packets,
+                                handler_tx,
+                                UDP_IDLE_TIMEOUT,
+                                None,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(ProxyError::Io(error)),
+                    },
+                    None => {
+                        let target =
+                            Target::new(TargetHost::Ip(key.target.ip()), key.target.port())?;
+                        let flow = UdpFlow {
+                            target,
+                            client: key.client,
+                            meta: ConnectionMeta {
+                                inbound,
+                                inbound_port: tcp_port,
+                                source: key.client,
+                                client_remote: Some(key.target),
+                                process: None,
+                            },
+                        };
+                        handler
+                            .handle_udp_with_inbound_type(
+                                flow,
+                                packets,
+                                handler_tx,
+                                InboundType::Tun,
+                            )
+                            .await
+                    }
+                }
+            };
+            let shutdown = writer.closed();
+            tokio::pin!(future, shutdown);
+
+            let result = loop {
+                tokio::select! {
+                    _ = &mut shutdown => break Ok(()),
+                    Some(payload) = replies_rx.recv() => {
+                        let _ = writer.try_send(Reply { key, payload });
+                    }
+                    result = &mut future => break result,
+                }
+            };
+            replies_rx.close();
+            while let Ok(payload) = replies_rx.try_recv() {
+                let _ = writer.try_send(Reply { key, payload });
+            }
+
+            {
+                let mut table = lock_table(&table);
+                table.entries.remove(&key);
+                table.full_warned = false;
+            }
+            match result {
+                Ok(()) => tracing::debug!(
+                    client = %key.client,
+                    target = %key.target,
+                    "UDP flow closed"
+                ),
+                Err(error) => tracing::debug!(
+                    client = %key.client,
+                    target = %key.target,
+                    %error,
+                    "UDP flow closed with error"
+                ),
+            }
+        });
+    }
 }
 
 struct DnsForwardSession {
@@ -591,86 +719,95 @@ impl UdpSession for DnsForwardSession {
     }
 }
 
-/// Build an IPv4/IPv6 UDP packet that appears to come from `target` and is
-/// delivered to `client`.
-fn build_udp_packet(target: SocketAddr, client: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
-    if payload.len() > 65_507 {
-        return None;
-    }
-    match (target, client) {
-        (SocketAddr::V4(target), SocketAddr::V4(client)) => Some(build_v4(
-            *target.ip(),
-            target.port(),
-            *client.ip(),
-            client.port(),
-            payload,
-        )),
-        (SocketAddr::V6(target), SocketAddr::V6(client)) => Some(build_v6(
-            *target.ip(),
-            target.port(),
-            *client.ip(),
-            client.port(),
-            payload,
-        )),
-        _ => None,
+struct Reply {
+    key: FlowKey,
+    payload: Vec<u8>,
+}
+
+impl Reply {
+    /// Reuse one writer buffer for full IP packets, including the original
+    /// target's source port even when the outbound used a different endpoint.
+    fn encode<'a>(&self, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
+        match (self.key.target, self.key.client) {
+            (SocketAddr::V4(target), SocketAddr::V4(client)) => {
+                let total = u16::try_from(28 + self.payload.len()).ok()?;
+                let packet = buffer.get_mut(..usize::from(total))?;
+                build_v4(packet, target, client, &self.payload);
+                Some(packet)
+            }
+            (SocketAddr::V6(target), SocketAddr::V6(client)) => {
+                let length = u16::try_from(8 + self.payload.len()).ok()?;
+                let packet = buffer.get_mut(..40 + usize::from(length))?;
+                build_v6(packet, target, client, &self.payload);
+                Some(packet)
+            }
+            _ => None,
+        }
     }
 }
 
-fn build_v4(
-    source: Ipv4Addr,
-    source_port: u16,
-    destination: Ipv4Addr,
-    destination_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let total = 20 + 8 + payload.len();
-    let mut packet = vec![0u8; total];
+fn build_v4(packet: &mut [u8], source: SocketAddrV4, destination: SocketAddrV4, payload: &[u8]) {
+    let total = packet.len();
+    packet[..20].fill(0);
     packet[0] = 0x45;
     packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
     packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     packet[8] = 64;
     packet[9] = 17;
-    packet[12..16].copy_from_slice(&source.octets());
-    packet[16..20].copy_from_slice(&destination.octets());
+    packet[12..16].copy_from_slice(&source.ip().octets());
+    packet[16..20].copy_from_slice(&destination.ip().octets());
     let header = checksum(&packet[..20]);
     packet[10..12].copy_from_slice(&header.to_be_bytes());
 
-    let udp = &mut packet[20..];
-    udp[0..2].copy_from_slice(&source_port.to_be_bytes());
-    udp[2..4].copy_from_slice(&destination_port.to_be_bytes());
-    udp[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
-    udp[8..].copy_from_slice(payload);
-    let pseudo = pseudo_v4(source, destination, (8 + payload.len()) as u16, 17);
-    let udp_checksum = checksum_parts(&[&pseudo, udp]);
-    packet[26..28].copy_from_slice(&udp_checksum.to_be_bytes());
-    packet
+    let pseudo = pseudo_v4(
+        *source.ip(),
+        *destination.ip(),
+        (8 + payload.len()) as u16,
+        17,
+    );
+    build_udp(
+        &mut packet[20..],
+        source.port(),
+        destination.port(),
+        payload,
+        &pseudo,
+    );
 }
 
-fn build_v6(
-    source: Ipv6Addr,
-    source_port: u16,
-    destination: Ipv6Addr,
-    destination_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
+fn build_v6(packet: &mut [u8], source: SocketAddrV6, destination: SocketAddrV6, payload: &[u8]) {
     let udp_length = 8 + payload.len();
-    let mut packet = vec![0u8; 40 + udp_length];
+    packet[..4].fill(0);
     packet[0] = 0x60;
     packet[4..6].copy_from_slice(&(udp_length as u16).to_be_bytes());
     packet[6] = 17;
     packet[7] = 64;
-    packet[8..24].copy_from_slice(&source.octets());
-    packet[24..40].copy_from_slice(&destination.octets());
+    packet[8..24].copy_from_slice(&source.ip().octets());
+    packet[24..40].copy_from_slice(&destination.ip().octets());
 
-    let udp = &mut packet[40..];
-    udp[0..2].copy_from_slice(&source_port.to_be_bytes());
-    udp[2..4].copy_from_slice(&destination_port.to_be_bytes());
-    udp[4..6].copy_from_slice(&(udp_length as u16).to_be_bytes());
+    let pseudo = pseudo_v6(*source.ip(), *destination.ip(), udp_length as u32, 17);
+    build_udp(
+        &mut packet[40..],
+        source.port(),
+        destination.port(),
+        payload,
+        &pseudo,
+    );
+}
+
+fn build_udp(udp: &mut [u8], source: u16, destination: u16, payload: &[u8], pseudo: &[u8]) {
+    let length = udp.len() as u16;
+    udp[0..2].copy_from_slice(&source.to_be_bytes());
+    udp[2..4].copy_from_slice(&destination.to_be_bytes());
+    udp[4..6].copy_from_slice(&length.to_be_bytes());
+    udp[6..8].fill(0);
     udp[8..].copy_from_slice(payload);
-    let pseudo = pseudo_v6(source, destination, udp_length as u32, 17);
-    let udp_checksum = checksum_parts(&[&pseudo, udp]);
-    packet[46..48].copy_from_slice(&udp_checksum.to_be_bytes());
-    packet
+    // RFC 768 encodes a computed zero as all ones. A literal zero means
+    // checksum omitted on IPv4 and causes ordinary IPv6 UDP to be dropped.
+    let checksum = match checksum_parts(&[pseudo, udp]) {
+        0 => u16::MAX,
+        value => value,
+    };
+    udp[6..8].copy_from_slice(&checksum.to_be_bytes());
 }
 
 struct UdpPacket<'a> {
@@ -991,6 +1128,15 @@ struct IfReq {
 mod tests {
     use super::*;
 
+    fn build_udp_packet(target: SocketAddr, client: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+        let reply = Reply {
+            key: FlowKey { target, client },
+            payload: payload.to_vec(),
+        };
+        let mut buffer = vec![0xaa; MAX_IP_PACKET];
+        Some(reply.encode(&mut buffer)?.to_vec())
+    }
+
     fn v4_client() -> SocketAddr {
         "192.0.2.10:40000".parse().expect("client")
     }
@@ -1019,6 +1165,260 @@ mod tests {
         assert_eq!(parsed.src, target);
         assert_eq!(parsed.dst, client);
         assert_eq!(parsed.payload, b"hello");
+    }
+
+    #[test]
+    fn replies_encode_computed_zero_checksums_and_enforce_family_limits() {
+        for (target, client, header, max) in [
+            ("203.0.113.5:53", v4_client(), 20, 65_507),
+            ("[2001:db8::5]:53", v6_client(), 40, 65_527),
+        ] {
+            let target = target.parse().expect("target");
+            // Put the checksum for a payload of zero in that payload. The new
+            // one's complement sum is all ones, so its complement is zero.
+            let packet = build_udp_packet(target, client, &[0, 0]).expect("packet");
+            let word = &packet[header + 6..header + 8];
+            let packet = build_udp_packet(target, client, word).expect("packet");
+            assert_eq!(&packet[header + 6..header + 8], &[0xff, 0xff]);
+            assert_eq!(parse_udp(&packet).expect("valid checksum").payload, word);
+
+            let packet = build_udp_packet(target, client, &vec![7; max]).expect("maximum");
+            assert_eq!(
+                parse_udp(&packet).expect("valid maximum").payload.len(),
+                max
+            );
+            assert!(build_udp_packet(target, client, &vec![0; max + 1]).is_none());
+        }
+    }
+
+    struct RecordFlow(mpsc::Sender<(UdpFlow, InboundType)>);
+
+    #[async_trait]
+    impl TrafficHandler for RecordFlow {
+        async fn handle_tcp(
+            &self,
+            _: Target,
+            _: xudao_proxy::BoxedPeekableStream,
+            _: ConnectionMeta,
+        ) -> xudao_proxy::Result<()> {
+            unreachable!("UDP test")
+        }
+
+        async fn handle_udp_with_inbound_type(
+            &self,
+            flow: UdpFlow,
+            mut packets: mpsc::Receiver<Vec<u8>>,
+            replies: mpsc::Sender<Vec<u8>>,
+            inbound_type: InboundType,
+        ) -> xudao_proxy::Result<()> {
+            self.0.send((flow, inbound_type)).await.expect("record");
+            while let Some(payload) = packets.recv().await {
+                replies.send(payload).await.expect("echo");
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_preserves_inbound_and_keeps_distinct_targets_under_one_cap() {
+        let (record, mut flows) = mpsc::channel(2);
+        let (relay, mut replies) = UdpRelay::new(
+            "transparent".into(),
+            7893,
+            nft::DnsTargets::default(),
+            Arc::new(RecordFlow(record)),
+        );
+        let client = v4_client();
+        let send = |port| {
+            relay.dispatch(UdpPacket {
+                src: client,
+                dst: SocketAddr::from(([203, 0, 113, 5], port)),
+                payload: b"data",
+            })
+        };
+        for port in [53, 123] {
+            send(port);
+            let (flow, kind) = flows.recv().await.expect("flow");
+            let target = SocketAddr::from(([203, 0, 113, 5], port));
+            assert_eq!(kind, InboundType::Tun);
+            assert_eq!(&*flow.meta.inbound, "transparent");
+            assert_eq!(flow.meta.inbound_port, 7893);
+            assert_eq!(flow.meta.client_remote, Some(target));
+            assert_eq!(flow.meta.source, client);
+            assert_eq!(flow.client, client);
+            assert_eq!(flow.target.ip(), Some(target.ip()));
+            assert_eq!(flow.target.port, port);
+            let reply = replies.recv().await.expect("reply");
+            assert_eq!(reply.key, FlowKey { client, target });
+            assert_eq!(reply.payload, b"data");
+        }
+        let (sender, _rx) = mpsc::channel(1);
+        {
+            let mut table = lock_table(&relay.table);
+            assert_eq!(table.entries.len(), 2);
+            for port in 1..=(FLOW_CAPACITY - 2) as u16 {
+                let key = FlowKey {
+                    client: v6_client(),
+                    target: SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+                };
+                table.entries.insert(
+                    key,
+                    FlowEntry {
+                        sender: sender.clone(),
+                    },
+                );
+            }
+        }
+        send(443);
+        assert!(lock_table(&relay.table).full_warned);
+        send(53);
+        assert_eq!(
+            replies
+                .recv()
+                .await
+                .expect("existing flow")
+                .key
+                .target
+                .port(),
+            53
+        );
+        assert!(flows.try_recv().is_err());
+        drop(replies);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while lock_table(&relay.table).entries.len() != FLOW_CAPACITY - 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer shutdown releases active flows");
+    }
+
+    #[tokio::test]
+    async fn listener_health_checks_each_task_and_uses_the_primary_tcp_family() {
+        for index in 0..4 {
+            let idle = || tokio::spawn(std::future::pending::<()>());
+            let mut tasks = ListenerTasks {
+                tcp: idle(),
+                tcp_v6: Some(idle()),
+                reader: idle(),
+                writer: idle(),
+            };
+            tasks.check().expect("healthy listeners");
+            assert!(tasks.ipv4_tcp_running(v4_client()));
+            assert!(!tasks.ipv4_tcp_running(v6_client()));
+            let stopped = match index {
+                0 => &mut tasks.tcp,
+                1 => tasks.tcp_v6.as_mut().expect("sibling"),
+                2 => &mut tasks.reader,
+                _ => &mut tasks.writer,
+            };
+            stopped.abort();
+            assert!(stopped.await.expect_err("stopped").is_cancelled());
+            assert!(tasks.check().is_err());
+            assert_eq!(tasks.ipv4_tcp_running(v4_client()), index != 0);
+            assert_eq!(tasks.udp_running(), index < 2);
+
+            let remaining = [
+                tasks.tcp.abort_handle(),
+                tasks.tcp_v6.as_ref().expect("sibling").abort_handle(),
+                tasks.reader.abort_handle(),
+                tasks.writer.abort_handle(),
+            ];
+            drop(tasks);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while remaining.iter().any(|task| !task.is_finished()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dropping the guard stops every task");
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[tokio::test]
+    #[ignore = "requires XUDAO_UDP_SOCKET_NETNS=1 in unshare -n with setpriv --bounding-set=-bpf,-sys_admin"]
+    async fn netns_udp_socket_conflicts_precede_attachment_and_link_failure_rolls_back() {
+        assert_eq!(std::env::var("XUDAO_UDP_SOCKET_NETNS").as_deref(), Ok("1"));
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap(),
+            fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        nft::run_ip(&["link", "set", "lo", "up"]).unwrap();
+        let (record, _flows) = mpsc::channel(1);
+        let options = HybridOptions {
+            inbound: "transparent".into(),
+            tcp_listen: "0.0.0.0:17893".parse().unwrap(),
+            tcp_port_fallback: false,
+            tun_device: None,
+            tun_mtu: None,
+            dns: None,
+            block_quic: false,
+            route_exclude: Vec::new(),
+            handler: Arc::new(RecordFlow(record)),
+        };
+        let start = || start_inner(&options, (true, true), UdpMode::Socket);
+        // Without CAP_BPF or CAP_SYS_ADMIN even attempting attachment would
+        // return UdpSocketLink, masking either of these conflicts.
+        let owner = nft::apply(7891, None, false, true, None).unwrap();
+        assert!(matches!(start(), Err(DataPathError::NftOwnership(_))));
+        owner.check_capture().unwrap();
+        drop(owner);
+        let conflict = |op| {
+            nft::run_ip(&[
+                "rule", op, "pref", "200", "fwmark", "0x21", "lookup", "main",
+            ])
+            .unwrap()
+        };
+        conflict("add");
+        assert!(matches!(start(), Err(DataPathError::RouteCapture(_))));
+        conflict("del");
+        // A retry can only reach attachment if the first attempt released
+        // its table, listeners, policy rules and routes for both families.
+        for _ in 0..2 {
+            assert!(matches!(
+                start(),
+                Err(DataPathError::UdpSocketLink(
+                    crate::ebpf::EbpfError::UnavailableCap
+                ))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated dual-stack network namespace with CAP_NET_RAW"]
+    async fn socket_relay_checks_both_families_and_releases_listeners() {
+        use socket2::SockRef;
+
+        let sockets = Arc::new(socket::Sockets::bind(true).expect("transparent sockets"));
+        let (port4, port6) = sockets.ports();
+        assert_ne!(port4, 0);
+        assert_ne!(port6.expect("IPv6"), 0);
+        let (v4, v6) = sockets.listeners();
+        let v4 = SockRef::from(&v4);
+        let v6 = SockRef::from(v6.as_ref().expect("IPv6"));
+        sockets.check().expect("healthy sockets");
+        v4.set_reuse_address(true).expect("change reuse");
+        assert!(sockets.check().is_err());
+        v4.set_reuse_address(false).expect("reset reuse");
+        v6.set_ip_transparent_v6(false).expect("change transparent");
+        assert!(sockets.check().is_err());
+        v6.set_ip_transparent_v6(true).expect("reset transparent");
+        sockets.check().expect("restored sockets");
+
+        let (record, _flows) = mpsc::channel(1);
+        let (relay, replies) = UdpRelay::new(
+            "transparent".into(),
+            7893,
+            nft::DnsTargets::default(),
+            Arc::new(RecordFlow(record)),
+        );
+        let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));
+        let writer = tokio::spawn(Arc::clone(&sockets).writer(replies));
+        reader.abort();
+        let _ = reader.await;
+        writer.await.expect("writer shutdown");
+        assert_eq!(Arc::strong_count(&sockets), 1);
     }
 
     #[test]

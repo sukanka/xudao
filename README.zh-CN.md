@@ -7,8 +7,8 @@
 xudao，即隧道，是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
 **状态：早期开发阶段。** 用户态代理链路、Linux TCP-TPROXY/UDP-TUN 混合数据面
-（含 IPv6 TCP）以及 Linux eBPF 转发入口快速路径已可用；Linux 守护进程构建默认
-启用 eBPF 快速路径，但仍需显式 LAN 接口列表才会挂载。Android 应用、完整的
+（含 IPv6 TCP）以及 Linux eBPF 转发入口快速路径已可用。Linux 守护进程构建默认
+启用 eBPF，只有转发 TC 需要显式 LAN 接口列表。Android 应用、完整的
 eBPF 数据面和更广的协议覆盖仍在开发中。
 
 ## 已实现
@@ -21,8 +21,9 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
   见 [Linux 透明模式](#linux-透明模式)。
-- 实验性的 ABI 3 eBPF 快速路径在 Linux 守护进程构建中默认启用，但只挂载到
-  显式 LAN 入口列表。符合条件的转发 DIRECT 流量由内核直接转发。发往固定代理的
+- 可选的 [UDP 套接字路径](#udp-套接字数据面)无需 TUN 即可捕获本机和转发 UDP。
+- Linux 守护进程构建默认启用实验性的 ABI 3 eBPF 快速路径。转发 TC 只挂载到
+  显式列出的 LAN 入口。符合条件的转发 DIRECT 流量由内核直接转发。发往固定代理的
   IPv4 UDP 流量经 nftables 校验后可送入已有的 TUN 中继。本机输出 TCP DIRECT 是
   独立的已实现准入（[ADR 0039](docs/adr/0039-local-output-tcp-direct.md)），不由
   `interfaces` 启用。
@@ -71,14 +72,14 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   [VLESS 配置](docs/i18n/zh-CN/config.md#vless-tls-配置与-reality-vision)
 - 用户态 UDP 中继核心：`TrafficHandler::handle_udp` 使用有界通道，空闲 60 秒
   回收；引擎支持 UDP 规则与 fake-IP 路由，并提供 UDP 出站会话。SOCKS 入站通过
-  `UDP ASSOCIATE` 向本地应用开放该路径，Linux 混合数据面则通过 TUN 接入；
-  见下方 UDP 支持矩阵。
+  `UDP ASSOCIATE` 向本地应用开放该路径，Linux 通过 TUN 或透明 UDP 套接字接入。
+  见下方 [UDP 支持矩阵](#udp-支持)。
 - 规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、
   `SRC-IP-CIDR`、`SRC-IP-CIDR6`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`IN-NAME`、
   `NETWORK`、`PROCESS-NAME`、`PROCESS-PATH`、`UID`、`MATCH`，以及逻辑
   `AND`/`OR`/`NOT` 组合。`UID`、`PROCESS-NAME` 和 `PROCESS-PATH` 在 Linux 本地流
   获得元数据时可以匹配；转发/容器流没有本地套接字，条件为假，连接继续。
-- Linux 本地 TCP 连接与 TUN UDP 流的进程/UID 归属：通过精确的
+- Linux 本机 TCP 和透明 UDP 流支持进程/UID 归属。通过精确的
   `NETLINK_SOCK_DIAG` 查询获取套接字 UID；仅当已加载规则需要时，才进行有界
   `/proc` 扫描以获取 `PROCESS-NAME`/`PROCESS-PATH`。归属是尽力而为，绝不会因
   归属失败而断开连接；SOCKS UDP 没有可归属的元组。
@@ -113,8 +114,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 
 ## 尚未实现
 
-- 完整的 eBPF 数据面：使用 `bpf_sk_assign` 重定向到 TUN 的 TC redirect、流与
-  UDP NAT 状态，以及完整规则子集（域名、通用端口规则、源地址、进程/
+- TC 直接重定向、内核流与 UDP NAT 状态，以及完整的 eBPF 规则子集
+  （域名、通用端口规则、源地址、进程/
   UID、逻辑规则、GEOIP/GEOSITE 和 rule set）。Android GKI 6.1 设备验证和
   rooted Android 的 root 辅助程序也仍待完成。
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
@@ -135,14 +136,15 @@ Linux 守护进程构建默认启用 eBPF 快速路径。发布二进制前请�
 
 ```sh
 cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
-cargo xtask ebpf verify           # 检查对象及其 .BTF 段
+cargo xtask ebpf verify           # 检查内外两个 ELF，包括 BTF
 cargo build --locked --release -p xudao
 # Android GKI 6.1 对象变体：
 cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o
 cargo xtask ebpf verify --gki
 ```
 
-跳过对象的开发者构建仍可编译；运行时会报告 `ebpf.unavailable.object` 并回退到
+使用仅含四张映射表的旧对象时，启用 UDP 套接字前需重新构建对象和守护进程。
+跳过对象的开发者构建仍可编译。加载器报告 `ebpf.unavailable.object`，可选路径回退到
 TPROXY/TUN。精简 CLI 构建
 （`cargo build --release -p xudao --no-default-features`）不包含 `aya`、loader
 和对象，并保持工作区 Rust 1.88 基线。默认守护进程依赖 `aya`，需要 Rust 1.98+；
@@ -247,13 +249,16 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 
 透明捕获需要 root、`nft` 和 `iproute2`；混合 UDP 捕获还需要 `/dev/net/tun`。
 TCP 对本机流量使用 output REDIRECT，对转发流量使用 nftables TPROXY，覆盖
-IPv4 与 IPv6；UDP 使用 TUN：nftables 用 `0x2` mark 标记数据报，策略路由表
-`2024` 将其送到 TUN，用户态中继再从 IP 头恢复
+IPv4 与 IPv6。启用 `tun.enable` 后，UDP 默认使用 TUN。nftables 用 `0x2` 标记数据报，
+策略路由表 `2024` 将其送到 TUN，用户态中继再从 IP 头恢复
 原始目标并构造应答。本机与转发 UDP 都会被捕获。mark 按用途分离：`0x1` 标记
 nftables TPROXY 投递的报文（策略路由表 `2023`），`0x2` 标记送入 TUN 的 UDP
 （表 `2024`），`0x4` 标记守护进程自己的出站套接字和被接受的透明 TCP 套接字。
 监听套接字不设置 mark，接受连接时再设置 `0x4`。`0x4` 只跳过捕获、没有策略
 路由规则，因此出站流量和应答走主路由表并到达真实网络。
+
+启用 [UDP 套接字路径](#udp-套接字数据面)后，`tun.enable` 仍是捕获开关。本机 UDP
+经表 `2023` 到达 `lo`，无需创建 TUN 或表 `2024` 路由。
 
 混合数据面先安装策略路由和规则，再启用 UDP 标记。已有接口支持 IPv6 时，IPv6 UDP
 要求 IPv6 路由表 `2024` 为空。优先级 `110` 上可能匹配标记 `0x2` 的 IPv6 规则会
@@ -271,7 +276,7 @@ sudo target/debug/xudao run --config /path/to/config.yaml
 监听（端口被占用时尝试后续端口），并在同一端口绑定 v6-only `[::]:7893`，
 让 TPROXY 和 REDIRECT 选择正确协议族。显式配置的 `0.0.0.0` 监听同样会获得
 v6-only 兄弟套接字；具体 IPv4 地址的显式监听只捕获 IPv4，显式 IPv6 监听
-捕获 IPv6。守护进程会创建 `table inet xudao`、策略路由表 `2023`（TPROXY
+捕获 IPv6。默认混合数据面会创建 `table inet xudao`、策略路由表 `2023`（TPROXY
 投递，包含两个协议族的本地默认路由）和 `2024`（UDP TUN），并在收到
 SIGINT/SIGTERM 时删除表、规则、路由、监听器和 TUN 设备。回环、私有、广播、
 IPv6 链路本地/唯一本地/组播，以及 `tun.route-exclude-address` 目标会绕过
@@ -279,7 +284,8 @@ IPv6 链路本地/唯一本地/组播，以及 `tun.route-exclude-address` 目�
 路由到回环。
 
 使用独立 TPROXY 或混合捕获时，守护进程每 10 秒检查 `inet xudao` 和实际为 TCP
-安装的 IPv4/IPv6 策略规则与默认路由。混合捕获还会检查 UDP。即使未启用 eBPF，
+安装的 IPv4/IPv6 策略规则与默认路由。混合捕获还会检查 UDP。套接字模式会检查
+`inet xudao`、表 `2023` 的策略路由、TCX 链接、套接字和中继任务。即使未启用 eBPF，
 检查也会运行。仅启用 mixed 代理时跳过检查。[nftables 捕获状态（英文）](docs/adr/0041-linux-capture-health.md)
 丢失或无法验证时报告 `E_NFT_CAPTURE`，[捕获所需的策略路由（英文）](docs/adr/0044-linux-capture-policy-routing.md)
 丢失或无法验证时报告 `E_ROUTE_CAPTURE`。更早的规则或更具体的路由仍可能优先生效。
@@ -294,17 +300,17 @@ IPv6 链路本地/唯一本地/组播，以及 `tun.route-exclude-address` 目�
 IPv6。本机产生的 IPv6 连接通过 `SOL_IPV6` 上的 `IP6T_SO_ORIGINAL_DST`
 恢复原始目标；恢复失败会关闭连接，而不是猜测目标。
 
-转发 UDP 应答要求反向路径过滤接受 TUN 入包。数据面会在自己的 TUN 接口上关闭
+混合模式下，反向路径过滤需允许 TUN 应答入站。数据面会在自己的 TUN 接口上关闭
 `rp_filter`；如果 `net.ipv4.conf.all.rp_filter` 为严格模式（`1`），发往局域网
 客户端的应答可能被丢弃，应使用松散模式（`2`）或关闭。UDP 分片和 IPv6 扩展头会
 被丢弃，超大应答依赖内核分片。
 
-启用 `[dns]` 后，独立透明入站和混合数据面都会将本机的 TCP/53 与 UDP/53
+启用 `[dns]` 后，所有 Linux 透明入站都会将本机的 TCP/53 与 UDP/53
 重定向到 xudao DNS 服务，前提是相应套接字能接收发往内核环回地址（`127.0.0.1`
 或 `::1`）的流量。`[::]` 监听套接字在双栈模式下也能接收 IPv4。监听器不支持的
 协议族仍访问客户端指定的 DNS 服务器。监听端口设为 `0` 时，TCP 和 UDP 共用内核
-分配的端口。`tun.dns-hijack` 含 UDP/53 条目时，TUN 还会将监听器支持的协议族的
-转发 UDP/53 流量中继到 DNS 服务。配置 `tcp://any:53` 时，混合数据面的透明 TCP 监听器
+分配的端口。`tun.dns-hijack` 含 UDP/53 条目时，两种 UDP 路径都会将监听器支持的
+地址族的转发 UDP/53 流量中继到 DNS 服务。配置 `tcp://any:53` 时，透明 TCP 监听器
 通过带标记的套接字将转发的 TCP/53 流量中继到 DNS 服务。真实应答会写入
 TTL 的“真实 IP → 域名”映射，因此透明 TCP 也能命中域名规则；fake-IP 模式会在路由
 和拨号前把分配的地址映射回域名。上游支持裸 IP、`udp://`、`tcp://`、DoT
@@ -313,8 +319,8 @@ DoQ 可以直连，也可以通过支持 UDP 的出站传输 QUIC 数据报。TL
 UDP 应答带截断（TC）位时，
 会通过同一出站改用 TCP 重试。
 
-透明入站设置 `block_quic = true` 时，TCP 和 TUN 模式都会在嗅探前丢弃 UDP/443
-流量。仅 TUN 模式默认允许 QUIC。在 mihomo YAML 中配置 `sniffer.sniff.QUIC.ports`
+透明入站设置 `block_quic = true` 时，会在嗅探前丢弃 UDP/443 流量。
+隐式监听器默认允许 QUIC。在 mihomo YAML 中配置 `sniffer.sniff.QUIC.ports`
 后，Initial 包的 SNI 可用于域名规则和连接跟踪。Hysteria2 服务端使用 UDP/443 时
 （包括跳跃端口集合包含 `443` 的情况），配置校验要求透明入站设置
 `block_quic = false`。
@@ -324,9 +330,10 @@ Linux 守护进程构建默认启用 eBPF 快速路径；配置显式 LAN 接口
 
 ## eBPF 快速路径（Linux）
 
-Linux 守护进程构建默认启用 eBPF 快速路径，但仍需显式 LAN 接口列表才会挂载；
-不会自动探测接口。它需要 Linux 6.18+ 与 BTF、root 或 `CAP_BPF` +
-`CAP_NET_ADMIN`，以及现有的捕获路径（`tun.enable` 或透明入站）。见[构建](#构建)。
+Linux 守护进程构建默认启用 eBPF。仅转发 TC 需要显式 LAN 接口列表，
+不会自动探测接口。快速路径需要 Linux 6.18+ 与 BTF、root 或 `CAP_BPF` +
+`CAP_NET_ADMIN`，以及现有的捕获路径（`tun.enable` 或透明入站）。见[构建](#构建)和
+[TOML 和 mihomo YAML 配置](docs/i18n/zh-CN/config.md#ebpf-快速路径)。
 
 ```toml
 [ebpf]
@@ -351,17 +358,17 @@ ebpf:
 设备或重复项。TC 不会挂载 WAN 入口、本机输出或 TUN 设备，也不会自动探测接口；
 本机 TCP 使用独立的输出准入（见下）。
 
-默认 `require = false` 时，省略或留空列表对 TC 路径是无操作：继续使用普通
-TPROXY/TUN 捕获，不安装 TC 状态，也不记录噪声错误。`require = true` 且没有列表时，
-若只请求 TC 会在激活前拒绝配置；本机单独请求（`local_tcp = true`、
-`interfaces = []`）合法，按独立范围处理（见下）。显式 `enable = false` 表示退出，
-此时提供的列表不会生效；省略 `enable` 但提供列表时，Linux 上会自动尝试挂载。
+省略或留空列表只会跳过转发 TC。`interfaces = []` 时仍可启用
+[本机 TCP DIRECT](docs/i18n/zh-CN/config.md#本机输出-tcp-direct) 和
+[UDP 套接字路径](#udp-套接字数据面)。启用 eBPF 后，`require = true` 要求至少
+请求一条路径。显式设置 `enable = false` 会停用 eBPF，已配置的列表也不会生效。
+省略 `enable` 但提供列表时，Linux 上会自动尝试挂载。
 
 `max_rules` 限制每个地址族编译出的计划大小；硬上限是 65,536。
 
 ### 转发 TC 与本机 TCP 准入
 
-现有快速路径是转发 TC 路径：在显式 LAN 入口上使用 `tc` `cls_bpf` 处理转发流量，
+转发 TC 在显式列出的 LAN 入口上使用 `tc` `cls_bpf` 处理转发流量，
 不会挂载到 `lo` 或本机输出，由 `ebpf.interfaces` 激活。
 
 本机输出 TCP 是已实现的独立准入，见 [ADR 0039](docs/adr/0039-local-output-tcp-direct.md)，
@@ -383,10 +390,9 @@ TCP `redirect` 之前；移除 hook 会删除这些 jump 和链，恢复普通 r
 启用本机输出；`local_tcp = false` 时，即使挂载了 TC，所有本机 TCP 仍走现有
 redirect。
 
-`ebpf.require` 只作用于实际请求的消费者。`local_tcp = true` 且 `interfaces = []`
-时，`require = true` 只要求本机准入，空接口列表不会被当作缺少 TC 消费者。两者都
-请求时，严格模式要求两者都可用；`require = false` 时各消费者可独立回退。本机
-回退即普通 redirect。
+`ebpf.require = true` 要求所有请求的路径都启动成功。当 `local_tcp = true`、
+`interfaces = []` 且 `udp_socket = false` 时，只要求本机 TCP 准入。
+`require = false` 时各路径可独立回退。本机 TCP 回退到普通 redirect。
 
 TC 与本机输出从同一受信任对象加载各自独立的 map/state 实例。map 名称和 ABI 相同，
 但内核对象和 ID 不同；不要把某一个 `bpftool` map id 当作唯一权威。重载时，本机
@@ -466,7 +472,8 @@ UDP 与 UDP/53 不进入本准入、跨策略交换重载的既有 TCP 流、后
 末尾的 `MATCH,DIRECT` 可以提供默认路由，同时保留显式例外。IPv4 前缀指向支持 UDP
 的固定出站，且能够排除所有代理端点时，才有资格使用 `PROXY_UDP4`。代理组、REJECT、
 默认代理路由、IPv6 代理前缀和不支持的目标均交回普通捕获路径。启用嗅探或 fake-IP
-DNS 会禁用快速路径规则编译。
+DNS 会禁用快速路径规则编译。请求 `udp_socket` 后会禁用 `PROXY_UDP4`，即使回退到
+混合数据面也一样。
 
 DIRECT 使用 `0x8` 标记。符合条件的转发 IPv4 UDP 包通过 `0x10` 请求交给 TUN。
 nftables 清除请求标记，保留已有的 DIRECT conntrack 决策，检查入口、连接跟踪状态、
@@ -476,14 +483,14 @@ nftables 清除请求标记，保留已有的 DIRECT conntrack 决策，检查�
 
 在 `rule` 模式下，若计划符合加速条件，SIGHUP 会准备两个地址族的规则映射，暂停接纳新流，
 并在新的用户态快照就绪后发布同一代规则。已有的 DIRECT conntrack 决策和中继会话继续生效。
-重载后，新的 UDP DIRECT 流在进程重启前走混合中继。延迟到达的捕获请求按当前用户态规则建立新会话。
+重载后，新的 UDP DIRECT 流在进程重启前走用户态中继。延迟到达的捕获请求按当前用户态规则建立新会话。
 
 修改 `[ebpf]` 配置需要重启。重启后，转发 TC 作用域记录带接口列表的
 `eBPF fast path started`；请求本机输出时记录带 generation 和 IPv4/IPv6 规则数的
 `local-output TCP DIRECT admission started`。仅启用配置只代表具备挂载资格。
 `require = false` 时，计划或运行条件不满足会记录 `eBPF fast path unavailable` 或
 `local-output TCP DIRECT admission unavailable` 和稳定 `ebpf.*` 错误码，并回退到
-混合路径。`require = true` 时，请求的作用域无法激活会导致启动或重载失败。若在最终
+常规捕获路径。`require = true` 时，请求的作用域无法激活会导致启动或重载失败。若在最终
 发布阶段失败，新的用户态快照继续生效，并记录 `ebpf.reload.degraded`。
 
 迁移：此前在 eBPF 关闭时写入的接口列表不会生效；新默认值下重启后会自动尝试挂载。
@@ -491,12 +498,38 @@ nftables 清除请求标记，保留已有的 DIRECT conntrack 决策，检查�
 进程 CPU 时间，完整转发路径的 CPU 开销仍待验证。
 [配置](docs/config.md#41-ebpf-fast-path) · [ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md) · [基准结果与限制](docs/ebpf-benchmarks.md)
 
+### UDP 套接字数据面
+
+`ebpf.udp_socket` 默认关闭。要在 Linux 桌面上启用它，请保留原有入站、出站和规则，
+将以下设置合并到对应的 TOML 表后重启。`tun.enable` 仍是透明捕获开关。
+
+```toml
+[tun]
+enable = true
+
+[ebpf]
+enable = true
+udp_socket = true
+interfaces = []
+local_tcp = false
+require = false
+```
+
+UDP 套接字无需 LAN 接口或编译后的规则。另行启用 `local_tcp = true` 仍需安全的
+DIRECT 规则计划。若套接字启动失败，守护进程会记录原因并尝试启动需要 `/dev/net/tun`
+的混合数据面。如需禁止回退，请设置 `require = true`。此时所有请求的 eBPF 路径都必须
+启动成功。
+
+套接字模式发送应答需要 `CAP_NET_RAW`。请检查 `INPUT` 过滤规则和
+[防火墙及路由要求](docs/i18n/zh-CN/config.md#udp-套接字数据面)。
+日志中的 `eBPF UDP socket datapath started` 表示套接字模式已启动。
+
 ## UDP 支持
 
 用户态 UDP 核心由 `xudao_proxy::udp` 提供。数据面创建 `UdpFlow` 和两个有界通道
 （各 256 个数据报）；`Engine` 会应用 fake-IP 与真实 IP 到域名的映射，使用
 `Network::Udp` 评估规则，并打开所选出站的 UDP 会话。60 秒无数据或回复的流会被
-回收。Linux 混合数据面已通过 TUN 接入该路径。
+回收。Linux 通过 TUN 或透明 UDP 套接字接入该路径。
 
 启用 SOCKS 的入站（混合或纯 SOCKS）还会在同一监听地址和端口上绑定一个 UDP
 中继，并接受 `UDP ASSOCIATE`（命令 0x03）。中继解析 RFC 1928 UDP 数据报，拒绝
@@ -536,9 +569,9 @@ UDP 套接字前应用配置的出站标记和 Linux 出口接口，或在 Andro
 端口跳跃会更改该套接字的目标端口。TCP 流和 UDP 会话共用已认证的 QUIC 连接。
 配置方法见 [Hysteria2 端口跳跃](docs/config.md#hysteria2-port-hopping)。
 
-透明 UDP 限制：会解析 IPv4/IPv6 头，但丢弃 IP 分片和 IPv6 扩展头；超大应答依赖
-内核分片。详见
-[`docs/adr/0002-hybrid-linux-datapath.md`](docs/adr/0002-hybrid-linux-datapath.md)。
+[TUN 路径](docs/adr/0002-hybrid-linux-datapath.md)会丢弃 IP 分片和带 IPv6 扩展头的
+报文，超大应答依赖内核分片。[原始套接字应答](docs/adr/0048-ebpf-udp-socket.md)的
+大小不能超过路径 MTU。
 
 数据面提供仅限 root 的网络命名空间测试：
 
@@ -598,9 +631,9 @@ HTTP 和文件型的 proxy provider 与 rule provider 会按配置的正 `interv
 
 两种前端均可用 `find-process-mode` 配置 Linux 进程归属（原生 TOML 使用 `[general]` 下的
 `find-process-mode` 或 `find_process_mode`）：`off` 关闭归属；`strict`（默认）
-只在已加载规则需要 UID 或进程元数据时解析；`always` 会为每个 TCP 连接和 TUN
+只在已加载规则需要 UID 或进程元数据时解析。`always` 会为每个 TCP 连接和透明
 UDP 流解析，但只有存在进程规则时才执行 `/proc` 扫描。原生 TOML 和 mihomo YAML
-都可表达 `UID`/`PROCESS-*` 规则。UID 对本机 TCP 和 TUN UDP 有效。
+都可表达 `UID`/`PROCESS-*` 规则。UID 对本机 TCP 和透明 UDP 有效。
 进程名/路径是尽力而为，需要可读的 `/proc`（同 UID，或 root/`CAP_SYS_PTRACE`）。
 转发或容器流量以及 SOCKS UDP 没有可归属的元组，因此这些条件为假，连接继续。
 详见 [`docs/config.md`](docs/config.md#56-process-and-uid-attribution-linux)。
@@ -833,10 +866,11 @@ kill -HUP "$(pidof xudao)"
 Fake-IP 映射和已清除地址的隔离期限转移到新分配器。关闭持久化时，使用缓存地址的客户端
 可能需要重新解析。单独更新提供者会沿用当前分配器。[CLI 配置状态持久化](docs/i18n/zh-CN/cli-profile.md)
 
-eBPF 已挂载时，重载会在发布用户态快照前暂停快速路径对新流的准入。只有在 `rule`
+重载会在发布用户态快照前暂停转发 TC 和本机 TCP 对新流的准入。只有在 `rule`
 模式下才会启用符合条件的内核计划。若新配置不支持必需的快速路径，`ebpf.require = true`
 会拒绝重载并保留旧配置。交换前的映射或安装失败会保留旧配置。交换后若恢复失败，
 快速路径保持禁用，新配置继续生效。已有直连流的 conntrack 决策保持不变。
+[重载规则](docs/config.md#57-in-process-reload)期间，UDP 套接字投递保持运行。
 
 无效重载会保留上一份快照并记录错误。以下变更需要新的内核状态，会被拒绝并返回
 需要重启的错误，同时旧配置继续运行：
@@ -844,8 +878,8 @@ eBPF 已挂载时，重载会在发布用户态快照前暂停快速路径对新
 - 非透明入站的集合、名称、监听地址或协议；
 - 透明入站的集合、名称、监听地址或 `block_quic`；
 - 任意 `tun` 变更；
-- 任意 `[ebpf]` 变更（`enable`、`interfaces`、`require`、`max_rules` 或
-  `local_tcp`）；
+- 任意 `[ebpf]` 变更（`enable`、`interfaces`、`require`、`max_rules`、
+  `local_tcp` 或 `udp_socket`）；
 - 启用/禁用 DNS 监听器或修改其监听地址；
 - 派生出的出站套接字 mark 发生变化。
 

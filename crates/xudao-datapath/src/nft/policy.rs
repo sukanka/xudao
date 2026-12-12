@@ -10,7 +10,7 @@ use super::{
     mark_number,
 };
 
-const MAX_BATCH_OUTPUT: usize = 256 * 1024;
+pub(super) const MAX_BATCH_OUTPUT: usize = 256 * 1024;
 
 pub(super) fn check(routes: &[PolicyRoute], deadline: Instant) -> Result<(), DataPathError> {
     for ipv6 in [false, true] {
@@ -152,7 +152,7 @@ fn decode<'a>(
     arrays.next().is_none().then_some(entries)
 }
 
-fn id(value: &Value, expected: &str) -> bool {
+pub(super) fn id(value: &Value, expected: &str) -> bool {
     value == expected || value.as_u64().is_some_and(|n| expected.parse() == Ok(n))
 }
 

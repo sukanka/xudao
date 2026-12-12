@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 
+NETNS_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 TESTS = {
     "netns_udp": ["hybrid_udp_datapath_netns"],
     "netns_tproxy_dns": ["standalone_dns_redirect_netns"],
@@ -14,6 +15,7 @@ TESTS = {
     "netns_ebpf": [
         "ebpf_forwarded_netns", "ebpf_port_rules_netns",
         "local_tcp_direct_netns", "local_tcp_direct_service_netns",
+        "ebpf_udp_socket_netns", "ebpf_udp_socket_local_tcp_netns",
     ],
     "ebpf_netns": ["ebpf_direct_lifecycle_in_netns"],
 }
@@ -21,7 +23,7 @@ TESTS = {
 
 def namespace(target, name, daemon):
     env = [
-        "env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C",
+        "env", "-i", f"PATH={NETNS_PATH}", "LC_ALL=C",
         "PYTHONDONTWRITEBYTECODE=1", "XUDAO_NETNS_E2E=1", f"XUDAO_BIN={daemon}",
     ]
     if name == "capture_health_netns":
@@ -48,6 +50,15 @@ def main():
     daemon = Path("target/debug/xudao").resolve()
     if not daemon.is_file() or not os.access(daemon, os.X_OK):
         raise SystemExit(f"Expected an executable daemon at {daemon}")
+    # Rust starts python3 from the clean namespace PATH, which can differ from
+    # the interpreter running this script. Check it before any privileged test.
+    probe = ["python3", "-B", "-c", "from os import CLONE_NEWNET, setns"]
+    if subprocess.run(
+        probe, env={"PATH": NETNS_PATH}, capture_output=True, timeout=5
+    ).returncode:
+        raise SystemExit(
+            "UDP socket fixtures require Python 3.12+ with os.setns and os.CLONE_NEWNET"
+        )
     build = [
         "cargo", "test", "--locked", "-p", "xudao-core", "-p", "xudao-datapath",
         "--features", "ebpf", "--target-dir", "target", "--no-run", "--message-format=json-render-diagnostics",

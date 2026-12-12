@@ -279,6 +279,12 @@ fn reports_stable_argument_config_and_unsupported_errors() {
             10,
         ),
         ("bad.yaml", "ebpf: {enable: true, local_tcp: true}", 10),
+        (
+            "bad.toml",
+            "version = 1\n[ebpf]\nenable = false\nudp_socket = true",
+            10,
+        ),
+        ("bad.yaml", "ebpf: {enable: false, udp-socket: true}", 10),
     ] {
         let path = root.path().join(name);
         write_private(&path, text);

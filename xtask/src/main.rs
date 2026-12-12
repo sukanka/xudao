@@ -1,7 +1,7 @@
 //! Repository automation for xudao.
 //!
-//! The eBPF object is not committed, so it is built by this tool with the
-//! same flags as `crates/xudao-ebpf/build-ebpf.sh`:
+//! The eBPF object is built by this tool for both the CLI and
+//! `crates/xudao-ebpf/build-ebpf.sh`.
 //!
 //! ```sh
 //! cargo xtask ebpf build
@@ -23,7 +23,7 @@ Usage: cargo xtask <command>
 
 Commands:
     ebpf build [--release] [--gki]    Build the eBPF classifier object
-    ebpf verify [--gki]               Verify a built object and its .BTF section
+    ebpf verify [--gki]               Verify eBPF sections and BTF for the selected build
     compat --suite <suite>            Run a configuration compatibility corpus
     bench [--no-run]                  Run or compile the criterion microbenchmarks
     help                              Show this help
@@ -43,7 +43,7 @@ const EBPF_USAGE: &str = "\
 Usage: cargo xtask ebpf <build|verify> [--release] [--gki]
 
     build    Build the eBPF object with -Z build-std=core
-    verify   Check that a previously built object exists and contains .BTF
+    verify   Check the classifier and BTF, including the UDP ELF on generic Linux
 
 Options:
     --release  Accepted for compatibility; builds are always release
@@ -72,6 +72,7 @@ const EBPF_ARTIFACT: &str = "libxudao_ebpf.so";
 const EBPF_OUTPUT_DIR: &str = "target/ebpf";
 const GENERIC_OBJECT: &str = "xudao-ebpf.o";
 const GKI_OBJECT: &str = "xudao-ebpf-gki.o";
+const UDP_SECTION: &str = "xudao_udp_elf";
 const LINKER_ENV: &str = "CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,40 +603,61 @@ fn build(options: EbpfOptions) -> Result<(), String> {
         .map_err(|error| format!("cannot create `{}`: {error}", output_dir.display()))?;
 
     let target_dir = workspace_root.join("target");
-    let mut command = Command::new(&toolchain.cargo);
-    command
-        .current_dir(&workspace_root)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--locked")
-        .arg("--release")
-        .arg("--target")
-        .arg(EBPF_TARGET)
-        .arg("-Z")
-        .arg("build-std=core")
-        .arg("--config")
-        .arg("profile.release.panic=\"abort\"")
-        .arg("--config")
-        .arg("profile.release.opt-level=3")
-        .arg("--config")
-        .arg("profile.release.lto=true")
-        .arg("--config")
-        .arg("profile.release.codegen-units=1")
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env(LINKER_ENV, &toolchain.bpf_linker)
-        .env("RUSTC", &toolchain.rustc)
-        .env("RUSTFLAGS", "-C debuginfo=2 -C link-arg=--btf")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    let artifact = target_dir
+        .join(EBPF_TARGET)
+        .join("release")
+        .join(EBPF_ARTIFACT);
+    let compile = || {
+        let mut command = Command::new(&toolchain.cargo);
+        command
+            .current_dir(&workspace_root)
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--locked")
+            .arg("--release")
+            .arg("--target")
+            .arg(EBPF_TARGET)
+            .arg("-Z")
+            .arg("build-std=core")
+            .arg("--config")
+            .arg("profile.release.panic=\"abort\"")
+            .arg("--config")
+            .arg("profile.release.opt-level=3")
+            .arg("--config")
+            .arg("profile.release.lto=true")
+            .arg("--config")
+            .arg("profile.release.codegen-units=1")
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .env(LINKER_ENV, &toolchain.bpf_linker)
+            .env("RUSTC", &toolchain.rustc)
+            .env("RUSTFLAGS", "-C debuginfo=2 -C link-arg=--btf")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        command
+    };
     if options.gki {
-        command.arg("--features").arg("gki");
+        run_ebpf_build(compile().args(["--features", "gki"]))?;
+    } else {
+        // Both passes produce the same cdylib path. Preserve the first one
+        // beside Cargo's intermediate files before building the classifier.
+        run_ebpf_build(compile().args(["--features", "udp-socket-object"]))?;
+        let udp = artifact.with_file_name("xudao-udp-socket.o");
+        install_object(&artifact, &udp)?;
+        run_ebpf_build(compile().env("XUDAO_UDP_SOCKET_ELF", &udp))?;
     }
+    let output = object_path(&workspace_root, options.gki);
+    let size = install_object(&artifact, &output)?;
+    verify_object(&output, options)?;
+    println!("wrote {} ({} bytes, .BTF present)", output.display(), size);
+    Ok(())
+}
 
+fn run_ebpf_build(command: &mut Command) -> Result<(), String> {
     let status = command.status().map_err(|error| {
         format!(
             "cannot execute `{}` for the eBPF build: {error}",
-            toolchain.cargo.display()
+            command.get_program().to_string_lossy()
         )
     })?;
     if !status.success() {
@@ -643,14 +665,6 @@ fn build(options: EbpfOptions) -> Result<(), String> {
             "eBPF build failed ({status}); see the cargo output above"
         ));
     }
-
-    let artifact = target_dir
-        .join(EBPF_TARGET)
-        .join("release")
-        .join(EBPF_ARTIFACT);
-    let output = object_path(&workspace_root, options.gki);
-    let size = install_object(&artifact, &output)?;
-    println!("wrote {} ({} bytes, .BTF present)", output.display(), size);
     Ok(())
 }
 
@@ -700,7 +714,6 @@ fn install_object(artifact: &Path, output: &Path) -> Result<u64, String> {
         ));
     }
 
-    verify_btf(output)?;
     Ok(copied.len())
 }
 
@@ -725,7 +738,7 @@ fn verify(options: EbpfOptions) -> Result<(), String> {
         return Err(format!("`{}` is empty", output.display()));
     }
 
-    verify_btf(&output)?;
+    verify_object(&output, options)?;
     println!(
         "verified {} ({} bytes, .BTF present)",
         output.display(),
@@ -805,44 +818,98 @@ fn run_bench(options: BenchOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_btf(path: &Path) -> Result<(), String> {
+fn verify_object(path: &Path, options: EbpfOptions) -> Result<(), String> {
     if let Some(readelf) = find_in_path(OsStr::new("llvm-readelf")) {
-        let output = Command::new(&readelf)
-            .arg("-S")
-            .arg(path)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("cannot run `{} -S`: {error}", readelf.display()))?;
-        if !output.status.success() {
-            return Err(format!(
-                "`{} -S {}` failed ({}): {}",
-                readelf.display(),
-                path.display(),
-                output.status,
-                output_text(&output)
-            ));
-        }
-        let sections = String::from_utf8_lossy(&output.stdout);
-        if !sections.split_whitespace().any(|token| token == ".BTF") {
-            return Err(format!(
-                "`{}` has no `.BTF` section; rebuild with `-C link-arg=--btf`",
-                path.display()
-            ));
+        capture(
+            Command::new(&readelf).arg("-S").arg(path),
+            &format!("`{} -S {}`", readelf.display(), path.display()),
+        )?;
+    }
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
+    verify_sections(&bytes, options).map_err(|error| format!("`{}`: {error}", path.display()))
+}
+
+fn verify_sections(bytes: &[u8], options: EbpfOptions) -> Result<(), String> {
+    verify_program_sections(bytes, "xudao_abi")?;
+    if elf_section(bytes, "xudao_udp_abi").is_some() {
+        return Err("UDP socket ABI must be confined to the nested ELF".into());
+    }
+    let udp = elf_section(bytes, UDP_SECTION);
+    let local_tcp = elf_section(bytes, "socket");
+    if options.gki {
+        if udp.is_some() || local_tcp.is_some() {
+            return Err("GKI must contain only the LAN classifier".into());
         }
         return Ok(());
     }
+    let udp = udp
+        .ok_or_else(|| format!("missing `{UDP_SECTION}` section; run `cargo xtask ebpf build`"))?;
+    if local_tcp.is_none() {
+        return Err("missing local TCP `socket` section".into());
+    }
+    verify_program_sections(udp, "xudao_udp_abi")
+        .map_err(|error| format!("`{UDP_SECTION}`: {error}"))
+}
 
-    // Fall back to the section-name string table when llvm-readelf is absent.
-    let bytes =
-        fs::read(path).map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
-    if !bytes.windows(5).any(|window| window == b".BTF\0") {
-        return Err(format!(
-            "`{}` has no `.BTF` section and llvm-readelf is unavailable; \
-             rebuild with `-C link-arg=--btf`",
-            path.display()
-        ));
+fn verify_program_sections(bytes: &[u8], abi: &str) -> Result<(), String> {
+    if !elf_section(bytes, ".BTF")
+        .is_some_and(|btf| btf.len() >= 24 && btf.starts_with(b"\x9f\xeb\x01"))
+    {
+        return Err("missing or invalid `.BTF` section; rebuild with `-C link-arg=--btf`".into());
+    }
+    if elf_section(bytes, abi).map(<[u8]>::len) != Some(4) {
+        return Err(format!("missing or invalid `{abi}` section"));
+    }
+    for section in ["classifier", ".maps"] {
+        if elf_section(bytes, section).is_none() {
+            return Err(format!("missing `{section}` section"));
+        }
     }
     Ok(())
+}
+
+// Read only the ELF64 little-endian section table emitted by bpf-linker.
+// A string search can mistake the nested ELF's .BTF for the outer one.
+fn elf_section<'a>(bytes: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    fn read_size(bytes: &[u8]) -> Option<usize> {
+        u64::from_le_bytes(*bytes.first_chunk()?).try_into().ok()
+    }
+
+    // ET_REL, EM_BPF and a 64-byte Elf64_Shdr. The linker never emits
+    // extended section numbering for these small objects.
+    let header = bytes.first_chunk::<64>()?;
+    if !header.starts_with(b"\x7fELF\x02\x01")
+        || header[16..20] != [1, 0, 247, 0]
+        || header[58..60] != [64, 0]
+    {
+        return None;
+    }
+    let offset = read_size(&header[40..])?;
+    let count = usize::from(u16::from_le_bytes([header[60], header[61]]));
+    let names = usize::from(u16::from_le_bytes([header[62], header[63]]));
+    let (sections, _) = bytes.get(offset..)?.get(..count * 64)?.as_chunks::<64>();
+    let data = |section: &[u8; 64]| {
+        let offset = read_size(&section[24..])?;
+        let size = read_size(&section[32..])?;
+        bytes.get(offset..)?.get(..size)
+    };
+    let strings = data(sections.get(names)?)?;
+    let mut found = None;
+    for section in sections {
+        let index = u32::from_le_bytes(*section.first_chunk()?) as usize;
+        let Some(suffix) = strings.get(index..)?.strip_prefix(name.as_bytes()) else {
+            continue;
+        };
+        if suffix.starts_with(&[0]) {
+            // Each required section must be a single nonempty SHT_PROGBITS.
+            if found.is_some() || section[4..8] != [1, 0, 0, 0] {
+                return None;
+            }
+            found = Some(data(section)?);
+        }
+    }
+    found.filter(|bytes| !bytes.is_empty())
 }
 
 fn capture(command: &mut Command, description: &str) -> Result<Output, String> {
@@ -1041,6 +1108,77 @@ mod tests {
             object_path(root, true),
             root.join("target/ebpf/xudao-ebpf-gki.o")
         );
+    }
+
+    // Minimal ELF64 section tables let the verifier run in host-only CI.
+    fn elf_fixture(sections: &[(&str, &[u8])]) -> Vec<u8> {
+        let count = sections.len() + 2;
+        let mut elf = vec![0; 64 + count * 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[16..20].copy_from_slice(&[1, 0, 247, 0]);
+        elf[40] = 64;
+        elf[58] = 64;
+        elf[60] = count as u8;
+        elf[62] = 1;
+        let mut names = vec![0];
+        for (i, (name, bytes)) in sections.iter().enumerate() {
+            let start = 64 + (i + 2) * 64;
+            let offset = elf.len() as u64;
+            let header = &mut elf[start..start + 64];
+            header[..4].copy_from_slice(&(names.len() as u32).to_le_bytes());
+            header[4] = 1;
+            header[24..32].copy_from_slice(&offset.to_le_bytes());
+            header[32..40].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+            elf.extend_from_slice(bytes);
+        }
+        let offset = elf.len() as u64;
+        let strings = &mut elf[128..192];
+        strings[4] = 3;
+        strings[24..32].copy_from_slice(&offset.to_le_bytes());
+        strings[32..40].copy_from_slice(&(names.len() as u64).to_le_bytes());
+        elf.extend(names);
+        elf
+    }
+
+    #[test]
+    fn generic_verification_requires_a_separate_udp_elf_and_btf_in_both() {
+        let generic = EbpfOptions { gki: false };
+        let gki = EbpfOptions { gki: true };
+        let mut btf = [0u8; 24];
+        btf[..3].copy_from_slice(b"\x9f\xeb\x01");
+        let mut sections: Vec<(&str, &[u8])> = vec![
+            (".BTF", &btf),
+            ("classifier", &[1]),
+            (".maps", &[1]),
+            ("xudao_abi", &[3, 0, 0, 0]),
+        ];
+        verify_sections(&elf_fixture(&sections), gki).expect("GKI classifier");
+        sections.push(("socket", &[1]));
+        let legacy = elf_fixture(&sections);
+        assert!(
+            verify_sections(&legacy, generic)
+                .unwrap_err()
+                .contains(UDP_SECTION)
+        );
+        assert!(verify_sections(&legacy, gki).is_err());
+
+        let mut udp = sections[..3].to_vec();
+        udp.push(("xudao_udp_abi", &[1, 0, 0, 0]));
+        let nested = elf_fixture(&udp);
+        sections.push((UDP_SECTION, &nested));
+        let full = elf_fixture(&sections);
+        verify_sections(&full, generic).expect("generic classifier with UDP");
+        assert!(verify_sections(&full, gki).is_err());
+        assert!(verify_sections(&elf_fixture(&sections[1..]), generic).is_err());
+        let missing_btf = elf_fixture(&udp[1..]);
+        sections.pop();
+        sections.push((UDP_SECTION, &missing_btf));
+        assert!(verify_sections(&elf_fixture(&sections), generic).is_err());
+        for end in 0..full.len() {
+            assert!(verify_sections(&full[..end], generic).is_err());
+        }
     }
 
     #[test]

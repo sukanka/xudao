@@ -29,8 +29,8 @@ Linux requires **6.18 or newer**; older kernels are unsupported and untested.
 - Features are still probed at runtime for distro/vendor variants; the Android
   GKI 6.1 eBPF profile is a separate target.
 - Do not add compatibility code for Linux kernels below 6.18.
-- eBPF requires BTF and a privileged loader. If eBPF cannot load, fall back to
-  TPROXY, then TUN, and log the reason.
+- eBPF requires BTF and a privileged loader. Log failures and fall back per
+  requested path. With `ebpf.require = true`, all requested paths must start.
 - Do not hard-code a kernel-version check when a feature probe is possible.
 
 ### 2.2 Android
@@ -89,8 +89,8 @@ flowchart LR
 
 ## 4. Linux fast path
 
-The Linux fast path is enabled by default in daemon builds and attaches only
-to configured LAN `clsact` ingress interfaces.
+Linux daemon builds enable eBPF by default. Only the forwarded TC classifier
+requires an explicit LAN interface list.
 TC classifies a bounded leading CIDR plan with an optional IPv4 TCP fallback,
 then requests one of the following actions.
 [ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)
@@ -102,14 +102,15 @@ then requests one of the following actions.
   gives established DIRECT precedence, and verifies the ingress, tracked
   original direction, untranslated tuple, bypass set and ordinary UDP ports.
   An accepted request gets `0x2` and follows the standard IPv4 TUN route.
-- **PUNT** preserves the normal hybrid path and full rule evaluation.
+- **PUNT** leaves delivery to the active capture path and full rule evaluation.
 
-Forwarded TC and local-output TCP are separate paths:
+Forwarded TC, local-output TCP and UDP sockets are independent paths.
 
 | Path         | Hook                                          | Scope                         | Activation              |
 | ------------ | --------------------------------------------- | ----------------------------- | ----------------------- |
 | Forwarded TC | LAN `clsact` ingress                          | forwarded traffic             | configured `interfaces` |
 | Local TCP    | `inet xudao` `output_nat` before TCP redirect | locally generated initial SYN | `ebpf.local_tcp`        |
+| UDP sockets  | TCX ingress on `lo` and nftables prerouting   | local and forwarded UDP       | `ebpf.udp_socket`       |
 
 The local-output admission (ADR 0039) is implemented and is not a TC
 attachment. While installed, its hook creates a private `local_tcp_direct`
@@ -137,6 +138,22 @@ generation. A zero publication word suspends TC decisions during reload. nftable
 before the snapshot swap and rechecks delayed marks against the current plan.
 Userspace retains existing relayed sessions and decides new sessions, including
 late IPv4 UDP requests. The existing relay owns bounded UDP flow state.
+
+`tun.enable` starts transparent capture. By default UDP uses a TUN. The optional
+`ebpf.udp_socket` path needs no compiled rule plan. Requesting it disables
+`PROXY_UDP4` even if setup falls back to the hybrid.
+In socket mode, mark `0x21` routes eligible local UDP through table `2023` to
+`lo`. TCX uses `bpf_sk_assign` and changes the mark to `0x1` on success.
+Prerouting TPROXY handles misses and eligible forwarded UDP. Both paths reach
+`INPUT` and the same bounded relay. Socket mode creates no TUN or table `2024`
+route. TCP and forwarded DIRECT retain their precedence.
+[Startup checks and fallback](config.md#udp-socket-datapath) · [ADR 0048](adr/0048-ebpf-udp-socket.md)
+
+`cargo xtask ebpf verify` checks the generic Linux object and its nested
+`xudao_udp_elf`. Only socket mode loads that ELF and its separately versioned
+sockmap. Run the [namespace tests](engineering.md#12-testing) with Python 3.12+
+(`os.setns`). The [UDP fixture](../tests/netns/ebpf_udp_socket.py) also tests
+local TCP DIRECT and TCX link loss with `--profile combined`.
 
 The namespace benchmark measures forwarded traffic on hybrid and eBPF paths.
 Dedicated-host repeatability, forwarding CPU cost and the 5% regression gate
@@ -209,9 +226,9 @@ the performance path. Benchmark against gVisor before locking the choice.
 
 | Backend  | Platform              | Requires                                                      | Role                                                                                                      |
 | -------- | --------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | Linux forwarded DIRECT, guarded IPv4 UDP TUN delivery, and implemented local-output TCP DIRECT (ADR 0039) |
-| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP path; UDP uses the TUN capture; fallback when eBPF is unavailable                   |
-| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Linux transparent UDP capture; unrooted Android default; portable fallback                                |
+| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | Linux forwarded DIRECT, guarded IPv4 UDP TUN delivery, local TCP DIRECT and UDP socket assignment         |
+| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP and, in UDP socket mode, forwarded UDP and loopback assignment misses               |
+| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Default Linux UDP capture, unrooted Android default and portable fallback                                 |
 | `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                                             |
 
 The userspace paths dispatch connections through `TrafficHandler`.
@@ -229,12 +246,15 @@ Original-destination fidelity is a hard requirement.
 
 - TPROXY: the accepted TCP socket's local address is the original destination.
   Locally redirected TCP uses `SO_ORIGINAL_DST` (IPv4) or
-  `IP6T_SO_ORIGINAL_DST` (IPv6, `SOL_IPV6`). UDP uses
-  `IP_ORIGDSTADDR`/`IPV6_RECVORIGDSTADDR` ancillary data.
+  `IP6T_SO_ORIGINAL_DST` (IPv6, `SOL_IPV6`).
 - TUN/netstack: destination from the IP header. The Linux UDP hybrid marks
   datagrams into a TUN device and rebuilds replies from the original destination.
-- eBPF IPv4 UDP delivery keeps the IP and UDP headers intact through the
+- `PROXY_UDP4` keeps the IP and UDP headers intact through the
   existing TUN route. The relay reads the destination directly from the packet.
+- With UDP sockets, `recvmsg` supplies the client address. `IP_ORIGDSTADDR` or
+  `IPV6_ORIGDSTADDR` supplies the original destination. One unbound raw socket
+  per family uses that address and port as the reply source. It needs
+  `CAP_NET_RAW` and uses `SO_MARK = 0x4`. Both Linux UDP paths report `Tun`.
 
 Hide the mechanism behind a small platform API; the proxy engine only sees a
 `SocketAddr`.
@@ -277,8 +297,8 @@ compare kernel plans with userspace first match.
   restart-required error and the old snapshot stays live: the set, names,
   addresses, or protocols of non-transparent inbounds; the set, names, listen
   addresses, or `block_quic` of transparent inbounds; any `tun` change; any
-  `ebpf` topology change (`enable`, `interfaces`, `local_tcp`, `require`,
-  `max_rules`);
+  `ebpf` topology change (`enable`, `interfaces`, `local_tcp`, `udp_socket`,
+  `require`, `max_rules`);
   enabling or disabling the DNS listener or changing its listen address; and
   changes to the derived outbound socket mark. API listen-address/secret changes
   are rejected before reload, and the tracing log-level filter is installed
@@ -290,7 +310,7 @@ compare kernel plans with userspace first match.
   sockets, peer polling deadlines, valid fake-IP mappings and flush reservations.
   An HTTP `proxy` selector uses the active engine's outbound transport. [Live provider updates](provider-live-updates.md) ·
   [ADR 0020](adr/0020-provider-fetch-routing.md) · [ADR 0025](adr/0025-provider-live-updates.md)
-- Process/UID metadata is attributed for Linux-local TCP connections and TUN UDP
+- Linux attributes process/UID metadata to local TCP and transparent UDP
   flows through `NETLINK_SOCK_DIAG`. An evaluated process condition or `always`
   requests a bounded executable lookup. The packaged service uses an unprivileged
   login-user observer for cross-UID lookup. Forwarded flows continue with empty
@@ -369,7 +389,8 @@ and the Android TCP and UDP adapters can supply a UID on API 29+.
 The first Linux forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices
 are implemented, with a conditional IPv4 TCP fallback for DIRECT. Local-output
 TCP DIRECT is implemented in ADR 0039 and exercised by the privileged local
-fixture. TC redirect, the full rule subset, flow/NAT state, Android GKI 6.1
+fixture. An opt-in eBPF UDP socket datapath delivers captured UDP without a TUN
+(ADR 0048). TC redirect, the full rule subset, flow/NAT state, Android GKI 6.1
 device and root-helper support, and forwarding CPU qualification remain.
 [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md)
 

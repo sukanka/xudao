@@ -7,8 +7,8 @@ use std::process::Command;
 /// reply tuple, ordinary TCP/DNS/QUIC punts, generation reloads and delayed
 /// marks, missing-TUN fallback, and owned-state cleanup after SIGTERM.
 ///
-/// The same target also contains [`local_tcp_direct_netns`], the mark-free
-/// local-output IPv4/IPv6 TCP DIRECT acceptance fixture.
+/// This target also covers [`local_tcp_direct_netns`], [`ebpf_udp_socket_netns`]
+/// and their combined service profile [`ebpf_udp_socket_local_tcp_netns`].
 ///
 /// This test is ignored because it needs root, Linux 6.18+ with BTF, bpftool,
 /// nftables, iproute2, python3, and network namespaces. The binary must embed
@@ -35,11 +35,7 @@ fn ebpf_forwarded_netns() {
 #[test]
 #[ignore = "requires root, eBPF, NFQUEUE, bpftool, nftables, iproute2, python3, and network namespaces"]
 fn ebpf_port_rules_netns() {
-    run_netns("ebpf_port_rules.py", |script, binary| {
-        let mut command = Command::new("python3");
-        command.arg(script).arg("--run").arg("--bin").arg(binary);
-        command
-    });
+    run_python_netns("ebpf_port_rules.py", &[]);
 }
 
 /// Exercise mark-free local-output IPv4/IPv6 TCP DIRECT admission.
@@ -55,11 +51,7 @@ fn ebpf_port_rules_netns() {
 #[test]
 #[ignore = "requires root, xt_bpf/nft_compat, bpftool, nftables, iproute2, python3, and network namespaces"]
 fn local_tcp_direct_netns() {
-    run_netns("local_tcp_direct.py", |script, binary| {
-        let mut command = Command::new("python3");
-        command.arg(script).arg("--run").arg("--bin").arg(binary);
-        command
-    });
+    run_python_netns("local_tcp_direct.py", &[]);
 }
 
 /// Exercise the same local-output fixture at the non-root service boundary.
@@ -72,15 +64,33 @@ fn local_tcp_direct_netns() {
 #[test]
 #[ignore = "requires root, xt_bpf/nft_compat, setpriv/prlimit, bpftool, nftables, iproute2, python3, and network namespaces"]
 fn local_tcp_direct_service_netns() {
-    run_netns("local_tcp_direct.py", |script, binary| {
+    run_python_netns("local_tcp_direct.py", &["--profile", "service"]);
+}
+
+/// Check dual-stack UDP assignment, fallback, reload and cleanup without a CIDR plan.
+#[test]
+#[ignore = "requires root, TCX, bpftool, nftables, iproute2, setpriv/prlimit, Python 3.12+ and network namespaces"]
+fn ebpf_udp_socket_netns() {
+    run_python_netns("ebpf_udp_socket.py", &[]);
+}
+
+/// Check local TCP DIRECT hits and misses alongside UDP assignment under service
+/// capabilities, then verify detection and cleanup after loss of the owned TCX link.
+#[test]
+#[ignore = "requires root, TCX, xt_bpf/nft_compat, bpftool, nftables, iproute2, setpriv/prlimit, Python 3.12+ and network namespaces"]
+fn ebpf_udp_socket_local_tcp_netns() {
+    run_python_netns("ebpf_udp_socket.py", &["--profile", "combined"]);
+}
+
+fn run_python_netns(harness: &str, args: &[&str]) {
+    run_netns(harness, |script, binary| {
         let mut command = Command::new("python3");
         command
             .arg(script)
             .arg("--run")
             .arg("--bin")
             .arg(binary)
-            .arg("--profile")
-            .arg("service");
+            .args(args);
         command
     });
 }

@@ -19,6 +19,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0027: Guarded forwarded IPv4 TCP rules](0027-ebpf-port-rules.md)
 - [0038: eBPF enabled by default on Linux distributions](0038-ebpf-default-linux.md)
 - [0039: Local-output IPv4/IPv6 TCP DIRECT admission](0039-local-output-tcp-direct.md)
+- [0048: Deliver Linux transparent UDP to sockets without a TUN](0048-ebpf-udp-socket.md)
 
 ## Configuration
 
