@@ -31,18 +31,26 @@ impl SnifferInput {
         self.override_destination = other.override_destination.or(self.override_destination);
         self.skip_domain = other.skip_domain.or(self.skip_domain.take());
         self.extra.extend(other.extra);
-        for (name, protocol) in other.sniff {
-            let key = SnifferProtocol::parse(&name)
-                .and_then(|_| {
-                    self.sniff
-                        .keys()
-                        .find(|key| key.eq_ignore_ascii_case(&name))
-                })
-                .cloned()
-                .unwrap_or(name);
-            let entry = self.sniff.entry(key).or_default();
-            entry.ports = protocol.ports.or(entry.ports.take());
-            entry.extra.extend(protocol.extra);
+        for (name, mut protocol) in other.sniff {
+            let mut inherited_ports = false;
+            if SnifferProtocol::parse(&name).is_some() {
+                self.sniff.retain(|key, entry| {
+                    if !key.eq_ignore_ascii_case(&name) {
+                        return true;
+                    }
+                    if protocol.ports.is_none() {
+                        entry.extra.extend(protocol.extra.clone());
+                        inherited_ports = true;
+                        return true;
+                    }
+                    // Replacing ports must preserve DNS exclusions from every spelling.
+                    protocol.extra.append(&mut entry.extra);
+                    false
+                });
+            }
+            if !inherited_ports {
+                self.sniff.insert(name, protocol);
+            }
         }
     }
 }
@@ -147,6 +155,44 @@ skip-domain = ["+.private.test"]
 ports = [53, "5300-5302"]
 "#;
     const YAML: &str = "mixed-port: 7890\nsniffer:\n  enable: true\n  parse-pure-ip: true\n  skip-domain: ['+.private.test']\n  sniff:\n    dns: {ports: [53, '5300-5302']}\n";
+
+    fn overlay_sniffer(yaml: &str, native: &str) -> Result<SnifferConfig, ConfigError> {
+        let mut input: SnifferInput = serde_yaml_ng::from_str(yaml).expect("YAML sniffer");
+        input.overlay(toml::from_str(native).expect("native sniffer"));
+        convert_sniffer(Some(input), &mut Vec::new())
+    }
+
+    #[test]
+    fn native_ports_override_all_yaml_protocol_spellings() {
+        let yaml = "sniff: {TLS: {ports: [443]}, tls: {ports: [8443]}}";
+        let replaced = overlay_sniffer(yaml, "[sniff.Tls]\nports = [9443]").expect("replace");
+        assert_eq!(
+            replaced.protocols[&SnifferProtocol::Tls],
+            [PortRange {
+                start: 9443,
+                end: 9443
+            }]
+        );
+        let cleared = overlay_sniffer(yaml, "[sniff.tls]\nports = []").expect("clear");
+        assert!(cleared.protocols[&SnifferProtocol::Tls].is_empty());
+    }
+
+    #[test]
+    fn native_dns_overlays_keep_exclusions_across_spellings() {
+        for (yaml, native) in [
+            ("skip-src-address: [127.0.0.0/8]", "ports = [53]"),
+            ("ports: [53]", "skip-src-address = ['127.0.0.0/8']"),
+        ] {
+            let yaml = format!(
+                "enable: true\nparse-pure-ip: true\nsniff:\n  DNS: {{}}\n  dns:\n    {yaml}"
+            );
+            let error =
+                overlay_sniffer(&yaml, &format!("[sniff.DNS]\n{native}")).expect_err("exclusion");
+            assert!(
+                matches!(error, ConfigError::Unsupported(message) if message.contains("skip-src-address"))
+            );
+        }
+    }
 
     #[test]
     fn dns_sniff_maps_explicit_ports_in_both_frontends() {
