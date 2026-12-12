@@ -98,6 +98,11 @@ fn flags_status(interface: &str, flags: u32) -> Result<(), EbpfError> {
 
 /// Query `IFF_*` flags for the calling process's current network namespace.
 fn query_interface_flags(interface: &str) -> io::Result<u32> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    interface_flags(&socket, interface)
+}
+
+pub(super) fn interface_flags(socket: &Socket, interface: &str) -> io::Result<u32> {
     let name = interface.as_bytes();
     if name.len() >= libc::IFNAMSIZ {
         return Err(io::Error::new(
@@ -116,7 +121,6 @@ fn query_interface_flags(interface: &str) -> io::Result<u32> {
             *slot = *byte as libc::c_char;
         }
 
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
         let result = libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS, &mut request);
         if result < 0 {
             return Err(io::Error::last_os_error());
