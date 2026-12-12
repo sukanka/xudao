@@ -273,7 +273,7 @@ PATCH 返回 `409 Conflict`。请求被拒绝时，当前模式和路由保持�
 # 仪表盘连接和内存快照
 
 `GET /connections` 返回受跟踪连接的快照，包含 `downloadTotal`、`uploadTotal`、`memory`
-和 `connections`。连接条目包含字符串 ID、连接元数据、字节计数、开始时间、出站和路由规则。
+和 `connections`。连接条目包含字符串 ID、连接元数据、字节计数、开始时间、出站路径和路由规则。
 源端口和目标端口以字符串表示。`metadata.type` 按流使用 mihomo 的类型名称。HTTP 转发为 `HTTP`，
 HTTP CONNECT 为 `HTTPS`，SOCKS5 的 TCP 和 UDP 均为 `Socks5`。Linux 透明 TCP 恢复的原始目标
 与接收套接字的本地端点不同时显示 `Redir`，套接字保留原始目标且端口与监听端口不同时显示 `TProxy`。
@@ -282,6 +282,13 @@ Linux TUN 的 UDP 以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。未提供入
 升级到 WebSocket 后立即发送完整快照，
 之后每隔 `interval` 毫秒发送一次，默认 1,000 毫秒，超出 250–60,000 毫秒的请求返回 400。
 普通 HTTP DELETE 请求可关闭全部受跟踪连接，或按 ID 关闭单条连接。
+
+`chains` 记录连接建立时实际经过的路由路径。第一个元素是最终出站节点，随后按从内到外的顺序列出各代理组。
+路由解析会记录代理组的规范名称，`global` 模式经过运行时隐式 `GLOBAL` 选择器时也会包含该名称。
+未经过代理组的连接只有一个元素，例如 `["DIRECT"]`。之后的选择或模式变更不会修改已有连接的 `chains`。
+例如代理组 `Proxy` 选择 `Auto`，`Auto` 选择出站 `node-a` 时，该字段为
+`["node-a","Auto","Proxy"]`。`rule` 和 `rulePayload` 保持原值。
+[ADR 0046](../../adr/0046-connection-chains.md)
 
 在 Linux 和 Android 上，`GET /memory` 返回一份 `{"inuse":<常驻字节>,"oslimit":0}` 快照。
 升级到 WebSocket 后立即发送第一份样本，之后每秒发送一次。两个端点最多共用同一份进程常驻内存样本

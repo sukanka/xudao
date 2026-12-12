@@ -341,6 +341,7 @@ impl SharedState {
 struct Route<'a> {
     outbound_name: &'a str,
     outbound: &'a ProxyOutbound,
+    groups: Vec<String>,
     rule: Option<String>,
 }
 
@@ -2282,19 +2283,13 @@ impl EngineState {
                 Ok(Route {
                     outbound_name,
                     outbound,
+                    groups: Vec::new(),
                     rule: None,
                 })
             }
-            Mode::Global => {
-                let (outbound_name, outbound) = self
-                    .resolve_route(GLOBAL, 0)
-                    .ok_or_else(|| ProxyError::Protocol("GLOBAL has no available route".into()))?;
-                Ok(Route {
-                    outbound_name,
-                    outbound,
-                    rule: None,
-                })
-            }
+            Mode::Global => self
+                .resolve_flow_route(GLOBAL, None)
+                .ok_or_else(|| ProxyError::Protocol("GLOBAL has no available route".into())),
             Mode::Rule => {
                 let flow = rule_flow(target, domain, meta, network);
                 let matched = if self.process_resolution == FindProcessMode::Strict
@@ -2316,13 +2311,8 @@ impl EngineState {
                     ProxyError::Protocol(format!("no rule matched target {target}"))
                 })?;
                 let name = rule.target();
-                let (outbound_name, outbound) = self.resolve_route(name, 0).ok_or_else(|| {
+                self.resolve_flow_route(name, Some(rule)).ok_or_else(|| {
                     ProxyError::Protocol(format!("rule targets unknown outbound `{name}`"))
-                })?;
-                Ok(Route {
-                    outbound_name,
-                    outbound,
-                    rule: Some(describe_rule(rule)),
                 })
             }
         }
@@ -2430,15 +2420,39 @@ impl EngineState {
             })
     }
 
+    fn resolve_flow_route(&self, name: &str, rule: Option<&Rule>) -> Option<Route<'_>> {
+        let mut groups = Vec::new();
+        let (outbound_name, outbound) =
+            self.walk_route(name, 0, &mut |group| groups.push(group.to_owned()))?;
+        Some(Route {
+            outbound_name,
+            outbound,
+            groups,
+            rule: rule.map(describe_rule),
+        })
+    }
+
     fn resolve_route<'a>(
         &'a self,
         name: &str,
         depth: usize,
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
+        self.walk_route(name, depth, &mut |_| {})
+    }
+
+    fn walk_route<'a>(
+        &'a self,
+        name: &str,
+        depth: usize,
+        on_group: &mut impl FnMut(&str),
+    ) -> Option<(&'a str, &'a ProxyOutbound)> {
         if depth > 16 {
             return None;
         }
         let global = self.implicit_global_member(name);
+        if global.is_some() {
+            on_group(GLOBAL);
+        }
         let name = global.as_deref().unwrap_or(name);
         if let Some(outbound) = self.find_outbound(name) {
             self.activate_provider_node(outbound.0);
@@ -2446,7 +2460,8 @@ impl EngineState {
         }
         let (canonical, group) = self.find_group(name)?;
         let member = self.choose_member(canonical, group, true)?;
-        self.resolve_route(&member, depth + 1)
+        on_group(canonical);
+        self.walk_route(&member, depth + 1, on_group)
     }
 
     fn choose_member(&self, canonical: &str, group: &ProxyGroup, advance: bool) -> Option<String> {
@@ -3466,7 +3481,7 @@ impl EngineState {
             destination_ip: original_ip,
             destination_port: target.port,
             outbound: route.outbound_name.to_string(),
-            rule: route.rule.clone(),
+            rule: route.rule,
             uid: process.map(|process| process.uid),
             process_name: process
                 .and_then(|process| process.name.as_deref())
@@ -3475,10 +3490,12 @@ impl EngineState {
                 .and_then(|process| process.path.as_deref())
                 .map(str::to_string),
         };
-        let tracked =
-            self.shared
-                .tracker
-                .track_with_inbound_type(info, ConnectionNetwork::Tcp, inbound_type);
+        let tracked = self.shared.tracker.track_with_inbound_type(
+            info,
+            ConnectionNetwork::Tcp,
+            inbound_type,
+            route.groups,
+        );
         tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
         let remote = route.outbound.connect(&target, &self.dialer).await?;
         let (uplink, downlink) = match &tracked {
@@ -3565,7 +3582,7 @@ impl EngineState {
             destination_ip: original_ip,
             destination_port: target.port,
             outbound: route.outbound_name.to_string(),
-            rule: route.rule.clone(),
+            rule: route.rule,
             uid: process.map(|process| process.uid),
             process_name: process
                 .and_then(|process| process.name.as_deref())
@@ -3574,10 +3591,12 @@ impl EngineState {
                 .and_then(|process| process.path.as_deref())
                 .map(str::to_string),
         };
-        let tracked =
-            self.shared
-                .tracker
-                .track_with_inbound_type(info, ConnectionNetwork::Udp, inbound_type);
+        let tracked = self.shared.tracker.track_with_inbound_type(
+            info,
+            ConnectionNetwork::Udp,
+            inbound_type,
+            route.groups,
+        );
         tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
         let session = match route.outbound.connect_udp(&target, &self.dialer).await {
@@ -6233,8 +6252,7 @@ mod global_tests {
         );
     }
 
-    async fn assert_route(engine: &Engine, expected: &str) {
-        let state = engine.current();
+    async fn selected_route(state: &EngineState, network: Network) -> Route<'_> {
         let target = Target::parse_authority("example.test:443").unwrap();
         let mut meta = ConnectionMeta {
             inbound: Arc::from("mixed"),
@@ -6243,26 +6261,60 @@ mod global_tests {
             client_remote: None,
             process: None,
         };
+        state
+            .select(&target, None, &mut meta, network)
+            .await
+            .unwrap()
+    }
+
+    async fn assert_route(engine: &Engine, expected: &str, groups: &[&str]) {
+        let state = engine.current();
         for network in [Network::Tcp, Network::Udp] {
-            let route = state
-                .select(&target, None, &mut meta, network)
-                .await
-                .unwrap();
+            let route = selected_route(&state, network).await;
             assert_eq!(route.outbound_name, expected);
+            assert_eq!(route.groups, groups);
         }
+    }
+
+    #[tokio::test]
+    async fn flow_routes_capture_each_load_balanced_selection_once() {
+        let mut config = Config {
+            mode: Mode::Rule,
+            rules: vec![Rule::parse_mihomo("MATCH,pool").unwrap()],
+            ..Config::default()
+        };
+        config.groups.insert(
+            "Pool".into(),
+            ProxyGroup::new(
+                "Pool",
+                GroupKind::LoadBalance,
+                vec!["east".into(), "west".into()],
+            ),
+        );
+        selector(&mut config, "East", &[DIRECT, REJECT]);
+        selector(&mut config, "West", &[REJECT]);
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        let tcp = selected_route(&state, Network::Tcp).await;
+        engine.select_group("East", REJECT).unwrap();
+        let udp = selected_route(&state, Network::Udp).await;
+        assert_eq!(tcp.outbound_name, DIRECT);
+        assert_eq!(tcp.groups, ["Pool", "East"]);
+        assert_eq!(udp.outbound_name, REJECT);
+        assert_eq!(udp.groups, ["Pool", "West"]);
     }
 
     #[tokio::test]
     async fn implicit_global_preserves_defaults_and_follows_nested_selectors() {
         let mut config = global_config();
-        assert_route(&Engine::new(config.clone()).unwrap(), DIRECT).await;
+        assert_route(&Engine::new(config.clone()).unwrap(), DIRECT, &[GLOBAL]).await;
         config
             .outbounds
             .insert("zulu".into(), ConfigOutbound::Direct);
         config
             .outbounds
             .insert("alpha".into(), ConfigOutbound::Direct);
-        assert_route(&Engine::new(config.clone()).unwrap(), "alpha").await;
+        assert_route(&Engine::new(config.clone()).unwrap(), "alpha", &[GLOBAL]).await;
 
         selector(&mut config, "first", &[REJECT]);
         selector(&mut config, "outer", &["inner"]);
@@ -6270,16 +6322,16 @@ mod global_tests {
         let engine = Engine::new(config).unwrap();
         assert!(!engine.config().groups.contains_key(GLOBAL));
         assert_eq!(engine.group_now(GLOBAL).as_deref(), Some("first"));
-        assert_route(&engine, REJECT).await;
+        assert_route(&engine, REJECT, &[GLOBAL, "first"]).await;
         assert!(engine.select_group(GLOBAL, "global").is_err());
         engine.select_group("global", "OUTER").unwrap();
-        assert_route(&engine, DIRECT).await;
+        assert_route(&engine, DIRECT, &[GLOBAL, "outer", "inner"]).await;
         engine.select_group("inner", "zulu").unwrap();
-        assert_route(&engine, "zulu").await;
+        assert_route(&engine, "zulu", &[GLOBAL, "outer", "inner"]).await;
         engine.set_mode(Mode::Direct).unwrap();
-        assert_route(&engine, DIRECT).await;
+        assert_route(&engine, DIRECT, &[]).await;
         engine.set_mode(Mode::Rule).unwrap();
-        assert_route(&engine, REJECT).await;
+        assert_route(&engine, REJECT, &[]).await;
     }
 
     #[tokio::test]
@@ -6292,8 +6344,14 @@ mod global_tests {
             member = name;
         }
         let engine = Engine::new(config).unwrap();
-        assert_route(&engine, REJECT).await;
         let state = engine.current();
+        for network in [Network::Tcp, Network::Udp] {
+            let route = selected_route(&state, network).await;
+            assert_eq!(route.outbound_name, REJECT);
+            assert_eq!(route.groups.len(), 17);
+            assert_eq!(route.groups[0], GLOBAL);
+            assert_eq!(route.groups[16], "group-15");
+        }
         assert_eq!(
             state.resolve_route(GLOBAL, 0).map(|route| route.0),
             Some(REJECT)
@@ -6309,9 +6367,9 @@ mod global_tests {
         selector(&mut config, "Global", &[REJECT, "A"]);
         let engine = Engine::new(config.clone()).unwrap();
         assert_eq!(engine.proxy_view().groups(), &config.groups);
-        assert_route(&engine, REJECT).await;
+        assert_route(&engine, REJECT, &["Global"]).await;
         engine.select_group(GLOBAL, "A").unwrap();
-        assert_route(&engine, DIRECT).await;
+        assert_route(&engine, DIRECT, &["Global", "A"]).await;
 
         config.groups.remove("Global");
         config
@@ -6319,7 +6377,7 @@ mod global_tests {
             .insert("gLoBaL".into(), ConfigOutbound::Reject);
         let engine = Engine::new(config).unwrap();
         assert!(engine.proxy_view().find_group(GLOBAL).is_none());
-        assert_route(&engine, "gLoBaL").await;
+        assert_route(&engine, "gLoBaL", &[]).await;
     }
 
     #[test]
@@ -6363,17 +6421,17 @@ rules: ['MATCH,DIRECT']
             initial.groups()[GLOBAL].members,
             ["manual", "supplied", DIRECT, REJECT]
         );
-        assert_route(&engine, REJECT).await;
+        assert_route(&engine, REJECT, &[GLOBAL, "manual"]).await;
         engine.checkpoint_profile().await.unwrap();
         assert!(store.load_selections().unwrap().is_empty());
         engine.select_group(GLOBAL, "SUPPLIED").unwrap();
-        assert_route(&engine, "supplied").await;
+        assert_route(&engine, "supplied", &[GLOBAL]).await;
         engine.checkpoint_profile().await.unwrap();
         let restored = store.build_engine(&prepare().await.unwrap()).unwrap();
-        assert_route(&restored, "supplied").await;
+        assert_route(&restored, "supplied", &[GLOBAL]).await;
 
         server.reload(prepared.loaded.config).unwrap();
-        assert_route(&engine, "supplied").await;
+        assert_route(&engine, "supplied", &[GLOBAL]).await;
         assert_eq!(engine.proxy_view().groups(), initial.groups());
         for (contents, node) in [
             (
@@ -6394,7 +6452,7 @@ rules: ['MATCH,DIRECT']
                 ["manual", node, DIRECT, REJECT]
             );
             assert_eq!(engine.group_now(GLOBAL).as_deref(), Some("manual"));
-            assert_route(&engine, REJECT).await;
+            assert_route(&engine, REJECT, &[GLOBAL, "manual"]).await;
             engine.checkpoint_profile().await.unwrap();
             assert!(store.load_selections().unwrap().is_empty());
         }

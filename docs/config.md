@@ -1859,7 +1859,7 @@ reuse compatible provider results as described in section 4. [Live provider upda
 
 `GET /connections` returns one snapshot with `downloadTotal`, `uploadTotal`,
 `memory`, and a `connections` array. Each entry contains a string ID, connection
-metadata, byte counters, a start timestamp, the selected outbound in `chains`,
+metadata, byte counters, a start timestamp, the selected route path in `chains`,
 and rule information. The source and destination ports are strings.
 `metadata.type` uses mihomo labels for each flow. HTTP forwarding is `HTTP`,
 HTTP CONNECT is `HTTPS`, and SOCKS5 TCP and UDP are `Socks5`. Linux transparent
@@ -1872,6 +1872,16 @@ WebSocket upgrades send a complete snapshot immediately and then every
 The default is 1,000 ms, and values outside 250–60,000 ms return 400. An empty
 tracker yields `connections: []`. The HTTP DELETE methods can still close all
 tracked connections or one by its ID.
+
+`chains` records the route taken when the flow was selected. The first element
+is the leaf outbound and the remaining elements are the innermost through
+outermost groups. Route resolution records canonical group names, including an
+implicit `GLOBAL` selector when global mode traversed it. An ungrouped flow has
+one element, for example `["DIRECT"]`. Later selector or mode changes do not
+rewrite an existing flow's chain. For example, if group `Proxy` selects `Auto`
+and `Auto` selects outbound `node-a`, the entry reports
+`["node-a","Auto","Proxy"]`. `rule` and `rulePayload` keep their existing
+values. [ADR 0046](adr/0046-connection-chains.md)
 
 `GET /memory` returns one `{"inuse":<resident-bytes>,"oslimit":0}` snapshot on
 Linux and Android. WebSocket upgrades send that object immediately and then

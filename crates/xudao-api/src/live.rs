@@ -181,7 +181,7 @@ fn connection_json(record: &ConnectionRecord) -> Value {
         .destination_ip
         .map(|address| address.to_string())
         .unwrap_or_default();
-    json!({
+    let mut connection = json!({
         "id": record.id.to_string(),
         "metadata": {
             "network": record.network.as_str(),
@@ -201,10 +201,11 @@ fn connection_json(record: &ConnectionRecord) -> Value {
         "upload": record.upload(),
         "download": record.download(),
         "start": format_rfc3339(record.started),
-        "chains": [record.outbound],
         "rule": record.rule.as_deref().unwrap_or_default(),
         "rulePayload": "",
-    })
+    });
+    connection["chains"] = record.chains().collect();
+    connection
 }
 
 #[derive(Default)]

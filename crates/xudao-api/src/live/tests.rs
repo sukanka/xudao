@@ -184,7 +184,7 @@ async fn connections_websocket_streams_live_snapshots() {
 async fn mixed_inbound_reports_live_flow_types_in_http_and_websocket() {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use tokio::net::{TcpListener, UdpSocket};
-    use xudao_config::{Inbound, InboundProtocols, Mode};
+    use xudao_config::{GroupKind, Inbound, InboundProtocols, Mode, ProxyGroup};
 
     async fn socks_request(proxy: SocketAddr, request: [u8; 10]) -> (TcpStream, [u8; 10]) {
         let mut client = TcpStream::connect(proxy).await.expect("SOCKS connect");
@@ -201,7 +201,7 @@ async fn mixed_inbound_reports_live_flow_types_in_http_and_websocket() {
 
     timeout(Duration::from_secs(10), async {
         let config = Config {
-            mode: Mode::Direct,
+            mode: Mode::Rule,
             inbounds: vec![Inbound {
                 name: "shared".to_owned(),
                 listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -209,12 +209,28 @@ async fn mixed_inbound_reports_live_flow_types_in_http_and_websocket() {
                 transparent: false,
                 block_quic: false,
             }],
+            groups: [
+                (
+                    "inner".to_owned(),
+                    ProxyGroup::new("inner", GroupKind::Select, vec!["DIRECT".to_owned()]),
+                ),
+                (
+                    "outer".to_owned(),
+                    ProxyGroup::new(
+                        "outer",
+                        GroupKind::Select,
+                        vec!["inner".to_owned(), "DIRECT".to_owned()],
+                    ),
+                ),
+            ]
+            .into(),
+            rules: vec![xudao_rules::Rule::parse_mihomo("MATCH,outer").expect("rule")],
             ..dashboard_config()
         };
         let engine = Arc::new(Engine::new(config).expect("engine"));
         let running = Arc::clone(&engine).start().await.expect("mixed inbound");
         let proxy = running.addresses()[0].1;
-        let server = start_controller(engine, Some(SECRET)).await;
+        let server = start_controller(Arc::clone(&engine), Some(SECRET)).await;
         let address = server.address();
         let origin = format!("Origin: {YACD}\r\n");
 
@@ -257,6 +273,8 @@ async fn mixed_inbound_reports_live_flow_types_in_http_and_websocket() {
         let (len, _) = udp_client.recv_from(&mut buffer).await.expect("SOCKS UDP response");
         assert_eq!(&buffer[..len], datagram.as_slice());
 
+        // Switching the path but not the leaf proves established flows keep their own chain.
+        engine.select_group("outer", "DIRECT").expect("switch selector");
         let expected = [
             (forward.local_addr().expect("forward source").port(), "tcp", "HTTP"),
             (connect.local_addr().expect("CONNECT source").port(), "tcp", "HTTPS"),
@@ -278,13 +296,16 @@ async fn mixed_inbound_reports_live_flow_types_in_http_and_websocket() {
             assert_eq!(rows.len(), expected.len());
             for (port, network, ingress) in expected {
                 let port = port.to_string();
-                let metadata = rows
+                let row = rows
                     .iter()
-                    .map(|row| &row["metadata"])
-                    .find(|meta| meta["sourcePort"] == port && meta["network"] == network)
+                    .find(|row| {
+                        row["metadata"]["sourcePort"] == port
+                            && row["metadata"]["network"] == network
+                    })
                     .expect("tracked flow");
-                assert_eq!(metadata["inboundName"], "shared");
-                assert_eq!(metadata["type"], ingress);
+                assert_eq!(row["metadata"]["inboundName"], "shared");
+                assert_eq!(row["metadata"]["type"], ingress);
+                assert_eq!(row["chains"], json!(["DIRECT", "inner", "outer"]));
             }
         }
         running.shutdown();
