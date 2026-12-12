@@ -1201,7 +1201,7 @@ mod tests {
 
     #[test]
     fn opt_out_base_script_has_no_private_chain_or_dispatch() {
-        let script = super::super::script(7891, None, false, true, None);
+        let script = super::super::script(7891, None, false, true, super::super::Capture::Tcp);
         assert!(script.contains(&format!(
             "meta l4proto tcp redirect to :7891 comment \"{TCP_REDIRECT_COMMENT}\""
         )));

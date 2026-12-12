@@ -194,6 +194,29 @@ pub(crate) struct UdpCapture<'a> {
     pub route_exclude: &'a [IpNet],
 }
 
+#[derive(Clone, Copy)]
+enum Capture<'a> {
+    Tcp,
+    Tun(UdpCapture<'a>),
+}
+
+impl<'a> Capture<'a> {
+    fn route_exclude(self) -> &'a [IpNet] {
+        match self {
+            Self::Tcp => &[],
+            Self::Tun(udp) => udp.route_exclude,
+        }
+    }
+
+    fn owner(self) -> String {
+        let tun = match self {
+            Self::Tun(udp) => udp.device,
+            Self::Tcp => "",
+        };
+        format!("{TABLE_OWNER} pid={} tun={tun}", std::process::id())
+    }
+}
+
 pub(crate) struct Guard {
     owner: String,
     handle: Option<u64>,
@@ -383,15 +406,31 @@ pub(crate) fn apply(
     ipv6_tcp: bool,
     udp: Option<UdpCapture<'_>>,
 ) -> Result<Guard, DataPathError> {
+    apply_capture(
+        port,
+        dns,
+        block_quic,
+        ipv6_tcp,
+        udp.map_or(Capture::Tcp, Capture::Tun),
+    )
+}
+
+fn apply_capture(
+    port: u16,
+    dns: Option<DnsRedirect>,
+    block_quic: bool,
+    ipv6_tcp: bool,
+    capture: Capture<'_>,
+) -> Result<Guard, DataPathError> {
     if port == 0 {
         return Err(DataPathError::ZeroPort);
     }
 
     reconcile_table()?;
-    let owner = table_owner(udp);
+    let owner = capture.owner();
     // Claim the table exclusively before touching routes. Activate its hooks
     // only once every family they can mark has a policy route and rule.
-    run_nft(&script(port, dns, block_quic, ipv6_tcp, udp))?;
+    run_nft(&script(port, dns, block_quic, ipv6_tcp, capture))?;
     let mut guard = Guard {
         owner,
         handle: None,
@@ -406,7 +445,7 @@ pub(crate) fn apply(
         ));
     }
     guard.handle = Some(installed.table.handle);
-    guard.rules = installed.capture_rules(udp.is_some(), block_quic)?;
+    guard.rules = installed.capture_rules(!matches!(capture, Capture::Tcp), block_quic)?;
     for ipv6 in [false, true] {
         if ipv6 && !ipv6_tcp {
             continue;
@@ -419,7 +458,7 @@ pub(crate) fn apply(
         route.install()?;
         guard.routes.push(route);
     }
-    if let Some(udp) = udp {
+    if let Capture::Tun(udp) = capture {
         for ipv6 in [false, true] {
             if ipv6 && !udp.ipv6 {
                 continue;
@@ -463,7 +502,7 @@ fn check_ipv6_udp_routing_slot() -> Result<(), DataPathError> {
             "cannot inspect rules at priority {UDP_RULE_PRIORITY}: {error}"
         ))
     })?;
-    if rules.iter().any(|rule| !rule_excludes_udp_mark(rule)) {
+    if rules.iter().any(|rule| !rule_excludes_mark(rule, UDP_MARK)) {
         return Err(DataPathError::Ipv6UdpRoutingConflict(format!(
             "a rule at priority {UDP_RULE_PRIORITY} may match mark {UDP_MARK:#x}"
         )));
@@ -471,7 +510,7 @@ fn check_ipv6_udp_routing_slot() -> Result<(), DataPathError> {
     Ok(())
 }
 
-fn rule_excludes_udp_mark(rule: &Value) -> bool {
+fn rule_excludes_mark(rule: &Value, candidate: u32) -> bool {
     let Some(rule) = rule.as_object() else {
         return false;
     };
@@ -483,7 +522,7 @@ fn rule_excludes_udp_mark(rule: &Value) -> bool {
             else {
                 return false;
             };
-            ((UDP_MARK ^ mark) & mask) == 0
+            ((candidate ^ mark) & mask) == 0
         }
         (None, Some(_)) => return false,
     };
@@ -516,26 +555,20 @@ fn mark_number(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|value| value.try_into().ok())
 }
 
-fn table_owner(udp: Option<UdpCapture<'_>>) -> String {
-    format!(
-        "{TABLE_OWNER} pid={} tun={}",
-        std::process::id(),
-        udp.map_or("", |capture| capture.device)
-    )
-}
-
 fn script(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
     ipv6_tcp: bool,
-    udp: Option<UdpCapture<'_>>,
+    capture: Capture<'_>,
 ) -> String {
     let dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
     let tproxy = tproxy_rules(port, ipv6_tcp);
     let direct = direct_rules();
-    let owner = table_owner(udp);
+    let owner = capture.owner();
+    let v4 = bypass_v4(capture.route_exclude());
+    let v6 = bypass_v6(capture.route_exclude());
     let v6_nat_return = if ipv6_tcp {
         ""
     } else {
@@ -547,16 +580,14 @@ fn script(
             "        meta l4proto udp udp dport 443 drop\n",
             format!(
                 "\n    chain output_filter {{\n        type filter hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n        meta l4proto udp udp dport 443 drop\n    }}\n",
-                v4 = bypass_v4(udp),
-                v6 = bypass_v6(udp),
             ),
         )
     } else {
         ("", String::new())
     };
 
-    let (udp_prerouting, tun_return, udp_output) = match udp {
-        Some(udp) => {
+    let (udp_prerouting, tun_return, udp_output) = match capture {
+        Capture::Tun(udp) => {
             let family = if udp.ipv6 { "" } else { "meta nfproto ipv4 " };
             let mark_udp = format!("{family}meta l4proto udp meta mark set {UDP_MARK:#x}");
             let dns_prerouting = dns_prerouting_rules(udp.dns_targets, udp.ipv6);
@@ -565,12 +596,10 @@ fn script(
                 format!("        iifname \"{device}\" return\n", device = udp.device),
                 format!(
                     "\n    chain output_udp {{\n        type route hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n{dns_bypass}        {mark_udp}\n    }}\n",
-                    v4 = bypass_v4(Some(udp)),
-                    v6 = bypass_v6(Some(udp)),
                 ),
             )
         }
-        None => (String::new(), String::new(), String::new()),
+        Capture::Tcp => (String::new(), String::new(), String::new()),
     };
 
     format!(
@@ -607,8 +636,6 @@ fn script(
     }}
 {udp_output}{quic_output}}}
 "#,
-        v4 = bypass_v4(udp),
-        v6 = bypass_v6(udp),
     )
 }
 
@@ -686,25 +713,21 @@ fn tproxy_rules(port: u16, ipv6_tcp: bool) -> String {
     rules
 }
 
-fn bypass_v4(udp: Option<UdpCapture<'_>>) -> String {
+fn bypass_v4(exclude: &[IpNet]) -> String {
     let mut set: Vec<String> = BYPASS_V4.iter().map(|net| (*net).to_string()).collect();
-    if let Some(udp) = udp {
-        for network in udp.route_exclude {
-            if let IpNet::V4(network) = network {
-                set.push(network.to_string());
-            }
+    for network in exclude {
+        if let IpNet::V4(network) = network {
+            set.push(network.to_string());
         }
     }
     set.join(", ")
 }
 
-fn bypass_v6(udp: Option<UdpCapture<'_>>) -> String {
+fn bypass_v6(exclude: &[IpNet]) -> String {
     let mut set: Vec<String> = BYPASS_V6.iter().map(|net| (*net).to_string()).collect();
-    if let Some(udp) = udp {
-        for network in udp.route_exclude {
-            if let IpNet::V6(network) = network {
-                set.push(network.to_string());
-            }
+    for network in exclude {
+        if let IpNet::V6(network) = network {
+            set.push(network.to_string());
         }
     }
     set.join(", ")
@@ -817,6 +840,7 @@ fn display_args(family: Option<&str>, args: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::Capture::{Tcp, Tun};
     use super::*;
 
     fn capture() -> UdpCapture<'static> {
@@ -875,7 +899,7 @@ mod tests {
             (json!({"fwmark": 4, "not": "unknown"}), false),
             (json!({"src": "all", "table": "main"}), false),
         ] {
-            assert_eq!(rule_excludes_udp_mark(&rule), disjoint, "{rule}");
+            assert_eq!(rule_excludes_mark(&rule, UDP_MARK), disjoint, "{rule}");
         }
     }
 
@@ -902,7 +926,7 @@ mod tests {
 
     #[test]
     fn direct_chain_matches_adr_semantics_and_is_unreachable() {
-        let script = script(7891, Some(dns(1053, false)), true, true, Some(capture()));
+        let script = script(7891, Some(dns(1053, false)), true, true, Tun(capture()));
         let direct = chain_body(&script, "direct");
 
         let existing = direct
@@ -953,7 +977,7 @@ mod tests {
 
     #[test]
     fn outbound_mark_bypasses_every_capture_chain() {
-        let script = script(7891, Some(dns(1053, false)), true, true, Some(capture()));
+        let script = script(7891, Some(dns(1053, false)), true, true, Tun(capture()));
         for chain in ["prerouting", "output_nat", "output_filter", "output_udp"] {
             let body = chain_body(&script, chain);
             assert!(
@@ -983,7 +1007,7 @@ mod tests {
 
     #[test]
     fn script_contains_expected_tcp_rules() {
-        let script = script(7891, Some(dns(1053, false)), true, true, None);
+        let script = script(7891, Some(dns(1053, false)), true, true, Tcp);
         assert!(script.contains("tproxy ip to :7891"));
         assert!(script.contains("tproxy ip6 to :7891"));
         assert!(script.contains("redirect to :7891"));
@@ -996,7 +1020,7 @@ mod tests {
 
     #[test]
     fn ipv6_tcp_capture_applies_bypass_sets_before_capture() {
-        let script = script(7891, Some(dns(1053, false)), false, true, Some(capture()));
+        let script = script(7891, Some(dns(1053, false)), false, true, Tun(capture()));
         let prerouting = chain_body(&script, "prerouting");
         let output_nat = chain_body(&script, "output_nat");
 
@@ -1024,7 +1048,7 @@ mod tests {
 
     #[test]
     fn ipv4_only_capture_keeps_ipv6_uncaptured() {
-        let script = script(7891, Some(dns(1053, false)), false, false, Some(capture()));
+        let script = script(7891, Some(dns(1053, false)), false, false, Tun(capture()));
         let prerouting = chain_body(&script, "prerouting");
         let output_nat = chain_body(&script, "output_nat");
 
@@ -1035,7 +1059,7 @@ mod tests {
 
     #[test]
     fn ipv6_dns_bypasses_a_v4_only_listener_before_tcp_redirect() {
-        let script = script(7891, Some(dns(1053, false)), false, true, Some(capture()));
+        let script = script(7891, Some(dns(1053, false)), false, true, Tun(capture()));
         let output_nat = chain_body(&script, "output_nat");
         let prerouting = chain_body(&script, "prerouting");
         let output_udp = chain_body(&script, "output_udp");
@@ -1073,7 +1097,7 @@ mod tests {
             dns_targets: DnsTargets::from_bound_addr("[::]:1053".parse().expect("DNS"), false),
             ..capture()
         };
-        let script = script(7891, Some(dns(1053, true)), false, true, Some(capture));
+        let script = script(7891, Some(dns(1053, true)), false, true, Tun(capture));
         let output_nat = chain_body(&script, "output_nat");
         let prerouting = chain_body(&script, "prerouting");
 
@@ -1140,7 +1164,7 @@ mod tests {
             udp_v4: true,
             udp_v6: false,
         };
-        let script = script(7891, Some(dns), false, false, None);
+        let script = script(7891, Some(dns), false, false, Tcp);
         let output_nat = chain_body(&script, "output_nat");
         let delivery_bypass = output_nat
             .find("meta mark 0x1 return")
@@ -1169,7 +1193,7 @@ mod tests {
             dns_targets: listener.udp_targets(),
             ..capture()
         };
-        let script = script(7891, Some(listener.redirect()), false, true, Some(capture));
+        let script = script(7891, Some(listener.redirect()), false, true, Tun(capture));
         let output_nat = chain_body(&script, "output_nat");
         assert!(!output_nat.contains("redirect to :1053"));
         let prerouting = chain_body(&script, "prerouting");
@@ -1183,7 +1207,7 @@ mod tests {
 
     #[test]
     fn script_bypasses_tcp_dns_without_dns_service() {
-        let script = script(7891, None, false, true, None);
+        let script = script(7891, None, false, true, Tcp);
         assert!(script.contains("tcp th dport 53 return"));
         assert!(!script.contains("redirect to :1053"));
         assert!(!script.contains("udp dport 443 drop"));
@@ -1191,7 +1215,7 @@ mod tests {
 
     #[test]
     fn hybrid_script_marks_and_routes_udp() {
-        let script = script(7891, Some(dns(1053, false)), true, true, Some(capture()));
+        let script = script(7891, Some(dns(1053, false)), true, true, Tun(capture()));
         assert!(script.contains("type route hook output priority mangle"));
         assert!(script.contains("meta mark set 0x2"));
         assert!(script.contains("iifname \"xudao0\" return"));
@@ -1220,7 +1244,7 @@ mod tests {
             dns_targets: DnsTargets::default(),
             route_exclude: &excludes,
         };
-        let script = script(7891, Some(dns(1053, false)), false, true, Some(udp));
+        let script = script(7891, Some(dns(1053, false)), false, true, Tun(udp));
         assert!(script.contains("203.0.113.0/24"));
         assert!(script.contains("2001:db8::/32"));
         assert!(script.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 return"));
@@ -1228,10 +1252,10 @@ mod tests {
 
     #[test]
     fn bypass_sets_include_private_ranges() {
-        let v4 = bypass_v4(None);
+        let v4 = bypass_v4(&[]);
         assert!(v4.contains("10.0.0.0/8"));
         assert!(v4.contains("192.168.0.0/16"));
-        let v6 = bypass_v6(None);
+        let v6 = bypass_v6(&[]);
         assert!(v6.contains("fc00::/7"));
     }
 }
