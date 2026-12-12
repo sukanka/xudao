@@ -563,10 +563,10 @@ assert_flow "opening UDP flow" "$DIRECT_IP:$UDP_PORT" DIRECT
 remove_late_mark
 [ "$late_packets" -eq 1 ] || fail "expected one simulated late UDP request, saw $late_packets"
 
-# Publish a DIRECT-only plan before removing the route. Its retained request
-# chain clears old marks without committing new UDP deliveries.
+# Publish a DIRECT-only plan first. Its retained request chain clears old
+# marks without committing new UDP deliveries.
 write_config DIRECT DIRECT
-kill -HUP "$XUDAO_PID" || fail "cannot publish a DIRECT-only plan before withdrawing the route"
+kill -HUP "$XUDAO_PID" || fail "cannot publish the DIRECT-only plan"
 attempt=0
 while [ "$(generation 2>/dev/null)" != "4" ] && [ "$attempt" -lt 100 ]; do
     kill -0 "$XUDAO_PID" 2>/dev/null || fail "xudao exited during the DIRECT-only reload"
@@ -580,15 +580,16 @@ case "$request_chain" in
     *'xudao eBPF commit'*) fail "DIRECT-only generation still has an active UDP redirect" ;;
 esac
 
-# Try to activate a candidate that requires the missing IPv4 TUN route.
-ip netns exec "$NS" ip -4 route del default dev "$TUN" table 2024 proto 242
+# Keep the owned TUN default intact for periodic capture checks. Only the
+# PROXY_UDP4 candidate requires every IPv4 route in table 2024 to use the TUN.
+ip netns exec "$NS" ip -4 route add blackhole 192.0.2.1/32 table 2024 proto 99
 write_config PROXY
 reject_log_start=$(wc -l <"$LOG")
-kill -HUP "$XUDAO_PID" || fail "cannot attempt a PROXY reload with the TUN route missing"
+kill -HUP "$XUDAO_PID" || fail "cannot attempt a PROXY reload with a conflicting route"
 attempt=0
 rejected=0
 while [ "$attempt" -lt 100 ]; do
-    kill -0 "$XUDAO_PID" 2>/dev/null || fail "xudao exited during the missing-route reload"
+    kill -0 "$XUDAO_PID" 2>/dev/null || fail "xudao exited during reload with a conflicting route"
     if tail -n "+$((reject_log_start + 1))" "$LOG" |
         grep -F 'eBPF reload rejected' | grep -q 'ebpf.redirect.route'; then
         rejected=1
@@ -597,20 +598,20 @@ while [ "$attempt" -lt 100 ]; do
     attempt=$((attempt + 1))
     sleep 0.1
 done
-[ "$rejected" -eq 1 ] || fail "missing TUN route did not reject the candidate reload"
+[ "$rejected" -eq 1 ] || fail "route conflict in table 2024 did not reject the candidate reload"
 assert_ids 4
 direct_before_rejection_probe=$(stats_total 0) || fail "cannot read DIRECT counter after rejected reload"
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
     tcp "$DIRECT_IP" "$TCP_PORT" rejected-reload-direct
 [ "$(stats_total 0)" -gt "$direct_before_rejection_probe" ] ||
-    fail "old DIRECT publication did not classify TCP with the TUN route missing"
+    fail "old DIRECT publication did not classify TCP with the conflicting route in place"
 [ "$(grep -c "socks connect $DIRECT_IP $TCP_PORT" "$SOCKS_LOG" || true)" -eq "$connect_count" ] ||
     fail "the rejected PROXY candidate relayed the TCP probe"
 assert_ids 4
-echo "reload: missing TUN route rejected the PROXY plan and generation 4 still forwards TCP"
+echo "reload: route conflict in table 2024 rejected the PROXY plan and generation 4 still forwards TCP"
 ip netns exec "$NS" python3 "$ROOT/tests/netns/provider_update.py" "$TMP/provider-cache.txt" reject
 assert_ids 4
-ip netns exec "$NS" ip -4 route add default dev "$TUN" table 2024 proto 242
+ip netns exec "$NS" ip -4 route del blackhole 192.0.2.1/32 table 2024 proto 99
 ip netns exec "$NS" python3 "$ROOT/tests/netns/provider_update.py" "$TMP/provider-cache.txt" accept
 assert_ids 5
 requests_before=$(stats_total 16)
@@ -619,7 +620,7 @@ ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" udp "$DIRE
 [ "$(stats_total 16)" -gt "$requests_before" ] || fail "the updated prefix did not request UDP delivery"
 [ "$(proxy_commits)" -gt "$commits_before" ] || fail "the updated prefix did not reach the TUN relay"
 assert_flow "opening UDP flow" "$DIRECT_IP:$UDP_PORT" PROXY
-echo "provider PUT rejected a missing delivery route, then committed its cache and forwarded through the new kernel plan"
+echo "provider PUT rejected the route conflict, then committed its cache and forwarded UDP after the conflict cleared"
 
 # 6. Graceful shutdown must preserve an administrator's egress filter,
 # even when the daemon created its clsact qdisc.
