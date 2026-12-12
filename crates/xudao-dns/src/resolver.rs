@@ -2250,6 +2250,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_ip_handoff_retires_provider_handles_and_rejects_late_queries() {
+        let original = Resolver::new(fake_options()).expect("original");
+        let provider =
+            Resolver::new_with_fake_ip_from(fake_options(), Some(&original)).expect("provider");
+        let live = Resolver::new(fake_options()).expect("candidate");
+        let cached = original
+            .fake_ip_for("cached.test")
+            .expect("answer during staging");
+        live.inherit_fake_ip(&provider);
+        let request = query_bytes("late.test.", RecordType::A);
+        for old in [&original, &provider] {
+            assert_eq!(old.fake_ip_for("cached.test"), None);
+            let bytes = old.query(&request).await.expect("retired response");
+            let response = Message::from_vec(&bytes).expect("DNS response");
+            assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+            assert!(response.answers.is_empty());
+        }
+        assert_eq!(live.fake_ip_for("cached.test"), Some(cached));
+        let bytes = live.query(&request).await.expect("live response");
+        let response = Message::from_vec(&bytes).expect("DNS response");
+        let late = extract_addresses(&response, RecordType::A)[0];
+        assert_ne!(late, cached);
+        assert_eq!(live.domain_for_ip(late).as_deref(), Some("late.test"));
+        assert_eq!(original.domain_for_ip(late), None);
+        live.flush_fake_ip().expect("flush current resolver");
+        assert_eq!(live.domain_for_ip(cached), None);
+        assert_eq!(
+            original.domain_for_ip(cached).as_deref(),
+            Some("cached.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_ip_handoff_rechecks_filters_and_hosts_and_reserves_dropped_answers() {
+        let mut options = fake_options();
+        options.fake_ip_range = Some("198.18.0.0/30".parse().expect("two hosts"));
+        options.fake_ip_answer_ttl = 60;
+        let old = Resolver::new(options).expect("old");
+        let blocked = old.fake_ip_for("blocked.test").expect("first");
+        let hosted = old.fake_ip_for("hosted.test").expect("second");
+        let mut options = fake_options();
+        options.fake_ip_range = Some("198.18.0.1/30".parse().expect("same pool"));
+        options.fake_ip_filter.push("blocked.test".into());
+        options.use_hosts = true;
+        options
+            .hosts
+            .push(("hosted.test".into(), vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+        let live = Resolver::new(options).expect("new");
+        live.inherit_fake_ip(&old);
+        assert_eq!(live.domain_for_ip(blocked), None);
+        assert_eq!(live.domain_for_ip(hosted), None);
+        assert_eq!(live.fake_ip_for("blocked.test"), None);
+        assert!(live.try_fake_ip_for("other.test").is_err());
+        assert_eq!(old.domain_for_ip(blocked).as_deref(), Some("blocked.test"));
+        assert_eq!(old.domain_for_ip(hosted).as_deref(), Some("hosted.test"));
+        let bytes = live
+            .query(&query_bytes("hosted.test.", RecordType::A))
+            .await
+            .expect("hosts");
+        let response = Message::from_vec(&bytes).expect("DNS response");
+        assert_eq!(
+            extract_addresses(&response, RecordType::A),
+            [IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+    }
+
+    #[test]
+    fn restoring_a_snapshot_cannot_reactivate_an_empty_retired_fake_ip_resolver() {
+        let old = Resolver::new(fake_options()).expect("old");
+        let live = Resolver::new(fake_options()).expect("live");
+        live.inherit_fake_ip(&old);
+        let (_, snapshot) = live
+            .fake_ip_snapshot(None)
+            .expect("snapshot")
+            .expect("enabled");
+        assert!(old.restore_fake_ip(snapshot).is_err());
+        assert_eq!(old.fake_ip_for("late.test"), None);
+        assert!(live.fake_ip_for("live.test").is_some());
+    }
+
+    #[tokio::test]
     async fn flushed_single_address_pool_returns_servfail_and_preserves_real_dns() {
         let mut options = fake_options();
         options.fake_ip_range = Some("198.18.0.1/32".parse().expect("single address"));

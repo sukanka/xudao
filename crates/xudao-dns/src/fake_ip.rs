@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
@@ -23,23 +24,68 @@ const MAX_ENTRIES_LIMIT: usize = 65_536;
 const MAX_MAPPING_TTL_SECS: u64 = 86_400;
 
 #[derive(Clone)]
-struct ForwardEntry {
-    address: Ipv4Addr,
+struct ReverseEntry {
+    domain: Arc<str>,
     expires: Instant,
     last_used: Instant,
     sequence: u64,
 }
 
-struct ReverseEntry {
-    domain: String,
-    expires: Instant,
+type ReversePage = HashMap<Ipv4Addr, ReverseEntry>;
+
+/// Retired resolvers need the exact bindings and deadlines they saw at handoff.
+/// Share the directory and split only the affected 64-address page on a write.
+#[derive(Clone, Default)]
+struct ReverseIndex {
+    pages: Arc<HashMap<u32, Arc<ReversePage>>>,
+}
+
+impl ReverseIndex {
+    fn page(address: Ipv4Addr) -> u32 {
+        u32::from(address) >> 6
+    }
+
+    fn get(&self, address: Ipv4Addr) -> Option<&ReverseEntry> {
+        self.pages.get(&Self::page(address))?.get(&address)
+    }
+
+    fn get_mut(&mut self, address: Ipv4Addr) -> Option<&mut ReverseEntry> {
+        let page = Arc::make_mut(&mut self.pages).get_mut(&Self::page(address))?;
+        Arc::make_mut(page).get_mut(&address)
+    }
+
+    fn insert(&mut self, address: Ipv4Addr, entry: ReverseEntry) {
+        let page = Arc::make_mut(&mut self.pages)
+            .entry(Self::page(address))
+            .or_default();
+        Arc::make_mut(page).insert(address, entry);
+    }
+
+    fn remove(&mut self, address: Ipv4Addr) -> Option<ReverseEntry> {
+        let pages = Arc::make_mut(&mut self.pages);
+        let key = Self::page(address);
+        let page = Arc::make_mut(pages.get_mut(&key)?);
+        let removed = page.remove(&address);
+        if page.is_empty() {
+            pages.remove(&key);
+        }
+        removed
+    }
+
+    fn len(&self) -> usize {
+        self.pages.values().map(|page| page.len()).sum()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Ipv4Addr, &ReverseEntry)> {
+        self.pages.values().flat_map(|page| page.iter())
+    }
 }
 
 #[derive(Clone)]
 struct FlushedAddresses {
     reuse_after: Instant,
     // None reserves the whole pool if overlapping flushes exceed max_entries.
-    addresses: Option<HashSet<Ipv4Addr>>,
+    addresses: Option<Arc<HashSet<Ipv4Addr>>>,
 }
 
 /// Bounded fake-IP allocator with a stable domain -> address mapping and a
@@ -55,8 +101,8 @@ pub struct FakeIpAllocator {
     next_sequence: u64,
     pub(crate) revision: u64,
     retired: bool,
-    forward: HashMap<String, ForwardEntry>,
-    reverse: HashMap<Ipv4Addr, ReverseEntry>,
+    forward: HashMap<Arc<str>, Ipv4Addr>,
+    reverse: ReverseIndex,
     flushed: Option<FlushedAddresses>,
 }
 
@@ -92,7 +138,7 @@ impl FakeIpAllocator {
             revision: 0,
             retired: false,
             forward: HashMap::new(),
-            reverse: HashMap::new(),
+            reverse: ReverseIndex::default(),
             flushed: None,
         })
     }
@@ -113,25 +159,30 @@ impl FakeIpAllocator {
     }
 
     pub(crate) fn flush(&mut self, now: Instant, answer_ttl: Duration) {
-        if self.reverse.is_empty() {
+        let count = self.reverse.len();
+        if count == 0 {
             return;
         }
         self.revision = self.revision.wrapping_add(1);
-        let previous = self.flushed.take().filter(|set| now < set.reuse_after);
-        let mut addresses = previous.map_or_else(|| Some(HashSet::new()), |set| set.addresses);
-        if let Some(set) = &mut addresses {
-            if set.len() + self.reverse.len() <= self.max_entries {
-                set.extend(self.reverse.keys().copied());
+        let mut flushed = self
+            .flushed
+            .take()
+            .filter(|set| now < set.reuse_after)
+            .unwrap_or_else(|| FlushedAddresses {
+                reuse_after: now,
+                addresses: Some(Arc::default()),
+            });
+        flushed.reuse_after = flushed.reuse_after.max(now + answer_ttl);
+        if let Some(set) = &mut flushed.addresses {
+            if set.len() + count <= self.max_entries {
+                Arc::make_mut(set).extend(self.reverse.iter().map(|(address, _)| *address));
             } else {
-                addresses = None;
+                flushed.addresses = None;
             }
         }
-        self.flushed = Some(FlushedAddresses {
-            reuse_after: now + answer_ttl,
-            addresses,
-        });
+        self.flushed = Some(flushed);
         self.forward.clear();
-        self.reverse.clear();
+        self.reverse = ReverseIndex::default();
     }
 
     /// Return the stable fake address for `domain`, allocating one if needed.
@@ -158,32 +209,20 @@ impl FakeIpAllocator {
 
         // A repeated answer extends the lifetime of an existing assignment.
         self.revision = self.revision.wrapping_add(1);
-        let expires = now + self.mapping_ttl;
-        if let Some(entry) = self.forward.get_mut(&domain) {
-            if entry.expires > now {
-                entry.expires = expires;
-                entry.last_used = now;
-                let address = entry.address;
-                if let Some(reverse) = self.reverse.get_mut(&address) {
-                    reverse.expires = expires;
-                }
-                return Ok(address);
-            }
-            let address = entry.address;
-            self.forward.remove(&domain);
-            self.reverse.remove(&address);
+        if let Some(address) = self.refresh(&domain, now) {
+            return Ok(address);
         }
 
         if self.forward.len() >= self.max_entries {
             self.evict(now);
             if self.forward.len() >= self.max_entries
                 && let Some(oldest) = self
-                    .forward
+                    .reverse
                     .iter()
                     .min_by_key(|(_, entry)| (entry.last_used, entry.sequence))
-                    .map(|(domain, _)| domain.clone())
+                    .map(|(address, _)| *address)
             {
-                self.remove_domain(&oldest);
+                self.remove(oldest);
             }
         }
 
@@ -191,7 +230,7 @@ impl FakeIpAllocator {
         let mut reserved = None;
         if let Some(set) = self.flushed.as_ref().filter(|set| now < set.reuse_after) {
             match &set.addresses {
-                Some(ips) if ((ips.len() + self.reverse.len()) as u64) < capacity => {
+                Some(ips) if ((ips.len() + self.forward.len()) as u64) < capacity => {
                     reserved = Some(ips);
                 }
                 _ => {
@@ -209,27 +248,10 @@ impl FakeIpAllocator {
                 offset + 1
             };
             let address = Ipv4Addr::from(self.network.wrapping_add(offset as u32));
-            if !self.reverse.contains_key(&address)
+            if self.reverse.get(address).is_none()
                 && reserved.is_none_or(|ips| !ips.contains(&address))
             {
-                self.next_sequence = self.next_sequence.wrapping_add(1);
-                let sequence = self.next_sequence;
-                self.forward.insert(
-                    domain.clone(),
-                    ForwardEntry {
-                        address,
-                        expires,
-                        last_used: now,
-                        sequence,
-                    },
-                );
-                self.reverse.insert(
-                    address,
-                    ReverseEntry {
-                        domain: domain.clone(),
-                        expires,
-                    },
-                );
+                self.insert(domain, address, now, now + self.mapping_ttl);
                 return Ok(address);
             }
         }
@@ -242,45 +264,59 @@ impl FakeIpAllocator {
     #[cfg(test)]
     pub(crate) fn lookup_at(&mut self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
         let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        let entry = self.forward.get_mut(&domain)?;
+        self.refresh(&domain, now)
+    }
+
+    fn refresh(&mut self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
+        let address = *self.forward.get(domain)?;
+        let entry = self.reverse.get_mut(address)?;
         if entry.expires <= now {
-            let address = entry.address;
-            self.forward.remove(&domain);
-            self.reverse.remove(&address);
+            self.remove(address);
             return None;
         }
         entry.last_used = now;
-        let address = entry.address;
-        if let Some(reverse) = self.reverse.get_mut(&address) {
-            reverse.expires = now + self.mapping_ttl;
-        }
         entry.expires = now + self.mapping_ttl;
         Some(address)
     }
 
     pub(crate) fn domain_for_ip_at(&self, address: Ipv4Addr, now: Instant) -> Option<String> {
-        let entry = self.reverse.get(&address)?;
+        let entry = self.reverse.get(address)?;
         if entry.expires <= now {
             return None;
         }
-        Some(entry.domain.clone())
+        Some(entry.domain.to_string())
     }
 
     fn evict(&mut self, now: Instant) {
-        let expired: Vec<String> = self
-            .forward
+        let expired: Vec<_> = self
+            .reverse
             .iter()
             .filter(|(_, entry)| entry.expires <= now)
-            .map(|(domain, _)| domain.clone())
+            .map(|(address, _)| *address)
             .collect();
-        for domain in expired {
-            self.remove_domain(&domain);
+        for address in expired {
+            self.remove(address);
         }
     }
 
-    fn remove_domain(&mut self, domain: &str) {
-        if let Some(entry) = self.forward.remove(domain) {
-            self.reverse.remove(&entry.address);
+    fn insert(&mut self, domain: String, address: Ipv4Addr, last_used: Instant, expires: Instant) {
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let domain: Arc<str> = domain.into();
+        self.forward.insert(Arc::clone(&domain), address);
+        self.reverse.insert(
+            address,
+            ReverseEntry {
+                domain,
+                expires,
+                last_used,
+                sequence: self.next_sequence,
+            },
+        );
+    }
+
+    fn remove(&mut self, address: Ipv4Addr) {
+        if let Some(entry) = self.reverse.remove(address) {
+            self.forward.remove(&entry.domain);
         }
     }
 }
