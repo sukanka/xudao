@@ -2073,16 +2073,18 @@ the API but takes effect only after a process restart. Changes to the
 On a full Linux daemon reload, both resolvers must use fake-IP with the same
 IPv4 network and prefix length to transfer state. The new resolver inherits
 eligible mappings in both directions, the allocation cursor and unexpired
-flush reservations. It applies the new filters, hosts, TTL and capacity limits
-and reserves discarded addresses until outstanding A answers expire. Changing
-the pool or switching fake-IP on or off starts fresh. `profile.store_fake_ip`
+address reservations. It rechecks filters, hosts and capacity. Reload can
+shorten a mapping's lifetime but cannot extend it. Even after a TTL reduction,
+discarded addresses stay reserved until all outstanding A answers expire.
+The engine publishes the reverse map before DNS can issue new answers.
+Changing the pool or switching fake-IP on or off starts fresh. `profile.store_fake_ip`
 (YAML `profile.store-fake-ip`) controls disk persistence only. The handoff works
 even without a profile store. [ADR 0052](adr/0052-fake-ip-reload.md)
 
 A named provider update takes the same generation lock. It preserves listeners
 and peer polling deadlines. A changed payload rebuilds DNS policy, dialers
-and health loops. The new resolver shares the fake-IP allocator, so valid
-mappings and flush reservations survive publication. [Live provider updates](provider-live-updates.md)
+and health loops. Provider-only and scheduled geo updates share the live
+fake-IP allocator, preserving mappings and reservations. [Live provider updates](provider-live-updates.md)
 
 [Linux reload in Chinese](i18n/zh-CN/config.md#linux-配置重载)
 
@@ -2211,7 +2213,8 @@ another origin must match the CORS allowlist or it receives `403 Forbidden`.
 Success returns `204 No Content`, including when the fake-IP table is empty or
 fake-IP mode is disabled. The resolver clears both mapping directions. Established flows keep their targets, and real DNS cache
 entries and learned real-IP associations stay available. Flushed addresses
-are reserved for one synthesized A-record TTL across provider-only updates.
+stay reserved for at least one current A-record TTL after the flush and
+through the latest expiry of any earlier answer.
 A new connection using an unmapped fake IP is rejected. Clients can resolve
 the name again. If the pool has no safe address, eligible A queries receive
 `SERVFAIL` until an address is available. After reload the operation targets

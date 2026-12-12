@@ -323,8 +323,10 @@ compare kernel plans with userspace first match.
   snapshot they started with. See
   [ADR 0007](adr/0007-zero-downtime-reload.md).
 - After publication checks, a Linux daemon reload transfers eligible fake-IP
-  mappings, the cursor and live flush reservations between resolvers using the
-  same network and prefix length. This works without disk persistence.
+  mappings, the cursor and live address reservations between resolvers using the
+  same IPv4 network and prefix length, independently of disk persistence.
+  The new routing snapshot sees the reverse map before the DNS listener switches.
+  Retired snapshots share unchanged reverse-index pages and cannot allocate.
   [ADR 0052](adr/0052-fake-ip-reload.md)
 - Each snapshot carries the explicit Linux outbound interface pin. The dialer
   and resolver apply it to eligible new sockets independently of TUN detection.

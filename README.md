@@ -1053,8 +1053,8 @@ bearer and browser-origin checks. [DNS and group API](docs/config.md#58-control-
 `POST /cache/fakeip/flush` clears the current resolver’s domain-to-fake-IP and
 reverse mappings and returns `204 No Content`. Established TCP connections and
 UDP flows continue. Clients opening a new connection to a flushed address must
-resolve the name again. The resolver reserves flushed addresses for one DNS
-answer TTL, including across provider updates. An eligible A query returns
+resolve the name again. The resolver reserves flushed addresses for at least
+one current answer TTL and until any older A answers expire. An eligible A query returns
 `SERVFAIL` while the pool has no safe address. On a secretless controller, a
 cross-origin browser flush requires an allowed CORS origin. [ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
@@ -1085,8 +1085,8 @@ choices survive.
 
 When both configurations use fake-IP with the same IPv4 network and prefix
 length, the Linux daemon keeps eligible mappings, the allocation cursor and
-unexpired flush reservations. `profile.store-fake-ip` controls disk persistence only.
-A provider-only update shares the live allocator. [Reload details](docs/config.md#57-in-process-reload)
+unexpired address reservations. `profile.store-fake-ip` controls disk persistence only.
+Provider-only and scheduled geo updates share the live allocator. [Reload details](docs/config.md#57-in-process-reload)
 
 Reload pauses new forwarded TC and local TCP DIRECT decisions before publishing the
 userspace snapshot. Only `rule` mode can activate an eligible kernel plan.

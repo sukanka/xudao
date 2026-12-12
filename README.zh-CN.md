@@ -919,8 +919,8 @@ Bearer 密钥，并对无密钥控制器上的浏览器跨源请求检查来源�
 
 `POST /cache/fakeip/flush` 清除当前解析器中域名与 Fake-IP 的双向映射，返回
 `204 No Content`。已建立的 TCP 连接和 UDP 流可以继续传输。客户端若要使用已清除
-映射的地址建立新连接，需要重新解析域名。解析器会将清除的地址保留一个 DNS 应答
-TTL，单独更新提供者也会保留此期限。池中没有可安全分配的地址时，需合成地址的 A 查询返回
+映射的地址建立新连接，需要重新解析域名。清除的地址至少保留一个当前的应答 TTL，
+且须等此前发出的 A 记录全部过期才能复用。池中没有可安全分配的地址时，需合成地址的 A 查询返回
 `SERVFAIL`。未设置 secret 时，浏览器跨源发送的刷新请求
 须匹配 CORS 允许的来源，否则返回 `403 Forbidden`。[ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
@@ -946,8 +946,8 @@ kill -HUP "$(pidof xudao)"
 都会保留。
 
 重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，Linux 守护进程会保留符合条件的映射、
-分配游标和清空映射后尚未到期的地址保留期限。`profile.store-fake-ip` 只控制磁盘持久化。
-单独更新提供者会沿用当前分配器。[重载详情](docs/i18n/zh-CN/config.md#linux-配置重载)
+分配游标和仍在保留期内的地址。`profile.store-fake-ip` 只控制磁盘持久化。
+单独更新提供者和定时更新 geo 数据时沿用当前分配器。[重载详情](docs/i18n/zh-CN/config.md#linux-配置重载)
 
 重载会在发布用户态快照前暂停转发 TC 和本机 TCP DIRECT 对新流的准入。只有在 `rule`
 模式下才会启用符合条件的内核计划。若新配置不支持必需的快速路径，`ebpf.require = true`
