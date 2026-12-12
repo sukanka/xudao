@@ -25,11 +25,11 @@ Build host:
   `--root-owner-group`). The builder falls back to `ar` and `tar` when
   `dpkg-deb` is absent, but `packaging/debian/validate-deb.sh` needs
   `dpkg-deb`.
-- Arch package: `makepkg`, `bsdtar` (libarchive), `git`, and a nightly
-  cargo/rustc with matching `rust-src` plus `bpf-linker` (on Arch these are
-  `cargo-nightly`, `rust-src-nightly`, and `bpf-linker`). The builder archives
-  the committed HEAD tree and compiles the daemon and generic eBPF object from
-  source. `makepkg` refuses to run as root.
+- Arch builds require `base-devel`, `makepkg`, `bsdtar` (libarchive), `git`,
+  and the dependencies declared in [PKGBUILD](../packaging/arch/PKGBUILD).
+  Run the builder as a regular user. `makepkg` checks runtime and build
+  dependencies through pacman, including package `provides`. Missing
+  dependencies stop the build. The builder never installs them.
 - RPM package: `rpmbuild` and `rpm` (the `rpm-tools` package on Arch), plus
   `rpm2cpio` and `cpio` for inspection. The builder uses a temporary `_topdir`
   and a temporary RPM database.
@@ -204,85 +204,136 @@ configuration exists.
 
 ```sh
 packaging/arch/build-arch.sh
+# For a packaging-only change to the same upstream version
+packaging/arch/build-arch.sh --pkgrel 2
 ```
 
-`build-arch.sh` archives the committed HEAD tree as `xudao-<version>.tar.gz`,
-substitutes `pkgver` and `sha256sums` in a copy of `packaging/arch/PKGBUILD`,
-and runs
-`makepkg` in a private temporary directory. `makepkg` fetches locked
-dependencies, builds and verifies `target/ebpf/xudao-ebpf.o` with `cargo xtask
-ebpf build`, compiles the daemon with the default eBPF-enabled graph, and the
-script checks the packaged daemon embeds the exact object bytes before
-publishing it at
+The version defaults to the `xudao` Cargo version. `--version` accepts an
+ASCII letter or digit followed by letters, digits, `.`, `_`, `+` or `-`.
+Hyphens become underscores in `pkgver`. The release defaults to `pkgrel` in
+`packaging/arch/PKGBUILD`. Increase it for a packaging-only rebuild and reset
+it to 1 for a new upstream version. `--pkgrel` takes a positive decimal integer
+without leading zeros and changes only the staged recipe.
+
+`build-arch.sh` archives the committed HEAD tree as `xudao-<pkgver>.tar.gz`,
+fills in `pkgver`, `pkgrel` and `sha256sums` in a private copy of the recipe,
+and runs `makepkg --check --nosign` there. `prepare()` fetches locked Cargo
+dependencies. `build()` builds and verifies `target/ebpf/xudao-ebpf.o`, then
+compiles the daemon with the default eBPF-enabled graph. The builder verifies
+the exact object bytes in both the release binary and the packaged payload
+before publishing the package at
 
 ```
-target/packages/xudao-<version>-<pkgrel>-<arch>.pkg.tar.zst
+target/packages/xudao-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst
 ```
 
 `packaging/arch/PKGBUILD` is a source-package template. It has no committed
 release archive, so running `makepkg` directly in `packaging/arch` is not
 supported. The package is named `xudao`, conflicts with and replaces
-`xudao-bin`, and takes its runtime files from
-`packaging/common/xudao.service`, `packaging/common/xudao.sysusers`,
-`packaging/common/xudao.tmpfiles`, and `examples/minimal.toml`.
+`xudao-bin`, and takes its runtime files from `packaging/common/` and
+`examples/minimal.toml`.
 
-The build requires nightly cargo/rustc with matching `rust-src` and
-`bpf-linker` (the PKGBUILD declares `cargo-nightly`, `rust-src-nightly`, and
-`bpf-linker`). The source build verifies the object and the embedded bytes; it
-does not need an external object.
+The build needs nightly Cargo and rustc, matching Rust sources and `bpf-linker`.
+On a split nightly installation, `cargo-nightly` pulls in `rust-nightly`.
+Check dependency resolution without installing anything with
+`pacman -T glibc gcc-libs cargo-nightly rust-src-nightly bpf-linker binutils python`.
+With the Cargo and nightly `build-std` dependencies cached, set
+`CARGO_NET_OFFLINE=true` for a fully offline build. Set `TMPDIR` to an absolute
+path on a filesystem with space for the Rust build if `/tmp` is small.
+`CARGO_TARGET_DIR` can cache the daemon build across runs. Each build compiles
+`xtask` privately because it records the location of its source tree.
 
-The payload contains:
+The following files are owned by `root:root`.
 
-| Path                                           | Mode             | Purpose                  |
-| ---------------------------------------------- | ---------------- | ------------------------ |
-| `/usr/bin/xudao`                               | `0755 root:root` | daemon                   |
-| `/usr/lib/systemd/system/xudao.service`        | `0644 root:root` | unit                     |
-| `/usr/lib/sysusers.d/xudao.conf`               | `0644 root:root` | service account          |
-| `/usr/lib/tmpfiles.d/xudao.conf`               | `0644 root:root` | config/state directories |
-| `/usr/share/xudao/config.toml.example`         | `0644 root:root` | sample config            |
-| `/usr/share/licenses/xudao/LICENSE`            | `0644 root:root` | GPL-3.0-only text        |
-| `/usr/share/licenses/xudao/SOURCE-NOTICES.txt` | `0644 root:root` | vendored source notices  |
+| Path                                                         | Mode   | Purpose                  |
+| ------------------------------------------------------------ | ------ | ------------------------ |
+| `/usr/bin/xudao`                                             | `0755` | daemon                   |
+| `/usr/lib/systemd/system/xudao.service`                      | `0644` | unit                     |
+| `/usr/lib/systemd/system/xudao-process@.socket`              | `0644` | process observer socket  |
+| `/usr/lib/systemd/system/xudao-process@.service`             | `0644` | process observer service |
+| `/usr/lib/systemd/system/user@.service.d/xudao-process.conf` | `0644` | observer login drop-in   |
+| `/usr/lib/sysusers.d/xudao.conf`                             | `0644` | service account          |
+| `/usr/lib/tmpfiles.d/xudao.conf`                             | `0644` | config/state directories |
+| `/usr/share/xudao/config.toml.example`                       | `0644` | sample config            |
+| `/usr/share/licenses/xudao/LICENSE`                          | `0644` | GPL-3.0-only text        |
+| `/usr/share/licenses/xudao/SOURCE-NOTICES.txt`               | `0644` | vendored source notices  |
 
-`/etc/xudao` and `/var/lib/xudao` are not in the payload. There is no
-`.install` hook: systemd's pacman hooks apply the sysusers and tmpfiles files,
-and the example config is not seeded.
+Systemd's pacman hooks apply the sysusers and tmpfiles files. The package
+contains no `/etc/xudao`, `/var/lib/xudao` or `.install` hook.
 
 ### Inspect and validate
 
-`build-arch.sh` validates the package before copying it to the output
-directory. It checks `.PKGINFO`, the exact payload, root ownership and modes,
-the absence of `/etc`, `/var`, and `.INSTALL`, the ELF header, the unit's
-unprivileged user and ambient capabilities, and the sysusers/tmpfiles entries.
-To inspect it again:
+`makepkg` runs `check()` even when its local `BUILDENV` disables checks. It
+runs the newly built release binary with `--version` and `check -d` using a
+private temporary data directory. The shipped `examples/minimal.toml` must
+pass and a config with `version = 0` must fail with the expected error. These
+checks are offline and start no listeners or services.
+
+Before publication `build-arch.sh` checks the filename and `.PKGINFO` against
+the selected version, release and host architecture. It also verifies the exact
+payload, ownership, modes, ELF header, absence of `/etc`, `/var` and `.INSTALL`,
+service user and capabilities, and the sysusers and tmpfiles entries.
+For example, inspect a local rebuild with these commands.
 
 ```sh
-bsdtar -xOf target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst .PKGINFO
-bsdtar -tvf target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
+candidate=./target/packages/xudao-0.1.0-2-x86_64.pkg.tar.zst
+bsdtar -xOf "$candidate" .PKGINFO
+bsdtar -tvf "$candidate"
 ```
 
-### Install, upgrade, and remove
+### Install, upgrade, roll back, and remove
 
-Documentation only; not run by the build or tests:
+The following steps are operator actions. The builder and package do not
+install a live configuration or enable, start, reload or restart `xudao.service`.
+On **first install only**, use `sudo pacman -U "$candidate"`. Once the pacman
+hooks have created the account and directories, seed the example only if the
+config is absent. The CLI infers the format from the filename, so give the
+copy a `.toml` extension. Edit it and validate it before starting the service.
 
 ```sh
-sudo pacman -U ./target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
-sudo pacman -R xudao
+if ! sudo test -e /etc/xudao/config.toml; then
+    sudo install -o xudao -g xudao -m0600 \
+      /usr/share/xudao/config.toml.example /etc/xudao/config.toml
+fi
+sudoedit /etc/xudao/config.toml
+sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml
 ```
 
-The pacman hooks create the account and directories from `xudao.sysusers` and
-`xudao.tmpfiles`, but the example config is not seeded. Copy
-`/usr/share/xudao/config.toml.example` to `/etc/xudao/config.toml`, set the
-owner and mode, edit it, and restart the service:
+For an **upgrade**, keep the previous package and secure backups of
+`/etc/xudao` and `/var/lib/xudao`. Check the current config with the **candidate
+binary** extracted from a trusted local package. The installed `/usr/bin/xudao`
+still belongs to the old release. Use an executable temporary filesystem that
+`xudao` can traverse. With a real config, `check` can fetch providers and
+update caches.
 
 ```sh
-sudo install -o xudao -g xudao -m0600 \
-  /usr/share/xudao/config.toml.example /etc/xudao/config.toml
-sudo systemctl restart xudao
+previous=./target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
+check_arch_package() (
+    work=$(mktemp -d /var/tmp/xudao-check.XXXXXX) || exit 1
+    trap 'rm -rf -- "$work"' EXIT
+    bsdtar -xOf "$1" usr/bin/xudao >"$work/xudao" &&
+        chmod 0755 "$work/xudao" && chmod 0711 "$work" &&
+        sudo -u xudao "$work/xudao" check -d /etc/xudao -f /etc/xudao/config.toml
+)
+check_arch_package "$candidate" && sudo pacman -U "$candidate"
 ```
 
-Removing the package keeps `/etc/xudao` and `/var/lib/xudao`; remove them
-manually if they are no longer wanted. Back up `/etc/xudao/config.toml` first,
-because it may contain credentials.
+For a **rollback**, restore compatible configuration and state from backup if
+needed, stopping the service before restoring live files. Check with the
+previous binary and install that exact archive.
+
+```sh
+check_arch_package "$previous" && sudo pacman -U "$previous"
+```
+
+If validation fails, leave the installed package in place and resolve the
+error. After a successful transaction, explicitly run
+`sudo systemctl restart xudao.service` when ready to switch binaries and check
+`systemctl status xudao.service`. A configuration reload keeps the running binary.
+
+To remove the package, stop the service and run `sudo pacman -R xudao`.
+Pacman leaves `/etc/xudao` and `/var/lib/xudao` in place. Back up any
+credentials before removing these directories manually.
 
 ## 5. RPM package
 
@@ -445,16 +496,16 @@ two RPM builds are byte-identical.
 
 Byte-identical Arch output also depends on the source archive, `Cargo.lock`
 (the package builds with `--frozen`), `PACKAGER`, tool versions (including the
-nightly toolchain and `bpf-linker`), and `SOURCE_DATE_EPOCH`. The object build
-remaps the checkout path to `/xudao` in DWARF/BTF, so the embedded object does
-not depend on the build directory. Use the same checkout, `Cargo.lock`,
-`SOURCE_DATE_EPOCH`, `PACKAGER`, and tool versions when comparing builds. The
-`.deb` and RPM producers can be compared with `sha256sum` when the same inputs,
-epoch, and tool versions are used.
+nightly toolchain and `bpf-linker`), and `SOURCE_DATE_EPOCH`. The Arch recipe
+sets `CARGO_PROFILE_RELEASE_TRIM_PATHS=all` for `cargo xtask ebpf build` to
+keep temporary source paths out of the embedded object's DWARF and BTF.
+Use the same checkout, `Cargo.lock`, `SOURCE_DATE_EPOCH`, `PACKAGER` and tool
+versions when comparing builds. Compare `.deb` and RPM artifacts built with
+the same inputs, epoch and tool versions using `sha256sum`.
 
 ## 8. Validation commands
 
-The repository does not run packaging in CI yet. Locally:
+Run the following checks locally.
 
 ```sh
 # Script syntax and lint.
@@ -463,8 +514,10 @@ sh -n packaging/debian/build-deb.sh packaging/debian/DEBIAN/postinst \
   packaging/rpm/build-rpm.sh packaging/common/verify-ebpf-object.sh
 shellcheck packaging/debian/build-deb.sh packaging/debian/validate-deb.sh \
   packaging/debian/DEBIAN/postinst packaging/debian/DEBIAN/prerm \
-  packaging/debian/DEBIAN/postrm packaging/arch/build-arch.sh \
+  packaging/debian/DEBIAN/postrm packaging/arch/*.sh \
   packaging/rpm/build-rpm.sh packaging/common/verify-ebpf-object.sh
+bash -n packaging/arch/PKGBUILD
+sh packaging/arch/build-arch.test.sh
 
 # Trusted object and its embedding (offline; the binary is never executed).
 sh packaging/common/verify-ebpf-object.sh object target/ebpf/xudao-ebpf.o
@@ -484,7 +537,6 @@ packaging/rpm/build-rpm.sh
 
 ## 9. Translation status
 
-Simplified Chinese translation pending; the short packaging summary in
-[`README.zh-CN.md`](../README.zh-CN.md#打包) is updated, but this detailed guide
-remains English-only. English is canonical; see [`docs/i18n.md`](i18n.md) for
-the translation workflow.
+[Arch packaging in Simplified Chinese](i18n/zh-CN/packaging-linux.md) covers
+section 4. Translation of the remaining sections is pending. English is
+canonical. See [the translation workflow](i18n.md).
