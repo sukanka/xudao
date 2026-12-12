@@ -22,6 +22,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
   见 [Linux 透明模式](#linux-透明模式)。
 - 可选的 [UDP 套接字路径](#udp-套接字数据面)无需 TUN 即可捕获本机和转发 UDP。
+- 可选的 [TCP 套接字投递](#tcp-套接字数据面)无需编译 CIDR 计划即可投递符合条件的本机 TCP。
 - Linux 守护进程构建默认启用实验性的 ABI 3 eBPF 快速路径。转发 TC 只挂载到
   显式列出的 LAN 入口。符合条件的转发 DIRECT 流量由内核直接转发。发往固定代理的
   IPv4 UDP 流量经 nftables 校验后可送入已有的 TUN 中继。本机输出 TCP DIRECT 是
@@ -136,14 +137,14 @@ Linux 守护进程构建默认启用 eBPF 快速路径。发布二进制前请�
 
 ```sh
 cargo xtask ebpf build            # target/ebpf/xudao-ebpf.o
-cargo xtask ebpf verify           # 检查内外两个 ELF，包括 BTF
+cargo xtask ebpf verify           # 检查全部三个 ELF，包括 BTF
 cargo build --locked --release -p xudao
 # Android GKI 6.1 对象变体：
 cargo xtask ebpf build --gki      # target/ebpf/xudao-ebpf-gki.o
 cargo xtask ebpf verify --gki
 ```
 
-使用仅含四张映射表的旧对象时，启用 UDP 套接字前需重新构建对象和守护进程。
+使用仅含四张映射表的旧对象时，启用 UDP 或 TCP 套接字前需重新构建对象和守护进程。
 跳过对象的开发者构建仍可编译。加载器报告 `ebpf.unavailable.object`，可选路径回退到
 TPROXY/TUN。精简 CLI 构建
 （`cargo build --release -p xudao --no-default-features`）不包含 `aya`、loader
@@ -257,8 +258,10 @@ nftables TPROXY 投递的报文（策略路由表 `2023`），`0x2` 标记送入
 监听套接字不设置 mark，接受连接时再设置 `0x4`。`0x4` 只跳过捕获、没有策略
 路由规则，因此出站流量和应答走主路由表并到达真实网络。
 
-启用 [UDP 套接字路径](#udp-套接字数据面)后，`tun.enable` 仍是捕获开关。本机 UDP
-经表 `2023` 到达 `lo`，无需创建 TUN 或表 `2024` 路由。
+启用 [UDP 套接字路径](#udp-套接字数据面)或 [TCP 套接字路径](#tcp-套接字数据面)后，
+`tun.enable` 仍是捕获开关。本机 UDP 与符合条件的本机 TCP 经表 `2023` 到达 `lo`。
+TCP 路径本身不创建 TUN，但仅启用 TCP 套接字时仍会创建混合 UDP TUN。UDP 走向
+套接字时也不创建 TUN 或表 `2024` 路由，只有回退到混合数据面时才需要。
 
 混合数据面先安装策略路由和规则，再启用 UDP 标记。已有接口支持 IPv6 时，IPv6 UDP
 要求 IPv6 路由表 `2024` 为空。优先级 `110` 上可能匹配标记 `0x2` 的 IPv6 规则会
@@ -359,8 +362,9 @@ ebpf:
 本机 TCP 使用独立的输出准入（见下）。
 
 省略或留空列表只会跳过转发 TC。`interfaces = []` 时仍可启用
-[本机 TCP DIRECT](docs/i18n/zh-CN/config.md#本机输出-tcp-direct) 和
-[UDP 套接字路径](#udp-套接字数据面)。启用 eBPF 后，`require = true` 要求至少
+[本机 TCP DIRECT](docs/i18n/zh-CN/config.md#本机输出-tcp-direct)、
+[UDP 套接字路径](#udp-套接字数据面)和
+[TCP 套接字路径](#tcp-套接字数据面)。启用 eBPF 后，`require = true` 要求至少
 请求一条路径。显式设置 `enable = false` 会停用 eBPF，已配置的列表也不会生效。
 省略 `enable` 但提供列表时，Linux 上会自动尝试挂载。
 
@@ -378,10 +382,14 @@ TCP `redirect` 之前；移除 hook 会删除这些 jump 和链，恢复普通 r
 内嵌对象提供无标记的 `SOCKET_FILTER` 程序，由 `nft_compat` `xt_bpf` revision 1 以
 `FD_ELF` 执行；不使用 pin 或任意程序路径。
 
-| 路径     | 钩子                                     | 流量           | 激活项            | 标记         |
-| -------- | ---------------------------------------- | -------------- | ----------------- | ------------ |
-| 转发 TC  | LAN `clsact` ingress                     | 转发           | `ebpf.interfaces` | `0x8` DIRECT |
-| 本机 TCP | `inet xudao` output NAT，TCP redirect 前 | 本机生成的 TCP | `ebpf.local_tcp`  | 无           |
+| 路径       | 钩子                                         | 流量           | 激活项            | 标记         |
+| ---------- | -------------------------------------------- | -------------- | ----------------- | ------------ |
+| 转发 TC    | LAN `clsact` ingress                         | 转发           | `ebpf.interfaces` | `0x8` DIRECT |
+| 本机 TCP   | `inet xudao` output NAT，TCP 套接字选择前    | 本机生成的 TCP | `ebpf.local_tcp`  | 无           |
+| TCP 套接字 | `lo` 上的 TCX ingress 与 nftables prerouting | 本机生成的 TCP | `ebpf.tcp_socket` | `0x1` 已分配 |
+
+可选的本机 TCP 准入先于 TCP 套接字选择运行。未获准入的 SYN 在启用 `tcp_socket`
+时仍会进入其投递，否则回退到普通 redirect。
 
 `ebpf.local_tcp` 仅限 Linux，默认 `false`；Linux 的 `enable = true` 默认值不会
 自动启用它。它需要 `ebpf.enable = true`；`enable = false` 时不生效。它与
@@ -390,9 +398,9 @@ TCP `redirect` 之前；移除 hook 会删除这些 jump 和链，恢复普通 r
 启用本机输出；`local_tcp = false` 时，即使挂载了 TC，所有本机 TCP 仍走现有
 redirect。
 
-`ebpf.require = true` 要求所有请求的路径都启动成功。当 `local_tcp = true`、
-`interfaces = []` 且 `udp_socket = false` 时，只要求本机 TCP 准入。
-`require = false` 时各路径可独立回退。本机 TCP 回退到普通 redirect。
+`ebpf.require = true` 要求所有请求的路径都启动成功。仅请求 `local_tcp = true`
+时只要求本机 TCP 准入。`require = false` 时各路径可独立回退。本机 TCP 回退到普通
+redirect，TCP 套接字失败也回退到同一 redirect。
 
 TC 与本机输出从同一受信任对象加载各自独立的 map/state 实例。map 名称和 ABI 相同，
 但内核对象和 ID 不同；不要把某一个 `bpftool` map id 当作唯一权威。重载时，本机
@@ -523,6 +531,49 @@ DIRECT 规则计划。若套接字启动失败，守护进程会记录原因并�
 套接字模式发送应答需要 `CAP_NET_RAW`。请检查 `INPUT` 过滤规则和
 [防火墙及路由要求](docs/i18n/zh-CN/config.md#udp-套接字数据面)。
 日志中的 `eBPF UDP socket datapath started` 表示套接字模式已启动。
+
+### TCP 套接字数据面
+
+`ebpf.tcp_socket` 默认关闭，仅限 Linux。要在 Linux 桌面上无需编译 CIDR 计划即可
+投递本机 TCP，请保留原有入站、出站和规则，将以下设置合并到对应的 TOML 表后重启。
+
+```toml
+[tun]
+enable = true
+
+[ebpf]
+enable = true
+tcp_socket = true
+udp_socket = true   # 可选，同时让 UDP 也无需 TUN
+interfaces = []
+local_tcp = false
+require = false
+```
+
+`tun.enable` 是透明捕获开关。TOML 和 mihomo YAML 均接受别名 `tcp-socket`，显式
+写入的 TOML 值（包括 `false`）优先于引入的 YAML。TCP 套接字无需 LAN 接口、编译后的
+规则计划或 `local_tcp` 准入。仅启用 TCP 套接字时仍会创建混合 UDP TUN。同时设置
+`udp_socket = true` 可让 UDP 也无需 TUN。
+
+符合条件的本机初始 TCP SYN 会经 `lo` 转发，`lo` 上的 TCX ingress 程序调用
+`bpf_sk_assign` 将其投递给透明监听器。后续报文段和未命中由 prerouting TPROXY 处理。
+启动失败时回退到 output REDIRECT。带有不支持的 IPv4 选项或 IPv6 扩展头的 SYN 会
+使用该 REDIRECT，而不是 TCX 分配。启用 `local_tcp = true` 时，其 DIRECT 准入先
+运行。未获准入的 SYN 仍会进入此 TCP 套接字选择。被接受的套接字提供原始四元组，
+两条路径都把逻辑 `IN-TYPE` 记为 `Redir`。日志中的 `eBPF TCP socket datapath
+started` 表示已启动。`require = false` 时失败会记录 `ebpf.tcp_socket.fallback`。
+TCX 链接丢失会记录 `E_TCP_SOCKET_LINK` 并以非零状态码退出。TCX 程序名为
+`xudao_tcp_sock`。详见
+[防火墙与路由要求](docs/i18n/zh-CN/config.md#tcp-套接字数据面)。
+
+```sh
+sudo bpftool net show dev lo
+sudo nft list table inet xudao
+```
+
+nftables 注释 `xudao tcp socket assigned`、`xudao tcp socket fallback`、
+`xudao tcp socket established` 和 `xudao tcp socket drop` 分别统计 TCX 分配、
+SYN 回退、已建立的非 SYN 投递和丢弃。
 
 ## UDP 支持
 
@@ -879,7 +930,7 @@ Fake-IP 映射和已清除地址的隔离期限转移到新分配器。关闭持
 - 透明入站的集合、名称、监听地址或 `block_quic`；
 - 任意 `tun` 变更；
 - 任意 `[ebpf]` 变更（`enable`、`interfaces`、`require`、`max_rules`、
-  `local_tcp` 或 `udp_socket`）；
+  `local_tcp`、`udp_socket` 或 `tcp_socket`）；
 - 启用/禁用 DNS 监听器或修改其监听地址；
 - 派生出的出站套接字 mark 发生变化。
 

@@ -104,13 +104,15 @@ then requests one of the following actions.
   An accepted request gets `0x2` and follows the standard IPv4 TUN route.
 - **PUNT** leaves delivery to the active capture path and full rule evaluation.
 
-Forwarded TC, local-output TCP and UDP sockets are independent paths.
+Forwarded TC, local-output TCP, UDP sockets and TCP sockets are independent
+paths.
 
 | Path         | Hook                                          | Scope                         | Activation              |
 | ------------ | --------------------------------------------- | ----------------------------- | ----------------------- |
 | Forwarded TC | LAN `clsact` ingress                          | forwarded traffic             | configured `interfaces` |
 | Local TCP    | `inet xudao` `output_nat` before TCP redirect | locally generated initial SYN | `ebpf.local_tcp`        |
 | UDP sockets  | TCX ingress on `lo` and nftables prerouting   | local and forwarded UDP       | `ebpf.udp_socket`       |
+| TCP sockets  | TCX ingress on `lo` and nftables prerouting   | locally generated TCP         | `ebpf.tcp_socket`       |
 
 The local-output admission (ADR 0039) is implemented and is not a TC
 attachment. While installed, its hook creates a private `local_tcp_direct`
@@ -149,17 +151,30 @@ Prerouting TPROXY handles misses and eligible forwarded UDP. Both paths reach
 route. TCP and forwarded DIRECT retain their precedence.
 [Startup checks and fallback](config.md#udp-socket-datapath) · [ADR 0048](adr/0048-ebpf-udp-socket.md)
 
-`cargo xtask ebpf verify` checks the generic Linux object and its nested
-`xudao_udp_elf`. Only socket mode loads that ELF and its separately versioned
-sockmap. Run the [namespace tests](engineering.md#12-testing) with Python 3.12+
-(`os.setns`). The [UDP fixture](../tests/netns/ebpf_udp_socket.py) also tests
-local TCP DIRECT and TCX link loss with `--profile combined`.
+The optional `ebpf.tcp_socket` path also needs no compiled rule plan. Eligible
+initial local TCP SYNs follow `lo` and a TCX ingress program uses
+`bpf_sk_assign` to deliver them to a transparent listener. Later segments and
+misses use prerouting TPROXY. Failed setup falls back to the existing local
+REDIRECT. SYNs with unsupported IPv4 options or IPv6 extension headers use that
+REDIRECT instead of TCX assignment. A missed optional local TCP admission still
+reaches socket selection. The accepted socket supplies the original tuple and
+both paths report the logical `IN-TYPE` as `Redir`. `tun.enable` is the capture
+switch and the path is independent of `local_tcp` and `udp_socket`. TCP-only
+socket mode still creates the hybrid UDP TUN.
+[Startup checks and fallback](config.md#tcp-socket-datapath) · [ADR 0049](adr/0049-ebpf-tcp-socket.md)
+
+`cargo xtask ebpf verify` checks the generic Linux object and both nested ELFs,
+`xudao_udp_elf` and `xudao_tcp_elf`, for three ELFs total. Only the matching
+socket mode loads each nested ELF. The Android GKI object stays classifier-only. Run the [namespace tests](engineering.md#12-testing) with Python
+3.12+ (`os.setns`). The [UDP fixture](../tests/netns/ebpf_udp_socket.py) also
+tests local TCP DIRECT and TCX link loss with `--profile combined`, and the
+[TCP fixture](../tests/netns/ebpf_tcp_socket.py) covers the TCP socket path.
 
 The namespace benchmark measures forwarded traffic on hybrid and eBPF paths.
 Dedicated-host repeatability, forwarding CPU cost and the 5% regression gate
-remain open. Local-output TCP DIRECT is implemented and covered by the
-privileged fixture; WAN ingress, raw TC redirect, TCP `bpf_sk_assign`, kernel
-UDP NAT, and rooted Android support remain future work.
+remain open. Local-output TCP DIRECT and TCP socket delivery are implemented and
+covered by the privileged fixtures. WAN ingress, raw TC redirect, kernel UDP NAT,
+and rooted Android support remain future work.
 [Benchmark results](ebpf-benchmarks.md)
 
 ## 5. Android paths
