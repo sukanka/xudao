@@ -27,8 +27,11 @@ pacman 钩子会创建 `xudao` 账号和私有目录。首次安装不会自动�
 [服务单元](../../../packaging/common/xudao.service)以只读方式访问 `/etc/xudao`，
 相对路径的 HTTP 提供者缓存和配置状态保存在 `/var/lib/xudao` 下。
 
-代理端口和控制器建议只监听回环地址。控制器监听其他地址时必须设置非空白密钥，该密钥只保护 API。
-YAML 中的 `allow-lan` 默认为 false。配置代理监听器时，启用 `authentication`、
+仅在本机访问时，可让控制器只监听回环地址。监听其他地址时，若密钥缺失、为空字符串或仅含空白字符，
+xudao 会发出 `[api-secret-blank]` 警告。密钥缺失或为空字符串时，任何能访问 API 的人都可以更改路由。
+强密钥仅保护 API。
+
+建议代理端口只监听回环地址。YAML 中的 `allow-lan` 默认为 false。配置代理监听器时，启用 `authentication`、
 `lan-allowed-ips` 或 `lan-disallowed-ips` 会导致校验失败。移除这些设置前，先在外部实施等效的
 [访问控制](config.md#控制接口与代理端口的访问控制)。
 

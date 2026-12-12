@@ -926,9 +926,15 @@ pub(crate) fn validate(
             ConfigFormat::Toml => ("api.listen", "api.secret"),
             ConfigFormat::MihomoYaml => ("external-controller", "secret"),
         };
-        return Err(ConfigError::Invalid(format!(
-            "`{listen}` is off-loopback. Set a non-blank `{secret}` or bind to 127.0.0.1 or [::1] [api-secret-required]"
-        )));
+        let auth = if api.secret.is_some() {
+            "with a whitespace-only secret"
+        } else {
+            "without a secret"
+        };
+        warnings.push(format!(
+            "Binding `{listen}` to {} {auth} may allow remote control of xudao. Set a non-blank `{secret}` or bind to loopback (127.0.0.1 or [::1]) [api-secret-blank]",
+            api.listen
+        ));
     }
     if let Some(tun) = &config.tun
         && tun.enable
@@ -1466,8 +1472,15 @@ rules:
     }
 
     #[test]
-    fn off_loopback_controllers_require_a_non_blank_secret() {
-        for format in [ConfigFormat::Toml, ConfigFormat::MihomoYaml] {
+    fn off_loopback_controllers_warn_once_for_blank_secrets() {
+        for (format, listen_key, secret_key) in [
+            (ConfigFormat::Toml, "`api.listen`", "`api.secret`"),
+            (
+                ConfigFormat::MihomoYaml,
+                "`external-controller`",
+                "`secret`",
+            ),
+        ] {
             for listen in [
                 "0.0.0.0:9090",
                 "192.0.2.1:9090",
@@ -1475,14 +1488,26 @@ rules:
                 "[2001:db8::1]:9090",
             ] {
                 for secret in [None, Some(""), Some(" \t "), Some("\u{2003}")] {
-                    let error = parse_controller(format, listen, secret).expect_err("unsafe API");
-                    assert!(matches!(error, ConfigError::Invalid(_)));
-                    let message = error.to_string();
-                    assert!(message.contains("[api-secret-required]"), "{message}");
-                    assert!(message.contains("loopback"));
+                    let loaded = parse_controller(format, listen, secret).expect("blank secret");
+                    let api = loaded.config.api.expect("controller");
+                    assert_eq!(api.listen, listen.parse().expect("socket"));
+                    assert_eq!(api.secret.as_deref(), secret.filter(|s| !s.is_empty()));
+                    assert_eq!(loaded.warnings.len(), 1);
+                    let message = &loaded.warnings[0];
+                    assert!(message.contains("[api-secret-blank]"));
+                    assert!(message.contains(listen_key) && message.contains(listen));
+                    assert!(message.contains(secret_key) && message.contains("loopback"));
+                    assert!(message.contains("remote control"));
+                    if let Some(value) = api.secret {
+                        assert!(message.contains("whitespace-only"));
+                        assert!(!message.contains(&value));
+                    } else {
+                        assert!(message.contains("without a secret"));
+                    }
                 }
                 let loaded = parse_controller(format, listen, Some(" fixture-secret "))
                     .expect("authenticated API");
+                assert!(loaded.warnings.is_empty());
                 let api = loaded.config.api.expect("controller");
                 assert_eq!(api.listen, listen.parse().expect("socket"));
                 assert_eq!(api.secret.as_deref(), Some(" fixture-secret "));
@@ -1494,8 +1519,9 @@ rules:
     fn loopback_controllers_keep_optional_authentication() {
         for format in [ConfigFormat::Toml, ConfigFormat::MihomoYaml] {
             for listen in ["127.0.0.1:9090", "127.0.0.2:9090", "[::1]:9090"] {
-                for secret in [None, Some(""), Some("fixture-secret")] {
+                for secret in [None, Some(""), Some(" \t "), Some("fixture-secret")] {
                     let loaded = parse_controller(format, listen, secret).expect("loopback API");
+                    assert!(loaded.warnings.is_empty());
                     let api = loaded.config.api.expect("controller");
                     assert_eq!(api.listen, listen.parse().expect("socket"));
                     assert_eq!(api.secret.as_deref(), secret.filter(|s| !s.is_empty()));
@@ -1506,7 +1532,8 @@ rules:
 
     #[test]
     fn native_proxy_binds_are_independent_of_controller_access() {
-        let config = TOML_CONFIG.replace("127.0.0.1", "0.0.0.0");
+        let mut config = TOML_CONFIG.replace("127.0.0.1", "0.0.0.0");
+        config.push_str("[api]\nlisten = '[::]:9090'\n");
         let loaded = parse_native(&config).expect("explicit proxy bind");
         assert_eq!(
             loaded.config.inbounds[0].listen,
@@ -1518,7 +1545,8 @@ rules:
     #[test]
     fn private_profile_access_checks_apply_only_to_retained_listeners() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let path = directory.path().join("config.yaml");
+        let yaml = directory.path().join("config.yaml");
+        let toml = directory.path().join("config.toml");
         let profile = r#"
 mixed-port: 7890
 external-controller: ':9090'
@@ -1527,10 +1555,12 @@ lan-allowed-ips: [192.0.2.0/24]
 lan-disallowed-ips: [192.0.2.1/32]
 rules: ['MATCH,DIRECT']
 "#;
-        std::fs::write(&path, profile).expect("write private profile");
-        let load = |keep_proxy, keep_api| {
+        std::fs::write(&yaml, profile).expect("write private profile");
+        std::fs::write(&toml, format!("{TOML_CONFIG}[api]\nlisten = '[::]:9090'\n"))
+            .expect("write private profile");
+        let load = |path: &Path, keep_proxy, keep_api| {
             load_private_config(
-                &path,
+                path,
                 Arc::new(|path| std::fs::File::open(path)),
                 |config, _| {
                     if !keep_proxy {
@@ -1543,13 +1573,22 @@ rules: ['MATCH,DIRECT']
                 },
             )
         };
-        let loaded = load(false, false).expect("Android removes desktop listeners");
-        assert!(loaded.config.inbounds.is_empty());
-        assert!(loaded.config.api.is_none());
-        let error = load(true, false).expect_err("retained proxy");
-        assert!(error.to_string().contains("[mihomo-inbound-access]"));
-        let error = load(false, true).expect_err("retained controller");
-        assert!(error.to_string().contains("[api-secret-required]"));
+        for path in [&yaml, &toml] {
+            let loaded = load(path, false, false).expect("Android removes desktop listeners");
+            assert!(loaded.config.inbounds.is_empty());
+            assert!(loaded.config.api.is_none());
+            assert!(loaded.warnings.is_empty());
+
+            let loaded = load(path, false, true).expect("retained controller");
+            assert!(loaded.config.api.is_some());
+            assert_eq!(loaded.warnings.len(), 1);
+            assert!(loaded.warnings[0].contains("[api-secret-blank]"));
+            assert!(!loaded.warnings[0].contains("user:pass"));
+        }
+        for keep_api in [false, true] {
+            let error = load(&yaml, true, keep_api).expect_err("retained proxy");
+            assert!(error.to_string().contains("[mihomo-inbound-access]"));
+        }
     }
 
     #[test]

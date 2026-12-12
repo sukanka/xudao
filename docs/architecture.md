@@ -261,7 +261,9 @@ compare kernel plans with userspace first match.
 - The mihomo YAML frontend maps supported mihomo keys into the same canonical
   model. "Compatible subset" means the documented set of supported fields; active
   unsupported features fail with a clear error.
-- Unknown keys warn; security-sensitive keys fail closed.
+- Unknown keys warn. Security-sensitive keys fail closed. A missing or blank
+  [controller secret](config.md#controller-and-proxy-access) is allowed and
+  triggers the `[api-secret-blank]` configuration warning outside loopback.
 - Validate before applying. Build and validate the complete new engine snapshot,
   then publish it atomically. An invalid reload keeps the old snapshot. SIGHUP
   reloads the configuration file. Named provider updates serialize with reload.

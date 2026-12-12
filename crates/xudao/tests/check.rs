@@ -289,6 +289,30 @@ fn strict_reports_each_warning_despite_log_filters_and_remains_opt_in() {
 }
 
 #[test]
+fn wildcard_controller_without_a_secret_warns_once_and_fails_strict_checks() {
+    let fixture = Fixture::new("config.yaml");
+    let yaml = "mixed-port: 7890\nexternal-controller: ':9090'\nrules: ['MATCH,DIRECT']\n";
+    let modes = [
+        (&[][..], None),
+        (&["--offline"], None),
+        (&["--strict"], Some("[config-warnings]")),
+        (&["--offline", "--strict"], Some("[config-warnings]")),
+    ];
+    fixture.write(yaml);
+    for (flags, error) in modes {
+        let log = fixture.check(flags, error);
+        assert_eq!(log.matches("[api-secret-blank]").count(), 1, "{log}");
+        assert_eq!(fs::read_to_string(&fixture.config).unwrap(), yaml);
+    }
+
+    fixture.write(&format!("{yaml}secret: sensitive-controller\n"));
+    for (flags, _) in modes {
+        let log = fixture.check(flags, None);
+        assert!(!log.contains("[api-secret-blank]"), "{log}");
+    }
+}
+
+#[test]
 fn offline_routing_requires_only_external_geo_data() {
     let fixture = Fixture::new("config.yaml");
     let yaml = r#"

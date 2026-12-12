@@ -2572,22 +2572,36 @@ mod tests {
     }
 
     #[test]
-    fn controller_shorthand_requires_a_secret_even_with_lan_disabled() {
+    fn controller_shorthand_warns_for_blank_secrets_even_with_lan_disabled() {
         let yaml = r#"
 mixed-port: 7890
 allow-lan: false
 external-controller: ':9090'
 rules: ['MATCH,DIRECT']
 "#;
-        for missing in ["", "secret: null", "secret: ''", "secret: '   '"] {
-            let error = crate::parse_mihomo(&format!("{yaml}{missing}")).expect_err("wildcard API");
-            assert!(error.to_string().contains("[api-secret-required]"));
+        for (setting, secret, warn) in [
+            ("", None, true),
+            ("secret: null", None, true),
+            ("secret: ''", None, true),
+            ("secret: '   '", Some("   "), true),
+            ("secret: fixture-secret", Some("fixture-secret"), false),
+        ] {
+            let loaded = crate::parse_mihomo(&format!("{yaml}{setting}")).expect("wildcard API");
+            let api = loaded.config.api.expect("api");
+            assert_eq!(api.listen, "0.0.0.0:9090".parse().expect("address"));
+            assert_eq!(api.secret.as_deref(), secret);
+            assert_eq!(
+                loaded.config.inbounds[0].listen,
+                "127.0.0.1:7890".parse().expect("address")
+            );
+            if warn {
+                assert_eq!(loaded.warnings.len(), 1);
+                assert!(loaded.warnings[0].contains("[api-secret-blank]"));
+                assert!(loaded.warnings[0].contains("0.0.0.0:9090"));
+            } else {
+                assert!(loaded.warnings.is_empty());
+            }
         }
-        let loaded = crate::parse_mihomo(&format!("{yaml}secret: fixture-secret"))
-            .expect("authenticated wildcard API");
-        let api = loaded.config.api.expect("api");
-        assert_eq!(api.listen, "0.0.0.0:9090".parse().expect("address"));
-        assert_eq!(api.secret.as_deref(), Some("fixture-secret"));
     }
 
     #[test]
