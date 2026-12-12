@@ -144,6 +144,8 @@ pub(crate) struct NativeEbpf {
     pub(crate) interfaces: Option<Vec<String>>,
     #[serde(alias = "local-tcp")]
     pub(crate) local_tcp: Option<bool>,
+    #[serde(alias = "udp-socket")]
+    pub(crate) udp_socket: Option<bool>,
     pub(crate) require: Option<bool>,
     pub(crate) max_rules: Option<u32>,
     #[serde(flatten)]
@@ -944,6 +946,7 @@ fn convert_ebpf(
         enable: ebpf.enable.unwrap_or(default_enable),
         interfaces: ebpf.interfaces.unwrap_or_default(),
         local_tcp: ebpf.local_tcp.unwrap_or_default(),
+        udp_socket: ebpf.udp_socket.unwrap_or_default(),
         require: ebpf.require.unwrap_or_default(),
         max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
     }
@@ -2870,6 +2873,73 @@ max_rules = 4096"#,
             "{:?}",
             result.warnings
         );
+    }
+
+    #[test]
+    fn parses_udp_socket_and_alias() {
+        for key in ["udp_socket", "udp-socket"] {
+            let config = ebpf_toml(&format!(
+                "[tun]\nenable = true\n[ebpf]\nenable = true\n{key} = true"
+            ));
+            let result = crate::parse_native(&config).expect("config should load");
+            let ebpf = &result.config.ebpf;
+            assert!(ebpf.udp_socket, "{key}");
+            assert!(ebpf.udp_socket_requested(), "{key}");
+            assert!(ebpf.any_attachment_requested(), "{key}");
+            assert!(ebpf.interfaces.is_empty(), "{key}");
+            assert!(!ebpf.local_tcp_requested(), "{key}");
+            assert!(!ebpf.attachment_requested(), "{key}");
+        }
+    }
+
+    #[test]
+    fn udp_socket_satisfies_require_without_interfaces() {
+        let config = ebpf_toml(
+            "[tun]\nenable = true\n[ebpf]\nenable = true\nudp_socket = true\nrequire = true",
+        );
+        let result = crate::parse_native(&config).expect("config should load");
+        assert!(result.config.ebpf.udp_socket_requested());
+    }
+
+    #[test]
+    fn disabled_udp_socket_is_inert_with_a_warning() {
+        let config = ebpf_toml("[tun]\nenable = true\n[ebpf]\nenable = false\nudp_socket = true");
+        let result = crate::parse_native(&config).expect("config should load");
+        assert!(!result.config.ebpf.udp_socket_requested());
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("socket-based UDP delivery is inert")),
+            "{:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn udp_socket_requires_an_enabled_tun_capture_switch() {
+        let missing = ebpf_toml("[ebpf]\nenable = true\nudp_socket = true");
+        let error = crate::parse_native(&missing)
+            .expect_err("missing tun should be rejected")
+            .to_string();
+        assert!(
+            error.contains("ebpf.udp_socket requires tun.enable = true"),
+            "{error}"
+        );
+        assert!(error.contains("[ebpf-udp-socket-tun]"), "{error}");
+
+        let disabled = ebpf_toml("[tun]\nenable = false\n[ebpf]\nenable = true\nudp_socket = true");
+        let error = crate::parse_native(&disabled)
+            .expect_err("disabled tun should be rejected")
+            .to_string();
+        assert!(error.contains("[ebpf-udp-socket-tun]"), "{error}");
+    }
+
+    #[test]
+    fn rejects_non_boolean_udp_socket() {
+        let config =
+            ebpf_toml("[tun]\nenable = true\n[ebpf]\nenable = true\nudp_socket = \"true\"");
+        assert!(crate::parse_native(&config).is_err());
     }
 
     #[test]
