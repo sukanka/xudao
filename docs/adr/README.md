@@ -28,6 +28,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0043: Offline and strict configuration checks](0043-offline-config-check.md)
 - [0045: Dashboard proxy selection and mode switching](0045-dashboard-switching.md)
 - [0046: Connection chains in the control API](0046-connection-chains.md)
+- [0047: Include one mihomo YAML file in native TOML](0047-mihomo-dropin.md)
 
 ## Outbounds
 

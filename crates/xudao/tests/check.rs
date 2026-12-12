@@ -366,3 +366,26 @@ rules: ['RULE-SET,ads,REJECT', 'MATCH,DIRECT']
     fs::write(fixture.data.join("GeoSite.dat"), GEOSITE).unwrap();
     fixture.check(&["--offline", "--strict"], None);
 }
+
+#[test]
+fn offline_strict_composes_toml_include_and_rejects_changed_yaml_warning() {
+    let fixture = Fixture::new("xudao.toml");
+    let include = fixture.root.path().join("mihomo.yaml");
+    let yaml = "mixed-port: 7890\nexternal-controller: ':9090'\nrules: ['MATCH,DIRECT']\n";
+    fs::write(&include, yaml).unwrap();
+    fixture.write("version = 1\ninclude = 'mihomo.yaml'\n[api]\nsecret = 'sensitive-controller'\n");
+    // TOML only adds a secret; the included YAML supplies the listener and rules.
+    let log = fixture.check(&["--offline", "--strict"], None);
+    assert!(!log.contains("[api-secret-blank]"), "{log}");
+
+    fs::write(
+        &include,
+        yaml.replace(
+            "rules: ['MATCH,DIRECT']",
+            "rules: ['DOMAIN,example.org,DIRECT']",
+        ),
+    )
+    .unwrap();
+    let log = fixture.check(&["--offline", "--strict"], Some("[config-warnings]"));
+    assert!(log.contains("MATCH"), "{log}");
+}

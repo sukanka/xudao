@@ -277,7 +277,7 @@ impl<'a> ProviderFiles<'a> {
     }
 
     pub(crate) fn needs_routed_bootstrap_config(&self) -> bool {
-        // Keep the original declarations when a replay injects an empty-group REJECT.
+        // Keep the original declarations across routed seed rounds.
         self.bootstrap_config.is_none()
             && self.allow_download
             && matches!(self.bootstrap, Some(SeedFetcher::Routed(..)))
@@ -382,7 +382,7 @@ impl<'a> ProviderFiles<'a> {
     /// A request that reaches its transport is never retried in the same load.
     pub(crate) fn resume_routed_seeds(
         &mut self,
-        text: &str,
+        groups: &[crate::mihomo::MihomoGroup],
         config: &Config,
     ) -> Result<bool, ConfigError> {
         let (Some(SeedFetcher::Routed(fetcher, _)), Some(startup), Some(selections)) =
@@ -408,7 +408,7 @@ impl<'a> ProviderFiles<'a> {
         ownership.validate(config)?;
         let startup = Config {
             outbounds: config.outbounds.clone(),
-            groups: bootstrap_expanded_groups(text, config, inputs, selections)?,
+            groups: bootstrap_expanded_groups(groups, config, inputs, selections),
             ..startup.clone()
         };
         let mut staged = false;

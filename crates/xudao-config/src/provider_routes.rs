@@ -1,92 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_yaml_ng::Value;
+use crate::mihomo::MihomoGroup;
 
 use crate::provider_update::{GuardedSelection, ProviderInputs};
 use crate::{
     Config, ConfigError, GroupKind, ProviderSource, ProxyGroup, ProxyProviderKind, REJECT,
 };
 
-/// Project only the fallback needed by the regular mihomo group expander.
-/// The stored source retains the original declarations for recovery.
-pub(crate) fn deferred_group_fallbacks(
-    text: &str,
-    inputs: &ProviderInputs,
-    replay_error: Option<&ConfigError>,
-) -> Result<Option<String>, ConfigError> {
-    // The frontend currently reports empty expansion as Invalid. Require its
-    // exact diagnostic for a group this projection can repair before replaying.
-    const EMPTY_GROUP: &str = "has no members after provider expansion and filtering";
-    let replay_error = match replay_error {
-        Some(ConfigError::Invalid(message)) if message.ends_with(EMPTY_GROUP) => Some(message),
-        Some(_) => return Ok(None),
-        None => None,
-    };
-    if !inputs
-        .deferred
-        .keys()
-        .any(|(source, _)| *source == ProviderSource::Proxy)
-    {
-        return Ok(None);
-    }
-    let mut document: Value = serde_yaml_ng::from_str(text)?;
-    let Some(groups) = document
-        .get_mut("proxy-groups")
-        .and_then(Value::as_sequence_mut)
-    else {
-        return Ok(None);
-    };
-    let mut changed = false;
-    let mut repairable = replay_error.is_none();
-    for group in groups.iter_mut().filter_map(Value::as_mapping_mut) {
-        let uses_deferred = group
-            .get("use")
-            .and_then(Value::as_sequence)
-            .is_some_and(|uses| {
-                uses.iter()
-                    .filter_map(Value::as_str)
-                    .any(|name| inputs.is_deferred(ProviderSource::Proxy, name))
-            });
-        if !uses_deferred {
-            continue;
-        }
-        if group
-            .get("proxies")
-            .and_then(Value::as_sequence)
-            .is_some_and(|members| !members.is_empty())
-        {
-            continue;
-        }
-        if group.get("empty-fallback").is_none_or(Value::is_null) {
-            if let (Some(message), Some(name)) =
-                (replay_error, group.get("name").and_then(Value::as_str))
-            {
-                repairable |= *message == format!("proxy group `{name}` {EMPTY_GROUP}");
-            }
-            group.insert(Value::from("empty-fallback"), Value::from(REJECT));
-            changed = true;
-        }
-    }
-    if changed && repairable {
-        let projected = serde_yaml_ng::to_string(&document)?;
-        if projected.len() as u64 > crate::MAX_CONFIG_BYTES {
-            return Err(ConfigError::Invalid(
-                "provider group projection exceeds the configuration size limit".into(),
-            ));
-        }
-        Ok(Some(projected))
-    } else {
-        Ok(None)
-    }
-}
-
 pub(crate) fn guard_deferred_selections(
-    text: &str,
+    groups: &[MihomoGroup],
     config: &mut Config,
     inputs: &mut ProviderInputs,
     saved: Option<&BTreeMap<String, String>>,
     updated_provider: Option<&str>,
-) -> Result<(), ConfigError> {
+) {
     if inputs.guarded_selections.is_empty()
         && inputs.groups_without_static_members.is_empty()
         && !inputs
@@ -94,18 +21,10 @@ pub(crate) fn guard_deferred_selections(
             .keys()
             .any(|(kind, _)| *kind == ProviderSource::Proxy)
     {
-        return Ok(());
+        return;
     }
-    let document: Value = serde_yaml_ng::from_str(text)?;
-    let Some(groups) = document.get("proxy-groups").and_then(Value::as_sequence) else {
-        return Ok(());
-    };
     for raw in groups {
-        let Some(group) = raw
-            .get("name")
-            .and_then(Value::as_str)
-            .and_then(|name| config.groups.get_mut(name))
-        else {
+        let Some(group) = config.groups.get_mut(&raw.name) else {
             continue;
         };
         if updated_provider
@@ -118,10 +37,7 @@ pub(crate) fn guard_deferred_selections(
             .iter()
             .any(|name| inputs.is_deferred(ProviderSource::Proxy, name));
         if pending
-            && raw
-                .get("proxies")
-                .and_then(Value::as_sequence)
-                .is_none_or(Vec::is_empty)
+            && raw.proxies.is_empty()
             && group.members.len() == 1
             && group.empty_fallback.as_ref() == group.members.first()
         {
@@ -146,8 +62,8 @@ pub(crate) fn guard_deferred_selections(
                 .filter(|member| missing(member))
                 .map(|member| (member.as_str(), true))
                 .or_else(|| {
-                    raw.get("default-selected")
-                        .and_then(Value::as_str)
+                    raw.default_selected
+                        .as_deref()
                         .filter(|member| missing(member))
                         .map(|member| (member, false))
                 });
@@ -172,30 +88,25 @@ pub(crate) fn guard_deferred_selections(
             }
         }
     }
-    Ok(())
 }
 
 /// The expanded order already includes provider filters and name overrides.
 pub(crate) fn bootstrap_expanded_groups(
-    text: &str,
+    groups: &[MihomoGroup],
     config: &Config,
     inputs: &ProviderInputs,
     selections: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, ProxyGroup>, ConfigError> {
-    let document: Value = serde_yaml_ng::from_str(text)?;
-    let Some(groups) = document.get("proxy-groups").and_then(Value::as_sequence) else {
-        return Ok(BTreeMap::new());
-    };
-    Ok(groups
+) -> BTreeMap<String, ProxyGroup> {
+    groups
         .iter()
         .filter_map(|raw| {
-            let group = config.groups.get(raw.get("name")?.as_str()?)?;
+            let group = config.groups.get(&raw.name)?;
             if group.kind != GroupKind::Select
                 || inputs.groups_without_static_members.contains(&group.name)
             {
                 return None;
             }
-            let configured = raw.get("default-selected").and_then(Value::as_str);
+            let configured = raw.default_selected.as_deref();
             let saved = selections.get(&group.name.to_ascii_lowercase());
             let pending = group
                 .providers
@@ -213,10 +124,7 @@ pub(crate) fn bootstrap_expanded_groups(
                 _ => {
                     let first = group.members.first()?;
                     if pending
-                        && raw
-                            .get("proxies")
-                            .and_then(Value::as_sequence)
-                            .is_none_or(Vec::is_empty)
+                        && raw.proxies.is_empty()
                         && group
                             .providers
                             .iter()
@@ -238,14 +146,9 @@ pub(crate) fn bootstrap_expanded_groups(
             if selected == REJECT
                 && inputs.guarded_selections.contains_key(&group.name)
                 && !raw
-                    .get("proxies")
-                    .and_then(Value::as_sequence)
-                    .is_some_and(|members| {
-                        members.iter().any(|name| {
-                            name.as_str()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(REJECT))
-                        })
-                    })
+                    .proxies
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(REJECT))
             {
                 return None;
             }
@@ -254,7 +157,7 @@ pub(crate) fn bootstrap_expanded_groups(
                 ProxyGroup::new(&group.name, GroupKind::Select, vec![selected.clone()]),
             ))
         })
-        .collect())
+        .collect()
 }
 
 pub(crate) fn validate_selector(

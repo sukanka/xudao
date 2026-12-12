@@ -101,12 +101,16 @@ fn conflicting_hosts_entry(field: &str, name: &str) -> ConfigError {
     ))
 }
 
+pub(crate) fn host_key(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 fn normalize_host_pattern(raw: &str, field: &str) -> Result<String, ConfigError> {
-    let pattern = raw.trim().trim_end_matches('.');
+    let pattern = host_key(raw);
     let domain = pattern
         .strip_prefix("+.")
         .or_else(|| pattern.strip_prefix('.'))
-        .unwrap_or(pattern);
+        .unwrap_or(&pattern);
     if domain.len() > 253
         || !domain.split('.').all(|label| {
             label == "*"
@@ -120,7 +124,7 @@ fn normalize_host_pattern(raw: &str, field: &str) -> Result<String, ConfigError>
             "{field}: invalid hosts key `{raw}`; use a domain, a whole-label `*`, or a leading `.` or `+.` suffix pattern"
         )));
     }
-    Ok(pattern.to_ascii_lowercase())
+    Ok(pattern)
 }
 
 fn normalize_alias_target(raw: &str) -> Option<String> {

@@ -95,6 +95,15 @@ pub(crate) struct BuildResult {
     pub unsupported_inbound_access: Option<&'static str>,
 }
 
+/// A declared field must have a value of type T, even in formats with nulls.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 fn warn_extra<V>(
     warnings: &mut Vec<String>,
     context: &str,

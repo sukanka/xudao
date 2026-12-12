@@ -914,20 +914,26 @@ pub struct ExternalControllerCors {
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct ProfileInput {
-    #[serde(alias = "store_selected")]
-    store_selected: bool,
-    #[serde(alias = "store_fake_ip")]
-    store_fake_ip: bool,
+    #[serde(alias = "store_selected", deserialize_with = "crate::present")]
+    store_selected: Option<bool>,
+    #[serde(alias = "store_fake_ip", deserialize_with = "crate::present")]
+    store_fake_ip: Option<bool>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 impl ProfileInput {
+    pub(crate) fn overlay(&mut self, other: Self) {
+        self.store_selected = other.store_selected.or(self.store_selected);
+        self.store_fake_ip = other.store_fake_ip.or(self.store_fake_ip);
+        self.extra.extend(other.extra);
+    }
+
     pub(crate) fn finish(self, warnings: &mut Vec<String>) -> ProfileConfig {
         crate::warn_extra(warnings, "profile", &self.extra);
         ProfileConfig {
-            store_selected: self.store_selected,
-            store_fake_ip: self.store_fake_ip,
+            store_selected: self.store_selected.unwrap_or_default(),
+            store_fake_ip: self.store_fake_ip.unwrap_or_default(),
         }
     }
 }

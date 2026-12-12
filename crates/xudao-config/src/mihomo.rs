@@ -21,9 +21,9 @@ use crate::model::{
     ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
     VmessOutbound, WsOptions,
 };
+use crate::native;
 use crate::provider_files::ProviderFiles;
-use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
-use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
+use crate::providers::{ProviderSet, RuleProviderInput, normalize_headers, warn_provider_interval};
 use crate::smux::SmuxInput;
 use crate::sniffer::{SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
@@ -104,7 +104,7 @@ struct MihomoConfig {
     #[serde(default)]
     rules: Vec<String>,
     #[serde(default)]
-    rule_providers: BTreeMap<String, MihomoRuleProvider>,
+    rule_providers: BTreeMap<String, RuleProviderInput>,
     #[serde(default)]
     dns: Option<MihomoDns>,
     #[serde(default)]
@@ -133,14 +133,14 @@ struct MihomoCors {
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct MihomoGroup {
-    name: String,
+pub(crate) struct MihomoGroup {
+    pub(crate) name: String,
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
-    proxies: Vec<String>,
+    pub(crate) proxies: Vec<String>,
     #[serde(default, rename = "use")]
     providers: Vec<String>,
     #[serde(default)]
@@ -156,7 +156,7 @@ struct MihomoGroup {
     #[serde(default)]
     exclude_filter: Option<String>,
     #[serde(default)]
-    default_selected: Option<String>,
+    pub(crate) default_selected: Option<String>,
     #[serde(default)]
     empty_fallback: Option<String>,
     #[serde(default)]
@@ -167,28 +167,6 @@ struct MihomoGroup {
     timeout: Option<u64>,
     #[serde(default)]
     icon: Option<String>,
-    #[serde(flatten)]
-    extra: BTreeMap<String, serde_yaml_ng::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct MihomoRuleProvider {
-    #[serde(rename = "type")]
-    kind: String,
-    behavior: String,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    interval: Option<u64>,
-    #[serde(default)]
-    format: Option<String>,
-    #[serde(default)]
-    header: BTreeMap<String, StringOrList>,
-    #[serde(default)]
-    proxy: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -449,16 +427,9 @@ struct MihomoTun {
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
-fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    bool::deserialize(deserializer).map(Some)
-}
-
 #[derive(Debug, Default, Deserialize)]
 struct MihomoEbpf {
-    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    #[serde(default, deserialize_with = "crate::present")]
     enable: Option<bool>,
     #[serde(default)]
     interfaces: Vec<String>,
@@ -548,6 +519,158 @@ impl ProxyStats {
     }
 }
 
+impl MihomoConfig {
+    /// Merge declarations before conversion so discarded entries cannot open
+    /// files, affect bootstrap, or contribute provider dependencies.
+    fn overlay(
+        &mut self,
+        native: &mut native::NativeConfig,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ConfigError> {
+        if self.extra.contains_key("include") {
+            return Err(native::include_error());
+        }
+        let general = &mut native.general;
+        self.mode = general.mode.take().or(self.mode.take());
+        self.log_level = general.log_level.take().or(self.log_level.take());
+        if let Some(value) = general.find_process_mode.take() {
+            native::parse_find_process_mode(&value)?;
+            self.find_process_mode = Some(value);
+        }
+        if let Some(api) = native.api.take() {
+            if let Some(listen) = api.listen {
+                native::parse_socket_addr(&listen, "api.listen")?;
+                self.external_controller = Some(listen);
+            } else if self.external_controller.is_none() {
+                return Err(ConfigError::Invalid("api.listen is required".into()));
+            }
+            self.secret = api.secret.or(self.secret.take());
+        }
+        self.profile
+            .get_or_insert_default()
+            .overlay(std::mem::take(&mut native.profile));
+        if let Some(sniffer) = native.sniffer.take() {
+            self.sniffer.get_or_insert_default().overlay(sniffer);
+        }
+        if let Some(tun) = native.tun.take() {
+            for key in tun.extra.keys() {
+                warnings.push(format!("unknown key `{key}` in tun"));
+            }
+            let yaml = self.tun.get_or_insert_default();
+            yaml.enable = tun.enable.unwrap_or(yaml.enable);
+            yaml.device = tun.device.or(yaml.device.take());
+            yaml.stack = tun.stack.or(yaml.stack.take());
+            yaml.auto_route = tun.auto_route.or(yaml.auto_route);
+            yaml.auto_redirect = tun.auto_redirect.or(yaml.auto_redirect);
+            yaml.auto_detect_interface = tun.auto_detect_interface.or(yaml.auto_detect_interface);
+            yaml.strict_route = tun.strict_route.or(yaml.strict_route);
+            yaml.mtu = tun.mtu.or(yaml.mtu);
+            if let Some(entries) = tun.dns_hijack {
+                yaml.dns_hijack = entries;
+            }
+            if let Some(entries) = tun.route_exclude_address {
+                yaml.route_exclude_address = entries;
+            }
+        }
+        if let Some(ebpf) = native.ebpf.take() {
+            for key in ebpf.extra.keys() {
+                warnings.push(format!("unknown key `{key}` in ebpf"));
+            }
+            let yaml = self.ebpf.get_or_insert_default();
+            yaml.enable = ebpf.enable.or(yaml.enable);
+            yaml.local_tcp = ebpf.local_tcp.unwrap_or(yaml.local_tcp);
+            yaml.require = ebpf.require.unwrap_or(yaml.require);
+            yaml.max_rules = ebpf.max_rules.or(yaml.max_rules);
+            if let Some(interfaces) = ebpf.interfaces {
+                yaml.interfaces = interfaces;
+            }
+        }
+        self.overlay_dns(std::mem::take(&mut native.dns));
+        self.overlay_entries(native, warnings)
+    }
+
+    fn overlay_dns(&mut self, dns: native::NativeDns) {
+        // An existing YAML dns section defaults to enabled. A native section
+        // without a YAML counterpart retains the native disabled default.
+        let yaml = self.dns.get_or_insert_with(|| MihomoDns {
+            enable: Some(false),
+            ..MihomoDns::default()
+        });
+        yaml.enable = dns.enable.or(yaml.enable);
+        yaml.listen = dns.listen.or(yaml.listen.take());
+        yaml.enhanced_mode = dns.mode.or(yaml.enhanced_mode.take());
+        yaml.fake_ip_range = dns.fake_ip_range.or(yaml.fake_ip_range.take());
+        yaml.use_hosts = dns.use_hosts.or(yaml.use_hosts);
+        yaml.use_system_hosts = dns.use_system_hosts.or(yaml.use_system_hosts);
+        yaml.cache_algorithm = dns.cache_algorithm.or(yaml.cache_algorithm.take());
+        if let Some(servers) = dns.nameservers {
+            yaml.nameserver = servers;
+        }
+        if let Some(servers) = dns.fallback {
+            yaml.fallback = servers;
+        }
+        if dns.hosts.is_empty() {
+            return;
+        }
+        let hosts: BTreeSet<_> = dns
+            .hosts
+            .keys()
+            .map(|key| crate::dns_conf::host_key(key))
+            .collect();
+        self.hosts
+            .retain(|key, _| !hosts.contains(&crate::dns_conf::host_key(key)));
+        self.hosts.extend(dns.hosts);
+    }
+
+    fn overlay_entries(
+        &mut self,
+        native: &mut native::NativeConfig,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ConfigError> {
+        for name in native.inbounds.keys() {
+            match name.to_ascii_lowercase().as_str() {
+                "mixed" => self.mixed_port = None,
+                "http" => self.port = None,
+                "socks" => self.socks_port = None,
+                _ => {}
+            }
+        }
+        if !native.outbounds.is_empty() {
+            let names: BTreeSet<_> = native
+                .outbounds
+                .keys()
+                .map(|name| name.to_ascii_lowercase())
+                .collect();
+            self.proxies
+                .retain(|proxy| !names.contains(&proxy.name.to_ascii_lowercase()));
+        }
+        let groups = native::convert_groups(std::mem::take(&mut native.proxy_groups), warnings)?;
+        let names: BTreeSet<_> = groups
+            .keys()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        if !names.is_empty() {
+            self.proxy_groups
+                .retain(|group| !names.contains(&group.name.to_ascii_lowercase()));
+        }
+        self.proxy_groups
+            .extend(groups.into_values().map(|group| MihomoGroup {
+                name: group.name,
+                kind: group.kind.as_str().into(),
+                proxies: group.members,
+                url: group.url,
+                interval: group.interval_secs,
+                tolerance: group.tolerance_ms,
+                ..MihomoGroup::default()
+            }));
+        self.rule_providers.extend(native::convert_rule_providers(
+            std::mem::take(&mut native.rule_providers),
+            warnings,
+        )?);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 fn parse(text: &str) -> Result<BuildResult, ConfigError> {
     parse_at(text, None)
@@ -555,25 +678,64 @@ fn parse(text: &str) -> Result<BuildResult, ConfigError> {
 
 #[cfg(test)]
 pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, ConfigError> {
-    parse_with_files(text, base, &mut ProviderFiles::load(None))
+    parse_with_files(text, None, base, &mut ProviderFiles::load(None)).map(|(result, _)| result)
 }
 
 pub(crate) fn parse_with_files(
     text: &str,
+    overlay: Option<&crate::load::NativeOverlay>,
     base: Option<&Path>,
     files: &mut ProviderFiles<'_>,
-) -> Result<BuildResult, ConfigError> {
-    let raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
+) -> Result<(BuildResult, Vec<MihomoGroup>), ConfigError> {
+    let mut raw: MihomoConfig = serde_yaml_ng::from_str(text).map_err(|error| match overlay {
+        Some(overlay) => ConfigError::Invalid(format!(
+            "failed to parse included YAML config {}{} [config-parse]",
+            overlay.include_path.display(),
+            crate::error::yaml_location(&error)
+        )),
+        None => ConfigError::Yaml(error),
+    })?;
+    let mut warnings = Vec::new();
+    let native = if let Some(overlay) = overlay {
+        let mut native = native::parse_input(&overlay.toml, true, files, &mut warnings)?;
+        raw.overlay(&mut native, &mut warnings)?;
+        for path in [
+            &mut native.general.geoip_path,
+            &mut native.general.geosite_path,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *path = resolve_path(base, path);
+        }
+        native
+    } else {
+        native::NativeConfig::default()
+    };
     if files.embedded() && raw.extra.contains_key("routing_mark") {
         return Err(ConfigError::Unsupported(
             "Android VPN does not support routing marks".into(),
         ));
     }
-    for provider in raw.proxy_providers.values() {
-        files.check_definition(&provider.kind, provider.url.is_some())?;
-    }
-    for provider in raw.rule_providers.values() {
-        files.check_definition(&provider.kind, provider.url.is_some())?;
+    // Check every effective declaration before opening even the first provider.
+    let proxies = raw
+        .proxy_providers
+        .values()
+        .map(|p| (&p.kind, &p.url, &p.path));
+    let rules = raw
+        .rule_providers
+        .values()
+        .map(|p| (&p.kind, &p.url, &p.path));
+    for (kind, url, path) in proxies.chain(rules) {
+        files.check_definition(kind, url.is_some())?;
+        if let (Some(overlay), Some(path)) = (overlay, path)
+            && kind.eq_ignore_ascii_case("http")
+        {
+            let cache = resolve_http_cache_path(base, Path::new(path))?;
+            overlay
+                .check_cache_path(&cache)
+                .map_err(|error| ConfigError::Invalid(format!("{error} [{}]", error.code())))?;
+        }
     }
     if files.embedded()
         && raw.tun.as_ref().is_some_and(|tun| {
@@ -588,8 +750,6 @@ pub(crate) fn parse_with_files(
             "Android VPN does not support configured TUN routes".into(),
         ));
     }
-    let mut warnings = Vec::new();
-
     warn_extra(&mut warnings, "top-level mihomo config", &raw.extra);
     if !raw.listeners.is_empty() {
         if !files.embedded() {
@@ -663,6 +823,7 @@ pub(crate) fn parse_with_files(
     if let Some(port) = raw.socks_port {
         inbounds.push(make_inbound("socks", bind, port, InboundProtocols::SOCKS)?);
     }
+    inbounds.extend(native::convert_inbounds(native.inbounds, &mut warnings)?);
     if inbounds.is_empty() && !files.embedded() {
         return Err(ConfigError::Invalid(
             "mihomo config does not define mixed-port, port, or socks-port".to_string(),
@@ -677,7 +838,7 @@ pub(crate) fn parse_with_files(
 
     let mut stats = ProxyStats::default();
     let global_client_fingerprint = raw.global_client_fingerprint.as_ref();
-    let mut outbounds: BTreeMap<String, Outbound> = BTreeMap::new();
+    let mut outbounds = native::convert_outbounds(native.outbounds, base, files, &mut warnings)?;
     for proxy in raw.proxies {
         let name = proxy.name.clone();
         require_proxy_name(&name, "proxy")?;
@@ -707,6 +868,12 @@ pub(crate) fn parse_with_files(
         }
     }
 
+    if overlay.is_some() {
+        let mut names = crate::load::RouteNames::new(&outbounds)?;
+        for group in &raw.proxy_groups {
+            names.add_group(&group.name)?;
+        }
+    }
     let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
     if files.needs_routed_bootstrap_config()
         && (raw
@@ -730,6 +897,12 @@ pub(crate) fn parse_with_files(
                 outbounds: outbounds.clone(),
                 groups,
                 startup_pending_dns_groups,
+                mode,
+                log_level,
+                find_process_mode,
+                profile: profile.clone(),
+                geoip_path: native.general.geoip_path.clone(),
+                geosite_path: native.general.geosite_path.clone(),
                 dns: dns.clone(),
                 tun: tun.clone(),
                 tcp_concurrent: raw.tcp_concurrent,
@@ -752,8 +925,13 @@ pub(crate) fn parse_with_files(
     )?;
 
     let mut groups: BTreeMap<String, ProxyGroup> = BTreeMap::new();
-    for group in raw.proxy_groups {
-        let expanded = expand_group(group, &proxy_providers, &mut warnings)?;
+    for group in &raw.proxy_groups {
+        let expanded = expand_group(
+            group,
+            &proxy_providers,
+            files.inputs.get_mut(),
+            &mut warnings,
+        )?;
         if groups
             .keys()
             .any(|existing| existing.eq_ignore_ascii_case(&expanded.name))
@@ -766,128 +944,11 @@ pub(crate) fn parse_with_files(
         groups.insert(expanded.name.clone(), expanded);
     }
 
-    let mut providers = ProviderSet::default();
-    for (name, provider) in raw.rule_providers {
-        warn_extra(
-            &mut warnings,
-            &format!("rule provider `{name}`"),
-            &provider.extra,
-        );
-        let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
-            ConfigError::Unsupported(format!(
-                "rule provider `{name}` uses unsupported behavior `{}`",
-                provider.behavior
-            ))
-        })?;
-        let format = match provider.format.as_deref() {
-            None => ProviderFormat::Yaml,
-            Some(value) => ProviderFormat::parse(value).ok_or_else(|| {
-                ConfigError::Unsupported(format!(
-                    "rule provider `{name}` uses unsupported format `{value}`"
-                ))
-            })?,
-        };
-        let path = provider.path.as_deref().ok_or_else(|| {
-            ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
-        })?;
-        if path.trim().is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "rule provider `{name}` path must not be empty"
-            )));
-        }
-        let path = Path::new(path);
-        let headers = normalize_headers(provider.header);
-        let (kind, resolved) = if provider.kind.eq_ignore_ascii_case("http") {
-            let resolved = resolve_http_cache_path(base, path)?;
-            let url = provider.url.as_deref().ok_or_else(|| {
-                ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
-            })?;
-            files.open_http(
-                "rule provider",
-                &name,
-                provider.proxy.as_deref(),
-                url,
-                &resolved,
-                &headers,
-            )?;
-            (ProxyProviderKind::Http, resolved)
-        } else if provider.kind.eq_ignore_ascii_case("file") {
-            crate::provider_routes::validate_selector(
-                "rule provider",
-                &name,
-                ProxyProviderKind::File,
-                provider.proxy.as_deref(),
-            )?;
-            if provider.url.is_some() {
-                warnings.push(format!(
-                    "rule provider `{name}` sets url on a file provider; url is ignored"
-                ));
-            }
-            (ProxyProviderKind::File, resolve_path(base, path))
-        } else {
-            return Err(ConfigError::Unsupported(format!(
-                "rule provider `{name}` uses unsupported type `{}`; expected http or file",
-                provider.kind
-            )));
-        };
-
-        warn_provider_interval("rule provider", &name, provider.interval, &mut warnings);
-        let (url, interval_secs, headers) = match kind {
-            ProxyProviderKind::Http => (provider.url, provider.interval, headers),
-            ProxyProviderKind::File => (None, provider.interval, BTreeMap::new()),
-        };
-
-        providers.insert(
-            name,
-            ProviderSpec {
-                kind,
-                behavior,
-                format,
-                url,
-                interval_secs,
-                headers,
-                proxy: provider.proxy,
-                path: resolved,
-            },
-        )?;
-    }
-
-    let mut rules = Vec::with_capacity(raw.rules.len());
-    for (index, rule) in raw.rules.iter().enumerate() {
-        let fields: Vec<&str> = rule.split(',').map(str::trim).collect();
-        if fields
-            .first()
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
-        {
-            if fields.len() != 3 {
-                return Err(ConfigError::Invalid(format!(
-                    "rule {} (`{rule}`): RULE-SET expects 3 fields",
-                    index + 1
-                )));
-            }
-            if fields[1].is_empty() || fields[2].is_empty() {
-                return Err(ConfigError::Invalid(format!(
-                    "rule {} (`{rule}`): RULE-SET provider and target must not be empty",
-                    index + 1
-                )));
-            }
-            let expanded = providers
-                .expand_with_files(files, fields[1], fields[2])
-                .map_err(|error| {
-                    ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
-                })?;
-            files
-                .inputs
-                .borrow_mut()
-                .record_use(fields[1], fields[2], rules.len(), expanded.len());
-            rules.extend(expanded);
-            continue;
-        }
-        let parsed = Rule::parse_mihomo(rule).map_err(|error| {
-            ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
-        })?;
-        rules.push(parsed);
-    }
+    let mut providers = ProviderSet::load(raw.rule_providers, base, files, &mut warnings)?;
+    let rules = match native.rules {
+        Some(rules) => native::convert_rules(rules, &mut providers, files)?,
+        None => convert_rules(&raw.rules, &mut providers, files)?,
+    };
 
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
@@ -936,6 +997,8 @@ pub(crate) fn parse_with_files(
         bind_address: raw.bind_address.filter(|value| !value.trim().is_empty()),
         external_controller_cors,
         profile,
+        geoip_path: native.general.geoip_path,
+        geosite_path: native.general.geosite_path,
         geodata_mode: raw.geodata_mode,
         geodata_loader: raw.geodata_loader,
         geo_auto_update: raw.geo_auto_update,
@@ -947,11 +1010,59 @@ pub(crate) fn parse_with_files(
     };
     config.ensure_builtins();
 
-    Ok(BuildResult {
-        config,
-        warnings,
-        unsupported_inbound_access,
-    })
+    Ok((
+        BuildResult {
+            config,
+            warnings,
+            unsupported_inbound_access,
+        },
+        raw.proxy_groups,
+    ))
+}
+
+fn convert_rules(
+    entries: &[String],
+    providers: &mut ProviderSet,
+    files: &ProviderFiles<'_>,
+) -> Result<Vec<Rule>, ConfigError> {
+    let mut rules = Vec::with_capacity(entries.len());
+    for (index, rule) in entries.iter().enumerate() {
+        let fields: Vec<&str> = rule.split(',').map(str::trim).collect();
+        if fields
+            .first()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
+        {
+            if fields.len() != 3 {
+                return Err(ConfigError::Invalid(format!(
+                    "rule {} (`{rule}`): RULE-SET expects 3 fields",
+                    index + 1
+                )));
+            }
+            if fields[1].is_empty() || fields[2].is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "rule {} (`{rule}`): RULE-SET provider and target must not be empty",
+                    index + 1
+                )));
+            }
+            let expanded = providers
+                .expand_with_files(files, fields[1], fields[2])
+                .map_err(|error| {
+                    ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
+                })?;
+            files
+                .inputs
+                .borrow_mut()
+                .record_use(fields[1], fields[2], rules.len(), expanded.len());
+            rules.extend(expanded);
+            continue;
+        }
+        let parsed = Rule::parse_mihomo(rule).map_err(|error| {
+            ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
+        })?;
+        rules.push(parsed);
+    }
+
+    Ok(rules)
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -1983,32 +2094,6 @@ fn validate_credentials(
     Ok(())
 }
 
-fn normalize_headers(headers: BTreeMap<String, StringOrList>) -> BTreeMap<String, Vec<String>> {
-    headers
-        .into_iter()
-        .map(|(name, values)| (name, values.into_vec()))
-        .collect()
-}
-
-fn warn_provider_interval(
-    kind: &str,
-    name: &str,
-    interval: Option<u64>,
-    warnings: &mut Vec<String>,
-) {
-    match interval {
-        Some(0) => warnings.push(format!(
-            "{kind} `{name}` interval is zero; automatic refresh is disabled"
-        )),
-        Some(interval) if interval < MIN_PROVIDER_REFRESH_INTERVAL_SECS => warnings.push(format!(
-            "{kind} `{name}` interval {interval}s is below the minimum of \
-             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s; automatic refresh uses \
-             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s"
-        )),
-        _ => {}
-    }
-}
-
 fn convert_proxy_providers(
     raw: BTreeMap<String, MihomoProxyProvider>,
     base: Option<&Path>,
@@ -2209,14 +2294,13 @@ fn convert_proxy_providers(
 
 /// Re-expand only the selected subscription and the groups that consume it.
 pub(crate) fn replace_proxy_provider(
-    text: &str,
-    base: Option<&Path>,
+    source: &crate::ProviderConfigSource,
     files: &mut ProviderFiles<'_>,
     name: &str,
     config: &mut Config,
     warnings: &mut Vec<String>,
-) -> Result<(), ConfigError> {
-    let mut raw: MihomoConfig = serde_yaml_ng::from_str(text)?;
+) -> Result<Vec<MihomoGroup>, ConfigError> {
+    let mut raw: MihomoConfig = serde_yaml_ng::from_str(&source.text)?;
     let definition = raw.proxy_providers.remove(name).ok_or_else(|| {
         ConfigError::Invalid(format!(
             "proxy provider `{name}` is absent from the loaded source"
@@ -2230,7 +2314,7 @@ pub(crate) fn replace_proxy_provider(
     let mut stats = ProxyStats::default();
     let updated = convert_proxy_providers(
         BTreeMap::from([(name.to_string(), definition)]),
-        base,
+        source.base.as_deref(),
         files,
         raw.global_client_fingerprint.as_ref(),
         &mut config.outbounds,
@@ -2239,21 +2323,28 @@ pub(crate) fn replace_proxy_provider(
     )?;
     config.proxy_providers.extend(updated);
     stats.finish(warnings);
-    for group in raw.proxy_groups {
-        if group.providers.iter().any(|provider| provider == name) {
-            let expanded = expand_group(group, &config.proxy_providers, warnings)?;
+    // A native replacement has no subscription dependencies. Only the active
+    // groups consuming this provider may be re-expanded from the accepted YAML.
+    for group in &raw.proxy_groups {
+        if config
+            .groups
+            .get(&group.name)
+            .is_some_and(|active| active.providers.iter().any(|provider| provider == name))
+        {
+            let expanded = expand_group(group, &config.proxy_providers, &source.inputs, warnings)?;
             config.groups.insert(expanded.name.clone(), expanded);
         }
     }
-    Ok(())
+    Ok(raw.proxy_groups)
 }
 
 fn expand_group(
-    group: MihomoGroup,
+    group: &MihomoGroup,
     providers: &BTreeMap<String, ProxyProvider>,
+    inputs: &crate::provider_update::ProviderInputs,
     warnings: &mut Vec<String>,
 ) -> Result<ProxyGroup, ConfigError> {
-    let name = group.name;
+    let name = group.name.clone();
     require_proxy_name(&name, "proxy group")?;
     if is_reserved(&name) {
         return Err(ConfigError::Invalid(format!(
@@ -2320,14 +2411,14 @@ fn expand_group(
     }
 
     let mut members = Vec::new();
-    for member in group.proxies {
+    for member in &group.proxies {
         if member.trim().is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "proxy group `{name}` has an empty member"
             )));
         }
-        if !members.contains(&member) {
-            members.push(member);
+        if !members.contains(member) {
+            members.push(member.clone());
         }
     }
     for node in derived {
@@ -2335,8 +2426,19 @@ fn expand_group(
             members.push(node);
         }
     }
+    let mut fallback = group.empty_fallback.clone();
     if members.is_empty() {
-        match group.empty_fallback.as_deref() {
+        // Only an unavailable subscription can supply a temporary fallback.
+        // Keep its declaration unchanged so recovery restores normal expansion.
+        if fallback.is_none()
+            && group
+                .providers
+                .iter()
+                .any(|provider| inputs.is_deferred(crate::ProviderSource::Proxy, provider))
+        {
+            fallback = Some(REJECT.to_owned());
+        }
+        match fallback.as_deref() {
             Some(fallback) if !fallback.trim().is_empty() => members.push(fallback.to_string()),
             _ => {
                 return Err(ConfigError::Invalid(format!(
@@ -2346,7 +2448,7 @@ fn expand_group(
         }
     }
 
-    let mut url = group.url;
+    let mut url = group.url.clone();
     let mut interval_secs = group.interval;
     let mut timeout_ms = group.timeout;
     let mut lazy = group.lazy;
@@ -2372,7 +2474,7 @@ fn expand_group(
         expected_status = expected_status.or(health.expected_status);
     }
 
-    let mut default_selected = group.default_selected;
+    let mut default_selected = group.default_selected.clone();
     if let Some(selected) = default_selected.as_deref()
         && !members
             .iter()
@@ -2388,16 +2490,16 @@ fn expand_group(
     parsed.url = url;
     parsed.interval_secs = interval_secs;
     parsed.tolerance_ms = group.tolerance;
-    parsed.providers = group.providers;
-    parsed.filter = group.filter;
-    parsed.exclude_filter = group.exclude_filter;
+    parsed.providers = group.providers.clone();
+    parsed.filter = group.filter.clone();
+    parsed.exclude_filter = group.exclude_filter.clone();
     parsed.default_selected = default_selected;
-    parsed.empty_fallback = group.empty_fallback;
+    parsed.empty_fallback = fallback;
     parsed.expected_status = expected_status;
     parsed.max_failed_times = group.max_failed_times;
     parsed.timeout_ms = timeout_ms;
     parsed.lazy = lazy;
-    parsed.icon = group.icon;
+    parsed.icon = group.icon.clone();
     Ok(parsed)
 }
 

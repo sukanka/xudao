@@ -645,6 +645,8 @@ and shutdown cleanup. The same harness is available as the ignored Cargo test
 - `examples/minimal.toml` uses the native TOML format.
 - `examples/minimal.yaml` uses the mihomo-compatible YAML frontend.
 - `examples/tun.toml` starts the Linux hybrid datapath from native TOML.
+- `include = "mihomo.yaml"` layers native TOML over one local mihomo profile.
+  See [Mihomo YAML include](docs/config.md#including-one-mihomo-yaml-file).
 - Schema and compatibility notes: [`docs/config.md`](docs/config.md).
 - The mihomo compatibility corpus lives in `tests/compat/mihomo/` and covers
   the documented frontend subset, including `hosts` maps. Run it with

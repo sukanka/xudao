@@ -559,6 +559,7 @@ TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口、IPv6 链路�
 - `examples/minimal.toml` 使用原生 TOML。
 - `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
 - `examples/tun.toml` 使用原生 TOML 启动 Linux 混合数据面。
+- 如需用原生 TOML 覆盖本地 mihomo 配置，见[引用单个 mihomo YAML 文件](docs/i18n/zh-CN/config.md#引用单个-mihomo-yaml-文件)。
 - 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
 - mihomo 兼容性语料位于 `tests/compat/mihomo/`，覆盖已记录的前端子集，包括
   `hosts` 映射。使用 `cargo xtask compat --suite mihomo` 运行。语料自包含

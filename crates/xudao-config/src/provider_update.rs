@@ -196,6 +196,9 @@ impl Config {
         if download.is_some() != (kind == ProxyProviderKind::Http) {
             return Err(invalid());
         }
+        if kind == ProxyProviderKind::Http {
+            original.check_cache_path(path)?;
+        }
         // A single-path commit cannot independently update two registrations
         // backed by the same cache. Full reload can validate all uses together.
         if original.inputs.shared_paths.contains(path) {
@@ -235,15 +238,8 @@ impl Config {
                         .files(None)
                         .with_candidate(path, bytes.clone())
                         .map_err(|_| conflict())?;
-                    let projected = crate::provider_routes::deferred_group_fallbacks(
-                        &next.text,
-                        &next.inputs,
-                        None,
-                    )
-                    .map_err(|_| invalid())?;
-                    crate::mihomo::replace_proxy_provider(
-                        projected.as_deref().unwrap_or(&next.text),
-                        next.base.as_deref(),
+                    let groups = crate::mihomo::replace_proxy_provider(
+                        &next,
                         &mut files,
                         name,
                         &mut config,
@@ -251,13 +247,12 @@ impl Config {
                     )
                     .map_err(|_| invalid())?;
                     crate::provider_routes::guard_deferred_selections(
-                        &next.text,
+                        &groups,
                         &mut config,
                         &mut next.inputs,
                         None,
                         Some(name),
-                    )
-                    .map_err(|_| invalid())?;
+                    );
                     config.rules = rules.to_vec();
                 }
                 ProviderSource::Rule => next
