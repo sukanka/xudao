@@ -1,5 +1,7 @@
 # xudao
 
+<img align="right" src="assets/logo.svg" width="96" height="96" alt="xudao 标志">
+
 [English](README.md) | 简体中文
 
 xudao 是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。

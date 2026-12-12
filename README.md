@@ -1,5 +1,7 @@
 # xudao
 
+<img align="right" src="assets/logo.svg" width="96" height="96" alt="xudao logo">
+
 English | [简体中文](README.zh-CN.md)
 
 xudao is a high-performance transparent proxy for Linux and Android, written in
