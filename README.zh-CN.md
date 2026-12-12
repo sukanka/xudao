@@ -7,9 +7,9 @@
 xudao，即隧道，是一个用 Rust 编写的高性能透明代理，目标平台是 Linux 和 Android。
 
 **状态：早期开发阶段。** 用户态代理链路、Linux TCP-TPROXY/UDP-TUN 混合数据面
-（含 IPv6 TCP）以及 Linux eBPF 转发入口快速路径已可用；Linux 守护进程构建默认
-启用 eBPF 快速路径，但仍需显式 LAN 接口列表才会挂载。Android 应用、完整的
-eBPF 数据面和更广的协议覆盖仍在开发中。
+（含 IPv6 TCP）、可选的无 TUN eBPF UDP 套接字数据面，以及 Linux eBPF 转发入口
+快速路径已可用；Linux 守护进程构建默认启用 eBPF 快速路径，但仍需显式 LAN 接口
+列表才会挂载。Android 应用、完整的 eBPF 数据面和更广的协议覆盖仍在开发中。
 
 ## 已实现
 
@@ -25,7 +25,9 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   显式 LAN 入口列表。符合条件的转发 DIRECT 流量由内核直接转发。发往固定代理的
   IPv4 UDP 流量经 nftables 校验后可送入已有的 TUN 中继。本机输出 TCP DIRECT 是
   独立的已实现准入（[ADR 0039](docs/adr/0039-local-output-tcp-direct.md)），不由
-  `interfaces` 启用。
+  `interfaces` 启用。可选 eBPF UDP 套接字数据面
+  （[ADR 0048](docs/adr/0048-ebpf-udp-socket.md)）无需 TUN 即可把捕获的 UDP
+  投递到透明套接字。
   见 [eBPF 快速路径](#ebpf-快速路径linux)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
@@ -254,6 +256,12 @@ nftables TPROXY 投递的报文（策略路由表 `2023`），`0x2` 标记送入
 （表 `2024`），`0x4` 标记守护进程自己的出站套接字和被接受的透明 TCP 套接字。
 监听套接字不设置 mark，接受连接时再设置 `0x4`。`0x4` 只跳过捕获、没有策略
 路由规则，因此出站流量和应答走主路由表并到达真实网络。
+
+在 Linux eBPF 构建中设置 `ebpf.udp_socket = true` 时，捕获的 UDP 也可以不使用
+TUN，改为投递到透明套接字：output 钩子把符合条件的本机 UDP 标记为 `0x21`，
+`lo` 上的 TCX ingress 程序用 `bpf_sk_assign` 完成投递，其余交给 prerouting
+TPROXY。该路径不使用 `/dev/net/tun`，也不使用表 `2024`。
+见 [eBPF UDP 套接字数据面](#udp-套接字数据面)。
 
 混合数据面先安装策略路由和规则，再启用 UDP 标记。已有接口支持 IPv6 时，IPv6 UDP
 要求 IPv6 路由表 `2024` 为空。优先级 `110` 上可能匹配标记 `0x2` 的 IPv6 规则会
@@ -490,6 +498,45 @@ nftables 清除请求标记，保留已有的 DIRECT conntrack 决策，检查�
 若要继续让它不生效，请显式设置 `enable = false`。Linux 基准已记录路径计数及守护
 进程 CPU 时间，完整转发路径的 CPU 开销仍待验证。
 [配置](docs/config.md#41-ebpf-fast-path) · [ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md) · [基准结果与限制](docs/ebpf-benchmarks.md)
+
+### UDP 套接字数据面
+
+`ebpf.udp_socket`（TOML 与 mihomo YAML 中的别名 `udp-socket`）是可选的 Linux
+路径，无需 TUN 即可把捕获的 UDP 投递到透明套接字。它默认 `false`，需要
+`tun.enable` 和 `ebpf.enable = true`；混合 TUN 路径仍是默认值。它不需要
+`interfaces` 条目，也不需要编译后的 CIDR 计划或符合条件的 `local_tcp` 规则。
+
+成功激活后，守护进程不会创建 TUN 设备、`0x2` 标记或表 `2024` 路由。nftables
+output 钩子把符合条件的本机 UDP 标记为 `0x21`；其低位选中 `lo` 上已有的
+`fwmark 0x1/0x1 lookup 2023` 本地默认路由。`lo` 上专用的 TCX ingress 程序用
+`bpf_sk_assign` 把被标记的数据报交给守护进程对应协议族的透明 UDP 套接字，成功
+后把标记改为 `0x1`。随后 nftables prerouting 处理剩余回环请求和符合条件的转发
+UDP，使用透明 TPROXY。现有 TCP 路径、DNS 劫持和 LAN DIRECT 优先级保持不变；
+请求该后端时会禁用 TUN 专用的 `PROXY_UDP4` 快捷路径。
+
+`require` 只作用于实际请求的消费者，与 `local_tcp` 及转发 TC 的 `interfaces`
+列表相互独立。`require = false` 时，后端不可用会记录原因并启动混合数据面；
+`require = true` 时启动失败。该选项需要重启。标记冲突、低源端口和套接字耗尽
+可能导致投递失败。
+
+```toml
+[ebpf]
+enable = true
+udp_socket = true # 别名：udp-socket
+```
+
+激活后守护进程记录 `eBPF UDP socket datapath started`。检查方式：
+
+```sh
+sudo nft list chain inet xudao prerouting   # xudao udp socket assigned|fallback|forwarded
+sudo bpftool net show                       # TCX 程序 xudao_udp_sock
+```
+
+特权 fixture 在一次性网络命名空间中运行，不作性能声明：
+
+```sh
+sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --bin /absolute/path/to/xudao
+```
 
 ## UDP 支持
 

@@ -1129,7 +1129,13 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
     }
     if ebpf.enable && ebpf.require && !ebpf.any_attachment_requested() {
         return Err(ConfigError::Invalid(
-            "ebpf.require is true but ebpf.interfaces is empty and ebpf.local_tcp is false; list an ingress interface or enable ebpf.local_tcp"
+            "ebpf.require is true but ebpf.interfaces is empty and ebpf.local_tcp is false and ebpf.udp_socket is false; list an ingress interface, enable ebpf.local_tcp, or enable ebpf.udp_socket"
+                .to_string(),
+        ));
+    }
+    if ebpf.udp_socket_requested() && !config.tun.as_ref().is_some_and(|tun| tun.enable) {
+        return Err(ConfigError::Invalid(
+            "ebpf.udp_socket requires tun.enable = true as the transparent capture switch; enable tun or disable ebpf.udp_socket [ebpf-udp-socket-tun]"
                 .to_string(),
         ));
     }
@@ -1170,6 +1176,12 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
         if ebpf.local_tcp {
             warnings.push(
                 "ebpf.local_tcp is set but ebpf.enable is false; local-output admission is inert"
+                    .to_string(),
+            );
+        }
+        if ebpf.udp_socket {
+            warnings.push(
+                "ebpf.udp_socket is set but ebpf.enable is false; socket-based UDP delivery is inert"
                     .to_string(),
             );
         }
@@ -1845,6 +1857,64 @@ ports = []
         assert!(!config.ebpf.local_tcp && config.ebpf.interfaces.is_empty());
         assert!(config.sniffer.enable && config.sniffer.skip_domain.is_empty());
         assert!(config.sniffer.protocols[&crate::SnifferProtocol::Tls].is_empty());
+    }
+
+    #[test]
+    fn include_udp_socket_overrides_with_explicit_false() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            directory.path().join("profile.yaml"),
+            "tun: {enable: true}\nebpf: {enable: true, udp-socket: true}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("write YAML");
+        std::fs::write(
+            &path,
+            "version = 1\ninclude = 'profile.yaml'\n[inbounds.local]\nlisten = '127.0.0.1:7890'\n[ebpf]\nudp_socket = false\n",
+        )
+        .expect("write TOML");
+        let loaded = load_from_path(&path).expect("composed");
+        assert!(!loaded.config.ebpf.udp_socket);
+        assert!(!loaded.config.ebpf.udp_socket_requested());
+    }
+
+    #[test]
+    fn include_inherits_yaml_udp_socket_when_toml_omits_it() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            directory.path().join("profile.yaml"),
+            "tun: {enable: true}\nebpf: {enable: true, udp-socket: true}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("write YAML");
+        std::fs::write(
+            &path,
+            "version = 1\ninclude = 'profile.yaml'\n[inbounds.local]\nlisten = '127.0.0.1:7890'\n[ebpf]\nenable = true\n",
+        )
+        .expect("write TOML");
+        let loaded = load_from_path(&path).expect("composed");
+        assert!(loaded.config.ebpf.udp_socket);
+        assert!(loaded.config.ebpf.udp_socket_requested());
+    }
+
+    #[test]
+    fn include_rejects_non_boolean_udp_socket_override() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            directory.path().join("profile.yaml"),
+            "tun: {enable: true}\nebpf: {enable: true, udp-socket: null}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("write YAML");
+        std::fs::write(
+            &path,
+            "version = 1\ninclude = 'profile.yaml'\n[inbounds.local]\nlisten = '127.0.0.1:7890'\n",
+        )
+        .expect("write TOML");
+        let error = load_from_path(&path)
+            .expect_err("null udp-socket should be rejected")
+            .to_string();
+        assert!(error.contains("[config-parse]"), "{error}");
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]

@@ -1,15 +1,32 @@
 //! Shared ABI between the eBPF classifier and the userspace loader.
 //!
-//! Every layout, map name, or counter index below is part of the kernel and
-//! userspace contract. Changing any of them requires a new [`ABI_VERSION`].
+//! Changes to a layout, map name, or counter index require a new version of
+//! the corresponding ABI. Loopback UDP assignment is independent of the
+//! classification maps and their publication protocol.
 
 use core::mem::{offset_of, size_of};
 
-/// Version of the map ABI.
-///
-/// The loader and classifier must agree on this value and on every layout,
-/// map name, and counter index in this module.
+/// Version of the LAN and local TCP classification maps.
 pub const ABI_VERSION: u32 = 3;
+
+/// Linux loopback assignment has no rule generation. Each slot holds one
+/// daemon socket, with an absent IPv6 socket represented by an empty slot.
+pub mod udp_socket {
+    pub const ABI_VERSION: u32 = 1;
+    pub const ABI_SECTION: &str = "xudao_udp_abi";
+    pub const PROGRAM_NAME: &str = "xudao_udp_sock";
+    pub const MAP_NAME: &str = "XUDAO_UDP_SOCKS";
+    pub const V4: u32 = 0;
+    pub const V6: u32 = 1;
+    pub const SLOTS: u32 = 2;
+    pub const REQUEST_MARK: u32 = 0x21;
+    pub const ASSIGNED_MARK: u32 = 0x1;
+
+    const _: () = {
+        assert!(PROGRAM_NAME.len() <= 15 && MAP_NAME.len() <= 15);
+        assert!(V4 == 0 && V6 == 1 && SLOTS == 2);
+    };
+}
 
 /// Mark bit set on packets that the fast path forwards directly.
 pub const DIRECT_MARK: u32 = 0x8;

@@ -11,9 +11,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = []
-# Reserves the Android GKI 6.1 build variant. The classifier source is shared
-# with the generic object today; this feature is where GKI-incompatible helpers
-# will be gated as the fast path grows.
+# Android GKI 6.1 carries only the forwarded-ingress classifier.
 gki = []
 userspace = ["dep:aya"]
 

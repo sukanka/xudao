@@ -1,4 +1,4 @@
-//! Forwarded ingress DIRECT and IPv4 UDP request fast path.
+//! Forwarded ingress classification, local TCP admission and loopback UDP assignment.
 //!
 //! The TC producer starts disabled. nftables owns the final admission decision
 //! and keeps existing DIRECT conntrack entries authoritative across publication.
@@ -12,10 +12,12 @@ mod local_tcp;
 mod plan;
 mod probe;
 mod stats;
+mod udp_socket;
 
 pub use error::EbpfError;
 pub use local_tcp::LocalTcpServer;
 pub use stats::FastPathStats;
+pub(crate) use udp_socket::UdpSocketLink;
 
 /// A failed scope staging attempt.
 ///

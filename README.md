@@ -8,10 +8,11 @@ xudao, means tunnel (隧道 in Chinese), is a high-performance transparent proxy
 for Linux and Android, written in Rust.
 
 **Status: early development.** The userspace proxy pipeline, the Linux
-hybrid TCP-TPROXY/UDP-TUN datapath, and the Linux eBPF forwarded-ingress fast
-path work; Linux daemon builds enable the eBPF fast path by default, but
-attachment still requires an explicit LAN interface list. The Android app, the
-full eBPF datapath, and protocol breadth are still in progress.
+hybrid TCP-TPROXY/UDP-TUN datapath, an opt-in eBPF UDP socket datapath that
+needs no TUN, and the Linux eBPF forwarded-ingress fast path work; Linux daemon
+builds enable the eBPF fast path by default, but attachment still requires an
+explicit LAN interface list. The Android app, the full eBPF datapath, and
+protocol breadth are still in progress.
 
 ## What works
 
@@ -29,7 +30,10 @@ full eBPF datapath, and protocol breadth are still in progress.
   Eligible forwarded IPv4 UDP for a fixed proxy uses a guarded shortcut to the
   existing TUN relay. Local-output TCP DIRECT is implemented as a separate
   admission ([ADR 0039](docs/adr/0039-local-output-tcp-direct.md)); it is not
-  enabled by `interfaces`. See [eBPF fast path](#ebpf-fast-path-linux).
+  enabled by `interfaces`. An opt-in UDP socket datapath
+  ([ADR 0048](docs/adr/0048-ebpf-udp-socket.md)) delivers captured UDP to
+  transparent sockets without a TUN. See
+  [eBPF fast path](#ebpf-fast-path-linux).
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
   and DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
   real-IP-to-domain association for rules. UDP, TCP, DoT, DoH, and DoQ nameservers
@@ -272,6 +276,12 @@ accepted transparent TCP sockets. Listener sockets are unmarked; the accept path
 applies `0x4` to accepted transparent TCP sockets. The `0x4` mark only suppresses
 capture and has no policy rule, so outbound sockets and replies use the main
 table and the real network.
+
+With `ebpf.udp_socket = true` on a Linux eBPF build, captured UDP can instead go
+to transparent sockets with no TUN: the output hook marks eligible local UDP
+`0x21`, a TCX ingress program on `lo` assigns it with `bpf_sk_assign`, and
+prerouting TPROXY handles the rest. This path uses no `/dev/net/tun` and no
+table `2024`. See [eBPF UDP socket datapath](#udp-socket-datapath).
 
 ```sh
 sudo target/debug/xudao run --config examples/tproxy.toml
@@ -562,6 +572,50 @@ Migration: a list written while eBPF was disabled was previously inert. Under
 the new default it is attempted after restart. Set `enable = false` explicitly
 to keep it inert. See [configuration](docs/config.md#41-ebpf-fast-path) and
 [ADR 0012](docs/adr/0012-ebpf-proxied-redirect.md).
+
+### UDP socket datapath
+
+`ebpf.udp_socket` (alias `udp-socket` in TOML and mihomo YAML) is an opt-in
+Linux path that delivers captured UDP to transparent sockets with no TUN. It
+defaults to `false` and requires `tun.enable` and `ebpf.enable = true`. The
+hybrid TUN path remains the default. It needs no `interfaces` entries and no
+compiled CIDR plan or eligible `local_tcp` rules.
+
+On successful activation the daemon creates no TUN device, `0x2` mark, or table
+`2024` route. The nftables output hook marks eligible local UDP `0x21`; the low
+bit selects the existing `fwmark 0x1/0x1 lookup 2023` local default on `lo`. A
+dedicated TCX ingress program on `lo` assigns marked datagrams to the daemon's
+per-family transparent UDP sockets with `bpf_sk_assign` and changes the mark to
+`0x1` on success. nftables prerouting then handles remaining loopback requests
+and eligible forwarded UDP with transparent TPROXY. Existing TCP paths, DNS
+hijack, and LAN DIRECT come first; the TUN-specific `PROXY_UDP4` shortcut is
+disabled while this backend is requested.
+
+`require` is scoped to the requested consumers, independently of `local_tcp`
+and the forwarded TC `interfaces` list. With `require = false`, an unavailable
+backend logs the reason and starts the hybrid datapath; with `require = true`,
+it fails startup. The option requires a restart. Mark collisions, low source
+ports, and socket exhaustion can break delivery.
+
+```toml
+[ebpf]
+enable = true
+udp_socket = true # alias: udp-socket
+```
+
+After activation the daemon logs `eBPF UDP socket datapath started`. Inspect it:
+
+```sh
+sudo nft list chain inet xudao prerouting   # xudao udp socket assigned|fallback|forwarded
+sudo bpftool net show                       # TCX program xudao_udp_sock
+```
+
+The privileged fixture runs in disposable network namespaces and makes no
+performance claim:
+
+```sh
+sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --bin /absolute/path/to/xudao
+```
 
 ## UDP support
 

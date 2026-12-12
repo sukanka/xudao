@@ -746,8 +746,8 @@ pub const EBPF_MAX_RULES_HARD: u32 = 65_536;
 /// validates only shape and conflicts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EbpfConfig {
-    /// Eligible when true. Effective activation also needs an ingress interface
-    /// or [`Self::local_tcp`].
+    /// Eligible when true. Effective activation also needs an ingress interface,
+    /// [`Self::local_tcp`], or [`Self::udp_socket`].
     pub enable: bool,
     /// Ingress interfaces the classifier attaches to. Required for forwarded
     /// LAN activation; local-output admission does not need any interface.
@@ -755,6 +755,11 @@ pub struct EbpfConfig {
     /// Admit literal-DIRECT IPv4/IPv6 locally generated TCP SYNs at the output
     /// hook (ADR 0039). Independent of the LAN ingress attachment.
     pub local_tcp: bool,
+    /// Deliver captured local UDP to transparent sockets with `bpf_sk_assign`
+    /// instead of forcing a TUN (ADR 0048). Needs no ingress interface and no
+    /// eligible [`Self::local_tcp`] rule, but `tun.enable` stays the transparent
+    /// capture switch. Linux only; disabled by default.
+    pub udp_socket: bool,
     /// Fail startup instead of falling back to TPROXY/TUN when eBPF is
     /// unavailable.
     pub require: bool,
@@ -780,9 +785,17 @@ impl EbpfConfig {
         self.enable && self.local_tcp
     }
 
-    /// Whether any eBPF consumer is requested.
+    /// Whether the configuration requests socket-based local UDP delivery
+    /// (ADR 0048). This is independent of [`Self::attachment_requested`] and
+    /// [`Self::local_tcp_requested`] and needs no ingress interface.
+    pub fn udp_socket_requested(&self) -> bool {
+        self.enable && self.udp_socket
+    }
+
+    /// Whether any eBPF consumer is requested. `attachment_requested` stays
+    /// scoped to the forwarded LAN ingress attachment.
     pub fn any_attachment_requested(&self) -> bool {
-        self.attachment_requested() || self.local_tcp_requested()
+        self.attachment_requested() || self.local_tcp_requested() || self.udp_socket_requested()
     }
 }
 
@@ -792,6 +805,7 @@ impl Default for EbpfConfig {
             enable: Self::DEFAULT_ENABLE,
             interfaces: Vec::new(),
             local_tcp: false,
+            udp_socket: false,
             require: false,
             max_rules: EBPF_MAX_RULES_DEFAULT,
         }
