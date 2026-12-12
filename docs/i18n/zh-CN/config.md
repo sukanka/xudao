@@ -348,7 +348,9 @@ Linux TUN 的 UDP 以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。未提供入
 Linux 守护进程构建默认启用 eBPF 快速路径，用于加速显式 LAN 接口上的转发入口流量。
 DIRECT 使用标记 `0x8`；`PROXY_UDP4` 通过临时标记 `0x10` 请求把流量送入现有 IPv4
 TUN 中继。本机输出 TCP 是独立的已接受准入，不属于转发 TC 挂载；见下文。
-[ADR 0010](../../adr/0010-ebpf-fast-path.md) · [ADR 0012](../../adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](../../adr/0038-ebpf-default-linux.md) · [ADR 0039](../../adr/0039-local-output-tcp-direct.md)
+可选的 UDP 套接字数据面无需 TUN 即可把捕获的 UDP 投递到透明套接字，并禁用
+`PROXY_UDP4`；见 [UDP 套接字数据面](#udp-套接字数据面)。
+[ADR 0010](../../adr/0010-ebpf-fast-path.md) · [ADR 0012](../../adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](../../adr/0038-ebpf-default-linux.md) · [ADR 0039](../../adr/0039-local-output-tcp-direct.md) · [ADR 0048](../../adr/0048-ebpf-udp-socket.md)
 
 发布前先构建并校验对象，再构建二进制：
 
@@ -368,6 +370,7 @@ TPROXY/TUN。精简 CLI 构建（`--no-default-features`）不包含 `aya`、loa
 enable = true                  # Linux 上默认 true；false 表示退出
 interfaces = ["lan0", "eth0"]  # 转发 TC；本机单独请求时可留空
 local_tcp = false              # 已接受的本机输出 TCP；默认 false
+udp_socket = false             # 可选的无 TUN UDP 投递；默认 false
 require = false                # false：回退；true：对请求范围启动失败
 max_rules = 16384              # 每个地址族的计划上限；1..=65536
 ```
@@ -379,6 +382,7 @@ ebpf:
   enable: true # Linux 上默认 true；false 表示退出
   interfaces: [lan0, eth0] # 转发 TC；本机单独请求时可留空
   local_tcp: false # 已接受的本机输出 TCP；默认 false
+  udp_socket: false # 可选的无 TUN UDP 投递；默认 false
   require: false
   max_rules: 16384
 ```
@@ -402,6 +406,12 @@ TUN 设备或重复项。TC 不会挂载 WAN 入口、本机输出或 TUN 设备
 独立的输出准入（见下）。
 
 `max_rules` 限制每个地址族编译出的计划大小，默认 16,384，硬上限 65,536。
+
+`udp_socket`（别名 `udp-socket`）默认 false，仅限 Linux。它需要 `tun.enable` 和
+`ebpf.enable = true`，启用下文的无需 TUN 的 UDP 套接字数据面。它不需要
+`interfaces` 条目，也不需要编译后的 CIDR 计划或 `local_tcp` 规则。两种拼写
+在 TOML 与 mihomo YAML 中均可用；在 include 的 mihomo YAML 之上应用的原生
+TOML `[ebpf]` 覆盖会像其他字段一样设置它。
 
 `[ebpf]` 拓扑变更需要重启；编译出的规则映射仍按现有发布协议在进程内重载。
 重启后，转发 TC 作用域记录带接口列表的 `eBPF fast path started`；请求本机输出时
@@ -492,3 +502,39 @@ unavailable`；重载被拒时记录 `local-output TCP admission rejected`，前
 UDP/53 不进入本准入、跨策略交换重载的既有 TCP 流、后续外部 output filter，以及
 清理。它运行在一次性网络命名空间，不是主机部署，也不作性能声明。fixture 不加载
 或卸载可选模块；要求 `xt_bpf`/`nft_compat` 已加载，optional 模式在缺失时跳过。
+
+#### UDP 套接字数据面
+
+`udp_socket`（别名 `udp-socket`）启用无需 TUN 的 Linux UDP 投递路径。它默认
+false，需要 `tun.enable` 和 `ebpf.enable = true`。成功激活后，守护进程不会创建
+TUN 设备、`0x2` 标记或表 `2024` 路由；选项关闭或后端不可用时仍使用默认的混合
+TUN 路径。它适用于 `interfaces = []`，不需要编译后的 CIDR 计划或符合条件的
+`local_tcp` 规则。
+
+nftables output 链把符合条件的本机 UDP 标记为恰好 `0x21`；其低位选中 `lo` 上
+已有的 `fwmark 0x1/0x1 lookup 2023` 本地默认路由。`lo` 上专用的 TCX ingress
+程序用 `bpf_sk_assign` 把被标记的数据报交给守护进程对应协议族的透明 UDP 套接字，
+成功后将标记改为 `0x1`。未命中或解析不确定的报文保持原样并继续后续钩子。随后
+nftables prerouting 处理剩余回环 `0x21` 请求和符合条件的转发 UDP，通过透明
+TPROXY 送入相同套接字，保留现有 DNS 劫持、排除项和 QUIC 策略。应答和出站套接字
+使用 `0x4`。现有 TCP 路径和 LAN DIRECT 优先级不变；请求该后端时会禁用 TUN 专用
+的 `PROXY_UDP4` 快捷路径。
+
+`require` 只作用于实际请求的消费者，与 `local_tcp` 及转发 TC 的 `interfaces`
+作用域相互独立。`require = false` 时，后端不可用会记录原因并启动混合数据面；
+`require = true` 时启动失败。标记冲突、低源端口和套接字耗尽可能导致投递失败，
+守护进程不会改用不同的元组。该选项需要重启；规则重载保留拓扑和活动会话，被拒
+的重载保留旧快照。
+
+激活后守护进程记录 `eBPF UDP socket datapath started`。产生流量后检查：
+
+```sh
+sudo nft list chain inet xudao prerouting   # xudao udp socket assigned|fallback|forwarded
+sudo bpftool net show                       # TCX 程序 xudao_udp_sock
+```
+
+特权 fixture 在一次性网络命名空间中运行，不作性能声明：
+
+```sh
+sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --bin /absolute/path/to/xudao
+```

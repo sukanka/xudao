@@ -395,8 +395,10 @@ The eBPF TC `cls_bpf` classifier is enabled by default in Linux daemon builds
 and accelerates forwarded ingress on explicit LAN interfaces. DIRECT uses mark
 `0x8`. The `PROXY_UDP4` action requests capture through the hybrid IPv4 TUN
 relay using temporary mark `0x10`. A separate, implemented local-output TCP
-admission is not a TC attachment; it is described below.
-[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md)
+admission is not a TC attachment; it is described below. An opt-in UDP socket
+datapath delivers captured UDP to transparent sockets without a TUN and
+disables `PROXY_UDP4`; see [UDP socket datapath](#udp-socket-datapath).
+[ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md) · [ADR 0048](adr/0048-ebpf-udp-socket.md)
 
 Build and verify the object before a release binary:
 
@@ -421,6 +423,7 @@ and `bpf-linker`; `rustup` is not required.
 enable = true                  # default on Linux; false opts out
 interfaces = ["lan0", "eth0"]  # forwarded TC; may be empty for local-only
 local_tcp = false              # implemented local-output TCP; default false
+udp_socket = false             # opt-in no-TUN UDP delivery; default false
 require = false                # false: fall back; true: fail the requested scope
 max_rules = 16384              # per-family plan limit; 1..=65536
 ```
@@ -433,6 +436,7 @@ ebpf:
   enable: true # default on Linux; false opts out
   interfaces: [lan0, eth0] # forwarded TC; may be empty for local-only
   local_tcp: false # implemented local-output TCP; default false
+  udp_socket: false # opt-in no-TUN UDP delivery; default false
   require: false
   max_rules: 16384
 ```
@@ -479,6 +483,12 @@ port 53) and destination UDP port 443 follow normal capture.
   local-output TCP admission described below and does not attach TC. Only literal
   IPv4/IPv6 rules with unconditional DIRECT, ordinary initial SYNs, and no DNS
   port 53 are admitted; UDP and every uncertain shape punt.
+- `udp_socket` (alias `udp-socket`) defaults to false and is Linux-only. It
+  requires `tun.enable` and `ebpf.enable = true` and enables the no-TUN UDP
+  socket datapath below. It needs no `interfaces` entries and no compiled CIDR
+  plan or `local_tcp` rules. Both spellings work in TOML and mihomo YAML, and a
+  native TOML `[ebpf]` override applied over an included mihomo YAML sets it
+  like the other fields.
 - `max_rules` bounds entries per address family, including exceptions. The
   default is 16,384 and the hard cap is 65,536.
 - DIRECT uses the existing TUN or transparent inbound. `PROXY_UDP4` needs a
@@ -623,6 +633,51 @@ and the root helper are pending. The Linux benchmark measures forwarded traffic,
 path counters, and daemon CPU time. ABI 3 is experimental. Dedicated-host
 repeatability, forwarding CPU cost and the 5% regression gate remain open.
 [ABI 3 measurements](ebpf-port-rules.md#measured-run) · [Historical ABI 2 results](ebpf-benchmarks.md#measured-three-mode-run)
+
+#### UDP socket datapath
+
+`udp_socket` (alias `udp-socket`) opts into a Linux UDP delivery path that
+needs no TUN. It defaults to false and requires `tun.enable` and
+`ebpf.enable = true`. On successful activation the daemon creates no TUN
+device, `0x2` mark, or table 2024 route; the hybrid TUN path remains the
+default when the option is off or the backend is unavailable. It works with
+`interfaces = []` and needs no compiled CIDR plan or eligible `local_tcp`
+rules.
+
+The nftables output chain marks eligible local UDP with exactly `0x21`; its low
+bit selects the existing `fwmark 0x1/0x1 lookup 2023` local default on `lo`. A
+dedicated TCX ingress program on `lo` assigns marked datagrams to the daemon's
+per-family transparent UDP sockets with `bpf_sk_assign` and changes the mark to
+`0x1` on success. Misses and uncertain parses are left untouched and fall
+through to subsequent hooks. nftables prerouting then handles remaining
+loopback `0x21` requests and eligible forwarded UDP with transparent TPROXY to
+the same sockets, preserving the existing DNS hijack, exclusions and QUIC
+policy. Reply and outbound sockets use `0x4`. Existing TCP paths and LAN DIRECT
+precedence are unchanged, and the TUN-specific `PROXY_UDP4` shortcut is
+disabled while this backend is requested.
+
+`require` is scoped to the requested consumers, independently of `local_tcp`
+and the forwarded TC `interfaces` scope. With `require = false`, an unavailable
+backend logs the reason and starts the hybrid datapath; with `require = true`,
+it fails startup. Mark collisions, low source ports, and socket exhaustion can
+break delivery, and the daemon never substitutes a different tuple. The option
+requires a restart; rule reloads keep the topology and live sessions, and a
+rejected reload keeps the old snapshot.
+
+The daemon logs `eBPF UDP socket datapath started` on activation. Inspect the
+capture after traffic:
+
+```sh
+sudo nft list chain inet xudao prerouting   # xudao udp socket assigned|fallback|forwarded
+sudo bpftool net show                       # TCX program xudao_udp_sock
+```
+
+The privileged fixture runs in disposable network namespaces and makes no
+performance claim:
+
+```sh
+sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --bin /absolute/path/to/xudao
+```
 
 [Chinese reference](i18n/zh-CN/config.md#ebpf-快速路径)
 
@@ -1072,7 +1127,8 @@ covers:
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `local_tcp`,
-  `require`, `max_rules`); see 4.1 for Linux defaults and local-output scope;
+  `udp_socket` (alias `udp-socket`), `require`, `max_rules`); see 4.1 for Linux
+  defaults and the local-output and UDP socket scopes;
 - `sniffer` (enable, DNS mapping, HTTP/TLS/QUIC port ranges, skipped domains
   and the xudao DNS question extension in section 5.3);
 - `listeners` is not implemented and remains an error when non-empty.
@@ -1365,7 +1421,8 @@ TUN settings are mapped to the Linux hybrid datapath (see 5.5). `check`
 validates the model. `run` starts the datapath when `tun.enable` is true.
 Sniffing supports HTTP/TLS over TCP, QUIC over UDP, and plaintext DNS on
 explicit TCP/UDP ports (see 5.3). Transparent UDP uses the TUN relay
-described in 5.4 and 5.5.
+described in 5.4 and 5.5, or, with `ebpf.udp_socket`, the no-TUN eBPF UDP
+socket datapath in 4.1.
 
 DNS is wired: the engine builds an `xudao-dns` resolver from the `[dns]` model
 and starts the UDP/TCP listener. `check` builds the resolver and validates DNS
@@ -1858,8 +1915,8 @@ while the old configuration stays live:
 - the set, names, listen addresses, or protocols of non-transparent inbounds;
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
 - any `tun` change;
-- any `[ebpf]` change (`enable`, `interfaces`, `local_tcp`, `require`, or
-  `max_rules`);
+- any `[ebpf]` change (`enable`, `interfaces`, `local_tcp`, `udp_socket`,
+  `require`, or `max_rules`);
 - enabling or disabling the DNS listener or changing its listen address;
 - a change to the derived outbound socket mark.
 
@@ -2097,9 +2154,11 @@ them yet.
 - **eBPF:** enabled by default in Linux daemon builds and best-effort; an
   explicit LAN interface list is still required for forwarded TC attachment,
   while `local_tcp = true` with an empty list is a valid local-only request.
-  Local output also needs `nft_compat`/`xt_bpf`. Invalid topology fails closed,
-  and unavailable kernel support falls back to the userspace/nftables path
-  unless `ebpf.require` is true for the requested scope.
+  The independent `udp_socket` option adds no-TUN UDP delivery with no list.
+  Local output also needs `nft_compat`/`xt_bpf`; the UDP socket backend needs
+  TCX and `bpf_sk_assign`. Invalid topology fails closed, and unavailable
+  kernel support falls back to the userspace/nftables path unless
+  `ebpf.require` is true for the requested scope.
 - **Transparent capture:** when the configured backend cannot preserve the
   original destination or cannot evaluate a rule type, the flow punts to
   userspace.

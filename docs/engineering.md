@@ -218,6 +218,13 @@ request consumer reachable through the transition. The transport fallback
 also reserves netfilter ingress and prerouting to protect the tuple checked
 at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md)
 
+The optional UDP socket datapath (`ebpf.udp_socket`, alias `udp-socket`)
+attaches a dedicated TCX ingress program to `lo`, uses `bpf_sk_assign` for
+local UDP marked `0x21`, and hands remaining loopback and forwarded UDP to
+nftables prerouting TPROXY. It creates no TUN and disables the `PROXY_UDP4`
+shortcut. It reuses the trusted embedded Linux object, marks delivered packets
+`0x1`, and uses `0x4` for replies. [ADR 0048](adr/0048-ebpf-udp-socket.md)
+
 ## 11. Android and JNI
 
 - Keep the JNI surface tiny: start, stop, update config, stats, event callbacks.
@@ -288,6 +295,17 @@ at admission. [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/00
   permission failure with no verifier log maps to the latter. Do not add
   capabilities, raise memlock, or weaken the unit.
 
+  The UDP socket datapath has its own privileged fixture. It needs a kernel
+  with TCX, `bpf_sk_assign`, and nftables TPROXY, and a built binary:
+
+  ```sh
+  sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --bin /absolute/path/to/xudao
+  ```
+
+  It checks no-TUN setup, the `0x21` local assignment, prerouting TPROXY
+  fallbacks, independent `local_tcp`/LAN scopes, required failure, and cleanup
+  in disposable network namespaces. It makes no performance claim.
+
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the
   `tun_netns`, `udp_netns`, `tcp_netns`, and `forwarder` ignored fixtures for
@@ -353,12 +371,13 @@ The workflow lives in `.github/workflows/ci.yml`.
   runs `cargo xtask ebpf build`/`verify` and the `--gki` variants.
 - Dispatch `netns` manually with `workflow_dispatch` and `netns` enabled on a
   trusted revision. The `xudao-netns` self-hosted Linux x64 runner needs a
-  non-root account with passwordless sudo, Linux 6.18+ with BTF, IPv6, TUN,
-  unprivileged user namespaces, nftables with TPROXY and NFQUEUE, and preloaded
-  `nft_compat` and `xt_bpf`. Provide at least three available CPUs, iproute2,
-  `bpftool`, `ethtool`, Python 3, util-linux, `sysctl`, `timeout` and a local
-  `nobody` account. UID 65534 must be able to execute the built daemon for the
-  service profile. Missing prerequisites or ignored tests fail the job.
+  non-root account with passwordless sudo, Linux 6.18+ with BTF, IPv6, TUN, TCX
+  and `bpf_sk_assign`, unprivileged user namespaces, nftables with TPROXY and
+  NFQUEUE, and preloaded `nft_compat` and `xt_bpf`. Provide at least three
+  available CPUs, iproute2, `bpftool`, `ethtool`, Python 3, util-linux,
+  `sysctl`, `timeout` and a local `nobody` account. UID 65534 must be able to
+  execute the built daemon for the service profile. Missing prerequisites or
+  ignored tests fail the job.
   The zh-CN translation of the Arch and namespace CI updates is pending.
 - Linux aarch64 and musl static cross-builds remain to be added.
 - Android ABI builds, Kotlin tests, emulator instrumentation, and nightly
