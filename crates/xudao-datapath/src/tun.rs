@@ -1633,6 +1633,85 @@ mod tests {
 
     #[cfg(feature = "ebpf")]
     #[tokio::test]
+    #[ignore = "requires XUDAO_TCP_SOCKET_NETNS=1 in unshare -n with eBPF and nftables"]
+    async fn netns_required_direct_failure_releases_live_tcp_handlers_before_restart() {
+        use crate::ebpf::{EbpfError, LocalTcpServer};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpStream;
+        use xudao_common::FastPathPlan;
+
+        struct HoldTcp(mpsc::Sender<u16>);
+
+        #[async_trait]
+        impl TrafficHandler for HoldTcp {
+            async fn handle_tcp(
+                &self,
+                target: Target,
+                mut stream: xudao_proxy::BoxedPeekableStream,
+                _: ConnectionMeta,
+            ) -> xudao_proxy::Result<()> {
+                self.0.send(target.port).await.unwrap();
+                stream.read_u8().await?;
+                Ok(())
+            }
+        }
+
+        assert_eq!(std::env::var("XUDAO_TCP_SOCKET_NETNS").as_deref(), Ok("1"));
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap(),
+            fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        for command in [
+            "link set lo up",
+            "link add name xu0 type veth peer name peer0",
+            "link set xu0 up",
+            "link set peer0 up",
+            "addr add 192.0.2.1/24 dev peer0",
+        ] {
+            nft::run_ip(&command.split_ascii_whitespace().collect::<Vec<_>>()).unwrap();
+        }
+
+        let (tx, mut accepted) = mpsc::channel(1);
+        let options = HybridOptions {
+            handler: Arc::new(HoldTcp(tx)),
+            ..socket_options()
+        };
+        let server = start_with_tcp_socket(options, (true, true), true, true)
+            .await
+            .unwrap();
+        server.check_capture().unwrap();
+        // A unicast destination uses the private listener. A local destination
+        // misses socket selection and reaches the configured listener via REDIRECT.
+        let (mut assigned, _redirected) = tokio::time::timeout(Duration::from_secs(2), async {
+            let assigned = TcpStream::connect("192.0.2.2:19090").await.unwrap();
+            assert_eq!(accepted.recv().await, Some(19090));
+            let redirected = TcpStream::connect("192.0.2.1:19091").await.unwrap();
+            assert_eq!(accepted.recv().await, Some(19091));
+            (assigned, redirected)
+        })
+        .await
+        .expect("live TCP handlers");
+
+        // As in engine startup, only successful required admission retains capture.
+        let result = LocalTcpServer::start(&FastPathPlan::default()).map(|local| (server, local));
+        assert!(matches!(result, Err(EbpfError::LocalTcpPlan { .. })));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // The last handler reference proves both tasks released their streams.
+            // Only the private socket's FIN is independent of the removed NAT hook.
+            assert_eq!(accepted.recv().await, None);
+            assert_eq!(assigned.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("rollback releases handlers on the live runtime");
+
+        let restarted = start_with_tcp_socket(socket_options(), (true, true), true, true)
+            .await
+            .unwrap();
+        restarted.check_capture().unwrap();
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[tokio::test]
     #[ignore = "requires XUDAO_TCP_SOCKET_NETNS=1 in unshare -n with setpriv --bounding-set=-net_raw"]
     async fn netns_required_udp_failure_releases_all_tcp_listeners() {
         assert_eq!(std::env::var("XUDAO_TCP_SOCKET_NETNS").as_deref(), Ok("1"));
