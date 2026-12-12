@@ -281,6 +281,9 @@ bsdtar -xOf "$candidate" .PKGINFO
 bsdtar -tvf "$candidate"
 ```
 
+Run the [offline Linux soak test](linux-soak.md) on the extracted binary to
+check reloads and provider recovery before installation.
+
 ### Install, upgrade, roll back, and remove
 
 The following steps are operator actions. The builder and package do not
