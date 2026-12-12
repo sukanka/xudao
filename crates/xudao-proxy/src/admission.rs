@@ -66,6 +66,10 @@ impl TcpAdmission {
         };
     }
 
+    pub(crate) fn record_handshake_timeout(&self) {
+        self.handshake_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> TcpAdmissionSnapshot {
         TcpAdmissionSnapshot {
             limit: self.limit,
