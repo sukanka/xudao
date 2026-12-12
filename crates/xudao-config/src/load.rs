@@ -221,6 +221,41 @@ pub fn prepare_daemon_config_with_profile(
     )
 }
 
+/// Validate a Linux CLI candidate against existing files, without fetching or deferring misses.
+#[cfg(target_os = "linux")]
+pub fn prepare_offline_config(
+    path: &Path,
+    base: &Path,
+    selections: &SelectionLoader<'_>,
+) -> Result<PreparedConfig, ConfigError> {
+    let prepared = source_from_path(path, base, ConfigLoadOptions::default())?
+        .prepare_file(Some(SeedFetcher::CacheOnly(selections)), None)?;
+    let config = &prepared.loaded.config;
+    // The normal library load can leave rules unexpanded or skip DNS-only GeoSite entries.
+    let missing = if config
+        .rules
+        .iter()
+        .any(|rule| crate::geo::rule_needs_geoip(rule, false))
+    {
+        Some("GeoIP")
+    } else if config
+        .rules
+        .iter()
+        .any(|rule| crate::geo::rule_needs_geosite(rule, false))
+        || (config.geosite_path.is_none() && config.dns_geosite_matchers(&config.rules)?.is_none())
+    {
+        Some("GeoSite")
+    } else {
+        None
+    };
+    if let Some(database) = missing {
+        return Err(ConfigError::Invalid(format!(
+            "offline check requires a local {database}.dat or a matching managed cache [geo-cache-missing]"
+        )));
+    }
+    Ok(prepared)
+}
+
 /// Apply the provider network policy before cache lookup or bootstrap in either frontend.
 pub fn prepare_from_path_with_options(
     path: &Path,
@@ -849,6 +884,18 @@ pub(crate) fn validate(
     }
     if !matches!(config.rules.last(), Some(xudao_rules::Rule::Match { .. })) {
         warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
+    }
+    if format == ConfigFormat::MihomoYaml && !embedded {
+        if config.routing_mark.is_some_and(|mark| mark != 0) {
+            warnings.push(
+                "top-level `routing-mark` is ignored for outbound sockets. xudao manages its own capture marks".into(),
+            );
+        }
+        if config.dns.respect_rules {
+            warnings.push(
+                "`dns.respect-rules` is ignored. DNS upstream connections do not follow traffic rules".into(),
+            );
+        }
     }
     if config.dns.enable && config.dns.listen.is_none() {
         warnings

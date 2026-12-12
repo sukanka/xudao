@@ -889,13 +889,6 @@ pub(crate) fn parse_with_files(
         rules.push(parsed);
     }
 
-    if mode == Mode::Rule && rules.is_empty() {
-        warnings.push("mode is `rule` but no rules are configured".to_string());
-    }
-    if !matches!(rules.last(), Some(Rule::Match { .. })) {
-        warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
-    }
-
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
@@ -2136,10 +2129,7 @@ fn convert_proxy_providers(
         };
 
         let document: MihomoProviderDocument = serde_yaml_ng::from_str(&text).map_err(|error| {
-            // YAML diagnostics can include provider values such as credentials.
-            let location = error.location().map_or_else(String::new, |location| {
-                format!(" at line {}, column {}", location.line(), location.column())
-            });
+            let location = crate::error::yaml_location(&error);
             ConfigError::Invalid(format!(
                 "proxy provider `{name}` failed to parse provider document{location}"
             ))

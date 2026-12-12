@@ -7,7 +7,9 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use xudao_common::init_logging;
-use xudao_core::{ProfileStore, prepare_config, prepare_config_for_reload};
+use xudao_core::{
+    CoreError, ProfileStore, prepare_config, prepare_config_for_reload, prepare_config_offline,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "xudao", version, about = "High-performance transparent proxy")]
@@ -32,6 +34,12 @@ enum Command {
     },
     /// Validate a configuration file without starting listeners.
     Check {
+        /// Use only local files and existing caches, without downloading or writing data.
+        #[arg(long)]
+        offline: bool,
+        /// Fail on configuration warnings, even when logging is silent.
+        #[arg(long)]
+        strict: bool,
         /// Data directory for providers and CLI profile state (mihomo `-d`).
         #[arg(short = 'd', long = "directory")]
         directory: Option<PathBuf>,
@@ -46,7 +54,12 @@ fn main() -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         Command::ProcessHelper => Ok(xudao_datapath::process::serve_process_observer()?),
         Command::Run { directory, config } => run(config, directory),
-        Command::Check { directory, config } => check(config, directory),
+        Command::Check {
+            directory,
+            config,
+            offline,
+            strict,
+        } => check(config, directory, offline, strict),
     }
 }
 
@@ -193,13 +206,33 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 #[tokio::main]
-async fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
+async fn check(
+    path: PathBuf,
+    directory: Option<PathBuf>,
+    offline: bool,
+    strict: bool,
+) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
     let profile = ProfileStore::new(&base);
-    let prepared = prepare_config(path.clone(), base)
-        .await
-        .with_context(|| format!("failed to load config {}", path.display()))?;
+    let prepared = if offline {
+        prepare_config_offline(path.clone(), base).await
+    } else {
+        prepare_config(path.clone(), base).await
+    }
+    .map_err(|error| match error {
+        CoreError::Config(error) if offline || strict => {
+            CoreError::Config(error.without_parse_values())
+        }
+        other => other,
+    })
+    .with_context(|| format!("failed to load config {}", path.display()))?;
     let loaded = &prepared.loaded;
+    if strict && !loaded.warnings.is_empty() {
+        for warning in &loaded.warnings {
+            eprintln!("warning: {warning}");
+        }
+        anyhow::bail!("--strict rejects configuration warnings [config-warnings]");
+    }
     init_logging(loaded.config.log_level.as_filter()).context("failed to initialize logging")?;
     for warning in &loaded.warnings {
         tracing::warn!("{warning}");
@@ -207,9 +240,11 @@ async fn check(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> 
     profile
         .build_engine(&prepared)
         .context("failed to validate engine configuration")?;
-    prepared
-        .publish()
-        .context("failed to publish configuration caches")?;
+    if !offline {
+        prepared
+            .publish()
+            .context("failed to publish configuration caches")?;
+    }
     println!("configuration is valid");
     Ok(())
 }

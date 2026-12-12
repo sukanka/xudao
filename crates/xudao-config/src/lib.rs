@@ -46,6 +46,7 @@ pub use load::{
 #[cfg(target_os = "linux")]
 pub use load::{
     prepare_daemon_config, prepare_daemon_config_with_profile, prepare_daemon_config_with_routes,
+    prepare_offline_config,
 };
 #[cfg(target_os = "linux")]
 pub use managed_geo::{GeoFetcher, PreparedGeoUpdate};

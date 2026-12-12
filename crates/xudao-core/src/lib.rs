@@ -25,6 +25,21 @@ pub async fn prepare_config(
     prepare_config_inner(path, base, true).await
 }
 
+/// Prepare a read-only CLI check using the same saved choices as a cold start.
+#[cfg(target_os = "linux")]
+pub async fn prepare_config_offline(
+    path: std::path::PathBuf,
+    base: std::path::PathBuf,
+) -> Result<xudao_config::PreparedConfig, CoreError> {
+    tokio::task::spawn_blocking(move || {
+        let store = ProfileStore::new(&base);
+        xudao_config::prepare_offline_config(&path, &base, &|| store.load_selections())
+    })
+    .await
+    .map_err(CoreError::ConfigWorker)?
+    .map_err(CoreError::from)
+}
+
 /// Prepare a reload with literal-IP DIRECT provider bootstrap and geo acquisition.
 #[cfg(target_os = "linux")]
 pub async fn prepare_config_for_reload(

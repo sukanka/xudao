@@ -68,7 +68,7 @@ sudoedit /etc/xudao/config.toml
 sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml
 ```
 
-**升级前**保留旧软件包，妥善备份 `/etc/xudao` 和 `/var/lib/xudao`。此时 `/usr/bin/xudao` 仍是旧版本，应从可信的候选软件包中提取新程序，用它检查当前配置。临时目录所在的文件系统必须允许执行程序，且 `xudao` 账号要能访问该路径。检查实际配置时可能会下载订阅并更新缓存。
+**升级前**保留旧软件包，妥善备份 `/etc/xudao` 和 `/var/lib/xudao`。此时 `/usr/bin/xudao` 仍是旧版本，应从可信的候选软件包中提取新程序，用它检查当前配置。临时目录所在的文件系统必须允许执行程序，且 `xudao` 账号要能访问该路径。以服务账号在单元指定的工作目录中运行 `check --offline`。若覆盖过 `-d` 或 `-f`，请使用服务实际采用的参数。随包提供的 `-d /etc/xudao` 会在 `/etc/xudao` 下解析文件型 provider 的相对路径，在 `/var/lib/xudao` 下查找相对路径的 HTTP 缓存、托管地理数据和命令行程序的 profile。
 
 ```sh
 previous=./target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
@@ -77,12 +77,17 @@ check_arch_package() (
     trap 'rm -rf -- "$work"' EXIT
     bsdtar -xOf "$1" usr/bin/xudao >"$work/xudao" &&
         chmod 0755 "$work/xudao" && chmod 0711 "$work" &&
-        sudo -u xudao "$work/xudao" check -d /etc/xudao -f /etc/xudao/config.toml
+        sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+            "$work/xudao" check --offline -d /etc/xudao -f /etc/xudao/config.toml
 )
 check_arch_package "$candidate" && sudo pacman -U "$candidate"
 ```
 
-**回滚时**，如需从备份恢复与旧版本兼容的配置和状态，先停止服务。用旧包中的程序检查配置，通过后安装该软件包。
+离线检查会按配置读取 profile 快照并校验引擎，不发起远程请求、不启动监听，也不写入缓存或 profile。直连或经代理下载的 HTTP provider 都需要有效的本地缓存。程序按路径选择 provider 缓存，更换订阅 URL 时请核实缓存来源。地理数据库优先使用本地文件。mihomo 托管缓存必须与 `geox-url` 来源匹配，仅供 DNS 使用的 GeoSite 也需要满足这一条件。离线检查无法确认数据是否最新、网络是否可达、目录是否可写或内核是否满足运行条件。若缺少数据，请检查路径和权限，提供可信的本地文件，或明确允许可信版本联网建立缓存，然后重新离线检查。普通 `check` 可以下载并发布数据，也可能推迟初始化暂时不可用的 provider。
+
+[导入 mihomo 配置](../../../README.zh-CN.md#运行)时，可在 `--offline` 旁加上 `--strict`，让所有配置加载警告（包括被忽略的路由选项）都导致检查失败。即使关闭日志，警告也会写入标准错误。单独使用 `--strict` 时仍可能下载并暂存数据，因警告被拒绝时不会发布这些缓存。
+
+**回滚时**，如需从备份恢复与旧版本兼容的配置和状态，先停止服务。用旧包中的程序检查配置，通过后安装该软件包。如果旧版本不支持 `--offline`，让命令失败并在禁用网络的隔离环境中用输入文件的副本验证旧版本。避免自动退回到对运行数据执行普通 `check`。
 
 ```sh
 check_arch_package "$previous" && sudo pacman -U "$previous"

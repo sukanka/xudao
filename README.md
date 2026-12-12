@@ -215,17 +215,34 @@ installation guide covers systemd capabilities and provider cache permissions.
 cargo run -p xudao -- run --config examples/minimal.toml
 ```
 
-Validate a configuration without starting listeners:
+Validate TOML or mihomo YAML without starting listeners. For a read-only
+import check, combine the two optional flags.
 
 ```sh
 cargo run -p xudao -- check -f examples/minimal.yaml
-# mihomo-style data directory and config path:
-cargo run -p xudao -- check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
+cargo run -p xudao -- check --offline --strict -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 ```
 
-`-d/--directory` resolves relative proxy-provider and rule-provider paths; it
-defaults to the config file's parent directory. `--config` remains available as
-the long form of `-f`.
+`-f/--config` selects the file. `-d/--directory` defaults to its parent and
+sets the data directory for providers, geo discovery and CLI profiles.
+Ordinary `check` can download and publish missing provider and geo data.
+
+- `--offline` reads local files, direct and routed HTTP provider caches,
+  matching managed geo data and enabled profile snapshots. It makes no remote
+  requests and writes no caches or profile state. Missing provider bodies or
+  required geo data, including DNS-only GeoSite, fail the check. Supply the
+  files or deliberately seed caches with a trusted online load first.
+- `--strict` prints every configuration load warning to stderr and exits
+  nonzero before publishing caches, even with `log-level: error` or
+  `RUST_LOG=off`. This includes unknown keys, ignored settings, skipped
+  proxies, deferred providers, unreadable selector snapshots and validation
+  warnings. Later engine logs, including stale choices and fake-IP restore
+  warnings, do not count. `--strict` alone still allows downloads.
+
+For mihomo imports, review nonzero top-level `routing-mark` and
+`dns.respect-rules: true`. Both now warn. xudao manages its own capture marks
+and DNS upstream connections do not follow traffic rules. Review the intended
+routing before removing those settings. See the [Arch upgrade procedure](docs/packaging-linux.md#install-upgrade-roll-back-and-remove).
 
 The example listens on `127.0.0.1:7890` and allows both SOCKS5 and HTTP CONNECT:
 

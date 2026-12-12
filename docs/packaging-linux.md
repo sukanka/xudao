@@ -303,8 +303,11 @@ For an **upgrade**, keep the previous package and secure backups of
 `/etc/xudao` and `/var/lib/xudao`. Check the current config with the **candidate
 binary** extracted from a trusted local package. The installed `/usr/bin/xudao`
 still belongs to the old release. Use an executable temporary filesystem that
-`xudao` can traverse. With a real config, `check` can fetch providers and
-update caches.
+`xudao` can traverse. Run `check --offline` as the service account in the
+unit's working directory. Use the unit's actual `-d` and `-f` if overridden.
+The packaged `-d /etc/xudao` keeps relative file providers under `/etc/xudao`
+and resolves relative HTTP caches, managed geo data and the CLI profile under
+`/var/lib/xudao`.
 
 ```sh
 previous=./target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
@@ -313,14 +316,34 @@ check_arch_package() (
     trap 'rm -rf -- "$work"' EXIT
     bsdtar -xOf "$1" usr/bin/xudao >"$work/xudao" &&
         chmod 0755 "$work/xudao" && chmod 0711 "$work" &&
-        sudo -u xudao "$work/xudao" check -d /etc/xudao -f /etc/xudao/config.toml
+        sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+            "$work/xudao" check --offline -d /etc/xudao -f /etc/xudao/config.toml
 )
 check_arch_package "$candidate" && sudo pacman -U "$candidate"
 ```
 
+Offline validation reads the configured profile snapshots and validates the
+engine without remote requests, listeners, cache writes or profile updates.
+Direct and routed HTTP providers both need valid cached bodies. Provider
+caches are selected by path, so verify their origin when changing a subscription
+URL. Local geo files take precedence. A managed mihomo database must match its
+`geox-url` source, even for DNS-only GeoSite use. The check cannot verify
+freshness, connectivity, write access or kernel prerequisites. If data is missing, verify
+paths and permissions, supply trusted local files or deliberately seed caches
+with a trusted online load, then repeat the offline check. Ordinary `check`
+can download and publish data and may defer unavailable providers.
+
+For a [mihomo import](../README.md#run), add `--strict` beside `--offline` to
+reject all configuration load warnings, including ignored routing options.
+Warnings appear on stderr even with logging disabled. `--strict` alone can
+fetch and stage downloads, but warning rejection leaves them unpublished.
+
 For a **rollback**, restore compatible configuration and state from backup if
 needed, stopping the service before restoring live files. Check with the
-previous binary and install that exact archive.
+previous binary and install that exact archive. If it lacks `--offline`, let
+the command fail. Validate that version in an isolated environment with copies
+of the inputs and networking disabled. Avoid an automatic fallback to plain
+`check` against live data.
 
 ```sh
 check_arch_package "$previous" && sudo pacman -U "$previous"

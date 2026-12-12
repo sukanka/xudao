@@ -27,6 +27,23 @@ fn has_unexpanded_geo(rules: &[Rule]) -> bool {
 }
 
 #[test]
+fn ignored_routing_options_warn_once_only_when_requested() {
+    for (mark, respect) in [(0, false), (0, true), (42, false), (42, true)] {
+        let loaded = xudao_config::parse_mihomo(&format!(
+            "mixed-port: 7890\nrouting-mark: {mark}\ndns: {{respect-rules: {respect}}}\n"
+        ))
+        .expect("ignored options remain compatible");
+        assert_eq!(loaded.config.routing_mark, Some(mark));
+        assert_eq!(loaded.config.dns.respect_rules, respect);
+        let count = |key: &str| loaded.warnings.iter().filter(|w| w.contains(key)).count();
+        assert_eq!(count("routing-mark"), usize::from(mark != 0));
+        assert_eq!(count("dns.respect-rules"), usize::from(respect));
+        assert_eq!(count("no rules are configured"), 1);
+        assert_eq!(count("no final MATCH"), 1);
+    }
+}
+
+#[test]
 fn loads_full_desktop_fixture() {
     let dir = fixture_dir();
     let loaded = load_from_path_with_base(&dir.join("config.yaml"), &dir)

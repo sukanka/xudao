@@ -67,6 +67,7 @@ fn inbounds_fixture() {
     assert_eq!(config.bind_address.as_deref(), Some("127.0.0.1"));
     assert_eq!(config.interface_name.as_deref(), Some("eth0"));
     assert_eq!(config.routing_mark, Some(100));
+    assert_warning(&loaded, "`routing-mark` is ignored");
     assert_eq!(config.keep_alive_idle_secs, Some(30));
     assert_eq!(config.keep_alive_interval_secs, Some(15));
     assert_eq!(config.unified_delay, Some(true));
@@ -292,6 +293,7 @@ fn dns_fixture() {
     assert!(!dns.use_hosts);
     assert!(!dns.use_system_hosts);
     assert!(!dns.respect_rules);
+    assert_no_warning(&loaded, "respect-rules");
 
     assert_eq!(dns.nameservers.len(), 4);
     assert_eq!(dns.nameservers[0].value, "https://1.1.1.1/dns-query");

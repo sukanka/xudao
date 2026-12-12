@@ -215,16 +215,20 @@ GNU libc 在启动时读取此变量。若守护进程已在运行，必须重�
 cargo run -p xudao -- run --config examples/minimal.toml
 ```
 
-只校验配置、不启动监听：
+校验 TOML 或 mihomo YAML 配置时不会启动监听。导入前可组合两个可选参数进行只读检查。
 
 ```sh
 cargo run -p xudao -- check -f examples/minimal.yaml
-# mihomo 风格的数据目录与配置路径：
-cargo run -p xudao -- check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
+cargo run -p xudao -- check --offline --strict -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 ```
 
-`-d/--directory` 用于解析相对的 proxy-provider 和 rule-provider 路径，默认是配置
-文件所在目录。`--config` 仍可作为 `-f` 的长选项使用。
+`-f/--config` 指定配置文件。`-d/--directory` 默认取配置文件所在目录，用于解析
+provider 路径、查找地理数据库和读取命令行程序的 profile。普通 `check` 可能下载并发布缺少的 provider 和地理数据缓存。
+
+- `--offline` 读取本地文件、直连或经代理下载的 HTTP provider 缓存、来源匹配的托管地理数据和已启用的 profile 快照。检查期间不发起远程请求，也不写入缓存或 profile。缺少 provider 内容或必需的地理数据（包括仅供 DNS 使用的 GeoSite）时检查失败。可先提供本地文件，或明确允许可信版本联网加载并建立缓存。
+- `--strict` 将配置加载阶段的每条警告写入标准错误，并在发布缓存前以非零状态退出。即使设置了 `log-level: error` 或 `RUST_LOG=off` 也会报告。范围包括未知键、被忽略的设置、跳过的代理节点、延迟初始化的 provider、无法读取的选择快照及校验警告。引擎随后记录的过期选择、fake-IP 恢复失败等警告不计入。单独使用 `--strict` 仍允许下载。
+
+导入 mihomo 配置时，非零的顶层 `routing-mark` 和 `dns.respect-rules: true` 现在都会触发警告。xudao 自行管理流量捕获标记，DNS 上游连接不遵循流量路由规则。移除这些设置前请确认路由符合预期。另见 [Arch 升级步骤](docs/i18n/zh-CN/packaging-linux.md#安装升级回滚与卸载)。
 
 示例监听 `127.0.0.1:7890`，同时支持 SOCKS5 和 HTTP CONNECT：
 

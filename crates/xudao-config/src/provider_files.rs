@@ -169,6 +169,8 @@ pub type SelectionLoader<'a> = dyn Fn() -> Result<BTreeMap<String, String>, &'st
 pub(crate) enum SeedFetcher<'a> {
     LiteralDirect(&'a DirectSeedFetcher<'a>),
     Routed(&'a ProviderSeedFetcher<'a>, Option<&'a SelectionLoader<'a>>),
+    #[cfg(target_os = "linux")]
+    CacheOnly(&'a SelectionLoader<'a>),
 }
 
 pub(crate) struct ProviderFiles<'a> {
@@ -248,7 +250,13 @@ impl<'a> ProviderFiles<'a> {
     }
 
     pub(crate) fn load_selections(&mut self, enabled: bool, warnings: &mut Vec<String>) {
-        if enabled && let Some(SeedFetcher::Routed(_, Some(load))) = self.bootstrap {
+        let loader = match self.bootstrap {
+            Some(SeedFetcher::Routed(_, loader)) => loader,
+            #[cfg(target_os = "linux")]
+            Some(SeedFetcher::CacheOnly(load)) => Some(load),
+            _ => None,
+        };
+        if enabled && let Some(load) = loader {
             if !self.selections_loaded {
                 self.selections_loaded = true;
                 self.selections = load()
@@ -307,6 +315,14 @@ impl<'a> ProviderFiles<'a> {
         };
         if self.staged.contains_key(path) || !self.observed.get_mut().is_missing(path)? {
             return Ok(());
+        }
+        // A missing bootstrap callback still permits the built-in direct downloader.
+        #[cfg(target_os = "linux")]
+        if matches!(self.bootstrap, Some(SeedFetcher::CacheOnly(_))) {
+            return Err(ConfigError::Invalid(format!(
+                "offline check requires a cache for {kind} {name:?} at {} [provider-cache-missing]",
+                path.display()
+            )));
         }
         let source = if kind == ProviderSource::Proxy.label() {
             ProviderSource::Proxy

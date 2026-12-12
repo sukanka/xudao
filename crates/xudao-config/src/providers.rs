@@ -253,9 +253,9 @@ fn parse_classical_entry(
     } else {
         format!("{entry},{target}")
     };
-    let rule = Rule::parse_mihomo(&input).map_err(|error| {
+    let rule = Rule::parse_mihomo(&input).map_err(|_| {
         ConfigError::Invalid(format!(
-            "rule provider `{name}` entry {} (`{entry}`): {error}",
+            "rule provider `{name}` entry {} is not a valid classical rule",
             index + 1
         ))
     })?;
@@ -325,9 +325,9 @@ pub(crate) fn parse_provider(
         ProviderBehavior::IpCidr => {
             let mut matcher = IpMatcher::new();
             for (index, entry) in entries.iter().enumerate() {
-                let network = entry.parse::<IpNet>().map_err(|error| {
+                let network = entry.parse::<IpNet>().map_err(|_| {
                     ConfigError::Invalid(format!(
-                        "rule provider `{name}` entry {} (`{entry}`) is not a CIDR: {error}",
+                        "rule provider `{name}` entry {} is not a CIDR",
                         index + 1
                     ))
                 })?;
@@ -350,8 +350,9 @@ fn parse_yaml(name: &str, path: &Path, text: &str) -> Result<Vec<String>, Config
 
     let document: ProviderDocument = serde_yaml_ng::from_str(text).map_err(|error| {
         ConfigError::Invalid(format!(
-            "rule provider `{name}` failed to parse {}: {error}",
-            path.display()
+            "rule provider `{name}` failed to parse {}{}",
+            path.display(),
+            crate::error::yaml_location(&error)
         ))
     })?;
     Ok(document.payload)
@@ -376,7 +377,7 @@ fn normalize_domain(name: &str, index: usize, entry: &str) -> Result<String, Con
             || matches!(ch, '*' | '?' | '/' | '<' | '>' | '&' | '=' | '\'' | '"')
     }) {
         return Err(ConfigError::Unsupported(format!(
-            "rule provider `{name}` entry {} (`{entry}`) uses an unsupported domain form",
+            "rule provider `{name}` entry {} uses an unsupported domain form",
             index + 1
         )));
     }
