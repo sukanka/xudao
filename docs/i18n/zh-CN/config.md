@@ -51,8 +51,12 @@ Android VPN 会忽略该设置并发出警告。
 混合、HTTP、SOCKS5 和透明 TCP 监听器共用这一上限，覆盖转发 TPROXY、本机 REDIRECT
 和专用 TCP 套接字。接收连接后先申请名额，再启动处理任务。名额用尽时立即关闭超额连接，
 已有连接不受影响。名额一直保留到中继结束或 SOCKS5 `UDP ASSOCIATE` 控制连接关闭。
-每条 HTTP 或 SOCKS5 连接的初始握手限时 10 秒，从接收连接起计时，包含等待首字节的时间。
-分段发送无法延长时限，已建立的中继不受该时限影响。
+HTTP 或 SOCKS5 初始握手从接收连接到发出应答共限时 10 秒，包含等待首字节的时间。
+SOCKS5 `UDP ASSOCIATE` 的中继注册、等待确认和发送应答都须在剩余时间内完成。分段发送无法延长时限。
+
+选定路由后，TCP 和 UDP 出站的域名解析、拨号和协议协商合计限时 30 秒。各阶段更短的时限仍然生效。
+向上游 HTTP 代理写入 `CONNECT` 请求和读取响应头共限时 10 秒。通过 API 关闭受跟踪的连接时，
+正在建立的出站连接或正在进行的中继都会取消。这些时限不会给已建立的 TCP 流增加空闲超时。
 [ADR 0051](../../adr/0051-linux-admission.md) · [English](../../config.md#linux-tcp-admission)
 
 # Linux 出站接口
@@ -69,7 +73,12 @@ ASCII 空白字符、`/` 或 `:`。`check` 只校验名称，不探测设备。
 不会改用未绑定接口的套接字重试。单独指定接口不会添加标记，透明捕获仍保留 `0x4` 绕过标记。
 
 重载时可添加、更改或清除指定的接口。新流使用新策略，已有套接字沿用原接口，重载失败时旧策略
-继续生效。内核直接放行的 DIRECT 流量、引擎外的系统解析和启动前下载沿用各自的路由。
+继续生效。准备 SIGHUP 重载时，以 IP 字面量为目标且指定 `proxy: DIRECT` 的提供者首次下载和
+托管 geo 数据下载都使用**当前生效**的接口策略、绕过标记和 TCP 选项。新接口仅在重载成功后生效。
+定时更新 geo 数据和运行时刷新指定了 `proxy` 的提供者也使用当前引擎的套接字策略。
+
+冷启动和在线 `check` 下载提供者及 geo 数据时不使用全局接口设置。未指定 `proxy` 的提供者
+始终使用独立的直连下载器。内核直接放行的 DIRECT 流量和引擎外的系统解析沿用各自的路由。
 不支持节点级接口设置。Android VPN 使用 `VpnService.protect()`。
 [ADR 0053](../../adr/0053-linux-interface-pin.md) · [English](../../config.md#linux-outbound-interface)
 
@@ -188,9 +197,26 @@ YAML 用 `support-x25519mlkem768`）。遇到不支持的设置时，TOML 验证
 
 代理提供者遵循同一规则：`type = "file"` 是相对数据目录解析的输入，`type = "http"` 在使用 `-d /etc/xudao` 时缓存到 `/var/lib/xudao` 下。
 
-Linux 上的 mihomo YAML 还可从配置的来源获取缺失的 GeoIP 和 GeoSite 数据库。打包服务将托管缓存保存在 `/var/lib/xudao/.xudao-geo/`。[自动获取和定时更新](geosite.md#linux-自动获取)
+Linux 上的 mihomo YAML 还可从配置的来源获取缺失的 GeoIP 和 GeoSite 数据库。打包服务将托管缓存保存在 `/var/lib/xudao/.xudao-geo/`。下载使用 HTTP(S) 直连。冷启动和在线 `check` 使用系统 DNS。SIGHUP 和定时更新通过当前引擎的引导解析器解析源站和重定向目标，并沿用[当前出站接口策略](#linux-出站接口)。[自动获取和定时更新](geosite.md#linux-自动获取)
 
 Linux CLI 可通过 `profile.store-selected` 保存手动选择的组成员，通过 `profile.store-fake-ip` 保存 Fake-IP 映射。这两个开关默认关闭。[CLI 配置状态持久化](cli-profile.md)
+
+## Linux 透明 UDP 队列
+
+TUN 和透明套接字使用相同的上限，启动时回退到 TUN 也一样。中继最多容纳 8,192 条流，
+每条流的两个方向各有 256 个队列槽位，共用的写入队列有 1,024 个槽位。引擎启用队列计量后，
+本机和转发的 IPv4/IPv6 流量以及被劫持的 DNS 流量共用两份固定预算。预算跨重载保留，单条流没有保底配额。
+
+- **入站（32 MiB）** 在复制前按 `max(64, payload.len())` 字节预留空间。
+  嗅探器或中继首次取出数据报时释放预留空间。
+- **应答（16 MiB）** 按 `max(64, payload.capacity())` 字节计量，包含缓冲区的空余容量。
+  等待单流队列槽位和转交写入队列期间沿用同一份预留，写入任务取出应答时释放。
+
+流表满时拒绝新流。字节预算不足、单流入站队列或写入队列满时，只丢弃当前数据报。
+丢弃排队的数据报会释放对应的预留空间。合计 48 MiB 的上限仅适用于队列预留空间，进程 RSS 可能更高。
+预算不包括通道和分配器开销、流状态、任务、套接字、内核缓冲区、协议状态、临时缓冲区、
+尚未申请配额的应答，以及已出队的数据报（如用于嗅探的首包）。SOCKS5 入站和 Android 队列单独管理。
+[计数器](#仪表盘连接和内存快照) · [ADR 0054](../../adr/0054-linux-udp-memory.md) · [English](../../config.md#linux-transparent-udp-queues)
 
 ## Linux 混合 TUN 与 DNS 劫持
 
@@ -242,8 +268,10 @@ Hysteria2 的 QUIC 套接字也由拨号器创建，采用同一出站标记和�
 `route-exclude-address`。Android VPN 在启用 DNS 时按端口 53 捕获流量，
 使用自身的数据路径。 [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)
 
-DNS 监听器分别允许 256 个并发 UDP 请求和 256 个 TCP 会话。UDP 名额用尽时暂停读取，
-TCP 名额用尽时关闭超额连接，两者互不占用名额。转发的 TCP DNS 仍须先通过
+DNS 监听器分别限制并发 UDP 请求和 TCP 会话。Linux 在监听器启动时将两者的上限分别设为
+`min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))`，为拨号和探测预留文件描述符。
+例如软限制为 1024 时各有 64 个名额。其他平台各有 256 个名额。UDP 名额用尽时暂停读取，
+TCP 名额用尽时关闭超额连接。转发的 TCP DNS 仍须先通过
 [透明 TCP 监听器](#linux-tcp-准入)。DNS 和代理监听器连续遇到 `EMFILE` 或 `ENFILE`
 时，重试间隔从 100 毫秒逐步增加到 1 秒。
 
@@ -290,10 +318,12 @@ DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclas
 重载失败时继续使用原配置和原分配器。[完整重启条件](../../../README.zh-CN.md#重载)
 
 重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，新解析器会接收符合条件的双向映射、
-分配游标和清空映射后尚未到期的地址保留期限。新过滤规则、`hosts`、TTL 和容量限制会立即生效。
-舍弃的映射仍保留地址，直到已发出的 A 记录过期。更换地址池或切换 fake-IP 开关时不移交状态。
+分配游标和仍在保留期内的地址。新解析器会重新检查过滤规则、`hosts` 和容量限制。
+重载可以缩短映射的有效期，但不会延长它。即使缩短了 TTL，舍弃的映射也要等已发出的 A 记录
+全部过期后才能复用地址。引擎先发布反向映射，再切换 DNS 监听器使用的解析器。
+更换地址池或切换 fake-IP 开关时不移交状态。
 `profile.store_fake_ip`（YAML 为 `profile.store-fake-ip`）只控制磁盘持久化。
-即使未使用 profile 存储，也会在内存中移交状态。单独更新提供者时沿用当前分配器。
+即使未使用 profile 存储，也会在内存中移交状态。单独更新提供者和定时更新 geo 数据时沿用当前分配器。
 [ADR 0052](../../adr/0052-fake-ip-reload.md) · [English](../../config.md#57-in-process-reload)
 
 # 控制接口与代理端口的访问控制
@@ -382,8 +412,15 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 Linux 上 `/connections` 的 HTTP 和 WebSocket 快照都包含顶层对象 `tcpAdmission`。`limit` 是
 [实际 TCP 上限](#linux-tcp-准入)。`active` 统计已占用的名额，包含尚未出现在 `connections`
 中的握手。`accepted`、`rejected` 和 `handshakeTimeouts` 分别累计成功取得名额、因名额
-用尽被关闭及握手超时的次数。`emfile` 和 `enfile` 分别统计代理监听器因进程和系统文件
+用尽被关闭及入站握手超时的次数。`emfile` 和 `enfile` 分别统计代理监听器因进程和系统文件
 上限而无法接收连接的次数。重载会保留这些计数。
+
+支持[透明 UDP 队列计量](#linux-透明-udp-队列)的 Linux 版本在同一 HTTP 和 WebSocket 快照中
+提供顶层对象 `udpQueues`，沿用相同的访问控制。`ingress` 和 `replies` 分别报告字节上限
+`limitBytes`、当前预留字节数 `chargedBytes`、预留字节数峰值 `peakBytes` 和因字节预算不足
+累计丢弃的数据报数 `byteDrops`。`udpQueues` 下的 `flowDrops`、`ingressSlotDrops` 和
+`writerSlotDrops` 分别统计因流表、单流入站队列和共用写入队列已满而丢弃的数据报数，
+不计入通道关闭。各字段独立采样，重载会保留峰值和丢包计数。快照中缺少该对象表示没有可用数据。
 
 `chains` 记录连接建立时实际经过的路由路径。第一个元素是最终出站节点，随后按从内到外的顺序列出各代理组。
 路由解析会记录代理组的规范名称，`global` 模式经过运行时隐式 `GLOBAL` 选择器时也会包含该名称。

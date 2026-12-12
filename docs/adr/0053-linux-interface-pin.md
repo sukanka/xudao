@@ -28,10 +28,24 @@ Android keeps `VpnService.protect()` without requiring root.
 Reload pin changes in process. New flows use the published policy, established
 flows keep their sockets and rejected reloads leave the old policy in force.
 
+During [SIGHUP preparation](../../crates/xudao-core/src/lib.rs), use the
+published interface policy, bypass mark and TCP options for literal-IP
+`proxy: DIRECT` provider seeds and managed geo downloads. Scheduled geo
+refreshes use the same policy. Resolve geo origins and redirects through the
+live bootstrap resolver. A candidate pin takes effect only after publication.
+
+Cold `run` and online `check` bootstrap provider and geo data without the
+global pin. Cold geo downloads use system DNS. [Live provider refreshes](../../crates/xudao-core/src/provider_refresh.rs)
+with a `proxy` selector use the active engine. Providers without a selector
+keep the separate direct downloader.
+
 ## Verification
 
 [linux_interface_pin.py](../../tests/netns/linux_interface_pin.py) passed on
 Linux 7.3.8. It uses two uplinks with a conflicting default route to check
 TCP, UDP and DNS egress, capture marks, local exemptions, link loss and
-reload with live flows. [Configuration tests](../../crates/xudao-config/tests/dropin.rs)
+reload with live flows. [Socket policy tests](../../crates/xudao-core/src/engine/tests/interface_pin.rs)
+cover rejected binds during reload. [Geo tests](../../crates/xudao-core/tests/managed_geo_reload.rs)
+check bootstrap DNS during scheduled updates and rejected reloads.
+[Configuration tests](../../crates/xudao-config/tests/dropin.rs)
 cover inheriting, replacing and clearing an included YAML pin.

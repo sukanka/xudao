@@ -1,6 +1,6 @@
 # 0054. Bound queued memory for Linux transparent UDP
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-13
 - Related: [0040](0040-peak-memory.md), [0048](0048-ebpf-udp-socket.md),
   [0051](0051-linux-admission.md)
@@ -11,19 +11,20 @@ The [TUN relay](../../crates/xudao-datapath/src/tun.rs) also serves
 [transparent sockets](../../crates/xudao-datapath/src/tun/socket.rs). At
 `f424002`, filling 8,192 ingress queues with 256 datagrams of 1,200 bytes
 would retain 2,516,582,400 payload bytes (2.34 GiB). The handler-to-flow
-reply channels have the same slot count **before** the shared 1,024-packet
-writer. That writer alone can hold nearly 64 MiB at maximum datagram size.
-Each hijacked UDP DNS flow also keeps a 65,536-byte receive vector even while
+reply channels had the same slot count **before** the shared 1,024-packet
+writer. That writer alone could hold nearly 64 MiB at maximum datagram size.
+Each hijacked UDP DNS flow also kept a 65,536-byte receive vector even while
 idle (512 MiB across 8,192 sessions). These are capacity estimates. Actual
 occupancy and daemon RSS depend on the workload and allocator.
 
 ## Decision
 
-Give each Linux daemon `Engine` two independent budgets outside the reloadable
-`EngineState`. Share them across both address families, local and forwarded
-traffic, captured DNS and either UDP backend, including fallback. Keep the
-8,192-flow limit, both 256-packet channels per flow, the 1,024-packet writer,
-the 60-second idle timeout and existing datagram limits. Add no configuration.
+Keep one `UdpQueues` per Linux daemon [`Engine`](../../crates/xudao-core/src/engine.rs),
+outside the reloadable `EngineState`. Share two independent budgets across both
+address families, local and forwarded traffic, captured DNS and either UDP
+backend, including fallback. Retain the 8,192-flow limit, both 256-packet
+channels per flow, the 1,024-packet writer, the 60-second idle timeout and
+existing datagram limits. The byte limits are fixed.
 
 | Budget  |  Limit | Charge per datagram           | Release on successful receive         |
 | ------- | -----: | ----------------------------- | ------------------------------------- |
@@ -37,7 +38,7 @@ pressure. The 64-byte minimum bounds even empty datagrams to 524,288 ingress
 and 262,144 reply reservations. These are shared ceilings with no preallocation
 or per-flow guarantee. A burst can still crowd out other flows, including DNS.
 
-The 48 MiB ceiling covers reservations and queued payload storage, including
+The 48 MiB ceiling bounds charged storage only, including pending reply sends,
 reply vector spare capacity and transfers between queues. It excludes channel
 blocks, inline guards, allocator overhead, flow tables, tasks, sockets, kernel
 buffers, protocol state, receive and encoding scratch, and payloads outside
@@ -50,82 +51,75 @@ leaves the queue. Free slots cannot tell us how many bytes were released.
 Carry the reservation with each packet so cancellation needs no second queue
 or cleanup scan.
 
-## Implementation plan
+## Queue ownership
 
-1. In [proxy UDP plumbing](../../crates/xudao-proxy/src/udp.rs), implement a
-   non-cloneable `Queued<T>` holding the payload and an inline guard. Reserve
-   with a relaxed `AtomicUsize` compare-exchange loop, rejecting overflow or
-   a sum above the limit. Only a successful reservation creates a guard with
-   `Arc<Budget>` and the charged size. Its `Drop` subtracts exactly once.
-   Consuming the envelope releases the guard and returns the payload. Moving
-   it preserves the charge. No extra packet allocation, lock or waiter is
-   needed. The existing flow-table mutex stays out of byte accounting.
-2. Add a Linux-only `queued_udp(self: Arc<Self>)` method to
-   [`TrafficHandler`](../../crates/xudao-proxy/src/inbound.rs) returning
-   `Option<Arc<dyn QueuedUdpHandler>>`, defaulting to `None`. Define the
-   extension in `xudao-proxy` with budget access and a flow method taking
-   `UdpFlow`, `InboundType`, a receiver of `Queued<Box<[u8]>>` and a sender
-   of `Queued<Vec<u8>>`. [`Engine`](../../crates/xudao-core/src/engine.rs)
-   returns `Some(self)` and pins the usual snapshot. Use plain and charged
-   channel variants with inherent async methods to share `EngineState` routing
-   and `run_with_first_packet` logic without boxing per-packet futures.
-   Preserve existing public methods, `UdpSession`, Android and SOCKS inbounds.
-   Select once in `UdpRelay::new`. Legacy handlers keep their plain per-flow
-   channels outside the byte guarantee. Give that relay local budgets for
-   captured DNS and the writer, charging plain replies at writer handoff.
-3. In `UdpRelay::dispatch`, require a byte reservation and a successful
-   `try_reserve` before copying. Drop either reservation if the other fails.
-   For a new key, obtain bytes before creating any channel or table entry and
-   enqueue the first packet before spawning.
-   Copy once into an exact-sized `Box<[u8]>` and convert it to `Vec<u8>` on
-   dequeue without reallocating. Release before sniffing, dialing or sending.
-   Replay a sniffed packet first, exactly once, without another reservation.
-4. In the charged relay, reserve reply capacity as soon as `UdpSession::recv`
-   yields a valid vector. Move the envelope through the existing awaited
-   per-flow send, so even a pending send is charged. In both the normal and
-   final drain of `spawn_flow`, move it with the original `FlowKey` through
-   `writer.try_send` with the same guard. Both writers release the guard
-   immediately on receive, before encoding or waiting for I/O.
-5. On byte exhaustion or a full nonblocking queue, drop only the arriving
-   datagram. Never wait for bytes, evict a flow or change routes. Drop failed
-   sends including returned items. On failure, timeout, API close or
-   cancellation, drop pending futures and receivers with their buffered items.
-   Create a table entry guard before spawning and move it into the task so
-   even abort before first poll removes the sender. Keep `writer.closed()`
-   shutdown. Stop producers and drop all endpoints on teardown so a send
-   racing closure cannot strand a charge. Never reset a budget on reload.
-6. Remove `DnsForwardSession::buffer`. Expose a narrow connected-socket helper
-   around `recv_datagram(socket, None, ...)` in `xudao-proxy`. Borrow ADR 0040's
-   65,535-byte thread-local scratch for one poll, return an owned reply and use
-   the same charged relay. Keep peer filtering, the bypass mark and original
-   reply tuple. The embedded DNS listener retains its own admission limits.
+[`Queued<T>`](../../crates/xudao-proxy/src/udp/queues.rs) owns the payload and
+one non-cloneable inline guard. A relaxed atomic compare-exchange reserves
+bytes unless the sum overflows or exceeds the limit. Moving the packet keeps
+its charge. Consuming or dropping it releases the bytes exactly once, without
+an extra allocation, lock or waiter for accounting.
+
+`UdpRelay::new` calls the Linux-only [`TrafficHandler::queued_udp`](../../crates/xudao-proxy/src/inbound.rs)
+once. A `QueuedUdpHandler` supplies the shared budgets and handles flows with
+`InboundPackets` and `OutboundReplies`. Their plain and charged variants share
+[`run_queued`](../../crates/xudao-proxy/src/udp.rs) and preserve the existing
+`UdpSession` and first-packet behavior. Android and SOCKS inbounds keep plain
+channels. For handlers using the default `None`, per-flow channels remain
+outside the byte limits. The relay then uses local budgets for captured DNS
+and the writer, charging plain replies at writer handoff.
+
+- On **ingress**, `FlowEntry::enqueue` reserves a slot, then bytes, before
+  copying into an exact-sized `Box<[u8]>`. `UdpRelay::admit` keeps a spare empty
+  channel for new keys. Only a successful first enqueue replaces that channel,
+  registers the flow and allows a task to start. Dequeue reuses the allocation
+  as a `Vec<u8>`. A sniffed packet is replayed first, once, without recharging.
+- For **replies**, the relay charges the full capacity of each valid vector
+  from `UdpSession::recv` before waiting for a per-flow slot. The normal and
+  final drains of `ActiveFlow::drive` move the same guard with the original `FlowKey`
+  through `writer.try_send`. `WriterReplies::recv` releases the charge before
+  either writer encodes the reply or waits for I/O.
+- Under **pressure**, a byte refusal or a full nonblocking queue drops only
+  the arriving datagram. No flow is evicted or rerouted. Failed
+  sends, dropped futures and discarded queues release their own reservations.
+  `ActiveFlow` owns the registration before spawn, so even an abort before
+  first poll removes the sender. Replies already handed to the writer stay
+  charged until dequeued or discarded. Reader and writer stop each other on
+  exit, and `writer.closed()` stops producers.
+- For **captured DNS**, `DnsForwardSession` calls `recv_connected` to borrow the
+  65,535-byte thread-local scratch for one poll and return an owned reply.
+  Connected peer filtering, the bypass mark and original reply tuple remain
+  intact. The DNS listener retains its own [admission limits](0051-linux-admission.md).
 
 ## Observability and validation
 
-Expose `udpQueues` alongside `tcpAdmission` in the authenticated Linux
-[`/connections` snapshot](../../crates/xudao-api/src/live.rs). For each budget
-report `limitBytes`, `chargedBytes`, `peakBytes` and cumulative `byteDrops`.
-Count flow-table, ingress-slot and writer-slot exhaustion separately from byte
-refusals and channel closure. Sample atomics independently, retain counters
-across reloads and avoid per-packet logging. Document the fields and limits in
-English and `zh-CN` with the implementation.
+The Linux [`/connections` API](../config.md#58-control-api-compatibility) contract
+places `udpQueues` alongside `tcpAdmission` in HTTP and WebSocket snapshots
+under the same access controls. `ingress` and `replies` each report `limitBytes`,
+`chargedBytes`, `peakBytes` and cumulative `byteDrops`. `flowDrops`,
+`ingressSlotDrops` and `writerSlotDrops` count table and queue exhaustion
+separately. Channel closure does not count as pressure. Sample the atomics
+independently and preserve the budgets, peaks and counters across reloads.
 
-- Use tiny test budgets and stalled consumers. Check exact fit, one byte over,
-  overflow, empty payloads, excess vector capacity, concurrent flows and reuse
-  after one receive. Check no copy or new flow on refusal, independent limits,
-  both reply drains and no double charge at writer handoff.
-- Cancel before first poll, during sniff/dial/send and with buffered replies.
-  Exercise closed/full queues, failed setup, idle timeout, API close and writer
-  failure. After teardown require zero charged bytes and no stale entries.
-  Verify legacy handlers, first-packet order, DNS scratch reuse and large replies.
-- Run format, Clippy and affected crate tests. In Linux 6.18+ namespaces cover
-  [hybrid](../../tests/netns/udp_hybrid.sh) and [socket](../../tests/netns/ebpf_udp_socket.py)
-  capture, IPv4/IPv6, forwarded DNS, original endpoints, reload under load,
-  loss under pressure and recovery after drain. Check the authenticated counters.
-- Compare release builds against `f424002` in at least three paired runs on
-  the same host, MTU, worker count and offered load. Verify the captured path
-  and echoed sequences for one and 4,096 flows, 64- and 1,200-byte bursts,
-  plus idle forwarded DNS sessions. Record delivered packets/s, loss, p99 RTT,
-  CPU per delivery, allocations, queue peaks and drops, idle/peak RSS and RSS
-  after expiry. Follow the [performance methodology](../engineering.md#14-performance-methodology)
-  and explain regressions above 5%.
+At `a19a362` the proxy and datapath support charged channels. Full daemon
+accounting depends on the engine opting in and the [controller](../../crates/xudao-api/src/live.rs)
+exporting its snapshot. The [pressure fixture](../../tests/netns/linux_udp_capacity.py)
+requires these fields unless explicitly testing a baseline.
+
+[Budget tests](../../crates/xudao-proxy/src/udp/queues.rs) check exact fit,
+overflow, minimum charges, spare capacity and concurrent reservations.
+[Proxy tests](../../crates/xudao-proxy/src/udp/queued_tests.rs) cover first-packet
+order, stalled sends, cancellation and reuse. [Datapath tests](../../crates/xudao-datapath/src/tun/tests/relay.rs)
+cover refusals, plain handlers, captured DNS, both reply drains, cancellation
+before first poll and writer shutdown. In [Linux namespaces](../engineering.md#opt-in-linux-tests),
+check both backends, IPv4/IPv6, forwarded DNS, original endpoints, authenticated
+counters, reload under pressure and recovery to zero charged bytes.
+
+## Pending measurements
+
+Compare release builds against `f424002` in at least three paired runs on the
+same host, MTU, worker count and offered load. Verify the captured path and
+echoed sequences for one and 4,096 flows, 64- and 1,200-byte bursts, plus idle
+forwarded DNS sessions. Record delivered packets/s, loss, p99 RTT, CPU per
+delivery, allocations, queue peaks and drops, idle/peak RSS and RSS after
+expiry. Follow the [performance methodology](../engineering.md#14-performance-methodology)
+and explain regressions above 5%.

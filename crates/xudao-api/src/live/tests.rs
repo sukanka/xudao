@@ -97,9 +97,34 @@ async fn connections_websocket_streams_live_snapshots() {
     assert_eq!(empty["uploadTotal"], 0);
     assert_eq!(empty["downloadTotal"], 0);
     #[cfg(target_os = "linux")]
-    assert_eq!(empty["tcpAdmission"]["active"], 0);
+    {
+        assert_eq!(empty["tcpAdmission"]["active"], 0);
+        assert_eq!(
+            empty["udpQueues"],
+            json!({
+                "ingress": {
+                    "limitBytes": 32 * 1024 * 1024,
+                    "chargedBytes": 0,
+                    "peakBytes": 0,
+                    "byteDrops": 0,
+                },
+                "replies": {
+                    "limitBytes": 16 * 1024 * 1024,
+                    "chargedBytes": 0,
+                    "peakBytes": 0,
+                    "byteDrops": 0,
+                },
+                "flowDrops": 0,
+                "ingressSlotDrops": 0,
+                "writerSlotDrops": 0,
+            })
+        );
+    }
     #[cfg(not(target_os = "linux"))]
-    assert!(empty.get("tcpAdmission").is_none());
+    {
+        assert!(empty.get("tcpAdmission").is_none());
+        assert!(empty.get("udpQueues").is_none());
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(empty["memory"].as_u64().expect("RSS") > 0);
 
@@ -158,6 +183,8 @@ async fn connections_websocket_streams_live_snapshots() {
     // Registering a tracker record manually does not admit a listener socket.
     assert_eq!(updated.get("tcpAdmission"), empty.get("tcpAdmission"));
     assert_eq!(http.get("tcpAdmission"), empty.get("tcpAdmission"));
+    assert_eq!(updated.get("udpQueues"), empty.get("udpQueues"));
+    assert_eq!(http.get("udpQueues"), empty.get("udpQueues"));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(http["memory"].as_u64().expect("RSS") > 0);
     let close = request(
@@ -349,6 +376,7 @@ async fn memory_websocket_streams_rss_and_http_returns_one_snapshot() {
         assert!(sample["inuse"].as_u64().expect("RSS") > 0);
         assert_eq!(sample["oslimit"], 0);
         assert!(sample.get("tcpAdmission").is_none());
+        assert!(sample.get("udpQueues").is_none());
     }
     let http = request(
         address,
@@ -359,6 +387,7 @@ async fn memory_websocket_streams_rss_and_http_returns_one_snapshot() {
     let sample: Value = serde_json::from_str(response_body(&http)).expect("one HTTP snapshot");
     assert!(sample["inuse"].as_u64().expect("RSS") > 0);
     assert_eq!(sample["oslimit"], 0);
+    assert!(sample.get("udpQueues").is_none());
 }
 
 #[tokio::test]
@@ -370,6 +399,7 @@ async fn live_websocket_auth_keeps_query_tokens_out_of_http() {
             let response = request(address, &handshake(&format!("{path}{query}"), auth)).await;
             assert!(response.starts_with("HTTP/1.1 401"), "{response}");
             assert!(!response.contains("tcpAdmission"));
+            assert!(!response.contains("udpQueues"));
         }
         let response = request(
             address,
@@ -378,6 +408,7 @@ async fn live_websocket_auth_keeps_query_tokens_out_of_http() {
         .await;
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
         assert!(!response.contains("tcpAdmission"));
+        assert!(!response.contains("udpQueues"));
     }
     let response = request(
         address,

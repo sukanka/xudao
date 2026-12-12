@@ -1067,8 +1067,10 @@ The candidate must pass routing, DNS and engine validation before publication.
 A failed load leaves the last accepted cache in place. Failed SIGHUP and
 scheduled attempts keep the running snapshot in place as well.
 
-Downloads use a direct HTTP(S) connection and the system resolver. HTTPS
-verifies certificates against public roots. Requests accept up to ten
+Geo downloads use direct HTTP(S). Cold `run` and online `check` use system DNS.
+SIGHUP and scheduled refreshes use the running engine's bootstrap resolver for
+origins and redirects, with its [active socket policy](#linux-outbound-interface).
+HTTPS verifies certificates against public roots. Requests accept up to ten
 redirects and reject URL user information and HTTPS downgrades. Each database
 has a 256 MiB body limit and a 180-second total deadline covering DNS,
 connections, TLS, redirects, and body transfer. A 30-second limit applies to
@@ -1156,8 +1158,15 @@ needs a slot before its handler starts. At capacity the daemon closes excess
 sockets immediately and leaves existing streams alone. A slot lasts through
 relay or the lifetime of a SOCKS5 `UDP ASSOCIATE` control connection. The
 initial HTTP or SOCKS5 handshake has one 10-second deadline from acceptance,
-including the first byte. Partial reads cannot extend it. Established relays
-have no such deadline. [ADR 0051](adr/0051-linux-admission.md) · [zh-CN](i18n/zh-CN/config.md#linux-tcp-准入)
+including the first byte and reply. SOCKS5 `UDP ASSOCIATE` registration,
+acknowledgement and reply use the time remaining. Progress cannot extend it.
+
+After route selection the engine allows 30 seconds total for TCP or UDP
+outbound setup, including resolution, dialing and negotiation. Shorter limits
+still apply. An upstream HTTP `CONNECT` request write and response head share
+10 seconds. Closing a tracked connection through the API cancels pending
+setup as well as active relays. These deadlines add no idle limit to established
+TCP streams. [ADR 0051](adr/0051-linux-admission.md) · [zh-CN](i18n/zh-CN/config.md#linux-tcp-准入)
 
 ### Linux outbound interface
 
@@ -1178,8 +1187,16 @@ adds no mark. Transparent capture keeps its `0x4` bypass mark.
 
 Add, change or clear the pin on reload. New flows use the new policy, existing
 sockets keep their device and a rejected reload leaves the old policy in force.
-Kernel DIRECT bypass, system lookups outside the engine and pre-start downloads
-keep their own routing. Per-node pins are unsupported. Android VPN uses
+While staging SIGHUP, literal-IP provider downloads with `proxy: DIRECT` and
+[managed geo downloads](#automatic-acquisition-on-linux) use the **current**
+interface policy, bypass mark and TCP options. A new pin takes effect only
+once the reload succeeds. Scheduled geo updates and live provider refreshes
+with a `proxy` selector also use the running engine's socket policy.
+
+Cold `run` and online `check` download provider and geo data without the
+global pin. Providers without a `proxy` selector always use a separate direct
+downloader. Kernel DIRECT bypass and system lookups outside the engine keep
+their own routing. Per-node pins are unsupported. Android VPN uses
 `VpnService.protect()`. [ADR 0053](adr/0053-linux-interface-pin.md) · [zh-CN](i18n/zh-CN/config.md#linux-出站接口)
 
 ### Including one mihomo YAML file
@@ -1625,8 +1642,11 @@ real-IP-to-domain map used for rule matching. If DNS is disabled, a normal-mode
 resolver is still built for proxy-server hostnames: configured nameservers are
 used when present, otherwise the system resolver with public fallback.
 
-The DNS listener pauses UDP reads at 256 concurrent requests. Independently,
-it closes excess TCP connections at 256 sessions. Forwarded TCP DNS still
+The DNS listener limits concurrent UDP requests and TCP sessions independently.
+On Linux each limit is `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))` at
+listener startup, leaving room for dials and probes. A soft limit of 1024 allows
+64 of each. Other platforms allow 256 of each. At capacity the listener pauses
+UDP reads or closes excess TCP connections. Forwarded TCP DNS still
 passes through the [transparent TCP listener](#linux-tcp-admission) first.
 DNS and proxy listeners back off from 100 ms to 1 s on repeated `EMFILE` or
 `ENFILE` errors.
@@ -1836,7 +1856,7 @@ receiver of client payloads and a bounded reply sender; both channels use capaci
 seconds (`UDP_IDLE_TIMEOUT`) without traffic. The relay rejects datagrams larger
 than 65535 bytes and applies a 10-second send timeout.
 
-`Engine::handle_udp` applies the same fake-IP mapping and DNS precedence as
+The engine applies the same fake-IP mapping and DNS precedence as
 TCP. When QUIC or DNS sniffing applies (5.3), it inspects the first datagram before
 selecting a route and passes the original bytes to the relay ahead of the
 queued datagrams. It evaluates rules with `Network::Udp`, resolves DIRECT
@@ -1907,6 +1927,28 @@ Limitations:
 
 [Linux UDP capture in Chinese](i18n/zh-CN/config.md#udp-套接字数据面). Translation
 of the protocol-specific limits is pending.
+
+#### Linux transparent UDP queues
+
+The TUN and transparent socket backends use the same limits, including on
+fallback. The relay admits up to 8,192 flows, with 256 slots per direction
+per flow and 1,024 slots in the shared writer. With engine queue accounting,
+local and forwarded IPv4/IPv6 traffic and captured DNS share two fixed budgets
+across reloads. Neither budget guarantees space to any one flow.
+
+- **Ingress (32 MiB)** charges `max(64, payload.len())` bytes before copying.
+  The first dequeue by the sniffer or relay releases the charge.
+- **Replies (16 MiB)** charge `max(64, payload.capacity())` bytes, including
+  spare capacity. One reservation covers the wait for a per-flow slot and the
+  transfer to the writer, which releases it on dequeue.
+
+A full flow table rejects new flows. A byte refusal or a full ingress or
+writer queue drops just the arriving datagram. Discarding a queued packet
+releases its reservation. The 48 MiB total limits queue reservations only.
+Process RSS can be higher. The budgets exclude channel and allocator overhead,
+flow state, tasks, sockets, kernel buffers, protocol state, scratch space,
+replies before admission and dequeued payloads such as a sniffed first packet.
+SOCKS5 inbound and Android queues are separate. [Counters](#58-control-api-compatibility) · [ADR 0054](adr/0054-linux-udp-memory.md) · [zh-CN](i18n/zh-CN/config.md#linux-透明-udp-队列)
 
 ### 5.5 TUN datapath mapping (Linux)
 
@@ -2063,16 +2105,18 @@ the API but takes effect only after a process restart. Changes to the
 On a full Linux daemon reload, both resolvers must use fake-IP with the same
 IPv4 network and prefix length to transfer state. The new resolver inherits
 eligible mappings in both directions, the allocation cursor and unexpired
-flush reservations. It applies the new filters, hosts, TTL and capacity limits
-and reserves discarded addresses until outstanding A answers expire. Changing
-the pool or switching fake-IP on or off starts fresh. `profile.store_fake_ip`
+address reservations. It rechecks filters, hosts and capacity. Reload can
+shorten a mapping's lifetime but cannot extend it. Even after a TTL reduction,
+discarded addresses stay reserved until all outstanding A answers expire.
+The engine publishes the reverse map before DNS can issue new answers.
+Changing the pool or switching fake-IP on or off starts fresh. `profile.store_fake_ip`
 (YAML `profile.store-fake-ip`) controls disk persistence only. The handoff works
 even without a profile store. [ADR 0052](adr/0052-fake-ip-reload.md)
 
 A named provider update takes the same generation lock. It preserves listeners
 and peer polling deadlines. A changed payload rebuilds DNS policy, dialers
-and health loops. The new resolver shares the fake-IP allocator, so valid
-mappings and flush reservations survive publication. [Live provider updates](provider-live-updates.md)
+and health loops. Provider-only and scheduled geo updates share the live
+fake-IP allocator, preserving mappings and reservations. [Live provider updates](provider-live-updates.md)
 
 [Linux reload in Chinese](i18n/zh-CN/config.md#linux-配置重载)
 
@@ -2137,9 +2181,19 @@ On Linux, `/connections` HTTP and WebSocket snapshots include a top-level `tcpAd
 object. `limit` is the [effective TCP limit](#linux-tcp-admission). `active`
 counts occupied slots, including pending handshakes absent from `connections`.
 `accepted` counts successful slot acquisitions, `rejected` counts sockets
-closed at capacity and `handshakeTimeouts` counts expired handshakes.
+closed at capacity and `handshakeTimeouts` counts only expired inbound handshakes.
 `emfile` and `enfile` count proxy accept failures due to process and system
 file limits respectively. Counters survive reloads.
+
+Linux builds with [transparent UDP queue accounting](#linux-transparent-udp-queues)
+report a top-level `udpQueues` object in the same HTTP and WebSocket snapshots
+under the same access controls. Each of `ingress` and `replies` reports the
+budget (`limitBytes`), current reservations (`chargedBytes`), high-water mark
+(`peakBytes`) and cumulative byte refusals (`byteDrops`). At the `udpQueues`
+level, `flowDrops`, `ingressSlotDrops` and `writerSlotDrops` count datagrams
+dropped at a full flow table, per-flow ingress queue or shared writer queue,
+respectively. Channel closure is excluded. Fields are sampled independently.
+Peaks and drop counts survive reloads. An absent object means no data is available.
 
 `chains` records the route taken when the flow was selected. The first element
 is the leaf outbound and the remaining elements are the innermost through
@@ -2201,7 +2255,8 @@ another origin must match the CORS allowlist or it receives `403 Forbidden`.
 Success returns `204 No Content`, including when the fake-IP table is empty or
 fake-IP mode is disabled. The resolver clears both mapping directions. Established flows keep their targets, and real DNS cache
 entries and learned real-IP associations stay available. Flushed addresses
-are reserved for one synthesized A-record TTL across provider-only updates.
+stay reserved for at least one current A-record TTL after the flush and
+through the latest expiry of any earlier answer.
 A new connection using an unmapped fake IP is rejected. Clients can resolve
 the name again. If the pool has no safe address, eligible A queries receive
 `SERVFAIL` until an address is available. After reload the operation targets

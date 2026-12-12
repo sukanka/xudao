@@ -22,7 +22,9 @@ When a saved member disappears, a configured `select` group falls back to `defau
 
 Restoring an assignment rebuilds both directions of the mapping. The CLI checks the IPv4 pool, usable host addresses, domain names, hosts overrides, fake-IP filters, expiration and capacity. Absolute deadlines include time spent offline. An ambiguous mapping, a future snapshot timestamp or an unsupported version invalidates the fake-IP snapshot. Expired mappings and obsolete domains are skipped. A changed pool starts fresh. Outstanding flush reservations and the allocation cursor survive a restart in the same pool.
 
-The CLI transfers live assignments at full reload if either configuration enables `store-fake-ip`. Outstanding queries on the retired resolver can no longer allocate an address. Established flows keep their original snapshot. `POST /cache/fakeip/flush` clears live mappings and checkpoints the reservations before acknowledging success. A failed write reports an error and the periodic writer retries. `POST /cache/dns/flush` operates on the separate response cache. [Fake-IP flush](adr/0023-fake-ip-cache-flush.md)
+`store-fake-ip` controls disk persistence only. On [Linux reload](config.md#57-in-process-reload), if both resolvers use fake-IP with the same IPv4 network and prefix length, the daemon retains eligible mappings, the cursor and unexpired address reservations even with persistence disabled. Shorter TTLs cannot release an address while an earlier A answer remains valid. Established flows keep their snapshot. The retired resolver can still look up existing addresses but cannot allocate new ones.
+
+`POST /cache/fakeip/flush` clears live mappings and, with persistence enabled, checkpoints the reservations before acknowledging success. A failed write reports an error and the periodic writer retries. `POST /cache/dns/flush` operates on the separate response cache. [Fake-IP flush](adr/0023-fake-ip-cache-flush.md)
 
 ## Storage and shutdown
 

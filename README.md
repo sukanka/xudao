@@ -23,7 +23,8 @@ full eBPF datapath, and protocol breadth are still in progress.
 - Linux proxy listeners share a [TCP limit](docs/config.md#linux-tcp-admission)
   across mixed and transparent traffic. Set `max_tcp_connections` under
   `[general]` in TOML or `max-tcp-connections` at the top level in YAML.
-  DNS has separate limits of 256 concurrent UDP requests and 256 TCP sessions.
+  DNS limits concurrent UDP requests and TCP sessions independently to
+  `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))` each.
 - Linux hybrid datapath for transparent TCP and UDP capture (root, nftables +
   iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
   replies preserve the original destination. See
@@ -682,7 +683,9 @@ The userspace UDP core is exposed by `xudao_proxy::udp`. A datapath creates a
 `UdpFlow` and two bounded channels (256 datagrams each); `Engine` applies fake-IP
 and real-IP-to-domain mapping, evaluates rules with `Network::Udp`, and opens the
 selected outbound's UDP session. Flows expire after 60 seconds without a datagram
-or reply. On Linux, the relay accepts packets from a TUN or transparent sockets.
+or reply. On Linux, the TUN and transparent socket backends support
+[shared queue budgets](docs/config.md#linux-transparent-udp-queues) of 32 MiB
+for ingress and 16 MiB for replies, including captured DNS.
 
 SOCKS-enabled inbounds (mixed or SOCKS-only) also bind a UDP relay on the same
 listen address and port as the TCP listener and accept `UDP ASSOCIATE` (command
@@ -751,6 +754,14 @@ The standalone test checks IPv4 and IPv6 DNS redirect and bypass over TCP and
 UDP with TUN disabled, including ephemeral ports, IPv6 link-local UDP replies,
 and shutdown cleanup. The same harness is available as the ignored Cargo test
 `netns_tproxy_dns` with `XUDAO_NETNS_E2E=1`.
+
+The manual namespace job includes UDP GSO, TCP admission and interface pinning.
+Run [HTTP/3 and UDP pressure checks](docs/engineering.md#http3-and-udp-pressure)
+separately. Both cover socket and TUN capture. HTTP/3 needs `curl` with HTTP3
+support and the private origin executable in `XUDAO_HTTP3_PEER`. UDP pressure
+uses 1,200-byte payloads with 64 clients for per-flow slots or 128 for the
+shared ingress budget across reload. The check requires `udpQueues` unless
+`--baseline` is set for an older build.
 
 ## Configuration
 
@@ -966,7 +977,9 @@ routing metadata, and process RSS. A WebSocket upgrade streams the same snapshot
 immediately and then every `interval` milliseconds (250–60,000, default 1,000).
 On Linux, `tcpAdmission` reports the effective limit, occupied slots including
 pending handshakes, and [admission counters](docs/config.md#58-control-api-compatibility).
-`DELETE /connections` or `DELETE /connections/<id>` terminates tracked connections.
+When available, `udpQueues` reports transparent UDP reservations, peaks and drops.
+`DELETE /connections` or `DELETE /connections/<id>` cancels tracked TCP and UDP
+flows, including pending outbound setup.
 `/traffic` is a WebSocket that sends Clash-style
 `{"up":<delta>,"down":<delta>}` messages once per second. `/logs` is a
 WebSocket that streams `{"type":"info","payload":"..."}` records from the
@@ -1051,8 +1064,8 @@ bearer and browser-origin checks. [DNS and group API](docs/config.md#58-control-
 `POST /cache/fakeip/flush` clears the current resolver’s domain-to-fake-IP and
 reverse mappings and returns `204 No Content`. Established TCP connections and
 UDP flows continue. Clients opening a new connection to a flushed address must
-resolve the name again. The resolver reserves flushed addresses for one DNS
-answer TTL, including across provider updates. An eligible A query returns
+resolve the name again. The resolver reserves flushed addresses for at least
+one current answer TTL and until any older A answers expire. An eligible A query returns
 `SERVFAIL` while the pool has no safe address. On a secretless controller, a
 cross-origin browser flush requires an allowed CORS origin. [ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
@@ -1083,8 +1096,8 @@ choices survive.
 
 When both configurations use fake-IP with the same IPv4 network and prefix
 length, the Linux daemon keeps eligible mappings, the allocation cursor and
-unexpired flush reservations. `profile.store-fake-ip` controls disk persistence only.
-A provider-only update shares the live allocator. [Reload details](docs/config.md#57-in-process-reload)
+unexpired address reservations. `profile.store-fake-ip` controls disk persistence only.
+Provider-only and scheduled geo updates share the live allocator. [Reload details](docs/config.md#57-in-process-reload)
 
 Reload pauses new forwarded TC and local TCP DIRECT decisions before publishing the
 userspace snapshot. Only `rule` mode can activate an eligible kernel plan.

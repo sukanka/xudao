@@ -19,7 +19,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   形式 `http://` 请求的普通 HTTP 正向代理。
 - Linux 混合和透明代理监听器共用 [TCP 连接上限](docs/i18n/zh-CN/config.md#linux-tcp-准入)。
   在 TOML 的 `[general]` 下设置 `max_tcp_connections`，或在 YAML 顶层设置 `max-tcp-connections`。
-  DNS 监听器分别允许 256 个并发 UDP 请求和 256 个 TCP 会话。
+  DNS 监听器分别限制并发 UDP 请求和 TCP 会话，两者的上限均为
+  `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))`。
 - Linux 透明 TCP/UDP 混合数据面（需要 root、nftables 和 iproute2；混合 UDP
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
@@ -602,7 +603,8 @@ TPROXY 投递的 SYN、TPROXY 投递的已建立连接的非 SYN 报文和被拒
 用户态 UDP 核心由 `xudao_proxy::udp` 提供。数据面创建 `UdpFlow` 和两个有界通道
 （各 256 个数据报）；`Engine` 会应用 fake-IP 与真实 IP 到域名的映射，使用
 `Network::Udp` 评估规则，并打开所选出站的 UDP 会话。60 秒无数据或回复的流会被
-回收。Linux 通过 TUN 或透明 UDP 套接字接入该路径。
+回收。Linux 的 TUN 和透明 UDP 套接字都支持[共享队列预算](docs/i18n/zh-CN/config.md#linux-透明-udp-队列)，
+入站 32 MiB，应答 16 MiB，包含被劫持的 DNS 流量。
 
 启用 SOCKS 的入站（混合或纯 SOCKS）还会在同一监听地址和端口上绑定一个 UDP
 中继，并接受 `UDP ASSOCIATE`（命令 0x03）。中继解析 RFC 1928 UDP 数据报，拒绝
@@ -659,6 +661,12 @@ sudo tests/netns/tproxy_dns.py
 路由冲突回滚与重试、仅 IPv4 回退，以及退出清理。独立透明入站测试在关闭 TUN 时检查 IPv4/IPv6
 TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口、IPv6 链路本地 UDP 应答和退出清理。
 设置 `XUDAO_NETNS_E2E=1` 后，也可运行默认忽略的 Cargo 测试 `netns_tproxy_dns`。
+
+手动触发的网络命名空间任务已包含 UDP GSO、TCP 准入和出站接口绑定检查。
+[HTTP/3 和 UDP 压力测试](docs/engineering.md#http3-and-udp-pressure)需另行运行，均覆盖套接字和 TUN 捕获。
+HTTP/3 测试需要支持 `HTTP3` 的 `curl`，并将 `XUDAO_HTTP3_PEER` 设为测试源站可执行文件的绝对路径。
+UDP 压力测试使用 1,200 字节的数据报，分别以 64 和 128 个客户端检查重载期间单流槽位和共享入站字节预算耗尽时的行为。
+测试默认要求提供 `udpQueues`，仅在测试缺少该字段的旧版本时加上 `--baseline`。
 
 ## 配置
 
@@ -843,7 +851,9 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 之后每隔 `interval` 毫秒发送一次（250–60,000，默认 1,000）。
 在 Linux 上，`tcpAdmission` 显示实际上限、已占用的名额（含握手中的连接）和
 [准入计数](docs/i18n/zh-CN/config.md#仪表盘连接和内存快照)。
-`DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的连接。
+支持 `udpQueues` 的版本还会报告透明 UDP 队列的预留字节数、峰值和丢包计数。
+`DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的 TCP 和 UDP 流，
+包括取消正在建立的出站连接。
 `/traffic` 是 WebSocket，每秒发送一次 Clash 风格的
 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。每个控制器的 `/traffic` 和 `/logs`
@@ -917,8 +927,8 @@ Bearer 密钥，并对无密钥控制器上的浏览器跨源请求检查来源�
 
 `POST /cache/fakeip/flush` 清除当前解析器中域名与 Fake-IP 的双向映射，返回
 `204 No Content`。已建立的 TCP 连接和 UDP 流可以继续传输。客户端若要使用已清除
-映射的地址建立新连接，需要重新解析域名。解析器会将清除的地址保留一个 DNS 应答
-TTL，单独更新提供者也会保留此期限。池中没有可安全分配的地址时，需合成地址的 A 查询返回
+映射的地址建立新连接，需要重新解析域名。清除的地址至少保留一个当前的应答 TTL，
+且须等此前发出的 A 记录全部过期才能复用。池中没有可安全分配的地址时，需合成地址的 A 查询返回
 `SERVFAIL`。未设置 secret 时，浏览器跨源发送的刷新请求
 须匹配 CORS 允许的来源，否则返回 `403 Forbidden`。[ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
@@ -944,8 +954,8 @@ kill -HUP "$(pidof xudao)"
 都会保留。
 
 重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，Linux 守护进程会保留符合条件的映射、
-分配游标和清空映射后尚未到期的地址保留期限。`profile.store-fake-ip` 只控制磁盘持久化。
-单独更新提供者会沿用当前分配器。[重载详情](docs/i18n/zh-CN/config.md#linux-配置重载)
+分配游标和仍在保留期内的地址。`profile.store-fake-ip` 只控制磁盘持久化。
+单独更新提供者和定时更新 geo 数据时沿用当前分配器。[重载详情](docs/i18n/zh-CN/config.md#linux-配置重载)
 
 重载会在发布用户态快照前暂停转发 TC 和本机 TCP DIRECT 对新流的准入。只有在 `rule`
 模式下才会启用符合条件的内核计划。若新配置不支持必需的快速路径，`ebpf.require = true`
