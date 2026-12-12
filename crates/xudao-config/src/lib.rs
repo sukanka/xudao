@@ -90,6 +90,8 @@ fn ssh_feature_required() -> ConfigError {
 pub(crate) struct BuildResult {
     pub config: Config,
     pub warnings: Vec<String>,
+    /// Keep only the key until the embedder has removed any unused listeners.
+    pub unsupported_inbound_access: Option<&'static str>,
 }
 
 fn warn_extra<V>(

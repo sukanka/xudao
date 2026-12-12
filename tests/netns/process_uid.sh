@@ -5,7 +5,7 @@
 # Run:
 #
 #   cargo build -p xudao
-#   sudo tests/netns/process_uid.sh
+#   sudo -n tests/netns/process_uid.sh
 #
 # or through the ignored Rust test:
 #
@@ -92,11 +92,15 @@ cp "$ROOT/tests/netns/process_uid_client.py" "$TMP/process_uid_client.py"
 chmod 755 "$TMP"
 chmod 644 "$TMP/process_uid_client.py"
 
+# Only the root-owned probes need credentials. The UID rejection clients do not.
+umask 077
+python3 -c 'import secrets; print(secrets.token_hex(32))' >"$TMP/controller.secret"
 cat >"$TMP/config.yaml" <<YAML
 mode: rule
 log-level: debug
 mixed-port: 17890
 external-controller: 10.99.0.1:17891
+secret: '$(cat "$TMP/controller.secret")'
 
 tun:
   enable: true
@@ -195,6 +199,9 @@ while [ "$attempt" -lt 100 ]; do
     sleep 0.1
 done
 [ "$ready" -eq 1 ] || fail "xudao did not start the hybrid datapath with the IPv6 UDP policy rule"
+
+ip netns exec "$CLIENT_NS" python3 "$TMP/process_uid_client.py" unauthenticated ||
+    fail "controller must return HTTP 401 for /connections without a bearer token"
 
 run_as_client() {
     if [ -n "$CLIENT_GID" ]; then

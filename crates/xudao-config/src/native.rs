@@ -868,7 +868,11 @@ pub(crate) fn parse_with_files(
     };
     config.ensure_builtins();
 
-    Ok(BuildResult { config, warnings })
+    Ok(BuildResult {
+        config,
+        warnings,
+        unsupported_inbound_access: None,
+    })
 }
 
 fn convert_tun(
