@@ -196,6 +196,9 @@ impl Config {
         if download.is_some() != (kind == ProxyProviderKind::Http) {
             return Err(invalid());
         }
+        if kind == ProxyProviderKind::Http {
+            original.check_cache_path(path)?;
+        }
         // A single-path commit cannot independently update two registrations
         // backed by the same cache. Full reload can validate all uses together.
         if original.inputs.shared_paths.contains(path) {

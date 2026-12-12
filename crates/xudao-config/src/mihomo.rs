@@ -717,11 +717,25 @@ pub(crate) fn parse_with_files(
             "Android VPN does not support routing marks".into(),
         ));
     }
-    for provider in raw.proxy_providers.values() {
-        files.check_definition(&provider.kind, provider.url.is_some())?;
-    }
-    for provider in raw.rule_providers.values() {
-        files.check_definition(&provider.kind, provider.url.is_some())?;
+    // Check every effective declaration before opening even the first provider.
+    let proxies = raw
+        .proxy_providers
+        .values()
+        .map(|p| (&p.kind, &p.url, &p.path));
+    let rules = raw
+        .rule_providers
+        .values()
+        .map(|p| (&p.kind, &p.url, &p.path));
+    for (kind, url, path) in proxies.chain(rules) {
+        files.check_definition(kind, url.is_some())?;
+        if let (Some(overlay), Some(path)) = (overlay, path)
+            && kind.eq_ignore_ascii_case("http")
+        {
+            let cache = resolve_http_cache_path(base, Path::new(path))?;
+            overlay
+                .check_cache_path(&cache)
+                .map_err(|error| ConfigError::Invalid(format!("{error} [{}]", error.code())))?;
+        }
     }
     if files.embedded()
         && raw.tun.as_ref().is_some_and(|tun| {
@@ -854,6 +868,12 @@ pub(crate) fn parse_with_files(
         }
     }
 
+    if overlay.is_some() {
+        let mut names = crate::load::RouteNames::new(&outbounds)?;
+        for group in &raw.proxy_groups {
+            names.add_group(&group.name)?;
+        }
+    }
     let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
     if files.needs_routed_bootstrap_config()
         && (raw
