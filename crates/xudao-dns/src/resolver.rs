@@ -314,17 +314,15 @@ impl Resolver {
                         ))
                     })?,
                 };
+                let answer_ttl = options.fake_ip_answer_ttl.clamp(1, 60);
                 let allocator = FakeIpAllocator::new(
                     range,
                     options.max_fake_ip_entries,
                     options.fake_ip_mapping_ttl,
-                )?;
-                let answer_ttl = options.fake_ip_answer_ttl.clamp(1, 60);
+                )?
+                .with_answer_ttl(Duration::from_secs(answer_ttl.into()));
                 let allocator = match previous.and_then(|resolver| resolver.fake.as_ref()) {
-                    Some(old)
-                        if old.answer_ttl == answer_ttl
-                            && old.lock_allocator()?.same_settings(&allocator) =>
-                    {
+                    Some(old) if old.lock_allocator()?.same_settings(&allocator) => {
                         Arc::clone(&old.allocator)
                     }
                     _ => Arc::new(Mutex::new(allocator)),
@@ -616,11 +614,7 @@ impl Resolver {
         if previous == Some(allocator.revision) {
             return Ok(None);
         }
-        let snapshot = allocator.snapshot(
-            Instant::now(),
-            FakeIpSnapshot::wall_clock_ms()?,
-            Duration::from_secs(fake.answer_ttl.into()),
-        );
+        let snapshot = allocator.snapshot(Instant::now(), FakeIpSnapshot::wall_clock_ms()?);
         Ok(Some((allocator.revision, snapshot)))
     }
 
@@ -660,19 +654,15 @@ impl Resolver {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        allocator.handoff(
-            next.as_deref_mut(),
-            Instant::now(),
-            Duration::from_secs(old.answer_ttl.into()),
-            |name| self.restorable_domain(name),
-        );
+        allocator.handoff(next.as_deref_mut(), Instant::now(), |name| {
+            self.restorable_domain(name)
+        });
     }
 
     /// Invalidate both directions of the fake-IP mapping for this resolver.
     pub fn flush_fake_ip(&self) -> Result<(), DnsError> {
         if let Some(fake) = &self.fake {
-            fake.lock_allocator()?
-                .flush(Instant::now(), Duration::from_secs(fake.answer_ttl.into()));
+            fake.lock_allocator()?.flush(Instant::now());
         }
         Ok(())
     }

@@ -9,9 +9,9 @@ fn pool(prefix: &str, cap: usize) -> FakeIpAllocator {
 fn repeated_handoffs_keep_one_forward_table_and_share_unchanged_reverse_pages() {
     let now = Instant::now();
     let ttl = Duration::from_secs(60);
-    let mut live = pool("198.18.0.0/15", 4096);
+    let mut live = pool("198.18.0.0/15", 4096).with_answer_ttl(ttl);
     live.allocate_at("flushed.test", now).expect("first");
-    live.flush(now, ttl);
+    live.flush(now);
     for i in 0..4096 {
         live.allocate_at(&format!("{i}.test"), now).expect("fill");
     }
@@ -29,8 +29,8 @@ fn repeated_handoffs_keep_one_forward_table_and_share_unchanged_reverse_pages() 
     let mut pinned = Vec::new();
     for round in 1..=16 {
         let at = now + Duration::from_secs(round);
-        let mut next = pool("198.18.0.1/15", 4096);
-        live.handoff(Some(&mut next), at, ttl, |_| true);
+        let mut next = pool("198.18.0.1/15", 4096).with_answer_ttl(ttl);
+        live.handoff(Some(&mut next), at, |_| true);
         assert_eq!(live.forward.capacity(), 0);
         assert_eq!(std::ptr::from_ref(&next.forward["0.test"]), first_slot);
         assert!(Arc::ptr_eq(&live.reverse.pages, &next.reverse.pages));
@@ -61,14 +61,14 @@ fn repeated_handoffs_keep_one_forward_table_and_share_unchanged_reverse_pages() 
 fn handoff_preserves_retired_bindings_across_flush_and_address_reuse() {
     let now = Instant::now();
     let ttl = Duration::from_secs(10);
-    let mut old = pool("198.18.0.0/30", 2);
+    let mut old = pool("198.18.0.0/30", 2).with_answer_ttl(ttl);
     let first = old.allocate_at("first.test", now).expect("first");
-    old.flush(now, ttl);
+    old.flush(now);
     let second = old.allocate_at("second.test", now).expect("second");
     let mut live = pool("198.18.0.0/30", 2);
-    old.handoff(Some(&mut live), now, ttl, |_| true);
+    old.handoff(Some(&mut live), now, |_| true);
     assert!(live.allocate_at("third.test", now).is_err());
-    live.flush(now, Duration::from_secs(1));
+    live.flush(now);
     assert!(
         live.allocate_at("third.test", now + Duration::from_secs(2))
             .is_err()
@@ -87,27 +87,101 @@ fn handoff_preserves_retired_bindings_across_flush_and_address_reuse() {
         live.domain_for_ip_at(second, now + ttl).as_deref(),
         Some("fourth.test")
     );
-    let saved = old.snapshot(now, 10_000, ttl);
+    let saved = old.snapshot(now, 10_000);
     assert_eq!(saved.mappings.len(), 1);
     assert_eq!(saved.mappings[0].address, second);
     assert_eq!(saved.flushed.expect("old reservations").addresses, [first]);
 }
 
 #[test]
+fn shorter_answer_ttl_preserves_outstanding_answers_until_their_original_deadline() {
+    let now = Instant::now();
+    let long = Duration::from_secs(30);
+    let short = Duration::from_secs(1);
+    for flush in [true, false] {
+        let mut old = pool("198.18.0.1/32", 1).with_answer_ttl(long);
+        let ip = old.allocate_at("cached.test", now).expect("answer");
+        let mut live = pool("198.18.0.1/32", 1).with_answer_ttl(short);
+        old.handoff(Some(&mut live), now + short, |_| true);
+        assert_eq!(live.allocate_at("cached.test", now + short).ok(), Some(ip));
+        if flush {
+            live.flush(now + short);
+        } else {
+            let mut filtered = pool("198.18.0.1/32", 1);
+            live.handoff(Some(&mut filtered), now + short, |_| false);
+            live = filtered;
+        }
+        assert_eq!(live.domain_for_ip_at(ip, now + short), None);
+        assert!(live.allocate_at("other.test", now + long - short).is_err());
+        assert_eq!(live.allocate_at("other.test", now + long).ok(), Some(ip));
+    }
+}
+
+#[test]
+fn full_pool_keeps_the_inherited_mapping_until_eviction_is_safe() {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(10);
+    let mut old = pool("198.18.0.1/32", 1).with_answer_ttl(ttl);
+    let ip = old.allocate_at("cached.test", now).expect("answer");
+    let mut live = pool("198.18.0.1/32", 1);
+    let later = now + Duration::from_secs(2);
+    old.handoff(Some(&mut live), later, |_| true);
+    assert!(live.allocate_at("other.test", later).is_err());
+    assert_eq!(
+        live.domain_for_ip_at(ip, later).as_deref(),
+        Some("cached.test")
+    );
+    assert_eq!(live.allocate_at("other.test", now + ttl).ok(), Some(ip));
+    assert_eq!(
+        live.domain_for_ip_at(ip, now + ttl).as_deref(),
+        Some("other.test")
+    );
+    assert_eq!(
+        old.domain_for_ip_at(ip, now + ttl).as_deref(),
+        Some("cached.test")
+    );
+}
+
+#[test]
+fn shortened_mapping_expires_without_reassigning_a_still_cached_address() {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(30);
+    let mut old = pool("198.18.0.1/32", 1).with_answer_ttl(ttl);
+    let ip = old.allocate_at("cached.test", now).expect("answer");
+    let mut live = FakeIpAllocator::new(old.range, 1, 5).expect("shorter mapping");
+    old.handoff(Some(&mut live), now + Duration::from_secs(1), |_| true);
+    let expiry = now + Duration::from_secs(5);
+    assert_eq!(live.domain_for_ip_at(ip, expiry), None);
+    assert!(old.domain_for_ip_at(ip, expiry).is_some());
+    for saved_at in [now + Duration::from_secs(2), expiry] {
+        let snapshot = live.snapshot(saved_at, 10_000);
+        if saved_at == expiry {
+            assert!(snapshot.mappings.is_empty());
+            assert!(snapshot.flushed.is_some());
+        }
+        let wall = 10_000 + (expiry - saved_at).as_millis() as u64;
+        let mut restored = pool("198.18.0.1/32", 1);
+        restored
+            .restore(snapshot, expiry, wall, |_| true)
+            .expect("restore");
+        assert_eq!(restored.domain_for_ip_at(ip, expiry), None);
+        assert!(restored.allocate_at("other.test", expiry).is_err());
+        assert_eq!(restored.allocate_at("other.test", now + ttl).ok(), Some(ip));
+    }
+    assert!(live.allocate_at("other.test", expiry).is_err());
+    assert_eq!(live.allocate_at("other.test", now + ttl).ok(), Some(ip));
+}
+
+#[test]
 fn handoff_applies_capacity_and_ttl_limits_without_extending_deadlines() {
     let now = Instant::now();
     let ttl = Duration::from_secs(30);
-    let mut old = pool("198.18.0.0/29", 6);
+    let mut old = pool("198.18.0.0/29", 6).with_answer_ttl(ttl);
     for name in ["a.test", "b.test", "c.test"] {
         old.allocate_at(name, now).expect("live answer");
     }
     let mut smaller = FakeIpAllocator::new(old.range, 1, 10).expect("smaller");
-    old.handoff(
-        Some(&mut smaller),
-        now + Duration::from_secs(1),
-        ttl,
-        |_| true,
-    );
+    old.handoff(Some(&mut smaller), now + Duration::from_secs(1), |_| true);
     assert_eq!(smaller.len(), 1);
     assert!(
         smaller
@@ -119,7 +193,9 @@ fn handoff_applies_capacity_and_ttl_limits_without_extending_deadlines() {
     );
     let mut larger = pool("198.18.0.0/29", 6);
     let later = now + Duration::from_secs(2);
-    smaller.handoff(Some(&mut larger), later, ttl, |_| true);
+    assert!(smaller.allocate_at("blocked.test", later).is_err());
+    assert_eq!(smaller.len(), 1);
+    smaller.handoff(Some(&mut larger), later, |_| true);
     let (&ip, entry) = larger.reverse.iter().next().expect("survivor");
     let deadline = now + Duration::from_secs(10);
     assert_eq!(entry.expires, deadline);
@@ -133,11 +209,11 @@ fn handoff_applies_capacity_and_ttl_limits_without_extending_deadlines() {
 fn restart_preserves_expiry_cursor_and_active_flush_reservations() {
     let now = Instant::now();
     let ttl = Duration::from_secs(10);
-    let mut original = pool("198.18.0.0/30", 2);
+    let mut original = pool("198.18.0.0/30", 2).with_answer_ttl(ttl);
     let flushed = original.allocate_at("old.test", now).expect("first");
-    original.flush(now, ttl);
+    original.flush(now);
     let kept = original.allocate_at("kept.test", now).expect("second");
-    let snapshot = original.snapshot(now, 100_000, ttl);
+    let snapshot = original.snapshot(now, 100_000);
     let mut restored = pool("198.18.0.0/30", 2);
     restored
         .restore(snapshot, now, 105_000, |_| true)
@@ -166,8 +242,7 @@ fn stale_rows_are_filtered_and_conflicting_indexes_are_rejected_atomically() {
     let mut original = pool("198.18.0.0/29", 4);
     let one = original.allocate_at("one.test", now).expect("first");
     let two = original.allocate_at("two.test", now).expect("second");
-    let ttl = Duration::from_secs(1);
-    let snapshot = || original.snapshot(now, 10_000, ttl);
+    let snapshot = || original.snapshot(now, 10_000);
     let mut restored = pool("198.18.0.0/29", 4);
     let mut corrupt = snapshot();
     corrupt.mappings.push(Mapping {
@@ -225,29 +300,24 @@ fn stale_rows_are_filtered_and_conflicting_indexes_are_rejected_atomically() {
 fn restore_obeys_new_capacity_and_whole_pool_quarantine() {
     let now = Instant::now();
     let ttl = Duration::from_secs(10);
-    let mut original = pool("198.18.0.0/24", 2);
+    let mut original = pool("198.18.0.0/24", 2).with_answer_ttl(ttl);
     original.allocate_at("first.test", now).expect("first");
     let newer = original.allocate_at("next.test", now + ttl).expect("next");
-    let mut smaller = pool("198.18.0.0/24", 1);
+    let mut smaller = pool("198.18.0.0/24", 1).with_answer_ttl(ttl);
     smaller
-        .restore(
-            original.snapshot(now + ttl, 20_000, ttl),
-            now,
-            20_000,
-            |_| true,
-        )
+        .restore(original.snapshot(now + ttl, 20_000), now, 20_000, |_| true)
         .expect("smaller capacity");
     assert_eq!(smaller.len(), 1);
     assert_eq!(
         smaller.domain_for_ip_at(newer, now).as_deref(),
         Some("next.test")
     );
-    smaller.flush(now, ttl);
+    smaller.flush(now);
     smaller.allocate_at("third.test", now).expect("third");
-    smaller.flush(now, ttl);
+    smaller.flush(now);
     let mut restored = pool("198.18.0.0/24", 1);
     restored
-        .restore(smaller.snapshot(now, 20_000, ttl), now, 25_000, |_| true)
+        .restore(smaller.snapshot(now, 20_000), now, 25_000, |_| true)
         .expect("whole pool reserved");
     assert!(restored.allocate_at("other.test", now).is_err());
     assert!(

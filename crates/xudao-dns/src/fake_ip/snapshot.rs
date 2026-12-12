@@ -101,40 +101,50 @@ impl FakeIpAllocator {
             })
     }
 
-    pub(crate) fn snapshot(&self, now: Instant, wall: u64, answer_ttl: Duration) -> FakeIpSnapshot {
+    pub(crate) fn snapshot(&self, now: Instant, wall: u64) -> FakeIpSnapshot {
         let deadline = |expires: Instant| {
             wall.saturating_add(expires.saturating_duration_since(now).as_millis() as u64)
         };
+        let mut flushed = self
+            .flushed
+            .as_ref()
+            .filter(|set| set.reuse_after > now)
+            .cloned();
+        let mut mappings = Vec::new();
+        for (&address, entry) in self.reverse.iter() {
+            if entry.expires <= now || entry.domain.len() > 253 {
+                FlushedAddresses::reserve(
+                    &mut flushed,
+                    self.max_entries,
+                    address,
+                    now,
+                    entry.answer_until,
+                );
+                continue;
+            }
+            mappings.push(Mapping {
+                domain: entry.domain.to_string(),
+                address,
+                expires_ms: deadline(entry.expires),
+                answer_until_ms: deadline(entry.answer_until),
+            });
+        }
         FakeIpSnapshot {
             range: self.range.trunc().to_string(),
             saved_ms: wall,
             next_offset: self.next_offset,
-            mappings: self
-                .reverse
-                .iter()
-                .filter(|(_, entry)| entry.expires > now && entry.domain.len() <= 253)
-                .map(|(address, entry)| Mapping {
-                    domain: entry.domain.to_string(),
-                    address: *address,
-                    expires_ms: deadline(entry.expires),
-                    answer_until_ms: deadline(entry.last_used + answer_ttl),
-                })
-                .collect(),
-            flushed: self
-                .flushed
-                .as_ref()
-                .filter(|set| set.reuse_after > now)
-                .map(|set| Reservation {
-                    until_ms: deadline(set.reuse_after),
-                    whole_pool: set.addresses.is_none(),
-                    addresses: set
-                        .addresses
-                        .as_deref()
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .collect(),
-                }),
+            mappings,
+            flushed: flushed.map(|set| Reservation {
+                until_ms: deadline(set.reuse_after),
+                whole_pool: set.addresses.is_none(),
+                addresses: set
+                    .addresses
+                    .as_deref()
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect(),
+            }),
         }
     }
 
@@ -157,7 +167,8 @@ impl FakeIpAllocator {
         {
             return Err(invalid());
         }
-        let mut next = Self::new(self.range, self.max_entries, self.mapping_ttl.as_secs())?;
+        let mut next = Self::new(self.range, self.max_entries, self.mapping_ttl.as_secs())?
+            .with_answer_ttl(self.answer_ttl);
         next.next_offset = snapshot.next_offset;
         if let Some(set) = snapshot.flushed.filter(|set| set.until_ms > wall) {
             if set.until_ms - snapshot.saved_ms > 60_000
@@ -185,10 +196,10 @@ impl FakeIpAllocator {
             answer_until_ms,
         } in mappings
         {
-            if expires_ms <= wall || !next.usable(address) {
+            if !next.usable(address) || (expires_ms <= wall && answer_until_ms <= wall) {
                 continue;
             }
-            if expires_ms - snapshot.saved_ms > next.mapping_ttl.as_millis() as u64
+            if expires_ms.saturating_sub(snapshot.saved_ms) > next.mapping_ttl.as_millis() as u64
                 || answer_until_ms.saturating_sub(snapshot.saved_ms) > 60_000
                 || next.forward.contains_key(domain.as_str())
                 || next.reverse.get(address).is_some()
@@ -200,39 +211,28 @@ impl FakeIpAllocator {
             {
                 return Err(invalid());
             }
-            if !valid_domain(&domain)
+            let answer_until = now + Duration::from_millis(answer_until_ms.saturating_sub(wall));
+            if expires_ms <= wall
+                || !valid_domain(&domain)
                 || !eligible(&domain)
                 || next.forward.len() == next.max_entries
             {
-                if answer_until_ms > wall {
-                    next.reserve_until(
-                        address,
-                        now + Duration::from_millis(answer_until_ms - wall),
-                    );
-                }
+                FlushedAddresses::reserve(
+                    &mut next.flushed,
+                    next.max_entries,
+                    address,
+                    now,
+                    answer_until,
+                );
                 continue;
             }
             let expires = now + Duration::from_millis(expires_ms - wall);
             let last_used = expires.checked_sub(next.mapping_ttl).unwrap_or(now);
-            next.insert(domain, address, last_used, expires);
+            next.insert(domain, address, last_used, expires, answer_until);
         }
         next.revision = 1;
         *self = next;
         Ok(())
-    }
-
-    fn reserve_until(&mut self, address: Ipv4Addr, deadline: Instant) {
-        let set = self.flushed.get_or_insert_with(|| FlushedAddresses {
-            reuse_after: deadline,
-            addresses: Some(Arc::default()),
-        });
-        set.reuse_after = set.reuse_after.max(deadline);
-        if let Some(addresses) = &mut set.addresses {
-            Arc::make_mut(addresses).insert(address);
-            if addresses.len() > self.max_entries {
-                set.addresses = None;
-            }
-        }
     }
 
     /// Commit a full reload under the old allocator lock. Queries pinned to the retired
@@ -241,7 +241,6 @@ impl FakeIpAllocator {
         &mut self,
         next: Option<&mut Self>,
         now: Instant,
-        answer_ttl: Duration,
         eligible: impl Fn(&str) -> bool,
     ) {
         if self.retired {
@@ -276,11 +275,7 @@ impl FakeIpAllocator {
         for (&address, entry) in self.reverse.iter() {
             let expires = entry.expires.min(entry.last_used + next.mapping_ttl);
             if expires <= now || kept == next.max_entries || !eligible(&entry.domain) {
-                next.remove(address);
-                let until = entry.last_used + answer_ttl;
-                if until > now {
-                    next.reserve_until(address, until);
-                }
+                next.remove(address, now);
                 continue;
             }
             kept += 1;
