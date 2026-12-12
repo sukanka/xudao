@@ -40,6 +40,103 @@ fn include_accepts_relative_and_absolute_yaml_and_yml() {
 }
 
 #[test]
+fn max_tcp_connections_only_overrides_an_included_limit_when_explicit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\nmax-tcp-connections: 42\nrules: ['MATCH,DIRECT']\n",
+    );
+    for (setting, expected) in [
+        ("mode = 'rule'", 42),
+        ("max_tcp_connections = 1", 1),
+        ("max-tcp-connections = 8192", 8192),
+    ] {
+        let loaded = load(dir.path(), "profile.yaml", &format!("[general]\n{setting}"));
+        assert_eq!(loaded.config.max_tcp_connections, Some(expected));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+    let path = write(
+        dir.path(),
+        "config.toml",
+        "version = 1\ninclude = 'profile.yaml'\n[general]\nmax_tcp_connections = 0\n",
+    );
+    let error = load_from_path(&path).expect_err("explicit zero must not inherit 42");
+    assert!(error.to_string().contains("[max-tcp-connections]"));
+}
+
+#[test]
+fn max_tcp_connections_checks_the_effective_range_but_rejects_null_during_decode() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = write(
+        dir.path(),
+        "config.toml",
+        "version = 1\ninclude = 'profile.yaml'\n[general]\nmax_tcp_connections = 64\n",
+    );
+    let with_yaml_limit = |value: &str| {
+        write(
+            dir.path(),
+            "profile.yaml",
+            &format!("mixed-port: 7890\nmax-tcp-connections: {value}\nrules: ['MATCH,DIRECT']\n"),
+        );
+        load_from_path(&path)
+    };
+    let loaded = with_yaml_limit("0").expect("TOML sets the effective limit");
+    assert_eq!(loaded.config.max_tcp_connections, Some(64));
+    let error = with_yaml_limit("null").expect_err("included YAML must be well typed");
+    assert!(error.to_string().contains("[config-parse]"));
+}
+
+#[test]
+fn interface_name_can_inherit_replace_or_clear_a_pin_with_detection_off() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\ninterface-name: wan0\ntun: {enable: true, auto-detect-interface: false}\nrules: ['MATCH,DIRECT']\n",
+    );
+    for (setting, expected) in [
+        ("mode = 'rule'", Some("wan0")),
+        ("interface-name = 'wan1'", Some("wan1")),
+        ("interface_name = ''", None),
+    ] {
+        let loaded = load(dir.path(), "profile.yaml", &format!("[general]\n{setting}"));
+        assert_eq!(loaded.config.interface_name.as_deref(), expected);
+        assert_eq!(
+            loaded.config.tun.unwrap().auto_detect_interface,
+            Some(false)
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+}
+
+#[test]
+fn interface_name_validates_only_the_effective_pin() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\ninterface-name: bad/name\nrules: ['MATCH,DIRECT']\n",
+    );
+    let loaded = load(dir.path(), "profile.yaml", "[general]\ninterface-name = ''");
+    assert!(loaded.config.interface_name.is_none());
+    assert!(loaded.warnings.is_empty());
+
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\ninterface-name: wan0\nrules: ['MATCH,DIRECT']\n",
+    );
+    let path = write(
+        dir.path(),
+        "config.toml",
+        "version = 1\ninclude = 'profile.yaml'\n[general]\ninterface_name = 'wan/0'\n",
+    );
+    let error = load_from_path(&path).expect_err("invalid TOML pin");
+    assert!(error.to_string().contains("[interface-name]"));
+}
+
+#[test]
 fn native_named_entries_replace_or_add_and_rules_keep_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     write(

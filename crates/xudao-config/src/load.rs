@@ -864,6 +864,38 @@ impl ProviderConfigSource {
     }
 }
 
+pub(crate) fn validate_max_tcp_connections(limit: Option<usize>) -> Result<(), ConfigError> {
+    if limit.is_some_and(|value| !(1..=65_536).contains(&value)) {
+        return Err(ConfigError::Invalid(
+            "general.max_tcp_connections must be in 1..=65536 [max-tcp-connections]".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn outbound_interface_name(
+    value: Option<String>,
+    embedded: bool,
+) -> Result<Option<String>, ConfigError> {
+    let Some(name) = value.filter(|name| !name.trim().is_empty()) else {
+        return Ok(None);
+    };
+    // VpnService discards pins during normalization. For Linux sockets, follow
+    // dev_valid_name without imposing the narrower TUN and eBPF character set.
+    if !embedded
+        && (name.len() > 15
+            || matches!(name.as_str(), "." | "..")
+            || name
+                .bytes()
+                .any(|byte| matches!(byte, b'\0' | b'/' | b':' | b' ' | b'\t'..=b'\r')))
+    {
+        return Err(ConfigError::Invalid(
+            "general.interface_name must be a valid Linux interface name of 1 to 15 bytes [interface-name]".into(),
+        ));
+    }
+    Ok(Some(name))
+}
+
 pub(crate) fn validate(
     config: &Config,
     warnings: &mut Vec<String>,
@@ -1409,6 +1441,65 @@ rules:
         assert_eq!(yaml_config.config.inbounds.len(), 1);
     }
 
+    #[test]
+    fn max_tcp_connections_is_optional_and_accepts_both_bounds_without_warnings() {
+        assert_eq!(Config::default().max_tcp_connections, None);
+        for result in [parse_native(TOML_CONFIG), parse_mihomo(YAML_CONFIG)] {
+            assert_eq!(
+                result.expect("omitted limit").config.max_tcp_connections,
+                None
+            );
+        }
+        for limit in [1, 65_536] {
+            for loaded in [
+                parse_native(&format!(
+                    "{TOML_CONFIG}\n[general]\nmax_tcp_connections = {limit}"
+                )),
+                parse_native(&format!(
+                    "{TOML_CONFIG}\n[general]\nmax-tcp-connections = {limit}"
+                )),
+                parse_mihomo(&format!("{YAML_CONFIG}\nmax-tcp-connections: {limit}")),
+            ] {
+                let loaded = loaded.expect("valid TCP admission limit");
+                assert_eq!(loaded.config.max_tcp_connections, Some(limit));
+                assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn max_tcp_connections_requires_an_integer_in_range() {
+        for value in [
+            "0",
+            "65537",
+            "-1",
+            "1.0",
+            "1e3",
+            "'1'",
+            "true",
+            "null",
+            "18446744073709551616",
+        ] {
+            for result in [
+                parse_native(&format!(
+                    "{TOML_CONFIG}\n[general]\nmax_tcp_connections = {value}"
+                )),
+                parse_mihomo(&format!("{YAML_CONFIG}\nmax-tcp-connections: {value}")),
+            ] {
+                let error = result.expect_err(value);
+                if matches!(value, "0" | "65537") {
+                    assert!(
+                        error.to_string().contains("[max-tcp-connections]"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        for null in ["", "~"] {
+            assert!(parse_mihomo(&format!("{YAML_CONFIG}\nmax-tcp-connections: {null}")).is_err());
+        }
+    }
+
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[test]
     fn private_profiles_default_ebpf_off_on_linux_hosts() {
@@ -1509,6 +1600,50 @@ type = "match"
 target = "hy"
 "#;
         assert!(parse_native(config).is_err());
+    }
+
+    fn parse_interface_name(value: &str) -> [Result<LoadedConfig, ConfigError>; 3] {
+        [
+            parse_native(&format!(
+                "{TOML_CONFIG}\n[general]\ninterface_name = \"{value}\""
+            )),
+            parse_native(&format!(
+                "{TOML_CONFIG}\n[general]\ninterface-name = \"{value}\""
+            )),
+            parse_mihomo(&format!("{YAML_CONFIG}\ninterface-name: \"{value}\"")),
+        ]
+    }
+
+    #[test]
+    fn interface_name_needs_no_tun_or_device_probe_and_passes_strict_checks() {
+        for value in ["wan.101", "wan+backup", "123456789012345", "", "   "] {
+            for result in parse_interface_name(value) {
+                let loaded = result.expect("valid outbound interface");
+                let expected = (!value.trim().is_empty()).then_some(value);
+                assert_eq!(loaded.config.interface_name.as_deref(), expected);
+                assert!(loaded.config.tun.is_none());
+                assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn interface_name_rejects_invalid_linux_device_names_in_both_formats() {
+        for value in [
+            "bad/name",
+            r"wan\u0000x",
+            "1234567890123456",
+            "12345678901234é",
+            ".",
+            "..",
+            "wan:0",
+            "wan 0",
+        ] {
+            for result in parse_interface_name(value) {
+                let error = result.expect_err(value).to_string();
+                assert!(error.contains("[interface-name]"), "{value}: {error}");
+            }
+        }
     }
 
     #[test]

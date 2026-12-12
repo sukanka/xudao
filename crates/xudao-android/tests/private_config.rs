@@ -47,6 +47,8 @@ fn native_config_uses_vpn_topology_and_expands_local_rules() {
         + r#"
 [general]
 find_process_mode = 'always'
+max_tcp_connections = 32
+interface_name = 'wan0'
 [inbounds.capture]
 listen = '0.0.0.0:5000'
 transparent = true
@@ -76,6 +78,8 @@ listen = '0.0.0.0:1053'
     assert_eq!(tun.dns_hijack, ["tcp://any:53"]);
     assert!(config.inbounds.is_empty() && config.api.is_none() && config.routing_mark.is_none());
     assert_eq!(config.ebpf, EbpfConfig::default());
+    assert_eq!(config.max_tcp_connections, None);
+    assert_eq!(config.interface_name, None);
     assert_eq!(config.find_process_mode, Some(FindProcessMode::Always));
     assert!(config.dns.enable);
     assert_eq!(
@@ -84,7 +88,14 @@ listen = '0.0.0.0:1053'
     );
     assert_eq!(config.rule_providers["ads"].rule_count, 1);
     assert_eq!(config.rules[0].target(), "REJECT");
-    for field in ["TUN", "dns-hijack", "inbound", "control API"] {
+    for field in [
+        "TUN",
+        "dns-hijack",
+        "inbound",
+        "control API",
+        "max-tcp-connections",
+        "network interface",
+    ] {
         assert!(
             loaded
                 .warnings
@@ -96,7 +107,31 @@ listen = '0.0.0.0:1053'
     let linux = load_from_path(&path).unwrap().config;
     assert!(linux.tun.unwrap().enable && linux.inbounds[0].transparent);
     assert!(linux.api.is_some());
+    assert_eq!(linux.max_tcp_connections, Some(32));
+    assert_eq!(linux.interface_name.as_deref(), Some("wan0"));
     assert_eq!(linux.dns.listen.unwrap().port(), 1053);
+}
+
+#[test]
+fn private_mihomo_ignores_linux_only_settings_before_checking_device_names() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("private.yaml");
+    write_private(
+        &path,
+        "interface-name: ignored/device\nmax-tcp-connections: 1\nrules: ['MATCH,DIRECT']\n",
+    );
+    let loaded = load(root.path(), &path, 1500).expect("VpnService selects the interface");
+    assert_eq!(loaded.config.interface_name, None);
+    assert_eq!(loaded.config.max_tcp_connections, None);
+    assert_eq!(loaded.config.ebpf, EbpfConfig::default());
+    for field in ["network interface", "max-tcp-connections"] {
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(field))
+        );
+    }
 }
 
 #[test]

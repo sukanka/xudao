@@ -40,6 +40,8 @@ use xudao_dns::{
     BoxedIo, DnsDatagramSession, DnsDialer, DnsError, DnsMode, DnsService, DomainMap,
     ListenerOptions, Resolver, ResolverOptions, start_with_resolver,
 };
+#[cfg(target_os = "linux")]
+use xudao_proxy::TcpAdmission;
 use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
@@ -147,6 +149,8 @@ pub struct Engine {
     running: RwLock<Option<RunningControl>>,
     #[cfg(target_os = "linux")]
     profile: Option<Arc<profile::ProfileRuntime>>,
+    #[cfg(target_os = "linux")]
+    tcp_admission: Option<Arc<TcpAdmission>>,
     shared: Arc<SharedState>,
     start_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -215,7 +219,7 @@ struct Selections {
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
     sockets: OutboundSockets,
-    // The route monitor lives for the server lifetime, including full rule reloads.
+    // Capture identity and the optional route monitor survive pin changes on reload.
     #[cfg(target_os = "linux")]
     egress: OnceLock<Arc<Egress>>,
     tracker: Arc<Tracker>,
@@ -523,10 +527,10 @@ impl RunningServer {
     /// Apply a validated configuration without restarting the process.
     ///
     /// The new snapshot is built and validated before it is published. Changes
-    /// to listener or datapath topology, including the `[ebpf]` section, are
-    /// rejected with [`CoreError::RestartRequired`] because they need new
-    /// kernel state; rules, outbounds, groups, DNS contents, sniffer settings,
-    /// mode, geo data, and fast-path rule maps are applied in process. The DNS
+    /// to listener or datapath topology, including the `[ebpf]` section, and to
+    /// the Linux daemon's `max_tcp_connections` setting are rejected with
+    /// [`CoreError::RestartRequired`]. Rules, outbounds, groups, DNS contents,
+    /// sniffer settings, mode, geo data, and fast-path rule maps apply in process. The DNS
     /// listening socket and the TPROXY/TUN servers keep running and pick up
     /// the new snapshot through the shared [`Engine`] handle.
     ///
@@ -573,9 +577,8 @@ impl RunningServer {
         let staged = live.prepare_kernel(&current, &state)?;
         let _publication = live.publish_reload(&current, staged, publish)?;
         #[cfg(target_os = "linux")]
-        if live.engine.profile.is_some()
-            && (state.config.profile.store_fake_ip || current.config.profile.store_fake_ip)
-        {
+        if !live.embedded {
+            // Handoff retires the old allocator, so it must follow the last fallible check.
             state.resolver.inherit_fake_ip(&current.resolver);
         }
         current.retire();
@@ -1289,9 +1292,7 @@ fn spawn_health_loops(state: &Arc<EngineState>) -> Vec<JoinHandle<()>> {
     handles
 }
 
-/// Rule, DNS, and fast-path plan changes are applied in process; everything that
-/// touches kernel listeners, the TUN device, eBPF topology, or socket marks needs
-/// a full restart.
+/// Check the listener, admission and kernel settings fixed at startup.
 fn validate_reload_topology(
     current: &Config,
     next: &Config,
@@ -1310,6 +1311,10 @@ fn validate_reload_topology(
     }
     if current.ebpf != next.ebpf {
         return Err(CoreError::RestartRequired("eBPF topology"));
+    }
+    #[cfg(target_os = "linux")]
+    if !embedded && current.max_tcp_connections != next.max_tcp_connections {
+        return Err(CoreError::RestartRequired("max_tcp_connections"));
     }
     let listen = if embedded {
         embedded_dns_listen_addr
@@ -1345,6 +1350,20 @@ fn has_capture_path(config: &Config) -> bool {
 
 pub(crate) fn outbound_mark_for(config: &Config) -> Option<u32> {
     has_capture_path(config).then_some(xudao_datapath::OUTBOUND_MARK)
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_admission_limit(
+    configured: Option<usize>,
+    descriptor_limit: usize,
+) -> Result<usize, CoreError> {
+    let requested = configured.unwrap_or(8192);
+    if !(1..=65_536).contains(&requested) {
+        return Err(CoreError::InvalidConfig(
+            "general.max_tcp_connections must be in 1..=65536 [max-tcp-connections]".into(),
+        ));
+    }
+    Ok(requested.min(descriptor_limit))
 }
 
 /// Translate the mihomo general TCP settings into dialer policy.
@@ -1727,6 +1746,17 @@ impl Engine {
     /// Reload and embedded users use this to preserve connection tracking and
     /// health history across configuration changes.
     pub(crate) fn with_shared(config: Config, shared: Arc<SharedState>) -> Result<Self, CoreError> {
+        // Only daemon engines own inbound listeners. Embedded hosts admit their own flows.
+        #[cfg(target_os = "linux")]
+        let tcp_admission = if config.inbounds.is_empty() {
+            None
+        } else {
+            let limit = tcp_admission_limit(
+                config.max_tcp_connections,
+                xudao_datapath::tproxy::tcp_descriptor_limit(),
+            )?;
+            Some(Arc::new(TcpAdmission::new(limit)))
+        };
         let state = EngineState::build(config, Arc::clone(&shared), None)?;
         // Seed after the snapshot is fully built so an invalid configuration
         // cannot mutate runtime selector state.
@@ -1736,6 +1766,8 @@ impl Engine {
             running: RwLock::default(),
             #[cfg(target_os = "linux")]
             profile: None,
+            #[cfg(target_os = "linux")]
+            tcp_admission,
             shared,
             start_lock: Arc::default(),
         })
@@ -1824,9 +1856,14 @@ impl Engine {
         reject_unsupported_fast_path(&state)?;
 
         // Keep the selector active until capture has been torn down, including on startup errors.
-        let mut egress = None;
+        let egress;
         let pending_egress = match &state.egress {
-            Some(egress) => Some(egress.prepare().await.map_err(CoreError::Egress)?),
+            Some(egress) => Some(
+                egress
+                    .prepare(auto_detect_interface(&state.config))
+                    .await
+                    .map_err(CoreError::Egress)?,
+            ),
             None => None,
         };
         let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
@@ -1912,6 +1949,7 @@ impl Engine {
             addresses.push((name, server.local_addr()));
             hybrid = Some(server);
         } else {
+            egress = pending_egress.map(|pending| pending.start(""));
             let dns_listener = dns
                 .as_ref()
                 .map(|service| DnsListener::new(service.listen_addr(), service.ipv6_only()));
@@ -3412,6 +3450,23 @@ impl Engine {
         &self.shared.tracker
     }
 
+    /// Shared Linux listener capacity and counters. Embedded engines have no listener slots.
+    #[cfg(target_os = "linux")]
+    pub fn tcp_admission_snapshot(&self) -> xudao_proxy::TcpAdmissionSnapshot {
+        match &self.tcp_admission {
+            Some(admission) => admission.snapshot(),
+            None => xudao_proxy::TcpAdmissionSnapshot {
+                limit: 0,
+                active: 0,
+                accepted: 0,
+                rejected: 0,
+                handshake_timeouts: 0,
+                emfile: 0,
+                enfile: 0,
+            },
+        }
+    }
+
     /// Register a connection manually; primarily useful for tests and embedded
     /// users that relay traffic outside the built-in inbounds.
     pub fn track_connection(
@@ -3677,6 +3732,11 @@ impl EngineState {
 
 #[async_trait]
 impl TrafficHandler for Engine {
+    #[cfg(target_os = "linux")]
+    fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
+        self.tcp_admission.clone()
+    }
+
     async fn handle_tcp(
         &self,
         target: Target,
@@ -3911,19 +3971,20 @@ fn proxy_dns_error(error: DnsError, context: std::fmt::Arguments<'_>) -> ProxyEr
 }
 
 #[cfg(target_os = "linux")]
+fn auto_detect_interface(config: &Config) -> bool {
+    config
+        .tun
+        .as_ref()
+        .is_some_and(|tun| tun.enable && tun.auto_detect_interface == Some(true))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_egress_policy(
     config: &Config,
     previous: Option<&EngineState>,
     shared: &SharedState,
 ) -> (Option<Arc<Egress>>, OutboundSockets) {
     let sockets = shared.sockets.clone();
-    let Some(tun) = config
-        .tun
-        .as_ref()
-        .filter(|tun| tun.enable && tun.auto_detect_interface == Some(true))
-    else {
-        return (None, sockets);
-    };
     if sockets.requires_protection() {
         return (None, sockets);
     }
@@ -3933,13 +3994,22 @@ fn linux_egress_policy(
     {
         return (state.egress.clone(), state.sockets.clone());
     }
+    // Track the live capture device even when the first pin arrives on reload.
     let egress = shared.egress.get_or_init(|| {
-        Arc::new(Egress::new(
-            tun.device.as_deref().unwrap_or(tun::DEFAULT_DEVICE),
-        ))
+        let device = config
+            .tun
+            .as_ref()
+            .filter(|tun| tun.enable)
+            .map_or("", |tun| {
+                tun.device.as_deref().unwrap_or(tun::DEFAULT_DEVICE)
+            });
+        Arc::new(Egress::new(device))
     });
-    let selector = Arc::clone(egress);
     let pin = config.interface_name.as_deref().map(Arc::from);
+    if pin.is_none() && !auto_detect_interface(config) {
+        return (Some(Arc::clone(egress)), sockets);
+    }
+    let selector = Arc::clone(egress);
     let sockets =
         sockets.with_egress_selector(move |address| selector.device_for(address, pin.as_ref()));
     (Some(Arc::clone(egress)), sockets)
@@ -4268,7 +4338,13 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    mod fake_ip;
+    #[cfg(target_os = "linux")]
+    mod interface_pin;
+    #[cfg(target_os = "linux")]
     mod mode;
+    #[cfg(target_os = "linux")]
+    mod tcp_admission;
 
     fn engine(kind: GroupKind, members: &[&str]) -> Engine {
         let mut config = Config::default();
@@ -4351,13 +4427,25 @@ mod tests {
         assert_eq!(engine.current().outbound_mark, None);
     }
 
-    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
+    fn server_without_listeners(engine: &Arc<Engine>) -> RunningServer {
+        RunningServer::new(
+            Vec::new(),
+            Vec::new(),
+            running_generation(Arc::clone(engine)),
+            engine.reserve_start().expect("start guard"),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     fn running_generation(engine: Arc<Engine>) -> RunningGeneration {
         RunningGeneration {
             engine,
             health_handles: Vec::new(),
             embedded: false,
+            #[cfg(feature = "ebpf")]
             ebpf: None,
+            #[cfg(feature = "ebpf")]
             local_ebpf: None,
             #[cfg(test)]
             restore_attempts: Default::default(),

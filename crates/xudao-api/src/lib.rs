@@ -29,10 +29,10 @@ use serde_json::{Map, Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
-use xudao_common::{LogEvent, log_bus};
+
 use xudao_config::{
     ApiConfig, Config, ExternalControllerCors, Mode, Outbound, ProviderSource, ProxyGroup,
     ProxyProvider, ProxyProviderKind, RuleProvider,
@@ -60,13 +60,13 @@ struct ApiState {
     secret: Option<String>,
     dns_queries: Semaphore,
     mutation_slots: Arc<Semaphore>,
-    live: live::Snapshots,
+    live: live::Streams,
 }
 
 pub struct ApiServer {
     address: SocketAddr,
     handle: JoinHandle<()>,
-    _snapshot_lifetime: watch::Sender<()>,
+    _controller_lifetime: watch::Sender<()>,
     #[cfg(test)]
     state: Arc<ApiState>,
 }
@@ -86,13 +86,13 @@ impl Drop for ApiServer {
 pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, ApiError> {
     let listener = TcpListener::bind(config.listen).await?;
     let address = listener.local_addr()?;
-    let (snapshot_lifetime, snapshot_closed) = watch::channel(());
+    let (controller_lifetime, controller_closed) = watch::channel(());
     let state = Arc::new(ApiState {
         engine,
         secret: config.secret,
         dns_queries: Semaphore::new(dns::MAX_CONCURRENT_QUERIES),
         mutation_slots: Arc::new(Semaphore::new(mutation::MAX_CONCURRENT_MUTATIONS)),
-        live: live::Snapshots::new(snapshot_closed),
+        live: live::Streams::new(controller_closed),
     });
 
     let app = Router::new()
@@ -129,8 +129,8 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
             get(live::connections).delete(close_connections),
         )
         .route("/connections/{id}", delete(close_connection))
-        .route("/traffic", get(traffic))
-        .route("/logs", get(logs))
+        .route("/traffic", get(live::traffic))
+        .route("/logs", get(live::logs))
         .route("/memory", get(live::memory))
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors));
@@ -144,7 +144,7 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
     Ok(ApiServer {
         address,
         handle,
-        _snapshot_lifetime: snapshot_lifetime,
+        _controller_lifetime: controller_lifetime,
         #[cfg(test)]
         state,
     })
@@ -978,52 +978,6 @@ async fn close_connection(
     }
 }
 
-async fn traffic(
-    State(state): State<Arc<ApiState>>,
-    request: Request,
-) -> Result<Response, StatusCode> {
-    authorize_websocket(&state, &request)?;
-    let response = accept_websocket(&request)?;
-
-    let engine = Arc::clone(&state.engine);
-    tokio::spawn(async move {
-        match hyper::upgrade::on(request).await {
-            Ok(upgraded) => {
-                let upgraded = hyper_util::rt::TokioIo::new(upgraded);
-                if let Err(error) = stream_traffic(upgraded, engine).await {
-                    tracing::debug!(%error, "traffic WebSocket closed");
-                }
-            }
-            Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
-        }
-    });
-
-    Ok(response)
-}
-
-async fn logs(
-    State(state): State<Arc<ApiState>>,
-    request: Request,
-) -> Result<Response, StatusCode> {
-    authorize_websocket(&state, &request)?;
-    let receiver = log_bus().subscribe();
-    let response = accept_websocket(&request)?;
-
-    tokio::spawn(async move {
-        match hyper::upgrade::on(request).await {
-            Ok(upgraded) => {
-                let upgraded = hyper_util::rt::TokioIo::new(upgraded);
-                if let Err(error) = stream_logs(upgraded, receiver).await {
-                    tracing::debug!(%error, "log WebSocket closed");
-                }
-            }
-            Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
-        }
-    });
-
-    Ok(response)
-}
-
 fn accept_websocket(request: &Request) -> Result<Response, StatusCode> {
     let headers = request.headers();
     if !is_websocket_upgrade(request) {
@@ -1054,38 +1008,6 @@ fn accept_websocket(request: &Request) -> Result<Response, StatusCode> {
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-async fn stream_logs<S>(
-    stream: S,
-    mut receiver: broadcast::Receiver<LogEvent>,
-) -> std::io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let send = async {
-        loop {
-            match receiver.recv().await {
-                Ok(event) => {
-                    let payload = json!({
-                        "type": event.level,
-                        "payload": event.message,
-                    })
-                    .to_string();
-                    write_text_frame(&mut writer, payload.as_bytes()).await?;
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            }
-        }
-    };
-    let receive = read_websocket(&mut reader);
-
-    tokio::select! {
-        result = send => result,
-        result = receive => result,
-    }
-}
-
 fn header_contains(
     headers: &HeaderMap,
     name: axum::http::header::HeaderName,
@@ -1107,32 +1029,6 @@ fn websocket_accept(key: &str) -> String {
     hasher.update(key.as_bytes());
     hasher.update(GUID.as_bytes());
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-}
-
-async fn stream_traffic<S>(stream: S, engine: Arc<Engine>) -> std::io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut last = engine.tracker().totals();
-
-    let send = async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let total = engine.tracker().totals();
-            let upload = total.0.saturating_sub(last.0);
-            let download = total.1.saturating_sub(last.1);
-            last = total;
-            let payload = format!("{{\"up\":{upload},\"down\":{download}}}");
-            write_text_frame(&mut writer, payload.as_bytes()).await?;
-        }
-    };
-    let receive = read_websocket(&mut reader);
-
-    tokio::select! {
-        result = send => result,
-        result = receive => result,
-    }
 }
 
 async fn write_text_frame<W>(writer: &mut W, payload: &[u8]) -> std::io::Result<()>
@@ -2665,7 +2561,7 @@ mod tests {
         assert_eq!(delays.values().filter(|&&delay| delay > 0).count(), 1);
     }
 
-    pub(super) async fn read_head(stream: &mut TcpStream) -> Vec<u8> {
+    pub(super) async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         loop {

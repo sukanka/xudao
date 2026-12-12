@@ -231,7 +231,9 @@ async fn reload_transfers_live_state_and_only_accepted_disables_remove_files() {
         .await
         .expect("save accepted generation");
     assert!(base.join("profile/fake-ip.json").is_file());
-    server.reload(changed).expect("disable both sections");
+    server
+        .reload(changed.clone())
+        .expect("disable both sections");
     engine.checkpoint_profile().await.expect("remove snapshots");
     assert!(!base.join("profile/fake-ip.json").exists());
     assert!(!base.join("profile/selected.json").exists());
@@ -241,6 +243,15 @@ async fn reload_transfers_live_state_and_only_accepted_disables_remove_files() {
         .expect("live DNS while persistence disabled")
         .fake_ip_for("adopt.test")
         .expect("allocate");
+    server.reload(changed).expect("keep persistence disabled");
+    assert_eq!(
+        engine
+            .enabled_dns_resolver()
+            .expect("DNS")
+            .domain_for_ip(live)
+            .as_deref(),
+        Some("adopt.test")
+    );
     server
         .reload(config)
         .expect("enable persistence from memory");

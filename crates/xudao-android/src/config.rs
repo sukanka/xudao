@@ -145,6 +145,9 @@ fn normalize(config: &mut Config, warnings: &mut Vec<String>, mtu: u16) -> Resul
         config.external_controller_cors = None;
         warnings.push("Android disables the control API".into());
     }
+    if config.max_tcp_connections.take().is_some() {
+        warnings.push("Android VPN ignores the Linux daemon's max-tcp-connections setting".into());
+    }
     if config.interface_name.take().is_some() {
         warnings.push("Android VpnService selects the network interface".into());
     }

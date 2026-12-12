@@ -1,0 +1,128 @@
+use super::*;
+
+#[tokio::test]
+async fn mixed_reload_pins_dialer_and_dns_without_adding_a_mark() {
+    let mut config = Config::default();
+    add_test_inbound(&mut config);
+    config.dns.enable = true;
+    config.dns.listen = Some(EMBEDDED_DNS_LISTEN);
+    config.dns.use_system_hosts = false;
+    let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+    let mut server = Arc::clone(&engine).start().await.expect("mixed server");
+    let initial = engine.current();
+    let remote = "192.0.2.1:53".parse().expect("address");
+    assert!(initial.sockets.shares_policy(&engine.shared.sockets));
+
+    // Fail in the selector before connect or send, independently of available devices.
+    config.interface_name = Some("bad\0pin".into());
+    for upstream in ["udp://192.0.2.1", "tcp://192.0.2.1"] {
+        config.dns.nameservers = vec![DnsServerSpec::parse(upstream)];
+        server.reload(config.clone()).expect("add pin");
+        let pinned = engine.current();
+        assert_eq!(pinned.dialer.mark(), None);
+        assert!(matches!(
+            pinned.dialer.bind_udp(remote).await,
+            Err(ProxyError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            pinned.dialer.connect_addr(remote).await,
+            Err(ProxyError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            pinned.resolver.resolve("pinned.test", RecordType::A).await,
+            Err(DnsError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        pinned
+            .dialer
+            .bind_udp(EMBEDDED_DNS_LISTEN)
+            .await
+            .expect("loopback exemption");
+    }
+
+    // A slash cannot occur in a kernel interface name. Exercise SO_BINDTODEVICE failure.
+    config.interface_name = Some("missing/link".into());
+    server.reload(config.clone()).expect("change pin");
+    let pinned = engine.current();
+    assert!(matches!(
+        pinned.dialer.bind_udp(remote).await,
+        Err(ProxyError::Io(e)) if e.raw_os_error() == Some(libc::ENODEV)
+    ));
+    config.interface_name = None;
+    assert!(
+        server
+            .reload_with(config.clone(), || {
+                Err(ConfigError::Invalid("forced publication failure".into()))
+            })
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&engine.current(), &pinned));
+    server.reload(config).expect("remove pin");
+    assert!(engine.current().sockets.shares_policy(&initial.sockets));
+    assert!(pinned.dialer.bind_udp(remote).await.is_err());
+    engine
+        .current()
+        .dialer
+        .bind_udp(remote)
+        .await
+        .expect("unbound UDP");
+}
+
+#[tokio::test]
+async fn standalone_and_tun_capture_check_the_live_device_when_a_pin_is_added() {
+    for (tun_enabled, detection, device) in [
+        (false, Some(true), ""),
+        (true, None, "capture0"),
+        (true, Some(false), "capture0"),
+        (true, Some(false), ""),
+    ] {
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        config.inbounds[0].transparent = true;
+        config.tun = Some(TunConfig {
+            enable: tun_enabled,
+            auto_detect_interface: detection,
+            device: Some("capture0".into()),
+            ..test_tun()
+        });
+        let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+        let mut server = server_without_listeners(&engine);
+        let initial = engine.current();
+        assert!(initial.sockets.shares_policy(&engine.shared.sockets));
+        assert!(!auto_detect_interface(&config));
+        let selector = initial.egress.as_ref().expect("capture state");
+        let _guard = selector
+            .prepare(false)
+            .await
+            .expect("prepare")
+            .start(device);
+        config.interface_name = Some("capture0".into());
+        server.reload(config).expect("add pin");
+        let pinned = engine.current();
+        assert_eq!(pinned.dialer.mark(), Some(xudao_datapath::OUTBOUND_MARK));
+        assert!(!pinned.sockets.shares_policy(&initial.sockets));
+        assert!(Arc::ptr_eq(selector, pinned.egress.as_ref().unwrap()));
+        let remote = "[2001:db8::1]:443".parse().unwrap();
+        let selected = selector.device_for(remote, Some(&Arc::from("capture0")));
+        if device.is_empty() {
+            assert_eq!(selected.unwrap().as_deref(), Some("capture0"));
+        } else {
+            assert_eq!(selected.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+}
+
+#[test]
+fn protected_sockets_keep_the_service_policy() {
+    let shared = SharedState {
+        sockets: OutboundSockets::protected(Arc::default()),
+        ..SharedState::new()
+    };
+    let config = Config {
+        interface_name: Some("wan0".into()),
+        ..Config::default()
+    };
+    let (egress, sockets) = linux_egress_policy(&config, None, &shared);
+    assert!(egress.is_none());
+    assert!(sockets.shares_policy(&shared.sockets));
+    assert!(validate_embedded_config(&config).is_err());
+}
