@@ -1067,9 +1067,11 @@ The candidate must pass routing, DNS and engine validation before publication.
 A failed load leaves the last accepted cache in place. Failed SIGHUP and
 scheduled attempts keep the running snapshot in place as well.
 
-Geo downloads use direct HTTP(S). Cold `run` and online `check` use system DNS.
-SIGHUP and scheduled refreshes use the running engine's bootstrap resolver for
-origins and redirects, with its [active socket policy](#linux-outbound-interface).
+Geo downloads use direct HTTP(S) and system DNS for origin and redirect
+hostnames. Lookups follow system routing even when the download socket is
+pinned. During SIGHUP and scheduled refreshes, each TCP connection uses the
+[active socket policy](#linux-outbound-interface), including any applicable
+interface pin and bypass mark. Cold `run` and online `check` omit the global pin.
 HTTPS verifies certificates against public roots. Requests accept up to ten
 redirects and reject URL user information and HTTPS downgrades. Each database
 has a 256 MiB body limit and a 180-second total deadline covering DNS,
@@ -1187,7 +1189,7 @@ adds no mark. Transparent capture keeps its `0x4` bypass mark.
 
 Add, change or clear the pin on reload. New flows use the new policy, existing
 sockets keep their device and a rejected reload leaves the old policy in force.
-While staging SIGHUP, literal-IP provider downloads with `proxy: DIRECT` and
+During SIGHUP, TCP sockets for literal-IP `proxy: DIRECT` provider seeds and
 [managed geo downloads](#automatic-acquisition-on-linux) use the **current**
 interface policy, bypass mark and TCP options. A new pin takes effect only
 once the reload succeeds. Scheduled geo updates and live provider refreshes

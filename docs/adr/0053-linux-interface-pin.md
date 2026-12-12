@@ -28,14 +28,19 @@ Android keeps `VpnService.protect()` without requiring root.
 Reload pin changes in process. New flows use the published policy, established
 flows keep their sockets and rejected reloads leave the old policy in force.
 
-During [SIGHUP preparation](../../crates/xudao-core/src/lib.rs), use the
-published interface policy, bypass mark and TCP options for literal-IP
-`proxy: DIRECT` provider seeds and managed geo downloads. Scheduled geo
-refreshes use the same policy. Resolve geo origins and redirects through the
-live bootstrap resolver. A candidate pin takes effect only after publication.
+During [SIGHUP preparation](../../crates/xudao-core/src/lib.rs), apply the
+published interface policy, bypass mark and TCP options to the sockets for
+literal-IP `proxy: DIRECT` provider seeds and each hop of a managed geo
+download. Scheduled geo refreshes use the same socket policy. A candidate
+pin takes effect only after publication.
+
+Always use the system resolver for managed geo origin and redirect hostnames.
+This avoids sending private mirror names to unrelated public bootstrap
+resolvers. Lookups follow system routing independently of the download's TCP
+socket binding.
 
 Cold `run` and online `check` bootstrap provider and geo data without the
-global pin. Cold geo downloads use system DNS. [Live provider refreshes](../../crates/xudao-core/src/provider_refresh.rs)
+global pin. [Live provider refreshes](../../crates/xudao-core/src/provider_refresh.rs)
 with a `proxy` selector use the active engine. Providers without a selector
 keep the separate direct downloader.
 
@@ -46,6 +51,6 @@ Linux 7.3.8. It uses two uplinks with a conflicting default route to check
 TCP, UDP and DNS egress, capture marks, local exemptions, link loss and
 reload with live flows. [Socket policy tests](../../crates/xudao-core/src/engine/tests/interface_pin.rs)
 cover rejected binds during reload. [Geo tests](../../crates/xudao-core/tests/managed_geo_reload.rs)
-check bootstrap DNS during scheduled updates and rejected reloads.
+cover scheduled updates and rejected reloads.
 [Configuration tests](../../crates/xudao-config/tests/dropin.rs)
 cover inheriting, replacing and clearing an included YAML pin.
