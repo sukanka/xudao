@@ -206,7 +206,8 @@ object and its embedded bytes offline without executing the binary. The Arch
 package builds and verifies the object from clean source. The manual
 installation guide covers systemd capabilities and provider cache permissions.
 [Package builders](docs/packaging-linux.md) ·
-[Manual installation](packaging/README.md) · [Service unit](packaging/common/xudao.service)
+[Manual installation](packaging/README.md) · [Service unit](packaging/common/xudao.service) ·
+[glibc `mmap` threshold and opt-out](packaging/README.md#glibc-mmap-threshold)
 
 ## Run
 

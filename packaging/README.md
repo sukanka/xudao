@@ -264,6 +264,43 @@ journalctl -u xudao.service -f
 The daemon logs to stderr, which the unit sends to the journal. It runs in the
 foreground and is supervised by systemd.
 
+## glibc mmap threshold
+
+`xudao.service` sets `MALLOC_MMAP_THRESHOLD_=1048576` only for the service and
+its children. Other C libraries may ignore this variable.
+
+When glibc frees a short-lived QUIC buffer several MiB in size, it can raise
+its `mmap` threshold. Later buffers may then come from the heap, where glibc
+can retain the memory after use. Fixing the threshold at 1 MiB favors separate
+mappings that glibc can release on `free` while avoiding the extra `mmap` and
+`munmap` calls a lower threshold could cause for smaller buffers.
+
+To restore glibc's default behavior, run `sudo systemctl edit xudao.service`
+and add this systemd drop-in.
+
+```ini
+[Service]
+UnsetEnvironment=MALLOC_MMAP_THRESHOLD_
+```
+
+After saving, reload the unit files and restart the service so the new process
+inherits the updated environment.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart xudao.service
+```
+
+To set the same threshold when launching `xudao` directly with GNU libc, run
+this from the repository root.
+
+```sh
+MALLOC_MMAP_THRESHOLD_=1048576 xudao run --config examples/minimal.toml
+```
+
+GNU libc reads this variable at startup. Changing the threshold requires a
+restart of the running daemon. `SIGHUP` cannot change it.
+
 ## Capabilities
 
 The unit runs as the unprivileged `xudao` user and grants only these ambient

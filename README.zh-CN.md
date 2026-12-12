@@ -177,6 +177,38 @@ eBPF 对象：默认 `target/ebpf/xudao-ebpf.o`，也可用 `--ebpf-object PATH`
 [发行版打包指南](docs/packaging-linux.md)（中文翻译待补）。手动安装 systemd 服务所需的权限、
 provider 缓存设置及升级卸载步骤见[安装指南](packaging/README.md)和[服务单元](packaging/common/xudao.service)。
 
+`xudao.service` 仅为该服务及其子进程设置 `MALLOC_MMAP_THRESHOLD_=1048576`。
+其他 C 库可能会忽略这个 glibc 环境变量。
+
+glibc 在释放占用数 MiB 的临时 QUIC 缓冲区时，可能会自动调高 `mmap` 阈值。
+后续缓冲区可能改从堆中分配，释放后内存仍可能留在堆中。将阈值固定为 1 MiB，
+有利于 glibc 在释放大缓冲区时解除映射，也能避免因阈值过低而对较小的缓冲区
+频繁调用 `mmap` 和 `munmap`。
+
+如需恢复 glibc 的默认行为，运行 `sudo systemctl edit xudao.service`，
+在 systemd drop-in 中加入以下内容。
+
+```ini
+[Service]
+UnsetEnvironment=MALLOC_MMAP_THRESHOLD_
+```
+
+保存后重新加载 systemd 单元文件并重启服务，使新的环境变量设置生效。
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart xudao.service
+```
+
+使用 GNU libc 时，可在仓库根目录直接启动 `xudao` 并设置相同的阈值。
+
+```sh
+MALLOC_MMAP_THRESHOLD_=1048576 xudao run --config examples/minimal.toml
+```
+
+GNU libc 在启动时读取此变量。若守护进程已在运行，必须重启才能更改阈值。
+发送 `SIGHUP` 无法更改此设置。
+
 ## 运行
 
 ```sh

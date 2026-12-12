@@ -412,6 +412,11 @@ capabilities is bounded `ebpf.load.verifier` (4 KiB tail), not
 `ebpf.unavailable.cap`; only a permission failure with no verifier log maps to
 the latter. Do not add capabilities, raise `LimitMEMLOCK`, or weaken the unit.
 
+The unit sets `MALLOC_MMAP_THRESHOLD_=1048576` for the service and its children
+only. This fixes glibc's `mmap` threshold at 1 MiB to reduce heap retention
+after short-lived QUIC allocations. Other C libraries may ignore it.
+See [how to disable the setting with a systemd drop-in](../packaging/README.md#glibc-mmap-threshold).
+
 Relative HTTP provider cache paths in a `/etc/xudao` data directory resolve
 below `/var/lib/xudao`, preserving subdirectories. File providers and local Geo
 databases are inputs below `/etc/xudao`. Absolute provider cache paths are used
