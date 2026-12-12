@@ -45,6 +45,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0041: Detect loss of Linux transparent capture](0041-linux-capture-health.md)
 - [0044: Detect loss of Linux capture policy routing](0044-linux-capture-policy-routing.md)
 - [0050: Inspect Linux capture with `xudao status`](0050-linux-capture-status.md)
+- [0051: Bound Linux daemon admission under load](0051-linux-admission.md)
 
 ## Template
 
