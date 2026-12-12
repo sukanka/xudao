@@ -1014,6 +1014,8 @@ pub struct Config {
     pub geo_auto_update: Option<bool>,
     pub geo_update_interval_hours: Option<u64>,
     pub geox_url: BTreeMap<String, String>,
+    /// Explicit Linux outbound interface, independent of TUN auto-detection.
+    /// A blank value clears an inherited pin. Android uses VpnService instead.
     pub interface_name: Option<String>,
     pub routing_mark: Option<u32>,
     /// Case-folded group names omitted from cold provider DNS routing.

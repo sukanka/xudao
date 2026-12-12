@@ -873,6 +873,29 @@ pub(crate) fn validate_max_tcp_connections(limit: Option<usize>) -> Result<(), C
     Ok(())
 }
 
+pub(crate) fn outbound_interface_name(
+    value: Option<String>,
+    embedded: bool,
+) -> Result<Option<String>, ConfigError> {
+    let Some(name) = value.filter(|name| !name.trim().is_empty()) else {
+        return Ok(None);
+    };
+    // VpnService discards pins during normalization. For Linux sockets, follow
+    // dev_valid_name without imposing the narrower TUN and eBPF character set.
+    if !embedded
+        && (name.len() > 15
+            || matches!(name.as_str(), "." | "..")
+            || name
+                .bytes()
+                .any(|byte| matches!(byte, b'\0' | b'/' | b':' | b' ' | b'\t'..=b'\r')))
+    {
+        return Err(ConfigError::Invalid(
+            "general.interface_name must be a valid Linux interface name of 1 to 15 bytes [interface-name]".into(),
+        ));
+    }
+    Ok(Some(name))
+}
+
 pub(crate) fn validate(
     config: &Config,
     warnings: &mut Vec<String>,
@@ -1577,6 +1600,50 @@ type = "match"
 target = "hy"
 "#;
         assert!(parse_native(config).is_err());
+    }
+
+    fn parse_interface_name(value: &str) -> [Result<LoadedConfig, ConfigError>; 3] {
+        [
+            parse_native(&format!(
+                "{TOML_CONFIG}\n[general]\ninterface_name = \"{value}\""
+            )),
+            parse_native(&format!(
+                "{TOML_CONFIG}\n[general]\ninterface-name = \"{value}\""
+            )),
+            parse_mihomo(&format!("{YAML_CONFIG}\ninterface-name: \"{value}\"")),
+        ]
+    }
+
+    #[test]
+    fn interface_name_needs_no_tun_or_device_probe_and_passes_strict_checks() {
+        for value in ["wan.101", "wan+backup", "123456789012345", "", "   "] {
+            for result in parse_interface_name(value) {
+                let loaded = result.expect("valid outbound interface");
+                let expected = (!value.trim().is_empty()).then_some(value);
+                assert_eq!(loaded.config.interface_name.as_deref(), expected);
+                assert!(loaded.config.tun.is_none());
+                assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn interface_name_rejects_invalid_linux_device_names_in_both_formats() {
+        for value in [
+            "bad/name",
+            r"wan\u0000x",
+            "1234567890123456",
+            "12345678901234é",
+            ".",
+            "..",
+            "wan:0",
+            "wan 0",
+        ] {
+            for result in parse_interface_name(value) {
+                let error = result.expect_err(value).to_string();
+                assert!(error.contains("[interface-name]"), "{value}: {error}");
+            }
+        }
     }
 
     #[test]

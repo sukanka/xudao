@@ -540,6 +540,7 @@ impl MihomoConfig {
         self.mode = general.mode.take().or(self.mode.take());
         self.log_level = general.log_level.take().or(self.log_level.take());
         self.max_tcp_connections = general.max_tcp_connections.or(self.max_tcp_connections);
+        self.interface_name = general.interface_name.take().or(self.interface_name.take());
         if let Some(value) = general.find_process_mode.take() {
             native::parse_find_process_mode(&value)?;
             self.find_process_mode = Some(value);
@@ -722,6 +723,8 @@ pub(crate) fn parse_with_files(
         native::NativeConfig::default()
     };
     crate::load::validate_max_tcp_connections(raw.max_tcp_connections)?;
+    let interface_name =
+        crate::load::outbound_interface_name(raw.interface_name, files.embedded())?;
     if files.embedded() && raw.extra.contains_key("routing_mark") {
         return Err(ConfigError::Unsupported(
             "Android VPN does not support routing marks".into(),
@@ -1015,7 +1018,7 @@ pub(crate) fn parse_with_files(
         geo_auto_update: raw.geo_auto_update,
         geo_update_interval_hours: raw.geo_update_interval,
         geox_url: raw.geox_url,
-        interface_name: raw.interface_name.filter(|value| !value.trim().is_empty()),
+        interface_name,
         routing_mark: raw.routing_mark,
         ..Config::default()
     };
