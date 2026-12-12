@@ -2,6 +2,7 @@
 
 mod dns;
 mod live;
+mod mutation;
 mod provider_update;
 
 use std::collections::BTreeMap;
@@ -10,7 +11,6 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
@@ -22,6 +22,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Ve
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
+use axum::{RequestExt, Router};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -58,6 +59,7 @@ struct ApiState {
     engine: Arc<Engine>,
     secret: Option<String>,
     dns_queries: Semaphore,
+    mutation_slots: Arc<Semaphore>,
     live: live::Snapshots,
 }
 
@@ -65,6 +67,8 @@ pub struct ApiServer {
     address: SocketAddr,
     handle: JoinHandle<()>,
     _snapshot_lifetime: watch::Sender<()>,
+    #[cfg(test)]
+    state: Arc<ApiState>,
 }
 
 impl ApiServer {
@@ -87,6 +91,7 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         engine,
         secret: config.secret,
         dns_queries: Semaphore::new(dns::MAX_CONCURRENT_QUERIES),
+        mutation_slots: Arc::new(Semaphore::new(mutation::MAX_CONCURRENT_MUTATIONS)),
         live: live::Snapshots::new(snapshot_closed),
     });
 
@@ -128,7 +133,7 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/logs", get(logs))
         .route("/memory", get(live::memory))
         .with_state(Arc::clone(&state))
-        .layer(middleware::from_fn_with_state(state, cors));
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), cors));
 
     let handle = tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
@@ -140,6 +145,8 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         address,
         handle,
         _snapshot_lifetime: snapshot_lifetime,
+        #[cfg(test)]
+        state,
     })
 }
 
@@ -385,24 +392,30 @@ async fn configs(
     })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct UpdateConfigs {
-    #[serde(default)]
     mode: Option<String>,
 }
 
 async fn update_configs(
     State(state): State<Arc<ApiState>>,
-    headers: HeaderMap,
-    Json(request): Json<UpdateConfigs>,
-) -> Result<StatusCode, StatusCode> {
-    authorize(&state, &headers)?;
-    let mode = request.mode.ok_or(StatusCode::BAD_REQUEST)?;
-    let mode = Mode::parse(&mode).ok_or(StatusCode::BAD_REQUEST)?;
-    state
-        .engine
-        .set_mode(mode)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    request: Request,
+) -> Result<StatusCode, mutation::Error> {
+    mutation::authorize(&state, request.headers())?;
+    let UpdateConfigs { mode } = mutation::json(request).await?;
+    let mode = mode.as_deref().and_then(Mode::parse).ok_or_else(|| {
+        mutation::error(
+            StatusCode::BAD_REQUEST,
+            "E_API_INVALID_MODE",
+            "Mode must be rule, global or direct",
+        )
+    })?;
+    mutation::run(state, move |engine| {
+        engine.set_mode(mode).map_err(|message| {
+            mutation::error(StatusCode::CONFLICT, "E_API_MODE_CONFLICT", &message)
+        })
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -718,25 +731,34 @@ fn provider_vehicle_type(kind: ProxyProviderKind) -> &'static str {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct SelectRequest {
     name: String,
 }
 
 async fn select_proxy(
     State(state): State<Arc<ApiState>>,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    Json(request): Json<SelectRequest>,
-) -> Result<Json<Value>, StatusCode> {
-    authorize(&state, &headers)?;
-    state
-        .engine
-        .select_group(&name, &request.name)
-        .map_err(|error| {
-            tracing::debug!(%name, %error, "proxy group selection failed");
-            StatusCode::BAD_REQUEST
-        })?;
+    mut request: Request,
+) -> Result<Json<Value>, mutation::Error> {
+    mutation::authorize(&state, request.headers())?;
+    let invalid_selection = || {
+        mutation::error(
+            StatusCode::BAD_REQUEST,
+            "E_API_INVALID_SELECTION",
+            "Invalid proxy selector or member",
+        )
+    };
+    let Path(group) = request
+        .extract_parts::<Path<String>>()
+        .await
+        .map_err(|_| invalid_selection())?;
+    let SelectRequest { name } = mutation::json(request).await?;
+    mutation::run(state, move |engine| {
+        engine
+            .select_group(&group, &name)
+            .map_err(|_| invalid_selection())
+    })
+    .await?;
     Ok(Json(json!({})))
 }
 
