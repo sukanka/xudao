@@ -84,13 +84,12 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
     use std::time::Duration;
 
-    use serde_json::Value;
     use socket2::{Domain, Socket, Type};
 
-    use super::super::tests::{chain_body, dns};
+    use super::super::tests::{chain_body, dns, packets};
     use super::super::{
-        Capture, DataPathError, DnsTargets, apply_udp_socket, health, nft_command, run_ip,
-        run_ip_program, run_nft, script,
+        Capture, DataPathError, DnsTargets, apply_udp_socket, health, run_ip, run_ip_program,
+        run_nft, script,
     };
     use super::*;
 
@@ -301,29 +300,6 @@ mod tests {
 
     fn ip(command: &str) {
         run_ip(&command.split_ascii_whitespace().collect::<Vec<_>>()).unwrap();
-    }
-
-    fn packets(comment: &str) -> u64 {
-        let listing = nft_command(&["-j", "list", "ruleset"]).unwrap();
-        assert!(listing.status.success());
-        let nft: Value = serde_json::from_slice(&listing.stdout).unwrap();
-        let counts: Vec<_> = nft["nftables"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| &item["rule"])
-            .filter(|rule| rule["comment"] == comment)
-            .map(|rule| {
-                rule["expr"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find_map(|stmt| stmt["counter"]["packets"].as_u64())
-                    .unwrap()
-            })
-            .collect();
-        assert!(!counts.is_empty(), "{comment}");
-        counts.iter().sum()
     }
 
     #[test]

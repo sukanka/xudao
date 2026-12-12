@@ -6,72 +6,122 @@ use serde_json::Value;
 
 use super::{
     DataPathError, MARK, NFT_PROGRAM, OUTBOUND_MARK, RULE_PRIORITY, TCP_ROUTE_TABLE, health,
-    mark_number, policy, rule_excludes_mark, udp_socket::REQUEST,
+    mark_number, policy, rule_excludes_mark, tcp_socket, udp_socket,
 };
 
-/// Check both families before installing even the first route. A foreign rule
-/// referencing the empty table would start using our default on activation.
-pub(super) fn check_reservation(ipv6: bool) -> Result<(), DataPathError> {
-    let deadline = health::deadline();
-    for family in ["-4", "-6"] {
-        if family == "-6" && !ipv6 {
-            continue;
+#[derive(Clone, Copy)]
+pub(super) struct Mode {
+    pub tcp: bool,
+    pub udp: bool,
+}
+
+impl Mode {
+    /// Check both families before installing even the first route. A foreign rule
+    /// referencing the empty table would start using our default on activation.
+    pub(super) fn check_reservation(self, ipv6: bool) -> Result<(), DataPathError> {
+        let deadline = health::deadline();
+        let scope = match (self.tcp, self.udp) {
+            (true, true) => "TCP/UDP",
+            (true, false) => "TCP",
+            _ => "UDP",
+        };
+        if self.tcp {
+            super::local_tcp::check_legacy_xtables()
+                .map_err(|error| DataPathError::NftOwnership(error.to_string()))?;
         }
-        let query =
-            |args: &[&str]| health::listing("ip", args, None, policy::MAX_BATCH_OUTPUT, deadline);
-        match query(&[family, "route", "show", "table", TCP_ROUTE_TABLE]) {
-            Ok(bytes) if bytes.is_empty() => {}
-            Ok(_) => {
-                return Err(DataPathError::RouteCapture(format!(
-                    "UDP socket routing conflict: ip {family} table {TCP_ROUTE_TABLE} already contains routes"
-                )));
+        for family in ["-4", "-6"] {
+            if family == "-6" && !ipv6 {
+                continue;
             }
-            Err(DataPathError::CommandFailed { stderr, .. })
-                if stderr.contains("FIB table does not exist") => {}
-            Err(error) => return Err(error),
+            let query = |args: &[&str]| {
+                health::listing("ip", args, None, policy::MAX_BATCH_OUTPUT, deadline)
+            };
+            match query(&[family, "route", "show", "table", TCP_ROUTE_TABLE]) {
+                Ok(bytes) if bytes.is_empty() => {}
+                Ok(_) => {
+                    return Err(DataPathError::RouteCapture(format!(
+                        "{scope} socket routing conflict: ip {family} table {TCP_ROUTE_TABLE} already contains routes"
+                    )));
+                }
+                Err(DataPathError::CommandFailed { stderr, .. })
+                    if stderr.contains("FIB table does not exist") => {}
+                Err(error) => return Err(error),
+            }
+            let bytes = query(&[family, "-N", "-j", "-d", "rule", "show"])?;
+            let rules: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| {
+                DataPathError::RouteCapture(format!("invalid ip {family} policy routing listing"))
+            })?;
+            for (enabled, request) in [
+                (self.tcp, tcp_socket::REQUEST_MARK),
+                (self.udp, udp_socket::REQUEST),
+            ] {
+                if enabled
+                    && let Some(rule) = rules.iter().find(|rule| policy_conflict(rule, request))
+                {
+                    return Err(DataPathError::RouteCapture(format!(
+                        "{scope} socket routing conflict: ip {family} rule at priority {} can divert replies marked {OUTBOUND_MARK:#x} or overlap capture (request {request:#x}, fwmark {MARK:#x}/{MARK:#x} lookup {TCP_ROUTE_TABLE})",
+                        rule["priority"]
+                    )));
+                }
+            }
         }
-        let bytes = query(&[family, "-N", "-j", "-d", "rule", "show"])?;
-        let rules: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| {
-            DataPathError::RouteCapture(format!("invalid ip {family} policy routing listing"))
-        })?;
-        if let Some(rule) = rules.iter().find(|rule| policy_conflict(rule)) {
-            return Err(DataPathError::RouteCapture(format!(
-                "UDP socket routing conflict: ip {family} rule at priority {} can divert raw replies marked {OUTBOUND_MARK:#x} or overlap capture (request {REQUEST:#x}, fwmark {MARK:#x}/{MARK:#x} lookup {TCP_ROUTE_TABLE})",
-                rule["priority"]
-            )));
-        }
+
+        let bytes = health::listing(
+            NFT_PROGRAM,
+            &["-j", "-t", "list", "ruleset"],
+            None,
+            health::MAX_LISTING,
+            deadline,
+        )?;
+        let nft: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| DataPathError::NftCapture("invalid nft ruleset listing"))?;
+        let entries = nft["nftables"]
+            .as_array()
+            .ok_or(DataPathError::NftCapture("invalid nft ruleset listing"))?;
+        self.check_ruleset(entries, ipv6)
     }
 
-    let bytes = health::listing(
-        NFT_PROGRAM,
-        &["-j", "-t", "list", "ruleset"],
-        None,
-        health::MAX_LISTING,
-        deadline,
-    )?;
-    let nft: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| DataPathError::NftCapture("invalid nft ruleset listing"))?;
-    let entries = nft["nftables"]
-        .as_array()
-        .ok_or(DataPathError::NftCapture("invalid nft ruleset listing"))?;
-    // A writer may synthesize or overwrite the request, even via a map or a
-    // conntrack copy. Read-only mark matches and later filters remain valid.
-    if entries.iter().any(|entry| {
-        entry["rule"]["expr"].as_array().is_some_and(|expr| {
-            expr.iter()
-                .any(|stmt| stmt["mangle"]["key"]["meta"]["key"] == "mark")
-        })
-    }) {
-        return Err(DataPathError::NftOwnership(format!(
-            "a packet mark writer can conflict with UDP socket mark {REQUEST:#x}"
-        )));
+    fn check_ruleset(self, entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
+        // A map or conntrack copy can synthesize a request. Mark matches alone
+        // are harmless. Only TCP reserves a connection mark across packets.
+        for stmt in entries
+            .iter()
+            .filter_map(|entry| entry["rule"]["expr"].as_array())
+            .flatten()
+        {
+            let key = &stmt["mangle"]["key"];
+            let xt = stmt["xt"]["name"].as_str();
+            if self.tcp && (key["ct"]["key"] == "mark" || xt == Some("CONNMARK")) {
+                return Err(DataPathError::NftOwnership(format!(
+                    "a conntrack mark writer can conflict with TCP socket mark {:#x}",
+                    tcp_socket::CONNTRACK_MARK
+                )));
+            }
+            if key["meta"]["key"] == "mark" || matches!(xt, Some("MARK" | "CONNMARK")) {
+                let (name, request) = if self.tcp {
+                    ("TCP", tcp_socket::REQUEST_MARK)
+                } else {
+                    ("UDP", udp_socket::REQUEST)
+                };
+                return Err(DataPathError::NftOwnership(format!(
+                    "a packet mark writer can conflict with {name} socket mark {request:#x}"
+                )));
+            }
+        }
+        if self.tcp {
+            check_firewall(entries, ipv6, true)?;
+        }
+        if self.udp {
+            check_firewall(entries, ipv6, false)?;
+        }
+        Ok(())
     }
-    check_firewall(entries, ipv6)
 }
 
 // TUN traffic traverses FORWARD, but transparent sockets use INPUT. Also,
 // the FIB exemptions run before destination NAT can change the local tuple.
-fn check_firewall(entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
+fn check_firewall(entries: &[Value], ipv6: bool, tcp: bool) -> Result<(), DataPathError> {
+    let other = if tcp { "udp" } else { "tcp" };
     let dormant: HashSet<_> = entries
         .iter()
         .filter_map(|entry| entry.get("table"))
@@ -100,7 +150,9 @@ fn check_firewall(entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
         };
         let family = field("family")?;
         let table = field("table")?;
-        if !(matches!(family, "ip" | "inet") || ipv6 && family == "ip6")
+        if !(matches!(family, "ip" | "inet")
+            || ipv6 && family == "ip6"
+            || tcp && family == "netdev")
             || dormant.contains(&(family, table))
         {
             continue;
@@ -120,10 +172,13 @@ fn check_firewall(entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
             continue;
         };
         match hook {
+            // Local TCP never changes the forwarding path. UDP sockets do.
+            "forward" if tcp => continue,
             "forward" if item["policy"] != "accept" => {
                 return Err(forward_conflict(family, table, name));
             }
             "forward" | "prerouting" | "output" => (),
+            "input" | "postrouting" | "ingress" | "egress" if tcp => (),
             _ => continue,
         }
         pending.push((family, table, name, hook, item["type"] == "nat"));
@@ -138,10 +193,10 @@ fn check_firewall(entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
         for expr in rules.get(&(family, table, chain)).into_iter().flatten() {
             for stmt in expr.iter() {
                 let test = &stmt["match"];
-                if test["left"]["payload"]["protocol"] == "tcp"
+                if test["left"]["payload"]["protocol"] == other
                     || (test["left"]["meta"]["key"] == "l4proto"
                         && test["op"] == "=="
-                        && test["right"] == "tcp")
+                        && test["right"] == other)
                 {
                     break;
                 }
@@ -157,9 +212,10 @@ fn check_firewall(entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
                     {
                         return Err(forward_conflict(family, table, chain));
                     }
-                } else if rewrites_destination(stmt, nat) {
+                } else if rewrites_tuple(stmt, nat, tcp) {
+                    let transport = if tcp { "TCP" } else { "UDP" };
                     return Err(DataPathError::NftOwnership(format!(
-                        "UDP socket locality check precedes possible DNAT or redirect at {hook} in {family} {table} {chain}"
+                        "{transport} socket delivery conflicts with possible DNAT, redirect or tuple rewrite at {hook} in {family} {table} {chain}"
                     )));
                 }
             }
@@ -168,21 +224,42 @@ fn check_firewall(entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
     Ok(())
 }
 
-fn rewrites_destination(stmt: &Value, nat: bool) -> bool {
-    // Terse listings omit named verdict map elements. A NAT chain can
-    // delegate DNAT via such a map. Ordinary filter verdicts are harmless.
-    let payload = &stmt["mangle"]["key"]["payload"];
-    stmt.get("dnat").is_some()
+fn rewrites_tuple(stmt: &Value, nat: bool, tcp: bool) -> bool {
+    // A terse listing omits verdict map targets. TCP must also exclude
+    // stateless rewrites of either endpoint, including raw payload writes.
+    let key = &stmt["mangle"]["key"];
+    let payload = &key["payload"];
+    let protocol = payload["protocol"].as_str();
+    let field = payload["field"].as_str();
+    let xt = stmt["xt"]["name"].as_str();
+    if stmt.get("dnat").is_some()
         || stmt.get("redirect").is_some()
-        || (nat && stmt.get("vmap").is_some())
-        || matches!(stmt["xt"]["name"].as_str(), Some("DNAT" | "REDIRECT"))
+        || ((nat || tcp) && stmt.get("vmap").is_some())
+        || matches!(xt, Some("DNAT" | "REDIRECT"))
+        || matches!(protocol, Some("ip" | "ip6")) && field == Some("daddr")
+    {
+        return true;
+    }
+    if !tcp {
+        return matches!(protocol, Some("udp" | "th")) && field == Some("dport");
+    }
+    ["snat", "masquerade", "tproxy", "notrack"]
+        .iter()
+        .any(|name| stmt.get(name).is_some())
         || matches!(
-            (payload["protocol"].as_str(), payload["field"].as_str()),
-            (Some("ip" | "ip6"), Some("daddr")) | (Some("udp" | "th"), Some("dport"))
+            xt,
+            Some("SNAT" | "MASQUERADE" | "TPROXY" | "CT" | "NOTRACK")
+        )
+        || key["ct"]["key"] == "zone"
+        || payload.get("base").is_some()
+        || matches!(
+            (protocol, field),
+            (Some("ip" | "ip6"), Some("saddr" | "protocol" | "nexthdr"))
+                | (Some("tcp" | "th"), Some("sport" | "dport"))
         )
 }
 
-fn policy_conflict(rule: &Value) -> bool {
+fn policy_conflict(rule: &Value, request: u32) -> bool {
     let (Some(priority), Ok(ours)) = (mark_number(&rule["priority"]), RULE_PRIORITY.parse::<u32>())
     else {
         return true;
@@ -203,7 +280,7 @@ fn policy_conflict(rule: &Value) -> bool {
         return true;
     }
     if priority <= ours {
-        return !rule_excludes_mark(rule, REQUEST) || !rule_excludes_mark(rule, MARK);
+        return !rule_excludes_mark(rule, request) || !rule_excludes_mark(rule, MARK);
     }
     // Our 1/1 lookup would shadow any later selector that admits an odd
     // mark. Hold the low bit set and try matching every other bit, then
@@ -234,7 +311,7 @@ mod tests {
             json!({"priority": 150, "fwmark": "0x80", "fwmask": "0x81"}),
             json!({"priority": 80, "fwmark": "0x0", "fwmask": "0x80", "not": null}),
         ] {
-            assert!(!policy_conflict(&rule), "{rule}");
+            assert!(!policy_conflict(&rule, udp_socket::REQUEST), "{rule}");
         }
         for rule in [
             json!({"priority": 50, "src": "all", "table": "254"}),
@@ -256,8 +333,84 @@ mod tests {
             json!({"priority": 100, "fwmark": 4, "fwmask": "bad"}),
             json!({"fwmark": 4}),
         ] {
-            assert!(policy_conflict(&rule), "{rule}");
+            assert!(policy_conflict(&rule, udp_socket::REQUEST), "{rule}");
         }
+    }
+
+    #[test]
+    fn tcp_reserves_both_handoff_marks_without_claiming_udp_requests() {
+        for rule in [
+            json!({"priority":90,"fwmark":"0x41"}),
+            json!({"priority":100,"fwmark":"0x40","fwmask":"0x40"}),
+            json!({"priority":80,"fwmark":1}),
+            json!({"priority":200,"fwmark":65}),
+            json!({"priority":90,"fwmark":4}),
+            json!({"priority":90,"fwmark":65,"not":null,"iif":"lo"}),
+            json!({"priority":200,"fwmark":128,"table":"2023"}),
+        ] {
+            assert!(policy_conflict(&rule, tcp_socket::REQUEST_MARK), "{rule}");
+        }
+        for (mark, tcp_conflict) in [(0x41, true), (0x21, false)] {
+            let rule = json!({"priority":90,"fwmark":mark});
+            assert_eq!(
+                policy_conflict(&rule, tcp_socket::REQUEST_MARK),
+                tcp_conflict
+            );
+            assert_ne!(policy_conflict(&rule, udp_socket::REQUEST), tcp_conflict);
+        }
+    }
+
+    #[test]
+    fn tcp_rejects_mark_writers_and_reachable_tuple_changes_but_allows_filters() {
+        let tcp = Mode {
+            tcp: true,
+            udp: false,
+        };
+        let udp = Mode {
+            tcp: false,
+            udp: true,
+        };
+        let both = Mode {
+            tcp: true,
+            udp: true,
+        };
+        let mut entries = vec![
+            json!({"chain":{"family":"inet","table":"fw","name":"out","hook":"output","type":"filter"}}),
+            json!({"rule":{"family":"inet","table":"fw","chain":"out","expr":[{"jump":{"target":"helper"}}]}}),
+            json!({"rule":{"family":"inet","table":"fw","chain":"helper","expr":[{"match":{"left":{"ct":{"key":"mark"}},"op":"==","right":64}},{"counter":{}},{"drop":null}]}}),
+        ];
+        both.check_ruleset(&entries, true).unwrap();
+        let rule = |expr: Value| json!({"rule":{"family":"inet","table":"fw","chain":"helper","expr":expr}});
+        for stmt in [
+            json!({"mangle":{"key":{"meta":{"key":"mark"}},"value":{"ct":{"key":"mark"}}}}),
+            json!({"mangle":{"key":{"ct":{"key":"mark"}},"value":64}}),
+            json!({"xt":{"name":"CONNMARK"}}),
+            json!({"mangle":{"key":{"payload":{"protocol":"tcp","field":"dport"}},"value":8080}}),
+            json!({"mangle":{"key":{"payload":{"protocol":"ip6","field":"daddr"}},"value":"::1"}}),
+            json!({"mangle":{"key":{"payload":{"base":"th","offset":16,"len":16}},"value":443}}),
+            json!({"notrack":null}),
+            json!({"tproxy":{"port":7891}}),
+            json!({"dnat":{"addr":"127.0.0.1"}}),
+            json!({"vmap":{}}),
+        ] {
+            entries.push(rule(json!([stmt])));
+            assert!(tcp.check_ruleset(&entries, true).is_err(), "{stmt}");
+            assert!(both.check_ruleset(&entries, true).is_err(), "{stmt}");
+            entries.pop();
+        }
+        for (protocol, permitted, rejected) in [("udp", tcp, udp), ("tcp", udp, tcp)] {
+            entries.push(rule(json!([
+                {"match":{"left":{"payload":{"protocol":protocol,"field":"dport"}},"op":"==","right":443}},
+                {"redirect":{"port":9000}}
+            ])));
+            permitted.check_ruleset(&entries, true).unwrap();
+            assert!(rejected.check_ruleset(&entries, true).is_err());
+            assert!(both.check_ruleset(&entries, true).is_err());
+            entries.pop();
+        }
+        entries.push(json!({"chain":{"family":"ip","table":"fw","name":"fwd","hook":"forward","policy":"drop"}}));
+        tcp.check_ruleset(&entries, true).unwrap();
+        assert!(both.check_ruleset(&entries, true).is_err());
     }
 
     #[test]
@@ -276,10 +429,10 @@ mod tests {
             json!({"rule":{"family":"inet","table":"fw","chain":"helper","expr":[{"redirect":null}]}}),
             json!({"rule":{"family":"ip","table":"fw","chain":"f","expr":[{"drop":null}]}}),
         ];
-        assert!(check_firewall(&entries, true).is_ok());
+        assert!(check_firewall(&entries, true, false).is_ok());
         entries.push(json!({"rule":{"family":"inet","table":"fw","chain":"o","expr":[{"goto":{"target":"helper"}}]}}));
         assert!(
-            matches!(check_firewall(&entries, true), Err(DataPathError::NftOwnership(reason)) if reason.contains("redirect"))
+            matches!(check_firewall(&entries, true, false), Err(DataPathError::NftOwnership(reason)) if reason.contains("redirect"))
         );
         entries.pop();
         entries.push(json!({"chain":{"family":"ip6","table":"fw","name":"f","hook":"forward","policy":"accept"}}));
@@ -287,9 +440,9 @@ mod tests {
         entries.push(
             json!({"rule":{"family":"ip6","table":"fw","chain":"block","expr":[{"reject":null}]}}),
         );
-        assert!(check_firewall(&entries, false).is_ok());
+        assert!(check_firewall(&entries, false, false).is_ok());
         assert!(
-            matches!(check_firewall(&entries, true), Err(DataPathError::NftOwnership(reason)) if reason.contains("FORWARD"))
+            matches!(check_firewall(&entries, true, false), Err(DataPathError::NftOwnership(reason)) if reason.contains("FORWARD"))
         );
     }
 }

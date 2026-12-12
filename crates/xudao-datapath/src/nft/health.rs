@@ -85,10 +85,20 @@ impl Listing {
                         | "output_filter"
                         | "input_udp"
                         | "postrouting_udp"
+                        | "output_tcp"
+                        | "input_tcp"
+                        | "postrouting_tcp"
+                        | "tcp_socket_owner"
+                        | "direct"
                 )
             {
                 rules.push(rule);
             }
+        }
+        // Only TCP socket delivery depends on the DIRECT loopback guard for
+        // this snapshot. Preserve the legacy private-chain health policy.
+        if !rules.iter().any(|rule| rule.chain == "output_tcp") {
+            rules.retain(|rule| rule.chain != "direct");
         }
         Ok(Self {
             table: table.ok_or(DataPathError::NftCapture("missing nft table metadata"))?,
@@ -100,6 +110,7 @@ impl Listing {
         self,
         capture: Capture<'_>,
         block_quic: bool,
+        tcp_socket: bool,
     ) -> Result<Vec<Rule>, DataPathError> {
         let socket = match capture {
             #[cfg(feature = "ebpf")]
@@ -113,6 +124,11 @@ impl Listing {
             ("input_udp", socket),
             ("postrouting_udp", socket),
             ("output_filter", block_quic),
+            ("output_tcp", tcp_socket),
+            ("input_tcp", tcp_socket),
+            ("postrouting_tcp", tcp_socket),
+            ("tcp_socket_owner", tcp_socket),
+            ("direct", tcp_socket),
         ] {
             if required && !self.rules.iter().any(|rule| rule.chain == chain) {
                 return Err(DataPathError::NftCapture(
@@ -121,6 +137,25 @@ impl Listing {
             }
         }
         Ok(self.rules)
+    }
+
+    pub fn check_dormant(
+        &self,
+        owner: &str,
+        handle: Option<u64>,
+        rules: &[Rule],
+    ) -> Result<(), DataPathError> {
+        if !self.table.owned_by(owner, handle) {
+            return Err(DataPathError::NftOwnership(
+                "inet xudao changed during setup".into(),
+            ));
+        }
+        if !self.table.flags.iter().any(|flag| flag == "dormant") || self.rules != rules {
+            return Err(DataPathError::NftCapture(
+                "dormant socket reservation changed",
+            ));
+        }
+        Ok(())
     }
 
     pub fn check(
@@ -326,7 +361,9 @@ mod tests {
     #[test]
     fn a_replacement_or_dormant_table_loses_capture() {
         let mut json = listing();
-        let rules = parse(&json).capture_rules(hybrid(), false).expect("rules");
+        let rules = parse(&json)
+            .capture_rules(hybrid(), false, false)
+            .expect("rules");
         assert!(parse(&json).check(OWNER, Some(18), &rules).is_err());
         assert!(!parse(&json).table.owned_by(OWNER, Some(18)));
         json["nftables"][1]["table"]["flags"] = json!(["dormant"]);
@@ -341,7 +378,9 @@ mod tests {
     #[test]
     fn extra_ebpf_rules_are_valid_but_cannot_mask_flushed_capture() {
         let mut json = listing();
-        let rules = parse(&json).capture_rules(hybrid(), false).expect("hybrid");
+        let rules = parse(&json)
+            .capture_rules(hybrid(), false, false)
+            .expect("hybrid");
         let entries = json["nftables"].as_array_mut().expect("entries");
         entries.extend([
             json!({"rule": {"chain": "prerouting", "handle": 20, "comment": "xudao eBPF direct"}}),
@@ -365,9 +404,17 @@ mod tests {
     fn standalone_does_not_require_udp_or_quic_filter() {
         let mut json = listing();
         json["nftables"].as_array_mut().expect("entries").pop();
-        assert!(parse(&json).capture_rules(Capture::Tcp, false).is_ok());
-        assert!(parse(&json).capture_rules(hybrid(), false).is_err());
-        assert!(parse(&json).capture_rules(Capture::Tcp, true).is_err());
+        assert!(
+            parse(&json)
+                .capture_rules(Capture::Tcp, false, false)
+                .is_ok()
+        );
+        assert!(parse(&json).capture_rules(hybrid(), false, false).is_err());
+        assert!(
+            parse(&json)
+                .capture_rules(Capture::Tcp, true, false)
+                .is_err()
+        );
     }
 
     #[test]
