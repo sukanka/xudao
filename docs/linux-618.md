@@ -8,6 +8,10 @@ with a disjoint rule at priority 110, and IPv4-only fallback. [Hybrid policy rou
 
 ## Recorded guest runs
 
+The [2026-12-12 Arch KVM results](arch-linux.md#arch-validation-results) cover all seven
+fixtures and capture health at `754220e` on both 6.18 kernels below, plus the
+`df5b44b` eBPF forwarding retest.
+
 On 2026-12-10, the daemon, eBPF lifecycle binary and namespace fixtures from
 `97e6843` passed the kernel check and all seven fixtures on Arch `6.18.0-arch1-1`
 and `6.18.67-1-lts`. Each QEMU 11.1.4/KVM guest used three vCPUs, 768 MiB RAM,

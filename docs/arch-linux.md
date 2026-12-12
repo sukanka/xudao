@@ -75,7 +75,9 @@ systemctl status xudao.service --no-pager
 sudo journalctl -b -u xudao.service -n 40 --no-pager
 ```
 
-- Verify listeners and test direct and proxied flows at a controlled peer.
+- In the [Arch KVM tests](#arch-validation-results), systemd logged `Started` about 3 s
+  before the daemon was ready. After each start or restart, verify listeners and
+  test actual direct and proxied traffic at a controlled peer.
   For hybrid, inspect `sudo nft -t list table inet xudao` and recheck routing.
   For TC, match `eBPF fast path started` to the intended LAN interface. For local
   TCP, run `sudo nft list chain inet xudao local_tcp_direct` and check that the
@@ -105,19 +107,59 @@ sudo journalctl -b -u xudao.service -n 40 --no-pager
 - To roll back, stop the unit, restore compatible state, validate with the old
   binary, reinstall its package and restart.
 
+## Arch validation results
+
+On 2026-12-12, offline Arch KVM guests tested the unsigned local package
+`0.1.0-3` built from `754220e`. The packaged systemd unit ran in hybrid
+TPROXY/TUN mode with eBPF disabled. The service recovered from all 42 faults.
+Traffic probes confirmed recovery **16.923–18.331 s** after injection.
+**Traffic bypassed capture during recovery.** These short tests cannot establish
+long-term reliability.
+
+| Arch kernel | `uname -r`         | Recoveries | Time to verified recovery |
+| ----------- | ------------------ | ---------- | ------------------------- |
+| `linux`     | `6.18.0-arch1-1`   | 14/14      | 17.000–18.144 s           |
+| `linux-lts` | `6.18.67-1-lts`    | 14/14      | 16.923–18.331 s           |
+| `linux-zen` | `7.3.8-zen1-1-zen` | 14/14      | 17.178–18.188 s           |
+
+- **Packages and boot.** On each kernel, pacman installed `0.1.0-1`, upgraded
+  to `0.1.0-3` with the service running, rolled back to `0.1.0-1` and removed it.
+  The sysusers and tmpfiles hooks ran. Configuration and state survived.
+  Switching binaries required an explicit restart. After a fresh `0.1.0-3`
+  install, enabling the unit before power-off let it start automatically on a
+  cold boot from the same disk without manual module loading.
+- **Recovery.** Tests deleted `inet xudao`, flushed `output_udp` or removed
+  individual TCP/UDP policy rules and default routes for IPv4 and IPv6. Each
+  fault caused one nonzero exit and one automatic restart. xudao rebuilt its
+  table, TUN and eight routing entries, preserving foreign tables, rules and routes.
+- **Traffic.** On each kernel, ten cases and one cold-boot repeat checked both
+  IP families using local TCP listeners, an isolated UDP echo peer and TUN
+  counters. Three repeats probed TCP only. Valid reloads switched between
+  `DIRECT` and `REJECT` in place. An invalid reload kept the active policy.
+- **6.18 without systemd.** Both kernels passed [all seven fixtures](linux-618.md)
+  and [capture health](../tests/netns/capture_health.py). The seven fixtures
+  include eBPF lifecycle, forwarding and port rules.
+  `df5b44b` changed only the [eBPF forwarding fixture](../tests/netns/ebpf_direct.sh).
+  That fixture alone ran again and passed on both kernels with the same binary.
+- **HTTP subscriptions.** The packaged binary passed 180 cycles in 180 s in a
+  separate [offline loopback test](linux-soak.md). It kept the cache and routing
+  policy during outages and malformed updates, then applied the next valid update.
+
 ## Remaining work, in priority order
 
-1. **Daily reliability.** Extend [guest tests](linux-618.md) to package upgrades,
-   reboots and rollback on `linux`, `linux-lts` and `linux-zen`. Switch between
-   Wi-Fi and Ethernet on a laptop, suspend and resume. Check DNS and egress for
-   leaks. Track RSS, open FDs and stale flows over 72 h of provider churn and outages.
-2. **mihomo v1.19.34 migration.** Replay real profiles and dashboard actions.
+1. **Recovery and readiness.** Shorten the window when traffic can bypass
+   capture. Signal readiness to systemd once capture can handle traffic.
+2. **Laptop use.** Switch between Wi-Fi and Ethernet on a physical laptop.
+   Check DNS and egress for leaks after each switch and after suspend and resume.
+3. **72-hour soak.** Track RSS, open FDs and stale flows during repeated
+   provider updates and outages.
+4. **mihomo v1.19.34 migration.** Replay real profiles and dashboard actions.
    Its [TUN implementation](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/listener/sing_tun/server.go)
    exposes [stack and strict routing](https://wiki.metacubex.one/config/inbound/tun/).
    xudao ignores `stack` and does not enforce `strict-route`. The upstream
    [parser](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/parser.go) accepts
    WireGuard and MASQUE, both absent from [xudao outbounds](../crates/xudao-config/src/model.rs).
-3. **dae v2.1.3 gateway coverage.** Its [example](https://github.com/daeuniverse/dae/blob/v2.1.3/example.dae)
+5. **dae v2.1.3 gateway coverage.** Its [example](https://github.com/daeuniverse/dae/blob/v2.1.3/example.dae)
    supports automatic WAN selection for local traffic. Its [routing guide](https://github.com/daeuniverse/dae/blob/v2.1.3/docs/en/configuration/routing.md)
    describes kernel domain lookup. xudao's [TC compiler](../crates/xudao-rules/src/fast_path.rs)
    handles leading CIDRs and limited IPv4 TCP conditions. Domain and process rules

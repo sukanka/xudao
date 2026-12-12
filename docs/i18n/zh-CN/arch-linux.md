@@ -71,7 +71,9 @@ systemctl status xudao.service --no-pager
 sudo journalctl -b -u xudao.service -n 40 --no-pager
 ```
 
-- 核实监听端口，新建直连和代理连接，在可控的对端核实路径。混合模式下运行 `sudo nft -t list table inet xudao`，
+- [Arch KVM 测试](#arch-验收结果)中，systemd 记录 `Started` 比守护进程实际就绪早约 3 秒。
+  每次启动或重启后，请检查监听端口，并在可控的对端核实直连和代理流量的实际路径。
+  混合模式下运行 `sudo nft -t list table inet xudao`，
   并复查策略路由。启用 TC 后，核对日志中 `eBPF fast path started` 对应的局域网接口。
   启用本机 TCP 快速路径后，运行 `sudo nft list chain inet xudao local_tcp_direct`，
   确认发往明确匹配 DIRECT 的 IPv4 或 IPv6 目标的合格 SYN 会使计数器增加。
@@ -96,19 +98,47 @@ sudo journalctl -b -u xudao.service -n 40 --no-pager
   `check --offline` 命令。该检查只读取本地文件和已有缓存，缺少必需的数据时会失败。
 - 回滚时先停止服务，按需恢复兼容的配置和状态，用旧程序校验后装回旧包，重启并复测。
 
+## Arch 验收结果
+
+2026-12-12，在离线 Arch KVM 虚拟机中测试了基于 `754220e` 本地构建的未签名软件包 `0.1.0-3`。
+随包提供的 systemd 服务以混合 TPROXY/TUN 模式运行，关闭 eBPF。42 次故障注入后服务均自动恢复，
+从注入到流量复验通过用时 **16.923–18.331 秒**。**恢复期间有流量绕过接管。** 短测无法证明长期稳定性。
+
+| Arch 内核   | `uname -r`         | 恢复次数 | 至流量复验通过的耗时 |
+| ----------- | ------------------ | -------- | -------------------- |
+| `linux`     | `6.18.0-arch1-1`   | 14/14    | 17.000–18.144 秒     |
+| `linux-lts` | `6.18.67-1-lts`    | 14/14    | 16.923–18.331 秒     |
+| `linux-zen` | `7.3.8-zen1-1-zen` | 14/14    | 17.178–18.188 秒     |
+
+- **软件包与启动。** 每个内核上都用 pacman 安装 `0.1.0-1`，在服务运行时升级到 `0.1.0-3`，
+  回滚到 `0.1.0-1` 后卸载。sysusers 和 tmpfiles 钩子均已执行，配置和状态得以保留。
+  切换程序版本需要显式重启服务。另行全新安装 `0.1.0-3` 并手动启用服务后，关机再从同一磁盘冷启动，
+  服务自动启动，无需手动加载模块。
+- **故障恢复。** 删除 `inet xudao` 表、清空 `output_udp` 链，或逐一删除 IPv4、IPv6 下 TCP、UDP 的
+  策略规则或默认路由，每次都触发一次非零退出和一次自动重启。xudao 重建了自己的表、TUN 和
+  8 项路由配置，其他服务的表、规则和路由均保留。
+- **流量验证。** 每个内核的 10 项测试和 1 次冷启动后复测均覆盖双栈，通过本机监听器验证 TCP，
+  通过隔离的回显对端和 TUN 计数器验证 UDP。另有 3 次复测只验证 TCP。有效配置重载后，
+  `DIRECT` 和 `REJECT` 可在不重启进程的情况下切换。无效配置被拒，原策略继续生效。
+- **独立的 6.18 测试。** 两个 6.18 内核在不运行 systemd 的环境下均通过了[全部 7 项测试](../../linux-618.md)
+  和[接管健康检查](../../../tests/netns/capture_health.py)。7 项测试包括 eBPF 生命周期、转发和端口规则。
+  `df5b44b` 仅修改了 [eBPF 转发测试](../../../tests/netns/ebpf_direct.sh)。沿用原程序，仅复测这一项，两个内核均通过。
+- **HTTP 订阅。** 单独用包内程序运行[离线回环测试](linux-soak.md)，180 秒内完成 180 轮，全部通过。
+  提供者中断或返回无效内容时，缓存和路由策略保持不变。提供者恢复后更新成功。
+
 ## 按优先级排列的待验收项
 
-1. **日常可靠性。** 在[虚拟机测试](../../linux-618.md)基础上，分别在 `linux`、`linux-lts` 和
-   `linux-zen` 上验证软件包升级、重启与回滚。在笔记本上切换 Wi-Fi 和有线网络，测试挂起与恢复，
-   检查 DNS 和出站流量有无泄漏。连续 72 小时反复更新提供者并模拟中断，跟踪 RSS、
-   已打开的文件描述符数量和残留连接。
-2. **从 mihomo v1.19.34 迁移。** 用实际配置和仪表盘操作做回归测试。上游的
+1. **恢复与就绪。** 缩短流量可能绕过接管的时间窗口，等到服务能接管流量时再向 systemd 报告就绪。
+2. **笔记本实测。** 在真实笔记本上切换 Wi-Fi 和有线网络。每次切换后以及挂起再恢复后，
+   检查 DNS 和出站流量有无泄漏。
+3. **72 小时稳定性测试。** 反复更新提供者并模拟中断，跟踪 RSS、已打开的文件描述符数量和残留连接。
+4. **从 mihomo v1.19.34 迁移。** 用实际配置和仪表盘操作做回归测试。上游的
    [TUN 实现](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/listener/sing_tun/server.go)支持
    [协议栈选择和严格路由](https://wiki.metacubex.one/config/inbound/tun/)。
    xudao 忽略 `stack`，也不强制执行 `strict-route`。上游
    [解析器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/parser.go)接受 WireGuard 和 MASQUE，
    [xudao 出站类型](../../../crates/xudao-config/src/model.rs)尚未涵盖这两项。
-3. **dae v2.1.3 的网关能力。** 上游[示例](https://github.com/daeuniverse/dae/blob/v2.1.3/example.dae)支持为本机流量自动选择 WAN 接口，
+5. **dae v2.1.3 的网关能力。** 上游[示例](https://github.com/daeuniverse/dae/blob/v2.1.3/example.dae)支持为本机流量自动选择 WAN 接口，
    [路由指南](https://github.com/daeuniverse/dae/blob/v2.1.3/docs/en/configuration/routing.md)介绍了内核中的域名查找。
    xudao 的 [TC 规则编译器](../../../crates/xudao-rules/src/fast_path.rs)处理开头的 CIDR 规则及有限的
    IPv4 TCP 条件，域名和进程规则仍在用户态求值。还需在真实网卡上重复[测量](../../ebpf-port-rules.md#benchmark)，
