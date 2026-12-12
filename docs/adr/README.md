@@ -26,6 +26,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0037: Deferred HTTP providers at startup](0037-deferred-http-providers.md)
 - [0042: Controller and inbound access validation](0042-controller-and-inbound-access.md)
 - [0043: Offline and strict configuration checks](0043-offline-config-check.md)
+- [0045: Dashboard proxy selection and mode switching](0045-dashboard-switching.md)
 
 ## Outbounds
 
