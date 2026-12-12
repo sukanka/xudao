@@ -156,6 +156,33 @@ pub(super) fn id(value: &Value, expected: &str) -> bool {
     value == expected || value.as_u64().is_some_and(|n| expected.parse() == Ok(n))
 }
 
+// The shared lookup and (in hybrid mode) the UDP rule would both conflict
+// with a fresh reservation. Exempt at most one exact copy of each. The
+// independent capture snapshot still requires every installed rule and route.
+#[cfg(feature = "ebpf")]
+pub(super) fn exclude_owned(
+    routes: &[PolicyRoute],
+    ipv6: bool,
+    rules: &mut Vec<Value>,
+    local_table: &mut Vec<Value>,
+) {
+    for policy in routes.iter().filter(|route| route.ipv6 == ipv6) {
+        if let Some(index) = rules
+            .iter()
+            .position(|row| policy.rule_key(row) && policy.exact_rule(row))
+        {
+            rules.remove(index);
+        }
+        if !policy.udp
+            && let Some(index) = local_table
+                .iter()
+                .position(|row| policy.route_key(row) && policy.exact_default(row))
+        {
+            local_table.remove(index);
+        }
+    }
+}
+
 impl PolicyRoute {
     fn rule_key(&self, row: &Value) -> bool {
         let (mark, table, priority) = self.selectors();
@@ -305,6 +332,33 @@ mod tests {
         let ambiguous = status(vec![narrow, own]);
         assert_eq!(ambiguous, Presence::Ambiguous);
         ambiguous.remove(|| panic!("cannot safely delete the second rule"));
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[test]
+    fn only_one_exact_local_default_and_each_owned_rule_are_exempt() {
+        let local =
+            json!({"type":"2","dst":"default","dev":"lo","protocol":242,"scope":"254","flags":[]});
+        let tcp =
+            json!({"priority":100,"src":"all","fwmark":1,"fwmask":1,"table":2023,"protocol":242});
+        let udp =
+            json!({"priority":110,"src":"all","fwmark":2,"fwmask":2,"table":2024,"protocol":242});
+        let mut restricted = tcp.clone();
+        restricted["iif"] = json!("lan0");
+        let mut rules = vec![restricted.clone(), tcp.clone(), udp, tcp.clone()];
+        let mut routes = vec![local.clone(), local.clone()];
+        exclude_owned(
+            &[
+                policy(false, false),
+                policy(false, true),
+                policy(true, false),
+            ],
+            false,
+            &mut rules,
+            &mut routes,
+        );
+        assert_eq!(rules, [restricted, tcp]);
+        assert_eq!(routes, [local]);
     }
 
     #[test]

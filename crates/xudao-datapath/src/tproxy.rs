@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use xudao_proxy::{ConnectionMeta, Dialer, InboundType, Target, TargetHost, TrafficHandler};
 
@@ -319,9 +320,13 @@ async fn accept(
     delivery: Delivery,
     handler: Arc<dyn TrafficHandler>,
 ) {
+    // Only this accept loop owns the sender. Startup rollback aborts the loop
+    // and closes every handler's receiver, while rule reloads keep it alive.
+    let (lifetime, _) = watch::channel(());
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let mut shutdown = lifetime.subscribe();
                 let handler = Arc::clone(&handler);
                 let inbound = Arc::clone(&inbound);
                 tokio::spawn(async move {
@@ -332,7 +337,12 @@ async fn accept(
                         client_remote: None,
                         process: None,
                     };
-                    if let Err(error) = handle_connection(stream, meta, delivery, handler).await {
+                    let result = tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => return,
+                        result = handle_connection(stream, meta, delivery, handler) => result,
+                    };
+                    if let Err(error) = result {
                         tracing::debug!(%peer, %error, "tproxy connection closed with error");
                     }
                 });

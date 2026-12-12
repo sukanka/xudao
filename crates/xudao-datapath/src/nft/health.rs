@@ -89,6 +89,7 @@ impl Listing {
                         | "input_tcp"
                         | "postrouting_tcp"
                         | "tcp_socket_owner"
+                        | "stale_tcp"
                         | "direct"
                 )
             {
@@ -111,6 +112,7 @@ impl Listing {
         capture: Capture<'_>,
         block_quic: bool,
         tcp_socket: bool,
+        stale_guard: bool,
     ) -> Result<Vec<Rule>, DataPathError> {
         let socket = match capture {
             #[cfg(feature = "ebpf")]
@@ -129,6 +131,7 @@ impl Listing {
             ("postrouting_tcp", tcp_socket),
             ("tcp_socket_owner", tcp_socket),
             ("direct", tcp_socket),
+            ("stale_tcp", stale_guard),
         ] {
             if required && !self.rules.iter().any(|rule| rule.chain == chain) {
                 return Err(DataPathError::NftCapture(
@@ -362,7 +365,7 @@ mod tests {
     fn a_replacement_or_dormant_table_loses_capture() {
         let mut json = listing();
         let rules = parse(&json)
-            .capture_rules(hybrid(), false, false)
+            .capture_rules(hybrid(), false, false, false)
             .expect("rules");
         assert!(parse(&json).check(OWNER, Some(18), &rules).is_err());
         assert!(!parse(&json).table.owned_by(OWNER, Some(18)));
@@ -379,7 +382,7 @@ mod tests {
     fn extra_ebpf_rules_are_valid_but_cannot_mask_flushed_capture() {
         let mut json = listing();
         let rules = parse(&json)
-            .capture_rules(hybrid(), false, false)
+            .capture_rules(hybrid(), false, false, false)
             .expect("hybrid");
         let entries = json["nftables"].as_array_mut().expect("entries");
         entries.extend([
@@ -406,13 +409,22 @@ mod tests {
         json["nftables"].as_array_mut().expect("entries").pop();
         assert!(
             parse(&json)
-                .capture_rules(Capture::Tcp, false, false)
+                .capture_rules(Capture::Tcp, false, false, false)
                 .is_ok()
         );
-        assert!(parse(&json).capture_rules(hybrid(), false, false).is_err());
         assert!(
             parse(&json)
-                .capture_rules(Capture::Tcp, true, false)
+                .capture_rules(hybrid(), false, false, false)
+                .is_err()
+        );
+        assert!(
+            parse(&json)
+                .capture_rules(Capture::Tcp, false, false, true)
+                .is_err()
+        );
+        assert!(
+            parse(&json)
+                .capture_rules(Capture::Tcp, true, false, false)
                 .is_err()
         );
     }

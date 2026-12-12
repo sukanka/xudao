@@ -213,7 +213,11 @@ mod tests {
             kind: InboundType,
         ) -> xudao_proxy::Result<()> {
             self.0.send((target, meta, kind)).await.unwrap();
-            stream.write_all(b"ok").await.unwrap();
+            stream.write_all(b"ok").await?;
+            let mut byte = [0; 1];
+            while stream.read(&mut byte).await? != 0 {
+                stream.write_all(&byte).await?;
+            }
             Ok(())
         }
     }
@@ -256,6 +260,7 @@ mod tests {
         let mut tasks = sockets.spawn(&"transparent".into(), primary.port(), &handler);
         assert_eq!(tasks.len(), 2);
         tokio::time::timeout(Duration::from_secs(3), async {
+            let mut clients = Vec::new();
             for (task, target) in tasks.iter().zip(["203.0.113.7:7893", "[2001:db8::7]:7893"]) {
                 task.check().unwrap();
                 let socket = SockRef::from(&task.listener.socket);
@@ -285,17 +290,20 @@ mod tests {
                 let mut reply = [0; 2];
                 client.read_exact(&mut reply).await.unwrap();
                 assert_eq!(&reply, b"ok");
+                clients.push(client);
             }
             tasks[0].task.abort();
             assert!((&mut tasks[0].task).await.unwrap_err().is_cancelled());
             assert!(tasks[0].check().is_err());
             tasks[0].listener.check().unwrap();
+            assert_eq!(clients[0].read(&mut [0]).await.unwrap(), 0);
             tasks[1].check().unwrap();
+            clients[1].write_u8(42).await.unwrap();
+            assert_eq!(clients[1].read_u8().await.unwrap(), 42);
             let last = Arc::downgrade(&tasks[1].listener);
             drop(tasks);
-            while last.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
+            assert_eq!(clients[1].read(&mut [0]).await.unwrap(), 0);
+            assert!(last.upgrade().is_none());
         })
         .await
         .expect("private TCP delivery and shutdown");

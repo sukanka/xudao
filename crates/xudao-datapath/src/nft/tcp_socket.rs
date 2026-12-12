@@ -7,7 +7,7 @@ pub(super) use xudao_ebpf::abi::tcp_socket::{ASSIGNED_MARK, CONNTRACK_MARK, REQU
 
 use super::{
     Capture, DataPathError, DnsRedirect, Guard, MARK, OUTBOUND_MARK, SocketCapture, TcpRules,
-    UdpCapture, prepare_capture,
+    UdpCapture, prepare_capture, tcp_labels, tcp_owner_match,
 };
 
 #[cfg(test)]
@@ -69,8 +69,13 @@ impl TcpSocketCapture {
         let uid = rustix::process::geteuid().as_raw();
         let mut selection = String::new();
         let mut input = String::new();
+        // The mark remains observable, but can be inherited from a removed
+        // firewall or cleared on a reply. Only the connection labels persist
+        // as our proof that this flow deliberately skipped REDIRECT.
+        let labels = tcp_labels();
+        let owned = tcp_owner_match();
         let verified = format!(
-            "iifname \"lo\" meta l4proto tcp ct direction original ct mark {CONNTRACK_MARK:#x} ct status & (dnat | snat) == 0"
+            "iifname \"lo\" meta l4proto tcp ct direction original {owned} ct status & (dnat | snat) == 0"
         );
         let mut loopback = format!(
             "        {verified} meta mark {ASSIGNED_MARK:#x} ct state new {SYN} meta skuid {uid} counter accept comment \"xudao tcp socket assigned\"\n"
@@ -96,13 +101,15 @@ impl TcpSocketCapture {
             ),
         ] {
             let Some(port) = port else { continue };
+            // Read back the full signature before committing. If conntrack
+            // couldn't allocate labels the rule breaks and REDIRECT still runs.
             let _ = writeln!(
                 selection,
                 "        meta nfproto {family} {header} meta l4proto tcp meta mark 0 ct state new \
                  ct direction original ct status & (confirmed | dnat | snat) == 0 fib daddr type unicast \
                  tcp sport != {{ 0, 53 }} tcp dport != {{ 0, 53 }} ct original protocol tcp \
                  ct original proto-src != 53 ct original proto-dst != 53 {SYN} \
-                 ct mark 0 ct mark set {CONNTRACK_MARK:#x} return comment \"{tag}\""
+                 ct mark 0 ct label set {labels} {owned} ct mark set {CONNTRACK_MARK:#x} return comment \"{tag}\""
             );
             // NFT_BREAK on lookup failure skips the jump. Only a successful
             // lookup can ever reach the owner checks, even for TIME_WAIT.
@@ -135,7 +142,7 @@ impl TcpSocketCapture {
         type route hook output priority -99; policy accept;
         meta mark {OUTBOUND_MARK:#x} return
         meta l4proto tcp meta mark {REQUEST_MARK:#x} drop
-        meta l4proto tcp ct direction original ct mark {CONNTRACK_MARK:#x} meta mark set {REQUEST_MARK:#x}
+        meta l4proto tcp ct direction original {owned} meta mark set {REQUEST_MARK:#x}
     }}
 
     chain input_tcp {{
@@ -145,7 +152,7 @@ impl TcpSocketCapture {
     chain postrouting_tcp {{
         type filter hook postrouting priority filter; policy accept;
         oifname != "lo" meta l4proto tcp meta mark {{ {ASSIGNED_MARK:#x}, {REQUEST_MARK:#x} }} drop
-        oifname != "lo" meta l4proto tcp ct direction original ct mark {CONNTRACK_MARK:#x} drop
+        oifname != "lo" meta l4proto tcp ct direction original {owned} drop
     }}
 "#,
         );
