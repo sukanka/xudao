@@ -9,6 +9,7 @@ Use a trusted embedded build and the prerequisites of ebpf_udp_socket.py.
 All IP traffic and firewall changes stay in its three disposable namespaces.
 """
 
+import re
 import select
 import socket
 import subprocess
@@ -218,10 +219,23 @@ class Traffic:
         client.settimeout(4)
         require(select.select([], [client], [], 4)[1], "no handshake after SYN retry")
 
-    def tcp(self, host, path, *, port=TCP_PORT, source=None, bind=0, mark=0, hold=None):
+    def tcp(
+        self,
+        host,
+        path,
+        *,
+        port=TCP_PORT,
+        source=None,
+        bind=0,
+        mark=0,
+        ip_options=False,
+        hold=None,
+    ):
         target = (host, port)
         peer = peer_key("wan_tcp" if source else "socks_tcp", *target, source)
         label = f"{path} {peer} mark={mark:#x}"
+        if ip_options:
+            label += " IP_OPTIONS"
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         with self.observe(label, path, peer), ExitStack() as temporary:
             client = (hold or temporary).enter_context(socket.socket(family))
@@ -232,7 +246,7 @@ class Traffic:
                 client.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", bind))
             if mark:
                 client.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
-            if path == "fallback":
+            if ip_options:
                 client.setsockopt(
                     socket.IPPROTO_IP, socket.IP_OPTIONS, bytes.fromhex("01010100")
                 )
@@ -300,6 +314,8 @@ def exercise(traffic, client, dns, tun, daemon, config, log):
         require(
             "TCP query from" in read_line(dns, 3), "IPv6 DNS did not bypass capture"
         )
+        # IHL > 5 fails socket selection in OUTPUT, before the TCX hook.
+        traffic.tcp(PROXY4, "redirect", ip_options=True)
         traffic.block_output()
         held = []
         for proxy, direct, _, _, gateway in udp.FAMILIES:
@@ -307,8 +323,8 @@ def exercise(traffic, client, dns, tun, daemon, config, log):
             held.append((stream, proxy, gateway))
             if not combined:
                 traffic.tcp(direct, "assigned", source=gateway, bind=udp.DIRECT_SOURCE)
-            traffic.tcp(proxy, "assigned", port=INBOUND_PORT)
-        traffic.tcp(PROXY4, "fallback")
+            # TCX finds the wildcard listener at this port and defers to TPROXY.
+            traffic.tcp(proxy, "fallback", port=INBOUND_PORT)
         traffic.tcp(PROXY4, "retry")
 
         # With UDP sockets enabled the only topology change is tcp_socket.
@@ -465,8 +481,12 @@ def run(args):
                 diagnosis = log.read_text()[offset:]
                 require(
                     "lost datapath delivery prerequisites" in diagnosis
-                    and "TCP" in diagnosis,
-                    "missing TCP link loss diagnosis",
+                    and re.search(r"\bE_TCP_SOCKET_LINK\b", diagnosis),
+                    "missing E_TCP_SOCKET_LINK diagnosis",
+                )
+                print(
+                    "ok owned TCP TCX link loss detected (E_TCP_SOCKET_LINK)",
+                    flush=True,
                 )
             else:
                 stop(daemon)
