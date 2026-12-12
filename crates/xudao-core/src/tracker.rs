@@ -67,6 +67,8 @@ pub struct ConnectionRecord {
     /// Flow ingress as observed by the caller that accepted it.
     pub inbound_type: InboundType,
     pub started: SystemTime,
+    /// Canonical names in selection order, outermost first.
+    groups: Vec<String>,
     upload: AtomicU64,
     download: AtomicU64,
     closed: AtomicBool,
@@ -81,6 +83,11 @@ impl ConnectionRecord {
 }
 
 impl ConnectionRecord {
+    /// The selected route in mihomo wire order, from leaf to outermost group.
+    pub fn chains(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.outbound.as_str()).chain(self.groups.iter().rev().map(String::as_str))
+    }
+
     pub fn upload(&self) -> u64 {
         self.upload.load(Ordering::Relaxed)
     }
@@ -138,7 +145,7 @@ impl Tracker {
         info: ConnectionInfo,
         network: ConnectionNetwork,
     ) -> Option<TrackedConnection> {
-        self.track_with_inbound_type(info, network, InboundType::Unknown)
+        self.track_with_inbound_type(info, network, InboundType::Unknown, Vec::new())
     }
 
     pub(crate) fn track_with_inbound_type(
@@ -146,6 +153,7 @@ impl Tracker {
         info: ConnectionInfo,
         network: ConnectionNetwork,
         inbound_type: InboundType,
+        groups: Vec<String>,
     ) -> Option<TrackedConnection> {
         let mut inner = lock(&self.inner);
         if inner.active.len() >= self.max_connections {
@@ -166,6 +174,7 @@ impl Tracker {
             destination_ip: info.destination_ip,
             destination_port: info.destination_port,
             outbound: info.outbound,
+            groups,
             rule: info.rule,
             uid: info.uid,
             process_name: info.process_name,
@@ -380,8 +389,30 @@ mod tests {
             .track_with_network(info("example.org"), ConnectionNetwork::Udp)
             .expect("track UDP");
         assert_eq!(tcp.record().network, ConnectionNetwork::Tcp);
+        assert!(tcp.record().chains().eq(["proxy"]));
         assert_eq!(udp.record().network, ConnectionNetwork::Udp);
+        assert!(udp.record().chains().eq(["proxy"]));
         assert_eq!(udp.record().network.as_str(), "udp");
+    }
+
+    #[test]
+    fn snapshot_lists_the_leaf_before_its_groups() {
+        let tracker = Arc::new(Tracker::new(1));
+        let _tracked = tracker
+            .track_with_inbound_type(
+                info("example.com"),
+                ConnectionNetwork::Udp,
+                InboundType::Unknown,
+                vec!["GLOBAL".into(), "Outer".into(), "Inner".into()],
+            )
+            .expect("track");
+        let snapshot = tracker.snapshot();
+        let record = &snapshot.connections[0];
+        assert_eq!(record.outbound, "proxy");
+        assert_eq!(
+            record.chains().collect::<Vec<_>>(),
+            ["proxy", "Inner", "Outer", "GLOBAL"]
+        );
     }
 
     #[test]
