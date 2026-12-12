@@ -990,6 +990,65 @@ An invalid reload leaves the running configuration in place. Restart the daemon
 after changing a listen address or the API secret.
 [ADR 0042](adr/0042-controller-and-inbound-access.md) · [zh-CN](i18n/zh-CN/config.md)
 
+### Including one mihomo YAML file
+
+Native TOML version 1 accepts one optional top-level `include` key before any
+table.
+
+```toml
+version = 1
+include = "mihomo.yaml"
+
+[general]
+log_level = "debug"
+
+[inbounds.mixed]
+listen = "127.0.0.1:7891"
+```
+
+The included `mihomo.yaml` provides the base configuration. TOML overrides its
+`log-level` and mixed listener, and its rules stay inherited.
+
+```yaml
+mixed-port: 7890
+log-level: warn
+rules:
+  - DOMAIN-SUFFIX,example.com,REJECT
+  - MATCH,DIRECT
+```
+
+`include` accepts one local `.yaml` or `.yml` file. It rejects lists, globs,
+URLs, and nested includes. A relative path resolves from the outer TOML
+directory. `-d/--directory` still sets the data directory for providers and geo
+data, and include resolution ignores it. Each file has its own size limit.
+Missing files, wrong extensions, and open failures fail before validation. The
+included YAML must parse and type-check first. Validation then applies to the
+merged configuration, so the YAML can omit values that TOML supplies, such as
+an inbound port. An HTTP provider cache cannot share the path of either config
+file.
+
+TOML values override the base configuration as follows.
+
+- `general`, `profile`, `api`, `dns`, `tun`, `ebpf`, and `sniffer` merge field by
+  field, and `dns.hosts` merges by host name. Explicit TOML `false`, `0`, empty
+  strings, and empty lists win. A TOML `[api]` table can set only `secret` and
+  inherit the other API fields. Top-level YAML `hosts` maps to `[dns.hosts]`.
+- `inbounds`, `outbounds`, `proxy-groups`, and `rule-providers` replace a
+  same-named included entry as one unit. Other entries remain.
+- Declaring `[[rules]]` replaces the included list entirely. `rules = []` clears
+  it, and an absent `rules` key keeps the included rules.
+
+Validate the pair offline before reloading.
+
+```sh
+xudao check --offline -f xudao.toml
+```
+
+A full reload reads both files as one snapshot, and an invalid reload keeps the
+active configuration. When only subscriptions are updated, the last loaded
+configuration remains in use. Unrelated edits wait for a full reload.
+[ADR 0047](adr/0047-mihomo-dropin.md)
+
 ## 5. mihomo YAML frontend
 
 The frontend is a typed mapping layer, not a generic YAML-to-TOML dump. It

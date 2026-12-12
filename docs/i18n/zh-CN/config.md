@@ -1,3 +1,44 @@
+# 引用单个 mihomo YAML 文件
+
+原生 TOML 版本 1 支持一个可选的顶层 `include` 键，须放在任何表头之前。
+
+```toml
+version = 1
+include = "mihomo.yaml"
+
+[general]
+log_level = "debug"
+
+[inbounds.mixed]
+listen = "127.0.0.1:7891"
+```
+
+同目录的 `mihomo.yaml` 提供基础配置。TOML 覆盖它的 `log-level` 和 mixed 监听地址，基础配置中的规则继续生效。
+
+```yaml
+mixed-port: 7890
+log-level: warn
+rules:
+  - DOMAIN-SUFFIX,example.com,REJECT
+  - MATCH,DIRECT
+```
+
+`include` 只接受一个本地 `.yaml` 或 `.yml` 文件，不支持列表、glob、URL 或嵌套引用。相对路径按外层 TOML 文件所在目录解析。`-d/--directory` 仍用于 provider 和 GEO 数据，不影响引用路径。每个文件分别受大小限制。文件缺失、扩展名错误或打开失败都会在校验前报错。引用的 YAML 必须先通过解析和类型检查，随后对合并后的配置执行校验，因此 YAML 可以省略由 TOML 提供的值，例如入站端口。HTTP provider 缓存不能与任一配置文件的路径相同。
+
+TOML 按以下规则覆盖基础配置。
+
+- `general`、`profile`、`api`、`dns`、`tun`、`ebpf` 和 `sniffer` 按字段覆盖，`dns.hosts` 按主机名覆盖。TOML 中显式写出的 `false`、`0`、空字符串和空列表也会覆盖基础配置。`[api]` 中可以只设置 `secret`，其余 API 字段继续继承。YAML 顶层的 `hosts` 映射到 `[dns.hosts]`。
+- `inbounds`、`outbounds`、`proxy-groups` 和 `rule-providers` 中的同名条目整体替换基础配置中的条目，其他条目保留。
+- 声明 `[[rules]]` 会整体替换基础配置的规则，`rules = []` 会清空规则，省略 `rules` 时保留基础规则。
+
+重载前离线校验这对文件。
+
+```sh
+xudao check --offline -f xudao.toml
+```
+
+重载会把两个文件作为一个快照读取，无效重载保留当前配置。只更新订阅时，仍使用上次加载的配置。其他修改需等待下一次重载。 [ADR 0047](../../adr/0047-mihomo-dropin.md)
+
 # Linux 进程归属
 
 `find-process-mode` 控制新连接和 UDP 流的进程查询时机。默认的 `strict` 在规则执行到进程或 UID 条件时查询，`always` 也为面板查询可执行文件，`off` 关闭查询。[Linux 连接进程归属](linux-process.md)
