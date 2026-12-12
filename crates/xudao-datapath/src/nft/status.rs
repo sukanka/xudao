@@ -185,18 +185,18 @@ impl CaptureStatus {
 
     fn attachments(&mut self, result: Result<Vec<u8>, DataPathError>) {
         let reason = match result {
-            Ok(bytes) => match links(&bytes, self) {
-                Some(()) if self.lan_interfaces.is_none() => {
-                    "returned an invalid or oversized LAN interface list"
+            Ok(bytes) if links(&bytes, self).is_some() => {
+                if self.tcp_socket.tcx == "unknown" || self.udp_socket.tcx == "unknown" {
+                    self.diagnostics
+                        .push("bpftool returned incomplete lo TCX details".into());
                 }
-                Some(())
-                    if self.tcp_socket.tcx == "unknown" || self.udp_socket.tcx == "unknown" =>
-                {
-                    "returned incomplete TCX details"
+                if self.lan_interfaces.is_none() {
+                    self.diagnostics
+                        .push("bpftool returned incomplete or oversized LAN ingress data".into());
                 }
-                Some(()) => return,
-                None => "returned an invalid attachment listing",
-            },
+                return;
+            }
+            Ok(_) => "returned an invalid attachment listing",
             Err(error) => failure(&error),
         };
         self.diagnostics.push(format!("bpftool {reason}"));
@@ -209,11 +209,18 @@ fn missing_table(stderr: &str) -> bool {
     !denied(stderr)
         && stderr
             .lines()
-            .any(|line| line.trim() == "list table inet xudao")
-        && stderr.lines().any(|line| {
-            line.starts_with("Error: No such file or directory")
-                || line.starts_with("Error: Could not process rule: No such file or directory")
-        })
+            .zip(stderr.lines().skip(1))
+            .any(|(error, query)| {
+                let message = error
+                    .split_once("; did you mean")
+                    .map_or(error, |(msg, _)| msg);
+                query.trim() == "list table inet xudao"
+                    && matches!(
+                        message,
+                        "Error: No such file or directory"
+                            | "Error: Could not process rule: No such file or directory"
+                    )
+            })
 }
 
 fn denied(stderr: &str) -> bool {
@@ -241,43 +248,70 @@ fn links(bytes: &[u8], report: &mut CaptureStatus) -> Option<()> {
         None => &net,
         _ => return None,
     };
-    let tc = record["tc"].as_array()?;
-    if tc.iter().any(|l| !l["kind"].is_string()) {
+    if record.get("error").is_some() {
         return None;
     }
-    let tcx = |program: &str| {
-        let mut state = "absent";
-        for link in tc.iter().filter(|l| l["kind"] == "tcx/ingress") {
-            match (link["devname"].as_str(), link["name"].as_str()) {
-                (Some("lo"), Some(name)) if name == program => return "attached",
-                (Some("lo"), None) | (None, _) => state = "unknown",
-                _ => {}
-            }
-        }
-        state
-    };
-    report.tcp_socket.tcx = tcx("xudao_tcp_sock");
-    report.udp_socket.tcx = tcx("xudao_udp_sock");
+    let tc = record["tc"].as_array()?;
+    report.tcp_socket.tcx = tcx(tc, "xudao_tcp_sock");
+    report.udp_socket.tcx = tcx(tc, "xudao_udp_sock");
     report.lan_interfaces = lan_interfaces(tc);
     Some(())
+}
+
+fn detail<'a>(link: &'a Value, field: &str) -> Option<&'a str> {
+    link[field].as_str().filter(|s| {
+        !s.trim().is_empty()
+            && !s.contains(char::is_control)
+            && !(field == "kind" && *s == "unknown")
+    })
+}
+
+// LAN interfaces come from the classifier's interface list, which allows
+// Linux names such as lan+0 that the TUN creator deliberately disallows.
+fn device(link: &Value) -> Option<&str> {
+    detail(link, "devname").filter(|name| {
+        name.len() < libc::IFNAMSIZ
+            && !matches!(*name, "." | "..")
+            && !name.contains(['/', ':'])
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+fn tcx(tc: &[Value], program: &str) -> &'static str {
+    let mut state = "absent";
+    for link in tc {
+        // A service UID can see prog_id without the program name. Only a
+        // positive identification or an unrelated field resolves that row.
+        match (detail(link, "kind"), device(link), detail(link, "name")) {
+            (Some(kind), _, _) if kind != "tcx/ingress" => continue,
+            (_, Some(dev), _) if dev != "lo" => continue,
+            (_, _, Some(name)) if name != program => continue,
+            (Some(_), Some(_), Some(_)) => return "attached",
+            _ => state = "unknown",
+        }
+    }
+    state
 }
 
 fn lan_interfaces(tc: &[Value]) -> Option<Vec<String>> {
     let mut names = std::collections::BTreeSet::new();
     for link in tc {
-        if matches!(link["kind"].as_str(), Some("clsact/ingress" | "ingress"))
-            && link["name"].as_str()? == "xudao_classify"
-            && link["devname"] != "lo"
-        {
-            let name = link["devname"].as_str()?;
-            crate::tun::validate_device_name(name).ok()?;
-            names.insert(name.to_owned());
-            if names.len() > 128 {
-                return None;
+        // Aya uses a classic clsact filter. A nameless filter on lo or a
+        // TCX attachment cannot hide a forwarded classifier.
+        match (detail(link, "kind"), device(link), detail(link, "name")) {
+            (Some(kind), _, _) if !matches!(kind, "clsact/ingress" | "ingress") => continue,
+            (_, Some("lo"), _) => continue,
+            (_, _, Some(name)) if name != "xudao_classify" => continue,
+            (Some(_), Some(dev), Some(_)) => {
+                names.insert(dev);
+                if names.len() > 128 {
+                    return None;
+                }
             }
+            _ => return None,
         }
     }
-    Some(names.into_iter().collect())
+    Some(names.into_iter().map(str::to_owned).collect())
 }
 
 // An absent FIB table can abort an ip batch. Inspect each object separately so
@@ -298,38 +332,78 @@ fn route(ipv6: bool, udp: bool, device: &str, deadline: Instant) -> Route {
     Route {
         family: if ipv6 { "ipv6" } else { "ipv4" },
         table,
-        rule: presence(rule, "priority", |row| policy.matches_rule(row)),
+        rule: presence(rule, rule_row, |row| policy.matches_rule(row)),
         default: match default {
             Err(DataPathError::CommandFailed { stderr, .. })
-                if !denied(&stderr) && stderr.contains("FIB table does not exist") =>
+                if !denied(&stderr)
+                    && stderr.lines().next().is_some_and(|line| {
+                        matches!(
+                            line.trim_end_matches('.'),
+                            "Error: ipv4: FIB table does not exist"
+                                | "Error: ipv6: FIB table does not exist"
+                                | "Error: FIB table does not exist"
+                        )
+                    }) =>
             {
                 "absent"
             }
-            result => presence(result, "dst", |row| policy.matches_default(row)),
+            result => presence(result, default_row, |row| policy.matches_default(row)),
         },
         device: policy.device,
     }
 }
 
+// Numeric, detailed ip output includes a protocol even on foreign entries.
+// A rule without a mark or an explicit mask is a valid non-match. A rule
+// without a table must have another action (e.g. blackhole or goto).
+fn rule_row(row: &Value) -> bool {
+    let numeric = |v: &Value| super::mark_number(v).is_some();
+    numeric(&row["priority"])
+        && numeric(&row["protocol"])
+        && (numeric(&row["table"])
+            || numeric(&row["goto"])
+            || row["action"].is_string()
+            || row["action"].is_u64())
+        && row.get("fwmark").is_none_or(numeric)
+        && row.get("fwmask").is_none_or(numeric)
+}
+
+fn default_row(row: &Value) -> bool {
+    matches!(row["dst"].as_str(), Some("default" | "0.0.0.0/0" | "::/0"))
+        && super::mark_number(&row["protocol"]).is_some()
+        && (row["dev"].as_str().is_some_and(|s| !s.is_empty())
+            || row["nexthops"].is_array()
+            || matches!(
+                row["type"].as_str(),
+                Some("blackhole" | "unreachable" | "prohibit" | "throw")
+            )
+            || matches!(super::mark_number(&row["type"]), Some(6..=9)))
+        && row.get("flags").is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|flags| flags.iter().all(Value::is_string))
+        })
+}
+
 fn presence(
     result: Result<Vec<u8>, DataPathError>,
-    field: &str,
+    valid: impl Fn(&Value) -> bool,
     matches: impl Fn(&Value) -> bool,
 ) -> &'static str {
-    match result
+    let Some(rows) = result
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
-    {
-        Some(rows) if rows.iter().any(matches) => "present",
-        Some(rows)
-            if rows
-                .iter()
-                .all(|row| row[field].is_number() || row[field].is_string()) =>
-        {
-            "absent"
+    else {
+        return "unknown";
+    };
+    let mut state = "absent";
+    for row in &rows {
+        if !valid(row) {
+            state = "unknown";
+        } else if matches(row) {
+            return "present";
         }
-        _ => "unknown",
     }
+    state
 }
 
 fn counts(f: &mut fmt::Formatter<'_>, counters: &[(&str, &Option<Counter>)]) -> fmt::Result {
@@ -359,38 +433,61 @@ impl fmt::Display for CaptureStatus {
                 c.prerouting, c.output_nat, c.output_udp
             )?;
         }
-        write!(f, "\nCounters (packets/bytes)")?;
         let (local, tcp, udp) = (&self.local_tcp, &self.tcp_socket, &self.udp_socket);
+        let has_rules = |state| matches!(state, "present" | "incomplete");
+        if [local.rules, tcp.rules, udp.rules]
+            .into_iter()
+            .any(has_rules)
+        {
+            write!(f, "\nCounters (packets/bytes)")?;
+        }
         write!(f, "\nLocal TCP   rules={}", local.rules)?;
-        counts(f, &[("DIRECT", &local.direct)])?;
+        if has_rules(local.rules) {
+            counts(f, &[("DIRECT", &local.direct)])?;
+        }
         write!(f, "\nTCP socket  rules={} tcx={}", tcp.rules, tcp.tcx)?;
-        counts(
-            f,
-            &[
-                ("assigned", &tcp.assigned),
-                ("fallback", &tcp.fallback),
-                ("established", &tcp.established),
-                ("drop", &tcp.drop),
-            ],
-        )?;
+        if has_rules(tcp.rules) {
+            counts(
+                f,
+                &[
+                    ("assigned", &tcp.assigned),
+                    ("fallback", &tcp.fallback),
+                    ("established", &tcp.established),
+                    ("drop", &tcp.drop),
+                ],
+            )?;
+        }
         write!(f, "\nUDP socket  rules={} tcx={}", udp.rules, udp.tcx)?;
-        counts(
-            f,
-            &[
-                ("assigned", &udp.assigned),
-                ("fallback", &udp.fallback),
-                ("forwarded", &udp.forwarded),
-            ],
-        )?;
-        write!(
-            f,
-            "\nLAN ingress  {}",
-            match self.lan_interfaces.as_deref() {
-                None => "unknown".into(),
-                Some([]) => "none".into(),
-                Some(names) => names.join(", "),
+        if has_rules(udp.rules) {
+            counts(
+                f,
+                &[
+                    ("assigned", &udp.assigned),
+                    ("fallback", &udp.fallback),
+                    ("forwarded", &udp.forwarded),
+                ],
+            )?;
+        }
+        write!(f, "\nLAN ingress  ")?;
+        match self.lan_interfaces.as_deref() {
+            None => write!(f, "unknown")?,
+            Some([]) => write!(f, "none")?,
+            Some(names) => {
+                for (i, name) in names.iter().enumerate() {
+                    if i != 0 {
+                        write!(f, ", ")?;
+                    }
+                    if matches!(name.as_str(), "none" | "unknown")
+                        || name.contains([',', '"', '\\'])
+                        || !name.is_ascii()
+                    {
+                        write!(f, "{name:?}")?;
+                    } else {
+                        write!(f, "{name}")?;
+                    }
+                }
             }
-        )?;
+        }
         for route in &self.routes {
             write!(
                 f,
