@@ -206,12 +206,14 @@ struct NftGuard;
 
 impl NftGuard {
     fn install() -> Self {
-        let script = "\
-add table inet xudao
-add chain inet xudao prerouting { type filter hook prerouting priority mangle; policy accept; }
+        let pid = std::process::id();
+        let script = format!(
+            r#"add table inet xudao {{ comment "xudao-datapath pid={pid} tun="; }}
+add chain inet xudao prerouting {{ type filter hook prerouting priority mangle; policy accept; }}
 add chain inet xudao direct
 add chain inet xudao ebpf_admit
-";
+"#
+        );
         let mut child = Command::new("nft")
             .args(["-f", "-"])
             .stdin(Stdio::piped())
