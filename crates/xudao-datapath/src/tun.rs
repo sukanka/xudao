@@ -1,11 +1,13 @@
-//! Hybrid Linux datapath: nftables TPROXY for TCP plus a TUN device for UDP.
+//! Hybrid Linux datapath: TCP TPROXY plus UDP via TUN or transparent sockets.
 //!
 //! UDP cannot use TPROXY for locally generated datagrams because the kernel
 //! rejects `tproxy` in the output hook. REDIRECT loses the original destination
 //! for UDP. The hybrid therefore marks UDP in a route-type nftables output
 //! chain (and in prerouting for forwarded traffic), policy-routes it into a TUN
 //! device, and reconstructs replies from the original destination in the IP
-//! header. TCP keeps using the existing TPROXY/redirect backend.
+//! header. The opt-in eBPF backend uses loopback assignment and prerouting
+//! TPROXY to receive intact UDP datagrams on sockets instead. Both backends
+//! share the UDP relay and keep TCP on TPROXY/redirect.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -29,6 +31,9 @@ use xudao_proxy::{ConnectionMeta, InboundType, ProxyError, Target, TargetHost, T
 use crate::nft::{self, UdpCapture};
 use crate::tproxy;
 use crate::{DataPathError, OUTBOUND_MARK};
+
+#[cfg(any(feature = "ebpf", test))]
+mod socket;
 
 /// Device name used when the hybrid TUN configuration omits one.
 pub const DEFAULT_DEVICE: &str = "xudao0";
@@ -75,10 +80,59 @@ pub struct HybridOptions {
 
 pub struct HybridServer {
     local_addr: SocketAddr,
-    device: String,
-    handles: Vec<JoinHandle<()>>,
+    // Field drop order stops capture first, then the listeners, then the TCX
+    // link and its sockets (or the TUN device).
     kernel: nft::Guard,
-    _tun: TunDevice,
+    tasks: ListenerTasks,
+    udp: UdpBackend,
+}
+
+enum UdpBackend {
+    Tun(TunDevice),
+    #[cfg(feature = "ebpf")]
+    Socket {
+        link: Box<crate::ebpf::UdpSocketLink>,
+        sockets: Arc<socket::Sockets>,
+    },
+}
+
+struct ListenerTasks {
+    tcp: JoinHandle<()>,
+    tcp_v6: Option<JoinHandle<()>>,
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
+impl ListenerTasks {
+    fn udp_running(&self) -> bool {
+        !self.reader.is_finished() && !self.writer.is_finished()
+    }
+
+    #[cfg(any(feature = "ebpf", test))]
+    fn ipv4_tcp_running(&self, local_addr: SocketAddr) -> bool {
+        local_addr.is_ipv4() && !self.tcp.is_finished()
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.tcp.is_finished() || self.tcp_v6.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err(io::Error::other("transparent TCP accept loop stopped"));
+        }
+        if !self.udp_running() {
+            return Err(io::Error::other("transparent UDP reader or writer stopped"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ListenerTasks {
+    fn drop(&mut self) {
+        self.tcp.abort();
+        if let Some(task) = &self.tcp_v6 {
+            task.abort();
+        }
+        self.reader.abort();
+        self.writer.abort();
+    }
 }
 
 impl HybridServer {
@@ -86,36 +140,49 @@ impl HybridServer {
         self.local_addr
     }
 
-    /// Blocking check of installed nftables rules and TCP/UDP capture policy routing.
+    /// Blocking check of installed rules, policy routing and socket delivery.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
-        self.kernel.check_capture()
+        self.kernel.check_capture()?;
+        match &self.udp {
+            UdpBackend::Tun(_) => self.tasks.check()?,
+            #[cfg(feature = "ebpf")]
+            UdpBackend::Socket { link, sockets } => {
+                self.tasks
+                    .check()
+                    .map_err(DataPathError::UdpSocketCapture)?;
+                sockets.check().map_err(DataPathError::UdpSocketCapture)?;
+                link.check().map_err(DataPathError::UdpSocketLink)?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "ebpf")]
     pub(crate) fn udp_relay_is_running(&self) -> bool {
-        // Both the writer and reader are spawned before any TCP accept loops.
-        self.handles
-            .get(..2)
-            .is_some_and(|tasks| tasks.iter().all(|task| !task.is_finished()))
+        // PROXY_UDP4 requires a live TUN and table 2024, even if the socket
+        // backend is successfully serving UDP on the same relay.
+        matches!(self.udp, UdpBackend::Tun(_)) && self.tasks.udp_running()
     }
 
     #[cfg(feature = "ebpf")]
     pub(crate) fn ipv4_tcp_capture_is_running(&self) -> bool {
-        // The primary accept loop follows the TUN writer and reader.
-        self.local_addr.is_ipv4() && self.handles.get(2).is_some_and(|task| !task.is_finished())
+        self.tasks.ipv4_tcp_running(self.local_addr)
     }
 
+    /// Name of the owned TUN, or the empty string for socket capture.
     pub fn device(&self) -> &str {
-        &self.device
+        match &self.udp {
+            UdpBackend::Tun(tun) => &tun.name,
+            #[cfg(feature = "ebpf")]
+            UdpBackend::Socket { .. } => "",
+        }
     }
 }
 
-impl Drop for HybridServer {
-    fn drop(&mut self) {
-        for handle in &self.handles {
-            handle.abort();
-        }
-    }
+enum UdpMode {
+    Tun,
+    #[cfg(feature = "ebpf")]
+    Socket,
 }
 
 /// Start the hybrid datapath.
@@ -132,12 +199,37 @@ pub async fn start_with_dns_socket_modes(
     options: HybridOptions,
     ipv6_only: (bool, bool),
 ) -> Result<HybridServer, DataPathError> {
+    start_inner(&options, ipv6_only, UdpMode::Tun)
+}
+
+/// Try transparent UDP sockets with loopback eBPF assignment. If optional,
+/// retry with the hybrid only after all resources from the attempt have dropped.
+#[cfg(feature = "ebpf")]
+pub async fn start_with_udp_socket(
+    options: HybridOptions,
+    ipv6_only: (bool, bool),
+    required: bool,
+) -> Result<HybridServer, DataPathError> {
+    match start_inner(&options, ipv6_only, UdpMode::Socket) {
+        Err(error) if !required => {
+            tracing::warn!(
+                code = "ebpf.udp_socket.fallback",
+                %error,
+                "eBPF UDP socket datapath unavailable, falling back to hybrid TPROXY/TUN"
+            );
+            start_with_dns_socket_modes(options, ipv6_only).await
+        }
+        result => result,
+    }
+}
+
+fn start_inner(
+    options: &HybridOptions,
+    ipv6_only: (bool, bool),
+    mode: UdpMode,
+) -> Result<HybridServer, DataPathError> {
     // A new TUN can inherit IPv6 settings different from all existing links.
     let ipv6_udp = ipv6_enabled()?;
-    let mut tun = TunDevice::create(
-        options.tun_device.as_deref(),
-        options.tun_mtu.unwrap_or(DEFAULT_MTU),
-    )?;
     let (listener, listener_v6) =
         tproxy::bind_transparent_pair(options.tcp_listen, options.tcp_port_fallback, ipv6_udp)?;
     let local_addr = listener.local_addr()?;
@@ -173,30 +265,6 @@ pub async fn start_with_dns_socket_modes(
         .map(nft::DnsListener::udp_targets)
         .unwrap_or_default();
 
-    let kernel = nft::apply(
-        tcp_port,
-        dns_redirect,
-        options.block_quic,
-        ipv6_tcp,
-        Some(UdpCapture {
-            device: &tun.name,
-            ipv6: ipv6_udp,
-            dns_targets,
-            route_exclude: &options.route_exclude,
-        }),
-    )?;
-
-    let file = tun
-        .take_file()
-        .ok_or_else(|| DataPathError::Tun("TUN descriptor is missing".to_string()))?;
-    // SAFETY: `file` is a newly opened `/dev/net/tun` descriptor. Ownership is
-    // transferred to `AsyncFd`, nothing else registers or closes it, and the
-    // descriptor stays open until the `AsyncFd` is dropped.
-    let tun_fd = Arc::new(
-        unsafe { AsyncFd::register(file) }
-            .map_err(|error| DataPathError::Tun(format!("cannot register TUN fd: {error}")))?,
-    );
-
     let inbound: Arc<str> = Arc::from(options.inbound.as_str());
     let (relay, replies) = UdpRelay::new(
         Arc::clone(&inbound),
@@ -204,43 +272,122 @@ pub async fn start_with_dns_socket_modes(
         dns_targets,
         Arc::clone(&options.handler),
     );
-    let mut handles = Vec::with_capacity(4);
-    handles.push(tokio::spawn(writer_loop(Arc::clone(&tun_fd), replies)));
-    handles.push(tokio::spawn(reader_loop(tun_fd, relay)));
-    handles.push(tokio::spawn(tproxy::accept_loop(
+    // No listener task may outlive a failed attempt. Register descriptors
+    // and finish all fallible setup before spawning even the first task.
+    let (kernel, udp, reader, writer) = match mode {
+        UdpMode::Tun => {
+            let mut tun = TunDevice::create(
+                options.tun_device.as_deref(),
+                options.tun_mtu.unwrap_or(DEFAULT_MTU),
+            )?;
+            let file = tun
+                .take_file()
+                .ok_or_else(|| DataPathError::Tun("TUN descriptor is missing".into()))?;
+            // SAFETY: AsyncFd takes sole ownership of the newly opened,
+            // nonblocking TUN descriptor until deregistration and close.
+            let fd =
+                Arc::new(unsafe { AsyncFd::register(file) }.map_err(|error| {
+                    DataPathError::Tun(format!("cannot register TUN fd: {error}"))
+                })?);
+            let kernel = nft::apply(
+                tcp_port,
+                dns_redirect,
+                options.block_quic,
+                ipv6_tcp,
+                Some(UdpCapture {
+                    device: &tun.name,
+                    ipv6: ipv6_udp,
+                    dns_targets,
+                    route_exclude: &options.route_exclude,
+                }),
+            )?;
+            let writer = tokio::spawn(writer_loop(Arc::clone(&fd), replies));
+            let reader = tokio::spawn(reader_loop(fd, relay));
+            (kernel, UdpBackend::Tun(tun), reader, writer)
+        }
+        #[cfg(feature = "ebpf")]
+        UdpMode::Socket => {
+            let sockets =
+                Arc::new(socket::Sockets::bind(ipv6_udp).map_err(DataPathError::UdpSocketCapture)?);
+            let (v4, v6) = sockets.listeners();
+            let link =
+                crate::ebpf::UdpSocketLink::attach(v4, v6).map_err(DataPathError::UdpSocketLink)?;
+            link.check().map_err(DataPathError::UdpSocketLink)?;
+            let (v4_port, v6_port) = sockets.ports();
+            let kernel = nft::apply_udp_socket(
+                tcp_port,
+                dns_redirect,
+                options.block_quic,
+                ipv6_tcp,
+                nft::SocketCapture {
+                    v4_port,
+                    v6_port,
+                    dns_targets,
+                    route_exclude: &options.route_exclude,
+                },
+            )?;
+            let writer = tokio::spawn(Arc::clone(&sockets).writer(replies));
+            let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));
+            (
+                kernel,
+                UdpBackend::Socket {
+                    link: Box::new(link),
+                    sockets,
+                },
+                reader,
+                writer,
+            )
+        }
+    };
+    let tcp = tokio::spawn(tproxy::accept_loop(
         listener,
         Arc::clone(&inbound),
         tcp_port,
         dns_tcp_target,
         Arc::clone(&options.handler),
-    )));
-    if let Some(listener) = listener_v6 {
-        handles.push(tokio::spawn(tproxy::accept_loop(
+    ));
+    let tcp_v6 = listener_v6.map(|listener| {
+        tokio::spawn(tproxy::accept_loop(
             listener,
             inbound,
             tcp_port,
             dns_tcp_target,
-            options.handler,
-        )));
-    }
+            Arc::clone(&options.handler),
+        ))
+    });
 
-    tracing::info!(
-        device = %tun.name,
-        tcp_port,
-        ipv6_tcp,
-        ipv6_udp,
-        local_addr_v6 = ?local_addr_v6,
-        dns_hijack_tcp = dns_tcp_target.is_some(),
-        dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
-        "hybrid TPROXY/TUN datapath started"
-    );
+    match &udp {
+        UdpBackend::Tun(tun) => tracing::info!(
+            device = %tun.name,
+            tcp_port,
+            ipv6_tcp,
+            ipv6_udp,
+            local_addr_v6 = ?local_addr_v6,
+            dns_hijack_tcp = dns_tcp_target.is_some(),
+            dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
+            "hybrid TPROXY/TUN datapath started"
+        ),
+        #[cfg(feature = "ebpf")]
+        UdpBackend::Socket { .. } => tracing::info!(
+            tcp_port,
+            ipv6_tcp,
+            ipv6_udp,
+            dns_hijack_tcp = dns_tcp_target.is_some(),
+            dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
+            "eBPF UDP socket datapath started"
+        ),
+    }
 
     Ok(HybridServer {
         local_addr,
-        device: tun.name.clone(),
-        handles,
         kernel,
-        _tun: tun,
+        tasks: ListenerTasks {
+            tcp,
+            tcp_v6,
+            reader,
+            writer,
+        },
+        udp,
     })
 }
 
@@ -506,11 +653,12 @@ impl UdpRelay {
                     }
                 }
             };
-            tokio::pin!(future);
+            let shutdown = writer.closed();
+            tokio::pin!(future, shutdown);
 
             let result = loop {
                 tokio::select! {
-                    _ = writer.closed() => break Ok(()),
+                    _ = &mut shutdown => break Ok(()),
                     Some(payload) = replies_rx.recv() => {
                         let _ = writer.try_send(Reply { key, payload });
                     }
@@ -1155,6 +1303,84 @@ mod tests {
         })
         .await
         .expect("writer shutdown releases active flows");
+    }
+
+    #[tokio::test]
+    async fn listener_health_checks_each_task_and_uses_the_primary_tcp_family() {
+        for index in 0..4 {
+            let idle = || tokio::spawn(std::future::pending::<()>());
+            let mut tasks = ListenerTasks {
+                tcp: idle(),
+                tcp_v6: Some(idle()),
+                reader: idle(),
+                writer: idle(),
+            };
+            tasks.check().expect("healthy listeners");
+            assert!(tasks.ipv4_tcp_running(v4_client()));
+            assert!(!tasks.ipv4_tcp_running(v6_client()));
+            let stopped = match index {
+                0 => &mut tasks.tcp,
+                1 => tasks.tcp_v6.as_mut().expect("sibling"),
+                2 => &mut tasks.reader,
+                _ => &mut tasks.writer,
+            };
+            stopped.abort();
+            assert!(stopped.await.expect_err("stopped").is_cancelled());
+            assert!(tasks.check().is_err());
+            assert_eq!(tasks.ipv4_tcp_running(v4_client()), index != 0);
+            assert_eq!(tasks.udp_running(), index < 2);
+
+            let remaining = [
+                tasks.tcp.abort_handle(),
+                tasks.tcp_v6.as_ref().expect("sibling").abort_handle(),
+                tasks.reader.abort_handle(),
+                tasks.writer.abort_handle(),
+            ];
+            drop(tasks);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while remaining.iter().any(|task| !task.is_finished()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dropping the guard stops every task");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated dual-stack network namespace with CAP_NET_RAW"]
+    async fn socket_relay_checks_both_families_and_releases_listeners() {
+        use socket2::SockRef;
+
+        let sockets = Arc::new(socket::Sockets::bind(true).expect("transparent sockets"));
+        let (port4, port6) = sockets.ports();
+        assert_ne!(port4, 0);
+        assert_ne!(port6.expect("IPv6"), 0);
+        let (v4, v6) = sockets.listeners();
+        let v4 = SockRef::from(&v4);
+        let v6 = SockRef::from(v6.as_ref().expect("IPv6"));
+        sockets.check().expect("healthy sockets");
+        v4.set_reuse_address(true).expect("change reuse");
+        assert!(sockets.check().is_err());
+        v4.set_reuse_address(false).expect("reset reuse");
+        v6.set_ip_transparent_v6(false).expect("change transparent");
+        assert!(sockets.check().is_err());
+        v6.set_ip_transparent_v6(true).expect("reset transparent");
+        sockets.check().expect("restored sockets");
+
+        let (record, _flows) = mpsc::channel(1);
+        let (relay, replies) = UdpRelay::new(
+            "transparent".into(),
+            7893,
+            nft::DnsTargets::default(),
+            Arc::new(RecordFlow(record)),
+        );
+        let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));
+        let writer = tokio::spawn(Arc::clone(&sockets).writer(replies));
+        reader.abort();
+        let _ = reader.await;
+        writer.await.expect("writer shutdown");
+        assert_eq!(Arc::strong_count(&sockets), 1);
     }
 
     #[test]

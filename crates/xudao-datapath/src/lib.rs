@@ -1,10 +1,8 @@
 //! Linux packet-steering backends.
 //!
-//! The TPROXY backend uses nftables and transparent sockets for TCP. The TUN
-//! backend captures UDP into a userspace relay so the original destination can
-//! be recovered from the IP header and replies can preserve the server source
-//! address. Both are deliberately kept separate from the proxy engine so the
-//! userspace proxy does not depend on root-only kernel features.
+//! The TPROXY backend uses nftables and transparent sockets for TCP. UDP uses
+//! a TUN or, with eBPF, transparent sockets. Both feed the same bounded relay
+//! and preserve the original server address and port on replies.
 
 #[cfg(target_os = "linux")]
 pub mod nft;
@@ -84,4 +82,10 @@ pub enum DataPathError {
     NoPort(u16),
     #[error("TUN device error: {0}")]
     Tun(String),
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[error("E_UDP_SOCKET_CAPTURE: transparent socket capture unavailable: {0}")]
+    UdpSocketCapture(#[source] std::io::Error),
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[error("E_UDP_SOCKET_LINK: eBPF UDP socket assignment unavailable: {0}")]
+    UdpSocketLink(#[source] ebpf::EbpfError),
 }
