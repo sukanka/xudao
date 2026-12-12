@@ -268,8 +268,9 @@ before spawning each handler and release it when the handler exits. DNS UDP
 requests, DNS TCP sessions and controller WebSockets have independent limits.
 [ADR 0051](adr/0051-linux-admission.md)
 
-Linux TUN and transparent UDP sockets share one relay implementation. A
-`QueuedUdpHandler` supplies byte budgets outside the reloadable snapshot.
+Linux TUN and transparent UDP sockets share one relay implementation. The
+daemon's `Engine` implements `QueuedUdpHandler` and owns the byte budgets
+outside the reloadable snapshot.
 The [queue limits](config.md#linux-transparent-udp-queues) cover 32 MiB of
 ingress and 16 MiB of replies, including captured DNS. Each reply keeps its
 reservation through writer handoff. Plain per-flow channels remain available

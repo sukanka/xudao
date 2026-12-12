@@ -1934,9 +1934,9 @@ of the protocol-specific limits is pending.
 
 The TUN and transparent socket backends use the same limits, including on
 fallback. The relay admits up to 8,192 flows, with 256 slots per direction
-per flow and 1,024 slots in the shared writer. With engine queue accounting,
-local and forwarded IPv4/IPv6 traffic and captured DNS share two fixed budgets
-across reloads. Neither budget guarantees space to any one flow.
+per flow and 1,024 slots in the shared writer. Local and forwarded IPv4/IPv6
+traffic and captured DNS share two fixed budgets across reloads. Neither
+budget guarantees space to any one flow.
 
 - **Ingress (32 MiB)** charges `max(64, payload.len())` bytes before copying.
   The first dequeue by the sniffer or relay releases the charge.
@@ -2187,15 +2187,15 @@ closed at capacity and `handshakeTimeouts` counts only expired inbound handshake
 `emfile` and `enfile` count proxy accept failures due to process and system
 file limits respectively. Counters survive reloads.
 
-Linux builds with [transparent UDP queue accounting](#linux-transparent-udp-queues)
-report a top-level `udpQueues` object in the same HTTP and WebSocket snapshots
-under the same access controls. Each of `ingress` and `replies` reports the
+Linux HTTP and WebSocket snapshots also include a top-level `udpQueues` object
+for [transparent UDP queues](#linux-transparent-udp-queues), even with no active
+flows. The same access controls apply. `ingress` and `replies` each report the
 budget (`limitBytes`), current reservations (`chargedBytes`), high-water mark
 (`peakBytes`) and cumulative byte refusals (`byteDrops`). At the `udpQueues`
 level, `flowDrops`, `ingressSlotDrops` and `writerSlotDrops` count datagrams
 dropped at a full flow table, per-flow ingress queue or shared writer queue,
 respectively. Channel closure is excluded. Fields are sampled independently.
-Peaks and drop counts survive reloads. An absent object means no data is available.
+Peaks and drop counts survive reloads.
 
 `chains` records the route taken when the flow was selected. The first element
 is the leaf outbound and the remaining elements are the innermost through

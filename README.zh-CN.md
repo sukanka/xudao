@@ -603,7 +603,7 @@ TPROXY 投递的 SYN、TPROXY 投递的已建立连接的非 SYN 报文和被拒
 用户态 UDP 核心由 `xudao_proxy::udp` 提供。数据面创建 `UdpFlow` 和两个有界通道
 （各 256 个数据报）；`Engine` 会应用 fake-IP 与真实 IP 到域名的映射，使用
 `Network::Udp` 评估规则，并打开所选出站的 UDP 会话。60 秒无数据或回复的流会被
-回收。Linux 的 TUN 和透明 UDP 套接字都支持[共享队列预算](docs/i18n/zh-CN/config.md#linux-透明-udp-队列)，
+回收。Linux 的 TUN 和透明 UDP 套接字都使用[共享队列预算](docs/i18n/zh-CN/config.md#linux-透明-udp-队列)，
 入站 32 MiB，应答 16 MiB，包含被劫持的 DNS 流量。
 
 启用 SOCKS 的入站（混合或纯 SOCKS）还会在同一监听地址和端口上绑定一个 UDP
@@ -851,7 +851,7 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 之后每隔 `interval` 毫秒发送一次（250–60,000，默认 1,000）。
 在 Linux 上，`tcpAdmission` 显示实际上限、已占用的名额（含握手中的连接）和
 [准入计数](docs/i18n/zh-CN/config.md#仪表盘连接和内存快照)。
-支持 `udpQueues` 的版本还会报告透明 UDP 队列的预留字节数、峰值和丢包计数。
+Linux 快照还包含 `udpQueues`，显示透明 UDP 队列的字节上限、预留字节数、峰值和丢包计数。
 `DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的 TCP 和 UDP 流，
 包括取消正在建立的出站连接。
 `/traffic` 是 WebSocket，每秒发送一次 Clash 风格的

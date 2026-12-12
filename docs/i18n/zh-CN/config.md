@@ -204,7 +204,7 @@ Linux CLI 可通过 `profile.store-selected` 保存手动选择的组成员，�
 ## Linux 透明 UDP 队列
 
 TUN 和透明套接字使用相同的上限，启动时回退到 TUN 也一样。中继最多容纳 8,192 条流，
-每条流的两个方向各有 256 个队列槽位，共用的写入队列有 1,024 个槽位。引擎启用队列计量后，
+每条流的两个方向各有 256 个队列槽位，共用的写入队列有 1,024 个槽位。
 本机和转发的 IPv4/IPv6 流量以及被劫持的 DNS 流量共用两份固定预算。预算跨重载保留，单条流没有保底配额。
 
 - **入站（32 MiB）** 在复制前按 `max(64, payload.len())` 字节预留空间。
@@ -415,12 +415,12 @@ Linux 上 `/connections` 的 HTTP 和 WebSocket 快照都包含顶层对象 `tcp
 用尽被关闭及入站握手超时的次数。`emfile` 和 `enfile` 分别统计代理监听器因进程和系统文件
 上限而无法接收连接的次数。重载会保留这些计数。
 
-支持[透明 UDP 队列计量](#linux-透明-udp-队列)的 Linux 版本在同一 HTTP 和 WebSocket 快照中
-提供顶层对象 `udpQueues`，沿用相同的访问控制。`ingress` 和 `replies` 分别报告字节上限
+Linux 上的 HTTP 和 WebSocket 快照还通过顶层对象 `udpQueues` 报告[透明 UDP 队列](#linux-透明-udp-队列)的统计数据。
+即使没有活动流也会返回该对象，访问控制相同。`ingress` 和 `replies` 分别报告字节上限
 `limitBytes`、当前预留字节数 `chargedBytes`、预留字节数峰值 `peakBytes` 和因字节预算不足
 累计丢弃的数据报数 `byteDrops`。`udpQueues` 下的 `flowDrops`、`ingressSlotDrops` 和
 `writerSlotDrops` 分别统计因流表、单流入站队列和共用写入队列已满而丢弃的数据报数，
-不计入通道关闭。各字段独立采样，重载会保留峰值和丢包计数。快照中缺少该对象表示没有可用数据。
+不计入通道关闭。各字段独立采样，重载会保留峰值和丢包计数。
 
 `chains` 记录连接建立时实际经过的路由路径。第一个元素是最终出站节点，随后按从内到外的顺序列出各代理组。
 路由解析会记录代理组的规范名称，`global` 模式经过运行时隐式 `GLOBAL` 选择器时也会包含该名称。

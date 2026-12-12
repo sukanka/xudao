@@ -60,8 +60,9 @@ its charge. Consuming or dropping it releases the bytes exactly once, without
 an extra allocation, lock or waiter for accounting.
 
 `UdpRelay::new` calls the Linux-only [`TrafficHandler::queued_udp`](../../crates/xudao-proxy/src/inbound.rs)
-once. A `QueuedUdpHandler` supplies the shared budgets and handles flows with
-`InboundPackets` and `OutboundReplies`. Their plain and charged variants share
+once. The daemon's `Engine` implements `QueuedUdpHandler`, supplies the shared
+budgets and selects the routing snapshot once per flow. The plain and charged
+variants of `InboundPackets` and `OutboundReplies` share
 [`run_queued`](../../crates/xudao-proxy/src/udp.rs) and preserve the existing
 `UdpSession` and first-packet behavior. Android and SOCKS inbounds keep plain
 channels. For handlers using the default `None`, per-flow channels remain
@@ -92,18 +93,22 @@ and the writer, charging plain replies at writer handoff.
 
 ## Observability and validation
 
-The Linux [`/connections` API](../config.md#58-control-api-compatibility) contract
-places `udpQueues` alongside `tcpAdmission` in HTTP and WebSocket snapshots
-under the same access controls. `ingress` and `replies` each report `limitBytes`,
-`chargedBytes`, `peakBytes` and cumulative `byteDrops`. `flowDrops`,
-`ingressSlotDrops` and `writerSlotDrops` count table and queue exhaustion
-separately. Channel closure does not count as pressure. Sample the atomics
-independently and preserve the budgets, peaks and counters across reloads.
+The Linux [controller](../../crates/xudao-api/src/live.rs) includes `udpQueues`
+alongside `tcpAdmission` in every HTTP and WebSocket
+[`/connections` snapshot](../config.md#58-control-api-compatibility), even when
+idle. Both objects use the endpoint's access controls.
 
-At `a19a362` the proxy and datapath support charged channels. Full daemon
-accounting depends on the engine opting in and the [controller](../../crates/xudao-api/src/live.rs)
-exporting its snapshot. The [pressure fixture](../../tests/netns/linux_udp_capacity.py)
-requires these fields unless explicitly testing a baseline.
+`ingress` and `replies` each report `limitBytes`, `chargedBytes`, `peakBytes`
+and cumulative `byteDrops`. `flowDrops`, `ingressSlotDrops` and
+`writerSlotDrops` count table and queue exhaustion
+separately. Channel closure does not count as pressure. The controller samples
+fields independently. Reservations, peaks and counters survive reloads.
+
+[Engine tests](../../crates/xudao-core/src/engine/tests/udp_queues.rs) cover
+reload and cancellation. [Controller tests](../../crates/xudao-api/src/live/tests.rs)
+check idle values, HTTP and WebSocket snapshots and access controls. The
+[pressure fixture](../../tests/netns/linux_udp_capacity.py) requires these
+fields unless `--baseline` is set for an older build.
 
 [Budget tests](../../crates/xudao-proxy/src/udp/queues.rs) check exact fit,
 overflow, minimum charges, spare capacity and concurrent reservations.
