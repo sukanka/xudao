@@ -329,6 +329,24 @@ UDP 应答带截断（TC）位时，
 Linux 守护进程构建默认启用 eBPF 快速路径；配置显式 LAN 接口列表后，它可为匹配
 小型 DIRECT 规则子集的转发流量绕过捕获；见 [eBPF 快速路径](#ebpf-快速路径linux)。
 
+### 查看 Linux 捕获状态
+
+在支持 `status` 的 Linux 版本中，以下两条命令以不同格式输出调用者所在网络命名空间的
+同一份只读快照。命令不读取配置文件，也不联系守护进程。
+
+```sh
+sudo xudao status
+sudo xudao status --json
+```
+
+顶层 `capture` 字段描述 `inet xudao` 表的状态，取值为 `absent`、`foreign`、`dormant`、
+`incomplete`、`active-looking` 或 `unknown`。快照还列出各路径的计数器、各地址族的
+策略路由和 eBPF 挂载情况。`bpftool` 为可选工具，缺少时挂载状态显示为 `unknown`。
+
+成功获取快照时退出码为 `0`，包括确认表不存在（`absent`）的情况。仅当 `nft` 对
+`inet xudao` 表的主查询无法得出结论时，退出码才为 `1`。即使结果为 `active-looking`，
+也无法据此确认守护进程是否健康、实际生效的配置或规则、路由优先顺序或流量是否成功投递。
+
 ## eBPF 快速路径（Linux）
 
 Linux 守护进程构建默认启用 eBPF。仅转发 TC 需要显式 LAN 接口列表，

@@ -365,6 +365,27 @@ and tracking. Config validation requires `block_quic = false` on a transparent
 inbound when a Hysteria2 server uses UDP/443, including when `443` is in its
 hop set.
 
+### Inspect Linux capture
+
+On Linux builds with `status`, either command prints the same read-only snapshot
+of the caller's network namespace without reading configuration or contacting
+the daemon.
+
+```sh
+sudo xudao status
+sudo xudao status --json
+```
+
+The top-level `capture` field describes the `inet xudao` table as `absent`,
+`foreign`, `dormant`, `incomplete`, `active-looking` or `unknown`. The snapshot
+also reports path counters, policy routes by address family and eBPF attachments.
+`bpftool` is optional. Without it, attachment status is `unknown`.
+
+A successful snapshot returns `0`, including `absent`. Only an indeterminate
+primary `nft` inspection of `inet xudao` returns `1`. Even `active-looking`
+cannot confirm daemon health, the active configuration or rule plan, routing
+precedence or traffic delivery.
+
 ## eBPF fast path (Linux)
 
 Linux daemon builds enable eBPF by default. Only forwarded TC requires an

@@ -393,6 +393,8 @@ lose their connection. A VMess physical session also has the AEAD limit of
 ### 4.1 eBPF fast path
 
 Linux daemon builds enable eBPF by default. Request each path separately.
+To inspect kernel capture without loading configuration, use `sudo xudao status`
+or `sudo xudao status --json`. See [snapshot limits and exit codes](../README.md#inspect-linux-capture).
 
 | Setting      | Path                                                                     | Fallback with `require = false`      |
 | ------------ | ------------------------------------------------------------------------ | ------------------------------------ |

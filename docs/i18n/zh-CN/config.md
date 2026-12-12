@@ -349,6 +349,8 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 [English](../../config.md#41-ebpf-fast-path)
 
 Linux 守护进程默认启用 eBPF。四条路径可独立配置。
+使用 `sudo xudao status` 或 `sudo xudao status --json` 可在不读取配置的情况下查看
+内核捕获状态。详见[快照的局限和退出码](../../../README.zh-CN.md#查看-linux-捕获状态)。
 
 | 设置         | 路径                                                      | `require = false` 时的回退方式 |
 | ------------ | --------------------------------------------------------- | ------------------------------ |
