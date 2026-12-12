@@ -1456,6 +1456,8 @@ struct IfReq {
 mod tests {
     use super::*;
 
+    mod relay;
+
     fn build_udp_packet(target: SocketAddr, client: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
         let reply = Reply {
             key: FlowKey { target, client },
@@ -1580,6 +1582,10 @@ mod tests {
             assert_eq!(reply.key, FlowKey { client, target });
             assert_eq!(reply.payload, b"data");
         }
+        let snapshot = relay.queues.snapshot();
+        assert_eq!(snapshot.ingress.peak_bytes, 0);
+        assert_eq!(snapshot.replies.peak_bytes, 64);
+        assert_eq!(snapshot.replies.charged_bytes, 0);
         let (sender, _rx) = mpsc::channel(1);
         {
             let mut table = lock_table(&relay.table);
