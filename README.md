@@ -683,7 +683,9 @@ The userspace UDP core is exposed by `xudao_proxy::udp`. A datapath creates a
 `UdpFlow` and two bounded channels (256 datagrams each); `Engine` applies fake-IP
 and real-IP-to-domain mapping, evaluates rules with `Network::Udp`, and opens the
 selected outbound's UDP session. Flows expire after 60 seconds without a datagram
-or reply. On Linux, the relay accepts packets from a TUN or transparent sockets.
+or reply. On Linux, the TUN and transparent socket backends support
+[shared queue budgets](docs/config.md#linux-transparent-udp-queues) of 32 MiB
+for ingress and 16 MiB for replies, including captured DNS.
 
 SOCKS-enabled inbounds (mixed or SOCKS-only) also bind a UDP relay on the same
 listen address and port as the TCP listener and accept `UDP ASSOCIATE` (command
@@ -967,6 +969,7 @@ routing metadata, and process RSS. A WebSocket upgrade streams the same snapshot
 immediately and then every `interval` milliseconds (250–60,000, default 1,000).
 On Linux, `tcpAdmission` reports the effective limit, occupied slots including
 pending handshakes, and [admission counters](docs/config.md#58-control-api-compatibility).
+When available, `udpQueues` reports transparent UDP reservations, peaks and drops.
 `DELETE /connections` or `DELETE /connections/<id>` cancels tracked TCP and UDP
 flows, including pending outbound setup.
 `/traffic` is a WebSocket that sends Clash-style

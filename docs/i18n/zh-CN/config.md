@@ -201,6 +201,23 @@ Linux 上的 mihomo YAML 还可从配置的来源获取缺失的 GeoIP 和 GeoSi
 
 Linux CLI 可通过 `profile.store-selected` 保存手动选择的组成员，通过 `profile.store-fake-ip` 保存 Fake-IP 映射。这两个开关默认关闭。[CLI 配置状态持久化](cli-profile.md)
 
+## Linux 透明 UDP 队列
+
+TUN 和透明套接字使用相同的上限，启动时回退到 TUN 也一样。中继最多容纳 8,192 条流，
+每条流的两个方向各有 256 个队列槽位，共用的写入队列有 1,024 个槽位。引擎启用队列计量后，
+本机和转发的 IPv4/IPv6 流量以及被劫持的 DNS 流量共用两份固定预算。预算跨重载保留，单条流没有保底配额。
+
+- **入站（32 MiB）** 在复制前按 `max(64, payload.len())` 字节预留空间。
+  嗅探器或中继首次取出数据报时释放预留空间。
+- **应答（16 MiB）** 按 `max(64, payload.capacity())` 字节计量，包含缓冲区的空余容量。
+  等待单流队列槽位和转交写入队列期间沿用同一份预留，写入任务取出应答时释放。
+
+流表满时拒绝新流。字节预算不足、单流入站队列或写入队列满时，只丢弃当前数据报。
+丢弃排队的数据报会释放对应的预留空间。合计 48 MiB 的上限仅适用于队列预留空间，进程 RSS 可能更高。
+预算不包括通道和分配器开销、流状态、任务、套接字、内核缓冲区、协议状态、临时缓冲区、
+尚未申请配额的应答，以及已出队的数据报（如用于嗅探的首包）。SOCKS5 入站和 Android 队列单独管理。
+[计数器](#仪表盘连接和内存快照) · [ADR 0054](../../adr/0054-linux-udp-memory.md) · [English](../../config.md#linux-transparent-udp-queues)
+
 ## Linux 混合 TUN 与 DNS 劫持
 
 [English](../../config.md#55-tun-datapath-mapping-linux)
@@ -397,6 +414,13 @@ Linux 上 `/connections` 的 HTTP 和 WebSocket 快照都包含顶层对象 `tcp
 中的握手。`accepted`、`rejected` 和 `handshakeTimeouts` 分别累计成功取得名额、因名额
 用尽被关闭及入站握手超时的次数。`emfile` 和 `enfile` 分别统计代理监听器因进程和系统文件
 上限而无法接收连接的次数。重载会保留这些计数。
+
+支持[透明 UDP 队列计量](#linux-透明-udp-队列)的 Linux 版本在同一 HTTP 和 WebSocket 快照中
+提供顶层对象 `udpQueues`，沿用相同的访问控制。`ingress` 和 `replies` 分别报告字节上限
+`limitBytes`、当前预留字节数 `chargedBytes`、预留字节数峰值 `peakBytes` 和因字节预算不足
+累计丢弃的数据报数 `byteDrops`。`udpQueues` 下的 `flowDrops`、`ingressSlotDrops` 和
+`writerSlotDrops` 分别统计因流表、单流入站队列和共用写入队列已满而丢弃的数据报数，
+不计入通道关闭。各字段独立采样，重载会保留峰值和丢包计数。快照中缺少该对象表示没有可用数据。
 
 `chains` 记录连接建立时实际经过的路由路径。第一个元素是最终出站节点，随后按从内到外的顺序列出各代理组。
 路由解析会记录代理组的规范名称，`global` 模式经过运行时隐式 `GLOBAL` 选择器时也会包含该名称。

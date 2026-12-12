@@ -1856,7 +1856,7 @@ receiver of client payloads and a bounded reply sender; both channels use capaci
 seconds (`UDP_IDLE_TIMEOUT`) without traffic. The relay rejects datagrams larger
 than 65535 bytes and applies a 10-second send timeout.
 
-`Engine::handle_udp` applies the same fake-IP mapping and DNS precedence as
+The engine applies the same fake-IP mapping and DNS precedence as
 TCP. When QUIC or DNS sniffing applies (5.3), it inspects the first datagram before
 selecting a route and passes the original bytes to the relay ahead of the
 queued datagrams. It evaluates rules with `Network::Udp`, resolves DIRECT
@@ -1927,6 +1927,28 @@ Limitations:
 
 [Linux UDP capture in Chinese](i18n/zh-CN/config.md#udp-套接字数据面). Translation
 of the protocol-specific limits is pending.
+
+#### Linux transparent UDP queues
+
+The TUN and transparent socket backends use the same limits, including on
+fallback. The relay admits up to 8,192 flows, with 256 slots per direction
+per flow and 1,024 slots in the shared writer. With engine queue accounting,
+local and forwarded IPv4/IPv6 traffic and captured DNS share two fixed budgets
+across reloads. Neither budget guarantees space to any one flow.
+
+- **Ingress (32 MiB)** charges `max(64, payload.len())` bytes before copying.
+  The first dequeue by the sniffer or relay releases the charge.
+- **Replies (16 MiB)** charge `max(64, payload.capacity())` bytes, including
+  spare capacity. One reservation covers the wait for a per-flow slot and the
+  transfer to the writer, which releases it on dequeue.
+
+A full flow table rejects new flows. A byte refusal or a full ingress or
+writer queue drops just the arriving datagram. Discarding a queued packet
+releases its reservation. The 48 MiB total limits queue reservations only.
+Process RSS can be higher. The budgets exclude channel and allocator overhead,
+flow state, tasks, sockets, kernel buffers, protocol state, scratch space,
+replies before admission and dequeued payloads such as a sniffed first packet.
+SOCKS5 inbound and Android queues are separate. [Counters](#58-control-api-compatibility) · [ADR 0054](adr/0054-linux-udp-memory.md) · [zh-CN](i18n/zh-CN/config.md#linux-透明-udp-队列)
 
 ### 5.5 TUN datapath mapping (Linux)
 
@@ -2162,6 +2184,16 @@ counts occupied slots, including pending handshakes absent from `connections`.
 closed at capacity and `handshakeTimeouts` counts only expired inbound handshakes.
 `emfile` and `enfile` count proxy accept failures due to process and system
 file limits respectively. Counters survive reloads.
+
+Linux builds with [transparent UDP queue accounting](#linux-transparent-udp-queues)
+report a top-level `udpQueues` object in the same HTTP and WebSocket snapshots
+under the same access controls. Each of `ingress` and `replies` reports the
+budget (`limitBytes`), current reservations (`chargedBytes`), high-water mark
+(`peakBytes`) and cumulative byte refusals (`byteDrops`). At the `udpQueues`
+level, `flowDrops`, `ingressSlotDrops` and `writerSlotDrops` count datagrams
+dropped at a full flow table, per-flow ingress queue or shared writer queue,
+respectively. Channel closure is excluded. Fields are sampled independently.
+Peaks and drop counts survive reloads. An absent object means no data is available.
 
 `chains` records the route taken when the flow was selected. The first element
 is the leaf outbound and the remaining elements are the innermost through
