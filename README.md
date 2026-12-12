@@ -20,6 +20,10 @@ full eBPF datapath, and protocol breadth are still in progress.
 - Mixed inbound listener with SOCKS5 `CONNECT` and `UDP ASSOCIATE`, HTTP
   `CONNECT`, and plain HTTP forward proxying of absolute-form `http://`
   requests.
+- Linux proxy listeners share a [TCP limit](docs/config.md#linux-tcp-admission)
+  across mixed and transparent traffic. Set `max_tcp_connections` under
+  `[general]` in TOML or `max-tcp-connections` at the top level in YAML.
+  DNS has separate limits of 256 concurrent UDP requests and 256 TCP sessions.
 - Linux hybrid datapath for transparent TCP and UDP capture (root, nftables +
   iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
   replies preserve the original destination. See
@@ -113,8 +117,7 @@ full eBPF datapath, and protocol breadth are still in progress.
   can select the download outbound. [Live provider updates](docs/provider-live-updates.md) · [Download routing](docs/provider-fetch-routing.md)
 - SIGHUP validates and publishes a complete configuration. New flows use it and
   established TCP connections and UDP flows keep the snapshot they started
-  with. Listener, TUN, eBPF topology, DNS-listen, outbound-mark, API, and
-  log-filter changes still require a process restart; see [Reload](#reload).
+  with. See [Reload](#reload) for settings that require a restart.
 - Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
   `@attribute` filtering, and recursive logical-rule support.
 - The Rust Android forwarder handles IPv4 and IPv6 TCP and UDP on one cancellable
@@ -958,11 +961,15 @@ rule whose payload is the provider name or geo code, matching mihomo.
 `GET /connections` returns a snapshot of tracked connections with byte counters,
 routing metadata, and process RSS. A WebSocket upgrade streams the same snapshots
 immediately and then every `interval` milliseconds (250–60,000, default 1,000).
+On Linux, `tcpAdmission` reports the effective limit, occupied slots including
+pending handshakes, and [admission counters](docs/config.md#58-control-api-compatibility).
 `DELETE /connections` or `DELETE /connections/<id>` terminates tracked connections.
 `/traffic` is a WebSocket that sends Clash-style
 `{"up":<delta>,"down":<delta>}` messages once per second. `/logs` is a
 WebSocket that streams `{"type":"info","payload":"..."}` records from the
-daemon's tracing log.
+daemon's tracing log. Each controller has eight WebSocket slots for `/traffic`,
+eight for `/logs` and eight shared by `/connections` and `/memory`. Excess
+upgrades return HTTP 429. A five-second write timeout closes slow streams.
 
 `GET /proxies/<name>/delay?url=...` runs an on-demand HTTP(S) probe through the
 selected route, records a successful result, and returns `{"delay":<ms>}`.
@@ -1080,9 +1087,8 @@ userspace snapshot. Only `rule` mode can activate an eligible kernel plan.
 UDP socket delivery stays active across [rule reloads](docs/config.md#57-in-process-reload).
 The fast path section describes eligibility, degraded publication and flow retention.
 
-Invalid reloads keep the previous snapshot and log the error. Changes that need
-new kernel state are rejected with a restart-required error while the old
-configuration stays live:
+Invalid reloads keep the previous snapshot and log the error. Restart the daemon
+to change `max_tcp_connections` or any of the following settings.
 
 - the set, names, listen addresses, or protocols of non-transparent inbounds;
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;

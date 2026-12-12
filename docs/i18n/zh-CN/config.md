@@ -39,6 +39,22 @@ xudao check --offline -f xudao.toml
 
 重载会把两个文件作为一个快照读取，无效重载保留当前配置。只更新订阅时，仍使用上次加载的配置。其他修改需等待下一次重载。 [ADR 0047](../../adr/0047-mihomo-dropin.md)
 
+# Linux TCP 准入
+
+在 TOML 的 `[general]` 下设置 `max_tcp_connections = 4096`，或在 mihomo YAML 顶层设置
+`max-tcp-connections: 4096`。TOML 也接受 `max-tcp-connections`。显式配置的 TOML 值会覆盖
+[引用的 YAML](#引用单个-mihomo-yaml-文件)。取值为 1 到 65536 的整数，默认值为 8192。
+启动时，Linux 守护进程将默认值或配置值限制在 `max(1, floor(soft RLIMIT_NOFILE / 4))` 以内。
+例如，软限制为 1024 时最多允许 256 个会话。添加、修改或删除该设置都需要重启。
+Android VPN 会忽略该设置并发出警告。
+
+混合、HTTP、SOCKS5 和透明 TCP 监听器共用这一上限，覆盖转发 TPROXY、本机 REDIRECT
+和专用 TCP 套接字。接收连接后先申请名额，再启动处理任务。名额用尽时立即关闭超额连接，
+已有连接不受影响。名额一直保留到中继结束或 SOCKS5 `UDP ASSOCIATE` 控制连接关闭。
+每条 HTTP 或 SOCKS5 连接的初始握手限时 10 秒，从接收连接起计时，包含等待首字节的时间。
+分段发送无法延长时限，已建立的中继不受该时限影响。
+[ADR 0051](../../adr/0051-linux-admission.md) · [English](../../config.md#linux-tcp-admission)
+
 # Linux 进程归属
 
 `find-process-mode` 控制新连接和 UDP 流的进程查询时机。默认的 `strict` 在规则执行到进程或 UID 条件时查询，`always` 也为面板查询可执行文件，`off` 关闭查询。[Linux 连接进程归属](linux-process.md)
@@ -208,6 +224,11 @@ Hysteria2 的 QUIC 套接字也由拨号器创建，采用同一出站标记和�
 `route-exclude-address`。Android VPN 在启用 DNS 时按端口 53 捕获流量，
 使用自身的数据路径。 [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)
 
+DNS 监听器分别允许 256 个并发 UDP 请求和 256 个 TCP 会话。UDP 名额用尽时暂停读取，
+TCP 名额用尽时关闭超额连接，两者互不占用名额。转发的 TCP DNS 仍须先通过
+[透明 TCP 监听器](#linux-tcp-准入)。DNS 和代理监听器连续遇到 `EMFILE` 或 `ENFILE`
+时，重试间隔从 100 毫秒逐步增加到 1 秒。
+
 # DNS 上游路由
 
 当上游选择器最终选中 `DIRECT` 时，解析器通过 `default-nameserver` 引导解析上游主机名，
@@ -327,6 +348,12 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 之后每隔 `interval` 毫秒发送一次，默认 1,000 毫秒，超出 250–60,000 毫秒的请求返回 400。
 普通 HTTP DELETE 请求可关闭全部受跟踪连接，或按 ID 关闭单条连接。
 
+Linux 上 `/connections` 的 HTTP 和 WebSocket 快照都包含顶层对象 `tcpAdmission`。`limit` 是
+[实际 TCP 上限](#linux-tcp-准入)。`active` 统计已占用的名额，包含尚未出现在 `connections`
+中的握手。`accepted`、`rejected` 和 `handshakeTimeouts` 分别累计成功取得名额、因名额
+用尽被关闭及握手超时的次数。`emfile` 和 `enfile` 分别统计代理监听器因进程和系统文件
+上限而无法接收连接的次数。重载会保留这些计数。
+
 `chains` 记录连接建立时实际经过的路由路径。第一个元素是最终出站节点，随后按从内到外的顺序列出各代理组。
 路由解析会记录代理组的规范名称，`global` 模式经过运行时隐式 `GLOBAL` 选择器时也会包含该名称。
 未经过代理组的连接只有一个元素，例如 `["DIRECT"]`。之后的选择或模式变更不会修改已有连接的 `chains`。
@@ -338,7 +365,9 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 升级到 WebSocket 后立即发送第一份样本，之后每秒发送一次。两个端点最多共用同一份进程常驻内存样本
 500 毫秒。无法采样时，`/connections` 的 `memory` 为 `0`，HTTP `/memory` 返回错误。
 
-两个快照 WebSocket 共用八个订阅名额，名额已满时返回 429。如果设置了控制器密钥，浏览器可在
+每个控制器的 `/connections` 和 `/memory` 共用 8 个 WebSocket 名额，`/traffic` 和 `/logs`
+各有 8 个独立名额。相应名额已满时，升级请求返回 HTTP 429。写入一帧超过 5 秒时断开连接。
+普通 HTTP 快照不占用名额。如果设置了控制器密钥，浏览器可在
 `/connections`、`/memory`、`/traffic` 和 `/logs` 的 WebSocket 升级请求中发送 URL 编码的
 `token`。非空 `token` 优先于 Authorization 请求头。普通 HTTP 请求使用
 `Authorization: Bearer <secret>`。控制器未设置密钥时，两个快照 WebSocket 的跨源浏览器请求

@@ -17,6 +17,9 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   `-d/--directory` 数据目录解析。
 - 混合入站：SOCKS5 `CONNECT` 与 `UDP ASSOCIATE`、HTTP `CONNECT`，以及绝对
   形式 `http://` 请求的普通 HTTP 正向代理。
+- Linux 混合和透明代理监听器共用 [TCP 连接上限](docs/i18n/zh-CN/config.md#linux-tcp-准入)。
+  在 TOML 的 `[general]` 下设置 `max_tcp_connections`，或在 YAML 顶层设置 `max-tcp-connections`。
+  DNS 监听器分别允许 256 个并发 UDP 请求和 256 个 TCP 会话。
 - Linux 透明 TCP/UDP 混合数据面（需要 root、nftables 和 iproute2；混合 UDP
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
@@ -94,8 +97,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   下载所用的出站或代理组。[单个提供者热更新](docs/i18n/zh-CN/provider-live-updates.md) · [下载路由](docs/i18n/zh-CN/provider-fetch-routing.md)
 - 收到 SIGHUP 时进行完整配置重载。新配置先校验，再以不可变
   快照原子发布。新流使用新快照；已建立的 TCP 连接和 UDP 流继续使用启动时的
-  快照。监听器、TUN、eBPF 拓扑、DNS 监听、出站 mark、API 和日志过滤器变更
-  仍需重启进程；见[重载](#重载)。
+  快照。需要重启的设置见[重载](#重载)。
 - `GEOIP` 和 `GEOSITE` 按代码编译成紧凑匹配器，支持 `GEOIP` 的 `no-resolve`、
   `GEOSITE` 的 `@attribute` 过滤和逻辑规则嵌套。
 - Android 的 Rust 转发器通过同一个 TUN 描述符副本处理 IPv4 和 IPv6 的 TCP、UDP 流量，支持取消读写。
@@ -837,10 +839,14 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 是 provider 名称或 geo 代码，与 mihomo 一致。`GET /connections` 返回受跟踪连接的快照，
 包括字节计数、路由信息和进程常驻内存。升级到 WebSocket 后会立即发送第一份快照，
 之后每隔 `interval` 毫秒发送一次（250–60,000，默认 1,000）。
+在 Linux 上，`tcpAdmission` 显示实际上限、已占用的名额（含握手中的连接）和
+[准入计数](docs/i18n/zh-CN/config.md#仪表盘连接和内存快照)。
 `DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的连接。
 `/traffic` 是 WebSocket，每秒发送一次 Clash 风格的
 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
-`{"type":"info","payload":"..."}` 格式的 tracing 日志。
+`{"type":"info","payload":"..."}` 格式的 tracing 日志。每个控制器的 `/traffic` 和 `/logs`
+各有 8 个 WebSocket 名额，`/connections` 与 `/memory` 共用另外 8 个。超额升级请求返回
+HTTP 429。写入超时 5 秒后断开连接。
 
 `GET /proxies/<name>/delay?url=...` 会通过当前选中路由执行一次按需 HTTP(S)
 探测，记录成功结果并返回 `{"delay":<毫秒>}`，失败则返回 504。
@@ -943,8 +949,7 @@ Fake-IP 映射和已清除地址的隔离期限转移到新分配器。关闭持
 快速路径保持禁用，新配置继续生效。已有直连流的 conntrack 决策保持不变。
 [重载规则](docs/config.md#57-in-process-reload)期间，UDP 套接字投递保持运行。
 
-无效重载会保留上一份快照并记录错误。以下变更需要新的内核状态，会被拒绝并返回
-需要重启的错误，同时旧配置继续运行：
+无效重载会保留上一份快照并记录错误。更改 `max_tcp_connections` 或以下设置需要重启守护进程。
 
 - 非透明入站的集合、名称、监听地址或协议；
 - 透明入站的集合、名称、监听地址或 `block_quic`；

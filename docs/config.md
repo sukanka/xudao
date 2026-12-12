@@ -1140,6 +1140,25 @@ An invalid reload leaves the running configuration in place. Restart the daemon
 after changing a listen address or the API secret.
 [ADR 0042](adr/0042-controller-and-inbound-access.md) · [zh-CN](i18n/zh-CN/config.md)
 
+### Linux TCP admission
+
+Set `max_tcp_connections = 4096` under `[general]` in TOML or
+`max-tcp-connections: 4096` at the top level in mihomo YAML. TOML also accepts
+`max-tcp-connections`. An explicit TOML value overrides [included YAML](#including-one-mihomo-yaml-file).
+The setting accepts integers from 1 to 65536 and defaults to 8192. At startup
+the daemon caps the value at `max(1, floor(soft RLIMIT_NOFILE / 4))`.
+For example, a soft limit of 1024 allows at most 256 sessions. Adding, changing
+or removing the setting requires a restart. Android VPN ignores it with a warning.
+
+Mixed, HTTP, SOCKS5 and transparent TCP listeners share one limit, including
+forwarded TPROXY, local REDIRECT and private TCP sockets. Each accepted socket
+needs a slot before its handler starts. At capacity the daemon closes excess
+sockets immediately and leaves existing streams alone. A slot lasts through
+relay or the lifetime of a SOCKS5 `UDP ASSOCIATE` control connection. The
+initial HTTP or SOCKS5 handshake has one 10-second deadline from acceptance,
+including the first byte. Partial reads cannot extend it. Established relays
+have no such deadline. [ADR 0051](adr/0051-linux-admission.md) · [zh-CN](i18n/zh-CN/config.md#linux-tcp-准入)
+
 ### Including one mihomo YAML file
 
 Native TOML version 1 accepts one optional top-level `include` key before any
@@ -1206,7 +1225,8 @@ covers:
 
 - general settings: `mode`, `log-level`, `ipv6`, `allow-lan`, `bind-address`,
   `mixed-port`, `port`, `socks-port`, `unified-delay`, `tcp-concurrent`,
-  `find-process-mode`, `keep-alive-idle`, `keep-alive-interval`,
+  `max-tcp-connections` (xudao extension), `find-process-mode`,
+  `keep-alive-idle`, `keep-alive-interval`,
   `interface-name`, `routing-mark`, `external-controller`,
   `external-controller-cors`, `secret`, `profile`, `geodata-mode`,
   `geodata-loader`, `geo-auto-update`, `geo-update-interval`, and `geox-url`;
@@ -1581,6 +1601,12 @@ starts the UDP/TCP listener with `start_with_resolver`. The resolver owns the
 real-IP-to-domain map used for rule matching. If DNS is disabled, a normal-mode
 resolver is still built for proxy-server hostnames: configured nameservers are
 used when present, otherwise the system resolver with public fallback.
+
+The DNS listener pauses UDP reads at 256 concurrent requests. Independently,
+it closes excess TCP connections at 256 sessions. Forwarded TCP DNS still
+passes through the [transparent TCP listener](#linux-tcp-admission) first.
+DNS and proxy listeners back off from 100 ms to 1 s on repeated `EMFILE` or
+`ENFILE` errors.
 
 All outbound dialing takes a `xudao-proxy::Dialer` carrying the socket mark and
 the engine resolver. Proxy server hostnames, including Hysteria2 server names,
@@ -1996,9 +2022,8 @@ mode. UDP socket delivery stays active independently of the rule plan.
 See [section 4.1](#41-ebpf-fast-path) for prerequisites, failure behavior
 and flow retention.
 
-An invalid reload keeps the previous snapshot and logs the error. The following
-changes need new kernel state and are rejected with a restart-required error
-while the old configuration stays live:
+An invalid reload keeps the previous snapshot and logs the error. The daemon
+rejects changes to `max_tcp_connections` and the following settings until restart.
 
 - the set, names, listen addresses, or protocols of non-transparent inbounds;
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
@@ -2077,6 +2102,14 @@ The default is 1,000 ms, and values outside 250–60,000 ms return 400. An empty
 tracker yields `connections: []`. The HTTP DELETE methods can still close all
 tracked connections or one by its ID.
 
+On Linux, `/connections` HTTP and WebSocket snapshots include a top-level `tcpAdmission`
+object. `limit` is the [effective TCP limit](#linux-tcp-admission). `active`
+counts occupied slots, including pending handshakes absent from `connections`.
+`accepted` counts successful slot acquisitions, `rejected` counts sockets
+closed at capacity and `handshakeTimeouts` counts expired handshakes.
+`emfile` and `enfile` count proxy accept failures due to process and system
+file limits respectively. Counters survive reloads.
+
 `chains` records the route taken when the flow was selected. The first element
 is the leaf outbound and the remaining elements are the innermost through
 outermost groups. Route resolution records canonical group names, including an
@@ -2093,8 +2126,11 @@ once per second. Both endpoints share a process RSS sample from
 `/proc/self/status` for up to 500 ms. If RSS is unavailable, `/connections`
 reports `memory: 0` and HTTP `/memory` reports an error.
 
-The two snapshot WebSockets share eight subscriber slots per controller. A
-busy controller returns 429 on new upgrades. With a controller secret,
+Each controller shares eight WebSocket slots between `/connections` and
+`/memory`. `/traffic` and `/logs` each have eight separate slots. A full pool
+returns HTTP 429 on further upgrades. The controller disconnects subscribers
+after a five-second frame write timeout. HTTP snapshots use no slots.
+With a controller secret,
 WebSocket clients for `/connections`, `/memory`, `/traffic`, and `/logs` may
 send a URL-encoded `token` query parameter. A nonempty token takes precedence
 over the bearer header during the upgrade. HTTP snapshots and mutations use
@@ -2246,8 +2282,8 @@ them yet.
   missing or invalid original-destination metadata are dropped.
 - **Reload:** new flows use the atomically published snapshot; existing TCP
   connections and UDP flows keep the snapshot they started with. Listener,
-  TUN, eBPF topology, DNS-listen, outbound-mark, API, and log-filter changes
-  require a process restart (5.7). With eBPF enabled, the compiled rule maps
+  TCP limit, TUN, eBPF topology, DNS-listen, outbound-mark, API, and log-filter
+  changes require a process restart (5.7). With eBPF enabled, the compiled rule maps
   reload in process; the `[ebpf]` topology itself does not.
 - **Runtime mode:** `PATCH /configs` changes `mode` for new connections through
   the control API. Existing connections keep their outbound selection, and the
