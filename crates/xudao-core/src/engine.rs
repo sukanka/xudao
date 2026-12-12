@@ -3730,7 +3730,11 @@ impl EngineState {
         tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
         let relay = async {
-            let session = setup_outbound(route.outbound.connect_udp(&target, &self.dialer)).await?;
+            let session = setup_outbound(route.outbound.connect_udp(&target, &self.dialer))
+                .await
+                .inspect_err(|error| {
+                    tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP outbound unavailable");
+                })?;
             let counters = tracked.as_ref().map(|connection| UdpCounters {
                 upload: connection.upload_counter(),
                 download: connection.download_counter(),
