@@ -20,15 +20,13 @@
 
 ## Prepare the packaged service
 
-Follow the [Arch package guide](packaging-linux.md#4-arch-package) for installation
-and upgrades. Run `packaging/arch/build-arch.sh` as a regular user to build from
-committed sources and verify the embedded eBPF object. Pacman hooks create the
-`xudao` account and private directories. First install leaves the service disabled.
+Run `packaging/arch/build-arch.sh` as a regular user to build from committed sources
+and verify the embedded eBPF object. Pacman hooks create the `xudao` account and
+private directories. First install leaves the service disabled.
 
-Only if `/etc/xudao/config.toml` is absent, copy the supplied
-`/usr/share/xudao/config.toml.example` there (`xudao:xudao`, `0600`). The
-[unit](../packaging/common/xudao.service) sees `/etc/xudao` as read-only and stores
-relative HTTP provider caches and profile state under `/var/lib/xudao`.
+Seed a missing `/etc/xudao/config.toml` from `/usr/share/xudao/config.toml.example`
+(`xudao:xudao`, `0600`). The [unit](../packaging/common/xudao.service) has read-only access
+to `/etc/xudao`. Relative HTTP provider caches and profile state use `/var/lib/xudao`.
 
 Keep proxy ports and the controller on loopback. Off-loopback controllers require
 a non-blank secret that protects only the API. YAML `allow-lan` defaults to false.
@@ -67,8 +65,8 @@ limit firewall reloads to the firewall's own tables.
 
 ## Start, verify and recover
 
-Review warnings from `check`. It can download providers and geo data and update
-caches. Verify listener binds and kernel setup separately after startup.
+Plain `check` may download providers and geo data and update caches. For mihomo
+imports, `check --offline --strict` fails on any warning during configuration loading.
 
 ```sh
 sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml &&
@@ -77,8 +75,8 @@ systemctl status xudao.service --no-pager
 sudo journalctl -b -u xudao.service -n 40 --no-pager
 ```
 
-- Verify fresh direct and proxied connections at a controlled peer. For hybrid,
-  inspect `sudo nft -t list table inet xudao` and repeat the routing checks.
+- Verify listeners and test direct and proxied flows at a controlled peer.
+  For hybrid, inspect `sudo nft -t list table inet xudao` and recheck routing.
   For TC, match `eBPF fast path started` to the intended LAN interface. For local
   TCP, run `sudo nft list chain inet xudao local_tcp_direct` and check that the
   counter rises on an eligible IPv4 or IPv6 SYN to a literal DIRECT destination.
@@ -96,9 +94,11 @@ sudo journalctl -b -u xudao.service -n 40 --no-pager
 - The [10-second capture check](adr/0041-linux-capture-health.md) detects lost
   nftables rules, but misses route changes. `E_NFT_CAPTURE` triggers cleanup and
   exit. The unit retries on failure. Traffic may bypass capture until recovery.
-- Keep the old package, back up `/etc/xudao` and `/var/lib/xudao` and check with
-  the candidate binary before upgrading. For rollback, stop the unit, restore
-  compatible state, check with the old binary, reinstall its package and restart.
+- Before [upgrading](packaging-linux.md#4-arch-package), keep the old package and
+  back up `/etc/xudao` and `/var/lib/xudao`. Run the candidate's `check --offline`
+  as `xudao`. This read-only check fails if required local files or caches are missing.
+- To roll back, stop the unit, restore compatible state, validate with the old
+  binary, reinstall its package and restart.
 
 ## Remaining work, in priority order
 

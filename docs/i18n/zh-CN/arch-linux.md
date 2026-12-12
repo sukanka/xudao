@@ -61,8 +61,8 @@ IPv4 和 IPv6 下，TCP 使用优先级 100、标记 `0x1` 和路由表 2023，U
 
 ## 启动、验证与恢复
 
-留意 `check` 的警告。该命令可能会下载提供者内容和地理数据并更新缓存。
-服务启动后还需核实监听端口和内核配置。
+普通 `check` 可能会下载提供者内容和地理数据并更新缓存。导入 mihomo 配置时，
+使用 `check --offline --strict` 进行只读校验，配置加载阶段的任何警告都会使检查失败。
 
 ```sh
 sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml &&
@@ -71,7 +71,7 @@ systemctl status xudao.service --no-pager
 sudo journalctl -b -u xudao.service -n 40 --no-pager
 ```
 
-- 新建直连和代理连接，在可控的对端核实路径。混合模式下运行 `sudo nft -t list table inet xudao`，
+- 核实监听端口，新建直连和代理连接，在可控的对端核实路径。混合模式下运行 `sudo nft -t list table inet xudao`，
   并复查策略路由。启用 TC 后，核对日志中 `eBPF fast path started` 对应的局域网接口。
   启用本机 TCP 快速路径后，运行 `sudo nft list chain inet xudao local_tcp_direct`，
   确认发往明确匹配 DIRECT 的 IPv4 或 IPv6 目标的合格 SYN 会使计数器增加。
@@ -88,8 +88,9 @@ sudo journalctl -b -u xudao.service -n 40 --no-pager
 - [每 10 秒执行的接管检查](../../adr/0041-linux-capture-health.md)能发现 nftables 规则丢失，
   无法发现路由变化。出现 `E_NFT_CAPTURE` 时，守护进程清理自身状态后退出，systemd 会尝试重启。
   恢复前流量可能绕过代理。
-- 升级前保留旧包，备份 `/etc/xudao` 和 `/var/lib/xudao`，并用候选包内的程序校验配置。回滚时先停止服务，
-  按需恢复兼容的配置和状态，用旧程序校验后装回旧包，重启并复测。
+- 升级前保留旧包，备份 `/etc/xudao` 和 `/var/lib/xudao`。以 `xudao` 账号运行候选包内程序的
+  `check --offline` 命令。该检查只读取本地文件和已有缓存，缺少必需的数据时会失败。
+- 回滚时先停止服务，按需恢复兼容的配置和状态，用旧程序校验后装回旧包，重启并复测。
 
 ## 按优先级排列的待验收项
 
