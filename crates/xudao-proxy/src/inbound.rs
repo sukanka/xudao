@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 
 use crate::BoxedPeekableStream;
+use crate::admission::TcpAdmission;
 use crate::error::{ProxyError, Result};
 use crate::http;
 use crate::socks5_udp::{self, Relay, RelayHandle, UdpAssociateRequest};
@@ -100,6 +101,12 @@ pub struct ConnectionMeta {
 
 #[async_trait]
 pub trait TrafficHandler: Send + Sync {
+    /// Shared listener budget for the running Linux daemon. Other handlers
+    /// retain their existing admission and handshake behavior by default.
+    fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
+        None
+    }
+
     /// Handle one terminated TCP stream.
     ///
     /// The stream is boxed and peekable so datapaths that terminate TCP in

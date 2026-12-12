@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod admission;
 mod dialer;
 mod error;
 mod http;
@@ -35,6 +36,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+pub use admission::{AcceptBackoff, TcpAdmission, TcpAdmissionSnapshot};
 pub use dialer::{Dialer, HostResolver, KeepAliveOptions, TcpOptions};
 pub use error::{ProxyError, Result};
 pub use hysteria2::Hysteria2Tls;
