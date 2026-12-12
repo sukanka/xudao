@@ -1429,7 +1429,7 @@ fn require_embedded_socket_protection(sockets: &OutboundSockets) -> Result<(), C
     Ok(())
 }
 
-/// UDP socket delivery is part of capture and never consumes a rule plan.
+/// TCP and UDP socket delivery are part of capture and never consume a rule plan.
 fn needs_fast_path_plan(config: &Config) -> bool {
     config.ebpf.attachment_requested() || config.ebpf.local_tcp_requested()
 }
@@ -1488,7 +1488,7 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
     }
 
     let max_rules = config.ebpf.max_rules;
-    // PROXY_UDP4 requires a TUN route. Keep the prefix as a punt in socket mode.
+    // Only a UDP socket request rules out PROXY_UDP4, even on fallback to a TUN.
     let eligible = |prefix: &ipnet::Ipv4Net, target: &str| {
         !config.ebpf.udp_socket_requested()
             && endpoints_known
@@ -1536,13 +1536,14 @@ fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     if !ebpf.any_attachment_requested() {
         return Ok(());
     }
+    // Programmatic callers can construct Config without the file loader's checks.
+    let tun_enabled = state.config.tun.as_ref().is_some_and(|tun| tun.enable);
     let reason = if !cfg!(feature = "ebpf") {
         "this build was compiled without the `ebpf` cargo feature"
-    } else if ebpf.udp_socket_requested()
-        && !state.config.tun.as_ref().is_some_and(|tun| tun.enable)
-    {
-        // Programmatic callers can construct Config without the file loader's checks.
+    } else if ebpf.udp_socket_requested() && !tun_enabled {
         "ebpf.udp_socket requires tun.enable"
+    } else if ebpf.tcp_socket_requested() && !tun_enabled {
+        "ebpf.tcp_socket requires tun.enable"
     } else {
         return Ok(());
     };
@@ -1561,7 +1562,7 @@ fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
 }
 
 /// Start LAN TC and local TCP admission after the capture server creates its
-/// nft table. The hybrid server already owns any UDP socket attachment.
+/// nft table. The hybrid server already owns any TCP and UDP socket attachments.
 ///
 /// A `require = true` failure drops the bound listeners and the hybrid owner,
 /// which stops its relay tasks and removes the capture state. An optional
@@ -1575,7 +1576,7 @@ fn start_kernel_servers(
     let tc_requested = ebpf.attachment_requested();
     let local_requested = ebpf.local_tcp_requested();
     if !tc_requested && !local_requested {
-        if ebpf.require && ebpf.enable && !ebpf.udp_socket_requested() {
+        if ebpf.require && ebpf.enable && !ebpf.any_attachment_requested() {
             return Err(CoreError::EbpfUnavailable {
                 reason: "ebpf.require is true but no eBPF scope is configured".into(),
             });
@@ -1890,10 +1891,16 @@ impl Engine {
             };
             let ipv6_only = dns.as_ref().map(DnsService::ipv6_only).unwrap_or_default();
             #[cfg(feature = "ebpf")]
-            let server = if state.config.ebpf.udp_socket_requested() {
-                tun::start_with_udp_socket(options, ipv6_only, state.config.ebpf.require).await
-            } else {
-                tun::start_with_dns_socket_modes(options, ipv6_only).await
+            let server = {
+                let ebpf = &state.config.ebpf;
+                let udp_socket = ebpf.udp_socket_requested();
+                if ebpf.tcp_socket_requested() {
+                    tun::start_with_tcp_socket(options, ipv6_only, udp_socket, ebpf.require).await
+                } else if udp_socket {
+                    tun::start_with_udp_socket(options, ipv6_only, ebpf.require).await
+                } else {
+                    tun::start_with_dns_socket_modes(options, ipv6_only).await
+                }
             };
             #[cfg(not(feature = "ebpf"))]
             let server = tun::start_with_dns_socket_modes(options, ipv6_only).await;
