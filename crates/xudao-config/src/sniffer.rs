@@ -7,8 +7,8 @@ use crate::{ConfigError, PortRange, SnifferConfig, SnifferProtocol, warn_extra};
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct SnifferInput {
-    #[serde(default)]
-    enable: bool,
+    #[serde(default, deserialize_with = "crate::present")]
+    enable: Option<bool>,
     #[serde(default)]
     force_dns_mapping: Option<bool>,
     #[serde(default)]
@@ -17,16 +17,40 @@ pub(crate) struct SnifferInput {
     override_destination: Option<bool>,
     #[serde(default)]
     sniff: BTreeMap<String, ProtocolInput>,
-    #[serde(default)]
-    skip_domain: Vec<String>,
+    #[serde(default, deserialize_with = "crate::present")]
+    skip_domain: Option<Vec<String>>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
+impl SnifferInput {
+    pub(crate) fn overlay(&mut self, other: Self) {
+        self.enable = other.enable.or(self.enable);
+        self.force_dns_mapping = other.force_dns_mapping.or(self.force_dns_mapping);
+        self.parse_pure_ip = other.parse_pure_ip.or(self.parse_pure_ip);
+        self.override_destination = other.override_destination.or(self.override_destination);
+        self.skip_domain = other.skip_domain.or(self.skip_domain.take());
+        self.extra.extend(other.extra);
+        for (name, protocol) in other.sniff {
+            let key = SnifferProtocol::parse(&name)
+                .and_then(|_| {
+                    self.sniff
+                        .keys()
+                        .find(|key| key.eq_ignore_ascii_case(&name))
+                })
+                .cloned()
+                .unwrap_or(name);
+            let entry = self.sniff.entry(key).or_default();
+            entry.ports = protocol.ports.or(entry.ports.take());
+            entry.extra.extend(protocol.extra);
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ProtocolInput {
-    #[serde(default)]
-    ports: Vec<PortSpecValue>,
+    #[serde(default, deserialize_with = "crate::present")]
+    ports: Option<Vec<PortSpecValue>>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -69,10 +93,11 @@ pub(crate) fn convert_sniffer(
             ));
             continue;
         };
+        let specs = spec.ports.unwrap_or_default();
         if protocol == SnifferProtocol::Dns
-            && sniffer.enable
+            && sniffer.enable.unwrap_or_default()
             && sniffer.parse_pure_ip.unwrap_or(false)
-            && !spec.ports.is_empty()
+            && !specs.is_empty()
             && let Some(key) = sniffer
                 .extra
                 .keys()
@@ -88,20 +113,20 @@ pub(crate) fn convert_sniffer(
             &format!("sniffer {}", protocol.as_str()),
             &spec.extra,
         );
-        let mut ports = Vec::with_capacity(spec.ports.len());
-        for port in spec.ports {
+        let mut ports = Vec::with_capacity(specs.len());
+        for port in specs {
             ports.push(port.into_range(&format!("sniffer {}", protocol.as_str()))?);
         }
         protocols.insert(protocol, ports);
     }
 
     Ok(SnifferConfig {
-        enable: sniffer.enable,
+        enable: sniffer.enable.unwrap_or_default(),
         force_dns_mapping: sniffer.force_dns_mapping.unwrap_or(false),
         parse_pure_ip: sniffer.parse_pure_ip.unwrap_or(false),
         override_destination: sniffer.override_destination.unwrap_or(false),
         protocols,
-        skip_domain: sniffer.skip_domain,
+        skip_domain: sniffer.skip_domain.unwrap_or_default(),
     })
 }
 

@@ -317,11 +317,14 @@ fn source_from_path(
     base: &Path,
     options: ConfigLoadOptions,
 ) -> Result<ProviderConfigSource, ConfigError> {
-    let file = std::fs::File::open(path).map_err(|source| ConfigError::Read {
-        path: path.into(),
-        source,
-    })?;
-    let text = read_config(file, path, MAX_CONFIG_BYTES)?;
+    let read = |path: &Path| {
+        let file = std::fs::File::open(path).map_err(|source| ConfigError::Read {
+            path: path.into(),
+            source,
+        })?;
+        read_config(file, path, MAX_CONFIG_BYTES)
+    };
+    let text = read(path)?;
 
     let format = ConfigFormat::from_path(path).ok_or_else(|| {
         ConfigError::Unsupported(format!(
@@ -330,13 +333,7 @@ fn source_from_path(
         ))
     })?;
 
-    Ok(ProviderConfigSource::new(
-        text,
-        format,
-        Some(base),
-        options,
-        None,
-    ))
+    ProviderConfigSource::new(text, format, Some(base), options, None).with_include(path, read)
 }
 
 /// Load a private VPN snapshot using the supplied capability for every input.
@@ -363,8 +360,11 @@ pub fn load_private_config(
         ConfigLoadOptions {
             allow_network: false,
         },
-        Some(private),
-    );
+        Some(private.clone()),
+    )
+    .with_include(path, |path| {
+        read_config(private.open(path)?, path, MAX_PRIVATE_CONFIG_BYTES)
+    })?;
     let mut files = source.files(None);
     let loaded = source.load(&mut files, |_, config, warnings| {
         normalize(config, warnings)
@@ -398,10 +398,19 @@ fn parse_text(text: &str, format: ConfigFormat) -> Result<LoadedConfig, ConfigEr
         .publish()
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct NativeOverlay {
+    pub(crate) toml: Arc<str>,
+    pub(crate) include_path: PathBuf,
+}
+
 /// Original source for repeatable validation of provider cache candidates.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProviderConfigSource {
+    // A composed source uses the mihomo pipeline. Keep both accepted inputs for
+    // candidate replay without reopening either configuration file.
     pub(crate) text: Arc<str>,
+    overlay: Option<NativeOverlay>,
     pub(crate) format: ConfigFormat,
     pub(crate) base: Option<PathBuf>,
     pub(crate) inputs: ProviderInputs,
@@ -482,6 +491,7 @@ impl ProviderConfigSource {
     ) -> Self {
         Self {
             text: text.into(),
+            overlay: None,
             format,
             base: base.map(Path::to_owned),
             options,
@@ -491,6 +501,25 @@ impl ProviderConfigSource {
             #[cfg(target_os = "linux")]
             managed_geo: None,
         }
+    }
+
+    fn with_include(
+        mut self,
+        path: &Path,
+        read: impl FnOnce(&Path) -> Result<String, ConfigError>,
+    ) -> Result<Self, ConfigError> {
+        if self.format == ConfigFormat::Toml
+            && let Some(include) = native::include_path(&self.text, path)?
+        {
+            let yaml = read(&include)?;
+            self.overlay = Some(NativeOverlay {
+                toml: self.text,
+                include_path: include,
+            });
+            self.text = yaml.into();
+            self.format = ConfigFormat::MihomoYaml;
+        }
+        Ok(self)
     }
 
     pub(crate) fn files<'a>(&self, bootstrap: Option<SeedFetcher<'a>>) -> ProviderFiles<'a> {
@@ -508,7 +537,8 @@ impl ProviderConfigSource {
             ConfigFormat::MihomoYaml => {
                 let mut rounds = 0;
                 loop {
-                    let (mut result, groups) = mihomo::parse_with_files(&self.text, base, files)?;
+                    let (mut result, groups) =
+                        mihomo::parse_with_files(&self.text, self.overlay.as_ref(), base, files)?;
                     crate::provider_routes::guard_deferred_selections(
                         &groups,
                         &mut result.config,
@@ -1575,6 +1605,227 @@ rules: ['MATCH,DIRECT']
             let error = load(&yaml, true, keep_api).expect_err("retained proxy");
             assert!(error.to_string().contains("[mihomo-inbound-access]"));
         }
+    }
+
+    #[test]
+    fn malformed_toml_keeps_native_diagnostics_with_include() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        for text in [
+            "include = 'private.yaml'",
+            "version = 1\ninclude = 'private.yaml'\ninclude = 'other.yml'",
+            "version = 1\ninclude = 'private.yaml",
+        ] {
+            std::fs::write(&path, text).expect("write TOML");
+            for result in [parse_native(text), load_from_path(&path)] {
+                let error = result.expect_err("invalid TOML");
+                assert!(matches!(error, ConfigError::Toml(_)));
+                let message = error.without_parse_values().to_string();
+                assert!(message.contains("[config-parse]"));
+                assert!(!message.contains("private"));
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_api_requires_listen_without_exposing_the_secret() {
+        let error = parse_native("version = 1\n[api]\nsecret = 'private-value'")
+            .expect_err("missing listener")
+            .to_string();
+        assert!(error.contains("api.listen"));
+        assert!(!error.contains("private-value"));
+    }
+
+    #[test]
+    fn include_is_local_non_recursive_and_requires_a_file_context() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        for declaration in [
+            "include = 'https://private.invalid/a.yaml'",
+            "include = 'file:///private.yml'",
+            "include = 'private.toml'",
+            "include = ['private.yaml']",
+            "include = { path = 'private.yaml' }",
+            "include = 'private*.yaml'",
+        ] {
+            let text = format!("version = 1\n{declaration}\n");
+            std::fs::write(&path, &text).expect("write TOML");
+            for error in [parse_native(&text), load_from_path(&path)] {
+                let error = error.expect_err("invalid include").to_string();
+                assert!(error.contains("[config-include]"), "{error}");
+                assert!(!error.contains("private"));
+            }
+        }
+
+        let text = "version = 1\ninclude = 'profile.YmL'\n";
+        assert!(
+            parse_native(text)
+                .expect_err("no file context")
+                .to_string()
+                .contains("[config-include]")
+        );
+        std::fs::write(&path, text).expect("write TOML");
+        std::fs::write(
+            directory.path().join("profile.YmL"),
+            "include: private.yml\n",
+        )
+        .expect("write YAML");
+        let error = load_from_path(&path)
+            .expect_err("nested include")
+            .to_string();
+        assert!(error.contains("[config-include]"));
+        assert!(!error.contains("private"));
+        let yaml = directory.path().join("profile.YmL");
+        std::fs::write(&yaml, "port: private-value\n").expect("malformed YAML");
+        let error = load_from_path(&path).expect_err("bad port").to_string();
+        assert!(error.contains("profile.YmL"));
+        assert!(error.contains("line 1, column 7"), "{error}");
+        assert!(error.contains("[config-parse]"));
+        assert!(!error.contains("private-value"));
+        assert!(matches!(load_from_path(&yaml), Err(ConfigError::Yaml(_))));
+    }
+
+    #[test]
+    fn include_preserves_explicit_defaults_and_native_aliases() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            directory.path().join("profile.yaml"),
+            r#"
+external-controller: ':9090'
+secret: original
+log-level: error
+profile: {store-selected: true, store-fake-ip: true}
+dns: {nameserver: ['1.1.1.1'], use-hosts: true, prefer-h3: true}
+hosts: {Example.org.: other.example.org, keep.example: 192.0.2.1}
+tun: {enable: true, name: test0, auto-route: true, mtu: 1400}
+ebpf: {enable: false, local-tcp: true, interfaces: [lan0]}
+sniffer: {enable: true, skip-domain: [example.org], sniff: {tls: {ports: [443]}}}
+rules: ['MATCH,removed']
+"#,
+        )
+        .expect("write YAML");
+        let text = r#"version = 1
+include = 'profile.yaml'
+rules = []
+[general]
+log-level = 'info'
+[api]
+secret = ''
+[inbounds.local]
+listen = '127.0.0.1:7890'
+[profile]
+store_selected = false
+[dns]
+nameservers = []
+use-hosts = false
+[dns.hosts]
+'example.org' = '192.0.2.2'
+[tun]
+enable = false
+device = ''
+auto_route = false
+[ebpf]
+local-tcp = false
+interfaces = []
+[sniffer]
+skip-domain = []
+[sniffer.sniff.TLS]
+ports = []
+"#;
+        std::fs::write(&path, text).expect("write TOML");
+        let loaded = load_from_path(&path).expect("composed");
+        let config = loaded.config;
+        assert!(config.rules.is_empty());
+        assert_eq!(config.log_level, crate::LogLevel::Info);
+        assert!(
+            config
+                .api
+                .is_some_and(|api| api.listen.port() == 9090 && api.secret.is_none())
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("[api-secret-blank]"))
+        );
+        assert!(config.profile.store_fake_ip && !config.profile.store_selected);
+        assert!(config.dns.enable && !config.dns.use_hosts && config.dns.nameservers.is_empty());
+        assert_eq!(config.dns.prefer_h3, Some(true));
+        assert!(config.dns.host_aliases.is_empty());
+        assert_eq!(config.dns.hosts.len(), 2);
+        let tun = config.tun.expect("inherited tun");
+        assert!(!tun.enable && tun.device.is_none());
+        assert_eq!(tun.auto_route, Some(false));
+        assert_eq!(tun.mtu, Some(1400));
+        assert!(!config.ebpf.local_tcp && config.ebpf.interfaces.is_empty());
+        assert!(config.sniffer.enable && config.sniffer.skip_domain.is_empty());
+        assert!(config.sniffer.protocols[&crate::SnifferProtocol::Tls].is_empty());
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn private_include_uses_opener_and_checks_only_effective_listeners() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        let yaml = directory.path().join("input");
+        std::fs::write(&path, "version = 1\ninclude = '/virtual/profile.yaml'\n[api]\nlisten = '127.0.0.1:9090'\n[inbounds.local]\nlisten = '127.0.0.1:7891'\n").expect("write TOML");
+        std::fs::write(
+            &yaml,
+            "secret: saved\nauthentication: [private]\ntun: {enable: true}\n",
+        )
+        .expect("write YAML");
+        let open: Arc<crate::PrivateFileOpener> = Arc::new(move |path| {
+            if path == Path::new("/virtual/profile.yaml") {
+                return std::fs::File::open(&yaml);
+            }
+            std::fs::File::open(path)
+        });
+        let error = load_private_config(&path, open.clone(), |_, _| Ok(()))
+            .expect_err("active access control");
+        assert!(error.to_string().contains("[mihomo-inbound-access]"));
+        load_private_config(&path, open, |config, _| {
+            assert_eq!(
+                config.api.as_ref().and_then(|api| api.secret.as_deref()),
+                Some("saved")
+            );
+            assert_eq!(config.inbounds[0].name, "local");
+            assert!(config.tun.as_ref().is_some_and(|tun| tun.enable));
+            config.inbounds.clear();
+            Ok(())
+        })
+        .expect("normalized private profile");
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn include_obeys_each_loaders_size_limit() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "version = 1\ninclude = 'profile.yaml'\n").expect("TOML");
+        let file = std::fs::File::create(directory.path().join("profile.yaml")).expect("YAML");
+        file.set_len(MAX_PRIVATE_CONFIG_BYTES + 1)
+            .expect("private limit");
+        let error =
+            load_private_config(&path, Arc::new(|path| std::fs::File::open(path)), |_, _| {
+                Ok(())
+            })
+            .expect_err("private cap");
+        assert!(matches!(
+            error,
+            ConfigError::TooLarge {
+                limit: MAX_PRIVATE_CONFIG_BYTES,
+                ..
+            }
+        ));
+        file.set_len(MAX_CONFIG_BYTES + 1).expect("public limit");
+        assert!(matches!(
+            load_from_path(&path),
+            Err(ConfigError::TooLarge {
+                limit: MAX_CONFIG_BYTES,
+                ..
+            })
+        ));
     }
 
     #[test]

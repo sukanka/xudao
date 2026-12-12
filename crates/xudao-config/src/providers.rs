@@ -7,8 +7,11 @@ use serde::Deserialize;
 use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
 
 use crate::error::ConfigError;
+use crate::fetch::{resolve_http_cache_path, resolve_path};
 use crate::model::{ProxyProviderKind, RuleProvider, RuleProviderCache};
 use crate::provider_files::ProviderFiles;
+use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
+use crate::stream_transport::StringOrList;
 
 const MAX_PROVIDER_ENTRIES: usize = 500_000;
 const MAX_ENTRY_BYTES: usize = 4096;
@@ -67,6 +70,56 @@ impl ProviderFormat {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct RuleProviderInput {
+    #[serde(rename = "type")]
+    pub(crate) kind: String,
+    pub(crate) behavior: String,
+    #[serde(default)]
+    pub(crate) path: Option<String>,
+    #[serde(default)]
+    pub(crate) url: Option<String>,
+    #[serde(default)]
+    pub(crate) interval: Option<u64>,
+    #[serde(default)]
+    pub(crate) format: Option<String>,
+    #[serde(default)]
+    pub(crate) header: BTreeMap<String, StringOrList>,
+    #[serde(default)]
+    pub(crate) proxy: Option<String>,
+    #[serde(flatten)]
+    pub(crate) extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+pub(crate) fn normalize_headers(
+    headers: BTreeMap<String, StringOrList>,
+) -> BTreeMap<String, Vec<String>> {
+    headers
+        .into_iter()
+        .map(|(name, values)| (name, values.into_vec()))
+        .collect()
+}
+
+pub(crate) fn warn_provider_interval(
+    kind: &str,
+    name: &str,
+    interval: Option<u64>,
+    warnings: &mut Vec<String>,
+) {
+    match interval {
+        Some(0) => warnings.push(format!(
+            "{kind} `{name}` interval is zero; automatic refresh is disabled"
+        )),
+        Some(interval) if interval < MIN_PROVIDER_REFRESH_INTERVAL_SECS => warnings.push(format!(
+            "{kind} `{name}` interval {interval}s is below the minimum of \
+             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s; automatic refresh uses \
+             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s"
+        )),
+        _ => {}
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderSpec {
     pub kind: ProxyProviderKind,
@@ -111,6 +164,101 @@ pub(crate) struct ProviderSet {
 }
 
 impl ProviderSet {
+    pub(crate) fn load(
+        entries: BTreeMap<String, RuleProviderInput>,
+        base: Option<&Path>,
+        files: &mut ProviderFiles<'_>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, ConfigError> {
+        let mut providers = ProviderSet::default();
+        for (name, provider) in entries {
+            crate::warn_extra(
+                warnings,
+                &format!("rule provider `{name}`"),
+                &provider.extra,
+            );
+            let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
+                ConfigError::Unsupported(format!(
+                    "rule provider `{name}` uses unsupported behavior `{}`",
+                    provider.behavior
+                ))
+            })?;
+            let format = match provider.format.as_deref() {
+                None => ProviderFormat::Yaml,
+                Some(value) => ProviderFormat::parse(value).ok_or_else(|| {
+                    ConfigError::Unsupported(format!(
+                        "rule provider `{name}` uses unsupported format `{value}`"
+                    ))
+                })?,
+            };
+            let path = provider.path.as_deref().ok_or_else(|| {
+                ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
+            })?;
+            if path.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "rule provider `{name}` path must not be empty"
+                )));
+            }
+            let path = Path::new(path);
+            let headers = normalize_headers(provider.header);
+            let (kind, resolved) = if provider.kind.eq_ignore_ascii_case("http") {
+                let resolved = resolve_http_cache_path(base, path)?;
+                let url = provider.url.as_deref().ok_or_else(|| {
+                    ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
+                })?;
+                files.open_http(
+                    "rule provider",
+                    &name,
+                    provider.proxy.as_deref(),
+                    url,
+                    &resolved,
+                    &headers,
+                )?;
+                (ProxyProviderKind::Http, resolved)
+            } else if provider.kind.eq_ignore_ascii_case("file") {
+                crate::provider_routes::validate_selector(
+                    "rule provider",
+                    &name,
+                    ProxyProviderKind::File,
+                    provider.proxy.as_deref(),
+                )?;
+                if provider.url.is_some() {
+                    warnings.push(format!(
+                        "rule provider `{name}` sets url on a file provider; url is ignored"
+                    ));
+                }
+                (ProxyProviderKind::File, resolve_path(base, path))
+            } else {
+                return Err(ConfigError::Unsupported(format!(
+                    "rule provider `{name}` uses unsupported type `{}`; expected http or file",
+                    provider.kind
+                )));
+            };
+
+            warn_provider_interval("rule provider", &name, provider.interval, warnings);
+            let (url, interval_secs, headers) = match kind {
+                ProxyProviderKind::Http => (provider.url, provider.interval, headers),
+                ProxyProviderKind::File => (None, provider.interval, BTreeMap::new()),
+            };
+
+            providers.insert(
+                name,
+                ProviderSpec {
+                    kind,
+                    behavior,
+                    format,
+                    url,
+                    interval_secs,
+                    headers,
+                    proxy: provider.proxy,
+                    path: resolved,
+                },
+            )?;
+        }
+
+        Ok(providers)
+    }
+
     pub fn insert(&mut self, name: String, spec: ProviderSpec) -> Result<(), ConfigError> {
         if name.trim().is_empty() {
             return Err(ConfigError::Invalid(

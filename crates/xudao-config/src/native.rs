@@ -10,123 +10,146 @@ use xudao_rules::{Network, Rule};
 use crate::BuildResult;
 use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
 use crate::error::ConfigError;
-use crate::fetch::{resolve_http_cache_path, resolve_path};
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
     EbpfConfig, FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound,
-    InboundProtocols, LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, ProxyProviderKind,
-    REJECT, ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig,
-    VlessOutbound, VmessOutbound, WsOptions,
+    InboundProtocols, LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, REJECT,
+    ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
+    VmessOutbound, WsOptions,
 };
 use crate::provider_files::ProviderFiles;
-use crate::providers::{ProviderBehavior, ProviderFormat, ProviderSet, ProviderSpec};
-use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
+use crate::providers::{ProviderSet, RuleProviderInput};
 use crate::smux::SmuxInput;
 use crate::sniffer::{SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
 use crate::ssh::{SshInput, invalid_ssh};
-use crate::stream_transport::{GrpcTransportOptions, H2TransportOptions, HttpOptions};
+use crate::stream_transport::{
+    GrpcTransportOptions, H2TransportOptions, HttpOptions, StringOrList,
+};
 use crate::vless;
 
+fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|mut error: toml::de::Error| {
+        // Source excerpts can contain an outbound credential on the error line.
+        error.set_input(None);
+        ConfigError::Toml(error)
+    })
+}
+
+pub(crate) fn include_error() -> ConfigError {
+    ConfigError::Invalid(
+        "only a version 1 TOML file can include one local .yaml or .yml file [config-include]"
+            .into(),
+    )
+}
+
 #[derive(Deserialize)]
-struct NativeConfig {
+struct Header {
     version: u32,
+    include: Option<toml::Value>,
+}
+
+pub(crate) fn include_path(text: &str, outer: &Path) -> Result<Option<PathBuf>, ConfigError> {
+    let header: Header = decode(text)?;
+    let Some(include) = header.include else {
+        return Ok(None);
+    };
+    let value = include.as_str().ok_or_else(include_error)?;
+    let path = Path::new(value);
+    if header.version != 1
+        || value.contains([':', '*', '?', '[', ']', '{', '}'])
+        || value.trim_start().starts_with("//")
+        || value.ends_with('/')
+        || value.chars().any(char::is_control)
+        || crate::ConfigFormat::from_path(path) != Some(crate::ConfigFormat::MihomoYaml)
+    {
+        return Err(include_error());
+    }
+    Ok(Some(outer.parent().ok_or_else(include_error)?.join(path)))
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct NativeConfig {
+    version: u32,
+    include: Option<serde::de::IgnoredAny>,
     #[serde(default)]
-    general: NativeGeneral,
+    pub(crate) general: NativeGeneral,
     #[serde(default)]
-    profile: ProfileInput,
+    pub(crate) profile: ProfileInput,
     #[serde(default)]
-    api: Option<NativeApi>,
+    pub(crate) api: Option<NativeApi>,
     #[serde(default)]
-    inbounds: BTreeMap<String, NativeInbound>,
+    pub(crate) inbounds: BTreeMap<String, NativeInbound>,
     #[serde(default)]
-    outbounds: BTreeMap<String, toml::Table>,
+    pub(crate) outbounds: BTreeMap<String, toml::Table>,
     #[serde(default, rename = "proxy-groups")]
-    proxy_groups: BTreeMap<String, NativeGroup>,
+    pub(crate) proxy_groups: BTreeMap<String, NativeGroup>,
     #[serde(default)]
-    rules: Vec<NativeRule>,
+    pub(crate) rules: Option<Vec<NativeRule>>,
     #[serde(default)]
-    dns: NativeDns,
+    pub(crate) dns: NativeDns,
     #[serde(default)]
-    tun: Option<NativeTun>,
+    pub(crate) tun: Option<NativeTun>,
     #[serde(default)]
-    ebpf: Option<NativeEbpf>,
+    pub(crate) ebpf: Option<NativeEbpf>,
     #[serde(default)]
-    sniffer: Option<SnifferInput>,
+    pub(crate) sniffer: Option<SnifferInput>,
     #[serde(default, rename = "rule-providers")]
-    rule_providers: BTreeMap<String, NativeRuleProvider>,
+    pub(crate) rule_providers: BTreeMap<String, NativeRuleProvider>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct NativeGeneral {
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default, alias = "log-level")]
-    log_level: Option<String>,
-    #[serde(default, alias = "find-process-mode")]
-    find_process_mode: Option<String>,
-    #[serde(default)]
-    geoip_path: Option<PathBuf>,
-    #[serde(default)]
-    geosite_path: Option<PathBuf>,
+pub(crate) struct NativeGeneral {
+    pub(crate) mode: Option<String>,
+    #[serde(alias = "log-level")]
+    pub(crate) log_level: Option<String>,
+    #[serde(alias = "find-process-mode")]
+    pub(crate) find_process_mode: Option<String>,
+    pub(crate) geoip_path: Option<PathBuf>,
+    pub(crate) geosite_path: Option<PathBuf>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
-struct NativeApi {
-    listen: String,
-    #[serde(default)]
-    secret: Option<String>,
+pub(crate) struct NativeApi {
+    pub(crate) listen: Option<String>,
+    pub(crate) secret: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct NativeTun {
-    #[serde(default)]
-    enable: bool,
-    #[serde(default)]
-    device: Option<String>,
-    #[serde(default)]
-    stack: Option<String>,
-    #[serde(default)]
-    auto_route: Option<bool>,
-    #[serde(default)]
-    auto_redirect: Option<bool>,
-    #[serde(default)]
-    auto_detect_interface: Option<bool>,
-    #[serde(default)]
-    strict_route: Option<bool>,
-    #[serde(default)]
-    dns_hijack: Vec<String>,
-    #[serde(default)]
-    route_exclude_address: Vec<String>,
-    #[serde(default)]
-    mtu: Option<u16>,
+pub(crate) struct NativeTun {
+    pub(crate) enable: Option<bool>,
+    pub(crate) device: Option<String>,
+    pub(crate) stack: Option<String>,
+    pub(crate) auto_route: Option<bool>,
+    pub(crate) auto_redirect: Option<bool>,
+    pub(crate) auto_detect_interface: Option<bool>,
+    pub(crate) strict_route: Option<bool>,
+    pub(crate) dns_hijack: Option<Vec<String>>,
+    pub(crate) route_exclude_address: Option<Vec<String>>,
+    pub(crate) mtu: Option<u16>,
     #[serde(flatten)]
-    extra: BTreeMap<String, toml::Value>,
+    pub(crate) extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct NativeEbpf {
-    #[serde(default)]
-    enable: Option<bool>,
-    #[serde(default)]
-    interfaces: Vec<String>,
-    #[serde(default, alias = "local-tcp")]
-    local_tcp: bool,
-    #[serde(default)]
-    require: bool,
-    #[serde(default)]
-    max_rules: Option<u32>,
+pub(crate) struct NativeEbpf {
+    pub(crate) enable: Option<bool>,
+    pub(crate) interfaces: Option<Vec<String>>,
+    #[serde(alias = "local-tcp")]
+    pub(crate) local_tcp: Option<bool>,
+    pub(crate) require: Option<bool>,
+    pub(crate) max_rules: Option<u32>,
     #[serde(flatten)]
-    extra: BTreeMap<String, toml::Value>,
+    pub(crate) extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
-struct NativeInbound {
+pub(crate) struct NativeInbound {
     listen: String,
     #[serde(default)]
     protocols: Option<Vec<String>>,
@@ -284,7 +307,7 @@ enum NativeOutboundKind {
 }
 
 #[derive(Debug, Deserialize)]
-struct NativeGroup {
+pub(crate) struct NativeGroup {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -307,7 +330,7 @@ enum IntervalValue {
 }
 
 #[derive(Debug, Deserialize)]
-struct NativeRuleProvider {
+pub(crate) struct NativeRuleProvider {
     #[serde(rename = "type")]
     kind: String,
     behavior: String,
@@ -319,7 +342,7 @@ struct NativeRuleProvider {
     #[serde(default)]
     format: Option<String>,
     #[serde(default)]
-    header: BTreeMap<String, HeaderValue>,
+    header: BTreeMap<String, StringOrList>,
     #[serde(default)]
     proxy: Option<String>,
     #[serde(flatten)]
@@ -327,24 +350,8 @@ struct NativeRuleProvider {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum HeaderValue {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl HeaderValue {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
-enum NativeRule {
+pub(crate) enum NativeRule {
     Domain {
         value: String,
         target: String,
@@ -432,7 +439,7 @@ enum NativeRule {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
-enum NativeCondition {
+pub(crate) enum NativeCondition {
     Domain {
         value: String,
     },
@@ -494,27 +501,22 @@ enum NativeCondition {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct NativeDns {
+pub(crate) struct NativeDns {
+    pub(crate) enable: Option<bool>,
+    pub(crate) listen: Option<String>,
+    pub(crate) mode: Option<String>,
+    pub(crate) nameservers: Option<Vec<String>>,
+    pub(crate) fallback: Option<Vec<String>>,
+    #[serde(alias = "fake-ip-range")]
+    pub(crate) fake_ip_range: Option<String>,
+    #[serde(alias = "use-hosts")]
+    pub(crate) use_hosts: Option<bool>,
+    #[serde(alias = "use-system-hosts")]
+    pub(crate) use_system_hosts: Option<bool>,
+    #[serde(alias = "cache-algorithm")]
+    pub(crate) cache_algorithm: Option<String>,
     #[serde(default)]
-    enable: bool,
-    #[serde(default)]
-    listen: Option<String>,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    nameservers: Vec<String>,
-    #[serde(default)]
-    fallback: Vec<String>,
-    #[serde(default, alias = "fake-ip-range")]
-    fake_ip_range: Option<String>,
-    #[serde(default, alias = "use-hosts")]
-    use_hosts: Option<bool>,
-    #[serde(default, alias = "use-system-hosts")]
-    use_system_hosts: Option<bool>,
-    #[serde(default, alias = "cache-algorithm")]
-    cache_algorithm: Option<String>,
-    #[serde(default)]
-    hosts: BTreeMap<String, HostsValue>,
+    pub(crate) hosts: BTreeMap<String, HostsValue>,
 }
 
 #[cfg(test)]
@@ -527,18 +529,15 @@ pub(crate) fn parse_at(text: &str, base: Option<&Path>) -> Result<BuildResult, C
     parse_with_files(text, base, &mut ProviderFiles::load(None))
 }
 
-pub(crate) fn parse_with_files(
+pub(crate) fn parse_input(
     text: &str,
-    base: Option<&Path>,
-    files: &mut ProviderFiles<'_>,
-) -> Result<BuildResult, ConfigError> {
-    let raw: NativeConfig = toml::from_str(text).map_err(|mut error: toml::de::Error| {
-        // Source excerpts can contain an outbound credential on the error line.
-        error.set_input(None);
-        error
-    })?;
-    for provider in raw.rule_providers.values() {
-        files.check_definition(&provider.kind, provider.url.is_some())?;
+    included: bool,
+    files: &ProviderFiles<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<NativeConfig, ConfigError> {
+    let raw: NativeConfig = decode(text)?;
+    if raw.include.is_some() != included {
+        return Err(include_error());
     }
     // Native TOML implements rule providers. Its extension map can also contain
     // an imported mihomo proxy-provider section that Linux reports as unknown.
@@ -564,7 +563,9 @@ pub(crate) fn parse_with_files(
     }
     if files.embedded()
         && raw.tun.as_ref().is_some_and(|tun| {
-            !tun.route_exclude_address.is_empty()
+            tun.route_exclude_address
+                .as_ref()
+                .is_some_and(|routes| !routes.is_empty())
                 || tun.extra.iter().any(|(key, value)| {
                     crate::load::vpn_route_key(key) && !value.as_array().is_some_and(Vec::is_empty)
                 })
@@ -590,44 +591,19 @@ pub(crate) fn parse_with_files(
         )));
     }
 
-    let mut warnings = Vec::new();
-    let profile = raw.profile.finish(&mut warnings);
-    files.load_selections(profile.store_selected, &mut warnings);
     for key in raw.extra.keys() {
         warnings.push(format!("unknown top-level config key `{key}`"));
     }
 
-    let mode = match raw.general.mode.as_deref() {
-        Some(value) => Mode::parse(value)
-            .ok_or_else(|| ConfigError::Invalid(format!("unknown mode `{value}`")))?,
-        None => Mode::default(),
-    };
-    let log_level = match raw.general.log_level.as_deref() {
-        Some(value) => LogLevel::parse(value)
-            .ok_or_else(|| ConfigError::Invalid(format!("unknown log level `{value}`")))?,
-        None => LogLevel::default(),
-    };
-    let find_process_mode = match raw.general.find_process_mode.as_deref() {
-        Some(value) => Some(FindProcessMode::parse(value).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "unknown find-process-mode `{value}`; expected off, strict, or always"
-            ))
-        })?),
-        None => None,
-    };
+    Ok(raw)
+}
 
-    let api = raw
-        .api
-        .map(|api| {
-            Ok::<_, ConfigError>(ApiConfig {
-                listen: parse_socket_addr(&api.listen, "api.listen")?,
-                secret: api.secret.filter(|value| !value.is_empty()),
-            })
-        })
-        .transpose()?;
-
-    let mut inbounds = Vec::with_capacity(raw.inbounds.len());
-    for (name, inbound) in raw.inbounds {
+pub(crate) fn convert_inbounds(
+    entries: BTreeMap<String, NativeInbound>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Inbound>, ConfigError> {
+    let mut inbounds = Vec::with_capacity(entries.len());
+    for (name, inbound) in entries {
         for key in inbound.extra.keys() {
             warnings.push(format!("unknown key `{key}` in inbounds.{name}"));
         }
@@ -640,21 +616,24 @@ pub(crate) fn parse_with_files(
         });
     }
 
-    let tun = convert_tun(raw.tun, &mut warnings)?;
-    files.set_capture(
-        tun.as_ref().is_some_and(|tun| tun.enable)
-            || inbounds.iter().any(|inbound| inbound.transparent),
-    );
+    Ok(inbounds)
+}
 
+pub(crate) fn convert_outbounds(
+    entries: BTreeMap<String, toml::Table>,
+    base: Option<&Path>,
+    files: &ProviderFiles<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, Outbound>, ConfigError> {
     let mut outbounds = BTreeMap::new();
-    for (name, outbound) in raw.outbounds {
+    for (name, outbound) in entries {
         if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
             return Err(ConfigError::Invalid(format!(
                 "outbound name `{name}` is reserved"
             )));
         }
         let key_file_base = if files.embedded() { None } else { base };
-        let outbound = convert_outbound(outbound, &name, key_file_base, &mut warnings)?;
+        let outbound = convert_outbound(outbound, &name, key_file_base, warnings)?;
         if outbound.skips_certificate_verification() {
             warnings.push(format!(
                 "outbound `{name}` enables skip_cert_verify and disables TLS certificate verification"
@@ -662,9 +641,15 @@ pub(crate) fn parse_with_files(
         }
         outbounds.insert(name, outbound);
     }
-    // Routed seeds need group membership and DNS policy before provider I/O.
+    Ok(outbounds)
+}
+
+pub(crate) fn convert_groups(
+    entries: BTreeMap<String, NativeGroup>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, ProxyGroup>, ConfigError> {
     let mut groups = BTreeMap::new();
-    for (name, group) in raw.proxy_groups {
+    for (name, group) in entries {
         if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
             return Err(ConfigError::Invalid(format!(
                 "proxy group name `{name}` is reserved"
@@ -702,6 +687,123 @@ pub(crate) fn parse_with_files(
         groups.insert(name, parsed_group);
     }
 
+    Ok(groups)
+}
+
+pub(crate) fn convert_rule_providers(
+    entries: BTreeMap<String, NativeRuleProvider>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, RuleProviderInput>, ConfigError> {
+    let mut providers = BTreeMap::new();
+    for (name, provider) in entries {
+        for key in provider.extra.keys() {
+            warnings.push(format!("unknown key `{key}` in rule-providers.{name}"));
+        }
+        validate_nonempty(&provider.path, "rule provider path")?;
+        let interval = provider
+            .interval
+            .as_ref()
+            .map(|value| parse_interval(value, &format!("rule-providers.{name}.interval")))
+            .transpose()?;
+        providers.insert(
+            name,
+            RuleProviderInput {
+                kind: provider.kind,
+                behavior: provider.behavior,
+                path: Some(provider.path),
+                url: provider.url,
+                interval,
+                format: provider.format,
+                header: provider.header,
+                proxy: provider.proxy,
+                extra: BTreeMap::new(),
+            },
+        );
+    }
+    Ok(providers)
+}
+
+pub(crate) fn convert_rules(
+    entries: Vec<NativeRule>,
+    providers: &mut ProviderSet,
+    files: &ProviderFiles<'_>,
+) -> Result<Vec<Rule>, ConfigError> {
+    let mut rules = Vec::with_capacity(entries.len());
+    for rule in entries {
+        match rule {
+            NativeRule::RuleSet { provider, target } => {
+                validate_nonempty(&provider, "rule-set provider")?;
+                validate_nonempty(&target, "rule target")?;
+                let expanded = providers.expand_with_files(files, &provider, &target)?;
+                files.inputs.borrow_mut().record_use(
+                    &provider,
+                    &target,
+                    rules.len(),
+                    expanded.len(),
+                );
+                rules.extend(expanded);
+            }
+            other => rules.push(convert_rule(other)?),
+        }
+    }
+
+    Ok(rules)
+}
+
+pub(crate) fn parse_with_files(
+    text: &str,
+    base: Option<&Path>,
+    files: &mut ProviderFiles<'_>,
+) -> Result<BuildResult, ConfigError> {
+    let mut warnings = Vec::new();
+    let raw = parse_input(text, false, files, &mut warnings)?;
+    for provider in raw.rule_providers.values() {
+        files.check_definition(&provider.kind, provider.url.is_some())?;
+    }
+    let profile = raw.profile.finish(&mut warnings);
+    files.load_selections(profile.store_selected, &mut warnings);
+    let mode = match raw.general.mode.as_deref() {
+        Some(value) => Mode::parse(value)
+            .ok_or_else(|| ConfigError::Invalid(format!("unknown mode `{value}`")))?,
+        None => Mode::default(),
+    };
+    let log_level = match raw.general.log_level.as_deref() {
+        Some(value) => LogLevel::parse(value)
+            .ok_or_else(|| ConfigError::Invalid(format!("unknown log level `{value}`")))?,
+        None => LogLevel::default(),
+    };
+    let find_process_mode = raw
+        .general
+        .find_process_mode
+        .as_deref()
+        .map(parse_find_process_mode)
+        .transpose()?;
+
+    let api = raw
+        .api
+        .map(|api| {
+            Ok::<_, ConfigError>(ApiConfig {
+                listen: parse_socket_addr(
+                    api.listen
+                        .as_deref()
+                        .ok_or_else(|| ConfigError::Invalid("api.listen is required".into()))?,
+                    "api.listen",
+                )?,
+                secret: api.secret.filter(|value| !value.is_empty()),
+            })
+        })
+        .transpose()?;
+
+    let inbounds = convert_inbounds(raw.inbounds, &mut warnings)?;
+    let tun = convert_tun(raw.tun, &mut warnings)?;
+    files.set_capture(
+        tun.as_ref().is_some_and(|tun| tun.enable)
+            || inbounds.iter().any(|inbound| inbound.transparent),
+    );
+
+    let outbounds = convert_outbounds(raw.outbounds, base, files, &mut warnings)?;
+    // Routed seeds need group membership and DNS policy before provider I/O.
+    let groups = convert_groups(raw.proxy_groups, &mut warnings)?;
     let dns = convert_dns(raw.dns)?;
     if files.needs_routed_bootstrap_config()
         && raw
@@ -738,108 +840,9 @@ pub(crate) fn parse_with_files(
         );
     }
 
-    let mut providers = ProviderSet::default();
-    for (name, provider) in raw.rule_providers {
-        for key in provider.extra.keys() {
-            warnings.push(format!("unknown key `{key}` in rule-providers.{name}"));
-        }
-        let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
-            ConfigError::Unsupported(format!(
-                "rule provider `{name}` uses unsupported behavior `{}`",
-                provider.behavior
-            ))
-        })?;
-        let format = match provider.format.as_deref() {
-            None => ProviderFormat::Yaml,
-            Some(value) => ProviderFormat::parse(value).ok_or_else(|| {
-                ConfigError::Unsupported(format!(
-                    "rule provider `{name}` uses unsupported format `{value}`"
-                ))
-            })?,
-        };
-        validate_nonempty(&provider.path, "rule provider path")?;
-        let path = Path::new(&provider.path);
-        let headers = normalize_headers(provider.header);
-        let (kind, resolved) = if provider.kind.eq_ignore_ascii_case("http") {
-            let resolved = resolve_http_cache_path(base, path)?;
-            let url = provider.url.as_deref().ok_or_else(|| {
-                ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
-            })?;
-            files.open_http(
-                "rule provider",
-                &name,
-                provider.proxy.as_deref(),
-                url,
-                &resolved,
-                &headers,
-            )?;
-            (ProxyProviderKind::Http, resolved)
-        } else if provider.kind.eq_ignore_ascii_case("file") {
-            crate::provider_routes::validate_selector(
-                "rule provider",
-                &name,
-                ProxyProviderKind::File,
-                provider.proxy.as_deref(),
-            )?;
-            if provider.url.is_some() {
-                warnings.push(format!(
-                    "rule provider `{name}` sets url on a file provider; url is ignored"
-                ));
-            }
-            (ProxyProviderKind::File, resolve_path(base, path))
-        } else {
-            return Err(ConfigError::Unsupported(format!(
-                "rule provider `{name}` uses unsupported type `{}`; expected http or file",
-                provider.kind
-            )));
-        };
-
-        let interval_secs = match provider.interval.as_ref() {
-            Some(value) => {
-                let interval = parse_interval(value, &format!("rule-providers.{name}.interval"))?;
-                warn_provider_interval(&name, interval, &mut warnings);
-                Some(interval)
-            }
-            None => None,
-        };
-        let (url, interval_secs, headers) = match kind {
-            ProxyProviderKind::Http => (provider.url, interval_secs, headers),
-            ProxyProviderKind::File => (None, interval_secs, BTreeMap::new()),
-        };
-
-        providers.insert(
-            name.clone(),
-            ProviderSpec {
-                kind,
-                behavior,
-                format,
-                url,
-                interval_secs,
-                headers,
-                proxy: provider.proxy,
-                path: resolved,
-            },
-        )?;
-    }
-
-    let mut rules = Vec::with_capacity(raw.rules.len());
-    for rule in raw.rules {
-        match rule {
-            NativeRule::RuleSet { provider, target } => {
-                validate_nonempty(&provider, "rule-set provider")?;
-                validate_nonempty(&target, "rule target")?;
-                let expanded = providers.expand_with_files(files, &provider, &target)?;
-                files.inputs.borrow_mut().record_use(
-                    &provider,
-                    &target,
-                    rules.len(),
-                    expanded.len(),
-                );
-                rules.extend(expanded);
-            }
-            other => rules.push(convert_rule(other)?),
-        }
-    }
+    let entries = convert_rule_providers(raw.rule_providers, &mut warnings)?;
+    let mut providers = ProviderSet::load(entries, base, files, &mut warnings)?;
+    let rules = convert_rules(raw.rules.unwrap_or_default(), &mut providers, files)?;
 
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
@@ -885,8 +888,9 @@ fn convert_tun(
     for key in tun.extra.keys() {
         warnings.push(format!("unknown key `{key}` in tun"));
     }
-    let mut route_exclude_address = Vec::with_capacity(tun.route_exclude_address.len());
-    for value in tun.route_exclude_address {
+    let routes = tun.route_exclude_address.unwrap_or_default();
+    let mut route_exclude_address = Vec::with_capacity(routes.len());
+    for value in routes {
         let network = value.parse::<IpNet>().map_err(|error| {
             ConfigError::Invalid(format!(
                 "tun.route-exclude-address: invalid CIDR `{value}`: {error}"
@@ -895,14 +899,14 @@ fn convert_tun(
         route_exclude_address.push(network);
     }
     Ok(Some(TunConfig {
-        enable: tun.enable,
+        enable: tun.enable.unwrap_or_default(),
         device: tun.device.filter(|value| !value.trim().is_empty()),
         stack: tun.stack,
         auto_route: tun.auto_route,
         auto_redirect: tun.auto_redirect,
         auto_detect_interface: tun.auto_detect_interface,
         strict_route: tun.strict_route,
-        dns_hijack: tun.dns_hijack,
+        dns_hijack: tun.dns_hijack.unwrap_or_default(),
         route_exclude_address,
         mtu: tun.mtu,
     }))
@@ -924,24 +928,10 @@ fn convert_ebpf(
     }
     EbpfConfig {
         enable: ebpf.enable.unwrap_or(default_enable),
-        interfaces: ebpf.interfaces,
-        local_tcp: ebpf.local_tcp,
-        require: ebpf.require,
+        interfaces: ebpf.interfaces.unwrap_or_default(),
+        local_tcp: ebpf.local_tcp.unwrap_or_default(),
+        require: ebpf.require.unwrap_or_default(),
         max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
-    }
-}
-
-fn warn_provider_interval(name: &str, interval: u64, warnings: &mut Vec<String>) {
-    if interval == 0 {
-        warnings.push(format!(
-            "rule provider `{name}` interval is zero; automatic refresh is disabled"
-        ));
-    } else if interval < MIN_PROVIDER_REFRESH_INTERVAL_SECS {
-        warnings.push(format!(
-            "rule provider `{name}` interval {interval}s is below the minimum of \
-             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s; automatic refresh uses \
-             {MIN_PROVIDER_REFRESH_INTERVAL_SECS}s"
-        ));
     }
 }
 
@@ -969,14 +959,15 @@ fn parse_interval(value: &IntervalValue, field: &str) -> Result<u64, ConfigError
     }
 }
 
-fn normalize_headers(headers: BTreeMap<String, HeaderValue>) -> BTreeMap<String, Vec<String>> {
-    headers
-        .into_iter()
-        .map(|(name, values)| (name, values.into_vec()))
-        .collect()
+pub(crate) fn parse_find_process_mode(value: &str) -> Result<FindProcessMode, ConfigError> {
+    FindProcessMode::parse(value).ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "unknown find-process-mode `{value}`; expected off, strict, or always"
+        ))
+    })
 }
 
-fn parse_socket_addr(value: &str, field: &str) -> Result<SocketAddr, ConfigError> {
+pub(crate) fn parse_socket_addr(value: &str, field: &str) -> Result<SocketAddr, ConfigError> {
     value.parse().map_err(|error| {
         ConfigError::Invalid(format!(
             "{field}: invalid socket address `{value}`: {error}"
@@ -1698,11 +1689,14 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         None => CacheAlgorithm::default(),
     };
     Ok(DnsConfig {
-        enable: dns.enable,
+        enable: dns.enable.unwrap_or_default(),
         listen,
         mode,
-        nameservers: parse_servers(&dns.nameservers, "dns.nameservers")?,
-        fallback: parse_servers(&dns.fallback, "dns.fallback")?,
+        nameservers: parse_servers(
+            dns.nameservers.as_deref().unwrap_or_default(),
+            "dns.nameservers",
+        )?,
+        fallback: parse_servers(dns.fallback.as_deref().unwrap_or_default(), "dns.fallback")?,
         fake_ip_range,
         hosts: hosts.addresses,
         host_aliases: hosts.aliases,
@@ -1724,6 +1718,7 @@ fn validate_nonempty(value: &str, field: &str) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ProxyProviderKind;
 
     const MINIMAL: &str = r#"
 version = 1
