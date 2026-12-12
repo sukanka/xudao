@@ -245,17 +245,30 @@ impl Snapshot {
         match self {
             Self::Connections => {
                 let snapshot = state.engine.tracker().snapshot();
-                let connections: Vec<_> = snapshot
+                let mut response = json!({
+                    "downloadTotal": snapshot.download_total,
+                    "uploadTotal": snapshot.upload_total,
+                    "memory": rss.unwrap_or(0),
+                });
+                response["connections"] = snapshot
                     .connections
                     .iter()
                     .map(|record| connection_json(record))
                     .collect();
-                Ok(json!({
-                    "downloadTotal": snapshot.download_total,
-                    "uploadTotal": snapshot.upload_total,
-                    "memory": rss.unwrap_or(0),
-                    "connections": connections,
-                }))
+                #[cfg(target_os = "linux")]
+                {
+                    let admission = state.engine.tcp_admission_snapshot();
+                    response["tcpAdmission"] = json!({
+                        "limit": admission.limit,
+                        "active": admission.active,
+                        "accepted": admission.accepted,
+                        "rejected": admission.rejected,
+                        "handshakeTimeouts": admission.handshake_timeouts,
+                        "emfile": admission.emfile,
+                        "enfile": admission.enfile,
+                    });
+                }
+                Ok(response)
             }
             Self::Memory => Ok(json!({ "inuse": rss?, "oslimit": 0 })),
         }

@@ -96,6 +96,10 @@ async fn connections_websocket_streams_live_snapshots() {
     assert_eq!(empty["connections"], json!([]));
     assert_eq!(empty["uploadTotal"], 0);
     assert_eq!(empty["downloadTotal"], 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(empty["tcpAdmission"]["active"], 0);
+    #[cfg(not(target_os = "linux"))]
+    assert!(empty.get("tcpAdmission").is_none());
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(empty["memory"].as_u64().expect("RSS") > 0);
 
@@ -151,6 +155,9 @@ async fn connections_websocket_streams_live_snapshots() {
     assert!(http.starts_with("HTTP/1.1 200"), "{http}");
     let http: Value = serde_json::from_str(response_body(&http)).expect("HTTP snapshot");
     assert_eq!(http["connections"], updated["connections"]);
+    // Registering a tracker record manually does not admit a listener socket.
+    assert_eq!(updated.get("tcpAdmission"), empty.get("tcpAdmission"));
+    assert_eq!(http.get("tcpAdmission"), empty.get("tcpAdmission"));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(http["memory"].as_u64().expect("RSS") > 0);
     let close = request(
@@ -291,6 +298,18 @@ async fn mixed_inbound_reports_live_flow_types_in_http_and_websocket() {
         assert!(response.contains(&format!("access-control-allow-origin: {YACD}\r\n")));
         let rest: Value = serde_json::from_str(response_body(&response)).expect("REST snapshot");
         let ws = read_snapshot(&mut websocket).await;
+        let admission = engine.tcp_admission_snapshot();
+        assert!(admission.active > 0 && admission.accepted > 0);
+        assert_eq!(rest["tcpAdmission"], ws["tcpAdmission"]);
+        assert_eq!(rest["tcpAdmission"], json!({
+            "limit": admission.limit,
+            "active": admission.active,
+            "accepted": admission.accepted,
+            "rejected": admission.rejected,
+            "handshakeTimeouts": admission.handshake_timeouts,
+            "emfile": admission.emfile,
+            "enfile": admission.enfile,
+        }));
         for snapshot in [rest, ws] {
             let rows = snapshot["connections"].as_array().expect("connections array");
             assert_eq!(rows.len(), expected.len());
@@ -329,6 +348,7 @@ async fn memory_websocket_streams_rss_and_http_returns_one_snapshot() {
         let sample = read_snapshot(&mut stream).await;
         assert!(sample["inuse"].as_u64().expect("RSS") > 0);
         assert_eq!(sample["oslimit"], 0);
+        assert!(sample.get("tcpAdmission").is_none());
     }
     let http = request(
         address,
@@ -349,6 +369,7 @@ async fn live_websocket_auth_keeps_query_tokens_out_of_http() {
         for (query, auth) in [("", ""), ("?token=wrong", ""), ("?token=wrong", BEARER)] {
             let response = request(address, &handshake(&format!("{path}{query}"), auth)).await;
             assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+            assert!(!response.contains("tcpAdmission"));
         }
         let response = request(
             address,
@@ -356,6 +377,7 @@ async fn live_websocket_auth_keeps_query_tokens_out_of_http() {
         )
         .await;
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        assert!(!response.contains("tcpAdmission"));
     }
     let response = request(
         address,
