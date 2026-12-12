@@ -1383,6 +1383,7 @@ fn validate_embedded_config(config: &Config) -> Result<(), CoreError> {
     }
     if !config.ebpf.interfaces.is_empty()
         || config.ebpf.local_tcp
+        || config.ebpf.tcp_socket
         || config.ebpf.udp_socket
         || config.ebpf.require
         || config.ebpf.max_rules != EBPF_MAX_RULES_DEFAULT
@@ -4718,6 +4719,12 @@ mod tests {
         assert!(validate_embedded_config(&local_tcp).is_err());
 
         for mut config in [enabled, disabled] {
+            config.ebpf.tcp_socket = true;
+            assert!(matches!(
+                validate_embedded_config(&config),
+                Err(CoreError::Unsupported(_))
+            ));
+            config.ebpf.tcp_socket = false;
             config.ebpf.udp_socket = true;
             assert!(matches!(
                 validate_embedded_config(&config),
