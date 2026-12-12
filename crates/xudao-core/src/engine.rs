@@ -2898,9 +2898,13 @@ impl EngineState {
         }))
     }
 
-    pub(crate) fn dns_bootstrap_dialer(&self) -> Dialer {
+    fn dns_bootstrap_dialer(&self) -> Dialer {
         let resolver = Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver)));
-        Dialer::new(self.outbound_mark, Some(resolver))
+        self.dialer_with_resolver(Some(resolver))
+    }
+
+    pub(super) fn dialer_with_resolver(&self, resolver: Option<Arc<dyn HostResolver>>) -> Dialer {
+        Dialer::new(self.outbound_mark, resolver)
             .with_socket_policy(self.sockets.clone())
             .with_tcp_options(tcp_options_for(&self.config))
     }

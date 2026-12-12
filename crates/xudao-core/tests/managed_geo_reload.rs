@@ -192,17 +192,16 @@ async fn assert_generation(server: &RunningServer, matched: &str, absent: &str) 
 }
 
 #[tokio::test]
-async fn scheduled_and_rejected_geo_downloads_use_live_bootstrap_dns() {
-    use hickory_proto::rr::{Record, rdata::A};
+async fn scheduled_and_rejected_geo_downloads_use_system_dns() {
     use xudao_config::DnsServerSpec;
 
     let data = tempfile::tempdir().unwrap();
     let base = data.path();
     let path = base.join("profile.yaml");
     let origin = TcpListener::bind(LOOPBACK).await.unwrap();
-    let bootstrap = UdpSocket::bind(LOOPBACK).await.unwrap();
-    let active = profile(origin.local_addr().unwrap())
-        .replace("http://127.0.0.1:", "http://schedule.invalid:");
+    let dns_trap = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let active =
+        profile(origin.local_addr().unwrap()).replace("http://127.0.0.1:", "http://localhost:");
     fs::write(&path, &active).unwrap();
     fs::write(base.join("rules.txt"), PROVIDER).unwrap();
     xudao_config::prepare_daemon_config(&path, base, None, &|_, _| Ok(geosite(FIRST)))
@@ -211,42 +210,22 @@ async fn scheduled_and_rejected_geo_downloads_use_live_bootstrap_dns() {
         .unwrap();
     age_geosite_v1(&base.join(".xudao-geo/databases.v1"));
     let mut initial = prepare_cached(&path, &origin).await;
-    // Only the published resolver knows how to reach these origins. Its normal
-    // nameserver is deliberately unusable, and the candidate has no bootstrap peer.
-    initial.loaded.config.dns.default_nameservers = vec![DnsServerSpec::parse(&format!(
-        "udp://{}",
-        bootstrap.local_addr().unwrap()
-    ))];
+    // Only the system resolver should handle localhost. Trap both engine paths.
+    let peer = DnsServerSpec::parse(&format!("udp://{}", dns_trap.local_addr().unwrap()));
+    initial.loaded.config.dns.nameservers = vec![peer.clone()];
+    initial.loaded.config.dns.default_nameservers = vec![peer];
     let engine = build_engine(initial);
     let mut server = Arc::clone(&engine).start().await.expect("server");
     let serve = async {
-        for host in ["schedule.invalid.", "reload.invalid."] {
-            let mut buf = [0; 512];
-            let (len, peer) = bootstrap.recv_from(&mut buf).await.unwrap();
-            let request = Message::from_vec(&buf[..len]).unwrap();
-            let query = &request.queries[0];
-            assert_eq!(query.name().to_ascii(), host);
-            assert_eq!(query.query_type(), RecordType::A);
-            let mut response = Message::response(request.metadata.id, OpCode::Query);
-            response.add_query(query.clone());
-            response.add_answer(Record::from_rdata(
-                query.name().clone(),
-                60,
-                RData::A(A::new(127, 0, 0, 1)),
-            ));
-            bootstrap
-                .send_to(&response.to_vec().unwrap(), peer)
-                .await
-                .unwrap();
-            serve_geosite(&origin, GEOSITE, &geosite(ROTATED)).await;
-        }
+        serve_geosite(&origin, GEOSITE, &geosite(ROTATED)).await;
+        serve_geosite(&origin, REPLACEMENT, &geosite(REJECTED)).await;
     };
     let reload = async {
         while !routes_to_reject(&engine, ROTATED) {
             sleep(Duration::from_millis(10)).await;
         }
         let live = engine.config();
-        let candidate = active.replace("schedule.invalid", "reload.invalid");
+        let candidate = active.replace(GEOSITE, REPLACEMENT);
         fs::write(&path, format!("interface-name: candidate0\n{candidate}")).unwrap();
         let prepared = engine
             .prepare_config_for_reload(path, base.into())
@@ -259,9 +238,16 @@ async fn scheduled_and_rejected_geo_downloads_use_live_bootstrap_dns() {
         ));
         assert!(Arc::ptr_eq(&live, &engine.config()));
     };
-    timeout(WAIT, async { tokio::join!(serve, reload) })
-        .await
-        .expect("both geo downloads must use the live bootstrap peer");
+    let mut buf = [0; 512];
+    timeout(WAIT, async {
+        tokio::select! {
+            biased;
+            _ = dns_trap.recv_from(&mut buf) => panic!("geo download entered engine DNS"),
+            _ = async { tokio::join!(serve, reload) } => {}
+        }
+    })
+    .await
+    .expect("both geo downloads must reach the local origin");
 }
 
 #[tokio::test]
