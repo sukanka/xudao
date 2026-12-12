@@ -200,6 +200,29 @@ DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclas
 
 这些选项从 mihomo 前端读取，原生 TOML 尚未暴露它们。
 
+# 控制接口与代理端口的访问控制
+
+**控制接口。** 监听 `127.0.0.0/8` 或 `[::1]` 时可以省略密钥。原生 TOML 和 mihomo YAML
+在其他地址上都要求设置非空白密钥，包括 `0.0.0.0`、`[::]` 以及会展开为 `0.0.0.0:9090` 的
+`external-controller: ':9090'`。密钥缺失、为空字符串或仅含空白字符时，校验返回 `[api-secret-required]`。
+
+仅在本机使用仪表盘时，可在 YAML 中设置 `external-controller: 127.0.0.1:9090`，或在 TOML 的
+`[api]` 下设置 `listen = "127.0.0.1:9090"`。如需远程访问，请在 YAML 顶层或 TOML 的 `[api]`
+下为 `secret` 设置强密钥，并在仪表盘中配置相同的值。该密钥仅保护控制接口。
+
+**代理端口。** 在 mihomo YAML 中，`allow-lan` 为 `false` 或省略时，即使显式指定了 `bind-address`，
+`mixed-port`、`port` 和 `socks-port` 也只会监听 `127.0.0.1`。设置 `allow-lan: true` 后才会使用
+`bind-address`，地址省略或为 `'*'` 时监听 `0.0.0.0`。该开关不影响控制接口。原生 TOML 的代理入站
+仍使用各自指定的 `listen` 地址。
+
+xudao 暂不支持 mihomo 顶层的 `authentication`、`lan-allowed-ips` 和 `lan-disallowed-ips`。
+配置上述任一代理端口后，启用这些设置会导致校验返回 `[mihomo-inbound-access]`，即使仅监听回环地址也一样。
+省略、`null` 或空列表 `[]` 表示未启用。请将代理限制在回环地址，并在前端落实所需的身份验证或 IP 过滤策略，
+再移除这些设置。Android VPN 加载器在校验前会移除桌面配置中的代理监听器和控制接口。
+
+重载校验失败时，原配置继续生效。更改监听地址或控制接口密钥后须重启守护进程。
+[English](../../config.md#controller-and-proxy-access) · [ADR 0042](../../adr/0042-controller-and-inbound-access.md)
+
 # 仪表盘连接和内存快照
 
 `GET /connections` 返回受跟踪连接的快照，包含 `downloadTotal`、`uploadTotal`、`memory`

@@ -50,6 +50,12 @@ struct MihomoConfig {
     #[serde(default)]
     bind_address: Option<String>,
     #[serde(default)]
+    authentication: serde_yaml_ng::Value,
+    #[serde(default)]
+    lan_allowed_ips: serde_yaml_ng::Value,
+    #[serde(default)]
+    lan_disallowed_ips: serde_yaml_ng::Value,
+    #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
     log_level: Option<String>,
@@ -634,16 +640,28 @@ pub(crate) fn parse_with_files(
         warnings.push("geox-url contains an unknown key".to_owned());
     }
 
-    let bind = choose_bind(raw.bind_address.as_deref(), raw.allow_lan.unwrap_or(false));
+    let unsupported_inbound_access = [
+        ("authentication", raw.authentication),
+        ("lan-allowed-ips", raw.lan_allowed_ips),
+        ("lan-disallowed-ips", raw.lan_disallowed_ips),
+    ]
+    .into_iter()
+    .find_map(|(key, value)| match value {
+        serde_yaml_ng::Value::Null => None,
+        serde_yaml_ng::Value::Sequence(items) if items.is_empty() => None,
+        _ => Some(key),
+    });
+    let allow_lan = raw.allow_lan.unwrap_or(false);
+    let bind = choose_bind(raw.bind_address.as_deref(), allow_lan);
     let mut inbounds = Vec::new();
     if let Some(port) = raw.mixed_port {
-        inbounds.push(make_inbound("mixed", &bind, port, InboundProtocols::MIXED)?);
+        inbounds.push(make_inbound("mixed", bind, port, InboundProtocols::MIXED)?);
     }
     if let Some(port) = raw.port {
-        inbounds.push(make_inbound("http", &bind, port, InboundProtocols::HTTP)?);
+        inbounds.push(make_inbound("http", bind, port, InboundProtocols::HTTP)?);
     }
     if let Some(port) = raw.socks_port {
-        inbounds.push(make_inbound("socks", &bind, port, InboundProtocols::SOCKS)?);
+        inbounds.push(make_inbound("socks", bind, port, InboundProtocols::SOCKS)?);
     }
     if inbounds.is_empty() && !files.embedded() {
         return Err(ConfigError::Invalid(
@@ -921,7 +939,7 @@ pub(crate) fn parse_with_files(
         find_process_mode,
         keep_alive_idle_secs: raw.keep_alive_idle,
         keep_alive_interval_secs: raw.keep_alive_interval,
-        allow_lan: raw.allow_lan.unwrap_or(false),
+        allow_lan,
         bind_address: raw.bind_address.filter(|value| !value.trim().is_empty()),
         external_controller_cors,
         profile,
@@ -936,7 +954,11 @@ pub(crate) fn parse_with_files(
     };
     config.ensure_builtins();
 
-    Ok(BuildResult { config, warnings })
+    Ok(BuildResult {
+        config,
+        warnings,
+        unsupported_inbound_access,
+    })
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -1044,11 +1066,13 @@ fn require_proxy_name(name: &str, context: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn choose_bind(bind_address: Option<&str>, allow_lan: bool) -> String {
+fn choose_bind(bind_address: Option<&str>, allow_lan: bool) -> &str {
+    if !allow_lan {
+        return "127.0.0.1";
+    }
     match bind_address {
-        Some(value) if !value.trim().is_empty() && value != "*" => value.to_string(),
-        _ if allow_lan => "0.0.0.0".to_string(),
-        _ => "127.0.0.1".to_string(),
+        Some(value) if !value.trim().is_empty() && value != "*" => value,
+        _ => "0.0.0.0",
     }
 }
 
@@ -2558,25 +2582,102 @@ mod tests {
     }
 
     #[test]
-    fn parses_controller_shorthand_and_warns() {
-        let loaded = crate::parse_mihomo(
-            r#"
+    fn controller_shorthand_requires_a_secret_even_with_lan_disabled() {
+        let yaml = r#"
 mixed-port: 7890
+allow-lan: false
 external-controller: ':9090'
 rules: ['MATCH,DIRECT']
-"#,
-        )
-        .expect("config should parse");
-        assert_eq!(
-            loaded.config.api.as_ref().expect("api").listen,
-            "0.0.0.0:9090".parse().expect("address")
-        );
-        assert!(
-            loaded
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("without a secret"))
-        );
+"#;
+        for missing in ["", "secret: null", "secret: ''", "secret: '   '"] {
+            let error = crate::parse_mihomo(&format!("{yaml}{missing}")).expect_err("wildcard API");
+            assert!(error.to_string().contains("[api-secret-required]"));
+        }
+        let loaded = crate::parse_mihomo(&format!("{yaml}secret: fixture-secret"))
+            .expect("authenticated wildcard API");
+        let api = loaded.config.api.expect("api");
+        assert_eq!(api.listen, "0.0.0.0:9090".parse().expect("address"));
+        assert_eq!(api.secret.as_deref(), Some("fixture-secret"));
+    }
+
+    #[test]
+    fn proxy_binds_require_explicit_lan_access() {
+        let ports = "mixed-port: 7890\nport: 7891\nsocks-port: 7892\nrules: ['MATCH,DIRECT']\n";
+        for (address, lan_ip) in [
+            ("*", "0.0.0.0"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("::", "::"),
+            ("2001:db8::1", "2001:db8::1"),
+        ] {
+            for (allow, expected) in [
+                ("", "127.0.0.1"),
+                ("allow-lan: false", "127.0.0.1"),
+                ("allow-lan: true", lan_ip),
+            ] {
+                let loaded =
+                    crate::parse_mihomo(&format!("{ports}bind-address: '{address}'\n{allow}"))
+                        .expect("proxy listeners");
+                let config = loaded.config;
+                let expected: IpAddr = expected.parse().expect("IP");
+                assert_eq!(config.bind_address.as_deref(), Some(address));
+                assert_eq!(config.inbounds.len(), 3);
+                for inbound in config.inbounds {
+                    assert_eq!(inbound.listen.ip(), expected, "{address} {allow}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_proxy_access_controls_fail_without_disclosing_values() {
+        for port in ["mixed-port", "port", "socks-port"] {
+            for (key, value) in [
+                ("authentication", "['fixture-user:fixture-pass']"),
+                ("authentication", "'fixture-user:fixture-pass'"),
+                ("lan-allowed-ips", "[192.0.2.0/24]"),
+                ("lan-disallowed-ips", "['2001:db8::/32']"),
+            ] {
+                for allow in [false, true] {
+                    let yaml = format!(
+                        r#"
+{port}: 7890
+allow-lan: {allow}
+{key}: {value}
+external-controller: ':9090'
+secret: fixture-secret
+rules: ['MATCH,DIRECT']
+"#
+                    );
+                    let error = crate::parse_mihomo(&yaml).expect_err("unprotected proxy");
+                    assert!(matches!(error, ConfigError::Unsupported(_)));
+                    let message = error.to_string();
+                    assert!(message.contains(key));
+                    assert!(message.contains("[mihomo-inbound-access]"));
+                    assert!(!message.contains("fixture-"));
+                    assert!(!message.contains("192.0.2."));
+                    assert!(!message.contains("2001:db8:"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn null_and_empty_proxy_access_lists_are_inactive() {
+        for empty in ["null", "[]"] {
+            let yaml = format!(
+                r#"
+mixed-port: 7890
+allow-lan: true
+authentication: {empty}
+lan-allowed-ips: {empty}
+lan-disallowed-ips: {empty}
+rules: ['MATCH,DIRECT']
+"#
+            );
+            let loaded = crate::parse_mihomo(&yaml).expect("inactive lists");
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        }
     }
 
     #[test]

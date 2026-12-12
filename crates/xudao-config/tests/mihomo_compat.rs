@@ -40,11 +40,14 @@ fn loads_full_desktop_fixture() {
     assert_eq!(config.keep_alive_interval_secs, Some(15));
     assert!(config.allow_lan);
     assert_eq!(config.inbounds.len(), 1);
-    assert_eq!(config.inbounds[0].listen.port(), 7890);
+    assert_eq!(
+        config.inbounds[0].listen,
+        "0.0.0.0:7890".parse().expect("socket")
+    );
 
     let api = config.api.as_ref().expect("api");
     assert_eq!(api.listen, "0.0.0.0:9090".parse().expect("socket"));
-    assert!(api.secret.is_none());
+    assert_eq!(api.secret.as_deref(), Some("fixture-secret"));
     let cors = config.external_controller_cors.as_ref().expect("cors");
     assert_eq!(cors.allow_origins, ["*"]);
     assert!(cors.allow_private_network);
@@ -302,7 +305,7 @@ fn loads_full_desktop_fixture() {
         loaded
             .warnings
             .iter()
-            .any(|warning| warning.contains("external-controller listens"))
+            .all(|warning| !warning.contains("fixture-secret"))
     );
     assert!(
         loaded

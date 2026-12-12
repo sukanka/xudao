@@ -945,6 +945,38 @@ with a zero or missing interval. [Live provider updates](provider-live-updates.m
 - Durations use explicit units (`30s`, `5m`); sizes use bytes or IEC units.
 - Addresses use `host:port`; IPv6 literals use brackets.
 
+### Controller and proxy access
+
+**Control API.** A controller on `127.0.0.0/8` or `[::1]` can run without a
+secret. Every other address requires a non-blank secret in both frontends.
+This includes `0.0.0.0`, `[::]` and the mihomo shorthand `external-controller: ':9090'`,
+which expands to `0.0.0.0:9090`. A missing, empty or whitespace-only secret
+now fails validation with `[api-secret-required]`.
+
+For a local dashboard, set `external-controller: 127.0.0.1:9090` in YAML or
+`listen = "127.0.0.1:9090"` under `[api]` in TOML. For remote access, set a
+strong `secret` at the top level in YAML or under `[api]` in TOML and configure
+the same value in the dashboard. The secret protects only the control API.
+
+**Proxy ports.** In mihomo YAML, `mixed-port`, `port` and `socks-port` bind to
+`127.0.0.1` whenever `allow-lan` is false or omitted, even with an explicit
+`bind-address`. With `allow-lan: true`, these listeners use `bind-address`
+(default `0.0.0.0` for an omitted address or `'*'`). The switch has no effect
+on the control API. Native TOML proxy listeners keep their explicit `listen`
+addresses.
+
+xudao cannot enforce top-level mihomo `authentication`, `lan-allowed-ips` or
+`lan-disallowed-ips`. With any of these proxy ports configured, an active
+setting fails validation with `[mihomo-inbound-access]`, even on loopback.
+Omitted keys, `null` and `[]` are inactive. Keep the proxy on loopback and
+put the required authentication or IP filtering in front of it before removing
+these settings. The Android VPN loader discards desktop proxy listeners and
+the controller before checking access.
+
+An invalid reload leaves the running configuration in place. Restart the daemon
+after changing a listen address or the API secret.
+[ADR 0042](adr/0042-controller-and-inbound-access.md) · [zh-CN](i18n/zh-CN/config.md)
+
 ## 5. mihomo YAML frontend
 
 The frontend is a typed mapping layer, not a generic YAML-to-TOML dump. It
@@ -1270,9 +1302,8 @@ without binding listeners. `system` is accepted as a DNS server value. The
 `[dns.hosts]` map supplies static answers that `use-hosts` consults before
 upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 
-`external-controller: :9090` is expanded to `0.0.0.0:9090`. For the mihomo
-frontend an unauthenticated off-loopback API is accepted with a prominent
-warning. Native TOML rejects that configuration. `tcp-concurrent`,
+See [controller and proxy access](#controller-and-proxy-access) for listener
+addresses, API secrets and unsupported inbound controls. `tcp-concurrent`,
 `keep-alive-idle`, `keep-alive-interval`, and `unified-delay` drive outbound
 TCP dialing and health-check measurement (5.9). `interface-name` pins
 outbound sockets when Linux TUN interface detection is enabled (5.5).

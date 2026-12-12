@@ -11,6 +11,7 @@ find-process-mode: strict
 keep-alive-idle: 15
 keep-alive-interval: 15
 external-controller: ':9090'
+secret: fixture-secret
 external-controller-cors:
   allow-origins:
     - '*'

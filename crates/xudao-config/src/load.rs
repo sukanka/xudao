@@ -507,6 +507,17 @@ impl ProviderConfigSource {
         };
         let mut source = self.clone();
         normalize(&mut source, &mut result.config, &mut result.warnings)?;
+        if let Some(key) = result.unsupported_inbound_access
+            && result
+                .config
+                .inbounds
+                .iter()
+                .any(|inbound| !inbound.transparent)
+        {
+            return Err(ConfigError::Unsupported(format!(
+                "mihomo `{key}` cannot be enforced on proxy listeners. Enforce this policy externally before removing `{key}` [mihomo-inbound-access]"
+            )));
+        }
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
         let geo = self.geo.clone();
         #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -859,18 +870,18 @@ pub(crate) fn validate(
 
     if let Some(api) = &config.api
         && !api.listen.ip().is_loopback()
-        && api.secret.is_none()
+        && api
+            .secret
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
     {
-        if format == ConfigFormat::MihomoYaml {
-            warnings.push(format!(
-                    "external-controller listens on {} without a secret; the API is reachable from the network. Set `secret` or bind to loopback",
-                    api.listen
-                ));
-        } else {
-            return Err(ConfigError::Invalid(
-                "API must require a secret when listening off-loopback".to_string(),
-            ));
-        }
+        let (listen, secret) = match format {
+            ConfigFormat::Toml => ("api.listen", "api.secret"),
+            ConfigFormat::MihomoYaml => ("external-controller", "secret"),
+        };
+        return Err(ConfigError::Invalid(format!(
+            "`{listen}` is off-loopback. Set a non-blank `{secret}` or bind to 127.0.0.1 or [::1] [api-secret-required]"
+        )));
     }
     if let Some(tun) = &config.tun
         && tun.enable
@@ -1388,36 +1399,110 @@ rules:
         assert!(load_from_path(&config_path).is_err());
     }
 
-    #[test]
-    fn mihomo_allows_unauthenticated_off_loopback_api_with_warning() {
-        let config = r#"
-mixed-port: 7890
-external-controller: 0.0.0.0:9090
-rules:
-  - MATCH,DIRECT
-"#;
-        let loaded = parse_mihomo(config).expect("config");
-        assert!(
-            loaded
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("without a secret"))
-        );
+    fn parse_controller(
+        format: ConfigFormat,
+        listen: &str,
+        secret: Option<&str>,
+    ) -> Result<LoadedConfig, ConfigError> {
+        let mut text = match format {
+            ConfigFormat::Toml => format!("{TOML_CONFIG}[api]\nlisten = '{listen}'\n"),
+            ConfigFormat::MihomoYaml => format!("{YAML_CONFIG}external-controller: '{listen}'\n"),
+        };
+        if let Some(value) = secret {
+            let separator = match format {
+                ConfigFormat::Toml => " = ",
+                ConfigFormat::MihomoYaml => ": ",
+            };
+            text.push_str(&format!("secret{separator}'{value}'\n"));
+        }
+        parse_text(&text, format)
     }
 
     #[test]
-    fn native_rejects_unauthenticated_off_loopback_api() {
-        let config = r#"
-version = 1
-[inbounds.mixed]
-listen = "127.0.0.1:7890"
-[api]
-listen = "0.0.0.0:9090"
-[[rules]]
-type = "match"
-target = "DIRECT"
+    fn off_loopback_controllers_require_a_non_blank_secret() {
+        for format in [ConfigFormat::Toml, ConfigFormat::MihomoYaml] {
+            for listen in [
+                "0.0.0.0:9090",
+                "192.0.2.1:9090",
+                "[::]:9090",
+                "[2001:db8::1]:9090",
+            ] {
+                for secret in [None, Some(""), Some(" \t "), Some("\u{2003}")] {
+                    let error = parse_controller(format, listen, secret).expect_err("unsafe API");
+                    assert!(matches!(error, ConfigError::Invalid(_)));
+                    let message = error.to_string();
+                    assert!(message.contains("[api-secret-required]"), "{message}");
+                    assert!(message.contains("loopback"));
+                }
+                let loaded = parse_controller(format, listen, Some(" fixture-secret "))
+                    .expect("authenticated API");
+                let api = loaded.config.api.expect("controller");
+                assert_eq!(api.listen, listen.parse().expect("socket"));
+                assert_eq!(api.secret.as_deref(), Some(" fixture-secret "));
+            }
+        }
+    }
+
+    #[test]
+    fn loopback_controllers_keep_optional_authentication() {
+        for format in [ConfigFormat::Toml, ConfigFormat::MihomoYaml] {
+            for listen in ["127.0.0.1:9090", "127.0.0.2:9090", "[::1]:9090"] {
+                for secret in [None, Some(""), Some("fixture-secret")] {
+                    let loaded = parse_controller(format, listen, secret).expect("loopback API");
+                    let api = loaded.config.api.expect("controller");
+                    assert_eq!(api.listen, listen.parse().expect("socket"));
+                    assert_eq!(api.secret.as_deref(), secret.filter(|s| !s.is_empty()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_proxy_binds_are_independent_of_controller_access() {
+        let config = TOML_CONFIG.replace("127.0.0.1", "0.0.0.0");
+        let loaded = parse_native(&config).expect("explicit proxy bind");
+        assert_eq!(
+            loaded.config.inbounds[0].listen,
+            "0.0.0.0:7890".parse().expect("socket")
+        );
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn private_profile_access_checks_apply_only_to_retained_listeners() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.yaml");
+        let profile = r#"
+mixed-port: 7890
+external-controller: ':9090'
+authentication: ['user:pass']
+lan-allowed-ips: [192.0.2.0/24]
+lan-disallowed-ips: [192.0.2.1/32]
+rules: ['MATCH,DIRECT']
 "#;
-        assert!(parse_native(config).is_err());
+        std::fs::write(&path, profile).expect("write private profile");
+        let load = |keep_proxy, keep_api| {
+            load_private_config(
+                &path,
+                Arc::new(|path| std::fs::File::open(path)),
+                |config, _| {
+                    if !keep_proxy {
+                        config.inbounds.clear();
+                    }
+                    if !keep_api {
+                        config.api = None;
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let loaded = load(false, false).expect("Android removes desktop listeners");
+        assert!(loaded.config.inbounds.is_empty());
+        assert!(loaded.config.api.is_none());
+        let error = load(true, false).expect_err("retained proxy");
+        assert!(error.to_string().contains("[mihomo-inbound-access]"));
+        let error = load(false, true).expect_err("retained controller");
+        assert!(error.to_string().contains("[api-secret-required]"));
     }
 
     #[test]
