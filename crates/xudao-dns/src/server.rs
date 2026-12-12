@@ -8,7 +8,6 @@ use hickory_proto::op::{Message, OpCode};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
@@ -20,7 +19,8 @@ pub use crate::error::DnsError;
 mod udp;
 
 const EPHEMERAL_BIND_RETRIES: usize = 8;
-const SEMAPHORE_PERMITS: usize = 256;
+const MAX_UDP_REQUESTS: usize = 256;
+const MAX_TCP_SESSIONS: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -138,13 +138,8 @@ pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService,
     let tcp = TcpListener::from_std(tcp)?;
 
     let resolver = Arc::new(ArcSwap::from(options.resolver));
-    let semaphore = Arc::new(Semaphore::new(SEMAPHORE_PERMITS));
-    let udp_handle = tokio::spawn(udp_loop(
-        Arc::new(udp),
-        Arc::clone(&resolver),
-        Arc::clone(&semaphore),
-    ));
-    let tcp_handle = tokio::spawn(tcp_loop(tcp, Arc::clone(&resolver), semaphore));
+    let udp_handle = tokio::spawn(udp_loop(Arc::new(udp), Arc::clone(&resolver)));
+    let tcp_handle = tokio::spawn(tcp_loop(tcp, Arc::clone(&resolver)));
 
     Ok(DnsService {
         listen,
@@ -211,18 +206,14 @@ fn bind_tcp(address: SocketAddr, mark: Option<u32>) -> io::Result<std::net::TcpL
     Ok(socket.into())
 }
 
-async fn udp_loop(
-    socket: Arc<udp::Listener>,
-    resolver: Arc<ArcSwap<Resolver>>,
-    semaphore: Arc<Semaphore>,
-) {
+async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>) {
     let mut buffer = vec![0u8; 65_535];
     let mut requests = JoinSet::new();
     loop {
         let received = tokio::select! {
             biased;
             _ = requests.join_next(), if !requests.is_empty() => continue,
-            received = socket.recv(&mut buffer) => received,
+            received = socket.recv(&mut buffer), if requests.len() < MAX_UDP_REQUESTS => received,
         };
         let (length, peer, source) = match received {
             Ok(result) => result,
@@ -235,22 +226,19 @@ async fn udp_loop(
             continue;
         }
         let request = buffer[..length].to_vec();
-        let permit = match Arc::clone(&semaphore).acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => return,
-        };
         let socket = Arc::clone(&socket);
         // Load the resolver once per request so a concurrent reload either
         // applies to the whole request or not at all.
         let resolver = resolver.load_full();
         requests.spawn(async move {
-            let _permit = permit;
             let max_payload = max_udp_payload(&request);
             match timeout(REQUEST_TIMEOUT, resolver.query(&request)).await {
                 Ok(Ok(response)) => {
                     let response = truncate_udp_response(&request, &response, max_payload);
-                    if let Err(error) = socket.reply(&response, peer, source).await {
-                        tracing::debug!(%peer, %error, "DNS UDP send failed");
+                    match timeout(CLIENT_IO_TIMEOUT, socket.reply(&response, peer, source)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => tracing::debug!(%peer, %error, "DNS UDP send failed"),
+                        Err(_) => tracing::debug!(%peer, "DNS UDP send timed out"),
                     }
                 }
                 Ok(Err(error)) => {
@@ -269,16 +257,12 @@ async fn udp_loop(
     }
 }
 
-async fn tcp_loop(
-    listener: TcpListener,
-    resolver: Arc<ArcSwap<Resolver>>,
-    semaphore: Arc<Semaphore>,
-) {
-    let mut requests = JoinSet::new();
+async fn tcp_loop(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>) {
+    let mut sessions = JoinSet::new();
     loop {
         let accepted = tokio::select! {
             biased;
-            _ = requests.join_next(), if !requests.is_empty() => continue,
+            _ = sessions.join_next(), if !sessions.is_empty() => continue,
             accepted = listener.accept() => accepted,
         };
         let (stream, peer) = match accepted {
@@ -288,15 +272,12 @@ async fn tcp_loop(
                 continue;
             }
         };
-        let permit = match Arc::clone(&semaphore).acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => return,
-        };
-        // Load the resolver when the connection is accepted; every query on
-        // this TCP connection uses the same snapshot.
-        let resolver = resolver.load_full();
-        requests.spawn(async move {
-            let _permit = permit;
+        // Do not queue a socket behind persistent sessions that may never close.
+        if sessions.len() >= MAX_TCP_SESSIONS {
+            continue;
+        }
+        let resolver = Arc::clone(&resolver);
+        sessions.spawn(async move {
             if let Err(error) = handle_tcp(stream, &resolver).await {
                 tracing::debug!(
                     %peer,
@@ -309,7 +290,7 @@ async fn tcp_loop(
     }
 }
 
-async fn handle_tcp(mut stream: TcpStream, resolver: &Resolver) -> Result<(), DnsError> {
+async fn handle_tcp(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> Result<(), DnsError> {
     let mut request = Vec::new();
     loop {
         let mut length = [0u8; 2];
@@ -334,7 +315,8 @@ async fn handle_tcp(mut stream: TcpStream, resolver: &Resolver) -> Result<(), Dn
             .await
             .map_err(|_| DnsError::Resolve("timeout reading DNS TCP request".to_string()))??;
 
-        let response = timeout(REQUEST_TIMEOUT, resolver.query(&request))
+        // A persistent connection can carry requests across resolver reloads.
+        let response = timeout(REQUEST_TIMEOUT, resolver.load_full().query(&request))
             .await
             .map_err(|_| DnsError::Resolve("timeout resolving DNS TCP request".to_string()))??;
         if response.len() > u16::MAX as usize {
