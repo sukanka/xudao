@@ -13,6 +13,8 @@ crate-type = ["rlib", "cdylib"]
 default = []
 # Android GKI 6.1 carries only the forwarded-ingress classifier.
 gki = []
+# Internal first pass of the generic Linux build. Only the loopback TCX program.
+udp-socket-object = []
 userspace = ["dep:aya"]
 
 [dependencies]

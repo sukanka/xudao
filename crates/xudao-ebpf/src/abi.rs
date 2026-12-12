@@ -14,6 +14,8 @@ pub const ABI_VERSION: u32 = 3;
 pub mod udp_socket {
     pub const ABI_VERSION: u32 = 1;
     pub const ABI_SECTION: &str = "xudao_udp_abi";
+    /// Section of the generic Linux object containing the standalone UDP ELF.
+    pub const OBJECT_SECTION: &str = "xudao_udp_elf";
     pub const PROGRAM_NAME: &str = "xudao_udp_sock";
     pub const MAP_NAME: &str = "XUDAO_UDP_SOCKS";
     pub const V4: u32 = 0;
@@ -142,7 +144,7 @@ pub const fn generation_slot(generation: u32) -> u32 {
 }
 
 /// Parsed transport, supplied only for an ordinary IPv4 packet.
-#[cfg(any(target_arch = "bpf", test))]
+#[cfg(any(test, all(target_arch = "bpf", not(feature = "udp-socket-object"))))]
 #[derive(Clone, Copy)]
 pub(crate) enum Transport4 {
     Tcp(u16),
@@ -150,7 +152,7 @@ pub(crate) enum Transport4 {
 }
 
 /// Select the rule action, keeping both family and packet eligibility explicit.
-#[cfg(any(target_arch = "bpf", test))]
+#[cfg(any(test, all(target_arch = "bpf", not(feature = "udp-socket-object"))))]
 #[inline(always)]
 pub(crate) fn rule_decision(
     rule: &RuleValue,
@@ -182,7 +184,7 @@ pub(crate) fn rule_decision(
 }
 
 /// Reject uncertain IPv4 UDP shapes before asking nftables to commit delivery.
-#[cfg(any(target_arch = "bpf", test))]
+#[cfg(any(test, all(target_arch = "bpf", not(feature = "udp-socket-object"))))]
 #[inline(always)]
 pub(crate) fn ordinary_ipv4_udp(
     ihl: usize,

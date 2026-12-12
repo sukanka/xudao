@@ -16,27 +16,6 @@ fi
 
 cd "$repo_root"
 
-out_dir=target/ebpf
-mkdir -p "$out_dir"
-
-CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER="$linker" \
-    RUSTFLAGS='-C debuginfo=2 -C link-arg=--btf' \
-    cargo build \
-    --manifest-path crates/xudao-ebpf/Cargo.toml \
-    --locked \
-    --release \
-    --target bpfel-unknown-none \
-    -Z build-std=core \
-    --config 'profile.release.panic="abort"' \
-    --config 'profile.release.opt-level=3' \
-    --config 'profile.release.lto=true' \
-    --config 'profile.release.codegen-units=1'
-
-artifact=target/bpfel-unknown-none/release/libxudao_ebpf.so
-if [ ! -f "$artifact" ]; then
-    echo "error: expected eBPF artifact '$artifact' was not produced" >&2
-    exit 1
-fi
-
-cp "$artifact" "$out_dir/xudao-ebpf.o"
-echo "wrote $out_dir/xudao-ebpf.o"
+# Share both compilation passes and the final object checks with cargo xtask.
+export CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER="$linker"
+exec cargo run --locked --package xtask -- ebpf build

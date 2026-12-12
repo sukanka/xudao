@@ -49,24 +49,22 @@ pub(crate) struct Maps {
 
 /// Load and validate the embedded object, then take ownership of its maps.
 pub(crate) fn load(object: &[u8]) -> Result<(Ebpf, Maps), EbpfError> {
-    let mut bpf = load_object(object)?;
-    let maps = take_maps(&mut bpf)?;
-    // The classification programs never use the loopback socket map.
-    drop(bpf.take_map(udp::MAP_NAME));
-    Ok((bpf, maps))
-}
-
-pub(super) fn load_object(object: &[u8]) -> Result<Ebpf, EbpfError> {
-    if object.is_empty() {
-        return Err(EbpfError::UnavailableObject);
-    }
-
     verify_object(object)?;
-    let bpf = EbpfLoader::new()
+    let mut bpf = EbpfLoader::new()
         .load(object)
         .map_err(classify_load_error)?;
     verify_program(&bpf)?;
     verify_maps(&bpf)?;
+    let maps = take_maps(&mut bpf)?;
+    Ok((bpf, maps))
+}
+
+/// Aya creates every map in the supplied ELF. Only a UDP socket request
+/// reaches this loader, and only the nested ELF can create a sockmap.
+pub(super) fn load_udp_socket() -> Result<Ebpf, EbpfError> {
+    let bytes = udp_object(super::embed::object())?;
+    let bpf = EbpfLoader::new().load(bytes).map_err(classify_load_error)?;
+    verify_map(&bpf, udp::MAP_NAME, MapKind::SockMap, 4, 4, udp::SLOTS)?;
     Ok(bpf)
 }
 
@@ -167,28 +165,60 @@ fn verify_program(bpf: &Ebpf) -> Result<(), EbpfError> {
     }
 }
 
-fn verify_object(bytes: &[u8]) -> Result<(), EbpfError> {
+fn section<'a>(file: &object::File<'a>, name: &str) -> Result<&'a [u8], EbpfError> {
+    let mut sections = file.sections().filter(|s| s.name().ok() == Some(name));
+    let section = sections
+        .next()
+        .ok_or_else(|| abi_mismatch(format!("missing embedded section `{name}`")))?;
+    if sections.next().is_some() {
+        return Err(abi_mismatch(format!("duplicate embedded section `{name}`")));
+    }
+    section
+        .data()
+        .map_err(|error| abi_mismatch(error.to_string()))
+}
+
+fn parse_object<'a>(
+    bytes: &'a [u8],
+    abi_section: &str,
+    version: u32,
+) -> Result<(object::File<'a>, aya_obj::Object), EbpfError> {
     let file = object::File::parse(bytes).map_err(|error| abi_mismatch(error.to_string()))?;
-    let version = file
-        .section_by_name(ABI_SECTION)
-        .and_then(|section| section.data().ok());
-    if version != Some(&ABI_VERSION.to_le_bytes()) {
+    if file.architecture() != object::Architecture::Bpf
+        || !file.is_64()
+        || !file.is_little_endian()
+        || file.kind() != object::ObjectKind::Relocatable
+    {
+        return Err(abi_mismatch("expected a relocatable bpfel object"));
+    }
+    if section(&file, abi_section)? != version.to_le_bytes() {
         return Err(abi_mismatch(format!(
-            "embedded object must declare ABI {ABI_VERSION}"
+            "`{abi_section}` must declare ABI {version}"
         )));
     }
-    let object = aya_obj::Object::parse(bytes).map_err(|error| abi_mismatch(error.to_string()))?;
-    // GKI and older classification-only builds have no loopback extension.
-    // A partial extension must never be mistaken for a compatible object.
-    let socket_abi = file.section_by_name(udp::ABI_SECTION);
-    let has_udp = socket_abi.is_some()
-        || object.programs.contains_key(udp::PROGRAM_NAME)
-        || object.maps.contains_key(udp::MAP_NAME);
-    if object.btf.is_none() || object.maps.len() != 4 + usize::from(has_udp) {
-        return Err(abi_mismatch("missing BTF or unexpected ABI map count"));
+    // aya-obj parses the BTF tables without checking the magic or version.
+    if !section(&file, ".BTF")?.starts_with(b"\x9f\xeb\x01") {
+        return Err(abi_mismatch("expected little-endian BTF version 1"));
     }
-    if has_udp {
-        verify_udp_abi(&object, socket_abi.and_then(|section| section.data().ok()))?;
+    let object = aya_obj::Object::parse(bytes).map_err(|error| abi_mismatch(error.to_string()))?;
+    if object.btf.is_none() {
+        return Err(abi_mismatch("missing embedded BTF"));
+    }
+    Ok((file, object))
+}
+
+fn verify_object(bytes: &[u8]) -> Result<object::File<'_>, EbpfError> {
+    if bytes.is_empty() {
+        return Err(EbpfError::UnavailableObject);
+    }
+    let (file, object) = parse_object(bytes, ABI_SECTION, ABI_VERSION)?;
+    if object.maps.len() != 4
+        || object.programs.contains_key(udp::PROGRAM_NAME)
+        || file.section_by_name(udp::ABI_SECTION).is_some()
+    {
+        return Err(abi_mismatch(
+            "expected only the four classification maps and no inline UDP socket program",
+        ));
     }
     for (name, map_type, value_size, capacity, inner_key_size) in [
         (MAP_STATE, MapType::Array, 4, STATE_MAX_ENTRIES, None),
@@ -233,15 +263,22 @@ fn verify_object(bytes: &[u8]) -> Result<(), EbpfError> {
             }
         }
     }
-    Ok(())
+    Ok(file)
 }
 
-fn verify_udp_abi(object: &aya_obj::Object, version: Option<&[u8]>) -> Result<(), EbpfError> {
-    if version != Some(&udp::ABI_VERSION.to_le_bytes()) {
-        return Err(abi_mismatch(format!(
-            "embedded object must declare UDP socket ABI {}",
-            udp::ABI_VERSION
-        )));
+fn udp_object(bytes: &[u8]) -> Result<&[u8], EbpfError> {
+    let file = verify_object(bytes)?;
+    let udp_bytes = section(&file, udp::OBJECT_SECTION)?;
+    let (_, object) = parse_object(udp_bytes, udp::ABI_SECTION, udp::ABI_VERSION)?;
+    verify_udp_abi(&object)?;
+    Ok(udp_bytes)
+}
+
+fn verify_udp_abi(object: &aya_obj::Object) -> Result<(), EbpfError> {
+    if object.maps.len() != 1 || object.programs.len() != 1 {
+        return Err(abi_mismatch(
+            "expected only the UDP socket map and classifier",
+        ));
     }
     if !matches!(
         object.programs.get(udp::PROGRAM_NAME).map(|p| &p.section),
@@ -296,9 +333,6 @@ enum MapKind {
 }
 
 fn verify_maps(bpf: &Ebpf) -> Result<(), EbpfError> {
-    if bpf.map(udp::MAP_NAME).is_some() {
-        verify_map(bpf, udp::MAP_NAME, MapKind::SockMap, 4, 4, udp::SLOTS)?;
-    }
     let state_value = u32::try_from(size_of::<FastPathState>())
         .map_err(|_| abi_mismatch("state value is too large"))?;
     verify_map(
@@ -606,76 +640,137 @@ mod tests {
         assert_eq!(size_of::<RuleValue>(), 16);
     }
 
+    fn aya_object(bytes: &[u8]) -> aya_obj::Object {
+        let mut parsed = aya_obj::Object::parse(bytes).expect("embedded aya object");
+        assert!(
+            parsed
+                .fixup_and_sanitize_btf(|| Some(|_| true))
+                .expect("BTF fixups")
+                .is_some()
+        );
+        parsed
+    }
+
+    fn section_offset(bytes: &[u8], name: &str) -> usize {
+        object::File::parse(bytes)
+            .expect("ELF")
+            .section_by_name(name)
+            .expect("section")
+            .file_range()
+            .expect("section data")
+            .0 as usize
+    }
+
     #[test]
     fn embedded_elf_metadata_is_valid_without_kernel_access() {
-        let bytes = crate::ebpf::embed::object();
-        if !bytes.is_empty() {
-            verify_object(bytes).expect("embedded object's ABI");
-            let parsed = aya_obj::Object::parse(bytes).expect("embedded aya object");
-            let file = object::File::parse(bytes).expect("embedded file");
-            let reject_version = |section| {
-                let mut wrong = bytes.to_vec();
-                let (offset, _) = file
-                    .section_by_name(section)
-                    .expect("ABI section")
-                    .file_range()
-                    .expect("ABI data");
-                wrong[offset as usize] ^= 1;
-                assert_eq!(
-                    verify_object(&wrong).unwrap_err().code(),
-                    "ebpf.abi.mismatch"
-                );
-            };
-            reject_version(ABI_SECTION);
-            assert_eq!(ABI_VERSION, 3);
-            assert!(matches!(
-                parsed.programs[PROGRAM_NAME].section,
-                aya_obj::ProgramSection::SchedClassifier
-            ));
-            if let Some(program) = parsed.programs.get(LOCAL_TCP_PROGRAM_NAME) {
-                assert!(matches!(
-                    program.section,
-                    aya_obj::ProgramSection::SocketFilter
-                ));
-                assert_eq!(parsed.maps.len(), 5);
-                assert_eq!(parsed.maps[udp::MAP_NAME].max_entries(), 2);
-                assert_eq!(udp::ASSIGNED_MARK, crate::MARK);
-                assert_eq!(udp::REQUEST_MARK, 0x21);
-                reject_version(udp::ABI_SECTION);
-            } else {
-                assert_eq!(parsed.maps.len(), 4, "GKI keeps the original ABI maps");
-                assert!(!parsed.programs.contains_key(udp::PROGRAM_NAME));
-            }
-        }
         assert_eq!(
             verify_object(b"invalid ELF").unwrap_err().code(),
             "ebpf.abi.mismatch"
         );
+        let bytes = crate::ebpf::embed::object();
+        if bytes.is_empty() {
+            return;
+        }
+        verify_object(bytes).expect("embedded object's ABI");
+        let parsed = aya_object(bytes);
+        assert_eq!(ABI_VERSION, 3);
+        assert_eq!(parsed.maps.len(), 4);
+        assert!(!parsed.maps.contains_key(udp::MAP_NAME));
+        assert!(!parsed.programs.contains_key(udp::PROGRAM_NAME));
+        assert!(matches!(
+            parsed.programs[PROGRAM_NAME].section,
+            aya_obj::ProgramSection::SchedClassifier
+        ));
+        if let Some(program) = parsed.programs.get(LOCAL_TCP_PROGRAM_NAME) {
+            assert!(matches!(
+                program.section,
+                aya_obj::ProgramSection::SocketFilter
+            ));
+        }
+        for name in [ABI_SECTION, ".BTF"] {
+            let mut wrong = bytes.to_vec();
+            wrong[section_offset(bytes, name)] ^= 1;
+            assert_eq!(
+                verify_object(&wrong).unwrap_err().code(),
+                "ebpf.abi.mismatch"
+            );
+            assert_eq!(udp_object(&wrong).unwrap_err().code(), "ebpf.abi.mismatch");
+        }
+    }
+
+    #[test]
+    fn udp_socket_elf_is_optional_and_validated_only_on_request() {
+        let bytes = crate::ebpf::embed::object();
+        if bytes.is_empty() {
+            assert_eq!(
+                udp_object(bytes).unwrap_err().code(),
+                "ebpf.unavailable.object"
+            );
+            return;
+        }
+        let file = verify_object(bytes).expect("classification ABI");
+        if file.section_by_name(udp::OBJECT_SECTION).is_none() {
+            // Both GKI and older Linux objects with local TCP lack this section.
+            assert_eq!(udp_object(bytes).unwrap_err().code(), "ebpf.abi.mismatch");
+            return;
+        }
+        let udp = udp_object(bytes).expect("embedded UDP socket ELF");
+        let offset = section_offset(bytes, udp::OBJECT_SECTION);
+        assert_eq!(udp.as_ptr(), bytes[offset..].as_ptr());
+        assert_eq!(udp.as_ptr() as usize % 8, 0);
+        let parsed = aya_object(udp);
+        assert_eq!(parsed.maps.len(), 1);
+        assert_eq!(parsed.programs.len(), 1);
+        assert_eq!(parsed.maps[udp::MAP_NAME].max_entries(), 2);
+        assert_eq!(udp::ASSIGNED_MARK, crate::MARK);
+        assert_eq!(udp::REQUEST_MARK, 0x21);
+        for index in [
+            0,
+            section_offset(udp, udp::ABI_SECTION),
+            section_offset(udp, ".BTF"),
+        ] {
+            let mut wrong = bytes.to_vec();
+            wrong[offset + index] ^= 1;
+            verify_object(&wrong).expect("classification does not depend on the UDP ELF");
+            assert_eq!(udp_object(&wrong).unwrap_err().code(), "ebpf.abi.mismatch");
+        }
     }
 
     #[test]
     fn socket_abi_rejects_partial_or_incompatible_layouts() {
         let bytes = crate::ebpf::embed::object();
-        if bytes.is_empty() {
+        if bytes.is_empty()
+            || verify_object(bytes)
+                .expect("classification ABI")
+                .section_by_name(udp::OBJECT_SECTION)
+                .is_none()
+        {
             return;
         }
-        let mut parsed = aya_obj::Object::parse(bytes).expect("embedded aya object");
-        let version = udp::ABI_VERSION.to_le_bytes();
-        let verify = |object: &aya_obj::Object| verify_udp_abi(object, Some(&version));
-        if !parsed.maps.contains_key(udp::MAP_NAME) {
-            assert!(verify(&parsed).is_err(), "GKI cannot supply a UDP link");
-            return;
-        }
-        verify(&parsed).expect("generic UDP socket ABI");
-        assert!(verify_udp_abi(&parsed, None).is_err());
+        let mut parsed = aya_object(udp_object(bytes).expect("UDP socket ABI"));
+        let classifier = aya_object(bytes);
+        parsed
+            .maps
+            .insert(MAP_STATE.into(), classifier.maps[MAP_STATE].clone());
+        assert!(verify_udp_abi(&parsed).is_err());
+        parsed.maps.remove(MAP_STATE);
+        parsed.programs.insert(
+            PROGRAM_NAME.into(),
+            classifier.programs[PROGRAM_NAME].clone(),
+        );
+        assert!(verify_udp_abi(&parsed).is_err());
+        parsed.programs.remove(PROGRAM_NAME);
         for (capacity, size) in [(1, 4), (3, 4), (2, 8)] {
             let map = parsed.maps.get_mut(udp::MAP_NAME).expect("socket map");
             map.set_max_entries(capacity);
             map.set_value_size(size);
-            assert_eq!(verify(&parsed).unwrap_err().code(), "ebpf.abi.mismatch");
+            assert_eq!(
+                verify_udp_abi(&parsed).unwrap_err().code(),
+                "ebpf.abi.mismatch"
+            );
         }
         parsed.maps.remove(udp::MAP_NAME);
-        assert!(verify(&parsed).is_err());
+        assert!(verify_udp_abi(&parsed).is_err());
     }
 
     #[test]

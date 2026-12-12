@@ -14,7 +14,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use xudao_ebpf::abi::udp_socket::{MAP_NAME, PROGRAM_NAME, V4, V6};
 
 use super::error::{EbpfError, abi_mismatch, attach_error, map_update};
-use super::{embed, interfaces, loader, probe};
+use super::{interfaces, loader, probe};
 
 const LOOPBACK: &str = "lo";
 
@@ -43,7 +43,7 @@ impl UdpSocketLink {
                 .map_err(|error| map_update("invalid IPv6 UDP listener", error))?;
         }
 
-        let mut bpf = loader::load_object(embed::object())?;
+        let mut bpf = loader::load_udp_socket()?;
         let map = bpf
             .map_mut(MAP_NAME)
             .ok_or_else(|| abi_mismatch("missing UDP socket map"))?;

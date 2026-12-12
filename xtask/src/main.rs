@@ -1,7 +1,7 @@
 //! Repository automation for xudao.
 //!
-//! The eBPF object is not committed, so it is built by this tool with the
-//! same flags as `crates/xudao-ebpf/build-ebpf.sh`:
+//! The eBPF object is built by this tool for both the CLI and
+//! `crates/xudao-ebpf/build-ebpf.sh`.
 //!
 //! ```sh
 //! cargo xtask ebpf build
@@ -602,40 +602,60 @@ fn build(options: EbpfOptions) -> Result<(), String> {
         .map_err(|error| format!("cannot create `{}`: {error}", output_dir.display()))?;
 
     let target_dir = workspace_root.join("target");
-    let mut command = Command::new(&toolchain.cargo);
-    command
-        .current_dir(&workspace_root)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--locked")
-        .arg("--release")
-        .arg("--target")
-        .arg(EBPF_TARGET)
-        .arg("-Z")
-        .arg("build-std=core")
-        .arg("--config")
-        .arg("profile.release.panic=\"abort\"")
-        .arg("--config")
-        .arg("profile.release.opt-level=3")
-        .arg("--config")
-        .arg("profile.release.lto=true")
-        .arg("--config")
-        .arg("profile.release.codegen-units=1")
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env(LINKER_ENV, &toolchain.bpf_linker)
-        .env("RUSTC", &toolchain.rustc)
-        .env("RUSTFLAGS", "-C debuginfo=2 -C link-arg=--btf")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    let artifact = target_dir
+        .join(EBPF_TARGET)
+        .join("release")
+        .join(EBPF_ARTIFACT);
+    let compile = || {
+        let mut command = Command::new(&toolchain.cargo);
+        command
+            .current_dir(&workspace_root)
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--locked")
+            .arg("--release")
+            .arg("--target")
+            .arg(EBPF_TARGET)
+            .arg("-Z")
+            .arg("build-std=core")
+            .arg("--config")
+            .arg("profile.release.panic=\"abort\"")
+            .arg("--config")
+            .arg("profile.release.opt-level=3")
+            .arg("--config")
+            .arg("profile.release.lto=true")
+            .arg("--config")
+            .arg("profile.release.codegen-units=1")
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .env(LINKER_ENV, &toolchain.bpf_linker)
+            .env("RUSTC", &toolchain.rustc)
+            .env("RUSTFLAGS", "-C debuginfo=2 -C link-arg=--btf")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        command
+    };
     if options.gki {
-        command.arg("--features").arg("gki");
+        run_ebpf_build(compile().args(["--features", "gki"]))?;
+    } else {
+        // Both passes produce the same cdylib path. Preserve the first one
+        // beside Cargo's intermediate files before building the classifier.
+        run_ebpf_build(compile().args(["--features", "udp-socket-object"]))?;
+        let udp = artifact.with_file_name("xudao-udp-socket.o");
+        install_object(&artifact, &udp)?;
+        run_ebpf_build(compile().env("XUDAO_UDP_SOCKET_ELF", &udp))?;
     }
+    let output = object_path(&workspace_root, options.gki);
+    let size = install_object(&artifact, &output)?;
+    println!("wrote {} ({} bytes, .BTF present)", output.display(), size);
+    Ok(())
+}
 
+fn run_ebpf_build(command: &mut Command) -> Result<(), String> {
     let status = command.status().map_err(|error| {
         format!(
             "cannot execute `{}` for the eBPF build: {error}",
-            toolchain.cargo.display()
+            command.get_program().to_string_lossy()
         )
     })?;
     if !status.success() {
@@ -643,14 +663,6 @@ fn build(options: EbpfOptions) -> Result<(), String> {
             "eBPF build failed ({status}); see the cargo output above"
         ));
     }
-
-    let artifact = target_dir
-        .join(EBPF_TARGET)
-        .join("release")
-        .join(EBPF_ARTIFACT);
-    let output = object_path(&workspace_root, options.gki);
-    let size = install_object(&artifact, &output)?;
-    println!("wrote {} ({} bytes, .BTF present)", output.display(), size);
     Ok(())
 }
 
