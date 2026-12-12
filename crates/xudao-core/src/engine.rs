@@ -215,7 +215,7 @@ struct Selections {
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
     sockets: OutboundSockets,
-    // The route monitor lives for the server lifetime, including full rule reloads.
+    // Capture identity and the optional route monitor survive pin changes on reload.
     #[cfg(target_os = "linux")]
     egress: OnceLock<Arc<Egress>>,
     tracker: Arc<Tracker>,
@@ -1823,9 +1823,14 @@ impl Engine {
         reject_unsupported_fast_path(&state)?;
 
         // Keep the selector active until capture has been torn down, including on startup errors.
-        let mut egress = None;
+        let egress;
         let pending_egress = match &state.egress {
-            Some(egress) => Some(egress.prepare().await.map_err(CoreError::Egress)?),
+            Some(egress) => Some(
+                egress
+                    .prepare(auto_detect_interface(&state.config))
+                    .await
+                    .map_err(CoreError::Egress)?,
+            ),
             None => None,
         };
         let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
@@ -1911,6 +1916,7 @@ impl Engine {
             addresses.push((name, server.local_addr()));
             hybrid = Some(server);
         } else {
+            egress = pending_egress.map(|pending| pending.start(""));
             let dns_listener = dns
                 .as_ref()
                 .map(|service| DnsListener::new(service.listen_addr(), service.ipv6_only()));
@@ -3910,19 +3916,20 @@ fn proxy_dns_error(error: DnsError, context: std::fmt::Arguments<'_>) -> ProxyEr
 }
 
 #[cfg(target_os = "linux")]
+fn auto_detect_interface(config: &Config) -> bool {
+    config
+        .tun
+        .as_ref()
+        .is_some_and(|tun| tun.enable && tun.auto_detect_interface == Some(true))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_egress_policy(
     config: &Config,
     previous: Option<&EngineState>,
     shared: &SharedState,
 ) -> (Option<Arc<Egress>>, OutboundSockets) {
     let sockets = shared.sockets.clone();
-    let Some(tun) = config
-        .tun
-        .as_ref()
-        .filter(|tun| tun.enable && tun.auto_detect_interface == Some(true))
-    else {
-        return (None, sockets);
-    };
     if sockets.requires_protection() {
         return (None, sockets);
     }
@@ -3932,13 +3939,22 @@ fn linux_egress_policy(
     {
         return (state.egress.clone(), state.sockets.clone());
     }
+    // Track the live capture device even when the first pin arrives on reload.
     let egress = shared.egress.get_or_init(|| {
-        Arc::new(Egress::new(
-            tun.device.as_deref().unwrap_or(tun::DEFAULT_DEVICE),
-        ))
+        let device = config
+            .tun
+            .as_ref()
+            .filter(|tun| tun.enable)
+            .map_or("", |tun| {
+                tun.device.as_deref().unwrap_or(tun::DEFAULT_DEVICE)
+            });
+        Arc::new(Egress::new(device))
     });
-    let selector = Arc::clone(egress);
     let pin = config.interface_name.as_deref().map(Arc::from);
+    if pin.is_none() && !auto_detect_interface(config) {
+        return (Some(Arc::clone(egress)), sockets);
+    }
+    let selector = Arc::clone(egress);
     let sockets =
         sockets.with_egress_selector(move |address| selector.device_for(address, pin.as_ref()));
     (Some(Arc::clone(egress)), sockets)
@@ -4268,6 +4284,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     mod fake_ip;
+    #[cfg(target_os = "linux")]
+    mod interface_pin;
     #[cfg(target_os = "linux")]
     mod mode;
 
