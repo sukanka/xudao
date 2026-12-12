@@ -23,7 +23,8 @@ features:
 - Unknown keys produce warnings.
 - A known key that requests an unsupported active feature fails with a clear
   error and the config path.
-- Security-sensitive keys fail closed.
+- Security-sensitive keys fail closed. The [controller secret](#controller-and-proxy-access)
+  is optional.
 
 ## 2. Pipeline
 
@@ -951,16 +952,25 @@ with a zero or missing interval. [Live provider updates](provider-live-updates.m
 
 ### Controller and proxy access
 
-**Control API.** A controller on `127.0.0.0/8` or `[::1]` can run without a
-secret. Every other address requires a non-blank secret in both frontends.
-This includes `0.0.0.0`, `[::]` and the mihomo shorthand `external-controller: ':9090'`,
-which expands to `0.0.0.0:9090`. A missing, empty or whitespace-only secret
-now fails validation with `[api-secret-required]`.
+**Control API.** In native TOML and mihomo YAML, a missing, empty or
+whitespace-only `secret` triggers the `[api-secret-blank]` configuration
+warning when the controller listens outside `127.0.0.0/8` and `[::1]`. This
+includes `0.0.0.0`, `[::]` and YAML `external-controller: ':9090'`, which
+expands to `0.0.0.0:9090`.
 
-For a local dashboard, set `external-controller: 127.0.0.1:9090` in YAML or
-`listen = "127.0.0.1:9090"` under `[api]` in TOML. For remote access, set a
-strong `secret` at the top level in YAML or under `[api]` in TOML and configure
-the same value in the dashboard. The secret protects only the control API.
+The warning leaves the bind address and credentials unchanged. A missing or
+empty secret disables authentication, so anyone who can reach the API can
+change routing. xudao preserves every byte of a nonempty secret, even if it
+consists entirely of whitespace.
+
+For a local dashboard, you can use `external-controller: 127.0.0.1:9090` in YAML
+or `listen = "127.0.0.1:9090"` under `[api]` in TOML. For remote access, you
+can set a strong `secret` at the top level in YAML or under `[api]` in TOML
+and use the same value in the dashboard. The secret protects only the API.
+
+The warning alone does not block startup, `check`, `check --offline` or reload
+with unchanged API settings. Opting into `check --strict` makes any
+configuration warning fatal, including this one.
 
 **Proxy ports.** In mihomo YAML, `mixed-port`, `port` and `socks-port` bind to
 `127.0.0.1` whenever `allow-lan` is false or omitted, even with an explicit
@@ -1888,8 +1898,8 @@ total excluding an optional final dot. Use Punycode for international names.
 The raw query string is limited to 1 KiB. Invalid input returns 400. Each
 controller admits up to 16 concurrent exchanges and returns 429 when busy.
 DNS disabled, an exchange error or a five-second timeout returns 500 with
-`code` and `message`. A configured bearer secret is required for all reads
-and flushes. [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/hub/route/dns.go)
+`code` and `message`. If the controller secret is nonempty, all reads and
+flushes require it. [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/hub/route/dns.go)
 
 A completed exchange returns HTTP 200. `Status` is the numeric DNS response
 code, including 3 for `NXDOMAIN`. `TC`, `RD`, `RA`, `AD` and `CD` are booleans.

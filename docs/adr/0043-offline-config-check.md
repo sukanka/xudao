@@ -29,8 +29,10 @@ resolution, profile restoration, provider expansion and engine validation.
   data. Combine both flags for a read-only import check.
 - Warn once for nonzero top-level mihomo `routing-mark` and for
   `dns.respect-rules: true`. Keep the parsed fields and existing runtime
-  behavior. Keep access-control errors fatal in every mode. Diagnostics for
-  missing data identify the input without printing URLs, headers or contents.
+  behavior. Under [ADR 0042](0042-controller-and-inbound-access.md),
+  `[api-secret-blank]` is a configuration warning. `[mihomo-inbound-access]`
+  remains fatal in every mode. Diagnostics for missing data identify the input
+  without printing URLs, headers or contents.
 
 ## Consequences
 

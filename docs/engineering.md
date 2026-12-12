@@ -407,7 +407,9 @@ forwarding CPU measurements and dedicated-host repeats. [Historical comparison](
 - Drop unnecessary privileges after setup when possible.
 - Use a dedicated routing table or network namespace; restore state on exit.
 - Validate all config before applying kernel state.
-- API binds loopback by default and requires a secret off-loopback.
+- The API binds to loopback by default. Outside loopback, a missing, empty or
+  whitespace-only secret triggers the `[api-secret-blank]` configuration warning.
+  Preserve the bind address and credentials. [ADR 0042](adr/0042-controller-and-inbound-access.md)
 - No telemetry.
 - Never build shell commands from untrusted input; pass args via `Command`.
 - Bound regex size/complexity; avoid ReDoS in rules.

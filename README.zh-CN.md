@@ -811,8 +811,11 @@ TTL，单独更新提供者也会保留此期限。池中没有可安全分配�
 `SERVFAIL`。未设置 secret 时，浏览器跨源发送的刷新请求
 须匹配 CORS 允许的来源，否则返回 `403 Forbidden`。[ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
-设置 `secret` 后需要带 `Authorization: Bearer <secret>`。监听非回环地址时必须设置
-secret。
+控制器监听非回环地址时，若 `secret` 缺失、为空字符串或仅含空白字符，原生 TOML 和
+mihomo YAML 都会触发配置警告 `[api-secret-blank]`。xudao 仍按原配置的监听地址和密钥启动。
+密钥缺失或为空字符串时，任何能访问 API 的人都可以更改路由，无需认证。
+密钥非空时，xudao 使用原值校验 `Authorization: Bearer <secret>`，包括所有空白字符。
+[控制接口与代理端口的访问控制](docs/i18n/zh-CN/config.md#控制接口与代理端口的访问控制)
 
 ## 重载
 

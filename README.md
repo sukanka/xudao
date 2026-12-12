@@ -936,8 +936,13 @@ answer TTL, including across provider updates. An eligible A query returns
 `SERVFAIL` while the pool has no safe address. On a secretless controller, a
 cross-origin browser flush requires an allowed CORS origin. [ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
-When `secret` is set, send `Authorization: Bearer <secret>`. Off-loopback API
-listeners require a secret.
+Outside loopback, a missing, empty or whitespace-only `secret` triggers the
+`[api-secret-blank]` configuration warning in both TOML and mihomo YAML.
+Startup continues with the configured listen address and credentials.
+With a missing or empty secret, anyone who can reach the API can change
+routing without authentication. For `Authorization: Bearer <secret>`, xudao
+uses the exact nonempty value, including whitespace.
+[Controller access](docs/config.md#controller-and-proxy-access)
 
 ## Reload
 

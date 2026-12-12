@@ -28,8 +28,12 @@ Seed a missing `/etc/xudao/config.toml` from `/usr/share/xudao/config.toml.examp
 (`xudao:xudao`, `0600`). The [unit](../packaging/common/xudao.service) has read-only access
 to `/etc/xudao`. Relative HTTP provider caches and profile state use `/var/lib/xudao`.
 
-Keep proxy ports and the controller on loopback. Off-loopback controllers require
-a non-blank secret that protects only the API. YAML `allow-lan` defaults to false.
+For local access, you can keep the controller on loopback. On other addresses,
+xudao warns (`[api-secret-blank]`) if the secret is missing, empty or consists
+only of whitespace. With a missing or empty secret, anyone who can reach the
+API can change routing. A strong secret protects only the API.
+
+Keep proxy ports on loopback. YAML `allow-lan` defaults to false.
 With proxy listeners, active `authentication`, `lan-allowed-ips` or
 `lan-disallowed-ips` fail validation. Before removing them, enforce equivalent
 [access controls](config.md#controller-and-proxy-access) externally.
