@@ -113,8 +113,8 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     datapath_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = datapath_check.tick(), if server.monitors_fast_path() => {
-                server.check_fast_path().context("lost fast-path delivery prerequisites")?;
+            _ = datapath_check.tick(), if server.monitors_datapath() => {
+                server.check_datapath().await.context("lost datapath delivery prerequisites")?;
                 continue;
             }
             result = tokio::signal::ctrl_c() => {

@@ -75,13 +75,18 @@ pub struct HybridServer {
     local_addr: SocketAddr,
     device: String,
     handles: Vec<JoinHandle<()>>,
-    _kernel: nft::Guard,
+    kernel: nft::Guard,
     _tun: TunDevice,
 }
 
 impl HybridServer {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Blocking control-plane check of the installed nftables capture rules.
+    pub fn check_capture(&self) -> Result<(), DataPathError> {
+        self.kernel.check_capture()
     }
 
     #[cfg(feature = "ebpf")]
@@ -237,7 +242,7 @@ pub async fn start_with_dns_socket_modes(
         local_addr,
         device: tun.name.clone(),
         handles,
-        _kernel: kernel,
+        kernel,
         _tun: tun,
     })
 }
@@ -869,7 +874,7 @@ impl Drop for TunDevice {
     }
 }
 
-fn validate_device_name(name: &str) -> Result<(), DataPathError> {
+pub(crate) fn validate_device_name(name: &str) -> Result<(), DataPathError> {
     if name.is_empty()
         || name.len() >= libc::IFNAMSIZ
         || !name

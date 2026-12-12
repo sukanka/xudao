@@ -16,8 +16,7 @@ use serde_json::Value;
 use crate::ebpf::EbpfError;
 
 use super::{
-    TABLE_NAME, TABLE_OWNER, TCP_REDIRECT_COMMENT, is_missing_object, nft_command, run_nft,
-    table_listing,
+    TABLE_NAME, TCP_REDIRECT_COMMENT, is_missing_object, nft_command, owned_table_handle, run_nft,
 };
 
 const LOCAL_CHAIN: &str = "local_tcp_direct";
@@ -71,6 +70,7 @@ const _: () = assert!(std::mem::offset_of!(XtBpfInfoV1, filter) == 520);
 
 /// Owned local-output TCP DIRECT hook.
 pub(crate) struct LocalTcpHook {
+    table_handle: u64,
     installed: bool,
 }
 
@@ -82,7 +82,7 @@ impl LocalTcpHook {
     /// zero. The rule is inert until the generation is enabled after the
     /// userspace snapshot is published.
     pub(crate) fn install(fd: BorrowedFd<'_>) -> Result<Self, EbpfError> {
-        verify_table_owner()?;
+        let table_handle = owned_table_handle().map_err(nft_error)?;
         validate_reservation()?;
         if chain_exists(LOCAL_CHAIN)? {
             return Err(hook_error(format!(
@@ -106,7 +106,10 @@ impl LocalTcpHook {
             let _ = cleanup_resources();
             return Err(error);
         }
-        let mut hook = Self { installed: true };
+        let mut hook = Self {
+            table_handle,
+            installed: true,
+        };
         if let Err(error) = hook.revalidate() {
             let _ = hook.shutdown();
             return Err(error);
@@ -120,11 +123,18 @@ impl LocalTcpHook {
         if !self.installed {
             return Err(hook_error("local TCP hook is not installed"));
         }
-        verify_table_owner()?;
+        self.verify_table_owner()?;
         validate_reservation()?;
         verify_dispatch()?;
         verify_chain()?;
         verify_references()
+    }
+
+    fn verify_table_owner(&self) -> Result<(), EbpfError> {
+        if owned_table_handle().map_err(nft_error)? != self.table_handle {
+            return Err(hook_error("inet xudao was replaced"));
+        }
+        Ok(())
     }
 
     /// Remove the two dispatch jumps and the private chain. Idempotent and
@@ -133,6 +143,7 @@ impl LocalTcpHook {
         if !self.installed {
             return Ok(());
         }
+        self.verify_table_owner()?;
         match cleanup_resources() {
             Ok(()) => {
                 self.installed = false;
@@ -177,20 +188,6 @@ fn gate(family: &str) -> String {
          ct original protocol tcp ct original proto-src != 53 \
          ct original proto-dst != 53"
     )
-}
-
-fn verify_table_owner() -> Result<(), EbpfError> {
-    let Some(listing) = table_listing().map_err(nft_error)? else {
-        return Err(hook_error("inet xudao table is missing"));
-    };
-    let prefix = format!("comment \"{TABLE_OWNER} pid={} ", std::process::id());
-    if listing.lines().any(|line| line.trim().starts_with(&prefix)) {
-        Ok(())
-    } else {
-        Err(hook_error(
-            "inet xudao ownership record is missing or has changed",
-        ))
-    }
 }
 
 fn chain_exists(chain: &str) -> Result<bool, EbpfError> {
@@ -1323,10 +1320,11 @@ mod tests {
         }
         let pid = std::process::id();
         let setup = format!(
-            "add table inet {TABLE_NAME} {{ comment \"{TABLE_OWNER} pid={pid} tun=\"; }}\n\
+            "add table inet {TABLE_NAME} {{ comment \"{owner} pid={pid} tun=\"; }}\n\
              add chain inet {TABLE_NAME} {OUTPUT_NAT_CHAIN} {{ type nat hook output priority -100; policy accept; \
              meta mark 0x1 return; meta mark 0x4 return; \
-             meta l4proto tcp redirect to :7893 comment \"{TCP_REDIRECT_COMMENT}\"; }}\n"
+             meta l4proto tcp redirect to :7893 comment \"{TCP_REDIRECT_COMMENT}\"; }}\n",
+            owner = super::super::TABLE_OWNER,
         );
         super::super::run_nft(&setup).expect("create probe table");
         let foreign = format!(
@@ -1336,7 +1334,7 @@ mod tests {
              add rule inet foreign out jump {LOCAL_CHAIN} comment foreign_same_name\n"
         );
         super::super::run_nft(&foreign).expect("create foreign same-name table");
-        verify_table_owner().expect("ownership");
+        owned_table_handle().expect("ownership");
         validate_reservation().expect("reservation");
         assert!(!chain_exists(LOCAL_CHAIN).expect("chain absent"));
         assert!(foreign_chain_exists());

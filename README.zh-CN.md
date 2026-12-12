@@ -270,6 +270,14 @@ IPv6 链路本地/唯一本地/组播，以及 `tun.route-exclude-address` 目�
 捕获；守护进程自己的出站 socket 会设置 `0x4` mark，仅跳过捕获，不会被策略
 路由到回环。
 
+使用独立 TPROXY 或混合捕获时，即使未启用 eBPF，守护进程也会每 10 秒检查一次
+`inet xudao`。如果防火墙重载删除、替换或停用了该表，清空了捕获规则，或导致
+捕获状态无法验证，xudao 会报告 `E_NFT_CAPTURE`，清理自身状态并以非零状态码
+退出。随包提供的 systemd 单元会通过 `Restart=on-failure` 自动重启服务。恢复前
+流量可能绕过代理，重启会中断现有连接。重载防火墙时，请只更新其自身管理的表。
+如果 `inet xudao` 被其他程序占用，请先解决表名冲突，再重启 xudao。
+[捕获状态检查（英文）](docs/adr/0041-linux-capture-health.md)
+
 绑定 IPv6 监听器时，IPv6 的 `fwmark 0x1/0x1` 策略规则和 `local ::/0`
 路由必须在启动时安装成功；失败会终止启动，而不是让转发的 IPv6 TCP 静默绕过
 代理。主机禁用 IPv6 时，隐式监听会给出警告并回退到仅 IPv4，不声称捕获

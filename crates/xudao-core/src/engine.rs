@@ -104,6 +104,13 @@ pub enum CoreError {
         source: xudao_datapath::DataPathError,
     },
     #[cfg(target_os = "linux")]
+    #[error(
+        "E_NFT_CAPTURE: cannot verify transparent capture in inet xudao. Check firewall reloads and table ownership, then restart xudao"
+    )]
+    Capture(#[source] xudao_datapath::DataPathError),
+    #[error("datapath check worker failed: {0}")]
+    DatapathWorker(#[source] tokio::task::JoinError),
+    #[cfg(target_os = "linux")]
     #[error("E_TUN_EGRESS: failed to start Linux default-uplink monitor: {0}")]
     Egress(#[source] io::Error),
     #[error("failed to start DNS service: {source}")]
@@ -565,6 +572,41 @@ impl RunningServer {
         live.install_state(&current, &state, staged);
         live.start_updates(&state.config, Arc::downgrade(&self.generation));
         Ok(())
+    }
+
+    /// Only live Linux capture or guarded acceleration needs a periodic check.
+    pub fn monitors_datapath(&self) -> bool {
+        let live = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if live._hybrid.is_some() || !live._tproxy.is_empty() {
+            return true;
+        }
+        live.monitors_fast_path()
+    }
+
+    /// Serialize the blocking kernel queries with reload and provider updates.
+    pub async fn check_datapath(&mut self) -> Result<(), CoreError> {
+        let generation = Arc::clone(&self.generation);
+        tokio::task::spawn_blocking(move || {
+            let mut live = generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(hybrid) = &live._hybrid {
+                    hybrid.check_capture().map_err(CoreError::Capture)?;
+                }
+                for server in &live._tproxy {
+                    server.check_capture().map_err(CoreError::Capture)?;
+                }
+            }
+            live.check_fast_path()
+        })
+        .await
+        .map_err(CoreError::DatapathWorker)?
     }
 
     pub fn monitors_fast_path(&self) -> bool {
@@ -5094,6 +5136,22 @@ mod tests {
             transparent: false,
             block_quic: false,
         });
+    }
+
+    #[tokio::test]
+    async fn datapath_monitor_skips_mixed_and_embedded_servers() {
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        let mixed = Arc::new(Engine::new(config).expect("engine"))
+            .start()
+            .await
+            .expect("mixed listener");
+        assert!(!mixed.monitors_datapath());
+        let embedded = Arc::new(Engine::new(Config::default()).expect("engine"))
+            .start_embedded()
+            .await
+            .expect("embedded server");
+        assert!(!embedded.monitors_datapath());
     }
 
     #[tokio::test]

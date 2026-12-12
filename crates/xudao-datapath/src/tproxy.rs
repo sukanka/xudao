@@ -14,12 +14,17 @@ use crate::nft;
 pub struct TproxyServer {
     local_addr: SocketAddr,
     handles: Vec<JoinHandle<()>>,
-    _guard: nft::Guard,
+    guard: nft::Guard,
 }
 
 impl TproxyServer {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Blocking control-plane check of the installed nftables capture rules.
+    pub fn check_capture(&self) -> Result<(), DataPathError> {
+        self.guard.check_capture()
     }
 }
 
@@ -108,7 +113,7 @@ async fn start_inner(
     Ok(TproxyServer {
         local_addr,
         handles,
-        _guard: guard,
+        guard,
     })
 }
 

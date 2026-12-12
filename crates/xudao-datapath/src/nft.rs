@@ -1,7 +1,10 @@
+#[cfg(feature = "ebpf")]
 use std::ffi::OsStr;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::process::{Command, Output, Stdio};
+#[cfg(feature = "ebpf")]
+use std::process::Output;
+use std::process::{Command, Stdio};
 
 use ipnet::IpNet;
 use serde_json::Value;
@@ -25,12 +28,14 @@ const ROUTE_PROTOCOL: &str = "242";
 
 #[cfg(feature = "ebpf")]
 mod fast_path;
+mod health;
 #[cfg(feature = "ebpf")]
 mod local_tcp;
 #[cfg(feature = "ebpf")]
 pub(crate) use fast_path::{
     FastPathHook, interface_indices, validate_redirect, validate_transport_admission,
 };
+use health::{Listing, table_listing};
 #[cfg(feature = "ebpf")]
 pub(crate) use local_tcp::LocalTcpHook;
 
@@ -189,25 +194,32 @@ pub(crate) struct UdpCapture<'a> {
 
 pub(crate) struct Guard {
     owner: String,
+    handle: Option<u64>,
+    rules: Vec<health::Rule>,
     routes: Vec<PolicyRoute>,
+}
+
+impl Guard {
+    pub(crate) fn check_capture(&self) -> Result<(), DataPathError> {
+        current_table()?.check(&self.owner, self.handle, &self.rules)
+    }
+
+    fn remove_table(&self) -> Result<(), DataPathError> {
+        if let Some(text) = table_listing()? {
+            let table = Listing::parse(&text)?.table;
+            if table.owned_by(&self.owner, self.handle) {
+                // A replacement between verification and deletion has a new handle.
+                run_nft(&format!("delete table inet handle {}\n", table.handle))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let listing = match table_listing() {
-            Ok(listing) => listing,
-            Err(error) => {
-                tracing::warn!(%error, "could not verify nftables ownership for cleanup");
-                return;
-            }
-        };
-        if listing.is_some_and(|text| {
-            text.lines()
-                .any(|line| line.trim() == format!("comment \"{}\"", self.owner))
-        }) && let Err(error) = run_nft(&format!("delete table inet {TABLE_NAME}\n"))
-        {
-            tracing::warn!(%error, "could not remove owned nftables table");
-            return;
+        if let Err(error) = self.remove_table() {
+            tracing::warn!(%error, "could not verify or remove owned nftables table");
         }
         for route in self.routes.iter().rev() {
             route.remove();
@@ -296,21 +308,23 @@ impl PolicyRoute {
     }
 }
 
-fn table_listing() -> Result<Option<String>, DataPathError> {
-    let args = ["list", "table", "inet", TABLE_NAME];
-    let output = nft_command(&args)?;
-    if output.status.success() {
-        return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if is_missing_object(&stderr) {
-        Ok(None)
+fn current_table() -> Result<Listing, DataPathError> {
+    let text = table_listing()?.ok_or(DataPathError::NftCapture("inet xudao is missing"))?;
+    Listing::parse(&text)
+}
+
+#[cfg(feature = "ebpf")]
+fn owned_table_handle() -> Result<u64, DataPathError> {
+    let table = current_table()?.table;
+    if table
+        .owner()
+        .is_some_and(|(pid, _)| pid == std::process::id())
+    {
+        Ok(table.handle)
     } else {
-        Err(DataPathError::CommandFailed {
-            program: NFT_PROGRAM,
-            args: display_nft_args(&args),
-            stderr: stderr.into_owned(),
-        })
+        Err(DataPathError::NftOwnership(
+            "inet xudao ownership record is missing or has changed".into(),
+        ))
     }
 }
 
@@ -318,15 +332,8 @@ fn reconcile_table() -> Result<(), DataPathError> {
     let Some(listing) = table_listing()? else {
         return Ok(());
     };
-    let owner = listing.lines().find_map(|line| {
-        let record = line
-            .trim()
-            .strip_prefix(&format!("comment \"{TABLE_OWNER} pid="))?
-            .strip_suffix('"')?;
-        let (pid, tun) = record.split_once(" tun=")?;
-        Some((pid.parse::<u32>().ok()?, tun))
-    });
-    let Some((pid, tun)) = owner else {
+    let table = Listing::parse(&listing)?.table;
+    let Some((pid, tun)) = table.owner() else {
         return Err(DataPathError::NftOwnership(
             "inet xudao already exists without an ownership record".into(),
         ));
@@ -368,7 +375,7 @@ fn reconcile_table() -> Result<(), DataPathError> {
             .remove();
         }
     }
-    run_nft(&format!("delete table inet {TABLE_NAME}\n"))
+    run_nft(&format!("delete table inet handle {}\n", table.handle))
 }
 
 pub(crate) fn apply(
@@ -389,8 +396,19 @@ pub(crate) fn apply(
     run_nft(&script(port, dns, block_quic, ipv6_tcp, udp))?;
     let mut guard = Guard {
         owner,
+        handle: None,
+        rules: Vec::new(),
         routes: Vec::new(),
     };
+    // Record the dormant base rules before any eBPF scope can add its jumps.
+    let installed = current_table()?;
+    if !installed.table.owned_by(&guard.owner, None) {
+        return Err(DataPathError::NftOwnership(
+            "inet xudao changed during setup".into(),
+        ));
+    }
+    guard.handle = Some(installed.table.handle);
+    guard.rules = installed.capture_rules(udp.is_some(), block_quic)?;
     for ipv6 in [false, true] {
         if ipv6 && !ipv6_tcp {
             continue;
@@ -731,6 +749,7 @@ fn is_missing_object(stderr: &str) -> bool {
     stderr.contains("No such file or directory")
 }
 
+#[cfg(feature = "ebpf")]
 fn nft_command<S: AsRef<OsStr>>(args: &[S]) -> Result<Output, DataPathError> {
     Command::new(NFT_PROGRAM)
         .env("LC_ALL", "C")
@@ -743,6 +762,7 @@ fn nft_command<S: AsRef<OsStr>>(args: &[S]) -> Result<Output, DataPathError> {
         })
 }
 
+#[cfg(feature = "ebpf")]
 fn display_nft_args<S: AsRef<OsStr>>(args: &[S]) -> String {
     let mut display = String::new();
     for (index, arg) in args.iter().enumerate() {

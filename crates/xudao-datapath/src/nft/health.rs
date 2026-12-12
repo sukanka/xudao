@@ -1,0 +1,322 @@
+//! A table-scoped control-plane snapshot. Only deserialize identity and rule
+//! handles, even when nft expands large anonymous prefix sets in expressions.
+
+use std::io::{self, Read};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use super::{DataPathError, NFT_PROGRAM, TABLE_NAME, TABLE_OWNER, is_missing_object};
+
+const MAX_LISTING: usize = 16 * 1024 * 1024;
+const LIST_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Deserialize)]
+pub(super) struct Table {
+    family: String,
+    name: String,
+    pub handle: u64,
+    comment: Option<String>,
+    #[serde(default)]
+    flags: Vec<String>,
+}
+
+impl Table {
+    pub fn owner(&self) -> Option<(u32, &str)> {
+        let record = self
+            .comment
+            .as_deref()?
+            .strip_prefix(TABLE_OWNER)?
+            .strip_prefix(" pid=")?;
+        let (pid, tun) = record.split_once(" tun=")?;
+        if pid.starts_with(['+', '0'])
+            || (!tun.is_empty() && crate::tun::validate_device_name(tun).is_err())
+        {
+            return None;
+        }
+        Some((pid.parse().ok()?, tun))
+    }
+
+    pub fn owned_by(&self, owner: &str, handle: Option<u64>) -> bool {
+        self.comment.as_deref() == Some(owner) && handle.is_none_or(|id| id == self.handle)
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+pub(super) struct Rule {
+    chain: String,
+    handle: u64,
+}
+
+pub(super) struct Listing {
+    pub table: Table,
+    rules: Vec<Rule>,
+}
+
+impl Listing {
+    pub fn parse(text: &str) -> Result<Self, DataPathError> {
+        #[derive(Deserialize)]
+        struct Dump {
+            nftables: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            table: Option<Table>,
+            rule: Option<Rule>,
+        }
+        let dump: Dump = serde_json::from_str(text)
+            .map_err(|_| DataPathError::NftCapture("invalid nft table listing"))?;
+        let mut table = None;
+        let mut rules = Vec::new();
+        for entry in dump.nftables {
+            if let Some(item) = entry.table {
+                if item.family != "inet" || item.name != TABLE_NAME || table.is_some() {
+                    return Err(DataPathError::NftCapture("unexpected nft table identity"));
+                }
+                table = Some(item);
+            }
+            if let Some(rule) = entry.rule
+                && matches!(
+                    rule.chain.as_str(),
+                    "prerouting" | "output_nat" | "output_udp" | "output_filter"
+                )
+            {
+                rules.push(rule);
+            }
+        }
+        Ok(Self {
+            table: table.ok_or(DataPathError::NftCapture("missing nft table metadata"))?,
+            rules,
+        })
+    }
+
+    pub fn capture_rules(self, hybrid: bool, block_quic: bool) -> Result<Vec<Rule>, DataPathError> {
+        for (chain, required) in [
+            ("prerouting", true),
+            ("output_nat", true),
+            ("output_udp", hybrid),
+            ("output_filter", block_quic),
+        ] {
+            if required && !self.rules.iter().any(|rule| rule.chain == chain) {
+                return Err(DataPathError::NftCapture(
+                    "missing capture rules during setup",
+                ));
+            }
+        }
+        Ok(self.rules)
+    }
+
+    pub fn check(
+        &self,
+        owner: &str,
+        handle: Option<u64>,
+        rules: &[Rule],
+    ) -> Result<(), DataPathError> {
+        if !self.table.owned_by(owner, handle) {
+            return Err(DataPathError::NftCapture(
+                "table ownership or handle changed",
+            ));
+        }
+        if self.table.flags.iter().any(|flag| flag == "dormant") {
+            return Err(DataPathError::NftCapture("table is dormant"));
+        }
+        // TC and local-output eBPF may insert jumps into the base chains.
+        // Their private rules have an independent revalidation policy.
+        if rules.iter().any(|rule| !self.rules.contains(rule)) {
+            return Err(DataPathError::NftCapture(
+                "capture chain or rule disappeared",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn table_listing() -> Result<Option<String>, DataPathError> {
+    let args = ["-j", "-a", "-t", "list", "table", "inet", TABLE_NAME];
+    let mut child = Command::new(NFT_PROGRAM)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| DataPathError::Command {
+            program: NFT_PROGRAM,
+            args: args.join(" "),
+            source,
+        })?;
+    let output = read_listing(&mut child).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    if output.status.success() {
+        return String::from_utf8(output.stdout)
+            .map(Some)
+            .map_err(|_| DataPathError::NftCapture("invalid nft table encoding"));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if is_missing_object(&stderr) {
+        Ok(None)
+    } else {
+        Err(DataPathError::CommandFailed {
+            program: NFT_PROGRAM,
+            args: args.join(" "),
+            stderr: stderr.into_owned(),
+        })
+    }
+}
+
+// Startup, the blocking health worker and synchronous Drop share this bound.
+// Drain both pipes so a warning (e.g. nft_compat) cannot stall the listing.
+fn read_listing(child: &mut Child) -> io::Result<Output> {
+    let deadline = Instant::now() + LIST_TIMEOUT;
+    let mut out = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing nft stdout"))?;
+    let mut err = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing nft stderr"))?;
+    rustix::io::ioctl_fionbio(&out, true)?;
+    rustix::io::ioctl_fionbio(&err, true)?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    while Instant::now() < deadline {
+        let before = stdout.len() + stderr.len();
+        let out_done = drain(&mut out, &mut stdout, MAX_LISTING)?;
+        let err_done = drain(&mut err, &mut stderr, 16 * 1024)?;
+        if out_done
+            && err_done
+            && let Some(status) = child.try_wait()?
+        {
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if stdout.len() + stderr.len() == before {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "nft table listing timed out",
+    ))
+}
+
+fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
+    match pipe
+        .take((limit + 1 - bytes.len()) as u64)
+        .read_to_end(bytes)
+    {
+        Ok(_) if bytes.len() > limit => {
+            Err(io::Error::other("nft table listing exceeds size limit"))
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const OWNER: &str = "xudao-datapath pid=23 tun=xu0";
+
+    fn listing() -> Value {
+        json!({"nftables": [
+            {"metainfo": {"json_schema_version": 1}},
+            {"table": {"family": "inet", "name": "xudao", "handle": 17, "comment": OWNER}},
+            {"chain": {"name": "prerouting", "hook": "prerouting", "comment": OWNER}},
+            {"rule": {"chain": "prerouting", "handle": 10, "expr": [{"tproxy": {"port":7893}}]}},
+            {"rule": {"chain": "output_nat", "handle": 11, "comment": "xudao local tcp redirect"}},
+            {"rule": {"chain": "output_udp", "handle": 12}},
+        ]})
+    }
+
+    fn parse(json: &Value) -> Listing {
+        Listing::parse(&json.to_string()).expect("nft listing")
+    }
+
+    #[test]
+    fn only_the_table_record_proves_ownership() {
+        let mut json = listing();
+        assert_eq!(parse(&json).table.owner(), Some((23, "xu0")));
+        json["nftables"][4]["rule"]["comment"] = json!(OWNER);
+        for comment in [
+            Value::Null,
+            json!("xudao-datapath pid=+23 tun=xu0"),
+            json!("xudao-datapath pid=23 tun=xu0 extra"),
+        ] {
+            json["nftables"][1]["table"]["comment"] = comment;
+            let table = parse(&json).table;
+            assert_eq!(table.owner(), None);
+            assert!(!table.owned_by(OWNER, Some(17)));
+        }
+        json["nftables"][1]["table"]["comment"] = json!("xudao-datapath pid=23 tun=");
+        assert_eq!(parse(&json).table.owner(), Some((23, "")));
+        json["nftables"][1]["table"]["family"] = json!("ip");
+        assert!(Listing::parse(&json.to_string()).is_err());
+        assert!(Listing::parse(r#"{"nftables":[]}"#).is_err());
+    }
+
+    #[test]
+    fn a_replacement_or_dormant_table_loses_capture() {
+        let mut json = listing();
+        let rules = parse(&json).capture_rules(true, false).expect("rules");
+        assert!(parse(&json).check(OWNER, Some(18), &rules).is_err());
+        assert!(!parse(&json).table.owned_by(OWNER, Some(18)));
+        json["nftables"][1]["table"]["flags"] = json!(["dormant"]);
+        let dormant = parse(&json);
+        assert!(dormant.check(OWNER, Some(17), &rules).is_err());
+        assert!(
+            dormant.table.owned_by(OWNER, Some(17)),
+            "still ours to remove"
+        );
+    }
+
+    #[test]
+    fn extra_ebpf_rules_are_valid_but_cannot_mask_flushed_capture() {
+        let mut json = listing();
+        let rules = parse(&json).capture_rules(true, false).expect("hybrid");
+        let entries = json["nftables"].as_array_mut().expect("entries");
+        entries.extend([
+            json!({"rule": {"chain": "prerouting", "handle": 20, "comment": "xudao eBPF direct"}}),
+            json!({"rule": {"chain": "output_nat", "handle": 21, "comment": "xudao local tcp direct v4"}}),
+            json!({"rule": {"chain": "local_tcp_direct", "handle": 22, "expr": [{"xt": {"name": "bpf"}}]}}),
+        ]);
+        parse(&json)
+            .check(OWNER, Some(17), &rules)
+            .expect("accelerated");
+        for rule in &rules {
+            let mut flushed = json.clone();
+            flushed["nftables"]
+                .as_array_mut()
+                .expect("entries")
+                .retain(|entry| entry["rule"]["handle"] != rule.handle);
+            assert!(parse(&flushed).check(OWNER, Some(17), &rules).is_err());
+        }
+    }
+
+    #[test]
+    fn standalone_does_not_require_udp_or_quic_filter() {
+        let mut json = listing();
+        json["nftables"].as_array_mut().expect("entries").pop();
+        assert!(parse(&json).capture_rules(false, false).is_ok());
+        assert!(parse(&json).capture_rules(true, false).is_err());
+        assert!(parse(&json).capture_rules(false, true).is_err());
+    }
+
+    #[test]
+    fn oversized_output_stops_at_the_limit_plus_one() {
+        let mut bytes = Vec::new();
+        assert!(drain(&mut &b"123456789"[..], &mut bytes, 4).is_err());
+        assert_eq!(bytes, b"12345");
+    }
+}

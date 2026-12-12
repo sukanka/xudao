@@ -20,12 +20,14 @@ const COMMIT_RULE: &str = "xudao eBPF commit";
 const MISS_RULE: &str = "xudao eBPF fallthrough";
 
 pub(crate) struct FastPathHook {
+    table_handle: u64,
     has_request: bool,
     redirect_active: bool,
 }
 
 impl FastPathHook {
     pub(crate) fn install(request_ingress: Option<&[u32]>) -> Result<Self, EbpfError> {
+        let table_handle = owned_table_handle().map_err(hook_error)?;
         let mut script = delete_rules(ADMISSION_CHAIN, ADMIT_RULE)?;
         script.push_str(&delete_rules(PREROUTING_CHAIN, DIRECT_JUMP)?);
         let _ = writeln!(
@@ -38,6 +40,7 @@ impl FastPathHook {
         }
         run_nft(&script).map_err(hook_error)?;
         Ok(Self {
+            table_handle,
             has_request: request_ingress.is_some(),
             redirect_active: request_ingress.is_some(),
         })
@@ -153,6 +156,9 @@ impl FastPathHook {
     }
 
     pub(crate) fn shutdown(&mut self, drained: bool) -> Result<(), EbpfError> {
+        if owned_table_handle().map_err(hook_error)? != self.table_handle {
+            return Err(hook_error("inet xudao was replaced"));
+        }
         let mut script = delete_rules(ADMISSION_CHAIN, ADMIT_RULE)?;
         script.push_str(&delete_rules(PREROUTING_CHAIN, DIRECT_JUMP)?);
         if self.has_request {

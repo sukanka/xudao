@@ -274,6 +274,16 @@ link-local/unique-local/multicast, and `tun.route-exclude-address` destinations
 bypass capture; the daemon's own outbound sockets are marked `0x4` so they skip
 capture without being policy-routed to loopback.
 
+With standalone TPROXY or hybrid capture, the daemon checks `inet xudao`
+every 10 seconds, including when eBPF is off. If a firewall reload removes,
+replaces or disables the table, flushes capture rules, or leaves capture
+unverifiable, xudao reports `E_NFT_CAPTURE`, cleans up its own state and exits
+nonzero. The packaged systemd unit restarts it with `Restart=on-failure`.
+Traffic can bypass capture until recovery, and the restart interrupts active
+flows. Keep firewall reloads scoped to their own tables. If a different owner
+holds `inet xudao`, resolve the name conflict before restarting xudao.
+[Capture health](docs/adr/0041-linux-capture-health.md)
+
 The eBPF fast path is enabled by default in Linux daemon builds and
 accelerates eligible forwarded traffic when an explicit LAN interface list is
 configured; see [eBPF fast path](#ebpf-fast-path-linux).
