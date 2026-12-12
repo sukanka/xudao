@@ -215,6 +215,9 @@ struct Selections {
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
     sockets: OutboundSockets,
+    // The route monitor lives for the server lifetime, including full rule reloads.
+    #[cfg(target_os = "linux")]
+    egress: OnceLock<Arc<Egress>>,
     tracker: Arc<Tracker>,
     health: Arc<HealthState>,
     /// One limit shared by group and provider health checks.
@@ -236,6 +239,8 @@ impl SharedState {
     fn new() -> Self {
         Self {
             sockets: OutboundSockets::default(),
+            #[cfg(target_os = "linux")]
+            egress: OnceLock::new(),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
             health: Arc::new(HealthState::new()),
             health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
@@ -2091,9 +2096,10 @@ impl EngineState {
         }
         let groups = runtime_groups(&config);
         let outbound_mark = outbound_mark_for(&config);
+        #[cfg(not(target_os = "linux"))]
         let sockets = shared.sockets.clone();
         #[cfg(target_os = "linux")]
-        let (egress, sockets) = linux_egress_policy(&config, previous, sockets);
+        let (egress, sockets) = linux_egress_policy(&config, previous, &shared);
 
         let initial_mode = config.mode;
         let dns_dialer = Arc::new(EngineDnsDialer::new());
@@ -3897,8 +3903,9 @@ fn proxy_dns_error(error: DnsError, context: std::fmt::Arguments<'_>) -> ProxyEr
 fn linux_egress_policy(
     config: &Config,
     previous: Option<&EngineState>,
-    sockets: OutboundSockets,
+    shared: &SharedState,
 ) -> (Option<Arc<Egress>>, OutboundSockets) {
+    let sockets = shared.sockets.clone();
     let Some(tun) = config
         .tun
         .as_ref()
@@ -3915,20 +3922,16 @@ fn linux_egress_policy(
     {
         return (state.egress.clone(), state.sockets.clone());
     }
-    let egress = previous
-        .and_then(|state| state.egress.clone())
-        .unwrap_or_else(|| {
-            Arc::new(Egress::new(
-                tun.device
-                    .as_deref()
-                    .unwrap_or(xudao_datapath::tun::DEFAULT_DEVICE),
-            ))
-        });
-    let selector = Arc::clone(&egress);
+    let egress = shared.egress.get_or_init(|| {
+        Arc::new(Egress::new(
+            tun.device.as_deref().unwrap_or(tun::DEFAULT_DEVICE),
+        ))
+    });
+    let selector = Arc::clone(egress);
     let pin = config.interface_name.as_deref().map(Arc::from);
     let sockets =
         sockets.with_egress_selector(move |address| selector.device_for(address, pin.as_ref()));
-    (Some(egress), sockets)
+    (Some(Arc::clone(egress)), sockets)
 }
 
 fn build_resolver(

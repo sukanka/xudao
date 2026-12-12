@@ -15,6 +15,7 @@ fn required_udp_socket_config() -> Config {
 #[tokio::test]
 async fn required_udp_socket_alone_allows_mode_changes_and_reload_without_a_plan() {
     let mut config = required_udp_socket_config();
+    config.tun.as_mut().unwrap().auto_detect_interface = Some(true);
     config.dns.enable = true;
     config.rules = vec![Rule::parse_mihomo("MATCH,DIRECT").unwrap()];
     let engine = Arc::new(Engine::new(config.clone()).unwrap());
@@ -41,8 +42,13 @@ async fn required_udp_socket_alone_allows_mode_changes_and_reload_without_a_plan
     config.rules = vec![Rule::parse_mihomo("MATCH,REJECT").unwrap()];
     server.reload(config).unwrap();
     assert_eq!(engine.mode(), Mode::Rule);
-    assert!(!Arc::ptr_eq(&initial, &engine.current()));
-    assert!(engine.current().fast_path_plan.is_none());
+    let reloaded = engine.current();
+    assert!(!Arc::ptr_eq(&initial, &reloaded));
+    assert!(Arc::ptr_eq(
+        initial.egress.as_ref().unwrap(),
+        reloaded.egress.as_ref().unwrap()
+    ));
+    assert!(reloaded.fast_path_plan.is_none());
     assert!(!server.monitors_fast_path());
 }
 
