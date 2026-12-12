@@ -110,14 +110,14 @@ paths.
 | Path         | Hook                                          | Scope                         | Activation              |
 | ------------ | --------------------------------------------- | ----------------------------- | ----------------------- |
 | Forwarded TC | LAN `clsact` ingress                          | forwarded traffic             | configured `interfaces` |
-| Local TCP    | `inet xudao` `output_nat` before TCP redirect | locally generated initial SYN | `ebpf.local_tcp`        |
+| Local TCP    | `output_nat` before socket selection/REDIRECT | locally generated initial SYN | `ebpf.local_tcp`        |
 | UDP sockets  | TCX ingress on `lo` and nftables prerouting   | local and forwarded UDP       | `ebpf.udp_socket`       |
 | TCP sockets  | TCX ingress on `lo` and nftables prerouting   | locally generated TCP         | `ebpf.tcp_socket`       |
 
 The local-output admission (ADR 0039) is implemented and is not a TC
 attachment. While installed, its hook creates a private `local_tcp_direct`
-chain and two jumps in `output_nat`; removing the hook restores the plain
-redirect. It runs a mark-free `SOCKET_FILTER` from the trusted embedded object
+chain and two jumps in `output_nat`. Misses continue to TCP socket selection
+or REDIRECT. It runs a mark-free `SOCKET_FILTER` from the trusted embedded object
 through `nft_compat` `xt_bpf` revision 1 (`FD_ELF`). It accepts only ordinary
 initial IPv4/IPv6 SYNs whose literal destination action is unconditional
 DIRECT. IPv6 extension headers, IPv4-mapped/malformed IPv6, port 53, UDP,
@@ -151,24 +151,31 @@ Prerouting TPROXY handles misses and eligible forwarded UDP. Both paths reach
 route. TCP and forwarded DIRECT retain their precedence.
 [Startup checks and fallback](config.md#udp-socket-datapath) · [ADR 0048](adr/0048-ebpf-udp-socket.md)
 
-The optional `ebpf.tcp_socket` path also needs no compiled rule plan. Eligible
-initial local TCP SYNs follow `lo` and a TCX ingress program uses
-`bpf_sk_assign` to deliver them to a transparent listener. Later segments and
-misses use prerouting TPROXY. Failed setup falls back to the existing local
-REDIRECT. SYNs with unsupported IPv4 options or IPv6 extension headers use that
-REDIRECT instead of TCX assignment. A missed optional local TCP admission still
-reaches socket selection. The accepted socket supplies the original tuple and
-both paths report the logical `IN-TYPE` as `Redir`. `tun.enable` is the capture
-switch and the path is independent of `local_tcp` and `udp_socket`. TCP-only
-socket mode still creates the hybrid UDP TUN.
+The optional `ebpf.tcp_socket` path needs no compiled rule plan. If `local_tcp`
+is off or misses, `output_nat` selects eligible local SYNs by setting and
+verifying the full `TCP_LABELS` conntrack label signature before skipping REDIRECT.
+`ct mark 0x40` is diagnostic. Route OUTPUT tags original-direction packets
+`0x41` for table `2023`. On `lo`, TCX requires this exact mark and a vacant
+TCP tuple before assigning a SYN to the private listener. Prerouting TPROXY
+handles wildcard listener collisions, other misses and established segments.
+IPv4 options and IPv6 extension headers fall through to REDIRECT in OUTPUT.
+Both socket paths preserve the original tuple and report `IN-TYPE` as `Redir`.
+
+With `require = false`, TCP and UDP sockets can fall back independently to
+REDIRECT and the UDP TUN. Both check for firewall and policy routing conflicts
+at startup and during capture. Without TCP sockets, `stale_tcp` reads the
+label signature to drop original-direction retries that could skip REDIRECT
+after restart. This guard requires conntrack label support and provides no
+coverage while xudao is stopped.
 [Startup checks and fallback](config.md#tcp-socket-datapath) · [ADR 0049](adr/0049-ebpf-tcp-socket.md)
 
 `cargo xtask ebpf verify` checks the generic Linux object and both nested ELFs,
 `xudao_udp_elf` and `xudao_tcp_elf`, for three ELFs total. Only the matching
-socket mode loads each nested ELF. The Android GKI object stays classifier-only. Run the [namespace tests](engineering.md#12-testing) with Python
-3.12+ (`os.setns`). The [UDP fixture](../tests/netns/ebpf_udp_socket.py) also
-tests local TCP DIRECT and TCX link loss with `--profile combined`, and the
-[TCP fixture](../tests/netns/ebpf_tcp_socket.py) covers the TCP socket path.
+socket mode loads each nested ELF. The Android GKI object stays classifier-only.
+Run the [namespace tests](engineering.md#12-testing) with Python 3.12+
+(`os.setns`). The [UDP fixture](../tests/netns/ebpf_udp_socket.py) also tests
+local TCP DIRECT and TCX link loss with `--profile combined`. The
+[TCP fixture](../tests/netns/ebpf_tcp_socket.py) covers both UDP backends.
 
 The namespace benchmark measures forwarded traffic on hybrid and eBPF paths.
 Dedicated-host repeatability, forwarding CPU cost and the 5% regression gate
@@ -239,12 +246,12 @@ the performance path. Benchmark against gVisor before locking the choice.
 
 ## 6. Datapath backends
 
-| Backend  | Platform              | Requires                                                      | Role                                                                                                      |
-| -------- | --------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | Linux forwarded DIRECT, guarded IPv4 UDP TUN delivery, local TCP DIRECT and UDP socket assignment         |
-| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP and, in UDP socket mode, forwarded UDP and loopback assignment misses               |
-| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Default Linux UDP capture, unrooted Android default and portable fallback                                 |
-| `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                                             |
+| Backend  | Platform              | Requires                                                      | Role                                                                                                  |
+| -------- | --------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | Linux forwarded DIRECT, guarded IPv4 UDP TUN delivery, local TCP DIRECT and TCP/UDP socket assignment |
+| `tproxy` | Linux, rooted Android | nftables + policy routing + `CAP_NET_ADMIN`                   | Linux transparent TCP and, in UDP socket mode, forwarded UDP and loopback assignment misses           |
+| `tun`    | Linux, Android        | TUN device; `CAP_NET_ADMIN` or `VpnService`                   | Default Linux UDP capture, unrooted Android default and portable fallback                             |
+| `mixed`  | Linux, Android        | none                                                          | local SOCKS5/HTTP listener for apps and tests                                                         |
 
 The userspace paths dispatch connections through `TrafficHandler`.
 
@@ -259,7 +266,8 @@ degrade to userspace evaluation explicitly, never silently.
 
 Original-destination fidelity is a hard requirement.
 
-- TPROXY: the accepted TCP socket's local address is the original destination.
+- TPROXY and TCP socket delivery use the accepted socket's local address as
+  the original destination.
   Locally redirected TCP uses `SO_ORIGINAL_DST` (IPv4) or
   `IP6T_SO_ORIGINAL_DST` (IPv6, `SOL_IPV6`).
 - TUN/netstack: destination from the IP header. The Linux UDP hybrid marks
@@ -313,7 +321,7 @@ compare kernel plans with userspace first match.
   addresses, or protocols of non-transparent inbounds; the set, names, listen
   addresses, or `block_quic` of transparent inbounds; any `tun` change; any
   `ebpf` topology change (`enable`, `interfaces`, `local_tcp`, `udp_socket`,
-  `require`, `max_rules`);
+  `tcp_socket`, `require`, `max_rules`);
   enabling or disabling the DNS listener or changing its listen address; and
   changes to the derived outbound socket mark. API listen-address/secret changes
   are rejected before reload, and the tracing log-level filter is installed

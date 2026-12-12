@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -23,6 +24,13 @@ enum Command {
     /// Serve the systemd-activated local process observer for one login user.
     #[cfg(target_os = "linux")]
     ProcessHelper,
+    /// Inspect transparent capture in the current network namespace.
+    #[cfg(target_os = "linux")]
+    Status {
+        /// Print the snapshot as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the proxy daemon.
     Run {
         /// Data directory for providers and CLI profile state (mihomo `-d`).
@@ -49,18 +57,49 @@ enum Command {
     },
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
     match Cli::parse().command {
         #[cfg(target_os = "linux")]
-        Command::ProcessHelper => Ok(xudao_datapath::process::serve_process_observer()?),
-        Command::Run { directory, config } => run(config, directory),
+        Command::ProcessHelper => xudao_datapath::process::serve_process_observer()?,
+        #[cfg(target_os = "linux")]
+        Command::Status { json } => return Ok(status(json)),
+        Command::Run { directory, config } => run(config, directory)?,
         Command::Check {
             directory,
             config,
             offline,
             strict,
-        } => check(config, directory, offline, strict),
+        } => check(config, directory, offline, strict)?,
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(target_os = "linux")]
+fn status(json: bool) -> ExitCode {
+    use std::io::{self, Write};
+
+    let fail = |message: &'static str| {
+        let _ = writeln!(io::stderr().lock(), "Error: {message}");
+        ExitCode::FAILURE
+    };
+    let snapshot = xudao_datapath::nft::capture_status();
+    let output = if json {
+        match serde_json::to_string(&snapshot) {
+            Ok(text) => text,
+            Err(_) => return fail("failed to encode capture status [status-json]"),
+        }
+    } else {
+        snapshot.to_string()
+    };
+    if let Err(error) = writeln!(io::stdout().lock(), "{}", output.trim_end_matches('\n'))
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        return fail("failed to write capture status [status-write]");
+    }
+    if snapshot.inspection_failed() {
+        return fail("failed to inspect nftables capture [status-nft]");
+    }
+    ExitCode::SUCCESS
 }
 
 fn base_directory(config: &Path, directory: Option<PathBuf>) -> PathBuf {

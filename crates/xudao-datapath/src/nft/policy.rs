@@ -167,16 +167,13 @@ pub(super) fn exclude_owned(
     local_table: &mut Vec<Value>,
 ) {
     for policy in routes.iter().filter(|route| route.ipv6 == ipv6) {
-        if let Some(index) = rules
-            .iter()
-            .position(|row| policy.rule_key(row) && policy.exact_rule(row))
-        {
+        if let Some(index) = rules.iter().position(|row| policy.matches_rule(row)) {
             rules.remove(index);
         }
         if !policy.udp
             && let Some(index) = local_table
                 .iter()
-                .position(|row| policy.route_key(row) && policy.exact_default(row))
+                .position(|row| policy.matches_default(row))
         {
             local_table.remove(index);
         }
@@ -184,6 +181,14 @@ pub(super) fn exclude_owned(
 }
 
 impl PolicyRoute {
+    pub(super) fn matches_rule(&self, row: &Value) -> bool {
+        self.rule_key(row) && self.exact_rule(row)
+    }
+
+    pub(super) fn matches_default(&self, row: &Value) -> bool {
+        self.route_key(row) && self.exact_default(row)
+    }
+
     fn rule_key(&self, row: &Value) -> bool {
         let (mark, table, priority) = self.selectors();
         id(&row["priority"], priority)

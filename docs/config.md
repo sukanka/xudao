@@ -165,8 +165,8 @@ nameservers = ["1.1.1.1:53", "8.8.8.8:53"]
 ```
 
 `inbounds.tproxy` is Linux-only and needs root or equivalent capabilities,
-`nft` and `iproute2`. Forwarded TCP uses TPROXY and local TCP uses OUTPUT
-REDIRECT for IPv4 and IPv6. A standalone transparent inbound also handles
+`nft` and `iproute2`. Forwarded TCP uses TPROXY and local TCP defaults to
+OUTPUT REDIRECT for IPv4 and IPv6. A standalone transparent inbound also handles
 eligible local UDP DNS. Set `tun.enable` to capture general UDP through the
 [default TUN](#55-tun-datapath-mapping-linux) or [UDP sockets](#udp-socket-datapath).
 Only the TUN path needs `/dev/net/tun`.
@@ -393,19 +393,20 @@ lose their connection. A VMess physical session also has the AEAD limit of
 ### 4.1 eBPF fast path
 
 Linux daemon builds enable eBPF by default. Request each path separately.
+To inspect kernel capture without loading configuration, use `sudo xudao status`
+or `sudo xudao status --json`. See [snapshot limits and exit codes](../README.md#inspect-linux-capture).
 
-| Setting      | Path                                                                     | Fallback with `require = false`               |
-| ------------ | ------------------------------------------------------------------------ | --------------------------------------------- |
-| `interfaces` | Forwarded TC on the listed LAN interfaces                                | Normal capture and userspace routing          |
-| `local_tcp`  | [Local TCP DIRECT](#local-output-tcp-direct) before TCP socket selection | Normal TCP redirect                           |
-| `udp_socket` | [UDP sockets](#udp-socket-datapath) with TCX on `lo`                     | Retry startup with the hybrid TPROXY/TUN path |
-| `tcp_socket` | [TCP sockets](#tcp-socket-datapath) with TCX on `lo`                     | Normal TCP redirect                           |
+| Setting      | Path                                                                     | Fallback with `require = false`      |
+| ------------ | ------------------------------------------------------------------------ | ------------------------------------ |
+| `interfaces` | Forwarded TC on the listed LAN interfaces                                | Normal capture and userspace routing |
+| `local_tcp`  | [Local TCP DIRECT](#local-output-tcp-direct) before TCP socket selection | TCP socket selection or REDIRECT     |
+| `udp_socket` | [UDP sockets](#udp-socket-datapath) with TCX on `lo`                     | Retry with UDP on the TUN            |
+| `tcp_socket` | [TCP sockets](#tcp-socket-datapath) with TCX on `lo`                     | Normal TCP redirect                  |
 
 [ADR 0010](adr/0010-ebpf-fast-path.md) · [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0038](adr/0038-ebpf-default-linux.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md) · [ADR 0048](adr/0048-ebpf-udp-socket.md) · [ADR 0049](adr/0049-ebpf-tcp-socket.md)
 
-The optional `local_tcp` admission runs before `tcp_socket` selection. A SYN
-that is not admitted there still reaches TCP socket delivery when `tcp_socket`
-is enabled. Otherwise it uses the normal redirect.
+A miss in `local_tcp` continues to `tcp_socket` selection when enabled.
+Remaining TCP traffic subject to capture uses REDIRECT.
 
 Build and verify the generic Linux object before building the daemon.
 
@@ -511,8 +512,7 @@ port 53) and destination UDP port 443 follow normal capture.
 The forwarded TC path and the local-output TCP admission are independent. While
 installed, the local hook creates the private `local_tcp_direct` chain and two
 jumps in the `inet xudao` output NAT chain, after the existing
-mark/DNS/bypass/family gates and immediately before the TCP `redirect`; removing
-the hook deletes those jumps and the chain and restores the plain redirect. It
+mark/DNS/bypass/family gates and before TCP socket selection and REDIRECT. It
 uses a mark-free `SOCKET_FILTER` program from the trusted embedded object,
 executed by `nft_compat` `xt_bpf` revision 1 with `XT_BPF_MODE_FD_ELF`. It holds a
 program FD; it does not use pins or arbitrary paths.
@@ -538,7 +538,7 @@ drains before the userspace snapshot swap; it writes the new generation only
 after the swap. TC stages and resumes its own instance independently. On a clean
 validation rejection before any staging mutation, the previously active scope
 should remain unchanged; if staging or barrier state is uncertain, the scope
-zeroes/drains and punts to the redirect.
+zeroes/drains and returns traffic to normal capture.
 
 ```toml
 [ebpf]
@@ -554,8 +554,8 @@ runs privileged. If loading fails, xudao still runs and applies `ebpf.require`.
 When you run xudao directly, you may need to run
 `sudo modprobe -a nft_compat xt_bpf` first.
 
-With `require = false`, a missing module or failed admission falls back to the
-redirect. With `require = true`, it is a startup or reload failure for the
+With `require = false`, a missing module or failed admission leaves capture
+in place. With `require = true`, it is a startup or reload failure for the
 requested scope.
 
 Service capability check: the dedicated service profile runs the daemon as
@@ -644,12 +644,14 @@ and `CAP_NET_RAW`. Inspect the daemon's network namespace with `nft list ruleset
   lookup `0x1/0x1`, request `0x21` and reply mark `0x4` free of conflicts,
   including overlapping masks.
 
-These checks are startup snapshots. Recheck after firewall or routing changes.
+xudao checks for these conflicts at startup, before activation and every 10
+seconds during capture. Changes between checks can still affect delivery.
 With `require = false`, xudao rolls back failed socket setup, logs
-`ebpf.udp_socket.fallback` and tries the hybrid. A build without eBPF logs
-`ebpf.unavailable.unsupported` and tries the hybrid directly. Both fallbacks
-need `/dev/net/tun` and table `2024` routes. If the hybrid fails, startup fails.
-Requesting socket delivery disables `PROXY_UDP4` even after fallback.
+`ebpf.udp_socket.fallback` and retries with UDP on the TUN. A build without
+eBPF logs `ebpf.unavailable.unsupported` and tries the hybrid directly. Both
+fallbacks need `/dev/net/tun` and table `2024` routes. If the hybrid fails,
+startup fails.
+Requesting UDP sockets disables `PROXY_UDP4` even after fallback.
 
 **After startup**, look for `eBPF UDP socket datapath started`. Socket mode
 creates no TUN or table `2024` route. Local UDP marked `0x21` reaches `lo` via
@@ -696,59 +698,81 @@ require = false
 ```
 
 `tun.enable` is the capture switch. With eBPF enabled, requesting `tcp_socket`
-without it fails validation. TOML and mihomo YAML also accept `tcp-socket`. An
-explicit TOML value, including `false`, overrides included YAML. The option is
-inert when `ebpf.enable` is off.
+without it fails validation (`ebpf-tcp-socket-tun`). TOML and mihomo YAML also
+accept `tcp-socket`. An explicit TOML value, including `false`, overrides
+included YAML. The option is inert when `ebpf.enable` is off.
 
 TCP sockets need no LAN interface or compiled rule plan and are independent of
 `local_tcp` and `udp_socket`. TCP-only socket mode still creates the hybrid UDP
 TUN. Set `udp_socket = true` as well to keep UDP off the TUN. With
 `require = true`, xudao starts only if every requested path succeeds.
 
-Eligible initial local TCP SYNs are routed through `lo`. A TCX ingress program
-on `lo` calls `bpf_sk_assign` to deliver them to a transparent listener. Later
-segments and misses use prerouting TPROXY. If socket setup fails, local TCP
-falls back to the existing output REDIRECT. SYNs with unsupported IPv4 options
-or IPv6 extension headers use that REDIRECT instead of TCX assignment. When
-`local_tcp = true`, its DIRECT admission runs first. A SYN that is not admitted
-there still reaches this TCP socket selection. The accepted socket supplies the
-original tuple and both paths report the logical `IN-TYPE` as `Redir`. `IN-NAME`
-and `IN-PORT` keep the transparent inbound name and listen port.
+`output_nat` checks DNS, bypass rules, address family, route exclusions and
+optional `local_tcp` DIRECT admission first. For eligible unmarked local SYNs
+it sets and reads back all 12 reserved conntrack label bits before skipping
+REDIRECT. The indices in [`TCP_LABELS`](../crates/xudao-datapath/src/nft.rs) are
+`47, 55, 63, 72, 79, 86, 93, 100, 104, 108, 115, 119`. Reserve them across
+restarts. Only the full signature establishes ownership. `ct mark 0x40` is
+diagnostic. Failed label verification, IPv4 options and IPv6 extension headers
+leave REDIRECT in place for traffic subject to capture.
 
-**Before startup**, check Linux 6.18+ with BTF, TCX, `bpf_sk_assign`,
-nftables TPROXY and an active `lo`. The daemon needs `CAP_BPF`, `CAP_NET_ADMIN`
-and `CAP_NET_RAW`. Inspect the namespace with `nft list ruleset`, `ip rule` and
-`ip -6 rule`.
+Route OUTPUT sets the exact skb mark `0x41` on original-direction packets of
+selected flows. On `lo`, TCX uses `bpf_sk_assign` only for a data-free SYN
+with no matching socket. Prerouting TPROXY handles wildcard listener
+collisions, other misses and established traffic. Both paths preserve the
+original tuple and report `IN-TYPE` as `Redir`. `IN-NAME` and `IN-PORT` keep
+the transparent inbound name and port. Forwarded TCP keeps its existing TPROXY
+path.
 
-- TCP socket setup rejects conflicting skb or conntrack mark writers, tuple
-  rewrites, policy routes and listener conflicts.
+**Before startup**, check for Linux 6.18+ with BTF, an active `lo`, TCX,
+`bpf_skc_lookup_tcp`, `bpf_sk_assign`, conntrack labels and nftables TPROXY
+and FIB support. TCP socket delivery needs `CAP_BPF` and `CAP_NET_ADMIN`.
+UDP socket replies also need `CAP_NET_RAW`.
+
+- Inspect `nft list ruleset`, `ip rule` and `ip -6 rule`. Active legacy
+  xtables, foreign skb or conntrack mark writers, conntrack label writers,
+  possible TCP tuple rewrites and listener conflicts can prevent activation.
 - Check `ip route show table 2023` and `ip -6 route show table 2023`. The table
-  must be empty and unreferenced before startup. Policy rules must leave the
-  priority `100` `0x1/0x1` lookup, the reserved `0x40` conntrack and `0x41` skb
-  request marks and the `0x4` reply mark free of conflicts, including
-  overlapping masks.
+  must be empty and unreferenced before startup. Keep the priority `100`
+  `0x1/0x1` lookup, request `0x41` and reply mark `0x4` free of conflicts,
+  including overlapping masks.
 
-**After startup**, look for `eBPF TCP socket datapath started`. Socket delivery
-keeps Linux TCP state and creates no TUN. The TCX program is named
-`xudao_tcp_sock`. Check it and the nftables comments.
+**After startup**, look for `eBPF TCP socket datapath started`. Generate traffic
+and check `xudao_tcp_sock` on `lo` and the nftables counters.
 
 ```sh
 sudo bpftool net show dev lo
 sudo nft list table inet xudao
 ```
 
-`xudao tcp socket assigned` counts `bpf_sk_assign` deliveries of initial SYNs.
-`xudao tcp socket fallback` counts SYNs handed to TPROXY and
-`xudao tcp socket established` counts non-SYN segments resolved by Linux.
-`xudao tcp socket drop` counts dropped requests. Later filters can still drop
-packets.
+`xudao tcp socket assigned` counts SYNs assigned by TCX.
+`xudao tcp socket fallback` counts SYNs delivered by TPROXY and
+`xudao tcp socket established` counts established non-SYNs delivered by TPROXY.
+`xudao tcp socket drop` counts rejected requests. Later OUTPUT and INPUT
+filters still apply.
 
-With `require = false`, failed setup rolls back only the TCP scope, logs
-`ebpf.tcp_socket.fallback` and uses REDIRECT. With `require = true`, any
-requested scope failure aborts startup and rolls back all owned state. Changing
-`tcp_socket` requires a restart. Rule reloads keep the link, sockets and
-established flows. Losing the TCX link (`E_TCP_SOCKET_LINK`) causes a nonzero
-exit. [Implementation and lifecycle](adr/0049-ebpf-tcp-socket.md)
+Both SYN paths require the daemon's effective UID. A known foreign socket UID
+always causes a drop. Before `accept()` or in `TIME_WAIT`, `meta skuid` can be
+unavailable. Only an established non-SYN after a successful TPROXY lookup may
+proceed without it.
+
+With `require = false`, failed attempts roll back before retry. TCP can fall
+back to REDIRECT (`ebpf.tcp_socket.fallback`) while UDP sockets stay available,
+or TCP sockets can run with UDP on the TUN. With `require = true`, any requested
+failure aborts startup and rolls back owned state. Rule reloads preserve links,
+listeners and streams. Changing `tcp_socket` requires a restart.
+
+xudao checks firewall and routing conflicts at startup, before activation and
+every 10 seconds during capture. Changes can race with these checks. Loss of
+verifiable capture, including link loss (`E_TCP_SOCKET_LINK`) or listener
+failure (`E_TCP_SOCKET_CAPTURE`), causes a nonzero exit.
+
+On restart without TCP sockets, a confirmed SYN can skip REDIRECT because its
+NAT binding persists. The `stale_tcp` OUTPUT guard reads the full label signature
+without writing conntrack and drops matching original-direction TCP packets.
+Legacy capture retries without the guard only if the kernel explicitly rejects
+the label test as unsupported. There is no coverage while the service is stopped.
+[Implementation and lifecycle](adr/0049-ebpf-tcp-socket.md)
 
 [Chinese reference](i18n/zh-CN/config.md#tcp-套接字数据面)
 
@@ -1198,8 +1222,8 @@ covers:
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `local_tcp`,
-  `udp_socket` (alias `udp-socket`), `require`, `max_rules`); see 4.1 for Linux
-  defaults and the local-output and UDP socket scopes;
+  `udp_socket` (alias `udp-socket`), `tcp_socket` (alias `tcp-socket`),
+  `require`, `max_rules`) as described in [section 4.1](#41-ebpf-fast-path).
 - `sniffer` (enable, DNS mapping, HTTP/TLS/QUIC port ranges, skipped domains
   and the xudao DNS question extension in section 5.3);
 - `listeners` is not implemented and remains an error when non-empty.
@@ -1837,20 +1861,23 @@ of the protocol-specific limits is pending.
 
 ### 5.5 TUN datapath mapping (Linux)
 
-`tun.enable: true` starts Linux transparent capture. TCP uses nftables TPROXY
-and REDIRECT. UDP defaults to a TUN. [UDP socket mode](#udp-socket-datapath)
+`tun.enable: true` starts Linux transparent capture. TCP defaults to TPROXY
+and REDIRECT with optional [TCP socket delivery](#tcp-socket-datapath).
+UDP defaults to a TUN. [UDP socket mode](#udp-socket-datapath)
 uses the same userspace relay, fake-IP mapping and rules. Both preserve the
 original destination in replies.
 
 | Mark   | Purpose                                                               | Policy routing                                            |
 | ------ | --------------------------------------------------------------------- | --------------------------------------------------------- |
-| `0x1`  | TPROXY delivery or successful UDP socket assignment                   | `fwmark 0x1/0x1 lookup 2023` with a local default on `lo` |
+| `0x1`  | TPROXY delivery or successful TCP/UDP socket assignment               | `fwmark 0x1/0x1 lookup 2023` with a local default on `lo` |
 | `0x21` | Local UDP request for TCX assignment                                  | Low bit selects the same table `2023` rule                |
+| `0x41` | Local TCP request for TCX assignment or TPROXY                        | Low bit selects the same table `2023` rule                |
 | `0x2`  | UDP captured into a TUN                                               | `fwmark 0x2/0x2 lookup 2024` with a default via the TUN   |
 | `0x4`  | Accepted transparent TCP sockets, raw UDP replies and proxy outbounds | Normal system routing, main table by default              |
 
-Keep listeners unmarked. Applying `0x1` to accepted or outbound sockets would
-route their traffic to loopback. `0x4` bypasses capture.
+Private TCP socket listeners also carry `0x4` to bypass capture on SYN-ACKs
+before `accept()`. Applying `0x1` to accepted or outbound sockets would route
+their traffic to loopback.
 
 #### Mapping and deviations
 
@@ -1900,10 +1927,10 @@ route their traffic to loopback. `0x4` bypasses capture.
 - When an IPv6 listener is bound, the IPv6 `fwmark 0x1/0x1` policy rule and the
   `local ::/0` route must install successfully or startup fails. If the host has
   IPv6 disabled, the implicit hybrid listener uses IPv4 only.
-- Forwarded IPv6 TCP uses TPROXY and keeps the original destination as the
-  accepted socket's local address. Locally generated IPv6 TCP uses output
-  REDIRECT and recovers the destination with `IP6T_SO_ORIGINAL_DST` at
-  `SOL_IPV6`; a failed recovery closes the connection instead of guessing.
+- Forwarded IPv6 TCP and local TCP socket delivery preserve the original
+  destination as the accepted socket's local address. For IPv6 REDIRECT,
+  xudao recovers the destination with `IP6T_SO_ORIGINAL_DST` at `SOL_IPV6`
+  and closes the connection if recovery fails.
 - Link-local (`fe80::/10`), unique-local (`fc00::/7`), multicast (`ff00::/8`),
   loopback, and configured exclude ranges bypass IPv6 capture. There is no
   NAT64/464XLAT translation.
@@ -1977,7 +2004,7 @@ while the old configuration stays live:
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
 - any `tun` change;
 - any `[ebpf]` change (`enable`, `interfaces`, `local_tcp`, `udp_socket`,
-  `require`, or `max_rules`);
+  `tcp_socket`, `require`, or `max_rules`);
 - enabling or disabling the DNS listener or changing its listen address;
 - a change to the derived outbound socket mark.
 
