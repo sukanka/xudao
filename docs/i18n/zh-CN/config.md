@@ -73,7 +73,12 @@ ASCII 空白字符、`/` 或 `:`。`check` 只校验名称，不探测设备。
 不会改用未绑定接口的套接字重试。单独指定接口不会添加标记，透明捕获仍保留 `0x4` 绕过标记。
 
 重载时可添加、更改或清除指定的接口。新流使用新策略，已有套接字沿用原接口，重载失败时旧策略
-继续生效。内核直接放行的 DIRECT 流量、引擎外的系统解析和启动前下载沿用各自的路由。
+继续生效。准备 SIGHUP 重载时，以 IP 字面量为目标且指定 `proxy: DIRECT` 的提供者首次下载和
+托管 geo 数据下载都使用**当前生效**的接口策略、绕过标记和 TCP 选项。新接口仅在重载成功后生效。
+定时更新 geo 数据和运行时刷新指定了 `proxy` 的提供者也使用当前引擎的套接字策略。
+
+冷启动和在线 `check` 下载提供者及 geo 数据时不使用全局接口设置。未指定 `proxy` 的提供者
+始终使用独立的直连下载器。内核直接放行的 DIRECT 流量和引擎外的系统解析沿用各自的路由。
 不支持节点级接口设置。Android VPN 使用 `VpnService.protect()`。
 [ADR 0053](../../adr/0053-linux-interface-pin.md) · [English](../../config.md#linux-outbound-interface)
 
@@ -192,7 +197,7 @@ YAML 用 `support-x25519mlkem768`）。遇到不支持的设置时，TOML 验证
 
 代理提供者遵循同一规则：`type = "file"` 是相对数据目录解析的输入，`type = "http"` 在使用 `-d /etc/xudao` 时缓存到 `/var/lib/xudao` 下。
 
-Linux 上的 mihomo YAML 还可从配置的来源获取缺失的 GeoIP 和 GeoSite 数据库。打包服务将托管缓存保存在 `/var/lib/xudao/.xudao-geo/`。[自动获取和定时更新](geosite.md#linux-自动获取)
+Linux 上的 mihomo YAML 还可从配置的来源获取缺失的 GeoIP 和 GeoSite 数据库。打包服务将托管缓存保存在 `/var/lib/xudao/.xudao-geo/`。下载使用 HTTP(S) 直连。冷启动和在线 `check` 使用系统 DNS。SIGHUP 和定时更新通过当前引擎的引导解析器解析源站和重定向目标，并沿用[当前出站接口策略](#linux-出站接口)。[自动获取和定时更新](geosite.md#linux-自动获取)
 
 Linux CLI 可通过 `profile.store-selected` 保存手动选择的组成员，通过 `profile.store-fake-ip` 保存 Fake-IP 映射。这两个开关默认关闭。[CLI 配置状态持久化](cli-profile.md)
 

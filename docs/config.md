@@ -1067,8 +1067,10 @@ The candidate must pass routing, DNS and engine validation before publication.
 A failed load leaves the last accepted cache in place. Failed SIGHUP and
 scheduled attempts keep the running snapshot in place as well.
 
-Downloads use a direct HTTP(S) connection and the system resolver. HTTPS
-verifies certificates against public roots. Requests accept up to ten
+Geo downloads use direct HTTP(S). Cold `run` and online `check` use system DNS.
+SIGHUP and scheduled refreshes use the running engine's bootstrap resolver for
+origins and redirects, with its [active socket policy](#linux-outbound-interface).
+HTTPS verifies certificates against public roots. Requests accept up to ten
 redirects and reject URL user information and HTTPS downgrades. Each database
 has a 256 MiB body limit and a 180-second total deadline covering DNS,
 connections, TLS, redirects, and body transfer. A 30-second limit applies to
@@ -1185,8 +1187,16 @@ adds no mark. Transparent capture keeps its `0x4` bypass mark.
 
 Add, change or clear the pin on reload. New flows use the new policy, existing
 sockets keep their device and a rejected reload leaves the old policy in force.
-Kernel DIRECT bypass, system lookups outside the engine and pre-start downloads
-keep their own routing. Per-node pins are unsupported. Android VPN uses
+While staging SIGHUP, literal-IP provider downloads with `proxy: DIRECT` and
+[managed geo downloads](#automatic-acquisition-on-linux) use the **current**
+interface policy, bypass mark and TCP options. A new pin takes effect only
+once the reload succeeds. Scheduled geo updates and live provider refreshes
+with a `proxy` selector also use the running engine's socket policy.
+
+Cold `run` and online `check` download provider and geo data without the
+global pin. Providers without a `proxy` selector always use a separate direct
+downloader. Kernel DIRECT bypass and system lookups outside the engine keep
+their own routing. Per-node pins are unsupported. Android VPN uses
 `VpnService.protect()`. [ADR 0053](adr/0053-linux-interface-pin.md) · [zh-CN](i18n/zh-CN/config.md#linux-出站接口)
 
 ### Including one mihomo YAML file
