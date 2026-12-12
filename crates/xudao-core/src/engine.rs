@@ -155,9 +155,8 @@ pub struct Engine {
 pub(crate) struct EngineState {
     pub(crate) config: Arc<Config>,
     rules: RuleEngine,
-    /// Compiled kernel plan. `None` when eBPF is disabled or the
-    /// rule set produced no attachable plan; a fast-path limitation never
-    /// invalidates the userspace configuration.
+    /// Candidate for Rule mode, independent of the initial or live mode.
+    /// Only the effective plan may be published to the kernel.
     fast_path_plan: Option<FastPathPlan>,
     outbounds: BTreeMap<String, ProxyOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
@@ -682,8 +681,7 @@ impl RunningGeneration {
                 "routing mode changed during provider validation",
             ));
         }
-        let plan_changed = current.fast_path_plan != state.fast_path_plan;
-        let staged = if plan_changed {
+        let staged = if current.effective_plan() != state.effective_plan() {
             self.prepare_kernel(current, &state).map_err(|_| {
                 ProviderRefreshError::new(
                     "provider-generation-rejected",
@@ -713,8 +711,7 @@ impl RunningGeneration {
         if !Arc::ptr_eq(current, &self.engine.current()) || state.config.mode != current.mode() {
             return Ok(false);
         }
-        let plan_changed = current.fast_path_plan != state.fast_path_plan;
-        let staged = if plan_changed {
+        let staged = if current.effective_plan() != state.effective_plan() {
             self.prepare_kernel(current, state)?
         } else {
             KernelStage::default()
@@ -774,7 +771,7 @@ impl RunningGeneration {
         }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         {
-            self.prepare_fast_path_reload(_previous, _state)
+            self.prepare_fast_path_reload(_previous, _state, _state.mode())
         }
         #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
         {
@@ -837,7 +834,7 @@ impl RunningGeneration {
         if !ebpf.enable {
             return;
         }
-        let Some(plan) = previous.fast_path_plan.as_ref() else {
+        let Some(plan) = previous.effective_plan() else {
             let (_, result) = self.degrade_kernel_scopes(selection);
             if let Err(error) = result {
                 tracing::warn!(
@@ -854,7 +851,7 @@ impl RunningGeneration {
             #[cfg(test)]
             self.restore_scope_attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match self.prepare_tc_scope(&ebpf.interfaces, plan, false) {
+            match self.prepare_tc_scope(&previous.config, plan, false) {
                 Ok(state) => resume.tc = state,
                 Err(failure) => {
                     tracing::warn!(
@@ -986,6 +983,7 @@ impl RunningGeneration {
         &mut self,
         previous: &EngineState,
         state: &EngineState,
+        mode: Mode,
     ) -> Result<KernelStage, CoreError> {
         let ebpf = &state.config.ebpf;
         if !ebpf.enable {
@@ -997,7 +995,7 @@ impl RunningGeneration {
             return Ok(KernelStage::default());
         }
         let required = ebpf.require;
-        let Some(plan) = state.fast_path_plan.as_ref() else {
+        let Some(plan) = state.plan_for_mode(mode) else {
             let error = EbpfError::PlanUnsupported {
                 message: "configuration has no usable fast-path plan".into(),
             };
@@ -1022,13 +1020,15 @@ impl RunningGeneration {
                 self.restore_previous_plan(previous, degraded);
                 return Err(CoreError::Ebpf { source });
             }
-            log_degraded_reload(&error);
+            if mode == Mode::Rule {
+                log_degraded_reload(&error);
+            }
             return Ok(degraded);
         };
 
         let mut stage = KernelStage::default();
         if tc_requested {
-            let result = self.prepare_tc_scope(&ebpf.interfaces, plan, required);
+            let result = self.prepare_tc_scope(&state.config, plan, required);
             self.record_scope(previous, &mut stage, KernelScope::Tc, result)
                 .map_err(|source| CoreError::Ebpf { source })?;
         }
@@ -1043,12 +1043,12 @@ impl RunningGeneration {
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     fn prepare_tc_scope(
         &mut self,
-        interfaces: &[String],
+        config: &Config,
         plan: &FastPathPlan,
         required: bool,
     ) -> Result<ScopeState, ScopeFailure> {
         let Some(server) = self.ebpf.as_mut() else {
-            return match EbpfServer::start_paused(interfaces, plan, self._hybrid.as_ref(), false) {
+            return match attach_tc_paused(config, plan, self._hybrid.as_ref(), false) {
                 Ok(server) => {
                     self.ebpf = Some(server);
                     Ok(ScopeState {
@@ -1423,10 +1423,7 @@ fn require_embedded_socket_protection(sockets: &OutboundSockets) -> Result<(), C
 
 /// Compile the subset whose decisions depend only on the forwarded tuple.
 fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPathPlan> {
-    if config.mode != Mode::Rule
-        || config.sniffer.enable
-        || (config.dns.enable && config.dns.mode == ConfigDnsMode::FakeIp)
-    {
+    if config.sniffer.enable || (config.dns.enable && config.dns.mode == ConfigDnsMode::FakeIp) {
         return None;
     }
     let linux_ebpf = cfg!(all(feature = "ebpf", target_os = "linux"));
@@ -1531,7 +1528,7 @@ fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     }
     tracing::warn!(
         code = "ebpf.unavailable.unsupported",
-        plan_attachable = state.fast_path_plan.is_some(),
+        plan_attachable = state.effective_plan().is_some(),
         "eBPF fast path is enabled but this build does not include the `ebpf` feature; \
          continuing on TPROXY/TUN"
     );
@@ -1560,7 +1557,7 @@ fn start_kernel_servers(
         }
         return Ok((None, None));
     }
-    let Some(plan) = state.fast_path_plan.as_ref() else {
+    let Some(plan) = state.effective_plan() else {
         let error = EbpfError::PlanUnsupported {
             message: "configuration has no usable fast-path plan".into(),
         };
@@ -1609,16 +1606,26 @@ fn start_kernel_servers(
 }
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
+fn attach_tc_paused(
+    config: &Config,
+    plan: &FastPathPlan,
+    hybrid: Option<&xudao_datapath::tun::HybridServer>,
+    allow_udp_direct: bool,
+) -> Result<EbpfServer, EbpfError> {
+    if !has_capture_path(config) && !plan.has_proxy_udp4() {
+        return Err(EbpfError::Disabled);
+    }
+    EbpfServer::start_paused(&config.ebpf.interfaces, plan, hybrid, allow_udp_direct)
+}
+
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
 fn start_tc_scope(
     state: &EngineState,
     plan: &FastPathPlan,
     hybrid: Option<&xudao_datapath::tun::HybridServer>,
 ) -> Result<EbpfServer, EbpfError> {
     let ebpf = &state.config.ebpf;
-    if !has_capture_path(&state.config) && !plan.has_proxy_udp4() {
-        return Err(EbpfError::Disabled);
-    }
-    let mut server = EbpfServer::start_paused(&ebpf.interfaces, plan, hybrid, true)?;
+    let mut server = attach_tc_paused(&state.config, plan, hybrid, true)?;
     server.resume()?;
     tracing::info!(interfaces = ?ebpf.interfaces, generation = server.generation(), ipv4_rules = plan.v4_len(), ipv6_rules = plan.v6_len(), proxy_udp4 = plan.has_proxy_udp4(), "eBPF fast path started");
     Ok(server)
@@ -2810,24 +2817,53 @@ impl EngineState {
     }
 
     fn mode(&self) -> Mode {
-        self.mode
+        *self
+            .mode
             .read()
-            .map(|mode| *mode)
-            .unwrap_or(self.config.mode)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Change the routing mode for new connections.
-    fn set_mode(&self, mode: Mode) -> Result<(), String> {
-        let mut current = self
+    fn plan_for_mode(&self, mode: Mode) -> Option<&FastPathPlan> {
+        self.fast_path_plan.as_ref().filter(|_| mode == Mode::Rule)
+    }
+
+    fn effective_plan(&self) -> Option<&FastPathPlan> {
+        self.plan_for_mode(self.mode())
+    }
+
+    /// The caller holds the generation lock or has excluded startup.
+    fn set_mode(&self, mode: Mode, _live: Option<&mut RunningGeneration>) -> Result<(), String> {
+        let current = self.mode();
+        if current == mode {
+            return Ok(());
+        }
+        let ebpf = &self.config.ebpf;
+        if ebpf.enable && ebpf.require && self.plan_for_mode(mode).is_none() {
+            return Err("The requested mode is incompatible with required eBPF.".into());
+        }
+
+        // Keep the lock used by new connections out of blocking kernel work.
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
+        if let Some(live) = _live
+            && !live.embedded
+            && (current == Mode::Rule || mode == Mode::Rule)
+        {
+            let staged = live
+                .prepare_fast_path_reload(self, self, mode)
+                .map_err(|_| "Could not safely switch eBPF routing mode.")?;
+            self.publish_mode(mode)
+                .inspect_err(|_| live.restore_kernel(self, staged))?;
+            live.resume_kernel(staged);
+            return Ok(());
+        }
+        self.publish_mode(mode)
+    }
+
+    fn publish_mode(&self, mode: Mode) -> Result<(), String> {
+        *self
             .mode
             .write()
-            .map_err(|_| "routing mode state is poisoned".to_string())?;
-        if *current != mode && self.fast_path_plan.is_some() {
-            return Err(
-                "routing mode changes with an eBPF plan require configuration reload".to_string(),
-            );
-        }
-        *current = mode;
+            .map_err(|_| "Routing mode state is unavailable.")? = mode;
         Ok(())
     }
 
@@ -3229,14 +3265,27 @@ impl Engine {
         self.current().mode()
     }
 
-    /// Change the routing mode for new connections.
+    /// Change routing for new connections. May block on kernel publication.
     pub fn set_mode(&self, mode: Mode) -> Result<(), String> {
-        let live = self.running();
-        let _generation = live.as_ref().map(|live| {
-            live.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        self.current().set_mode(mode)
+        let Some(generation) = self.running() else {
+            if self.mode() == mode {
+                return Ok(());
+            }
+            // Startup attaches before registering the running generation. Never
+            // change the mode between its plan lookup and registration.
+            let _guard = self
+                .start_lock
+                .try_lock()
+                .map_err(|_| "The engine is starting or stopping.")?;
+            return self.current().set_mode(mode, None);
+        };
+        let mut live = generation
+            .lock()
+            .map_err(|_| "Routing state is unavailable.")?;
+        if live.refresh.is_none() {
+            return Err("The engine is stopping.".into());
+        }
+        self.current().set_mode(mode, Some(&mut live))
     }
 
     pub fn group_now(&self, name: &str) -> Option<String> {
@@ -4105,6 +4154,9 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    mod mode;
+
     fn engine(kind: GroupKind, members: &[&str]) -> Engine {
         let mut config = Config::default();
         config.groups.insert(
@@ -4136,7 +4188,7 @@ mod tests {
     /// A local-output request whose compiled plan has no literal DIRECT entry.
     /// `LocalTcpServer` rejects it before probing or touching the kernel, which
     /// makes reload sequencing tests deterministic for unprivileged runs.
-    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn local_ineligible_plan_config() -> Config {
         let mut config = Config::default();
         config.ebpf.enable = true;
@@ -4321,7 +4373,7 @@ mod tests {
         let state = engine.current();
         let mut live = running_generation(Arc::clone(&engine));
         let staged = live
-            .prepare_fast_path_reload(&state, &state)
+            .prepare_kernel(&state, &state)
             .expect("inactive eBPF reload");
         assert!(!staged.tc.touched && !staged.local.touched);
         assert!(!staged.any_touched());
@@ -4339,7 +4391,7 @@ mod tests {
         let mut live = running_generation(engine);
         let plan = previous.fast_path_plan.as_ref().expect("plan");
         let failure = live
-            .prepare_tc_scope(&config.ebpf.interfaces, plan, true)
+            .prepare_tc_scope(&config, plan, true)
             .err()
             .expect("early validation must fail");
         assert!(!failure.touched, "validation failed before staging");
@@ -4616,7 +4668,10 @@ mod tests {
                 .as_ref()
                 .is_some_and(FastPathPlan::has_proxy_udp4)
         );
-        assert!(engine.set_mode(Mode::Global).is_err());
+        engine
+            .set_mode(Mode::Global)
+            .expect("switch before startup");
+        assert!(engine.current().effective_plan().is_none());
 
         for (udp, eligible) in [(VlessUdpMode::Xudp, true), (VlessUdpMode::Disabled, false)] {
             let mut vision = config.clone();
@@ -4683,13 +4738,10 @@ mod tests {
         config.outbounds.insert("fixed".into(), socks("192.0.2.1"));
         for mode in [Mode::Direct, Mode::Global] {
             config.mode = mode;
-            assert!(
-                Engine::new(config.clone())
-                    .expect("engine")
-                    .current()
-                    .fast_path_plan
-                    .is_none()
-            );
+            let engine = Engine::new(config.clone()).expect("engine");
+            assert!(engine.current().effective_plan().is_none());
+            engine.set_mode(Mode::Rule).expect("restore rule mode");
+            assert!(engine.current().effective_plan().is_some());
         }
         config.mode = Mode::Rule;
         config.sniffer.enable = true;
@@ -4802,11 +4854,13 @@ mod tests {
             .and_then(FastPathPlan::tcp_direct);
         if cfg!(all(feature = "ebpf", target_os = "linux")) {
             assert_eq!(fallback, Some(FastPathTcp::DstPort(9000)));
-            assert!(engine.set_mode(Mode::Global).is_err());
         } else {
             assert_eq!(fallback, None);
-            assert!(engine.set_mode(Mode::Global).is_ok());
         }
+        engine
+            .set_mode(Mode::Global)
+            .expect("switch before startup");
+        assert!(engine.current().effective_plan().is_none());
 
         let mut fake_ip = config.clone();
         fake_ip.dns.enable = true;
@@ -4826,7 +4880,7 @@ mod tests {
                 Engine::new(disabled)
                     .expect("engine")
                     .current()
-                    .fast_path_plan
+                    .effective_plan()
                     .is_none()
             );
         }
