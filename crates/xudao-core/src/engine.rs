@@ -573,9 +573,8 @@ impl RunningServer {
         let staged = live.prepare_kernel(&current, &state)?;
         let _publication = live.publish_reload(&current, staged, publish)?;
         #[cfg(target_os = "linux")]
-        if live.engine.profile.is_some()
-            && (state.config.profile.store_fake_ip || current.config.profile.store_fake_ip)
-        {
+        if !live.embedded {
+            // Handoff retires the old allocator, so it must follow the last fallible check.
             state.resolver.inherit_fake_ip(&current.resolver);
         }
         current.retire();
@@ -4268,6 +4267,8 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    mod fake_ip;
+    #[cfg(target_os = "linux")]
     mod mode;
 
     fn engine(kind: GroupKind, members: &[&str]) -> Engine {
@@ -4351,13 +4352,25 @@ mod tests {
         assert_eq!(engine.current().outbound_mark, None);
     }
 
-    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
+    fn server_without_listeners(engine: &Arc<Engine>) -> RunningServer {
+        RunningServer::new(
+            Vec::new(),
+            Vec::new(),
+            running_generation(Arc::clone(engine)),
+            engine.reserve_start().expect("start guard"),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     fn running_generation(engine: Arc<Engine>) -> RunningGeneration {
         RunningGeneration {
             engine,
             health_handles: Vec::new(),
             embedded: false,
+            #[cfg(feature = "ebpf")]
             ebpf: None,
+            #[cfg(feature = "ebpf")]
             local_ebpf: None,
             #[cfg(test)]
             restore_attempts: Default::default(),
