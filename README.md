@@ -755,6 +755,14 @@ UDP with TUN disabled, including ephemeral ports, IPv6 link-local UDP replies,
 and shutdown cleanup. The same harness is available as the ignored Cargo test
 `netns_tproxy_dns` with `XUDAO_NETNS_E2E=1`.
 
+The manual namespace job includes UDP GSO, TCP admission and interface pinning.
+Run [HTTP/3 and UDP pressure checks](docs/engineering.md#http3-and-udp-pressure)
+separately. Both cover socket and TUN capture. HTTP/3 needs `curl` with HTTP3
+support and the private origin executable in `XUDAO_HTTP3_PEER`. UDP pressure
+uses 1,200-byte payloads with 64 clients for per-flow slots or 128 for the
+shared ingress budget across reload. The check requires `udpQueues` unless
+`--baseline` is set for an older build.
+
 ## Configuration
 
 - `examples/minimal.toml` uses the native TOML format.

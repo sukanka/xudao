@@ -662,6 +662,12 @@ sudo tests/netns/tproxy_dns.py
 TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口、IPv6 链路本地 UDP 应答和退出清理。
 设置 `XUDAO_NETNS_E2E=1` 后，也可运行默认忽略的 Cargo 测试 `netns_tproxy_dns`。
 
+手动触发的网络命名空间任务已包含 UDP GSO、TCP 准入和出站接口绑定检查。
+[HTTP/3 和 UDP 压力测试](docs/engineering.md#http3-and-udp-pressure)需另行运行，均覆盖套接字和 TUN 捕获。
+HTTP/3 测试需要支持 `HTTP3` 的 `curl`，并将 `XUDAO_HTTP3_PEER` 设为测试源站可执行文件的绝对路径。
+UDP 压力测试使用 1,200 字节的数据报，分别以 64 和 128 个客户端检查重载期间单流槽位和共享入站字节预算耗尽时的行为。
+测试默认要求提供 `udpQueues`，仅在测试缺少该字段的旧版本时加上 `--baseline`。
+
 ## 配置
 
 - `examples/minimal.toml` 使用原生 TOML。
