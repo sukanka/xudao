@@ -1156,8 +1156,15 @@ needs a slot before its handler starts. At capacity the daemon closes excess
 sockets immediately and leaves existing streams alone. A slot lasts through
 relay or the lifetime of a SOCKS5 `UDP ASSOCIATE` control connection. The
 initial HTTP or SOCKS5 handshake has one 10-second deadline from acceptance,
-including the first byte. Partial reads cannot extend it. Established relays
-have no such deadline. [ADR 0051](adr/0051-linux-admission.md) · [zh-CN](i18n/zh-CN/config.md#linux-tcp-准入)
+including the first byte and reply. SOCKS5 `UDP ASSOCIATE` registration,
+acknowledgement and reply use the time remaining. Progress cannot extend it.
+
+After route selection the engine allows 30 seconds total for TCP or UDP
+outbound setup, including resolution, dialing and negotiation. Shorter limits
+still apply. An upstream HTTP `CONNECT` request write and response head share
+10 seconds. Closing a tracked connection through the API cancels pending
+setup as well as active relays. These deadlines add no idle limit to established
+TCP streams. [ADR 0051](adr/0051-linux-admission.md) · [zh-CN](i18n/zh-CN/config.md#linux-tcp-准入)
 
 ### Linux outbound interface
 
@@ -1625,8 +1632,11 @@ real-IP-to-domain map used for rule matching. If DNS is disabled, a normal-mode
 resolver is still built for proxy-server hostnames: configured nameservers are
 used when present, otherwise the system resolver with public fallback.
 
-The DNS listener pauses UDP reads at 256 concurrent requests. Independently,
-it closes excess TCP connections at 256 sessions. Forwarded TCP DNS still
+The DNS listener limits concurrent UDP requests and TCP sessions independently.
+On Linux each limit is `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))` at
+listener startup, leaving room for dials and probes. A soft limit of 1024 allows
+64 of each. Other platforms allow 256 of each. At capacity the listener pauses
+UDP reads or closes excess TCP connections. Forwarded TCP DNS still
 passes through the [transparent TCP listener](#linux-tcp-admission) first.
 DNS and proxy listeners back off from 100 ms to 1 s on repeated `EMFILE` or
 `ENFILE` errors.
@@ -2137,7 +2147,7 @@ On Linux, `/connections` HTTP and WebSocket snapshots include a top-level `tcpAd
 object. `limit` is the [effective TCP limit](#linux-tcp-admission). `active`
 counts occupied slots, including pending handshakes absent from `connections`.
 `accepted` counts successful slot acquisitions, `rejected` counts sockets
-closed at capacity and `handshakeTimeouts` counts expired handshakes.
+closed at capacity and `handshakeTimeouts` counts only expired inbound handshakes.
 `emfile` and `enfile` count proxy accept failures due to process and system
 file limits respectively. Counters survive reloads.
 

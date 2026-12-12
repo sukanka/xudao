@@ -19,7 +19,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   形式 `http://` 请求的普通 HTTP 正向代理。
 - Linux 混合和透明代理监听器共用 [TCP 连接上限](docs/i18n/zh-CN/config.md#linux-tcp-准入)。
   在 TOML 的 `[general]` 下设置 `max_tcp_connections`，或在 YAML 顶层设置 `max-tcp-connections`。
-  DNS 监听器分别允许 256 个并发 UDP 请求和 256 个 TCP 会话。
+  DNS 监听器分别限制并发 UDP 请求和 TCP 会话，两者的上限均为
+  `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))`。
 - Linux 透明 TCP/UDP 混合数据面（需要 root、nftables 和 iproute2；混合 UDP
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
@@ -843,7 +844,8 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 之后每隔 `interval` 毫秒发送一次（250–60,000，默认 1,000）。
 在 Linux 上，`tcpAdmission` 显示实际上限、已占用的名额（含握手中的连接）和
 [准入计数](docs/i18n/zh-CN/config.md#仪表盘连接和内存快照)。
-`DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的连接。
+`DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的 TCP 和 UDP 流，
+包括取消正在建立的出站连接。
 `/traffic` 是 WebSocket，每秒发送一次 Clash 风格的
 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。每个控制器的 `/traffic` 和 `/logs`

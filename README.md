@@ -23,7 +23,8 @@ full eBPF datapath, and protocol breadth are still in progress.
 - Linux proxy listeners share a [TCP limit](docs/config.md#linux-tcp-admission)
   across mixed and transparent traffic. Set `max_tcp_connections` under
   `[general]` in TOML or `max-tcp-connections` at the top level in YAML.
-  DNS has separate limits of 256 concurrent UDP requests and 256 TCP sessions.
+  DNS limits concurrent UDP requests and TCP sessions independently to
+  `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))` each.
 - Linux hybrid datapath for transparent TCP and UDP capture (root, nftables +
   iproute2): TPROXY/redirect for IPv4 and IPv6 TCP and a TUN device for UDP;
   replies preserve the original destination. See
@@ -966,7 +967,8 @@ routing metadata, and process RSS. A WebSocket upgrade streams the same snapshot
 immediately and then every `interval` milliseconds (250–60,000, default 1,000).
 On Linux, `tcpAdmission` reports the effective limit, occupied slots including
 pending handshakes, and [admission counters](docs/config.md#58-control-api-compatibility).
-`DELETE /connections` or `DELETE /connections/<id>` terminates tracked connections.
+`DELETE /connections` or `DELETE /connections/<id>` cancels tracked TCP and UDP
+flows, including pending outbound setup.
 `/traffic` is a WebSocket that sends Clash-style
 `{"up":<delta>,"down":<delta>}` messages once per second. `/logs` is a
 WebSocket that streams `{"type":"info","payload":"..."}` records from the

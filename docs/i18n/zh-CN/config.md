@@ -51,8 +51,12 @@ Android VPN 会忽略该设置并发出警告。
 混合、HTTP、SOCKS5 和透明 TCP 监听器共用这一上限，覆盖转发 TPROXY、本机 REDIRECT
 和专用 TCP 套接字。接收连接后先申请名额，再启动处理任务。名额用尽时立即关闭超额连接，
 已有连接不受影响。名额一直保留到中继结束或 SOCKS5 `UDP ASSOCIATE` 控制连接关闭。
-每条 HTTP 或 SOCKS5 连接的初始握手限时 10 秒，从接收连接起计时，包含等待首字节的时间。
-分段发送无法延长时限，已建立的中继不受该时限影响。
+HTTP 或 SOCKS5 初始握手从接收连接到发出应答共限时 10 秒，包含等待首字节的时间。
+SOCKS5 `UDP ASSOCIATE` 的中继注册、等待确认和发送应答都须在剩余时间内完成。分段发送无法延长时限。
+
+选定路由后，TCP 和 UDP 出站的域名解析、拨号和协议协商合计限时 30 秒。各阶段更短的时限仍然生效。
+向上游 HTTP 代理写入 `CONNECT` 请求和读取响应头共限时 10 秒。通过 API 关闭受跟踪的连接时，
+正在建立的出站连接或正在进行的中继都会取消。这些时限不会给已建立的 TCP 流增加空闲超时。
 [ADR 0051](../../adr/0051-linux-admission.md) · [English](../../config.md#linux-tcp-admission)
 
 # Linux 出站接口
@@ -242,8 +246,10 @@ Hysteria2 的 QUIC 套接字也由拨号器创建，采用同一出站标记和�
 `route-exclude-address`。Android VPN 在启用 DNS 时按端口 53 捕获流量，
 使用自身的数据路径。 [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)
 
-DNS 监听器分别允许 256 个并发 UDP 请求和 256 个 TCP 会话。UDP 名额用尽时暂停读取，
-TCP 名额用尽时关闭超额连接，两者互不占用名额。转发的 TCP DNS 仍须先通过
+DNS 监听器分别限制并发 UDP 请求和 TCP 会话。Linux 在监听器启动时将两者的上限分别设为
+`min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))`，为拨号和探测预留文件描述符。
+例如软限制为 1024 时各有 64 个名额。其他平台各有 256 个名额。UDP 名额用尽时暂停读取，
+TCP 名额用尽时关闭超额连接。转发的 TCP DNS 仍须先通过
 [透明 TCP 监听器](#linux-tcp-准入)。DNS 和代理监听器连续遇到 `EMFILE` 或 `ENFILE`
 时，重试间隔从 100 毫秒逐步增加到 1 秒。
 
@@ -382,7 +388,7 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 Linux 上 `/connections` 的 HTTP 和 WebSocket 快照都包含顶层对象 `tcpAdmission`。`limit` 是
 [实际 TCP 上限](#linux-tcp-准入)。`active` 统计已占用的名额，包含尚未出现在 `connections`
 中的握手。`accepted`、`rejected` 和 `handshakeTimeouts` 分别累计成功取得名额、因名额
-用尽被关闭及握手超时的次数。`emfile` 和 `enfile` 分别统计代理监听器因进程和系统文件
+用尽被关闭及入站握手超时的次数。`emfile` 和 `enfile` 分别统计代理监听器因进程和系统文件
 上限而无法接收连接的次数。重载会保留这些计数。
 
 `chains` 记录连接建立时实际经过的路由路径。第一个元素是最终出站节点，随后按从内到外的顺序列出各代理组。
