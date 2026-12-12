@@ -4403,6 +4403,8 @@ mod tests {
     mod mode;
     #[cfg(target_os = "linux")]
     mod tcp_admission;
+    #[cfg(target_os = "linux")]
+    mod udp_queues;
 
     fn engine(kind: GroupKind, members: &[&str]) -> Engine {
         let mut config = Config::default();
