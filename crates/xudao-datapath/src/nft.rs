@@ -38,6 +38,7 @@ mod local_tcp;
 mod policy;
 #[cfg(feature = "ebpf")]
 mod socket;
+mod status;
 #[cfg(feature = "ebpf")]
 mod tcp_socket;
 #[cfg(feature = "ebpf")]
@@ -49,6 +50,7 @@ pub(crate) use fast_path::{
 use health::{Listing, table_listing};
 #[cfg(feature = "ebpf")]
 pub(crate) use local_tcp::LocalTcpHook;
+pub use status::{CaptureStatus, capture_status};
 #[cfg(feature = "ebpf")]
 pub(crate) use tcp_socket::{TcpSocketCapture, TcpSocketUdp, prepare_tcp_socket};
 
