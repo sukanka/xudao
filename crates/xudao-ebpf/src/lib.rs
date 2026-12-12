@@ -14,39 +14,75 @@
 
 pub mod abi;
 
-#[cfg(all(target_arch = "bpf", feature = "gki", feature = "udp-socket-object"))]
-compile_error!("the GKI and UDP socket objects must be built separately");
+#[cfg(all(
+    target_arch = "bpf",
+    any(
+        all(
+            feature = "gki",
+            any(feature = "tcp-socket-object", feature = "udp-socket-object")
+        ),
+        all(feature = "tcp-socket-object", feature = "udp-socket-object")
+    )
+))]
+compile_error!("build the GKI, TCP socket and UDP socket objects separately");
 
-#[cfg(all(target_arch = "bpf", not(feature = "udp-socket-object")))]
+#[cfg(all(
+    target_arch = "bpf",
+    not(any(feature = "tcp-socket-object", feature = "udp-socket-object"))
+))]
 pub mod classifier;
 
 #[cfg(any(
     test,
     all(
         target_arch = "bpf",
-        not(any(feature = "gki", feature = "udp-socket-object"))
+        not(any(
+            feature = "gki",
+            feature = "tcp-socket-object",
+            feature = "udp-socket-object"
+        ))
     )
 ))]
 pub mod local_tcp;
+#[cfg(any(
+    test,
+    all(
+        target_arch = "bpf",
+        any(feature = "tcp-socket-object", feature = "udp-socket-object")
+    )
+))]
+mod loopback;
+#[cfg(any(test, all(target_arch = "bpf", feature = "tcp-socket-object")))]
+mod tcp_socket;
 #[cfg(any(test, all(target_arch = "bpf", feature = "udp-socket-object")))]
 mod udp_socket;
 
-// Aya creates every map in an ELF at load time. Keep the UDP ELF opaque to
-// the classifier loader and aligned for zero-copy parsing when requested.
+// Aya creates every map in a loaded ELF. Keep each socket ELF opaque to the
+// classifier loader and aligned for zero-copy parsing when requested.
 #[cfg(all(
     target_arch = "bpf",
-    not(any(feature = "gki", feature = "udp-socket-object"))
+    not(any(
+        feature = "gki",
+        feature = "tcp-socket-object",
+        feature = "udp-socket-object"
+    ))
 ))]
-mod embedded_udp {
-    const LEN: usize = include_bytes!(env!("XUDAO_UDP_SOCKET_ELF")).len();
-
+mod embedded_sockets {
     #[repr(C, align(8))]
-    struct Object([u8; LEN]);
+    struct Object<const N: usize>([u8; N]);
+
+    const UDP_LEN: usize = include_bytes!(env!("XUDAO_UDP_SOCKET_ELF")).len();
+    const TCP_LEN: usize = include_bytes!(env!("XUDAO_TCP_SOCKET_ELF")).len();
 
     #[used]
     #[unsafe(link_section = "xudao_udp_elf")]
     #[unsafe(no_mangle)]
-    static XUDAO_UDP_ELF: Object = Object(*include_bytes!(env!("XUDAO_UDP_SOCKET_ELF")));
+    static XUDAO_UDP_ELF: Object<UDP_LEN> = Object(*include_bytes!(env!("XUDAO_UDP_SOCKET_ELF")));
+
+    #[used]
+    #[unsafe(link_section = "xudao_tcp_elf")]
+    #[unsafe(no_mangle)]
+    static XUDAO_TCP_ELF: Object<TCP_LEN> = Object(*include_bytes!(env!("XUDAO_TCP_SOCKET_ELF")));
 }
 
 #[cfg(target_arch = "bpf")]

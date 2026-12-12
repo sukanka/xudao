@@ -5,9 +5,10 @@ TCP DIRECT, and guarded IPv4 UDP delivery. The 5% performance regression gate
 remains open. [Benchmark results and limits](../../docs/ebpf-port-rules.md#benchmark)
 
 The generic Linux object carries the local-output TCP socket filter and embeds
-[`xudao_udp_sock`](../../docs/adr/0048-ebpf-udp-socket.md) for TCX ingress on
-loopback in a separate ELF section. Aya creates every map in a loaded ELF, so
-only socket mode loads the nested ELF and creates its sockmap. The Android GKI
+[`xudao_udp_sock`](../../docs/adr/0048-ebpf-udp-socket.md) and
+[`xudao_tcp_sock`](../../docs/adr/0049-ebpf-tcp-socket.md) for TCX ingress on
+loopback in separate ELF sections. Aya creates every map in a loaded ELF, so
+each requested protocol loads only its own nested ELF and sockmap. The Android GKI
 variant keeps only the LAN classifier. Non-BPF builds compile the shared ABI,
 with packet parsers included in host tests.
 
@@ -35,10 +36,10 @@ cargo xtask ebpf verify
 
 `crates/xudao-ebpf/build-ebpf.sh` runs the same build. The script selects
 `CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER`, then `BPF_LINKER`, then `bpf-linker`
-from `PATH`. The first pass builds the UDP program with `udp-socket-object`.
-The second embeds those bytes in `target/ebpf/xudao-ebpf.o`. Package only that
-file or select it with `XUDAO_EBPF_OBJECT` when building the daemon. Older
-four-map ABI 3 objects still support classification without UDP socket mode.
+from `PATH`. It builds `udp-socket-object` and `tcp-socket-object` separately,
+then embeds both in `target/ebpf/xudao-ebpf.o`. Package only that file or
+select it with `XUDAO_EBPF_OBJECT` when building the daemon. Older four-map
+ABI 3 objects still support classification and any socket ELF they carry.
 Use `--gki` on both commands for the single-pass Android build.
 
 Inspect the classifier's BTF map metadata with LLVM and `bpftool`.
@@ -50,8 +51,14 @@ bpftool btf dump file target/ebpf/xudao-ebpf.o format raw
 
 `llvm-readelf -S` must show `.BTF`, `.BTF.ext`, `.maps`, `classifier`, and
 `xudao_abi`. The loader checks the ABI version section, the four classification
-maps, and both LPM templates. New generic builds also have `socket` and
-`xudao_udp_elf`. Inside `xudao_udp_elf`, `xudao_udp_abi` independently versions
-`XUDAO_UDP_SOCKS`. Version 1 is an unpinned two-entry sockmap with 32-bit keys
-and socket descriptors. Slot 0 holds IPv4 and slot 1 optionally holds IPv6.
-This program reads no rule maps and always returns `TCX_NEXT`.
+maps, and both LPM templates. Generic builds also have `socket`, `xudao_udp_elf`
+and `xudao_tcp_elf`. Inside each socket ELF, `xudao_udp_abi` or `xudao_tcp_abi`
+versions its own `XUDAO_UDP_SOCKS` or `XUDAO_TCP_SOCKS` map. Version 1 uses
+unpinned two-entry sockmaps with 32-bit keys and socket descriptors. Slot 0
+holds IPv4 and slot 1 holds IPv6. Disabled families leave their slots empty.
+Both programs return `TCX_NEXT` and read no rule maps.
+
+TCP checks exact mark `0x41` and looks up the original tuple of a data-free
+SYN with `bpf_skc_lookup_tcp`. Any socket, including a pending request or
+`TIME_WAIT`, leaves the packet for nftables. Only a successful assignment to
+the matching private listener changes the mark to `0x1`.
