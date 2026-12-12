@@ -1092,6 +1092,87 @@ mod tests {
         &rest[..end]
     }
 
+    #[cfg(feature = "ebpf")]
+    #[test]
+    #[ignore = "requires sudo -n unshare -n with XUDAO_UDP_SOCKET_NETNS=1"]
+    fn netns_udp_socket_reservation_lifetime() {
+        assert_eq!(std::env::var("XUDAO_UDP_SOCKET_NETNS").as_deref(), Ok("1"));
+        assert_ne!(
+            std::fs::read_link("/proc/self/ns/net").unwrap(),
+            std::fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        run_ip(&["link", "set", "lo", "up"]).unwrap();
+        let prepare = || {
+            prepare_udp_socket(
+                7891,
+                None,
+                false,
+                false,
+                SocketCapture {
+                    v4_port: 34567,
+                    v6_port: Some(34568),
+                    dns_targets: DnsTargets::default(),
+                    route_exclude: &[],
+                },
+            )
+            .unwrap()
+        };
+        let listing = || table_listing(health::deadline()).unwrap();
+        let dormant = |guard: &Guard| {
+            assert_eq!(guard.owned_handle().unwrap(), guard.handle);
+            assert!(matches!(
+                guard.check_capture(),
+                Err(DataPathError::NftCapture("table is dormant"))
+            ));
+            assert_eq!(guard.routes.len(), 2);
+            policy::check(&guard.routes, health::deadline()).unwrap();
+        };
+        let prepared = prepare();
+        dormant(&prepared);
+        drop(prepared);
+        assert!(listing().is_none());
+        udp_socket::check_reservation(true).unwrap();
+
+        let mut active = prepare().activate().unwrap();
+        active.check_capture().unwrap();
+        let original = active.handle;
+        active.stop_udp_socket().unwrap();
+        assert_ne!(active.handle, original);
+        dormant(&active);
+        drop(active);
+        assert!(listing().is_none());
+        udp_socket::check_reservation(true).unwrap();
+
+        // A restored table can copy our exact comment, but not our handle.
+        for shutdown in [false, true] {
+            let guard = prepare();
+            let mut guard = if shutdown {
+                guard.activate().unwrap()
+            } else {
+                guard
+            };
+            let flags = if shutdown { "" } else { "flags dormant;" };
+            run_nft(&format!(
+                "delete table inet xudao\ncreate table inet xudao {{ {flags} comment \"{}\"; }}\n",
+                guard.owner
+            ))
+            .unwrap();
+            let replacement = listing().unwrap();
+            if shutdown {
+                guard.stop_udp_socket().unwrap();
+                drop(guard);
+            } else {
+                assert!(matches!(
+                    guard.activate(),
+                    Err(DataPathError::NftOwnership(_))
+                ));
+            }
+            assert_eq!(listing().unwrap(), replacement);
+            run_nft("delete table inet xudao\n").unwrap();
+            udp_socket::check_reservation(true).unwrap();
+        }
+    }
+
     #[test]
     fn disjoint_ipv6_priority_rules_use_the_exact_udp_mark() {
         use serde_json::json;

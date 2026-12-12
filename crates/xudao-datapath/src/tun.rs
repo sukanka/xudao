@@ -1335,6 +1335,56 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ebpf")]
+    #[tokio::test]
+    #[ignore = "requires XUDAO_UDP_SOCKET_NETNS=1 in unshare -n with setpriv --bounding-set=-bpf,-sys_admin"]
+    async fn netns_udp_socket_conflicts_precede_attachment_and_link_failure_rolls_back() {
+        assert_eq!(std::env::var("XUDAO_UDP_SOCKET_NETNS").as_deref(), Ok("1"));
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap(),
+            fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        nft::run_ip(&["link", "set", "lo", "up"]).unwrap();
+        let (record, _flows) = mpsc::channel(1);
+        let options = HybridOptions {
+            inbound: "transparent".into(),
+            tcp_listen: "0.0.0.0:17893".parse().unwrap(),
+            tcp_port_fallback: false,
+            tun_device: None,
+            tun_mtu: None,
+            dns: None,
+            block_quic: false,
+            route_exclude: Vec::new(),
+            handler: Arc::new(RecordFlow(record)),
+        };
+        let start = || start_inner(&options, (true, true), UdpMode::Socket);
+        // Without CAP_BPF or CAP_SYS_ADMIN even attempting attachment would
+        // return UdpSocketLink, masking either of these conflicts.
+        let owner = nft::apply(7891, None, false, true, None).unwrap();
+        assert!(matches!(start(), Err(DataPathError::NftOwnership(_))));
+        owner.check_capture().unwrap();
+        drop(owner);
+        let conflict = |op| {
+            nft::run_ip(&[
+                "rule", op, "pref", "200", "fwmark", "0x21", "lookup", "main",
+            ])
+            .unwrap()
+        };
+        conflict("add");
+        assert!(matches!(start(), Err(DataPathError::RouteCapture(_))));
+        conflict("del");
+        // A retry can only reach attachment if the first attempt released
+        // its table, listeners, policy rules and routes for both families.
+        for _ in 0..2 {
+            assert!(matches!(
+                start(),
+                Err(DataPathError::UdpSocketLink(
+                    crate::ebpf::EbpfError::UnavailableCap
+                ))
+            ));
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires an isolated dual-stack network namespace with CAP_NET_RAW"]
     async fn socket_relay_checks_both_families_and_releases_listeners() {
