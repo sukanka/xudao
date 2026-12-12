@@ -55,6 +55,8 @@ bsdtar -xOf "$candidate" .PKGINFO
 bsdtar -tvf "$candidate"
 ```
 
+安装前可对解包后的程序运行 [Linux 离线稳定性测试](linux-soak.md)，检查配置重载与规则提供者中断后的恢复。
+
 ### 安装、升级、回滚与卸载
 
 以下步骤由管理员手动执行。构建脚本和软件包不会写入运行配置，也不会自动启用、启动、重新加载或重启 `xudao.service`。首次安装时运行 `sudo pacman -U "$candidate"`。等 pacman 钩子创建账号和目录后，仅在配置文件不存在时复制示例。命令行程序根据扩展名识别格式，副本应以 `.toml` 结尾。编辑并检查配置后再启动服务。
