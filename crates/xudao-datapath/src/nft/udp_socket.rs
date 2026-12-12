@@ -4,14 +4,12 @@
 use std::fmt::Write;
 
 use serde_json::Value;
+pub(super) use xudao_ebpf::abi::udp_socket::REQUEST_MARK as REQUEST;
 
 use super::{
-    DataPathError, MARK, NFT_PROGRAM, RULE_PRIORITY, SocketCapture, TCP_ROUTE_TABLE, UdpRules,
-    dns_prerouting_rules, health, mark_number, policy, rule_excludes_mark,
+    DataPathError, MARK, NFT_PROGRAM, OUTBOUND_MARK, RULE_PRIORITY, SocketCapture, TCP_ROUTE_TABLE,
+    UdpRules, dns_prerouting_rules, health, mark_number, policy, rule_excludes_mark,
 };
-
-// The low bit selects the existing local default in table 2023.
-pub(super) const REQUEST: u32 = 0x21;
 
 // The hybrid's priority-zero local table wins before its TUN policy. Socket
 // assignment happens earlier, so explicitly spare local services and replies
@@ -109,9 +107,10 @@ pub(super) fn check_reservation(ipv6: bool) -> Result<(), DataPathError> {
         let rules: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| {
             DataPathError::RouteCapture(format!("invalid ip {family} policy routing listing"))
         })?;
-        if rules.iter().any(policy_conflict) {
+        if let Some(rule) = rules.iter().find(|rule| policy_conflict(rule)) {
             return Err(DataPathError::RouteCapture(format!(
-                "UDP socket routing conflict: ip {family} policy uses table {TCP_ROUTE_TABLE} or can intercept marks {REQUEST:#x} or {MARK:#x}"
+                "UDP socket routing conflict: ip {family} rule at priority {} can divert raw replies marked {OUTBOUND_MARK:#x} or overlap capture (request {REQUEST:#x}, fwmark {MARK:#x}/{MARK:#x} lookup {TCP_ROUTE_TABLE})",
+                rule["priority"]
             )));
         }
     }
@@ -152,19 +151,27 @@ fn policy_conflict(rule: &Value) -> bool {
         return true;
     }
     if rule.get("fwmark").is_none() && rule.get("fwmask").is_none() {
-        // Only the kernel local lookup may precede us without a mark gate.
-        return priority <= ours && !(priority == 0 && policy::id(&rule["table"], "255"));
+        // Only the kernel local lookup may precede capture. Raw replies then
+        // need the normal main lookup, even for clients outside this host.
+        const MAIN_PRIORITY: u32 = 32766;
+        if priority <= ours {
+            return !(priority == 0 && policy::id(&rule["table"], "255"));
+        }
+        return priority <= MAIN_PRIORITY && !policy::id(&rule["table"], "254");
     }
-    // Our 1/1 rule would also take over a later rule explicitly selecting
-    // other odd marks, even if it cannot match either handoff value itself.
-    if priority > ours
-        && rule.get("not").is_none_or(|value| value == false)
-        && mark_number(&rule["fwmark"]).is_some_and(|mark| mark & MARK != 0)
-        && mark_number(&rule["fwmask"]).unwrap_or(u32::MAX) & MARK != 0
-    {
+    if !rule_excludes_mark(rule, OUTBOUND_MARK) {
         return true;
     }
-    !rule_excludes_mark(rule, REQUEST) || !rule_excludes_mark(rule, MARK)
+    if priority <= ours {
+        return !rule_excludes_mark(rule, REQUEST) || !rule_excludes_mark(rule, MARK);
+    }
+    // Our 1/1 lookup would shadow any later selector that admits an odd
+    // mark. Hold the low bit set and try matching every other bit, then
+    // differing on every other bit for an inverted selector (any mask).
+    let Some(mark) = mark_number(&rule["fwmark"]) else {
+        return true;
+    };
+    !rule_excludes_mark(rule, mark | MARK) || !rule_excludes_mark(rule, !mark | MARK)
 }
 
 #[cfg(test)]
@@ -342,16 +349,27 @@ mod tests {
         for rule in [
             json!({"priority": 0, "src": "all", "table": "255", "protocol": "2"}),
             json!({"priority": 32766, "table": "254"}),
-            json!({"priority": 100, "fwmark": "0x4", "fwmask": "0x4"}),
+            json!({"priority": 32767, "table": "253"}),
+            json!({"priority": 200, "table": 254}),
+            json!({"priority": 100, "fwmark": "0x80", "fwmask": "0x80"}),
             json!({"priority": 90, "fwmark": 128}),
             json!({"priority": 110, "fwmark": 128}),
             json!({"priority": 90, "fwmark": "0x81"}),
-            json!({"priority": 80, "fwmark": "0x1", "fwmask": "0x1", "not": null}),
+            json!({"priority": 150, "fwmark": "0x80", "fwmask": "0x81"}),
+            json!({"priority": 80, "fwmark": "0x0", "fwmask": "0x80", "not": null}),
         ] {
             assert!(!policy_conflict(&rule), "{rule}");
         }
         for rule in [
             json!({"priority": 50, "src": "all", "table": "254"}),
+            json!({"priority": 200, "table": "1000"}),
+            json!({"priority": 101, "action": "6"}),
+            json!({"priority": 90, "fwmark": "0x4"}),
+            json!({"priority": 100, "fwmark": "0x4", "fwmask": "0x4"}),
+            json!({"priority": 40000, "fwmark": 4}),
+            json!({"priority": 80, "fwmark": "0x1", "fwmask": "0x1", "not": null}),
+            json!({"priority": 150, "fwmark": "0x80", "fwmask": "0x80"}),
+            json!({"priority": 150, "fwmark": 0, "fwmask": 2, "not": null}),
             json!({"priority": 100, "fwmark": "0x1"}),
             json!({"priority": 100, "fwmark": "0x20", "fwmask": "0x20"}),
             json!({"priority": 150, "fwmark": "0x21"}),
@@ -436,6 +454,23 @@ mod tests {
             ..sockets()
         };
         let start = || apply_udp_socket(7891, Some(dns(1053, true)), true, false, udp);
+        for family in ["-4", "-6"] {
+            for selector in [
+                "pref 90 fwmark 0x4",
+                "pref 200 fwmark 0x4/0xff",
+                "pref 200",
+                "pref 200 fwmark 0x80/0x80",
+                "pref 200 not fwmark 0/2",
+            ] {
+                ip(&format!("{family} rule add {selector} blackhole"));
+                assert!(
+                    matches!(start(), Err(DataPathError::RouteCapture(reason))
+                    if reason.contains(family) && reason.contains("0x4")),
+                    "{family} {selector}"
+                );
+                ip(&format!("{family} rule del {selector} blackhole"));
+            }
+        }
         ip("-6 rule add pref 200 fwmark 0x21 lookup main");
         assert!(matches!(start(), Err(DataPathError::RouteCapture(_))));
         assert!(health::table_listing(health::deadline()).unwrap().is_none());
