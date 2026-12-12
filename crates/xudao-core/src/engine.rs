@@ -576,11 +576,6 @@ impl RunningServer {
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
         let staged = live.prepare_kernel(&current, &state)?;
         let _publication = live.publish_reload(&current, staged, publish)?;
-        #[cfg(target_os = "linux")]
-        if !live.embedded {
-            // Handoff retires the old allocator, so it must follow the last fallible check.
-            state.resolver.inherit_fake_ip(&current.resolver);
-        }
         current.retire();
         live.install_state(&current, &state, staged);
         live.start_updates(&state.config, Arc::downgrade(&self.generation));
@@ -972,13 +967,20 @@ impl RunningGeneration {
         state: &Arc<EngineState>,
         _staged: KernelStage,
     ) {
-        if let Some(dns) = &self.dns {
-            dns.replace_resolver(Arc::clone(&state.resolver));
-        }
         self.engine.shared.retain_groups(&state.groups);
         self.engine.shared.seed_groups(&state.groups);
         self.engine.shared.retain_health(state, current);
+        #[cfg(target_os = "linux")]
+        if !self.embedded {
+            // Retire the old allocator only after all fallible checks and group work.
+            // Provider and geo updates already share it, so handoff is a no-op there.
+            state.resolver.inherit_fake_ip(&current.resolver);
+        }
+        // New flows must see the reverse map before DNS can issue its first new answer.
         self.engine.state.store(Arc::clone(state));
+        if let Some(dns) = &self.dns {
+            dns.replace_resolver(Arc::clone(&state.resolver));
+        }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         self.resume_kernel(_staged);
         for handle in self.health_handles.drain(..) {
