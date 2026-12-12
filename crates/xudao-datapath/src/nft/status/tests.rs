@@ -362,6 +362,75 @@ fn attachments_are_scoped_to_direction_and_device() {
 }
 
 #[test]
+fn restricted_tcx_names_do_not_hide_classic_lan_filters() {
+    let mut report = snapshot(&base());
+    report.attachments(Ok(br#"[{"tc":[
+        {"devname":"lo","ifindex":1,"kind":"tcx/ingress","prog_id":37,"link_id":5},
+        {"devname":"lo","kind":"clsact/ingress","id":38},
+        {"devname":"lan+0","ifindex":2,"kind":"clsact/ingress","name":"xudao_classify","id":39},
+        {"devname":"lan1","kind":"tcx/ingress","name":"xudao_classify"},
+        {"devname":"lan2","kind":"clsact/egress","name":"xudao_classify"}
+    ]}]"#
+        .to_vec()));
+    assert_eq!(report.tcp_socket.tcx, "unknown");
+    assert_eq!(report.udp_socket.tcx, "unknown");
+    assert_eq!(report.lan_interfaces.as_ref().unwrap(), &["lan+0"]);
+    assert!(report.to_string().contains("lo TCX"));
+    assert!(!report.inspection_failed());
+}
+
+#[test]
+fn incomplete_links_only_affect_possible_matches() {
+    for field in ["kind", "name", "devname"] {
+        for missing in [Value::Null, json!(""), json!(23)] {
+            let mut lan = json!({"devname":"lan0","kind":"clsact/ingress","name":"xudao_classify"});
+            lan[field] = missing.clone();
+            let mut tcp = json!({"devname":"lo","kind":"tcx/ingress","name":"xudao_tcp_sock"});
+            tcp[field] = missing;
+            let mut report = snapshot(&base());
+            let links = json!({"tc":[lan, tcp,
+                {"devname":"lo","kind":"tcx/ingress","name":"xudao_udp_sock"},
+                {"devname":"lan2","kind":"clsact/ingress","name":"xudao_classify"}
+            ]});
+            report.attachments(Ok(serde_json::to_vec(&links).unwrap()));
+            assert!(report.lan_interfaces.is_none());
+            assert_eq!(report.tcp_socket.tcx, "unknown");
+            assert_eq!(report.udp_socket.tcx, "attached");
+            assert_eq!(report.diagnostics.len(), 2);
+        }
+    }
+    let mut report = snapshot(&base());
+    report.attachments(Ok(br#"{"tc":[
+        {"devname":"lo","kind":"tcx/ingress","name":"xudao_tcp_sock"},
+        {"devname":"lo","kind":"tcx/ingress","prog_id":11},
+        {"devname":"lan0","kind":"tcx/ingress","prog_id":12}
+    ]}"#
+    .to_vec()));
+    assert_eq!(report.tcp_socket.tcx, "attached");
+    assert_eq!(report.udp_socket.tcx, "unknown");
+    assert_eq!(report.lan_interfaces, Some(vec![]));
+}
+
+#[test]
+fn lan_output_is_bounded_and_distinguishes_names_from_states() {
+    let lan =
+        |name: &str| json!({"devname": name, "kind":"clsact/ingress", "name":"xudao_classify"});
+    let mut report = CaptureStatus::empty("absent");
+    let tc = json!({"tc":[lan("none"),lan("unknown"),lan("br,1")]});
+    report.attachments(Ok(serde_json::to_vec(&tc).unwrap()));
+    let text = report.to_string();
+    assert!(text.contains(r#"LAN ingress  "br,1", "none", "unknown""#));
+    assert!(!text.contains("assigned="));
+    assert!(!text.contains("Counters"));
+    let mut many = (0..128)
+        .map(|i| lan(&format!("lan{i}")))
+        .collect::<Vec<_>>();
+    assert_eq!(lan_interfaces(&many).unwrap().len(), 128);
+    many.push(lan("overflow"));
+    assert!(lan_interfaces(&many).is_none());
+}
+
+#[test]
 fn routes_distinguish_exact_presence_absence_and_parse_failure() {
     let policy = PolicyRoute {
         ipv6: false,
