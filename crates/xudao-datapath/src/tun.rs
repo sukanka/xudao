@@ -266,8 +266,6 @@ fn start_tcp_socket<T>(
         );
     };
     if udp_socket {
-        // Ownership and policy conflicts can come from either scope. Try the
-        // TUN-free subset first unless UDP itself is known to be unavailable.
         let fallback_udp = |error: &DataPathError| {
             tracing::warn!(
                 code = "ebpf.udp_socket.fallback",
@@ -275,17 +273,21 @@ fn start_tcp_socket<T>(
                 "eBPF UDP socket datapath unavailable, falling back to UDP TUN"
             );
         };
-        match &failure {
-            DataPathError::UdpSocketCapture(_) | DataPathError::UdpSocketLink(_) => {
-                fallback_udp(&failure)
-            }
-            _ => match start(UdpSocket) {
+        // TCP binds and attaches first. Even a UDP error can mean TCP held
+        // the last descriptor or TCX slot. Retry without TCP after rollback
+        // unless the UDP socket itself lacks permission.
+        if matches!(&failure, DataPathError::UdpSocketCapture(error)
+            if error.kind() == io::ErrorKind::PermissionDenied)
+        {
+            fallback_udp(&failure);
+        } else {
+            match start(UdpSocket) {
                 Ok(server) => {
                     fallback_tcp(&failure);
                     return Ok(server);
                 }
                 Err(error) => fallback_udp(&error),
-            },
+            }
         }
         if !matches!(
             failure,
@@ -1552,7 +1554,35 @@ mod tests {
 
     #[cfg(feature = "ebpf")]
     #[test]
-    fn tcp_socket_fallback_does_not_retry_a_failed_listener_or_link() {
+    fn tcp_socket_fallback_retries_udp_after_releasing_shared_resources() {
+        use crate::ebpf::EbpfError;
+        use CaptureMode::{BothSockets, Hybrid, TcpSocket, UdpSocket};
+
+        for failure in [
+            DataPathError::UdpSocketLink(EbpfError::AttachInterface {
+                interface: "lo".into(),
+                message: "TCP claimed the last TCX slot".into(),
+            }),
+            DataPathError::UdpSocketCapture(io::Error::from_raw_os_error(libc::EMFILE)),
+        ] {
+            let mut failure = Some(failure);
+            let mut attempts = Vec::new();
+            let selected = start_tcp_socket(true, false, |mode| {
+                attempts.push(mode);
+                match mode {
+                    BothSockets => Err(failure.take().unwrap()),
+                    UdpSocket | TcpSocket => Ok(mode),
+                    Hybrid => Err(DataPathError::Tun("unavailable".into())),
+                }
+            });
+            assert_eq!(selected.unwrap(), UdpSocket);
+            assert_eq!(attempts, [BothSockets, UdpSocket]);
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    #[test]
+    fn tcp_socket_fallback_skips_unavailable_scopes() {
         use crate::ebpf::EbpfError;
         use CaptureMode::{BothSockets, Hybrid, TcpSocket, UdpSocket};
 
@@ -1566,11 +1596,7 @@ mod tests {
                 UdpSocket,
             ),
             (
-                DataPathError::UdpSocketCapture(io::Error::other("bind")),
-                TcpSocket,
-            ),
-            (
-                DataPathError::UdpSocketLink(EbpfError::UnavailableCap),
+                DataPathError::UdpSocketCapture(io::ErrorKind::PermissionDenied.into()),
                 TcpSocket,
             ),
         ] {
