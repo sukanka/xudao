@@ -6,11 +6,17 @@
 //! capture (TUN/TPROXY/eBPF) is a separate package; this module only defines
 //! the userspace contract.
 
+use std::cell::RefCell;
+use std::future::poll_fn;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::io::ReadBuf;
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
@@ -29,6 +35,42 @@ pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_UDP_DATAGRAM: usize = 65_535;
 
 const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+thread_local! {
+    static RECV_SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_UDP_DATAGRAM]);
+}
+
+/// Connected sockets rely on kernel peer filtering. For an unconnected socket,
+/// discard packets from other sources before passing the datagram to the decoder.
+pub(crate) async fn recv_datagram(
+    socket: &UdpSocket,
+    expected_source: Option<SocketAddr>,
+    mut decode: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    // Keep the borrow inside a single poll so pending receives can share a
+    // worker, be cancelled, or resume on another thread.
+    poll_fn(|cx| {
+        RECV_SCRATCH
+            .try_with(|scratch| {
+                let mut scratch = scratch
+                    .try_borrow_mut()
+                    .map_err(|_| io::Error::other("reentrant UDP receive"))?;
+                loop {
+                    let mut buf = ReadBuf::new(&mut scratch);
+                    if let Some(source) = expected_source {
+                        if ready!(socket.poll_recv_from(cx, &mut buf))? != source {
+                            continue;
+                        }
+                    } else {
+                        ready!(socket.poll_recv(cx, &mut buf))?;
+                    }
+                    return Poll::Ready(decode(buf.filled()));
+                }
+            })
+            .map_err(|_| io::Error::other("UDP receive scratch unavailable"))?
+    })
+    .await
+}
 
 /// A UDP flow accepted by an inbound or datapath.
 #[derive(Debug, Clone)]
@@ -171,6 +213,26 @@ mod tests {
         async fn recv(&mut self) -> Result<Vec<u8>> {
             std::future::pending().await
         }
+    }
+
+    #[tokio::test]
+    async fn reentrant_receive_fails_without_consuming_the_datagram() -> Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(socket.local_addr()?).await?;
+        socket.send(b"queued").await?;
+        let receive = || recv_datagram(&socket, None, |bytes| Ok(bytes.to_vec()));
+        let mut nested = std::pin::pin!(receive());
+        let result = RECV_SCRATCH.with(|scratch| {
+            let _guard = scratch.try_borrow_mut().expect("outer receive");
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            nested.as_mut().poll(&mut cx)
+        });
+        assert!(matches!(result, Poll::Ready(Err(ProxyError::Io(_)))));
+        let reply = timeout(Duration::from_secs(2), receive())
+            .await
+            .expect("queued reply")?;
+        assert_eq!(reply, b"queued");
+        Ok(())
     }
 
     #[tokio::test]

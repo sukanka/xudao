@@ -15,7 +15,7 @@ use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
-use crate::udp::{MAX_UDP_DATAGRAM, UdpSession};
+use crate::udp::{MAX_UDP_DATAGRAM, UdpSession, recv_datagram};
 
 const MAX_V1_CHUNK: usize = 0x3fff;
 const MAX_V2_CHUNK: usize = 0xffff;
@@ -78,7 +78,6 @@ pub(crate) async fn connect_udp(
             socket,
             codec,
             target: target.clone(),
-            buffer: vec![0u8; MAX_UDP_DATAGRAM],
         }));
     }
 
@@ -87,7 +86,6 @@ pub(crate) async fn connect_udp(
         kind,
         key,
         target: target.clone(),
-        buffer: vec![0u8; MAX_UDP_DATAGRAM],
     }))
 }
 
@@ -96,7 +94,6 @@ struct ShadowsocksUdpSession {
     kind: CipherKind,
     key: Vec<u8>,
     target: Target,
-    buffer: Vec<u8>,
 }
 
 #[async_trait]
@@ -130,9 +127,13 @@ impl UdpSession for ShadowsocksUdpSession {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        let length = self.socket.recv(&mut self.buffer).await?;
+        recv_datagram(&self.socket, None, |datagram| self.decode(datagram)).await
+    }
+}
+
+impl ShadowsocksUdpSession {
+    fn decode(&self, datagram: &[u8]) -> Result<Vec<u8>> {
         let salt_len = self.kind.salt_len();
-        let datagram = &self.buffer[..length];
         if datagram.len() < salt_len {
             return Err(ProxyError::Protocol(
                 "truncated shadowsocks UDP datagram".to_string(),
@@ -164,7 +165,6 @@ struct Ss2022UdpSession {
     socket: UdpSocket,
     codec: Ss2022UdpCodec,
     target: Target,
-    buffer: Vec<u8>,
 }
 
 #[async_trait]
@@ -177,9 +177,10 @@ impl UdpSession for Ss2022UdpSession {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        let length = self.socket.recv(&mut self.buffer).await?;
-        let now = unix_timestamp()?;
-        self.codec.decode(&self.buffer[..length], now)
+        recv_datagram(&self.socket, None, |datagram| {
+            self.codec.decode(datagram, unix_timestamp()?)
+        })
+        .await
     }
 }
 
@@ -1122,6 +1123,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_udp_receives_an_authenticated_empty_payload() -> Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(socket.local_addr()?).await?;
+        let mut session = ShadowsocksUdpSession {
+            socket,
+            kind: "aes-128-gcm".parse().expect("AEAD method"),
+            key: key_16(),
+            target: sample_target(),
+        };
+        session.send(&[]).await?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), session.recv())
+            .await
+            .expect("legacy reply")?;
+        assert!(reply.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_2022_receive_checks_authentication_before_replay_state() -> Result<()> {
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(peer.local_addr()?).await?;
+        let addr = socket.local_addr()?;
+        let kind = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        let mut session = Ss2022UdpSession {
+            socket,
+            codec: Ss2022UdpCodec::with_session_id(kind, key_16(), CLIENT_SESSION)?,
+            target: sample_target(),
+        };
+        let packet = server_packet(
+            kind,
+            &key_16(),
+            CLIENT_SESSION,
+            SERVER_SESSION,
+            1,
+            unix_timestamp()?,
+            &session.target,
+            b"reply",
+            0,
+        );
+        let mut tampered = packet.clone();
+        *tampered.last_mut().expect("authentication tag") ^= 1;
+        let wait = std::time::Duration::from_secs(2);
+        for datagram in [&tampered, &packet, &packet] {
+            peer.send_to(datagram, addr).await?;
+        }
+        tokio::time::timeout(wait, async {
+            let error = session.recv().await.expect_err("tampered reply");
+            assert!(matches!(error, ProxyError::Protocol(msg) if msg.contains("authentication")));
+            assert_eq!(session.recv().await?, b"reply");
+            let error = session.recv().await.expect_err("replayed reply");
+            assert!(matches!(error, ProxyError::Protocol(msg) if msg.contains("replayed")));
+            Ok(())
+        })
+        .await
+        .expect("2022 replies")
     }
 
     #[test]

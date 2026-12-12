@@ -21,7 +21,7 @@ use crate::ssh::SshOutbound;
 use crate::target::{Target, TargetHost};
 use crate::transport::{ProxyTransport, StreamTransport};
 pub use crate::tuic::TuicOutbound;
-use crate::udp::{MAX_UDP_DATAGRAM, UdpSession};
+use crate::udp::{MAX_UDP_DATAGRAM, UdpSession, recv_datagram};
 use crate::{BoxedStream, shadowsocks, trojan, vless, vmess};
 
 const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -423,15 +423,11 @@ async fn direct_connect(target: &Target, dialer: &Dialer) -> Result<TcpStream> {
 
 struct DirectUdpSession {
     socket: UdpSocket,
-    buffer: Vec<u8>,
 }
 
 impl DirectUdpSession {
     fn new(socket: UdpSocket) -> Self {
-        Self {
-            socket,
-            buffer: vec![0u8; MAX_UDP_DATAGRAM],
-        }
+        Self { socket }
     }
 }
 
@@ -443,8 +439,7 @@ impl UdpSession for DirectUdpSession {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        let length = self.socket.recv(&mut self.buffer).await?;
-        Ok(self.buffer[..length].to_vec())
+        recv_datagram(&self.socket, None, |datagram| Ok(datagram.to_vec())).await
     }
 }
 
@@ -464,7 +459,6 @@ struct Socks5UdpSession {
     relay: SocketAddr,
     target: Target,
     _control: TcpStream,
-    buffer: Vec<u8>,
 }
 
 #[async_trait]
@@ -485,12 +479,7 @@ impl UdpSession for Socks5UdpSession {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        loop {
-            let (length, source) = self.socket.recv_from(&mut self.buffer).await?;
-            if source != self.relay {
-                continue;
-            }
-            let datagram = &self.buffer[..length];
+        recv_datagram(&self.socket, Some(self.relay), |datagram| {
             if datagram.len() < 4 {
                 return Err(ProxyError::Protocol(
                     "truncated SOCKS5 UDP reply".to_string(),
@@ -508,8 +497,9 @@ impl UdpSession for Socks5UdpSession {
             }
             let (_source, consumed) = decode_socks_addr(&datagram[3..])?;
             let start = 3 + consumed;
-            return Ok(datagram[start..].to_vec());
-        }
+            Ok(datagram[start..].to_vec())
+        })
+        .await
     }
 }
 
@@ -570,7 +560,6 @@ async fn socks5_udp_associate(
         relay,
         target: target.clone(),
         _control: stream,
-        buffer: vec![0u8; MAX_UDP_DATAGRAM],
     }))
 }
 
@@ -728,6 +717,80 @@ async fn http_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_udp_pending_receives_can_interleave_and_cancel() -> Result<()> {
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut a = DirectUdpSession::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let mut b = DirectUdpSession::new(UdpSocket::bind("127.0.0.1:0").await?);
+        a.socket.connect(peer.local_addr()?).await?;
+        b.socket.connect(peer.local_addr()?).await?;
+        let addr_a = a.socket.local_addr()?;
+        let addr_b = b.socket.local_addr()?;
+        let mut pending = a.recv();
+        let mut cancelled = b.recv();
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            assert!(cancelled.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(cancelled);
+
+        let wait = Duration::from_secs(2);
+        let maximum = vec![0xa5; 65_535 - 20 - 8]; // IPv4 and UDP headers
+        peer.send_to(&maximum, addr_b).await?;
+        let reply = timeout(wait, b.recv()).await.expect("maximum reply")?;
+        peer.send_to(&[], addr_a).await?;
+        assert!(
+            timeout(wait, pending)
+                .await
+                .expect("empty reply")?
+                .is_empty()
+        );
+        peer.send_to(b"short", addr_a).await?;
+        assert_eq!(
+            timeout(wait, a.recv()).await.expect("short reply")?,
+            b"short"
+        );
+        assert_eq!(reply, maximum);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_filters_source_before_decoding() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let control = TcpStream::connect(listener.local_addr()?).await?;
+        let relay = UdpSocket::bind("127.0.0.1:0").await?;
+        let other = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut session = Socks5UdpSession {
+            socket: UdpSocket::bind("127.0.0.1:0").await?,
+            relay: relay.local_addr()?,
+            target: Target::parse_authority("127.0.0.1:53")?,
+            _control: control,
+        };
+        let addr = session.socket.local_addr()?;
+        let mut header = vec![0, 0, 0];
+        encode_socks_addr(&session.target, &mut header)?;
+        let mut spoof = header.clone();
+        spoof.extend_from_slice(b"spoof");
+        other.send_to(&[], addr).await?;
+        other.send_to(&spoof, addr).await?;
+        relay.send_to(&header, addr).await?;
+        let wait = Duration::from_secs(2);
+        assert!(
+            timeout(wait, session.recv())
+                .await
+                .expect("relay reply")?
+                .is_empty()
+        );
+        relay.send_to(&[], addr).await?;
+        assert!(matches!(
+            timeout(wait, session.recv()).await.expect("bad reply"),
+            Err(ProxyError::Protocol(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn reality_transport_requires_a_dns_cover_name() {
