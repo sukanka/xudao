@@ -40,6 +40,54 @@ fn include_accepts_relative_and_absolute_yaml_and_yml() {
 }
 
 #[test]
+fn max_tcp_connections_only_overrides_an_included_limit_when_explicit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\nmax-tcp-connections: 42\nrules: ['MATCH,DIRECT']\n",
+    );
+    for (setting, expected) in [
+        ("mode = 'rule'", 42),
+        ("max_tcp_connections = 1", 1),
+        ("max-tcp-connections = 8192", 8192),
+    ] {
+        let loaded = load(dir.path(), "profile.yaml", &format!("[general]\n{setting}"));
+        assert_eq!(loaded.config.max_tcp_connections, Some(expected));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+    let path = write(
+        dir.path(),
+        "config.toml",
+        "version = 1\ninclude = 'profile.yaml'\n[general]\nmax_tcp_connections = 0\n",
+    );
+    let error = load_from_path(&path).expect_err("explicit zero must not inherit 42");
+    assert!(error.to_string().contains("[max-tcp-connections]"));
+}
+
+#[test]
+fn max_tcp_connections_checks_the_effective_range_but_rejects_null_during_decode() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = write(
+        dir.path(),
+        "config.toml",
+        "version = 1\ninclude = 'profile.yaml'\n[general]\nmax_tcp_connections = 64\n",
+    );
+    let with_yaml_limit = |value: &str| {
+        write(
+            dir.path(),
+            "profile.yaml",
+            &format!("mixed-port: 7890\nmax-tcp-connections: {value}\nrules: ['MATCH,DIRECT']\n"),
+        );
+        load_from_path(&path)
+    };
+    let loaded = with_yaml_limit("0").expect("TOML sets the effective limit");
+    assert_eq!(loaded.config.max_tcp_connections, Some(64));
+    let error = with_yaml_limit("null").expect_err("included YAML must be well typed");
+    assert!(error.to_string().contains("[config-parse]"));
+}
+
+#[test]
 fn native_named_entries_replace_or_add_and_rules_keep_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     write(

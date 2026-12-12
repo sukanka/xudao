@@ -106,6 +106,8 @@ pub(crate) struct NativeGeneral {
     pub(crate) mode: Option<String>,
     #[serde(alias = "log-level")]
     pub(crate) log_level: Option<String>,
+    #[serde(alias = "max-tcp-connections")]
+    pub(crate) max_tcp_connections: Option<usize>,
     #[serde(alias = "find-process-mode")]
     pub(crate) find_process_mode: Option<String>,
     pub(crate) geoip_path: Option<PathBuf>,
@@ -775,6 +777,7 @@ pub(crate) fn parse_with_files(
 ) -> Result<BuildResult, ConfigError> {
     let mut warnings = Vec::new();
     let raw = parse_input(text, false, files, &mut warnings)?;
+    crate::load::validate_max_tcp_connections(raw.general.max_tcp_connections)?;
     for provider in raw.rule_providers.values() {
         files.check_definition(&provider.kind, provider.url.is_some())?;
     }
@@ -882,6 +885,7 @@ pub(crate) fn parse_with_files(
         ebpf,
         sniffer: convert_sniffer(raw.sniffer, &mut warnings)?,
         profile,
+        max_tcp_connections: raw.general.max_tcp_connections,
         find_process_mode,
         geoip_path: raw.general.geoip_path,
         geosite_path: raw.general.geosite_path,

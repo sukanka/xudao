@@ -864,6 +864,15 @@ impl ProviderConfigSource {
     }
 }
 
+pub(crate) fn validate_max_tcp_connections(limit: Option<usize>) -> Result<(), ConfigError> {
+    if limit.is_some_and(|value| !(1..=65_536).contains(&value)) {
+        return Err(ConfigError::Invalid(
+            "general.max_tcp_connections must be in 1..=65536 [max-tcp-connections]".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate(
     config: &Config,
     warnings: &mut Vec<String>,
@@ -1407,6 +1416,65 @@ rules:
         let yaml_config = parse_mihomo(YAML_CONFIG).expect("yaml");
         assert_eq!(toml_config.config.inbounds.len(), 1);
         assert_eq!(yaml_config.config.inbounds.len(), 1);
+    }
+
+    #[test]
+    fn max_tcp_connections_is_optional_and_accepts_both_bounds_without_warnings() {
+        assert_eq!(Config::default().max_tcp_connections, None);
+        for result in [parse_native(TOML_CONFIG), parse_mihomo(YAML_CONFIG)] {
+            assert_eq!(
+                result.expect("omitted limit").config.max_tcp_connections,
+                None
+            );
+        }
+        for limit in [1, 65_536] {
+            for loaded in [
+                parse_native(&format!(
+                    "{TOML_CONFIG}\n[general]\nmax_tcp_connections = {limit}"
+                )),
+                parse_native(&format!(
+                    "{TOML_CONFIG}\n[general]\nmax-tcp-connections = {limit}"
+                )),
+                parse_mihomo(&format!("{YAML_CONFIG}\nmax-tcp-connections: {limit}")),
+            ] {
+                let loaded = loaded.expect("valid TCP admission limit");
+                assert_eq!(loaded.config.max_tcp_connections, Some(limit));
+                assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn max_tcp_connections_requires_an_integer_in_range() {
+        for value in [
+            "0",
+            "65537",
+            "-1",
+            "1.0",
+            "1e3",
+            "'1'",
+            "true",
+            "null",
+            "18446744073709551616",
+        ] {
+            for result in [
+                parse_native(&format!(
+                    "{TOML_CONFIG}\n[general]\nmax_tcp_connections = {value}"
+                )),
+                parse_mihomo(&format!("{YAML_CONFIG}\nmax-tcp-connections: {value}")),
+            ] {
+                let error = result.expect_err(value);
+                if matches!(value, "0" | "65537") {
+                    assert!(
+                        error.to_string().contains("[max-tcp-connections]"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        for null in ["", "~"] {
+            assert!(parse_mihomo(&format!("{YAML_CONFIG}\nmax-tcp-connections: {null}")).is_err());
+        }
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
