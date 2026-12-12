@@ -24,10 +24,14 @@ use ipnet::IpNet;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use xudao_proxy::udp::{self, UDP_CHANNEL_CAPACITY, UDP_IDLE_TIMEOUT, UdpFlow, UdpSession};
-use xudao_proxy::{ConnectionMeta, InboundType, ProxyError, Target, TargetHost, TrafficHandler};
+use xudao_proxy::udp::{
+    self, InboundPackets, OutboundReplies, Queued, QueuedUdpHandler, UDP_CHANNEL_CAPACITY,
+    UDP_IDLE_TIMEOUT, UdpFlow, UdpQueues, UdpSession,
+};
+use xudao_proxy::{ConnectionMeta, InboundType, Target, TargetHost, TrafficHandler};
 
 use crate::nft::{self, UdpCapture};
 use crate::tproxy;
@@ -452,8 +456,10 @@ fn start_inner(
                 },
                 &sockets,
             )?;
-            let writer = tokio::spawn(Arc::clone(&sockets).writer(replies));
-            let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));
+            let (reader, writer) = spawn_udp(
+                Arc::clone(&sockets).reader(relay),
+                Arc::clone(&sockets).writer(replies),
+            );
             (kernel, UdpBackend::Socket(sockets), reader, writer)
         }
         _ => {
@@ -476,8 +482,10 @@ fn start_inner(
                 dns_targets,
                 route_exclude: &options.route_exclude,
             })?;
-            let writer = tokio::spawn(writer_loop(Arc::clone(&fd), replies));
-            let reader = tokio::spawn(reader_loop(fd, relay));
+            let (reader, writer) = spawn_udp(
+                reader_loop(Arc::clone(&fd), relay),
+                writer_loop(fd, replies),
+            );
             (kernel, UdpBackend::Tun(tun), reader, writer)
         }
     };
@@ -586,23 +594,43 @@ struct FlowKey {
     target: SocketAddr,
 }
 
-struct FlowEntry {
-    sender: mpsc::Sender<Vec<u8>>,
+// Either endpoint exiting must stop its peer. In particular a send racing
+// writer shutdown can still enqueue until the last sender is dropped.
+fn spawn_udp(
+    reader: impl Future<Output = ()> + Send + 'static,
+    writer: impl Future<Output = ()> + Send + 'static,
+) -> (JoinHandle<()>, JoinHandle<()>) {
+    let (mut stop_reader, stop_writer) = oneshot::channel::<()>();
+    let reader = tokio::spawn(async move {
+        tokio::select! {
+            _ = stop_reader.closed() => (),
+            _ = reader => (),
+        }
+    });
+    let writer = tokio::spawn(async move {
+        tokio::select! {
+            _ = stop_writer => (),
+            _ = writer => (),
+        }
+    });
+    (reader, writer)
 }
 
-#[derive(Default)]
-struct FlowTable {
-    entries: HashMap<FlowKey, FlowEntry>,
-    full_warned: bool,
+type QueuedReply = (FlowKey, Queued<Vec<u8>>);
+
+struct WriterReplies(mpsc::Receiver<QueuedReply>);
+
+impl WriterReplies {
+    async fn recv(&mut self) -> Option<Reply> {
+        let (key, payload) = self.0.recv().await?;
+        Some(Reply {
+            key,
+            payload: payload.into_inner(),
+        })
+    }
 }
 
-fn lock_table(table: &Mutex<FlowTable>) -> MutexGuard<'_, FlowTable> {
-    table
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-async fn writer_loop(tun: Arc<AsyncFd<File>>, mut replies: mpsc::Receiver<Reply>) {
+async fn writer_loop(tun: Arc<AsyncFd<File>>, mut replies: WriterReplies) {
     let mut buffer = vec![0; MAX_IP_PACKET];
     while let Some(reply) = replies.recv().await {
         let Some(packet) = reply.encode(&mut buffer) else {
@@ -681,13 +709,79 @@ async fn reader_loop(tun: Arc<AsyncFd<File>>, relay: UdpRelay) {
     }
 }
 
+type ChargedPacket = Queued<Box<[u8]>>;
+
+#[derive(Clone)]
+enum FlowEntry {
+    Plain(mpsc::Sender<Vec<u8>>),
+    Charged(mpsc::Sender<ChargedPacket>),
+}
+
+impl FlowEntry {
+    fn charged_channel() -> (Self, mpsc::Receiver<ChargedPacket>) {
+        let (sender, receiver) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+        (Self::Charged(sender), receiver)
+    }
+
+    fn enqueue(&self, queues: &UdpQueues, payload: &[u8]) -> Option<()> {
+        fn slot<'a, T>(
+            sender: &'a mpsc::Sender<T>,
+            queues: &UdpQueues,
+        ) -> Option<mpsc::Permit<'a, T>> {
+            match sender.try_reserve() {
+                Ok(permit) => Some(permit),
+                Err(TrySendError::Full(_)) => {
+                    queues.record_ingress_slot_drop();
+                    None
+                }
+                Err(TrySendError::Closed(_)) => None,
+            }
+        }
+
+        match self {
+            Self::Plain(sender) => slot(sender, queues)?.send(payload.to_vec()),
+            Self::Charged(sender) => {
+                let permit = slot(sender, queues)?;
+                permit.send(queues.try_ingress(payload)?);
+            }
+        }
+        Some(())
+    }
+}
+
+struct FlowTable {
+    entries: HashMap<FlowKey, FlowEntry>,
+    full_warned: bool,
+    // try_ingress reserves bytes and copies together. Keep one empty channel
+    // so even the first copy has a slot and a refusal allocates no channel.
+    next: (FlowEntry, mpsc::Receiver<ChargedPacket>),
+}
+
+fn lock_table(table: &Mutex<FlowTable>) -> MutexGuard<'_, FlowTable> {
+    table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+enum ChargedTarget {
+    Dns(SocketAddr),
+    Handler(Arc<dyn QueuedUdpHandler>),
+}
+
+enum FlowInput {
+    Plain(Arc<dyn TrafficHandler>, mpsc::Receiver<Vec<u8>>),
+    Charged(ChargedTarget, mpsc::Receiver<ChargedPacket>),
+}
+
 struct UdpRelay {
     table: Arc<Mutex<FlowTable>>,
     inbound: Arc<str>,
     tcp_port: u16,
     dns_targets: nft::DnsTargets,
     handler: Arc<dyn TrafficHandler>,
-    writer: mpsc::Sender<Reply>,
+    queued: Option<Arc<dyn QueuedUdpHandler>>,
+    queues: Arc<UdpQueues>,
+    writer: mpsc::Sender<QueuedReply>,
 }
 
 impl UdpRelay {
@@ -696,163 +790,231 @@ impl UdpRelay {
         tcp_port: u16,
         dns_targets: nft::DnsTargets,
         handler: Arc<dyn TrafficHandler>,
-    ) -> (Self, mpsc::Receiver<Reply>) {
+    ) -> (Self, WriterReplies) {
         let (writer, replies) = mpsc::channel(WRITE_QUEUE_CAPACITY);
+        let queued = Arc::clone(&handler).queued_udp();
+        let queues = queued
+            .as_ref()
+            .map_or_else(Arc::default, |handler| handler.queues());
         (
             Self {
-                table: Arc::default(),
+                table: Arc::new(Mutex::new(FlowTable {
+                    entries: HashMap::new(),
+                    full_warned: false,
+                    next: FlowEntry::charged_channel(),
+                })),
                 inbound,
                 tcp_port,
                 dns_targets,
                 handler,
+                queued,
+                queues,
                 writer,
             },
-            replies,
+            WriterReplies(replies),
         )
     }
 
     fn dispatch(&self, parsed: UdpPacket<'_>) {
+        if let Some((flow, input)) = self.admit(parsed) {
+            tokio::spawn(flow.run(input));
+        }
+    }
+
+    fn admit(&self, parsed: UdpPacket<'_>) -> Option<(ActiveFlow, FlowInput)> {
+        if self.writer.is_closed() {
+            return None;
+        }
         let key = FlowKey {
             client: parsed.src,
             target: parsed.dst,
         };
-
-        let mut new_flow = None;
-        let mut full = false;
-        let sender = {
-            let mut table = lock_table(&self.table);
-            if let Some(entry) = table.entries.get(&key) {
-                Some(entry.sender.clone())
-            } else if table.entries.len() >= FLOW_CAPACITY {
-                full = !table.full_warned;
-                table.full_warned = true;
-                None
-            } else {
-                let (sender, receiver) = mpsc::channel(UDP_CHANNEL_CAPACITY);
-                table.entries.insert(
-                    key,
-                    FlowEntry {
-                        sender: sender.clone(),
-                    },
+        let mut table = lock_table(&self.table);
+        if let Some(entry) = table.entries.get(&key) {
+            let entry = entry.clone();
+            drop(table);
+            entry.enqueue(&self.queues, parsed.payload);
+            return None;
+        }
+        if table.entries.len() >= FLOW_CAPACITY {
+            let warn = !table.full_warned;
+            table.full_warned = true;
+            drop(table);
+            self.queues.record_flow_drop();
+            if warn {
+                tracing::warn!(
+                    capacity = FLOW_CAPACITY,
+                    "UDP flow table is full; dropping new flows"
                 );
-                table.full_warned = false;
-                new_flow = Some(receiver);
-                Some(sender)
             }
-        };
-        if full {
-            tracing::warn!(
-                capacity = FLOW_CAPACITY,
-                "UDP flow table is full; dropping new flows"
-            );
+            return None;
         }
 
-        if let Some(receiver) = new_flow {
-            self.spawn_flow(key, receiver);
-        }
-
-        // Reserve before copying so a full or closing flow costs no payload allocation.
-        if let Some(sender) = sender
-            && let Ok(slot) = sender.try_reserve()
-        {
-            slot.send(parsed.payload.to_vec());
-        }
-    }
-
-    fn spawn_flow(&self, key: FlowKey, packets: mpsc::Receiver<Vec<u8>>) {
-        let dns_target = self
+        let charged = self
             .dns_targets
             .for_family(key.target.is_ipv6())
-            .filter(|_| key.target.port() == 53);
-        let inbound = Arc::clone(&self.inbound);
-        let tcp_port = self.tcp_port;
-        let handler = Arc::clone(&self.handler);
-        let table = Arc::clone(&self.table);
-        let writer = self.writer.clone();
-        tokio::spawn(async move {
-            let (handler_tx, mut replies_rx) = mpsc::channel(UDP_CHANNEL_CAPACITY);
-            let future = async move {
-                match dns_target {
-                    Some(dns) => match DnsForwardSession::connect(dns) {
-                        Ok(session) => {
-                            udp::run(
-                                Box::new(session),
-                                packets,
-                                handler_tx,
-                                UDP_IDLE_TIMEOUT,
-                                None,
-                            )
-                            .await
-                        }
-                        Err(error) => Err(ProxyError::Io(error)),
-                    },
-                    None => {
-                        let target =
-                            Target::new(TargetHost::Ip(key.target.ip()), key.target.port())?;
-                        let flow = UdpFlow {
-                            target,
-                            client: key.client,
-                            meta: ConnectionMeta {
-                                inbound,
-                                inbound_port: tcp_port,
-                                source: key.client,
-                                client_remote: Some(key.target),
-                                process: None,
-                            },
-                        };
+            .filter(|_| key.target.port() == 53)
+            .map(ChargedTarget::Dns)
+            .or_else(|| self.queued.clone().map(ChargedTarget::Handler));
+        let (entry, input) = match charged {
+            Some(target) => {
+                table.next.0.enqueue(&self.queues, parsed.payload)?;
+                let (entry, packets) =
+                    std::mem::replace(&mut table.next, FlowEntry::charged_channel());
+                (entry, FlowInput::Charged(target, packets))
+            }
+            None => {
+                let (sender, packets) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+                let entry = FlowEntry::Plain(sender);
+                entry.enqueue(&self.queues, parsed.payload)?;
+                (entry, FlowInput::Plain(Arc::clone(&self.handler), packets))
+            }
+        };
+        table.entries.insert(key, entry);
+        table.full_warned = false;
+        drop(table);
+        let flow = ActiveFlow {
+            key,
+            table: Arc::clone(&self.table),
+            inbound: Arc::clone(&self.inbound),
+            tcp_port: self.tcp_port,
+            writer: self.writer.clone(),
+            queues: Arc::clone(&self.queues),
+        };
+        Some((flow, input))
+    }
+}
+
+// Own the registration before spawning so aborting an unpolled task also
+// removes its sender. A key cannot be replaced while registered.
+struct ActiveFlow {
+    key: FlowKey,
+    table: Arc<Mutex<FlowTable>>,
+    inbound: Arc<str>,
+    tcp_port: u16,
+    writer: mpsc::Sender<QueuedReply>,
+    queues: Arc<UdpQueues>,
+}
+
+impl Drop for ActiveFlow {
+    fn drop(&mut self) {
+        let mut table = lock_table(&self.table);
+        table.entries.remove(&self.key);
+        table.full_warned = false;
+    }
+}
+
+impl ActiveFlow {
+    fn metadata(&self) -> xudao_proxy::Result<UdpFlow> {
+        let FlowKey { client, target } = self.key;
+        Ok(UdpFlow {
+            target: Target::new(TargetHost::Ip(target.ip()), target.port())?,
+            client,
+            meta: ConnectionMeta {
+                inbound: Arc::clone(&self.inbound),
+                inbound_port: self.tcp_port,
+                source: client,
+                client_remote: Some(target),
+                process: None,
+            },
+        })
+    }
+
+    async fn run(self, input: FlowInput) {
+        let result = match input {
+            FlowInput::Plain(handler, packets) => {
+                self.drive(
+                    async |replies| {
                         handler
                             .handle_udp_with_inbound_type(
-                                flow,
+                                self.metadata()?,
                                 packets,
-                                handler_tx,
+                                replies,
                                 InboundType::Tun,
                             )
                             .await
-                    }
-                }
-            };
-            let shutdown = writer.closed();
-            tokio::pin!(future, shutdown);
-
-            let result = loop {
-                tokio::select! {
-                    _ = &mut shutdown => break Ok(()),
-                    Some(payload) = replies_rx.recv() => {
-                        let _ = writer.try_send(Reply { key, payload });
-                    }
-                    result = &mut future => break result,
-                }
-            };
-            replies_rx.close();
-            while let Ok(payload) = replies_rx.try_recv() {
-                let _ = writer.try_send(Reply { key, payload });
+                    },
+                    UdpQueues::try_reply,
+                )
+                .await
             }
+            FlowInput::Charged(target, packets) => {
+                self.drive(
+                    async |replies| {
+                        let packets = InboundPackets::Charged(packets);
+                        let replies = OutboundReplies::Charged(replies, Arc::clone(&self.queues));
+                        match target {
+                            ChargedTarget::Handler(handler) => {
+                                handler
+                                    .handle_queued_udp(
+                                        self.metadata()?,
+                                        packets,
+                                        replies,
+                                        InboundType::Tun,
+                                    )
+                                    .await
+                            }
+                            ChargedTarget::Dns(dns) => {
+                                let session = DnsForwardSession::connect(dns)?;
+                                udp::run_queued(
+                                    Box::new(session),
+                                    packets,
+                                    replies,
+                                    UDP_IDLE_TIMEOUT,
+                                    None,
+                                    None,
+                                )
+                                .await
+                            }
+                        }
+                    },
+                    |_, payload| Some(payload),
+                )
+                .await
+            }
+        };
+        let FlowKey { client, target } = self.key;
+        match result {
+            Ok(()) => tracing::debug!(%client, %target, "UDP flow closed"),
+            Err(error) => tracing::debug!(%client, %target, %error, "UDP flow closed with error"),
+        }
+    }
 
+    async fn drive<T>(
+        &self,
+        handle: impl AsyncFnOnce(mpsc::Sender<T>) -> xudao_proxy::Result<()>,
+        charge: impl Fn(&UdpQueues, T) -> Option<Queued<Vec<u8>>>,
+    ) -> xudao_proxy::Result<()> {
+        // Plain handlers join the reply budget here. Charged handlers and DNS
+        // move the existing reservation through both drains until writer dequeue.
+        let forward = |payload| {
+            if let Some(payload) = charge(&self.queues, payload)
+                && let Err(TrySendError::Full(_)) = self.writer.try_send((self.key, payload))
             {
-                let mut table = lock_table(&table);
-                table.entries.remove(&key);
-                table.full_warned = false;
+                self.queues.record_writer_slot_drop();
             }
-            match result {
-                Ok(()) => tracing::debug!(
-                    client = %key.client,
-                    target = %key.target,
-                    "UDP flow closed"
-                ),
-                Err(error) => tracing::debug!(
-                    client = %key.client,
-                    target = %key.target,
-                    %error,
-                    "UDP flow closed with error"
-                ),
+        };
+        let (sender, mut replies) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+        let future = handle(sender);
+        let shutdown = self.writer.closed();
+        tokio::pin!(future, shutdown);
+        let result = loop {
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                Some(payload) = replies.recv() => forward(payload),
+                result = &mut future => break result,
             }
-        });
+        };
+        replies.close();
+        while let Ok(payload) = replies.try_recv() {
+            forward(payload);
+        }
+        result
     }
 }
 
 struct DnsForwardSession {
     socket: UdpSocket,
-    buffer: Vec<u8>,
 }
 
 impl DnsForwardSession {
@@ -869,10 +1031,7 @@ impl DnsForwardSession {
         socket.connect(&target.into())?;
         let socket: std::net::UdpSocket = socket.into();
         let socket = UdpSocket::from_std(socket)?;
-        Ok(Self {
-            socket,
-            buffer: vec![0u8; READ_BUFFER],
-        })
+        Ok(Self { socket })
     }
 }
 
@@ -884,8 +1043,7 @@ impl UdpSession for DnsForwardSession {
     }
 
     async fn recv(&mut self) -> xudao_proxy::Result<Vec<u8>> {
-        let length = self.socket.recv(&mut self.buffer).await?;
-        Ok(self.buffer[..length].to_vec())
+        udp::recv_connected(&self.socket).await
     }
 }
 
@@ -1298,6 +1456,8 @@ struct IfReq {
 mod tests {
     use super::*;
 
+    mod relay;
+
     fn build_udp_packet(target: SocketAddr, client: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
         let reply = Reply {
             key: FlowKey { target, client },
@@ -1422,6 +1582,10 @@ mod tests {
             assert_eq!(reply.key, FlowKey { client, target });
             assert_eq!(reply.payload, b"data");
         }
+        let snapshot = relay.queues.snapshot();
+        assert_eq!(snapshot.ingress.peak_bytes, 0);
+        assert_eq!(snapshot.replies.peak_bytes, 64);
+        assert_eq!(snapshot.replies.charged_bytes, 0);
         let (sender, _rx) = mpsc::channel(1);
         {
             let mut table = lock_table(&relay.table);
@@ -1431,16 +1595,12 @@ mod tests {
                     client: v6_client(),
                     target: SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
                 };
-                table.entries.insert(
-                    key,
-                    FlowEntry {
-                        sender: sender.clone(),
-                    },
-                );
+                table.entries.insert(key, FlowEntry::Plain(sender.clone()));
             }
         }
         send(443);
         assert!(lock_table(&relay.table).full_warned);
+        assert_eq!(relay.queues.snapshot().flow_drops, 1);
         send(53);
         assert_eq!(
             replies

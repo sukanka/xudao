@@ -40,6 +40,8 @@ use xudao_dns::{
     BoxedIo, DnsDatagramSession, DnsDialer, DnsError, DnsMode, DnsService, DomainMap,
     ListenerOptions, Resolver, ResolverOptions, start_with_resolver,
 };
+#[cfg(target_os = "linux")]
+use xudao_proxy::TcpAdmission;
 use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
@@ -72,6 +74,8 @@ pub mod profile;
 
 /// Shared by socket verification and optional executable lookup during flow setup.
 const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Bound resolution, dialing and negotiation together, preserving shorter phase deadlines.
+const OUTBOUND_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKET_WORKERS: usize = 8;
 const PROCESS_NAME_WORKERS: usize = 8;
 const EMBEDDED_DNS_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -147,6 +151,10 @@ pub struct Engine {
     running: RwLock<Option<RunningControl>>,
     #[cfg(target_os = "linux")]
     profile: Option<Arc<profile::ProfileRuntime>>,
+    #[cfg(target_os = "linux")]
+    tcp_admission: Option<Arc<TcpAdmission>>,
+    #[cfg(target_os = "linux")]
+    udp_queues: Arc<udp::UdpQueues>,
     shared: Arc<SharedState>,
     start_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -160,10 +168,12 @@ pub(crate) struct EngineState {
     fast_path_plan: Option<FastPathPlan>,
     outbounds: BTreeMap<String, ProxyOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
+    /// Each route walk pins one revision. Retired snapshots keep their last choices.
+    group_selection: ArcSwap<Selections>,
     group_health: BTreeMap<String, GroupHealthPlan>,
     provider_health: BTreeMap<String, ProviderHealthPlan>,
     provider_nodes: BTreeMap<String, String>,
-    /// Fence provider route selection and health writes against generation retirement.
+    /// Fence selector writes, provider routes and health writes against retirement.
     generation_active: RwLock<bool>,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
@@ -201,21 +211,65 @@ fn rule_flow<'a>(
     }
 }
 
+#[derive(Clone)]
 struct SelectorChoice {
     member: String,
     explicit: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Selections {
     groups: HashMap<String, SelectorChoice>,
     revision: u64,
 }
 
+impl Selections {
+    fn for_groups(&self, groups: &BTreeMap<String, ProxyGroup>) -> Self {
+        let explicit: HashMap<_, _> = self
+            .groups
+            .iter()
+            .filter(|(_, choice)| choice.explicit)
+            .map(|(name, choice)| (name.to_ascii_lowercase(), choice.member.as_str()))
+            .collect();
+        let mut next = Self {
+            groups: HashMap::new(),
+            revision: self.revision,
+        };
+        for (name, group) in groups {
+            if group.kind != GroupKind::Select {
+                continue;
+            }
+            let retained = explicit.get(&name.to_ascii_lowercase()).and_then(|member| {
+                group
+                    .members
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(member))
+            });
+            if let Some(member) = retained.or_else(|| group.default_member()) {
+                next.groups.insert(
+                    name.clone(),
+                    SelectorChoice {
+                        member: member.clone(),
+                        explicit: retained.is_some(),
+                    },
+                );
+            }
+        }
+        next
+    }
+
+    fn member<'a>(&'a self, name: &str, group: &'a ProxyGroup) -> Option<&'a String> {
+        self.groups
+            .get(name)
+            .map(|choice| &choice.member)
+            .or_else(|| group.members.first())
+    }
+}
+
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
     sockets: OutboundSockets,
-    // The route monitor lives for the server lifetime, including full rule reloads.
+    // Capture identity and the optional route monitor survive pin changes on reload.
     #[cfg(target_os = "linux")]
     egress: OnceLock<Arc<Egress>>,
     tracker: Arc<Tracker>,
@@ -227,8 +281,6 @@ pub(crate) struct SharedState {
     socket_workers: Arc<Semaphore>,
     process_name_workers: Arc<Semaphore>,
     process_resolver: Arc<dyn ProcessResolver>,
-    /// Runtime selector choices, keyed by the canonical group name.
-    group_selection: RwLock<Selections>,
     /// Round-robin counters for load-balance groups.
     group_counters: RwLock<HashMap<String, AtomicU64>>,
     #[cfg(test)]
@@ -248,81 +300,27 @@ impl SharedState {
             socket_workers: Arc::new(Semaphore::new(SOCKET_WORKERS)),
             process_name_workers: Arc::new(Semaphore::new(PROCESS_NAME_WORKERS)),
             process_resolver: xudao_datapath::process::platform_process_resolver(),
-            group_selection: RwLock::default(),
             group_counters: RwLock::new(HashMap::new()),
             #[cfg(test)]
             health_task_peak: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    /// Seed selectors and load-balance counters for groups that do not have
-    /// runtime state yet. This is infallible; configuration validation happens
-    /// before it is called.
-    fn seed_groups(&self, groups: &BTreeMap<String, ProxyGroup>) {
-        let mut selection = match self.group_selection.write() {
-            Ok(selection) => selection,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mut counters = match self.group_counters.write() {
-            Ok(counters) => counters,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        for (name, group) in groups {
-            match group.kind {
-                GroupKind::Select => {
-                    if let Some(member) = group.default_member() {
-                        selection
-                            .groups
-                            .entry(name.clone())
-                            .or_insert_with(|| SelectorChoice {
-                                member: member.clone(),
-                                explicit: false,
-                            });
-                    }
-                }
-                GroupKind::LoadBalance => {
-                    counters
-                        .entry(name.clone())
-                        .or_insert_with(|| AtomicU64::new(0));
-                }
-                GroupKind::UrlTest | GroupKind::Fallback => {}
-            }
-        }
-    }
-
-    /// Drop selector/counter entries that no longer match the new group set.
-    fn retain_groups(&self, groups: &BTreeMap<String, ProxyGroup>) {
-        let mut selection = match self.group_selection.write() {
-            Ok(selection) => selection,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mut previous: HashMap<_, _> = selection
-            .groups
-            .drain()
-            .filter(|(_, choice)| choice.explicit)
-            .map(|(name, choice)| (name.to_ascii_lowercase(), choice))
-            .collect();
-        for (name, group) in groups {
-            if group.kind == GroupKind::Select
-                && let Some(mut choice) = previous.remove(&name.to_ascii_lowercase())
-                && let Some(member) = group
-                    .members
-                    .iter()
-                    .find(|candidate| candidate.eq_ignore_ascii_case(&choice.member))
-            {
-                choice.member.clone_from(member);
-                selection.groups.insert(name.clone(), choice);
-            }
-        }
-        let mut counters = match self.group_counters.write() {
-            Ok(counters) => counters,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    fn update_group_counters(&self, groups: &BTreeMap<String, ProxyGroup>) {
+        let mut counters = self
+            .group_counters
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         counters.retain(|name, _| {
             groups
                 .get(name)
                 .is_some_and(|group| group.kind == GroupKind::LoadBalance)
         });
+        for (name, group) in groups {
+            if group.kind == GroupKind::LoadBalance {
+                counters.entry(name.clone()).or_default();
+            }
+        }
     }
 
     /// Drop runtime health state for proxies and groups that no longer exist.
@@ -523,10 +521,10 @@ impl RunningServer {
     /// Apply a validated configuration without restarting the process.
     ///
     /// The new snapshot is built and validated before it is published. Changes
-    /// to listener or datapath topology, including the `[ebpf]` section, are
-    /// rejected with [`CoreError::RestartRequired`] because they need new
-    /// kernel state; rules, outbounds, groups, DNS contents, sniffer settings,
-    /// mode, geo data, and fast-path rule maps are applied in process. The DNS
+    /// to listener or datapath topology, including the `[ebpf]` section, and to
+    /// the Linux daemon's `max_tcp_connections` setting are rejected with
+    /// [`CoreError::RestartRequired`]. Rules, outbounds, groups, DNS contents,
+    /// sniffer settings, mode, geo data, and fast-path rule maps apply in process. The DNS
     /// listening socket and the TPROXY/TUN servers keep running and pick up
     /// the new snapshot through the shared [`Engine`] handle.
     ///
@@ -572,12 +570,6 @@ impl RunningServer {
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
         let staged = live.prepare_kernel(&current, &state)?;
         let _publication = live.publish_reload(&current, staged, publish)?;
-        #[cfg(target_os = "linux")]
-        if live.engine.profile.is_some()
-            && (state.config.profile.store_fake_ip || current.config.profile.store_fake_ip)
-        {
-            state.resolver.inherit_fake_ip(&current.resolver);
-        }
         current.retire();
         live.install_state(&current, &state, staged);
         live.start_updates(&state.config, Arc::downgrade(&self.generation));
@@ -969,13 +961,21 @@ impl RunningGeneration {
         state: &Arc<EngineState>,
         _staged: KernelStage,
     ) {
+        // Provider and geo candidates may have been staged before the latest API
+        // selection. Both callers have fenced writes to the retiring generation.
+        state.initialize_groups(&current.group_selection.load());
+        self.engine.shared.retain_health(state, current);
+        #[cfg(target_os = "linux")]
+        if !self.embedded {
+            // Retire the old allocator only after all fallible checks and group work.
+            // Provider and geo updates already share it, so handoff is a no-op there.
+            state.resolver.inherit_fake_ip(&current.resolver);
+        }
+        // New flows must see the reverse map before DNS can issue its first new answer.
+        self.engine.state.store(Arc::clone(state));
         if let Some(dns) = &self.dns {
             dns.replace_resolver(Arc::clone(&state.resolver));
         }
-        self.engine.shared.retain_groups(&state.groups);
-        self.engine.shared.seed_groups(&state.groups);
-        self.engine.shared.retain_health(state, current);
-        self.engine.state.store(Arc::clone(state));
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         self.resume_kernel(_staged);
         for handle in self.health_handles.drain(..) {
@@ -1289,9 +1289,7 @@ fn spawn_health_loops(state: &Arc<EngineState>) -> Vec<JoinHandle<()>> {
     handles
 }
 
-/// Rule, DNS, and fast-path plan changes are applied in process; everything that
-/// touches kernel listeners, the TUN device, eBPF topology, or socket marks needs
-/// a full restart.
+/// Check the listener, admission and kernel settings fixed at startup.
 fn validate_reload_topology(
     current: &Config,
     next: &Config,
@@ -1310,6 +1308,10 @@ fn validate_reload_topology(
     }
     if current.ebpf != next.ebpf {
         return Err(CoreError::RestartRequired("eBPF topology"));
+    }
+    #[cfg(target_os = "linux")]
+    if !embedded && current.max_tcp_connections != next.max_tcp_connections {
+        return Err(CoreError::RestartRequired("max_tcp_connections"));
     }
     let listen = if embedded {
         embedded_dns_listen_addr
@@ -1345,6 +1347,20 @@ fn has_capture_path(config: &Config) -> bool {
 
 pub(crate) fn outbound_mark_for(config: &Config) -> Option<u32> {
     has_capture_path(config).then_some(xudao_datapath::OUTBOUND_MARK)
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_admission_limit(
+    configured: Option<usize>,
+    descriptor_limit: usize,
+) -> Result<usize, CoreError> {
+    let requested = configured.unwrap_or(8192);
+    if !(1..=65_536).contains(&requested) {
+        return Err(CoreError::InvalidConfig(
+            "general.max_tcp_connections must be in 1..=65536 [max-tcp-connections]".into(),
+        ));
+    }
+    Ok(requested.min(descriptor_limit))
 }
 
 /// Translate the mihomo general TCP settings into dialer policy.
@@ -1727,15 +1743,28 @@ impl Engine {
     /// Reload and embedded users use this to preserve connection tracking and
     /// health history across configuration changes.
     pub(crate) fn with_shared(config: Config, shared: Arc<SharedState>) -> Result<Self, CoreError> {
+        // Only daemon engines own inbound listeners. Embedded hosts admit their own flows.
+        #[cfg(target_os = "linux")]
+        let tcp_admission = if config.inbounds.is_empty() {
+            None
+        } else {
+            let limit = tcp_admission_limit(
+                config.max_tcp_connections,
+                xudao_datapath::tproxy::tcp_descriptor_limit(),
+            )?;
+            Some(Arc::new(TcpAdmission::new(limit)))
+        };
         let state = EngineState::build(config, Arc::clone(&shared), None)?;
-        // Seed after the snapshot is fully built so an invalid configuration
-        // cannot mutate runtime selector state.
-        shared.seed_groups(&state.groups);
+        state.initialize_groups(&Selections::default());
         Ok(Self {
             state: ArcSwap::from(state),
             running: RwLock::default(),
             #[cfg(target_os = "linux")]
             profile: None,
+            #[cfg(target_os = "linux")]
+            tcp_admission,
+            #[cfg(target_os = "linux")]
+            udp_queues: Arc::default(),
             shared,
             start_lock: Arc::default(),
         })
@@ -1824,9 +1853,14 @@ impl Engine {
         reject_unsupported_fast_path(&state)?;
 
         // Keep the selector active until capture has been torn down, including on startup errors.
-        let mut egress = None;
+        let egress;
         let pending_egress = match &state.egress {
-            Some(egress) => Some(egress.prepare().await.map_err(CoreError::Egress)?),
+            Some(egress) => Some(
+                egress
+                    .prepare(auto_detect_interface(&state.config))
+                    .await
+                    .map_err(CoreError::Egress)?,
+            ),
             None => None,
         };
         let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
@@ -1912,6 +1946,7 @@ impl Engine {
             addresses.push((name, server.local_addr()));
             hybrid = Some(server);
         } else {
+            egress = pending_egress.map(|pending| pending.start(""));
             let dns_listener = dns
                 .as_ref()
                 .map(|service| DnsListener::new(service.listen_addr(), service.ipv6_only()));
@@ -2139,6 +2174,7 @@ impl EngineState {
             fast_path_plan,
             outbounds,
             groups,
+            group_selection: ArcSwap::default(),
             group_health: BTreeMap::new(),
             provider_health: BTreeMap::new(),
             provider_nodes: BTreeMap::new(),
@@ -2256,6 +2292,12 @@ impl EngineState {
             );
         }
         Ok(())
+    }
+
+    fn initialize_groups(&self, previous: &Selections) {
+        self.group_selection
+            .store(Arc::new(previous.for_groups(&self.groups)));
+        self.shared.update_group_counters(&self.groups);
     }
 
     fn retire(&self) {
@@ -2380,11 +2422,11 @@ impl EngineState {
 
     // Start traffic and delay lookups at the implicit selector's member so
     // the extra runtime group does not consume a configured nesting level.
-    fn implicit_global_member(&self, name: &str) -> Option<String> {
+    fn implicit_global_member(&self, name: &str, selected: &Selections) -> Option<String> {
         if !name.eq_ignore_ascii_case(GLOBAL) || self.config.groups.contains_key(GLOBAL) {
             return None;
         }
-        self.choose_member(GLOBAL, self.groups.get(GLOBAL)?, false)
+        self.choose_member(GLOBAL, self.groups.get(GLOBAL)?, false, selected)
     }
 
     pub(crate) fn stage_provider(
@@ -2424,7 +2466,7 @@ impl EngineState {
     pub(crate) fn stage_geo_refresh(
         &self,
     ) -> Result<Option<(PreparedGeoUpdate, Arc<Self>)>, CoreError> {
-        let prepared = crate::with_geo_fetcher(|fetch| {
+        let prepared = crate::with_geo_fetcher(Some(self), |fetch| {
             self.config.prepare_geo_refresh(self.rules.rules(), fetch)
         })?;
         let Some(mut prepared) = prepared else {
@@ -2440,7 +2482,7 @@ impl EngineState {
         &self,
         selector: &str,
     ) -> Result<(&ProxyOutbound, &Dialer), ProviderRefreshError> {
-        // Pin the selector choice before publication prunes shared group state.
+        // Do not start a provider download for a retired generation.
         let active = self
             .generation_active
             .read()
@@ -2461,7 +2503,9 @@ impl EngineState {
     fn resolve_flow_route(&self, name: &str, rule: Option<&Rule>) -> Option<Route<'_>> {
         let mut groups = Vec::new();
         let (outbound_name, outbound) =
-            self.walk_route(name, 0, &mut |group| groups.push(group.to_owned()))?;
+            self.walk_route(name, 0, &self.group_selection.load(), &mut |group| {
+                groups.push(group.to_owned())
+            })?;
         Some(Route {
             outbound_name,
             outbound,
@@ -2475,19 +2519,20 @@ impl EngineState {
         name: &str,
         depth: usize,
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
-        self.walk_route(name, depth, &mut |_| {})
+        self.walk_route(name, depth, &self.group_selection.load(), &mut |_| {})
     }
 
     fn walk_route<'a>(
         &'a self,
         name: &str,
         depth: usize,
+        selected: &Selections,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
         if depth > 16 {
             return None;
         }
-        let global = self.implicit_global_member(name);
+        let global = self.implicit_global_member(name, selected);
         if global.is_some() {
             on_group(GLOBAL);
         }
@@ -2497,55 +2542,50 @@ impl EngineState {
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
-        let member = self.choose_member(canonical, group, true)?;
+        let member = self.choose_member(canonical, group, true, selected)?;
         on_group(canonical);
-        self.walk_route(&member, depth + 1, on_group)
+        self.walk_route(&member, depth + 1, selected, on_group)
     }
 
-    fn choose_member(&self, canonical: &str, group: &ProxyGroup, advance: bool) -> Option<String> {
-        let first = group.members.first()?.clone();
+    fn choose_member(
+        &self,
+        canonical: &str,
+        group: &ProxyGroup,
+        advance: bool,
+        selected: &Selections,
+    ) -> Option<String> {
+        let first = group.members.first()?;
         let health = self.group_health_view(canonical, group);
         self.activate_group(canonical);
         match group.kind {
-            GroupKind::Select => {
-                let selected = self
-                    .shared
-                    .group_selection
-                    .read()
-                    .ok()
-                    .and_then(|selection| {
-                        selection
-                            .groups
-                            .get(canonical)
-                            .map(|choice| choice.member.clone())
-                    });
-                Some(selected.unwrap_or(first))
-            }
+            GroupKind::Select => selected.member(canonical, group).cloned(),
             GroupKind::UrlTest => {
-                if let Some(selected) = self.shared.health.selected(canonical)
-                    && self.member_alive(&selected, 0, health)
+                if let Some(current) = self.shared.health.selected(canonical)
+                    && self.member_alive(&current, 0, health)
                 {
-                    return Some(selected);
+                    return Some(current);
                 }
                 let mut best: Option<(String, u32)> = None;
                 for member in &group.members {
                     if !self.member_alive(member, 0, health) {
                         continue;
                     }
-                    let delay = self.member_delay(member, 0, health).unwrap_or(u32::MAX);
+                    let delay = self
+                        .member_delay(member, 0, health, selected)
+                        .unwrap_or(u32::MAX);
                     if best.as_ref().is_none_or(|(_, current)| delay < *current) {
                         best = Some((member.clone(), delay));
                     }
                 }
-                Some(best.map(|(member, _)| member).unwrap_or(first))
+                Some(best.map_or_else(|| first.clone(), |(member, _)| member))
             }
             GroupKind::Fallback => Some(
                 group
                     .members
                     .iter()
                     .find(|member| self.member_alive(member, 0, health))
-                    .cloned()
-                    .unwrap_or(first),
+                    .unwrap_or(first)
+                    .clone(),
             ),
             GroupKind::LoadBalance => {
                 let alive: Vec<&String> = group
@@ -2650,11 +2690,17 @@ impl EngineState {
         })
     }
 
-    fn member_delay(&self, name: &str, depth: usize, health: HealthView<'_>) -> Option<u32> {
+    fn member_delay(
+        &self,
+        name: &str,
+        depth: usize,
+        health: HealthView<'_>,
+        selected: &Selections,
+    ) -> Option<u32> {
         if depth > 16 {
             return None;
         }
-        let global = self.implicit_global_member(name);
+        let global = self.implicit_global_member(name, selected);
         let name = global.as_deref().unwrap_or(name);
         if let Some((canonical, _)) = self.find_outbound(name) {
             return self
@@ -2667,36 +2713,25 @@ impl EngineState {
         }
         match group.kind {
             GroupKind::Select => {
-                let member = self
-                    .shared
-                    .group_selection
-                    .read()
-                    .ok()
-                    .and_then(|selection| {
-                        selection
-                            .groups
-                            .get(canonical)
-                            .map(|choice| choice.member.clone())
-                    })
-                    .or_else(|| group.members.first().cloned())?;
-                self.member_delay(&member, depth + 1, health)
+                let member = selected.member(canonical, group)?;
+                self.member_delay(member, depth + 1, health, selected)
             }
             GroupKind::Fallback => group
                 .members
                 .iter()
                 .find(|member| self.member_alive(member, depth + 1, health))
-                .and_then(|member| self.member_delay(member, depth + 1, health))
+                .and_then(|member| self.member_delay(member, depth + 1, health, selected))
                 .or_else(|| {
                     group
                         .members
                         .first()
-                        .and_then(|member| self.member_delay(member, depth + 1, health))
+                        .and_then(|member| self.member_delay(member, depth + 1, health, selected))
                 }),
             GroupKind::UrlTest | GroupKind::LoadBalance => group
                 .members
                 .iter()
                 .filter(|member| self.member_alive(member, depth + 1, health))
-                .filter_map(|member| self.member_delay(member, depth + 1, health))
+                .filter_map(|member| self.member_delay(member, depth + 1, health, selected))
                 .min(),
         }
     }
@@ -2865,7 +2900,11 @@ impl EngineState {
 
     fn dns_bootstrap_dialer(&self) -> Dialer {
         let resolver = Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver)));
-        Dialer::new(self.outbound_mark, Some(resolver))
+        self.dialer_with_resolver(Some(resolver))
+    }
+
+    pub(super) fn dialer_with_resolver(&self, resolver: Option<Arc<dyn HostResolver>>) -> Dialer {
+        Dialer::new(self.outbound_mark, resolver)
             .with_socket_policy(self.sockets.clone())
             .with_tcp_options(tcp_options_for(&self.config))
     }
@@ -2959,7 +2998,7 @@ impl EngineState {
 
     fn group_now(&self, name: &str) -> Option<String> {
         let (canonical, group) = self.find_group(name)?;
-        self.choose_member(canonical, group, false)
+        self.choose_member(canonical, group, false, &self.group_selection.load())
     }
 
     fn activate_health(&self, name: &str) -> HealthView<'_> {
@@ -2984,7 +3023,12 @@ impl EngineState {
 
     /// Latest delay in milliseconds for an outbound or group.
     fn delay(&self, name: &str) -> Option<u32> {
-        self.member_delay(name, 0, self.activate_health(name))
+        self.member_delay(
+            name,
+            0,
+            self.activate_health(name),
+            &self.group_selection.load(),
+        )
     }
 
     /// Whether an outbound or group with this name exists.
@@ -3051,11 +3095,15 @@ impl EngineState {
             .iter()
             .find(|candidate| candidate.eq_ignore_ascii_case(member))
             .ok_or_else(|| format!("proxy group `{name}` has no member `{member}`"))?;
-        let mut selected = self
-            .shared
-            .group_selection
+        // Also serialize writers before a running server has been registered.
+        let active = self
+            .generation_active
             .write()
             .map_err(|_| "proxy group state is poisoned".to_string())?;
+        if !*active {
+            return Err("proxy group belongs to a retired generation".into());
+        }
+        let selected = self.group_selection.load();
         if selected
             .groups
             .get(canonical)
@@ -3063,6 +3111,7 @@ impl EngineState {
         {
             return Ok(());
         }
+        let mut selected = Selections::clone(&selected);
         selected.groups.insert(
             canonical.to_owned(),
             SelectorChoice {
@@ -3071,6 +3120,7 @@ impl EngineState {
             },
         );
         selected.revision = selected.revision.wrapping_add(1);
+        self.group_selection.store(Arc::new(selected));
         Ok(())
     }
 
@@ -3249,12 +3299,13 @@ impl EngineState {
         if !*active {
             return;
         }
+        let selected = self.group_selection.load();
         let fastest = group
             .members
             .iter()
             .filter(|member| self.member_alive(member, 0, health))
             .filter_map(|member| {
-                self.member_delay(member, 0, health)
+                self.member_delay(member, 0, health, &selected)
                     .map(|delay| (member.clone(), delay))
             })
             .min_by_key(|(_, delay)| *delay);
@@ -3271,7 +3322,9 @@ impl EngineState {
                 if !self.member_alive(&current, 0, health) {
                     return None;
                 }
-                let current_delay = self.member_delay(&current, 0, health).unwrap_or(u32::MAX);
+                let current_delay = self
+                    .member_delay(&current, 0, health, &selected)
+                    .unwrap_or(u32::MAX);
                 (current_delay <= fastest_delay.saturating_add(tolerance)).then_some(current)
             })
             .unwrap_or(fastest_member);
@@ -3412,6 +3465,29 @@ impl Engine {
         &self.shared.tracker
     }
 
+    /// Shared Linux listener capacity and counters. Embedded engines have no listener slots.
+    #[cfg(target_os = "linux")]
+    pub fn tcp_admission_snapshot(&self) -> xudao_proxy::TcpAdmissionSnapshot {
+        match &self.tcp_admission {
+            Some(admission) => admission.snapshot(),
+            None => xudao_proxy::TcpAdmissionSnapshot {
+                limit: 0,
+                active: 0,
+                accepted: 0,
+                rejected: 0,
+                handshake_timeouts: 0,
+                emfile: 0,
+                enfile: 0,
+            },
+        }
+    }
+
+    /// Transparent UDP queue reservations and cumulative drops across reloads.
+    #[cfg(target_os = "linux")]
+    pub fn udp_queue_snapshot(&self) -> udp::UdpQueueSnapshot {
+        self.udp_queues.snapshot()
+    }
+
     /// Register a connection manually; primarily useful for tests and embedded
     /// users that relay traffic outside the built-in inbounds.
     pub fn track_connection(
@@ -3493,6 +3569,14 @@ impl Engine {
     }
 }
 
+async fn setup_outbound<T>(
+    connect: impl Future<Output = xudao_proxy::Result<T>>,
+) -> xudao_proxy::Result<T> {
+    tokio::time::timeout(OUTBOUND_SETUP_TIMEOUT, connect)
+        .await
+        .map_err(|_| ProxyError::Timeout("outbound setup [outbound-setup-timeout]".into()))?
+}
+
 impl EngineState {
     async fn handle_tcp(
         &self,
@@ -3537,23 +3621,29 @@ impl EngineState {
             route.groups,
         );
         tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
-        let remote = route.outbound.connect(&target, &self.dialer).await?;
+        let connect = setup_outbound(route.outbound.connect(&target, &self.dialer));
         let (uplink, downlink) = match &tracked {
             Some(connection) => {
-                tokio::select! {
-                    result = xudao_proxy::relay::relay_counted(
+                let relay = async {
+                    let remote = connect.await?;
+                    xudao_proxy::relay::relay_counted(
                         stream,
                         remote,
                         connection.upload_counter(),
                         connection.download_counter(),
-                    ) => result?,
+                    )
+                    .await
+                };
+                tokio::select! {
+                    biased;
                     _ = connection.closed() => {
                         tracing::debug!(%target, outbound = %route.outbound_name, "connection closed through the API");
                         (0, 0)
                     }
+                    result = relay => result?,
                 }
             }
-            None => xudao_proxy::relay::relay(stream, remote).await?,
+            None => xudao_proxy::relay::relay(stream, connect.await?).await?,
         };
         drop(tracked);
         tracing::debug!(%target, outbound = %route.outbound_name, uplink, downlink, "connection closed");
@@ -3563,8 +3653,8 @@ impl EngineState {
     async fn handle_udp(
         &self,
         flow: UdpFlow,
-        mut packets: mpsc::Receiver<Vec<u8>>,
-        replies: mpsc::Sender<Vec<u8>>,
+        mut packets: udp::InboundPackets,
+        replies: udp::OutboundReplies,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
         let original_ip = flow.target.ip();
@@ -3639,27 +3729,27 @@ impl EngineState {
         );
         tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
-        let session = match route.outbound.connect_udp(&target, &self.dialer).await {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP outbound unavailable");
-                return Err(error);
-            }
+        let relay = async {
+            let session = setup_outbound(route.outbound.connect_udp(&target, &self.dialer))
+                .await
+                .inspect_err(|error| {
+                    tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP outbound unavailable");
+                })?;
+            let counters = tracked.as_ref().map(|connection| UdpCounters {
+                upload: connection.upload_counter(),
+                download: connection.download_counter(),
+            });
+            udp::run_queued(session, packets, replies, idle, counters, first_packet).await
         };
-        let counters = tracked.as_ref().map(|connection| UdpCounters {
-            upload: connection.upload_counter(),
-            download: connection.download_counter(),
-        });
-        let relay =
-            udp::run_with_first_packet(session, packets, replies, idle, counters, first_packet);
         let result = match &tracked {
             Some(connection) => {
                 tokio::select! {
-                    result = relay => result,
+                    biased;
                     _ = connection.closed() => {
                         tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed through the API");
                         Ok(())
                     }
+                    result = relay => result,
                 }
             }
             None => relay.await,
@@ -3677,6 +3767,19 @@ impl EngineState {
 
 #[async_trait]
 impl TrafficHandler for Engine {
+    #[cfg(target_os = "linux")]
+    fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
+        self.tcp_admission.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queued_udp(self: Arc<Self>) -> Option<Arc<dyn udp::QueuedUdpHandler>> {
+        if self.state.load().config.inbounds.is_empty() {
+            return None;
+        }
+        Some(self)
+    }
+
     async fn handle_tcp(
         &self,
         target: Target,
@@ -3716,7 +3819,33 @@ impl TrafficHandler for Engine {
         replies: mpsc::Sender<Vec<u8>>,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
-        // A UDP flow also keeps the snapshot it started with.
+        let state = self.current();
+        state
+            .handle_udp(
+                flow,
+                udp::InboundPackets::Plain(packets),
+                udp::OutboundReplies::Plain(replies),
+                inbound_type,
+            )
+            .await
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl udp::QueuedUdpHandler for Engine {
+    fn queues(&self) -> Arc<udp::UdpQueues> {
+        Arc::clone(&self.udp_queues)
+    }
+
+    async fn handle_queued_udp(
+        &self,
+        flow: UdpFlow,
+        packets: udp::InboundPackets,
+        replies: udp::OutboundReplies,
+        inbound_type: InboundType,
+    ) -> xudao_proxy::Result<()> {
+        // The relay survives reloads. Pin the routing snapshot per flow.
         let state = self.current();
         state.handle_udp(flow, packets, replies, inbound_type).await
     }
@@ -3911,19 +4040,20 @@ fn proxy_dns_error(error: DnsError, context: std::fmt::Arguments<'_>) -> ProxyEr
 }
 
 #[cfg(target_os = "linux")]
+fn auto_detect_interface(config: &Config) -> bool {
+    config
+        .tun
+        .as_ref()
+        .is_some_and(|tun| tun.enable && tun.auto_detect_interface == Some(true))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_egress_policy(
     config: &Config,
     previous: Option<&EngineState>,
     shared: &SharedState,
 ) -> (Option<Arc<Egress>>, OutboundSockets) {
     let sockets = shared.sockets.clone();
-    let Some(tun) = config
-        .tun
-        .as_ref()
-        .filter(|tun| tun.enable && tun.auto_detect_interface == Some(true))
-    else {
-        return (None, sockets);
-    };
     if sockets.requires_protection() {
         return (None, sockets);
     }
@@ -3933,13 +4063,22 @@ fn linux_egress_policy(
     {
         return (state.egress.clone(), state.sockets.clone());
     }
+    // Track the live capture device even when the first pin arrives on reload.
     let egress = shared.egress.get_or_init(|| {
-        Arc::new(Egress::new(
-            tun.device.as_deref().unwrap_or(tun::DEFAULT_DEVICE),
-        ))
+        let device = config
+            .tun
+            .as_ref()
+            .filter(|tun| tun.enable)
+            .map_or("", |tun| {
+                tun.device.as_deref().unwrap_or(tun::DEFAULT_DEVICE)
+            });
+        Arc::new(Egress::new(device))
     });
-    let selector = Arc::clone(egress);
     let pin = config.interface_name.as_deref().map(Arc::from);
+    if pin.is_none() && !auto_detect_interface(config) {
+        return (Some(Arc::clone(egress)), sockets);
+    }
+    let selector = Arc::clone(egress);
     let sockets =
         sockets.with_egress_selector(move |address| selector.device_for(address, pin.as_ref()));
     (Some(Arc::clone(egress)), sockets)
@@ -4268,7 +4407,15 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    mod fake_ip;
+    #[cfg(target_os = "linux")]
+    mod interface_pin;
+    #[cfg(target_os = "linux")]
     mod mode;
+    #[cfg(target_os = "linux")]
+    mod tcp_admission;
+    #[cfg(target_os = "linux")]
+    mod udp_queues;
 
     fn engine(kind: GroupKind, members: &[&str]) -> Engine {
         let mut config = Config::default();
@@ -4351,13 +4498,25 @@ mod tests {
         assert_eq!(engine.current().outbound_mark, None);
     }
 
-    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
+    fn server_without_listeners(engine: &Arc<Engine>) -> RunningServer {
+        RunningServer::new(
+            Vec::new(),
+            Vec::new(),
+            running_generation(Arc::clone(engine)),
+            engine.reserve_start().expect("start guard"),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     fn running_generation(engine: Arc<Engine>) -> RunningGeneration {
         RunningGeneration {
             engine,
             health_handles: Vec::new(),
             embedded: false,
+            #[cfg(feature = "ebpf")]
             ebpf: None,
+            #[cfg(feature = "ebpf")]
             local_ebpf: None,
             #[cfg(test)]
             restore_attempts: Default::default(),

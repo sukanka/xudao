@@ -1,4 +1,4 @@
-//! Namespace-local Linux TUN egress policy for new outbound sockets.
+//! Namespace-local Linux egress policy for new outbound sockets.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -83,10 +83,15 @@ impl Egress {
         }
     }
 
-    pub(crate) async fn prepare(self: &Arc<Self>) -> io::Result<PendingEgress> {
-        // Subscribe before the first dump so a concurrent route update triggers a refresh.
-        let events = RouteEvents::subscribe()?;
-        let (v4, v6) = read_routes().await?;
+    pub(crate) async fn prepare(self: &Arc<Self>, auto_detect: bool) -> io::Result<PendingEgress> {
+        let (events, v4, v6) = if auto_detect {
+            // Subscribe before the first dump so a concurrent route update triggers a refresh.
+            let events = RouteEvents::subscribe()?;
+            let (v4, v6) = read_routes().await?;
+            (Some(events), v4, v6)
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
         // DNS and capture can serve requests before we know whether a fallback TUN was created.
         Ok(PendingEgress {
             monitor: self.activate(&self.configured_tun, &v4, &v6),
@@ -99,7 +104,7 @@ impl Egress {
 
 pub(crate) struct PendingEgress {
     monitor: EgressMonitor,
-    events: RouteEvents,
+    events: Option<RouteEvents>,
     v4: Vec<Route>,
     v6: Vec<Route>,
 }
@@ -110,9 +115,11 @@ impl PendingEgress {
         if device != self.monitor.active.tun {
             self.monitor = self.monitor.egress.activate(device, &self.v4, &self.v6);
         }
-        let active = Arc::clone(&self.monitor.active);
-        active.routes.load().log_defaults();
-        self.monitor.task = Some(tokio::spawn(monitor(self.events, active)));
+        if let Some(events) = self.events {
+            let active = Arc::clone(&self.monitor.active);
+            active.routes.load().log_defaults();
+            self.monitor.task = Some(tokio::spawn(monitor(events, active)));
+        }
         self.monitor
     }
 }
@@ -459,6 +466,25 @@ mod tests {
         assert_eq!(policy.device_for(specific, Some(&pin))?, Some(pin));
         drop(socket);
         assert_eq!(policy.device_for(remote, None)?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pin_only_guards_the_fallback_device_without_monitoring_routes() -> io::Result<()> {
+        let policy = Arc::new(Egress::new("requested0"));
+        let requested = Arc::from("requested0");
+        let fallback = Arc::from("fallback0");
+        let remote = "192.0.2.1:53".parse().expect("address");
+        let pending = policy.prepare(false).await?;
+        assert!(pending.events.is_none());
+        assert!(policy.device_for(remote, Some(&requested)).is_err());
+        let guard = pending.start("fallback0");
+        assert!(guard.task.is_none());
+        assert!(policy.device_for(remote, Some(&fallback)).is_err());
+        assert_eq!(
+            policy.device_for(remote, Some(&requested))?,
+            Some(requested)
+        );
         Ok(())
     }
 

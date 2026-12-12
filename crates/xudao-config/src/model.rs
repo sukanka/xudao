@@ -999,6 +999,9 @@ pub struct Config {
     pub ipv6: bool,
     pub unified_delay: Option<bool>,
     pub tcp_concurrent: Option<bool>,
+    /// Linux daemon TCP admission override (1..=65536) before descriptor clamping.
+    /// `None` selects the daemon default. Android VPN profiles ignore this setting.
+    pub max_tcp_connections: Option<usize>,
     pub find_process_mode: Option<FindProcessMode>,
     pub keep_alive_idle_secs: Option<u64>,
     pub keep_alive_interval_secs: Option<u64>,
@@ -1011,6 +1014,8 @@ pub struct Config {
     pub geo_auto_update: Option<bool>,
     pub geo_update_interval_hours: Option<u64>,
     pub geox_url: BTreeMap<String, String>,
+    /// Explicit Linux outbound interface, independent of TUN auto-detection.
+    /// A blank value clears an inherited pin. Android uses VpnService instead.
     pub interface_name: Option<String>,
     pub routing_mark: Option<u32>,
     /// Case-folded group names omitted from cold provider DNS routing.
@@ -1043,6 +1048,7 @@ impl Default for Config {
             ipv6: false,
             unified_delay: None,
             tcp_concurrent: None,
+            max_tcp_connections: None,
             find_process_mode: None,
             keep_alive_idle_secs: None,
             keep_alive_interval_secs: None,

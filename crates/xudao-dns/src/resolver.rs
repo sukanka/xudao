@@ -314,17 +314,15 @@ impl Resolver {
                         ))
                     })?,
                 };
+                let answer_ttl = options.fake_ip_answer_ttl.clamp(1, 60);
                 let allocator = FakeIpAllocator::new(
                     range,
                     options.max_fake_ip_entries,
                     options.fake_ip_mapping_ttl,
-                )?;
-                let answer_ttl = options.fake_ip_answer_ttl.clamp(1, 60);
+                )?
+                .with_answer_ttl(Duration::from_secs(answer_ttl.into()));
                 let allocator = match previous.and_then(|resolver| resolver.fake.as_ref()) {
-                    Some(old)
-                        if old.answer_ttl == answer_ttl
-                            && old.lock_allocator()?.same_settings(&allocator) =>
-                    {
+                    Some(old) if old.lock_allocator()?.same_settings(&allocator) => {
                         Arc::clone(&old.allocator)
                     }
                     _ => Arc::new(Mutex::new(allocator)),
@@ -616,11 +614,7 @@ impl Resolver {
         if previous == Some(allocator.revision) {
             return Ok(None);
         }
-        let snapshot = allocator.snapshot(
-            Instant::now(),
-            FakeIpSnapshot::wall_clock_ms()?,
-            Duration::from_secs(fake.answer_ttl.into()),
-        );
+        let snapshot = allocator.snapshot(Instant::now(), FakeIpSnapshot::wall_clock_ms()?);
         Ok(Some((allocator.revision, snapshot)))
     }
 
@@ -660,19 +654,15 @@ impl Resolver {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        allocator.handoff(
-            next.as_deref_mut(),
-            Instant::now(),
-            Duration::from_secs(old.answer_ttl.into()),
-            |name| self.restorable_domain(name),
-        );
+        allocator.handoff(next.as_deref_mut(), Instant::now(), |name| {
+            self.restorable_domain(name)
+        });
     }
 
     /// Invalidate both directions of the fake-IP mapping for this resolver.
     pub fn flush_fake_ip(&self) -> Result<(), DnsError> {
         if let Some(fake) = &self.fake {
-            fake.lock_allocator()?
-                .flush(Instant::now(), Duration::from_secs(fake.answer_ttl.into()));
+            fake.lock_allocator()?.flush(Instant::now());
         }
         Ok(())
     }
@@ -2247,6 +2237,87 @@ mod tests {
         active.flush_fake_ip().expect("flush active resolver");
         assert!(staged.domain_for_ip(address).is_none());
         assert!(staged.try_fake_ip_for("other.test").is_err());
+    }
+
+    #[tokio::test]
+    async fn fake_ip_handoff_retires_provider_handles_and_rejects_late_queries() {
+        let original = Resolver::new(fake_options()).expect("original");
+        let provider =
+            Resolver::new_with_fake_ip_from(fake_options(), Some(&original)).expect("provider");
+        let live = Resolver::new(fake_options()).expect("candidate");
+        let cached = original
+            .fake_ip_for("cached.test")
+            .expect("answer during staging");
+        live.inherit_fake_ip(&provider);
+        let request = query_bytes("late.test.", RecordType::A);
+        for old in [&original, &provider] {
+            assert_eq!(old.fake_ip_for("cached.test"), None);
+            let bytes = old.query(&request).await.expect("retired response");
+            let response = Message::from_vec(&bytes).expect("DNS response");
+            assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+            assert!(response.answers.is_empty());
+        }
+        assert_eq!(live.fake_ip_for("cached.test"), Some(cached));
+        let bytes = live.query(&request).await.expect("live response");
+        let response = Message::from_vec(&bytes).expect("DNS response");
+        let late = extract_addresses(&response, RecordType::A)[0];
+        assert_ne!(late, cached);
+        assert_eq!(live.domain_for_ip(late).as_deref(), Some("late.test"));
+        assert_eq!(original.domain_for_ip(late), None);
+        live.flush_fake_ip().expect("flush current resolver");
+        assert_eq!(live.domain_for_ip(cached), None);
+        assert_eq!(
+            original.domain_for_ip(cached).as_deref(),
+            Some("cached.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_ip_handoff_rechecks_filters_and_hosts_and_reserves_dropped_answers() {
+        let mut options = fake_options();
+        options.fake_ip_range = Some("198.18.0.0/30".parse().expect("two hosts"));
+        options.fake_ip_answer_ttl = 60;
+        let old = Resolver::new(options).expect("old");
+        let blocked = old.fake_ip_for("blocked.test").expect("first");
+        let hosted = old.fake_ip_for("hosted.test").expect("second");
+        let mut options = fake_options();
+        options.fake_ip_range = Some("198.18.0.1/30".parse().expect("same pool"));
+        options.fake_ip_filter.push("blocked.test".into());
+        options.use_hosts = true;
+        options
+            .hosts
+            .push(("hosted.test".into(), vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+        let live = Resolver::new(options).expect("new");
+        live.inherit_fake_ip(&old);
+        assert_eq!(live.domain_for_ip(blocked), None);
+        assert_eq!(live.domain_for_ip(hosted), None);
+        assert_eq!(live.fake_ip_for("blocked.test"), None);
+        assert!(live.try_fake_ip_for("other.test").is_err());
+        assert_eq!(old.domain_for_ip(blocked).as_deref(), Some("blocked.test"));
+        assert_eq!(old.domain_for_ip(hosted).as_deref(), Some("hosted.test"));
+        let bytes = live
+            .query(&query_bytes("hosted.test.", RecordType::A))
+            .await
+            .expect("hosts");
+        let response = Message::from_vec(&bytes).expect("DNS response");
+        assert_eq!(
+            extract_addresses(&response, RecordType::A),
+            [IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+    }
+
+    #[test]
+    fn restoring_a_snapshot_cannot_reactivate_an_empty_retired_fake_ip_resolver() {
+        let old = Resolver::new(fake_options()).expect("old");
+        let live = Resolver::new(fake_options()).expect("live");
+        live.inherit_fake_ip(&old);
+        let (_, snapshot) = live
+            .fake_ip_snapshot(None)
+            .expect("snapshot")
+            .expect("enabled");
+        assert!(old.restore_fake_ip(snapshot).is_err());
+        assert_eq!(old.fake_ip_for("late.test"), None);
+        assert!(live.fake_ip_for("live.test").is_some());
     }
 
     #[tokio::test]

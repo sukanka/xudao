@@ -22,8 +22,9 @@ use crate::target::{Target, TargetHost};
 use crate::transport::{ProxyTransport, StreamTransport};
 pub use crate::tuic::TuicOutbound;
 use crate::udp::{MAX_UDP_DATAGRAM, UdpSession, recv_datagram};
-use crate::{BoxedStream, shadowsocks, trojan, vless, vmess};
+use crate::{AsyncStream, BoxedStream, shadowsocks, trojan, vless, vmess};
 
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -683,12 +684,12 @@ async fn socks5_request(
     })
 }
 
-async fn http_connect(
-    mut stream: TcpStream,
+async fn http_connect<S: AsyncStream>(
+    mut stream: S,
     target: &Target,
     username: Option<&str>,
     password: Option<&str>,
-) -> Result<TcpStream> {
+) -> Result<S> {
     let authority = target.authority();
     let mut request = format!(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
@@ -699,9 +700,13 @@ async fn http_connect(
         request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await?;
 
-    let head = http::read_head(&mut stream, 16 * 1024).await?;
+    let head = timeout(HTTP_CONNECT_TIMEOUT, async {
+        stream.write_all(request.as_bytes()).await?;
+        http::read_head(&mut stream, 16 * 1024).await
+    })
+    .await
+    .map_err(|_| ProxyError::Timeout("HTTP CONNECT handshake".into()))??;
     let status = http::status_code(&head).ok_or_else(|| {
         ProxyError::Protocol("HTTP proxy returned a malformed status line".to_string())
     })?;
@@ -717,6 +722,94 @@ async fn http_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn http_connect_times_out_on_blocked_write_or_silent_proxy() -> Result<()> {
+        let target = Target::parse_authority("127.0.0.1:443")?;
+        // One byte stalls the write. The larger buffer accepts the entire request.
+        for capacity in [1, 1024] {
+            let (stream, _proxy) = tokio::io::duplex(capacity);
+            let start = tokio::time::Instant::now();
+            let connect = http_connect(stream, &target, Some("alice"), Some("secret"));
+            let result = timeout(Duration::from_secs(11), connect)
+                .await
+                .expect("CONNECT must time out");
+            assert!(
+                matches!(result, Err(ProxyError::Timeout(context)) if context == "HTTP CONNECT handshake")
+            );
+            assert!(start.elapsed() >= Duration::from_secs(10));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_connect_partial_response_shares_the_request_deadline() -> Result<()> {
+        let target = Target::parse_authority("127.0.0.1:443")?;
+        let (stream, mut proxy) = tokio::io::duplex(16);
+        let respond = async {
+            // Hold up the request write before sending an incomplete head in stages.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            http::read_head(&mut proxy, 1024).await?;
+            proxy.write_all(b"HTTP/1.1 ").await?;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            proxy.write_all(b"200 OK\r\n").await?;
+            Ok::<_, ProxyError>(())
+        };
+        let (result, progress) = timeout(Duration::from_secs(11), async {
+            tokio::join!(http_connect(stream, &target, None, None), respond)
+        })
+        .await
+        .expect("progress must not extend CONNECT");
+        progress?;
+        assert!(matches!(result, Err(ProxyError::Timeout(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_connect_preserves_tunnel_data_and_allows_idle_streams() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let outbound = Outbound::Http {
+            server: "127.0.0.1".into(),
+            port: listener.local_addr()?.port(),
+            username: None,
+            password: None,
+        };
+        let target = Target::parse_authority("127.0.0.1:443")?;
+        let dialer = Dialer::default();
+        let respond = async {
+            let (mut proxy, _) = listener.accept().await?;
+            let request = http::read_head(&mut proxy, 1024).await?;
+            assert!(request.starts_with(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n"));
+            proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\ndata").await?;
+            Ok::<_, ProxyError>(proxy)
+        };
+        let wait = Duration::from_secs(2);
+        let (mut tunnel, mut proxy) = timeout(wait, async {
+            tokio::try_join!(outbound.connect(&target, &dialer), respond)
+        })
+        .await
+        .expect("CONNECT response")?;
+        let mut bytes = [0; 4];
+        timeout(wait, tunnel.read_exact(&mut bytes))
+            .await
+            .expect("first tunnel bytes")?;
+        assert_eq!(&bytes, b"data");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        timeout(wait, async {
+            tunnel.write_all(b"ping").await?;
+            proxy.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes, b"ping");
+            proxy.write_all(b"pong").await?;
+            tunnel.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes, b"pong");
+            Ok(())
+        })
+        .await
+        .expect("idle tunnel")
+    }
 
     #[tokio::test]
     async fn direct_udp_pending_receives_can_interleave_and_cancel() -> Result<()> {

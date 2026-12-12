@@ -9,9 +9,8 @@ use std::sync::Arc;
 use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::mpsc;
 
-use super::{MAX_IP_PACKET, OUTBOUND_MARK, READ_BUFFER, Reply, UdpPacket, UdpRelay};
+use super::{MAX_IP_PACKET, OUTBOUND_MARK, READ_BUFFER, UdpPacket, UdpRelay, WriterReplies};
 
 pub(super) struct Sockets {
     v4: Family,
@@ -83,7 +82,7 @@ impl Sockets {
         }
     }
 
-    pub(super) async fn writer(self: Arc<Self>, mut replies: mpsc::Receiver<Reply>) {
+    pub(super) async fn writer(self: Arc<Self>, mut replies: WriterReplies) {
         let mut buffer = vec![0; MAX_IP_PACKET];
         let mut warned = [false; 2];
         while let Some(reply) = replies.recv().await {
@@ -365,7 +364,7 @@ impl OriginalDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tun::{FlowKey, parse_udp};
+    use crate::tun::{FlowKey, Reply, parse_udp};
 
     struct Message {
         listener: SocketAddr,

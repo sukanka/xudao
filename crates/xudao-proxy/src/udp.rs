@@ -6,10 +6,15 @@
 //! capture (TUN/TPROXY/eBPF) is a separate package; this module only defines
 //! the userspace contract.
 
+#[cfg(test)]
+mod queued_tests;
+mod queues;
+
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, ready};
 use std::time::Duration;
@@ -19,6 +24,8 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
+
+pub use queues::{Queued, UdpBudgetSnapshot, UdpQueueSnapshot, UdpQueues};
 
 use crate::error::{ProxyError, Result};
 use crate::inbound::ConnectionMeta;
@@ -72,6 +79,11 @@ pub(crate) async fn recv_datagram(
     .await
 }
 
+/// Receive an owned datagram from a connected socket using shared worker scratch.
+pub async fn recv_connected(socket: &UdpSocket) -> Result<Vec<u8>> {
+    recv_datagram(socket, None, |datagram| Ok(datagram.to_vec())).await
+}
+
 /// A UDP flow accepted by an inbound or datapath.
 #[derive(Debug, Clone)]
 pub struct UdpFlow {
@@ -81,6 +93,63 @@ pub struct UdpFlow {
     pub client: SocketAddr,
     /// Inbound metadata used for rule matching and tracking.
     pub meta: ConnectionMeta,
+}
+
+/// Optional Linux handler for transparent flows sharing one set of queue budgets.
+#[cfg(target_os = "linux")]
+#[async_trait]
+pub trait QueuedUdpHandler: Send + Sync {
+    fn queues(&self) -> Arc<UdpQueues>;
+
+    async fn handle_queued_udp(
+        &self,
+        flow: UdpFlow,
+        packets: InboundPackets,
+        replies: OutboundReplies,
+        inbound_type: crate::InboundType,
+    ) -> crate::Result<()>;
+}
+
+/// Client datagrams available to the sniffer and the relay.
+pub enum InboundPackets {
+    Plain(mpsc::Receiver<Vec<u8>>),
+    Charged(mpsc::Receiver<Queued<Box<[u8]>>>),
+}
+
+impl InboundPackets {
+    /// Release ingress bytes at first dequeue and reuse the packet allocation.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Plain(rx) => rx.recv().await,
+            Self::Charged(rx) => Some(rx.recv().await?.into_inner().into_vec()),
+        }
+    }
+}
+
+/// Return path from the session to the per-flow reply queue.
+pub enum OutboundReplies {
+    Plain(mpsc::Sender<Vec<u8>>),
+    Charged(mpsc::Sender<Queued<Vec<u8>>>, Arc<UdpQueues>),
+}
+
+impl OutboundReplies {
+    /// Only channel closure ends the flow. A byte refusal drops one reply.
+    async fn send(&self, reply: Vec<u8>) -> std::result::Result<(), ()> {
+        match self {
+            Self::Plain(tx) => tx.send(reply).await.map_err(|_| ()),
+            Self::Charged(tx, queues) => {
+                if tx.is_closed() {
+                    return Err(());
+                }
+                let Some(reply) = queues.try_reply(reply) else {
+                    return Ok(());
+                };
+                // Keep the reservation while waiting for a per-flow slot. Cancelling
+                // this future or dropping a failed send releases it automatically.
+                tx.send(reply).await.map_err(|_| ())
+            }
+        }
+    }
 }
 
 /// Byte counters updated as payloads cross the relay.
@@ -119,9 +188,30 @@ pub async fn run(
 
 /// Relay datagrams, sending an inspected first packet ahead of the queue.
 pub async fn run_with_first_packet(
-    mut session: Box<dyn UdpSession>,
-    mut packets: mpsc::Receiver<Vec<u8>>,
+    session: Box<dyn UdpSession>,
+    packets: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<Vec<u8>>,
+    idle: Duration,
+    counters: Option<UdpCounters<'_>>,
+    first_packet: Option<Vec<u8>>,
+) -> Result<()> {
+    run_queued(
+        session,
+        InboundPackets::Plain(packets),
+        OutboundReplies::Plain(replies),
+        idle,
+        counters,
+        first_packet,
+    )
+    .await
+}
+
+/// Relay plain or charged datagrams. An inspected first packet has already
+/// left the ingress queue and is replayed once before receiving more packets.
+pub async fn run_queued(
+    mut session: Box<dyn UdpSession>,
+    mut packets: InboundPackets,
+    replies: OutboundReplies,
     idle: Duration,
     counters: Option<UdpCounters<'_>>,
     mut first_packet: Option<Vec<u8>>,
@@ -220,7 +310,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
         socket.connect(socket.local_addr()?).await?;
         socket.send(b"queued").await?;
-        let receive = || recv_datagram(&socket, None, |bytes| Ok(bytes.to_vec()));
+        let receive = || recv_connected(&socket);
         let mut nested = std::pin::pin!(receive());
         let result = RECV_SCRATCH.with(|scratch| {
             let _guard = scratch.try_borrow_mut().expect("outer receive");
@@ -232,6 +322,30 @@ mod tests {
             .await
             .expect("queued reply")?;
         assert_eq!(reply, b"queued");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_connected_receives_share_scratch_and_return_owned_datagrams() -> Result<()> {
+        let idle = UdpSocket::bind("127.0.0.1:0").await?;
+        idle.connect(idle.local_addr()?).await?;
+        let mut pending = std::pin::pin!(recv_connected(&idle));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(socket.local_addr()?).await?;
+        let original = vec![42; 65_507];
+        socket.send(&original).await?;
+        let large = timeout(Duration::from_secs(2), recv_connected(&socket))
+            .await
+            .expect("large datagram")?;
+        socket.send(b"next").await?;
+        let small = timeout(Duration::from_secs(2), recv_connected(&socket))
+            .await
+            .expect("next datagram")?;
+        assert_eq!(small, b"next");
+        assert_eq!(large, original);
         Ok(())
     }
 

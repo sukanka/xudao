@@ -17,6 +17,10 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   `-d/--directory` 数据目录解析。
 - 混合入站：SOCKS5 `CONNECT` 与 `UDP ASSOCIATE`、HTTP `CONNECT`，以及绝对
   形式 `http://` 请求的普通 HTTP 正向代理。
+- Linux 混合和透明代理监听器共用 [TCP 连接上限](docs/i18n/zh-CN/config.md#linux-tcp-准入)。
+  在 TOML 的 `[general]` 下设置 `max_tcp_connections`，或在 YAML 顶层设置 `max-tcp-connections`。
+  DNS 监听器分别限制并发 UDP 请求和 TCP 会话，两者的上限均为
+  `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))`。
 - Linux 透明 TCP/UDP 混合数据面（需要 root、nftables 和 iproute2；混合 UDP
   还需要 `/dev/net/tun`）：TCP 对转发流量使用 nftables TPROXY、对本机流量使用
   output REDIRECT，覆盖 IPv4 与 IPv6；UDP 使用 TUN。应答保留原始目标地址。
@@ -94,8 +98,7 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   下载所用的出站或代理组。[单个提供者热更新](docs/i18n/zh-CN/provider-live-updates.md) · [下载路由](docs/i18n/zh-CN/provider-fetch-routing.md)
 - 收到 SIGHUP 时进行完整配置重载。新配置先校验，再以不可变
   快照原子发布。新流使用新快照；已建立的 TCP 连接和 UDP 流继续使用启动时的
-  快照。监听器、TUN、eBPF 拓扑、DNS 监听、出站 mark、API 和日志过滤器变更
-  仍需重启进程；见[重载](#重载)。
+  快照。需要重启的设置见[重载](#重载)。
 - `GEOIP` 和 `GEOSITE` 按代码编译成紧凑匹配器，支持 `GEOIP` 的 `no-resolve`、
   `GEOSITE` 的 `@attribute` 过滤和逻辑规则嵌套。
 - Android 的 Rust 转发器通过同一个 TUN 描述符副本处理 IPv4 和 IPv6 的 TCP、UDP 流量，支持取消读写。
@@ -600,7 +603,8 @@ TPROXY 投递的 SYN、TPROXY 投递的已建立连接的非 SYN 报文和被拒
 用户态 UDP 核心由 `xudao_proxy::udp` 提供。数据面创建 `UdpFlow` 和两个有界通道
 （各 256 个数据报）；`Engine` 会应用 fake-IP 与真实 IP 到域名的映射，使用
 `Network::Udp` 评估规则，并打开所选出站的 UDP 会话。60 秒无数据或回复的流会被
-回收。Linux 通过 TUN 或透明 UDP 套接字接入该路径。
+回收。Linux 的 TUN 和透明 UDP 套接字都使用[共享队列预算](docs/i18n/zh-CN/config.md#linux-透明-udp-队列)，
+入站 32 MiB，应答 16 MiB，包含被劫持的 DNS 流量。
 
 启用 SOCKS 的入站（混合或纯 SOCKS）还会在同一监听地址和端口上绑定一个 UDP
 中继，并接受 `UDP ASSOCIATE`（命令 0x03）。中继解析 RFC 1928 UDP 数据报，拒绝
@@ -658,12 +662,20 @@ sudo tests/netns/tproxy_dns.py
 TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口、IPv6 链路本地 UDP 应答和退出清理。
 设置 `XUDAO_NETNS_E2E=1` 后，也可运行默认忽略的 Cargo 测试 `netns_tproxy_dns`。
 
+手动触发的网络命名空间任务已包含 UDP GSO、TCP 准入和出站接口绑定检查。
+[HTTP/3 和 UDP 压力测试](docs/engineering.md#http3-and-udp-pressure)需另行运行，均覆盖套接字和 TUN 捕获。
+HTTP/3 测试需要支持 `HTTP3` 的 `curl`，并将 `XUDAO_HTTP3_PEER` 设为测试源站可执行文件的绝对路径。
+UDP 压力测试使用 1,200 字节的数据报，分别以 64 和 128 个客户端检查重载期间单流槽位和共享入站字节预算耗尽时的行为。
+测试默认要求提供 `udpQueues`，仅在测试缺少该字段的旧版本时加上 `--baseline`。
+
 ## 配置
 
 - `examples/minimal.toml` 使用原生 TOML。
 - `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
 - `examples/tun.toml` 使用原生 TOML 启动 Linux 混合数据面。
 - 如需用原生 TOML 覆盖本地 mihomo 配置，见[引用单个 mihomo YAML 文件](docs/i18n/zh-CN/config.md#引用单个-mihomo-yaml-文件)。
+- Linux 上可在 TOML 的 `[general]` 下设置 `interface_name`，或在 YAML 顶层设置 `interface-name`，
+  为代理和 DNS 套接字[指定出站接口](docs/i18n/zh-CN/config.md#linux-出站接口)。无需启用 TUN，重载后对新流生效。
 - 配置格式与兼容性说明见 [`docs/config.md`](docs/config.md)。
 - mihomo 兼容性语料位于 `tests/compat/mihomo/`，覆盖已记录的前端子集，包括
   `hosts` 映射。使用 `cargo xtask compat --suite mihomo` 运行。语料自包含
@@ -837,10 +849,16 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 是 provider 名称或 geo 代码，与 mihomo 一致。`GET /connections` 返回受跟踪连接的快照，
 包括字节计数、路由信息和进程常驻内存。升级到 WebSocket 后会立即发送第一份快照，
 之后每隔 `interval` 毫秒发送一次（250–60,000，默认 1,000）。
-`DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的连接。
+在 Linux 上，`tcpAdmission` 显示实际上限、已占用的名额（含握手中的连接）和
+[准入计数](docs/i18n/zh-CN/config.md#仪表盘连接和内存快照)。
+Linux 快照还包含 `udpQueues`，显示透明 UDP 队列的字节上限、预留字节数、峰值和丢包计数。
+`DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的 TCP 和 UDP 流，
+包括取消正在建立的出站连接。
 `/traffic` 是 WebSocket，每秒发送一次 Clash 风格的
 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
-`{"type":"info","payload":"..."}` 格式的 tracing 日志。
+`{"type":"info","payload":"..."}` 格式的 tracing 日志。每个控制器的 `/traffic` 和 `/logs`
+各有 8 个 WebSocket 名额，`/connections` 与 `/memory` 共用另外 8 个。超额升级请求返回
+HTTP 429。写入超时 5 秒后断开连接。
 
 `GET /proxies/<name>/delay?url=...` 会通过当前选中路由执行一次按需 HTTP(S)
 探测，记录成功结果并返回 `{"delay":<毫秒>}`，失败则返回 504。
@@ -909,8 +927,8 @@ Bearer 密钥，并对无密钥控制器上的浏览器跨源请求检查来源�
 
 `POST /cache/fakeip/flush` 清除当前解析器中域名与 Fake-IP 的双向映射，返回
 `204 No Content`。已建立的 TCP 连接和 UDP 流可以继续传输。客户端若要使用已清除
-映射的地址建立新连接，需要重新解析域名。解析器会将清除的地址保留一个 DNS 应答
-TTL，单独更新提供者也会保留此期限。池中没有可安全分配的地址时，需合成地址的 A 查询返回
+映射的地址建立新连接，需要重新解析域名。清除的地址至少保留一个当前的应答 TTL，
+且须等此前发出的 A 记录全部过期才能复用。池中没有可安全分配的地址时，需合成地址的 A 查询返回
 `SERVFAIL`。未设置 secret 时，浏览器跨源发送的刷新请求
 须匹配 CORS 允许的来源，否则返回 `403 Forbidden`。[ADR 0023](docs/adr/0023-fake-ip-cache-flush.md)
 
@@ -933,18 +951,19 @@ kill -HUP "$(pidof xudao)"
 使用其启动时的快照。规则、出站、代理组、同一监听地址上的 DNS nameserver 和
 策略、嗅探设置、模式、geo 数据、provider 定义以及 eBPF 规则映射计划都在进程
 内生效。连接跟踪、健康历史、真实 IP 到域名的映射和仍然有效的 select 组选择
-都会保留。若重载前后任一配置启用 `profile.store-fake-ip`，Linux CLI 会将符合条件的
-Fake-IP 映射和已清除地址的隔离期限转移到新分配器。关闭持久化时，使用缓存地址的客户端
-可能需要重新解析。单独更新提供者会沿用当前分配器。[CLI 配置状态持久化](docs/i18n/zh-CN/cli-profile.md)
+都会保留。
 
-重载会在发布用户态快照前暂停转发 TC 和本机 TCP 对新流的准入。只有在 `rule`
+重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，Linux 守护进程会保留符合条件的映射、
+分配游标和仍在保留期内的地址。`profile.store-fake-ip` 只控制磁盘持久化。
+单独更新提供者和定时更新 geo 数据时沿用当前分配器。[重载详情](docs/i18n/zh-CN/config.md#linux-配置重载)
+
+重载会在发布用户态快照前暂停转发 TC 和本机 TCP DIRECT 对新流的准入。只有在 `rule`
 模式下才会启用符合条件的内核计划。若新配置不支持必需的快速路径，`ebpf.require = true`
 会拒绝重载并保留旧配置。交换前的映射或安装失败会保留旧配置。交换后若恢复失败，
 快速路径保持禁用，新配置继续生效。已有直连流的 conntrack 决策保持不变。
 [重载规则](docs/config.md#57-in-process-reload)期间，UDP 套接字投递保持运行。
 
-无效重载会保留上一份快照并记录错误。以下变更需要新的内核状态，会被拒绝并返回
-需要重启的错误，同时旧配置继续运行：
+无效重载会保留上一份快照并记录错误。更改 `max_tcp_connections` 或以下设置需要重启守护进程。
 
 - 非透明入站的集合、名称、监听地址或协议；
 - 透明入站的集合、名称、监听地址或 `block_quic`；
@@ -963,7 +982,7 @@ API 监听地址或 secret 变更会在重载前被拒绝；日志级别过滤�
 ## 文档
 
 - [架构](docs/architecture.md)
-- [工程规范](docs/engineering.md)
+- [工程规范](docs/engineering.md) · [Linux 可选测试](docs/engineering.md#opt-in-linux-tests)
 - [配置](docs/config.md)
 - [国际化](docs/i18n.md)
 - [许可证](docs/licensing.md)

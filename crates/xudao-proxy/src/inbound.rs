@@ -1,18 +1,25 @@
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tokio::time::{Duration, sleep};
+use tokio::task::JoinSet;
+use tokio::time::{Duration, Instant, sleep, sleep_until};
 
 use crate::BoxedPeekableStream;
+use crate::admission::{AcceptBackoff, TcpAdmission};
 use crate::error::{ProxyError, Result};
 use crate::http;
-use crate::socks5_udp::{self, Relay, RelayHandle, UdpAssociateRequest};
+use crate::socks5_udp::{Registration, Relay, RelayHandle};
 use crate::target::{Target, TargetHost};
 use crate::udp::{UDP_IDLE_TIMEOUT, UdpFlow};
+
+#[cfg(test)]
+mod tests;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Protocols {
@@ -100,6 +107,12 @@ pub struct ConnectionMeta {
 
 #[async_trait]
 pub trait TrafficHandler: Send + Sync {
+    /// Shared listener budget for the running Linux daemon. Other handlers
+    /// retain their existing admission and handshake behavior by default.
+    fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
+        None
+    }
+
     /// Handle one terminated TCP stream.
     ///
     /// The stream is boxed and peekable so datapaths that terminate TCP in
@@ -121,6 +134,13 @@ pub trait TrafficHandler: Send + Sync {
         _inbound_type: InboundType,
     ) -> Result<()> {
         self.handle_tcp(target, stream, meta).await
+    }
+
+    /// Opt into shared byte accounting for Linux transparent UDP capture.
+    /// Legacy handlers keep the plain channels used by [`Self::handle_udp`].
+    #[cfg(target_os = "linux")]
+    fn queued_udp(self: Arc<Self>) -> Option<Arc<dyn crate::udp::QueuedUdpHandler>> {
+        None
     }
 
     /// Handle one UDP flow.
@@ -223,32 +243,79 @@ async fn accept_loop(
     relay: Option<RelayHandle>,
     options: InboundOptions,
 ) -> Result<()> {
+    let admission = handler.tcp_admission();
+    let mut backoff = AcceptBackoff::default();
+    let mut accept_errors = 0u64;
+    let mut connection_errors = 0u64;
+    // Reap completed tasks before accepting more. Dropping the listener cancels
+    // its managed connections, including clients still waiting for a first byte.
+    let mut connections = JoinSet::new();
     loop {
-        match listener.accept().await {
-            Ok((stream, peer)) => {
-                let handler = Arc::clone(&handler);
-                let inbound = Arc::clone(&inbound);
-                let relay = relay.clone();
-                tokio::spawn(async move {
-                    let local = stream.local_addr().ok();
-                    let meta = ConnectionMeta {
-                        inbound: Arc::clone(&inbound),
-                        inbound_port: local.map(|addr| addr.port()).unwrap_or(0),
-                        source: peer,
-                        client_remote: local,
-                        process: None,
-                    };
-                    if let Err(error) =
-                        handle_connection(stream, meta, protocols, handler, relay, options).await
-                    {
-                        tracing::debug!(%peer, %error, "connection closed with error");
+        let accepted = tokio::select! {
+            biased;
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if !matches!(result, Ok(Ok(()))) {
+                    connection_errors = connection_errors.saturating_add(1);
+                    if connection_errors.is_power_of_two() {
+                        tracing::debug!(%inbound, connection_errors, "inbound connections closed with errors");
                     }
-                });
+                }
+                continue;
             }
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
+            Ok(socket) => socket,
             Err(error) => {
-                tracing::warn!(%error, "inbound accept failed");
-                sleep(Duration::from_millis(100)).await;
+                accept_errors = accept_errors.saturating_add(1);
+                if accept_errors.is_power_of_two() {
+                    tracing::warn!(%inbound, %error, accept_errors, "inbound accept failed");
+                }
+                let delay = match &admission {
+                    Some(admission) => {
+                        admission.record_accept_error(&error);
+                        backoff.delay(&error)
+                    }
+                    None => Duration::from_millis(100),
+                };
+                sleep(delay).await;
+                continue;
             }
+        };
+        backoff.reset();
+        let (permit, deadline) = match &admission {
+            Some(admission) => {
+                let Some(permit) = admission.try_acquire() else {
+                    continue;
+                };
+                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+                (Some(permit), Some((Arc::clone(admission), deadline)))
+            }
+            None => (None, None),
+        };
+        let handler = Arc::clone(&handler);
+        let inbound = Arc::clone(&inbound);
+        let relay = relay.clone();
+        let connection = async move {
+            let _permit = permit;
+            let local = stream.local_addr().ok();
+            let meta = ConnectionMeta {
+                inbound,
+                inbound_port: local.map(|addr| addr.port()).unwrap_or(0),
+                source: peer,
+                client_remote: local,
+                process: None,
+            };
+            handle_connection(stream, meta, protocols, handler, relay, options, deadline).await
+        };
+        if admission.is_some() {
+            connections.spawn(connection);
+        } else {
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    tracing::debug!(%peer, %error, "connection closed with error");
+                }
+            });
         }
     }
 }
@@ -260,11 +327,57 @@ async fn handle_connection(
     handler: Arc<dyn TrafficHandler>,
     relay: Option<RelayHandle>,
     options: InboundOptions,
+    deadline: Option<(Arc<TcpAdmission>, Instant)>,
 ) -> Result<()> {
+    let handshake = handshake(&mut stream, protocols, relay, meta.source.ip());
+    match complete_handshake(handshake, deadline).await? {
+        Request::Closed => Ok(()),
+        Request::Connect(target, inbound_type) => {
+            handler
+                .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
+                .await
+        }
+        Request::UdpAssociate(registration) => {
+            registration
+                .serve(stream, meta, handler, options.udp_idle)
+                .await
+        }
+    }
+}
+
+enum Request {
+    Closed,
+    Connect(Target, InboundType),
+    UdpAssociate(Registration),
+}
+
+async fn complete_handshake(
+    handshake: impl Future<Output = Result<Request>>,
+    deadline: Option<(Arc<TcpAdmission>, Instant)>,
+) -> Result<Request> {
+    let Some((admission, deadline)) = deadline else {
+        return handshake.await;
+    };
+    tokio::select! {
+        // Count the shared deadline once, even if the HTTP timer or UDP ack is ready.
+        biased;
+        _ = sleep_until(deadline) => {
+            admission.record_handshake_timeout();
+            Ok(Request::Closed)
+        }
+        result = handshake => result,
+    }
+}
+
+async fn handshake(
+    stream: &mut TcpStream,
+    protocols: Protocols,
+    relay: Option<RelayHandle>,
+    source: IpAddr,
+) -> Result<Request> {
     let mut first = [0u8; 1];
-    let read = stream.peek(&mut first).await?;
-    if read == 0 {
-        return Ok(());
+    if stream.peek(&mut first).await? == 0 {
+        return Ok(Request::Closed);
     }
 
     if first[0] != 0x05 {
@@ -273,10 +386,8 @@ async fn handle_connection(
                 "HTTP is disabled on this inbound".to_string(),
             ));
         }
-        let (target, inbound_type) = http_handshake(&mut stream).await?;
-        return handler
-            .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
-            .await;
+        let (target, inbound_type) = http_handshake(stream).await?;
+        return Ok(Request::Connect(target, inbound_type));
     }
 
     if !protocols.socks {
@@ -284,31 +395,14 @@ async fn handle_connection(
             "SOCKS is disabled on this inbound".to_string(),
         ));
     }
-    match socks5_handshake(&mut stream).await? {
-        Socks5Request::Connect(target) => {
-            handler
-                .handle_tcp_with_inbound_type(target, Box::new(stream), meta, InboundType::Socks5)
-                .await
-        }
-        Socks5Request::UdpAssociate(request) => {
-            let Some(relay) = relay else {
-                socks5_reply(&mut stream, 0x07).await;
-                return Err(ProxyError::Unsupported(
-                    "SOCKS5 UDP ASSOCIATE is not available on this inbound".to_string(),
-                ));
-            };
-            socks5_udp::serve_association(stream, meta, request, relay, handler, options.udp_idle)
-                .await
-        }
-    }
+    socks5_handshake(stream, relay, source).await
 }
 
-enum Socks5Request {
-    Connect(Target),
-    UdpAssociate(UdpAssociateRequest),
-}
-
-async fn socks5_handshake(stream: &mut TcpStream) -> Result<Socks5Request> {
+async fn socks5_handshake(
+    stream: &mut TcpStream,
+    relay: Option<RelayHandle>,
+    source: IpAddr,
+) -> Result<Request> {
     let mut header = [0u8; 2];
     stream.read_exact(&mut header).await?;
     if header[0] != 0x05 {
@@ -367,9 +461,19 @@ async fn socks5_handshake(stream: &mut TcpStream) -> Result<Socks5Request> {
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            Ok(Socks5Request::Connect(target))
+            Ok(Request::Connect(target, InboundType::Socks5))
         }
-        0x03 => Ok(Socks5Request::UdpAssociate(UdpAssociateRequest { port })),
+        0x03 => {
+            let Some(relay) = relay else {
+                socks5_reply(stream, 0x07).await;
+                return Err(ProxyError::Unsupported(
+                    "SOCKS5 UDP ASSOCIATE is not available on this inbound".to_string(),
+                ));
+            };
+            let local = stream.local_addr().ok();
+            let registration = relay.associate(stream, source, port, local).await?;
+            Ok(Request::UdpAssociate(registration))
+        }
         other => {
             socks5_reply(stream, 0x07).await;
             Err(ProxyError::Unsupported(format!(

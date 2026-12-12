@@ -192,6 +192,65 @@ async fn assert_generation(server: &RunningServer, matched: &str, absent: &str) 
 }
 
 #[tokio::test]
+async fn scheduled_and_rejected_geo_downloads_use_system_dns() {
+    use xudao_config::DnsServerSpec;
+
+    let data = tempfile::tempdir().unwrap();
+    let base = data.path();
+    let path = base.join("profile.yaml");
+    let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+    let dns_trap = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let active =
+        profile(origin.local_addr().unwrap()).replace("http://127.0.0.1:", "http://localhost:");
+    fs::write(&path, &active).unwrap();
+    fs::write(base.join("rules.txt"), PROVIDER).unwrap();
+    xudao_config::prepare_daemon_config(&path, base, None, &|_, _| Ok(geosite(FIRST)))
+        .expect("seed without a hostname lookup")
+        .publish()
+        .unwrap();
+    age_geosite_v1(&base.join(".xudao-geo/databases.v1"));
+    let mut initial = prepare_cached(&path, &origin).await;
+    // Only the system resolver should handle localhost. Trap both engine paths.
+    let peer = DnsServerSpec::parse(&format!("udp://{}", dns_trap.local_addr().unwrap()));
+    initial.loaded.config.dns.nameservers = vec![peer.clone()];
+    initial.loaded.config.dns.default_nameservers = vec![peer];
+    let engine = build_engine(initial);
+    let mut server = Arc::clone(&engine).start().await.expect("server");
+    let serve = async {
+        serve_geosite(&origin, GEOSITE, &geosite(ROTATED)).await;
+        serve_geosite(&origin, REPLACEMENT, &geosite(REJECTED)).await;
+    };
+    let reload = async {
+        while !routes_to_reject(&engine, ROTATED) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let live = engine.config();
+        let candidate = active.replace(GEOSITE, REPLACEMENT);
+        fs::write(&path, format!("interface-name: candidate0\n{candidate}")).unwrap();
+        let prepared = engine
+            .prepare_config_for_reload(path, base.into())
+            .await
+            .expect("stage reload");
+        // The file still specifies port 7890, while the live fixture uses an ephemeral port.
+        assert!(matches!(
+            server.reload_prepared(prepared),
+            Err(CoreError::RestartRequired(_))
+        ));
+        assert!(Arc::ptr_eq(&live, &engine.config()));
+    };
+    let mut buf = [0; 512];
+    timeout(WAIT, async {
+        tokio::select! {
+            biased;
+            _ = dns_trap.recv_from(&mut buf) => panic!("geo download entered engine DNS"),
+            _ = async { tokio::join!(serve, reload) } => {}
+        }
+    })
+    .await
+    .expect("both geo downloads must reach the local origin");
+}
+
+#[tokio::test]
 async fn scheduled_geosite_refresh_updates_live_matchers_and_keeps_last_good_bundle() {
     timeout(Duration::from_secs(12), async {
         let data = tempfile::tempdir().expect("test data directory");

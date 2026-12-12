@@ -262,6 +262,20 @@ Metadata includes source/destination, protocol, inbound interface, UID, process
 name when available, and datapath capabilities. Unsupported metadata or rule types
 degrade to userspace evaluation explicitly, never silently.
 
+The Linux daemon keeps a [shared TCP limit](config.md#linux-tcp-admission)
+on `Engine` across reloads. Mixed and transparent listeners acquire a slot
+before spawning each handler and release it when the handler exits. DNS UDP
+requests, DNS TCP sessions and controller WebSockets have independent limits.
+[ADR 0051](adr/0051-linux-admission.md)
+
+Linux TUN and transparent UDP sockets share one relay implementation. The
+daemon's `Engine` implements `QueuedUdpHandler` and owns the byte budgets
+outside the reloadable snapshot.
+The [queue limits](config.md#linux-transparent-udp-queues) cover 32 MiB of
+ingress and 16 MiB of replies, including captured DNS. Each reply keeps its
+reservation through writer handoff. Plain per-flow channels remain available
+for other handlers. [ADR 0054](adr/0054-linux-udp-memory.md)
+
 ## 7. Original destination
 
 Original-destination fidelity is a hard requirement.
@@ -316,14 +330,23 @@ compare kernel plans with userspace first match.
   use the new snapshot while established TCP connections and UDP flows keep the
   snapshot they started with. See
   [ADR 0007](adr/0007-zero-downtime-reload.md).
-- Changes that need new kernel state are rejected with an explicit
-  restart-required error and the old snapshot stays live: the set, names,
-  addresses, or protocols of non-transparent inbounds; the set, names, listen
-  addresses, or `block_quic` of transparent inbounds; any `tun` change; any
-  `ebpf` topology change (`enable`, `interfaces`, `local_tcp`, `udp_socket`,
-  `tcp_socket`, `require`, `max_rules`);
-  enabling or disabling the DNS listener or changing its listen address; and
-  changes to the derived outbound socket mark. API listen-address/secret changes
+- After publication checks, a Linux daemon reload transfers eligible fake-IP
+  mappings, the cursor and live address reservations between resolvers using the
+  same IPv4 network and prefix length, independently of disk persistence.
+  The new routing snapshot sees the reverse map before the DNS listener switches.
+  Retired snapshots share unchanged reverse-index pages and cannot allocate.
+  [ADR 0052](adr/0052-fake-ip-reload.md)
+- Each snapshot carries the explicit Linux outbound interface pin. The dialer
+  and resolver apply it to eligible new sockets independently of TUN detection.
+  The live capture device and optional route monitor survive pin changes.
+  SIGHUP uses the published socket policy for literal-IP `proxy: DIRECT` seeds
+  and TCP connections for managed geo downloads. Scheduled geo refreshes use
+  the same policy. The system resolver handles geo origin and redirect hostnames.
+  [Cold-start exceptions](config.md#linux-outbound-interface) · [ADR 0053](adr/0053-linux-interface-pin.md)
+- Linux rejects changes to `max_tcp_connections` on reload. Restart to add,
+  remove, rename or rebind inbounds, change their protocols or `block_quic`,
+  modify any `tun` or `ebpf` setting, enable, disable or rebind DNS, or change
+  the derived outbound socket mark. API listen-address/secret changes
   are rejected before reload, and the tracing log-level filter is installed
   once and changes only after a restart.
 - Scheduled and on-demand refresh share a per-provider transaction. A changed

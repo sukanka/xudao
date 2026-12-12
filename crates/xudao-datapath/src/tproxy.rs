@@ -3,17 +3,34 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
+use rustix::process::{Resource, getrlimit};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
-use xudao_proxy::{ConnectionMeta, Dialer, InboundType, Target, TargetHost, TrafficHandler};
+use xudao_proxy::{
+    AcceptBackoff, ConnectionMeta, Dialer, InboundType, Target, TargetHost, TrafficHandler,
+};
 
 use crate::DataPathError;
 use crate::nft;
 
 #[cfg(any(feature = "ebpf", test))]
 pub(crate) mod socket;
+
+/// Maximum concurrent TCP sessions allowed by the process's soft `RLIMIT_NOFILE`.
+/// Reserve three quarters of the descriptors for outbounds and other services.
+pub fn tcp_descriptor_limit() -> usize {
+    tcp_limit_from_nofile(getrlimit(Resource::Nofile).current)
+}
+
+fn tcp_limit_from_nofile(soft: Option<u64>) -> usize {
+    // rustix reports RLIM_INFINITY as None. Keep even that limit safe for Tokio.
+    let slots = soft.unwrap_or(u64::MAX) / 4;
+    usize::try_from(slots)
+        .unwrap_or(usize::MAX)
+        .clamp(1, Semaphore::MAX_PERMITS)
+}
 
 pub struct TproxyServer {
     local_addr: SocketAddr,
@@ -323,13 +340,26 @@ async fn accept(
     // Only this accept loop owns the sender. Startup rollback aborts the loop
     // and closes every handler's receiver, while rule reloads keep it alive.
     let (lifetime, _) = watch::channel(());
+    let admission = handler.tcp_admission();
+    let mut backoff = AcceptBackoff::default();
+    let mut accept_errors = 0u64;
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                backoff.reset();
+                let permit = if let Some(admission) = &admission {
+                    let Some(permit) = admission.try_acquire() else {
+                        continue;
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
                 let mut shutdown = lifetime.subscribe();
                 let handler = Arc::clone(&handler);
                 let inbound = Arc::clone(&inbound);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let meta = ConnectionMeta {
                         inbound,
                         inbound_port: proxy_port,
@@ -348,8 +378,14 @@ async fn accept(
                 });
             }
             Err(error) => {
-                tracing::warn!(%error, "tproxy accept failed");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if let Some(admission) = &admission {
+                    admission.record_accept_error(&error);
+                }
+                accept_errors = accept_errors.saturating_add(1);
+                if accept_errors.is_power_of_two() {
+                    tracing::warn!(%error, accept_errors, "tproxy accept failed");
+                }
+                tokio::time::sleep(backoff.delay(&error)).await;
             }
         }
     }
@@ -511,6 +547,20 @@ fn parse_original_dst_v6(address: &libc::sockaddr_in6) -> Result<SocketAddr, Dat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_descriptor_budget_rounds_down_and_keeps_one_slot() {
+        for (soft, slots) in [(0, 1), (3, 1), (7, 1), (8, 2), (63, 15), (524_288, 131_072)] {
+            assert_eq!(tcp_limit_from_nofile(Some(soft)), slots, "soft={soft}");
+        }
+    }
+
+    #[test]
+    fn unlimited_and_extreme_nofile_are_safe_for_admission() {
+        for soft in [None, Some(u64::MAX - 1)] {
+            assert_eq!(tcp_limit_from_nofile(soft), Semaphore::MAX_PERMITS);
+        }
+    }
 
     fn sockaddr_in6(octets: [u8; 16], port: u16, family: libc::sa_family_t) -> libc::sockaddr_in6 {
         libc::sockaddr_in6 {

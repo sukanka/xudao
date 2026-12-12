@@ -5,6 +5,9 @@ sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --bin /absolute/path/to/
 
 The default profile needs no CIDR plan. Add --profile combined to exercise
 local TCP DIRECT alongside UDP assignment and check TCX link loss.
+Use --profile gso for synthetic UDP_SEGMENT batches on port 443 with client
+UDP_GRO off and on. This profile requires an already available TUN and tests
+both backends with QUIC blocking disabled.
 
 Requires Python 3.12+, BTF, bpftool with TCX support, nftables, iproute2 and
 util-linux. Veth and nftables support must already be available, including
@@ -22,6 +25,7 @@ import secrets
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -85,6 +89,10 @@ SOCKET_PATHS = {
     "tcp": ("assigned", "fallback", "established", "drop"),
 }
 DIRECT_SOURCE, REJECT_SOURCE, DROP_SOURCE = 21001, 21002, 21003
+# Linux uapi/linux/udp.h. Python does not always export these options.
+UDP_SEGMENT = getattr(socket, "UDP_SEGMENT", 103)
+UDP_GRO = getattr(socket, "UDP_GRO", 104)
+SEGMENT_SIZE = 1200
 FAMILIES = (
     (PROXY4, DIRECT4, TRANSPORT4, CLIENT4, ROUTER_WAN4),
     (PROXY6, DIRECT6, TRANSPORT6, CLIENT6, ROUTER_WAN6),
@@ -97,6 +105,7 @@ def policy(
     required=True,
     target="RELAY",
     udp_socket=True,
+    block_quic=True,
     local_tcp=False,
     tcp_socket=None,
 ):
@@ -122,7 +131,7 @@ log_level = "debug"
 [inbounds.capture]
 listen = "0.0.0.0:17893"
 transparent = true
-block_quic = true
+block_quic = {str(block_quic).lower()}
 
 [tun]
 enable = true
@@ -799,6 +808,159 @@ class Traffic:
         print(f"ok {label} {expected}", flush=True)
 
 
+def gso_counters(router, tun, control):
+    if tun:
+        link = one_record(
+            router.read_json("ip", "-j", "-s", "link", "show", "dev", tun)
+        )
+        tx = (link.get("stats64") or link["stats"])["tx"]
+        counts = {"tun_packets": tx["packets"], "tun_bytes": tx["bytes"]}
+    else:
+        rules = chain(router, "xudao", "prerouting")
+        counts = socket_counts(rules, "udp")
+        counts["fallback_bytes"] = sum(
+            rule_counter(rule)["bytes"]
+            for rule in rules
+            if rule.get("comment") == "xudao udp socket fallback"
+        )
+    return {**counts, **peer_snapshot(control)}
+
+
+def receive_batch(sock, label, expected, *, target=None, socks_header=b""):
+    received = []
+    deadline = time.monotonic() + 3
+    while len(received) < len(expected):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([sock], [], [], remaining)[0]:
+            break
+        data, control, flags, sender = sock.recvmsg(65535, socket.CMSG_SPACE(4))
+        require(
+            not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC),
+            f"{label}: truncated datagram or control data",
+        )
+        if target:
+            require(sender[:2] == target, f"{label}: wrong reply tuple {sender}")
+        elif socks_header:
+            # The mock uses IPv4 transport for both inner families. Strip the
+            # IP and UDP headers and check the complete SOCKS destination.
+            require(len(data) >= 28, f"{label}: short IPv4 UDP packet")
+            udp = data[(data[0] & 0x0F) * 4 :]
+            require(
+                len(udp) >= 8 and int.from_bytes(udp[4:6], "big") == len(udp),
+                f"{label}: inconsistent outer UDP length",
+            )
+            require(
+                udp[8:].startswith(socks_header), f"{label}: wrong SOCKS UDP header"
+            )
+            data = udp[8 + len(socks_header) :]
+        else:
+            require(sender[1] != DIRECT_SOURCE, f"{label}: client bypassed capture")
+            sock.sendto(data, sender)
+        if control:
+            # Only a client GRO cmsg can justify splitting a received buffer.
+            gro = (socket.IPPROTO_UDP, UDP_GRO, struct.pack("=i", SEGMENT_SIZE))
+            require(
+                target
+                and sock.getsockopt(socket.IPPROTO_UDP, UDP_GRO)
+                and control == [gro],
+                f"{label}: unexpected UDP metadata",
+            )
+            print(f"{label} GRO buffer {len(data)}, segment {SEGMENT_SIZE}", flush=True)
+            received.extend(
+                data[pos : pos + SEGMENT_SIZE]
+                for pos in range(0, len(data), SEGMENT_SIZE)
+            )
+        else:
+            received.append(data)
+    lengths = list(map(len, received))
+    wanted = sorted(map(len, expected))
+    require(sorted(lengths) == wanted, f"{label}: lengths {lengths}, expected {wanted}")
+    require(
+        sorted(received) == sorted(expected), f"{label}: corrupt or duplicate segment"
+    )
+    require(not select.select([sock], [], [], 0.06)[0], f"{label}: extra datagram")
+    return lengths
+
+
+def gso_exchange(router, peer, control, tun, host, socks):
+    target = (host, 443)
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    path = f"{'TUN' if tun else 'socket'} {'SOCKS' if socks else 'DIRECT'} {host}:443"
+    segment = (socket.IPPROTO_UDP, UDP_SEGMENT, struct.pack("=H", SEGMENT_SIZE))
+    overhead = 48 if family == socket.AF_INET6 else 28
+    if tun:
+        expected = dict(tun_packets=2, tun_bytes=2 * (SEGMENT_SIZE + overhead))
+    else:
+        # TCX deliberately punts a GSO skb. Prerouting counts the aggregate
+        # before the kernel segments it for the transparent UDP listener.
+        expected = dict(fallback=1, fallback_bytes=2 * SEGMENT_SIZE + overhead)
+    header = b""
+    if socks:
+        expected[peer_key("socks_udp", *target)] = 2
+        header = (
+            (b"\0\0\0\x04" if family == socket.AF_INET6 else b"\0\0\0\x01")
+            + socket.inet_pton(family, host)
+            + struct.pack("!H", target[1])
+        )
+    with (
+        inside(peer),
+        socket.socket(
+            socket.AF_INET if socks else family,
+            socket.SOCK_RAW if socks else socket.SOCK_DGRAM,
+            socket.IPPROTO_UDP,
+        ) as observer,
+    ):
+        observer.bind((SOCKS_IP, 0) if socks else target)
+        observer.settimeout(3)
+        with inside(router), udp_socket(host, 0 if socks else DIRECT_SOURCE) as client:
+            client.connect(target)
+            for gro, tags in ((0, (1, 2)), (1, (3, 4))):
+                label = f"{path} UDP_GRO={gro}"
+                client.setsockopt(socket.IPPROTO_UDP, UDP_GRO, gro)
+                payloads = [bytes([tag]) * SEGMENT_SIZE for tag in tags]
+                before = gso_counters(router, tun, control)
+                sent = client.sendmsg(payloads, [segment])
+                require(
+                    sent == sum(map(len, payloads)), f"{label}: short sendmsg {sent}"
+                )
+                try:
+                    sizes = receive_batch(
+                        observer, f"{label} peer", payloads, socks_header=header
+                    )
+                    replies = receive_batch(
+                        client, f"{label} client", payloads, target=target
+                    )
+                finally:
+                    delta = counter_delta(before, gso_counters(router, tun, control))
+                    actual = {key: value for key, value in delta.items() if value}
+                    print(f"{label} counters {actual}", flush=True)
+                require(actual == expected, f"{label}: expected {expected}")
+                print(
+                    f"ok {label} peer {sizes}, replies {replies} from {target}",
+                    flush=True,
+                )
+
+
+def exercise_gso(router, peer, control, binary, tun):
+    links = link_names(router)
+    for sockets in (True, False):
+        mode = "no-plan" if sockets else "hybrid"
+        text = policy(tun, required=sockets, udp_socket=sockets, block_quic=False)
+        with service(router, binary, control.parent, mode, text, bpf=True) as server:
+            daemon, _, log = server
+            wait_log(daemon, log, "xudao is running")
+            check_topology(router, links, tun, mode)
+            for proxy, direct, *_ in FAMILIES:
+                for host, socks in ((direct, False), (proxy, True)):
+                    gso_exchange(
+                        router, peer, control, None if sockets else tun, host, socks
+                    )
+            require(daemon.poll() is None, f"{mode} daemon exited before SIGTERM")
+            daemon.terminate()
+            require(daemon.wait(timeout=8) == 0, f"{mode} SIGTERM shutdown failed")
+        check_topology(router, links, tun, "off")
+
+
 def exercise_combined(traffic, daemon):
     # Let the first ten-second capture and admission check run before probing.
     time.sleep(11)
@@ -957,6 +1119,10 @@ def socket_fixture(args, prefix):
 def run(args):
     with socket_fixture(args, "xdus") as fixture, ExitStack() as stack:
         router, client, peer, control, tun, can_test_hybrid = fixture
+        if args.profile == "gso":
+            require(can_test_hybrid, "GSO profile requires an already available TUN")
+            exercise_gso(router, peer, control, args.bin, tun)
+            return "dual-stack UDP_SEGMENT boundaries through sockets and TUN"
         directory = control.parent
         traffic = Traffic(router, control, args.profile)
         if args.profile == "combined":
@@ -1008,7 +1174,7 @@ def run(args):
     return "dual-stack eBPF UDP socket delivery, reload and cleanup"
 
 
-def socket_main(description, run, *, timeout=60):
+def socket_main(description, run, *, timeout=60, profiles=SOCKET_PROFILES):
     def timed_out(_signum, _frame):
         raise BenchmarkError(f"socket fixture exceeded {timeout} seconds")
 
@@ -1021,7 +1187,7 @@ def socket_main(description, run, *, timeout=60):
     parser.add_argument(
         "--bin", type=Path, help="absolute path to a trusted xudao executable"
     )
-    parser.add_argument("--profile", choices=SOCKET_PROFILES, default="no-plan")
+    parser.add_argument("--profile", choices=profiles, default="no-plan")
     args = parser.parse_args()
     if not args.run:
         print("SKIP: pass --run to opt in to the privileged test", file=sys.stderr)
@@ -1051,4 +1217,4 @@ def socket_main(description, run, *, timeout=60):
 
 
 if __name__ == "__main__":
-    sys.exit(socket_main(__doc__, run))
+    sys.exit(socket_main(__doc__, run, profiles=(*SOCKET_PROFILES, "gso")))
