@@ -40,6 +40,8 @@ use xudao_dns::{
     BoxedIo, DnsDatagramSession, DnsDialer, DnsError, DnsMode, DnsService, DomainMap,
     ListenerOptions, Resolver, ResolverOptions, start_with_resolver,
 };
+#[cfg(target_os = "linux")]
+use xudao_proxy::TcpAdmission;
 use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
@@ -147,6 +149,8 @@ pub struct Engine {
     running: RwLock<Option<RunningControl>>,
     #[cfg(target_os = "linux")]
     profile: Option<Arc<profile::ProfileRuntime>>,
+    #[cfg(target_os = "linux")]
+    tcp_admission: Option<Arc<TcpAdmission>>,
     shared: Arc<SharedState>,
     start_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -523,10 +527,10 @@ impl RunningServer {
     /// Apply a validated configuration without restarting the process.
     ///
     /// The new snapshot is built and validated before it is published. Changes
-    /// to listener or datapath topology, including the `[ebpf]` section, are
-    /// rejected with [`CoreError::RestartRequired`] because they need new
-    /// kernel state; rules, outbounds, groups, DNS contents, sniffer settings,
-    /// mode, geo data, and fast-path rule maps are applied in process. The DNS
+    /// to listener or datapath topology, including the `[ebpf]` section, and to
+    /// the Linux daemon's `max_tcp_connections` setting are rejected with
+    /// [`CoreError::RestartRequired`]. Rules, outbounds, groups, DNS contents,
+    /// sniffer settings, mode, geo data, and fast-path rule maps apply in process. The DNS
     /// listening socket and the TPROXY/TUN servers keep running and pick up
     /// the new snapshot through the shared [`Engine`] handle.
     ///
@@ -1288,9 +1292,7 @@ fn spawn_health_loops(state: &Arc<EngineState>) -> Vec<JoinHandle<()>> {
     handles
 }
 
-/// Rule, DNS, and fast-path plan changes are applied in process; everything that
-/// touches kernel listeners, the TUN device, eBPF topology, or socket marks needs
-/// a full restart.
+/// Check the listener, admission and kernel settings fixed at startup.
 fn validate_reload_topology(
     current: &Config,
     next: &Config,
@@ -1309,6 +1311,10 @@ fn validate_reload_topology(
     }
     if current.ebpf != next.ebpf {
         return Err(CoreError::RestartRequired("eBPF topology"));
+    }
+    #[cfg(target_os = "linux")]
+    if !embedded && current.max_tcp_connections != next.max_tcp_connections {
+        return Err(CoreError::RestartRequired("max_tcp_connections"));
     }
     let listen = if embedded {
         embedded_dns_listen_addr
@@ -1344,6 +1350,20 @@ fn has_capture_path(config: &Config) -> bool {
 
 pub(crate) fn outbound_mark_for(config: &Config) -> Option<u32> {
     has_capture_path(config).then_some(xudao_datapath::OUTBOUND_MARK)
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_admission_limit(
+    configured: Option<usize>,
+    descriptor_limit: usize,
+) -> Result<usize, CoreError> {
+    let requested = configured.unwrap_or(8192);
+    if !(1..=65_536).contains(&requested) {
+        return Err(CoreError::InvalidConfig(
+            "general.max_tcp_connections must be in 1..=65536 [max-tcp-connections]".into(),
+        ));
+    }
+    Ok(requested.min(descriptor_limit))
 }
 
 /// Translate the mihomo general TCP settings into dialer policy.
@@ -1726,6 +1746,17 @@ impl Engine {
     /// Reload and embedded users use this to preserve connection tracking and
     /// health history across configuration changes.
     pub(crate) fn with_shared(config: Config, shared: Arc<SharedState>) -> Result<Self, CoreError> {
+        // Only daemon engines own inbound listeners. Embedded hosts admit their own flows.
+        #[cfg(target_os = "linux")]
+        let tcp_admission = if config.inbounds.is_empty() {
+            None
+        } else {
+            let limit = tcp_admission_limit(
+                config.max_tcp_connections,
+                xudao_datapath::tproxy::tcp_descriptor_limit(),
+            )?;
+            Some(Arc::new(TcpAdmission::new(limit)))
+        };
         let state = EngineState::build(config, Arc::clone(&shared), None)?;
         // Seed after the snapshot is fully built so an invalid configuration
         // cannot mutate runtime selector state.
@@ -1735,6 +1766,8 @@ impl Engine {
             running: RwLock::default(),
             #[cfg(target_os = "linux")]
             profile: None,
+            #[cfg(target_os = "linux")]
+            tcp_admission,
             shared,
             start_lock: Arc::default(),
         })
@@ -3417,6 +3450,23 @@ impl Engine {
         &self.shared.tracker
     }
 
+    /// Shared Linux listener capacity and counters. Embedded engines have no listener slots.
+    #[cfg(target_os = "linux")]
+    pub fn tcp_admission_snapshot(&self) -> xudao_proxy::TcpAdmissionSnapshot {
+        match &self.tcp_admission {
+            Some(admission) => admission.snapshot(),
+            None => xudao_proxy::TcpAdmissionSnapshot {
+                limit: 0,
+                active: 0,
+                accepted: 0,
+                rejected: 0,
+                handshake_timeouts: 0,
+                emfile: 0,
+                enfile: 0,
+            },
+        }
+    }
+
     /// Register a connection manually; primarily useful for tests and embedded
     /// users that relay traffic outside the built-in inbounds.
     pub fn track_connection(
@@ -3682,6 +3732,11 @@ impl EngineState {
 
 #[async_trait]
 impl TrafficHandler for Engine {
+    #[cfg(target_os = "linux")]
+    fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
+        self.tcp_admission.clone()
+    }
+
     async fn handle_tcp(
         &self,
         target: Target,
@@ -4288,6 +4343,8 @@ mod tests {
     mod interface_pin;
     #[cfg(target_os = "linux")]
     mod mode;
+    #[cfg(target_os = "linux")]
+    mod tcp_admission;
 
     fn engine(kind: GroupKind, members: &[&str]) -> Engine {
         let mut config = Config::default();
