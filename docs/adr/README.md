@@ -24,6 +24,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 
 - [0035: Managed mihomo geo databases](0035-managed-mihomo-geo-data.md)
 - [0037: Deferred HTTP providers at startup](0037-deferred-http-providers.md)
+- [0042: Controller and inbound access validation](0042-controller-and-inbound-access.md)
 
 ## Outbounds
 
@@ -35,6 +36,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 ## Daemon
 
 - [0040: Reducing peak daemon RSS](0040-peak-memory.md)
+- [0041: Detect loss of Linux transparent capture](0041-linux-capture-health.md)
 
 ## Template
 

@@ -176,6 +176,7 @@ eBPF 对象：默认 `target/ebpf/xudao-ebpf.o`，也可用 `--ebpf-object PATH`
 `bpf-linker`；校验使用 `python3` 以及 `readelf` 或 `llvm-readelf`。详细步骤见英文
 [发行版打包指南](docs/packaging-linux.md)（中文翻译待补）。手动安装 systemd 服务所需的权限、
 provider 缓存设置及升级卸载步骤见[安装指南](packaging/README.md)和[服务单元](packaging/common/xudao.service)。
+[Arch Linux 日常使用与验收指南](docs/i18n/zh-CN/arch-linux.md)
 
 `xudao.service` 仅为该服务及其子进程设置 `MALLOC_MMAP_THRESHOLD_=1048576`。
 其他 C 库可能会忽略这个 glibc 环境变量。
