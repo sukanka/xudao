@@ -1,6 +1,10 @@
 """Client used by tests/netns/process_uid.sh.
 
 Modes:
+``ready``
+    Read the controller's connection list with the test bearer token.
+``unauthenticated``
+    Verify the same endpoint returns HTTP 401 without the token.
 ``local``
     IPv4 TCP from inside the proxy namespace (output REDIRECT). The UID rule
     must match and REJECT the connection.
@@ -28,6 +32,7 @@ Modes:
 
 import http.client
 import json
+from pathlib import Path
 import socket
 import sys
 
@@ -37,15 +42,29 @@ TARGET6_UDP = ("2001:db8:2::2", 19001)
 PAYLOAD = b"process-uid"
 
 
-def records():
+def get_connections(headers, expected_status):
     api = http.client.HTTPConnection("10.99.0.1", 17891, timeout=2)
     try:
-        api.request("GET", "/connections")
+        api.request("GET", "/connections", headers=headers)
         response = api.getresponse()
-        assert response.status == 200, response.status
-        return json.load(response)["connections"]
+        if response.status != expected_status:
+            raise AssertionError(
+                f"GET /connections returned {response.status}, expected {expected_status}"
+            )
+        if response.status == 200:
+            return json.load(response)["connections"]
     finally:
         api.close()
+
+
+def records():
+    token = Path(__file__).with_name("controller.secret").read_text(encoding="ascii").strip()
+    return get_connections({"Authorization": f"Bearer {token}"}, 200)
+
+
+def unauthenticated():
+    get_connections({}, 401)
+    print("controller rejected unauthenticated GET /connections with HTTP 401", flush=True)
 
 
 def assert_ingress(client, target, network, ingress):
@@ -153,6 +172,7 @@ def forwarded6_client():
 
 MODES = {
     "ready": records,
+    "unauthenticated": unauthenticated,
     "local": local_client,
     "forwarded": forwarded_client,
     "local6": local6_client,
@@ -165,10 +185,7 @@ MODES = {
 
 def main():
     if len(sys.argv) != 2 or sys.argv[1] not in MODES:
-        raise SystemExit(
-            "usage: process_uid_client.py ready|local|forwarded|local6|local-echo|"
-            "local-udp6-echo|local-udp6-reject|forwarded6"
-        )
+        raise SystemExit("usage: process_uid_client.py " + "|".join(MODES))
     MODES[sys.argv[1]]()
 
 
