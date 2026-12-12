@@ -2466,7 +2466,7 @@ impl EngineState {
     pub(crate) fn stage_geo_refresh(
         &self,
     ) -> Result<Option<(PreparedGeoUpdate, Arc<Self>)>, CoreError> {
-        let prepared = crate::with_geo_fetcher(|fetch| {
+        let prepared = crate::with_geo_fetcher(Some(self), |fetch| {
             self.config.prepare_geo_refresh(self.rules.rules(), fetch)
         })?;
         let Some(mut prepared) = prepared else {
@@ -2905,7 +2905,7 @@ impl EngineState {
         }))
     }
 
-    fn dns_bootstrap_dialer(&self) -> Dialer {
+    pub(crate) fn dns_bootstrap_dialer(&self) -> Dialer {
         let resolver = Arc::new(EngineBootstrapResolver(Arc::clone(&self.resolver)));
         Dialer::new(self.outbound_mark, Some(resolver))
             .with_socket_policy(self.sockets.clone())

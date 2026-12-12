@@ -8,9 +8,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use xudao_common::init_logging;
-use xudao_core::{
-    CoreError, ProfileStore, prepare_config, prepare_config_for_reload, prepare_config_offline,
-};
+use xudao_core::{CoreError, ProfileStore, prepare_config, prepare_config_offline};
 
 #[derive(Debug, Parser)]
 #[command(name = "xudao", version, about = "High-performance transparent proxy")]
@@ -183,7 +181,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                 break;
             }
             _ = terminate.recv() => break,
-            next = prepare_config_for_reload(path.clone(), base.clone()) => next,
+            next = engine.prepare_config_for_reload(path.clone(), base.clone()) => next,
         };
         match next {
             Ok(prepared) => {
