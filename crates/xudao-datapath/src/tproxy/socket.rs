@@ -1,0 +1,303 @@
+//! Exclusive loopback listeners for locally assigned TCP (ADR 0049).
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::sync::Arc;
+
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use xudao_proxy::{InboundType, TrafficHandler};
+
+use super::{Delivery, accept};
+use crate::{DataPathError, OUTBOUND_MARK};
+
+pub(crate) struct Listeners {
+    v4: Option<Listener>,
+    v6: Option<Listener>,
+}
+
+struct Listener {
+    address: SocketAddr,
+    socket: TcpListener,
+}
+
+impl Listeners {
+    pub(crate) fn bind(primary: SocketAddr, has_v6_sibling: bool) -> io::Result<Self> {
+        Ok(Self {
+            v4: primary
+                .is_ipv4()
+                .then(|| Listener::bind(Ipv4Addr::LOCALHOST.into()))
+                .transpose()?,
+            v6: (primary.is_ipv6() || has_v6_sibling)
+                .then(|| Listener::bind(Ipv6Addr::LOCALHOST.into()))
+                .transpose()?,
+        })
+    }
+
+    pub(crate) fn ports(&self) -> (Option<u16>, Option<u16>) {
+        (
+            self.v4.as_ref().map(|v4| v4.address.port()),
+            self.v6.as_ref().map(|v6| v6.address.port()),
+        )
+    }
+
+    pub(crate) fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
+        (
+            self.v4.as_ref().map(|v4| v4.socket.as_fd()),
+            self.v6.as_ref().map(|v6| v6.socket.as_fd()),
+        )
+    }
+
+    pub(crate) fn spawn(
+        self,
+        inbound: &Arc<str>,
+        proxy_port: u16,
+        handler: &Arc<dyn TrafficHandler>,
+    ) -> Vec<AcceptTask> {
+        [self.v4, self.v6]
+            .into_iter()
+            .flatten()
+            .map(|listener| {
+                let listener = Arc::new(listener);
+                let owner = Arc::clone(&listener);
+                let inbound = Arc::clone(inbound);
+                let handler = Arc::clone(handler);
+                let task = tokio::spawn(async move {
+                    let delivery = Delivery::LocalSocket {
+                        listener: owner.address,
+                    };
+                    accept(&owner.socket, inbound, proxy_port, delivery, handler).await;
+                });
+                AcceptTask { listener, task }
+            })
+            .collect()
+    }
+}
+
+impl Listener {
+    fn bind(loopback: IpAddr) -> io::Result<Self> {
+        let bind = SocketAddr::new(loopback, 0);
+        let socket = Socket::new(Domain::for_address(bind), Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        socket.set_reuse_address(false)?;
+        socket.set_reuse_port(false)?;
+        if loopback.is_ipv6() {
+            socket.set_only_v6(true)?;
+            socket.set_ip_transparent_v6(true)?;
+        } else {
+            socket.set_ip_transparent_v4(true)?;
+        }
+        // The kernel sends the SYN-ACK before userspace can mark an accepted stream.
+        socket.set_mark(OUTBOUND_MARK)?;
+        socket.bind(&bind.into())?;
+        socket.listen(1024)?;
+        let socket = TcpListener::from_std(socket.into())?;
+        let address = socket.local_addr()?;
+        if address.ip() != loopback || address.port() == 0 {
+            return Err(io::Error::other("invalid private TCP listener address"));
+        }
+        let listener = Self { address, socket };
+        listener.check()?;
+        Ok(listener)
+    }
+
+    fn check(&self) -> io::Result<()> {
+        let socket = SockRef::from(&self.socket);
+        let transparent = if self.address.is_ipv6() {
+            socket.only_v6()? && socket.ip_transparent_v6()?
+        } else {
+            socket.ip_transparent_v4()?
+        };
+        if self.socket.local_addr()? != self.address
+            || !socket.is_listener()?
+            || !socket.nonblocking()?
+            || socket.mark()? != OUTBOUND_MARK
+            || socket.reuse_address()?
+            || socket.reuse_port()?
+            || !transparent
+        {
+            return Err(io::Error::other(
+                "private TCP listener configuration changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct AcceptTask {
+    // Keep the socket registered through capture teardown even if its task exits.
+    listener: Arc<Listener>,
+    task: JoinHandle<()>,
+}
+
+impl AcceptTask {
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if self.task.is_finished() {
+            return Err(io::Error::other("private TCP accept loop stopped"));
+        }
+        self.listener.check()
+    }
+}
+
+impl Drop for AcceptTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub(super) fn destination(
+    local: SocketAddr,
+    listener: SocketAddr,
+) -> Result<(SocketAddr, InboundType), DataPathError> {
+    // Direct connects can queue before the INPUT guard activates. Compare the
+    // whole endpoint, since a real target can share either listener's port.
+    if local.ip() == listener.ip() && local.port() == listener.port() {
+        return Err(DataPathError::OriginalDestination(
+            "direct access to private TCP listener".into(),
+        ));
+    }
+    Ok((local, InboundType::Redir))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::mpsc;
+    use xudao_proxy::{BoxedPeekableStream, ConnectionMeta, Target};
+
+    use super::*;
+    use crate::nft::run_ip;
+
+    #[test]
+    fn private_delivery_rejects_only_the_service_endpoint_on_colliding_ports() {
+        for (loopback, remote) in [
+            ("127.0.0.1:40000", "203.0.113.7:40000"),
+            ("[::1]:40000", "[2001:db8::7]:40000"),
+        ] {
+            let listener = loopback.parse().unwrap();
+            let target = remote.parse().unwrap();
+            assert!(destination(listener, listener).is_err());
+            assert_eq!(
+                destination(target, listener).unwrap(),
+                (target, InboundType::Redir)
+            );
+        }
+    }
+
+    struct Record(mpsc::Sender<(Target, ConnectionMeta, InboundType)>);
+
+    #[async_trait]
+    impl TrafficHandler for Record {
+        async fn handle_tcp(
+            &self,
+            _: Target,
+            _: BoxedPeekableStream,
+            _: ConnectionMeta,
+        ) -> xudao_proxy::Result<()> {
+            unreachable!("expected an explicit inbound type")
+        }
+
+        async fn handle_tcp_with_inbound_type(
+            &self,
+            target: Target,
+            mut stream: BoxedPeekableStream,
+            meta: ConnectionMeta,
+            kind: InboundType,
+        ) -> xudao_proxy::Result<()> {
+            self.0.send((target, meta, kind)).await.unwrap();
+            stream.write_all(b"ok").await.unwrap();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires XUDAO_TCP_SOCKET_NETNS=1 under sudo -n unshare -n with nftables"]
+    async fn netns_private_tcp_listeners_preserve_tuples_and_check_lifetime() {
+        assert_eq!(std::env::var("XUDAO_TCP_SOCKET_NETNS").as_deref(), Ok("1"));
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap(),
+            fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        run_ip(&["link", "set", "lo", "up"]).unwrap();
+        run_ip(&["addr", "add", "203.0.113.7/32", "dev", "lo"]).unwrap();
+        run_ip(&["addr", "add", "2001:db8::7/128", "dev", "lo", "nodad"]).unwrap();
+
+        for primary in ["127.0.0.1:7893", "[::]:7893"] {
+            let primary: SocketAddr = primary.parse().unwrap();
+            let sockets = Listeners::bind(primary, false).unwrap();
+            let (v4, v6) = sockets.fds();
+            assert_eq!(v4.is_some(), primary.is_ipv4());
+            assert_eq!(v6.is_some(), primary.is_ipv6());
+        }
+        let primary: SocketAddr = "0.0.0.0:7893".parse().unwrap();
+        let sockets = Listeners::bind(primary, true).unwrap();
+        let (v4, v6) = sockets.ports();
+        let (v4, v6) = (v4.unwrap(), v6.unwrap());
+        // Require the bypass mark on both the SYN-ACK and the data reply.
+        let rules = format!(
+            "add table inet test_tcp\n\
+             add chain inet test_tcp pre {{ type filter hook prerouting priority mangle; }}\n\
+             add rule inet test_tcp pre ip daddr 203.0.113.7 tcp dport 7893 tproxy ip to 127.0.0.1:{v4}\n\
+             add rule inet test_tcp pre ip6 daddr 2001:db8::7 tcp dport 7893 tproxy ip6 to [::1]:{v6}\n\
+             add chain inet test_tcp out {{ type filter hook output priority filter; }}\n\
+             add rule inet test_tcp out tcp sport 7893 meta mark != 4 drop"
+        );
+        assert!(Command::new("nft").arg(rules).status().unwrap().success());
+        let (tx, mut rx) = mpsc::channel(1);
+        let handler: Arc<dyn TrafficHandler> = Arc::new(Record(tx));
+        let mut tasks = sockets.spawn(&"transparent".into(), primary.port(), &handler);
+        assert_eq!(tasks.len(), 2);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (task, target) in tasks.iter().zip(["203.0.113.7:7893", "[2001:db8::7]:7893"]) {
+                task.check().unwrap();
+                let socket = SockRef::from(&task.listener.socket);
+                socket.set_mark(0).unwrap();
+                assert!(task.check().is_err());
+                socket.set_mark(OUTBOUND_MARK).unwrap();
+                socket.set_reuse_address(true).unwrap();
+                assert!(task.check().is_err());
+                socket.set_reuse_address(false).unwrap();
+                task.check().unwrap();
+
+                let mut direct = TcpStream::connect(task.listener.address).await.unwrap();
+                assert_eq!(direct.read(&mut [0]).await.unwrap(), 0);
+                assert!(rx.try_recv().is_err());
+
+                let target: SocketAddr = target.parse().unwrap();
+                let mut client = TcpStream::connect(target).await.unwrap();
+                let (actual, meta, kind) = rx.recv().await.unwrap();
+                assert_eq!(actual.ip(), Some(target.ip()));
+                assert_eq!(actual.port, target.port());
+                assert_eq!(kind, InboundType::Redir);
+                assert_eq!(&*meta.inbound, "transparent");
+                assert_eq!(meta.inbound_port, primary.port());
+                assert_eq!(meta.source, client.local_addr().unwrap());
+                assert_eq!(meta.client_remote, Some(target));
+                assert!(meta.process.is_none());
+                let mut reply = [0; 2];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"ok");
+            }
+            tasks[0].task.abort();
+            assert!((&mut tasks[0].task).await.unwrap_err().is_cancelled());
+            assert!(tasks[0].check().is_err());
+            tasks[0].listener.check().unwrap();
+            tasks[1].check().unwrap();
+            let last = Arc::downgrade(&tasks[1].listener);
+            drop(tasks);
+            while last.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("private TCP delivery and shutdown");
+    }
+}
