@@ -17,11 +17,12 @@ pub mod abi;
 #[cfg(target_arch = "bpf")]
 pub mod classifier;
 
-// The generic Linux object carries the local-output SOCKET_FILTER. The GKI
-// variant keeps only the existing TC classifier so its compatibility surface
-// is unchanged. Host tests compile the parser for unit coverage.
+// Keep the local-output socket filter and loopback TCX program out of GKI.
+// Host tests compile both packet parsers.
 #[cfg(any(all(target_arch = "bpf", not(feature = "gki")), test))]
 pub mod local_tcp;
+#[cfg(any(all(target_arch = "bpf", not(feature = "gki")), test))]
+mod udp_socket;
 
 #[cfg(target_arch = "bpf")]
 #[panic_handler]

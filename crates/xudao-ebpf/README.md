@@ -4,9 +4,10 @@ Experimental ABI 3 and TC ingress classifier for CIDR DIRECT, conditional IPv4
 TCP DIRECT, and guarded IPv4 UDP delivery. The 5% performance regression gate
 remains open. [Benchmark results and limits](../../docs/ebpf-port-rules.md#benchmark)
 
-The crate is host-buildable: non-BPF targets compile only `src/abi.rs`.
-The classifier and the `aya-ebpf` dependency are compiled only for
-`bpfel-unknown-none`.
+The generic Linux object also carries the local-output TCP socket filter and
+[`xudao_udp_sock`](../../docs/adr/0048-ebpf-udp-socket.md) for TCX ingress on
+loopback. The Android GKI variant keeps only the LAN classifier. Non-BPF
+builds compile the shared ABI, with packet parsers included in host tests.
 
 ## Host checks
 
@@ -56,5 +57,8 @@ bpftool btf dump file target/ebpf/xudao-ebpf.o format raw
 ```
 
 `llvm-readelf -S` must show `.BTF`, `.BTF.ext`, `.maps`, `classifier`, and
-`xudao_abi`. The loader checks the ABI version section, the four maps, and
-both LPM templates before loading the classifier.
+`xudao_abi`. The loader checks the ABI version section, the four classification
+maps, and both LPM templates. On Linux, `xudao_udp_abi` independently versions
+`XUDAO_UDP_SOCKS`. Version 1 is an unpinned two-entry sockmap with 32-bit keys
+and socket descriptors. Slot 0 holds IPv4 and slot 1 optionally holds IPv6.
+This program reads no rule maps and always returns `TCX_NEXT`.
