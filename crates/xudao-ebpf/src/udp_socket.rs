@@ -2,68 +2,17 @@
 
 use crate::abi::udp_socket::{REQUEST_MARK, V4, V6};
 
-// TC ingress on lo includes the synthetic Ethernet header. Never infer the
-// family from the IP version alone or accept a truncated UDP header.
-const ETH: usize = 14;
-const IP4: usize = 20;
-const IP6: usize = 40;
+use crate::loopback::{self, ETH, ETH_P_IP, ETH_P_IPV6, IP4, IP6};
+
 const UDP: usize = 8;
 const IPPROTO_UDP: u8 = 17;
-const ETH_P_IP: u32 = 0x0800u16.to_be() as u32;
-const ETH_P_IPV6: u32 = 0x86ddu16.to_be() as u32;
-
-#[inline(always)]
-fn requested(mark: u32, pkt_type: u32, vlan: u32, gso_size: u32, gso_segs: u32) -> bool {
-    mark == REQUEST_MARK && pkt_type == 0 && vlan == 0 && gso_size == 0 && gso_segs <= 1
-}
-
-#[inline(always)]
-fn unicast_v6(address: &[u8]) -> bool {
-    address[0] != 0xff
-        && address != [0; 16]
-        && !(address[..10] == [0; 10] && address[10..12] == [0xff; 2])
-}
 
 #[inline(always)]
 fn socket_slot(protocol: u32, frame: &[u8], frame_len: usize) -> Option<u32> {
-    let (slot, offset, length) = match protocol {
-        ETH_P_IP if frame.len() >= ETH + IP4 + UDP => {
-            let ip = &frame[ETH..];
-            let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
-            if frame[12..14] != [0x08, 0x00]
-                || ip[0] != 0x45
-                || ip[9] != IPPROTO_UDP
-                || u16::from_be_bytes([ip[6], ip[7]]) & 0xbfff != 0
-                || total < IP4 + UDP
-                || !(1..224).contains(&ip[12])
-                || !(1..224).contains(&ip[16])
-            {
-                return None;
-            }
-            (V4, ETH + IP4, total - IP4)
-        }
-        ETH_P_IPV6 if frame.len() >= ETH + IP6 + UDP => {
-            let ip = &frame[ETH..];
-            if frame[12..14] != [0x86, 0xdd]
-                || ip[0] >> 4 != 6
-                || ip[6] != IPPROTO_UDP
-                || !unicast_v6(&ip[8..24])
-                || !unicast_v6(&ip[24..40])
-            {
-                return None;
-            }
-            (
-                V6,
-                ETH + IP6,
-                usize::from(u16::from_be_bytes([ip[4], ip[5]])),
-            )
-        }
-        _ => return None,
-    };
+    let (offset, length) = loopback::transport(protocol, frame, frame_len, IPPROTO_UDP, UDP)?;
+    let slot = if protocol == ETH_P_IP { V4 } else { V6 };
     let udp = &frame[offset..];
-    if length < UDP
-        || offset + length != frame_len
-        || usize::from(u16::from_be_bytes([udp[4], udp[5]])) != length
+    if usize::from(u16::from_be_bytes([udp[4], udp[5]])) != length
         || udp[..2] == [0; 2]
         || udp[2..4] == [0; 2]
         || (slot == V6 && udp[6..8] == [0; 2])
@@ -75,13 +24,9 @@ fn socket_slot(protocol: u32, frame: &[u8], frame_len: usize) -> Option<u32> {
 
 #[cfg(target_arch = "bpf")]
 mod program {
-    use core::ptr;
-
     use aya_ebpf::{
-        EbpfContext,
-        bindings::{__sk_buff, tcx_action_base::TCX_NEXT},
+        bindings::tcx_action_base::TCX_NEXT,
         btf_maps::SockMap,
-        helpers::{bpf_map_lookup_elem, bpf_sk_assign, bpf_sk_release},
         macros::{btf_map, classifier},
         programs::TcContext,
     };
@@ -100,7 +45,7 @@ mod program {
     #[classifier]
     pub fn xudao_udp_sock(ctx: TcContext) -> i32 {
         if let Some(slot) = request(&ctx)
-            && assign(&ctx, slot)
+            && loopback::assign(&ctx, &XUDAO_UDP_SOCKS, slot, |_| true)
         {
             ctx.set_mark(ASSIGNED_MARK);
         }
@@ -109,42 +54,11 @@ mod program {
 
     #[inline(always)]
     fn request(ctx: &TcContext) -> Option<u32> {
-        // SAFETY: Aya supplies the verifier-checked TC context for this invocation.
-        let skb = unsafe { &*ctx.as_ptr().cast::<__sk_buff>() };
-        if !requested(
-            skb.mark,
-            skb.pkt_type,
-            skb.vlan_present,
-            skb.gso_size,
-            skb.gso_segs,
-        ) {
-            return None;
-        }
-        let len = skb.len as usize;
-        match skb.protocol {
+        let (protocol, len) = loopback::request::<REQUEST_MARK>(ctx)?;
+        match protocol {
             ETH_P_IP => socket_slot(ETH_P_IP, &ctx.load::<[u8; ETH + IP4 + UDP]>(0).ok()?, len),
             ETH_P_IPV6 => socket_slot(ETH_P_IPV6, &ctx.load::<[u8; ETH + IP6 + UDP]>(0).ok()?, len),
             _ => None,
-        }
-    }
-
-    #[inline(always)]
-    fn assign(ctx: &TcContext, slot: u32) -> bool {
-        // Aya's redirect_sk_lookup takes an SK_LOOKUP context. TC uses the skb
-        // form of the helper, with zero flags and its own reference on success.
-        // SAFETY: The BTF sockmap has u32 keys. Each non-null lookup returns
-        // one socket reference, released here once regardless of assignment.
-        unsafe {
-            let sk = bpf_map_lookup_elem(
-                ptr::from_ref(&XUDAO_UDP_SOCKS).cast_mut().cast(),
-                ptr::from_ref(&slot).cast(),
-            );
-            if sk.is_null() {
-                return false;
-            }
-            let result = bpf_sk_assign(ctx.as_ptr().cast(), sk, 0);
-            bpf_sk_release(sk);
-            result == 0
         }
     }
 }
@@ -180,6 +94,7 @@ mod tests {
 
     #[test]
     fn only_exact_requests_for_ordinary_host_packets_are_eligible() {
+        let requested = loopback::requested::<REQUEST_MARK>;
         assert!(requested(0x21, 0, 0, 0, 1));
         for mark in [0, 1, 2, 4, 8, 0x10, 0x20, 0x25, 0x121] {
             assert!(!requested(mark, 0, 0, 0, 1));

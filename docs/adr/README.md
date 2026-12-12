@@ -20,6 +20,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0038: eBPF enabled by default on Linux distributions](0038-ebpf-default-linux.md)
 - [0039: Local-output IPv4/IPv6 TCP DIRECT admission](0039-local-output-tcp-direct.md)
 - [0048: Deliver Linux transparent UDP to sockets without a TUN](0048-ebpf-udp-socket.md)
+- [0049: Deliver local Linux TCP to transparent sockets with eBPF](0049-ebpf-tcp-socket.md)
 
 ## Configuration
 
@@ -43,6 +44,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0040: Reducing peak daemon RSS](0040-peak-memory.md)
 - [0041: Detect loss of Linux transparent capture](0041-linux-capture-health.md)
 - [0044: Detect loss of Linux capture policy routing](0044-linux-capture-policy-routing.md)
+- [0050: Inspect Linux capture with `xudao status`](0050-linux-capture-status.md)
 
 ## Template
 

@@ -24,6 +24,9 @@ const BYPASS4_SET: &str = "bypass4";
 const ADMISSION_CHAIN: &str = "ebpf_admit";
 const TABLE_OWNER: &str = "xudao-datapath";
 const TCP_REDIRECT_COMMENT: &str = "xudao local tcp redirect";
+// Reserve these label indices across restarts, including builds without
+// eBPF. nft's unqualified list test matches ANY bit.
+const TCP_LABELS: [u8; 12] = [47, 55, 63, 72, 79, 86, 93, 100, 104, 108, 115, 119];
 const ROUTE_PROTOCOL: &str = "242";
 const IPV6_ROUTE_METRIC: &str = "1024";
 
@@ -34,6 +37,11 @@ mod health;
 mod local_tcp;
 mod policy;
 #[cfg(feature = "ebpf")]
+mod socket;
+mod status;
+#[cfg(feature = "ebpf")]
+mod tcp_socket;
+#[cfg(feature = "ebpf")]
 mod udp_socket;
 #[cfg(feature = "ebpf")]
 pub(crate) use fast_path::{
@@ -42,6 +50,9 @@ pub(crate) use fast_path::{
 use health::{Listing, table_listing};
 #[cfg(feature = "ebpf")]
 pub(crate) use local_tcp::LocalTcpHook;
+pub use status::{CaptureStatus, capture_status};
+#[cfg(feature = "ebpf")]
+pub(crate) use tcp_socket::{TcpSocketCapture, TcpSocketUdp, prepare_tcp_socket};
 
 const BYPASS_V4: &[&str] = &[
     "0.0.0.0/8",
@@ -247,8 +258,14 @@ pub(crate) struct Guard {
     handle: Option<u64>,
     rules: Vec<health::Rule>,
     routes: Vec<PolicyRoute>,
-    // A dormant UDP claim can be held until policy cleanup finishes.
+    // Retain a dormant socket claim until both links and all routes are gone.
     hold_reservation: bool,
+    #[cfg(feature = "ebpf")]
+    sockets: socket::Mode,
+    #[cfg(feature = "ebpf")]
+    socket_rules: socket::BaseRules,
+    #[cfg(feature = "ebpf")]
+    tcp_link: Option<Box<crate::ebpf::TcpSocketLink>>,
     #[cfg(feature = "ebpf")]
     udp_link: Option<Box<crate::ebpf::UdpSocketLink>>,
 }
@@ -260,16 +277,46 @@ impl Guard {
         link: crate::ebpf::UdpSocketLink,
     ) -> Result<Self, DataPathError> {
         self.udp_link = Some(Box::new(link));
+        self.activate_sockets()
+    }
+
+    #[cfg(feature = "ebpf")]
+    pub(crate) fn activate_tcp_socket(
+        mut self,
+        tcp_link: crate::ebpf::TcpSocketLink,
+        udp_link: Option<crate::ebpf::UdpSocketLink>,
+    ) -> Result<Self, DataPathError> {
+        self.tcp_link = Some(Box::new(tcp_link));
+        self.udp_link = udp_link.map(Box::new);
+        self.activate_sockets()
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn activate_sockets(self) -> Result<Self, DataPathError> {
+        if !self.hold_reservation
+            || self.sockets.tcp != self.tcp_link.is_some()
+            || self.sockets.udp != self.udp_link.is_some()
+        {
+            return Err(DataPathError::NftCapture(
+                "socket links do not match reserved capture",
+            ));
+        }
         self.activate()
     }
 
     fn activate(mut self) -> Result<Self, DataPathError> {
         if self.hold_reservation {
-            // The table may have been replaced during TCX attachment.
-            self.verify_owner()?;
-            // An I/O error can leave the result of the transaction unknown.
-            // From here on, stop potentially active hooks before detaching.
+            // An administrator may have activated or replaced the reservation
+            // during attachment. Stop potentially active hooks on every error.
             self.hold_reservation = false;
+            let deadline = health::deadline();
+            policy::check(&self.routes, deadline)?;
+            #[cfg(feature = "ebpf")]
+            {
+                self.check_links()?;
+                self.sockets.recheck(&self, deadline)?;
+            }
+            current_table(deadline)?.check_dormant(&self.owner, self.handle, &self.rules)?;
         }
         run_nft(&format!("add table inet {TABLE_NAME}\n"))?;
         Ok(self)
@@ -280,6 +327,18 @@ impl Guard {
         current_table(deadline)?.check(&self.owner, self.handle, &self.rules)?;
         policy::check(&self.routes, deadline)?;
         #[cfg(feature = "ebpf")]
+        {
+            self.check_links()?;
+            self.sockets.recheck(self, deadline)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "ebpf")]
+    fn check_links(&self) -> Result<(), DataPathError> {
+        if let Some(link) = &self.tcp_link {
+            link.check().map_err(DataPathError::TcpSocketLink)?;
+        }
         if let Some(link) = &self.udp_link {
             link.check().map_err(DataPathError::UdpSocketLink)?;
         }
@@ -296,17 +355,8 @@ impl Guard {
             .then_some(table.handle))
     }
 
-    fn verify_owner(&self) -> Result<(), DataPathError> {
-        if self.owned_handle()?.is_none() {
-            return Err(DataPathError::NftOwnership(
-                "inet xudao changed during setup".into(),
-            ));
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "ebpf")]
-    fn stop_udp_socket(&mut self) -> Result<(), DataPathError> {
+    fn stop_sockets(&mut self) -> Result<(), DataPathError> {
         let Some(handle) = self.owned_handle()? else {
             // The old hooks are already gone. Never toggle a replacement by name.
             self.hold_reservation = true;
@@ -361,10 +411,10 @@ impl Drop for Guard {
     fn drop(&mut self) {
         #[cfg(feature = "ebpf")]
         if !self.hold_reservation
-            && self.udp_link.is_some()
-            && let Err(error) = self.stop_udp_socket()
+            && (self.tcp_link.is_some() || self.udp_link.is_some())
+            && let Err(error) = self.stop_sockets()
         {
-            tracing::warn!(%error, "could not retain dormant UDP socket reservation");
+            tracing::warn!(%error, "could not retain dormant socket reservation");
         }
         // Ordinary capture and a failed reservation swap still require an
         // immediate handle-checked delete before any consumers go away.
@@ -372,7 +422,7 @@ impl Drop for Guard {
             self.release_table();
         }
         #[cfg(feature = "ebpf")]
-        drop(self.udp_link.take());
+        drop((self.tcp_link.take(), self.udp_link.take()));
         policy::remove(&self.routes);
         if self.hold_reservation {
             self.release_table();
@@ -540,6 +590,7 @@ pub(crate) fn apply(
         block_quic,
         ipv6_tcp,
         udp.map_or(Capture::Tcp, Capture::Tun),
+        None,
     )?
     .activate()
 }
@@ -564,13 +615,56 @@ pub(crate) fn prepare_udp_socket(
     ipv6_tcp: bool,
     udp: SocketCapture<'_>,
 ) -> Result<Guard, DataPathError> {
-    if udp.v4_port == 0 || udp.v6_port == Some(0) {
-        return Err(DataPathError::ZeroPort);
+    prepare_capture(port, dns, block_quic, ipv6_tcp, Capture::Socket(udp), None)
+}
+
+fn tcp_labels() -> String {
+    TCP_LABELS.map(|bit| bit.to_string()).join(" | ")
+}
+
+fn tcp_owner_match() -> String {
+    let bits = tcp_labels();
+    format!("ct label & ({bits}) == ({bits})")
+}
+
+// A confirmed SYN can outlive the table and its listener. Its empty DNAT
+// binding skips output_nat even on retransmission. Protect that connection
+// on every legacy capture path, including optional socket fallback.
+fn install_capture(
+    mut batch: String,
+    tcp_socket: bool,
+    mut install: impl FnMut(&str) -> Result<(), DataPathError>,
+) -> Result<bool, DataPathError> {
+    if tcp_socket {
+        install(&batch)?;
+        return Ok(false);
     }
-    let guard = prepare_capture(port, dns, block_quic, ipv6_tcp, Capture::Socket(udp))?;
-    // The classifier starts consuming requests as soon as it attaches.
-    guard.verify_owner()?;
-    Ok(guard)
+    let base = batch.len();
+    let guard = format!(
+        "add rule inet {TABLE_NAME} stale_tcp meta l4proto tcp ct direction original {} drop",
+        tcp_owner_match()
+    );
+    batch.push_str(&format!(
+        "add chain inet {TABLE_NAME} stale_tcp {{ type filter hook output priority -99; }}\n{guard}\n"
+    ));
+    match install(&batch) {
+        Ok(()) => Ok(true),
+        // Without connlabel support this kernel cannot have selected a flow.
+        // Retry only a specific rejection of the read-only guard. nft rolls
+        // back the entire first batch, including the exclusive table claim.
+        Err(DataPathError::CommandFailed { stderr, .. })
+            if stderr
+                .lines()
+                .zip(stderr.lines().skip(1))
+                .any(|(message, line)| {
+                    message.ends_with("Operation not supported") && line.trim() == guard
+                }) =>
+        {
+            install(&batch[..base])?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn prepare_capture(
@@ -579,25 +673,57 @@ fn prepare_capture(
     block_quic: bool,
     ipv6_tcp: bool,
     capture: Capture<'_>,
+    tcp: Option<TcpRules>,
 ) -> Result<Guard, DataPathError> {
     if port == 0 {
+        return Err(DataPathError::ZeroPort);
+    }
+    #[cfg(feature = "ebpf")]
+    if let Capture::Socket(udp) = capture
+        && (udp.v4_port == 0 || udp.v6_port == Some(0))
+    {
         return Err(DataPathError::ZeroPort);
     }
 
     reconcile_table()?;
     let ipv6_local = capture.needs_ipv6_local_route(ipv6_tcp);
-    let hold_reservation = match capture {
-        #[cfg(feature = "ebpf")]
-        Capture::Socket(_) => {
-            udp_socket::check_reservation(ipv6_local)?;
-            true
-        }
-        Capture::Tcp | Capture::Tun(_) => false,
+    let tcp_socket = tcp.is_some();
+    #[cfg(feature = "ebpf")]
+    let sockets = socket::Mode {
+        tcp: tcp_socket,
+        udp: matches!(capture, Capture::Socket(_)),
     };
+    #[cfg(feature = "ebpf")]
+    let hold_reservation = sockets.tcp || sockets.udp;
+    #[cfg(not(feature = "ebpf"))]
+    let hold_reservation = false;
+    #[cfg(feature = "ebpf")]
+    if hold_reservation {
+        sockets.check_reservation(ipv6_local)?;
+    }
     let owner = capture.owner();
     // Claim the table exclusively before touching routes. Activate its hooks
     // only once every family they can mark has a policy route and rule.
-    run_nft(&script(port, dns, block_quic, ipv6_tcp, capture))?;
+    let batch = capture_script(
+        port,
+        dns,
+        block_quic,
+        ipv6_tcp,
+        capture,
+        tcp.unwrap_or_default(),
+    );
+    #[cfg(feature = "ebpf")]
+    let mut receipt = Vec::new();
+    let stale_guard = install_capture(batch, tcp_socket, |batch| {
+        // Capture the rules from our transaction. A later listing alone could
+        // include foreign writes that raced with the dormant table setup.
+        #[cfg(feature = "ebpf")]
+        if hold_reservation {
+            receipt = nft_batch_output(&["-a", "-e", "-s", "-j", "-f", "-"], batch)?;
+            return Ok(());
+        }
+        run_nft(batch)
+    })?;
     let mut guard = Guard {
         owner,
         handle: None,
@@ -605,17 +731,30 @@ fn prepare_capture(
         routes: Vec::new(),
         hold_reservation,
         #[cfg(feature = "ebpf")]
+        sockets,
+        #[cfg(feature = "ebpf")]
+        socket_rules: socket::BaseRules::new(),
+        #[cfg(feature = "ebpf")]
+        tcp_link: None,
+        #[cfg(feature = "ebpf")]
         udp_link: None,
     };
+
     // Record the dormant base rules before any eBPF scope can add its jumps.
+    #[cfg(feature = "ebpf")]
+    if hold_reservation {
+        let (handle, rules) = socket::base_rules(&receipt, &guard.owner)?;
+        guard.handle = Some(handle);
+        guard.socket_rules = rules;
+    }
     let installed = current_table(health::deadline())?;
-    if !installed.table.owned_by(&guard.owner, None) {
+    if !installed.table.owned_by(&guard.owner, guard.handle) {
         return Err(DataPathError::NftOwnership(
             "inet xudao changed during setup".into(),
         ));
     }
     guard.handle = Some(installed.table.handle);
-    guard.rules = installed.capture_rules(capture, block_quic)?;
+    guard.rules = installed.capture_rules(capture, block_quic, tcp_socket, stale_guard)?;
     for ipv6 in [false, true] {
         if ipv6 && !ipv6_local {
             continue;
@@ -644,6 +783,14 @@ fn prepare_capture(
             route.install()?;
             guard.routes.push(route);
         }
+    }
+    if hold_reservation {
+        // TCX starts consuming requests as soon as a link is attached.
+        current_table(health::deadline())?.check_dormant(
+            &guard.owner,
+            guard.handle,
+            &guard.rules,
+        )?;
     }
     Ok(guard)
 }
@@ -725,6 +872,14 @@ fn mark_number(value: &Value) -> Option<u32> {
 }
 
 #[derive(Default)]
+struct TcpRules {
+    direct_guard: &'static str,
+    loopback: String,
+    selection: String,
+    extra_chains: String,
+}
+
+#[derive(Default)]
 struct UdpRules {
     direct_guard: &'static str,
     loopback: String,
@@ -733,12 +888,31 @@ struct UdpRules {
     extra_chains: String,
 }
 
+#[cfg(test)]
 fn script(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
     ipv6_tcp: bool,
     capture: Capture<'_>,
+) -> String {
+    capture_script(
+        port,
+        dns,
+        block_quic,
+        ipv6_tcp,
+        capture,
+        TcpRules::default(),
+    )
+}
+
+fn capture_script(
+    port: u16,
+    dns: Option<DnsRedirect>,
+    block_quic: bool,
+    ipv6_tcp: bool,
+    capture: Capture<'_>,
+    tcp: TcpRules,
 ) -> String {
     let dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
@@ -802,11 +976,11 @@ fn script(
     }}
 
     chain {DIRECT_CHAIN} {{
-{direct_guard}{direct}    }}
+{tcp_guard}{direct_guard}{direct}    }}
 
     chain {PREROUTING_CHAIN} {{
         type filter hook prerouting priority mangle; policy accept;
-{loopback}        meta mark {MARK:#x} return
+{tcp_loopback}{loopback}        meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
 {ingress_bypass}        ip daddr @{BYPASS4_SET} return
         ip6 daddr {{ {v6} }} return
@@ -818,10 +992,14 @@ fn script(
         meta mark {OUTBOUND_MARK:#x} return
 {dns_nat}{v6_nat_return}        ip daddr {{ {v4} }} return
         ip6 daddr {{ {v6} }} return
-        meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
+{tcp_selection}        meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
     }}
-{udp_output}{quic_output}{extra_chains}}}
+{udp_output}{quic_output}{extra_chains}{tcp_chains}}}
 "#,
+        tcp_guard = tcp.direct_guard,
+        tcp_loopback = tcp.loopback,
+        tcp_selection = tcp.selection,
+        tcp_chains = tcp.extra_chains,
         direct_guard = udp.direct_guard,
         loopback = udp.loopback,
         ingress_bypass = udp.ingress_bypass,
@@ -960,7 +1138,12 @@ fn run_nft(script: &str) -> Result<(), DataPathError> {
 }
 
 fn run_nft_batch(args: &[&str], script: &str) -> Result<(), DataPathError> {
-    let mut child = Command::new("nft")
+    nft_batch_output(args, script).map(drop)
+}
+
+fn nft_batch_output(args: &[&str], script: &str) -> Result<Vec<u8>, DataPathError> {
+    let mut child = Command::new(NFT_PROGRAM)
+        .env("LC_ALL", "C")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -983,7 +1166,7 @@ fn run_nft_batch(args: &[&str], script: &str) -> Result<(), DataPathError> {
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    Ok(())
+    Ok(output.stdout)
 }
 
 /// nft reports missing tables or chains with this message. Under `LC_ALL=C` it
@@ -1084,6 +1267,30 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ebpf")]
+    pub(super) fn packets(comment: &str) -> u64 {
+        let listing = nft_command(&["-j", "list", "ruleset"]).unwrap();
+        assert!(listing.status.success());
+        let nft: Value = serde_json::from_slice(&listing.stdout).unwrap();
+        let counts: Vec<_> = nft["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| &item["rule"])
+            .filter(|rule| rule["comment"] == comment)
+            .map(|rule| {
+                rule["expr"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|stmt| stmt["counter"]["packets"].as_u64())
+                    .unwrap()
+            })
+            .collect();
+        assert!(!counts.is_empty(), "{comment}");
+        counts.iter().sum()
+    }
+
     pub(super) fn chain_body<'a>(script: &'a str, chain: &str) -> &'a str {
         let needle = format!("chain {chain} ");
         let start = script.find(&needle).expect("chain present");
@@ -1131,17 +1338,21 @@ mod tests {
         dormant(&prepared);
         drop(prepared);
         assert!(listing().is_none());
-        udp_socket::check_reservation(true).unwrap();
+        let mode = socket::Mode {
+            tcp: false,
+            udp: true,
+        };
+        mode.check_reservation(true).unwrap();
 
         let mut active = prepare().activate().unwrap();
         active.check_capture().unwrap();
         let original = active.handle;
-        active.stop_udp_socket().unwrap();
+        active.stop_sockets().unwrap();
         assert_ne!(active.handle, original);
         dormant(&active);
         drop(active);
         assert!(listing().is_none());
-        udp_socket::check_reservation(true).unwrap();
+        mode.check_reservation(true).unwrap();
 
         // A restored table can copy our exact comment, but not our handle.
         for shutdown in [false, true] {
@@ -1159,7 +1370,7 @@ mod tests {
             .unwrap();
             let replacement = listing().unwrap();
             if shutdown {
-                guard.stop_udp_socket().unwrap();
+                guard.stop_sockets().unwrap();
                 drop(guard);
             } else {
                 assert!(matches!(
@@ -1169,7 +1380,7 @@ mod tests {
             }
             assert_eq!(listing().unwrap(), replacement);
             run_nft("delete table inet xudao\n").unwrap();
-            udp_socket::check_reservation(true).unwrap();
+            mode.check_reservation(true).unwrap();
         }
     }
 
@@ -1203,6 +1414,38 @@ mod tests {
             (json!({"src": "all", "table": "main"}), false),
         ] {
             assert_eq!(rule_excludes_mark(&rule, UDP_MARK), disjoint, "{rule}");
+        }
+    }
+
+    #[test]
+    fn only_unsupported_connlabels_can_omit_the_legacy_guard() {
+        let base = script(7891, None, false, true, Tcp);
+        for (socket, reason, expected_retry) in [
+            (false, "Operation not supported", true),
+            (false, "Operation not permitted", false),
+            (false, "No buffer space available", false),
+            (true, "Operation not supported", false),
+        ] {
+            let mut calls = 0;
+            let result = install_capture(base.clone(), socket, |batch| {
+                calls += 1;
+                if calls > 1 {
+                    assert_eq!(batch, base);
+                    return Ok(());
+                }
+                let line = batch.lines().last().unwrap();
+                if !socket {
+                    assert!(line.contains(&tcp_owner_match()));
+                    assert!(!line.contains("ct mark"));
+                }
+                Err(DataPathError::CommandFailed {
+                    program: NFT_PROGRAM,
+                    args: "-f -".into(),
+                    stderr: format!("Error: Could not process rule: {reason}\n{line}\n^^^^"),
+                })
+            });
+            assert_eq!(matches!(result, Ok(false)), expected_retry);
+            assert_eq!(calls, if expected_retry { 2 } else { 1 });
         }
     }
 

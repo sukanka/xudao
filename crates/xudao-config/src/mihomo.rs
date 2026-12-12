@@ -437,6 +437,8 @@ struct MihomoEbpf {
     local_tcp: bool,
     #[serde(default, alias = "udp-socket", deserialize_with = "crate::present")]
     udp_socket: Option<bool>,
+    #[serde(default, alias = "tcp-socket", deserialize_with = "crate::present")]
+    tcp_socket: Option<bool>,
     #[serde(default)]
     require: bool,
     #[serde(default, alias = "max-rules")]
@@ -582,6 +584,7 @@ impl MihomoConfig {
             yaml.enable = ebpf.enable.or(yaml.enable);
             yaml.local_tcp = ebpf.local_tcp.unwrap_or(yaml.local_tcp);
             yaml.udp_socket = ebpf.udp_socket.or(yaml.udp_socket);
+            yaml.tcp_socket = ebpf.tcp_socket.or(yaml.tcp_socket);
             yaml.require = ebpf.require.unwrap_or(yaml.require);
             yaml.max_rules = ebpf.max_rules.or(yaml.max_rules);
             if let Some(interfaces) = ebpf.interfaces {
@@ -2664,6 +2667,7 @@ fn convert_ebpf(
         interfaces: ebpf.interfaces,
         local_tcp: ebpf.local_tcp,
         udp_socket: ebpf.udp_socket.unwrap_or(false),
+        tcp_socket: ebpf.tcp_socket.unwrap_or(false),
         require: ebpf.require,
         max_rules: ebpf.max_rules.unwrap_or(EBPF_MAX_RULES_DEFAULT),
     }
@@ -3685,70 +3689,99 @@ rules: ['MATCH,DIRECT']
         );
     }
 
-    #[test]
-    fn parses_udp_socket_and_alias() {
-        for key in ["udp_socket", "udp-socket"] {
-            let loaded = crate::parse_mihomo(&ebpf_yaml(&format!(
-                "tun:\n  enable: true\nebpf:\n  enable: true\n  {key}: true"
-            )))
-            .expect("config should load");
-            let ebpf = &loaded.config.ebpf;
-            assert!(ebpf.udp_socket, "{key}");
-            assert!(ebpf.udp_socket_requested(), "{key}");
-            assert!(ebpf.any_attachment_requested(), "{key}");
-            assert!(ebpf.interfaces.is_empty(), "{key}");
-            assert!(!ebpf.local_tcp_requested(), "{key}");
-            assert!(!ebpf.attachment_requested(), "{key}");
+    fn socket_flags(ebpf: &EbpfConfig, field: &str) -> (bool, bool) {
+        match field {
+            "udp_socket" => (ebpf.udp_socket, ebpf.udp_socket_requested()),
+            "tcp_socket" => (ebpf.tcp_socket, ebpf.tcp_socket_requested()),
+            other => panic!("unexpected socket field {other}"),
         }
     }
 
     #[test]
-    fn udp_socket_satisfies_require_without_interfaces() {
-        let loaded = crate::parse_mihomo(&ebpf_yaml(
-            "tun:\n  enable: true\nebpf:\n  enable: true\n  udp_socket: true\n  require: true",
-        ))
-        .expect("config should load");
-        assert!(loaded.config.ebpf.udp_socket_requested());
+    fn parses_socket_delivery_and_alias() {
+        for field in ["udp_socket", "tcp_socket"] {
+            let alias = field.replace('_', "-");
+            for key in [field, alias.as_str()] {
+                let loaded = crate::parse_mihomo(&ebpf_yaml(&format!(
+                    "tun:\n  enable: true\nebpf:\n  enable: true\n  {key}: true"
+                )))
+                .expect("config should load");
+                let ebpf = &loaded.config.ebpf;
+                let (set, requested) = socket_flags(ebpf, field);
+                assert!(set && requested, "{key}");
+                let other = if field == "udp_socket" {
+                    "tcp_socket"
+                } else {
+                    "udp_socket"
+                };
+                assert!(!socket_flags(ebpf, other).1, "{key}");
+                assert!(ebpf.any_attachment_requested(), "{key}");
+                assert!(ebpf.interfaces.is_empty(), "{key}");
+                assert!(!ebpf.local_tcp_requested(), "{key}");
+                assert!(!ebpf.attachment_requested(), "{key}");
+            }
+        }
     }
 
     #[test]
-    fn disabled_udp_socket_is_inert_with_a_warning() {
-        let loaded = crate::parse_mihomo(&ebpf_yaml(
-            "tun:\n  enable: true\nebpf:\n  enable: false\n  udp_socket: true",
-        ))
-        .expect("config should load");
-        assert!(!loaded.config.ebpf.udp_socket_requested());
-        assert!(
-            loaded
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("socket-based UDP delivery is inert")),
-            "{:?}",
-            loaded.warnings
-        );
+    fn socket_delivery_satisfies_require_without_interfaces() {
+        for field in ["udp_socket", "tcp_socket"] {
+            let loaded = crate::parse_mihomo(&ebpf_yaml(&format!(
+                "tun:\n  enable: true\nebpf:\n  enable: true\n  {field}: true\n  require: true"
+            )))
+            .expect("config should load");
+            assert!(socket_flags(&loaded.config.ebpf, field).1, "{field}");
+        }
     }
 
     #[test]
-    fn udp_socket_requires_an_enabled_tun_capture_switch() {
-        let error = parse_ebpf_error("ebpf:\n  enable: true\n  udp_socket: true");
-        assert!(
-            error.contains("ebpf.udp_socket requires tun.enable = true"),
-            "{error}"
-        );
-        assert!(error.contains("[ebpf-udp-socket-tun]"), "{error}");
-
-        let error =
-            parse_ebpf_error("tun:\n  enable: false\nebpf:\n  enable: true\n  udp_socket: true");
-        assert!(error.contains("[ebpf-udp-socket-tun]"), "{error}");
+    fn disabled_socket_delivery_is_inert_with_a_warning() {
+        for (field, warning) in [
+            ("udp_socket", "socket-based UDP delivery is inert"),
+            ("tcp_socket", "socket-based TCP delivery is inert"),
+        ] {
+            let loaded = crate::parse_mihomo(&ebpf_yaml(&format!(
+                "tun:\n  enable: true\nebpf:\n  enable: false\n  {field}: true"
+            )))
+            .expect("config should load");
+            assert!(!socket_flags(&loaded.config.ebpf, field).1, "{field}");
+            assert!(
+                loaded.warnings.iter().any(|line| line.contains(warning)),
+                "{field}: {:?}",
+                loaded.warnings
+            );
+        }
     }
 
     #[test]
-    fn rejects_null_or_non_boolean_udp_socket() {
-        for value in ["null", "'true'", "1"] {
+    fn socket_delivery_requires_an_enabled_tun_capture_switch() {
+        for (field, code) in [
+            ("udp_socket", "[ebpf-udp-socket-tun]"),
+            ("tcp_socket", "[ebpf-tcp-socket-tun]"),
+        ] {
+            let error = parse_ebpf_error(&format!("ebpf:\n  enable: true\n  {field}: true"));
+            assert!(
+                error.contains(&format!("ebpf.{field} requires tun.enable = true")),
+                "{field}: {error}"
+            );
+            assert!(error.contains(code), "{field}: {error}");
+
             let error = parse_ebpf_error(&format!(
-                "tun:\n  enable: true\nebpf:\n  enable: true\n  udp_socket: {value}"
+                "tun:\n  enable: false\nebpf:\n  enable: true\n  {field}: true"
             ));
-            assert!(error.contains("boolean"), "value {value}: {error}");
+            assert!(error.contains(code), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_null_or_non_boolean_socket_delivery() {
+        for field in ["udp_socket", "tcp_socket"] {
+            for value in ["null", "'true'", "1"] {
+                let error = parse_ebpf_error(&format!(
+                    "tun:\n  enable: true\nebpf:\n  enable: true\n  {field}: {value}"
+                ));
+                assert!(error.contains("boolean"), "{field} {value}: {error}");
+            }
         }
     }
 

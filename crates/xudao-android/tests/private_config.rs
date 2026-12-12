@@ -281,6 +281,12 @@ fn reports_stable_argument_config_and_unsupported_errors() {
         ("bad.yaml", "ebpf: {enable: true, local_tcp: true}", 10),
         (
             "bad.toml",
+            "version = 1\n[ebpf]\nenable = false\ntcp_socket = true",
+            10,
+        ),
+        ("bad.yaml", "ebpf: {enable: false, tcp-socket: true}", 10),
+        (
+            "bad.toml",
             "version = 1\n[ebpf]\nenable = false\nudp_socket = true",
             10,
         ),

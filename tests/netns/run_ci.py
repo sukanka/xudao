@@ -16,6 +16,7 @@ TESTS = {
         "ebpf_forwarded_netns", "ebpf_port_rules_netns",
         "local_tcp_direct_netns", "local_tcp_direct_service_netns",
         "ebpf_udp_socket_netns", "ebpf_udp_socket_local_tcp_netns",
+        "ebpf_tcp_socket_netns", "ebpf_tcp_socket_combined_netns",
     ],
     "ebpf_netns": ["ebpf_direct_lifecycle_in_netns"],
 }
@@ -57,7 +58,7 @@ def main():
         probe, env={"PATH": NETNS_PATH}, capture_output=True, timeout=5
     ).returncode:
         raise SystemExit(
-            "UDP socket fixtures require Python 3.12+ with os.setns and os.CLONE_NEWNET"
+            "TCP and UDP socket fixtures require Python 3.12+ with os.setns and os.CLONE_NEWNET"
         )
     build = [
         "cargo", "test", "--locked", "-p", "xudao-core", "-p", "xudao-datapath",

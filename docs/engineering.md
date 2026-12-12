@@ -62,7 +62,7 @@ Build and verify the generic Linux object before building the daemon. Use
 
 ```sh
 cargo xtask ebpf build         # target/ebpf/xudao-ebpf.o
-cargo xtask ebpf verify        # checks both the outer and nested ELF sections
+cargo xtask ebpf verify        # checks all three ELF section tables
 cargo xtask ebpf build --gki   # target/ebpf/xudao-ebpf-gki.o
 cargo xtask ebpf verify --gki
 cargo build --release -p xudao # default features include eBPF
@@ -75,14 +75,16 @@ cargo build --release -p xudao --no-default-features  # lean, no aya
   `CARGO_TARGET_BPFEL_UNKNOWN_NONE_LINKER`, `PATH`, or `~/.cargo/bin`.
   `crates/xudao-ebpf/build-ebpf.sh` is the equivalent script for the generic
   object and also honors `BPF_LINKER`.
-- The generic build embeds a UDP-only ELF in `xudao_udp_elf` on its second
-  pass. `cargo xtask ebpf verify` reads both ELF section tables directly. It
-  checks `classifier`, `.maps`, `.BTF` and the respective ABI section in each
-  ELF, plus `socket` in the outer object. `verify --gki` expects only the LAN
-  classifier and rejects the local TCP and nested UDP sections.
+- The generic build takes three passes. The first two build the UDP and TCP
+  socket ELFs separately. The final pass embeds them in the classifier as
+  `xudao_udp_elf` and `xudao_tcp_elf`. `cargo xtask ebpf verify` checks all
+  three ELFs for the expected programs, maps, BTF bounds and ABI versions,
+  including the local TCP `socket` program in the outer object.
+  `verify --gki` expects only the LAN classifier and rejects the local TCP and
+  nested UDP/TCP sections.
 - A legacy four-map ABI 3 object still works for classification. Generic
-  verification requires the nested ELF. Rebuild the object and then the daemon
-  for UDP socket support. [Object layout](../crates/xudao-ebpf/README.md#ebpf-object)
+  verification requires the nested ELFs. Rebuild the object and then the daemon
+  for UDP or TCP socket support. [Object layout](../crates/xudao-ebpf/README.md#ebpf-object)
 - The build uses `bpfel-unknown-none`, `-Z build-std=core`, `panic=abort`,
   `opt-level=3`, LTO, and one codegen unit. `xtask` sets `RUSTFLAGS` to
   `-C debuginfo=2 -C link-arg=--btf`. The output is a relocatable object with
@@ -228,6 +230,16 @@ has its own ABI version in `xudao_udp_abi`. Reserve nftables and
 policy routing before attaching TCX ingress on `lo`. Keep both the link and
 sockets alive across rule reloads. [ADR 0048](adr/0048-ebpf-udp-socket.md)
 
+Only `ebpf.tcp_socket` loads `xudao_tcp_elf`, independent of the UDP ELF, and
+attaches its own TCX ingress program to `lo`. nftables checks the full
+`TCP_LABELS` signature before skipping REDIRECT. `ct mark 0x40` is diagnostic.
+For exact skb mark `0x41`, TCX assigns an ordinary SYN only if
+`bpf_skc_lookup_tcp` finds no socket. Prerouting TPROXY handles wildcard
+listener collisions, other misses and established segments.
+The Android GKI object is unchanged and remains classifier-only. Rebuild the
+generic object with `cargo xtask ebpf build` and check both nested ELFs with
+`cargo xtask ebpf verify`. [ADR 0049](adr/0049-ebpf-tcp-socket.md)
+
 ## 11. Android and JNI
 
 - Keep the JNI surface tiny: start, stop, update config, stats, event callbacks.
@@ -314,6 +326,21 @@ sockets alive across rule reloads. [ADR 0048](adr/0048-ebpf-udp-socket.md)
   failure and cleanup. It tests hybrid fallback when TUN is already available.
   `combined` tests local TCP DIRECT alongside UDP delivery and checks that
   losing the owned TCX link causes a nonzero exit. Both use an empty LAN list.
+
+  The [TCP socket fixture](../tests/netns/ebpf_tcp_socket.py) also needs
+  conntrack labels and `bpf_skc_lookup_tcp`. `no-plan` requires a TUN for UDP.
+  `combined` uses UDP sockets and local TCP DIRECT without a TUN.
+
+  ```sh
+  sudo -n python3 -B tests/netns/ebpf_tcp_socket.py --run --bin /absolute/path/to/xudao
+  sudo -n python3 -B tests/netns/ebpf_tcp_socket.py --run --profile combined --bin /absolute/path/to/xudao
+  ```
+
+  Both profiles passed in isolated IPv4/IPv6 namespaces on Linux 7.3.8.
+  They distinguish TCX assignment, TPROXY SYN fallback and established
+  delivery from OUTPUT REDIRECT, and check peer and tuple metadata, reload,
+  independent fallback, required rollback and cleanup. `combined` also tests
+  TCX link loss. [Functional results](adr/0049-ebpf-tcp-socket.md#verification)
 
 - Linux host tests cover Android descriptor ownership, cancellable I/O, UDP/DNS
   dispatch, and pre-bind socket approval and revocation. Explicitly run the

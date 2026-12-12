@@ -30,6 +30,7 @@ xudao-config = { path = "../xudao-config" }
 xudao-core = { path = "../xudao-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+serde_json.workspace = true
 xudao-datapath = { path = "../xudao-datapath" }
 
 [dev-dependencies]

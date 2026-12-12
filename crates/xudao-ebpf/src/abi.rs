@@ -1,7 +1,7 @@
 //! Shared ABI between the eBPF classifier and the userspace loader.
 //!
 //! Changes to a layout, map name, or counter index require a new version of
-//! the corresponding ABI. Loopback UDP assignment is independent of the
+//! the corresponding ABI. Loopback socket assignment is independent of the
 //! classification maps and their publication protocol.
 
 use core::mem::{offset_of, size_of};
@@ -27,6 +27,27 @@ pub mod udp_socket {
     const _: () = {
         assert!(PROGRAM_NAME.len() <= 15 && MAP_NAME.len() <= 15);
         assert!(V4 == 0 && V6 == 1 && SLOTS == 2);
+    };
+}
+
+/// Linux loopback SYN assignment. Each enabled family has a private listener.
+pub mod tcp_socket {
+    pub const ABI_VERSION: u32 = 1;
+    pub const ABI_SECTION: &str = "xudao_tcp_abi";
+    pub const OBJECT_SECTION: &str = "xudao_tcp_elf";
+    pub const PROGRAM_NAME: &str = "xudao_tcp_sock";
+    pub const MAP_NAME: &str = "XUDAO_TCP_SOCKS";
+    pub const V4: u32 = 0;
+    pub const V6: u32 = 1;
+    pub const SLOTS: u32 = 2;
+    pub const CONNTRACK_MARK: u32 = 0x40;
+    pub const REQUEST_MARK: u32 = 0x41;
+    pub const ASSIGNED_MARK: u32 = 0x1;
+
+    const _: () = {
+        assert!(PROGRAM_NAME.len() <= 15 && MAP_NAME.len() <= 15);
+        assert!(V4 == 0 && V6 == 1 && SLOTS == 2);
+        assert!(REQUEST_MARK == CONNTRACK_MARK | ASSIGNED_MARK);
     };
 }
 
@@ -144,7 +165,13 @@ pub const fn generation_slot(generation: u32) -> u32 {
 }
 
 /// Parsed transport, supplied only for an ordinary IPv4 packet.
-#[cfg(any(test, all(target_arch = "bpf", not(feature = "udp-socket-object"))))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "bpf",
+        not(any(feature = "tcp-socket-object", feature = "udp-socket-object"))
+    )
+))]
 #[derive(Clone, Copy)]
 pub(crate) enum Transport4 {
     Tcp(u16),
@@ -152,7 +179,13 @@ pub(crate) enum Transport4 {
 }
 
 /// Select the rule action, keeping both family and packet eligibility explicit.
-#[cfg(any(test, all(target_arch = "bpf", not(feature = "udp-socket-object"))))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "bpf",
+        not(any(feature = "tcp-socket-object", feature = "udp-socket-object"))
+    )
+))]
 #[inline(always)]
 pub(crate) fn rule_decision(
     rule: &RuleValue,
@@ -184,7 +217,13 @@ pub(crate) fn rule_decision(
 }
 
 /// Reject uncertain IPv4 UDP shapes before asking nftables to commit delivery.
-#[cfg(any(test, all(target_arch = "bpf", not(feature = "udp-socket-object"))))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "bpf",
+        not(any(feature = "tcp-socket-object", feature = "udp-socket-object"))
+    )
+))]
 #[inline(always)]
 pub(crate) fn ordinary_ipv4_udp(
     ihl: usize,

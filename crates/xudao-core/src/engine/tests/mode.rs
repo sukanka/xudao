@@ -1,105 +1,147 @@
 use super::*;
 
-fn required_udp_socket_config() -> Config {
-    let mut config = Config {
-        tun: Some(test_tun()),
-        ..Config::default()
-    };
-    config.ebpf.enable = true;
-    config.ebpf.udp_socket = true;
-    config.ebpf.require = true;
-    config
+fn required_socket_configs() -> [Config; 3] {
+    [(true, false), (false, true), (true, true)].map(|(tcp, udp)| {
+        let mut config = Config {
+            tun: Some(test_tun()),
+            ..Config::default()
+        };
+        config.ebpf.enable = true;
+        config.ebpf.tcp_socket = tcp;
+        config.ebpf.udp_socket = udp;
+        config.ebpf.require = true;
+        config
+    })
 }
 
 #[cfg(feature = "ebpf")]
 #[tokio::test]
-async fn required_udp_socket_alone_allows_mode_changes_and_reload_without_a_plan() {
-    let mut config = required_udp_socket_config();
-    config.tun.as_mut().unwrap().auto_detect_interface = Some(true);
-    config.dns.enable = true;
-    config.rules = vec![Rule::parse_mihomo("MATCH,DIRECT").unwrap()];
-    let engine = Arc::new(Engine::new(config.clone()).unwrap());
-    let initial = engine.current();
-    assert!(initial.fast_path_plan.is_none());
-    assert_eq!(initial.outbound_mark, Some(xudao_datapath::OUTBOUND_MARK));
-    engine.set_mode(Mode::Global).unwrap();
-    // Exercise the admission and publication steps without opening privileged sockets.
-    let (tc, local) = start_kernel_servers(&initial, None).unwrap();
-    assert!(tc.is_none() && local.is_none());
-    let mut server = RunningServer::new(
-        Vec::new(),
-        Vec::new(),
-        running_generation(Arc::clone(&engine)),
-        engine.reserve_start().unwrap(),
-    );
-    for mode in [Mode::Rule, Mode::Direct, Mode::Global] {
-        engine.set_mode(mode).unwrap();
-        assert_eq!(engine.mode(), mode);
-    }
+async fn required_socket_delivery_allows_mode_changes_and_reload_without_a_plan() {
+    for mut config in required_socket_configs() {
+        config.tun.as_mut().unwrap().auto_detect_interface = Some(true);
+        config.dns.enable = true;
+        config.rules = vec![Rule::parse_mihomo("MATCH,DIRECT").unwrap()];
+        let engine = Arc::new(Engine::new(config.clone()).unwrap());
+        let initial = engine.current();
+        assert!(initial.fast_path_plan.is_none());
+        assert_eq!(initial.outbound_mark, Some(xudao_datapath::OUTBOUND_MARK));
+        engine.set_mode(Mode::Global).unwrap();
+        // Exercise the admission and publication steps without opening privileged sockets.
+        let (tc, local) = start_kernel_servers(&initial, None).unwrap();
+        assert!(tc.is_none() && local.is_none());
+        let mut server = RunningServer::new(
+            Vec::new(),
+            Vec::new(),
+            running_generation(Arc::clone(&engine)),
+            engine.reserve_start().unwrap(),
+        );
+        for mode in [Mode::Rule, Mode::Direct, Mode::Global] {
+            engine.set_mode(mode).unwrap();
+            assert_eq!(engine.mode(), mode);
+        }
 
-    config.dns.mode = ConfigDnsMode::FakeIp;
-    config.sniffer.enable = true;
-    config.rules = vec![Rule::parse_mihomo("MATCH,REJECT").unwrap()];
-    server.reload(config).unwrap();
-    assert_eq!(engine.mode(), Mode::Rule);
-    let reloaded = engine.current();
-    assert!(!Arc::ptr_eq(&initial, &reloaded));
-    assert!(Arc::ptr_eq(
-        initial.egress.as_ref().unwrap(),
-        reloaded.egress.as_ref().unwrap()
-    ));
-    assert!(reloaded.fast_path_plan.is_none());
-    assert!(!server.monitors_fast_path());
+        config.dns.mode = ConfigDnsMode::FakeIp;
+        config.sniffer.enable = true;
+        config.rules = vec![Rule::parse_mihomo("MATCH,REJECT").unwrap()];
+        server.reload(config).unwrap();
+        assert_eq!(engine.mode(), Mode::Rule);
+        let reloaded = engine.current();
+        assert!(!Arc::ptr_eq(&initial, &reloaded));
+        assert!(Arc::ptr_eq(
+            initial.egress.as_ref().unwrap(),
+            reloaded.egress.as_ref().unwrap()
+        ));
+        assert_eq!(reloaded.rules()[0].target(), "REJECT");
+        assert!(reloaded.fast_path_plan.is_none());
+        assert!(!server.monitors_fast_path());
+    }
 }
 
 #[cfg(feature = "ebpf")]
 #[test]
-fn required_udp_socket_does_not_relax_lan_or_local_tcp_plan_checks() {
+fn required_socket_delivery_does_not_relax_lan_or_local_tcp_plan_checks() {
     for local in [false, true] {
-        let mut config = required_udp_socket_config();
-        if local {
-            config.ebpf.local_tcp = true;
-        } else {
-            config.ebpf.interfaces.push("lan0".into());
+        for mut config in required_socket_configs() {
+            if local {
+                config.ebpf.local_tcp = true;
+            } else {
+                config.ebpf.interfaces.push("lan0".into());
+            }
+            config.rules = vec![Rule::parse_mihomo("MATCH,REJECT").unwrap()];
+            let engine = Arc::new(Engine::new(config).unwrap());
+            let state = engine.current();
+            assert!(engine.set_mode(Mode::Global).is_err());
+            assert_eq!(engine.mode(), Mode::Rule);
+            assert!(matches!(
+                start_kernel_servers(&state, None),
+                Err(CoreError::Ebpf {
+                    source: EbpfError::PlanUnsupported { .. }
+                })
+            ));
+            let mut live = running_generation(engine);
+            assert!(matches!(
+                live.prepare_kernel(&state, &state),
+                Err(CoreError::Ebpf {
+                    source: EbpfError::PlanUnsupported { .. }
+                })
+            ));
         }
-        config.rules = vec![Rule::parse_mihomo("MATCH,REJECT").unwrap()];
-        let engine = Arc::new(Engine::new(config).unwrap());
+    }
+}
+
+#[cfg(feature = "ebpf")]
+#[test]
+fn tcp_socket_preserves_forwarded_rules_without_admitting_conditional_local_direct() {
+    let mut config = local_ineligible_plan_config();
+    config.tun = Some(test_tun());
+    config.ebpf.tcp_socket = true;
+    config.ebpf.interfaces.push("lan0".into());
+    config.ebpf.require = true;
+    config
+        .rules
+        .push(Rule::parse_mihomo("DST-PORT,9000,DIRECT").unwrap());
+
+    for udp_socket in [false, true] {
+        config.ebpf.udp_socket = udp_socket;
+        let engine = Arc::new(Engine::new(config.clone()).unwrap());
         let state = engine.current();
-        assert!(engine.set_mode(Mode::Global).is_err());
-        assert_eq!(engine.mode(), Mode::Rule);
-        assert!(matches!(
-            start_kernel_servers(&state, None),
-            Err(CoreError::Ebpf {
-                source: EbpfError::PlanUnsupported { .. }
-            })
-        ));
+        let plan = state.effective_plan().unwrap();
+        assert_eq!(plan.has_proxy_udp4(), !udp_socket);
+        assert_eq!(
+            plan.tcp_direct(),
+            Some(xudao_common::FastPathTcp::DstPort(9000))
+        );
+
+        // Local admission requires a literal DIRECT entry even with a usable LAN plan.
         let mut live = running_generation(engine);
         assert!(matches!(
-            live.prepare_kernel(&state, &state),
-            Err(CoreError::Ebpf {
-                source: EbpfError::PlanUnsupported { .. }
+            live.prepare_local_scope(plan, state.config.ebpf.require),
+            Err(ScopeFailure {
+                touched: false,
+                error: EbpfError::LocalTcpPlan { .. }
             })
         ));
     }
 }
 
 #[test]
-fn unavailable_udp_socket_respects_require() {
-    let mut config = required_udp_socket_config();
-    #[cfg(feature = "ebpf")]
-    {
-        let supported = Engine::new(config.clone()).unwrap();
-        reject_unsupported_fast_path(&supported.current()).unwrap();
-        config.tun = None;
+fn unavailable_socket_delivery_respects_require() {
+    for mut config in required_socket_configs() {
+        #[cfg(feature = "ebpf")]
+        {
+            let supported = Engine::new(config.clone()).unwrap();
+            reject_unsupported_fast_path(&supported.current()).unwrap();
+            config.tun = None;
+        }
+        let required = Engine::new(config.clone()).unwrap();
+        assert!(matches!(
+            reject_unsupported_fast_path(&required.current()),
+            Err(CoreError::EbpfUnavailable { .. })
+        ));
+        config.ebpf.require = false;
+        let optional = Engine::new(config).unwrap();
+        reject_unsupported_fast_path(&optional.current()).unwrap();
     }
-    let required = Engine::new(config.clone()).unwrap();
-    assert!(matches!(
-        reject_unsupported_fast_path(&required.current()),
-        Err(CoreError::EbpfUnavailable { .. })
-    ));
-    config.ebpf.require = false;
-    let optional = Engine::new(config).unwrap();
-    reject_unsupported_fast_path(&optional.current()).unwrap();
 }
 
 #[tokio::test]
