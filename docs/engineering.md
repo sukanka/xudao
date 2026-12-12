@@ -264,7 +264,7 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   Section 14 covers the separate network-namespace datapath benchmark.
 - **Property tests:** rule-compiler equivalence, DNS cache TTL, framing.
 - **Integration:** protocol peers over in-memory duplex streams.
-- **Linux E2E** runs only in the manual `netns` job. To reproduce it, use a
+- The manual `netns` job runs the **Linux E2E suite**. To reproduce it, use a
   trusted checkout on a dedicated runner meeting the [CI requirements](#13-ci-matrix).
   Run these commands as an ordinary user from the repository root.
 
@@ -310,7 +310,8 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   permission failure with no verifier log maps to the latter. Do not add
   capabilities, raise memlock, or weaken the unit.
 
-  The manual job runs both [UDP socket profiles](../tests/netns/ebpf_udp_socket.py).
+  The manual job runs the `no-plan` and `combined`
+  [UDP socket profiles](../tests/netns/ebpf_udp_socket.py).
   For a standalone run, use Python 3.12+ with `os.setns` and `os.CLONE_NEWNET`,
   a TCX-aware `bpftool` and an absolute path to the trusted Linux daemon built
   above. The kernel needs TCX, `bpf_sk_assign`, veth and nftables TPROXY and FIB
@@ -356,6 +357,55 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   and Trojan clean close. Mihomo implements HTTP/2 PUT only as a client.
   `crates/xudao-proxy/src/http2/tests.rs` exercises PUT in process. The
   separate Go peer checks VLESS and VMess PUT on the wire.
+
+### Opt-in Linux tests
+
+Run these checks separately from `tests/netns/run_ci.py`. Use the verified
+build above on a trusted [namespace runner](#13-ci-matrix) with Python 3.12+.
+All peers run in disposable network namespaces.
+
+```sh
+sudo -n python3 -B tests/netns/linux_admission.py --run --bin "$PWD/target/debug/xudao"
+sudo -n unshare -n -- python3 -B tests/netns/linux_interface_pin.py --run --bin "$PWD/target/debug/xudao"
+sudo -n python3 -B tests/netns/ebpf_udp_socket.py --run --profile gso --bin "$PWD/target/debug/xudao"
+sudo -n python3 -B tests/netns/linux_capacity.py --run --bin "$PWD/target/debug/xudao" \
+  --profile both --clients 128 --burst 16 --seconds 12
+```
+
+- [Admission](../tests/netns/linux_admission.py) shares two TCP slots across
+  mixed, forwarded and private listeners. It checks deadlines, DNS and API
+  access at capacity, reload, slot reuse and the `RLIMIT_NOFILE` cap.
+- [Interface pinning](../tests/netns/linux_interface_pin.py) checks TCP, UDP
+  and DNS across two uplinks, link loss and live pin changes. Hybrid cases
+  skip when `/dev/net/tun` is unavailable.
+- The [GSO profile](../tests/netns/ebpf_udp_socket.py) requires a TUN. It sends
+  pairs of 1200-byte `UDP_SEGMENT` payloads to UDP/443 with `block_quic = false`
+  and client `UDP_GRO` off and on. It checks IPv4/IPv6 DIRECT and SOCKS5
+  datagram boundaries and reply tuples through TPROXY fallback in socket mode
+  and through the hybrid TUN.
+- [Capacity](../tests/netns/linux_capacity.py) holds TCP streams across a
+  SOCKS5-to-DIRECT reload. The command shows the defaults. `--profile` accepts
+  `socket`, `hybrid` (requires a TUN) or `both`. Use `--clients` 4–2048 with
+  `--allow-large` above 256, `--burst` 1–32 and `--seconds` at least 2 per
+  profile, up to 3600 seconds total. The runner needs a soft `RLIMIT_NOFILE`
+  of at least `2 × clients + 64`. Each profile emits JSON with path counters,
+  connect and echo timings, RSS, sampled descriptors and recovery after close.
+
+Run each ignored Rust test in its own process. The first limits descriptors
+for that process. The second needs a private network namespace and nftables.
+
+```sh
+cargo test --locked -p xudao-proxy --lib \
+  --config 'target."cfg(unix)".runner = "prlimit --nofile=64:64 --"' \
+  -- --ignored --exact inbound::tests::descriptor_exhaustion_backs_off_and_recovers_the_queued_client
+cargo test --locked -p xudao-datapath --lib \
+  --config 'target."cfg(unix)".runner = "sudo -n unshare -n -- env XUDAO_TCP_SOCKET_NETNS=1"' \
+  -- --ignored --exact tproxy::socket::tests::netns_tcp_admission_is_shared_across_delivery_paths
+```
+
+All six checks passed on Linux 7.3.8, along with workspace Clippy, the
+workspace test suite and the lean CLI build. Both default capacity profiles
+held 128 active clients across reload and recovered to zero tracked flows.
 
 ### Independent HTTP/2 PUT reference peer
 

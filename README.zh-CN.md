@@ -972,7 +972,7 @@ API 监听地址或 secret 变更会在重载前被拒绝；日志级别过滤�
 ## 文档
 
 - [架构](docs/architecture.md)
-- [工程规范](docs/engineering.md)
+- [工程规范](docs/engineering.md) · [Linux 可选测试](docs/engineering.md#opt-in-linux-tests)
 - [配置](docs/config.md)
 - [国际化](docs/i18n.md)
 - [许可证](docs/licensing.md)
