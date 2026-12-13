@@ -11,9 +11,9 @@ Build as an ordinary user, then pass the absolute test executable printed by Car
 Requires trusted binaries, curl with HTTP3 and the prerequisites of
 `ebpf_udp_socket.py --profile gso`. Both backends run without a CIDR plan.
 Only the fixture's private namespaces carry traffic. The origin and a second
-xudao serving SOCKS5 stay up across restarts of the capturing daemon. Each
-cold url-test group must recover from a silent first SOCKS5 member within
-one curl request.
+xudao serving SOCKS5 stay up across restarts of the capturing daemon. AUTO
+must recover from a silent first SOCKS5 member within one curl request.
+AFFINITY must use the first SOCKS5 member while both probes are pending.
 """
 
 import os
@@ -41,13 +41,20 @@ from local_tcp_direct import (
 )
 
 ENV = dict(PATH=SECURE_PATH, LC_ALL="C")
-RUNS = tuple(product(("no-plan", "hybrid"), ("start", "restart")))
 # udp.policy selects DIRECT by source port. Reuse each client tuple on restart.
-PORTS = {"DIRECT": udp.DIRECT_SOURCE, "SOCKS": 21004, "AUTO": 21005}
-# Separate captures keep AUTO cold and avoid two port-less SOCKS associations
-# from the same client IP on the working relay.
-CASES = {"SOCKS": ("DIRECT", "SOCKS"), "AUTO": ("AUTO",)}
+PORTS = {"DIRECT": udp.DIRECT_SOURCE, "SOCKS": 21004, "AUTO": 21005, "AFFINITY": 21006}
+# Separate captures keep each group cold and avoid two port-less SOCKS
+# associations from the same client IP on the working relay.
+CASES = {"SOCKS": ("DIRECT", "SOCKS"), "AUTO": ("AUTO",), "AFFINITY": ("AFFINITY",)}
+RUNS = tuple(
+    (target, mode, phase)
+    for target, mode, phase in product(
+        CASES, ("no-plan", "hybrid"), ("start", "restart")
+    )
+    if target != "AFFINITY" or phase == "start"
+)
 RELAY_PORT = SOCKS_PORT + 1
+PROBE_PORT = RELAY_PORT + 1
 OUTBOUND = f'''[outbounds.SOCKS]
 type = "socks5"
 server = "{SOCKS_IP}"
@@ -58,6 +65,16 @@ type = "url-test"
 proxies = ["RELAY", "SOCKS"]
 url = "http://127.0.0.1:1/"
 """
+AFFINITY = f'''[outbounds.HY2]
+type = "hysteria2"
+server = "{SOCKS_IP}"
+port = {PROBE_PORT}
+password = "unused"
+[proxy-groups.AFFINITY]
+type = "url-test"
+proxies = ["SOCKS", "HY2"]
+url = "http://{SOCKS_IP}:{PROBE_PORT}/"
+'''
 RELAY = f'''version = 1
 [inbounds.mixed]
 listen = "{SOCKS_IP}:{RELAY_PORT}"
@@ -81,7 +98,7 @@ def origin(peer, image, directory, host):
         ENV,
         XUDAO_H3_NETNS=str(peer.path.stat().st_ino),
         XUDAO_H3_HOST=host,
-        XUDAO_H3_REQUESTS=str(len(RUNS) * len(PORTS)),
+        XUDAO_H3_REQUESTS=str(sum(len(CASES[target]) for target, _, _ in RUNS)),
     )
     command = peer.at(
         SETPRIV,
@@ -124,8 +141,9 @@ def exchange(router, control, tun, cert, host, gateway, route, label):
     address = f"[{host}]" if ":" in host else host
     path = "/" + secrets.token_hex(12)
     before = udp.gso_counters(router, tun, control)
-    # Allow curl's exponential QUIC backoff to cross the two-second stall timer.
-    limit = 10 if route == "AUTO" else 6
+    # AUTO must cross the two-second stall timer. AFFINITY must finish before
+    # the five-second health probes can mark either unmeasured leaf dead.
+    limit = {"AUTO": 10, "AFFINITY": 3}.get(route, 6)
     start = time.monotonic()
     result = subprocess.run(
         router.at(
@@ -203,7 +221,7 @@ def running(namespace, binary, directory, name, policy, *, bpf):
 def exercise(fixture, binary, host, gateway, cert):
     router, _, _, control, tun, _ = fixture
     links = link_names(router)
-    for (target, routes), (mode, phase) in product(CASES.items(), RUNS):
+    for target, mode, phase in RUNS:
         sockets = mode == "no-plan"
         policy = udp.policy(
             tun, required=sockets, udp_socket=sockets, target=target, block_quic=False
@@ -211,22 +229,34 @@ def exercise(fixture, binary, host, gateway, cert):
         policy += OUTBOUND
         if target == "AUTO":
             policy += AUTO
+        elif target == "AFFINITY":
+            policy += AFFINITY
         capture_tun = None if sockets else tun
         label = f"{'socket' if sockets else 'TUN'}-{phase}"
         name = f"{host}-{target}-{label}"
         with running(router, binary, control.parent, name, policy, bpf=True) as server:
             udp.check_topology(router, links, tun, mode)
+            daemon, log = server
             if target == "AUTO":
                 # Native TOML probes eagerly. Wait for both failures so neither
                 # member has a latency advantage or a probe still in flight.
-                daemon, log = server
                 failure = "health check failed"
                 udp.wait_log(daemon, log, failure)
                 offset = log.read_text(errors="replace").index(failure) + len(failure)
                 udp.wait_log(daemon, log, failure, offset)
-            for route in routes:
+            for route in CASES[target]:
                 exchange(
                     router, control, capture_tun, cert, host, gateway, route, label
+                )
+            if target == "AFFINITY":
+                events = log.read_text(errors="replace")
+                require("health check failed" not in events, f"{name} lost cold state")
+                flows = [
+                    line for line in events.splitlines() if "opening UDP flow" in line
+                ]
+                require(
+                    flows and all("outbound=SOCKS" in line for line in flows),
+                    f"{name} expected only SOCKS5 admissions, got {flows}",
                 )
         udp.check_topology(router, links, tun, "off")
 
@@ -256,7 +286,12 @@ def run(args):
             "add table inet http3; "
             "add chain inet http3 output { type filter hook output priority filter; }; "
             f"add rule inet http3 output ip saddr {SOCKS_IP} ip daddr {ROUTER_WAN4} "
-            f"udp sport != {RELAY_PORT} drop",
+            f"udp sport != {RELAY_PORT} drop; "
+            # Native TOML has no max-failed-times. Keep the SOCKS TCP probe and
+            # the Hysteria2 handshake pending on the same private peer port.
+            "add chain inet http3 input { type filter hook input priority filter; }; "
+            f"add rule inet http3 input ip daddr {SOCKS_IP} tcp dport {PROBE_PORT} drop; "
+            f"add rule inet http3 input ip daddr {SOCKS_IP} udp dport {PROBE_PORT} drop",
         )
         with running(peer, args.bin, relay_dir, "socks", RELAY, bpf=False):
             for _, host, _, _, gateway in udp.FAMILIES:
