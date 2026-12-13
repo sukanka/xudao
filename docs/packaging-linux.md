@@ -25,7 +25,7 @@ Build host:
   `--root-owner-group`). The builder falls back to `ar` and `tar` when
   `dpkg-deb` is absent, but `packaging/debian/validate-deb.sh` needs
   `dpkg-deb`.
-- Arch builds require `base-devel`, `makepkg`, `bsdtar` (libarchive), `git`,
+- Arch builds require `base-devel`, `makepkg`, `bsdtar` (libarchive), `cmp`, `git`,
   and the dependencies declared in [PKGBUILD](../packaging/arch/PKGBUILD).
   Run the builder as a regular user. By default, `makepkg` checks runtime and
   build dependencies through pacman, including package `provides`. Missing
@@ -207,8 +207,8 @@ configuration exists.
 
 ```sh
 packaging/arch/build-arch.sh
-# For a packaging-only change to the same upstream version
-packaging/arch/build-arch.sh --pkgrel 2
+# For the next packaging-only change to the same upstream version
+packaging/arch/build-arch.sh --pkgrel 3
 ```
 
 Use `build-arch.sh --host-deps` only on non-Arch hosts with externally
@@ -224,11 +224,12 @@ Hyphens become underscores in `pkgver`. The release defaults to `pkgrel` in
 it to 1 for a new upstream version. `--pkgrel` takes a positive decimal integer
 without leading zeros and changes only the staged recipe.
 
-`build-arch.sh` archives the committed HEAD tree as `xudao-<pkgver>.tar.gz`,
-fills in `pkgver`, `pkgrel` and `sha256sums` in a private copy of the recipe,
-and runs `makepkg --check --nosign` there. `prepare()` fetches locked Cargo
-dependencies. `build()` builds and verifies `target/ebpf/xudao-ebpf.o`, then
-compiles the daemon with the default eBPF-enabled graph. The builder verifies
+`build-arch.sh` archives the committed HEAD tree as `xudao-<pkgver>.tar.gz`
+and stages [`xudao.install`](../packaging/arch/xudao.install) from the same
+archive beside a private copy of `PKGBUILD`. It fills in `pkgver`, `pkgrel`
+and `sha256sums`, then runs `makepkg --check --nosign`. `prepare()` fetches
+locked Cargo dependencies. `build()` builds and verifies `target/ebpf/xudao-ebpf.o`,
+then compiles the daemon with eBPF enabled by default. The builder verifies
 the exact object bytes in both the release binary and the packaged payload
 before publishing the package at
 
@@ -268,7 +269,8 @@ The following files are owned by `root:root`.
 | `/usr/share/licenses/xudao/SOURCE-NOTICES.txt`               | `0644` | vendored source notices  |
 
 Systemd's pacman hooks apply the sysusers and tmpfiles files. The package
-contains no `/etc/xudao`, `/var/lib/xudao` or `.install` hook.
+ships no files under `/etc` or `/var`. On install and upgrade, `xudao.install`
+only prints advice. It never looks up a UID, edits configuration or manages units.
 
 ### Inspect and validate
 
@@ -280,13 +282,15 @@ checks are offline and start no listeners or services.
 
 Before publication `build-arch.sh` checks the filename and `.PKGINFO` against
 the selected version, release and host architecture. It also verifies the exact
-payload, ownership, modes, ELF header, absence of `/etc`, `/var` and `.INSTALL`,
-service user and capabilities, and the sysusers and tmpfiles entries.
+payload, ownership, modes, ELF header, absence of `/etc` and `/var`, service
+user and capabilities, and the sysusers and tmpfiles entries. The packaged
+`.INSTALL` must match the committed `xudao.install` byte for byte.
 For example, inspect a local rebuild with these commands.
 
 ```sh
 candidate=./target/packages/xudao-0.1.0-2-x86_64.pkg.tar.zst
 bsdtar -xOf "$candidate" .PKGINFO
+bsdtar -xOf "$candidate" .INSTALL
 bsdtar -tvf "$candidate"
 ```
 
@@ -310,6 +314,19 @@ fi
 sudoedit /etc/xudao/config.toml
 sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml
 ```
+
+**Optional process names in an existing session.** Starting `xudao.service`
+does not start `xudao-process@<uid>.socket`. The packaged drop-in pulls in this
+socket when systemd starts a new user manager (`user@<uid>.service`). If yours
+was already running at install or upgrade, you can start the socket for
+[process names](linux-process.md) on new connections. Run the command from
+your non-root login shell so `$(id -u)` expands before `sudo` runs.
+
+```sh
+sudo systemctl start "xudao-process@$(id -u).socket"
+```
+
+Systemd starts `xudao-process@<uid>.service` on demand.
 
 For an **upgrade**, keep the previous package and secure backups of
 `/etc/xudao` and `/var/lib/xudao`. Check the current config with the **candidate
@@ -345,7 +362,7 @@ paths and permissions, supply trusted local files or deliberately seed caches
 with a trusted online load, then repeat the offline check. Ordinary `check`
 can download and publish data and may defer unavailable providers.
 
-For a [mihomo import](../README.md#run), add `--strict` beside `--offline` to
+For a [mihomo import](cli.md#run), add `--strict` beside `--offline` to
 reject all configuration load warnings, including ignored routing options.
 Warnings appear on stderr even with logging disabled. `--strict` alone can
 fetch and stage downloads, but warning rejection leaves them unpublished.
@@ -557,6 +574,8 @@ shellcheck packaging/debian/build-deb.sh packaging/debian/validate-deb.sh \
   packaging/debian/DEBIAN/postrm packaging/arch/*.sh \
   packaging/rpm/build-rpm.sh packaging/common/verify-ebpf-object.sh
 bash -n packaging/arch/PKGBUILD
+sh -n packaging/arch/xudao.install
+shellcheck packaging/arch/xudao.install
 sh packaging/arch/build-arch.test.sh
 
 # Trusted object and its embedding (offline; the binary is never executed).

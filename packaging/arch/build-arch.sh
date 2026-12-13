@@ -107,7 +107,7 @@ require_tools() {
     done
 }
 
-require_tools makepkg bsdtar cargo
+require_tools makepkg bsdtar cargo cmp
 if [ "$host_deps" -eq 1 ]; then
     # The recipe's xtask checks nightly Cargo and rustc, rust-src and bpf-linker.
     require_tools fakeroot zstd git cc ar strip readelf python3
@@ -162,6 +162,10 @@ tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 \
     --numeric-owner -czf "$stage/$pkgname-$pkgver.tar.gz" \
     -C "$stage/source" "$pkgname-$pkgver"
 
+# makepkg looks for the scriptlet beside PKGBUILD before unpacking the source.
+install_script="$stage/source/$pkgname-$pkgver/packaging/arch/xudao.install"
+cp "$install_script" "$stage/xudao.install"
+
 archive_sha=$(sha256sum <"$stage/$pkgname-$pkgver.tar.gz" | awk '{ print $1 }')
 sed -e "s|^pkgver=.*|pkgver=$pkgver|" \
     -e "s|^pkgrel=.*|pkgrel=$pkgrel|" \
@@ -206,21 +210,18 @@ for expected in \
 done
 
 listing=$(bsdtar -tvf "$pkg_file")
-if printf '%s\n' "$listing" | awk '{ print $NF }' | grep -qxF '.INSTALL'; then
-    fail "package must not contain .INSTALL"
-fi
+
 if printf '%s\n' "$listing" | awk '{ print $NF }' | grep -Eq '^(etc|var)/'; then
     fail "package payload must not include /etc or /var"
 fi
 
-# Compare only payload files; makepkg may add directory entries and dotted
-# metadata (.PKGINFO, .BUILDINFO, .MTREE) alongside them.
+# Require one scriptlet alongside the payload, ignoring other makepkg metadata.
 actual_payload=$(printf '%s\n' "$listing" |
     grep -v '^d' |
-    awk '{ print $NF }' |
-    grep -v '^\.' |
+    awk '$NF == ".INSTALL" || $NF !~ /^\./ { print $NF }' |
     LC_ALL=C sort)
 expected_payload=$(printf '%s\n' \
+    .INSTALL \
     usr/bin/xudao \
     usr/lib/systemd/system/xudao.service \
     usr/lib/systemd/system/xudao-process@.socket \
@@ -234,6 +235,10 @@ expected_payload=$(printf '%s\n' \
 [ "$actual_payload" = "$expected_payload" ] ||
     fail "unexpected package payload:
 $actual_payload"
+
+bsdtar -xOf "$pkg_file" .INSTALL >"$stage/packaged.install" || fail "cannot read .INSTALL"
+cmp -s "$install_script" "$stage/packaged.install" ||
+    fail ".INSTALL differs from the committed xudao.install"
 
 binary_line=$(printf '%s\n' "$listing" | grep ' usr/bin/xudao$' || true)
 case "$binary_line" in

@@ -25,7 +25,29 @@ else
 fi
 grep -qxF "pkgver=$EXPECTED_VERSION" PKGBUILD
 grep -qxF "pkgrel=$EXPECTED_RELEASE" PKGBUILD
+grep -qxF 'install=xudao.install' PKGBUILD
 [ -s "xudao-$EXPECTED_VERSION.tar.gz" ]
+tar -xOf "xudao-$EXPECTED_VERSION.tar.gz" \
+    "xudao-$EXPECTED_VERSION/packaging/arch/xudao.install" >archived.install
+cmp "$TMPDIR/committed.install" archived.install
+cmp archived.install xudao.install
+
+# Hide all external commands, including id, sudo and systemctl.
+(
+    PATH=/dev/null
+    . ./xudao.install
+    post_install "$EXPECTED_VERSION-$EXPECTED_RELEASE" >install.out
+    post_upgrade "$EXPECTED_VERSION-$EXPECTED_RELEASE" 0.1.0-1 >upgrade.out
+) >unexpected.out 2>&1
+[ ! -s unexpected.out ]
+grep -qF '/etc/xudao/config.toml' install.out
+for notice in install.out upgrade.out; do
+    grep -qF 'systemd user managers' "$notice"
+    grep -qF 'xudao-process@.service starts on demand' "$notice"
+    grep -qF 'process names in an existing session' "$notice"
+    grep -qF 'non-root shell' "$notice"
+    grep -qxF '  sudo systemctl start "xudao-process@$(id -u).socket"' "$notice"
+done
 # Stop at the makepkg boundary. The builder must propagate a build failure.
 exit 42
 EOF
@@ -74,12 +96,14 @@ export TEST_ARCH='' PKGEXT='.pkg.tar.xz'
 export EXPECTED_VERSION='1.2.3_rc.1+build'
 EXPECTED_RELEASE=$(sed -n 's/^pkgrel=//p' "$script_dir/PKGBUILD")
 export EXPECTED_RELEASE
+git -C "$script_dir" cat-file blob HEAD:packaging/arch/xudao.install >"$tmp/committed.install"
 expect_status 42
 EXPECTED_VERSION=2.0 EXPECTED_RELEASE=12 expect_status 42 --version 2.0 --pkgrel 12
 printf 'PASS: staged default and overridden package versions and releases\n'
+printf 'PASS: staged the committed scriptlet and printed literal install and upgrade advice\n'
 
 # Hide system tools so this fails even if fakeroot is installed on the host.
-for tool in cat dirname rm sed tr; do
+for tool in cat cmp dirname rm sed tr; do
     ln -s "$(command -v "$tool")" "$tmp/$tool"
 done
 PATH="$tmp" expect_status 1 --host-deps

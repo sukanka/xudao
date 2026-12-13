@@ -6,19 +6,19 @@
 
 ### 构建
 
-使用普通用户运行构建脚本。构建主机需要 `base-devel`、`makepkg`、`bsdtar`（libarchive）、`git` 以及 [PKGBUILD](../../../packaging/arch/PKGBUILD) 声明的依赖。默认情况下，`makepkg` 通过 pacman 检查构建和运行时依赖，也会识别软件包的 `provides`。缺少依赖时构建会停止，脚本不会自动安装软件包。
+使用普通用户运行构建脚本。构建主机需要 `base-devel`、`makepkg`、`bsdtar`（libarchive）、`cmp`、`git` 以及 [PKGBUILD](../../../packaging/arch/PKGBUILD) 声明的依赖。默认情况下，`makepkg` 通过 pacman 检查构建和运行时依赖，也会识别软件包的 `provides`。缺少依赖时构建会停止，脚本不会自动安装软件包。
 
 ```sh
 packaging/arch/build-arch.sh
-# 上游版本不变，仅调整打包方式时递增 pkgrel
-packaging/arch/build-arch.sh --pkgrel 2
+# 下次上游版本不变、仅调整打包方式时递增 pkgrel
+packaging/arch/build-arch.sh --pkgrel 3
 ```
 
 仅在已通过其他方式预装依赖的非 Arch 构建主机（如执行每夜构建的 Ubuntu 运行器）上使用 `build-arch.sh --host-deps`。由于这些依赖不由 pacman 管理，脚本会用 `makepkg --nodeps` 跳过依赖检查。两种模式都会从源码编译、执行 `check()`，并校验 eBPF 对象和软件包内容。
 
 默认使用 `xudao` 的 Cargo 版本号。`--version` 的首字符必须是 ASCII 字母或数字，后续字符可用 ASCII 字母、数字、`.`、`_`、`+` 或 `-`。生成 `pkgver` 时会把连字符替换为下划线。发行号默认取自 `packaging/arch/PKGBUILD` 中的 `pkgrel`。同一上游版本重新打包时递增发行号，更新上游版本时将它重置为 1。`--pkgrel` 接受无前导零的十进制正整数，仅修改本次构建使用的临时副本。
 
-`build-arch.sh` 将已提交的 HEAD 源码归档为 `xudao-<pkgver>.tar.gz`，在私有临时目录中填写 `pkgver`、`pkgrel` 和 `sha256sums`，然后运行 `makepkg --check --nosign`。`prepare()` 获取锁定版本的 Cargo 依赖。`build()` 构建并验证 `target/ebpf/xudao-ebpf.o`，再以默认启用 eBPF 的方式编译守护进程。脚本逐字节核对构建产物和包内程序嵌入的 eBPF 对象，检查通过后将软件包写入以下路径。
+`build-arch.sh` 将已提交的 HEAD 源码归档为 `xudao-<pkgver>.tar.gz`，并将同一归档中的 [`xudao.install`](../../../packaging/arch/xudao.install) 和 `PKGBUILD` 的临时副本放在同一目录。脚本填写 `pkgver`、`pkgrel` 和 `sha256sums` 后运行 `makepkg --check --nosign`。`prepare()` 获取锁定版本的 Cargo 依赖。`build()` 构建并验证 `target/ebpf/xudao-ebpf.o`，再以默认启用 eBPF 的方式编译守护进程。脚本逐字节核对构建产物和包内程序嵌入的 eBPF 对象，检查通过后将软件包写入以下路径。
 
 ```
 target/packages/xudao-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst
@@ -43,17 +43,18 @@ target/packages/xudao-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst
 | `/usr/share/licenses/xudao/LICENSE`                          | `0644` | GPL-3.0-only 许可证          |
 | `/usr/share/licenses/xudao/SOURCE-NOTICES.txt`               | `0644` | 随附源码声明                 |
 
-systemd 的 pacman 钩子会应用 sysusers 和 tmpfiles 文件。软件包不包含 `/etc/xudao`、`/var/lib/xudao` 或 `.install` 钩子。
+systemd 的 pacman 钩子会应用 sysusers 和 tmpfiles 文件。软件包不包含 `/etc` 或 `/var` 下的文件。安装和升级时，`xudao.install` 只打印提示，不查询 UID、不修改配置，也不操作任何单元。
 
 ### 检查与验证
 
 即使本机的 `BUILDENV` 禁用了检查，构建脚本也会让 `makepkg` 执行 `check()`。它调用刚编译的 release 程序运行 `--version`，再用 `check -d` 指定独立的临时数据目录。随包提供的 `examples/minimal.toml` 必须通过检查，`version = 0` 的配置必须返回预期错误。检查全程离线，不启动监听器或服务。
 
-发布前，`build-arch.sh` 核对文件名和 `.PKGINFO` 中的版本、发行号及主机架构，并检查文件清单、属主、权限、ELF 文件头、服务账号、能力集以及 sysusers 和 tmpfiles 条目。包内不得包含 `/etc`、`/var` 或 `.INSTALL`。可以手动检查本地构建的包。
+发布前，`build-arch.sh` 核对文件名和 `.PKGINFO` 中的版本、发行号及主机架构，并检查文件清单、属主、权限、ELF 文件头、服务账号、能力集以及 sysusers 和 tmpfiles 条目。包内不得包含 `/etc` 或 `/var`，且 `.INSTALL` 必须与已提交的 `xudao.install` 逐字节一致。可以手动检查本地构建的包。
 
 ```sh
 candidate=./target/packages/xudao-0.1.0-2-x86_64.pkg.tar.zst
 bsdtar -xOf "$candidate" .PKGINFO
+bsdtar -xOf "$candidate" .INSTALL
 bsdtar -tvf "$candidate"
 ```
 
@@ -72,6 +73,14 @@ sudoedit /etc/xudao/config.toml
 sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml
 ```
 
+**在现有会话中获取进程名（可选）。** 启动 `xudao.service` 不会启动 `xudao-process@<uid>.socket`。systemd 启动新的用户管理器（`user@<uid>.service`）时，会根据随包提供的 drop-in 配置拉起对应的套接字。如果安装或升级时用户管理器已在运行，想让新连接显示[进程名](linux-process.md)，可以在该普通用户的登录 shell 中执行以下命令。这样，shell 会在运行 `sudo` 前展开 `$(id -u)`。
+
+```sh
+sudo systemctl start "xudao-process@$(id -u).socket"
+```
+
+systemd 会按需启动 `xudao-process@<uid>.service`。
+
 **升级前**保留旧软件包，妥善备份 `/etc/xudao` 和 `/var/lib/xudao`。此时 `/usr/bin/xudao` 仍是旧版本，应从可信的候选软件包中提取新程序，用它检查当前配置。临时目录所在的文件系统必须允许执行程序，且 `xudao` 账号要能访问该路径。以服务账号在单元指定的工作目录中运行 `check --offline`。若覆盖过 `-d` 或 `-f`，请使用服务实际采用的参数。随包提供的 `-d /etc/xudao` 会在 `/etc/xudao` 下解析文件型 provider 的相对路径，在 `/var/lib/xudao` 下查找相对路径的 HTTP 缓存、托管地理数据和命令行程序的 profile。
 
 ```sh
@@ -89,7 +98,7 @@ check_arch_package "$candidate" && sudo pacman -U "$candidate"
 
 离线检查会按配置读取 profile 快照并校验引擎，不发起远程请求、不启动监听，也不写入缓存或 profile。直连或经代理下载的 HTTP provider 都需要有效的本地缓存。程序按路径选择 provider 缓存，更换订阅 URL 时请核实缓存来源。地理数据库优先使用本地文件。mihomo 托管缓存必须与 `geox-url` 来源匹配，仅供 DNS 使用的 GeoSite 也需要满足这一条件。离线检查无法确认数据是否最新、网络是否可达、目录是否可写或内核是否满足运行条件。若缺少数据，请检查路径和权限，提供可信的本地文件，或明确允许可信版本联网建立缓存，然后重新离线检查。普通 `check` 可以下载并发布数据，也可能推迟初始化暂时不可用的 provider。
 
-[导入 mihomo 配置](../../../README.zh-CN.md#运行)时，可在 `--offline` 旁加上 `--strict`，让所有配置加载警告（包括被忽略的路由选项）都导致检查失败。即使关闭日志，警告也会写入标准错误。单独使用 `--strict` 时仍可能下载并暂存数据，因警告被拒绝时不会发布这些缓存。
+[导入 mihomo 配置](cli.md#运行)时，可在 `--offline` 旁加上 `--strict`，让所有配置加载警告（包括被忽略的路由选项）都导致检查失败。即使关闭日志，警告也会写入标准错误。单独使用 `--strict` 时仍可能下载并暂存数据，因警告被拒绝时不会发布这些缓存。
 
 **回滚时**，如需从备份恢复与旧版本兼容的配置和状态，先停止服务。用旧包中的程序检查配置，通过后安装该软件包。如果旧版本不支持 `--offline`，让命令失败并在禁用网络的隔离环境中用输入文件的副本验证旧版本。避免自动退回到对运行数据执行普通 `check`。
 

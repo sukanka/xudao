@@ -1,0 +1,20 @@
+# shellcheck shell=sh
+
+_xudao_process_notice() {
+    # Only the login user's shell should expand the UID, if they run the command.
+    # shellcheck disable=SC2016
+    printf '%s\n' \
+        'New systemd user managers pull in their observer socket. xudao.service does not.' \
+        'xudao-process@.service starts on demand.' \
+        'For process names in an existing session, you can run this from your non-root shell.' \
+        '  sudo systemctl start "xudao-process@$(id -u).socket"'
+}
+
+post_install() {
+    printf '%s\n' 'Prepare /etc/xudao/config.toml before starting xudao.service.'
+    _xudao_process_notice
+}
+
+post_upgrade() {
+    _xudao_process_notice
+}

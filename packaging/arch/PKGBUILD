@@ -15,7 +15,7 @@
 # exact bytes are verified again in the release binary before packaging.
 pkgname=xudao
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="High-performance transparent proxy for Linux and Android"
 arch=('x86_64' 'aarch64')
 url="https://github.com/sukanka/xudao"
@@ -30,6 +30,7 @@ conflicts=('xudao-bin')
 replaces=('xudao-bin')
 # makepkg's -flto CFLAGS break ring's C objects under rust-lld; disable LTO.
 options=('!debug' '!lto')
+install=xudao.install
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
 
