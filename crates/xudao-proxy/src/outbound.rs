@@ -517,28 +517,55 @@ impl UdpSession for Socks5UdpSession {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        recv_datagram(&self.socket, Some(self.relay), |datagram| {
-            if datagram.len() < 4 {
-                return Err(ProxyError::Protocol(
-                    "truncated SOCKS5 UDP reply".to_string(),
-                ));
+        loop {
+            // An empty payload can be a valid reply, so track a match separately.
+            let mut matched = false;
+            let reply = recv_datagram(&self.socket, Some(self.relay), |datagram| {
+                let Some(payload) = socks5_udp_reply(datagram, &self.target)? else {
+                    return Ok(Vec::new());
+                };
+                matched = true;
+                Ok(payload.to_vec())
+            })
+            .await?;
+            if matched {
+                return Ok(reply);
             }
-            if datagram[0] != 0 || datagram[1] != 0 {
-                return Err(ProxyError::Protocol(
-                    "invalid SOCKS5 UDP reserved bytes".to_string(),
-                ));
-            }
-            if datagram[2] != 0 {
-                return Err(ProxyError::Unsupported(
-                    "fragmented SOCKS5 UDP replies are not supported".to_string(),
-                ));
-            }
-            let (_source, consumed) = decode_socks_addr(&datagram[3..])?;
-            let start = 3 + consumed;
-            Ok(datagram[start..].to_vec())
-        })
-        .await
+        }
     }
+}
+
+fn socks5_udp_reply<'a>(datagram: &'a [u8], target: &Target) -> Result<Option<&'a [u8]>> {
+    if datagram.len() < 4 {
+        return Err(ProxyError::Protocol(
+            "truncated SOCKS5 UDP reply".to_string(),
+        ));
+    }
+    if datagram[0] != 0 || datagram[1] != 0 {
+        return Err(ProxyError::Protocol(
+            "invalid SOCKS5 UDP reserved bytes".to_string(),
+        ));
+    }
+    if datagram[2] != 0 {
+        return Err(ProxyError::Unsupported(
+            "fragmented SOCKS5 UDP replies are not supported".to_string(),
+        ));
+    }
+    let (source, consumed) = decode_socks_addr(&datagram[3..])?;
+    if source.port != target.port {
+        return Ok(None);
+    }
+    let matches = match (&target.host, &source.host) {
+        (TargetHost::Ip(target), TargetHost::Ip(ip)) => target.to_canonical() == ip.to_canonical(),
+        (TargetHost::Ip(_), TargetHost::Domain(_)) => false,
+        // The relay resolves domain targets and may return the resulting IP.
+        (TargetHost::Domain(_), TargetHost::Ip(_)) => true,
+        (TargetHost::Domain(target), TargetHost::Domain(domain)) => target
+            .strip_suffix('.')
+            .unwrap_or(target)
+            .eq_ignore_ascii_case(domain.strip_suffix('.').unwrap_or(domain)),
+    };
+    Ok(matches.then_some(&datagram[3 + consumed..]))
 }
 
 struct Socks5Bound {
@@ -968,18 +995,47 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn socks5_udp_filters_source_before_decoding() -> Result<()> {
+    async fn socks5_udp_session(target: &str) -> Result<(Socks5UdpSession, UdpSocket)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let control = TcpStream::connect(listener.local_addr()?).await?;
         let relay = UdpSocket::bind("127.0.0.1:0").await?;
-        let other = UdpSocket::bind("127.0.0.1:0").await?;
-        let mut session = Socks5UdpSession {
+        let session = Socks5UdpSession {
             socket: UdpSocket::bind("127.0.0.1:0").await?,
             relay: relay.local_addr()?,
-            target: Target::parse_authority("127.0.0.1:53")?,
+            target: Target::parse_authority(target)?,
             _control: control,
         };
+        Ok((session, relay))
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_skips_unrelated_replies_from_the_relay() -> Result<()> {
+        for (target, unrelated, expected) in [
+            ("192.0.2.1:443", "192.0.2.2:443", "[::ffff:192.0.2.1]:443"),
+            ("[::ffff:192.0.2.1]:443", "192.0.2.1:53", "192.0.2.1:443"),
+            ("[2001:db8::1]:443", "other.test:443", "[2001:db8::1]:443"),
+            ("Example.test.:443", "other.test:443", "example.TEST:443"),
+            ("example.test:443", "192.0.2.1:53", "192.0.2.1:443"),
+        ] {
+            let (mut session, relay) = socks5_udp_session(target).await?;
+            for source in [unrelated, expected] {
+                let mut reply = vec![0, 0, 0];
+                encode_socks_addr(&Target::parse_authority(source)?, &mut reply)?;
+                reply.extend_from_slice(source.as_bytes());
+                relay.send_to(&reply, session.socket.local_addr()?).await?;
+            }
+            let reply = timeout(Duration::from_secs(2), session.recv())
+                .await
+                .expect("matching relay reply")?;
+            assert_eq!(reply, expected.as_bytes(), "target {target}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_filters_source_before_decoding() -> Result<()> {
+        let (mut session, relay) = socks5_udp_session("127.0.0.1:53").await?;
+        let other = UdpSocket::bind("127.0.0.1:0").await?;
         let addr = session.socket.local_addr()?;
         let mut header = vec![0, 0, 0];
         encode_socks_addr(&session.target, &mut header)?;
