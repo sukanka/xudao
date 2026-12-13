@@ -1,6 +1,7 @@
 # Packaging and installation
 
-This is the manual, systemd-based installation for the Linux daemon. The
+For a distribution package, follow the [Linux installation guide](../INSTALL.md).
+This page covers manual installation of the Linux daemon with systemd. The
 Debian and RPM recipes under [`debian/`](debian/) and [`rpm/`](rpm/) package a
 release binary, while the [`arch/`](arch/) recipe builds from source. All three
 reuse [`common/xudao.service`](common/xudao.service),
@@ -20,10 +21,11 @@ separately and is not covered here.
   them to create and remove nftables state and policy routing. They are not
   optional for this mode.
 - A working `/dev/net/tun` for the hybrid TUN datapath.
-- For the eBPF fast path, which is enabled by default in the daemon build, a
-  kernel with BTF (`/sys/kernel/btf/vmlinux`), `CAP_BPF` plus `CAP_NET_ADMIN`,
-  and an explicit LAN interface list. `tc` from iproute2 is used for qdisc
-  cleanup and startup reconciliation.
+- The eBPF fast path needs kernel BTF (`/sys/kernel/btf/vmlinux`), `CAP_BPF`
+  and `CAP_NET_ADMIN`. Only forwarded TC requires an explicit LAN interface
+  list. The [desktop socket example](../README.md#migrate-from-mihomo-and-enable-ebpf)
+  leaves it empty. `tc` from iproute2 is used for qdisc cleanup and startup
+  reconciliation.
 - For distribution packaging, the exact trusted generic eBPF object
   (`target/ebpf/xudao-ebpf.o` by default, or `--ebpf-object PATH` /
   `XUDAO_EBPF_OBJECT`). Building and verifying it needs nightly cargo/rustc with
@@ -98,17 +100,13 @@ sudo useradd --system --user-group --no-create-home \
   --home-dir /var/lib/xudao --shell /usr/sbin/nologin xudao
 ```
 
-Install the binary, state directory, configuration, and unit. The
-configuration below starts from
-[`../examples/minimal.toml`](../examples/minimal.toml); replace it with your own
-file. `install` applies the ownership and mode. Create `/var/lib/xudao` before
-the first `check` so HTTP provider caches can be written:
+Install the binary, state directory and unit. Back up existing configuration
+and state before making changes. Create `/var/lib/xudao` before the first
+`check` so HTTP provider caches can be written.
 
 ```sh
 sudo install -Dm0755 target/release/xudao /usr/bin/xudao
 sudo install -d -o xudao -g xudao -m0700 /var/lib/xudao /etc/xudao
-sudo install -o xudao -g xudao -m0600 examples/minimal.toml \
-  /etc/xudao/config.toml
 sudo install -Dm0644 packaging/common/xudao.service \
   /etc/systemd/system/xudao.service
 sudo systemctl daemon-reload
@@ -116,6 +114,37 @@ sudo systemctl daemon-reload
 
 Distribution packages should install the unit under
 `/usr/lib/systemd/system/xudao.service` instead of `/etc/systemd/system`.
+
+For a fresh configuration, you can [include a mihomo profile](../INSTALL.md#prepare-the-service-configuration)
+or copy the example below. The copy skips existing files and symlinks.
+
+```sh
+if sudo test ! -e /etc/xudao/config.toml && sudo test ! -L /etc/xudao/config.toml; then
+  sudo install -o xudao -g xudao -m0600 examples/minimal.toml \
+    /etc/xudao/config.toml
+fi
+```
+
+### Optional process observer
+
+The manual steps above install only the main unit. To look up process names
+and paths for other login users, install the same observer templates and
+login drop-in as the distribution packages. Run these commands from the
+repository root.
+
+```sh
+sudo install -Dm0644 packaging/common/xudao-process@.socket \
+  /etc/systemd/system/xudao-process@.socket
+sudo install -Dm0644 packaging/common/xudao-process@.service \
+  /etc/systemd/system/xudao-process@.service
+sudo install -Dm0644 packaging/common/xudao-process-login.conf \
+  /etc/systemd/system/user@.service.d/xudao-process.conf
+sudo systemctl daemon-reload
+```
+
+The drop-in starts a socket with each systemd user manager. For an existing
+login, [check the socket and start it if needed](../docs/linux-process.md#first-install-and-existing-sessions).
+The helper runs on demand as the login user.
 
 ## Configuration
 
@@ -149,26 +178,24 @@ TPROXY/TUN datapath. Both require the capabilities and kernel features below.
 
 ### eBPF fast path
 
-eBPF is enabled by default in the daemon build and accelerates forwarded
-ingress on the listed LAN interfaces. It can bypass capture for DIRECT traffic
+eBPF is enabled by default in the daemon build. This example uses forwarded
+TC on the listed LAN interfaces. It can bypass capture for DIRECT traffic
 and deliver eligible IPv4 proxy UDP traffic to the existing TUN relay.
 
 ```toml
 [ebpf]
 enable = true                  # default on Linux; false opts out
-interfaces = ["lan0"]          # required for attachment
+interfaces = ["lan0"]          # forwarded TC only
 require = false
 max_rules = 16384
 ```
 
-Attachment requires a non-empty list of existing, administratively up
-interfaces: 1-15 characters, no duplicates, no `lo`, and no configured TUN
-device. WAN ingress and local output are not attached, and there is no
-auto-detection. With the default `require = false`, an omitted or empty list is
-a no-op: normal TPROXY/TUN capture continues without installing eBPF state or
-logging noisy errors. `require = true` without a list is rejected before
-activation. Set `enable = false` to opt out; an omitted `enable` with a supplied
-list is attempted automatically.
+For forwarded TC, list existing, administratively up LAN interfaces with
+names of 1–15 characters. Exclude duplicates, `lo`, WAN and the configured
+TUN device. There is no auto-detection. An omitted or empty list skips only
+forwarded TC. You can request `tcp_socket`, `udp_socket` and `local_tcp`
+independently. With eBPF enabled, `require = true` needs at least one
+requested path, and every requested path must start.
 
 `require = false` falls back to TPROXY/TUN when the kernel, BTF, capabilities,
 embedded object, an interface, or the capture path is unavailable; `require =
@@ -236,9 +263,8 @@ as `0700`, and cache files are replaced atomically with mode `0600`. A relative
 cache path that would escape `/var/lib/xudao` is rejected.
 
 Run configuration checks as the service user so it owns any newly created
-cache. The example above uses the default direct download path and needs a
-reachable origin on the first run. With an explicit `proxy`, pre-seed the cache
-unless the selector is `DIRECT` and the origin is an IP literal.
+cache. The example above uses a direct download on a cache miss. With an
+explicit `proxy`, provide a usable route to the origin or a trusted cache.
 [Provider download routing](../docs/provider-fetch-routing.md)
 
 ```sh
@@ -255,8 +281,10 @@ sudo chown -R xudao:xudao /var/lib/xudao
 
 ## Enable, start, and logs
 
+To run now, use `sudo systemctl start xudao.service`. To also start at boot,
+use `sudo systemctl enable xudao.service`.
+
 ```sh
-sudo systemctl enable --now xudao.service
 systemctl status xudao.service
 journalctl -u xudao.service -f
 ```
@@ -389,7 +417,7 @@ For forwarded UDP, `net.ipv4.conf.all.rp_filter=1` (strict) can drop replies
 injected from the TUN. The daemon disables `rp_filter` on its own TUN interface
 but cannot override the global strict setting; use strict mode only if you do
 not forward UDP. Loose mode (`2`) or `0` is recommended. See
-[`../README.md#transparent-mode-linux`](../README.md#transparent-mode-linux).
+[Transparent mode on Linux](../docs/linux-capture.md#transparent-mode-linux).
 
 ## Upgrade and reload
 
@@ -429,9 +457,13 @@ not forward UDP. Loose mode (`2`) or `0` is recommended. See
    transparent inbound sets or listen addresses, TUN settings, `[ebpf]`
    topology, the DNS listener, the API, or the derived socket mark require a
    restart instead.
-   See [`../README.md#reload`](../README.md#reload).
+   See [Reload](../docs/cli.md#reload).
 
 ## Uninstall
+
+If you installed the [optional observer](#optional-process-observer), stop
+its active socket instances and remove the two templates and login drop-in
+you installed under `/etc/systemd/system` before reloading systemd.
 
 ```sh
 sudo systemctl disable --now xudao.service
@@ -458,10 +490,9 @@ it up before deleting the directory. User and group deletion is optional.
   `/proc/sys/net/ipv4/conf/*/rp_filter` writes, and execution of `nft`/`ip`.
   When eBPF is enabled, it also needs `bpf()` syscalls, TC netlink operations,
   and execution of `tc`.
-- Process-name and process-path rules are best-effort and, with this
-  unprivileged unit, only resolve processes owned by `xudao`. UID rules still
-  work from `SOCK_DIAG`. Running the daemon as root would restore broader
-  `/proc` visibility but is not recommended.
+- The [optional process observer](#optional-process-observer) lets the service
+  resolve executable names and paths across UIDs on a best-effort basis.
+  `SOCK_DIAG` can still verify a socket UID when the executable is unavailable.
 - `PrivateDevices=no`, `ProtectKernelTunables=no`, and the absence of
   `ProcSubset=pid` are intentional: the TUN datapath needs `/dev/net/tun` and
   `/proc/sys/net/ipv4/conf/<device>/rp_filter`. The unit also avoids a
@@ -471,7 +502,5 @@ it up before deleting the directory. User and group deletion is optional.
   [`../docs/packaging-linux.md`](../docs/packaging-linux.md). This manual
   installation remains the baseline. Non-FHS distributions such as NixOS need
   the `/usr/bin/xudao` path, `PATH`, and helper locations adjusted.
-- Translation status: this file and
-  [`../docs/packaging-linux.md`](../docs/packaging-linux.md) are English-only.
-  [`../README.zh-CN.md`](../README.zh-CN.md) has a short packaging section; a
-  full Simplified Chinese translation is pending.
+- The [Simplified Chinese installation guide](../docs/i18n/zh-CN/install.md)
+  covers packages. A full translation of this manual guide is pending.

@@ -24,7 +24,27 @@ At most two descriptor scans run inside the proxy, and each login-user observer 
 
 ## Installation and verification
 
-The packaged installation includes `/usr/bin/xudao`, `xudao-process@.socket`, `xudao-process@.service` and `user@.service.d/xudao-process.conf`. For an upgrade from the group-writable observer, deploy the rebuilt binary and updated socket template. Run `sudo systemctl daemon-reload` once. For each already active login or explicitly provisioned observer, stop the helper and socket together, then start the socket. Run the following from the login user's shell.
+### First install and existing sessions
+
+The [packages](../INSTALL.md) include `/usr/bin/xudao`, `xudao-process@.socket`, `xudao-process@.service` and `user@.service.d/xudao-process.conf`. The drop-in pulls in `xudao-process@%i.socket` when the systemd user manager starts. Starting `xudao.service` does not start a particular user's socket. For a [manual installation](../packaging/README.md#optional-process-observer), install the observer files separately if needed.
+
+If your user manager was already running at installation, check the socket from your ordinary login shell. This is a system unit, so omit `--user`. `id -u` supplies your UID (`1000` is just an example).
+
+```sh
+systemctl is-active "xudao-process@$(id -u).socket"
+```
+
+If the socket is inactive and you want process names in this session, start it once.
+
+```sh
+sudo systemctl start "xudao-process@$(id -u).socket"
+```
+
+No enable step is needed. The first request starts the corresponding `xudao-process@.service` instance on demand.
+
+### Upgrade from the group-writable observer
+
+Deploy the rebuilt binary and updated socket template. Run `sudo systemctl daemon-reload` once. For each already active login or explicitly provisioned observer, stop the helper and socket together, then start the socket. Run the following from the login user's shell.
 
 ```sh
 observer="xudao-process@$(id -u)"
@@ -33,6 +53,8 @@ sudo systemctl start "$observer.socket"
 ```
 
 This recreates the socket node with the new owner and mode. The next request starts the updated helper. Restart `xudao.service` once after recreating the sockets. Future systemd user sessions acquire their socket automatically.
+
+### Verify a new flow
 
 Open a new local flow that reaches a process condition under `strict`, or use `always` to collect metadata independently of routing rules. Existing records retain their setup-time metadata. A headless service account without a user manager can receive an observer if its administrator explicitly starts its socket instance. An LSM, a private namespace or a non-dumpable process can still make executable metadata unavailable.
 

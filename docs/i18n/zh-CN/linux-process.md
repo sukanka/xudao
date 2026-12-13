@@ -24,7 +24,27 @@ Yacd 读取连接记录中的 `metadata.process` 与 `metadata.processPath`。�
 
 ## 安装与验证
 
-软件包包含 `/usr/bin/xudao`、`xudao-process@.socket`、`xudao-process@.service` 和 `user@.service.d/xudao-process.conf`。从允许同组用户写入套接字的版本升级时，部署新编译的程序和新的套接字模板，执行一次 `sudo systemctl daemon-reload`。对每个已启用的登录用户或手动配置的辅助实例，同时停止辅助进程和套接字，再启动套接字。在对应登录用户的终端执行以下命令。
+### 首次安装与当前会话
+
+[发行版软件包](install.md)包含 `/usr/bin/xudao`、`xudao-process@.socket`、`xudao-process@.service` 和 `user@.service.d/xudao-process.conf`。最后一个文件让 systemd 在用户管理器启动时一并启动 `xudao-process@%i.socket`。单独启动 `xudao.service` 不会为某个用户启动套接字。[手动安装](../../../packaging/README.md#optional-process-observer)时可按需另装这些辅助文件。
+
+如果安装时用户管理器已在运行，请在**普通登录用户的终端**中检查套接字。这是系统级单元，命令里不要加 `--user`。`id -u` 会取当前用户的 UID，`1000` 只是示例。
+
+```sh
+systemctl is-active "xudao-process@$(id -u).socket"
+```
+
+如果套接字尚未启动，又希望在当前会话中看到进程名，手动启动一次即可。
+
+```sh
+sudo systemctl start "xudao-process@$(id -u).socket"
+```
+
+无需执行 `enable`，首次查询时 systemd 会按需启动对应的 `xudao-process@.service` 实例。
+
+### 从允许同组用户写入套接字的版本升级
+
+部署新编译的程序和新的套接字模板，执行一次 `sudo systemctl daemon-reload`。对每个当前已登录的用户或手动配置的辅助实例，同时停止辅助进程和套接字，再启动套接字。在对应登录用户的终端执行以下命令。
 
 ```sh
 observer="xudao-process@$(id -u)"
@@ -33,6 +53,8 @@ sudo systemctl start "$observer.socket"
 ```
 
 这样会按新的属主和权限重新创建套接字节点。下一次查询会启动新版辅助进程。处理完所有实例后重启一次 `xudao.service`。此后新登录的 systemd 用户会话会自动获得套接字。
+
+### 用新连接验证
 
 在 `strict` 下新建一条会执行到进程条件的本地连接，或使用 `always` 观察所有可归属流量。切换前已经建立的连接保留原有记录。没有用户管理器的服务账号可由管理员显式启动对应套接字。LSM 策略、独立命名空间或禁止转储的进程可能使可执行文件信息不可用。
 
