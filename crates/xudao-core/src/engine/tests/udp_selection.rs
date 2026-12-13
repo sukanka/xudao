@@ -58,7 +58,7 @@ fn follows_only_the_chosen_selector_and_preserves_explicit_failures() {
 }
 
 #[test]
-fn only_cold_url_tests_prefer_native_udp_and_keep_a_leading_direct() {
+fn udp_443_follows_cold_and_saved_tcp_choices_until_http_refresh() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, hy, tuic], tolerance: 50}
   - {name: other, type: url-test, proxies: [b, tuic, hy]}
@@ -67,7 +67,7 @@ fn only_cold_url_tests_prefer_native_udp_and_keep_a_leading_direct() {
     ))
     .unwrap();
     let state = engine.current();
-    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    assert_eq!(route(&state, "auto").outbound_name, "a");
     let dns = state
         .dns_route("other", "127.0.0.1", 53, Network::Udp)
         .unwrap();
@@ -83,13 +83,20 @@ fn only_cold_url_tests_prefer_native_udp_and_keep_a_leading_direct() {
     engine.health().record("hy", Some(10));
     assert_eq!(route(&state, "auto").outbound_name, "a");
     engine.health().record("hy", Some(9));
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    let other = state.resolve_udp_route("auto", None, 8443).unwrap();
+    assert_eq!(other.outbound_name, "hy");
+    state.refresh_url_test("auto");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
     assert_eq!(route(&state, "auto").outbound_name, "hy");
 }
 
 #[tokio::test(start_paused = true)]
-async fn replies_outrank_http_only_for_udp_443_url_tests_and_expire() {
+async fn replies_only_favor_alternatives_until_expiry_or_tcp_recovery() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, b]}
+  - {name: backup, type: url-test, proxies: [a, b, web]}
   - {name: ordered, type: fallback, proxies: [a, b]}
   - {name: pool, type: load-balance, proxies: [a, b]}",
     ))
@@ -117,18 +124,49 @@ async fn replies_outrank_http_only_for_udp_443_url_tests_and_expire() {
     assert_eq!(engine.health_entry("b").unwrap().history.len(), 1);
     engine.health().record("a", Some(1));
     advance(Duration::from_secs(29)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "b");
     assert_eq!(route(&state, "ordered").outbound_name, "b");
     advance(Duration::from_secs(1)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "a");
     assert_eq!(route(&state, "ordered").outbound_name, "a");
     assert_eq!(route(&state, "pool").outbound_name, "a");
+
+    // The fastest HTTP member of backup is TCP-only. Its alternatives still use replies.
+    engine.health().record("web", Some(0));
+    assert_eq!(engine.group_now("backup").as_deref(), Some("web"));
     advance(Duration::from_secs(29)).await;
-    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(route(&state, "backup").outbound_name, "b");
     engine.health().record("b", None);
-    assert_eq!(route(&state, "auto").outbound_name, "a");
+    assert_eq!(route(&state, "backup").outbound_name, "a");
     engine.health().record("b", Some(100));
-    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(route(&state, "backup").outbound_name, "b");
     advance(Duration::from_secs(1)).await;
+    assert_eq!(route(&state, "backup").outbound_name, "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsaved_http_winner_beats_a_verified_leaf_unless_cooling() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [b, a, hy]}
+  - {name: other, type: fallback, proxies: [hy]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    route(&state, "other").udp.unwrap().on_reply();
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    engine.health().record("b", Some(10));
+    engine.health().record("a", Some(5));
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    let first = route(&state, "auto");
+    assert_eq!(first.outbound_name, "a");
+    assert!(first.udp.unwrap().on_unanswered_initials());
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    advance(Duration::from_secs(30)).await;
     assert_eq!(route(&state, "auto").outbound_name, "a");
+    engine.health().record("b", Some(5));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(engine.health().selected("auto"), None);
 }
 
 #[test]

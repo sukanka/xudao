@@ -124,6 +124,10 @@ impl Ranked<'_> {
         (self.candidate.availability, self.alive)
     }
 
+    fn http_delay(self) -> u32 {
+        self.delay.unwrap_or(u32::MAX)
+    }
+
     fn prefer_for_url_test(self, other: Self) -> bool {
         if self.candidate.verified != other.candidate.verified {
             return self.candidate.verified;
@@ -320,14 +324,20 @@ impl<'a, 's> Planner<'a, 's> {
         } else {
             None
         };
-        let mut current = None;
+        let tcp_affinity = url_test && self.now.is_some();
+        let implicit_tcp = tcp_affinity && selected.is_none();
+        let mut current: Option<Ranked<'a>> = None;
         let mut best: Option<Ranked<'a>> = None;
         let mut pool = Vec::new();
         for member in &group.members {
             let Some(candidate) = self.candidate(member, depth) else {
                 continue;
             };
-            if best.is_some_and(|b| candidate.availability < b.candidate.availability) {
+            // Even a cooling or TCP-only leaf can win the implicit HTTP choice.
+            // In that case the UDP alternatives still use their usual ranking.
+            if !implicit_tcp
+                && best.is_some_and(|b| candidate.availability < b.candidate.availability)
+            {
                 continue;
             }
             let (failures, delay) = self.state.outbound_health(candidate.name, health);
@@ -336,12 +346,19 @@ impl<'a, 's> Planner<'a, 's> {
                 alive: failures < health.max_failed_times,
                 delay,
             };
-            if group.kind == GroupKind::Fallback && rank.priority() == (Availability::Ready, true) {
+            let saved = selected
+                .as_ref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(member));
+            // Only HTTP refreshes reconsider the saved TCP choice against tolerance.
+            if (group.kind == GroupKind::Fallback || (tcp_affinity && saved))
+                && rank.priority() == (Availability::Ready, true)
+            {
                 return Some(Choice::fixed(candidate));
             }
-            if selected
-                .as_ref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(member))
+            if saved
+                || (implicit_tcp
+                    && rank.alive
+                    && current.is_none_or(|previous| rank.http_delay() < previous.http_delay()))
             {
                 current = Some(rank);
             }
@@ -362,6 +379,10 @@ impl<'a, 's> Planner<'a, 's> {
             }
         }
         let best = best?;
+        if implicit_tcp {
+            let ready = current.filter(|rank| rank.candidate.availability == Availability::Ready);
+            return Some(Choice::fixed(ready.unwrap_or(best).candidate));
+        }
         if !pool.is_empty() {
             // Sharing a cursor across different pool sizes can starve members
             // when TCP and UDP alternate. Preserve the usual diagnostic turn
