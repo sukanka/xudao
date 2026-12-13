@@ -11,9 +11,9 @@ use std::time::Duration;
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
-use xudao_config::PreparedConfig;
+use xudao_config::{ConfigError, GeoDatabase, PreparedConfig};
 use xudao_core::{CoreError, Engine, RunningServer, prepare_config};
 use xudao_rules::Rule;
 
@@ -24,9 +24,10 @@ const REJECTED: &str = "rejected.invalid";
 const GEOSITE: &str = "/geosite.dat";
 const REPLACEMENT: &str = "/replacement.dat";
 const PROVIDER: &str = "GEOSITE,ROUTE\n";
+const BUNDLE: &str = ".xudao-geo/databases.v1";
 const WAIT: Duration = Duration::from_secs(4);
 
-fn profile(origin: SocketAddr) -> String {
+fn dns_profile(origin: SocketAddr, interval: u64) -> String {
     format!(
         r#"
 mixed-port: 7890
@@ -34,7 +35,7 @@ mode: rule
 geodata-mode: true
 geodata-loader: standard
 geo-auto-update: true
-geo-update-interval: 1
+geo-update-interval: {interval}
 geox-url:
   geosite: 'http://{origin}{GEOSITE}'
 dns:
@@ -42,7 +43,14 @@ dns:
   use-system-hosts: false
   nameserver: ['udp://127.0.0.1:9']
   enhanced-mode: fake-ip
-  fake-ip-filter-mode: whitelist
+  fake-ip-filter-mode: whitelist"#
+    )
+}
+
+fn profile(origin: SocketAddr) -> String {
+    let dns = dns_profile(origin, 1);
+    format!(
+        r#"{dns}
   fake-ip-filter: ['geosite:DNS']
 rule-providers:
   local:
@@ -87,7 +95,7 @@ fn age_geosite_v1(bundle: &Path) {
         .expect("age only the GeoSite entry");
 }
 
-async fn serve_geosite(origin: &TcpListener, path: &str, body: &[u8]) {
+async fn accept_geosite(origin: &TcpListener, path: &str) -> TcpStream {
     let (mut stream, _) = timeout(WAIT, origin.accept())
         .await
         .unwrap_or_else(|_| panic!("deadline for GET {path}"))
@@ -103,24 +111,57 @@ async fn serve_geosite(origin: &TcpListener, path: &str, body: &[u8]) {
         .next();
     let expected = format!("GET {path} HTTP/1.1");
     assert_eq!(request_line, Some(expected.as_str()));
+    stream
+}
+
+async fn reply_geosite(mut stream: TcpStream, body: &[u8]) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream
-        .write_all(head.as_bytes())
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await
+}
+
+async fn serve_geosite(origin: &TcpListener, path: &str, body: &[u8]) {
+    reply_geosite(accept_geosite(origin, path).await, body)
         .await
-        .expect("HTTP headers");
-    stream.write_all(body).await.expect("GeoSite response");
+        .expect("GeoSite response");
 }
 
 async fn prepare(path: &Path) -> Result<PreparedConfig, CoreError> {
     let base = path.parent().expect("test data directory");
-    let mut prepared = prepare_config(path.into(), base.into()).await?;
+    prepare_config(path.into(), base.into())
+        .await
+        .map(with_ephemeral_listeners)
+}
+
+fn prepare_pending(base: &Path, origin: SocketAddr, policy_port: u16) -> PreparedConfig {
+    let path = base.join("profile.yaml");
+    let dns = dns_profile(origin, 0);
+    let text = format!(
+        r#"{dns}
+  fake-ip-filter: ['{FIRST}', 'geosite:DNS']
+  nameserver-policy:
+    'geosite:DNS': ['udp://127.0.0.1:{policy_port}']
+rules: ['MATCH,DIRECT']
+"#
+    );
+    fs::write(&path, text).unwrap();
+    let prepared = xudao_config::prepare_daemon_config(&path, base, None, &|_, _| {
+        Err(ConfigError::DeferredGeoDownload("fetch-transport"))
+    })
+    .expect("defer DNS-only GeoSite download");
+    assert!(prepared.loaded.config.geo_pending(GeoDatabase::Site));
+    assert!(!prepared.loaded.config.geo_refresh_enabled());
+    with_ephemeral_listeners(prepared)
+}
+
+fn with_ephemeral_listeners(mut prepared: PreparedConfig) -> PreparedConfig {
     let config = &mut prepared.loaded.config;
     config.inbounds[0].listen.set_port(0);
     config.dns.listen = Some(LOOPBACK.parse().expect("ephemeral DNS address"));
-    Ok(prepared)
+    prepared
 }
 
 async fn prepare_cached(path: &Path, origin: &TcpListener) -> PreparedConfig {
@@ -156,7 +197,14 @@ async fn assert_generation(server: &RunningServer, matched: &str, absent: &str) 
         !routes_to_reject(&engine, absent),
         "routing still matches {absent}"
     );
-    let resolver = engine.enabled_dns_resolver().expect("active DNS resolver");
+    assert_dns(server, matched, absent).await;
+}
+
+async fn assert_dns(server: &RunningServer, matched: &str, absent: &str) {
+    let resolver = server
+        .engine()
+        .enabled_dns_resolver()
+        .expect("active DNS resolver");
     assert!(
         resolver.fake_ip_for(absent).is_none(),
         "DNS still matches {absent}"
@@ -191,6 +239,95 @@ async fn assert_generation(server: &RunningServer, matched: &str, absent: &str) 
     );
 }
 
+#[test]
+fn pending_geosite_still_validates_nameserver_policy_upstreams() {
+    let data = tempfile::tempdir().unwrap();
+    let prepared = prepare_pending(data.path(), "127.0.0.1:9".parse().unwrap(), 0);
+    let error = Engine::new(prepared.loaded.config)
+        .err()
+        .expect("reject port zero even while the policy matcher is unavailable");
+    assert!(
+        matches!(error, CoreError::Dns { .. }) && error.to_string().contains("uses port 0"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn pending_dns_only_geosite_retries_and_restores_the_live_fake_ip_filter() {
+    timeout(WAIT * 3, async {
+        let data = tempfile::tempdir().unwrap();
+        let bundle = data.path().join(BUNDLE);
+        let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+        let engine = build_engine(prepare_pending(data.path(), origin.local_addr().unwrap(), 9));
+        let pending = engine.config();
+        let server = Arc::clone(&engine).start().await.expect("start while pending");
+        assert_dns(&server, FIRST, ROTATED).await;
+
+        accept_geosite(&origin, GEOSITE)
+            .await
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let retry = accept_geosite(&origin, GEOSITE).await;
+        assert!(Arc::ptr_eq(&pending, &engine.config()));
+        assert!(!bundle.exists());
+        assert_dns(&server, FIRST, ROTATED).await;
+        let bytes = geosite(ROTATED);
+        reply_geosite(retry, &bytes).await.unwrap();
+        while engine.config().geo_pending(GeoDatabase::Site) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_dns(&server, ROTATED, REJECTED).await;
+        assert!(fs::read(bundle).unwrap().ends_with(&bytes));
+        server.shutdown();
+    })
+    .await
+    .expect("retry and publish DNS-only GeoSite");
+}
+
+#[tokio::test]
+async fn reload_retires_an_in_flight_pending_geosite_download() {
+    timeout(WAIT * 2, async {
+        let data = tempfile::tempdir().unwrap();
+        let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+        let address = origin.local_addr().unwrap();
+        let engine = build_engine(prepare_pending(data.path(), address, 9));
+        let retired = Arc::downgrade(&engine.config());
+        let mut server = Arc::clone(&engine).start().await.unwrap();
+        let request = accept_geosite(&origin, GEOSITE).await;
+
+        let path = data.path().join("profile.yaml");
+        let dns = dns_profile(address, 0);
+        fs::write(
+            &path,
+            format!("{dns}\n  fake-ip-filter: ['{FIRST}']\nrules: ['MATCH,DIRECT']\n"),
+        )
+        .unwrap();
+        server
+            .reload_prepared(prepare(&path).await.unwrap())
+            .unwrap();
+        let active = engine.config();
+        // Cancellation can close the socket before the origin replies.
+        if let Err(error) = reply_geosite(request, &geosite(ROTATED)).await {
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            assert!(
+                matches!(error.kind(), BrokenPipe | ConnectionReset),
+                "{error}"
+            );
+        }
+        // A blocking worker pins its snapshot through the publication attempt.
+        while retired.upgrade().is_some() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(Arc::ptr_eq(&active, &engine.config()));
+        assert!(!data.path().join(BUNDLE).exists());
+        assert_dns(&server, FIRST, ROTATED).await;
+        server.shutdown();
+    })
+    .await
+    .expect("retire blocked GeoSite retry on reload");
+}
+
 #[tokio::test]
 async fn scheduled_and_rejected_geo_downloads_use_system_dns() {
     use xudao_config::DnsServerSpec;
@@ -208,7 +345,7 @@ async fn scheduled_and_rejected_geo_downloads_use_system_dns() {
         .expect("seed without a hostname lookup")
         .publish()
         .unwrap();
-    age_geosite_v1(&base.join(".xudao-geo/databases.v1"));
+    age_geosite_v1(&base.join(BUNDLE));
     let mut initial = prepare_cached(&path, &origin).await;
     // Only the system resolver should handle localhost. Trap both engine paths.
     let peer = DnsServerSpec::parse(&format!("udp://{}", dns_trap.local_addr().unwrap()));
@@ -256,7 +393,7 @@ async fn scheduled_geosite_refresh_updates_live_matchers_and_keeps_last_good_bun
         let data = tempfile::tempdir().expect("test data directory");
         let path = data.path().join("profile.yaml");
         let provider = data.path().join("rules.txt");
-        let bundle = data.path().join(".xudao-geo/databases.v1");
+        let bundle = data.path().join(BUNDLE);
         let stage = data.path().join(".xudao-geo/.staged");
         let origin = TcpListener::bind(LOOPBACK)
             .await
