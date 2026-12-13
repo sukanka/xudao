@@ -28,13 +28,17 @@ async fn accept_vless(listener: &TcpListener, command: u8) -> TcpStream {
     peer
 }
 
-async fn answer_http(listener: &TcpListener) {
+async fn accept_http(listener: &TcpListener) -> TcpStream {
     let mut peer = accept_vless(listener, TCP).await;
     let mut target = [0; 7];
     peer.read_exact(&mut target).await.unwrap();
     assert_eq!(target, [1, 187, 1, 127, 0, 0, 1]);
     peer.write_all(b"\0\0").await.unwrap();
-    respond_http(peer).await;
+    peer
+}
+
+async fn answer_http(listener: &TcpListener) {
+    respond_http(accept_http(listener).await).await;
 }
 
 async fn accept_socks(listener: &TcpListener, command: u8) -> TcpStream {
@@ -63,8 +67,6 @@ async fn respond_http(mut peer: TcpStream) {
 
 async fn check_http_route(server: &RunningServer, silent: &TcpListener) {
     let engine = server.engine();
-    assert_eq!(engine.health().selected("auto").as_deref(), Some("silent"));
-    assert_eq!(engine.group_now("auto").as_deref(), Some("silent"));
     for (name, delay) in HTTP_DELAYS {
         let health = engine.health_entry(name).unwrap();
         assert!(health.alive);
@@ -72,12 +74,24 @@ async fn check_http_route(server: &RunningServer, silent: &TcpListener) {
         assert_eq!(health.history.len(), 2, "unexpected HTTP sample for {name}");
     }
 
+    check_tcp_route(server, "silent", silent).await;
+}
+
+async fn check_tcp_route(server: &RunningServer, member: &str, listener: &TcpListener) {
+    let engine = server.engine();
+    assert_eq!(engine.health().selected("auto").as_deref(), Some(member));
+    assert_eq!(engine.group_now("auto").as_deref(), Some(member));
     let mut client = TcpStream::connect(server.addresses()[0].1).await.unwrap();
     client
         .write_all(b"GET http://127.0.0.1:443/ HTTP/1.1\r\nHost: 127.0.0.1:443\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
-    answer_http(silent).await;
+    let peer = accept_http(listener).await;
+    let tracked = engine.tracker().snapshot().connections;
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].network.as_str(), "tcp");
+    assert_eq!(tracked[0].chains().collect::<Vec<_>>(), [member, "auto"]);
+    respond_http(peer).await;
     client.shutdown().await.unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).await.unwrap();
@@ -149,6 +163,21 @@ rules: ['DOMAIN,example.com,outer', 'NETWORK,TCP,auto', 'MATCH,REJECT']
     server
 }
 
+fn tun_flow(port: u16) -> UdpFlow {
+    let source = ([127, 0, 0, 1], port).into();
+    UdpFlow {
+        client: source,
+        target: Target::parse_authority("127.0.0.1:443").unwrap(),
+        meta: ConnectionMeta {
+            inbound: Arc::from("tun"),
+            inbound_port: 7893,
+            source,
+            client_remote: None,
+            process: None,
+        },
+    }
+}
+
 fn check_udp_route(engine: &Engine, flow: &UdpFlow, member: &str) {
     let tracked = engine.tracker().snapshot().connections;
     assert_eq!(tracked.len(), 1);
@@ -169,6 +198,58 @@ fn check_udp_route(engine: &Engine, flow: &UdpFlow, member: &str) {
     );
 }
 
+// VLESS response followed by an addressless XUDP KEEP for session zero.
+async fn reply_ok(peer: &mut TcpStream) {
+    peer.write_all(b"\0\0\0\x04\0\0\x02\x01\0\x02ok")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn warm_url_test_keeps_udp_443_on_the_current_tcp_member_after_a_peer_reply() {
+    time::timeout(Duration::from_secs(5), async {
+        let previous = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refusing = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let current = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = start(&previous, &refusing, &current).await;
+        let engine = server.engine();
+        let roundtrip = async |port, member: &str| {
+            let flow = tun_flow(port);
+            let (packets, input) = mpsc::channel(1);
+            let (output, mut replies) = mpsc::channel(1);
+            let relay =
+                engine.handle_udp_with_inbound_type(flow.clone(), input, output, InboundType::Tun);
+            let (result, _peer) = tokio::join!(relay, async {
+                packets.send(INITIAL.to_vec()).await.unwrap();
+                let (dialed, mut peer) = tokio::select! {
+                    peer = accept_vless(&previous, MUX) => ("silent", peer),
+                    peer = accept_vless(&current, MUX) => ("working", peer),
+                    _ = refusing.accept() => panic!("UDP/443 dialed the SOCKS peer"),
+                };
+                assert_eq!(dialed, member, "UDP/443 dial");
+                read_initial(&mut peer, NEW, INITIAL).await;
+                reply_ok(&mut peer).await;
+                assert_eq!(replies.recv().await.unwrap(), b"ok");
+                check_udp_route(&engine, &flow, member);
+                drop(packets);
+                peer // Keep the socket open until the relay sees the channel close.
+            });
+            result.unwrap();
+        };
+
+        roundtrip(45678, "silent").await;
+        // Change the HTTP winner while the previous member's UDP reply is still fresh.
+        engine.health().record("working", Some(1));
+        engine.health().set_selected("auto", "working");
+        check_tcp_route(&server, "working", &current).await;
+        roundtrip(45679, "working").await;
+        assert_eq!(engine.group_now("auto").as_deref(), Some("working"));
+        server.shutdown();
+    })
+    .await
+    .expect("warm URL-test regression timed out");
+}
+
 // Skip only quiet intervals. Socket reads, including EOF, run with the clock ticking.
 async fn skip_to(when: Instant) {
     time::pause();
@@ -186,18 +267,7 @@ async fn silent_vless_retry_preserves_the_sniffed_route_on_the_same_udp_flow() {
         check_http_route(&server, &silent).await;
         let engine = server.engine();
 
-        let source = "127.0.0.1:45678".parse().unwrap();
-        let flow = UdpFlow {
-            client: source,
-            target: Target::parse_authority("127.0.0.1:443").unwrap(),
-            meta: ConnectionMeta {
-                inbound: Arc::from("tun"),
-                inbound_port: 7893,
-                source,
-                client_remote: None,
-                process: None,
-            },
-        };
+        let flow = tun_flow(45678);
         let (packets, input) = mpsc::channel(1);
         let (output, mut replies) = mpsc::channel(1);
         let handler = Arc::clone(&engine);
@@ -278,10 +348,7 @@ async fn silent_vless_retry_preserves_the_sniffed_route_on_the_same_udp_flow() {
             result = &mut relay => panic!("handler lost the sniffed route on retry: {result:?}"),
         };
         read_initial(&mut peer, NEW, &retry).await;
-        // VLESS response followed by an addressless XUDP KEEP for session zero.
-        peer.write_all(b"\0\0\0\x04\0\0\x02\x01\0\x02ok")
-            .await
-            .unwrap();
+        reply_ok(&mut peer).await;
         assert_eq!(replies.recv().await.unwrap(), b"ok");
         check_udp_route(&engine, &flow, "working");
         assert_eq!(

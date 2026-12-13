@@ -418,7 +418,16 @@ async fn udp_direct_echo_roundtrip() {
 }
 
 #[tokio::test]
-async fn cold_url_test_prefers_hysteria2_for_udp_443_but_keeps_vless_for_tcp() {
+async fn cold_url_test_dials_vless_for_both_tcp_and_udp_443() {
+    check_url_test_dials(true, "tunnel").await;
+}
+
+#[tokio::test]
+async fn url_test_falls_back_to_hysteria2_for_udp_443_when_vless_disables_udp() {
+    check_url_test_dials(false, "native").await;
+}
+
+async fn check_url_test_dials(tunnel_udp: bool, expected_udp: &str) {
     timeout(Duration::from_secs(5), async {
         let vless = TcpListener::bind("127.0.0.1:0").await.expect("VLESS bind");
         let hy2 = UdpSocket::bind("127.0.0.1:0").await.expect("Hysteria2 bind");
@@ -427,7 +436,7 @@ async fn cold_url_test_prefers_hysteria2_for_udp_443_but_keeps_vless_for_tcp() {
 mixed-port: 7890
 proxies:
   - {{ name: tunnel, type: vless, server: 127.0.0.1, port: {},
-       uuid: 11111111-1111-4111-8111-111111111111, udp: true, packet-encoding: xudp }}
+       uuid: 11111111-1111-4111-8111-111111111111, udp: {tunnel_udp}, packet-encoding: xudp }}
   - {{ name: native, type: hysteria2, server: 127.0.0.1, port: {}, password: fixture, sni: localhost }}
 proxy-groups:
   - {{ name: auto, type: url-test, proxies: [tunnel, native] }}
@@ -440,35 +449,51 @@ rules: ['MATCH,auto']
         .config;
         let engine = Engine::new(config).expect("engine");
         assert_eq!(engine.group_now("auto").as_deref(), Some("tunnel"));
-
         let flow = udp_flow("127.0.0.1:443".parse().unwrap());
+        let stream = TcpStream::connect(echo_server().await).await.expect("TCP input");
+        let mut tcp = engine.handle_tcp(flow.target.clone(), Box::new(stream), flow.meta.clone());
+        let mut buf = [0; 1500];
+        let _tcp_peer = tokio::select! {
+            result = &mut tcp => panic!("TCP flow ended before dialing VLESS: {result:?}"),
+            _ = hy2.recv_from(&mut buf) => panic!("TCP dialed Hysteria2"),
+            accepted = vless.accept() => accepted.expect("VLESS TCP dial"),
+        };
+
+        assert!(engine.health().snapshot().is_empty());
+        if tunnel_udp {
+            assert!(engine.health().selected("auto").is_none());
+        } else {
+            engine.health().set_selected("auto", "tunnel");
+        }
         let (packets, input) = mpsc::channel(1);
         let (output, _replies) = mpsc::channel(1);
         let initial = include_bytes!("../../../tests/fixtures/quic/rfc9001-client-initial.bin");
         packets.send(initial.to_vec()).await.expect("client Initial");
-        let mut udp = engine.handle_udp(flow.clone(), input, output);
-        let mut buf = [0; 1500];
-        let (size, _) = tokio::select! {
-            biased;
-            _ = vless.accept() => panic!("cold UDP/443 flow dialed VLESS XUDP"),
-            result = &mut udp => panic!("UDP flow ended before the Hysteria2 Initial: {result:?}"),
-            packet = hy2.recv_from(&mut buf) => packet.expect("Hysteria2 datagram"),
-        };
-        assert!(size >= 1200);
-        assert_eq!(buf[0] & 0xb0, 0x80); // Long header, QUIC v1 Initial.
-        assert_eq!(&buf[1..5], &[0, 0, 0, 1]);
-        engine.tracker().close_all();
-        udp.await.expect("cancel Hysteria2 setup");
-
-        assert!(engine.health().snapshot().is_empty());
-        assert_eq!(engine.group_now("auto").as_deref(), Some("tunnel"));
-        let stream = TcpStream::connect(echo_server().await).await.expect("TCP input");
-        tokio::select! {
-            result = engine.handle_tcp(flow.target, Box::new(stream), flow.meta) => {
-                panic!("TCP flow ended before dialing VLESS: {result:?}")
+        let mut udp = engine.handle_udp(flow, input, output);
+        let dialed = tokio::select! {
+            result = &mut udp => panic!("UDP flow ended before dialing: {result:?}"),
+            accepted = vless.accept() => {
+                accepted.expect("VLESS XUDP dial");
+                "tunnel"
             }
-            accepted = vless.accept() => accepted.expect("VLESS TCP dial"),
+            packet = hy2.recv_from(&mut buf) => {
+                let (size, _) = packet.expect("Hysteria2 datagram");
+                assert!(size >= 1200);
+                assert_eq!(buf[0] & 0xb0, 0x80); // Long header, QUIC v1 Initial.
+                assert_eq!(&buf[1..5], &[0, 0, 0, 1]);
+                "native"
+            }
         };
+        assert_eq!(dialed, expected_udp, "UDP/443 dial");
+        let connections = engine.tracker().snapshot().connections;
+        for (network, member) in [("tcp", "tunnel"), ("udp", expected_udp)] {
+            let route = connections.iter().find(|c| c.network.as_str() == network).unwrap();
+            assert_eq!(route.chains().collect::<Vec<_>>(), [member, "auto"]);
+        }
+        assert_eq!(engine.group_now("auto").as_deref(), Some("tunnel"));
+        engine.tracker().close_all();
+        tcp.await.expect("cancel TCP flow");
+        udp.await.expect("cancel UDP flow");
     })
     .await
     .expect("outbound dial timed out");
