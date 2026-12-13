@@ -38,6 +38,34 @@ fn keep_alive_uses_os_defaults_when_values_are_unset() {
     assert!(socket.keepalive().expect("keepalive"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn resolution_timeout_is_a_temporary_dns_error() {
+    struct StalledResolver;
+
+    #[async_trait]
+    impl HostResolver for StalledResolver {
+        async fn resolve_proxy_server(&self, _: &str) -> Result<Vec<IpAddr>> {
+            std::future::pending().await
+        }
+
+        async fn resolve_direct(&self, _: &str) -> Result<Vec<IpAddr>> {
+            unreachable!()
+        }
+    }
+
+    let dialer = Dialer::new(None, Some(Arc::new(StalledResolver)));
+    let error = dialer
+        .resolve_proxy_addresses("node.test", 443)
+        .await
+        .unwrap_err();
+    assert!(error.is_transient_transport());
+    assert!(matches!(
+        error,
+        ProxyError::Dns { context, source, temporary: true }
+            if context.contains("node.test") && source.is::<tokio::time::error::Elapsed>()
+    ));
+}
+
 #[tokio::test]
 async fn sequential_and_parallel_modes_skip_a_refused_address() {
     let probe = TcpListener::bind("127.0.0.1:0").await.expect("probe");
