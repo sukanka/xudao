@@ -1,4 +1,5 @@
-name: Nightly
+# Keep this workflow path to preserve the nightly package run counter.
+name: Release
 
 on:
   push:
@@ -8,7 +9,20 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    runs-on: ubuntu-26.04
+    outputs:
+      channel: ${{ steps.version.outputs.channel }}
+      package_version: ${{ steps.version.outputs.package_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: version
+        run: python3 .github/scripts/release_version.py >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     strategy:
       matrix:
         include:
@@ -19,6 +33,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       PACKAGE: xudao-linux-${{ matrix.arch }}
+      PACKAGE_VERSION: ${{ needs.prepare.outputs.package_version }}
       PACKAGER: GitHub Actions <41898282+github-actions[bot]@users.noreply.github.com>
     steps:
       - uses: actions/checkout@v4
@@ -53,11 +68,6 @@ jobs:
           cp target/release/xudao LICENSE examples/minimal.toml "$PACKAGE/"
           sh packaging/common/source-notices.sh "$GITHUB_WORKSPACE" > "$PACKAGE/SOURCE-NOTICES.txt"
           tar -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
-      - name: Set nightly package version
-        run: |
-          pkgid=$(cargo pkgid --locked -p xudao)
-          version=${pkgid##*#}
-          echo "PACKAGE_VERSION=${version//[+-]/.}.r${GITHUB_RUN_NUMBER}.g${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
       - name: Build and validate Debian package
         run: |
           sh packaging/debian/build-deb.sh --version "$PACKAGE_VERSION" --maintainer "$PACKAGER" --output dist
@@ -77,32 +87,75 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        if: needs.prepare.outputs.channel == 'stable'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: xudao-linux-*
+          path: dist
           merge-multiple: true
       - name: Verify release files and generate checksums
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.prepare.outputs.package_version }}
         run: |
           shopt -s failglob
           files=(
             xudao-linux-{amd64,arm64}.tar.gz
-            xudao_*_{amd64,arm64}.deb
-            xudao-*.{x86_64,aarch64}.rpm
-            xudao-*-{x86_64,aarch64}.pkg.tar.zst
+            xudao_"$VERSION"-*_{amd64,arm64}.deb
+            xudao-"$VERSION"-*.{x86_64,aarch64}.rpm
+            xudao-"$VERSION"-*-{x86_64,aarch64}.pkg.tar.zst
           )
           test "${#files[@]}" -eq 8
           for file in "${files[@]}"; do
             test -s "$file" || { echo "Missing or empty file $file" >&2; exit 1; }
           done
           sha256sum "${files[@]}" > SHA256SUMS
-          mkdir release
-          mv "${files[@]}" SHA256SUMS release/
+          mkdir ../release
+          mv "${files[@]}" SHA256SUMS ../release/
+      - name: Generate stable release notes
+        if: needs.prepare.outputs.channel == 'stable'
+        env:
+          TAG: v${{ needs.prepare.outputs.package_version }}
+        run: |
+          python3 .github/scripts/release_notes.py "$TAG" > release-notes.md
+          test -s release-notes.md
+      - name: Publish and verify stable release
+        if: needs.prepare.outputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.prepare.outputs.package_version }}
+        shell: bash
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/git/matching-refs/tags/$TAG" |
+            jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref != $ref)' || {
+              echo "Cannot confirm that tag $TAG is unused" >&2
+              exit 1
+            }
+          files=(release/*)
+          gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --latest \
+            --title "$TAG" --notes-file release-notes.md
+
+          gh api "$api/git/ref/tags/$TAG" |
+            jq -e --arg sha "$GITHUB_SHA" '.object.type == "commit" and .object.sha == $sha'
+          gh api "$api/releases/latest" |
+            jq -e --arg tag "$TAG" --args '
+              .tag_name == $tag and .draft == false and .prerelease == false and
+              .published_at != null and
+              all(.assets[]; .state == "uploaded" and .size > 0) and
+              ([.assets[].name] | sort) == ($ARGS.positional | sort)
+            ' "${files[@]##*/}"
       - name: Derive nightly tag and title
+        if: needs.prepare.outputs.channel == 'nightly'
         id: nightly
         env:
           COMMIT_TIME: ${{ github.event.head_commit.timestamp }}
@@ -116,6 +169,7 @@ jobs:
             echo "title=Nightly ${title_time} UTC (${sha})"
           } >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v3
+        if: needs.prepare.outputs.channel == 'nightly'
         with:
           tag_name: ${{ steps.nightly.outputs.tag }}
           target_commitish: ${{ github.sha }}
@@ -126,6 +180,7 @@ jobs:
           fail_on_unmatched_files: true
           files: release/*
       - name: Log the first three published nightly tags in GitHub API order
+        if: needs.prepare.outputs.channel == 'nightly'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
