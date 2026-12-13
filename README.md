@@ -14,11 +14,11 @@ Shadowsocks, Trojan, VLESS, VMess AEAD, Hysteria2 and TUIC v5. The Android
 
 [Install](INSTALL.md) · [Migrate from mihomo](#migrate-from-mihomo-and-enable-ebpf) · [Build and run](docs/cli.md) · [Features and limits](docs/features.md)
 
-## Linux nightly downloads
+## Linux downloads
 
-Each push to `master` publishes Linux 6.18+ builds on [GitHub Releases](https://github.com/sukanka/xudao/releases).
-Prerelease tags use `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` (UTC commit time, seven SHA characters).
-Package versions use `<Cargo version>.r<workflow run number>.g<7-char SHA>`.
+For Linux 6.18+, download the [latest stable release](https://github.com/sukanka/xudao/releases/latest)
+(`vX.Y.Z`). To test changes on `master`, choose a `nightly-` prerelease from
+[all releases](https://github.com/sukanka/xudao/releases).
 
 - [Arch Linux](docs/packaging-linux.md#install-upgrade-roll-back-and-remove) · `.pkg.tar.zst` · `x86_64`, `aarch64`
 - [Debian](docs/packaging-linux.md#install-upgrade-and-remove) · `.deb` · `amd64`, `arm64`

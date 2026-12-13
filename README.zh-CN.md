@@ -13,18 +13,17 @@ VMess AEAD、Hysteria2 和 TUIC v5。Android 的 `VpnService` 库已可用，应
 
 [安装指南](docs/i18n/zh-CN/install.md) · [从 mihomo 迁移](#从-mihomo-快速迁移并启用-ebpf) · [构建与运行](docs/i18n/zh-CN/cli.md) · [功能与限制](docs/i18n/zh-CN/features.md)
 
-## 下载 Linux 每夜构建版
+## 下载 Linux 版
 
-每次推送到 `master` 都会在 [GitHub Releases](https://github.com/sukanka/xudao/releases) 发布适用于 Linux 6.18 及以上版本的预发行版。
-标签 `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` 使用 UTC 提交时间和提交 SHA 的前 7 位。
-软件包版本号为 `<Cargo 版本号>.r<工作流运行编号>.g<提交 SHA 前 7 位>`。
+Linux 6.18 及以上版本可下载[最新稳定版](https://github.com/sukanka/xudao/releases/latest)（`vX.Y.Z`）。
+如需测试 `master` 上的新改动，可在[全部版本](https://github.com/sukanka/xudao/releases)中选择标签以 `nightly-` 开头的每夜构建版。
 
 - [Arch Linux](docs/i18n/zh-CN/packaging-linux.md#安装升级回滚与卸载) · `.pkg.tar.zst` · `x86_64`、`aarch64`
 - [Debian](docs/packaging-linux.md#install-upgrade-and-remove) · `.deb` · `amd64`、`arm64`
 - [Fedora](docs/packaging-linux.md#install-upgrade-and-remove-1) · `.rpm` · `x86_64`、`aarch64`
 - 压缩包 · `xudao-linux-amd64.tar.gz` 和 `xudao-linux-arm64.tar.gz`
 
-从同一预发行版下载 `SHA256SUMS`。在下载目录中运行 `sha256sum --check --ignore-missing SHA256SUMS`，
+从同一版本下载 `SHA256SUMS`。在下载目录中运行 `sha256sum --check --ignore-missing SHA256SUMS`，
 确认下载的文件通过校验后再安装。
 
 ## 从 mihomo 快速迁移并启用 eBPF

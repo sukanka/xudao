@@ -1,6 +1,19 @@
 # Linux 发行版打包
 
-本页翻译了[英文指南](../../packaging-linux.md)的第 4 节，其余章节待翻译。以英文版为准。
+本页翻译了[英文指南](../../packaging-linux.md)的发布流程和第 4 节，其余章节待翻译。以英文版为准。
+
+## 发布 Linux 版
+
+1. 将 `Cargo.toml` 中 `[workspace.package]` 下的 `version` 更新为 `X.Y.Z`，并更新 `Cargo.lock`。
+   在 `packaging/arch/PKGBUILD` 中设置 `pkgver=X.Y.Z`，将 `pkgrel` 重置为 `1`。
+2. 可在 `docs/releases/vX.Y.Z.md` 和 `docs/i18n/zh-CN/releases/vX.Y.Z.md` 中分别撰写英文和简体中文亮点，
+   只写 Markdown 无序列表，不加标题。CI 会自动汇总自上一个可达的稳定版标签以来的约定式提交，生成中英文摘要。
+3. 最后一次提交的标题必须严格写成 `release: vX.Y.Z`，版本号与工作区一致。
+   推送到 `master` 时，确保该提交位于分支顶端。CI 会自动创建标签，在 GitHub 上发布正式版并标为
+   [Latest](https://github.com/sukanka/xudao/releases/latest)，无需手动打标签。
+
+向 `master` 的其他推送会触发[每夜构建](https://github.com/sukanka/xudao/releases)，发布的预发行版不会改变 Latest。
+标签 `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` 使用 UTC 提交时间，软件包版本号为 `<Cargo 版本号>.r<工作流运行编号>.g<提交 SHA 前 7 位>`。
 
 ## 4. Arch 软件包
 
@@ -11,7 +24,7 @@
 ```sh
 packaging/arch/build-arch.sh
 # 下次上游版本不变、仅调整打包方式时递增 pkgrel
-packaging/arch/build-arch.sh --pkgrel 3
+packaging/arch/build-arch.sh --pkgrel 2
 ```
 
 仅在已通过其他方式预装依赖的非 Arch 构建主机（如执行每夜构建的 Ubuntu 运行器）上使用 `build-arch.sh --host-deps`。由于这些依赖不由 pacman 管理，脚本会用 `makepkg --nodeps` 跳过依赖检查。两种模式都会从源码编译、执行 `check()`，并校验 eBPF 对象和软件包内容。
@@ -52,7 +65,7 @@ systemd 的 pacman 钩子会应用 sysusers 和 tmpfiles 文件。软件包不�
 发布前，`build-arch.sh` 核对文件名和 `.PKGINFO` 中的版本、发行号及主机架构，并检查文件清单、属主、权限、ELF 文件头、服务账号、能力集以及 sysusers 和 tmpfiles 条目。包内不得包含 `/etc` 或 `/var`，且 `.INSTALL` 必须与已提交的 `xudao.install` 逐字节一致。可以手动检查本地构建的包。
 
 ```sh
-candidate=./target/packages/xudao-0.1.0-2-x86_64.pkg.tar.zst
+candidate=./target/packages/xudao-0.1.1-1-x86_64.pkg.tar.zst
 bsdtar -xOf "$candidate" .PKGINFO
 bsdtar -xOf "$candidate" .INSTALL
 bsdtar -tvf "$candidate"
@@ -84,7 +97,7 @@ systemd 会按需启动 `xudao-process@<uid>.service`。
 **升级前**保留旧软件包，妥善备份 `/etc/xudao` 和 `/var/lib/xudao`。此时 `/usr/bin/xudao` 仍是旧版本，应从可信的候选软件包中提取新程序，用它检查当前配置。临时目录所在的文件系统必须允许执行程序，且 `xudao` 账号要能访问该路径。以服务账号在单元指定的工作目录中运行 `check --offline`。若覆盖过 `-d` 或 `-f`，请使用服务实际采用的参数。随包提供的 `-d /etc/xudao` 会在 `/etc/xudao` 下解析文件型 provider 的相对路径，在 `/var/lib/xudao` 下查找相对路径的 HTTP 缓存、托管地理数据和命令行程序的 profile。
 
 ```sh
-previous=./target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
+previous=./target/packages/xudao-0.1.0-2-x86_64.pkg.tar.zst
 check_arch_package() (
     work=$(mktemp -d /var/tmp/xudao-check.XXXXXX) || exit 1
     trap 'rm -rf -- "$work"' EXIT

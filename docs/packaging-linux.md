@@ -12,6 +12,24 @@ the same version. [Package recipes](../packaging/)
 The manual installation guide covers the service layout, systemd unit, and
 permissions. [Manual systemd installation](../packaging/README.md)
 
+## Publish a Linux release
+
+1. Set `version` under `[workspace.package]` in `Cargo.toml` to `X.Y.Z` and
+   refresh `Cargo.lock`. In `packaging/arch/PKGBUILD`, set `pkgver=X.Y.Z`
+   and reset `pkgrel=1`.
+2. Optionally add highlights as Markdown bullets without headings in
+   `docs/releases/vX.Y.Z.md` and `docs/i18n/zh-CN/releases/vX.Y.Z.md`.
+   CI automatically summarizes Conventional Commits since the previous reachable
+   stable tag in English and Simplified Chinese.
+3. Use the exact subject `release: vX.Y.Z` for the final commit, matching the
+   workspace version. Push that commit as the tip of `master`. CI creates the
+   tag and publishes the official GitHub release as [Latest](https://github.com/sukanka/xudao/releases/latest).
+   No manual tag is needed.
+
+Other pushes to `master` publish [nightly prereleases](https://github.com/sukanka/xudao/releases)
+without changing Latest. Tags use `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` (UTC commit time).
+Package versions use `<Cargo version>.r<workflow run number>.g<7-char SHA>`.
+
 ## 1. Requirements
 
 Build host:
@@ -111,7 +129,7 @@ export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
 ### Build
 
 ```sh
-packaging/debian/build-deb.sh --version 0.1.0
+packaging/debian/build-deb.sh --version 0.1.1
 ```
 
 The script stages the payload under a temporary directory and writes:
@@ -167,9 +185,9 @@ The payload contains only:
 The package is never installed by the build or validation scripts:
 
 ```sh
-packaging/debian/validate-deb.sh target/packages/xudao_0.1.0-1_amd64.deb
-dpkg-deb --info target/packages/xudao_0.1.0-1_amd64.deb
-dpkg-deb --contents target/packages/xudao_0.1.0-1_amd64.deb
+packaging/debian/validate-deb.sh target/packages/xudao_0.1.1-1_amd64.deb
+dpkg-deb --info target/packages/xudao_0.1.1-1_amd64.deb
+dpkg-deb --contents target/packages/xudao_0.1.1-1_amd64.deb
 ```
 
 The validator checks the control fields, the exact payload, root ownership and
@@ -185,7 +203,7 @@ tests:
 ```sh
 # Install or upgrade. The package seeds /etc/xudao/config.toml only on a fresh
 # install and never replaces an existing file.
-sudo apt install ./target/packages/xudao_0.1.0-1_amd64.deb
+sudo apt install ./target/packages/xudao_0.1.1-1_amd64.deb
 
 # Remove the package and stop the service; keep configuration and state.
 sudo apt remove xudao
@@ -208,7 +226,7 @@ configuration exists.
 ```sh
 packaging/arch/build-arch.sh
 # For the next packaging-only change to the same upstream version
-packaging/arch/build-arch.sh --pkgrel 3
+packaging/arch/build-arch.sh --pkgrel 2
 ```
 
 Use `build-arch.sh --host-deps` only on non-Arch hosts with externally
@@ -288,7 +306,7 @@ user and capabilities, and the sysusers and tmpfiles entries. The packaged
 For example, inspect a local rebuild with these commands.
 
 ```sh
-candidate=./target/packages/xudao-0.1.0-2-x86_64.pkg.tar.zst
+candidate=./target/packages/xudao-0.1.1-1-x86_64.pkg.tar.zst
 bsdtar -xOf "$candidate" .PKGINFO
 bsdtar -xOf "$candidate" .INSTALL
 bsdtar -tvf "$candidate"
@@ -339,7 +357,7 @@ and resolves relative HTTP caches, managed geo data and the CLI profile under
 `/var/lib/xudao`.
 
 ```sh
-previous=./target/packages/xudao-0.1.0-1-x86_64.pkg.tar.zst
+previous=./target/packages/xudao-0.1.0-2-x86_64.pkg.tar.zst
 check_arch_package() (
     work=$(mktemp -d /var/tmp/xudao-check.XXXXXX) || exit 1
     trap 'rm -rf -- "$work"' EXIT
@@ -392,7 +410,7 @@ credentials before removing these directories manually.
 ### Build
 
 ```sh
-packaging/rpm/build-rpm.sh --version 0.1.0
+packaging/rpm/build-rpm.sh --version 0.1.1
 ```
 
 The wrapper stages the binary and support files as `Source*` entries in a
@@ -467,10 +485,10 @@ inspect it again on a non-RPM host, use a temporary RPM database:
 ```sh
 db=$(mktemp -d)
 rpm --dbpath "$db" --initdb
-rpm --dbpath "$db" -qp --info target/packages/xudao-0.1.0-1.x86_64.rpm
-rpm --dbpath "$db" -qpl target/packages/xudao-0.1.0-1.x86_64.rpm
-rpm --dbpath "$db" -qp --scripts target/packages/xudao-0.1.0-1.x86_64.rpm
-rpm2cpio target/packages/xudao-0.1.0-1.x86_64.rpm | cpio -itv
+rpm --dbpath "$db" -qp --info target/packages/xudao-0.1.1-1.x86_64.rpm
+rpm --dbpath "$db" -qpl target/packages/xudao-0.1.1-1.x86_64.rpm
+rpm --dbpath "$db" -qp --scripts target/packages/xudao-0.1.1-1.x86_64.rpm
+rpm2cpio target/packages/xudao-0.1.1-1.x86_64.rpm | cpio -itv
 rm -rf "$db"
 ```
 
@@ -479,8 +497,8 @@ rm -rf "$db"
 Documentation only; not run by the build or tests:
 
 ```sh
-sudo dnf install ./target/packages/xudao-0.1.0-1.x86_64.rpm   # Fedora
-sudo rpm -Uvh ./target/packages/xudao-0.1.0-1.x86_64.rpm     # generic RPM
+sudo dnf install ./target/packages/xudao-0.1.1-1.x86_64.rpm   # Fedora
+sudo rpm -Uvh ./target/packages/xudao-0.1.1-1.x86_64.rpm     # generic RPM
 sudo rpm -e xudao
 ```
 
@@ -589,13 +607,13 @@ systemd-analyze verify packaging/common/xudao.service
 
 # Real artifacts.
 packaging/debian/build-deb.sh
-packaging/debian/validate-deb.sh target/packages/xudao_0.1.0-1_amd64.deb
+packaging/debian/validate-deb.sh target/packages/xudao_0.1.1-1_amd64.deb
 packaging/arch/build-arch.sh
 packaging/rpm/build-rpm.sh
 ```
 
 ## 9. Translation status
 
-[Arch packaging in Simplified Chinese](i18n/zh-CN/packaging-linux.md) covers
-section 4. Translation of the remaining sections is pending. English is
-canonical. See [the translation workflow](i18n.md).
+The [Simplified Chinese guide](i18n/zh-CN/packaging-linux.md) covers publishing
+and Arch packaging (section 4). Translation of the remaining sections is
+pending. English is canonical. See [the translation workflow](i18n.md).

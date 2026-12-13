@@ -12,16 +12,17 @@ Upgrading? Keep the old package and securely back up `/etc/xudao` and
 `/var/lib/xudao` first. Debian and RPM upgrades may restart an active service.
 Arch leaves it running until you restart it.
 
-Choose the package for your distribution and CPU. Get `SHA256SUMS` from the
-same [release](https://github.com/sukanka/xudao/releases). Run
-`sha256sum --check --ignore-missing SHA256SUMS` and confirm your file reports
-`OK`. Use its exact filename in one of these commands.
+Choose the [latest stable release](https://github.com/sukanka/xudao/releases/latest)
+or test a [prerelease](https://github.com/sukanka/xudao/releases) tagged `nightly-…`.
+Download the package for your distribution and CPU. Get `SHA256SUMS` from the same release.
+Run `sha256sum --check --ignore-missing SHA256SUMS` and confirm your file reports
+`OK`. Replace the `0.1.1` example filename with the exact name of your download.
 
 | Distribution                                                               | Install a local package                             | First install                                  |
 | -------------------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------- |
-| [Debian](docs/packaging-linux.md#install-upgrade-and-remove)               | `sudo apt install ./xudao_0.1.0-1_amd64.deb`        | Copies the example if `config.toml` is missing |
-| [Fedora](docs/packaging-linux.md#install-upgrade-and-remove-1)             | `sudo dnf install ./xudao-0.1.0-1.x86_64.rpm`       | Copies the example if `config.toml` is missing |
-| [Arch Linux](docs/packaging-linux.md#install-upgrade-roll-back-and-remove) | `sudo pacman -U ./xudao-0.1.0-2-x86_64.pkg.tar.zst` | You supply `config.toml`                       |
+| [Debian](docs/packaging-linux.md#install-upgrade-and-remove)               | `sudo apt install ./xudao_0.1.1-1_amd64.deb`        | Copies the example if `config.toml` is missing |
+| [Fedora](docs/packaging-linux.md#install-upgrade-and-remove-1)             | `sudo dnf install ./xudao-0.1.1-1.x86_64.rpm`       | Copies the example if `config.toml` is missing |
+| [Arch Linux](docs/packaging-linux.md#install-upgrade-roll-back-and-remove) | `sudo pacman -U ./xudao-0.1.1-1-x86_64.pkg.tar.zst` | You supply `config.toml`                       |
 
 Fresh installs leave `xudao.service` stopped and disabled. Unpacking the
 `.tar.gz` gives you `xudao` and `minimal.toml` but creates no service account
