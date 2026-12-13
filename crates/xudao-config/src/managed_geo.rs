@@ -19,20 +19,21 @@ const DEFAULT_INTERVAL_HOURS: u64 = 24;
 /// transport so the offline parsers have no automatic network path.
 pub type GeoFetcher<'a> = dyn Fn(Url, bool) -> Result<Vec<u8>, ConfigError> + 'a;
 
-#[derive(Clone, Copy)]
-enum Database {
+/// A managed mihomo database that can be acquired independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Database {
     Ip,
     Site,
 }
 
 impl Database {
-    const ALL: [Self; 2] = [Self::Ip, Self::Site];
+    pub const ALL: [Self; 2] = [Self::Ip, Self::Site];
 
     fn index(self) -> usize {
         self as usize
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Ip => "geoip",
             Self::Site => "geosite",
@@ -57,6 +58,7 @@ pub(crate) struct ManagedGeo {
     bundle: Option<Arc<GeoBundle>>,
     sources: [Option<[u8; 32]>; 2],
     allow_refresh: bool,
+    pub(crate) pending: [bool; 2],
     pub(crate) dns: Option<Arc<DnsGeoSites>>,
 }
 
@@ -65,6 +67,7 @@ impl ManagedGeo {
         config: &Config,
         base: &Path,
         fetch: Option<&GeoFetcher<'_>>,
+        warnings: &mut Vec<String>,
     ) -> Result<(Option<Self>, Option<GeoPublication>), ConfigError> {
         if config.geodata_mode != Some(true) || config.geodata_loader.as_deref() != Some("standard")
         {
@@ -88,6 +91,7 @@ impl ManagedGeo {
             bundle: None,
             sources,
             allow_refresh: false,
+            pending: [false; 2],
             dns: None,
         };
         let required = Database::ALL.map(|db| geo.required(db, config, &config.rules));
@@ -109,7 +113,8 @@ impl ManagedGeo {
             return Ok((used_cache.then_some(geo), None));
         };
         geo.allow_refresh = true;
-        let (geo, publication) = geo.prepare(config, fetch, unix_time(), missing)?;
+        let (geo, publication) =
+            geo.prepare(config, fetch, unix_time(), missing, Some(warnings))?;
         Ok((Some(geo), Some(publication)))
     }
 
@@ -152,7 +157,8 @@ impl ManagedGeo {
 
     fn due(&self, config: &Config, rules: &[Rule], now: u64, interval: u64) -> [bool; 2] {
         Database::ALL.map(|db| {
-            self.required(db, config, rules)
+            !self.pending[db.index()]
+                && self.required(db, config, rules)
                 && self
                     .entry(db)
                     .is_none_or(|entry| now < entry.fetched || now - entry.fetched >= interval)
@@ -165,6 +171,7 @@ impl ManagedGeo {
         fetch: &GeoFetcher<'_>,
         now: u64,
         changed: [bool; 2],
+        mut initial_warnings: Option<&mut Vec<String>>,
     ) -> Result<(Self, GeoPublication), ConfigError> {
         let Some(cache) = &self.cache else {
             return Err(ConfigError::Invalid(
@@ -191,7 +198,21 @@ impl ManagedGeo {
                 if let (Some(url), Some(source)) =
                     (urls[db.index()].take(), self.sources[db.index()])
                 {
-                    let bytes = fetch(url, capture)?;
+                    let bytes = match (fetch(url, capture), initial_warnings.as_deref_mut()) {
+                        (Err(ConfigError::DeferredGeoDownload(code)), Some(warnings)) => {
+                            self.pending[db.index()] = true;
+                            let affected = match db {
+                                Database::Ip => "rules",
+                                Database::Site => "rules and DNS patterns",
+                            };
+                            warnings.push(format!(
+                                "{} download deferred [{code}] [geo-download-deferred]. Dependent {affected} will be skipped until retry succeeds",
+                                db.key()
+                            ));
+                            continue;
+                        }
+                        (result, _) => result?,
+                    };
                     let length = bytes.len() as u64;
                     if length == 0 || length > MAX_GEO_FILE_BYTES {
                         return Err(ConfigError::Invalid(format!(
@@ -209,9 +230,11 @@ impl ManagedGeo {
                     ));
                 }
             }
-            let staged = cache.stage(previous.as_deref(), downloads)?;
-            self.bundle = Some(staged.bundle()?);
-            stage = Some(staged);
+            if downloads.iter().any(Option::is_some) {
+                let staged = cache.stage(previous.as_deref(), downloads)?;
+                self.bundle = Some(staged.bundle()?);
+                stage = Some(staged);
+            }
         }
         let publication = GeoPublication {
             cache: cache.clone(),
@@ -300,6 +323,7 @@ impl ManagedGeo {
     ) -> Result<Vec<Rule>, ConfigError> {
         geo::expand_with_geo_data(
             rules,
+            self.pending,
             |codes| self.load_ip(codes),
             || self.load_site(),
             warnings,
@@ -307,7 +331,7 @@ impl ManagedGeo {
     }
 
     pub(crate) fn prepare_dns(&mut self, config: &Config) -> Result<(), ConfigError> {
-        if self.dns.is_none() {
+        if self.dns.is_none() && !self.pending[Database::Site.index()] {
             let available = self.paths[Database::Site.index()].is_some()
                 || self.entry(Database::Site).is_some();
             self.dns = geo::compile_dns_geosites(&config.dns, &config.rules, available, || {
@@ -357,6 +381,24 @@ impl PreparedGeoUpdate {
 }
 
 impl Config {
+    /// A cold download failed and still needs a retry through the running daemon.
+    pub fn geo_pending(&self, db: Database) -> bool {
+        self.provider_source
+            .as_ref()
+            .and_then(|source| source.managed_geo.as_ref())
+            .is_some_and(|geo| geo.pending[db.index()])
+    }
+
+    /// Retry one deferred database using the full active rule list, regardless of update policy.
+    pub fn prepare_pending_geo(
+        &self,
+        rules: &[Rule],
+        db: Database,
+        fetch: &GeoFetcher<'_>,
+    ) -> Result<Option<PreparedGeoUpdate>, ConfigError> {
+        self.prepare_geo_update(rules, fetch, unix_time(), Some(db))
+    }
+
     pub fn geo_refresh_enabled(&self) -> bool {
         self.geo_refresh_interval().is_some()
             && self
@@ -387,27 +429,57 @@ impl Config {
         fetch: &GeoFetcher<'_>,
         now: u64,
     ) -> Result<Option<PreparedGeoUpdate>, ConfigError> {
-        let Some(interval) = self.geo_refresh_interval() else {
-            return Ok(None);
-        };
+        self.prepare_geo_update(rules, fetch, now, None)
+    }
+
+    fn prepare_geo_update(
+        &self,
+        rules: &[Rule],
+        fetch: &GeoFetcher<'_>,
+        now: u64,
+        retry: Option<Database>,
+    ) -> Result<Option<PreparedGeoUpdate>, ConfigError> {
         let Some(source) = self.provider_source.as_ref() else {
             return Ok(None);
         };
         let Some(mut geo) = source.managed_geo.clone() else {
             return Ok(None);
         };
-        if !geo.allow_refresh || !geo.due(self, rules, now, interval).contains(&true) {
+        if !geo.allow_refresh {
             return Ok(None);
         }
-        let adopted = geo.observe_refresh(self, rules)?;
-        let downloaded = geo.due(self, rules, now, interval);
-        let [adopted_ip, adopted_site] = adopted;
-        let [downloaded_ip, downloaded_site] = downloaded;
-        let changed = [adopted_ip || downloaded_ip, adopted_site || downloaded_site];
-        if !changed.contains(&true) {
-            return Ok(None);
+        let (mut changed, downloads) = if let Some(db) = retry {
+            let i = db.index();
+            if !geo.pending[i] || !geo.required(db, self, rules) {
+                return Ok(None);
+            }
+            let mut changed = geo.observe_refresh(self, rules)?;
+            let mut downloads = [false; 2];
+            downloads[i] = geo.entry(db).is_none();
+            geo.pending[i] = false;
+            changed[i] = true;
+            (changed, downloads)
+        } else {
+            let Some(interval) = self.geo_refresh_interval() else {
+                return Ok(None);
+            };
+            if !geo.due(self, rules, now, interval).contains(&true) {
+                return Ok(None);
+            }
+            let adopted = geo.observe_refresh(self, rules)?;
+            (adopted, geo.due(self, rules, now, interval))
+        };
+        for db in Database::ALL {
+            let i = db.index();
+            changed[i] = !geo.pending[i] && (changed[i] || downloads[i]);
+            // A single-database retry cannot replace a missing, previously active peer.
+            if changed[i] && !downloads[i] && geo.entry(db).is_none() {
+                return Err(ConfigError::Invalid(
+                    "managed geo cache lost a required database [geo-cache-conflict]".into(),
+                ));
+            }
         }
-        let (mut geo, publication) = geo.prepare(self, fetch, now, downloaded)?;
+        let (mut geo, publication) = geo.prepare(self, fetch, now, downloads, None)?;
         let mut config = self.clone();
         let mut warnings = Vec::new();
         config.rules = geo.expand(
@@ -594,6 +666,293 @@ rule-providers:
         let path = base.join("profile.yaml");
         fs::write(&path, text).expect("write profile");
         prepare_daemon_config(&path, base, None, fetch)
+    }
+
+    fn defer(_: Url, _: bool) -> Result<Vec<u8>, ConfigError> {
+        Err(ConfigError::DeferredGeoDownload("fetch-transport"))
+    }
+
+    fn deferred_warnings(warnings: &[String]) -> Vec<&str> {
+        warnings
+            .iter()
+            .map(String::as_str)
+            .filter(|warning| warning.contains("[geo-download-deferred]"))
+            .collect()
+    }
+
+    fn install(update: PreparedGeoUpdate) -> Config {
+        let next = update.config.clone();
+        update.publish(|| {}).expect("publish geo update");
+        next
+    }
+
+    #[test]
+    fn deferred_databases_recover_in_either_order_without_periodic_updates() {
+        for (settings, order) in [
+            (
+                SETTINGS.replace("auto-update: true", "auto-update: false"),
+                crate::GeoDatabase::ALL,
+            ),
+            (
+                SETTINGS.replace("interval: 24", "interval: 0"),
+                [Database::Site, Database::Ip],
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let base = directory.path();
+            let text = format!(
+                "{settings}{DNS}
+rules:
+  - GEOIP,LAN,DIRECT
+  - NOT,((AND,((GEOIP,TEST,no-resolve),(GEOSITE,ROUTING)))),REJECT
+  - DOMAIN,origin.invalid,DIRECT
+  - MATCH,REJECT
+"
+            );
+            let loaded = prepare(base, &text, &defer).unwrap().publish().unwrap();
+            assert!(!base.join(".xudao-geo").exists());
+            let warnings = deferred_warnings(&loaded.warnings);
+            assert_eq!(warnings.len(), 2);
+            let mut active = loaded.config;
+            assert!(!active.geo_refresh_enabled());
+            for (db, warning) in Database::ALL.into_iter().zip(warnings) {
+                assert!(active.geo_pending(db));
+                assert!(warning.contains(db.key()));
+                assert!(warning.contains("fetch-transport"));
+                assert!(warning.contains("skipped until retry"));
+                assert!(!warning.contains("data.invalid") && !warning.contains("version=first"));
+            }
+            assert!(matches!(
+                active.rules.as_slice(),
+                [
+                    Rule::GeoIpSet { .. },
+                    Rule::Not { .. },
+                    Rule::Domain { .. },
+                    Rule::Match { .. }
+                ]
+            ));
+            assert!(geo::rule_needs_geoip(&active.rules[1], false));
+            assert!(geo::rule_needs_geosite(&active.rules[1], false));
+            for db in order {
+                let rules = std::mem::take(&mut active.rules);
+                let update = active
+                    .prepare_pending_geo(&rules, db, &|url, capture| {
+                        assert_eq!(url.path(), if db == Database::Ip { "/ip" } else { "/site" });
+                        fetch(url, capture)
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert!(active.geo_pending(db));
+                active = install(update);
+                assert!(!active.geo_pending(db));
+                assert!(
+                    active
+                        .prepare_pending_geo(&active.rules, db, &no_fetch)
+                        .unwrap()
+                        .is_none()
+                );
+                let nested = &active.rules[1];
+                assert_eq!(
+                    geo::rule_needs_geoip(nested, false),
+                    active.geo_pending(Database::Ip)
+                );
+                assert_eq!(
+                    geo::rule_needs_geosite(nested, false),
+                    active.geo_pending(Database::Site)
+                );
+                let dns = active.dns_geosite_matchers(&active.rules).unwrap();
+                assert_eq!(dns.is_none(), active.geo_pending(Database::Site));
+            }
+            let cached = prepare(base, &text, &no_fetch).unwrap().publish().unwrap();
+            assert_eq!(cached.config.rules, active.rules);
+        }
+    }
+
+    #[test]
+    fn partial_bootstrap_keeps_periodic_refresh_and_retry_independent() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        let text = format!("{SETTINGS}{DNS}{BOTH}");
+        let prepared = prepare(base, &text, &|url, capture| {
+            if url.path() == "/ip" {
+                defer(url, capture)
+            } else {
+                fetch(url, capture)
+            }
+        })
+        .unwrap();
+        assert_eq!(deferred_warnings(&prepared.loaded.warnings).len(), 1);
+        assert!(!base.join(BUNDLE_FILE).exists());
+        let active = prepared.publish().unwrap().config;
+        assert!(matches!(active.rules[0], Rule::GeoIp { .. }));
+        assert!(matches!(active.rules[1], Rule::GeoSiteSet { .. }));
+        assert!(active.geo_pending(Database::Ip));
+        assert!(!active.geo_pending(Database::Site));
+        assert!(active.geo_refresh_enabled());
+        let bytes = fs::read(base.join(BUNDLE_FILE)).unwrap();
+        for failed in [
+            active.prepare_geo_refresh_at(&active.rules, &defer, u64::MAX),
+            active.prepare_pending_geo(&active.rules, Database::Ip, &defer),
+        ] {
+            assert!(matches!(failed, Err(ConfigError::DeferredGeoDownload(_))));
+        }
+        assert_eq!(fs::read(base.join(BUNDLE_FILE)).unwrap(), bytes);
+        let update = active
+            .prepare_geo_refresh_at(
+                &active.rules,
+                &|url, _| {
+                    assert_eq!(url.path(), "/site");
+                    Ok(site("fresh.invalid", true))
+                },
+                u64::MAX,
+            )
+            .unwrap()
+            .unwrap();
+        let fresh = install(update);
+        assert!(fresh.geo_pending(Database::Ip));
+        let dns = fresh.dns_geosite_matchers(&fresh.rules).unwrap().unwrap();
+        assert!(dns["dns"].matches("fresh.invalid"));
+        fs::remove_file(base.join(BUNDLE_FILE)).unwrap();
+        let error = fresh
+            .prepare_pending_geo(&fresh.rules, Database::Ip, &no_fetch)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("[geo-cache-conflict]"));
+    }
+
+    #[test]
+    fn retry_uses_live_provider_rules_and_ignores_a_previous_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        let path = base.join("provider.txt");
+        fs::write(&path, "GEOSITE,ROUTING\n").unwrap();
+        let text = format!(
+            "{SETTINGS}{PROVIDER}rules: ['GEOIP,TEST,DIRECT', 'RULE-SET,geo,REJECT', 'MATCH,DIRECT']\n"
+        );
+        prepare(base, &text, &fetch).unwrap().publish().unwrap();
+        let previous = fs::read(base.join(BUNDLE_FILE)).unwrap();
+        let changed = text.replace("data.invalid/site", "new.invalid/site");
+        let mut active = prepare(base, &changed, &|url, capture| {
+            assert_eq!(url.host_str(), Some("new.invalid"));
+            defer(url, capture)
+        })
+        .unwrap()
+        .publish()
+        .unwrap()
+        .config;
+        assert_eq!(fs::read(base.join(BUNDLE_FILE)).unwrap(), previous);
+        assert!(matches!(active.rules[1], Rule::GeoSite { .. }));
+        fs::write(&path, "DOMAIN,live.invalid\nGEOSITE,DNS\n").unwrap();
+        let rules = std::mem::take(&mut active.rules);
+        let mut provider = active
+            .prepare_provider_update(&rules, crate::ProviderSource::Rule, "geo", None)
+            .unwrap();
+        let next = provider.config.take().unwrap();
+        provider.publish(|| active = next).unwrap();
+        assert!(active.geo_pending(Database::Site));
+        let rules = std::mem::take(&mut active.rules);
+        let update = active
+            .prepare_pending_geo(&rules, Database::Site, &fetch)
+            .unwrap()
+            .unwrap();
+        let recovered = install(update);
+        assert_eq!(recovered.rules[0], rules[0]);
+        assert!(matches!(recovered.rules[1], Rule::Domain { .. }));
+        assert!(matches!(&recovered.rules[2], Rule::GeoSiteSet { code, .. } if code == "DNS"));
+        assert!(matches!(recovered.rules[3], Rule::Match { .. }));
+    }
+
+    #[test]
+    fn pending_geosite_keeps_upstreams_for_resolver_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let text = format!("{SETTINGS}{DNS}").replace("- system", "- 127.0.0.1:0");
+        let prepared = prepare(directory.path(), &text, &defer).unwrap();
+        let config = &prepared.loaded.config;
+        assert!(config.geo_pending(Database::Site));
+        assert_eq!(
+            config.dns.nameserver_policy["geosite:DNS"][0].value,
+            "127.0.0.1:0"
+        );
+    }
+
+    #[test]
+    fn dns_only_retry_validates_the_cache_and_detects_concurrent_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        let text = format!("{SETTINGS}{DNS}    local.invalid: system\n  fake-ip-filter: ['geosite:ROUTING', local.invalid]\nrules: ['MATCH,DIRECT']\n")
+            .replace("interval: 24", "interval: 0");
+        let loaded = prepare(base, &text, &defer).unwrap().publish().unwrap();
+        let warnings = deferred_warnings(&loaded.warnings);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("DNS patterns"));
+        let active = loaded.config;
+        assert!(!active.geo_refresh_enabled());
+        assert!(active.geo_pending(Database::Site));
+        assert_eq!(active.dns, crate::parse_mihomo(&text).unwrap().config.dns);
+        assert!(
+            active
+                .dns_geosite_matchers(&active.rules)
+                .unwrap()
+                .is_none()
+        );
+        let retry = |fetch: &GeoFetcher<'_>| {
+            active.prepare_pending_geo(&active.rules, Database::Site, fetch)
+        };
+        assert!(retry(&|_, _| Ok(site("bad.invalid", false))).is_err());
+        assert!(!base.join(BUNDLE_FILE).exists());
+        assert!(!base.join(".xudao-geo/.staged").exists());
+        prepare(base, &text, &fetch).unwrap().publish().unwrap();
+        let adopted = retry(&no_fetch).unwrap().unwrap();
+        assert_eq!(adopted.config.dns, active.dns);
+        let dns = adopted.config.dns_geosite_matchers(&[]).unwrap().unwrap();
+        assert!(dns["dns"].matches("first.invalid"));
+        assert!(dns["routing"].matches("first.invalid"));
+        assert!(!adopted.config.geo_pending(Database::Site));
+        let changed = text.replace("data.invalid/site", "other.invalid/site");
+        prepare(base, &changed, &fetch).unwrap().publish().unwrap();
+        assert!(
+            adopted
+                .publish(|| panic!("installed stale update"))
+                .is_err()
+        );
+        let error = retry(&no_fetch).err().unwrap();
+        assert!(error.to_string().contains("[geo-cache-conflict]"));
+        assert!(active.geo_pending(Database::Site));
+    }
+
+    #[test]
+    fn only_explicit_cold_misses_can_defer_and_neither_reload_path_accepts_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        let text = format!("{SETTINGS}{DNS}{BOTH}");
+        let invalid = |_: Url, _| {
+            Err(ConfigError::Invalid(
+                "download failed [fetch-transport]".into(),
+            ))
+        };
+        assert!(matches!(
+            prepare(base, &text, &invalid),
+            Err(ConfigError::Invalid(_))
+        ));
+        for bytes in [Vec::new(), vec![0xff], site("bad.invalid", false)] {
+            let result = prepare(base, &text, &|url, capture| {
+                if url.path() == "/ip" {
+                    defer(url, capture)
+                } else {
+                    Ok(bytes.clone())
+                }
+            });
+            assert!(matches!(result, Err(ConfigError::Invalid(_))));
+        }
+        let prepared = prepare(base, &text, &defer).unwrap();
+        assert!(prepared.begin_publication().is_err());
+        let active = prepared.publish().unwrap().config;
+        assert!(
+            crate::ProviderCachePublication::for_loaded(active.provider_source.as_deref()).is_err()
+        );
+        let path = base.join("profile.yaml");
+        assert!(crate::prepare_offline_config(&path, base, &|| Ok(Default::default())).is_err());
+        assert!(!base.join(BUNDLE_FILE).exists());
     }
 
     #[test]
@@ -869,8 +1228,9 @@ rules: ['RULE-SET,sites,DIRECT', 'MATCH,DIRECT']
                 .expect("parse fixture")
                 .config;
         config.geoip_path = Some(base.join("operator.dat"));
-        let (geo, publication) = ManagedGeo::prepare_initial(&config, base, Some(&no_fetch))
-            .expect("preserve the explicit input path");
+        let (geo, publication) =
+            ManagedGeo::prepare_initial(&config, base, Some(&no_fetch), &mut Vec::new())
+                .expect("preserve the explicit input path");
         assert!(publication.is_none());
         let error = geo
             .expect("local geo input")

@@ -112,7 +112,7 @@ impl ProviderCachePublication {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(source) = source {
-            source.require_complete_providers()?;
+            source.require_complete_inputs()?;
             #[cfg(target_os = "linux")]
             if let Some(geo) = &source.managed_geo {
                 geo.verify_active()?;
@@ -150,11 +150,11 @@ impl ProviderCachePublication {
 }
 
 impl PreparedConfig {
-    /// Check that a reload has all provider bodies and lock cache publication.
+    /// Check that a reload has all provider and managed geo inputs and lock publication.
     pub fn begin_publication(&self) -> Result<ProviderCachePublication, ConfigError> {
         let publication = self.lock_publication()?;
         if let Some(source) = &self.loaded.config.provider_source {
-            source.require_complete_providers()?;
+            source.require_complete_inputs()?;
         }
         Ok(publication)
     }
@@ -308,7 +308,7 @@ fn prepare_path(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        source.prepare(bootstrap, |_, _| Ok(()))
+        source.prepare(bootstrap, |_, _, _| Ok(()))
     }
 }
 
@@ -394,7 +394,7 @@ pub fn parse_mihomo(text: &str) -> Result<LoadedConfig, ConfigError> {
 
 fn parse_text(text: &str, format: ConfigFormat) -> Result<LoadedConfig, ConfigError> {
     ProviderConfigSource::new(text, format, None, ConfigLoadOptions::default(), None)
-        .prepare(None, |_, _| Ok(()))?
+        .prepare(None, |_, _, _| Ok(()))?
         .publish()
 }
 
@@ -520,15 +520,25 @@ impl ProviderConfigSource {
             .map(|choice| choice.member.as_str())
     }
 
-    fn require_complete_providers(&self) -> Result<(), ConfigError> {
-        if self.inputs.deferred.is_empty() {
-            return Ok(());
-        }
+    fn require_complete_inputs(&self) -> Result<(), ConfigError> {
         // These entry points cannot inspect the active snapshot. An absent file
         // may still have last-good data in the running generation.
-        Err(ConfigError::Invalid(
-            "reload requires available provider bodies [provider-cache-conflict]".into(),
-        ))
+        if !self.inputs.deferred.is_empty() {
+            return Err(ConfigError::Invalid(
+                "reload requires available provider bodies [provider-cache-conflict]".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if self
+            .managed_geo
+            .as_ref()
+            .is_some_and(|geo| geo.pending.contains(&true))
+        {
+            return Err(ConfigError::Invalid(
+                "reload requires available managed geo databases [geo-cache-missing]".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn new(
@@ -680,10 +690,10 @@ impl ProviderConfigSource {
     fn prepare(
         &self,
         bootstrap: Option<SeedFetcher<'_>>,
-        prepare_geo: impl FnOnce(&mut Self, &Config) -> Result<(), ConfigError>,
+        prepare_geo: impl FnOnce(&mut Self, &mut Config, &mut Vec<String>) -> Result<(), ConfigError>,
     ) -> Result<PreparedConfig, ConfigError> {
         let mut files = self.files(bootstrap);
-        let loaded = self.load(&mut files, |source, config, _| prepare_geo(source, config))?;
+        let loaded = self.load(&mut files, prepare_geo)?;
         let selections = files.selections.take().unwrap_or_default();
         let (seeds, observed) = files.into_staging();
         Ok(PreparedConfig {
@@ -703,12 +713,13 @@ impl ProviderConfigSource {
         fetch: Option<&GeoFetcher<'_>>,
     ) -> Result<PreparedConfig, ConfigError> {
         let mut geo = None;
-        let mut prepared = self.prepare(bootstrap, |source, config| {
+        let mut prepared = self.prepare(bootstrap, |source, config, warnings| {
             if source.format == ConfigFormat::MihomoYaml
                 && let Some(base) = &source.base
             {
                 let fetch = fetch.filter(|_| source.options.allow_network);
-                let (managed, publication) = ManagedGeo::prepare_initial(config, base, fetch)?;
+                let (managed, publication) =
+                    ManagedGeo::prepare_initial(config, base, fetch, warnings)?;
                 source.managed_geo = managed;
                 geo = publication;
             }

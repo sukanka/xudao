@@ -49,7 +49,7 @@ pub use load::{
     prepare_offline_config,
 };
 #[cfg(target_os = "linux")]
-pub use managed_geo::{GeoFetcher, PreparedGeoUpdate};
+pub use managed_geo::{Database as GeoDatabase, GeoFetcher, PreparedGeoUpdate};
 pub use model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec,
     EBPF_MAX_RULES_DEFAULT, EBPF_MAX_RULES_HARD, EbpfConfig, ExternalControllerCors,

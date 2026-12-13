@@ -24,6 +24,10 @@ pub enum ConfigError {
     Invalid(String),
     #[error("unsupported config: {0}")]
     Unsupported(String),
+    /// Only the cold daemon fetcher may defer a miss, using a public failure code.
+    #[cfg(target_os = "linux")]
+    #[error("managed geo download deferred [{0}]")]
+    DeferredGeoDownload(&'static str),
 }
 
 // Deserializer errors can quote credentials even without a source excerpt.

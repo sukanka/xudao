@@ -40,6 +40,7 @@ pub(crate) fn expand_with_geo_paths(
 ) -> Result<Vec<Rule>, ConfigError> {
     expand_with_geo_data(
         rules,
+        [false; 2],
         |codes| {
             geoip_path()
                 .as_deref()
@@ -53,12 +54,13 @@ pub(crate) fn expand_with_geo_paths(
 
 pub(crate) fn expand_with_geo_data(
     rules: Vec<Rule>,
+    [pending_ip, pending_site]: [bool; 2],
     load_ip: impl FnOnce(&BTreeSet<String>) -> Result<Option<GeoIpEntries>, ConfigError>,
     load_site: impl FnOnce() -> Result<Option<GeoSiteData>, ConfigError>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Rule>, ConfigError> {
-    let needs_geoip = rules.iter().any(|rule| rule_needs_geoip(rule, false));
-    let needs_geosite = rules.iter().any(|rule| rule_needs_geosite(rule, false));
+    let needs_geoip = !pending_ip && rules.iter().any(|rule| rule_needs_geoip(rule, false));
+    let needs_geosite = !pending_site && rules.iter().any(|rule| rule_needs_geosite(rule, false));
 
     let geoip_codes = collect_geoip_codes(&rules);
     let mut geoip = if needs_geoip {
