@@ -989,21 +989,34 @@ reaches a member without UDP support fails, and no implicit `DIRECT`
 substitution occurs. HTTP and SSH lack UDP, VLESS support follows its UDP mode
 and transport, and Hysteria2 and TUIC carry UDP natively. Proxied UDP DNS uses
 the same UDP-capable selection. HTTP probes stay unchanged, and no new setting
-is added. The group `now` reflects TCP and HTTP selection, so the UDP leaf can
-differ. `/connections` records the actual UDP leaf in `chains`.
-[ADR 0055](adr/0055-udp-group-routing.md)
+is added. [ADR 0055](adr/0055-udp-group-routing.md)
 
-For UDP/443 the group tracks replies from real traffic separately from HTTP
-health. Only `url-test` uses the first valid reply to favor a member over HTTP
-latency for 60 seconds. A transient UDP setup failure, an explicit negotiation
-refusal, or unanswered QUIC Initials deprioritize the path for 30 seconds. DNS
-and socket-policy errors do not. Static support is local, and a peer can still
-refuse UDP during negotiation. These observations are passive, bounded, and
-scoped per outbound, and the group runs no proactive UDP probe. Positive replies
-do not reorder `fallback` or `load-balance`. In a cold group with no
-measurements, `url-test` prefers a QUIC-transport Hysteria2 or TUIC member over
-an unmeasured TCP tunnel. This preference applies only where measurements are
-absent.
+For UDP/443, `url-test` tracks real-traffic replies separately from HTTP
+health. A new flow uses the group's current TCP choice when it resolves through
+nested groups to a UDP-capable leaf that is not cooling. That choice is the
+saved live selection while HTTP health considers it alive. If the saved node is
+HTTP-dead, `url-test` recomputes the fastest live HTTP choice over the resolved
+leaves and uses that leaf. Positive UDP/443 replies or a cold native preference
+on another leaf cannot displace the chosen leaf. Without a saved live choice,
+`url-test` orders eligible leaves by HTTP delay and then configured order,
+including unmeasured cold leaves.
+
+If the preferred leaf is UDP-unsupported or cooling, or no live HTTP choice
+resolves, `url-test` uses the UDP-aware order for alternatives. It prefers a
+positive UDP/443 reply from the last 60 seconds, then HTTP delay, then a cold
+Hysteria2 or TUIC preference, then configured order. A transient setup failure,
+an explicit negotiation refusal, or unanswered QUIC Initials cools the path for
+30 seconds, while DNS and socket-policy errors do not. Idle expiry alone does
+not prove QUIC failure and does not cool a member or move a flow.
+
+Non-443 UDP, including proxied DNS, keeps its existing behavior, so its cold
+native preference is unchanged. `fallback` and `load-balance` are also
+unchanged. Passive evidence is recorded per outbound, and the group runs no
+active UDP probe. The API reports the current TCP choice in `now` and each
+flow's actual outbound in `/connections` → `chains`. A later probe, a different
+rule, or nested load balancing can still produce different paths. Existing
+flows keep their member.
+[ADR 0057](adr/0057-url-test-udp-443.md)
 
 `/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
 (milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
