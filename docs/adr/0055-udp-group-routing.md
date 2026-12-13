@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-13
-- Related: [0007](0007-zero-downtime-reload.md), [0014](0014-proxy-provider-health.md), [0036](0036-vless-reality-client.md), [0046](0046-connection-chains.md), [0054](0054-linux-udp-memory.md)
+- Related: [0007](0007-zero-downtime-reload.md), [0014](0014-proxy-provider-health.md), [0036](0036-vless-reality-client.md), [0046](0046-connection-chains.md), [0054](0054-linux-udp-memory.md), [0057](0057-url-test-udp-443.md)
 
 ## Context
 
@@ -41,7 +41,9 @@ latency. Positive replies do not reorder `fallback` or `load-balance`. HTTP heal
 dead and drives TCP probes. In a cold group, avoid the first untested TCP tunnel among unmeasured
 members. Prefer native-UDP transports such as Hysteria2 and TUIC, then configured order. These
 preferences apply only where measurements are absent. Evaluate at flow routing without unsolicited
-probes or startup blocking, and keep lazy activation.
+probes or startup blocking, and keep lazy activation. Amended by [0057](0057-url-test-udp-443.md): a
+usable saved live TCP choice is preferred for new UDP/443 flows, with this order reserved for an
+unsupported, cooling, or unavailable preferred member.
 
 **Stalled QUIC flows.** In [`udp.rs`](../../crates/xudao-proxy/src/udp.rs), using [`sniff/quic.rs`](../../crates/xudao-proxy/src/sniff/quic.rs),
 watch client Initials after a successful send. Two Initials with matching connection IDs sent at least
