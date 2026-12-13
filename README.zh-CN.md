@@ -132,8 +132,8 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 ## 下载 Linux 每夜构建版
 
 每次推送到 `master` 时，[GitHub Releases](https://github.com/sukanka/xudao/releases)
-都会为分支顶端的提交发布预发行版。标签 `nightly-YYYY-MM-DD-<sha>` 使用提交日期（UTC）
-和提交 SHA 的前 7 位。最新稳定版保持不变。
+都会为分支顶端的提交发布预发行版。标签 `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` 使用
+UTC 提交时间（精确到秒）和提交 SHA 的前 7 位。最新稳定版保持不变。
 
 在 Linux 6.18+ 上，可下载压缩包（`xudao-linux-amd64.tar.gz` 或
 `xudao-linux-arm64.tar.gz`）或下列发行版的原生软件包。两个压缩包均包含

@@ -161,8 +161,9 @@ full eBPF datapath, and protocol breadth are still in progress.
 
 Each push to `master` publishes its tip commit as a prerelease on
 [GitHub Releases](https://github.com/sukanka/xudao/releases). The tag
-`nightly-YYYY-MM-DD-<sha>` uses the commit date in UTC and the first seven
-characters of the commit SHA. The latest stable release stays unchanged.
+`nightly-YYYY-MM-DDTHHMMSSZ-<sha>` uses the UTC commit timestamp to the
+second and the first seven characters of the commit SHA.
+The latest stable release stays unchanged.
 
 For Linux 6.18+, choose a tarball (`xudao-linux-amd64.tar.gz` or
 `xudao-linux-arm64.tar.gz`) or one of the native packages below. Both tarballs
