@@ -319,7 +319,7 @@ fn udp_socket(
     let families = if dual { 2 } else { 1 };
     let mut guarded = input.rules.len() == families;
     let mut owner = None;
-    let mut deliveries = |tag, local| {
+    let mut deliveries = |tag, local: bool| {
         pre.counted(tag, families, |i, s| {
             let Some([g @ .., proxy, user]) = delivery(s) else {
                 return false;
