@@ -16,13 +16,22 @@ pub use engine::{CoreError, Engine, RunningServer};
 pub use provider_refresh::ReloadNotifier;
 pub use xudao_config::ProviderSource;
 
-/// Prepare a cold load with routed provider bootstrap and unpublished geo downloads.
+/// Prepare a cold load with routed provider bootstrap and required geo downloads.
 #[cfg(target_os = "linux")]
 pub async fn prepare_config(
     path: std::path::PathBuf,
     base: std::path::PathBuf,
 ) -> Result<xudao_config::PreparedConfig, CoreError> {
-    prepare_config_inner(path, base, ConfigLoad::ColdStart).await
+    prepare_config_inner(path, base, ConfigLoad::ColdStart(GeoPolicy::Strict)).await
+}
+
+/// Prepare a cold Linux daemon start, deferring transient geo failures for live retry.
+#[cfg(target_os = "linux")]
+pub async fn prepare_config_for_run(
+    path: std::path::PathBuf,
+    base: std::path::PathBuf,
+) -> Result<xudao_config::PreparedConfig, CoreError> {
+    prepare_config_inner(path, base, ConfigLoad::ColdStart(GeoPolicy::ColdRun)).await
 }
 
 /// Prepare a read-only CLI check using the same saved choices as a cold start.
@@ -65,7 +74,7 @@ impl Engine {
 
 #[cfg(target_os = "linux")]
 enum ConfigLoad {
-    ColdStart,
+    ColdStart(GeoPolicy),
     Reload(Option<std::sync::Arc<engine::EngineState>>),
 }
 
@@ -89,17 +98,25 @@ async fn prepare_config_inner(
                     ))
                     .map_err(provider_refresh::download_error)
             };
-        if let ConfigLoad::Reload(live) = load {
-            let live = live.as_deref();
-            let literal_direct = |url, headers, capture| {
-                let dialer = download_dialer(live, capture);
-                fetch(&xudao_proxy::Outbound::Direct, &dialer, url, headers)
-            };
-            return with_geo_fetcher(live, |geo_fetch| {
-                xudao_config::prepare_daemon_config(&path, &base, Some(&literal_direct), geo_fetch)
-            })
-            .map_err(CoreError::from);
-        }
+        let geo_policy = match load {
+            ConfigLoad::ColdStart(policy) => policy,
+            ConfigLoad::Reload(live) => {
+                let live = live.as_deref();
+                let literal_direct = |url, headers, capture| {
+                    let dialer = download_dialer(live, capture);
+                    fetch(&xudao_proxy::Outbound::Direct, &dialer, url, headers)
+                };
+                return with_geo_fetcher(live, |geo_fetch| {
+                    xudao_config::prepare_daemon_config(
+                        &path,
+                        &base,
+                        Some(&literal_direct),
+                        geo_fetch,
+                    )
+                })
+                .map_err(CoreError::from);
+            }
+        };
 
         let engine = std::cell::RefCell::<Option<std::sync::Arc<engine::EngineState>>>::new(None);
         let routed: &xudao_config::ProviderSeedFetcher<'_> = &|config, outbound, url, headers| {
@@ -132,17 +149,18 @@ async fn prepare_config_inner(
             let (outbound, dialer) = state.provider_route(outbound)?;
             fetch(outbound, dialer, url, headers)
         };
-        with_geo_fetcher(None, |geo_fetch| {
-            let store = ProfileStore::new(&base);
-            xudao_config::prepare_daemon_config_with_profile(
-                &path,
-                &base,
-                routed,
-                Some(&|| store.load_selections()),
-                geo_fetch,
-            )
-        })
-        .map_err(CoreError::from)
+        geo_policy
+            .with_fetcher(None, |geo_fetch| {
+                let store = ProfileStore::new(&base);
+                xudao_config::prepare_daemon_config_with_profile(
+                    &path,
+                    &base,
+                    routed,
+                    Some(&|| store.load_selections()),
+                    geo_fetch,
+                )
+            })
+            .map_err(CoreError::from)
     })
     .await
     .map_err(CoreError::ConfigWorker)?
@@ -163,20 +181,97 @@ fn with_geo_fetcher<T>(
     live: Option<&engine::EngineState>,
     use_fetcher: impl FnOnce(&xudao_config::GeoFetcher<'_>) -> T,
 ) -> T {
-    let runtime = tokio::runtime::Handle::current();
-    use_fetcher(&|url, capture| {
-        let dialer = download_dialer(live, capture);
-        runtime
-            .block_on(xudao_proxy::http_download::get_geo(
-                &dialer,
-                url,
-                xudao_config::MAX_GEO_FILE_BYTES,
-            ))
-            .map_err(|error| {
-                xudao_config::ConfigError::Invalid(format!(
+    GeoPolicy::Strict.with_fetcher(live, use_fetcher)
+}
+
+#[cfg(target_os = "linux")]
+enum GeoPolicy {
+    Strict,
+    ColdRun,
+}
+
+#[cfg(target_os = "linux")]
+impl GeoPolicy {
+    fn with_fetcher<T>(
+        &self,
+        live: Option<&engine::EngineState>,
+        use_fetcher: impl FnOnce(&xudao_config::GeoFetcher<'_>) -> T,
+    ) -> T {
+        let runtime = tokio::runtime::Handle::current();
+        use_fetcher(&|url, capture| {
+            let dialer = download_dialer(live, capture);
+            let download =
+                xudao_proxy::http_download::get_geo(&dialer, url, xudao_config::MAX_GEO_FILE_BYTES);
+            runtime.block_on(self.download(download))
+        })
+    }
+
+    async fn download(
+        &self,
+        download: impl Future<Output = Result<Vec<u8>, xudao_proxy::http_download::DownloadError>>,
+    ) -> Result<Vec<u8>, xudao_config::ConfigError> {
+        use xudao_config::ConfigError;
+
+        let result = match self {
+            Self::Strict => download.await,
+            Self::ColdRun => tokio::time::timeout(std::time::Duration::from_secs(5), download)
+                .await
+                .map_err(|_| ConfigError::DeferredGeoDownload("fetch-timeout"))?,
+        };
+        result.map_err(|error| {
+            if matches!(self, Self::ColdRun) && error.can_defer_geo() {
+                ConfigError::DeferredGeoDownload(error.code())
+            } else {
+                ConfigError::Invalid(format!(
                     "could not download a managed geo database [geo-download:{}]",
                     error.code()
                 ))
-            })
-    })
+            }
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::{Instant, sleep};
+    use xudao_config::ConfigError;
+    use xudao_proxy::http_download::DownloadError;
+
+    use super::GeoPolicy;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_cold_run_limits_each_geo_download_to_five_seconds() {
+        let slow = || async {
+            sleep(Duration::from_secs(6)).await;
+            Ok(vec![1])
+        };
+        for _ in 0..2 {
+            let start = Instant::now();
+            assert!(matches!(
+                GeoPolicy::ColdRun.download(slow()).await,
+                Err(ConfigError::DeferredGeoDownload("fetch-timeout"))
+            ));
+            assert_eq!(start.elapsed(), Duration::from_secs(5));
+        }
+        assert_eq!(GeoPolicy::Strict.download(slow()).await.unwrap(), [1]);
+    }
+
+    #[tokio::test]
+    async fn only_cold_run_defers_transient_geo_errors() {
+        let unavailable = || std::future::ready(Err(DownloadError::Transport));
+        assert!(matches!(
+            GeoPolicy::ColdRun.download(unavailable()).await,
+            Err(ConfigError::DeferredGeoDownload("fetch-transport"))
+        ));
+        assert!(matches!(
+            GeoPolicy::Strict.download(unavailable()).await,
+            Err(ConfigError::Invalid(message)) if message.contains("[geo-download:fetch-transport]")
+        ));
+        assert!(matches!(
+            GeoPolicy::ColdRun.download(std::future::ready(Err(DownloadError::Tls))).await,
+            Err(ConfigError::Invalid(message)) if message.contains("[geo-download:fetch-tls]")
+        ));
+    }
 }

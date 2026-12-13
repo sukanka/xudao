@@ -8,7 +8,9 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use xudao_common::init_logging;
-use xudao_core::{CoreError, ProfileStore, prepare_config, prepare_config_offline};
+use xudao_core::{
+    CoreError, ProfileStore, prepare_config, prepare_config_for_run, prepare_config_offline,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "xudao", version, about = "High-performance transparent proxy")]
@@ -113,7 +115,7 @@ fn base_directory(config: &Path, directory: Option<PathBuf>) -> PathBuf {
 #[tokio::main]
 async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
-    let prepared = prepare_config(path.clone(), base.clone())
+    let prepared = prepare_config_for_run(path.clone(), base.clone())
         .await
         .with_context(|| format!("failed to load config {}", path.display()))?;
     let loaded = &prepared.loaded;
