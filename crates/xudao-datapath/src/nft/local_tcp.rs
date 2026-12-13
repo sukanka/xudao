@@ -864,7 +864,7 @@ fn put_u32(buffer: &mut Vec<u8>, value: u32) {
 }
 
 fn pad4(buffer: &mut Vec<u8>) {
-    while buffer.len() % 4 != 0 {
+    while !buffer.len().is_multiple_of(4) {
         buffer.push(0);
     }
 }
