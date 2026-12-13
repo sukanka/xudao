@@ -428,10 +428,11 @@ These optional checks use the same trusted daemon and namespace runner.
 `HTTP3` in `curl --version`. Build the private origin as an ordinary user.
 Replace the example `XUDAO_HTTP3_PEER` with the absolute path of the test
 executable Cargo prints. The fixture verifies new IPv4/IPv6 HTTP/3 requests
-over DIRECT and SOCKS5 before and after restarting each capture backend. It also
-runs a cold `url-test` group where the first SOCKS5 member is silent and a
-working relay carries the request. The group must recover within one curl
-request. The same commands cover every case.
+over DIRECT and SOCKS5 before and after restarting each capture backend. The
+cold `url-test` group `AUTO` must recover from a silent first SOCKS5 member
+within one curl request. A separate `AFFINITY` group checks that UDP/443 uses
+the first SOCKS5 member while both its probe and the second member's Hysteria2
+handshake are pending. The same commands cover every case.
 
 ```sh
 cargo test --locked -p xudao-proxy --test netns_http3 --no-run
