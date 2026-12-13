@@ -285,6 +285,50 @@ fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
 }
 
 #[test]
+fn saved_selector_uses_the_actual_leaf_and_group_health_override() {
+    let mut config = config(
+        "  - {name: auto, type: url-test, proxies: [b, Pick, hy], lazy: true, max-failed-times: 2, url: 'http://group.test/'}
+  - {name: Pick, type: select, proxies: [disabled, a, tuic]}",
+    );
+    config.proxy_providers.insert(
+        "sub".into(),
+        proxy_provider(
+            vec!["a".into()],
+            HealthCheckConfig {
+                enabled: true,
+                lazy: Some(true),
+                ..HealthCheckConfig::default()
+            },
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    let observations = &state.group_health["auto"].observations;
+    let provider = state.provider_health["sub"].activation.as_ref().unwrap();
+    engine.health().set_selected("auto", "PICK");
+    let backup = route(&state, "auto");
+    assert_eq!(backup.outbound_name, "hy");
+    assert!(!provider.is_active());
+    backup.udp.unwrap().on_reply();
+
+    engine.select_group("Pick", "a").unwrap();
+    engine.health().record("b", Some(1));
+    engine.health().record("a", None);
+    engine.health().record("a", None);
+    observations.record("a", Some(100));
+    let chosen = route(&state, "auto");
+    assert_eq!(chosen.outbound_name, "a");
+    assert_eq!(chosen.groups, ["auto", "Pick"]);
+    assert!(provider.is_active());
+    observations.record("a", None);
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    engine.health().record("a", Some(1));
+    observations.record("a", None);
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    assert_eq!(route(&state, "Pick").outbound_name, "a");
+}
+
+#[test]
 fn rank_the_actual_nested_member_and_advance_only_the_routed_pools_once() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [manual, hy]}
@@ -306,6 +350,11 @@ fn rank_the_actual_nested_member_and_advance_only_the_routed_pools_once() {
     assert_eq!(nested.groups, ["auto", "manual", "pool"]);
     assert_eq!(route(&state, "auto").outbound_name, "hy");
     assert_eq!(route(&state, "pool").outbound_name, "a");
+
+    engine.health().set_selected("auto", "manual");
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    assert_eq!(state.balance_index("pool", Rotation::Shared, false), 0);
 }
 
 #[test]
