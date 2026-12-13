@@ -1,0 +1,90 @@
+name: Nightly
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: xudao-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-${{ matrix.arch }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+      - run: cargo xtask ebpf build
+      - run: cargo xtask ebpf verify
+      - name: Build and verify the release binary
+        env:
+          XUDAO_EBPF_OBJECT: ${{ github.workspace }}/target/ebpf/xudao-ebpf.o
+        run: |
+          cargo build --locked --release -p xudao
+          sh packaging/common/verify-ebpf-object.sh embedded "$XUDAO_EBPF_OBJECT" target/release/xudao
+      - name: Package Linux release
+        run: |
+          mkdir "$PACKAGE"
+          cp target/release/xudao LICENSE examples/minimal.toml "$PACKAGE/"
+          sh packaging/common/source-notices.sh "$GITHUB_WORKSPACE" > "$PACKAGE/SOURCE-NOTICES.txt"
+          tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ env.PACKAGE }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: xudao-linux-*
+          merge-multiple: true
+      - name: Verify archives and generate checksums
+        run: |
+          test -s xudao-linux-amd64.tar.gz
+          test -s xudao-linux-arm64.tar.gz
+          sha256sum xudao-linux-amd64.tar.gz xudao-linux-arm64.tar.gz > SHA256SUMS
+      - name: Derive tag from the pushed commit
+        id: nightly
+        env:
+          COMMIT_TIME: ${{ github.event.head_commit.timestamp }}
+        run: |
+          day=$(date -u -d "$COMMIT_TIME" +%F)
+          echo "tag=nightly-${day}-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.nightly.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Nightly ${{ github.sha }}
+          body: Linux builds from master commit ${{ github.sha }}.
+          prerelease: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: |
+            xudao-linux-amd64.tar.gz
+            xudao-linux-arm64.tar.gz
+            SHA256SUMS
