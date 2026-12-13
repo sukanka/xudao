@@ -981,6 +981,30 @@ for group routing and liveness. Other nodes use the group's effective settings
 and the shared outbound history. Group probes expand nested groups to their
 unique leaf outbounds.
 
+Automatic groups select UDP-capable members for UDP traffic. Only `url-test`,
+`fallback`, and `load-balance` apply this selection. They skip members whose
+outbound cannot carry UDP, including members reached through nested groups. A
+nested `select` resolves its explicit choice. An explicit selector or rule that
+reaches a member without UDP support fails, and no implicit `DIRECT`
+substitution occurs. HTTP and SSH lack UDP, VLESS support follows its UDP mode
+and transport, and Hysteria2 and TUIC carry UDP natively. Proxied UDP DNS uses
+the same UDP-capable selection. HTTP probes stay unchanged, and no new setting
+is added. The group `now` reflects TCP and HTTP selection, so the UDP leaf can
+differ. `/connections` records the actual UDP leaf in `chains`.
+[ADR 0055](adr/0055-udp-group-routing.md)
+
+For UDP/443 the group tracks replies from real traffic separately from HTTP
+health. Only `url-test` uses the first valid reply to favor a member over HTTP
+latency for 60 seconds. A transient UDP setup failure, an explicit negotiation
+refusal, or unanswered QUIC Initials deprioritize the path for 30 seconds. DNS
+and socket-policy errors do not. Static support is local, and a peer can still
+refuse UDP during negotiation. These observations are passive, bounded, and
+scoped per outbound, and the group runs no proactive UDP probe. Positive replies
+do not reorder `fallback` or `load-balance`. In a cold group with no
+measurements, `url-test` prefers a QUIC-transport Hysteria2 or TUIC member over
+an unmeasured TCP tunnel. This preference applies only where measurements are
+absent.
+
 `/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
 (milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
 unchecked node is initially alive with delay `0` and an empty history. A failed
@@ -1865,6 +1889,22 @@ queued datagrams. It evaluates rules with `Network::Udp`, resolves DIRECT
 domain targets through the engine resolver, and records the flow with network
 `udp`. Transparent `block_quic` still drops UDP/443 before sniffing. Unsupported
 UDP outbounds return an error and send no reply.
+
+On UDP/443 the relay tracks replies from real traffic separately. Two
+successfully sent QUIC v1 or v2 Initial datagrams with matching connection IDs,
+at least 200 ms apart, start a two-second deadline from the first successful
+send. A later Initial retry can start it immediately. If no reply arrives by the
+deadline and the route passes through an automatic group with another suitable
+member, the relay retires only the outbound session. The handler, target, rule,
+sniffed domain, and existing channels stay. On the next client datagram only,
+the flow reselects inside the matched group, so retries without a complete
+ClientHello do not re-evaluate rules. If the replacement session fails setup,
+the admitted route stays for the next fresh client datagram within the idle
+deadline. The relay logs `[udp-quic-no-reply]`,
+replays no payload, and keeps the member of a flow that already received a
+reply. A single or ordinary one-way UDP flow and UDP on other ports keep their
+behavior. This covers UDP/443 only and makes no reachability guarantee for an
+individual server.
 
 SOCKS-enabled inbounds (mixed or SOCKS-only) also accept `UDP ASSOCIATE`
 (command 0x03). At startup every inbound that enables `socks` binds one UDP

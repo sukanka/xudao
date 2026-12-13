@@ -189,6 +189,35 @@ YAML 用 `support-x25519mlkem768`）。遇到不支持的设置时，TOML 验证
 示例片段使用保留的 `.invalid` 域名和 RFC 7748 的 X25519 测试公钥。原生 TOML 省略传输表即选择
 原始 TCP，YAML 接受 `network: tcp` 或 `network: raw`。[TOML 与 YAML 示例](../../config.md#vless-tls-profiles-and-reality-vision)
 
+# UDP 自动组选路
+
+[English](../../config.md#4-native-toml)
+
+自动组仅对 UDP 流量按 UDP 能力选择成员，适用于 `url-test`、`fallback` 和
+`load-balance`。不支持 UDP 的出站会被跳过，嵌套组按其实际选择解析。显式选择器或
+规则到达不支持 UDP 的成员时直接失败，不会改用 `DIRECT`。HTTP 和 SSH 不支持 UDP，
+VLESS 的 UDP 支持取决于模式和传输，Hysteria2 和 TUIC 原生支持。代理的 UDP DNS 也
+使用相同的 UDP 能力选择。该选择不改变 HTTP 探测，也不新增配置项。组的 `now`
+反映 TCP 与 HTTP 选路结果，`/connections` 的 `chains` 记录 UDP 连接实际使用的
+出站。[ADR 0055](../../adr/0055-udp-group-routing.md)
+
+UDP/443 单独记录真实流量中的应答。只有 `url-test` 会用首个有效应答在 60 秒内优先于
+HTTP 延迟选择成员。UDP 建连的瞬时失败、明确的协商拒绝或未应答的 QUIC Initial 会使
+该成员在 30 秒内降级。DNS 和套接字策略错误不计入降级。静态支持只反映本地能力，
+对端仍可能在协商时拒绝 UDP。这些状态按出站记录、被动且有界，组不发起主动 UDP
+探测。正向应答不会改变 `fallback` 或 `load-balance` 的成员顺序。仅在成员没有测量
+结果时，`url-test` 才优先选择基于 QUIC 的 Hysteria2 或 TUIC，而非未测量的 TCP 隧道。
+
+两个连接 ID 匹配的 QUIC v1/v2 Initial 数据报间隔至少 200 毫秒发出后，中继从首个
+成功发送起计 2 秒。若此时仍无应答，或后续重传时仍无应答，并且自动组还有可用成员，
+中继只关闭静默的出站会话。原有的处理流程、目标、规则、嗅探到的域名和通道都保留。
+只有下一个客户端数据报到达时，才在匹配的组内重新选择。重传若缺少完整 ClientHello
+也不会重新评估规则。如果替换的 UDP 会话建连失败，已准入的路由会保留到空闲时限内
+下一个新的客户端数据报。中继记录 `[udp-quic-no-reply]`，不重放数据，已经收到应答的流
+保持原成员。该逻辑仅适用于 UDP/443，普通单向 UDP 流以及其他端口不受此计时器影响，
+也不保证单个服务器的可达性。可选 HTTP/3 测试在一次 curl 请求内验证冷启动
+`url-test` 在静默 SOCKS5 成员后切换到可用中继。
+
 # 提供者缓存路径
 
 [English](../../config.md#5-mihomo-yaml-frontend)
