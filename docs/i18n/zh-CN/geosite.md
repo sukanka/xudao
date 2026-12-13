@@ -83,6 +83,10 @@ rules:
 依赖它的 DNS `geosite:CODE` 模式会被省略，其余 `nameserver-policy`、`fake-ip-filter`
 和解析器规则继续生效。
 
+如果 HTTP 规则提供器的在线更新引入了待获取数据库中的新 code，xudao 会返回
+`provider-geo-pending` 并保留当前缓存。沿用或移除已有 code 的更新可以继续，
+本地文件提供器不受影响。
+
 监听器启动后，xudao 按当前模式立即重试每个待获取数据库。规则模式下，它按源站主机名或
 IP 字面量加 TCP 端口匹配规则，再使用选中的组或成员，并在每次重定向时保持该选择。它不会
 改用任意代理，也不会绕过 `REJECT`。选中 `DIRECT` 时保持直连。重试使用有上限的退避，

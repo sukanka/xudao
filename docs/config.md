@@ -1099,6 +1099,10 @@ rules:
 A dependent DNS `geosite:CODE` pattern is omitted, leaving the other
 `nameserver-policy`, `fake-ip-filter`, and resolver rules.
 
+If a live HTTP rule provider update adds a new code for a pending database,
+xudao returns `provider-geo-pending` and keeps the current cache. Updates that
+reuse or remove codes can proceed. Local file providers are unaffected.
+
 Once listening, xudao retries each pending database immediately through the
 active mode. In rule mode, it matches the origin hostname or literal IP plus TCP
 port, then uses the selected group or member, and keeps that choice across

@@ -243,6 +243,15 @@ pub(crate) fn decode_geoip_data(
 pub(crate) type DnsGeoSites = HashMap<String, Arc<DomainMatcher>>;
 
 impl Config {
+    /// Compare after expansion so compiled matchers, including PRIVATE and LAN, are ignored.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adds_pending_geo_codes(&self, active: &[Rule]) -> bool {
+        (self.geo_pending(crate::GeoDatabase::Ip)
+            && !collect_geoip_codes(&self.rules).is_subset(&collect_geoip_codes(active)))
+            || (self.geo_pending(crate::GeoDatabase::Site)
+                && !collect_geosite_codes(&self.rules).is_subset(&collect_geosite_codes(active)))
+    }
+
     /// Compile the DNS GeoSite codes, sharing routing matchers when available.
     /// A missing local database is represented by `None`.
     pub fn dns_geosite_matchers(

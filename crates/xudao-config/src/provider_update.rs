@@ -270,6 +270,16 @@ impl Config {
             next.inputs.validate(&config).map_err(|_| invalid())?;
             next.inputs.digests.insert(path.clone(), digest);
             config.provider_source = Some(Arc::new(next));
+            #[cfg(target_os = "linux")]
+            if source == ProviderSource::Rule
+                && kind == ProxyProviderKind::Http
+                && config.adds_pending_geo_codes(rules)
+            {
+                return Err(ProviderRefreshError::new(
+                    "provider-geo-pending",
+                    "new provider codes cannot be validated until the geo database is available",
+                ));
+            }
             crate::load::validate(&config, &mut warnings, original.format, embedded)
                 .map_err(|_| invalid())?;
             Some(config)
@@ -329,5 +339,84 @@ impl crate::ProviderConfigSource {
         metadata.rule_count = if used { provider.len() } else { 0 };
         config.rules = rules;
         self.expand_geo(config, warnings)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{GeoDatabase, prepare_daemon_config};
+    use geosite_rs::{GeoSite, GeoSiteList, encode_geosite};
+    use std::fs;
+
+    #[test]
+    fn http_rule_updates_preserve_the_cache_for_pending_geo_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile.yaml");
+        let cache = dir.path().join("rules.txt");
+        let cached = "GEOSITE,GOOD\nGEOIP,US\n";
+        fs::write(&cache, cached).unwrap();
+        fs::write(
+            &profile,
+            r#"
+mixed-port: 7890
+geodata-mode: true
+geodata-loader: standard
+geox-url: {geosite: https://data.invalid/site, geoip: https://data.invalid/ip}
+rule-providers:
+  feed: {type: http, path: rules.txt, url: 'https://rules.invalid/secret', behavior: classical, format: text}
+rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let mut active = prepare_daemon_config(&profile, dir.path(), None, &|_, _| {
+            Err(ConfigError::DeferredGeoDownload("fetch-transport"))
+        })
+        .unwrap()
+        .publish()
+        .unwrap()
+        .config;
+        let rules = std::mem::take(&mut active.rules);
+        let prepare = |config: &Config, rules: &[Rule], body: &str| {
+            config.prepare_provider_update(rules, ProviderSource::Rule, "feed", Some(body.into()))
+        };
+        for body in ["GEOSITE,ABSENT\n", "NOT,((GEOIP,ABSENT))\n"] {
+            let error = prepare(&active, &rules, body)
+                .and_then(|update| update.publish(|| {}))
+                .expect_err("a new code must be checked before replacing the cache");
+            assert_eq!(error.code(), "provider-geo-pending");
+            assert!(!error.to_string().contains("ABSENT"));
+            assert!(!error.to_string().contains("secret"));
+            assert_eq!(fs::read_to_string(&cache).unwrap(), cached);
+        }
+        for body in [
+            "GEOIP,us,no-resolve\nGEOSITE,good\n",
+            "DOMAIN,new.example\n",
+            "GEOIP,PRIVATE\nGEOIP,LAN\n",
+        ] {
+            prepare(&active, &rules, body).expect("no new unresolved codes");
+        }
+
+        let sites = encode_geosite(GeoSiteList {
+            entry: ["GOOD", "NEW"]
+                .map(|code| GeoSite {
+                    country_code: code.into(),
+                    ..GeoSite::default()
+                })
+                .into(),
+        });
+        let retry = active
+            .prepare_pending_geo(&rules, GeoDatabase::Site, &|_, _| Ok(sites.clone()))
+            .unwrap()
+            .unwrap();
+        let recovered = retry.config.clone();
+        retry.publish(|| {}).unwrap();
+        assert!(matches!(recovered.rules[0], Rule::GeoSiteSet { .. }));
+        assert!(recovered.geo_pending(GeoDatabase::Ip));
+        let update = |body| prepare(&recovered, &recovered.rules, body)?.publish(|| {});
+        let error = update("GEOSITE,ABSENT\n").unwrap_err();
+        assert_eq!(error.code(), "provider-candidate-invalid");
+        update("GEOSITE,NEW\n").expect("the available database can validate new codes");
+        assert_eq!(fs::read_to_string(&cache).unwrap(), "GEOSITE,NEW\n");
     }
 }
