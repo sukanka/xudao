@@ -28,7 +28,7 @@ use xudao_config::{
     REJECT, StreamTransport as ConfigTransport,
 };
 #[cfg(target_os = "linux")]
-use xudao_config::{GeoDatabase, InboundProtocols, PreparedGeoUpdate};
+use xudao_config::{GeoDatabase, GeoFetcher, InboundProtocols, PreparedGeoUpdate};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer, LocalTcpServer, StageFailure};
 #[cfg(target_os = "linux")]
@@ -689,7 +689,10 @@ impl RunningGeneration {
         self.refresh = Some(task);
         #[cfg(target_os = "linux")]
         {
-            self.geo_refresh = (!self.embedded && config.geo_refresh_enabled())
+            let pending = GeoDatabase::ALL
+                .into_iter()
+                .any(|db| config.geo_pending(db));
+            self.geo_refresh = (!self.embedded && (pending || config.geo_refresh_enabled()))
                 .then(|| GeoRefreshTask::spawn(Arc::downgrade(&self.engine), generation));
         }
     }
@@ -2537,22 +2540,65 @@ impl EngineState {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn geo_route(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<(&ProxyOutbound, Dialer), &'static str> {
+        let selector = match self.mode() {
+            Mode::Direct => DIRECT,
+            Mode::Global => GLOBAL,
+            Mode::Rule => {
+                // URL hosts include brackets around IPv6 literals. A daemon download
+                // has no inbound, client tuple or process metadata.
+                let dst_ip = host.trim_matches(['[', ']']).parse().ok();
+                self.rules
+                    .route(&Flow {
+                        domain: dst_ip.is_none().then_some(host),
+                        dst_ip,
+                        dst_port: port,
+                        src_ip: None,
+                        src_port: 0,
+                        inbound: None,
+                        inbound_port: 0,
+                        network: Network::Tcp,
+                        process_name: None,
+                        process_path: None,
+                        uid: None,
+                    })
+                    .ok_or("geo-route-unmatched")?
+            }
+        };
+        let (outbound, dialer) = self
+            .provider_route(selector)
+            .map_err(|_| "geo-route-unavailable")?;
+        match outbound {
+            ProxyOutbound::Reject => Err("geo-route-rejected"),
+            ProxyOutbound::Direct => Ok((outbound, self.dialer_with_resolver(None))),
+            _ => Ok((outbound, dialer.clone())),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn stage_geo_refresh(
         &self,
+        pending: Option<(GeoDatabase, &GeoFetcher<'_>)>,
     ) -> Result<Option<(PreparedGeoUpdate, Arc<Self>)>, CoreError> {
-        // Pending databases have a separate retry path. Avoid rebuilding the full
-        // rule list on every poll when no managed source can refresh periodically.
-        if !self.config.geo_refresh_enabled()
-            || GeoDatabase::ALL.into_iter().all(|db| {
-                self.config.geo_pending(db) || !self.config.geox_url.contains_key(db.key())
-            })
-        {
-            return Ok(None);
-        }
-        let prepared = crate::with_geo_fetcher(Some(self), |fetch| {
+        let prepared = if let Some((db, fetch)) = pending {
             self.config
-                .prepare_geo_refresh(&self.rules_for_update(), fetch)
-        })?;
+                .prepare_pending_geo(&self.rules_for_update(), db, fetch)?
+        } else {
+            // Avoid rebuilding suspended rules when only pending sources exist.
+            if GeoDatabase::ALL.into_iter().all(|db| {
+                self.config.geo_pending(db) || !self.config.geox_url.contains_key(db.key())
+            }) {
+                return Ok(None);
+            }
+            crate::with_geo_fetcher(Some(self), |fetch| {
+                self.config
+                    .prepare_geo_refresh(&self.rules_for_update(), fetch)
+            })?
+        };
         let Some(mut prepared) = prepared else {
             return Ok(None);
         };
