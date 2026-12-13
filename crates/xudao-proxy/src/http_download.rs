@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use url::{Host, Origin, Position, Url};
-use xudao_common::net::IpFamily;
+use xudao_common::net::{IpFamily, is_transient_connection_error};
 
 use crate::{BoxedStream, Dialer, Outbound, ProxyError, Target, TargetHost, tls::wrap_tls};
 
@@ -57,6 +57,16 @@ pub enum DownloadError {
 }
 
 impl DownloadError {
+    /// Whether a cold managed geo download failed because the origin was unavailable.
+    pub fn can_defer_geo(&self) -> bool {
+        match self {
+            Self::Dial | Self::Transport | Self::Timeout | Self::GeoTimeout => true,
+            // A 206 is a successful response with an unusable partial database.
+            Self::Status(status) => !status.is_success(),
+            _ => false,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::Protect => "E_PROTECT",
@@ -87,11 +97,22 @@ pub async fn get(
     download(outbound, dialer, url, headers, max_bytes, policy).await
 }
 
-/// Geo requests carry no configured headers and can follow release-asset
-/// redirects across origins. Each HTTPS hop verifies its own origin.
+/// Fetch a geo database directly using the supplied dialer.
 pub async fn get_geo(dialer: &Dialer, url: Url, max_bytes: u64) -> Result<Vec<u8>, DownloadError> {
+    get_geo_via(&Outbound::Direct, dialer, url, max_bytes).await
+}
+
+/// Fetch a geo database through the same outbound on every hop. Geo requests
+/// carry no configured headers and can follow cross-origin release redirects.
+/// Each HTTPS hop verifies its own origin.
+pub async fn get_geo_via(
+    outbound: &Outbound,
+    dialer: &Dialer,
+    url: Url,
+    max_bytes: u64,
+) -> Result<Vec<u8>, DownloadError> {
     download(
-        &Outbound::Direct,
+        outbound,
         dialer,
         url,
         &HeaderMap::new(),
@@ -107,6 +128,13 @@ enum DownloadPolicy {
 }
 
 impl DownloadPolicy {
+    fn io_timeout(&self) -> Option<Duration> {
+        match self {
+            Self::Provider(_) => None,
+            Self::Geo => Some(GEO_IO_TIMEOUT),
+        }
+    }
+
     fn timeout_error(&self) -> DownloadError {
         match self {
             Self::Provider(_) => DownloadError::Timeout,
@@ -208,14 +236,28 @@ fn tls_error(error: ProxyError) -> DownloadError {
     }
 }
 
-fn body_error(error: hyper::Error) -> DownloadError {
+fn http_error(error: hyper::Error, policy: &DownloadPolicy, before_headers: bool) -> DownloadError {
+    let geo = matches!(policy, DownloadPolicy::Geo);
+    if geo && error.is_parse() {
+        return DownloadError::Http;
+    }
+    // A peer can close before sending a response. Once headers arrive, a
+    // premature EOF can mean invalid body framing and must fail validation.
+    if geo && before_headers && (error.is_incomplete_message() || error.is_closed()) {
+        return DownloadError::Transport;
+    }
     let mut cause = error.source();
     while let Some(source) = cause {
-        if source
-            .downcast_ref::<io::Error>()
-            .is_some_and(|io| io.kind() == io::ErrorKind::TimedOut)
-        {
-            return DownloadError::Timeout;
+        if let Some(io) = source.downcast_ref::<io::Error>() {
+            if io.kind() == io::ErrorKind::TimedOut {
+                return DownloadError::Timeout;
+            }
+            if geo
+                && (is_transient_connection_error(io.kind())
+                    || (before_headers && io.kind() == io::ErrorKind::UnexpectedEof))
+            {
+                return DownloadError::Transport;
+            }
         }
         cause = source.source();
     }
@@ -291,10 +333,6 @@ async fn request(
     policy: &DownloadPolicy,
     deadline: Instant,
 ) -> Result<Response, DownloadError> {
-    let io_timeout = match policy {
-        DownloadPolicy::Provider(_) => None,
-        DownloadPolicy::Geo => Some(GEO_IO_TIMEOUT),
-    };
     if !valid_url(url) {
         return Err(DownloadError::Request);
     }
@@ -325,10 +363,12 @@ async fn request(
         .await?
     } else {
         timeout_at(deadline, async {
-            let stream = outbound
-                .connect(&target, dialer)
-                .await
-                .map_err(dial_error)?;
+            let stream = outbound.connect(&target, dialer).await.map_err(|error| {
+                match (policy, &error) {
+                    (DownloadPolicy::Geo, ProxyError::Tls(..)) => tls_error(error),
+                    _ => dial_error(error),
+                }
+            })?;
             if url.scheme() != "https" {
                 return Ok(stream);
             }
@@ -336,12 +376,12 @@ async fn request(
                 .host_str()
                 .ok_or(DownloadError::Request)?
                 .trim_matches(['[', ']']);
-            with_io_timeout(io_timeout, wrap_tls(host, stream, None, false, false))
-                .await?
-                .map_err(|error| match policy {
-                    DownloadPolicy::Provider(_) => tls_error(error),
-                    DownloadPolicy::Geo => DownloadError::Tls,
-                })
+            with_io_timeout(
+                policy.io_timeout(),
+                wrap_tls(host, stream, None, false, false),
+            )
+            .await?
+            .map_err(tls_error)
         })
         .await
         .map_err(|_| policy.timeout_error())??
@@ -352,7 +392,7 @@ async fn request(
     }
     timeout_at(
         deadline,
-        exchange_request(stream, request, max_bytes, io_timeout),
+        exchange_request(stream, request, max_bytes, policy),
     )
     .await
     .map_err(|_| policy.timeout_error())?
@@ -362,8 +402,9 @@ async fn exchange_request(
     stream: BoxedStream,
     request: Request<Empty<Bytes>>,
     max_bytes: u64,
-    io_timeout: Option<Duration>,
+    policy: &DownloadPolicy,
 ) -> Result<Response, DownloadError> {
+    let io_timeout = policy.io_timeout();
     let (mut sender, connection) = http1::Builder::new()
         .max_buf_size(MAX_RESPONSE_HEAD_BYTES)
         .handshake(TokioIo::new(stream))
@@ -374,7 +415,7 @@ async fn exchange_request(
     connection_task.spawn(connection);
     let response = with_io_timeout(io_timeout, sender.send_request(request))
         .await?
-        .map_err(body_error)?;
+        .map_err(|error| http_error(error, policy, true))?;
 
     let status = response.status();
     if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -413,7 +454,10 @@ async fn exchange_request(
     }
     let mut bytes = Vec::new();
     while let Some(frame) = with_io_timeout(io_timeout, body.frame()).await? {
-        if let Ok(data) = frame.map_err(body_error)?.into_data() {
+        if let Ok(data) = frame
+            .map_err(|error| http_error(error, policy, false))?
+            .into_data()
+        {
             if data.len() as u64 > max_bytes.saturating_sub(bytes.len() as u64) {
                 return Err(DownloadError::TooLarge);
             }
@@ -433,6 +477,33 @@ mod tests {
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     use super::*;
+
+    #[test]
+    fn only_geo_availability_failures_can_be_deferred() {
+        use DownloadError::*;
+        for error in [
+            Dial,
+            Transport,
+            Timeout,
+            GeoTimeout,
+            Status(StatusCode::NOT_FOUND),
+            Status(StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            assert!(error.can_defer_geo(), "{error:?}");
+        }
+        for error in [
+            Protect,
+            Request,
+            Tls,
+            Http,
+            Status(StatusCode::PARTIAL_CONTENT),
+            TooLarge,
+            Encoding,
+            Redirect,
+        ] {
+            assert!(!error.can_defer_geo(), "{error:?}");
+        }
+    }
 
     #[test]
     fn empty_direct_family_preserves_refusal_but_never_overrides_hard_errors() {
