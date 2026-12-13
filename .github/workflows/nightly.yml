@@ -102,20 +102,36 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           mkdir release
           mv "${files[@]}" SHA256SUMS release/
-      - name: Derive tag from the pushed commit
+      - name: Derive nightly tag and title
         id: nightly
         env:
           COMMIT_TIME: ${{ github.event.head_commit.timestamp }}
         run: |
-          day=$(date -u -d "$COMMIT_TIME" +%F)
-          echo "tag=nightly-${day}-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          # UTC commit time keeps same-day tags sortable and stable across reruns.
+          tag_time=$(date -u -d "$COMMIT_TIME" +%FT%H%M%SZ)
+          title_time=$(date -u -d "$COMMIT_TIME" '+%F %T')
+          sha=${GITHUB_SHA:0:7}
+          {
+            echo "tag=nightly-${tag_time}-${sha}"
+            echo "title=Nightly ${title_time} UTC (${sha})"
+          } >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.nightly.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: Nightly ${{ github.sha }}
+          name: ${{ steps.nightly.outputs.title }}
           body: Linux builds from master commit ${{ github.sha }}.
           prerelease: true
           make_latest: false
           fail_on_unmatched_files: true
           files: release/*
+      - name: Log the first three published nightly tags in GitHub API order
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=10" --jq '
+            [.[] | select(.draft == false and .published_at != null)
+             | .tag_name | select(startswith("nightly-"))][:3][]
+          ')
+          printf '%s\n' "$tags"
