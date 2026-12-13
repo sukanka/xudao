@@ -157,6 +157,22 @@ full eBPF datapath, and protocol breadth are still in progress.
   dialer eligible for the selected route.
 - Full Clash dashboard parity.
 
+## Linux nightly downloads
+
+Each push to `master` publishes its tip commit as a prerelease on
+[GitHub Releases](https://github.com/sukanka/xudao/releases). The tag
+`nightly-YYYY-MM-DD-<sha>` uses the commit date in UTC and the first seven
+characters of the commit SHA. The latest stable release stays unchanged.
+
+For Linux 6.18+, download `SHA256SUMS` and the native archive for your CPU
+(`xudao-linux-amd64.tar.gz` or `xudao-linux-arm64.tar.gz`) from the same
+prerelease. Each archive includes `xudao` with a verified embedded eBPF object,
+`LICENSE`, `SOURCE-NOTICES.txt`, and `minimal.toml`. Verify the downloaded archive with
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
 ## Build
 
 ```sh

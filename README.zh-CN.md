@@ -129,6 +129,21 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
   阻止 TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 
+## 下载 Linux 每夜构建版
+
+每次推送到 `master` 时，[GitHub Releases](https://github.com/sukanka/xudao/releases)
+都会为分支顶端的提交发布预发行版。标签 `nightly-YYYY-MM-DD-<sha>` 使用提交日期（UTC）
+和提交 SHA 的前 7 位。最新稳定版保持不变。
+
+在 Linux 6.18+ 上，从同一预发行版下载 `SHA256SUMS` 和适合本机架构的压缩包
+（`xudao-linux-amd64.tar.gz` 或 `xudao-linux-arm64.tar.gz`）。每个压缩包均包含
+内嵌已验证 eBPF 对象的 `xudao`、`LICENSE`、`SOURCE-NOTICES.txt` 和 `minimal.toml`。
+运行以下命令校验已下载的压缩包。
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
 ## 构建
 
 ```sh
