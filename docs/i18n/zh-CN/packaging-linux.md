@@ -6,13 +6,15 @@
 
 ### 构建
 
-使用普通用户运行构建脚本。构建主机需要 `base-devel`、`makepkg`、`bsdtar`（libarchive）、`git` 以及 [PKGBUILD](../../../packaging/arch/PKGBUILD) 声明的依赖。`makepkg` 通过 pacman 检查构建和运行时依赖，也会识别软件包的 `provides`。缺少依赖时构建会停止，脚本不会自动安装软件包。
+使用普通用户运行构建脚本。构建主机需要 `base-devel`、`makepkg`、`bsdtar`（libarchive）、`git` 以及 [PKGBUILD](../../../packaging/arch/PKGBUILD) 声明的依赖。默认情况下，`makepkg` 通过 pacman 检查构建和运行时依赖，也会识别软件包的 `provides`。缺少依赖时构建会停止，脚本不会自动安装软件包。
 
 ```sh
 packaging/arch/build-arch.sh
 # 上游版本不变，仅调整打包方式时递增 pkgrel
 packaging/arch/build-arch.sh --pkgrel 2
 ```
+
+仅在已通过其他方式预装依赖的非 Arch 构建主机（如执行每夜构建的 Ubuntu 运行器）上使用 `build-arch.sh --host-deps`。由于这些依赖不由 pacman 管理，脚本会用 `makepkg --nodeps` 跳过依赖检查。两种模式都会从源码编译、执行 `check()`，并校验 eBPF 对象和软件包内容。
 
 默认使用 `xudao` 的 Cargo 版本号。`--version` 的首字符必须是 ASCII 字母或数字，后续字符可用 ASCII 字母、数字、`.`、`_`、`+` 或 `-`。生成 `pkgver` 时会把连字符替换为下划线。发行号默认取自 `packaging/arch/PKGBUILD` 中的 `pkgrel`。同一上游版本重新打包时递增发行号，更新上游版本时将它重置为 1。`--pkgrel` 接受无前导零的十进制正整数，仅修改本次构建使用的临时副本。
 

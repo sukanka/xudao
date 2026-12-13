@@ -27,8 +27,8 @@ Build host:
   `dpkg-deb`.
 - Arch builds require `base-devel`, `makepkg`, `bsdtar` (libarchive), `git`,
   and the dependencies declared in [PKGBUILD](../packaging/arch/PKGBUILD).
-  Run the builder as a regular user. `makepkg` checks runtime and build
-  dependencies through pacman, including package `provides`. Missing
+  Run the builder as a regular user. By default, `makepkg` checks runtime and
+  build dependencies through pacman, including package `provides`. Missing
   dependencies stop the build. The builder never installs them.
 - RPM package: `rpmbuild` and `rpm` (the `rpm-tools` package on Arch), plus
   `rpm2cpio` and `cpio` for inspection. The builder uses a temporary `_topdir`
@@ -210,6 +210,12 @@ packaging/arch/build-arch.sh
 # For a packaging-only change to the same upstream version
 packaging/arch/build-arch.sh --pkgrel 2
 ```
+
+Use `build-arch.sh --host-deps` only on non-Arch hosts with externally
+provisioned dependencies, such as the Ubuntu runners for nightly builds.
+The script runs `makepkg --nodeps` to skip the dependency check because pacman
+does not manage those dependencies. Both modes compile from source, run
+`check()`, and verify the eBPF object and package payload.
 
 The version defaults to the `xudao` Cargo version. `--version` accepts an
 ASCII letter or digit followed by letters, digits, `.`, `_`, `+` or `-`.
