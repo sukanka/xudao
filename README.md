@@ -927,10 +927,13 @@ reload preserves the active snapshot. Each configured code has a compact matcher
 shared across references. [Geo data configuration](docs/config.md#geo-data) · [ADR 0017](docs/adr/0017-bounded-geosite-regex.md)
 
 If discovery finds no database for a routing rule, the loader warns and leaves
-the rule unexpanded. Both `check` and `run` reject that configuration. If only
-DNS `nameserver-policy` or `fake-ip-filter` entries need the missing GeoSite
-database, the resolver warns, skips those entries, and keeps the other DNS
-patterns. An explicit path to an unreadable database fails validation when used.
+the rule unexpanded. `check` rejects that configuration. A cold Linux `run` can
+defer a configured download that times out, cannot connect, or receives an
+error response, suspend dependent top-level rules, and retry through the
+running proxy. If only DNS `nameserver-policy` or `fake-ip-filter` entries need
+the missing GeoSite database, the resolver warns, skips those entries, and
+keeps the other DNS patterns. An explicit path to an unreadable database fails
+validation when used.
 
 On Linux, `run`, `check`, and SIGHUP can fetch required databases from sources
 configured in mihomo YAML when local copies are unavailable. [Automatic acquisition on Linux](docs/config.md#automatic-acquisition-on-linux)

@@ -1035,13 +1035,16 @@ config loading. DNS patterns compile when the engine builds the resolver.
 A failure at either stage of reload preserves the active configuration. Go-specific constructs such as `\Q...\E` may need to
 be rewritten in Rust syntax. [ADR 0017](adr/0017-bounded-geosite-regex.md) · [Simplified Chinese guide](i18n/zh-CN/geosite.md)
 
-`GEOIP,LAN` and `GEOIP,PRIVATE` use built-in ranges. When discovery finds no
-required database, the loader warns and leaves the affected routing rules
-unexpanded. Both `check` and `run` reject these rules during engine validation.
-If only DNS `geosite:CODE` patterns need the missing database, the resolver
-warns and skips those patterns in `nameserver-policy` and `fake-ip-filter`.
-An explicit config or environment path to an unreadable database fails
-validation when a routing rule or DNS pattern uses it.
+`GEOIP,LAN` and `GEOIP,PRIVATE` use built-in ranges. If a required database
+is missing, the loader warns and leaves the affected routing rules unexpanded.
+`check` (including `--offline` and `--strict`), SIGHUP, and other reloads
+reject those rules. A cold Linux `run` can defer a configured download that
+times out, cannot connect, or receives an error response. See
+[automatic acquisition on Linux](#automatic-acquisition-on-linux). Without a
+local file, cache, or configured source, a missing database is still fatal. If
+only DNS `geosite:CODE` patterns need the missing database, the resolver warns
+and skips those patterns. An explicit path to an unreadable database fails
+validation.
 
 #### Automatic acquisition on Linux
 
@@ -1069,6 +1072,45 @@ including logical conditions and used classical rule providers. GeoSite is
 also used by `geosite:CODE` in `nameserver-policy` and `fake-ip-filter`, including
 DNS-only profiles. `GEOIP,LAN` and `GEOIP,PRIVATE` use built-in ranges.
 
+On a cold Linux `run` of a file-backed mihomo profile, including a YAML included
+by native TOML, readable local files and matching cache entries take
+precedence. For each missing database with a configured source, xudao makes one
+direct attempt of at most five seconds. A timeout, network connection failure,
+or HTTP error status defers that database and logs one
+`[geo-download-deferred]` warning. Other attempts use the full 180-second limit
+and other transport bounds below. Invalid URLs, unreadable
+explicit paths, malformed data, unknown codes, cache I/O errors, certificate
+verification or redirect-policy failures, and request validation errors still
+stop the load. Android, string, and embedded loaders are unchanged.
+
+While a database is pending, each top-level rule that depends on it is skipped
+as a whole, including through nested `AND`, `OR`, or `NOT`. Other rules and the
+final fallback still apply, so traffic can reach a later `MATCH,DIRECT`. Add an
+explicit origin rule before the fallback if that route matters. Example with an
+existing `Proxy` outbound:
+
+```yaml
+rules:
+  - DOMAIN,geo-origin.example.net,Proxy
+  - GEOSITE,cn,DIRECT
+  - MATCH,DIRECT
+```
+
+A dependent DNS `geosite:CODE` pattern is omitted, leaving the other
+`nameserver-policy`, `fake-ip-filter`, and resolver rules.
+
+Once listening, xudao retries each pending database immediately through the
+active mode. In rule mode, it matches the origin hostname or literal IP plus TCP
+port, then uses the selected group or member, and keeps that choice across
+redirects. It never picks an arbitrary proxy or bypasses `REJECT`. A selected
+`DIRECT` stays direct. Retries use capped backoff even when `geo-auto-update`
+is false or the interval is zero. A successful download is validated and
+published atomically, so new flows use the restored data without a restart
+while established flows keep their state. There is no separate setting.
+`check` (including `--offline` and `--strict`), SIGHUP, and scheduled refresh do
+not defer. They validate and publish data or keep the last accepted
+configuration. [ADR 0056](adr/0056-deferred-managed-geo.md)
+
 `run`, `check`, and SIGHUP validate and reuse matching-source cache entries
 regardless of age. A missing entry or a changed URL triggers acquisition from
 the configured source, even if `geo-auto-update` is absent or false or
@@ -1091,11 +1133,15 @@ The candidate must pass routing, DNS and engine validation before publication.
 A failed load leaves the last accepted cache in place. Failed SIGHUP and
 scheduled attempts keep the running snapshot in place as well.
 
-Geo downloads use direct HTTP(S) and system DNS for origin and redirect
-hostnames. Lookups follow system routing even when the download socket is
-pinned. During SIGHUP and scheduled refreshes, each TCP connection uses the
+Direct downloads resolve origin and redirect names with the system resolver,
+following system routing even when the socket is pinned. Cold bootstrap, SIGHUP,
+and scheduled attempts use direct HTTP(S). A retry after startup uses the
+outbound selected by the active mode and keeps it across redirects. A routed
+proxy outbound keeps the origin name for proxy-side resolution. During SIGHUP
+and scheduled refreshes, each TCP connection uses the
 [active socket policy](#linux-outbound-interface), including any applicable
-interface pin and bypass mark. Cold `run` and online `check` omit the global pin.
+interface pin and bypass mark. Cold `run` and online `check` bootstrap without
+the global pin.
 HTTPS verifies certificates against public roots. Requests accept up to ten
 redirects and reject URL user information and HTTPS downgrades. Each database
 has a 256 MiB body limit and a 180-second total deadline covering DNS,
@@ -1219,9 +1265,10 @@ interface policy, bypass mark and TCP options. A new pin takes effect only
 once the reload succeeds. Scheduled geo updates and live provider refreshes
 with a `proxy` selector also use the running engine's socket policy.
 
-Cold `run` and online `check` download provider and geo data without the
-global pin. Providers without a `proxy` selector always use a separate direct
-downloader. Kernel DIRECT bypass and system lookups outside the engine keep
+Cold `run` and online `check` bootstrap provider and geo data without the
+global pin. A deferred geo retry after startup uses the running configuration's
+selected outbound. Providers without a `proxy` selector always use a separate
+direct downloader. Kernel DIRECT bypass and system lookups outside the engine keep
 their own routing. Per-node pins are unsupported. Android VPN uses
 `VpnService.protect()`. [ADR 0053](adr/0053-linux-interface-pin.md) · [zh-CN](i18n/zh-CN/config.md#linux-出站接口)
 
@@ -1428,10 +1475,14 @@ target = "REJECT"
 `IP-CIDR6` is stored as an IPv6 `IpNet`. `GEOIP` accepts a trailing
 `no-resolve`, and `GEOSITE` accepts an `@attribute` suffix such as
 `steam@cn`; the attribute filters the geo entries. `GEOIP`/`GEOSITE` and
-process conditions are allowed inside logical rules; geo conditions are
-compiled recursively into those rules. If a required geo database cannot be
-found, the loader warns. Both `check` and `run` reject unexpanded routing
-conditions, including those inside logical rules.
+process conditions are allowed inside logical rules. Geo conditions are
+compiled recursively into those rules. If a required database is missing and
+no automatic download can supply it, the loader warns and validation rejects
+the unexpanded conditions, including nested logical rules. A cold Linux `run`
+can defer a configured download that times out, cannot connect, or receives an
+error response. See [automatic acquisition on Linux](#automatic-acquisition-on-linux)
+and [ADR 0056](adr/0056-deferred-managed-geo.md).
+
 Native TOML spells `PROCESS-NAME`, `PROCESS-PATH`, and `UID` as
 `type = "process-name"`, `type = "process-path"`, and `type = "uid"`. Linux
 can supply all three fields for local sockets (see 5.6). The Android VPN UDP
@@ -1656,9 +1707,12 @@ Known deviations from mihomo in this package:
   Forwarded traffic, containers in a separate network namespace, and SOCKS UDP
   lack an attributable local socket tuple. Android API 29+ can supply a UID for
   admitted local VPN UDP handler flows. [Android UID lookup](android-owner-uid.md)
-- `check` and `run` reject unexpanded geo routing rules. With automatic
-  acquisition disabled, DNS-only GeoSite patterns with no discovered
-  database are skipped with a warning.
+- `check` rejects unexpanded geo routing rules. A cold Linux `run` can defer a
+  configured download that times out, cannot connect, or receives an error
+  response, skip dependent top-level rules, and retry through the running
+  configuration. Without automatic acquisition, `run` still rejects unexpanded
+  routing rules. DNS-only GeoSite patterns with no discovered database are
+  skipped with a warning.
 
 ### 5.2 DNS resolver and engine integration
 

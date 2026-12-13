@@ -805,9 +805,11 @@ Rust regex 语法，并按 code 与 attribute 组合限制为最多 512 条、�
 见 [GeoSite 匹配语义和限制](docs/i18n/zh-CN/geosite.md)和 [ADR 0017](docs/adr/0017-bounded-geosite-regex.md)。
 
 自动查找未发现路由规则所需的数据库时，加载器会告警并保留未展开的规则，
-`check` 和 `run` 都会在引擎校验时拒绝该配置。如果只有 DNS `nameserver-policy`
-或 `fake-ip-filter` 条目依赖缺失的 GeoSite 数据库，解析器会告警并跳过这些条目，
-其余 DNS 模式继续生效。显式指定的数据库文件不可读时，引用该文件的配置校验失败。
+`check` 会在引擎校验时拒绝该配置。Linux 冷启动 `run` 在配置了自动下载但直连
+超时、网络连接失败或服务器返回错误状态时，可以延迟该下载、暂停依赖它的顶级规则，
+并通过运行中的代理重试。如果只有 DNS `nameserver-policy` 或 `fake-ip-filter`
+条目依赖缺失的 GeoSite 数据库，解析器会告警并跳过这些条目，其余 DNS 模式继续生效。
+显式指定的数据库文件不可读时，引用该文件的配置校验失败。
 
 在 Linux 上，`run`、`check` 和 SIGHUP 可以从 mihomo YAML 配置的来源获取
 本地缺失的所需数据库。[Linux 自动获取](docs/i18n/zh-CN/geosite.md#linux-自动获取)
