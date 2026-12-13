@@ -135,10 +135,19 @@ eBPF 数据面和更广的协议覆盖仍在开发中。
 都会为分支顶端的提交发布预发行版。标签 `nightly-YYYY-MM-DD-<sha>` 使用提交日期（UTC）
 和提交 SHA 的前 7 位。最新稳定版保持不变。
 
-在 Linux 6.18+ 上，从同一预发行版下载 `SHA256SUMS` 和适合本机架构的压缩包
-（`xudao-linux-amd64.tar.gz` 或 `xudao-linux-arm64.tar.gz`）。每个压缩包均包含
+在 Linux 6.18+ 上，可下载压缩包（`xudao-linux-amd64.tar.gz` 或
+`xudao-linux-arm64.tar.gz`）或下列发行版的原生软件包。两个压缩包均包含
 内嵌已验证 eBPF 对象的 `xudao`、`LICENSE`、`SOURCE-NOTICES.txt` 和 `minimal.toml`。
-运行以下命令校验已下载的压缩包。
+
+- [在 Arch Linux 上安装](docs/i18n/zh-CN/packaging-linux.md#安装升级回滚与卸载) — `.pkg.tar.zst`（`x86_64`、`aarch64`）
+- [在 Debian 上安装](docs/packaging-linux.md#install-upgrade-and-remove) — `.deb`（`amd64`、`arm64`）
+- [在 Fedora 上安装](docs/packaging-linux.md#install-upgrade-and-remove-1) — `.rpm`（`x86_64`、`aarch64`）
+
+每夜构建的软件包版本号为 `<Cargo 版本号>.r<工作流运行编号>.g<提交 SHA 前 7 位>`，
+即使 Cargo 版本号不变，包管理器也能识别可用的升级。
+
+从同一预发行版下载 `SHA256SUMS`，其中列出了所有压缩包和软件包的校验和。
+安装前运行以下命令校验下载的文件。
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS

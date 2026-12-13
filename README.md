@@ -164,10 +164,20 @@ Each push to `master` publishes its tip commit as a prerelease on
 `nightly-YYYY-MM-DD-<sha>` uses the commit date in UTC and the first seven
 characters of the commit SHA. The latest stable release stays unchanged.
 
-For Linux 6.18+, download `SHA256SUMS` and the native archive for your CPU
-(`xudao-linux-amd64.tar.gz` or `xudao-linux-arm64.tar.gz`) from the same
-prerelease. Each archive includes `xudao` with a verified embedded eBPF object,
-`LICENSE`, `SOURCE-NOTICES.txt`, and `minimal.toml`. Verify the downloaded archive with
+For Linux 6.18+, choose a tarball (`xudao-linux-amd64.tar.gz` or
+`xudao-linux-arm64.tar.gz`) or one of the native packages below. Both tarballs
+include `xudao` with a verified embedded eBPF object, `LICENSE`,
+`SOURCE-NOTICES.txt`, and `minimal.toml`.
+
+- [Install on Arch Linux](docs/packaging-linux.md#install-upgrade-roll-back-and-remove) — `.pkg.tar.zst` (`x86_64`, `aarch64`)
+- [Install on Debian](docs/packaging-linux.md#install-upgrade-and-remove) — `.deb` (`amd64`, `arm64`)
+- [Install on Fedora](docs/packaging-linux.md#install-upgrade-and-remove-1) — `.rpm` (`x86_64`, `aarch64`)
+
+Nightly packages use `<Cargo version>.r<workflow run number>.g<7-char SHA>` so
+package managers can detect upgrades even when the Cargo version stays the same.
+
+Download `SHA256SUMS` from the same prerelease. It covers all tarballs and
+packages. Verify your download before installing.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
