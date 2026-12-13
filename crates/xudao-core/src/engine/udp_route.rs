@@ -325,8 +325,8 @@ impl<'a, 's> Planner<'a, 's> {
             None
         };
         let tcp_affinity = url_test && self.now.is_some();
-        let implicit_tcp = tcp_affinity && selected.is_none();
-        let mut current: Option<Ranked<'a>> = None;
+        let mut current = None;
+        let mut fastest_http: Option<Ranked<'a>> = None;
         let mut best: Option<Ranked<'a>> = None;
         let mut pool = Vec::new();
         for member in &group.members {
@@ -335,7 +335,7 @@ impl<'a, 's> Planner<'a, 's> {
             };
             // Even a cooling or TCP-only leaf can win the implicit HTTP choice.
             // In that case the UDP alternatives still use their usual ranking.
-            if !implicit_tcp
+            if !tcp_affinity
                 && best.is_some_and(|b| candidate.availability < b.candidate.availability)
             {
                 continue;
@@ -355,12 +355,14 @@ impl<'a, 's> Planner<'a, 's> {
             {
                 return Some(Choice::fixed(candidate));
             }
-            if saved
-                || (implicit_tcp
-                    && rank.alive
-                    && current.is_none_or(|previous| rank.http_delay() < previous.http_delay()))
-            {
+            if saved {
                 current = Some(rank);
+            }
+            if tcp_affinity
+                && rank.alive
+                && fastest_http.is_none_or(|previous| rank.http_delay() < previous.http_delay())
+            {
+                fastest_http = Some(rank);
             }
             match best {
                 Some(previous) if rank.priority() < previous.priority() => continue,
@@ -379,8 +381,10 @@ impl<'a, 's> Planner<'a, 's> {
             }
         }
         let best = best?;
-        if implicit_tcp {
-            let ready = current.filter(|rank| rank.candidate.availability == Availability::Ready);
+        // TCP recomputes its choice when the saved member is missing or HTTP-dead.
+        if tcp_affinity && current.is_none_or(|saved| !saved.alive) {
+            let ready =
+                fastest_http.filter(|rank| rank.candidate.availability == Availability::Ready);
             return Some(Choice::fixed(ready.unwrap_or(best).candidate));
         }
         if !pool.is_empty() {

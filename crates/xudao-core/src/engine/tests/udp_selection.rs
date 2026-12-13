@@ -170,6 +170,43 @@ async fn unsaved_http_winner_beats_a_verified_leaf_unless_cooling() {
 }
 
 #[test]
+fn dead_or_missing_saved_member_follows_tcp_over_a_verified_udp_leaf() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [b, a, hy]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.health().record("a", Some(5));
+    engine.health().record("b", Some(100));
+    engine.health().set_selected("auto", "b");
+    let verified = route(&state, "auto");
+    assert_eq!(verified.outbound_name, "b");
+    verified.udp.unwrap().on_reply();
+
+    engine.health().record("hy", None);
+    for saved in ["hy", "removed"] {
+        engine.health().set_selected("auto", saved);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        let tcp = state.resolve_flow_route("auto", None).unwrap();
+        assert_eq!(tcp.outbound_name, "a");
+        assert_eq!(
+            route(&state, "auto").outbound_name,
+            tcp.outbound_name,
+            "{saved}"
+        );
+        assert_eq!(engine.health().selected("auto").as_deref(), Some(saved));
+    }
+
+    engine.health().record("hy", Some(120));
+    engine.health().set_selected("auto", "hy");
+    let live = route(&state, "auto");
+    assert_eq!(live.outbound_name, "hy");
+    assert!(live.udp.unwrap().on_unanswered_initials());
+    assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+}
+
+#[test]
 fn all_http_dead_still_skips_unsupported_and_cooled_leaves() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [web, a, b]}
@@ -324,7 +361,8 @@ fn saved_selector_uses_the_actual_leaf_and_group_health_override() {
     assert_eq!(route(&state, "auto").outbound_name, "a");
     engine.health().record("a", Some(1));
     observations.record("a", None);
-    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    // The selected leaf has failed the group's checks. The fastest live leaf wins again.
+    assert_eq!(route(&state, "auto").outbound_name, "b");
     assert_eq!(route(&state, "Pick").outbound_name, "a");
 }
 
