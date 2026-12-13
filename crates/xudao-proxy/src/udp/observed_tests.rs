@@ -1,0 +1,452 @@
+use std::pin::Pin;
+use std::task::{Context, Waker};
+
+use tokio::time::advance;
+
+use super::*;
+
+const V1: &[u8] = include_bytes!("../../../../tests/fixtures/quic/rfc9001-client-initial.bin");
+const V2: &[u8] = include_bytes!("../../../../tests/fixtures/quic/rfc9369-client-initial.bin");
+
+#[derive(Default)]
+struct Observer {
+    retire: bool,
+    unanswered: AtomicU64,
+    replies: AtomicU64,
+}
+
+impl Observer {
+    fn retiring() -> Self {
+        Self {
+            retire: true,
+            ..Self::default()
+        }
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        (
+            self.unanswered.load(Ordering::Relaxed),
+            self.replies.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl UdpObserver for Observer {
+    fn on_reply(&self) {
+        self.replies.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_unanswered_initials(&self) -> bool {
+        self.unanswered.fetch_add(1, Ordering::Relaxed);
+        self.retire
+    }
+}
+
+struct Peer {
+    tx: mpsc::Sender<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+fn pair() -> (Peer, Peer) {
+    let (up, uploads) = mpsc::channel(1);
+    let (down, downloads) = mpsc::channel(1);
+    (
+        Peer {
+            tx: up,
+            rx: downloads,
+        },
+        Peer {
+            tx: down,
+            rx: uploads,
+        },
+    )
+}
+
+#[async_trait]
+impl UdpSession for Peer {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        self.tx
+            .send(payload.to_vec())
+            .await
+            .map_err(|_| ProxyError::Rejected)
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        self.rx.recv().await.ok_or(ProxyError::Rejected)
+    }
+}
+
+// Drive only the relay at each explicit time. No background task or automatic
+// clock advance can race assertions about an in-flight send or ready reply.
+fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+struct Flow<'a> {
+    client: Peer,
+    remote: Peer,
+    relay: Pin<Box<dyn Future<Output = Result<RelayExit>> + Send + 'a>>,
+}
+
+impl<'a> Flow<'a> {
+    fn new(observer: Option<&'a dyn UdpObserver>, idle: Duration) -> Self {
+        let (inbound, client) = pair();
+        let (session, remote) = pair();
+        let relay = Box::pin(run_queued_observed(
+            Box::new(session),
+            InboundPackets::Plain(inbound.rx),
+            OutboundReplies::Plain(inbound.tx),
+            idle,
+            None,
+            None,
+            observer,
+        ));
+        Self {
+            client,
+            remote,
+            relay,
+        }
+    }
+
+    fn pending(&mut self) {
+        assert!(poll_once(self.relay.as_mut()).is_pending());
+    }
+
+    fn send(&mut self, payload: &[u8]) {
+        self.client.tx.try_send(payload.to_vec()).expect("enqueue");
+        self.pending();
+        assert_eq!(self.remote.rx.try_recv().expect("sent"), payload);
+    }
+
+    async fn retry(&mut self) {
+        self.send(V1);
+        advance(Duration::from_millis(200)).await;
+        self.send(V1);
+    }
+}
+
+fn assert_retired(result: Result<RelayExit>) {
+    assert!(matches!(result.unwrap(), RelayExit::Stalled { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn matching_retry_arms_one_deadline_from_the_first_successful_send() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    // Fill the only outbound slot so the first Initial stalls in send.
+    flow.client.tx.try_send(vec![1]).expect("fill slot");
+    flow.pending();
+    flow.client.tx.try_send(V1.to_vec()).expect("enqueue");
+    flow.pending();
+    advance(Duration::from_secs(3)).await;
+    assert_eq!(flow.remote.rx.try_recv().expect("before QUIC"), [1]);
+    let first_sent = Instant::now();
+    flow.pending();
+    assert_eq!(flow.remote.rx.try_recv().expect("initial"), V1);
+    advance(Duration::from_millis(200)).await;
+    flow.send(V1);
+    advance(Duration::from_millis(1799)).await;
+    flow.send(V1);
+    assert_eq!(observer.counts(), (0, 0));
+    assert_retired(flow.relay.await);
+    assert_eq!(first_sent.elapsed(), Duration::from_secs(2));
+    assert_eq!(observer.counts(), (1, 0));
+    assert!(flow.remote.rx.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sniffed_charged_initial_and_late_retry_are_sent_once_before_retirement() {
+    let queues = Arc::new(UdpQueues::new(V2.len(), 64));
+    let (tx, rx) = mpsc::channel(1);
+    let mut packets = InboundPackets::Charged(rx);
+    let enqueue = || {
+        tx.try_send(queues.try_ingress(V2).expect("charge"))
+            .expect("queue")
+    };
+    enqueue();
+    let first = packets.recv().await.expect("sniffed");
+    let (replies, mut rx) = mpsc::channel(1);
+    let (session, mut remote) = pair();
+    let observer = Observer::retiring();
+    let upload = AtomicU64::new(0);
+    let download = AtomicU64::new(0);
+    let mut relay = std::pin::pin!(run_queued_observed(
+        Box::new(session),
+        packets,
+        OutboundReplies::Charged(replies, Arc::clone(&queues)),
+        UDP_IDLE_TIMEOUT,
+        Some(UdpCounters {
+            upload: &upload,
+            download: &download,
+        }),
+        Some(first),
+        Some(&observer),
+    ));
+    assert!(poll_once(relay.as_mut()).is_pending());
+    assert_eq!(remote.rx.try_recv().expect("first"), V2);
+    advance(Duration::from_secs(3)).await;
+    assert!(poll_once(relay.as_mut()).is_pending());
+    assert_eq!(observer.counts(), (0, 0));
+    let retry = Instant::now();
+    enqueue();
+    let RelayExit::Stalled {
+        mut packets,
+        replies,
+        idle_deadline,
+    } = relay.await.unwrap()
+    else {
+        panic!("expected stalled session");
+    };
+    assert_eq!(idle_deadline, retry + UDP_IDLE_TIMEOUT);
+    assert_eq!(retry.elapsed(), Duration::ZERO);
+    assert_eq!(remote.rx.try_recv().expect("retry"), V2);
+    assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
+    assert_eq!(upload.load(Ordering::Relaxed), 2 * V2.len() as u64);
+    assert_eq!(download.load(Ordering::Relaxed), 0);
+    assert_eq!(observer.counts(), (1, 0));
+    assert!(remote.rx.is_closed());
+    assert!(remote.rx.is_empty());
+    tx.try_send(queues.try_ingress(b"fresh").unwrap()).unwrap();
+    assert_eq!(packets.recv().await.unwrap(), b"fresh");
+    assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
+    replies.send(b"reply".to_vec()).await.unwrap();
+    assert_eq!(rx.recv().await.unwrap().into_inner(), b"reply");
+    assert_eq!(queues.snapshot().replies.charged_bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_reply_wins_at_deadline_and_permanently_disables_monitoring() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.retry().await;
+    advance(Duration::from_millis(1800)).await;
+    for reply in [b"first", b"again"] {
+        flow.remote.tx.try_send(reply.to_vec()).expect("reply");
+        flow.pending();
+        assert_eq!(flow.client.rx.try_recv().expect("delivered"), reply);
+    }
+    flow.retry().await;
+    advance(Duration::from_secs(3)).await;
+    flow.pending();
+    assert_eq!(observer.counts(), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn declining_retirement_allows_late_success_without_reporting_again() {
+    let observer = Observer::default();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.retry().await;
+    advance(Duration::from_millis(1800)).await;
+    flow.pending();
+    assert_eq!(observer.counts(), (1, 0));
+    flow.retry().await;
+    advance(Duration::from_secs(3)).await;
+    for byte in [1, 2] {
+        flow.remote.tx.try_send(vec![byte]).expect("reply");
+        flow.pending();
+        assert_eq!(flow.client.rx.try_recv().expect("late reply"), [byte]);
+    }
+    assert_eq!(observer.counts(), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_first_reply_is_observed_before_a_blocked_enqueue() {
+    let observer = Observer::retiring();
+    let (inbound, mut client) = pair();
+    inbound.tx.try_send(vec![0]).expect("fill reply slot");
+    let (session, remote) = pair();
+    let mut relay = std::pin::pin!(run_queued_observed(
+        Box::new(session),
+        InboundPackets::Plain(inbound.rx),
+        OutboundReplies::Plain(inbound.tx),
+        UDP_IDLE_TIMEOUT,
+        None,
+        None,
+        Some(&observer),
+    ));
+    remote.tx.try_send(vec![1]).expect("first reply");
+    assert!(poll_once(relay.as_mut()).is_pending());
+    assert_eq!(observer.counts(), (0, 1));
+    assert_eq!(client.rx.try_recv().expect("old reply"), [0]);
+    assert!(poll_once(relay.as_mut()).is_pending());
+    assert_eq!(client.rx.try_recv().expect("first reply"), [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reply_pressure_cannot_hide_a_success() {
+    let queues = Arc::new(UdpQueues::new(0, 0));
+    let (_tx, rx) = mpsc::channel(1);
+    let (replies, mut client) = mpsc::channel(1);
+    let (session, mut remote) = pair();
+    let observer = Observer::retiring();
+    let mut relay = std::pin::pin!(run_queued_observed(
+        Box::new(session),
+        InboundPackets::Plain(rx),
+        OutboundReplies::Charged(replies, Arc::clone(&queues)),
+        UDP_IDLE_TIMEOUT,
+        None,
+        Some(V1.to_vec()),
+        Some(&observer),
+    ));
+    assert!(poll_once(relay.as_mut()).is_pending());
+    assert_eq!(remote.rx.try_recv().expect("initial"), V1);
+    remote.tx.try_send(vec![1]).expect("reply");
+    assert!(poll_once(relay.as_mut()).is_pending());
+    assert!(client.try_recv().is_err());
+    assert_eq!(queues.snapshot().replies.byte_drops, 1);
+    assert_eq!(observer.counts(), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn burst_unrelated_or_malformed_datagrams_do_not_count_as_retries() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.send(V1);
+    advance(Duration::from_millis(199)).await;
+    flow.send(V1);
+    let mut other = V1.to_vec();
+    other[6] ^= 1;
+    let mut malformed = V1.to_vec();
+    malformed[16] = 0x7f;
+    for packet in [
+        V2,
+        &other,
+        &V1[..1199],
+        &malformed,
+        b"ordinary UDP",
+        b"ordinary UDP",
+    ] {
+        advance(Duration::from_secs(1)).await;
+        flow.send(packet);
+    }
+    advance(Duration::from_secs(3)).await;
+    flow.pending();
+    assert_eq!(observer.counts(), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_connection_gets_its_own_retry_window() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.send(V1);
+    advance(Duration::from_secs(3)).await;
+    let start = Instant::now();
+    flow.send(V2);
+    advance(Duration::from_millis(200)).await;
+    flow.send(V2);
+    assert_retired(flow.relay.await);
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    assert_eq!(observer.counts(), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_connection_replaces_an_armed_retry_deadline() {
+    let mut second = V1.to_vec();
+    second[6] ^= 1; // Same QUIC version, different destination connection ID.
+    for reply in [true, false] {
+        let observer = Observer::retiring();
+        let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+        flow.send(V1);
+        advance(Duration::from_millis(250)).await;
+        flow.send(V1);
+        advance(Duration::from_millis(1700)).await;
+        let switched = Instant::now();
+        flow.send(&second);
+
+        // The previous connection's deadline is only 50 ms away.
+        advance(Duration::from_millis(50)).await;
+        flow.pending();
+        assert_eq!(observer.counts(), (0, 0));
+        advance(Duration::from_millis(200)).await;
+        if reply {
+            flow.remote.tx.try_send(vec![42]).expect("reply to B");
+            flow.pending();
+            assert_eq!(flow.client.rx.try_recv().expect("delivered"), [42]);
+            advance(Duration::from_secs(2)).await;
+            flow.pending();
+            assert_eq!(observer.counts(), (0, 1));
+        } else {
+            flow.send(&second);
+            assert_retired(flow.relay.await);
+            assert_eq!(switched.elapsed(), Duration::from_secs(2));
+            assert_eq!(observer.counts(), (1, 0));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_send_and_invalid_reply_do_not_report_health() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.send(V1);
+    advance(Duration::from_secs(3)).await;
+    flow.remote.rx.close();
+    flow.client.tx.try_send(V1.to_vec()).expect("retry");
+    assert!(matches!(
+        poll_once(flow.relay.as_mut()),
+        Poll::Ready(Err(ProxyError::Rejected))
+    ));
+
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.retry().await;
+    flow.remote
+        .tx
+        .try_send(vec![0; MAX_UDP_DATAGRAM + 1])
+        .expect("oversized");
+    assert!(matches!(
+        poll_once(flow.relay.as_mut()),
+        Poll::Ready(Err(ProxyError::Protocol(_)))
+    ));
+    assert_eq!(observer.counts(), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_and_channel_shutdown_are_not_silence() {
+    let observer = Observer::retiring();
+    for close in [None, Some(true), Some(false)] {
+        let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+        flow.retry().await;
+        advance(Duration::from_secs(2)).await;
+        match close {
+            None => drop(flow),
+            Some(true) => {
+                drop(flow.client.tx);
+                assert!(matches!(
+                    poll_once(flow.relay.as_mut()),
+                    Poll::Ready(Ok(RelayExit::Closed))
+                ));
+            }
+            Some(false) => {
+                flow.client.rx.close();
+                flow.pending();
+            }
+        }
+        assert_eq!(observer.counts(), (0, 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_never_extends_or_replaces_an_earlier_idle_timeout() {
+    for (idle, reports) in [(1, 0), (3, 1)] {
+        let observer = Observer::default();
+        let mut flow = Flow::new(Some(&observer), Duration::from_secs(idle));
+        flow.retry().await;
+        if reports == 1 {
+            advance(Duration::from_millis(1800)).await;
+            flow.pending();
+            advance(Duration::from_millis(1200)).await;
+        } else {
+            advance(Duration::from_secs(idle)).await;
+        }
+        assert!(
+            matches!(poll_once(flow.relay.as_mut()), Poll::Ready(Err(ProxyError::Timeout(message)))
+            if message.starts_with("UDP flow idle"))
+        );
+        assert_eq!(observer.counts(), (reports, 0));
+    }
+
+    let mut flow = Flow::new(None, UDP_IDLE_TIMEOUT);
+    flow.retry().await;
+    advance(Duration::from_secs(3)).await;
+    flow.pending();
+}

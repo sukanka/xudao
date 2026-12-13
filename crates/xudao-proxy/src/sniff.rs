@@ -19,6 +19,7 @@ use crate::PeekableStream;
 mod dns;
 mod quic;
 pub use quic::parse_quic_initial;
+pub(crate) use quic::{QuicInitialId, quic_initial_id};
 
 /// Maximum bytes inspected for a TLS ClientHello.
 pub const MAX_TLS_SNIFF: usize = 16 * 1024;
