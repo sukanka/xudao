@@ -19,6 +19,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       PACKAGE: xudao-linux-${{ matrix.arch }}
+      PACKAGER: GitHub Actions <41898282+github-actions[bot]@users.noreply.github.com>
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,6 +33,12 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: bpf-linker
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils dpkg python3 rpm rpm2cpio cpio \
+            makepkg pacman-package-manager libarchive-tools fakeroot zstd
       - run: cargo xtask ebpf build
       - run: cargo xtask ebpf verify
       - name: Build and verify the release binary
@@ -40,16 +47,32 @@ jobs:
         run: |
           cargo build --locked --release -p xudao
           sh packaging/common/verify-ebpf-object.sh embedded "$XUDAO_EBPF_OBJECT" target/release/xudao
-      - name: Package Linux release
+      - name: Create Linux tarball
         run: |
-          mkdir "$PACKAGE"
+          mkdir "$PACKAGE" dist
           cp target/release/xudao LICENSE examples/minimal.toml "$PACKAGE/"
           sh packaging/common/source-notices.sh "$GITHUB_WORKSPACE" > "$PACKAGE/SOURCE-NOTICES.txt"
-          tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
+          tar -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
+      - name: Set nightly package version
+        run: |
+          pkgid=$(cargo pkgid --locked -p xudao)
+          version=${pkgid##*#}
+          echo "PACKAGE_VERSION=${version//[+-]/.}.r${GITHUB_RUN_NUMBER}.g${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+      - name: Build and validate Debian package
+        run: |
+          sh packaging/debian/build-deb.sh --version "$PACKAGE_VERSION" --maintainer "$PACKAGER" --output dist
+          sh packaging/debian/validate-deb.sh dist/*.deb
+      - name: Build Fedora RPM
+        run: sh packaging/rpm/build-rpm.sh --version "$PACKAGE_VERSION" --maintainer "$PACKAGER" --output dist
+      # Build Arch last because its source build can replace target/release/xudao.
+      - name: Build Arch Linux package from source
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: sh packaging/arch/build-arch.sh --host-deps --version "$PACKAGE_VERSION" --output dist
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.PACKAGE }}
-          path: ${{ env.PACKAGE }}.tar.gz
+          path: dist/
           if-no-files-found: error
           compression-level: 0
 
@@ -63,11 +86,22 @@ jobs:
         with:
           pattern: xudao-linux-*
           merge-multiple: true
-      - name: Verify archives and generate checksums
+      - name: Verify release files and generate checksums
         run: |
-          test -s xudao-linux-amd64.tar.gz
-          test -s xudao-linux-arm64.tar.gz
-          sha256sum xudao-linux-amd64.tar.gz xudao-linux-arm64.tar.gz > SHA256SUMS
+          shopt -s failglob
+          files=(
+            xudao-linux-{amd64,arm64}.tar.gz
+            xudao_*_{amd64,arm64}.deb
+            xudao-*.{x86_64,aarch64}.rpm
+            xudao-*-{x86_64,aarch64}.pkg.tar.zst
+          )
+          test "${#files[@]}" -eq 8
+          for file in "${files[@]}"; do
+            test -s "$file" || { echo "Missing or empty file $file" >&2; exit 1; }
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          mkdir release
+          mv "${files[@]}" SHA256SUMS release/
       - name: Derive tag from the pushed commit
         id: nightly
         env:
@@ -84,7 +118,4 @@ jobs:
           prerelease: true
           make_latest: false
           fail_on_unmatched_files: true
-          files: |
-            xudao-linux-amd64.tar.gz
-            xudao-linux-arm64.tar.gz
-            SHA256SUMS
+          files: release/*
