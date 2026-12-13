@@ -394,7 +394,7 @@ lose their connection. A VMess physical session also has the AEAD limit of
 
 Linux daemon builds enable eBPF by default. Request each path separately.
 To inspect kernel capture without loading configuration, use `sudo xudao status`
-or `sudo xudao status --json`. See [snapshot limits and exit codes](../README.md#inspect-linux-capture).
+or `sudo xudao status --json`. See [snapshot limits and exit codes](linux-capture.md#inspect-linux-capture).
 
 | Setting      | Path                                                                     | Fallback with `require = false`      |
 | ------------ | ------------------------------------------------------------------------ | ------------------------------------ |
@@ -2136,7 +2136,7 @@ their traffic to loopback.
   `net.ipv4.conf.all.rp_filter`. The datapath disables `rp_filter` on its TUN
   interface and warns when the global value is strict.
 
-The root-only e2e harness is `tests/netns/udp_hybrid.sh`; see the README. It
+The [root-only e2e harness](features.md#udp-support) `tests/netns/udp_hybrid.sh`
 covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, local and forwarded TCP DNS
 with multiple requests, TCP-only and UDP-only forwarded selectors, DNS policy
 and marked TCP upstream traffic. It also covers IPv6 DNS bypass where the
@@ -2518,7 +2518,7 @@ errors. Startup and reload use the same validator.
   WebSocket, gRPC, and UDP. It includes Trojan gRPC clean close and sing-mux
   `smux`, `h2mux`, and `yamux` over TCP/TLS and WebSocket with and without padding.
   The in-process HTTP/2 tests and an independent Go TLS peer cover VMess and
-  VLESS H2 PUT. Mihomo implements PUT only as a client. [Go peer runner](../tests/interop/run-h2-go-peer.sh) · [Protocol interop tests](../README.md#protocol-interop-tests)
+  VLESS H2 PUT. Mihomo implements PUT only as a client. [Go peer runner](../tests/interop/run-h2-go-peer.sh) · [Protocol interop tests](features.md#protocol-interop-tests)
 - Sing-box peer tests and `xudao config convert` round-trip tests remain planned.
 
 ## 9. Open questions
