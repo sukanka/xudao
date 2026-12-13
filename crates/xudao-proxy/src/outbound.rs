@@ -27,6 +27,7 @@ use crate::{AsyncStream, BoxedStream, Http2Options, shadowsocks, trojan, vless, 
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKS5_UDP_ASSOCIATE: u8 = 0x03;
 
 #[derive(Clone)]
 pub enum Outbound {
@@ -593,7 +594,7 @@ async fn socks5_udp_associate(
 ) -> Result<Box<dyn UdpSession>> {
     let bound = timeout(UDP_HANDSHAKE_TIMEOUT, async {
         socks5_authenticate(&mut stream, username, password).await?;
-        socks5_request(&mut stream, 0x03, None).await
+        socks5_request(&mut stream, SOCKS5_UDP_ASSOCIATE, None).await
     })
     .await
     .map_err(|_| ProxyError::Timeout("SOCKS5 UDP ASSOCIATE".to_string()))??;
@@ -700,6 +701,11 @@ async fn socks5_request(
             "unexpected SOCKS reply version {}",
             reply[0]
         )));
+    }
+    if command == SOCKS5_UDP_ASSOCIATE && reply[1] == 0x07 {
+        return Err(ProxyError::Unsupported(
+            "SOCKS request failed with reply 7 (UDP ASSOCIATE command not supported)".into(),
+        ));
     }
     if reply[1] != 0x00 {
         return Err(ProxyError::Protocol(format!(
@@ -992,6 +998,34 @@ mod tests {
             b"short"
         );
         assert_eq!(reply, maximum);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_socks5_udp_associate_reply_seven_is_unsupported() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target = Target::parse_authority("192.0.2.1:443")?;
+        for (command, reply, unsupported) in [
+            (0x03, 0x07, true),
+            (0x03, 0x02, false),
+            (0x03, 0x08, false),
+            (0x01, 0x07, false),
+        ] {
+            let mut stream = TcpStream::connect(listener.local_addr()?).await?;
+            let (mut peer, _) = listener.accept().await?;
+            peer.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            let request = socks5_request(&mut stream, command, (command == 1).then_some(&target));
+            let error = timeout(Duration::from_secs(2), request)
+                .await
+                .expect("SOCKS reply")
+                .err()
+                .expect("request refused");
+            if unsupported {
+                assert!(matches!(error, ProxyError::Unsupported(_)), "{error}");
+            } else {
+                assert!(matches!(error, ProxyError::Protocol(_)), "{error}");
+            }
+        }
         Ok(())
     }
 
