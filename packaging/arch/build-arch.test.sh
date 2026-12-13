@@ -13,7 +13,16 @@ EOF
 cat >"$tmp/makepkg" <<'EOF'
 #!/bin/sh
 set -eu
-[ "$*" = '--check --nosign' ]
+[ "$1" = --check ]
+[ "$2" = --nosign ]
+[ "$PKGEXT" = '.pkg.tar.zst' ]
+if [ -n "${TEST_ARCH:-}" ]; then
+    [ "$#" -eq 3 ]
+    [ "$3" = --nodeps ]
+    [ "$CARCH" = "$TEST_ARCH" ]
+else
+    [ "$#" -eq 2 ]
+fi
 grep -qxF "pkgver=$EXPECTED_VERSION" PKGBUILD
 grep -qxF "pkgrel=$EXPECTED_RELEASE" PKGBUILD
 [ -s "xudao-$EXPECTED_VERSION.tar.gz" ]
@@ -41,7 +50,11 @@ expect_status() {
 for option in --output --version --pkgrel; do
     expect_status 2 "$option"
     expect_status 2 "$option" ''
+    expect_status 2 "$option" --host-deps
 done
+expect_status 2 --host-deps=yes
+expect_status 2 --host-deps yes
+expect_status 2 --nodeps
 for release in 0 01 -1 1.2 '+1' '2a' '2&3' '2
 3'; do
     expect_status 2 --pkgrel "$release"
@@ -57,9 +70,33 @@ if [ "$(id -u)" -eq 0 ]; then
     echo 'SKIP: builder staging requires a non-root user'
     exit 0
 fi
+export TEST_ARCH='' PKGEXT='.pkg.tar.xz'
 export EXPECTED_VERSION='1.2.3_rc.1+build'
 EXPECTED_RELEASE=$(sed -n 's/^pkgrel=//p' "$script_dir/PKGBUILD")
 export EXPECTED_RELEASE
 expect_status 42
 EXPECTED_VERSION=2.0 EXPECTED_RELEASE=12 expect_status 42 --version 2.0 --pkgrel 12
 printf 'PASS: staged default and overridden package versions and releases\n'
+
+# Hide system tools so this fails even if fakeroot is installed on the host.
+for tool in cat dirname rm sed tr; do
+    ln -s "$(command -v "$tool")" "$tmp/$tool"
+done
+PATH="$tmp" expect_status 1 --host-deps
+grep -qxF 'error: fakeroot is required' "$tmp/log"
+
+# Only command lookup should reach the host build tools.
+for tool in fakeroot zstd cc ar strip python3 readelf; do
+    ln -s /usr/bin/false "$tmp/$tool"
+done
+cat >"$tmp/uname" <<'EOF'
+#!/bin/sh
+[ "$1" = -m ] || exit 1
+echo "$TEST_ARCH"
+EOF
+chmod +x "$tmp/uname"
+export CARCH=unexpected
+for arch in x86_64 aarch64; do
+    TEST_ARCH=$arch expect_status 42 --host-deps
+done
+printf 'PASS: --host-deps requires host tools and keeps native makepkg checks\n'
