@@ -1,0 +1,393 @@
+use std::sync::atomic::AtomicI64;
+
+use super::*;
+
+const COOLDOWN_MS: i64 = 30_000;
+const REPLY_MS: i64 = 60_000;
+
+/// One monotonic deadline per capable leaf. Its sign distinguishes a reply
+/// from a cooldown, so concurrent flows always see one complete observation.
+#[derive(Default)]
+pub(super) struct UdpHealth(AtomicI64);
+
+impl UdpHealth {
+    pub(super) fn inherit(&self, previous: &Self) {
+        self.0
+            .store(previous.0.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    fn status(&self, now: i64) -> (Availability, bool) {
+        match self.0.load(Ordering::Relaxed) {
+            until if until < -now => (Availability::Cooling, false),
+            until => (Availability::Ready, until > now),
+        }
+    }
+}
+
+pub(super) struct Feedback<'a> {
+    state: &'a EngineState,
+    revision: u64,
+    pub(super) stalled_selection: OnceLock<Arc<Selections>>,
+    health: &'a UdpHealth,
+    group: &'a str,
+    member_depth: usize,
+}
+
+impl Feedback<'_> {
+    pub(super) fn on_setup_error(&self, error: &ProxyError) {
+        // DNS and socket policy failures say nothing about this leaf's UDP path.
+        let unavailable = match error {
+            ProxyError::Io(error) => xudao_common::net::is_transient_connection_error(error.kind()),
+            ProxyError::Tls(_, error) => {
+                xudao_common::net::is_transient_connection_error(error.kind())
+            }
+            ProxyError::Timeout(_) | ProxyError::Unsupported(_) => true,
+            _ => false,
+        };
+        if unavailable {
+            self.cool_down();
+        }
+    }
+
+    fn cool_down(&self) {
+        let until = self.state.udp_now() + COOLDOWN_MS;
+        self.health.0.store(-until, Ordering::Relaxed);
+    }
+}
+
+impl udp::UdpObserver for Feedback<'_> {
+    fn on_reply(&self) {
+        let until = self.state.udp_now() + REPLY_MS;
+        self.health.0.store(until, Ordering::Relaxed);
+    }
+
+    fn on_unanswered_initials(&self) -> bool {
+        self.cool_down();
+        // A concurrent flow may have cooled a backup since admission. Re-rank
+        // from the first automatic group without consuming a turn or waking probes.
+        let selected = self.state.group_selection.load();
+        if selected.revision != self.revision {
+            return false;
+        }
+        let Some(group) = self.state.groups.get(self.group) else {
+            return false;
+        };
+        let mut plan = Planner::new(self.state, &selected, 443);
+        let Some(choice) = plan.automatic(self.group, group, self.member_depth, false) else {
+            return false;
+        };
+        let next = choice.candidate;
+        next.availability == Availability::Ready
+            && next
+                .leaf
+                .udp
+                .as_ref()
+                .is_some_and(|other| !std::ptr::eq(other, self.health))
+            && self.state.generation_active.try_read().is_ok_and(|active| {
+                if !*active || self.state.group_selection.load().revision != self.revision {
+                    return false;
+                }
+                // Pin the validated revision only when handing off a stalled session.
+                self.stalled_selection.get_or_init(|| Arc::clone(&selected));
+                true
+            })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Availability {
+    Unsupported,
+    Cooling,
+    Ready,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    via: Option<&'a str>,
+    name: &'a str,
+    leaf: &'a RuntimeOutbound,
+    availability: Availability,
+    verified: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Ranked<'a> {
+    candidate: Candidate<'a>,
+    alive: bool,
+    delay: Option<u32>,
+}
+
+impl Ranked<'_> {
+    // HTTP-dead but available beats a cooled leaf. Keep unsupported choices
+    // last so an all-unsupported group still reports its real protocol error.
+    fn priority(self) -> (Availability, bool) {
+        (self.candidate.availability, self.alive)
+    }
+
+    fn prefer_for_url_test(self, other: Self) -> bool {
+        if self.candidate.verified != other.candidate.verified {
+            return self.candidate.verified;
+        }
+        if !self.alive {
+            return false;
+        }
+        match (self.delay, other.delay) {
+            (Some(delay), Some(current)) => delay < current,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => {
+                matches!(
+                    self.candidate.leaf.proxy,
+                    ProxyOutbound::Hysteria2(_) | ProxyOutbound::Tuic(_)
+                ) && !matches!(
+                    other.candidate.leaf.proxy,
+                    ProxyOutbound::Direct | ProxyOutbound::Hysteria2(_) | ProxyOutbound::Tuic(_)
+                )
+            }
+        }
+    }
+}
+
+struct Choice<'a> {
+    candidate: Candidate<'a>,
+    rotation: Option<Rotation>,
+}
+
+impl<'a> Choice<'a> {
+    fn fixed(candidate: Candidate<'a>) -> Self {
+        Self {
+            candidate,
+            rotation: None,
+        }
+    }
+}
+
+/// Resolve each nested group once per remaining depth. Only the winning path
+/// consumes round-robin slots and contributes names to the connection chain.
+struct Planner<'a, 's> {
+    state: &'a EngineState,
+    selected: &'s Selections,
+    now: Option<i64>,
+    choices: HashMap<(&'a str, usize), Option<Choice<'a>>>,
+}
+
+impl EngineState {
+    fn udp_now(&self) -> i64 {
+        self.shared.udp_epoch.elapsed().as_millis() as i64
+    }
+
+    pub(super) fn resolve_udp_route(
+        &self,
+        name: &str,
+        rule: Option<&Rule>,
+        port: u16,
+    ) -> Option<Route<'_>> {
+        let mut groups = Vec::new();
+        let (outbound_name, outbound, udp) =
+            self.walk_udp(name, port, |group| groups.push(group.to_owned()))?;
+        Some(Route {
+            outbound_name,
+            outbound,
+            groups,
+            rule: rule.map(describe_rule),
+            udp,
+        })
+    }
+
+    pub(super) fn walk_udp(
+        &self,
+        name: &str,
+        port: u16,
+        mut on_group: impl FnMut(&str),
+    ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
+        let selected = self.group_selection.load();
+        let global = self.implicit_global_member(name, &selected);
+        if global.is_some() {
+            on_group(GLOBAL);
+        }
+        // Explicit routes need neither a candidate cache nor passive health.
+        let mut target = global.as_deref().unwrap_or(name);
+        let mut depth = 0;
+        let (name, group) = loop {
+            if depth > 16 {
+                return None;
+            }
+            if let Some((name, outbound)) = self.find_outbound(target) {
+                self.activate_provider_node(name);
+                return Some((name, outbound, None));
+            }
+            let (name, group) = self.find_group(target)?;
+            on_group(name);
+            depth += 1;
+            if group.kind != GroupKind::Select {
+                break (name, group);
+            }
+            target = selected.member(name, group)?;
+        };
+        self.activate_group(name);
+        let member_depth = depth;
+        let mut plan = Planner::new(self, &selected, port);
+        let mut next = plan.automatic(name, group, depth, true)?.candidate;
+        while let Some(group) = next.via {
+            let choice = plan.choices.get(&(group, depth))?.as_ref()?;
+            self.activate_group(group);
+            if let Some(rotation) = choice.rotation {
+                // Charge the winning path once. A concurrent advance must not
+                // substitute a leaf that the parent never ranked.
+                self.balance_index(group, rotation, true);
+            }
+            next = choice.candidate;
+            on_group(group);
+            depth += 1;
+        }
+        self.activate_provider_node(next.name);
+        let udp = next
+            .leaf
+            .udp
+            .as_ref()
+            .filter(|_| port == 443)
+            .map(|health| Feedback {
+                state: self,
+                revision: selected.revision,
+                stalled_selection: OnceLock::new(),
+                health,
+                group: name,
+                member_depth,
+            });
+        Some((next.name, &next.leaf.proxy, udp))
+    }
+}
+
+impl<'a, 's> Planner<'a, 's> {
+    fn new(state: &'a EngineState, selected: &'s Selections, port: u16) -> Self {
+        Self {
+            state,
+            selected,
+            now: (port == 443).then(|| state.udp_now()),
+            choices: HashMap::new(),
+        }
+    }
+
+    fn candidate(&mut self, name: &str, depth: usize) -> Option<Candidate<'a>> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some((name, leaf)) = self.state.find_runtime(name) {
+            let (availability, verified) = match (&leaf.udp, self.now) {
+                (None, _) => (Availability::Unsupported, false),
+                (Some(health), Some(now)) => health.status(now),
+                _ => (Availability::Ready, false),
+            };
+            return Some(Candidate {
+                via: None,
+                name,
+                leaf,
+                availability,
+                verified,
+            });
+        }
+        let (name, group) = self.state.find_group(name)?;
+        let key = (name, depth);
+        if !self.choices.contains_key(&key) {
+            let choice = match group.kind {
+                GroupKind::Select => self
+                    .selected
+                    .member(name, group)
+                    .and_then(|member| self.candidate(member, depth + 1))
+                    .map(Choice::fixed),
+                _ => self.automatic(name, group, depth + 1, false),
+            };
+            self.choices.insert(key, choice);
+        }
+        let choice = self.choices.get(&key)?.as_ref()?;
+        Some(Candidate {
+            via: Some(name),
+            ..choice.candidate
+        })
+    }
+
+    fn automatic(
+        &mut self,
+        name: &str,
+        group: &ProxyGroup,
+        depth: usize,
+        advance: bool,
+    ) -> Option<Choice<'a>> {
+        let health = self.state.group_health_view(name, group);
+        let url_test = group.kind == GroupKind::UrlTest;
+        let selected = if url_test {
+            self.state.shared.health.selected(name)
+        } else {
+            None
+        };
+        let mut current = None;
+        let mut best: Option<Ranked<'a>> = None;
+        let mut pool = Vec::new();
+        for member in &group.members {
+            let Some(candidate) = self.candidate(member, depth) else {
+                continue;
+            };
+            if best.is_some_and(|b| candidate.availability < b.candidate.availability) {
+                continue;
+            }
+            let (failures, delay) = self.state.outbound_health(candidate.name, health);
+            let rank = Ranked {
+                candidate,
+                alive: failures < health.max_failed_times,
+                delay,
+            };
+            if group.kind == GroupKind::Fallback && rank.priority() == (Availability::Ready, true) {
+                return Some(Choice::fixed(candidate));
+            }
+            if selected
+                .as_ref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(member))
+            {
+                current = Some(rank);
+            }
+            match best {
+                Some(previous) if rank.priority() < previous.priority() => continue,
+                Some(previous) if rank.priority() == previous.priority() => {
+                    if url_test && rank.prefer_for_url_test(previous) {
+                        best = Some(rank);
+                    }
+                }
+                _ => {
+                    best = Some(rank);
+                    pool.clear();
+                }
+            }
+            if group.kind == GroupKind::LoadBalance {
+                pool.push(candidate);
+            }
+        }
+        let best = best?;
+        if !pool.is_empty() {
+            // Sharing a cursor across different pool sizes can starve members
+            // when TCP and UDP alternate. Preserve the usual diagnostic turn
+            // when every leaf is unsupported.
+            let rotation = if pool.len() < group.members.len()
+                && best.candidate.availability != Availability::Unsupported
+            {
+                Rotation::FilteredUdp
+            } else {
+                Rotation::Shared
+            };
+            let index = self.state.balance_index(name, rotation, advance);
+            return Some(Choice {
+                candidate: pool[index % pool.len()],
+                rotation: Some(rotation),
+            });
+        }
+        if let Some(current) = current
+            && current.priority() == best.priority()
+            && current.candidate.verified == best.candidate.verified
+            && let (Some(delay), Some(fastest)) = (current.delay, best.delay)
+            && u64::from(delay.saturating_sub(fastest))
+                <= group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS)
+        {
+            return Some(Choice::fixed(current.candidate));
+        }
+        Some(Choice::fixed(best.candidate))
+    }
+}

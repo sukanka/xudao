@@ -1,0 +1,454 @@
+use super::*;
+use tokio::time::advance;
+use udp::UdpObserver;
+
+fn config(groups: &str) -> Config {
+    xudao_config::parse_mihomo(&format!(
+        r#"
+mixed-port: 7890
+proxies:
+  - {{name: a, type: vless, server: 127.0.0.1, port: 1, uuid: 00000000-0000-0000-0000-000000000000, udp: true}}
+  - {{name: disabled, type: vless, server: 127.0.0.1, port: 2, uuid: 00000000-0000-0000-0000-000000000000, udp: false}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: 3}}
+  - {{name: web, type: http, server: 127.0.0.1, port: 4}}
+  - {{name: hy, type: hysteria2, server: 127.0.0.1, port: 5, password: test}}
+  - {{name: tuic, type: tuic, server: 127.0.0.1, port: 6, uuid: 11111111-1111-4111-8111-111111111111, password: test}}
+proxy-groups:
+{groups}
+rules: ['MATCH,auto']
+"#
+    ))
+    .unwrap()
+    .config
+}
+
+fn route<'a>(state: &'a EngineState, name: &str) -> Route<'a> {
+    state.resolve_udp_route(name, None, 443).unwrap()
+}
+
+#[test]
+fn follows_only_the_chosen_selector_and_preserves_explicit_failures() {
+    let engine = Engine::new(config(
+        "  - {name: Pick, type: select, proxies: [disabled, a, REJECT]}
+  - {name: auto, type: fallback, proxies: [web, Pick, b]}
+  - {name: manual, type: select, proxies: [auto, disabled]}
+  - {name: none, type: url-test, proxies: [disabled, web]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.select_group(GLOBAL, "manual").unwrap();
+    let first = route(&state, GLOBAL);
+    assert_eq!(first.outbound_name, "b");
+    assert_eq!(first.groups, [GLOBAL, "manual", "auto"]);
+    assert_eq!(route(&state, "Pick").outbound_name, "disabled");
+    assert_eq!(route(&state, "none").outbound_name, "disabled");
+    assert!(route(&state, "none").udp.is_none());
+    engine.select_group("pick", "a").unwrap();
+    let chosen = route(&state, GLOBAL);
+    assert_eq!(chosen.outbound_name, "a");
+    assert_eq!(chosen.groups, [GLOBAL, "manual", "auto", "Pick"]);
+    assert!(route(&state, "Pick").udp.is_none());
+    assert!(route(&state, "a").udp.is_none());
+    engine.select_group("Pick", REJECT).unwrap();
+    assert!(!chosen.udp.unwrap().on_unanswered_initials());
+    assert_eq!(route(&state, "Pick").outbound_name, REJECT);
+    assert_eq!(route(&state, GLOBAL).outbound_name, "b");
+    engine.select_group("manual", "disabled").unwrap();
+    assert_eq!(route(&state, GLOBAL).outbound_name, "disabled");
+}
+
+#[test]
+fn only_cold_url_tests_prefer_native_udp_and_keep_a_leading_direct() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, hy, tuic], tolerance: 50}
+  - {name: other, type: url-test, proxies: [b, tuic, hy]}
+  - {name: local, type: url-test, proxies: [DIRECT, hy]}
+  - {name: ordered, type: fallback, proxies: [a, hy]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    let dns = state
+        .dns_route("other", "127.0.0.1", 53, Network::Udp)
+        .unwrap();
+    assert_eq!(dns.0, "tuic");
+    let tcp_dns = state.dns_proxy_route("other", "127.0.0.1", 53).unwrap();
+    assert_eq!(tcp_dns.0, "b");
+    assert_eq!(route(&state, "local").outbound_name, DIRECT);
+    assert_eq!(route(&state, "ordered").outbound_name, "a");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    engine.health().record("a", Some(60));
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    engine.health().set_selected("auto", "a");
+    engine.health().record("hy", Some(10));
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    engine.health().record("hy", Some(9));
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+}
+
+#[tokio::test(start_paused = true)]
+async fn replies_outrank_http_only_for_udp_443_url_tests_and_expire() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, b]}
+  - {name: ordered, type: fallback, proxies: [a, b]}
+  - {name: pool, type: load-balance, proxies: [a, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.health().record("a", Some(5));
+    engine.health().record("b", Some(100));
+    engine.health().set_selected("auto", "a");
+    assert!(route(&state, "auto").udp.unwrap().on_unanswered_initials());
+    let retry = route(&state, "auto");
+    assert_eq!(retry.outbound_name, "b");
+    retry.udp.unwrap().on_reply();
+    let other = state.resolve_udp_route("auto", None, 8443).unwrap();
+    assert_eq!(other.outbound_name, "a");
+    assert!(other.udp.is_none());
+    assert_eq!(
+        state
+            .resolve_flow_route("auto", None)
+            .unwrap()
+            .outbound_name,
+        "a"
+    );
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    assert_eq!(engine.health_entry("a").unwrap().history.len(), 1);
+    assert_eq!(engine.health_entry("b").unwrap().history.len(), 1);
+    engine.health().record("a", Some(1));
+    advance(Duration::from_secs(29)).await;
+    assert_eq!(route(&state, "ordered").outbound_name, "b");
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(route(&state, "ordered").outbound_name, "a");
+    assert_eq!(route(&state, "pool").outbound_name, "a");
+    advance(Duration::from_secs(29)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    engine.health().record("b", None);
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    engine.health().record("b", Some(100));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+}
+
+#[test]
+fn all_http_dead_still_skips_unsupported_and_cooled_leaves() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [web, a, b]}
+  - {name: alias, type: select, proxies: [a, b]}
+  - {name: sole, type: fallback, proxies: [web, alias, a, REJECT]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    for member in ["a", "b"] {
+        engine.health().record(member, None);
+    }
+    let sole = route(&state, "sole");
+    assert_eq!(sole.outbound_name, "a");
+    let feedback = sole.udp.unwrap();
+    assert!(!feedback.on_unanswered_initials());
+    feedback.on_reply();
+    let first = route(&state, "auto");
+    assert_eq!(first.outbound_name, "a");
+    assert!(first.udp.unwrap().on_unanswered_initials());
+    let retry = route(&state, "auto");
+    assert_eq!(retry.outbound_name, "b");
+    assert!(!retry.udp.unwrap().on_unanswered_initials());
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_timeouts_find_the_remaining_leaf_without_taking_its_turn() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: load-balance, proxies: [a, b, hy]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    let a = route(&state, "auto");
+    let b = route(&state, "auto");
+    assert_eq!((a.outbound_name, b.outbound_name), ("a", "b"));
+    assert!(a.udp.unwrap().on_unanswered_initials());
+    assert!(b.udp.unwrap().on_unanswered_initials());
+    assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
+    let remaining = route(&state, "auto");
+    assert_eq!(remaining.outbound_name, "hy");
+    assert!(!remaining.udp.unwrap().on_unanswered_initials());
+}
+
+#[test]
+fn timeout_preview_does_not_activate_a_nested_pool_or_its_provider() {
+    let mut config = config(
+        "  - {name: auto, type: fallback, proxies: [a, manual], url: 'http://group.test/'}
+  - {name: manual, type: select, proxies: [pool, REJECT]}
+  - {name: pool, type: load-balance, proxies: [b, hy], lazy: true}",
+    );
+    config.proxy_providers.insert(
+        "sub".into(),
+        proxy_provider(
+            vec!["b".into()],
+            HealthCheckConfig {
+                enabled: true,
+                lazy: Some(true),
+                ..HealthCheckConfig::default()
+            },
+        ),
+    );
+    let state = Engine::new(config).unwrap().current();
+    let first = route(&state, "auto");
+    assert!(first.udp.unwrap().on_unanswered_initials());
+    assert!(
+        !state.group_health["pool"]
+            .activation
+            .as_ref()
+            .unwrap()
+            .is_active()
+    );
+    assert!(
+        !state.provider_health["sub"]
+            .activation
+            .as_ref()
+            .unwrap()
+            .is_active()
+    );
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+}
+
+#[test]
+fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
+    let state = Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}"))
+        .unwrap()
+        .current();
+    let context = "resolving `target.test`";
+    for error in [
+        ProxyError::Dns {
+            context: context.into(),
+            source: Arc::new(io::Error::from(io::ErrorKind::TimedOut)),
+            temporary: true,
+        },
+        ProxyError::Protect(ProtectError),
+        ProxyError::SocketMark(Arc::new(io::Error::from(io::ErrorKind::PermissionDenied))),
+        ProxyError::Io(io::ErrorKind::Interrupted.into()),
+        ProxyError::Rejected,
+    ] {
+        route(&state, "auto").udp.unwrap().on_setup_error(&error);
+        assert_eq!(route(&state, "auto").outbound_name, "a", "{error}");
+    }
+    for error in [
+        ProxyError::Io(io::ErrorKind::ConnectionRefused.into()),
+        ProxyError::Timeout("outbound setup".into()),
+        ProxyError::Timeout(context.into()),
+        ProxyError::Unsupported("UDP negotiation failed".into()),
+    ] {
+        let feedback = route(&state, "auto").udp.unwrap();
+        feedback.on_setup_error(&error);
+        assert_eq!(route(&state, "auto").outbound_name, "b", "{error}");
+        feedback.on_reply();
+    }
+}
+
+#[test]
+fn rank_the_actual_nested_member_and_advance_only_the_routed_pools_once() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [manual, hy]}
+  - {name: manual, type: select, proxies: [pool, b]}
+  - {name: pool, type: load-balance, proxies: [disabled, a, b], lazy: true}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    for (member, delay) in [("a", 100), ("b", 1), ("hy", 10)] {
+        engine.health().record(member, Some(delay));
+    }
+    let pool = state.group_health["pool"].activation.as_ref().unwrap();
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    assert!(!pool.is_active());
+    assert_eq!(route(&state, "pool").outbound_name, "a");
+    assert!(pool.is_active());
+    let nested = route(&state, "auto");
+    assert_eq!(nested.outbound_name, "b");
+    assert_eq!(nested.groups, ["auto", "manual", "pool"]);
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    assert_eq!(route(&state, "pool").outbound_name, "a");
+}
+
+#[test]
+fn alternating_tcp_and_udp_each_rotate_over_their_eligible_pool() {
+    let state = Engine::new(config(
+        "  - {name: auto, type: load-balance, proxies: [web, a, b]}",
+    ))
+    .unwrap()
+    .current();
+    for (tcp, udp) in [("web", "a"), ("a", "b"), ("b", "a"), ("web", "b")] {
+        assert_eq!(
+            state
+                .resolve_flow_route("auto", None)
+                .unwrap()
+                .outbound_name,
+            tcp
+        );
+        assert_eq!(route(&state, "auto").outbound_name, udp);
+    }
+}
+
+#[test]
+fn a_concurrent_rotation_cannot_substitute_an_unranked_nested_leaf() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [manual, hy]}
+  - {name: manual, type: select, proxies: [pool]}
+  - {name: pool, type: load-balance, proxies: [a, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    for (member, delay) in [("a", 1), ("b", 100), ("hy", 10)] {
+        engine.health().record(member, Some(delay));
+    }
+    let mut interleaved = false;
+    let (chosen, _, _) = state
+        .walk_udp("auto", 443, |group| {
+            // The parent already ranked a. Another flow consumes that slot before
+            // this walk reaches the pool, whose next leaf b would lose to hy.
+            if group == "manual" {
+                interleaved = true;
+                assert_eq!(route(&state, "pool").outbound_name, "a");
+            }
+        })
+        .unwrap();
+    assert!(interleaved);
+    assert_eq!(chosen, "a");
+    assert_eq!(route(&state, "pool").outbound_name, "a");
+}
+
+#[test]
+fn mixed_case_group_references_preserve_spelling_and_resolve_canonical_leaves() {
+    let mut config = Config::default();
+    let members = (0..4096)
+        .map(|i| {
+            config
+                .outbounds
+                .insert(format!("NODE-{i}"), ConfigOutbound::Direct);
+            format!("node-{i}")
+        })
+        .collect();
+    config.groups.insert(
+        "Pool".into(),
+        ProxyGroup::new("Pool", GroupKind::UrlTest, members),
+    );
+    config.groups.insert(
+        "Manual".into(),
+        ProxyGroup::new(
+            "Manual",
+            GroupKind::Select,
+            vec!["pool".into(), "node-1".into(), DIRECT.into()],
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    assert_eq!(state.member_aliases.len(), 4097);
+    assert_eq!(state.member_aliases["pool"], "Pool");
+    assert_eq!(state.member_aliases["node-4095"], "NODE-4095");
+    engine.health().record("NODE-4095", Some(5));
+    let udp = route(&state, "Manual");
+    assert_eq!(udp.groups, ["Manual", "Pool"]);
+    assert_eq!(udp.outbound_name, "NODE-4095");
+    assert_eq!(
+        engine.proxy_view().groups()["Pool"].members[4095],
+        "node-4095"
+    );
+    assert_eq!(engine.group_now("Pool").as_deref(), Some("node-4095"));
+    engine.select_group("MANUAL", "NODE-1").unwrap();
+    assert_eq!(engine.group_now("Manual").as_deref(), Some("node-1"));
+    assert_eq!(route(&state, "Manual").outbound_name, "NODE-1");
+    assert_eq!(
+        state
+            .resolve_flow_route("Manual", None)
+            .unwrap()
+            .outbound_name,
+        "NODE-1"
+    );
+}
+
+#[test]
+fn a_shared_group_can_still_resolve_on_a_shorter_path() {
+    let mut config = config("  - {name: auto, type: url-test, proxies: [b]}");
+    let mut member = "a".to_owned();
+    for i in 0..16 {
+        let name = format!("nested-{i}");
+        config.groups.insert(
+            name.clone(),
+            ProxyGroup::new(&name, GroupKind::UrlTest, vec![member; 3]),
+        );
+        member = name;
+    }
+    config.groups.get_mut("auto").unwrap().members = vec![member, "nested-14".into(), "b".into()];
+    let state = Engine::new(config).unwrap().current();
+    let chosen = route(&state, "auto");
+    assert_eq!(chosen.outbound_name, "a");
+    assert_eq!(chosen.groups.len(), 16);
+    assert_eq!(chosen.groups[1], "nested-14");
+}
+
+#[test]
+fn lazy_groups_honor_provider_overrides_and_failure_thresholds() {
+    let mut config = config(
+        "  - {name: auto, type: fallback, proxies: [a, b], lazy: true, max-failed-times: 2, url: 'http://group.test/'}
+  - {name: shared, type: fallback, proxies: [a, b], lazy: true}",
+    );
+    config.proxy_providers.insert(
+        "sub".into(),
+        proxy_provider(
+            vec!["a".into()],
+            HealthCheckConfig {
+                enabled: true,
+                lazy: Some(true),
+                ..HealthCheckConfig::default()
+            },
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    let plan = &state.group_health["auto"];
+    let provider = state.provider_health["sub"].activation.as_ref().unwrap();
+    engine.health().record("a", None);
+    plan.observations.record("a", None);
+    assert!(!provider.is_active());
+    assert_eq!(route(&state, "shared").outbound_name, "b");
+    assert!(provider.is_active());
+    assert!(!plan.activation.as_ref().unwrap().is_active());
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    assert!(plan.activation.as_ref().unwrap().is_active());
+    plan.observations.record("a", None);
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    plan.observations.record("a", Some(20));
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    assert_eq!(route(&state, "shared").outbound_name, "b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_copies_only_unchanged_leaves_and_isolates_late_observations() {
+    let mut config = config("  - {name: auto, type: fallback, proxies: [a, b], lazy: true}");
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let mut server = server_without_listeners(&engine);
+    let old = engine.current();
+    let late = route(&old, "auto").udp.unwrap();
+    assert!(route(&old, "auto").udp.unwrap().on_unanswered_initials());
+    advance(Duration::from_secs(10)).await;
+    server.reload(config.clone()).unwrap();
+    late.on_reply();
+    let current = engine.current();
+    assert_eq!(route(&current, "auto").outbound_name, "b");
+    advance(Duration::from_secs(20)).await;
+    assert_eq!(route(&current, "auto").outbound_name, "a");
+    let late = route(&current, "auto").udp.unwrap();
+    assert!(
+        route(&current, "auto")
+            .udp
+            .unwrap()
+            .on_unanswered_initials()
+    );
+    let ConfigOutbound::Vless(a) = config.outbounds.get_mut("a").unwrap() else {
+        panic!()
+    };
+    a.port += 100;
+    server.reload(config).unwrap();
+    assert!(!late.on_unanswered_initials());
+    assert_eq!(route(&engine.current(), "auto").outbound_name, "a");
+}

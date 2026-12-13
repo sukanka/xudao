@@ -71,6 +71,8 @@ use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS,
 mod process_tests;
 #[cfg(target_os = "linux")]
 pub mod profile;
+mod udp_relay;
+mod udp_route;
 
 /// Shared by socket verification and optional executable lookup during flow setup.
 const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -166,8 +168,9 @@ pub(crate) struct EngineState {
     /// Candidate for Rule mode, independent of the initial or live mode.
     /// Only the effective plan may be published to the kernel.
     fast_path_plan: Option<FastPathPlan>,
-    outbounds: BTreeMap<String, ProxyOutbound>,
+    outbounds: BTreeMap<String, RuntimeOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
+    member_aliases: HashMap<String, String>,
     /// Each route walk pins one revision. Retired snapshots keep their last choices.
     group_selection: ArcSwap<Selections>,
     group_health: BTreeMap<String, GroupHealthPlan>,
@@ -187,6 +190,11 @@ pub(crate) struct EngineState {
     dialer: Dialer,
     dns_dialer: Arc<EngineDnsDialer>,
     shared: Arc<SharedState>,
+}
+
+struct RuntimeOutbound {
+    proxy: ProxyOutbound,
+    udp: Option<udp_route::UdpHealth>,
 }
 
 fn rule_flow<'a>(
@@ -266,6 +274,18 @@ impl Selections {
     }
 }
 
+#[derive(Default)]
+struct GroupCounters {
+    shared: AtomicU64,
+    filtered_udp: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+enum Rotation {
+    Shared,
+    FilteredUdp,
+}
+
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
     sockets: OutboundSockets,
@@ -274,6 +294,7 @@ pub(crate) struct SharedState {
     egress: OnceLock<Arc<Egress>>,
     tracker: Arc<Tracker>,
     health: Arc<HealthState>,
+    udp_epoch: Instant,
     /// One limit shared by group and provider health checks.
     health_probes: Arc<Semaphore>,
     domain_map: Arc<DomainMap>,
@@ -282,7 +303,7 @@ pub(crate) struct SharedState {
     process_name_workers: Arc<Semaphore>,
     process_resolver: Arc<dyn ProcessResolver>,
     /// Round-robin counters for load-balance groups.
-    group_counters: RwLock<HashMap<String, AtomicU64>>,
+    group_counters: RwLock<HashMap<String, GroupCounters>>,
     #[cfg(test)]
     health_task_peak: std::sync::atomic::AtomicUsize,
 }
@@ -295,6 +316,7 @@ impl SharedState {
             egress: OnceLock::new(),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
             health: Arc::new(HealthState::new()),
+            udp_epoch: Instant::now(),
             health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
             domain_map: Arc::new(DomainMap::new()),
             socket_workers: Arc::new(Semaphore::new(SOCKET_WORKERS)),
@@ -325,13 +347,21 @@ impl SharedState {
 
     /// Drop runtime health state for proxies and groups that no longer exist.
     fn retain_health(&self, state: &EngineState, previous: &EngineState) {
-        let outbounds = state
-            .config
-            .outbounds
-            .iter()
-            .filter(|(name, outbound)| previous.config.outbounds.get(*name) == Some(outbound))
-            .map(|(name, _)| name.clone())
-            .collect();
+        let mut outbounds = BTreeSet::new();
+        for (name, config) in &state.config.outbounds {
+            if previous.config.outbounds.get(name) == Some(config) {
+                outbounds.insert(name.clone());
+                // Copy at publication. Late feedback stays on the retired snapshot.
+                if let Some(next) = state.outbounds.get(name).and_then(|leaf| leaf.udp.as_ref())
+                    && let Some(old) = previous
+                        .outbounds
+                        .get(name)
+                        .and_then(|leaf| leaf.udp.as_ref())
+                {
+                    next.inherit(old);
+                }
+            }
+        }
         let groups: BTreeMap<String, Vec<String>> = state
             .groups
             .iter()
@@ -346,6 +376,7 @@ struct Route<'a> {
     outbound: &'a ProxyOutbound,
     groups: Vec<String>,
     rule: Option<String>,
+    udp: Option<udp_route::Feedback<'a>>,
 }
 
 struct LazyActivation {
@@ -2093,6 +2124,33 @@ fn runtime_groups(config: &Config) -> BTreeMap<String, ProxyGroup> {
     groups
 }
 
+/// Keep configured spellings for selectors and the API. Only mismatched
+/// references need a permanent index to avoid a linear search per member.
+fn member_aliases(config: &Config) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    let mut folded = None;
+    for member in config.groups.values().flat_map(|group| &group.members) {
+        if config.outbounds.contains_key(member)
+            || config.groups.contains_key(member)
+            || aliases.contains_key(member)
+        {
+            continue;
+        }
+        let names = folded.get_or_insert_with(|| {
+            config
+                .outbounds
+                .keys()
+                .chain(config.groups.keys())
+                .map(|name| (name.to_ascii_lowercase(), name))
+                .collect::<HashMap<_, _>>()
+        });
+        if let Some(&canonical) = names.get(&member.to_ascii_lowercase()) {
+            aliases.insert(member.clone(), canonical.clone());
+        }
+    }
+    aliases
+}
+
 impl EngineState {
     /// Build and fully validate one immutable routing snapshot.
     fn build(
@@ -2108,11 +2166,12 @@ impl EngineState {
             let existing = previous
                 .filter(|state| state.config.outbounds.get(name) == Some(outbound))
                 .and_then(|state| state.outbounds.get(name));
-            let runtime = match existing {
-                Some(existing) => existing.clone(),
+            let proxy = match existing {
+                Some(existing) => existing.proxy.clone(),
                 None => convert_outbound(outbound)?,
             };
-            outbounds.insert(name.clone(), runtime);
+            let udp = proxy.supports_udp().then(udp_route::UdpHealth::default);
+            outbounds.insert(name.clone(), RuntimeOutbound { proxy, udp });
         }
         // The rule engine owns the rules. Keeping a second copy in `Config` was
         // measurable before compiled rule sets made clones cheap.
@@ -2141,6 +2200,7 @@ impl EngineState {
             process_resolution = FindProcessMode::Off;
         }
         let groups = runtime_groups(&config);
+        let member_aliases = member_aliases(&config);
         let outbound_mark = outbound_mark_for(&config);
         #[cfg(not(target_os = "linux"))]
         let sockets = shared.sockets.clone();
@@ -2174,6 +2234,7 @@ impl EngineState {
             fast_path_plan,
             outbounds,
             groups,
+            member_aliases,
             group_selection: ArcSwap::default(),
             group_health: BTreeMap::new(),
             provider_health: BTreeMap::new(),
@@ -2352,6 +2413,10 @@ impl EngineState {
         network: Network,
     ) -> Result<Route<'a>, ProxyError> {
         let mode = self.mode();
+        let resolve = |name: &str, rule| match network {
+            Network::Tcp => self.resolve_flow_route(name, rule),
+            Network::Udp => self.resolve_udp_route(name, rule, target.port),
+        };
         if self.process_resolution == FindProcessMode::Always {
             self.enrich_process(meta, network).await;
         }
@@ -2365,10 +2430,10 @@ impl EngineState {
                     outbound,
                     groups: Vec::new(),
                     rule: None,
+                    udp: None,
                 })
             }
-            Mode::Global => self
-                .resolve_flow_route(GLOBAL, None)
+            Mode::Global => resolve(GLOBAL, None)
                 .ok_or_else(|| ProxyError::Protocol("GLOBAL has no available route".into())),
             Mode::Rule => {
                 let flow = rule_flow(target, domain, meta, network);
@@ -2391,17 +2456,29 @@ impl EngineState {
                     ProxyError::Protocol(format!("no rule matched target {target}"))
                 })?;
                 let name = rule.target();
-                self.resolve_flow_route(name, Some(rule)).ok_or_else(|| {
+                resolve(name, Some(rule)).ok_or_else(|| {
                     ProxyError::Protocol(format!("rule targets unknown outbound `{name}`"))
                 })
             }
         }
     }
 
-    fn find_outbound<'a>(&'a self, name: &str) -> Option<(&'a str, &'a ProxyOutbound)> {
+    fn find_outbound(&self, name: &str) -> Option<(&str, &ProxyOutbound)> {
+        self.find_runtime(name)
+            .map(|(name, leaf)| (name, &leaf.proxy))
+    }
+
+    fn find_runtime(&self, name: &str) -> Option<(&str, &RuntimeOutbound)> {
         self.outbounds
             .get_key_value(name)
             .or_else(|| {
+                if let Some(canonical) = self.member_aliases.get(name) {
+                    return self.outbounds.get_key_value(canonical);
+                }
+                // Configured groups and outbounds share one case-insensitive namespace.
+                if self.groups.contains_key(name) {
+                    return None;
+                }
                 self.outbounds
                     .iter()
                     .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -2413,6 +2490,9 @@ impl EngineState {
         self.groups
             .get_key_value(name)
             .or_else(|| {
+                if let Some(canonical) = self.member_aliases.get(name) {
+                    return self.groups.get_key_value(canonical);
+                }
                 self.groups
                     .iter()
                     .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -2511,6 +2591,7 @@ impl EngineState {
             outbound,
             groups,
             rule: rule.map(describe_rule),
+            udp: None,
         })
     }
 
@@ -2598,27 +2679,33 @@ impl EngineState {
                 } else {
                     alive
                 };
-                let index = self
-                    .shared
-                    .group_counters
-                    .read()
-                    .ok()
-                    .and_then(|counters| {
-                        counters.get(canonical).map(|counter| {
-                            let value = if advance {
-                                counter.fetch_add(1, Ordering::Relaxed)
-                            } else {
-                                counter.load(Ordering::Relaxed)
-                            };
-                            value as usize
-                        })
-                    })
-                    .unwrap_or(0);
+                let index = self.balance_index(canonical, Rotation::Shared, advance);
                 members
                     .get(index % members.len())
                     .map(|member| (*member).clone())
             }
         }
+    }
+
+    fn balance_index(&self, canonical: &str, rotation: Rotation, advance: bool) -> usize {
+        self.shared
+            .group_counters
+            .read()
+            .ok()
+            .and_then(|counters| {
+                counters.get(canonical).map(|group| {
+                    let counter = match rotation {
+                        Rotation::Shared => &group.shared,
+                        Rotation::FilteredUdp => &group.filtered_udp,
+                    };
+                    if advance {
+                        counter.fetch_add(1, Ordering::Relaxed)
+                    } else {
+                        counter.load(Ordering::Relaxed)
+                    }
+                })
+            })
+            .unwrap_or(0) as usize
     }
 
     fn activate_group(&self, canonical: &str) {
@@ -2872,7 +2959,7 @@ impl EngineState {
         host: &str,
         port: u16,
     ) -> Result<Box<dyn DnsDatagramSession>, DnsError> {
-        let (outbound_name, outbound, target) = self.dns_proxy_route(proxy, host, port)?;
+        let (outbound_name, outbound, target) = self.dns_route(proxy, host, port, Network::Udp)?;
         let bootstrap_dialer;
         let dialer = if matches!(outbound, ProxyOutbound::Direct) && target.domain().is_some() {
             bootstrap_dialer = self.dns_bootstrap_dialer();
@@ -2912,6 +2999,16 @@ impl EngineState {
         host: &str,
         port: u16,
     ) -> Result<(&str, &ProxyOutbound, Target), DnsError> {
+        self.dns_route(proxy, host, port, Network::Tcp)
+    }
+
+    fn dns_route(
+        &self,
+        proxy: &str,
+        host: &str,
+        port: u16,
+        network: Network,
+    ) -> Result<(&str, &ProxyOutbound, Target), DnsError> {
         let target_host = match host.parse::<IpAddr>() {
             Ok(address) => TargetHost::Ip(address),
             Err(_) => TargetHost::Domain(host.to_string()),
@@ -2921,7 +3018,13 @@ impl EngineState {
                 "invalid DNS upstream target `{host}:{port}`: {error}"
             ))
         })?;
-        let (name, outbound) = self.resolve_route(proxy, 0).ok_or_else(|| {
+        let (name, outbound) = match network {
+            Network::Tcp => self.resolve_route(proxy, 0),
+            Network::Udp => self
+                .walk_udp(proxy, port, |_| {})
+                .map(|(name, outbound, _)| (name, outbound)),
+        }
+        .ok_or_else(|| {
             if self.config.startup_dns_route_pending(proxy) {
                 DnsError::StartupRoutePending(proxy.to_owned())
             } else {
@@ -3694,71 +3797,68 @@ impl EngineState {
             source: flow.client,
             ..flow.meta
         };
-        let route = self
+        let mut route = self
             .select(&target, domain.as_deref(), &mut meta, Network::Udp)
             .await?;
+        let mut retry = udp_relay::RetryRoute::capture(self, &route);
+        let mut client = udp_relay::Client {
+            packets,
+            replies,
+            first_packet,
+            retry_deadline: None,
+        };
         let process = meta.process.as_deref();
-        let info = ConnectionInfo {
-            source: flow.client,
-            inbound: meta.inbound.to_string(),
-            inbound_port: meta.inbound_port,
-            destination: target.authority(),
-            host: domain
-                .clone()
-                .or_else(|| target.domain().map(str::to_string)),
-            destination_ip: original_ip,
-            destination_port: target.port,
-            outbound: route.outbound_name.to_string(),
-            rule: route.rule,
-            uid: process.map(|process| process.uid),
-            process_name: process
-                .and_then(|process| process.name.as_deref())
-                .map(str::to_string),
-            process_path: process
-                .and_then(|process| process.path.as_deref())
-                .map(str::to_string),
-        };
-        let tracked = self.shared.tracker.track_with_inbound_type(
-            info,
-            ConnectionNetwork::Udp,
-            inbound_type,
-            route.groups,
-        );
-        tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
+        loop {
+            let info = ConnectionInfo {
+                source: flow.client,
+                inbound: meta.inbound.to_string(),
+                inbound_port: meta.inbound_port,
+                destination: target.authority(),
+                host: domain
+                    .clone()
+                    .or_else(|| target.domain().map(str::to_string)),
+                destination_ip: original_ip,
+                destination_port: target.port,
+                outbound: route.outbound_name.to_string(),
+                rule: route.rule.take(),
+                uid: process.map(|process| process.uid),
+                process_name: process
+                    .and_then(|process| process.name.as_deref())
+                    .map(str::to_string),
+                process_path: process
+                    .and_then(|process| process.path.as_deref())
+                    .map(str::to_string),
+            };
+            let tracked = self.shared.tracker.track_with_inbound_type(
+                info,
+                ConnectionNetwork::Udp,
+                inbound_type,
+                std::mem::take(&mut route.groups),
+            );
+            tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
-        let relay = async {
-            let session = setup_outbound(route.outbound.connect_udp(&target, &self.dialer))
-                .await
-                .inspect_err(|error| {
-                    tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP outbound unavailable");
-                })?;
-            let counters = tracked.as_ref().map(|connection| UdpCounters {
-                upload: connection.upload_counter(),
-                download: connection.download_counter(),
-            });
-            udp::run_queued(session, packets, replies, idle, counters, first_packet).await
-        };
-        let result = match &tracked {
-            Some(connection) => {
-                tokio::select! {
-                    biased;
-                    _ = connection.closed() => {
-                        tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed through the API");
-                        Ok(())
-                    }
-                    result = relay => result,
+            let next = client
+                .relay(&route, &target, &self.dialer, tracked.as_ref())
+                .await;
+            drop(tracked);
+            match next {
+                Ok(Some(next)) => client = next,
+                Ok(None) => {
+                    tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed");
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP flow closed with error");
+                    return Err(error);
                 }
             }
-            None => relay.await,
-        };
-        drop(tracked);
-        match &result {
-            Ok(()) => tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed"),
-            Err(error) => {
-                tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP flow closed with error")
-            }
+            // A retry can lack the SNI that admitted this flow. Only repeat the
+            // group choice, never target mapping, sniffing or rule evaluation.
+            route = retry
+                .as_mut()
+                .and_then(|retry| retry.resolve(target.port, route.udp))
+                .ok_or(ProxyError::Rejected)?;
         }
-        result
     }
 }
 
@@ -4413,6 +4513,7 @@ mod tests {
     mod tcp_admission;
     #[cfg(target_os = "linux")]
     mod udp_queues;
+    mod udp_selection;
 
     fn engine(kind: GroupKind, members: &[&str]) -> Engine {
         let mut config = Config::default();
