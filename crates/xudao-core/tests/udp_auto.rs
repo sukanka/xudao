@@ -1,0 +1,302 @@
+#![cfg(target_os = "linux")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::time::{self, Instant};
+use xudao_config::parse_mihomo;
+use xudao_core::{Engine, RunningServer};
+use xudao_proxy::sniff::parse_quic_initial;
+use xudao_proxy::{ConnectionMeta, InboundType, Target, TrafficHandler, UdpFlow};
+
+const INITIAL: &[u8] = include_bytes!("../../../tests/fixtures/quic/rfc9001-client-initial.bin");
+const HTTP_DELAYS: [(&str, u32); 3] = [("silent", 5), ("refusing", 50), ("working", 100)];
+const TCP: u8 = 1;
+const MUX: u8 = 3;
+const NEW: u8 = 1;
+const KEEP: u8 = 2;
+
+async fn accept_vless(listener: &TcpListener, command: u8) -> TcpStream {
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let mut header = [0; 19];
+    peer.read_exact(&mut header).await.unwrap();
+    assert_eq!(header[..18], [0; 18]); // Version, nil UUID and empty addons.
+    assert_eq!(header[18], command);
+    peer
+}
+
+async fn answer_http(listener: &TcpListener) {
+    let mut peer = accept_vless(listener, TCP).await;
+    let mut target = [0; 7];
+    peer.read_exact(&mut target).await.unwrap();
+    assert_eq!(target, [1, 187, 1, 127, 0, 0, 1]);
+    peer.write_all(b"\0\0").await.unwrap();
+    respond_http(peer).await;
+}
+
+async fn accept_socks(listener: &TcpListener, command: u8) -> TcpStream {
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let mut greeting = [0; 3];
+    peer.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 1, 0]);
+    peer.write_all(&[5, 0]).await.unwrap();
+    let mut request = [0; 10];
+    peer.read_exact(&mut request).await.unwrap();
+    assert_eq!(request[..4], [5, command, 0, 1]);
+    peer
+}
+
+async fn respond_http(mut peer: TcpStream) {
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        assert!(request.len() < 4096);
+        request.push(peer.read_u8().await.unwrap());
+    }
+    assert!(request.starts_with(b"GET "));
+    peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+}
+
+async fn check_http_route(server: &RunningServer, silent: &TcpListener) {
+    let engine = server.engine();
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("silent"));
+    assert_eq!(engine.group_now("auto").as_deref(), Some("silent"));
+    for (name, delay) in HTTP_DELAYS {
+        let health = engine.health_entry(name).unwrap();
+        assert!(health.alive);
+        assert_eq!(health.delay, Some(delay));
+        assert_eq!(health.history.len(), 2, "unexpected HTTP sample for {name}");
+    }
+
+    let mut client = TcpStream::connect(server.addresses()[0].1).await.unwrap();
+    client
+        .write_all(b"GET http://127.0.0.1:443/ HTTP/1.1\r\nHost: 127.0.0.1:443\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    answer_http(silent).await;
+    client.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 204"));
+}
+
+async fn read_initial(peer: &mut TcpStream, status: u8, expected: &[u8]) {
+    let mut meta = [0; 14];
+    peer.read_exact(&mut meta).await.unwrap();
+    // Session zero, DATA, UDP, port 443, IPv4 loopback.
+    assert_eq!(meta, [0, 12, 0, 0, status, 1, 2, 1, 187, 1, 127, 0, 0, 1]);
+    assert_eq!(usize::from(peer.read_u16().await.unwrap()), INITIAL.len());
+    let mut payload = [0; INITIAL.len()];
+    peer.read_exact(&mut payload).await.unwrap();
+    assert_eq!(payload, expected);
+}
+
+async fn start(
+    silent: &TcpListener,
+    refusing: &TcpListener,
+    working: &TcpListener,
+) -> RunningServer {
+    let uuid = "00000000-0000-0000-0000-000000000000";
+    let mut config = parse_mihomo(&format!(
+        r#"
+port: 7890
+proxies:
+  - {{name: silent, type: vless, server: 127.0.0.1, port: {}, uuid: {uuid}, udp: true}}
+  - {{name: refusing, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: working, type: vless, server: 127.0.0.1, port: {}, uuid: {uuid}, udp: true}}
+proxy-groups:
+  - {{name: outer, type: select, proxies: [auto, DIRECT]}}
+  - {{name: auto, type: url-test, proxies: [silent, refusing, working], url: http://127.0.0.1:443/, lazy: false}}
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff:
+    QUIC: {{ports: [443]}}
+rules: ['DOMAIN,example.com,outer', 'NETWORK,TCP,auto', 'MATCH,REJECT']
+"#,
+        silent.local_addr().unwrap().port(),
+        refusing.local_addr().unwrap().port(),
+        working.local_addr().unwrap().port()
+    ))
+    .unwrap()
+    .config;
+    config.inbounds[0].listen.set_port(0);
+    let server = Arc::new(Engine::new(config).unwrap())
+        .start()
+        .await
+        .unwrap();
+    let engine = server.engine();
+    tokio::join!(answer_http(silent), answer_http(working), async {
+        let mut peer = accept_socks(refusing, 1).await;
+        peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1])
+            .await
+            .unwrap();
+        respond_http(peer).await;
+    });
+    while engine.health().selected("auto").is_none() {
+        tokio::task::yield_now().await;
+    }
+    // Require real probe successes, then remove loopback timing jitter from the ranking.
+    for (name, delay) in HTTP_DELAYS {
+        assert!(engine.delay(name).is_some(), "failed HTTP probe for {name}");
+        engine.health().record(name, Some(delay));
+    }
+    engine.health().set_selected("auto", "silent");
+    server
+}
+
+fn check_udp_route(engine: &Engine, flow: &UdpFlow, member: &str) {
+    let tracked = engine.tracker().snapshot().connections;
+    assert_eq!(tracked.len(), 1);
+    let route = &tracked[0];
+    assert_eq!(route.network.as_str(), "udp");
+    assert_eq!(route.inbound_type, InboundType::Tun);
+    assert_eq!(route.inbound, flow.meta.inbound.as_ref());
+    assert_eq!(route.inbound_port, flow.meta.inbound_port);
+    assert_eq!(route.source, flow.client);
+    assert_eq!(route.destination, flow.target.authority());
+    assert_eq!(route.destination_ip, flow.target.ip());
+    assert_eq!(route.destination_port, flow.target.port);
+    assert_eq!(route.host.as_deref(), Some("example.com"));
+    assert_eq!(route.rule.as_deref(), Some("Domain,example.com"));
+    assert_eq!(
+        route.chains().collect::<Vec<_>>(),
+        [member, "auto", "outer"]
+    );
+}
+
+// Skip only quiet intervals. Socket reads, including EOF, run with the clock ticking.
+async fn skip_to(when: Instant) {
+    time::pause();
+    time::sleep_until(when).await;
+    time::resume();
+}
+
+#[tokio::test]
+async fn silent_vless_retry_preserves_the_sniffed_route_on_the_same_udp_flow() {
+    time::timeout(Duration::from_secs(10), async {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refusing = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let working = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = start(&silent, &refusing, &working).await;
+        check_http_route(&server, &silent).await;
+        let engine = server.engine();
+
+        let source = "127.0.0.1:45678".parse().unwrap();
+        let flow = UdpFlow {
+            client: source,
+            target: Target::parse_authority("127.0.0.1:443").unwrap(),
+            meta: ConnectionMeta {
+                inbound: Arc::from("tun"),
+                inbound_port: 7893,
+                source,
+                client_remote: None,
+                process: None,
+            },
+        };
+        let (packets, input) = mpsc::channel(1);
+        let (output, mut replies) = mpsc::channel(1);
+        let handler = Arc::clone(&engine);
+        let original = flow.clone();
+        let mut relay = tokio::spawn(async move {
+            handler
+                .handle_udp_with_inbound_type(original, input, output, InboundType::Tun)
+                .await
+        });
+
+        let (uploaded, downloaded) = engine.tracker().totals();
+        let started = Instant::now();
+        packets.send(INITIAL.to_vec()).await.unwrap();
+        let mut peer = accept_vless(&silent, MUX).await;
+        read_initial(&mut peer, NEW, INITIAL).await;
+        let first = Instant::now();
+        skip_to(first + Duration::from_millis(750)).await;
+        packets.send(INITIAL.to_vec()).await.unwrap();
+        read_initial(&mut peer, KEEP, INITIAL).await;
+        check_udp_route(&engine, &flow, "silent");
+        assert_eq!(
+            engine.tracker().totals(),
+            (uploaded + 2 * INITIAL.len() as u64, downloaded)
+        );
+
+        // Keep the version and both connection IDs. Without the original SNI this
+        // distinct retry would fall through to MATCH,REJECT on a fresh rule lookup.
+        let mut retry = INITIAL.to_vec();
+        retry[INITIAL.len() / 2] ^= 1;
+        assert!(parse_quic_initial(&retry).is_none());
+
+        skip_to(first + Duration::from_millis(1900)).await;
+        let mut extra = [0];
+        let eof = time::timeout_at(first + Duration::from_millis(2250), peer.read(&mut extra))
+            .await
+            .expect("silent XUDP session outlived the first Initial deadline")
+            .unwrap();
+        assert_eq!(eof, 0, "unexpected extra datagram on the silent session");
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        tokio::select! {
+            biased;
+            _ = refusing.accept() => panic!("dialed the backup before a client retry"),
+            _ = working.accept() => panic!("skipped the backup before a client retry"),
+            result = &mut relay => {
+                panic!("closing the silent session ended the UDP handler: {result:?}")
+            }
+            _ = time::sleep(Duration::from_millis(25)) => {}
+        }
+
+        packets
+            .send(retry.clone())
+            .await
+            .expect("original UDP input closed");
+        let mut peer = accept_socks(&refusing, 3).await;
+        check_udp_route(&engine, &flow, "refusing");
+        peer.write_all(&[5, 7, 0, 1]).await.unwrap(); // UDP ASSOCIATE unsupported.
+        assert_eq!(peer.read(&mut extra).await.unwrap(), 0);
+        tokio::select! {
+            biased;
+            result = &mut relay => panic!("UDP refusal ended the handler: {result:?}"),
+            _ = working.accept() => panic!("replayed the failed setup datagram"),
+            _ = refusing.accept() => panic!("redialed without new traffic"),
+            _ = time::sleep(Duration::from_millis(25)) => {}
+        }
+        check_udp_route(&engine, &flow, "refusing");
+        assert_eq!(
+            engine.tracker().totals(),
+            (uploaded + 2 * INITIAL.len() as u64, downloaded)
+        );
+        engine.select_group("outer", "DIRECT").unwrap();
+        retry[INITIAL.len() / 2] ^= 2;
+        assert!(parse_quic_initial(&retry).is_none());
+        packets.send(retry.clone()).await.unwrap();
+        let mut peer = tokio::select! {
+            peer = accept_vless(&working, MUX) => peer,
+            _ = refusing.accept() => panic!("retry returned to the refusing peer"),
+            _ = silent.accept() => panic!("retry returned to the stalled peer"),
+            result = &mut relay => panic!("handler lost the sniffed route on retry: {result:?}"),
+        };
+        read_initial(&mut peer, NEW, &retry).await;
+        // VLESS response followed by an addressless XUDP KEEP for session zero.
+        peer.write_all(b"\0\0\0\x04\0\0\x02\x01\0\x02ok")
+            .await
+            .unwrap();
+        assert_eq!(replies.recv().await.unwrap(), b"ok");
+        check_udp_route(&engine, &flow, "working");
+        assert_eq!(
+            engine.tracker().totals(),
+            (uploaded + 3 * INITIAL.len() as u64, downloaded + 2)
+        );
+        drop(packets);
+        relay.await.unwrap().unwrap();
+        assert_eq!(peer.read(&mut extra).await.unwrap(), 0, "replayed datagram");
+        assert!(replies.recv().await.is_none());
+        assert!(engine.tracker().snapshot().connections.is_empty());
+
+        check_http_route(&server, &silent).await;
+        server.shutdown();
+    })
+    .await
+    .expect("VLESS UDP regression timed out");
+}

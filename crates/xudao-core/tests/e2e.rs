@@ -418,6 +418,63 @@ async fn udp_direct_echo_roundtrip() {
 }
 
 #[tokio::test]
+async fn cold_url_test_prefers_hysteria2_for_udp_443_but_keeps_vless_for_tcp() {
+    timeout(Duration::from_secs(5), async {
+        let vless = TcpListener::bind("127.0.0.1:0").await.expect("VLESS bind");
+        let hy2 = UdpSocket::bind("127.0.0.1:0").await.expect("Hysteria2 bind");
+        let config = xudao_config::parse_mihomo(&format!(
+            r#"
+mixed-port: 7890
+proxies:
+  - {{ name: tunnel, type: vless, server: 127.0.0.1, port: {},
+       uuid: 11111111-1111-4111-8111-111111111111, udp: true, packet-encoding: xudp }}
+  - {{ name: native, type: hysteria2, server: 127.0.0.1, port: {}, password: fixture, sni: localhost }}
+proxy-groups:
+  - {{ name: auto, type: url-test, proxies: [tunnel, native] }}
+rules: ['MATCH,auto']
+"#,
+            vless.local_addr().unwrap().port(),
+            hy2.local_addr().unwrap().port(),
+        ))
+        .expect("config")
+        .config;
+        let engine = Engine::new(config).expect("engine");
+        assert_eq!(engine.group_now("auto").as_deref(), Some("tunnel"));
+
+        let flow = udp_flow("127.0.0.1:443".parse().unwrap());
+        let (packets, input) = mpsc::channel(1);
+        let (output, _replies) = mpsc::channel(1);
+        let initial = include_bytes!("../../../tests/fixtures/quic/rfc9001-client-initial.bin");
+        packets.send(initial.to_vec()).await.expect("client Initial");
+        let mut udp = engine.handle_udp(flow.clone(), input, output);
+        let mut buf = [0; 1500];
+        let (size, _) = tokio::select! {
+            biased;
+            _ = vless.accept() => panic!("cold UDP/443 flow dialed VLESS XUDP"),
+            result = &mut udp => panic!("UDP flow ended before the Hysteria2 Initial: {result:?}"),
+            packet = hy2.recv_from(&mut buf) => packet.expect("Hysteria2 datagram"),
+        };
+        assert!(size >= 1200);
+        assert_eq!(buf[0] & 0xb0, 0x80); // Long header, QUIC v1 Initial.
+        assert_eq!(&buf[1..5], &[0, 0, 0, 1]);
+        engine.tracker().close_all();
+        udp.await.expect("cancel Hysteria2 setup");
+
+        assert!(engine.health().snapshot().is_empty());
+        assert_eq!(engine.group_now("auto").as_deref(), Some("tunnel"));
+        let stream = TcpStream::connect(echo_server().await).await.expect("TCP input");
+        tokio::select! {
+            result = engine.handle_tcp(flow.target, Box::new(stream), flow.meta) => {
+                panic!("TCP flow ended before dialing VLESS: {result:?}")
+            }
+            accepted = vless.accept() => accepted.expect("VLESS TCP dial"),
+        };
+    })
+    .await
+    .expect("outbound dial timed out");
+}
+
+#[tokio::test]
 async fn udp_quic_sni_routes_and_preserves_datagrams() {
     timeout(Duration::from_secs(10), async {
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("udp bind");
@@ -575,12 +632,58 @@ async fn udp_socks5_associate_roundtrip() {
 
 #[tokio::test]
 async fn proxied_udp_dns_dials_a_socks5_group_with_the_upstream_hostname() {
+    check_proxied_udp_dns(async |config| {
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = engine.start().await.expect("server");
+        let dns = server
+            .addresses()
+            .iter()
+            .find(|(name, _)| name == "dns")
+            .expect("DNS listener")
+            .1;
+        let answer = query_a(dns, "example.test.").await;
+        server.shutdown();
+        answer
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn proxied_udp_dns_skips_http_in_a_nested_fallback_group() {
+    check_proxied_udp_dns(async |mut config| {
+        config.outbounds.insert(
+            "http".into(),
+            ConfigOutbound::Http(HttpOutbound {
+                server: "127.0.0.1".into(),
+                port: 1,
+                username: None,
+                password: None,
+            }),
+        );
+        let inner = config.groups.get_mut("inner").expect("inner selector");
+        inner.kind = GroupKind::Fallback;
+        inner.members.insert(0, "http".into());
+
+        // Use the resolver directly so startup HTTP probes cannot reach the SOCKS5 fixture.
+        let engine = Engine::new(config).expect("engine");
+        assert_eq!(engine.group_now("inner").as_deref(), Some("http"));
+        let resolver = engine.enabled_dns_resolver().expect("DNS resolver");
+        let answers = resolver
+            .resolve("example.test.", RecordType::A)
+            .await
+            .expect("UDP DNS through SOCKS5");
+        *answers.first().expect("DNS answer")
+    })
+    .await;
+}
+
+async fn check_proxied_udp_dns(query: impl AsyncFnOnce(Config) -> IpAddr) {
     timeout(Duration::from_secs(10), async {
         let socks = TcpListener::bind("127.0.0.1:0").await.expect("SOCKS5 bind");
         let socks_addr = socks.local_addr().expect("SOCKS5 address");
         let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay bind");
         let relay_port = relay.local_addr().expect("relay address").port();
-        let peer = tokio::spawn(async move {
+        let peer = async move {
             let (mut control, _) = socks.accept().await.expect("SOCKS5 accept");
             let mut greeting = [0u8; 3];
             control
@@ -618,7 +721,7 @@ async fn proxied_udp_dns_dials_a_socks5_group_with_the_upstream_hostname() {
                 .send_to(&header, client)
                 .await
                 .expect("relay DNS answer");
-        });
+        };
 
         let mut config = test_config();
         config.dns = DnsConfig {
@@ -644,18 +747,8 @@ async fn proxied_udp_dns_dials_a_socks5_group_with_the_upstream_hostname() {
                 ProxyGroup::new(group, GroupKind::Select, vec![member.to_owned()]),
             );
         }
-        let engine = Arc::new(Engine::new(config).expect("engine"));
-        let server = engine.start().await.expect("server");
-        let dns = server
-            .addresses()
-            .iter()
-            .find(|(name, _)| name == "dns")
-            .expect("DNS listener")
-            .1;
-        let (answer, peer) = tokio::join!(query_a(dns, "example.test."), peer);
-        peer.expect("SOCKS5 peer");
+        let (answer, ()) = tokio::join!(query(config), peer);
         assert_eq!(answer, IpAddr::from([192, 0, 2, 48]));
-        server.shutdown();
     })
     .await
     .expect("test timed out");
