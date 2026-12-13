@@ -1817,7 +1817,7 @@ rules: ['MATCH,DIRECT']
         std::fs::write(&yaml, profile).expect("write private profile");
         std::fs::write(&toml, format!("{TOML_CONFIG}[api]\nlisten = '[::]:9090'\n"))
             .expect("write private profile");
-        let load = |path: &Path, keep_proxy, keep_api| {
+        let load = |path: &Path, keep_proxy: bool, keep_api: bool| {
             load_private_config(
                 path,
                 Arc::new(|path| std::fs::File::open(path)),
