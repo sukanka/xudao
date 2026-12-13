@@ -5,6 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use rustls::pki_types::ServerName;
+use shadowsocks_crypto::CipherKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -22,10 +23,11 @@ use crate::target::{Target, TargetHost};
 use crate::transport::{ProxyTransport, StreamTransport};
 pub use crate::tuic::TuicOutbound;
 use crate::udp::{MAX_UDP_DATAGRAM, UdpSession, recv_datagram};
-use crate::{AsyncStream, BoxedStream, shadowsocks, trojan, vless, vmess};
+use crate::{AsyncStream, BoxedStream, Http2Options, shadowsocks, trojan, vless, vmess};
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKS5_UDP_ASSOCIATE: u8 = 0x03;
 
 #[derive(Clone)]
 pub enum Outbound {
@@ -240,6 +242,42 @@ impl Outbound {
             _ => Err(ProxyError::Unsupported(
                 "outbound has no stream transport for smux".to_string(),
             )),
+        }
+    }
+
+    /// Whether the configured protocol and transport support [`Self::connect_udp`].
+    /// This checks local capabilities without dialing, authenticating, or probing the peer.
+    pub fn supports_udp(&self) -> bool {
+        match self {
+            Self::Direct
+            | Self::Socks5 { .. }
+            | Self::Vmess { .. }
+            | Self::Hysteria2(_)
+            | Self::Tuic(_) => true,
+            Self::Reject | Self::Http { .. } => false,
+            #[cfg(feature = "ssh")]
+            Self::Ssh(_) => false,
+            Self::Shadowsocks { method, .. } => method
+                .parse::<CipherKind>()
+                .is_ok_and(|kind| kind.is_aead() || kind.is_aead_2022()),
+            Self::Trojan { transport, .. } => matches!(
+                transport,
+                StreamTransport::Tcp
+                    | StreamTransport::WebSocket(_)
+                    | StreamTransport::Http2(Http2Options::Grpc(_))
+            ),
+            Self::Vless {
+                udp, tls_profile, ..
+            } => {
+                let enabled = match udp {
+                    VlessUdpMode::Disabled => false,
+                    VlessUdpMode::Plain => {
+                        !matches!(tls_profile, VlessTlsProfile::RealityVision { .. })
+                    }
+                    VlessUdpMode::Xudp => true,
+                };
+                enabled && self.validate_vless_transport().is_ok()
+            }
         }
     }
 
@@ -480,28 +518,55 @@ impl UdpSession for Socks5UdpSession {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        recv_datagram(&self.socket, Some(self.relay), |datagram| {
-            if datagram.len() < 4 {
-                return Err(ProxyError::Protocol(
-                    "truncated SOCKS5 UDP reply".to_string(),
-                ));
+        loop {
+            // An empty payload can be a valid reply, so track a match separately.
+            let mut matched = false;
+            let reply = recv_datagram(&self.socket, Some(self.relay), |datagram| {
+                let Some(payload) = socks5_udp_reply(datagram, &self.target)? else {
+                    return Ok(Vec::new());
+                };
+                matched = true;
+                Ok(payload.to_vec())
+            })
+            .await?;
+            if matched {
+                return Ok(reply);
             }
-            if datagram[0] != 0 || datagram[1] != 0 {
-                return Err(ProxyError::Protocol(
-                    "invalid SOCKS5 UDP reserved bytes".to_string(),
-                ));
-            }
-            if datagram[2] != 0 {
-                return Err(ProxyError::Unsupported(
-                    "fragmented SOCKS5 UDP replies are not supported".to_string(),
-                ));
-            }
-            let (_source, consumed) = decode_socks_addr(&datagram[3..])?;
-            let start = 3 + consumed;
-            Ok(datagram[start..].to_vec())
-        })
-        .await
+        }
     }
+}
+
+fn socks5_udp_reply<'a>(datagram: &'a [u8], target: &Target) -> Result<Option<&'a [u8]>> {
+    if datagram.len() < 4 {
+        return Err(ProxyError::Protocol(
+            "truncated SOCKS5 UDP reply".to_string(),
+        ));
+    }
+    if datagram[0] != 0 || datagram[1] != 0 {
+        return Err(ProxyError::Protocol(
+            "invalid SOCKS5 UDP reserved bytes".to_string(),
+        ));
+    }
+    if datagram[2] != 0 {
+        return Err(ProxyError::Unsupported(
+            "fragmented SOCKS5 UDP replies are not supported".to_string(),
+        ));
+    }
+    let (source, consumed) = decode_socks_addr(&datagram[3..])?;
+    if source.port != target.port {
+        return Ok(None);
+    }
+    let matches = match (&target.host, &source.host) {
+        (TargetHost::Ip(target), TargetHost::Ip(ip)) => target.to_canonical() == ip.to_canonical(),
+        (TargetHost::Ip(_), TargetHost::Domain(_)) => false,
+        // The relay resolves domain targets and may return the resulting IP.
+        (TargetHost::Domain(_), TargetHost::Ip(_)) => true,
+        (TargetHost::Domain(target), TargetHost::Domain(domain)) => target
+            .strip_suffix('.')
+            .unwrap_or(target)
+            .eq_ignore_ascii_case(domain.strip_suffix('.').unwrap_or(domain)),
+    };
+    Ok(matches.then_some(&datagram[3 + consumed..]))
 }
 
 struct Socks5Bound {
@@ -529,7 +594,7 @@ async fn socks5_udp_associate(
 ) -> Result<Box<dyn UdpSession>> {
     let bound = timeout(UDP_HANDSHAKE_TIMEOUT, async {
         socks5_authenticate(&mut stream, username, password).await?;
-        socks5_request(&mut stream, 0x03, None).await
+        socks5_request(&mut stream, SOCKS5_UDP_ASSOCIATE, None).await
     })
     .await
     .map_err(|_| ProxyError::Timeout("SOCKS5 UDP ASSOCIATE".to_string()))??;
@@ -637,6 +702,11 @@ async fn socks5_request(
             reply[0]
         )));
     }
+    if command == SOCKS5_UDP_ASSOCIATE && reply[1] == 0x07 {
+        return Err(ProxyError::Unsupported(
+            "SOCKS request failed with reply 7 (UDP ASSOCIATE command not supported)".into(),
+        ));
+    }
     if reply[1] != 0x00 {
         return Err(ProxyError::Protocol(format!(
             "SOCKS request failed with reply {}",
@@ -722,6 +792,87 @@ async fn http_connect<S: AsyncStream>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supports_udp_by_protocol() {
+        let server = "proxy.example.invalid";
+        let socks = Outbound::Socks5 {
+            server: server.into(),
+            port: 1080,
+            username: None,
+            password: None,
+        };
+        let http = Outbound::Http {
+            server: server.into(),
+            port: 8080,
+            username: None,
+            password: None,
+        };
+        assert!(Outbound::Direct.supports_udp());
+        assert!(!Outbound::Reject.supports_udp());
+        assert!(socks.supports_udp());
+        assert!(!http.supports_udp());
+        let hy2 = Hysteria2Outbound::new(server, 443, "test", None, false, None);
+        let tuic = TuicOutbound::new(server, 443, [1; 16], "test", None);
+        assert!(Outbound::Hysteria2(hy2).supports_udp());
+        assert!(Outbound::Tuic(tuic).supports_udp());
+    }
+
+    #[test]
+    fn supports_udp_checks_shadowsocks_method() {
+        let ss = |method: &str| Outbound::Shadowsocks {
+            server: "proxy.example.invalid".into(),
+            port: 8388,
+            method: method.into(),
+            password: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+        };
+        assert!(ss("aes-128-gcm").supports_udp());
+        assert!(ss("2022-blake3-aes-128-gcm").supports_udp());
+        assert!(!ss("none").supports_udp());
+    }
+
+    #[test]
+    fn supports_udp_distinguishes_trojan_grpc_from_h2() {
+        let trojan = |transport| Outbound::Trojan {
+            server: "proxy.example.invalid".into(),
+            port: 443,
+            password: "test".into(),
+            sni: None,
+            skip_cert_verify: false,
+            transport,
+            smux: None,
+        };
+        let grpc = Http2Options::Grpc(crate::GrpcOptions::new(None, None).unwrap());
+        let h2 = Http2Options::H2(crate::H2Options::new(vec![], None).unwrap());
+        assert!(trojan(StreamTransport::Http2(grpc)).supports_udp());
+        assert!(!trojan(StreamTransport::Http2(h2)).supports_udp());
+    }
+
+    #[test]
+    fn supports_udp_respects_vless_mode_and_flow() {
+        let vless = |udp, tls_profile| Outbound::Vless {
+            server: "proxy.example.invalid".into(),
+            port: 443,
+            uuid: "11111111-1111-4111-8111-111111111111".into(),
+            tls: true,
+            sni: None,
+            skip_cert_verify: false,
+            tls_profile,
+            udp,
+            transport: StreamTransport::Tcp,
+            smux: None,
+        };
+        let vision = VlessTlsProfile::RealityVision {
+            fingerprint: ClientFingerprint::Safari,
+            public_key: [1; 32],
+            short_id: [0; 8],
+        };
+        assert!(!vless(VlessUdpMode::Disabled, VlessTlsProfile::Default).supports_udp());
+        assert!(vless(VlessUdpMode::Plain, VlessTlsProfile::Default).supports_udp());
+        assert!(vless(VlessUdpMode::Xudp, VlessTlsProfile::Default).supports_udp());
+        assert!(!vless(VlessUdpMode::Plain, vision).supports_udp());
+        assert!(vless(VlessUdpMode::Xudp, vision).supports_udp());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn http_connect_times_out_on_blocked_write_or_silent_proxy() -> Result<()> {
@@ -851,17 +1002,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn socks5_udp_filters_source_before_decoding() -> Result<()> {
+    async fn only_socks5_udp_associate_reply_seven_is_unsupported() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target = Target::parse_authority("192.0.2.1:443")?;
+        for (command, reply, unsupported) in [
+            (0x03, 0x07, true),
+            (0x03, 0x02, false),
+            (0x03, 0x08, false),
+            (0x01, 0x07, false),
+        ] {
+            let mut stream = TcpStream::connect(listener.local_addr()?).await?;
+            let (mut peer, _) = listener.accept().await?;
+            peer.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            let request = socks5_request(&mut stream, command, (command == 1).then_some(&target));
+            let error = timeout(Duration::from_secs(2), request)
+                .await
+                .expect("SOCKS reply")
+                .err()
+                .expect("request refused");
+            if unsupported {
+                assert!(matches!(error, ProxyError::Unsupported(_)), "{error}");
+            } else {
+                assert!(matches!(error, ProxyError::Protocol(_)), "{error}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn socks5_udp_session(target: &str) -> Result<(Socks5UdpSession, UdpSocket)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let control = TcpStream::connect(listener.local_addr()?).await?;
         let relay = UdpSocket::bind("127.0.0.1:0").await?;
-        let other = UdpSocket::bind("127.0.0.1:0").await?;
-        let mut session = Socks5UdpSession {
+        let session = Socks5UdpSession {
             socket: UdpSocket::bind("127.0.0.1:0").await?,
             relay: relay.local_addr()?,
-            target: Target::parse_authority("127.0.0.1:53")?,
+            target: Target::parse_authority(target)?,
             _control: control,
         };
+        Ok((session, relay))
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_skips_unrelated_replies_from_the_relay() -> Result<()> {
+        for (target, unrelated, expected) in [
+            ("192.0.2.1:443", "192.0.2.2:443", "[::ffff:192.0.2.1]:443"),
+            ("[::ffff:192.0.2.1]:443", "192.0.2.1:53", "192.0.2.1:443"),
+            ("[2001:db8::1]:443", "other.test:443", "[2001:db8::1]:443"),
+            ("Example.test.:443", "other.test:443", "example.TEST:443"),
+            ("example.test:443", "192.0.2.1:53", "192.0.2.1:443"),
+        ] {
+            let (mut session, relay) = socks5_udp_session(target).await?;
+            for source in [unrelated, expected] {
+                let mut reply = vec![0, 0, 0];
+                encode_socks_addr(&Target::parse_authority(source)?, &mut reply)?;
+                reply.extend_from_slice(source.as_bytes());
+                relay.send_to(&reply, session.socket.local_addr()?).await?;
+            }
+            let reply = timeout(Duration::from_secs(2), session.recv())
+                .await
+                .expect("matching relay reply")?;
+            assert_eq!(reply, expected.as_bytes(), "target {target}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_filters_source_before_decoding() -> Result<()> {
+        let (mut session, relay) = socks5_udp_session("127.0.0.1:53").await?;
+        let other = UdpSocket::bind("127.0.0.1:0").await?;
         let addr = session.socket.local_addr()?;
         let mut header = vec![0, 0, 0];
         encode_socks_addr(&session.target, &mut header)?;
@@ -915,6 +1123,7 @@ mod tests {
             };
             let result = outbound.validate_vless_transport();
             assert_eq!(result.is_ok(), valid, "{server} with SNI {sni:?}");
+            assert_eq!(outbound.supports_udp(), valid, "{server} with SNI {sni:?}");
             if let Err(error) = result {
                 assert!(error.to_string().contains("[vless-vision-transport]"));
             }

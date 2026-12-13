@@ -7,6 +7,8 @@
 //! the userspace contract.
 
 #[cfg(test)]
+mod observed_tests;
+#[cfg(test)]
 mod queued_tests;
 mod queues;
 
@@ -23,12 +25,13 @@ use async_trait::async_trait;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 pub use queues::{Queued, UdpBudgetSnapshot, UdpQueueSnapshot, UdpQueues};
 
 use crate::error::{ProxyError, Result};
 use crate::inbound::ConnectionMeta;
+use crate::sniff::{QuicInitialId, quic_initial_id};
 use crate::target::Target;
 
 /// Capacity of each direction's payload channel.
@@ -42,6 +45,8 @@ pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_UDP_DATAGRAM: usize = 65_535;
 
 const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const INITIAL_RETRY_GAP: Duration = Duration::from_millis(200);
+const INITIAL_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 thread_local! {
     static RECV_SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_UDP_DATAGRAM]);
@@ -117,6 +122,13 @@ pub enum InboundPackets {
 }
 
 impl InboundPackets {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Plain(rx) => rx.is_closed(),
+            Self::Charged(rx) => rx.is_closed(),
+        }
+    }
+
     /// Release ingress bytes at first dequeue and reuse the packet allocation.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         match self {
@@ -133,6 +145,21 @@ pub enum OutboundReplies {
 }
 
 impl OutboundReplies {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Plain(tx) => tx.is_closed(),
+            Self::Charged(tx, _) => tx.is_closed(),
+        }
+    }
+
+    /// Wait for the client to stop accepting replies while between sessions.
+    pub async fn closed(&self) {
+        match self {
+            Self::Plain(tx) => tx.closed().await,
+            Self::Charged(tx, _) => tx.closed().await,
+        }
+    }
+
     /// Only channel closure ends the flow. A byte refusal drops one reply.
     async fn send(&self, reply: Vec<u8>) -> std::result::Result<(), ()> {
         match self {
@@ -171,6 +198,59 @@ pub trait UdpSession: Send {
     async fn recv(&mut self) -> Result<Vec<u8>>;
 }
 
+/// Passive, per-flow feedback for the outbound selected by the caller.
+pub trait UdpObserver: Sync {
+    /// The session returned its first valid datagram, before reply queue admission.
+    fn on_reply(&self);
+
+    /// Called at most once for unanswered QUIC Initial retries. Return `true`
+    /// to retire this session, or `false` to keep relaying and await a late reply.
+    fn on_unanswered_initials(&self) -> bool;
+}
+
+enum Initials {
+    Waiting,
+    First {
+        id: QuicInitialId,
+        sent: Instant,
+    },
+    Retried {
+        id: QuicInitialId,
+        deadline: Instant,
+    },
+    Reported,
+}
+
+impl Initials {
+    fn sent(&mut self, payload: &[u8]) {
+        if matches!(self, Self::Reported) {
+            return;
+        }
+        let Some(id) = quic_initial_id(payload) else {
+            return;
+        };
+        match self {
+            Self::First { id: first, sent } if *first == id => {
+                if sent.elapsed() >= INITIAL_RETRY_GAP {
+                    *self = Self::Retried {
+                        id,
+                        deadline: *sent + INITIAL_REPLY_TIMEOUT,
+                    };
+                }
+            }
+            Self::Retried { id: armed, .. } if *armed == id => {}
+            // The client can reuse a UDP socket for a new connection. Never
+            // carry a previous connection's send time into its retry window.
+            _ => {
+                *self = Self::First {
+                    id,
+                    sent: Instant::now(),
+                }
+            }
+        }
+    }
+}
+
 /// Relay datagrams between the caller channels and an outbound session.
 ///
 /// The flow ends cleanly when either channel closes. An idle period longer than
@@ -207,29 +287,109 @@ pub async fn run_with_first_packet(
 }
 
 /// Relay plain or charged datagrams. An inspected first packet has already
-/// left the ingress queue and is replayed once before receiving more packets.
+/// left the ingress queue and is sent once before receiving more packets.
 pub async fn run_queued(
+    session: Box<dyn UdpSession>,
+    packets: InboundPackets,
+    replies: OutboundReplies,
+    idle: Duration,
+    counters: Option<UdpCounters<'_>>,
+    first_packet: Option<Vec<u8>>,
+) -> Result<()> {
+    run_queued_observed(
+        session,
+        packets,
+        replies,
+        idle,
+        counters,
+        first_packet,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// A stalled outbound relinquishes the existing client flow. No previously
+/// sent payload is retained. Wait for a new datagram before opening a session.
+pub enum RelayExit {
+    Closed,
+    Stalled {
+        packets: InboundPackets,
+        replies: OutboundReplies,
+        idle_deadline: Instant,
+    },
+}
+
+enum Datagram {
+    Upload(Vec<u8>),
+    Reply(Vec<u8>),
+}
+
+/// Relay like [`run_queued`], optionally observing the first reply. Two successful
+/// sends of the same connection's QUIC Initial at least 200 ms apart arm a
+/// deadline two seconds from the first send. A later retry can arm it immediately.
+pub async fn run_queued_observed(
     mut session: Box<dyn UdpSession>,
     mut packets: InboundPackets,
     replies: OutboundReplies,
     idle: Duration,
     counters: Option<UdpCounters<'_>>,
     mut first_packet: Option<Vec<u8>>,
-) -> Result<()> {
+    mut observer: Option<&dyn UdpObserver>,
+) -> Result<RelayExit> {
+    let mut initials = Initials::Waiting;
     loop {
         let idle_timer = sleep(idle);
         tokio::pin!(idle_timer);
-
-        tokio::select! {
-            packet = async {
-                match first_packet.take() {
-                    Some(payload) => Some(payload),
-                    None => packets.recv().await,
+        let mut recv = session.recv();
+        let datagram = loop {
+            let deadline = match initials {
+                Initials::Retried { deadline, .. } if deadline < idle_timer.deadline() => {
+                    Some(deadline)
                 }
-            } => {
-                let Some(payload) = packet else {
-                    return Ok(());
-                };
+                _ => None,
+            };
+            tokio::select! {
+                packet = async {
+                    match first_packet.take() {
+                        Some(payload) => Some(payload),
+                        None => packets.recv().await,
+                    }
+                } => match packet {
+                    Some(payload) => break Datagram::Upload(payload),
+                    None => return Ok(RelayExit::Closed),
+                },
+                // Poll the session before declaring silence. Borrow the receive so
+                // declining retirement preserves both it and the original idle timer.
+                reply = async {
+                    match deadline {
+                        Some(at) => timeout_at(at, &mut recv).await.ok(),
+                        None => Some((&mut recv).await),
+                    }
+                } => {
+                    if let Some(reply) = reply {
+                        break Datagram::Reply(reply?);
+                    }
+                    initials = Initials::Reported;
+                    if !packets.is_closed() && !replies.is_closed()
+                        && !idle_timer.is_elapsed()
+                        && observer.is_some_and(UdpObserver::on_unanswered_initials)
+                    {
+                        return Ok(RelayExit::Stalled {
+                            packets,
+                            replies,
+                            idle_deadline: idle_timer.deadline(),
+                        });
+                    }
+                }
+                _ = &mut idle_timer => {
+                    return Err(ProxyError::Timeout(format!("UDP flow idle for {}s", idle.as_secs())));
+                }
+            }
+        };
+        drop(recv);
+        match datagram {
+            Datagram::Upload(payload) => {
                 if payload.len() > MAX_UDP_DATAGRAM {
                     return Err(ProxyError::Protocol(format!(
                         "UDP payload is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
@@ -240,19 +400,25 @@ pub async fn run_queued(
                     .await
                     .map_err(|_| ProxyError::Timeout("UDP send timed out".to_string()))?;
                 send?;
+                if observer.is_some() {
+                    initials.sent(&payload);
+                }
                 if let Some(counters) = &counters {
                     counters
                         .upload
                         .fetch_add(payload.len() as u64, Ordering::Relaxed);
                 }
             }
-            reply = session.recv() => {
-                let reply = reply?;
+            Datagram::Reply(reply) => {
                 if reply.len() > MAX_UDP_DATAGRAM {
                     return Err(ProxyError::Protocol(format!(
                         "UDP reply is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
                         reply.len()
                     )));
+                }
+                if let Some(observer) = observer.take() {
+                    initials = Initials::Reported;
+                    observer.on_reply();
                 }
                 if let Some(counters) = &counters {
                     counters
@@ -260,14 +426,8 @@ pub async fn run_queued(
                         .fetch_add(reply.len() as u64, Ordering::Relaxed);
                 }
                 if replies.send(reply).await.is_err() {
-                    return Ok(());
+                    return Ok(RelayExit::Closed);
                 }
-            }
-            _ = &mut idle_timer => {
-                return Err(ProxyError::Timeout(format!(
-                    "UDP flow idle for {}s",
-                    idle.as_secs()
-                )));
             }
         }
     }

@@ -336,6 +336,11 @@ impl Dialer {
     }
 
     async fn resolve(&self, host: &str, port: u16, kind: ResolveKind) -> Result<Vec<IpAddr>> {
+        let resolution_timeout = |source| ProxyError::Dns {
+            context: format!("resolving `{host}`"),
+            source: Arc::new(source),
+            temporary: true,
+        };
         match &self.resolver {
             Some(resolver) => {
                 self.sockets
@@ -352,7 +357,7 @@ impl Dialer {
                 };
                 timeout(RESOLVE_TIMEOUT, resolve)
                     .await
-                    .map_err(|_| ProxyError::Timeout(format!("resolving `{host}`")))?
+                    .map_err(resolution_timeout)?
             }
             None if !self.permits(SocketPath::SystemLookup) => Err(ProxyError::Unsupported(
                 "system hostname lookup cannot protect its sockets".into(),
@@ -361,7 +366,7 @@ impl Dialer {
                 let lookup = lookup_host((host, port));
                 let addresses = timeout(RESOLVE_TIMEOUT, lookup)
                     .await
-                    .map_err(|_| ProxyError::Timeout(format!("resolving `{host}`")))??;
+                    .map_err(resolution_timeout)??;
                 let addresses = addresses.map(|address| address.ip());
                 Ok(match kind {
                     ResolveKind::DirectFamily(family) => {

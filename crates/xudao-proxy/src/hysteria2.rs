@@ -205,6 +205,11 @@ impl Hysteria2Outbound {
                     return Err(connect_error(reason.into()));
                 }
             }
+            if !client.udp_enabled() {
+                return Err(ProxyError::Unsupported(
+                    "hysteria2: UDP relay not enabled by server".into(),
+                ));
+            }
             let session = client.udp().map_err(connect_error)?;
             Ok(Box::new(DatagramSession {
                 session,
@@ -562,6 +567,14 @@ mod tests {
         incoming: quinn::Incoming,
         status: u16,
     ) -> TestResult<(quinn::Connection, H3Connection)> {
+        authenticate_with_udp(incoming, status, true).await
+    }
+
+    async fn authenticate_with_udp(
+        incoming: quinn::Incoming,
+        status: u16,
+        udp_enabled: bool,
+    ) -> TestResult<(quinn::Connection, H3Connection)> {
         let connection = incoming.await?;
         let handshake = connection
             .handshake_data()
@@ -583,7 +596,7 @@ mod tests {
             .send_response(
                 http::Response::builder()
                     .status(status)
-                    .header("Hysteria-UDP", "true")
+                    .header("Hysteria-UDP", if udp_enabled { "true" } else { "false" })
                     .body(())?,
             )
             .await?;
@@ -619,6 +632,23 @@ mod tests {
     async fn assert_pending(mut open: Pin<&mut impl Future>) {
         let poll = std::future::poll_fn(|cx| Poll::Ready(open.as_mut().poll(cx))).await;
         assert!(poll.is_pending());
+    }
+
+    #[tokio::test]
+    async fn negotiated_udp_refusal_keeps_the_connection_available_for_tcp() -> TestResult {
+        let (endpoint, outbound, target) = loopback_outbound()?;
+        let (dialer, resolver) = loopback_dialer(1);
+        timeout(Duration::from_secs(5), async {
+            let mut udp = Box::pin(outbound.connect_udp(&target, &dialer));
+            let incoming = start_handshake(&endpoint, udp.as_mut()).await?;
+            let (peer, result) = tokio::join!(authenticate_with_udp(incoming, 233, false), udp);
+            let _peer = peer?;
+            assert!(matches!(result, Err(ProxyError::Unsupported(_))));
+            let _tcp = outbound.connect(&target, &dialer).await?;
+            assert_eq!(resolver.lookups.load(Ordering::Relaxed), 1);
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]

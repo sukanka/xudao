@@ -11,7 +11,9 @@ Build as an ordinary user, then pass the absolute test executable printed by Car
 Requires trusted binaries, curl with HTTP3 and the prerequisites of
 `ebpf_udp_socket.py --profile gso`. Both backends run without a CIDR plan.
 Only the fixture's private namespaces carry traffic. The origin and a second
-xudao serving SOCKS5 stay up across restarts of the capturing daemon.
+xudao serving SOCKS5 stay up across restarts of the capturing daemon. Each
+cold url-test group must recover from a silent first SOCKS5 member within
+one curl request.
 """
 
 import os
@@ -26,8 +28,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 import ebpf_udp_socket as udp
-from ebpf_bench import counter_delta
-from ebpf_bench_traffic import SOCKS_IP, SOCKS_PORT
+from ebpf_bench import ROUTER_WAN4, counter_delta
+from ebpf_bench_traffic import SOCKS_IP, SOCKS_PORT, peer_key
 from local_tcp_direct import (
     SECURE_PATH,
     SERVICE_GID,
@@ -40,15 +42,22 @@ from local_tcp_direct import (
 
 ENV = dict(PATH=SECURE_PATH, LC_ALL="C")
 RUNS = tuple(product(("no-plan", "hybrid"), ("start", "restart")))
-# udp.policy selects DIRECT by source port. Reuse both client tuples on restart.
-PORTS = {"DIRECT": udp.DIRECT_SOURCE, "SOCKS": 21004}
-# The standard fixture's SOCKS listener only echoes datagrams.
+# udp.policy selects DIRECT by source port. Reuse each client tuple on restart.
+PORTS = {"DIRECT": udp.DIRECT_SOURCE, "SOCKS": 21004, "AUTO": 21005}
+# Separate captures keep AUTO cold and avoid two port-less SOCKS associations
+# from the same client IP on the working relay.
+CASES = {"SOCKS": ("DIRECT", "SOCKS"), "AUTO": ("AUTO",)}
 RELAY_PORT = SOCKS_PORT + 1
 OUTBOUND = f'''[outbounds.SOCKS]
 type = "socks5"
 server = "{SOCKS_IP}"
 port = {RELAY_PORT}
 '''
+AUTO = """[proxy-groups.AUTO]
+type = "url-test"
+proxies = ["RELAY", "SOCKS"]
+url = "http://127.0.0.1:1/"
+"""
 RELAY = f'''version = 1
 [inbounds.mixed]
 listen = "{SOCKS_IP}:{RELAY_PORT}"
@@ -115,6 +124,9 @@ def exchange(router, control, tun, cert, host, gateway, route, label):
     address = f"[{host}]" if ":" in host else host
     path = "/" + secrets.token_hex(12)
     before = udp.gso_counters(router, tun, control)
+    # Allow curl's exponential QUIC backoff to cross the two-second stall timer.
+    limit = 10 if route == "AUTO" else 6
+    start = time.monotonic()
     result = subprocess.run(
         router.at(
             "curl",
@@ -125,7 +137,7 @@ def exchange(router, control, tun, cert, host, gateway, route, label):
             "--silent",
             "--show-error",
             "--max-time",
-            "6",
+            str(limit),
             "--cacert",
             cert,
             "--resolve",
@@ -139,8 +151,9 @@ def exchange(router, control, tun, cert, host, gateway, route, label):
         ),
         env=ENV,
         capture_output=True,
-        timeout=8,
+        timeout=limit + 2,
     )
+    elapsed = time.monotonic() - start
     delta = counter_delta(before, udp.gso_counters(router, tun, control))
     body, _, summary = result.stdout.rpartition(b"\n")
     status, _, timing = summary.partition(b"\t")
@@ -152,6 +165,12 @@ def exchange(router, control, tun, cert, host, gateway, route, label):
         status == f"3 200 0 {port}".encode(),
         f"{label} unexpected curl result {status!r}",
     )
+    silent = delta.get(peer_key("socks_udp", host, 443), 0)
+    if route == "AUTO":
+        require(silent >= 2, f"{label} missing retries at the silent SOCKS peer")
+        require(elapsed >= 2, f"{label} recovered before the QUIC stall deadline")
+    else:
+        require(silent == 0, f"{label} unexpectedly used the silent SOCKS peer")
     # DIRECT arrives over the veth. A real SOCKS association instead reaches
     # the origin via a local route in the peer namespace.
     source = gateway if route == "DIRECT" else host
@@ -175,7 +194,7 @@ def running(namespace, binary, directory, name, policy, *, bpf):
         daemon, _, log = server
         udp.wait_log(daemon, log, "xudao is running")
         print(f"ok {name} ready in {time.monotonic() - start:.3f}s", flush=True)
-        yield
+        yield daemon, log
         require(daemon.poll() is None, f"{name} exited before SIGTERM")
         daemon.terminate()
         require(daemon.wait(timeout=8) == 0, f"{name} shutdown failed")
@@ -184,17 +203,28 @@ def running(namespace, binary, directory, name, policy, *, bpf):
 def exercise(fixture, binary, host, gateway, cert):
     router, _, _, control, tun, _ = fixture
     links = link_names(router)
-    for mode, phase in RUNS:
+    for (target, routes), (mode, phase) in product(CASES.items(), RUNS):
         sockets = mode == "no-plan"
         policy = udp.policy(
-            tun, required=sockets, udp_socket=sockets, target="SOCKS", block_quic=False
+            tun, required=sockets, udp_socket=sockets, target=target, block_quic=False
         )
+        policy += OUTBOUND
+        if target == "AUTO":
+            policy += AUTO
         capture_tun = None if sockets else tun
         label = f"{'socket' if sockets else 'TUN'}-{phase}"
-        name = f"{host}-{label}"
-        with running(router, binary, control.parent, name, policy + OUTBOUND, bpf=True):
+        name = f"{host}-{target}-{label}"
+        with running(router, binary, control.parent, name, policy, bpf=True) as server:
             udp.check_topology(router, links, tun, mode)
-            for route in PORTS:
+            if target == "AUTO":
+                # Native TOML probes eagerly. Wait for both failures so neither
+                # member has a latency advantage or a probe still in flight.
+                daemon, log = server
+                failure = "health check failed"
+                udp.wait_log(daemon, log, failure)
+                offset = log.read_text(errors="replace").index(failure) + len(failure)
+                udp.wait_log(daemon, log, failure, offset)
+            for route in routes:
                 exchange(
                     router, control, capture_tun, cert, host, gateway, route, label
                 )
@@ -219,14 +249,21 @@ def run(args):
         relay_dir = control.parent / "relay"
         relay_dir.mkdir()
         relay_dir.chmod(0o755)
+        # The fixture's RELAY counts each inner UDP destination and echoes from
+        # an ephemeral port. Silence only its replies on the private peer link.
+        peer.run(
+            "nft",
+            "add table inet http3; "
+            "add chain inet http3 output { type filter hook output priority filter; }; "
+            f"add rule inet http3 output ip saddr {SOCKS_IP} ip daddr {ROUTER_WAN4} "
+            f"udp sport != {RELAY_PORT} drop",
+        )
         with running(peer, args.bin, relay_dir, "socks", RELAY, bpf=False):
-            # Each capture instance opens one port-less SOCKS association.
-            # The relay can disambiguate only one per client IP at a time.
             for _, host, _, _, gateway in udp.FAMILIES:
                 with origin(peer, image, control.parent, host) as cert:
                     exercise(fixture, args.bin, host, gateway, cert)
-    return "dual-stack DIRECT and SOCKS5 HTTP/3 across UDP socket and TUN restarts"
+    return "dual-stack DIRECT, SOCKS5 and cold url-test HTTP/3 across socket and TUN restarts"
 
 
 if __name__ == "__main__":
-    sys.exit(udp.socket_main(__doc__, run, timeout=90, profiles=("no-plan",)))
+    sys.exit(udp.socket_main(__doc__, run, timeout=150, profiles=("no-plan",)))
