@@ -2660,14 +2660,14 @@ impl EngineState {
         }
     }
 
-    fn outbound_health(&self, canonical: &str, health: HealthView<'_>) -> Option<MemberHealth> {
+    fn outbound_health(&self, canonical: &str, health: HealthView<'_>) -> (u32, Option<u32>) {
         if let Some(plan) = health
             .group
             .filter(|plan| plan.overrides.contains(canonical))
         {
-            return plan.observations.get(canonical);
+            return plan.observations.status(canonical);
         }
-        self.shared.health.get(canonical)
+        self.shared.health.status(canonical)
     }
 
     fn member_alive(&self, name: &str, depth: usize, health: HealthView<'_>) -> bool {
@@ -2675,9 +2675,8 @@ impl EngineState {
             return false;
         }
         if let Some((canonical, _)) = self.find_outbound(name) {
-            return self
-                .outbound_health(canonical, health)
-                .is_none_or(|entry| entry.consecutive_failures < health.max_failed_times);
+            let (failures, _) = self.outbound_health(canonical, health);
+            return failures < health.max_failed_times;
         }
         self.find_group(name).is_some_and(|(canonical, group)| {
             if health.activate_nested_groups {
@@ -2703,9 +2702,7 @@ impl EngineState {
         let global = self.implicit_global_member(name, selected);
         let name = global.as_deref().unwrap_or(name);
         if let Some((canonical, _)) = self.find_outbound(name) {
-            return self
-                .outbound_health(canonical, health)
-                .and_then(|entry| entry.delay);
+            return self.outbound_health(canonical, health).1;
         }
         let (canonical, group) = self.find_group(name)?;
         if health.activate_nested_groups {
@@ -3077,7 +3074,7 @@ impl EngineState {
     }
 
     /// Health entry for an outbound, including check history.
-    fn health_entry(&self, name: &str) -> Option<crate::health::MemberHealth> {
+    fn health_entry(&self, name: &str) -> Option<MemberHealth> {
         let (canonical, _) = self.find_outbound(name)?;
         self.activate_provider_node(canonical);
         self.shared.health.get(canonical)

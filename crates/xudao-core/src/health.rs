@@ -122,6 +122,14 @@ impl HealthState {
         read_lock(&self.entries).get(name).cloned()
     }
 
+    /// Routing only needs the current result. Leave the history in the store.
+    pub(crate) fn status(&self, name: &str) -> (u32, Option<u32>) {
+        read_lock(&self.entries)
+            .get(name)
+            .map(|entry| (entry.consecutive_failures, entry.delay))
+            .unwrap_or_default()
+    }
+
     pub fn snapshot(&self) -> BTreeMap<String, MemberHealth> {
         read_lock(&self.entries).clone()
     }
@@ -210,7 +218,9 @@ mod tests {
     #[test]
     fn records_history_and_failures() {
         let state = HealthState::new();
+        assert_eq!(state.status("proxy"), (0, None));
         state.record("proxy", Some(42));
+        assert_eq!(state.status("proxy"), (0, Some(42)));
         let entry = state.get("proxy").expect("entry");
         assert!(entry.alive);
         assert_eq!(entry.delay, Some(42));
@@ -224,6 +234,7 @@ mod tests {
 
         state.record("proxy", None);
         assert_eq!(state.get("proxy").expect("entry").consecutive_failures, 2);
+        assert_eq!(state.status("proxy"), (2, None));
         state.record("proxy", Some(10));
         assert_eq!(state.get("proxy").expect("entry").consecutive_failures, 0);
 
