@@ -697,6 +697,10 @@ impl RunningGeneration {
         }
     }
 
+    pub(crate) fn current(&self) -> Arc<EngineState> {
+        self.engine.current()
+    }
+
     pub(crate) fn install_provider(
         &mut self,
         current: &Arc<EngineState>,

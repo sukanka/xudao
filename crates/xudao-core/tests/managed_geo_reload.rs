@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
 use xudao_config::{ConfigError, GeoDatabase, PreparedConfig};
-use xudao_core::{CoreError, Engine, RunningServer, prepare_config};
+use xudao_core::{CoreError, Engine, ProviderSource, RunningServer, prepare_config};
 use xudao_rules::Rule;
 
 const LOOPBACK: &str = "127.0.0.1:0";
@@ -283,6 +283,65 @@ async fn pending_dns_only_geosite_retries_and_restores_the_live_fake_ip_filter()
     })
     .await
     .expect("retry and publish DNS-only GeoSite");
+}
+
+#[tokio::test]
+async fn geosite_recovery_preserves_an_in_flight_one_shot_provider() {
+    timeout(WAIT * 2, async {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("profile.yaml");
+        let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+        let provider = TcpListener::bind(LOOPBACK).await.unwrap();
+        let address = provider.local_addr().unwrap();
+        let geo = origin.local_addr().unwrap();
+        let text = format!(
+            r#"
+mixed-port: 7890
+geodata-mode: true
+geodata-loader: standard
+geox-url: {{geosite: 'http://{geo}{GEOSITE}'}}
+proxy-groups:
+  - {{name: fetch, type: url-test, proxies: [DIRECT], url: 'http://127.0.0.1:9/health'}}
+proxy-providers:
+  remote: {{type: http, url: 'http://{address}/nodes', proxy: fetch, path: nodes.yaml, interval: 0}}
+rules: ['GEOSITE,ROUTE,REJECT', 'MATCH,DIRECT']
+"#
+        );
+        fs::write(&path, text).unwrap();
+        let mut prepared = xudao_config::prepare_daemon_config_with_routes(
+            &path,
+            data.path(),
+            &|_, _, _, _| panic!("URL-test needs the live engine"),
+            &|_, _| Err(ConfigError::DeferredGeoDownload("fetch-transport")),
+        )
+        .unwrap();
+        prepared.loaded.config.inbounds[0].listen.set_port(0);
+        let engine = build_engine(prepared);
+        let _server = Arc::clone(&engine).start().await.unwrap();
+        let request = accept_geosite(&provider, "/nodes").await;
+        assert!(engine.config().geo_pending(GeoDatabase::Site));
+        serve_geosite(&origin, GEOSITE, &geosite(FIRST)).await;
+        while engine.config().geo_pending(GeoDatabase::Site) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(routes_to_reject(&engine, FIRST));
+
+        let body = b"proxies: [{name: downloaded, type: direct}]\n";
+        reply_geosite(request, body).await.unwrap();
+        // The same worker answers this request only after the startup update finishes.
+        tokio::select! {
+            biased;
+            _ = provider.accept() => panic!("duplicate provider download"),
+            result = engine.refresh_provider(ProviderSource::Proxy, "missing") => {
+                assert_eq!(result.unwrap_err().code(), "provider-not-found");
+            }
+        }
+        assert!(engine.knows_proxy("downloaded"));
+        assert_eq!(fs::read(data.path().join("nodes.yaml")).unwrap(), body);
+        assert!(routes_to_reject(&engine, FIRST));
+    })
+    .await
+    .expect("publish the single provider response after GeoSite recovery");
 }
 
 #[tokio::test]

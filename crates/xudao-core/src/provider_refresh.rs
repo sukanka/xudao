@@ -286,19 +286,36 @@ async fn update(
         bytes = spec.download(&state) => bytes?,
     };
     let name = spec.name.to_owned();
+    drop(state);
     let stop = stop.clone();
     tokio::task::spawn_blocking(move || {
-        let (prepared, candidate) = state.stage_provider(source, &name, bytes)?;
         let generation = generation.upgrade().ok_or_else(retired)?;
-        let mut live = generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *stop.borrow() {
-            return Err(retired());
+        let lock_live = || {
+            let live = generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *stop.borrow() {
+                return Err(retired());
+            }
+            Ok(live)
+        };
+        // Providers are serialized and reload stops this worker under the lock.
+        // Only geo can replace the snapshot during a live download or validation.
+        let state = lock_live()?.current();
+        let (mut prepared, mut candidate) = state.stage_provider(source, &name, bytes)?;
+        let mut live = lock_live()?;
+        let current = live.current();
+        if !Arc::ptr_eq(&state, &current) {
+            // Rebuild once under the lock, retaining the original cache observation.
+            let bytes = prepared.downloaded_bytes().ok_or_else(retired)?;
+            drop(candidate);
+            let (latest, rebuilt) = current.stage_provider(source, &name, Some(bytes.to_vec()))?;
+            prepared.warnings = latest.warnings;
+            candidate = rebuilt;
         }
         #[cfg(target_os = "linux")]
         let installed = candidate.clone();
-        let status = live.install_provider(&state, prepared, candidate)?;
+        let status = live.install_provider(&current, prepared, candidate)?;
         #[cfg(target_os = "linux")]
         if let Some(installed) = installed {
             installed.restore_recovered_saved_selections();

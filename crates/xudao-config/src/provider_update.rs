@@ -136,6 +136,11 @@ pub struct PreparedProviderUpdate {
 }
 
 impl PreparedProviderUpdate {
+    /// HTTP response bytes for revalidating the candidate after a geo update.
+    pub fn downloaded_bytes(&self) -> Option<&[u8]> {
+        self.download.as_deref()
+    }
+
     /// Verify the local input, commit the cache and install the already built
     /// state under the same publication lock as a prepared reload.
     pub fn publish(
