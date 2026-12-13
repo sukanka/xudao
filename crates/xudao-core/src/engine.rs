@@ -28,7 +28,7 @@ use xudao_config::{
     REJECT, StreamTransport as ConfigTransport,
 };
 #[cfg(target_os = "linux")]
-use xudao_config::{InboundProtocols, PreparedGeoUpdate};
+use xudao_config::{GeoDatabase, InboundProtocols, PreparedGeoUpdate};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use xudao_datapath::ebpf::{EbpfError, EbpfServer, LocalTcpServer, StageFailure};
 #[cfg(target_os = "linux")]
@@ -67,6 +67,7 @@ use crate::provider_refresh::{ProviderRefreshTask, ProviderUpdates, ReloadNotifi
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
+mod geo_rules;
 #[cfg(all(test, target_os = "linux"))]
 mod process_tests;
 #[cfg(target_os = "linux")]
@@ -165,6 +166,7 @@ pub struct Engine {
 pub(crate) struct EngineState {
     pub(crate) config: Arc<Config>,
     rules: RuleEngine,
+    suspended_rules: geo_rules::SuspendedRules,
     /// Candidate for Rule mode, independent of the initial or live mode.
     /// Only the effective plan may be published to the kernel.
     fast_path_plan: Option<FastPathPlan>,
@@ -2173,16 +2175,7 @@ impl EngineState {
             let udp = proxy.supports_udp().then(udp_route::UdpHealth::default);
             outbounds.insert(name.clone(), RuntimeOutbound { proxy, udp });
         }
-        // The rule engine owns the rules. Keeping a second copy in `Config` was
-        // measurable before compiled rule sets made clones cheap.
-        let rules = RuleEngine::new(std::mem::take(&mut config.rules));
-        if config_has_geo_rules(rules.rules()) {
-            return Err(CoreError::InvalidConfig(
-                "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
-                 set general.geoip_path/general.geosite_path or XUDAO_GEOIP_PATH/XUDAO_GEOSITE_PATH"
-                    .to_string(),
-            ));
-        }
+        let (rules, suspended_rules) = geo_rules::take_rules(&mut config)?;
         // Compile the kernel plan before any listener or reload state is
         // touched. A compiler limit is a fast-path-only failure: log it and
         // keep the userspace configuration authoritative.
@@ -2231,6 +2224,7 @@ impl EngineState {
         let mut state = Self {
             config: Arc::new(config),
             rules,
+            suspended_rules,
             fast_path_plan,
             outbounds,
             groups,
@@ -2517,7 +2511,7 @@ impl EngineState {
     ) -> Result<(PreparedProviderUpdate, Option<Arc<Self>>), ProviderRefreshError> {
         let mut prepared =
             self.config
-                .prepare_provider_update(self.rules.rules(), source, name, bytes)?;
+                .prepare_provider_update(&self.rules_for_update(), source, name, bytes)?;
         let candidate = prepared
             .config
             .take()
@@ -2546,8 +2540,18 @@ impl EngineState {
     pub(crate) fn stage_geo_refresh(
         &self,
     ) -> Result<Option<(PreparedGeoUpdate, Arc<Self>)>, CoreError> {
+        // Pending databases have a separate retry path. Avoid rebuilding the full
+        // rule list on every poll when no managed source can refresh periodically.
+        if !self.config.geo_refresh_enabled()
+            || GeoDatabase::ALL.into_iter().all(|db| {
+                self.config.geo_pending(db) || !self.config.geox_url.contains_key(db.key())
+            })
+        {
+            return Ok(None);
+        }
         let prepared = crate::with_geo_fetcher(Some(self), |fetch| {
-            self.config.prepare_geo_refresh(self.rules.rules(), fetch)
+            self.config
+                .prepare_geo_refresh(&self.rules_for_update(), fetch)
         })?;
         let Some(mut prepared) = prepared else {
             return Ok(None);
@@ -4470,16 +4474,6 @@ fn to_proxy_protocols(protocols: InboundProtocols) -> xudao_proxy::Protocols {
         socks: protocols.socks,
         http: protocols.http,
     }
-}
-
-fn config_has_geo_rules(rules: &[xudao_rules::Rule]) -> bool {
-    rules.iter().any(|rule| match rule {
-        xudao_rules::Rule::GeoIp { .. } | xudao_rules::Rule::GeoSite { .. } => true,
-        xudao_rules::Rule::And { rules, .. }
-        | xudao_rules::Rule::Or { rules, .. }
-        | xudao_rules::Rule::Not { rules, .. } => config_has_geo_rules(rules),
-        _ => false,
-    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
