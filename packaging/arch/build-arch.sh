@@ -20,6 +20,7 @@ template="$script_dir/PKGBUILD"
 output_dir="$repo_root/target/packages"
 version=""
 pkgrel=$(sed -n 's/^pkgrel=//p' "$template")
+host_deps=0
 
 usage() {
     cat <<'EOF'
@@ -32,6 +33,7 @@ Options:
   --output DIR      Output directory (default: target/packages)
   --version VERSION Package version (default: cargo pkgid -p xudao)
   --pkgrel N        Positive package release number (default: PKGBUILD)
+  --host-deps       Use host-provided dependencies and skip pacman dependency checks
   -h, --help        Show this help
 
 Environment:
@@ -56,6 +58,10 @@ while [ "$#" -gt 0 ]; do
         --pkgrel) pkgrel=$2 ;;
         esac
         shift 2
+        ;;
+    --host-deps)
+        host_deps=1
+        shift
         ;;
     -h | --help)
         usage
@@ -92,12 +98,20 @@ case "$version" in
 esac
 pkgver=$(printf '%s' "$version" | tr '-' '_')
 
-for tool in makepkg bsdtar cargo; do
-    command -v "$tool" >/dev/null 2>&1 || {
-        echo "error: $tool is required" >&2
-        exit 1
-    }
-done
+require_tools() {
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null 2>&1 || {
+            echo "error: $tool is required" >&2
+            exit 1
+        }
+    done
+}
+
+require_tools makepkg bsdtar cargo
+if [ "$host_deps" -eq 1 ]; then
+    # The recipe's xtask checks nightly Cargo and rustc, rust-src and bpf-linker.
+    require_tools fakeroot zstd git cc ar strip readelf python3
+fi
 if [ "$(id -u)" -eq 0 ]; then
     echo "error: makepkg must not run as root" >&2
     exit 1
@@ -154,13 +168,18 @@ sed -e "s|^pkgver=.*|pkgver=$pkgver|" \
     -e "s|^sha256sums=.*|sha256sums=('$archive_sha')|" \
     "$template" >"$stage/PKGBUILD"
 
+arch=$(uname -m)
 (
     cd "$stage"
+    set -- --check --nosign
+    if [ "$host_deps" -eq 1 ]; then
+        export CARCH="$arch"
+        set -- "$@" --nodeps
+    fi
     PKGDEST="$PWD" SRCDEST="$PWD" BUILDDIR="$PWD" LOGDEST="$PWD" SRCPKGDEST="$PWD" \
-        makepkg --check --nosign
+        makepkg "$@"
 )
 
-arch=$(uname -m)
 pkg_file="$stage/$pkgname-$pkgver-$pkgrel-$arch$PKGEXT"
 [ -f "$pkg_file" ] || {
     echo "error: makepkg did not produce $pkg_file" >&2
