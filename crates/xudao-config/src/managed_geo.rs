@@ -330,6 +330,29 @@ impl ManagedGeo {
         )
     }
 
+    // Only compile the pending entry here. A failure in its peer must not trigger a download.
+    fn compile_pending(
+        &mut self,
+        db: Database,
+        bytes: &[u8],
+        config: &Config,
+        rules: Vec<Rule>,
+    ) -> Result<Vec<Rule>, ConfigError> {
+        let load_site = || GeoSiteData::decode(bytes, &"from the managed cache").map(Some);
+        let rules = geo::expand_with_geo_data(
+            rules,
+            Database::ALL.map(|other| other != db),
+            |codes| geo::decode_geoip_data(bytes, &"from the managed cache", codes).map(Some),
+            load_site,
+            &mut Vec::new(),
+        )?;
+        if db == Database::Site {
+            self.dns =
+                geo::compile_dns_geosites(&config.dns, &rules, true, load_site)?.map(Arc::new);
+        }
+        Ok(rules)
+    }
+
     pub(crate) fn prepare_dns(&mut self, config: &Config) -> Result<(), ConfigError> {
         if self.dns.is_none() && !self.pending[Database::Site.index()] {
             let available = self.paths[Database::Site.index()].is_some()
@@ -448,16 +471,31 @@ impl Config {
         if !geo.allow_refresh {
             return Ok(None);
         }
+        let unexpanded = |changed| {
+            rules
+                .iter()
+                .cloned()
+                .map(|rule| unexpand(rule, changed))
+                .collect()
+        };
+        let mut adopted = None;
         let (mut changed, downloads) = if let Some(db) = retry {
             let i = db.index();
             if !geo.pending[i] || !geo.required(db, self, rules) {
                 return Ok(None);
             }
             let mut changed = geo.observe_refresh(self, rules)?;
-            let mut downloads = [false; 2];
-            downloads[i] = geo.entry(db).is_none();
-            geo.pending[i] = false;
             changed[i] = true;
+            if let Some(bytes) = geo.read(db)? {
+                // A check using the same origin may have validated a different set of codes.
+                adopted = geo
+                    .compile_pending(db, &bytes, self, unexpanded(changed))
+                    .ok();
+                changed[i] = adopted.is_none();
+            }
+            let mut downloads = [false; 2];
+            downloads[i] = changed[i];
+            geo.pending[i] = false;
             (changed, downloads)
         } else {
             let Some(interval) = self.geo_refresh_interval() else {
@@ -481,15 +519,10 @@ impl Config {
         }
         let (mut geo, publication) = geo.prepare(self, fetch, now, downloads, None)?;
         let mut config = self.clone();
-        let mut warnings = Vec::new();
-        config.rules = geo.expand(
-            rules
-                .iter()
-                .cloned()
-                .map(|rule| unexpand(rule, changed))
-                .collect(),
-            &mut warnings,
-        )?;
+        config.rules = adopted.unwrap_or_else(|| unexpanded(changed));
+        if changed.contains(&true) {
+            config.rules = geo.expand(config.rules, &mut Vec::new())?;
+        }
         if changed[Database::Site.index()] {
             geo.dns = None;
             geo.prepare_dns(&config)?;
@@ -918,6 +951,61 @@ rules:
         let error = retry(&no_fetch).err().unwrap();
         assert!(error.to_string().contains("[geo-cache-conflict]"));
         assert!(active.geo_pending(Database::Site));
+    }
+
+    #[test]
+    fn pending_geosite_refetches_when_another_profile_cached_only_its_own_codes() {
+        let other = format!("{SETTINGS}{BOTH}");
+        for text in [
+            format!("{SETTINGS}{}", BOTH.replace("ROUTING", "DNS")),
+            format!("{SETTINGS}{DNS}{BOTH}"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let base = directory.path();
+            let active = prepare(base, &text, &defer)
+                .unwrap()
+                .publish()
+                .unwrap()
+                .config;
+            assert!(active.geo_pending(Database::Site));
+            prepare(base, &other, &|url, _| match url.path() {
+                "/ip" => Ok(ip(2)),
+                "/site" => Ok(site("old.invalid", false)),
+                _ => panic!("unexpected geo database requested"),
+            })
+            .unwrap()
+            .publish()
+            .unwrap();
+            let previous = fs::read(base.join(BUNDLE_FILE)).unwrap();
+            let retry = |include_dns| {
+                let calls = Cell::new(0);
+                let result =
+                    active.prepare_pending_geo(&active.rules, Database::Site, &|url, _| {
+                        assert_eq!(url.path(), "/site");
+                        calls.set(calls.get() + 1);
+                        Ok(site("fresh.invalid", include_dns))
+                    });
+                assert_eq!(calls.get(), 1);
+                result
+            };
+            assert!(retry(false).is_err());
+            assert!(!base.join(".xudao-geo/.staged").exists());
+            let update = retry(true).unwrap().unwrap();
+            assert_eq!(fs::read(base.join(BUNDLE_FILE)).unwrap(), previous);
+            let recovered = install(update);
+            assert!(!recovered.geo_pending(Database::Site));
+            assert!(recovered.geo_pending(Database::Ip));
+            assert!(
+                matches!(&recovered.rules[1], Rule::GeoSiteSet { matcher, .. } if matcher.matches("fresh.invalid"))
+            );
+            let peer = recovered
+                .prepare_pending_geo(&recovered.rules, Database::Ip, &no_fetch)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(peer.config.rules[0], Rule::GeoIpSet { .. }));
+            let cached = prepare(base, &text, &no_fetch).unwrap();
+            assert_eq!(cached.loaded.config.rules, peer.config.rules);
+        }
     }
 
     #[test]
