@@ -22,6 +22,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
+      - name: Test release scripts
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Check the Arch recipe, staging and eBPF object verifier
         run: |
           test "$(id -u)" -ne 0
