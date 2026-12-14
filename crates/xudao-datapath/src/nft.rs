@@ -930,7 +930,6 @@ fn capture_script(
     capture: Capture<'_>,
     tcp: TcpRules,
 ) -> String {
-    let exclusions = output_exclusions(capture.route_exclude());
     let dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
     let tproxy = tproxy_rules(port, ipv6_tcp, capture.hijack_tcp_dns());
@@ -1007,14 +1006,12 @@ fn capture_script(
         type nat hook output priority -100; policy accept;
         meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{exclusions}{dns_nat}{v6_nat_return}        ip daddr {{ {local_v4} }} return
-        ip6 daddr {{ {local_v6} }} return
+{dns_nat}{v6_nat_return}        ip daddr {{ {v4} }} return
+        ip6 daddr {{ {v6} }} return
 {tcp_selection}        meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
     }}
 {udp_output}{quic_output}{extra_chains}{tcp_chains}}}
 "#,
-        local_v4 = BYPASS_V4.join(", "),
-        local_v6 = BYPASS_V6.join(", "),
         tcp_guard = tcp.direct_guard,
         tcp_loopback = tcp.loopback,
         tcp_selection = tcp.selection,
@@ -1060,26 +1057,6 @@ fn direct_rules() -> String {
     format!(
         "        ct mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} accept\n        meta mark {DIRECT_MARK:#x} ct state new jump {ADMISSION_CHAIN}\n        meta mark {DIRECT_MARK:#x} meta mark set 0\n"
     )
-}
-
-/// Explicit route exclusions also exempt DNS. The generic private ranges stay
-/// after DNS so a local query to e.g. a LAN resolver is still intercepted.
-fn output_exclusions(exclude: &[IpNet]) -> String {
-    let mut rules = String::new();
-    for (proto, ipv4) in [("ip", true), ("ip6", false)] {
-        let nets = exclude
-            .iter()
-            .filter(|net| matches!(net, IpNet::V4(_)) == ipv4)
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        if !nets.is_empty() {
-            rules.push_str(&format!(
-                "        {proto} daddr {{ {} }} return\n",
-                nets.join(", ")
-            ));
-        }
-    }
-    rules
 }
 
 /// DNS needs a terminal action before the generic local TCP redirect.
@@ -1902,10 +1879,10 @@ mod tests {
     }
 
     #[test]
-    fn route_excludes_are_added_to_both_families() {
+    fn local_dns_precedes_route_excludes_for_both_families() {
         let excludes: Vec<IpNet> = vec![
-            "203.0.113.0/24".parse().expect("v4"),
-            "2001:db8::/32".parse().expect("v6"),
+            "0.0.0.0/0".parse().expect("v4"),
+            "::/0".parse().expect("v6"),
         ];
         let udp = UdpCapture {
             device: "xudao0",
@@ -1915,9 +1892,10 @@ mod tests {
         };
         let script = script(7891, Some(dns(1053, false)), false, true, Tun(udp));
         let nat = chain_body(&script, "output_nat");
-        let (excluded, generic) = nat.split_once("th dport 53").unwrap();
-        assert!(excluded.contains("ip daddr { 203.0.113.0/24 } return"));
-        assert!(excluded.contains("ip6 daddr { 2001:db8::/32 } return"));
+        let (dns, generic) = nat.rsplit_once("th dport 53").unwrap();
+        assert!(!dns.contains("daddr"));
+        assert!(generic.contains("0.0.0.0/0"));
+        assert!(generic.contains("::/0"));
         assert!(generic.contains("192.168.0.0/16"));
         assert!(generic.contains("fc00::/7"));
         let pre = chain_body(&script, "prerouting");
