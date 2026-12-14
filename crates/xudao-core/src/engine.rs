@@ -1948,7 +1948,7 @@ impl Engine {
                 ),
             };
             let dns_capture = dns.as_ref().map(|service| DnsCapture {
-                listen: service.listen_addr(),
+                listen: service.capture_addr(),
                 hijack_udp: tun.hijacks_dns(Network::Udp),
                 hijack_tcp: tun.hijacks_dns(Network::Tcp),
             });
@@ -1990,7 +1990,7 @@ impl Engine {
             egress = pending_egress.map(|pending| pending.start(""));
             let dns_listener = dns
                 .as_ref()
-                .map(|service| DnsListener::new(service.listen_addr(), service.ipv6_only()));
+                .map(|service| DnsListener::new(service.capture_addr(), service.ipv6_only()));
             for inbound in &state.config.inbounds {
                 if !inbound.transparent {
                     continue;
