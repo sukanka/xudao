@@ -147,7 +147,7 @@ async fn primary_loopbacks_and_wildcards_only_add_missing_sockets() -> io::Resul
             let listen = SocketAddr::new(ip.parse().expect("listen IP"), 0);
             let listeners = Listeners::bind(listen, None)?;
             let (tcp_v6_only, udp_v6_only) = listeners.ipv6_only;
-            let expected = |only_v6| if ip == "::" && !only_v6 { 1 } else { 2 };
+            let expected = |only_v6: bool| if ip == "::" && !only_v6 { 1 } else { 2 };
             let listeners = listeners.with_loopbacks(None)?;
             assert_eq!(listeners.tcp.len(), expected(tcp_v6_only));
             assert_eq!(listeners.udp.len(), expected(udp_v6_only));
