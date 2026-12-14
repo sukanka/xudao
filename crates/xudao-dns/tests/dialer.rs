@@ -101,7 +101,7 @@ impl DnsDatagramSession for MockDatagram {
         }
         let mut response = support::response_bytes(message, self.address);
         match self.proxy.as_str() {
-            "truncated" | "bad-id" => {
+            "truncated" | "xudp" | "bad-id" => {
                 response[2] |= 0x02;
                 response.truncate(12);
                 if self.proxy == "bad-id" {
@@ -126,7 +126,11 @@ impl DnsDatagramSession for MockDatagram {
     }
 
     fn tcp_proxy(&self) -> Option<&str> {
-        (self.proxy == "truncated").then_some("selected-member")
+        matches!(self.proxy.as_str(), "truncated" | "xudp").then_some("selected-member")
+    }
+
+    fn tcp_peer_ip(&self) -> Option<IpAddr> {
+        (self.proxy == "xudp").then(|| "2001:db8::53".parse().expect("peer IP"))
     }
 }
 
@@ -237,6 +241,19 @@ async fn proxied_udp_truncation_retries_tcp_on_the_selected_member() {
         [
             dial_record(Transport::Udp, "truncated", "dns.example", 5300),
             dial_record(Transport::Tcp, "selected-member", "dns.example", 5300),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn proxied_udp_truncation_reuses_the_bootstrapped_ip_on_the_selected_member() {
+    let (result, log) = resolve_udp(["udp://dns.example:5300#xudp"]).await;
+    assert_eq!(result.expect("TCP answer"), [IpAddr::from([192, 0, 2, 48])]);
+    assert_eq!(
+        log,
+        [
+            dial_record(Transport::Udp, "xudp", "dns.example", 5300),
+            dial_record(Transport::Tcp, "selected-member", "2001:db8::53", 5300),
         ]
     );
 }

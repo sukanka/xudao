@@ -136,3 +136,77 @@ fn dns_selections_pin_leaves_and_follow_live_mode_unless_overridden() {
         "Edge"
     );
 }
+
+#[tokio::test]
+async fn xudp_dns_tcp_retry_keeps_the_bootstrapped_peer_and_selected_leaf() {
+    const MUX: u8 = 3;
+    const TCP: u8 = 1;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let config = xudao_config::parse_mihomo(&format!(
+        r#"
+mixed-port: 7890
+hosts: {{resolver.test: 192.0.2.53}}
+dns:
+  enable: true
+  strict: true
+  use-hosts: true
+  use-system-hosts: false
+  nameserver: ['udp://resolver.test:5353#pool']
+proxies:
+  - {{name: edge, type: vless, server: 127.0.0.1, port: {port}, uuid: 00000000-0000-0000-0000-000000000000, udp: true, packet-encoding: xudp}}
+proxy-groups:
+  - {{name: pool, type: select, proxies: [edge, REJECT]}}
+"#
+    ))
+    .unwrap();
+    let engine = Engine::new(config.config).unwrap();
+    let state = engine.current();
+    let serve = async {
+        let mut query = Vec::new();
+        for command in [MUX, TCP] {
+            let (mut peer, _) = proxy.accept().await.unwrap();
+            let mut header = [0; 19];
+            peer.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[18], command);
+            if command == MUX {
+                let mut meta = [0; 7];
+                peer.read_exact(&mut meta).await.unwrap();
+                assert_eq!(meta, [0, 12, 0, 0, 1, 1, 2]); // XUDP NEW, DATA, UDP.
+            }
+            let mut target = [0; 7];
+            peer.read_exact(&mut target).await.unwrap();
+            assert_eq!(target, [0x14, 0xe9, 1, 192, 0, 2, 53]); // Port 5353, IPv4.
+            let mut wire = vec![0; usize::from(peer.read_u16().await.unwrap())];
+            peer.read_exact(&mut wire).await.unwrap();
+            let request = Message::from_vec(&wire).unwrap();
+            let mut reply = Message::response(request.metadata.id, OpCode::Query);
+            reply.add_query(request.queries[0].clone());
+            peer.write_all(&[0, 0]).await.unwrap();
+            if command == MUX {
+                query = wire;
+                engine.select_group("pool", "REJECT").unwrap();
+                reply.metadata.truncation = true;
+                // XUDP KEEP with the original numeric reply source.
+                peer.write_all(&[0, 12, 0, 0, 2, 1, 2]).await.unwrap();
+                peer.write_all(&target).await.unwrap();
+            } else {
+                assert_eq!(wire, query);
+                reply.add_answer(Record::from_rdata(
+                    request.queries[0].name().clone(),
+                    60,
+                    RData::A(A::new(192, 0, 2, 7)),
+                ));
+            }
+            let wire = reply.to_vec().unwrap();
+            peer.write_u16(wire.len() as u16).await.unwrap();
+            peer.write_all(&wire).await.unwrap();
+        }
+    };
+    let (_, result) = timeout(Duration::from_secs(3), async {
+        tokio::join!(serve, state.resolver.resolve("client.test", RecordType::A))
+    })
+    .await
+    .expect("XUDP DNS retry deadline");
+    assert_eq!(result.unwrap(), [IpAddr::from([192, 0, 2, 7])]);
+}

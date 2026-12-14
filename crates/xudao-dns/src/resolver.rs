@@ -73,6 +73,12 @@ pub trait DnsDatagramSession: Send {
     fn tcp_proxy(&self) -> Option<&str> {
         None
     }
+
+    /// The locally bootstrapped upstream IP to reuse on a TCP retry.
+    /// `None` keeps the configured host.
+    fn tcp_peer_ip(&self) -> Option<IpAddr> {
+        None
+    }
 }
 
 /// Opens a byte stream or datagram session to a DNS upstream.
@@ -1719,7 +1725,9 @@ impl Resolver {
             session.tcp_proxy().unwrap_or(proxy)
         }
         .to_owned();
+        let peer_ip = session.tcp_peer_ip().map(|ip| ip.to_string());
         drop(session);
+        let host = peer_ip.as_deref().unwrap_or(host);
         let mut stream = timeout(
             self.connect_timeout,
             self.dial_proxied(&proxy, host, port, label),

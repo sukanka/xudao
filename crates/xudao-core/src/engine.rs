@@ -3023,7 +3023,7 @@ impl EngineState {
     ) -> Result<Box<dyn DnsDatagramSession>, DnsError> {
         let (outbound_name, outbound, mut target) =
             self.dns_route(proxy, host, port, Network::Udp)?;
-        if let ProxyOutbound::Vless {
+        let tcp_peer_ip = if let ProxyOutbound::Vless {
             udp: VlessUdpMode::Xudp,
             ..
         } = outbound
@@ -3040,7 +3040,10 @@ impl EngineState {
                 .next()
                 .ok_or_else(|| DnsError::NoAddresses(domain.to_owned()))?;
             target.host = TargetHost::Ip(address);
-        }
+            Some(address)
+        } else {
+            None
+        };
         let bootstrap_dialer;
         let dialer = if matches!(outbound, ProxyOutbound::Direct) && target.domain().is_some() {
             bootstrap_dialer = self.dns_bootstrap_dialer();
@@ -3060,6 +3063,7 @@ impl EngineState {
         Ok(Box::new(EngineDnsDatagramSession {
             session,
             outbound_name: outbound_name.to_owned(),
+            tcp_peer_ip,
         }))
     }
 
@@ -4243,6 +4247,7 @@ impl DnsDialer for EngineDnsDialer {
 struct EngineDnsDatagramSession {
     session: Box<dyn UdpSession>,
     outbound_name: String,
+    tcp_peer_ip: Option<IpAddr>,
 }
 
 #[async_trait]
@@ -4267,6 +4272,10 @@ impl DnsDatagramSession for EngineDnsDatagramSession {
 
     fn tcp_proxy(&self) -> Option<&str> {
         Some(&self.outbound_name)
+    }
+
+    fn tcp_peer_ip(&self) -> Option<IpAddr> {
+        self.tcp_peer_ip
     }
 }
 
