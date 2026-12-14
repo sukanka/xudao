@@ -1,6 +1,3 @@
-#[path = "../../tests/support/mod.rs"]
-mod support;
-
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::AtomicUsize;
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,8 @@ pub enum DnsMode {
 
 pub struct ResolverOptions {
     pub mode: DnsMode,
+    /// Require a non-DIRECT leaf for all client and target DNS exchanges.
+    pub strict: bool,
     /// Route untagged regular upstreams by their endpoint, not the question name.
     pub respect_rules: bool,
     pub nameservers: Vec<String>,
@@ -190,6 +192,7 @@ impl Default for ResolverOptions {
     fn default() -> Self {
         Self {
             mode: DnsMode::Normal,
+            strict: false,
             respect_rules: false,
             nameservers: Vec::new(),
             fallback: Vec::new(),
@@ -283,6 +286,7 @@ struct BootstrapEntry {
 
 pub struct Resolver {
     mode: DnsMode,
+    strict: bool,
     respect_rules: bool,
     normal: Arc<NameserverSet>,
     fallback: Option<Arc<NameserverSet>>,
@@ -330,14 +334,27 @@ impl Resolver {
         let fallback = build_nameserver_set(&options.fallback, options.respect_rules)?;
         let direct = build_nameserver_set(&options.direct_nameservers, options.respect_rules)?;
 
-        let normal = nameservers
-            .clone()
-            .or_else(|| default_set.clone())
-            .unwrap_or_else(public_nameserver_set);
-        let proxy_resolution_sets =
-            build_proxy_resolution_sets(proxy_servers.as_ref(), default_set.as_ref(), &normal);
-        let bootstrap = build_bootstrap(default_set.as_ref());
+        // Infrastructure sets must not become regular candidates (or vice versa)
+        // just because a strict configuration left one side empty.
+        let normal = if options.strict {
+            nameservers.unwrap_or_else(|| NameserverSet::new(Vec::new()))
+        } else {
+            nameservers
+                .or_else(|| default_set.clone())
+                .unwrap_or_else(public_nameserver_set)
+        };
+        let proxy_resolution_sets = build_proxy_resolution_sets(
+            proxy_servers.as_ref(),
+            default_set.as_ref(),
+            (!options.strict).then_some(&normal),
+        );
         let system = load_system_resolvers(&options, &mut warnings);
+        let bootstrap = build_bootstrap(
+            default_set.as_ref(),
+            proxy_servers.as_ref(),
+            options.strict,
+            &system,
+        );
 
         let policy = build_policy(&options, &mut warnings)?;
 
@@ -399,6 +416,7 @@ impl Resolver {
 
         Ok(Self {
             mode: options.mode,
+            strict: options.strict,
             respect_rules: options.respect_rules,
             normal,
             fallback,
@@ -431,6 +449,11 @@ impl Resolver {
     pub fn with_socket_policy(mut self, sockets: OutboundSockets) -> Self {
         self.sockets = sockets;
         self
+    }
+
+    /// Whether client and target queries must use a proxied DNS route.
+    pub fn strict(&self) -> bool {
+        self.strict
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -486,8 +509,8 @@ impl Resolver {
     }
 
     /// Resolve a proxy server host. This is always direct, never uses fake-IP,
-    /// and follows proxy-server-nameservers -> default-nameservers ->
-    /// nameservers order.
+    /// tries proxy-server-nameservers then default-nameservers. Only non-strict
+    /// configurations can fall back to the regular nameservers.
     pub async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         let host = host.trim();
         let host = host
@@ -499,6 +522,13 @@ impl Resolver {
         }
 
         let (host, addresses) = self.host_lookup(host);
+        if self.strict && addresses.is_empty() && self.proxy_resolution_sets.is_empty() {
+            self.trace_path(None, "proxy-bootstrap", "missing");
+            return Err(DnsError::Policy("no explicit proxy server bootstrap"));
+        }
+        if !addresses.is_empty() {
+            self.trace_path(None, "proxy-bootstrap", "hosts");
+        }
         self.resolve_from_sets(
             host,
             addresses,
@@ -509,9 +539,8 @@ impl Resolver {
         .await
     }
 
-    /// Resolve a direct target hostname. Uses `direct-nameserver` when
-    /// configured, optionally following `nameserver-policy`; otherwise follows
-    /// the normal policy path.
+    /// Resolve a direct target hostname. Strict mode always uses the same
+    /// policy as proxied targets, ignoring `direct-nameserver`.
     pub async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         self.resolve_direct_family(host, None).await
     }
@@ -558,28 +587,35 @@ impl Resolver {
         }
 
         let (host, addresses) = self.host_lookup(host);
-        let policy_match = self.policy.match_domain(host);
-        let mut candidates: Vec<Arc<NameserverSet>> = Vec::new();
-        if let Some(direct) = direct {
-            if self.direct_follow_policy
-                && let Some(set) = policy_match
-            {
-                push_unique(&mut candidates, set);
+        let candidates = self.candidate_sets(host, direct);
+        self.resolve_from_sets(host, addresses, &candidates, false, qtypes)
+            .await
+    }
+
+    fn candidate_sets(
+        &self,
+        name: &str,
+        direct: Option<&Arc<NameserverSet>>,
+    ) -> Vec<Arc<NameserverSet>> {
+        let direct = direct.filter(|_| !self.strict);
+        let mut candidates = Vec::new();
+        if (direct.is_none() || self.direct_follow_policy)
+            && let Some(set) = self.policy.match_domain(name)
+        {
+            self.trace_path(Some(set.id()), "policy", "matched");
+            candidates.push(set);
+            if self.strict {
+                return candidates;
             }
-            push_unique(&mut candidates, Arc::clone(direct));
-            push_unique(&mut candidates, Arc::clone(&self.normal));
-        } else {
-            if let Some(set) = policy_match {
-                push_unique(&mut candidates, set);
-            }
-            push_unique(&mut candidates, Arc::clone(&self.normal));
         }
+        if let Some(direct) = direct {
+            push_unique(&mut candidates, Arc::clone(direct));
+        }
+        push_unique(&mut candidates, Arc::clone(&self.normal));
         if let Some(fallback) = &self.fallback {
             push_unique(&mut candidates, Arc::clone(fallback));
         }
-
-        self.resolve_from_sets(host, addresses, &candidates, false, qtypes)
-            .await
+        candidates
     }
 
     fn query_types(&self) -> &'static [RecordType] {
@@ -891,22 +927,9 @@ impl Resolver {
         request_bytes: &[u8],
         name: &str,
     ) -> Result<Vec<u8>, DnsError> {
-        let policy_match = self.policy.match_domain(name);
-        let mut candidates: Vec<Arc<NameserverSet>> = Vec::new();
-        match policy_match {
-            Some(set) => {
-                push_unique(&mut candidates, set);
-                push_unique(&mut candidates, Arc::clone(&self.normal));
-            }
-            None => push_unique(&mut candidates, Arc::clone(&self.normal)),
-        }
-        if let Some(fallback) = &self.fallback {
-            push_unique(&mut candidates, Arc::clone(fallback));
-        }
-
         let request_id = request.metadata.id;
         let mut last_error = None;
-        for set in candidates {
+        for set in self.candidate_sets(name, None) {
             match self
                 .query_set_cached(request, request_bytes, request_id, &set)
                 .await
@@ -955,6 +978,20 @@ impl Resolver {
         Ok(response)
     }
 
+    fn trace_path(&self, set_id: Option<u64>, path: &'static str, outcome: &'static str) {
+        static EVENTS: AtomicU64 = AtomicU64::new(0);
+        if !(self.strict || self.respect_rules)
+            || !tracing::enabled!(target: "xudao_dns", tracing::Level::DEBUG)
+        {
+            return;
+        }
+        let count = EVENTS.fetch_add(1, Ordering::Relaxed);
+        if count < 8 || count.is_multiple_of(1024) {
+            tracing::debug!(target: "xudao_dns", strict = self.strict, respect_rules = self.respect_rules,
+                set_id, path, outcome, "DNS resolver path");
+        }
+    }
+
     fn upstream_route(
         &self,
         server: &Nameserver,
@@ -964,27 +1001,46 @@ impl Resolver {
         let by_rules = self.respect_rules
             && server.proxy.is_none()
             && !matches!(server.kind, NameserverKind::System);
-        let pinned = !direct_only && by_rules;
+        let pinned =
+            !direct_only && (by_rules || (self.strict && server.effective_proxy().is_some()));
+        if self.strict && !direct_only && !pinned {
+            return Err(DnsError::Policy("a proxied upstream is required"));
+        }
+        let mut kind = endpoint.clone();
         let proxy = if pinned {
-            let (host, port, udp) = endpoint
+            // URL authorities retain IPv6 brackets. Selection and dialing must
+            // both see the literal IP, not a hostname that needs bootstrap.
+            if let NameserverKind::Https { host, .. } = &mut kind
+                && host.starts_with('[')
+            {
+                *host = host.trim_matches(['[', ']']).to_owned();
+            }
+            let (host, port, udp) = kind
                 .endpoint()
                 .ok_or(DnsError::Policy("unexpanded system resolver"))?;
             let dialer = self.dialer.as_deref().ok_or_else(|| {
                 DnsError::Unsupported("DNS route selection requires a dialer".into())
             })?;
             let leaf = dialer.select_upstream(server.proxy.as_deref(), &host, port, udp)?;
-            if leaf.trim().is_empty() || leaf.eq_ignore_ascii_case("REJECT") {
+            if leaf.is_empty() || leaf.trim() != leaf || leaf.eq_ignore_ascii_case("REJECT") {
                 return Err(DnsError::Policy("invalid DNS upstream route"));
             }
-            Some(leaf)
+            if leaf.eq_ignore_ascii_case("DIRECT") {
+                if self.strict {
+                    return Err(DnsError::Policy("upstream route resolves to DIRECT"));
+                }
+                // Only hostname UDP needs a delegate for direct bootstrap.
+                matches!(endpoint, NameserverKind::UdpHost { .. }).then_some(leaf)
+            } else {
+                Some(leaf)
+            }
+        } else if self.strict || self.respect_rules {
+            server.effective_proxy().map(str::to_owned)
         } else {
             server.proxy.clone()
         };
         Ok(UpstreamRoute {
-            server: Nameserver {
-                kind: endpoint.clone(),
-                proxy,
-            },
+            server: Nameserver { kind, proxy },
             pinned,
         })
     }
@@ -1004,6 +1060,17 @@ impl Resolver {
             if direct_only && server.effective_proxy().is_some() {
                 continue;
             }
+            let path = if direct_only {
+                "proxy-bootstrap"
+            } else if server.proxy.is_some() {
+                "selector"
+            } else if matches!(server.kind, NameserverKind::System) {
+                "system"
+            } else if self.respect_rules {
+                "rules"
+            } else {
+                "untagged"
+            };
             let servers = match &server.kind {
                 NameserverKind::System => {
                     if self.system.servers.is_empty() {
@@ -1024,11 +1091,18 @@ impl Resolver {
                     Ok(route) => route,
                     Err(error) if error.is_socket_policy_error() => return Err(error),
                     Err(error) => {
+                        self.trace_path(Some(set.id()), path, error.code());
                         remember_dns_error(&mut last_error, error);
                         continue;
                     }
                 };
                 let nameserver = &route.server;
+                let outcome = if nameserver.effective_proxy().is_some() {
+                    "proxy"
+                } else {
+                    "direct"
+                };
+                self.trace_path(Some(set.id()), path, outcome);
                 let label = nameserver.to_string();
                 let mut budget = self.connect_timeout + self.read_timeout;
                 if matches!(
@@ -1054,6 +1128,9 @@ impl Resolver {
                                 if let Err(error) = validate_address_response(&message, host, qtype)
                                 {
                                     remember_dns_error(&mut last_error, error);
+                                    if self.strict && !direct_only {
+                                        continue;
+                                    }
                                     break 'servers;
                                 }
                             }
@@ -1076,6 +1153,9 @@ impl Resolver {
             }
         }
 
+        if !attempted && self.strict {
+            return Err(last_error.unwrap_or(DnsError::Policy("no eligible DNS upstream")));
+        }
         if !attempted {
             return Err(DnsError::Resolve(
                 "no direct DNS upstream is available".to_string(),
@@ -1393,12 +1473,19 @@ impl Resolver {
     pub async fn bootstrap_host(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         let (host, addresses) = self.host_lookup(host);
         if !addresses.is_empty() {
+            self.trace_path(None, "server-bootstrap", "hosts");
             return Ok(addresses.to_vec());
         }
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         if let Some(addresses) = self.bootstrap_cache_get(&host) {
+            self.trace_path(None, "server-bootstrap", "cache");
             return Ok(addresses);
         }
+        if self.bootstrap.is_empty() {
+            self.trace_path(None, "server-bootstrap", "missing");
+            return Err(DnsError::Policy("no explicit DNS server bootstrap"));
+        }
+        self.trace_path(Some(self.bootstrap.id()), "server-bootstrap", "direct");
 
         let mut last_error = None;
         for qtype in [RecordType::A, RecordType::AAAA] {
@@ -1789,7 +1876,7 @@ fn public_nameserver_set() -> Arc<NameserverSet> {
 fn build_proxy_resolution_sets(
     proxy_servers: Option<&Arc<NameserverSet>>,
     default_set: Option<&Arc<NameserverSet>>,
-    normal: &Arc<NameserverSet>,
+    normal: Option<&Arc<NameserverSet>>,
 ) -> Vec<Arc<NameserverSet>> {
     let mut sets = Vec::new();
     if let Some(set) = proxy_servers {
@@ -1798,7 +1885,9 @@ fn build_proxy_resolution_sets(
     if let Some(set) = default_set {
         push_unique(&mut sets, Arc::clone(set));
     }
-    push_unique(&mut sets, Arc::clone(normal));
+    if let Some(set) = normal {
+        push_unique(&mut sets, Arc::clone(set));
+    }
     sets
 }
 
@@ -1808,22 +1897,37 @@ fn push_unique(sets: &mut Vec<Arc<NameserverSet>>, set: Arc<NameserverSet>) {
     }
 }
 
-fn build_bootstrap(default_set: Option<&Arc<NameserverSet>>) -> Arc<NameserverSet> {
+fn build_bootstrap(
+    default_set: Option<&Arc<NameserverSet>>,
+    proxy_servers: Option<&Arc<NameserverSet>>,
+    strict: bool,
+    system: &SystemResolvers,
+) -> Arc<NameserverSet> {
     let mut servers = Vec::new();
-    if let Some(set) = default_set {
+    let mut system_servers = system.servers.as_slice();
+    // Only use endpoints that cannot require recursive hostname bootstrap.
+    for set in default_set
+        .into_iter()
+        .chain(proxy_servers.filter(|_| strict))
+    {
         for server in set.servers() {
-            if server.is_proxied() {
+            if server.effective_proxy().is_some() || (!strict && server.is_proxied()) {
                 continue;
             }
-            if matches!(
-                &server.kind,
-                NameserverKind::Udp(_) | NameserverKind::Tcp(_)
-            ) {
-                servers.push(server.clone());
+            match server.kind {
+                NameserverKind::Udp(_) | NameserverKind::Tcp(_) => servers.push(Nameserver {
+                    kind: server.kind.clone(),
+                    proxy: None,
+                }),
+                NameserverKind::System if strict => {
+                    // Repeated system entries must not multiply the entire resolver file.
+                    servers.extend_from_slice(std::mem::take(&mut system_servers));
+                }
+                _ => {}
             }
         }
     }
-    if servers.is_empty() {
+    if servers.is_empty() && !strict {
         public_nameserver_set()
     } else {
         NameserverSet::new(servers)
@@ -1842,6 +1946,10 @@ fn build_policy(
         match build_nameserver_set(values, options.respect_rules)? {
             Some(set) => {
                 builder.add_rule(pattern.clone(), set);
+            }
+            None if options.strict => {
+                // Even an empty match is terminal: do not expose the question to another set.
+                builder.add_rule(pattern.clone(), NameserverSet::new(Vec::new()));
             }
             None => warnings.push(format!(
                 "dns.nameserver-policy: rule `{pattern}` has no usable upstreams; skipping it"
@@ -2076,7 +2184,8 @@ fn validate_address_response(
 
 fn remember_dns_error(last: &mut Option<DnsError>, error: DnsError) {
     let priority = |error: &DnsError| match error {
-        DnsError::NoAddresses(_) => 0,
+        // Skipping an ineligible entry must not hide an actual exchange error.
+        DnsError::NoAddresses(_) | DnsError::Policy(_) => 0,
         // A refusal remains hard unless another configured resolver route is
         // waiting for the startup routing table to expand.
         DnsError::Refused(_) => 2,
@@ -2274,6 +2383,10 @@ where
         reader.consume(length);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 #[cfg(all(test, not(target_os = "android")))]
 mod protection_tests;

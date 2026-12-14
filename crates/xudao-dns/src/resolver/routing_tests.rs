@@ -1,6 +1,3 @@
-#[path = "../../tests/support/mod.rs"]
-mod support;
-
 use super::*;
 use crate::upstream::parse_nameservers;
 
@@ -46,7 +43,13 @@ impl DnsDialer for RecordingDialer {
             port,
             udp,
         ));
-        Ok(self.leaf.into())
+        match selector {
+            Some("alias") => Ok("DIRECT".into()),
+            Some("offline") => Ok("offline".into()),
+            Some("missing" | "REJECT") => Err(DnsError::Resolve("route unavailable".into())),
+            Some("denied") => Err(DnsError::Protect(xudao_common::net::ProtectError)),
+            _ => Ok(self.leaf.into()),
+        }
     }
 
     async fn dial(&self, proxy: Option<&str>, host: &str, port: u16) -> Result<BoxedIo, DnsError> {
@@ -67,6 +70,11 @@ impl DnsDialer for RecordingDialer {
             .lock()
             .unwrap()
             .push(Call::Udp(proxy.into(), host.into(), port));
+        if proxy == "mark-failed" {
+            return Err(DnsError::SocketMark(Arc::new(
+                io::ErrorKind::PermissionDenied.into(),
+            )));
+        }
         if matches!(proxy, "pool" | "offline") {
             return Err(DnsError::Unavailable("test upstream offline".into()));
         }
@@ -183,6 +191,7 @@ async fn stream_rules_use_the_endpoint_without_the_doh_path_or_question() {
         "tcp://[::1]:5353",
         "tls://dns.test",
         "https://web.test:8443/hidden?key=private",
+        "https://[::1]/dns-query",
     ]);
     options.respect_rules = true;
     options.dialer = Some(dialer.clone());
@@ -202,6 +211,8 @@ async fn stream_rules_use_the_endpoint_without_the_doh_path_or_question() {
             Call::Tcp("leaf".into(), "dns.test".into(), 853),
             Call::Select(None, "web.test".into(), 8443, false),
             Call::Tcp("leaf".into(), "web.test".into(), 8443),
+            Call::Select(None, "::1".into(), 443, false),
+            Call::Tcp("leaf".into(), "::1".into(), 443),
         ]
     );
 }
@@ -246,4 +257,280 @@ async fn mismatched_datagram_route_fails_before_sending() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "E_DNS_POLICY");
+}
+
+#[tokio::test]
+async fn missing_selection_support_does_not_dial_an_unverified_route() {
+    struct LegacyDialer;
+
+    #[async_trait]
+    impl DnsDialer for LegacyDialer {
+        async fn dial(&self, _: Option<&str>, _: &str, _: u16) -> Result<BoxedIo, DnsError> {
+            panic!("dialed an unverified route")
+        }
+    }
+
+    for (strict, server) in [(true, "tcp://127.0.0.1#group"), (false, "tcp://127.0.0.1")] {
+        let mut options = ResolverOptions::new([server]);
+        options.strict = strict;
+        options.respect_rules = !strict;
+        options.dialer = Some(Arc::new(LegacyDialer));
+        let resolver = Resolver::new(options).unwrap();
+        assert!(matches!(
+            resolver.resolve("client.test", RecordType::A).await,
+            Err(DnsError::Unsupported(_))
+        ));
+    }
+}
+
+fn strict_options(dialer: &Arc<RecordingDialer>) -> ResolverOptions {
+    ResolverOptions {
+        strict: true,
+        ipv6: false,
+        dialer: Some(dialer.clone()),
+        ..ResolverOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn strict_has_no_implicit_normal_or_infrastructure_sets() {
+    let defaults = Resolver::new(ResolverOptions::default()).unwrap();
+    assert!(!defaults.strict());
+    assert!(!defaults.normal.is_empty());
+    assert!(!defaults.bootstrap.is_empty());
+
+    let dialer = RecordingDialer::new("leaf");
+    let mut options = strict_options(&dialer);
+    options.use_hosts = true;
+    options.hosts = vec![("mapped.test".into(), vec![IpAddr::from(ANSWER)])];
+    let resolver = Resolver::new(options).unwrap();
+    assert!(resolver.strict());
+    assert!(resolver.normal.is_empty());
+    assert!(resolver.proxy_resolution_sets.is_empty());
+    assert!(resolver.bootstrap.is_empty());
+    for result in [
+        resolver.resolve("client.test", RecordType::A).await,
+        resolver.resolve_direct("client.test").await,
+        resolver.resolve_proxy_target("client.test").await,
+        resolver.resolve_proxy_server("node.test").await,
+        resolver.bootstrap_host("dns.test").await,
+    ] {
+        assert_eq!(result.unwrap_err().code(), "E_DNS_POLICY");
+    }
+    for result in [
+        resolver.resolve_proxy_server("mapped.test").await,
+        resolver.bootstrap_host("mapped.test").await,
+        resolver.resolve_direct("mapped.test").await,
+        resolver.resolve_proxy_target("mapped.test").await,
+    ] {
+        assert_eq!(result.unwrap(), [IpAddr::from(ANSWER)]);
+    }
+    assert!(dialer.calls().is_empty());
+}
+
+#[tokio::test]
+async fn strict_bootstrap_is_explicit_direct_and_never_a_target_candidate() {
+    for proxy_set in [false, true] {
+        let (addr, task) = support::udp_upstream(ANSWER, 2).await;
+        let dialer = RecordingDialer::new("leaf");
+        let mut options = strict_options(&dialer);
+        options.respect_rules = true;
+        let servers = vec!["127.0.0.1#pool".into(), format!("{addr}#DIRECT")];
+        if proxy_set {
+            options.proxy_server_nameservers = servers;
+        } else {
+            options.default_nameservers = servers;
+        }
+        let resolver = Resolver::new(options).unwrap();
+        assert!(resolver.normal.is_empty());
+        assert_eq!(
+            resolver.resolve_proxy_server("node.test").await.unwrap(),
+            [IpAddr::from(ANSWER)]
+        );
+        assert_eq!(
+            resolver.bootstrap_host("dns.test").await.unwrap(),
+            [IpAddr::from(ANSWER)]
+        );
+        task.await.unwrap();
+        assert!(resolver.resolve_proxy_target("node.test").await.is_err());
+        assert!(resolver.resolve("dns.test", RecordType::A).await.is_err());
+        assert!(dialer.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn strict_blocks_direct_entries_and_aliases_before_any_bootstrap_or_dial() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let dialer = RecordingDialer::new("leaf");
+    let mut options = strict_options(&dialer);
+    options.nameservers = vec![
+        addr.to_string(),
+        format!("{addr}#direct"),
+        "system".into(),
+        "quic://dns.test#DIRECT".into(),
+        "quic://dns.test#alias".into(),
+        "tcp://127.0.0.1#alias".into(),
+    ];
+    options.read_timeout = Duration::from_millis(50);
+    let mut resolver = Resolver::new(options).unwrap();
+    resolver.system.servers = parse_nameservers(&[addr.to_string()]).unwrap();
+    assert!(resolver.proxy_resolution_sets.is_empty());
+    assert!(resolver.resolve_proxy_server("node.test").await.is_err());
+    assert!(resolver.bootstrap_host("dns.test").await.is_err());
+    assert!(matches!(
+        resolver.resolve("client.test", RecordType::A).await,
+        Err(DnsError::Policy(_))
+    ));
+    assert_eq!(
+        dialer.calls(),
+        [
+            Call::Select(Some("alias".into()), "dns.test".into(), 853, true),
+            Call::Select(Some("alias".into()), "127.0.0.1".into(), 53, false),
+        ]
+    );
+    assert_eq!(
+        socket.try_recv(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn strict_policy_is_terminal_for_wire_direct_and_xudp_even_when_empty() {
+    let dialer = RecordingDialer::new("leaf");
+    let mut options = strict_options(&dialer);
+    options.nameservers = vec!["127.0.0.1#normal".into()];
+    options.fallback = vec!["127.0.0.1#fallback".into()];
+    options.direct_nameservers = vec!["127.0.0.1#direct-group".into()];
+    options.nameserver_policy = vec![
+        (
+            "+.blocked.test".into(),
+            vec!["127.0.0.1#DIRECT".into(), "127.0.0.1#offline".into()],
+        ),
+        ("empty.test".into(), Vec::new()),
+    ];
+    let resolver = Resolver::new(options).unwrap();
+    for (name, expected) in [
+        ("client.blocked.test", "E_DNS_RESOLVE"),
+        ("empty.test", "E_DNS_POLICY"),
+    ] {
+        let wire = support::query_bytes(name, RecordType::A, 42);
+        assert_eq!(resolver.query(&wire).await.unwrap_err().code(), expected);
+        assert_eq!(
+            resolver
+                .resolve_direct_family(name, Some(IpFamily::V4))
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+        assert_eq!(
+            resolver
+                .resolve_proxy_target(name)
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+    }
+    let expected: Vec<_> = (0..3)
+        .flat_map(|_| {
+            [
+                Call::Select(Some("offline".into()), "127.0.0.1".into(), 53, true),
+                Call::Udp("offline".into(), "127.0.0.1".into(), 53),
+            ]
+        })
+        .collect();
+    assert_eq!(dialer.calls(), expected);
+    assert_eq!(
+        resolver.resolve_direct("other.test").await.unwrap(),
+        [IpAddr::from(ANSWER)]
+    );
+    assert_eq!(
+        dialer.calls(),
+        [
+            Call::Select(Some("normal".into()), "127.0.0.1".into(), 53, true),
+            Call::Udp("leaf".into(), "127.0.0.1".into(), 53),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn strict_skips_ineligible_candidates_and_pins_each_expanded_fallback() {
+    let dialer = RecordingDialer::new("leaf");
+    let mut options = strict_options(&dialer);
+    options.nameservers = vec!["127.0.0.1#REJECT".into(), "127.0.0.1#missing".into()];
+    options.fallback = vec!["127.0.0.1#DIRECT".into(), "system#pool".into()];
+    let mut resolver = Resolver::new(options).unwrap();
+    resolver.system.servers = parse_nameservers(&["[::1]:5353".into()]).unwrap();
+    assert_eq!(
+        resolver.resolve_proxy_target("client.test").await.unwrap(),
+        [IpAddr::from(ANSWER)]
+    );
+    assert_eq!(
+        dialer.calls(),
+        [
+            Call::Select(Some("REJECT".into()), "127.0.0.1".into(), 53, true),
+            Call::Select(Some("missing".into()), "127.0.0.1".into(), 53, true),
+            Call::Select(Some("pool".into()), "::1".into(), 5353, true),
+            Call::Udp("leaf".into(), "::1".into(), 5353),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn strict_rules_require_a_non_direct_leaf_and_never_route_plain_system() {
+    for leaf in ["DIRECT", "REJECT", "leaf"] {
+        let dialer = RecordingDialer::new(leaf);
+        let mut options = strict_options(&dialer);
+        options.respect_rules = true;
+        options.nameservers = vec![
+            "system".into(),
+            "127.0.0.1#DIRECT".into(),
+            "127.0.0.1:5300".into(),
+        ];
+        let mut resolver = Resolver::new(options).unwrap();
+        resolver.system.servers = parse_nameservers(&["127.0.0.1".into()]).unwrap();
+        let result = resolver.resolve("client.test", RecordType::A).await;
+        let mut calls = vec![Call::Select(None, "127.0.0.1".into(), 5300, true)];
+        if leaf == "leaf" {
+            assert_eq!(result.unwrap(), [IpAddr::from(ANSWER)]);
+            calls.push(Call::Udp("leaf".into(), "127.0.0.1".into(), 5300));
+        } else {
+            assert_eq!(result.unwrap_err().code(), "E_DNS_POLICY");
+        }
+        assert_eq!(dialer.calls(), calls);
+    }
+}
+
+#[tokio::test]
+async fn strict_socket_policy_failures_are_terminal_during_selection_and_dial() {
+    for (selector, leaf, code) in [
+        ("denied", "leaf", "E_PROTECT"),
+        ("pool", "mark-failed", "E_DNS_IO"),
+    ] {
+        let dialer = RecordingDialer::new(leaf);
+        let mut options = strict_options(&dialer);
+        options.nameservers = vec![format!("127.0.0.1#{selector}"), "127.0.0.1#other".into()];
+        options.fallback = vec!["127.0.0.1#fallback".into()];
+        let resolver = Resolver::new(options).unwrap();
+        assert_eq!(
+            resolver
+                .resolve_direct("client.test")
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        let mut calls = vec![Call::Select(
+            Some(selector.into()),
+            "127.0.0.1".into(),
+            53,
+            true,
+        )];
+        if leaf == "mark-failed" {
+            calls.push(Call::Udp(leaf.into(), "127.0.0.1".into(), 53));
+        }
+        assert_eq!(dialer.calls(), calls);
+    }
 }
