@@ -194,6 +194,14 @@ pub(crate) struct DnsRedirect {
     pub udp_v6: bool,
 }
 
+/// Forwarded TCP can relay across families. For UDP, `None` disables hijack;
+/// a missing family inside `Some` must never fall back to ordinary forwarding.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ForwardedDns {
+    pub tcp: Option<SocketAddr>,
+    pub udp: Option<DnsTargets>,
+}
+
 /// Extra capture settings for the hybrid TCP-TPROXY plus UDP-TUN datapath.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UdpCapture<'a> {
@@ -201,8 +209,7 @@ pub(crate) struct UdpCapture<'a> {
     pub device: &'a str,
     /// Require IPv6 UDP policy routing and include IPv6 in the mark rules.
     pub ipv6: bool,
-    /// DNS targets for forwarded UDP/53, when hijack is enabled.
-    pub dns_targets: DnsTargets,
+    pub dns_targets: ForwardedDns,
     /// Destinations that must not be captured.
     pub route_exclude: &'a [IpNet],
 }
@@ -213,7 +220,7 @@ pub(crate) struct UdpCapture<'a> {
 pub(crate) struct SocketCapture<'a> {
     pub v4_port: u16,
     pub v6_port: Option<u16>,
-    pub dns_targets: DnsTargets,
+    pub dns_targets: ForwardedDns,
     pub route_exclude: &'a [IpNet],
 }
 
@@ -232,6 +239,15 @@ impl<'a> Capture<'a> {
             Self::Tun(udp) => udp.route_exclude,
             #[cfg(feature = "ebpf")]
             Self::Socket(udp) => udp.route_exclude,
+        }
+    }
+
+    fn hijack_tcp_dns(self) -> bool {
+        match self {
+            Self::Tcp => false,
+            Self::Tun(udp) => udp.dns_targets.tcp.is_some(),
+            #[cfg(feature = "ebpf")]
+            Self::Socket(udp) => udp.dns_targets.tcp.is_some(),
         }
     }
 
@@ -917,7 +933,7 @@ fn capture_script(
     let exclusions = output_exclusions(capture.route_exclude());
     let dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
-    let tproxy = tproxy_rules(port, ipv6_tcp);
+    let tproxy = tproxy_rules(port, ipv6_tcp, capture.hijack_tcp_dns());
     let direct = direct_rules();
     let owner = capture.owner();
     let v4 = bypass_v4(capture.route_exclude());
@@ -944,7 +960,7 @@ fn capture_script(
         Capture::Tcp => String::new(),
         Capture::Tun(tun) => {
             udp.ingress_bypass = format!("        iifname \"{}\" return\n", tun.device);
-            udp.forwarded = dns_prerouting_rules(tun.dns_targets, tun.ipv6, true);
+            udp.forwarded = dns_prerouting_rules(tun.dns_targets.udp, tun.ipv6, true);
             let mark = udp_mark_rule(tun.ipv6, UDP_MARK);
             udp.forwarded.push_str(&format!("        {mark} accept\n"));
             udp_output_chain(&mark, &v4, &v6, &dns_bypass, "mangle", "")
@@ -1101,10 +1117,15 @@ fn dns_udp_bypass(dns: Option<DnsRedirect>) -> String {
     }
 }
 
-/// Only divert forwarded UDP queries when the relay has an endpoint for the
-/// query family. Replies to queries on the main route also bypass capture.
-fn dns_prerouting_rules(targets: DnsTargets, ipv6: bool, tun: bool) -> String {
-    let mut rules = "        meta l4proto udp udp sport 53 return\n".to_string();
+/// An established UDP tuple can carry more original-direction queries. Only
+/// conntrack's reply direction distinguishes the two legs of a 53-to-53 flow.
+fn dns_prerouting_rules(targets: Option<DnsTargets>, ipv6: bool, tun: bool) -> String {
+    let mut rules = "        meta l4proto udp udp sport 53 udp dport != 53 return\n".to_string();
+    let Some(targets) = targets else {
+        rules.push_str("        meta l4proto udp udp dport 53 return\n");
+        return rules;
+    };
+    rules.push_str("        meta l4proto udp udp dport 53 ct direction reply return\n");
     let capture = format!("meta mark set {UDP_MARK:#x} accept");
     for (family, eligible) in [
         ("ipv4", targets.ipv4.is_some()),
@@ -1114,7 +1135,7 @@ fn dns_prerouting_rules(targets: DnsTargets, ipv6: bool, tun: bool) -> String {
             // The family's ordinary UDP TPROXY rule also handles these queries.
             continue;
         }
-        let action = if eligible { &capture } else { "return" };
+        let action = if eligible { &capture } else { "drop" };
         rules.push_str(&format!(
             "        meta nfproto {family} meta l4proto udp udp dport 53 {action}\n"
         ));
@@ -1124,14 +1145,22 @@ fn dns_prerouting_rules(targets: DnsTargets, ipv6: bool, tun: bool) -> String {
 
 /// TPROXY rules in an `inet` table need an explicit address family; a bare
 /// `tproxy to` is IPv4-only and silently leaves IPv6 traffic uncaptured.
-fn tproxy_rules(port: u16, ipv6_tcp: bool) -> String {
-    let mut rules = format!(
+fn tproxy_rules(port: u16, ipv6_tcp: bool, hijack_dns: bool) -> String {
+    let mut rules = String::new();
+    if hijack_dns {
+        rules.push_str("        meta l4proto tcp tcp dport 53 ct direction reply return\n");
+    }
+    rules.push_str(&format!(
         "        meta nfproto ipv4 meta l4proto tcp meta mark set {MARK:#x} tproxy ip to :{port} accept\n"
-    );
+    ));
     if ipv6_tcp {
         rules.push_str(&format!(
             "        meta nfproto ipv6 meta l4proto tcp meta mark set {MARK:#x} tproxy ip6 to :{port} accept\n"
         ));
+    }
+    if hijack_dns {
+        // A missing family or a failed TPROXY lookup falls through instead of accepting.
+        rules.push_str("        meta l4proto tcp tcp dport 53 drop\n");
     }
     rules
 }
@@ -1275,7 +1304,13 @@ mod tests {
         UdpCapture {
             device: "xudao0",
             ipv6: true,
-            dns_targets: DnsTargets::from_bound_addr("127.0.0.1:1053".parse().expect("DNS"), false),
+            dns_targets: ForwardedDns {
+                tcp: None,
+                udp: Some(DnsTargets::from_bound_addr(
+                    "127.0.0.1:1053".parse().expect("DNS"),
+                    false,
+                )),
+            },
             route_exclude: &[],
         }
     }
@@ -1341,7 +1376,7 @@ mod tests {
                 SocketCapture {
                     v4_port: 34567,
                     v6_port: Some(34568),
-                    dns_targets: DnsTargets::default(),
+                    dns_targets: ForwardedDns::default(),
                     route_exclude: &[],
                 },
             )
@@ -1630,7 +1665,6 @@ mod tests {
     fn ipv6_dns_without_a_local_listener_drops_before_generic_capture() {
         let script = script(7891, Some(dns(1053, false)), false, true, Tun(capture()));
         let output_nat = chain_body(&script, "output_nat");
-        let prerouting = chain_body(&script, "prerouting");
         let output_udp = chain_body(&script, "output_udp");
 
         assert!(!output_nat.contains("meta nfproto ipv6 meta l4proto tcp th dport 53 redirect"));
@@ -1643,15 +1677,6 @@ mod tests {
             .expect("TCP redirect");
         assert!(dns_drop < redirect);
 
-        let dns_bypass = prerouting
-            .find("meta nfproto ipv6 meta l4proto udp udp dport 53 return")
-            .expect("forwarded IPv6 DNS bypass");
-        let udp_mark = prerouting
-            .find("meta l4proto udp meta mark set 0x2")
-            .expect("UDP mark");
-        assert!(dns_bypass < udp_mark);
-        assert!(prerouting.contains("meta l4proto udp udp sport 53 return"));
-
         let dns_bypass = output_udp
             .find("meta nfproto ipv6 meta l4proto udp udp dport 53 return")
             .expect("local IPv6 DNS bypass");
@@ -1662,9 +1687,76 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_dns_preserves_exclusions_and_only_exempts_replies_on_port_53() {
+        let excludes = [
+            "203.0.113.0/24".parse().unwrap(),
+            "2001:db8::/32".parse().unwrap(),
+        ];
+        let dns_targets = ForwardedDns {
+            tcp: Some("127.0.0.1:1053".parse().unwrap()),
+            ..capture().dns_targets
+        };
+        let tun = Tun(UdpCapture {
+            dns_targets,
+            route_exclude: &excludes,
+            ..capture()
+        });
+        let rules = script(7891, Some(dns(1053, false)), false, false, tun);
+        let pre = chain_body(&rules, "prerouting");
+        let (before, queries) = pre
+            .split_once("udp dport 53 ct direction reply return")
+            .unwrap();
+        assert!(before.contains("meta mark 0x1 return"));
+        assert!(before.contains("meta mark 0x4 return"));
+        assert!(before.contains("ip daddr @bypass4 return"));
+        assert!(rules.contains("203.0.113.0/24"));
+        assert!(before.contains("2001:db8::/32"));
+        assert!(before.contains("udp sport 53 udp dport != 53 return"));
+        assert!(!pre.contains("udp sport 53 return"));
+        assert!(!pre.contains("udp dport 53 return"));
+        assert!(!pre.contains("ct state established return"));
+        let (dns, _) = queries
+            .split_once("meta l4proto udp meta mark set 0x2 accept")
+            .unwrap();
+        assert!(
+            dns.contains(
+                "meta nfproto ipv4 meta l4proto udp udp dport 53 meta mark set 0x2 accept"
+            )
+        );
+        assert!(dns.contains("meta nfproto ipv6 meta l4proto udp udp dport 53 drop"));
+        let (replies, missed) = queries.split_once("tproxy ip to :7891 accept").unwrap();
+        assert!(replies.contains("tcp dport 53 ct direction reply return"));
+        assert!(!missed.contains("tproxy ip6 to :7891"));
+        assert!(missed.contains("tcp dport 53 drop"));
+    }
+
+    #[test]
+    fn udp_hijack_distinguishes_disabled_from_missing_targets_and_routes() {
+        let dual = DnsTargets::from_bound_addr("[::]:1053".parse().unwrap(), false);
+        for tun in [true, false] {
+            let disabled = dns_prerouting_rules(None, true, tun);
+            assert!(disabled.contains("udp dport 53 return"));
+            assert!(!disabled.contains("drop"));
+            let missing = dns_prerouting_rules(Some(DnsTargets::default()), true, tun);
+            assert_eq!(missing.matches("udp dport 53 drop").count(), 2);
+            let no_v6 = dns_prerouting_rules(Some(dual), false, tun);
+            assert!(no_v6.contains("meta nfproto ipv6 meta l4proto udp udp dport 53 drop"));
+            let covered = dns_prerouting_rules(Some(dual), true, tun);
+            assert!(!covered.contains("drop"));
+            assert!(!covered.contains("udp dport 53 return"));
+        }
+    }
+
+    #[test]
     fn ipv6_dns_is_redirected_only_with_an_ipv6_listener() {
         let capture = UdpCapture {
-            dns_targets: DnsTargets::from_bound_addr("[::]:1053".parse().expect("DNS"), false),
+            dns_targets: ForwardedDns {
+                tcp: None,
+                udp: Some(DnsTargets::from_bound_addr(
+                    "[::]:1053".parse().expect("DNS"),
+                    false,
+                )),
+            },
             ..capture()
         };
         let script = script(7891, Some(dns(1053, true)), false, true, Tun(capture));
@@ -1760,7 +1852,10 @@ mod tests {
     fn hybrid_hijack_accepts_specific_binds_without_local_redirect() {
         let listener = DnsListener::new("[2001:db8::1]:1053".parse().expect("DNS"), (false, false));
         let capture = UdpCapture {
-            dns_targets: listener.udp_targets(),
+            dns_targets: ForwardedDns {
+                tcp: listener.tcp_target(),
+                udp: Some(listener.udp_targets()),
+            },
             ..capture()
         };
         let script = script(7891, Some(listener.redirect()), false, true, Tun(capture));
@@ -1772,7 +1867,9 @@ mod tests {
                 "meta nfproto ipv6 meta l4proto udp udp dport 53 meta mark set 0x2 accept"
             )
         );
-        assert!(prerouting.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 return"));
+        assert!(prerouting.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 drop"));
+        let (_, missed) = prerouting.split_once("tproxy ip6 to :7891 accept").unwrap();
+        assert!(missed.contains("tcp dport 53 drop"));
     }
 
     #[test]
@@ -1813,7 +1910,7 @@ mod tests {
         let udp = UdpCapture {
             device: "xudao0",
             ipv6: true,
-            dns_targets: DnsTargets::default(),
+            dns_targets: ForwardedDns::default(),
             route_exclude: &excludes,
         };
         let script = script(7891, Some(dns(1053, false)), false, true, Tun(udp));
@@ -1823,7 +1920,9 @@ mod tests {
         assert!(excluded.contains("ip6 daddr { 2001:db8::/32 } return"));
         assert!(generic.contains("192.168.0.0/16"));
         assert!(generic.contains("fc00::/7"));
-        assert!(script.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 return"));
+        let pre = chain_body(&script, "prerouting");
+        assert!(pre.contains("udp dport 53 return"));
+        assert!(!pre.contains("dport 53 drop"));
     }
 
     #[test]

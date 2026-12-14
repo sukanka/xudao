@@ -402,11 +402,16 @@ fn start_inner(
         .dns
         .map(|dns| nft::DnsListener::new(dns.listen, ipv6_only));
     let dns_redirect = dns_listener.map(nft::DnsListener::redirect);
-    let dns_tcp_target = dns_listener
-        .filter(|_| options.dns.is_some_and(|dns| dns.hijack_tcp))
-        .map(|listener| listener.tcp_target().ok_or(DataPathError::DnsTcpListener))
-        .transpose()?;
-    if dns_tcp_target.is_some()
+    let dns_targets = nft::ForwardedDns {
+        tcp: dns_listener
+            .filter(|_| options.dns.is_some_and(|dns| dns.hijack_tcp))
+            .map(|listener| listener.tcp_target().ok_or(DataPathError::DnsTcpListener))
+            .transpose()?,
+        udp: dns_listener
+            .filter(|_| options.dns.is_some_and(|dns| dns.hijack_udp))
+            .map(nft::DnsListener::udp_targets),
+    };
+    if dns_targets.tcp.is_some()
         && let Some(redirect) = dns_redirect
         && ((local_addr.is_ipv4() && !redirect.tcp_v4) || (ipv6_tcp && !redirect.tcp_v6))
     {
@@ -416,10 +421,16 @@ fn start_inner(
             "the DNS bind limits local TCP/53 redirects; forwarded TCP DNS hijack is active"
         );
     }
-    let dns_targets = dns_listener
-        .filter(|_| options.dns.is_some_and(|dns| dns.hijack_udp))
-        .map(nft::DnsListener::udp_targets)
-        .unwrap_or_default();
+    if let Some(targets) = dns_targets.udp
+        && (targets.ipv4.is_none() || (ipv6_udp && targets.ipv6.is_none()))
+    {
+        tracing::warn!(
+            code = "dns.hijack.udp.unavailable",
+            ipv4 = targets.ipv4.is_some(),
+            ipv6 = ipv6_udp && targets.ipv6.is_some(),
+            "forwarded UDP/53 will be dropped for uncovered families"
+        );
+    }
 
     let capture = Capture {
         port: tcp_port,
@@ -436,7 +447,7 @@ fn start_inner(
     let (relay, replies) = UdpRelay::new(
         Arc::clone(&inbound),
         tcp_port,
-        dns_targets,
+        dns_targets.udp,
         Arc::clone(&options.handler),
     );
     // No listener task may outlive a failed attempt. Register descriptors
@@ -497,7 +508,7 @@ fn start_inner(
         listener,
         Arc::clone(&inbound),
         tcp_port,
-        dns_tcp_target,
+        dns_targets.tcp,
         Arc::clone(&options.handler),
     ));
     let tcp_v6 = listener_v6.map(|listener| {
@@ -505,7 +516,7 @@ fn start_inner(
             listener,
             inbound,
             tcp_port,
-            dns_tcp_target,
+            dns_targets.tcp,
             Arc::clone(&options.handler),
         ))
     });
@@ -527,8 +538,8 @@ fn start_inner(
             ipv6_tcp,
             ipv6_udp,
             local_addr_v6 = ?local_addr_v6,
-            dns_hijack_tcp = dns_tcp_target.is_some(),
-            dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
+            dns_hijack_tcp = dns_targets.tcp.is_some(),
+            dns_hijack_udp = dns_targets.udp.is_some(),
             "hybrid TPROXY/TUN datapath started"
         ),
         #[cfg(feature = "ebpf")]
@@ -536,8 +547,8 @@ fn start_inner(
             tcp_port,
             ipv6_tcp,
             ipv6_udp,
-            dns_hijack_tcp = dns_tcp_target.is_some(),
-            dns_hijack_udp = dns_targets.ipv4.is_some() || dns_targets.ipv6.is_some(),
+            dns_hijack_tcp = dns_targets.tcp.is_some(),
+            dns_hijack_udp = dns_targets.udp.is_some(),
             "eBPF UDP socket datapath started"
         ),
     }
@@ -777,7 +788,7 @@ struct UdpRelay {
     table: Arc<Mutex<FlowTable>>,
     inbound: Arc<str>,
     tcp_port: u16,
-    dns_targets: nft::DnsTargets,
+    dns_targets: Option<nft::DnsTargets>,
     handler: Arc<dyn TrafficHandler>,
     queued: Option<Arc<dyn QueuedUdpHandler>>,
     queues: Arc<UdpQueues>,
@@ -788,7 +799,7 @@ impl UdpRelay {
     fn new(
         inbound: Arc<str>,
         tcp_port: u16,
-        dns_targets: nft::DnsTargets,
+        dns_targets: Option<nft::DnsTargets>,
         handler: Arc<dyn TrafficHandler>,
     ) -> (Self, WriterReplies) {
         let (writer, replies) = mpsc::channel(WRITE_QUEUE_CAPACITY);
@@ -850,12 +861,16 @@ impl UdpRelay {
             return None;
         }
 
-        let charged = self
-            .dns_targets
-            .for_family(key.target.is_ipv6())
-            .filter(|_| key.target.port() == 53)
-            .map(ChargedTarget::Dns)
-            .or_else(|| self.queued.clone().map(ChargedTarget::Handler));
+        let charged = if key.target.port() == 53
+            && let Some(targets) = self.dns_targets
+        {
+            // Mirror nft's fail-closed decision even if a packet reaches the relay directly.
+            Some(ChargedTarget::Dns(
+                targets.for_family(key.target.is_ipv6())?,
+            ))
+        } else {
+            self.queued.clone().map(ChargedTarget::Handler)
+        };
         let (entry, input) = match charged {
             Some(target) => {
                 table.next.0.enqueue(&self.queues, parsed.payload)?;
@@ -1558,7 +1573,7 @@ mod tests {
         let (relay, mut replies) = UdpRelay::new(
             "transparent".into(),
             7893,
-            nft::DnsTargets::default(),
+            None,
             Arc::new(RecordFlow(record)),
         );
         let client = v4_client();
@@ -1960,7 +1975,7 @@ mod tests {
         let (relay, replies) = UdpRelay::new(
             "transparent".into(),
             7893,
-            nft::DnsTargets::default(),
+            None,
             Arc::new(RecordFlow(record)),
         );
         let reader = tokio::spawn(Arc::clone(&sockets).reader(relay));

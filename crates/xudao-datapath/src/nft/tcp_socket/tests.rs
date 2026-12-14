@@ -9,8 +9,7 @@ use socket2::{Domain, Socket, Type};
 use super::*;
 use crate::nft::tests::{chain_body, dns, packets};
 use crate::nft::{
-    DnsTargets, TCP_LABELS, apply, apply_udp_socket, capture_script, health, run_ip, run_nft,
-    script,
+    TCP_LABELS, apply, apply_udp_socket, capture_script, health, run_ip, run_nft, script,
 };
 
 const TCP: TcpSocketCapture = TcpSocketCapture {
@@ -22,7 +21,7 @@ fn tun() -> UdpCapture<'static> {
     UdpCapture {
         device: "xu0",
         ipv6: true,
-        dns_targets: DnsTargets::default(),
+        dns_targets: Default::default(),
         route_exclude: &[],
     }
 }
@@ -31,7 +30,7 @@ fn sockets() -> SocketCapture<'static> {
     SocketCapture {
         v4_port: 34569,
         v6_port: Some(34570),
-        dns_targets: DnsTargets::default(),
+        dns_targets: Default::default(),
         route_exclude: &[],
     }
 }

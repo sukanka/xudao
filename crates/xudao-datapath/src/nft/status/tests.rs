@@ -183,10 +183,15 @@ fn netns_generated_capture_rules() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    use crate::nft::{Capture, TcpRules, UdpCapture, capture_script};
+    use crate::nft::{Capture, DnsListener, ForwardedDns, TcpRules, UdpCapture, capture_script};
 
+    let listener = DnsListener::new("127.0.0.1:1053".parse().unwrap(), (false, false));
+    let dns_targets = ForwardedDns {
+        tcp: listener.tcp_target(),
+        udp: Some(listener.udp_targets()),
+    };
     let check = |capture, tcp, tcp_state, udp_state| {
-        let script = capture_script(7891, None, true, true, capture, tcp);
+        let script = capture_script(7891, Some(listener.redirect()), true, true, capture, tcp);
         let mut child = Command::new("unshare")
             .args([
                 "--user",
@@ -217,7 +222,7 @@ fn netns_generated_capture_rules() {
     let tun = Capture::Tun(UdpCapture {
         device: "xu0",
         ipv6: true,
-        dns_targets: Default::default(),
+        dns_targets,
         route_exclude: &[],
     });
     check(Capture::Tcp, TcpRules::default(), "absent", "absent");
@@ -235,7 +240,7 @@ fn netns_generated_capture_rules() {
             let udp = Capture::Socket(SocketCapture {
                 v4_port: 34567,
                 v6_port,
-                dns_targets: Default::default(),
+                dns_targets,
                 route_exclude: &[],
             });
             check(udp, TcpRules::default(), "absent", "present");

@@ -1530,8 +1530,7 @@ mod tests {
         assert_eq!(foreign_rule_count(), 1);
 
         use crate::nft::{
-            DnsTargets, FastPathHook, SocketCapture, TcpSocketCapture, TcpSocketUdp,
-            prepare_tcp_socket,
+            FastPathHook, SocketCapture, TcpSocketCapture, TcpSocketUdp, prepare_tcp_socket,
         };
         run_nft("delete table inet xudao\n").unwrap();
         super::super::run_ip(&["link", "set", "lo", "up"]).unwrap();
@@ -1544,7 +1543,7 @@ mod tests {
             let udp = TcpSocketUdp::Socket(SocketCapture {
                 v4_port: 31003,
                 v6_port: None,
-                dns_targets: DnsTargets::default(),
+                dns_targets: Default::default(),
                 route_exclude: &[],
             });
             let guard = prepare_tcp_socket(7891, None, false, v6_port.is_some(), udp, tcp)

@@ -19,7 +19,7 @@ impl SocketCapture<'_> {
         let mut loopback = format!(
             "        iifname \"lo\" meta l4proto udp meta mark {MARK:#x} counter return comment \"xudao udp socket assigned\"\n"
         );
-        let mut forwarded = dns_prerouting_rules(self.dns_targets, ipv6, false);
+        let mut forwarded = dns_prerouting_rules(self.dns_targets.udp, ipv6, false);
         forwarded.push_str(BYPASS_LOCAL);
         let mut input = String::new();
         for (family, proto, address, target, port) in [
@@ -88,8 +88,8 @@ mod tests {
 
     use super::super::tests::{chain_body, dns, packets};
     use super::super::{
-        Capture, DataPathError, DnsTargets, apply_udp_socket, health, run_ip, run_ip_program,
-        run_nft, script,
+        Capture, DataPathError, DnsTargets, ForwardedDns, apply_udp_socket, health, run_ip,
+        run_ip_program, run_nft, script,
     };
     use super::*;
 
@@ -97,7 +97,7 @@ mod tests {
         SocketCapture {
             v4_port: 34567,
             v6_port: Some(34568),
-            dns_targets: DnsTargets::default(),
+            dns_targets: ForwardedDns::default(),
             route_exclude: &[],
         }
     }
@@ -110,7 +110,13 @@ mod tests {
         ];
         let socket = SocketCapture {
             route_exclude: &excludes,
-            dns_targets: DnsTargets::from_bound_addr("127.0.0.1:1053".parse().unwrap(), false),
+            dns_targets: ForwardedDns {
+                tcp: Some("127.0.0.1:1053".parse().unwrap()),
+                udp: Some(DnsTargets::from_bound_addr(
+                    "127.0.0.1:1053".parse().unwrap(),
+                    false,
+                )),
+            },
             ..sockets()
         };
         let rules = script(
@@ -152,18 +158,20 @@ mod tests {
         assert!(nat.contains("meta l4proto tcp redirect to :7891"));
         assert!(pre.contains("tproxy ip to :7891 accept"));
         assert!(!pre.contains("tproxy ip6 to :7891"));
-        assert!(pre.contains("meta nfproto ipv6 meta l4proto udp udp dport 53 return"));
-        assert!(!pre.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 return"));
-        assert!(pre.contains("udp sport 53 return"));
+        assert!(pre.contains("tcp dport 53 drop"));
+        let (dns, _) = pre.split_once("xudao udp socket forwarded").unwrap();
+        let (exempt, queries) = dns
+            .split_once("udp dport 53 ct direction reply return")
+            .unwrap();
+        assert!(exempt.contains("ip daddr @bypass4 return"));
+        assert!(exempt.contains("2001:db8:1::/48"));
+        assert!(exempt.contains("udp sport 53 udp dport != 53 return"));
+        assert!(!dns.contains("udp sport 53 return"));
+        assert!(!dns.contains("udp dport 53 return"));
+        assert!(queries.contains("meta nfproto ipv6 meta l4proto udp udp dport 53 drop"));
+        assert!(!queries.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 drop"));
         assert!(before_mark.contains(BYPASS_LOCAL));
-        assert!(
-            pre.split_once("xudao udp socket forwarded")
-                .unwrap()
-                .0
-                .contains(BYPASS_LOCAL)
-        );
-        assert!(pre.contains("ip daddr @bypass4 return"));
-        assert!(pre.contains("2001:db8:1::/48"));
+        assert!(queries.contains(BYPASS_LOCAL));
     }
 
     #[test]

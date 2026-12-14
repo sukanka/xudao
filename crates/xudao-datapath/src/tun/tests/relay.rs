@@ -55,7 +55,7 @@ fn relay(ingress: usize, replies: usize) -> (UdpRelay, WriterReplies) {
     UdpRelay::new(
         "transparent".into(),
         7893,
-        nft::DnsTargets::default(),
+        None,
         Arc::new(EchoPair(Arc::new(UdpQueues::new(ingress, replies)))),
     )
 }
@@ -137,10 +137,10 @@ fn slot_refusals_precede_byte_admission_and_exclude_closed_channels() {
 fn hijacked_dns_uses_the_shared_budget_even_for_plain_handlers() {
     let (record, _flows) = mpsc::channel(1);
     let dns = SocketAddr::from((Ipv4Addr::LOCALHOST, 1053));
-    let targets = nft::DnsTargets {
+    let targets = Some(nft::DnsTargets {
         ipv4: Some(dns),
         ipv6: None,
-    };
+    });
     let (mut plain, _plain_writer) =
         UdpRelay::new("plain".into(), 7893, targets, Arc::new(RecordFlow(record)));
     plain.queues = Arc::new(UdpQueues::new(64, 64));
@@ -159,14 +159,12 @@ fn hijacked_dns_uses_the_shared_budget_even_for_plain_handlers() {
             dst: SocketAddr::from((Ipv6Addr::LOCALHOST, 53)),
             payload: b"uncaptured family",
         });
-        if relay.queued.is_some() {
-            assert!(other.is_none());
-            assert_eq!(relay.queues.snapshot().ingress.byte_drops, 2);
-        } else {
-            assert!(matches!(other, Some((_, FlowInput::Plain(..)))));
-            assert_eq!(relay.queues.snapshot().ingress.byte_drops, 1);
-        }
-        drop((other, flow, input));
+        assert!(
+            other.is_none(),
+            "missing DNS family must not reach a handler"
+        );
+        assert_eq!(relay.queues.snapshot().ingress.byte_drops, 1);
+        drop((flow, input));
         assert_released(relay);
     }
 }
@@ -174,12 +172,8 @@ fn hijacked_dns_uses_the_shared_budget_even_for_plain_handlers() {
 #[tokio::test]
 async fn plain_handler_keeps_running_after_a_writer_byte_refusal() {
     let (record, _flows) = mpsc::channel(1);
-    let (mut relay, mut replies) = UdpRelay::new(
-        "plain".into(),
-        7893,
-        nft::DnsTargets::default(),
-        Arc::new(RecordFlow(record)),
-    );
+    let (mut relay, mut replies) =
+        UdpRelay::new("plain".into(), 7893, None, Arc::new(RecordFlow(record)));
     relay.queues = Arc::new(UdpQueues::new(0, 64));
     let (flow, input) = relay.admit(packet(443, &[1; 65])).expect("plain ingress");
     relay.dispatch(packet(443, b"fits"));
