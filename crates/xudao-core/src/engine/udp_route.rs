@@ -318,6 +318,14 @@ impl<'a, 's> Planner<'a, 's> {
         advance: bool,
     ) -> Option<Choice<'a>> {
         let health = self.state.group_health_view(name, group);
+        if matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback)
+            && let Some(choice) = self.selected.groups.get(name).filter(|c| c.explicit)
+            && let Some(candidate) = self.candidate(&choice.member, depth)
+            && candidate.availability == Availability::Ready
+            && self.state.outbound_health(candidate.name, health).0 < health.max_failed_times
+        {
+            return Some(Choice::fixed(candidate));
+        }
         let url_test = group.kind == GroupKind::UrlTest;
         let selected = if url_test {
             self.state.shared.health.selected(name)

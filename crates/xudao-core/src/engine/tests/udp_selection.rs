@@ -58,6 +58,69 @@ fn follows_only_the_chosen_selector_and_preserves_explicit_failures() {
 }
 
 #[test]
+fn nested_manual_preferences_override_fallback_order_and_url_test_ranking_until_cleared() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: fallback, proxies: [hy, Fast]}
+  - {name: Fast, type: url-test, proxies: [a, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.health().record("a", Some(5));
+    engine.health().record("b", Some(100));
+    engine.health().set_selected("Fast", "a");
+    engine.select_group("auto", "fast").unwrap();
+    engine.select_group("Fast", "b").unwrap();
+    for port in [443, 8443] {
+        let chosen = state.resolve_udp_route("auto", None, port).unwrap();
+        assert_eq!(chosen.outbound_name, "b");
+        assert_eq!(chosen.groups, ["auto", "Fast"]);
+    }
+    engine.clear_group_selection("Fast").unwrap();
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    engine.clear_group_selection("auto").unwrap();
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+}
+
+#[test]
+fn manual_preferences_skip_unsupported_and_http_dead_nested_leaves() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, Pick]}
+  - {name: ordered, type: fallback, proxies: [a, Pick]}
+  - {name: Pick, type: select, proxies: [disabled, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.health().record("a", Some(5));
+    for group in ["auto", "ordered"] {
+        engine.select_group(group, "Pick").unwrap();
+        assert_eq!(route(&state, group).outbound_name, "a");
+    }
+    engine.select_group("Pick", "b").unwrap();
+    engine.health().record("b", None);
+    for group in ["auto", "ordered"] {
+        assert_eq!(route(&state, group).outbound_name, "a");
+    }
+    engine.health().record("b", Some(100));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_manual_preference_retries_automatically_and_only_cools_udp_443() {
+    let engine = Engine::new(config("  - {name: auto, type: url-test, proxies: [a, b]}")).unwrap();
+    let state = engine.current();
+    engine.select_group("auto", "b").unwrap();
+    let first = route(&state, "auto");
+    assert_eq!(first.outbound_name, "b");
+    let mut retry = udp_relay::RetryRoute::capture(&state, &first).unwrap();
+    assert!(first.udp.as_ref().unwrap().on_unanswered_initials());
+    assert_eq!(retry.resolve(443, first.udp).unwrap().outbound_name, "a");
+    let other = state.resolve_udp_route("auto", None, 8443).unwrap();
+    assert_eq!(other.outbound_name, "b");
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+}
+
+#[test]
 fn udp_443_follows_cold_and_saved_tcp_choices_until_http_refresh() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, hy, tuic], tolerance: 50}
