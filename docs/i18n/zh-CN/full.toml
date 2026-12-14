@@ -142,24 +142,42 @@ listen = "127.0.0.1:7890"
 
 ## 4. DNS 与域名识别 -----------------------------------------------------------
 
-## DNS 服务默认关闭，但内部域名解析仍可用。未做任何设置时，先用系统 DNS，失败时再用
-## 公共 DNS（1.1.1.1、8.8.8.8）。启用 DNS 服务后，若 nameservers 为空，则使用上述
-## 公共 DNS；fallback 默认为 []。
+## DNS 默认关闭。未做任何设置时，内部解析先用系统 DNS，再用 1.1.1.1 和 8.8.8.8。
+## 开启 DNS 但未开启严格模式时，若 nameservers 为空，则使用 default_nameservers
+## 或上述公共解析器。按需去掉行首的 '# '。
 # [dns]
 # enable = true
 # listen = "127.0.0.1:1053"             # 同时监听 UDP 和 TCP。省略时使用此地址并发出警告。
+## strict 要求 enable = true，客户端和目标域名解析（包括 DIRECT 目标）都需要可用代理。
+## 不隐式回退到公共 DNS。解析失败时可返回 SERVFAIL。此开关不是全局断网开关，
+## 与命令行的 --strict 无关。
+# strict = false                        # 默认 false。完整示例见 docs/i18n/zh-CN/config.md。
+## 未指定选择器时，按上游 IP 或域名、端口和传输协议选路，而非按查询域名。显式 #name 优先。
+## 普通 system 始终直连；system#name 保留选择器。严格模式下最终出站不能是 DIRECT。
+# respect_rules = false                 # 默认 false，与 strict 相互独立。
 ## redir-host（默认）记录真实解析结果，供路由匹配使用。fake-ip 返回虚拟 IPv4 地址；
 ## 请确保发往该地址池的流量能路由回 xudao，否则客户端将无法连接。没有对应映射的虚拟地址
 ## 会被拒绝。地址池不要与局域网网段重叠。
 # mode = "redir-host"
 # fake_ip_range = "198.18.0.0/15"       # 默认的 IPv4 地址段（CIDR），仅在 fake-ip 模式下使用。
+## blacklist（默认）：匹配项走真实解析。whitelist：仅匹配项分配虚拟 IP。
+## 真实解析仍遵循严格 DNS。过滤列表默认为 []。
+# fake_ip_filter_mode = "blacklist"
+# fake_ip_filter = ["+.lan", "printer.example.org"]
 ## 主、备用上游可填 system、纯 IP[:端口]、udp:// 或 tcp://（端口 53）、tls://（DoT，853）、
 ## https://（DoH，443）或 quic://（DoQ，853）。直连明文 UDP/TCP 上游时请填写 IP 地址，
 ## 不要写域名。IPv6 地址带端口时须加方括号。可在末尾加 #DIRECT 或 #name 指定出站或代理组；
 ## UDP 和 DoQ 要求所选路径支持 UDP。
-## 请保留一个可直连的 DNS 上游来解析代理服务器的域名，以免形成循环依赖。
+## 以下两行示例用于非严格模式。若要开启严格模式，可在配置好 socks 出站后，
+## 将 nameservers 改为 ["tcp://1.1.1.1:53#socks"]。省略 fallback（默认 []）
+## 或填写同样走代理的备用上游。
 # nameservers = ["1.1.1.1:53", "https://dns.google/dns-query"]
 # fallback = ["tls://dns.quad9.net:853#DIRECT"]
+## 请使用静态 hosts 或显式允许直连引导解析基础设施域名。直连可能暴露代理节点或
+## DNS 服务器域名，但严格模式不会通过这些引导上游发送客户端查询。以下列表默认为 []。
+# default_nameservers = ["9.9.9.9"]     # 本地引导解析 DNS 服务器域名，也可解析代理节点。
+# proxy_server_nameservers = ["system"] # 解析代理节点时优先使用。
+# direct_nameservers = ["system"]       # 仅用于 DIRECT 目标，严格模式下忽略。
 # cache_algorithm = "lru"               # lru（最近最少使用，默认）或 arc（自适应替换）。
 # use_hosts = true                      # 优先查找 dns.hosts，默认为 true。
 # use_system_hosts = true               # 然后查找 /etc/hosts。此开关独立生效，默认开启。

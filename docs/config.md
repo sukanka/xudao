@@ -20,7 +20,7 @@ specific rules before the catch-all `match`. When using `include`, omit TOML
 
 - **Listeners and access:** [native tables](#4-native-toml) · [controller and proxy ports](#controller-and-proxy-access) · [TCP limits](#linux-tcp-admission)
 - **Routing:** [outbounds](#proxy-types-and-transports) · [rules](#routing-rules) · [rule providers](#rule-providers) · [proxy providers and groups](#proxy-providers-and-groups) · [process and UID](#56-process-and-uid-attribution-linux)
-- **DNS and data:** [resolver and fake-IP](#52-dns-resolver-and-engine-integration) · [hosts](#dns-hosts) · [sniffing](#53-domain-sniffing-and-plain-http-forwarding) · [Geo data](#geo-data)
+- **DNS and data:** [strict DNS](#strict-dns) · [resolver and fake-IP](#52-dns-resolver-and-engine-integration) · [hosts](#dns-hosts) · [sniffing](#53-domain-sniffing-and-plain-http-forwarding) · [Geo data](#geo-data)
 - **Linux networking:** [outbound interface](#linux-outbound-interface) · [UDP](#54-udp-relay) · [TUN](#55-tun-datapath-mapping-linux) · [eBPF](#41-ebpf-fast-path)
 - **Apply changes:** [validation](#7-validation) · [reload or restart](#57-in-process-reload) · [control API](#58-control-api-compatibility)
 
@@ -1386,8 +1386,8 @@ covers:
 - `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
 - top-level `hosts` with exact names, wildcard and suffix patterns, static
   addresses, and domain aliases (5.2);
-- `dns` (nameservers, fake-IP, policy, fallback, `hosts` flags, DoH, DoT,
-  and direct or proxied DoQ upstreams);
+- `dns` (`strict`, `respect-rules`, nameservers, fake-IP, policy, fallback,
+  `hosts` flags, DoH, DoT, and direct or proxied DoQ upstreams);
 - `tun` (enable, stack, device, auto-route, auto-redirect,
   auto-detect-interface, strict-route, DNS hijack, route exclusions, MTU);
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `local_tcp`,
@@ -1760,11 +1760,14 @@ Known deviations from mihomo in this package:
 
 ### 5.2 DNS resolver and engine integration
 
-`xudao-core` builds an `xudao-dns::Resolver` synchronously in `Engine::new` and
-starts the UDP/TCP listener with `start_with_resolver`. The resolver owns the
-real-IP-to-domain map used for rule matching. If DNS is disabled, a normal-mode
-resolver is still built for proxy-server hostnames: configured nameservers are
-used when present, otherwise the system resolver with public fallback.
+`dns.enable` starts the TCP and UDP listener. Native TOML defaults to off; a
+mihomo YAML `dns:` mapping defaults to on. With DNS disabled, xudao still
+resolves hostnames internally, using configured servers or, by default, system
+DNS with public fallback. On Linux the listener defaults to `127.0.0.1:1053`
+with a warning if `listen` is omitted. Keep it on loopback unless you intend to
+serve other hosts. A LAN or wildcard bind can expose a recursive resolver;
+restrict access to trusted clients on **both** TCP and UDP. `dns.strict` does
+not authenticate clients.
 
 The DNS listener limits concurrent UDP requests and TCP sessions independently.
 On Linux each limit is `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))` at
@@ -1787,6 +1790,126 @@ selection and dialing. An unmapped fake IP is rejected with a clear error and is
 never dialed. Real DNS answers still populate the IP-to-domain map, but the
 destination IP is kept for dialing.
 
+#### Strict DNS
+
+Set `enable = true` and `strict = true` under `[dns]` (mihomo YAML: `dns.enable`
+and `dns.strict`). `strict` and `respect_rules` are independent booleans, both
+`false` by default. Strict mode requires DNS to be enabled after any TOML
+overrides (`[dns-strict-disabled]`). `xudao check --strict` only treats load
+warnings as errors; it does not enable DNS protection or test connectivity.
+
+This standalone TOML assumes a separate SOCKS5 proxy on `127.0.0.1:1080` that
+can reach `1.1.1.1` over TCP/53. Both endpoints are IP literals, so no bootstrap
+lookup is needed. `#edge` sends DNS through the proxy even though the final
+rule sends application traffic directly.
+
+```toml
+version = 1
+
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+
+[outbounds.edge]
+type = "socks5"
+server = "127.0.0.1"
+port = 1080
+
+[dns]
+enable = true
+listen = "127.0.0.1:1053"
+strict = true
+nameservers = ["tcp://1.1.1.1:53#edge"]
+
+[[rules]]
+type = "match"
+target = "DIRECT"
+```
+
+Point clients at `127.0.0.1:1053` or test with
+`dig @127.0.0.1 -p 1053 example.org A` and repeat with `+tcp`.
+Use a fresh name when testing proxy failure: hosts, fake-IP and cached answers
+may need no upstream exchange. The example does not install
+[Linux transparent capture](#55-tun-datapath-mapping-linux).
+
+- Strict mode requires a proxy for every upstream exchange for a client name or
+  target, including `DIRECT` and VLESS XUDP targets. It ignores
+  `direct_nameservers` for these lookups. It does not change the traffic route.
+- A matching YAML `nameserver-policy` is final, even if empty or exhausted.
+  Without a match, xudao tries `nameservers` (YAML `nameserver`), then `fallback`.
+  In either case xudao skips plain `system`, `#DIRECT` and any rule, alias or
+  group that selects `DIRECT`. `REJECT` and unknown selectors fail the attempt
+  without a direct retry. An untagged server needs
+  [endpoint routing](#dns-upstream-routing) to qualify.
+- A configuration can load without a usable proxy. If no eligible exchange
+  succeeds or resolution times out, the listener returns `SERVFAIL` for ordinary
+  single-question queries over UDP or TCP. An internal lookup fails without
+  dialing the target. At debug level, check the DNS route, bootstrap path and
+  failure code (for example `E_DNS_POLICY`).
+
+**Limits:** This is not a kill switch. It protects DNS handled by xudao, not
+excluded traffic, application-managed DoH/DoT, other resolvers outside capture,
+or system lookups such as direct geo downloads. It does not change Android VPN
+capture. Plain DNS stays plaintext beyond the proxy; use DoH, DoT or DoQ for
+encryption to the resolver. Direct bootstrap can disclose infrastructure names.
+
+#### DNS upstream routing
+
+By default, untagged servers are direct. `respect_rules = true` (YAML
+`respect-rules: true`) routes untagged regular, policy and fallback servers by
+the **DNS server endpoint**, not by the name in the question. In `rule` mode
+xudao matches the configured hostname or literal
+IP, port and transport (UDP for UDP/DoQ, TCP for TCP/DoT/DoH), without first
+resolving the hostname or copying client metadata. `global` uses `GLOBAL`;
+`direct` selects `DIRECT`. For example, to replace `#edge` above, enable
+`respect_rules`, remove the suffix and put an `ip-cidr` rule for `1.1.1.1/32`
+targeting `edge` before the final `match`. Without that rule, `DIRECT` fails
+strict DNS.
+
+An explicit `#selector` overrides mode and rules. Rule-selected and strict
+routes keep the same final outbound across address retries and UDP-to-TCP
+retry for that exchange. Plain `system` stays direct even with `respect_rules`;
+`system#edge` keeps `#edge` on every usable server from `/etc/resolv.conf`.
+Direct infrastructure lookups do not follow traffic rules.
+
+#### DNS bootstrap
+
+Use IP literals or [hosts](#dns-hosts) entries to avoid direct bootstrap.
+Otherwise configure reachable direct resolvers for infrastructure names. The
+following TOML and YAML keys take lists of strings (default `[]`):
+
+| Native `[dns]`             | mihomo `dns`              | Purpose                                                           |
+| -------------------------- | ------------------------- | ----------------------------------------------------------------- |
+| `proxy_server_nameservers` | `proxy-server-nameserver` | Resolve proxy node names directly, before `default_nameservers`.  |
+| `default_nameservers`      | `default-nameserver`      | Bootstrap DNS server names locally; also used for proxy nodes.    |
+| `direct_nameservers`       | `direct-nameserver`       | Resolve `DIRECT` targets only outside strict mode. Not bootstrap. |
+| `fake_ip_filter`           | `fake-ip-filter`          | Select which names receive synthetic answers in fake-IP mode.     |
+
+For example, `default_nameservers = ["9.9.9.9"]` explicitly permits direct
+bootstrap. In strict mode local DNS server bootstrap tries direct plain UDP/TCP
+IP entries or explicit `system` from `default_nameservers`, then
+`proxy_server_nameservers`. Proxied DoQ and DNS over VLESS XUDP need a numeric
+peer, so xudao resolves the DNS server before opening that path. A proxy that
+accepts a hostname can instead resolve it remotely. Bootstrap answers are cached.
+
+In strict mode, the infrastructure lists and regular servers stay separate.
+Client and target queries never use the bootstrap lists. Proxy nodes cannot
+fall back to regular servers. There are no implicit public resolvers; missing
+required bootstrap fails the lookup.
+
+Outside strict mode, proxy nodes can fall back to direct entries in the regular
+list. If `nameservers` is empty, xudao uses `default_nameservers` or, if that
+list is also empty, `1.1.1.1` and `8.8.8.8`. Without usable direct UDP/TCP IP
+entries in `default_nameservers`, local DNS server bootstrap also defaults to
+those public resolvers.
+
+Native TOML also accepts hyphenated aliases for these keys, `respect_rules` and
+`fake_ip_filter_mode`, and singular forms of the three infrastructure/target
+server list keys. The regular key is **`nameservers`**, not `nameserver`.
+Unknown `[dns]` keys warn even in standalone TOML. In an overlay, `false` and
+`[]` explicitly override inherited flags and lists.
+
+#### DNS transports and answers
+
 Upstreams accept `system`, bare IPs, `udp://`, `tcp://`, `tls://` (DoT,
 default port 853), `https://` (DoH, default port 443, URL path), and
 `quic://host[:port]` (DoQ, default port 853). Bracket IPv6 literals when specifying
@@ -1800,23 +1923,19 @@ returning the response. All three transports verify certificates with rustls
 using the configured TLS roots or the default webpki roots. Direct upstreams use
 5-second connect/read timeouts and honor `mark` on Linux.
 
-The last `#` selects a proxy, matching the mihomo frontend. Proxied UDP, TCP,
-DoT, DoH, and DoQ upstreams resolve the selector like a rule target, including
-nested groups. `#DIRECT` dials directly. When the selected outbound is `DIRECT`,
-upstream hostnames use the resolver's bootstrap path through `default-nameserver`.
-This avoids re-entering the DNS policy that selected the upstream. `REJECT` and
-unknown selectors fail the nameserver attempt.
+The last `#` selects an outbound or nested group like a rule target. `#DIRECT`
+dials directly only outside strict mode. `REJECT` and unknown selectors fail
+the nameserver attempt.
 
 Plain UDP accepts both `192.0.2.53#proxy` and `udp://dns.example:5353#proxy`.
-A proxy can receive a hostname as the UDP destination. Direct plain UDP and
-plain TCP nameserver entries require IP literals. A proxied UDP exchange uses
+An untagged `udp://` hostname requires `respect_rules`. Otherwise use IP
+literals for direct plain UDP and always for plain TCP. A proxied UDP exchange uses
 the selected outbound's UDP support (see 5.4), caps DNS messages at 65,535
 bytes, and applies connect and exchange timeouts. If a UDP response sets TC,
 the resolver retries the same destination over TCP through the selected
 outbound, with a fresh timeout for each phase. HTTP outbounds return
 `E_DNS_UNSUPPORTED` for UDP. After a failed attempt, the resolver moves to the
-next configured nameserver in order. A direct attempt requires a separate
-direct entry or a selector that resolves to `DIRECT`.
+next eligible nameserver in order.
 
 Use `quic://dns.example:853#proxy` to send DoQ through a UDP-capable outbound.
 The resolver bootstraps `dns.example` locally and passes the resulting IP to the
@@ -1840,21 +1959,22 @@ Resolution behavior:
   `*.suffix`, middle `*` globs (`time.*.com`), and `geosite:CODE` patterns.
   Each configured `geosite:CODE` entry is compiled into one compact matcher from
   `GeoSite.dat`, including `@attribute` filters, while preserving policy order.
-  Selected upstreams fall back to the default nameserver list, then the
-  configured fallback list.
+  Only outside strict mode can a matched policy fall back to the regular
+  nameservers and then the configured fallback list.
 - `fake-ip-filter` and `nameserver-policy` share a matcher for the same GeoSite
   code and attribute with each other and with routing. Both support the same
   exact, suffix, keyword, and bounded regex entries.
-- `direct-nameserver` is used for direct host resolution. With
-  `direct-nameserver-follow-policy`, a matching policy rule is tried first;
-  normal nameservers and the fallback list remain final fallbacks.
-- `ipv6` controls whether AAAA records are queried when resolving proxy-server
-  and direct hostnames. The listener still forwards explicit AAAA queries.
+- Outside strict mode, a configured `direct-nameserver` precedes regular and
+  fallback servers for `DIRECT` targets. YAML `direct-nameserver-follow-policy`
+  tries a matching policy before that list.
+- YAML `dns.ipv6` controls whether proxy-server and direct hostname lookups
+  request AAAA records, not IPv6 packet capture or explicit client AAAA queries.
 - `fake-ip` mode allocates stable addresses from `fake-ip-range` (IPv4 only,
   first host address, bounded at 64k entries) with a TTL-bounded reverse map.
-  `fake-ip-filter-mode` supports blacklist and whitelist; filter entries use the
-  same left-to-right pattern matcher. A answers use a 1-second TTL (clamped to
-  1-60). For names eligible for a synthetic A answer, AAAA, HTTPS, and SVCB
+  `fake_ip_filter_mode` (YAML `fake-ip-filter-mode`) defaults to `blacklist`:
+  matches such as `+.lan` use real DNS. With `whitelist` only matches get fake
+  IPs. Real lookups still obey strict DNS. A answers use a 1-second TTL (clamped
+  to 1-60). For names eligible for a synthetic A answer, AAAA, HTTPS, and SVCB
   queries return empty NOERROR responses, so clients cannot use real-IP hints
   from those records to bypass the synthetic mapping; such clients also do not
   receive record-based ECH or ALPN parameters from those replies. Other query
@@ -1871,17 +1991,12 @@ Resolution behavior:
 - `system` resolves `/etc/resolv.conf` at construction and ignores loopback and
   the listener's own address to avoid loops. An empty result is reported only
   when `system` is actually selected.
-- DoH, DoT, and DoQ hostnames are bootstrapped through `default-nameservers`
-  over plain, direct UDP/TCP (falling back to 1.1.1.1 and 8.8.8.8). Bootstrap
-  answers are cached. Limiting bootstrap to plain transports avoids recursion.
 - UDP listener responses are truncated to the request EDNS payload size (512
   bytes minimum) with TC set; TCP listener replies remain length-prefixed.
 
 Known DNS deviations:
 
-- Fake-IP ranges must be IPv4; AAAA, HTTPS, and SVCB queries return empty
-  NOERROR responses by design in fake-IP mode.
-- `respect-rules` and `prefer-h3` remain configuration-only or unsupported.
+- `prefer-h3` does not enable HTTP/3.
 - A direct DNS dialer only accepts an IP literal. If a hostname reaches that
   path it returns a clear error instead of recursively querying itself.
 
@@ -2220,9 +2335,11 @@ SIGHUP loads and validates the configuration file, builds a complete new
 ([ADR 0007](adr/0007-zero-downtime-reload.md)). There is no `exec` and no
 process restart. New TCP connections and UDP flows use the new snapshot;
 established flows keep the snapshot they started with. Rules, outbounds, proxy
-groups, DNS nameservers and policies on the same listen address, sniffer
-settings, mode, geo data, provider definitions, and the eBPF rule-map plan
-apply in process. Connection tracking, health history, the real-IP-to-domain
+groups, sniffer settings, mode, geo data, provider definitions, and the eBPF
+rule-map plan apply in process. With the same DNS listener, `strict`,
+`respect_rules`, upstreams, policies, bootstrap and fake-IP filters apply to
+subsequent queries, including on persistent TCP connections. In-flight queries
+keep the old resolver. Connection tracking, health history, the real-IP-to-domain
 map, and valid selector choices survive a reload.
 
 For forwarded TC and local TCP DIRECT, xudao stages an eligible kernel plan

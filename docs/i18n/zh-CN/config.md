@@ -16,7 +16,7 @@
 
 - **监听与访问：**[原生 TOML 表](../../config.md#4-native-toml) · [控制接口与代理端口](#控制接口与代理端口的访问控制) · [TCP 准入](#linux-tcp-准入)
 - **分流：**[出站协议](../../config.md#proxy-types-and-transports) · [规则](../../config.md#routing-rules) · [规则提供者](../../config.md#rule-providers) · [节点订阅与代理组](../../config.md#proxy-providers-and-groups) · [进程与 UID](#linux-进程归属)
-- **DNS 与数据：**[上游路由](#dns-上游路由) · [应答缓存](#dns-应答缓存) · [地理数据](geosite.md) · [提供者缓存](#提供者缓存路径)
+- **DNS 与数据：**[严格 DNS](#严格-dns) · [上游路由](#dns-上游路由) · [应答缓存](#dns-应答缓存) · [地理数据](geosite.md) · [提供者缓存](#提供者缓存路径)
 - **Linux 网络：**[出站接口](#linux-出站接口) · [UDP 队列](#linux-透明-udp-队列) · [TUN 与 DNS 劫持](#linux-混合-tun-与-dns-劫持) · [eBPF](#ebpf-快速路径)
 - **应用配置：**[离线检查](#离线检查) · [重载或重启](#linux-配置重载) · [控制 API](control-api.md)
 
@@ -346,6 +346,11 @@ Hysteria2 的 QUIC 套接字也由拨号器创建，采用同一出站标记和�
 `route-exclude-address`。Android VPN 在启用 DNS 时按端口 53 捕获流量，
 使用自身的数据路径。 [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)
 
+`dns.enable` 启动 TCP 和 UDP 监听器。原生 TOML 默认关闭；mihomo YAML 写出 `dns:` 映射时默认开启。
+即使关闭监听，xudao 仍使用配置的上游进行内部解析，默认尝试系统 DNS，失败时回退到公共 DNS。
+Linux 下省略 `listen` 会使用 `127.0.0.1:1053` 并告警。除非需要为其他主机提供服务，否则请只监听回环地址。
+绑定局域网或通配地址可能暴露递归解析器，请将 TCP 和 UDP 访问都限制在可信客户端内。`dns.strict` 不验证客户端身份。
+
 DNS 监听器分别限制并发 UDP 请求和 TCP 会话。Linux 在监听器启动时将两者的上限分别设为
 `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))`，为拨号和探测预留文件描述符。
 例如软限制为 1024 时各有 64 个名额。其他平台各有 256 个名额。UDP 名额用尽时暂停读取，
@@ -353,12 +358,118 @@ TCP 名额用尽时关闭超额连接。转发的 TCP DNS 仍须先通过
 [透明 TCP 监听器](#linux-tcp-准入)。DNS 和代理监听器连续遇到 `EMFILE` 或 `ENFILE`
 时，重试间隔从 100 毫秒逐步增加到 1 秒。
 
+# 严格 DNS
+
+[English](../../config.md#strict-dns)
+
+在 `[dns]` 中设置 `enable = true` 和 `strict = true`（mihomo YAML 为 `dns.enable` 和
+`dns.strict`）。`strict` 和 `respect_rules` 是两个独立的布尔开关，默认均为 `false`。
+叠加 TOML 配置后，若严格模式开启而 DNS 未启用，校验将报错 `[dns-strict-disabled]`。
+`xudao check --strict` 只把加载警告视为错误，不会开启 DNS 防泄漏，也不测试连通性。
+
+以下完整 TOML 假设另有一个 SOCKS5 代理在 `127.0.0.1:1080` 监听，能通过 TCP/53
+访问 `1.1.1.1`。两端都写 IP，无需引导解析。`#edge` 指定 DNS 走代理，最后一条规则
+仍让应用流量直连。
+
+```toml
+version = 1
+
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+
+[outbounds.edge]
+type = "socks5"
+server = "127.0.0.1"
+port = 1080
+
+[dns]
+enable = true
+listen = "127.0.0.1:1053"
+strict = true
+nameservers = ["tcp://1.1.1.1:53#edge"]
+
+[[rules]]
+type = "match"
+target = "DIRECT"
+```
+
+将客户端 DNS 指向 `127.0.0.1:1053`，或运行 `dig @127.0.0.1 -p 1053 example.org A`，
+再加 `+tcp` 重试。测试代理故障时请换用未查询过的域名，因为 hosts、Fake-IP 和缓存
+可能无需访问上游就能应答。此示例未启用 [Linux 透明捕获](#linux-混合-tun-与-dns-劫持)。
+
+- 严格模式下，客户端查询和目标域名解析只要需要访问上游，就必须走代理。`DIRECT` 和
+  VLESS XUDP 目标也不例外。此时不使用 `direct_nameservers`，但不改变业务流量的出站。
+- 命中 YAML `nameserver-policy` 后只尝试该组，即使列表为空或全部失败也不转用其他组。
+  未命中时依次尝试 `nameservers`（YAML 为 `nameserver`）和 `fallback`。无论哪组，
+  都会跳过普通 `system`、`#DIRECT` 和最终选中 `DIRECT` 的规则、别名或代理组。
+  `REJECT` 和未知选择器会使本次尝试失败，不会改为直连。无选择器的上游需要
+  [按端点选路](#dns-上游路由)才能走代理。
+- 即使没有可用代理，配置也可能通过校验。若没有符合条件的上游能成功应答，或解析超时，
+  UDP/TCP 监听器会对常规单问题查询返回 `SERVFAIL`。内部解析失败时不会拨号连接目标。
+  调试日志可查看 DNS 选路、引导解析路径和错误码（如 `E_DNS_POLICY`）。
+
+**保护范围：** 严格 DNS 不是全局断网开关。它只保护由 xudao 处理的 DNS，不覆盖排除的流量、
+应用自带的 DoH/DoT、未被捕获的其他解析器或直连下载地理数据时的系统解析，也不改变
+Android VPN 的捕获方式。明文 DNS 离开代理后仍是明文；如需加密到解析器，请用 DoH、DoT
+或 DoQ。直连引导解析可能暴露基础设施域名。
+
 # DNS 上游路由
 
-当上游选择器最终选中 `DIRECT` 时，解析器通过 `default-nameserver` 引导解析上游主机名，
-避免再次进入选中该上游的 DNS 策略。选中 `REJECT` 或选择器未知时，本次上游请求失败。
+未指定选择器的上游默认直连。`respect_rules = true`（YAML 为 `respect-rules: true`）按
+**DNS 服务器端点** 而非查询的域名为未指定选择器的常规、策略和备用上游选路。
+`rule` 模式匹配配置中的服务器域名或 IP、端口和
+传输协议（UDP/DoQ 用 UDP，TCP/DoT/DoH 用 TCP），不会先解析服务器域名，也不沿用客户端元数据。
+`global` 模式使用 `GLOBAL`，`direct` 模式选择 `DIRECT`。例如，要把上例改成按规则选路，
+可开启 `respect_rules`，去掉 `#edge` 后缀，并在最后的 `match` 前添加一条将 `1.1.1.1/32`
+送往 `edge` 的 `ip-cidr` 规则。缺少该规则时会选中 `DIRECT`，严格 DNS 查询将失败。
 
-Fake-IP 模式下，符合合成条件的域名在 AAAA、HTTPS 和 SVCB 查询中返回空 NOERROR 应答，
+显式 `#selector` 优先于模式和规则，最后一个 `#` 后面指定出站或嵌套代理组。按规则选路或开启严格
+模式时，同一次上游请求在重试其他地址、UDP 应答截断后改用 TCP 重试时，均沿用已选定的最终出站。
+普通 `system` 始终直连；`system#edge` 会为从 `/etc/resolv.conf` 展开的每个可用服务器保留
+`#edge`。展开时忽略回环地址和监听器自身地址，以免形成解析循环。基础设施的直连解析不按流量规则选路。
+未指定选择器的 `udp://` 主机名需要开启 `respect_rules`；普通直连 UDP 和所有明文 TCP 上游请使用 IP。
+UDP 和 DoQ 需要支持 UDP 的出站。
+
+## DNS 引导解析
+
+使用 IP 或 [hosts 映射](../../config.md#dns-hosts)可避免直连引导解析。否则，请为基础设施
+域名显式配置可直连的解析器。以下键均为字符串列表，默认为 `[]`：
+
+| 原生 `[dns]`               | mihomo `dns`              | 用途                                                 |
+| -------------------------- | ------------------------- | ---------------------------------------------------- |
+| `proxy_server_nameservers` | `proxy-server-nameserver` | 直连解析代理节点域名，优先于 `default_nameservers`。 |
+| `default_nameservers`      | `default-nameserver`      | 在本地引导解析 DNS 服务器域名，也可用于代理节点。    |
+| `direct_nameservers`       | `direct-nameserver`       | 仅非严格模式用于解析 `DIRECT` 目标，不用于引导解析。 |
+| `fake_ip_filter`           | `fake-ip-filter`          | 在 Fake-IP 模式下决定哪些域名使用合成应答。          |
+
+例如，`default_nameservers = ["9.9.9.9"]` 显式允许直连引导解析。严格模式下，本地引导解析
+DNS 服务器域名时，先从 `default_nameservers`、再从 `proxy_server_nameservers` 中选用
+直连的明文 UDP/TCP IP 地址或显式指定的 `system`。代理 DoQ 和通过 VLESS XUDP 传输的 DNS
+需要数字地址，因此会先解析 DNS 服务器域名，再建立传输通道。接受域名的代理也可在远端解析。
+引导解析结果会缓存。
+
+严格模式不会用常规上游解析代理节点，也不会用基础设施列表解析客户端查询或目标域名，
+更不会隐式添加公共 DNS。缺少必要的引导解析路径时，查询失败。非严格模式下，代理节点解析
+可回退到常规列表的直连上游；`nameservers` 为空时使用 `default_nameservers`，若也为空则使用
+`1.1.1.1` 和 `8.8.8.8`。非严格模式下，若 `default_nameservers` 中没有可用的明文直连 IP
+上游，本地引导解析 DNS 服务器域名也会使用这两个公共解析器。
+
+原生 TOML 还接受表中各键、`respect_rules` 和 `fake_ip_filter_mode` 的连字符写法，前三个
+服务器列表也接受单数形式。常规列表必须写 **`nameservers`**，不能写 `nameserver`。
+独立 TOML 的 `[dns]` 中出现未知键也会告警。叠加配置中显式的 `false` 和 `[]` 分别覆盖继承的
+开关和列表。
+
+## DNS 策略与 Fake-IP
+
+YAML `nameserver-policy` 按查询域名从上到下匹配，首个命中生效。只有非严格模式才会在
+命中组失败后依次尝试常规和备用列表。非严格模式下，`DIRECT` 目标优先使用已配置的
+`direct-nameserver`，可用 YAML `direct-nameserver-follow-policy` 让匹配的策略排在它之前。
+YAML `dns.ipv6` 控制解析代理节点和直连目标时是否查询 AAAA，不控制 IPv6 报文捕获或
+客户端显式发起的 AAAA 查询。
+
+`fake_ip_filter_mode`（YAML 为 `fake-ip-filter-mode`）默认是 `blacklist`：匹配
+`fake_ip_filter`（如 `+.lan`）的域名走真实解析；`whitelist` 则只给匹配的域名分配虚拟 IP。
+真实解析仍遵循严格 DNS。对于符合合成条件的域名，AAAA、HTTPS 和 SVCB 查询返回空 NOERROR 应答，
 客户端无法利用这些记录中的真实地址提示绕过合成映射，也不会从这些应答获得基于记录的
 ECH 或 ALPN。其他记录类型照常转发；被过滤的域名仍解析真实地址，redir-host 行为不变。
 
@@ -396,8 +507,10 @@ DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclas
 # Linux 配置重载
 
 收到 SIGHUP 后，守护进程校验并原子发布新配置。新流使用新快照，已有 TCP 连接和 UDP 流保留原快照。
-可重载[出站接口](#linux-出站接口)，更改 `max_tcp_connections`、监听地址或 `tun` 设置需要重启。
-重载失败时继续使用原配置和原分配器。[完整重启条件](cli.md#重载)
+可重载[出站接口](#linux-出站接口)。保持 DNS 监听不变时，`strict`、`respect_rules`、上游、策略、引导解析和
+Fake-IP 过滤设置适用于后续查询，包括已有 TCP 连接上的新查询；进行中的查询仍用原解析器。
+启停 DNS、修改监听地址或端口、`max_tcp_connections`、`tun`（包括 `dns_hijack` 和排除网段）、
+eBPF 设置或派生的出站标记都需要重启。重载失败时继续使用原配置和原分配器。[完整重启条件](cli.md#重载)
 
 重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，新解析器会接收符合条件的双向映射、
 分配游标和仍在保留期内的地址。新解析器会重新检查过滤规则、`hosts` 和容量限制。

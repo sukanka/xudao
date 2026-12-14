@@ -142,24 +142,44 @@ listen = "127.0.0.1:7890"
 
 ## 4. DNS and domain discovery -------------------------------------------------
 
-## The service is off by default. Internal lookups still work: with no settings
-## they use system DNS with public fallback (1.1.1.1, 8.8.8.8). With DNS on,
-## empty nameservers use those public resolvers; fallback defaults to [].
+## DNS defaults off. With no settings internal lookups use system DNS, then
+## 1.1.1.1 and 8.8.8.8. With DNS on and strict off, empty nameservers use
+## default_nameservers or those public resolvers. Strip '# ' only as needed.
 # [dns]
 # enable = true
 # listen = "127.0.0.1:1053"             # UDP and TCP; omitting it uses this address and warns.
+## strict needs enable = true and a working proxy for client and target DNS,
+## even for DIRECT targets. No implicit public fallback. A failed lookup can
+## return SERVFAIL. This is not a traffic kill switch or the CLI --strict flag.
+# strict = false                        # Default false. See docs/config.md for a complete example.
+## Route untagged upstreams by server IP/name, port and transport, not the
+## question. Explicit #name wins. Plain system stays direct; system#name
+## retains the selector. In strict mode the selected proxy must not be DIRECT.
+# respect_rules = false                 # Default false; independent of strict.
 ## redir-host (default) remembers real answers for routing. fake-ip returns
 ## synthetic IPv4 addresses; route the pool back through xudao or clients will
 ## lose connectivity. Unmapped fake addresses are rejected. Avoid LAN overlap.
 # mode = "redir-host"
 # fake_ip_range = "198.18.0.0/15"       # Default IPv4 CIDR, only used in fake-ip mode.
+## blacklist (default): matches use real DNS. whitelist: only matches get fake
+## IPs. Real lookups still follow strict DNS. The filter defaults to [].
+# fake_ip_filter_mode = "blacklist"
+# fake_ip_filter = ["+.lan", "printer.example.org"]
 ## Primary and backup upstreams: system, bare IP[:port], udp:// or tcp://
 ## (port 53), tls:// (DoT, 853), https:// (DoH, 443), quic:// (DoQ, 853).
 ## Use IP literals for direct plain UDP/TCP. Bracket IPv6 with a port. Append
 ## #DIRECT or #name to select an outbound/group; UDP and DoQ need UDP support.
-## Keep a direct resolver available to look up proxy hosts without a loop.
+## The next two lists illustrate non-strict DNS. For strict mode, replace
+## nameservers with e.g. ["tcp://1.1.1.1:53#socks"] using a configured socks
+## outbound. Omit fallback (default []) or provide proxied alternatives.
 # nameservers = ["1.1.1.1:53", "https://dns.google/dns-query"]
 # fallback = ["tls://dns.quad9.net:853#DIRECT"]
+## For infrastructure names, use static hosts or explicitly allow direct
+## bootstrap. This can reveal proxy or DNS server names, not client queries
+## in strict mode. The following lists default to [].
+# default_nameservers = ["9.9.9.9"]     # Local DNS server bootstrap; also used for proxy nodes.
+# proxy_server_nameservers = ["system"] # Tried first for proxy nodes.
+# direct_nameservers = ["system"]       # DIRECT targets only; ignored in strict mode.
 # cache_algorithm = "lru"               # lru (least recently used, default) or arc (adaptive).
 # use_hosts = true                      # Consult dns.hosts first (default true).
 # use_system_hosts = true               # Then /etc/hosts, independently enabled by default.
