@@ -1449,6 +1449,46 @@ rules:
     }
 
     #[test]
+    fn both_frontends_preserve_group_declaration_order() {
+        let native = parse_native(
+            r#"
+version = 1
+inbounds.mixed.listen = '127.0.0.1:7890'
+[proxy-groups.Zippy]
+type = 'url-test'
+proxies = ['REJECT', 'DIRECT']
+[proxy-groups.GLOBAL]
+type = 'select'
+proxies = ['Zippy', 'Backup']
+[proxy-groups.Backup]
+type = 'fallback'
+proxies = ['DIRECT', 'REJECT']
+"#,
+        )
+        .expect("native groups");
+        let mihomo = parse_mihomo(
+            r#"
+mixed-port: 7890
+proxy-groups:
+  - {name: Zippy, type: url-test, proxies: [REJECT, DIRECT]}
+  - {name: GLOBAL, type: select, proxies: [Zippy, Backup]}
+  - {name: Backup, type: fallback, proxies: [DIRECT, REJECT]}
+"#,
+        )
+        .expect("mihomo groups");
+        for config in [native.config, mihomo.config] {
+            assert_eq!(config.group_order, ["Zippy", "GLOBAL", "Backup"]);
+            assert_eq!(
+                config.groups.keys().next().map(String::as_str),
+                Some("Backup")
+            );
+            assert_eq!(config.groups["GLOBAL"].members, ["Zippy", "Backup"]);
+            assert_eq!(config.groups["Zippy"].members, ["REJECT", "DIRECT"]);
+        }
+        assert!(Config::default().group_order.is_empty());
+    }
+
+    #[test]
     fn dns_protection_is_opt_in_and_does_not_add_resolvers() {
         let defaults = Config::default().dns;
         assert!(!defaults.strict && !defaults.respect_rules);

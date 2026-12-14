@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
 use ipnet::IpNet;
 use serde::Deserialize;
 use xudao_common::vless::VlessUdpMode;
@@ -84,7 +85,7 @@ pub(crate) struct NativeConfig {
     #[serde(default)]
     pub(crate) outbounds: BTreeMap<String, toml::Table>,
     #[serde(default, rename = "proxy-groups")]
-    pub(crate) proxy_groups: BTreeMap<String, NativeGroup>,
+    pub(crate) proxy_groups: IndexMap<toml::Spanned<String>, NativeGroup>,
     #[serde(default)]
     pub(crate) rules: Option<Vec<NativeRule>>,
     #[serde(default)]
@@ -99,6 +100,16 @@ pub(crate) struct NativeConfig {
     pub(crate) rule_providers: BTreeMap<String, NativeRuleProvider>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
+}
+
+impl NativeConfig {
+    pub(crate) fn group_names(&self) -> impl Iterator<Item = &String> {
+        // Without `toml/preserve_order`, keys arrive alphabetically. Sort only
+        // the names for display, leaving the group validation order untouched.
+        let mut names: Vec<_> = self.proxy_groups.keys().collect();
+        names.sort_unstable_by_key(|name| name.span().start);
+        names.into_iter().map(toml::Spanned::get_ref)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -691,11 +702,12 @@ pub(crate) fn convert_outbounds(
 }
 
 pub(crate) fn convert_groups(
-    entries: BTreeMap<String, NativeGroup>,
+    entries: IndexMap<toml::Spanned<String>, NativeGroup>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, ProxyGroup>, ConfigError> {
     let mut groups = BTreeMap::new();
     for (name, group) in entries {
+        let name = name.into_inner();
         if name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT) {
             return Err(ConfigError::Invalid(format!(
                 "proxy group name `{name}` is reserved"
@@ -803,6 +815,7 @@ pub(crate) fn parse_with_files(
 ) -> Result<BuildResult, ConfigError> {
     let mut warnings = Vec::new();
     let raw = parse_input(text, false, files, &mut warnings)?;
+    let group_order = raw.group_names().cloned().collect();
     crate::load::validate_max_tcp_connections(raw.general.max_tcp_connections)?;
     let interface_name =
         crate::load::outbound_interface_name(raw.general.interface_name, files.embedded())?;
@@ -907,6 +920,7 @@ pub(crate) fn parse_with_files(
         inbounds,
         outbounds,
         groups,
+        group_order,
         rules,
         dns,
         rule_providers,

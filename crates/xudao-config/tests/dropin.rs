@@ -146,7 +146,8 @@ fn native_named_entries_replace_or_add_and_rules_keep_order() {
 proxies:
   - {name: yaml-node, type: socks5, server: 127.0.0.1, port: 1080}
 proxy-groups:
-  - {name: PROXY, type: select, proxies: [yaml-node, DIRECT]}
+  - {name: Proxy, type: select, proxies: [yaml-node, DIRECT]}
+  - {name: inherited, type: select, proxies: [DIRECT]}
 rules: ['DOMAIN,old.test,DIRECT', 'MATCH,PROXY']
 "#,
     );
@@ -183,6 +184,7 @@ EXTRA = { type = 'select', proxies = ['extra-node', 'DIRECT'] }
     assert_eq!((port("mixed"), port("extra")), (7000, 7001));
     assert!(matches!(config.outbounds["yaml-node"], Outbound::Direct));
     assert!(matches!(config.outbounds["extra-node"], Outbound::Direct));
+    assert_eq!(config.group_order, ["PROXY", "inherited", "EXTRA"]);
     assert_eq!(config.groups["PROXY"].members, ["extra-node", "yaml-node"]);
     assert_eq!(config.groups["EXTRA"].members, ["extra-node", "DIRECT"]);
     assert!(matches!(

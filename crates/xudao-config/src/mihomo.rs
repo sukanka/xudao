@@ -743,8 +743,18 @@ pub(crate) fn parse_with_files(
         None => ConfigError::Yaml(error),
     })?;
     let mut warnings = Vec::new();
-    let native = if let Some(overlay) = overlay {
+    let yaml_names = raw.proxy_groups.iter().map(|group| &group.name);
+    let (native, group_order) = if let Some(overlay) = overlay {
         let mut native = native::parse_input(&overlay.toml, true, files, &mut warnings)?;
+        // Keep the original slot but use the replacement's spelling. Leave expansion
+        // and duplicate validation to the effective declarations below.
+        let group_order = yaml_names
+            .chain(native.group_names())
+            .map(|name| (name.to_ascii_lowercase(), name))
+            .collect::<IndexMap<_, _>>()
+            .into_values()
+            .cloned()
+            .collect();
         raw.overlay(&mut native, &mut warnings)?;
         for path in [
             &mut native.general.geoip_path,
@@ -755,9 +765,12 @@ pub(crate) fn parse_with_files(
         {
             *path = resolve_path(base, path);
         }
-        native
+        (native, group_order)
     } else {
-        native::NativeConfig::default()
+        (
+            native::NativeConfig::default(),
+            yaml_names.cloned().collect(),
+        )
     };
     crate::load::validate_max_tcp_connections(raw.max_tcp_connections)?;
     let interface_name =
@@ -1031,6 +1044,7 @@ pub(crate) fn parse_with_files(
         inbounds,
         outbounds,
         groups,
+        group_order,
         rules,
         dns,
         proxy_providers,

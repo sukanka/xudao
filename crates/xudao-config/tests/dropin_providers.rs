@@ -83,7 +83,9 @@ fn proxy_refresh_and_http_publication_keep_the_accepted_routes_until_reload() {
     let native = r"
 profile.store-selected = true
 outbounds.via = { type = 'direct' }
+proxy-groups.zulu = { type = 'url-test', proxies = ['via', 'DIRECT'] }
 proxy-groups.route = { type = 'select', proxies = ['REJECT', 'via'] }
+proxy-groups.alpha = { type = 'fallback', proxies = ['DIRECT', 'via'] }
 [rule-providers.ads]
 type = 'http'
 behavior = 'domain'
@@ -97,8 +99,8 @@ profile: {store-selected: false}
 proxy-providers:
   feed: {type: file, path: nodes.yaml, override: {additional-prefix: 'live-'}}
 proxy-groups:
-  - {name: pool, type: select, use: [feed]}
   - {name: route, type: select, use: [feed]}
+  - {name: pool, type: select, use: [feed]}
 rule-providers:
   ads: {type: http, behavior: domain, path: unused, url: invalid}
   peer: {type: http, behavior: domain, proxy: route, path: peer.yaml, url: 'http://127.0.0.1:1/peer'}
@@ -122,6 +124,7 @@ rules: ['RULE-SET,ads,pool', 'RULE-SET,peer,route', 'MATCH,route']
     assert_eq!(config.rule_provider_caches["ads"].interval_secs, Some(3600));
     assert_eq!(config.rule_providers["peer"].rule_count, 1);
     assert_ads_rule(&config.rules[0], "pool", "ads.example");
+    assert_eq!(config.group_order, ["route", "pool", "zulu", "alpha"]);
     assert_eq!(config.groups["pool"].members, ["live-old"]);
     assert_eq!(config.groups["route"].members, ["REJECT", "via"]);
 
@@ -134,6 +137,7 @@ rules: ['RULE-SET,ads,pool', 'RULE-SET,peer,route', 'MATCH,route']
         .unwrap()
         .config
         .expect("changed subscription");
+    assert_eq!(next.group_order, config.group_order);
     assert_eq!(next.groups["pool"].members, ["live-new"]);
     assert_eq!(next.groups["route"].members, ["REJECT", "via"]);
     assert_eq!(next.rule_provider_caches, config.rule_provider_caches);
@@ -145,6 +149,7 @@ rules: ['RULE-SET,ads,pool', 'RULE-SET,peer,route', 'MATCH,route']
     source
         .publish_candidate(&cache, body.to_vec(), |candidate| {
             assert_eq!(candidate.groups, next.groups);
+            assert_eq!(candidate.group_order, next.group_order);
             assert_eq!(candidate.rule_provider_caches, config.rule_provider_caches);
             assert_ads_rule(&candidate.rules[0], "pool", "changed.example");
             Ok(())

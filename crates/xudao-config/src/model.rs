@@ -987,6 +987,8 @@ pub struct Config {
     pub inbounds: Vec<Inbound>,
     pub outbounds: BTreeMap<String, Outbound>,
     pub groups: BTreeMap<String, ProxyGroup>,
+    /// Group names in declaration order for display, not routing. Empty if unspecified.
+    pub group_order: Vec<String>,
     pub rules: Vec<Rule>,
     pub dns: DnsConfig,
     pub geoip_path: Option<PathBuf>,
@@ -1039,6 +1041,7 @@ impl Default for Config {
             inbounds: Vec::new(),
             outbounds: BTreeMap::new(),
             groups: BTreeMap::new(),
+            group_order: Vec::new(),
             rules: Vec::new(),
             dns: DnsConfig::default(),
             geoip_path: None,
