@@ -5,9 +5,21 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::error::ConfigError;
-use crate::model::DnsServerSpec;
+use crate::model::{DnsConfig, DnsServerSpec};
 
 const KNOWN_SCHEMES: &[&str] = &["udp", "tcp", "https", "tls", "quic"];
+
+impl DnsConfig {
+    /// Check the effective settings before routed provider bootstrap can use them.
+    pub(crate) fn validate_strict(&self) -> Result<(), ConfigError> {
+        if self.strict && !self.enable {
+            return Err(ConfigError::Invalid(
+                "dns.strict requires dns.enable = true [dns-strict-disabled]".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Parse a mihomo DNS server list, validating each entry lightly.
 pub(crate) fn parse_servers(

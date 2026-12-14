@@ -995,17 +995,13 @@ pub(crate) fn validate(
     if !matches!(config.rules.last(), Some(xudao_rules::Rule::Match { .. })) {
         warnings.push("no final MATCH rule; unmatched traffic will be rejected".to_string());
     }
-    if format == ConfigFormat::MihomoYaml && !embedded {
-        if config.routing_mark.is_some_and(|mark| mark != 0) {
-            warnings.push(
-                "top-level `routing-mark` is ignored for outbound sockets. xudao manages its own capture marks".into(),
-            );
-        }
-        if config.dns.respect_rules {
-            warnings.push(
-                "`dns.respect-rules` is ignored. DNS upstream connections do not follow traffic rules".into(),
-            );
-        }
+    if format == ConfigFormat::MihomoYaml
+        && !embedded
+        && config.routing_mark.is_some_and(|mark| mark != 0)
+    {
+        warnings.push(
+            "top-level `routing-mark` is ignored for outbound sockets. xudao manages its own capture marks".into(),
+        );
     }
     if config.dns.enable && config.dns.listen.is_none() {
         warnings
@@ -1450,6 +1446,74 @@ rules:
         let yaml_config = parse_mihomo(YAML_CONFIG).expect("yaml");
         assert_eq!(toml_config.config.inbounds.len(), 1);
         assert_eq!(yaml_config.config.inbounds.len(), 1);
+    }
+
+    #[test]
+    fn dns_protection_is_opt_in_and_does_not_add_resolvers() {
+        let defaults = Config::default().dns;
+        assert!(!defaults.strict && !defaults.respect_rules);
+        for result in [
+            parse_native(TOML_CONFIG),
+            parse_mihomo(YAML_CONFIG),
+            parse_native(&format!("{TOML_CONFIG}[dns]\nenable = true")),
+            parse_mihomo(&format!("{YAML_CONFIG}dns: {{}}")),
+        ] {
+            let dns = result.expect("omitted DNS flags").config.dns;
+            assert!(!dns.strict && !dns.respect_rules);
+        }
+        for result in [
+            parse_native(&format!(
+                "{TOML_CONFIG}[dns]\nenable = true\nstrict = true\nrespect_rules = true"
+            )),
+            parse_native(&format!(
+                "{TOML_CONFIG}[dns]\nenable = true\nstrict = true\nrespect-rules = true"
+            )),
+            parse_mihomo(&format!(
+                "{YAML_CONFIG}dns: {{strict: true, respect-rules: true}}"
+            )),
+        ] {
+            let dns = result.expect("strict DNS").config.dns;
+            assert!(dns.enable && dns.strict && dns.respect_rules);
+            assert!(dns.nameservers.is_empty() && dns.fallback.is_empty());
+            assert!(dns.default_nameservers.is_empty() && dns.proxy_server_nameservers.is_empty());
+            assert!(dns.direct_nameservers.is_empty());
+        }
+    }
+
+    #[test]
+    fn strict_dns_requires_enabled_dns() {
+        for result in [
+            parse_native(&format!("{TOML_CONFIG}[dns]\nstrict = true")),
+            parse_native(&format!(
+                "{TOML_CONFIG}[dns]\nenable = false\nstrict = true"
+            )),
+            parse_mihomo(&format!(
+                "{YAML_CONFIG}dns: {{enable: false, strict: true}}"
+            )),
+        ] {
+            let error = result.expect_err("strict DNS must not be disabled");
+            assert!(
+                error.to_string().contains("[dns-strict-disabled]"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_protection_requires_boolean_values() {
+        for key in ["strict", "respect_rules", "respect-rules"] {
+            for value in ["'true'", "1", "[]", "{}"] {
+                parse_native(&format!(
+                    "{TOML_CONFIG}[dns]\nenable = true\n{key} = {value}"
+                ))
+                .expect_err(key);
+            }
+        }
+        for key in ["enable", "strict", "respect-rules"] {
+            for value in ["'true'", "1", "[]", "{}", "null", "~", ""] {
+                parse_mihomo(&format!("{YAML_CONFIG}dns:\n  {key}: {value}\n")).expect_err(key);
+            }
+        }
     }
 
     #[test]

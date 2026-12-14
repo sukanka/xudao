@@ -358,8 +358,10 @@ struct MihomoProxy {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct MihomoDns {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::present")]
     enable: Option<bool>,
+    #[serde(default)]
+    strict: bool,
     #[serde(default)]
     listen: Option<String>,
     #[serde(default)]
@@ -377,7 +379,7 @@ struct MihomoDns {
     #[serde(default)]
     use_system_hosts: Option<bool>,
     #[serde(default)]
-    respect_rules: Option<bool>,
+    respect_rules: bool,
     #[serde(default)]
     default_nameserver: Vec<String>,
     #[serde(default)]
@@ -607,6 +609,8 @@ impl MihomoConfig {
             ..MihomoDns::default()
         });
         yaml.enable = dns.enable.or(yaml.enable);
+        yaml.strict = dns.strict.unwrap_or(yaml.strict);
+        yaml.respect_rules = dns.respect_rules.unwrap_or(yaml.respect_rules);
         yaml.listen = dns.listen.or(yaml.listen.take());
         yaml.enhanced_mode = dns.mode.or(yaml.enhanced_mode.take());
         yaml.fake_ip_range = dns.fake_ip_range.or(yaml.fake_ip_range.take());
@@ -888,6 +892,7 @@ pub(crate) fn parse_with_files(
         }
     }
     let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
+    dns.validate_strict()?;
     if files.needs_routed_bootstrap_config()
         && (raw
             .proxy_providers
@@ -2601,6 +2606,7 @@ fn convert_dns(
 
     Ok(DnsConfig {
         enable: dns.enable.unwrap_or(true),
+        strict: dns.strict,
         listen,
         mode,
         ipv6: dns.ipv6.unwrap_or(false),
@@ -2613,7 +2619,7 @@ fn convert_dns(
         host_aliases: hosts.aliases,
         use_hosts: dns.use_hosts.unwrap_or(true),
         use_system_hosts: dns.use_system_hosts.unwrap_or(true),
-        respect_rules: dns.respect_rules.unwrap_or(false),
+        respect_rules: dns.respect_rules,
         default_nameservers: parse_servers(&dns.default_nameserver, "dns.default-nameserver")?,
         proxy_server_nameservers: parse_servers(
             &dns.proxy_server_nameserver,

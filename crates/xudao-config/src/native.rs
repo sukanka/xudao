@@ -513,6 +513,9 @@ pub(crate) enum NativeCondition {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct NativeDns {
     pub(crate) enable: Option<bool>,
+    pub(crate) strict: Option<bool>,
+    #[serde(alias = "respect-rules")]
+    pub(crate) respect_rules: Option<bool>,
     pub(crate) listen: Option<String>,
     pub(crate) mode: Option<String>,
     pub(crate) nameservers: Option<Vec<String>>,
@@ -606,15 +609,14 @@ pub(crate) fn parse_input(
     for key in raw.extra.keys() {
         warnings.push(format!("unknown top-level config key `{key}`"));
     }
-    // A composed overlay only contributes fields it declares, so a typo here
-    // silently keeps the included YAML value. Standalone TOML keeps its
-    // historical behavior (see ADR 0047).
+    // A misspelled DNS protection setting must not go unnoticed, even without an include.
+    crate::warn_extra(warnings, "dns", &raw.dns.extra);
+    // In an overlay, typos would silently keep the included YAML value (ADR 0047).
     if included {
         crate::warn_extra(warnings, "general", &raw.general.extra);
         if let Some(api) = raw.api.as_ref() {
             crate::warn_extra(warnings, "api", &api.extra);
         }
-        crate::warn_extra(warnings, "dns", &raw.dns.extra);
     }
 
     Ok(raw)
@@ -830,6 +832,7 @@ pub(crate) fn parse_with_files(
     // Routed seeds need group membership and DNS policy before provider I/O.
     let groups = convert_groups(raw.proxy_groups, &mut warnings)?;
     let dns = convert_dns(raw.dns)?;
+    dns.validate_strict()?;
     if files.needs_routed_bootstrap_config()
         && raw
             .rule_providers
@@ -1719,6 +1722,8 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
     };
     Ok(DnsConfig {
         enable: dns.enable.unwrap_or_default(),
+        strict: dns.strict.unwrap_or_default(),
+        respect_rules: dns.respect_rules.unwrap_or_default(),
         listen,
         mode,
         nameservers: parse_servers(
@@ -3131,13 +3136,14 @@ target = "DIRECT"
     }
 
     #[test]
-    fn standalone_toml_does_not_warn_about_unknown_section_keys() {
+    fn standalone_toml_warns_about_unknown_dns_keys_but_not_general_keys() {
         let config = r#"
 version = 1
 [general]
 log_leve = "debug"
 [dns]
-nameserver = ["1.1.1.1"]
+strcit = true
+nameserver = ["private-value"]
 [inbounds.mixed]
 listen = "127.0.0.1:7890"
 [[rules]]
@@ -3145,13 +3151,9 @@ type = "match"
 target = "DIRECT"
 "#;
         let result = parse(config).expect("config should load");
-        assert!(
-            !result
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("log_leve") || warning.contains("nameserver")),
-            "standalone warnings changed: {:?}",
-            result.warnings
+        assert_eq!(
+            result.warnings,
+            ["dns has unsupported keys: nameserver, strcit"]
         );
     }
 }

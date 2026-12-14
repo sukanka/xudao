@@ -274,16 +274,14 @@ fn strict_reports_each_warning_despite_log_filters_and_remains_opt_in() {
     ] {
         fixture.log_filter = filter;
         let log = fixture.check(flags, Some("[config-warnings]"));
-        for key in [
-            "routing-mark",
-            "dns.respect-rules",
-            "unknown-key",
-            "external-controller",
-        ] {
+        assert!(!log.contains("respect-rules"), "{log}");
+        for key in ["routing-mark", "unknown-key", "external-controller"] {
             assert_eq!(log.matches(key).count(), 1, "{log}");
         }
     }
-    fixture.write(yaml);
+    fixture.write(&format!(
+        "{yaml}dns: {{listen: '127.0.0.1:1053', respect-rules: true}}\n"
+    ));
     fixture.check(&["--strict"], None);
     fixture.check(&["--strict", "--offline"], None);
 }

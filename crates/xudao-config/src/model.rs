@@ -457,6 +457,8 @@ impl DnsServerSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsConfig {
     pub enable: bool,
+    /// Require proxied DNS for client and target lookups, not infrastructure bootstrap.
+    pub strict: bool,
     pub listen: Option<SocketAddr>,
     pub mode: DnsMode,
     pub ipv6: bool,
@@ -472,6 +474,7 @@ pub struct DnsConfig {
     pub host_aliases: IndexMap<String, String>,
     pub use_hosts: bool,
     pub use_system_hosts: bool,
+    /// Route untagged regular upstreams by endpoint rather than query name.
     pub respect_rules: bool,
     pub default_nameservers: Vec<DnsServerSpec>,
     pub proxy_server_nameservers: Vec<DnsServerSpec>,
@@ -487,6 +490,7 @@ impl Default for DnsConfig {
     fn default() -> Self {
         Self {
             enable: false,
+            strict: false,
             listen: None,
             mode: DnsMode::RedirHost,
             ipv6: false,

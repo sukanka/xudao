@@ -193,6 +193,75 @@ EXTRA = { type = 'select', proxies = ['extra-node', 'DIRECT'] }
 }
 
 #[test]
+fn dns_protection_checks_the_composed_flags_and_preserves_explicit_false() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\nrules: ['MATCH,DIRECT']\ndns: {strict: true, respect-rules: true, listen: '127.0.0.1:1053'}\n",
+    );
+    for (setting, strict, respect) in [
+        ("enable = true", true, true),
+        ("strict = false", false, true),
+        ("respect_rules = false", true, false),
+        (
+            "strict = false\nrespect-rules = false\nenable = false",
+            false,
+            false,
+        ),
+    ] {
+        let loaded = load(dir.path(), "profile.yaml", &format!("[dns]\n{setting}"));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let dns = loaded.config.dns;
+        assert_eq!((dns.strict, dns.respect_rules), (strict, respect));
+    }
+    let path = write(
+        dir.path(),
+        "config.toml",
+        "version = 1\ninclude = 'profile.yaml'\n[dns]\nenable = false\n",
+    );
+    let error = load_from_path(&path).expect_err("inherited strict requires enabled DNS");
+    assert!(error.to_string().contains("[dns-strict-disabled]"));
+
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\ndns: {enable: false}\n",
+    );
+    let dns = load(
+        dir.path(),
+        "profile.yaml",
+        "[dns]\nenable = true\nstrict = true\nrespect_rules = true",
+    )
+    .config
+    .dns;
+    assert!(dns.enable && dns.strict && dns.respect_rules);
+}
+
+#[test]
+fn invalid_dns_flags_cannot_be_masked_by_an_overlay() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (yaml, native) in [
+        ("strict: null", "strict = false"),
+        ("respect-rules: 'true'", "respect_rules = true"),
+        ("strict: true", "strict = 0"),
+        ("respect-rules: true", "respect-rules = 'false'"),
+    ] {
+        write(
+            dir.path(),
+            "profile.yaml",
+            &format!("mixed-port: 7890\ndns: {{{yaml}}}\n"),
+        );
+        let path = write(
+            dir.path(),
+            "config.toml",
+            &format!("version = 1\ninclude = 'profile.yaml'\n[dns]\n{native}\n"),
+        );
+        load_from_path(&path).expect_err("DNS flags must be booleans in both inputs");
+    }
+}
+
+#[test]
 fn top_level_hosts_and_partial_nested_values_overlay_explicit_defaults() {
     let dir = tempfile::tempdir().expect("temp dir");
     write(
