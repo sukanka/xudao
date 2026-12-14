@@ -16,8 +16,7 @@ alphabetically and the synthetic `GLOBAL` sorts into the middle.
 ## Decision
 
 Retain declared order from native TOML and the mihomo YAML frontend for the
-implicit `GLOBAL.all` member list, keeping the groups-before-nodes composition
-and ordering each set by declaration.
+implicit `GLOBAL.all` member list, keeping the groups-before-nodes composition.
 
 Additionally deliver stable declaration order in `/group` and for group entries
 of `/proxies` as an xudao guarantee, not a dependency on map iteration. Only
@@ -35,7 +34,8 @@ validated `fixed` JSON preference for `url-test` and `fallback`.
 route, not the preference. Health and UDP-capability fallback still choose the
 actual member. A `url-test` group keeps a fixed preference while that member
 is unhealthy; a `fallback` group clears the failed preference and resumes
-automatic selection. Changes apply to new flows, and `profile.store-selected`
+automatic selection. Cooldown skips the automatic preference while its member
+is unavailable. Changes apply to new flows, and `profile.store-selected`
 persists valid explicit preferences; `load-balance` groups are not selectable.
 
 ## Consequences
