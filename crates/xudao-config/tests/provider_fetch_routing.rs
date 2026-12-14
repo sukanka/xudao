@@ -45,6 +45,61 @@ fn offline_options_reject_a_direct_seed_before_invoking_the_bootstrap_fetcher() 
 }
 
 #[test]
+fn strict_untagged_seeds_need_a_routed_fetcher_or_cache_in_both_frontends() {
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/private?token=secret", peer.local_addr().unwrap());
+    for (file, kind, text, body) in [
+        (
+            "config.toml",
+            "rule provider",
+            format!(
+                r#"version = 1
+[inbounds.http]
+listen = '127.0.0.1:7890'
+[dns]
+enable = true
+strict = true
+[rule-providers.remote]
+type = 'http'
+behavior = 'domain'
+path = 'seed.yaml'
+url = '{url}'
+"#
+            ),
+            "payload: [example.org]\n",
+        ),
+        (
+            "config.yaml",
+            "proxy provider",
+            format!(
+                "mixed-port: 7890\ndns: {{strict: true}}\nproxy-providers:\n  remote: {{type: http, path: seed.yaml, url: '{url}'}}\nrules: ['MATCH,DIRECT']\n"
+            ),
+            "proxies: []\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(file);
+        fs::write(&path, text).unwrap();
+        let error = load_from_path(&path).unwrap_err().to_string();
+        assert!(error.contains("[dns-strict-provider]"), "{error}");
+        assert!(error.contains(kind) && error.contains("remote"), "{error}");
+        assert!(!error.contains("private") && !error.contains("secret"));
+        assert_eq!(peer.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        xudao_config::prepare_from_path_with_routes(&path, dir.path(), &|config, route, _, _| {
+            assert!(config.dns.strict);
+            assert_eq!(route, "DIRECT");
+            Ok(body.as_bytes().to_vec())
+        })
+        .unwrap()
+        .publish()
+        .unwrap();
+        load_from_path(&path).expect("strict mode still accepts the cache without a fetcher");
+    }
+}
+
+#[test]
 fn explicit_selectors_require_seed_caches_and_never_fetch_during_load() {
     let directory = tempdir().expect("data directory");
     let config = directory.path().join("config.yaml");

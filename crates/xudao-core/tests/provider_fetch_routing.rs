@@ -315,6 +315,104 @@ async fn serve_body(mut stream: TcpStream, body: &str) {
         .expect("send body");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn strict_untagged_provider_uses_engine_hosts_at_startup_and_on_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.yaml");
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = origin.local_addr().unwrap().port();
+    fs::write(
+        &path,
+        format!(
+            r#"
+mixed-port: 7890
+hosts: {{seed.invalid: 127.0.0.1}}
+dns: {{strict: true, use-system-hosts: false}}
+rule-providers:
+  remote: {{type: http, behavior: domain, url: 'http://seed.invalid:{port}/rules', path: rules.yaml, interval: 60}}
+rules: ['RULE-SET,remote,REJECT', 'MATCH,REJECT']
+"#
+        ),
+    )
+    .unwrap();
+    let serve = async |body: &str| {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let request = read_head(&mut stream).await;
+        assert!(request.contains(&format!("host: seed.invalid:{port}\r\n")));
+        serve_body(stream, body).await;
+    };
+    let (prepared, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            xudao_core::prepare_config(path, dir.path().into()),
+            serve("payload: [old.example]\n")
+        )
+    })
+    .await
+    .unwrap();
+    let mut config = prepared.unwrap().publish().unwrap().config;
+    assert!(config.rule_provider_caches["remote"].proxy.is_none());
+    config.inbounds[0].listen.set_port(0);
+    // Provider publication revalidates the fixed DNS port required without capture.
+    let dns = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.dns.listen = Some(dns.local_addr().unwrap());
+    drop(dns);
+    let engine = Arc::new(Engine::new(config).unwrap());
+    pause();
+    let _server = Arc::clone(&engine).start().await.unwrap();
+    advance_to_refresh().await;
+    timeout(Duration::from_secs(5), async {
+        serve(RULE_BODY).await;
+        while engine.config().rule_providers["remote"].rule_count != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scheduled DIRECT download with engine DNS");
+}
+
+#[tokio::test]
+async fn strict_provider_refresh_never_falls_back_to_the_system_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.yaml");
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = origin.local_addr().unwrap().port();
+    fs::write(dir.path().join("rules.yaml"), RULE_BODY).unwrap();
+    fs::write(dir.path().join("nodes.yaml"), PROXY_BODY).unwrap();
+    fs::write(
+        &path,
+        format!(
+            r#"
+mixed-port: 7890
+dns: {{strict: true, use-system-hosts: false, nameserver: ['127.0.0.1']}}
+proxy-providers:
+  nodes: {{type: http, url: 'http://localhost:{port}/private', path: nodes.yaml}}
+rule-providers:
+  rules: {{type: http, behavior: domain, proxy: REJECT, url: 'http://127.0.0.1:{port}/private', path: rules.yaml}}
+rules: ['RULE-SET,rules,REJECT', 'MATCH,DIRECT']
+"#
+        ),
+    )
+    .unwrap();
+    let mut config = load_for_test(&path);
+    config.dns.listen = Some("127.0.0.1:0".parse().unwrap());
+    let engine = Arc::new(Engine::new(config).unwrap());
+    let _server = Arc::clone(&engine).start().await.unwrap();
+    for (source, name) in [
+        (ProviderSource::Proxy, "nodes"),
+        (ProviderSource::Rule, "rules"),
+    ] {
+        tokio::select! {
+            _ = origin.accept() => panic!("strict fetch reached the direct origin"),
+            result = engine.refresh_provider(source, name) => {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), "fetch-dial");
+                assert!(!error.to_string().contains("private"));
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn missing_literal_direct_caches_are_validated_together_before_publication() {
     let directory = tempfile::tempdir().expect("data directory");

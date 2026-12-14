@@ -845,21 +845,22 @@ pub(crate) fn parse_with_files(
 
     let inbounds = convert_inbounds(raw.inbounds, &mut warnings)?;
     let tun = convert_tun(raw.tun, &mut warnings)?;
-    files.set_capture(
-        tun.as_ref().is_some_and(|tun| tun.enable)
-            || inbounds.iter().any(|inbound| inbound.transparent),
-    );
 
     let outbounds = convert_outbounds(raw.outbounds, base, files, &mut warnings)?;
     // Routed seeds need group membership and DNS policy before provider I/O.
     let groups = convert_groups(raw.proxy_groups, &mut warnings)?;
     let dns = convert_dns(raw.dns)?;
     dns.validate_strict()?;
+    files.set_download_policy(
+        tun.as_ref().is_some_and(|tun| tun.enable)
+            || inbounds.iter().any(|inbound| inbound.transparent),
+        dns.strict,
+    );
     if files.needs_routed_bootstrap_config()
         && raw
             .rule_providers
             .values()
-            .any(|provider| provider.proxy.is_some())
+            .any(|provider| provider.proxy.is_some() || (dns.strict && provider.url.is_some()))
     {
         let startup_groups = groups
             .iter()

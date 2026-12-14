@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use xudao_config::{
-    Config, MAX_PROVIDER_BYTES, MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus,
+    Config, DIRECT, MAX_PROVIDER_BYTES, MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus,
     ProviderConfigSource, ProviderFileIdentity, ProviderRefreshError, ProviderSource,
     ProxyProviderKind, download_direct_provider, routed_provider_request,
 };
@@ -145,7 +145,8 @@ impl Spec<'_> {
         let url = self
             .url
             .ok_or_else(|| ProviderRefreshError::new("invalid-url", "HTTP provider has no URL"))?;
-        if let Some(selector) = self.selector {
+        // Strict untagged downloads stay direct, but must not use the system HTTP resolver.
+        if let Some(selector) = self.selector.or(state.config.dns.strict.then_some(DIRECT)) {
             #[cfg(target_os = "linux")]
             let (outbound, dialer) = state.live_provider_route(selector)?;
             #[cfg(not(target_os = "linux"))]

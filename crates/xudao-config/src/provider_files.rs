@@ -184,6 +184,7 @@ pub(crate) struct ProviderFiles<'a> {
     selection_error: Option<&'static str>,
     selections_loaded: bool,
     capture: bool,
+    strict_dns: bool,
     staged_bytes: Cell<u64>,
     observed: RefCell<ObservedProviders>,
     pub(crate) inputs: RefCell<ProviderInputs>,
@@ -215,6 +216,7 @@ impl<'a> ProviderFiles<'a> {
             selection_error: None,
             selections_loaded: false,
             capture: false,
+            strict_dns: false,
             staged_bytes: Cell::new(0),
             inputs: RefCell::default(),
             observed: RefCell::new(ObservedProviders::new(private)),
@@ -245,8 +247,9 @@ impl<'a> ProviderFiles<'a> {
         Ok(())
     }
 
-    pub(crate) fn set_capture(&mut self, capture: bool) {
+    pub(crate) fn set_download_policy(&mut self, capture: bool, strict_dns: bool) {
         self.capture = capture;
+        self.strict_dns = strict_dns;
     }
 
     pub(crate) fn load_selections(&mut self, enabled: bool, warnings: &mut Vec<String>) {
@@ -309,14 +312,14 @@ impl<'a> ProviderFiles<'a> {
         validate_headers(headers, kind, name)?;
         let routed = if let Some(selector) = selector {
             validate_selector(kind, name, ProxyProviderKind::Http, Some(selector))?;
-            Some(routed_request(kind, name, url, headers)?)
+            Some((selector, routed_request(kind, name, url, headers)?))
         } else {
             None
         };
         if self.staged.contains_key(path) || !self.observed.get_mut().is_missing(path)? {
             return Ok(());
         }
-        // A missing bootstrap callback still permits the built-in direct downloader.
+
         #[cfg(target_os = "linux")]
         if matches!(self.bootstrap, Some(SeedFetcher::CacheOnly(_))) {
             return Err(ConfigError::Invalid(format!(
@@ -333,22 +336,33 @@ impl<'a> ProviderFiles<'a> {
             return Ok(());
         }
 
-        let result = if let Some(((url, headers), selector)) = routed.zip(selector) {
+        // The legacy client can resolve even a literal seed's redirect via system DNS.
+        // Keep the data route DIRECT, but use the engine's same-origin transport.
+        let request = match routed {
+            None if self.strict_dns => Some((DIRECT, routed_request(kind, name, url, headers)?)),
+            other => other,
+        };
+        let result = if let Some((route, (url, headers))) = request {
             let cache_required = || {
+                if selector.is_none() {
+                    return ConfigError::Invalid(format!(
+                        "{kind} `{name}` needs engine DNS or a seed cache in strict mode [dns-strict-provider]"
+                    ));
+                }
                 let reason = if self.selections.is_none() {
                     " (saved choices unavailable [profile-selected-invalid])"
                 } else {
                     ""
                 };
                 ConfigError::Invalid(format!(
-                    "{kind} `{name}` uses download selector `{selector}` and needs a seed cache at {}{reason} [provider-route-cache-required]",
+                    "{kind} `{name}` uses download selector `{route}` and needs a seed cache at {}{reason} [provider-route-cache-required]",
                     path.display()
                 ))
             };
             match self.bootstrap.filter(|_| self.allow_download) {
                 Some(SeedFetcher::Routed(fetcher, _)) => {
                     let config = self.bootstrap_config.as_ref().ok_or_else(cache_required)?;
-                    let Some(outbound) = bootstrap_outbound(config, selector)? else {
+                    let Some(outbound) = bootstrap_outbound(config, route)? else {
                         if self.selections.is_none() {
                             return Err(cache_required());
                         }
@@ -358,7 +372,7 @@ impl<'a> ProviderFiles<'a> {
                     fetcher(config, outbound, url, headers)
                 }
                 Some(SeedFetcher::LiteralDirect(fetcher))
-                    if selector.eq_ignore_ascii_case(DIRECT)
+                    if route.eq_ignore_ascii_case(DIRECT)
                         && matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) =>
                 {
                     fetcher(url, headers, self.capture)

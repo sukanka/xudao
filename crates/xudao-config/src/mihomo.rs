@@ -881,10 +881,6 @@ pub(crate) fn parse_with_files(
     }
 
     let tun = convert_tun(raw.tun, &mut warnings)?;
-    files.set_capture(
-        tun.as_ref().is_some_and(|tun| tun.enable)
-            || inbounds.iter().any(|inbound| inbound.transparent),
-    );
 
     let mut stats = ProxyStats::default();
     let global_client_fingerprint = raw.global_client_fingerprint.as_ref();
@@ -926,15 +922,20 @@ pub(crate) fn parse_with_files(
     }
     let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
     dns.validate_strict()?;
+    files.set_download_policy(
+        tun.as_ref().is_some_and(|tun| tun.enable)
+            || inbounds.iter().any(|inbound| inbound.transparent),
+        dns.strict,
+    );
     if files.needs_routed_bootstrap_config()
         && (raw
             .proxy_providers
             .values()
-            .any(|provider| provider.proxy.is_some())
+            .any(|provider| provider.proxy.is_some() || (dns.strict && provider.url.is_some()))
             || raw
                 .rule_providers
                 .values()
-                .any(|provider| provider.proxy.is_some()))
+                .any(|provider| provider.proxy.is_some() || (dns.strict && provider.url.is_some())))
     {
         let (groups, startup_pending_dns_groups) = bootstrap_groups(
             &raw.proxy_groups,
