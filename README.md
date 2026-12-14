@@ -4,7 +4,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-xudao is a transparent proxy for Linux and Android written in Rust. It supports
+xudao, means tunnel (隧道 in Chinese), is a transparent proxy for Linux and Android written in Rust. It supports
 native TOML and [a subset of mihomo YAML](docs/config.md#5-mihomo-yaml-frontend).
 
 **Early development.** Linux supports HTTP and SOCKS5 listeners, transparent TCP
