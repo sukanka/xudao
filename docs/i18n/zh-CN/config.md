@@ -357,8 +357,9 @@ Hysteria2 的 QUIC 套接字也由拨号器创建，采用同一出站标记和�
 会丢弃查询，不会转发给原解析器。丢包不同于解析器返回 `SERVFAIL`。TCP DNS 使用两字节长度前缀，
 支持同一连接上的多次查询，等待下一条请求时的空闲超时为 10 秒。
 
-绕过捕获的标记和 `route_exclude_address`（YAML 为 `route-exclude-address`）优先于 DNS 重定向。
-转发的 DNS 仍绕过内置私网网段；本机发往局域网解析器的查询则会被捕获，除非显式排除。
+绕过捕获的标记最先生效。本机 TCP/53 和 UDP/53 重定向仍优先于内置局域网绕过网段和
+`route_exclude_address`（YAML 为 `route-exclude-address`）。即使显式排除了某个解析器的地址，
+本机发往它的查询仍会被捕获。对于**转发的查询**，两类排除网段均优先于 DNS 捕获。
 转发的应答不会被劫持。即使连接跟踪状态为已建立，源端口和目的端口均为 53 的 UDP 查询仍会被捕获，
 不能仅凭源端口判断是应答。Android VPN 在启用 DNS 时使用自己的 53 端口捕获路径。
 [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)
@@ -419,11 +420,12 @@ target = "DIRECT"
   VLESS XUDP 目标也不例外。此时不使用 `direct_nameservers`，但不改变业务流量的出站。
 - 命中 YAML `nameserver-policy` 后只尝试该组，即使列表为空或全部失败也不转用其他组。
   未命中时依次尝试 `nameservers`（YAML 为 `nameserver`）和 `fallback`。无论哪组，
-  都会跳过普通 `system`、`#DIRECT` 和最终选中 `DIRECT` 的规则、别名或代理组。
-  `REJECT` 和未知选择器会使本次尝试失败，不会改为直连。无选择器的上游需要
-  [按端点选路](#dns-上游路由)才能走代理。
-- 即使没有可用代理，配置也可能通过校验。若没有符合条件的上游能成功应答，或解析超时，
-  UDP/TCP 监听器会对常规单问题查询返回 `SERVFAIL`。内部解析失败时不会拨号连接目标。
+  都会跳过 `#DIRECT` 和最终选中 `DIRECT` 的规则、别名或代理组。`REJECT` 和未知选择器
+  会使本次尝试失败，不会改为直连。未指定选择器的上游（包括 `system`）只有在
+  [按端点选路](#dns-上游路由)选中代理时才能使用。
+- 即使没有可用代理，配置也可能通过校验。只要开启 `strict` 或 `respect_rules` **任一项**，
+  当符合条件的上游全部用尽或解析超时时，UDP 和 TCP 监听器就会对常规单问题查询返回
+  `SERVFAIL`。内部解析失败时不会拨号连接目标。
   调试日志可查看 DNS 选路、引导解析路径和错误码（如 `E_DNS_POLICY`）。
 
 **保护范围：** 严格 DNS 不是全局断网开关。它只保护由 xudao 处理的 DNS，不覆盖排除的流量、
@@ -433,8 +435,12 @@ Android VPN 的捕获方式。明文 DNS 离开代理后仍是明文；如需加
 
 # DNS 上游路由
 
+**升级提示：** 以前会被忽略的 `respect-rules: true` 现在生效。即使关闭 `strict`，已有配置也会
+为未指定选择器的上游选路。请检查各解析器（包括系统 DNS 服务器）的路由。单独启用
+`respect_rules` 允许 `DIRECT`，只有 `strict` 要求必须走代理。
+
 未指定选择器的上游默认直连。`respect_rules = true`（YAML 为 `respect-rules: true`）按
-**DNS 服务器端点** 而非查询的域名为未指定选择器的常规、策略和备用上游选路。
+**DNS 服务器端点** 而非查询的域名为这些上游选路。
 `rule` 模式匹配配置中的服务器域名或 IP、端口和
 传输协议（UDP/DoQ 用 UDP，TCP/DoT/DoH 用 TCP），不会先解析服务器域名，也不沿用客户端元数据。
 `global` 模式使用 `GLOBAL`，`direct` 模式选择 `DIRECT`。例如，要把上例改成按规则选路，
@@ -443,8 +449,11 @@ Android VPN 的捕获方式。明文 DNS 离开代理后仍是明文；如需加
 
 显式 `#selector` 优先于模式和规则，最后一个 `#` 后面指定出站或嵌套代理组。按规则选路或开启严格
 模式时，同一次上游请求在重试其他地址、UDP 应答截断后改用 TCP 重试时，均沿用已选定的最终出站。
-普通 `system` 始终直连；`system#edge` 会为从 `/etc/resolv.conf` 展开的每个可用服务器保留
-`#edge`。展开时忽略回环地址和监听器自身地址，以免形成解析循环。基础设施的直连解析不按流量规则选路。
+
+开启 `respect_rules` 后，xudao 会对 `system` 从 `/etc/resolv.conf` 展开的每个可用服务器，
+分别按 IP、端口和 UDP 协议选路。关闭时，普通 `system` 直连。`system#edge` 始终为每个展开的
+服务器保留 `#edge`。展开时忽略回环地址和监听器自身地址，以免形成解析循环。代理节点解析和
+仅限直连的 DNS 引导解析不按流量规则选路，即使相应列表中包含 `system` 也一样。
 未指定选择器的 `udp://` 主机名需要开启 `respect_rules`；普通直连 UDP 和所有明文 TCP 上游请使用 IP。
 UDP 和 DoQ 需要支持 UDP 的出站。
 

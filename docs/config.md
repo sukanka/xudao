@@ -1849,15 +1849,16 @@ may need no upstream exchange. The example does not install
   `direct_nameservers` for these lookups. It does not change the traffic route.
 - A matching YAML `nameserver-policy` is final, even if empty or exhausted.
   Without a match, xudao tries `nameservers` (YAML `nameserver`), then `fallback`.
-  In either case xudao skips plain `system`, `#DIRECT` and any rule, alias or
-  group that selects `DIRECT`. `REJECT` and unknown selectors fail the attempt
-  without a direct retry. An untagged server needs
-  [endpoint routing](#dns-upstream-routing) to qualify.
-- A configuration can load without a usable proxy. If no eligible exchange
-  succeeds or resolution times out, the listener returns `SERVFAIL` for ordinary
-  single-question queries over UDP or TCP. An internal lookup fails without
-  dialing the target. At debug level, check the DNS route, bootstrap path and
-  failure code (for example `E_DNS_POLICY`).
+  In either case xudao skips `#DIRECT` and any rule, alias or group that
+  selects `DIRECT`. `REJECT` and unknown selectors fail the attempt without a
+  direct retry. Untagged servers, including `system`, qualify only when
+  [endpoint routing](#dns-upstream-routing) selects a proxy.
+- A configuration can load without a usable proxy. With **either** `strict` or
+  `respect_rules` enabled, the UDP and TCP listener returns `SERVFAIL` for
+  ordinary single-question queries if eligible upstreams are exhausted or
+  resolution times out. An internal lookup fails without dialing the target.
+  At debug level, check the DNS route, bootstrap path and failure code (for
+  example `E_DNS_POLICY`).
 
 **Limits:** This is not a kill switch. It protects DNS handled by xudao, not
 excluded traffic, application-managed DoH/DoT, other resolvers outside capture,
@@ -1867,12 +1868,17 @@ encryption to the resolver. Direct bootstrap can disclose infrastructure names.
 
 #### DNS upstream routing
 
+**Upgrading:** `respect-rules: true` was previously ignored. Existing profiles
+that set it now route untagged upstreams even with `strict` off. Review the
+routes for each resolver, including system servers. `respect_rules` alone
+allows `DIRECT`; only `strict` requires a proxy.
+
 By default, untagged servers are direct. `respect_rules = true` (YAML
-`respect-rules: true`) routes untagged regular, policy and fallback servers by
-the **DNS server endpoint**, not by the name in the question. In `rule` mode
-xudao matches the configured hostname or literal
-IP, port and transport (UDP for UDP/DoQ, TCP for TCP/DoT/DoH), without first
-resolving the hostname or copying client metadata. `global` uses `GLOBAL`;
+`respect-rules: true`) routes untagged upstreams by the **DNS server endpoint**,
+not by the name in the question. In `rule` mode xudao matches the server's
+hostname or literal IP, port and transport (UDP for UDP/DoQ, TCP for
+TCP/DoT/DoH), without first resolving the hostname or copying client
+metadata. `global` uses `GLOBAL`;
 `direct` selects `DIRECT`. For example, to replace `#edge` above, enable
 `respect_rules`, remove the suffix and put an `ip-cidr` rule for `1.1.1.1/32`
 targeting `edge` before the final `match`. Without that rule, `DIRECT` fails
@@ -1880,9 +1886,13 @@ strict DNS.
 
 An explicit `#selector` overrides mode and rules. Rule-selected and strict
 routes keep the same final outbound across address retries and UDP-to-TCP
-retry for that exchange. Plain `system` stays direct even with `respect_rules`;
-`system#edge` keeps `#edge` on every usable server from `/etc/resolv.conf`.
-Direct infrastructure lookups do not follow traffic rules.
+retry for that exchange.
+
+With `respect_rules`, xudao routes each usable `system` server from
+`/etc/resolv.conf` separately by its IP, port and UDP transport. Without it,
+plain `system` is direct. `system#edge` always keeps `#edge` on every expanded
+server. Proxy-node resolution and direct-only DNS bootstrap bypass these rules,
+even when their lists contain `system`.
 
 #### DNS bootstrap
 
@@ -2282,12 +2292,13 @@ their traffic to loopback.
   socket. With hijack enabled, missing UDP coverage or a failed TCP TPROXY
   lookup drops the query instead of forwarding it to the requested resolver.
   These packet drops are not resolver `SERVFAIL` responses.
-- Capture bypass marks and `route_exclude_address` (YAML `route-exclude-address`)
-  take precedence over DNS redirects. Built-in private ranges bypass forwarded
-  DNS capture, but a local query to a LAN resolver is still intercepted unless
-  explicitly excluded. Forwarded replies are exempt. A UDP query from port 53
-  **to** port 53 is still captured, even on an established tuple; source port
-  alone does not identify a reply.
+- Capture bypass marks apply first. Local TCP/53 and UDP/53 redirects still
+  precede both built-in LAN ranges and `route_exclude_address` (YAML
+  `route-exclude-address`). Even an explicitly excluded resolver is intercepted
+  locally. For **forwarded** queries, both sets of exclusions apply before DNS
+  capture. Forwarded replies are exempt. A UDP query from port 53 **to** port
+  53 is still captured, even on an established tuple; source port alone does
+  not identify a reply.
 - Android VPN applies its own port 53 capture when DNS is enabled.
   [Mihomo TUN reference](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](android-udp.md)
 - If no transparent inbound exists, an implicit transparent TCP listener starts
@@ -2304,7 +2315,8 @@ their traffic to loopback.
   and closes the connection if recovery fails.
 - Except for local DNS redirects, link-local (`fe80::/10`), unique-local
   (`fc00::/7`), multicast (`ff00::/8`) and loopback destinations bypass IPv6
-  capture. Explicit exclusions always apply. There is no NAT64/464XLAT translation.
+  capture. The same exception applies to explicit exclusions. There is no
+  NAT64/464XLAT translation.
 - UDP marking starts after policy routes and rules are installed. If an
   existing interface has IPv6 enabled, hybrid startup requires an empty IPv6
   table `2024`. At IPv6 priority `110`, rules that could match mark `0x2`

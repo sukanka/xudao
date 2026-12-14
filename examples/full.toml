@@ -112,7 +112,8 @@ listen = "127.0.0.1:7890"
 # stack = ""
 ## Follow default-route changes for new outbound sockets (default off).
 # auto_detect_interface = true
-## Destination CIDRs to bypass, including local and forwarded DNS (default []).
+## Destination CIDRs to bypass (default []). Forwarded DNS honors LAN and user
+## exclusions. Local TCP/53 and UDP/53 redirects take precedence over both.
 # route_exclude_address = ["203.0.113.0/24", "2001:db8:1::/48"]
 ## Forwarded DNS only; requires [dns] enable = true. Default []. any:53 means
 ## udp://any:53; add tcp://any:53 for TCP. Local DNS redirects are independent.
@@ -154,12 +155,14 @@ listen = "127.0.0.1:7890"
 ## A conflict on either loopback fails startup. Reserve both or use port 0
 ## with capture. Restart to enable, disable or rebind DNS; policy can reload.
 ## strict needs enable = true and a working proxy for client and target DNS,
-## even for DIRECT targets. No implicit public fallback. A failed lookup can
-## return SERVFAIL. This is not a traffic kill switch or the CLI --strict flag.
+## even for DIRECT targets. No implicit public fallback. This is not a traffic
+## kill switch or the CLI --strict flag.
 # strict = false                        # Default false. See docs/config.md for a complete example.
-## Route untagged upstreams by server IP/name, port and transport, not the
-## question. Explicit #name wins. Plain system stays direct; system#name
-## retains the selector. In strict mode the selected proxy must not be DIRECT.
+## respect_rules routes untagged upstreams by server IP/name, port and transport,
+## not the question. Each expanded system endpoint is routed separately, except
+## for direct-only bootstrap. Explicit #name wins, including on system#name.
+## Existing respect-rules: true profiles now enforce rules. DIRECT is allowed
+## unless strict is on. Either flag returns SERVFAIL on upstream exhaustion.
 # respect_rules = false                 # Default false; independent of strict.
 ## redir-host (default) remembers real answers for routing. fake-ip returns
 ## synthetic IPv4 addresses; route the pool back through xudao or clients will

@@ -38,8 +38,9 @@ policy-routing tables `2023` (TPROXY delivery, with local default routes for bot
 families) and `2024` (UDP TUN), and removes the table, rules, routes, listeners,
 and TUN device on SIGINT/SIGTERM. Loopback, private, broadcast, IPv6
 link-local/unique-local/multicast, and `tun.route-exclude-address` destinations
-bypass capture; the daemon's own outbound sockets are marked `0x4` so they skip
-capture without being policy-routed to loopback.
+bypass ordinary capture, but not local DNS redirects. The daemon's own outbound
+sockets are marked `0x4` so they skip capture without being policy-routed to
+loopback.
 
 Every 10 seconds, standalone TPROXY and hybrid capture check `inet xudao` and
 the IPv4/IPv6 policy rules and default routes they installed for TCP and, in
@@ -91,9 +92,10 @@ local DNS for that family is dropped rather than sent to the original server.
 and explicit `tun.dns_hijack` entries: `any:53` for UDP and `tcp://any:53` for
 TCP. Both UDP paths require same-family coverage. TCP can relay to the DNS
 service across families over a marked socket. Missing UDP coverage and TCP
-TPROXY misses drop selected queries. Bypass marks and explicit route exclusions
-apply first. Forwarded LAN bypass ranges and replies remain exempt; UDP source
-port 53 alone does not exempt a query to port 53.
+TPROXY misses drop selected queries. Bypass marks apply first. Local port 53
+redirects precede even explicit route exclusions. Forwarded DNS still honors
+LAN and user exclusions and exempts replies; UDP source port 53 alone does not
+exempt a query to port 53.
 
 Real answers are recorded in a TTL-bounded
 real-IP-to-domain map so domain rules still work for transparent TCP, while

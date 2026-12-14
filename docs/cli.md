@@ -101,9 +101,11 @@ download.
   warnings, do not count. `--strict` alone still allows downloads.
 
 A nonzero top-level `routing-mark` in mihomo YAML warns because xudao manages
-its own capture marks. `dns.respect-rules: true` routes untagged DNS upstreams
-by server endpoint, not query name. The CLI's `--strict` does not turn on
-[strict DNS](config.md#strict-dns); set `dns.strict` in the configuration.
+its own capture marks. **Review profiles with `dns.respect-rules: true`**:
+this previously ignored setting now routes untagged upstreams by server
+endpoint, including each expanded `system` address, not by query name. Even
+without `dns.strict`, exhaustion returns `SERVFAIL`. The CLI's `--strict` does
+not turn on [strict DNS](config.md#strict-dns); set `dns.strict` in the configuration.
 See the [Arch upgrade procedure](packaging-linux.md#install-upgrade-roll-back-and-remove).
 
 The example listens on `127.0.0.1:7890` and allows both SOCKS5 and HTTP CONNECT:

@@ -112,7 +112,8 @@ listen = "127.0.0.1:7890"
 # stack = ""
 ## 默认路由变化时，新建的出站套接字随之切换接口（默认关闭）。
 # auto_detect_interface = true
-## 绕过捕获的目标网段（CIDR），对本机和转发的 DNS 流量均生效，默认为 []。
+## 绕过捕获的目标网段（CIDR），默认为 []。转发的 DNS 遵循局域网和用户配置的排除网段。
+## 本机 TCP/53 和 UDP/53 重定向优先于这两类排除网段。
 # route_exclude_address = ["203.0.113.0/24", "2001:db8:1::/48"]
 ## 仅劫持转发的 DNS 流量，要求在 [dns] 中设置 enable = true。默认为 []。
 ## any:53 等同于 udp://any:53；要同时处理 TCP，请加上 tcp://any:53。本机 DNS 重定向单独生效。
@@ -153,11 +154,12 @@ listen = "127.0.0.1:7890"
 ## 补齐 TCP/UDP 监听，不会新增通配监听。任一回环地址发生端口冲突都会导致启动失败。
 ## 请同时预留两边的端口，或在透明捕获时使用端口 0。启停 DNS 或修改绑定需要重启，策略可重载。
 ## strict 要求 enable = true，客户端和目标域名解析（包括 DIRECT 目标）都需要可用代理。
-## 不隐式回退到公共 DNS。解析失败时可返回 SERVFAIL。此开关不是全局断网开关，
-## 与命令行的 --strict 无关。
+## 不隐式回退到公共 DNS。此开关不是全局断网开关，与命令行的 --strict 无关。
 # strict = false                        # 默认 false。完整示例见 docs/i18n/zh-CN/config.md。
-## 未指定选择器时，按上游 IP 或域名、端口和传输协议选路，而非按查询域名。显式 #name 优先。
-## 普通 system 始终直连；system#name 保留选择器。严格模式下最终出站不能是 DIRECT。
+## respect_rules 按服务器 IP 或域名、端口和传输协议为未指定选择器的上游选路，而非按查询域名。
+## system 展开的每个端点单独选路，仅限直连的引导解析除外。显式 #name 优先，包括 system#name。
+## 已有的 respect-rules: true 配置现在会生效。只有 strict 禁止选中 DIRECT。
+## 开启任一开关后，上游耗尽时都会返回 SERVFAIL。
 # respect_rules = false                 # 默认 false，与 strict 相互独立。
 ## redir-host（默认）记录真实解析结果，供路由匹配使用。fake-ip 返回虚拟 IPv4 地址；
 ## 请确保发往该地址池的流量能路由回 xudao，否则客户端将无法连接。没有对应映射的虚拟地址

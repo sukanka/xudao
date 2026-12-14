@@ -116,7 +116,9 @@ provider 路径、查找地理数据库和读取命令行程序的 profile。普
 - `--strict` 将配置加载阶段的每条警告写入标准错误，并在发布缓存前以非零状态退出。即使设置了 `log-level: error` 或 `RUST_LOG=off` 也会报告。范围包括未知键、被忽略的设置、跳过的代理节点、延迟初始化的 provider、无法读取的选择快照及校验警告。引擎随后记录的过期选择、fake-IP 恢复失败等警告不计入。单独使用 `--strict` 仍允许下载。
 
 导入 mihomo YAML 时，非零的顶层 `routing-mark` 会触发警告，因为 xudao 自行管理捕获标记。
-`dns.respect-rules: true` 按服务器端点而非查询域名为未指定选择器的 DNS 上游选路。
+**请检查已有的 `dns.respect-rules: true` 配置**：该设置以前被忽略，现在会按服务器端点而非查询域名
+为未指定选择器的上游选路，包括 `system` 展开的每个地址。即使未开启 `dns.strict`，上游耗尽时
+也会返回 `SERVFAIL`。
 命令行 `--strict` 不会开启[严格 DNS](config.md#严格-dns)，需要在配置中设置 `dns.strict`。
 另见 [Arch 升级步骤](packaging-linux.md#安装升级回滚与卸载)。
 
