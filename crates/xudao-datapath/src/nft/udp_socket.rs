@@ -139,13 +139,15 @@ mod tests {
             "meta mark 0x21 drop",
             "udp dport 53 return",
             "udp sport 53 return",
-            "udp dport 1053 return",
+            "udp dport 1053 fib daddr type local return",
             "203.0.113.0/24",
             "2001:db8:1::/48",
         ] {
             assert!(before_mark.contains(rule), "{rule}");
         }
+        assert!(!output.contains("udp dport 1053 return"));
         assert!(nat.contains("meta nfproto ipv4 meta l4proto udp th dport 53 redirect to :1053"));
+        assert!(nat.contains("meta nfproto ipv6 meta l4proto udp th dport 53 drop"));
         assert!(nat.contains("meta nfproto ipv6 return"));
         assert!(nat.contains("meta l4proto tcp redirect to :7891"));
         assert!(pre.contains("tproxy ip to :7891 accept"));

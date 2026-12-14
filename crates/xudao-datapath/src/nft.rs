@@ -914,6 +914,7 @@ fn capture_script(
     capture: Capture<'_>,
     tcp: TcpRules,
 ) -> String {
+    let exclusions = output_exclusions(capture.route_exclude());
     let dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
     let tproxy = tproxy_rules(port, ipv6_tcp);
@@ -990,12 +991,14 @@ fn capture_script(
         type nat hook output priority -100; policy accept;
         meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{dns_nat}{v6_nat_return}        ip daddr {{ {v4} }} return
-        ip6 daddr {{ {v6} }} return
+{exclusions}{dns_nat}{v6_nat_return}        ip daddr {{ {local_v4} }} return
+        ip6 daddr {{ {local_v6} }} return
 {tcp_selection}        meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
     }}
 {udp_output}{quic_output}{extra_chains}{tcp_chains}}}
 "#,
+        local_v4 = BYPASS_V4.join(", "),
+        local_v6 = BYPASS_V6.join(", "),
         tcp_guard = tcp.direct_guard,
         tcp_loopback = tcp.loopback,
         tcp_selection = tcp.selection,
@@ -1043,6 +1046,26 @@ fn direct_rules() -> String {
     )
 }
 
+/// Explicit route exclusions also exempt DNS. The generic private ranges stay
+/// after DNS so a local query to e.g. a LAN resolver is still intercepted.
+fn output_exclusions(exclude: &[IpNet]) -> String {
+    let mut rules = String::new();
+    for (proto, ipv4) in [("ip", true), ("ip6", false)] {
+        let nets = exclude
+            .iter()
+            .filter(|net| matches!(net, IpNet::V4(_)) == ipv4)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        if !nets.is_empty() {
+            rules.push_str(&format!(
+                "        {proto} daddr {{ {} }} return\n",
+                nets.join(", ")
+            ));
+        }
+    }
+    rules
+}
+
 /// DNS needs a terminal action before the generic local TCP redirect.
 fn dns_nat_rules(dns: Option<DnsRedirect>) -> String {
     let Some(dns) = dns else {
@@ -1057,7 +1080,7 @@ fn dns_nat_rules(dns: Option<DnsRedirect>) -> String {
         ("ipv6", "udp", dns.udp_v6),
         ("ipv6", "tcp", dns.tcp_v6),
     ] {
-        let action = if eligible { &redirect } else { "return" };
+        let action = if eligible { &redirect } else { "drop" };
         rules.push_str(&format!(
             "        meta nfproto {family} meta l4proto {protocol} th dport 53 {action}\n"
         ));
@@ -1071,7 +1094,7 @@ fn dns_nat_rules(dns: Option<DnsRedirect>) -> String {
 fn dns_udp_bypass(dns: Option<DnsRedirect>) -> String {
     match dns {
         Some(dns) => format!(
-            "        meta nfproto ipv4 meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n        meta l4proto udp udp dport {dns_port} return\n        meta l4proto udp udp sport 53 return\n",
+            "        meta nfproto ipv4 meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n        meta l4proto udp udp dport {dns_port} fib daddr type local return\n        meta l4proto udp udp sport 53 return\n",
             dns_port = dns.port
         ),
         None => "        meta l4proto udp udp dport 53 return\n        meta l4proto udp udp sport 53 return\n".to_string(),
@@ -1604,20 +1627,21 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_dns_bypasses_a_v4_only_listener_before_tcp_redirect() {
+    fn ipv6_dns_without_a_local_listener_drops_before_generic_capture() {
         let script = script(7891, Some(dns(1053, false)), false, true, Tun(capture()));
         let output_nat = chain_body(&script, "output_nat");
         let prerouting = chain_body(&script, "prerouting");
         let output_udp = chain_body(&script, "output_udp");
 
         assert!(!output_nat.contains("meta nfproto ipv6 meta l4proto tcp th dport 53 redirect"));
-        let dns_bypass = output_nat
-            .find("meta nfproto ipv6 meta l4proto tcp th dport 53 return")
-            .expect("IPv6 TCP DNS bypass");
+        assert!(output_nat.contains("meta nfproto ipv6 meta l4proto udp th dport 53 drop"));
+        let dns_drop = output_nat
+            .find("meta nfproto ipv6 meta l4proto tcp th dport 53 drop")
+            .expect("IPv6 TCP DNS drop");
         let redirect = output_nat
             .find("meta l4proto tcp redirect to :7891")
             .expect("TCP redirect");
-        assert!(dns_bypass < redirect);
+        assert!(dns_drop < redirect);
 
         let dns_bypass = prerouting
             .find("meta nfproto ipv6 meta l4proto udp udp dport 53 return")
@@ -1722,10 +1746,10 @@ mod tests {
             .find("meta nfproto ipv6 return")
             .expect("generic IPv6 bypass");
         for rule in [
-            "meta nfproto ipv4 meta l4proto tcp th dport 53 return",
+            "meta nfproto ipv4 meta l4proto tcp th dport 53 drop",
             "meta nfproto ipv4 meta l4proto udp th dport 53 redirect to :43210",
             "meta nfproto ipv6 meta l4proto tcp th dport 53 redirect to :43210",
-            "meta nfproto ipv6 meta l4proto udp th dport 53 return",
+            "meta nfproto ipv6 meta l4proto udp th dport 53 drop",
         ] {
             let pos = output_nat.find(rule).expect(rule);
             assert!(delivery_bypass < pos && outbound_bypass < pos && pos < generic);
@@ -1766,7 +1790,9 @@ mod tests {
         assert!(script.contains("meta mark set 0x2"));
         assert!(script.contains("iifname \"xudao0\" return"));
         assert!(script.contains("udp dport 53 meta mark set 0x2 accept"));
-        assert!(script.contains("udp dport 1053 return"));
+        let output = chain_body(&script, "output_udp");
+        assert!(output.contains("udp dport 1053 fib daddr type local return"));
+        assert!(!output.contains("udp dport 1053 return"));
         let tun_return = script
             .find("iifname \"xudao0\" return")
             .expect("tun return");
@@ -1791,8 +1817,12 @@ mod tests {
             route_exclude: &excludes,
         };
         let script = script(7891, Some(dns(1053, false)), false, true, Tun(udp));
-        assert!(script.contains("203.0.113.0/24"));
-        assert!(script.contains("2001:db8::/32"));
+        let nat = chain_body(&script, "output_nat");
+        let (excluded, generic) = nat.split_once("th dport 53").unwrap();
+        assert!(excluded.contains("ip daddr { 203.0.113.0/24 } return"));
+        assert!(excluded.contains("ip6 daddr { 2001:db8::/32 } return"));
+        assert!(generic.contains("192.168.0.0/16"));
+        assert!(generic.contains("fc00::/7"));
         assert!(script.contains("meta nfproto ipv4 meta l4proto udp udp dport 53 return"));
     }
 
