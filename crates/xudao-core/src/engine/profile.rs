@@ -35,7 +35,7 @@ impl<'de> Deserialize<'de> for SavedChoices {
         impl<'de> Visitor<'de> for ChoicesVisitor {
             type Value = SavedChoices;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a bounded list of select group and member names")
+                f.write_str("a bounded list of group and member names")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SavedChoices, A::Error> {
                 let mut selected = BTreeMap::new();
@@ -45,7 +45,7 @@ impl<'de> Deserialize<'de> for SavedChoices {
                         || !valid_name(&member)
                         || selected.insert(name.to_ascii_lowercase(), member).is_some()
                     {
-                        return Err(A::Error::custom("invalid select choice"));
+                        return Err(A::Error::custom("invalid group choice"));
                     }
                 }
                 Ok(SavedChoices(selected))
@@ -70,8 +70,10 @@ impl ProfileStore {
             let mut selected = state.group_selection.load_full();
             let mut restored = 0;
             for (name, group) in &state.groups {
-                if group.kind == GroupKind::Select
-                    && let Some(saved) = prepared.selections.get(&name.to_ascii_lowercase())
+                if matches!(
+                    group.kind,
+                    GroupKind::Select | GroupKind::UrlTest | GroupKind::Fallback
+                ) && let Some(saved) = prepared.selections.get(&name.to_ascii_lowercase())
                 {
                     if let Some(member) = group
                         .members
@@ -96,7 +98,7 @@ impl ProfileStore {
             if stale != 0 {
                 tracing::warn!(
                     stale,
-                    "ignored obsolete select choices [profile-selected-stale]"
+                    "ignored obsolete group choices [profile-selected-stale]"
                 );
             }
         }

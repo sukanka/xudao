@@ -186,6 +186,53 @@ async fn orderly_restart_restores_valid_choices_and_both_fake_ip_indexes() {
 }
 
 #[tokio::test]
+async fn automatic_groups_restore_only_valid_overrides_and_forget_cleared_choices() {
+    let dir = tempfile::tempdir().expect("data directory");
+    let base = dir.path();
+    fs::write(
+        base.join("config.yaml"),
+        r#"
+mixed-port: 7890
+profile: {store-selected: true}
+proxy-groups:
+  - {name: Fast, type: url-test, proxies: [DIRECT, REJECT]}
+  - {name: Backup, type: fallback, proxies: [DIRECT, REJECT]}
+  - {name: Stale, type: url-test, proxies: [DIRECT]}
+  - {name: Pool, type: load-balance, proxies: [DIRECT, REJECT]}
+rules: ['MATCH,Fast']
+"#,
+    )
+    .expect("config");
+    let store = ProfileStore::new(base);
+    let choices = ["fast", "Backup", "Stale", "Pool"].map(|name| (name, "reject"));
+    store.write(SELECTED, &choices).expect("saved choices");
+    let engine = Arc::new(store.build_engine(&prepare(base).await).expect("restart"));
+    for name in ["Fast", "Backup"] {
+        assert_eq!(engine.group_fixed(name).as_deref(), Some("REJECT"));
+    }
+    assert_eq!(engine.group_fixed("Stale"), None);
+    assert_eq!(engine.group_fixed("Pool"), None);
+    engine.checkpoint_profile().await.expect("save overrides");
+    assert_eq!(
+        store.load_selections().unwrap(),
+        BTreeMap::from([
+            ("fast".into(), "REJECT".into()),
+            ("backup".into(), "REJECT".into())
+        ])
+    );
+
+    for name in ["Fast", "Backup"] {
+        engine.clear_group_selection(name).expect("clear override");
+        assert_eq!(engine.group_now(name).as_deref(), Some("DIRECT"));
+    }
+    engine
+        .checkpoint_profile()
+        .await
+        .expect("save cleared choices");
+    assert!(store.load_selections().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn reload_transfers_live_state_and_only_accepted_disables_remove_files() {
     let dir = tempfile::tempdir().expect("data directory");
     let base = dir.path();
