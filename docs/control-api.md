@@ -50,14 +50,18 @@ port, `socks-port`, `mixed-port`, `allow-lan`, `bind-address`, `ipv6`,
 expose runtime TUN state and the hybrid transparent inbound cannot distinguish
 REDIRECT from TPROXY.
 
-`GET /group` lists the active proxy groups in a `proxies` array.
-`GET /group/<name>` returns one group by its exact name. Both routes accept a
-trailing slash.
+`GET /group` lists the active proxy groups in a `proxies` array using declared
+TOML or YAML order; group entries in `/proxies` follow the same order, and the
+runtime-only `GLOBAL` is listed last. `GET /group/<name>` returns one group by
+its exact name. Both routes accept a trailing slash.
 `/proxies` and `/providers/proxies` report the same `alive`, `delay`, and
 recent `history` for each provider node. `/proxies` includes `icon` for groups
 that set one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and
-`history`. A group's delay and history reflect its currently selected member
-because health is recorded per outbound. `GET /proxies/<name>` returns the same object for one
+`history`; `url-test` and `fallback` groups also carry `fixed`, the manually
+fixed member or an empty string when automatic. `now` reports the actual route
+and can differ from `fixed` while health fallback applies. A group's delay and
+history reflect its currently selected member because health is recorded per
+outbound. `GET /proxies/<name>` returns the same object for one
 proxy or group and 404s when the name is unknown. `/providers/proxies`,
 `/providers/proxies/<name>`, `/providers/rules`, and `/providers/rules/<name>`
 expose Clash-compatible provider metadata, including per-node type, liveness,
@@ -109,21 +113,31 @@ browser WebSockets for these two endpoints require an allowed origin.
 
 In `global` mode, new flows use the target shown by `GET /proxies/GLOBAL`.
 A configured `GLOBAL` group or outbound keeps its own policy. Otherwise xudao
-creates a runtime-only `Selector` containing all other groups and all outbounds,
-including `DIRECT` and `REJECT`. Until you choose a member or restore a valid
-choice, it uses the first group, then the first proxy, then `DIRECT`.
+creates a runtime-only `Selector` containing all other groups in declared order
+then all outbounds in their existing order, including `DIRECT` and `REJECT`.
+Until you choose a member or restore a valid choice, it uses the first group by
+name, then the first proxy by name, then `DIRECT`.
 
-`PUT /proxies/GLOBAL` works only when `type` is `Selector`. Pick a name
-from `all` to change the current member (`now`) without switching modes.
-Success returns `200` with `{}`. `PATCH /configs` sets `rule`, `global`, or
-`direct` for new flows and returns `204` even if the mode is already active.
-Existing flows keep their routes and the configuration file stays unchanged.
+`PUT /proxies/<name>` with `{"name":"<member>"}` changes the member of a
+`select`, `url-test`, or `fallback` group without switching modes and returns
+`200` with `{}`. For `url-test` and `fallback`, it also stores a fixed
+preference; `DELETE /proxies/<name>` clears it, resumes automatic selection,
+and returns `204`. `load-balance` groups are not selectable. A `url-test`
+preference resumes when the member recovers, while a `fallback` preference is
+dropped after a failure. Changes apply to new flows, and existing connections
+keep their member. For UDP, a fixed member is used while it is available and
+UDP-capable; cooling does not override it. `PUT /proxies/GLOBAL` works only
+when `type` is `Selector`; pick a name from `all` to change the current member
+(`now`). `PATCH /configs` sets `rule`, `global`, or `direct` for new flows and
+returns `204` even if the mode is already active. Existing flows keep their
+routes and the configuration file stays unchanged.
 
 Mode changes work after optional eBPF fallback. If the requested mode conflicts
 with `ebpf.require = true` or xudao cannot switch safely, PATCH returns
-`409 Conflict` and leaves active routing unchanged. Both writes accept
-size-limited JSON with `application/json`, `text/plain` (as sent by MetaCubeXD),
-or no `Content-Type`. Keep bearer authentication and the CORS allowlist in place.
+`409 Conflict` and leaves active routing unchanged. `PUT` and `PATCH` accept
+size-limited JSON with `application/json`, `text/plain` (as sent by
+MetaCubeXD), or no `Content-Type`. Keep bearer authentication and the CORS
+allowlist in place.
 [Dashboard switching](config.md#dashboard-proxy-selection-and-mode-switching)
 
 Browser dashboards can use the mihomo YAML `external-controller-cors` block:

@@ -48,11 +48,15 @@ curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 永远不会返回。`tun`、`redir-port` 和 `tproxy-port` 不返回，因为引擎不暴露
 运行时 TUN 状态，混合透明入站也无法区分 REDIRECT 和 TPROXY。
 
-`GET /group` 的 `proxies` 数组列出当前生效的代理组。`GET /group/<name>` 按名称精确匹配并返回单个组。
+`GET /group` 的 `proxies` 数组按 TOML 或 YAML 的声明顺序列出当前生效的代理组，
+`/proxies` 中的代理组条目使用相同顺序，运行时生成的 `GLOBAL` 排在最后。
+`GET /group/<name>` 按名称精确匹配并返回单个组。
 两个接口都接受末尾的斜杠。
 `/proxies` 与 `/providers/proxies` 为同一 provider 节点返回相同的 `alive`、
 `delay` 和最近的 `history`。`/proxies` 也会返回代理组配置的 `icon`。代理组还包含
-`type`、`now`、`all`、`alive`、`delay` 和 `history`。由于健康状态按出站记录，代理组的
+`type`、`now`、`all`、`alive`、`delay` 和 `history`；`url-test` 和 `fallback` 组还包含
+`fixed`，表示手动固定的成员，自动选择时为空字符串。`now` 返回实际路由，
+健康回退生效时可能与 `fixed` 不同。由于健康状态按出站记录，代理组的
 延迟和历史反映其当前选中的成员。`GET /proxies/<name>` 返回单个代理或组的同一对象，名称未知时返回
 404。`/providers/proxies`、`/providers/proxies/<name>`、`/providers/rules`
 和 `/providers/rules/<name>` 提供 Clash 兼容的 provider 元数据，包括每个节点
@@ -97,16 +101,22 @@ HTTP 429。写入超时 5 秒后断开连接。
 
 在 `global` 模式下，新流量使用 `GET /proxies/GLOBAL` 返回的路由目标。显式配置的
 `GLOBAL` 代理组或出站保留原有策略。若未配置，xudao 会在运行时创建一个 `Selector`，
-成员包括其他所有代理组和全部出站（含 `DIRECT` 和 `REJECT`）。在手动选择成员或恢复有效
-选择之前，仍优先使用第一个代理组。没有代理组时使用第一个代理节点，两者都没有时才用 `DIRECT`。
+成员先按声明顺序列出其他所有代理组，再按原有顺序列出全部出站（含 `DIRECT` 和 `REJECT`）。
+在手动选择成员或恢复有效选择之前，仍优先使用按名称排序的第一个代理组。没有代理组时使用
+按名称排序的第一个代理节点，两者都没有时才用 `DIRECT`。
 
-仅当 `type` 为 `Selector` 时，才能用 `PUT /proxies/GLOBAL` 选择 `all` 中的成员。
-选择成功后，`now` 显示当前成员，路由模式保持不变，接口返回 `200` 和 `{}`。
+对 `select`、`url-test` 和 `fallback` 组，可用 `PUT /proxies/<name>` 发送
+`{"name":"<成员>"}` 更换成员，路由模式保持不变，成功返回 `200` 和 `{}`。对 `url-test` 和
+`fallback` 组，这会保存固定偏好；`DELETE /proxies/<name>` 清除偏好、恢复自动选择并返回 `204`。
+`load-balance` 组不可选择。`url-test` 在成员恢复健康后继续使用固定偏好，`fallback` 在成员失败后
+丢弃偏好。变更只影响新流量，已有连接保持原成员。UDP 在成员可用且支持 UDP 时使用固定成员，
+冷却状态不会覆盖显式选择。仅当 `type` 为 `Selector` 时，才能用 `PUT /proxies/GLOBAL`
+选择 `all` 中的成员。
 `PATCH /configs` 可将新连接和 UDP 流的路由模式切换为 `rule`、`global` 或 `direct`。
 切换成功或重复设置当前模式均返回 `204`。已有流量沿用原来的路由，切换结果不会写回配置文件。
 
 可选的 eBPF 快速路径回退后仍可切换模式。若目标模式与 `ebpf.require = true` 冲突，或无法安全切换，
-PATCH 返回 `409 Conflict`，当前路由保持不变。两个写接口都接受有大小限制的 JSON 请求体，
+PATCH 返回 `409 Conflict`，当前路由保持不变。`PUT` 和 `PATCH` 都接受有大小限制的 JSON 请求体，
 可使用 `application/json`、MetaCubeXD 使用的 `text/plain`，也可省略 `Content-Type`。
 无需关闭 Bearer 认证或放宽 CORS 允许列表。[仪表盘代理选择与模式切换](config.md#仪表盘代理选择与模式切换)
 

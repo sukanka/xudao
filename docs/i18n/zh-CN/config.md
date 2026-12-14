@@ -241,7 +241,7 @@ VLESS 的 UDP 支持取决于模式和传输，Hysteria2 和 TUIC 原生支持�
 使用相同的 UDP 能力选择。该选择不改变 HTTP 探测，也不新增配置项。
 [ADR 0055](../../adr/0055-udp-group-routing.md)
 
-对于发往 UDP/443 的新连接（如 HTTP/3），只要当前 TCP 节点支持 UDP 且不在冷却期，
+未固定成员时，对于发往 UDP/443 的新连接（如 HTTP/3），只要当前 TCP 节点支持 UDP 且不在冷却期，
 `url-test` 就会优先使用它。这里的当前节点指经嵌套组解析后的结果。HTTP 健康检查
 认为存活时，当前 TCP 节点就是保存的实时选择。若保存的节点已被 HTTP 健康检查判为
 失效，则按实际解析出的节点重新计算最快的存活 HTTP 选择。其他节点即使最近收到过
@@ -293,7 +293,7 @@ Linux 上的 mihomo YAML 可配置 GeoIP 和 GeoSite 的托管来源。打包服
 按需绑定接口并设置绕过标记。冷启动和在线 `check` 引导时不使用全局接口设置。
 [自动获取和定时更新](geosite.md#linux-自动获取) · [ADR 0056](../../adr/0056-deferred-managed-geo.md)
 
-Linux CLI 可通过 `profile.store-selected` 保存手动选择的组成员，通过 `profile.store-fake-ip` 保存 Fake-IP 映射。这两个开关默认关闭。[CLI 配置状态持久化](cli-profile.md)
+Linux CLI 可通过 `profile.store-selected` 保存显式选择的组成员（不保存自动选择结果），通过 `profile.store-fake-ip` 保存 Fake-IP 映射。这两个开关默认关闭。[CLI 配置状态持久化](cli-profile.md)
 
 ## Linux 透明 UDP 队列
 
@@ -602,28 +602,37 @@ xudao 暂不支持 mihomo 顶层的 `authentication`、`lan-allowed-ips` 和 `la
 `GET /proxies` 列出 `GLOBAL`，`GET /proxies/GLOBAL` 返回 `global` 模式使用的路由目标。
 显式配置的 `GLOBAL` 代理组保留原有成员和选择策略。若 `GLOBAL` 是独立出站，则保留其类型和路由。
 
-若未配置同名目标，xudao 会在运行时创建名为 `GLOBAL` 的 `Selector`。`all` 列出其他所有代理组和全部出站，
-包括 `DIRECT` 和 `REJECT`。`now` 表示当前成员。没有显式选择时，沿用原来的默认路由。
-代理组和代理节点分别按名称排序，配置文件中的排列顺序不影响选择。优先使用排序后的第一个代理组，
-没有代理组时使用排序后的第一个代理节点，两者都没有时才用 `DIRECT`。
+若未配置同名目标，xudao 会在运行时创建名为 `GLOBAL` 的 `Selector`。`all` 先按声明顺序列出其他所有代理组，
+再按原有顺序列出全部出站，包括 `DIRECT` 和 `REJECT`。`now` 表示当前成员。没有显式选择时，沿用原来的默认路由：
+优先使用按名称排序的第一个代理组，没有代理组时使用按名称排序的第一个代理节点，两者都没有时才用 `DIRECT`。
 重载会保留仍有效的选择。Linux CLI 启用 [`profile.store-selected`](cli-profile.md#代理组选择)
 后也能在重启时恢复这些选择。
+
+`/group` 和 `/proxies` 中的代理组按 TOML 或 YAML 的声明顺序列出。显式配置的 `GLOBAL` 保持其声明位置，
+运行时生成的 `GLOBAL` 排在最后。该顺序只影响展示，不改变默认路由。
 
 `GET /group` 列出配置中的代理组和运行时生成的代理组。`GET /group/<name>` 和
 `GET /group/<name>/` 按组名精确匹配，只有 `GLOBAL` 别名不区分大小写。
 `GET /group/GLOBAL` 返回该组的详情。如果 `GLOBAL` 是独立出站，该接口返回 `404`。
 
-- `PUT /proxies/{name}` 只更换组成员，不切换路由模式。仅当 `type` 为 `Selector` 时，
-  才能用 `PUT /proxies/GLOBAL` 选择 `all` 中的成员，例如发送 `{"name":"auto"}`。
-  成功返回 `200 OK` 和 `{}`。
+- `PUT /proxies/{name}` 只更换组成员，不切换路由模式。对 `select`、`url-test` 和 `fallback` 组，
+  发送 `all` 中的成员名，例如 `{"name":"auto"}`，成功返回 `200 OK` 和 `{}`。
+  对 `url-test` 或 `fallback` 组，`PUT` 还会保存固定的成员偏好，`fixed` 返回该成员，
+  自动选择时为空字符串；`now` 仍返回实际路由，健康回退生效时可能与 `fixed` 不同。
+  `DELETE /proxies/{name}` 清除偏好、恢复自动选择并返回 `204 No Content`，只有这两种自动组支持该操作，
+  `load-balance` 组不能手动固定。`url-test` 组在成员恢复健康后继续使用固定偏好，
+  `fallback` 组在固定成员失败后丢弃偏好。固定偏好只影响新流量，已有连接保持原成员；
+  UDP 在成员可用且支持 UDP 时使用固定成员，冷却状态不会覆盖显式选择。
+  仅当 `type` 为 `Selector` 时，才能用 `PUT /proxies/GLOBAL` 选择 `all` 中的成员。
 - `PATCH /configs` 接受 `{"mode":"global"}`、`{"mode":"rule"}` 或 `{"mode":"direct"}`。
   切换成功或重复设置当前模式均返回 `204 No Content`。只有新建的 TCP 连接和 UDP 流使用新路由，
   切换结果不会写回配置文件。
 
-两个接口都先校验已配置的 Bearer 密钥，再读取最大为 8 KiB 的 JSON 请求体。每个控制器上，
-这两个接口排队和执行中的写请求合计最多 8 个。超出限制的请求返回 `429 Too Many Requests`。
+仪表盘写操作（包括 `DELETE`）都会先校验已配置的 Bearer 密钥。`PUT` 和 `PATCH` 的请求体
+最大为 8 KiB。每个控制器上，排队和执行中的仪表盘写请求合计最多 8 个。超出限制的请求返回
+`429 Too Many Requests`。
 
-两个接口的 `Content-Type` 均可为
+`PUT` 和 `PATCH` 的 `Content-Type` 均可为
 `application/json` 或 `text/plain`（包括 MetaCubeXD 使用的 `text/plain;charset=UTF-8`），
 也可省略。无需移除控制器密钥或放宽 CORS 允许列表。错误响应包含稳定的 `code` 和脱敏的英文 `message`。
 

@@ -39,10 +39,11 @@
   服务器。[DNS 报文嗅探](../../sniff-dns.md)
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查、
   `default-selected`、`timeout`、`expected-status`、`max-failed-times`、延迟启动
-  检查，以及通过 API 切换 select 组。
+  检查，以及通过 API 切换 select、url-test 和 fallback 组。
 - 面向仪表盘和工具的 [Clash 兼容 API](control-api.md)：代理与代理组（包括按名称读取和组延迟
   探测）、provider、规则、`/connections`、`/memory`、`/traffic` 和 `/logs` WebSocket、
-  select 组与模式切换、提供者更新、延迟探测、DNS 查询与缓存清理，以及浏览器仪表盘的 CORS。
+  select、url-test 与 fallback 组切换、模式切换、提供者更新、延迟探测、DNS 查询与缓存清理，
+  以及浏览器仪表盘的 CORS。
 - `GEOIP` 和 `GEOSITE` 路由使用本地 V2Ray 数据库。`GEOIP,LAN` 和
   `GEOIP,PRIVATE` 使用内置地址段。见 [GEO 数据](cli.md#geo-数据)。
 - 出站：`DIRECT`、`REJECT`、SOCKS5、HTTP、Shadowsocks（AEAD 与 2022）、

@@ -46,10 +46,11 @@
   the original resolver. [DNS message sniffing](sniff-dns.md)
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks, `default-selected`, `timeout`, `expected-status`,
-  `max-failed-times`, lazy activation, and selector switching through the API.
+  `max-failed-times`, lazy activation, and API switching for select, url-test,
+  and fallback groups.
 - [Clash-compatible API endpoints](control-api.md) for dashboards and tooling: proxies and
   groups (including per-name reads and group delay probes), providers, rules,
-  `/connections`, `/memory`, `/traffic`, and `/logs` WebSockets, selector and mode
+  `/connections`, `/memory`, `/traffic`, and `/logs` WebSockets, group and mode
   switching, provider updates, latency probes, DNS queries, cache flushes, and CORS.
 - `GEOIP` and `GEOSITE` routing with local V2Ray databases. `GEOIP,LAN` and
   `GEOIP,PRIVATE` use built-in ranges. See [Geo data](cli.md#geo-data).

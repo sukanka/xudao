@@ -438,8 +438,9 @@ listen = "127.0.0.1:7890"
 ## 6. Proxy groups ------------------------------------------------------------
 
 ## Each group needs type and a nonempty ordered proxies list. Enable referenced
-## nodes/groups too (here ss and tuic). Nest groups without cycles. Only select
-## is manual: first member until changed via the API or restored from profile.
+## nodes/groups too (here ss and tuic). Nest groups without cycles. select,
+## url-test and fallback members can be fixed through the API or profile; until
+## then they use their normal default or automatic policy.
 # [proxy-groups.exit]
 # type = "select"
 # proxies = ["auto", "ss", "tuic", "DIRECT"]
@@ -467,8 +468,9 @@ listen = "127.0.0.1:7890"
 # proxies = ["ss", "tuic"]
 
 ## Automatic groups skip UDP-ineligible routes. For UDP/443, url-test prefers
-## its current TCP choice when usable. Explicit selections do not silently
-## fall back to DIRECT. Probes measure HTTP, not UDP reachability.
+## its current TCP choice when usable. A fixed member is used while available,
+## regardless of cooling. Explicit selections do not silently fall back to
+## DIRECT. Probes measure HTTP, not UDP reachability.
 
 ## 7. Rule providers ----------------------------------------------------------
 

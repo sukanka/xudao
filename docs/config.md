@@ -969,8 +969,9 @@ proxies:
 
 Proxy groups are supported for `select`, `url-test`, `fallback`, and
 `load-balance`. `url-test`, `fallback`, and `load-balance` groups run periodic
-HTTP/HTTPS health checks, and `select` groups can be changed through the control
-API. Health-check settings are optional:
+HTTP/HTTPS health checks. `select`, `url-test`, and `fallback` groups can be
+switched through the control API; `load-balance` groups cannot. Health-check
+settings are optional:
 
 ```toml
 [proxy-groups.auto]
@@ -988,7 +989,11 @@ tolerance = 50                               # milliseconds, url-test only
 `url-test` chooses the member with the lowest observed latency, keeping the
 current member when it is within `tolerance`. `fallback` chooses the first
 healthy member. `load-balance` rotates over healthy members. A group with no
-healthy member falls back to its first member. Without a saved choice,
+healthy member falls back to its first member. These policies apply while the
+group is automatic. A manual preference on a `url-test` or `fallback` group
+takes precedence while its member is healthy; see
+[dashboard proxy selection](#dashboard-proxy-selection-and-mode-switching).
+Without a saved choice,
 configured `select` groups start at `default-selected` when it names a
 member, otherwise at their first member. The runtime-only
 [`GLOBAL` selector](#dashboard-proxy-selection-and-mode-switching) preserves
@@ -1023,9 +1028,10 @@ and transport, and Hysteria2 and TUIC carry UDP natively. Proxied UDP DNS uses
 the same UDP-capable selection. HTTP probes stay unchanged, and no new setting
 is added. [ADR 0055](adr/0055-udp-group-routing.md)
 
-For UDP/443, `url-test` tracks real-traffic replies separately from HTTP
-health. A new flow uses the group's current TCP choice when it resolves through
-nested groups to a UDP-capable leaf that is not cooling. That choice is the
+For UDP/443 without a manual preference, `url-test` tracks real-traffic
+replies separately from HTTP health. A new flow uses the group's current TCP
+choice when it resolves through nested groups to a UDP-capable leaf that is
+not cooling. That choice is the
 saved live selection while HTTP health considers it alive. If the saved node is
 HTTP-dead, `url-test` recomputes the fastest live HTTP choice over the resolved
 leaves and uses that leaf. Positive UDP/443 replies or a cold native preference
@@ -1748,7 +1754,7 @@ path or environment variable takes precedence. See
 [automatic acquisition on Linux](#automatic-acquisition-on-linux) for the
 supported geo update settings.
 
-The Linux CLI implements `profile.store-selected` and `profile.store-fake-ip` in both frontends. Both flags default to `false`. [CLI profile persistence](cli-profile.md)
+The Linux CLI implements `profile.store-selected` and `profile.store-fake-ip` in both frontends. Both flags default to `false`. `store-selected` persists only explicit selections, not automatic selections. [CLI profile persistence](cli-profile.md)
 
 Use `-d/--directory` to set the data directory and `-f/--config` for the config
 path:
@@ -2590,33 +2596,52 @@ policy. A standalone `GLOBAL` outbound keeps its type and route.
 
 If neither exists, xudao creates a runtime-only `Selector` named `GLOBAL`.
 Its `all` list contains every other group and every outbound, including
-`DIRECT` and `REJECT`. `now` shows the current member. Without an explicit
-choice, xudao keeps the previous default. It sorts groups and proxies
-separately by name, regardless of their order in the configuration file.
-It uses the first group, the first proxy if there are no groups, or `DIRECT`
-if neither exists. Valid choices survive reload. The Linux CLI can restore
-them on restart with [`profile.store-selected`](cli-profile.md#select-groups).
+`DIRECT` and `REJECT`, with groups in declared order followed by outbounds in
+their existing order. `now` shows the current member. Without an explicit
+choice, xudao keeps the previous default: the first group by name, the first
+proxy by name if there are no groups, or `DIRECT` if neither exists. Valid
+choices survive reload. The Linux CLI can restore them on restart with
+[`profile.store-selected`](cli-profile.md#group-selection).
+
+Group listings, including `/group` and the group entries of `/proxies`, use
+the group order declared in TOML or YAML. An explicitly configured `GLOBAL`
+keeps its declared position; the runtime-only `GLOBAL` is listed last. This
+ordering is presentational and does not change the default route.
 
 `GET /group` lists both configured and runtime groups. `GET /group/GLOBAL`
 returns the group or `404` if `GLOBAL` is a standalone outbound.
 
 - `PUT /proxies/{name}` changes the selected member without switching modes.
-  `PUT /proxies/GLOBAL` works only when `type` is `Selector`. Send a name
-  from `all`, for example `{"name":"auto"}`. Success returns `200 OK` with `{}`.
+  For `select`, `url-test`, and `fallback` groups, send a name from `all`, for
+  example `{"name":"auto"}`. Success returns `200 OK` with `{}`.
+  `PUT /proxies/GLOBAL` works only when `type` is `Selector`.
+- A `PUT` on a `url-test` or `fallback` group stores a fixed preference.
+  `fixed` reports that member, or an empty string while the group is automatic.
+  `now` still reports the actual route, which can differ while health fallback
+  applies. `DELETE /proxies/{name}` clears the preference, resumes automatic
+  selection, and returns `204 No Content`; only these two automatic group types
+  support it. `load-balance` groups cannot be pinned manually.
+- A `url-test` group keeps a fixed preference while its member is unhealthy and
+  resumes that preference when health recovers. A `fallback` group drops the
+  preference when the fixed member fails and resumes automatic selection.
+- A fixed member applies to new flows; existing connections keep their member.
+  For UDP, the fixed member is used while it is available and can carry UDP;
+  cooling does not override the explicit choice. If it is unavailable or
+  cannot carry UDP, the group uses its UDP-aware order.
 - `PATCH /configs` accepts `{"mode":"global"}`, `{"mode":"rule"}` or
   `{"mode":"direct"}`. Success returns `204 No Content`, including when the
   requested mode is already active. Only new TCP connections and UDP flows
   use the changed route. The configuration file stays unchanged.
 
-Both endpoints check the configured bearer secret before reading the JSON
-request body, which is limited to 8 KiB. Each controller allows up to 8 queued
-or running dashboard mutations in total across these two endpoints. Excess
-requests receive `429 Too Many Requests`.
+Dashboard mutations, including `DELETE`, check the configured bearer secret.
+`PUT` and `PATCH` bodies are limited to 8 KiB. Each controller allows up to 8
+queued or running dashboard mutations in total. Excess requests receive
+`429 Too Many Requests`.
 
-Both endpoints accept `application/json`, `text/plain` (including MetaCubeXD's
-`text/plain;charset=UTF-8`) and requests without `Content-Type`. Keep the
-controller secret and CORS allowlist in place. Errors include a stable `code`
-and a redacted English `message`.
+`PUT` and `PATCH` accept `application/json`, `text/plain` (including
+MetaCubeXD's `text/plain;charset=UTF-8`) and requests without `Content-Type`.
+Keep the controller secret and CORS allowlist in place. Errors include a stable
+`code` and a redacted English `message`.
 
 xudao serializes mode changes with reloads and publication of provider updates.
 Before leaving `rule`, it suspends optional forwarded TC and local TCP fast
