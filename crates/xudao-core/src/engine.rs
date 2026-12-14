@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 #[cfg(target_os = "linux")]
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -3731,6 +3732,63 @@ async fn setup_outbound<T>(
         .map_err(|_| ProxyError::Timeout("outbound setup [outbound-setup-timeout]".into()))?
 }
 
+// A client-supplied domain is not necessarily a hostname. Never print userinfo,
+// paths or control characters, even when routing leaves the target untouched.
+fn tcp_log_host(host: &str) -> &str {
+    if host.len() <= 255
+        && host
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        host
+    } else {
+        "<redacted>"
+    }
+}
+
+struct TcpTarget<'a>(&'a Target);
+
+impl fmt::Display for TcpTarget<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0.host {
+            TargetHost::Ip(ip) => SocketAddr::new(*ip, self.0.port).fmt(f),
+            TargetHost::Domain(host) => write!(f, "{}:{}", tcp_log_host(host), self.0.port),
+        }
+    }
+}
+
+// Protocol errors and nested I/O sources can contain arbitrary peer replies.
+struct TcpError<'a>(&'a ProxyError);
+
+impl fmt::Display for TcpError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ProxyError::Io(error) => write!(f, "I/O error: {}", error.kind()),
+            ProxyError::SocketMark(error) => write!(f, "setting SO_MARK failed: {}", error.kind()),
+            ProxyError::Tls(_, error) => write!(f, "TLS error: {}", error.kind()),
+            ProxyError::Protect(_) => f.write_str("socket protection failed"),
+            ProxyError::Dns { .. } => f.write_str("DNS resolution failed"),
+            ProxyError::Protocol(_) => f.write_str("protocol error"),
+            ProxyError::Unsupported(_) => f.write_str("unsupported operation"),
+            ProxyError::Connect(_) => f.write_str("connection error"),
+            ProxyError::Timeout(_) => f.write_str("timed out"),
+            ProxyError::Rejected => f.write_str("connection rejected"),
+        }
+    }
+}
+
+fn log_tcp_failure(
+    peer: SocketAddr,
+    target: impl fmt::Display,
+    outbound: Option<&str>,
+    error: &ProxyError,
+    message: &'static str,
+) {
+    if !matches!(error, ProxyError::Rejected) {
+        tracing::debug!(%peer, %target, outbound = outbound.map(tracing::field::display), error = %TcpError(error), "{message}");
+    }
+}
+
 impl EngineState {
     async fn handle_tcp(
         &self,
@@ -3739,23 +3797,64 @@ impl EngineState {
         mut meta: ConnectionMeta,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
+        let peer = meta.source;
         let original_ip = target.ip();
-        let (mut target, mapped_domain) = self.map_target(target)?;
+        let port = target.port;
+        let (mut target, mapped_domain) = self.map_target(target).inspect_err(|error| {
+            if let Some(ip) = original_ip {
+                log_tcp_failure(
+                    peer,
+                    SocketAddr::new(ip, port),
+                    None,
+                    error,
+                    "TCP fake-IP mapping failed",
+                );
+            }
+        })?;
         let domain = self
             .resolve_domain(&mut target, mapped_domain, stream.as_mut())
-            .await?;
+            .await
+            .inspect_err(|error| {
+                log_tcp_failure(
+                    peer,
+                    TcpTarget(&target),
+                    None,
+                    error,
+                    "TCP domain resolution failed",
+                );
+            })?;
         let route = self
             .select(&target, domain.as_deref(), &mut meta, Network::Tcp)
-            .await?;
+            .await
+            .inspect_err(|error| {
+                log_tcp_failure(
+                    peer,
+                    TcpTarget(&target),
+                    None,
+                    error,
+                    "TCP route selection failed",
+                );
+            })?;
+        let outbound = route.outbound_name;
+        let destination = TcpTarget(&target);
+        tracing::debug!(
+            %peer,
+            target = %destination,
+            host = domain.as_deref()
+                .filter(|host| Some(*host) != target.domain())
+                .map(|host| tracing::field::display(tcp_log_host(host))),
+            rule = %route.rule.as_deref().unwrap_or("-"),
+            groups = ?route.groups,
+            %outbound,
+            "TCP route"
+        );
         let process = meta.process.as_deref();
         let info = ConnectionInfo {
             source: meta.source,
             inbound: meta.inbound.to_string(),
             inbound_port: meta.inbound_port,
             destination: target.authority(),
-            host: domain
-                .clone()
-                .or_else(|| target.domain().map(str::to_string)),
+            host: domain.or_else(|| target.domain().map(str::to_string)),
             destination_ip: original_ip,
             destination_port: target.port,
             outbound: route.outbound_name.to_string(),
@@ -3774,12 +3873,15 @@ impl EngineState {
             inbound_type,
             route.groups,
         );
-        tracing::debug!(%target, outbound = %route.outbound_name, "connecting");
-        let connect = setup_outbound(route.outbound.connect(&target, &self.dialer));
-        let (uplink, downlink) = match &tracked {
-            Some(connection) => {
-                let relay = async {
-                    let remote = connect.await?;
+        let failure = |error: &ProxyError, message| {
+            log_tcp_failure(peer, &destination, Some(outbound), error, message);
+        };
+        let relay = async {
+            let remote = setup_outbound(route.outbound.connect(&target, &self.dialer))
+                .await
+                .inspect_err(|error| failure(error, "TCP connect failed"))?;
+            match &tracked {
+                Some(connection) => {
                     xudao_proxy::relay::relay_counted(
                         stream,
                         remote,
@@ -3787,20 +3889,24 @@ impl EngineState {
                         connection.download_counter(),
                     )
                     .await
-                };
-                tokio::select! {
-                    biased;
-                    _ = connection.closed() => {
-                        tracing::debug!(%target, outbound = %route.outbound_name, "connection closed through the API");
-                        (0, 0)
-                    }
-                    result = relay => result?,
                 }
+                None => xudao_proxy::relay::relay(stream, remote).await,
             }
-            None => xudao_proxy::relay::relay(stream, connect.await?).await?,
+            .inspect_err(|error| failure(error, "TCP relay failed"))
+        };
+        let (uplink, downlink) = match &tracked {
+            Some(connection) => tokio::select! {
+                biased;
+                _ = connection.closed() => {
+                    tracing::debug!(%peer, target = %destination, %outbound, "connection closed through the API");
+                    (0, 0)
+                }
+                result = relay => result?,
+            },
+            None => relay.await?,
         };
         drop(tracked);
-        tracing::debug!(%target, outbound = %route.outbound_name, uplink, downlink, "connection closed");
+        tracing::debug!(%peer, target = %destination, %outbound, uplink, downlink, "connection closed");
         Ok(())
     }
 
@@ -6521,6 +6627,82 @@ proxy-groups:
         });
         let (stream, _) = listener.accept().await.expect("sniff accept");
         stream
+    }
+
+    #[test]
+    fn tcp_diagnostics_do_not_echo_malformed_hosts_or_peer_errors() {
+        for host in [
+            "user:password@example.test",
+            "host/path?key=secret",
+            "host\nforged",
+        ] {
+            let target = Target::new(TargetHost::Domain(host.into()), 443).unwrap();
+            assert_eq!(TcpTarget(&target).to_string(), "<redacted>:443");
+            assert_eq!(target.domain(), Some(host));
+        }
+        for authority in ["example.test:443", "[2001:db8::1]:443", "192.0.2.1:443"] {
+            let target = Target::parse_authority(authority).unwrap();
+            assert_eq!(TcpTarget(&target).to_string(), authority);
+        }
+        let protocol = ProxyError::Protocol("WebSocket upgrade returned `secret`".into());
+        assert_eq!(TcpError(&protocol).to_string(), "protocol error");
+        let io = ProxyError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "secret",
+        ));
+        assert_eq!(TcpError(&io).to_string(), "I/O error: connection reset");
+    }
+
+    #[tokio::test]
+    async fn tcp_rejection_stays_typed_with_and_without_tracking() {
+        let config = Config {
+            rules: vec![
+                Rule::parse_mihomo("DOMAIN,blocked.test,REJECT").unwrap(),
+                Rule::parse_mihomo("MATCH,DIRECT").unwrap(),
+            ],
+            ..Config::default()
+        };
+        let shared = SharedState {
+            tracker: Arc::new(Tracker::new(1)),
+            ..SharedState::new()
+        };
+        let engine = Engine::with_shared(config, Arc::new(shared)).unwrap();
+        let meta = ConnectionMeta {
+            inbound: "test".into(),
+            inbound_port: 7890,
+            source: "192.0.2.1:1234".parse().unwrap(),
+            client_remote: None,
+            process: None,
+        };
+        let reject = || async {
+            let target = Target::parse_authority("blocked.test:443").unwrap();
+            let stream = http_sniff_stream("blocked.test").await;
+            let result = engine
+                .handle_tcp(target, Box::new(stream), meta.clone())
+                .await;
+            assert!(matches!(result, Err(ProxyError::Rejected)), "{result:?}");
+        };
+        reject().await;
+        assert!(engine.tracker().snapshot().connections.is_empty());
+
+        // Keep the only tracker slot occupied until the API closes the relay.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::parse_authority(&listener.local_addr().unwrap().to_string()).unwrap();
+        let stream = http_sniff_stream("allowed.test").await;
+        let mut relay = engine.handle_tcp(target, Box::new(stream), meta.clone());
+        let _remote = tokio::select! {
+            accepted = listener.accept() => accepted.unwrap(),
+            result = &mut relay => panic!("relay ended before accept: {result:?}"),
+        };
+        reject().await;
+        let connections = engine.tracker().snapshot().connections;
+        assert_eq!(connections.len(), 1);
+        assert!(engine.tracker().close(connections[0].id));
+        timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(engine.tracker().snapshot().connections.is_empty());
     }
 
     #[tokio::test]
