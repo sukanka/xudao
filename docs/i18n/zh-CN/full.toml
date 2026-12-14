@@ -1,0 +1,609 @@
+## xudao | 原生 TOML v1 | /usr/share/xudao/config.full.zh-CN.toml
+## 英文版：/usr/share/xudao/config.full.toml
+##
+## 本示例可直接使用：仅在回环地址上监听 HTTP 和 SOCKS5，所有流量均直连（DIRECT）。
+## 不启用控制器、DNS 监听或透明捕获，无需下载数据，也不依赖外部文件。
+## 请编辑自己的副本，不要修改软件包附带的文件。服务读取 /etc/xudao/config.toml。
+## 请仅允许运行服务的用户读取配置。配置值按原样使用，请替换示例中的所有主机地址、
+## 凭据、UUID 和用于验证对端的指纹或公钥。切勿使用示例凭据部署服务。
+##
+## 以 ## 开头的行是说明。要启用某项设置，请去掉该行及其所属表头行开头的“# ”
+## （一个井号和一个空格）。除非标明是默认值，否则这里给出的值都只是示例。
+## 请严格按示例拼写键名，不能直接照搬 mihomo YAML 中的写法。
+## 应用更改前，请先校验服务配置：
+##   xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml
+## 离线校验要求所需文件和缓存已就绪；严格模式下，任何配置警告都会导致校验失败。
+## 这两个选项都不会测试网络连通性、套接字绑定、流量捕获权限或内核支持情况。
+## 在 Linux 上，发送 SIGHUP 可重载路由配置，新流使用新配置。重载失败时仍沿用旧配置。
+## 修改监听器、API、日志、TCP 连接上限、TUN 或 eBPF 设置后，需重启服务。
+
+## 1. 文件与常规设置 -----------------------------------------------------------
+
+version = 1
+
+## 可选：引用一个本地 mihomo .yaml 或 .yml 文件作为基础配置。include 必须写在所有表头之前。
+## 相对路径以本 TOML 文件所在目录为准，而非 -d。不能使用 URL、列表、通配符或嵌套引用。
+## 每个配置文件最大为 8 MiB。请检查继承的监听和下载设置。
+## TOML 中显式指定的值优先，包括 false 和空列表。dns.hosts 按主机名合并。
+## 入站、出站、代理组和规则提供者按名称整条替换。只要写了一个 [[rules]]，就会替换
+## 继承的整份规则列表。要沿用基础配置的规则，请连文件末尾的 match 规则也一并删除。
+## 在顶层设置 rules = [] 可清空规则列表。
+# include = "mihomo.yaml"
+
+## 用 -d/--directory 指定数据目录，默认为最外层配置文件所在的目录。
+## 文件型提供者和 SSH 密钥文件的相对路径均以此为准。HTTP 缓存的相对路径和 profile/
+## 通常也在该目录下。例外：在 Linux 上指定 -d /etc/xudao 时，这两类需要写入的数据
+## 改存到 /var/lib/xudao 下。绝对路径不受影响。
+
+# [general]
+## rule（默认）按顺序采用首条匹配的规则；direct 始终直连（DIRECT）；global 使用 GLOBAL。
+## 如果没有显式定义名为 GLOBAL 的代理组或出站，运行时选择器初始选中按名称排序的第一个
+## 代理组；没有代理组则选按名称排序的第一个自定义出站；两者都没有则选 DIRECT。
+# mode = "rule"
+## 日志级别：trace、debug、info（默认）、warn（也可写 warning）、error。
+# log_level = "info"
+## Linux 各监听器共用的 TCP 会话数上限，取值 1..65536，默认 8192。实际值还不能超过
+## 文件描述符软限制的四分之一（向下取整，最低为 1）。
+# max_tcp_connections = 4096
+## Linux 本机进程归属查询：strict（默认）按需查询，always 对每条流都请求查询，
+## off 停用进程和 UID 规则（配置了这类规则时会发出警告）。
+# find_process_mode = "strict"
+## Linux 可为新建的代理和 DNS 套接字指定出站接口，接口名长 1..15 字节。
+## 显式指定的接口优先于 TUN 自动检测。绑定失败则本次连接失败。留空可清除指定的接口。
+## 此设置不改变系统全局路由，冷启动时的下载和系统域名解析可能走其他路径。
+# interface_name = "wan0"
+## 可选的 GeoIP/GeoSite 数据库。显式指定的相对路径以进程工作目录为准，而非 -d，建议用绝对路径。
+## 未指定路径时，先检查对应的环境变量 XUDAO_GEOIP_PATH 或 XUDAO_GEOSITE_PATH，
+## 再依次在数据目录和工作目录中查找对应文件：GeoIP.dat 或 geoip.dat，
+## 以及 GeoSite.dat 或 geosite.dat。
+# geoip_path = "/etc/xudao/GeoIP.dat"
+# geosite_path = "/etc/xudao/GeoSite.dat"
+
+## Linux 命令行版可在重启后恢复状态。以下两个开关相互独立，默认均为 false。
+## 请为每个实例单独准备一个私有且可写的数据目录。
+# [profile]
+# store_selected = true                 # 恢复在 select 组中手动选择的成员。
+# store_fake_ip = true                  # 恢复与当前配置兼容的 fake-IP 映射。
+
+## 2. 监听器与控制器 -----------------------------------------------------------
+
+## 即使已启用 TUN，命令行版也要求至少配置一个有名称的入站。
+## 各入站的名称和监听地址均不得重复。所有 listen 都要填写数字 IP 地址和端口，
+## 格式为 IP:端口 或 [IPv6]:端口。请注意，代理监听器不验证客户端身份。
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+## 协议列表不能为空。可选 mixed（默认，同时支持两种协议）、socks 或 socks5、http。
+## SOCKS5 还会在同一端口监听 UDP。HTTP 支持 CONNECT 和普通 HTTP 请求。
+# protocols = ["socks5", "http"]
+
+## 控制器可选，默认不启用。除非已从基础配置继承，否则必须填写 listen。
+## secret 是仅用于 API 的 Bearer 令牌。省略或留空即关闭认证；在非回环地址上监听时，
+## 令牌为空会触发警告。未启用认证时，任何能访问控制器的人都可以修改路由。
+# [api]
+# listen = "127.0.0.1:9090"
+# secret = "replace-with-a-long-random-token"
+
+## 3. Linux 透明捕获 -----------------------------------------------------------
+
+## 需要 Linux 6.18 或更高版本、相应的网络管理权限、nftables 和策略路由。
+## 最多只能有一个透明入站（transparent 默认为 false）。它接收截获的 TCP 连接，
+## 不处理代理握手。请指定固定的非零端口。不启用 TUN 时，普通 UDP 流量不经透明捕获；
+## 启用 block_quic 会丢弃 UDP/443 流量，促使客户端回退到 TCP。
+## block_quic 默认与 transparent 取值相同。未启用 TUN 时将其设为 false 会触发警告。
+## 使用 TUN 中继 QUIC 时请设为 false。拦截 UDP/443 与使用该端口的 Hysteria2 冲突。
+# [inbounds.tproxy]
+# listen = "0.0.0.0:7893"
+# transparent = true
+# block_quic = true
+
+## 混合捕获（默认关闭）：TCP 由 TPROXY/REDIRECT 处理，UDP 通过三层（L3）TUN 设备收发原始 IP 包。
+## 请确保 /dev/net/tun 可用。未显式配置透明入站时，TCP 会先尝试监听 0.0.0.0:7893，
+## 端口不可用时改用其他端口，并放行 QUIC。显式配置了透明入站时，以该入站的设置为准。
+# [tun]
+# enable = true
+# device = "xudao0"                     # 默认值。名称须未被占用，限 1..15 个 ASCII 字母、数字或 _.- 字符。
+# mtu = 1500                            # 单位为字节，默认 1500，范围 576..65535。
+## Linux 始终会配置必要的路由和重定向规则。以下任一 auto 开关设为 false 都会触发警告；
+## strict_route = true 也会触发警告，且不会强制执行严格路由。
+# auto_route = true
+# auto_redirect = true
+# strict_route = false
+## TCP 使用内核协议栈，stack 会被忽略。非空白字符串会触发警告，建议不设置。
+# stack = ""
+## 默认路由变化时，新建的出站套接字随之切换接口（默认关闭）。
+# auto_detect_interface = true
+## 额外绕过捕获的目标网段（CIDR），对转发的 DNS 流量也生效，默认为 []。
+# route_exclude_address = ["203.0.113.0/24", "2001:db8:1::/48"]
+## 仅劫持转发的 DNS 流量，要求在 [dns] 中设置 enable = true。默认为 []。
+## any:53 等同于 udp://any:53；要同时处理 TCP，请加上 tcp://any:53。本机 DNS 重定向单独生效。
+# dns_hijack = ["any:53", "tcp://any:53"]
+
+## 可选的 eBPF 路径需要在编译时启用 ebpf 特性（Linux 命令行版默认启用），还需要内嵌的
+## 目标文件、BTF 和相应权限。精简构建不含加载器。仅打开总开关不会启用任何具体路径。
+## enable 在 Linux 上默认为 true，其他平台默认为 false。
+## 若设置了 enable = false 却仍请求启用某条路径，会触发警告。
+# [ebpf]
+# enable = true
+## 在这些接口的 TC 入口处理转发流量，默认为 []。请填写实际的局域网接口，不要填指定的出站接口。
+## 命名规则与 TUN 相同，不得重复，也不能使用 lo、.、.. 或 TUN 设备名。
+# interfaces = ["lan0"]
+## 本机快速路径默认均为 false。local_tcp 需要透明捕获，且必须能根据明确的目标 IP
+## 编译出可安全执行 DIRECT 的规则计划。请把符合条件的 ip-cidr 规则放在最前面。
+## 嗅探和 fake-IP 会暂停规则加速。无法确定匹配结果时，交由用户空间处理。
+# local_tcp = false
+## 通过套接字投递流量需要 tun.enable = true，无需指定局域网接口。udp_socket 取代
+## UDP 的 TUN 路径，tcp_socket 取代本机 TCP 重定向。
+# udp_socket = true
+# tcp_socket = true
+## require 默认为 false，所请求的路径不可用时回退到常规捕获。
+## 设为 true 时，必须至少请求一条路径，且所有请求的路径都必须成功启用。
+# require = false
+# max_rules = 16384                     # 编译后规则计划的条目上限，默认 16384，范围 1..65536。
+
+## 4. DNS 与域名识别 -----------------------------------------------------------
+
+## DNS 服务默认关闭，但内部域名解析仍可用。未做任何设置时，先用系统 DNS，失败时再用
+## 公共 DNS（1.1.1.1、8.8.8.8）。启用 DNS 服务后，若 nameservers 为空，则使用上述
+## 公共 DNS；fallback 默认为 []。
+# [dns]
+# enable = true
+# listen = "127.0.0.1:1053"             # 同时监听 UDP 和 TCP。省略时使用此地址并发出警告。
+## redir-host（默认）记录真实解析结果，供路由匹配使用。fake-ip 返回虚拟 IPv4 地址；
+## 请确保发往该地址池的流量能路由回 xudao，否则客户端将无法连接。没有对应映射的虚拟地址
+## 会被拒绝。地址池不要与局域网网段重叠。
+# mode = "redir-host"
+# fake_ip_range = "198.18.0.0/15"       # 默认的 IPv4 地址段（CIDR），仅在 fake-ip 模式下使用。
+## 主、备用上游可填 system、纯 IP[:端口]、udp:// 或 tcp://（端口 53）、tls://（DoT，853）、
+## https://（DoH，443）或 quic://（DoQ，853）。直连明文 UDP/TCP 上游时请填写 IP 地址，
+## 不要写域名。IPv6 地址带端口时须加方括号。可在末尾加 #DIRECT 或 #name 指定出站或代理组；
+## UDP 和 DoQ 要求所选路径支持 UDP。
+## 请保留一个可直连的 DNS 上游来解析代理服务器的域名，以免形成循环依赖。
+# nameservers = ["1.1.1.1:53", "https://dns.google/dns-query"]
+# fallback = ["tls://dns.quad9.net:853#DIRECT"]
+# cache_algorithm = "lru"               # lru（最近最少使用，默认）或 arc（自适应替换）。
+# use_hosts = true                      # 优先查找 dns.hosts，默认为 true。
+# use_system_hosts = true               # 然后查找 /etc/hosts。此开关独立生效，默认开启。
+
+## 键名须加引号。精确匹配优先于通配符匹配和后缀匹配。* 匹配一个完整的域名标签。
+## .example.org 只匹配子域名；+.example.org 还匹配 example.org 本身。
+## 值可以是一个 IP、非空的 IP 列表，或一个含点号的 ASCII 域名（作为别名指向的目标）。
+## 别名不能循环引用，最多跳转 16 次。分配 fake-IP 前会先查找 hosts。
+# [dns.hosts]
+# "build.example.org" = "192.0.2.10"
+# "*.lab.example.org" = ["192.0.2.11", "192.0.2.12"]
+# "ci.example.org" = "build.example.org"
+
+## 嗅探仅提供目标 IP 的流量。这里的键名使用连字符。所有开关默认均为 false，列表默认为空。
+## 已明确指定域名或已有 fake-IP 映射时，不再嗅探。
+# [sniffer]
+# enable = true
+# parse-pure-ip = true                  # 要嗅探纯 IP 流量，必须开启此项。
+# force-dns-mapping = false             # 设为 true 时，优先使用已有的真实 IP 到域名的映射，而非嗅探。
+# override-destination = false          # 设为 true 时，还会用嗅探到的 HTTP/TLS 域名建立连接，而不只用于路由。
+## 忽略嗅探到的指定域名：支持精确匹配、+.suffix（含域名本身）以及通配符 * 和 ?。
+# skip-domain = ["+.private.example.org", "*.internal.example.org"]
+## 请显式列出目标端口或端口范围（含两端），取值 1..65535。列表为空时不嗅探该协议。
+# [sniffer.sniff.HTTP]                  # 读取 TCP 上的 HTTP Host 请求头。
+# ports = [80, "8080-8089"]
+# [sniffer.sniff.TLS]                   # 读取 TCP 上的 TLS ClientHello 中的 SNI。
+# ports = [443, 8443]
+# [sniffer.sniff.QUIC]                  # 读取 UDP 上的 QUIC Initial 包中的 SNI，无法嗅探已被拦截的 UDP/443。
+# ports = [443]
+## 嗅探明文 DNS 时，可将查询的域名用于路由和连接跟踪。即使启用了 override-destination，
+## DNS 和 QUIC 也都会保留原始目标 IP。
+# [sniffer.sniff.DNS]
+# ports = [53]
+
+## 5. 出站 ---------------------------------------------------------------------
+
+## 默认没有自定义出站。内置的 DIRECT 表示直连，REJECT 表示拒绝流量。
+## 这两个名称为保留名称。出站和代理组的名称不能重复（不区分 ASCII 字母大小写）。
+## 可用名称指定规则目标、代理组成员或下载所用的出站或代理组。
+## 远程节点必须填写 server（主机名或 IP，不带协议前缀）和 port（1..65535），
+## 但 Hysteria2 可用跳端口列表代替 port。请确保各项设置与对端一致。
+
+## 可选：为直连和拒绝分别设置别名。两者都不需要 server 或 port。
+# [outbounds.local]
+# type = "direct"
+
+# [outbounds.deny]
+# type = "reject"
+
+## SOCKS5（TCP 和 UDP ASSOCIATE）与 HTTP CONNECT（仅 TCP）均通过明文连接代理服务器。
+## 不需要认证时，请同时省略用户名和密码。设置 password 时必须提供 username；
+## 省略 password 表示密码为空。SOCKS5 用户名和密码各自最多 255 字节。
+# [outbounds.socks]
+# type = "socks5"
+# server = "socks.example.org"
+# port = 1080
+# username = "proxy-user"
+# password = "replace-socks-password"
+
+# [outbounds.web]
+# type = "http"
+# server = "proxy.example.org"
+# port = 3128
+# username = "proxy-user"
+# password = "replace-http-password"
+
+## Shadowsocks 支持 TCP 和 UDP。传统 AEAD 算法 aes-128-gcm、aes-256-gcm 和
+## chacha20-ietf-poly1305 使用密码。2022-blake3-aes-128-gcm 需要一个经 Base64 编码的
+## 预共享密钥（PSK），解码后须为 16 字节；2022-blake3-aes-256-gcm 和
+## 2022-blake3-chacha20-poly1305 则须为 32 字节。不支持多用户身份链。
+# [outbounds.ss]
+# type = "shadowsocks"
+# server = "ss.example.org"
+# port = 8388
+# method = "2022-blake3-aes-128-gcm"
+# password = "AAAAAAAAAAAAAAAAAAAAAA=="  # 仅为示例 PSK，使用前务必替换。
+
+## 流式传输：省略传输设置时使用原始 TCP，否则只能选择一种传输方式，用一个内联表配置。
+## Trojan 支持 ws 和 grpc；VMess 和普通 VLESS 还支持 http 和 h2。
+## Trojan 必须使用 TLS；VMess 和 VLESS 的 tls 默认为 false。可用 sni 指定 TLS 服务端名称，
+## 省略时优先用 WebSocket 的 Host，其次用 server。常规 TLS 的 skip_cert_verify 默认为 false，
+## 设为 true 会跳过 CA 和名称校验并发出警告。h2 和 grpc 在启用 TLS 时通过 ALPN 协商 h2，
+## 未启用 TLS 时使用明文 HTTP/2。
+
+## Trojan 通过 TLS 传送密码。gRPC 默认服务名为 GunService，默认 user_agent 如下所示。
+## 服务名会映射为 /<name>/Tun；若以斜杠开头，则直接用作完整路径。
+# [outbounds.trojan]
+# type = "trojan"
+# server = "gateway.example.org"
+# port = 443
+# password = "replace-trojan-password"
+# sni = "gateway.example.org"
+# skip_cert_verify = false
+# grpc = { service_name = "proxy.Stream", user_agent = "grpc-go/1.36.0" }
+
+## VMess AEAD：必须填写与对端一致的 UUID。alter_id 只能为 0（默认值）。加密算法可选
+## auto（默认）、aes-128-gcm、chacha20-poly1305 或 chacha20-ietf-poly1305。
+## h2 发送 PUT 请求。host 可填一个 :authority 值或一个列表（最多 32 项，从中选一项），
+## 默认为 www.example.com。path 默认为 /。这两项都不改变 TLS 服务端名称。
+# [outbounds.vmess]
+# type = "vmess"
+# server = "h2.example.org"
+# port = 443
+# uuid = "a1b2c3d4-0001-4000-8000-000000000001"
+# alter_id = 0
+# cipher = "auto"
+# tls = true
+# sni = "h2.example.org"
+# skip_cert_verify = false
+# h2 = { host = ["h2.example.org", "edge.example.org"], path = "/stream" }
+
+## VLESS：必须填写与对端一致的 UUID。若同时省略 udp 和 packet_encoding，普通 VLESS
+## 使用命令 2 传输 UDP，REALITY 则仅支持 TCP。设置 udp = true 或 packet_encoding = "xudp"
+## 可选择 XUDP；显式设置的 udp = false 优先。不支持 packetaddr、自定义 ALPN、证书固定
+## 或 VLESS 加密。请勿设置 encryption。除非使用 REALITY Vision，否则请省略 flow
+## （默认不启用任何流控模式）。
+## client_fingerprint 默认不设置指纹；选择 chrome、safari 或 ios 时，须在 TCP 或 ws 上启用 TLS。
+## WebSocket 的 path 默认为 /；host 指定 HTTP Host，默认为 server，优先于 headers.Host。
+## 最多可设置 32 个值为字符串的请求头。Connection、Upgrade 和 Sec-WebSocket-* 由传输层
+## 自行设置，请勿手动指定。
+# [outbounds.vless]
+# type = "vless"
+# server = "ws.example.org"
+# port = 443
+# uuid = "a1b2c3d4-0002-4000-8000-000000000002"
+# tls = true
+# sni = "ws.example.org"
+# skip_cert_verify = false
+# client_fingerprint = "chrome"
+# udp = true
+# packet_encoding = "xudp"
+# ws = { path = "/stream", host = "ws.example.org", headers = { "X-Node" = "edge" } }
+
+## 可选：为该节点启用 sing-mux，需要对端支持。也可用于 VMess 和 Trojan。
+## 仅支持 TCP 或 ws，不能与 http、h2、grpc 或 REALITY 搭配。UDP 仍单独传输。
+## 将此段配置移到其他节点时，请同步修改表头中的上级节点名。
+# [outbounds.vless.smux]
+# enabled = true                        # 默认为 false。
+# protocol = "h2mux"                    # h2mux（默认）、smux（v1）或 yamux。
+# max_connections = 4                   # 物理会话数，范围 1..16。省略或填 0 表示 16。
+# max_streams = 32                      # 每个会话的流数上限，范围 1..64。省略或填 0 表示 64。
+## 当所有会话的流数都达到 min_streams 时，新建会话。min_streams 不能超过 max_streams。
+## 省略或填 0 时通常取 1；若 max_connections 为 0 或未设置，则优先取显式设置的正数 max_streams。
+# min_streams = 4
+# padding = false                       # 填充会话头和最初几条记录，默认为 false。
+# only_tcp = true                       # 显式设为 false 会触发警告；不支持 UDP 多路复用。
+# statistic = false                     # 不支持物理会话统计，请保留默认值 false。
+## 不支持 TCP Brutal。enabled 必须保持为 false，up 和 down 会被忽略。
+# brutal_opts = { enabled = false, up = 0, down = 0 }
+
+## VLESS 的另一种传输方式：伪装成 HTTP/1.1 流量，并非 HTTP 代理。
+## 请求方法可选 GET（默认）或 POST。path 和各请求头均可填字符串或列表，每次连接时各选一个值。
+## 路径默认为 /，Host 默认为 server。最多可设 32 个路径、32 个请求头，每个请求头最多 32 个值，
+## 自定义请求头合计不超过 8 KiB。Content-Length、Transfer-Encoding 和 Trailer 为保留请求头。
+## http 和 h2 都会对路径中的 ? 和 # 进行编码。
+# [outbounds.camo]
+# type = "vless"
+# server = "edge.example.org"
+# port = 443
+# uuid = "a1b2c3d4-0003-4000-8000-000000000003"
+# tls = true
+# http = { method = "GET", path = ["/", "/news"], headers = { Host = ["edge.example.org"] } }
+
+## REALITY Vision 要求使用原始 TCP、TLS、与下方完全一致的 flow、safari 或 ios 指纹，
+## 并提供伪装域名（使用 sni，或在 server 为主机名时使用 server）。必须验证对端身份。
+## public_key 为非全零的 32 字节 X25519 公钥，采用 URL 安全的 Base64 编码，可省略填充符。
+## short_id 为 0..16 位十六进制数字，位数必须为偶数，默认为空。不支持混合密钥交换，
+## support_x25519mlkem768 必须保持默认值 false。
+# [outbounds.vision]
+# type = "vless"
+# server = "192.0.2.42"
+# port = 443
+# uuid = "a1b2c3d4-0004-4000-8000-000000000004"
+# tls = true
+# sni = "cover.example.org"
+# flow = "xtls-rprx-vision"
+# client_fingerprint = "safari"
+# [outbounds.vision.reality]
+# public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+# short_id = "0123456789abcdef"
+# support_x25519mlkem768 = false
+
+## Hysteria2 通过 QUIC 传输 TCP 和 UDP。必须提供密码，sni 默认为 server。
+## 设置 obfs_password 即启用 Salamander 混淆，密码须与对端一致且至少为 4 字节。
+## 省略时不启用混淆（默认行为）。
+# [outbounds.hy2]
+# type = "hysteria2"
+# server = "hy2.example.org"
+# port = 8443
+# password = "replace-hysteria-password"
+# sni = "hy2.example.org"
+# skip_cert_verify = false
+# obfs_password = "replace-obfuscation-password"
+## 可选：用跳端口设置代替 port。可填一个整数，或用逗号分隔多个端口和端口范围（含两端）。
+## 所有端口必须指向同一服务。也可用 mport 代替 ports，两者均设置时必须一致。
+## 使用多个端口时，hop_interval 指定切换间隔，可填整数秒数，也可用 s、m、h 指定固定时长
+## 或时长范围。最短为 5 秒；填 0 或省略时为 30 秒。
+# ports = "8443,20000-20100"
+# hop_interval = "15s-1m"
+## 可选：固定证书，取代常规的 CA 信任机制。请填写完整 DER 编码证书的 SHA-256 摘要
+## （64 位十六进制数字，可含冒号）。若匹配叶证书，则直接信任该证书；若匹配对端发来的
+## 签发者证书，则须以该证书为信任锚校验证书链和服务端名称。请省略 name_cert_verify：
+## 它不能指定校验所用的名称，且非空值与证书固定冲突。
+# fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+## TUIC v5 通过已验证对端身份的 QUIC 连接传输 TCP 流和原生 UDP 数据报。UUID 不能全为零，
+## 密码须为 1..1024 字节的 UTF-8 字符串。sni 默认为 server。
+## 必须启用 TLS 校验，ALPN 必须为 h3，UDP 必须使用原生模式。下方显式列出这些开关，
+## 是为了说明受支持的默认值，并不表示可切换到其他传输模式。
+## 不支持 v4 令牌、0-RTT、通过流传输 UDP、跳端口、smux 或 QUIC 参数调优。
+# [outbounds.tuic]
+# type = "tuic"
+# server = "tuic.example.org"
+# port = 8443
+# uuid = "a1b2c3d4-0005-4000-8000-000000000005"
+# password = "replace-tuic-password"
+# sni = "tuic.example.org"
+# tls = true
+# alpn = ["h3"]
+# udp = true
+# udp_relay_mode = "native"
+# skip_cert_verify = false
+
+## SSH 需要在编译时启用 ssh 特性。仅支持 TCP 转发，udp = true 会触发警告。
+## 不支持 smux 或 TLS 选项。请提供用户名，并提供密码、密钥或两者。认证时先尝试密钥，
+## 再尝试密码。各项凭据不能为空，每项最多 4096 字节。
+## 请固定 1..16 条可信的 OpenSSH 主机公钥，每项一行公钥内容，不要填 known_hosts 记录。
+## 务必替换下方的测试公钥。默认根据固定的公钥确定算法。也可按优先顺序列出算法（最多 16 项），
+## 但须覆盖所有固定的公钥。可选 ssh-ed25519、ecdsa-sha2-nistp256、
+## ecdsa-sha2-nistp384、ecdsa-sha2-nistp521、rsa-sha2-256、rsa-sha2-512
+## 或 rsa（同时支持两种 SHA-2 签名）。
+# [outbounds.ssh]
+# type = "ssh"
+# server = "bastion.example.org"
+# port = 22
+# username = "proxy-user"
+# password = "replace-ssh-password"
+# host_key = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"]
+# host_key_algorithms = ["ssh-ed25519"]
+# udp = false
+## 可选的 OpenSSH 私钥支持 Ed25519、ECDSA 和 RSA，可直接填写或指定文件（最大 64 KiB）。
+## 仅在私钥已加密时提供解密口令（bcrypt 最多 64 轮）。
+# private_key = "keys/client.openssh"
+# private_key_passphrase = "replace-key-passphrase"
+
+## 6. 代理组 -------------------------------------------------------------------
+
+## 每个组都要指定 type 和非空的有序 proxies 列表。请同时启用引用的节点和代理组
+## （本例中包括 ss 和 tuic）。代理组可以嵌套，但不能循环引用。只有 select 组支持手动选择：
+## 默认使用首个成员，直到通过 API 更改选择或从 profile 恢复之前的选择。
+# [proxy-groups.exit]
+# type = "select"
+# proxies = ["auto", "ss", "tuic", "DIRECT"]
+
+## 自动代理组通过 HTTP(S) 探测成员。默认探测地址为
+## http://www.gstatic.com/generate_204（任意 2xx 响应均算成功，超时为 5 秒）。
+## interval 为正整数秒数，或带 s、m、h 单位的整数字符串，默认 300 秒。
+## 对 url-test（也可写 urltest）组，如果当前成员可用，且比最快成员多出的延迟不超过
+## tolerance 毫秒，就继续使用当前成员。tolerance 默认为 50，仅适用于 url-test。
+# [proxy-groups.auto]
+# type = "url-test"
+# proxies = ["ss", "tuic"]
+# url = "https://www.gstatic.com/generate_204"
+# interval = "5m"
+# tolerance = 50
+
+## 按列表顺序选择第一个可用成员。可选的 url 和 interval 设置与上面相同。
+# [proxy-groups.backup]
+# type = "fallback"
+# proxies = ["ss", "tuic"]
+
+## 在可用成员间轮询。可选的 url 和 interval 设置与上面相同。
+# [proxy-groups.pool]
+# type = "load-balance"
+# proxies = ["ss", "tuic"]
+
+## 为 UDP 选择路径时，自动代理组会跳过不支持 UDP 的路径。对于 UDP/443，url-test 会优先
+## 使用当前为 TCP 选定的成员，前提是该成员可用。手动选择的成员不可用时，不会自动改用 DIRECT。
+## 探测结果只反映 HTTP 的连通性，不能说明 UDP 是否可达。
+
+## 7. 规则提供者 ---------------------------------------------------------------
+
+## 原生 TOML 可以定义规则提供者，不能定义代理订阅。每个提供者必须设置 type、behavior
+## 和 path。即使没有规则引用该提供者，也会校验文件。
+## format 可选 yaml（默认，payload 为字符串列表）或 text（每行一条，忽略空行和以 # 开头的行）。
+## 不支持二进制 MRS 文件。
+## 每个文件最大 8 MiB，最多 500000 条，每条最多 4096 字节。
+## behavior 可选 domain（域名后缀，如 example.org 或 +.example.org，不支持通配模式）、
+## ipcidr 或 ip-cidr（IPv4/IPv6 网段）、classical（不含目标的规则字符串，例如
+## DOMAIN-SUFFIX,example.org；不支持 MATCH）。路由目标由引用它的 rule-set 规则指定。
+## interval 指定轮询文件或刷新缓存的间隔，可填秒数或使用上文所述的 s/m/h 单位。
+## 省略时关闭定期刷新。设为零也会关闭定期刷新，但会发出警告；设为 1..59 会发出警告并上调至 60 秒。
+## 更新失败时保留上一次成功加载的数据。
+
+## 本地文件：请先创建文件，例如在其中写一行 ads.example.net。
+## 文件型提供者不接受 proxy，设置 url 会触发警告，header 则会被忽略。
+# [rule-providers.ads]
+# type = "file"
+# behavior = "domain"
+# format = "text"
+# path = "rules/ads.txt"
+# interval = "10m"
+
+## 远程规则：必须提供 url（HTTP 或 HTTPS），并为缓存单独指定一个可写路径。
+## 切勿将配置文件或输入文件用作缓存。离线校验要求缓存中已有数据，
+## 在线校验则可能下载并写入数据。可用 header 指定请求头，值可以是字符串或列表。
+## 请避免设置 Host 等影响请求路由或消息分帧的请求头。
+## 用 proxy 从已配置的出站或代理组中选择下载路径。省略时使用独立的直连下载器。
+## 为避免冷启动时出现循环依赖，请使用静态路由或预先填充缓存。
+## Android VPN 不接受远程提供者定义。
+## 冷启动时，如果下载暂时失败，规则集可能会处于待加载状态。
+## 加载成功前，该规则集不会匹配任何流量。请勿仅依靠它来拦截流量。
+# [rule-providers.office]
+# type = "http"
+# behavior = "ipcidr"
+# format = "yaml"
+# path = "rules/office.yaml"
+# url = "https://rules.example.org/office.yaml"
+# header = { "User-Agent" = "xudao", Accept = ["application/yaml"] }
+# proxy = "DIRECT"
+# interval = "12h"
+
+## 8. 路由规则 -----------------------------------------------------------------
+
+## 每个 [[rules]] 定义一条规则。rule 模式按顺序采用首条匹配的规则。请按需选用下方示例，
+## 不要整份启用。将 target 替换为内置出站、自定义出站或已配置的代理组名称。
+## 匹配范围大的规则应放在最后。缺少相关元数据时，正向条件不会匹配。
+## 如果末尾没有 match 规则，未匹配任何规则的流量将被拒绝。
+
+## 目标和源 IP 网段（IPv4 或 IPv6）。仅 ip-cidr 支持 no_resolve（默认 false）。
+## 设为 true 表示不发起 DNS 查询。规则匹配时按需解析域名的功能尚未实现，
+## 因此即使设为 false，目前也只会匹配已知的 IP 地址。
+# [[rules]]
+# type = "ip-cidr"
+# value = "192.0.2.0/24"
+# no_resolve = true
+# target = "DIRECT"
+
+# [[rules]]
+# type = "src-ip-cidr"
+# value = "2001:db8:2::/48"
+# target = "DIRECT"
+
+## 域名匹配不区分 ASCII 字母大小写。下方依次为精确匹配、后缀匹配（含域名本身）和
+## 字面子串匹配。后缀匹配示例需要先配置 exit 代理组。
+# [[rules]]
+# type = "domain"
+# value = "login.example.org"
+# target = "DIRECT"
+
+# [[rules]]
+# type = "domain-suffix"
+# value = "example.org"
+# target = "exit"
+
+# [[rules]]
+# type = "domain-keyword"
+# value = "telemetry"
+# target = "REJECT"
+
+## rule-set 使用 provider 而非 value。请同时启用对应的规则提供者。
+# [[rules]]
+# type = "rule-set"
+# provider = "ads"
+# target = "REJECT"
+
+## 按目标 IP 的 GeoIP 代码匹配。LAN 和 PRIVATE 为内置代码，其他代码需要 GeoIP 数据。
+## GeoSite 用于匹配域名，需要 GeoSite 数据，可在代码后加 @属性名（@attribute）筛选该类别下的条目。
+## 请使用数据库中实际存在的代码。
+# [[rules]]
+# type = "geoip"
+# value = "PRIVATE"
+# target = "DIRECT"
+
+# [[rules]]
+# type = "geosite"
+# value = "category-ads-all"
+# target = "REJECT"
+
+## 端口须为单个整数（1..65535）。下方依次为目标服务端口、客户端源端口和本机入站监听端口。
+## in-name 匹配入站表名，不区分大小写。
+# [[rules]]
+# type = "dst-port"
+# value = 25
+# target = "REJECT"
+
+# [[rules]]
+# type = "src-port"
+# value = 5353
+# target = "DIRECT"
+
+# [[rules]]
+# type = "in-port"
+# value = 7893
+# target = "DIRECT"
+
+# [[rules]]
+# type = "in-name"
+# value = "mixed"
+# target = "DIRECT"
+
+## 本机进程的可执行文件名（不含目录）和完整路径均按字符串精确匹配，区分大小写。
+## UID 为 0..4294967295 的整数。能否查到进程归属取决于权限和 find_process_mode 设置；
+## 转发流量的客户端没有对应的本机进程信息。
+# [[rules]]
+# type = "process-name"
+# value = "curl"
+# target = "DIRECT"
+
+# [[rules]]
+# type = "process-path"
+# value = "/usr/bin/git"
+# target = "DIRECT"
+
+# [[rules]]
+# type = "uid"
+# value = 1000
+# target = "DIRECT"
+
+## 逻辑规则可以嵌套。内层条件不设 target，也不能使用 rule-set 或 match。
+## and 要求所有条件都满足，or 要求至少一个条件满足，两者都必须包含至少一个条件。
+## not 只能对一个条件取反。若缺少元数据导致该条件不匹配，取反后也会匹配。
+# [[rules]]
+# type = "and"
+# rules = [{ type = "network", value = "udp" }, { type = "dst-port", value = 443 }]
+# target = "REJECT"
+
+# [[rules]]
+# type = "or"
+# rules = [{ type = "dst-port", value = 22 }, { type = "dst-port", value = 2222 }]
+# target = "DIRECT"
+
+# [[rules]]
+# type = "not"
+# rules = [{ type = "network", value = "tcp" }]
+# target = "DIRECT"
+
+## 传输协议可选 tcp 或 udp。该规则会匹配此前尚未命中的所有同类流量。
+# [[rules]]
+# type = "network"
+# value = "tcp"
+# target = "DIRECT"
+
+## 无条件兜底规则，不填写 value。如需默认拒绝未匹配的流量，请将 target 改为 REJECT。
+[[rules]]
+type = "match"
+target = "DIRECT"
