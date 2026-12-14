@@ -1,0 +1,609 @@
+## xudao | Native TOML v1 | /usr/share/xudao/config.full.toml
+## Simplified Chinese: /usr/share/xudao/config.full.zh-CN.toml
+##
+## As shipped: HTTP and SOCKS5 on loopback, all traffic DIRECT. No controller,
+## DNS listener, transparent capture, downloads or external files required.
+## Edit a private copy, not this package file. The service uses /etc/xudao/config.toml.
+## Keep it readable only by the service user. Replace all example hosts, credentials,
+## UUIDs and pins; values are literal. Never deploy the sample credentials.
+##
+## Lines starting with ## are notes. Remove one '# ' from the settings you want
+## and their table header. Values are examples unless marked as defaults.
+## Keep the exact key spelling: native TOML is not a transcription of mihomo YAML.
+## Check the service configuration before applying changes:
+##   xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml
+## Offline needs existing files and caches; strict rejects configuration warnings.
+## Neither tests connectivity, socket binding, capture privileges or kernel support.
+## On Linux, SIGHUP reloads routing for new flows. A failed reload keeps the
+## old config. Restart for listener, API, logging, TCP limit, TUN or eBPF changes.
+
+## 1. Files and general settings ------------------------------------------------
+
+version = 1
+
+## Optional base: one local mihomo .yaml or .yml file, before any table.
+## Relative to this TOML file, NOT -d. No URLs, lists, globs or nested includes.
+## Each config file is limited to 8 MiB. Review inherited listeners and downloads.
+## Explicit TOML fields win, including false and empty lists. DNS hosts merge by name.
+## Named inbounds, outbounds, groups and rule providers replace whole entries of
+## the same name. Any [[rules]] replaces the entire inherited list. To inherit
+## rules, remove even the final match below. Top-level rules = [] clears the list.
+# include = "mihomo.yaml"
+
+## -d/--directory sets the data directory (default: outer config's directory).
+## Relative file providers and SSH key files use it. Relative HTTP caches and
+## profile/ also use it, except on Linux with -d /etc/xudao: these writable
+## paths go under /var/lib/xudao instead. Absolute paths stay absolute.
+
+# [general]
+## rule (default): first match. direct: always DIRECT. global: use GLOBAL.
+## Without an explicit GLOBAL group or outbound, the runtime selector starts
+## with the first group by name, else the first user outbound by name, else DIRECT.
+# mode = "rule"
+## trace, debug, info (default), warn (or warning), error.
+# log_level = "info"
+## Linux: shared TCP session limit, 1..65536, default 8192. Also capped at
+## one quarter of the soft file descriptor limit (rounded down, minimum 1).
+# max_tcp_connections = 4096
+## Linux local identity: strict (default) looks up as needed, always requests
+## attribution on every flow, off disables process and UID rules (warns if used).
+# find_process_mode = "strict"
+## Optional Linux egress pin for new proxy and DNS sockets, 1..15 bytes.
+## Overrides TUN detection; a failed bind fails the dial. Blank clears a pin.
+## Not a system-wide route: cold downloads and system lookups can use other paths.
+# interface_name = "wan0"
+## Optional GeoIP/GeoSite databases. Explicit relative paths use the process
+## working directory, not -d. Prefer absolute paths. Otherwise try the matching
+## XUDAO_GEOIP_PATH / XUDAO_GEOSITE_PATH, then the data directory, then the
+## working directory (GeoIP.dat or geoip.dat; GeoSite.dat or geosite.dat).
+# geoip_path = "/etc/xudao/GeoIP.dat"
+# geosite_path = "/etc/xudao/GeoSite.dat"
+
+## Linux CLI persistence across restarts. Both default false. Use a private,
+## writable data directory per instance. These switches are independent.
+# [profile]
+# store_selected = true                 # Restore manual select-group choices.
+# store_fake_ip = true                  # Restore compatible fake-IP mappings.
+
+## 2. Listeners and control ----------------------------------------------------
+
+## At least one named inbound is required by the CLI, even with TUN enabled.
+## Use distinct names and listen addresses. All listen values are numeric
+## IP:port or [IPv6]:port. Proxy listeners have NO client authentication.
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+## Nonempty list: mixed (default, both), socks or socks5, http.
+## SOCKS5 also binds UDP on this port. HTTP accepts CONNECT and plain HTTP.
+# protocols = ["socks5", "http"]
+
+## Optional controller, absent by default. listen is required unless inherited.
+## secret is a bearer token for the API only. Missing or empty disables auth;
+## blank secrets outside loopback warn. Anyone with access can change routing.
+# [api]
+# listen = "127.0.0.1:9090"
+# secret = "replace-with-a-long-random-token"
+
+## 3. Linux transparent capture ------------------------------------------------
+
+## Requires Linux 6.18+, network privileges, nftables and policy routing.
+## At most one transparent inbound (default false). It receives intercepted
+## TCP, not proxy handshakes. Use a fixed nonzero port. Without TUN, ordinary
+## UDP bypasses capture; block_quic drops UDP/443 to encourage TCP fallback.
+## block_quic defaults to transparent. False without TUN warns. Set it false
+## with TUN to relay QUIC; blocking conflicts with Hysteria2 on UDP/443.
+# [inbounds.tproxy]
+# listen = "0.0.0.0:7893"
+# transparent = true
+# block_quic = true
+
+## Hybrid capture (off by default): TPROXY/REDIRECT for TCP, raw L3 TUN for UDP.
+## Provide /dev/net/tun. Without an explicit transparent inbound, TCP tries
+## 0.0.0.0:7893 with port fallback and QUIC allowed. With one, its settings win.
+# [tun]
+# enable = true
+# device = "xudao0"                     # Default; free name, 1..15 ASCII letters, digits, _.-
+# mtu = 1500                            # Bytes, default 1500, range 576..65535.
+## Linux always installs required routes and redirects. False on either auto
+## switch warns; strict_route = true also warns and is not enforced.
+# auto_route = true
+# auto_redirect = true
+# strict_route = false
+## stack is ignored (kernel TCP); any nonblank string warns. Leave unset.
+# stack = ""
+## Follow default-route changes for new outbound sockets (default off).
+# auto_detect_interface = true
+## Additional destination CIDRs to bypass, including forwarded DNS (default []).
+# route_exclude_address = ["203.0.113.0/24", "2001:db8:1::/48"]
+## Forwarded DNS only; requires [dns] enable = true. Default []. any:53 means
+## udp://any:53; add tcp://any:53 for TCP. Local DNS redirects are independent.
+# dns_hijack = ["any:53", "tcp://any:53"]
+
+## Optional eBPF paths require the ebpf build feature (Linux CLI default),
+## embedded object, BTF and privileges. A lean build has no loader. Merely
+## enabling eBPF requests nothing. Default enable: Linux true, elsewhere false.
+## Setting enable = false while still requesting any path produces a warning.
+# [ebpf]
+# enable = true
+## Forwarded TC ingress, default []. Use real LAN devices, not the egress pin.
+## Same name syntax as TUN; no duplicates, lo, dot, double dot or TUN device.
+# interfaces = ["lan0"]
+## Local fast paths default false. local_tcp needs transparent capture and a
+## provable literal DIRECT rule plan. Put eligible ip-cidr rules first; sniffing
+## and fake-IP suspend rule acceleration. Uncertain matches go to userspace.
+# local_tcp = false
+## Socket delivery needs tun.enable = true, not a LAN interface. udp_socket
+## replaces the UDP TUN path; tcp_socket replaces local TCP redirection.
+# udp_socket = true
+# tcp_socket = true
+## Default false: fall back to ordinary capture if a path is unavailable.
+## True requires at least one requested path and every request must succeed.
+# require = false
+# max_rules = 16384                     # Compiled plan limit, default 16384, range 1..65536.
+
+## 4. DNS and domain discovery -------------------------------------------------
+
+## The service is off by default. Internal lookups still work: with no settings
+## they use system DNS with public fallback (1.1.1.1, 8.8.8.8). With DNS on,
+## empty nameservers use those public resolvers; fallback defaults to [].
+# [dns]
+# enable = true
+# listen = "127.0.0.1:1053"             # UDP and TCP; omitting it uses this address and warns.
+## redir-host (default) remembers real answers for routing. fake-ip returns
+## synthetic IPv4 addresses; route the pool back through xudao or clients will
+## lose connectivity. Unmapped fake addresses are rejected. Avoid LAN overlap.
+# mode = "redir-host"
+# fake_ip_range = "198.18.0.0/15"       # Default IPv4 CIDR, only used in fake-ip mode.
+## Primary and backup upstreams: system, bare IP[:port], udp:// or tcp://
+## (port 53), tls:// (DoT, 853), https:// (DoH, 443), quic:// (DoQ, 853).
+## Use IP literals for direct plain UDP/TCP. Bracket IPv6 with a port. Append
+## #DIRECT or #name to select an outbound/group; UDP and DoQ need UDP support.
+## Keep a direct resolver available to look up proxy hosts without a loop.
+# nameservers = ["1.1.1.1:53", "https://dns.google/dns-query"]
+# fallback = ["tls://dns.quad9.net:853#DIRECT"]
+# cache_algorithm = "lru"               # lru (least recently used, default) or arc (adaptive).
+# use_hosts = true                      # Consult dns.hosts first (default true).
+# use_system_hosts = true               # Then /etc/hosts, independently enabled by default.
+
+## Quote keys. Exact names win over whole-label * and suffix patterns.
+## .example.org matches subdomains only; +.example.org includes the apex.
+## Values: one IP, a nonempty IP list, or one dotted ASCII domain alias.
+## No alias cycles or chains over 16 hops. Hosts precede fake-IP allocation.
+# [dns.hosts]
+# "build.example.org" = "192.0.2.10"
+# "*.lab.example.org" = ["192.0.2.11", "192.0.2.12"]
+# "ci.example.org" = "build.example.org"
+
+## Bare-IP inspection. These keys use hyphens. All flags default false and
+## lists default empty. Explicit domains and fake-IP mappings skip inspection.
+# [sniffer]
+# enable = true
+# parse-pure-ip = true                  # Required to inspect bare-IP traffic.
+# force-dns-mapping = false             # True prefers a known real-IP mapping over sniffing.
+# override-destination = false          # True also dials the HTTP/TLS name, not just routes by it.
+## Ignore discovered names: exact, +.suffix (including apex), * and ? wildcards.
+# skip-domain = ["+.private.example.org", "*.internal.example.org"]
+## Explicit destination ports or inclusive ranges, 1..65535. Empty disables.
+# [sniffer.sniff.HTTP]                  # TCP Host header
+# ports = [80, "8080-8089"]
+# [sniffer.sniff.TLS]                   # TCP ClientHello SNI
+# ports = [443, 8443]
+# [sniffer.sniff.QUIC]                  # UDP Initial SNI; cannot see blocked UDP/443
+# ports = [443]
+## Plain DNS exposes the question name to routing and tracking. Both DNS and
+## QUIC keep the original destination IP even with override-destination enabled.
+# [sniffer.sniff.DNS]
+# ports = [53]
+
+## 5. Outbounds ---------------------------------------------------------------
+
+## No user outbounds by default. DIRECT connects normally; REJECT denies traffic.
+## These built-ins are reserved. Outbound and group names must be unique ignoring
+## ASCII case. Use the name as a rule target, group member or download selector.
+## Remote nodes require server (hostname or IP, no scheme) and port (1..65535),
+## except that a Hysteria2 hop set can replace port. Match the peer's settings.
+
+## Optional named aliases. Neither needs a server or port.
+# [outbounds.local]
+# type = "direct"
+
+# [outbounds.deny]
+# type = "reject"
+
+## SOCKS5 (TCP and UDP ASSOCIATE) and HTTP CONNECT (TCP only) use plaintext
+## proxy connections. Omit both credentials for no auth. password requires
+## username; omitted password means empty. SOCKS5 allows 255 bytes per field.
+# [outbounds.socks]
+# type = "socks5"
+# server = "socks.example.org"
+# port = 1080
+# username = "proxy-user"
+# password = "replace-socks-password"
+
+# [outbounds.web]
+# type = "http"
+# server = "proxy.example.org"
+# port = 3128
+# username = "proxy-user"
+# password = "replace-http-password"
+
+## Shadowsocks TCP/UDP. Legacy AEAD: aes-128-gcm, aes-256-gcm or
+## chacha20-ietf-poly1305 with a password. For 2022-blake3-aes-128-gcm use
+## one base64 PSK of 16 decoded bytes; 2022-blake3-aes-256-gcm and
+## 2022-blake3-chacha20-poly1305 need 32. No multi-user identity chain.
+# [outbounds.ss]
+# type = "shadowsocks"
+# server = "ss.example.org"
+# port = 8388
+# method = "2022-blake3-aes-128-gcm"
+# password = "AAAAAAAAAAAAAAAAAAAAAA=="  # Dummy PSK, replace before use.
+
+## Stream transports: omit for raw TCP, otherwise choose ONE inline table.
+## Trojan supports ws and grpc. VMess and ordinary VLESS also support http and h2.
+## TLS is mandatory for Trojan; tls defaults false for VMess and VLESS. Optional
+## sni sets the TLS identity (otherwise WebSocket Host, then server). Ordinary
+## skip_cert_verify defaults false; true disables CA/name checks and warns.
+## h2 and grpc negotiate ALPN h2 with TLS, or use cleartext HTTP/2 without TLS.
+
+## Trojan: password over TLS. gRPC defaults to service GunService and the agent
+## below. A service name maps to /<name>/Tun; a leading slash sets the full path.
+# [outbounds.trojan]
+# type = "trojan"
+# server = "gateway.example.org"
+# port = 443
+# password = "replace-trojan-password"
+# sni = "gateway.example.org"
+# skip_cert_verify = false
+# grpc = { service_name = "proxy.Stream", user_agent = "grpc-go/1.36.0" }
+
+## VMess AEAD: peer UUID required. alter_id must be 0 (default). Cipher choices:
+## auto (default), aes-128-gcm, chacha20-poly1305 or chacha20-ietf-poly1305.
+## h2 sends PUT. host is an authority or list (up to 32, picks one; default
+## www.example.com). path defaults to /. Neither changes TLS identity.
+# [outbounds.vmess]
+# type = "vmess"
+# server = "h2.example.org"
+# port = 443
+# uuid = "a1b2c3d4-0001-4000-8000-000000000001"
+# alter_id = 0
+# cipher = "auto"
+# tls = true
+# sni = "h2.example.org"
+# skip_cert_verify = false
+# h2 = { host = ["h2.example.org", "edge.example.org"], path = "/stream" }
+
+## VLESS: peer UUID required. Without udp and packet_encoding, ordinary VLESS
+## uses command 2; REALITY is TCP only. udp = true or packet_encoding = "xudp"
+## selects XUDP; udp = false wins. No packetaddr, custom ALPN, certificate pin
+## or VLESS encryption. Leave encryption unset. Omit flow (default none)
+## unless using REALITY Vision.
+## client_fingerprint defaults to none; chrome, safari or ios require TLS over
+## TCP or ws. WebSocket path defaults to /; host sets the HTTP Host (default:
+## server) and wins over headers.Host. Set up to 32 string headers. Leave
+## (Connection, Upgrade, Sec-WebSocket-*) to the transport.
+# [outbounds.vless]
+# type = "vless"
+# server = "ws.example.org"
+# port = 443
+# uuid = "a1b2c3d4-0002-4000-8000-000000000002"
+# tls = true
+# sni = "ws.example.org"
+# skip_cert_verify = false
+# client_fingerprint = "chrome"
+# udp = true
+# packet_encoding = "xudp"
+# ws = { path = "/stream", host = "ws.example.org", headers = { "X-Node" = "edge" } }
+
+## Optional sing-mux for this node. Requires peer support. Also works under
+## VMess or Trojan. TCP or ws only, not http, h2, grpc or REALITY. UDP stays
+## separate. Rename the parent in the header when moving this block.
+# [outbounds.vless.smux]
+# enabled = true                        # Default false.
+# protocol = "h2mux"                    # h2mux (default), smux (v1), yamux.
+# max_connections = 4                   # Physical sessions, 1..16. Omitted/0 means 16.
+# max_streams = 32                      # Streams per session, 1..64. Omitted/0 means 64.
+## Grow when the least busy session reaches min_streams (at most max_streams).
+## Omitted/0 means 1, or the explicit positive max_streams if max_connections is 0/unset.
+# min_streams = 4
+# padding = false                       # Pad session header and first records; default false.
+# only_tcp = true                       # Explicit false warns; UDP multiplexing is unsupported.
+# statistic = false                     # Physical statistics unsupported; keep false (default).
+## TCP Brutal is unsupported. enabled must stay false; up and down are ignored.
+# brutal_opts = { enabled = false, up = 0, down = 0 }
+
+## Alternative VLESS transport: HTTP/1.1 camouflage, not an HTTP proxy.
+## GET (default) or POST. path and each header accept a string or list; one
+## value is chosen per connection. Defaults: / and server as Host. Up to 32
+## paths, 32 headers, 32 values each, 8 KiB custom headers. Content-Length,
+## Transfer-Encoding and Trailer are reserved. http and h2 encode ? and # in paths.
+# [outbounds.camo]
+# type = "vless"
+# server = "edge.example.org"
+# port = 443
+# uuid = "a1b2c3d4-0003-4000-8000-000000000003"
+# tls = true
+# http = { method = "GET", path = ["/", "/news"], headers = { Host = ["edge.example.org"] } }
+
+## REALITY Vision: raw TCP, TLS, the exact flow below, safari or ios, and a
+## DNS cover name (sni, or server if a hostname). Peer verification is mandatory.
+## public_key: nonzero 32-byte X25519 key in URL-safe base64, padding optional.
+## short_id: 0..16 hex digits in pairs, default empty. Hybrid key exchange is
+## unsupported; support_x25519mlkem768 must remain false (default).
+# [outbounds.vision]
+# type = "vless"
+# server = "192.0.2.42"
+# port = 443
+# uuid = "a1b2c3d4-0004-4000-8000-000000000004"
+# tls = true
+# sni = "cover.example.org"
+# flow = "xtls-rprx-vision"
+# client_fingerprint = "safari"
+# [outbounds.vision.reality]
+# public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+# short_id = "0123456789abcdef"
+# support_x25519mlkem768 = false
+
+## Hysteria2: TCP and UDP over QUIC. Password required; sni defaults to server.
+## obfs_password enables Salamander. Match the peer's secret (at least 4 bytes)
+## or omit for no obfuscation (default).
+# [outbounds.hy2]
+# type = "hysteria2"
+# server = "hy2.example.org"
+# port = 8443
+# password = "replace-hysteria-password"
+# sni = "hy2.example.org"
+# skip_cert_verify = false
+# obfs_password = "replace-obfuscation-password"
+## Optional hopping replaces port. Use one integer or comma-separated ports
+## and inclusive ranges, all reaching the same service. mport is an alternative
+## to ports; if both are set they must agree. Multiple ports use hop_interval:
+## integer seconds or a fixed/ranged duration (s, m, h), minimum 5s; 0 or unset = 30s.
+# ports = "8443,20000-20100"
+# hop_interval = "15s-1m"
+## Optional pin replaces normal CA trust. Use SHA-256 of the full DER certificate
+## (64 hex digits, optional colons). A leaf match authenticates it directly;
+## a presented issuer must validate the chain and name. Omit name_cert_verify:
+## it does not set the name and a nonempty override conflicts with a pin.
+# fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+## TUIC v5: TCP streams and native UDP datagrams over verified QUIC. Requires
+## non-nil UUID and a 1..1024 byte UTF-8 password. sni defaults to server.
+## TLS verification, h3 ALPN and native UDP are mandatory. The explicit flags
+## below show the supported defaults, not optional transport modes.
+## No v4 token, 0-RTT, UDP over streams, port hopping, smux or QUIC tuning.
+# [outbounds.tuic]
+# type = "tuic"
+# server = "tuic.example.org"
+# port = 8443
+# uuid = "a1b2c3d4-0005-4000-8000-000000000005"
+# password = "replace-tuic-password"
+# sni = "tuic.example.org"
+# tls = true
+# alpn = ["h3"]
+# udp = true
+# udp_relay_mode = "native"
+# skip_cert_verify = false
+
+## SSH requires a build with the ssh feature. TCP forwarding only; udp = true
+## warns. No smux or TLS options. Supply username and password and/or a key;
+## key first, password second. Credentials are nonempty, at most 4096 bytes each.
+## Pin 1..16 trusted OpenSSH host public key lines, NOT known_hosts records.
+## Replace this test pin. Algorithms default to the pins; an explicit ordered
+## list (max 16) must cover them: ssh-ed25519, ecdsa-sha2-nistp256,
+## ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, rsa-sha2-256, rsa-sha2-512
+## or rsa (both SHA-2 signatures).
+# [outbounds.ssh]
+# type = "ssh"
+# server = "bastion.example.org"
+# port = 22
+# username = "proxy-user"
+# password = "replace-ssh-password"
+# host_key = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"]
+# host_key_algorithms = ["ssh-ed25519"]
+# udp = false
+## Optional OpenSSH Ed25519, ECDSA or RSA private key, inline or file (64 KiB
+## maximum). Supply a passphrase only for encrypted keys (up to 64 bcrypt rounds).
+# private_key = "keys/client.openssh"
+# private_key_passphrase = "replace-key-passphrase"
+
+## 6. Proxy groups ------------------------------------------------------------
+
+## Each group needs type and a nonempty ordered proxies list. Enable referenced
+## nodes/groups too (here ss and tuic). Nest groups without cycles. Only select
+## is manual: first member until changed via the API or restored from profile.
+# [proxy-groups.exit]
+# type = "select"
+# proxies = ["auto", "ss", "tuic", "DIRECT"]
+
+## Automatic groups probe members over HTTP(S). Default URL:
+## http://www.gstatic.com/generate_204 (any 2xx, 5 s timeout). interval is
+## positive seconds or an integer string with s, m or h (default 300 s).
+## url-test (also urltest) keeps the current live member if its delay is within
+## tolerance milliseconds of the fastest (default 50; url-test only).
+# [proxy-groups.auto]
+# type = "url-test"
+# proxies = ["ss", "tuic"]
+# url = "https://www.gstatic.com/generate_204"
+# interval = "5m"
+# tolerance = 50
+
+## First healthy member in list order. Same optional url and interval.
+# [proxy-groups.backup]
+# type = "fallback"
+# proxies = ["ss", "tuic"]
+
+## Round-robin over healthy members. Same optional url and interval.
+# [proxy-groups.pool]
+# type = "load-balance"
+# proxies = ["ss", "tuic"]
+
+## Automatic groups skip UDP-ineligible routes. For UDP/443, url-test prefers
+## its current TCP choice when usable. Explicit selections do not silently
+## fall back to DIRECT. Probes measure HTTP, not UDP reachability.
+
+## 7. Rule providers ----------------------------------------------------------
+
+## Native TOML defines rule providers, not proxy subscriptions. Each needs a
+## type, behavior and path. Files are validated even if no rule uses them.
+## format: yaml (default, a payload list of strings) or text (one per line;
+## blank lines and lines starting with # are ignored). No binary MRS files.
+## Limits: 8 MiB per file, 500000 entries, 4096 bytes per entry.
+## behavior: domain (suffixes like example.org or +.example.org, not globs),
+## ipcidr or ip-cidr (IPv4/IPv6 networks), classical (targetless rule strings
+## like DOMAIN-SUFFIX,example.org; no MATCH). The rule-set supplies the target.
+## interval polls the file or refreshes the cache: seconds or s/m/h as above.
+## Omit for no periodic refresh. Zero disables with a warning; 1..59 warns
+## and rounds up to 60 seconds. A failed update keeps the last good data.
+
+## Local input: create this file first, e.g. one line containing ads.example.net.
+## File providers reject proxy, warn on url and ignore header.
+# [rule-providers.ads]
+# type = "file"
+# behavior = "domain"
+# format = "text"
+# path = "rules/ads.txt"
+# interval = "10m"
+
+## Remote input: url (HTTP or HTTPS) and a separate writable cache path are
+## required. Never reuse a config or input file as a cache. Offline checks need
+## a populated cache. Online checks can download and write data. Optional header
+## values are strings or lists. Avoid routing and framing headers such as Host.
+## proxy selects a configured outbound/group for downloads. Omit for the separate
+## direct downloader. For a cold start use a static route or preseed the cache;
+## avoid circular dependencies. Android VPN rejects remote definitions.
+## On cold startup, a transient download failure can leave a rule set pending.
+## It matches nothing until loaded. Do not rely on it alone to deny traffic.
+# [rule-providers.office]
+# type = "http"
+# behavior = "ipcidr"
+# format = "yaml"
+# path = "rules/office.yaml"
+# url = "https://rules.example.org/office.yaml"
+# header = { "User-Agent" = "xudao", Accept = ["application/yaml"] }
+# proxy = "DIRECT"
+# interval = "12h"
+
+## 8. Routing rules -----------------------------------------------------------
+
+## One [[rules]] per decision. First match wins in rule mode. Pick individual
+## examples, not the whole list. Replace target with a built-in, outbound or
+## configured group. Keep broad rules last. Missing metadata cannot match a
+## positive condition. Without a final match, unmatched traffic is rejected.
+
+## Destination and source IP networks (IPv4 or IPv6). Only ip-cidr takes
+## no_resolve (default false). True requests no DNS lookup. On-demand resolution
+## for rule matching is pending: even false only tests an already known IP.
+# [[rules]]
+# type = "ip-cidr"
+# value = "192.0.2.0/24"
+# no_resolve = true
+# target = "DIRECT"
+
+# [[rules]]
+# type = "src-ip-cidr"
+# value = "2001:db8:2::/48"
+# target = "DIRECT"
+
+## Domain tests ignore ASCII case. Exact name, suffix including the apex,
+## or literal substring, respectively. The suffix example needs group exit.
+# [[rules]]
+# type = "domain"
+# value = "login.example.org"
+# target = "DIRECT"
+
+# [[rules]]
+# type = "domain-suffix"
+# value = "example.org"
+# target = "exit"
+
+# [[rules]]
+# type = "domain-keyword"
+# value = "telemetry"
+# target = "REJECT"
+
+## rule-set uses provider instead of value. Enable the corresponding provider.
+# [[rules]]
+# type = "rule-set"
+# provider = "ads"
+# target = "REJECT"
+
+## Destination GeoIP code: LAN and PRIVATE are built in. Other codes require
+## GeoIP data. GeoSite matches domains and needs GeoSite data; an optional
+## @attribute filters the code's entries. Use codes present in your databases.
+# [[rules]]
+# type = "geoip"
+# value = "PRIVATE"
+# target = "DIRECT"
+
+# [[rules]]
+# type = "geosite"
+# value = "category-ads-all"
+# target = "REJECT"
+
+## Single integer ports (1..65535): destination service, client source, or
+## local inbound listener. in-name uses the inbound table name, ignoring case.
+# [[rules]]
+# type = "dst-port"
+# value = 25
+# target = "REJECT"
+
+# [[rules]]
+# type = "src-port"
+# value = 5353
+# target = "DIRECT"
+
+# [[rules]]
+# type = "in-port"
+# value = 7893
+# target = "DIRECT"
+
+# [[rules]]
+# type = "in-name"
+# value = "mixed"
+# target = "DIRECT"
+
+## Local process basename and full executable path are exact, case-sensitive
+## strings. UID is an integer, 0..4294967295. Attribution depends on permissions
+## and find_process_mode; forwarded clients have no local process identity.
+# [[rules]]
+# type = "process-name"
+# value = "curl"
+# target = "DIRECT"
+
+# [[rules]]
+# type = "process-path"
+# value = "/usr/bin/git"
+# target = "DIRECT"
+
+# [[rules]]
+# type = "uid"
+# value = 1000
+# target = "DIRECT"
+
+## Logical rules may nest. Inner conditions have no target and cannot use
+## rule-set or match. and requires all, or requires any (at least one condition
+## each). not inverts exactly one condition, including a missing-metadata miss.
+# [[rules]]
+# type = "and"
+# rules = [{ type = "network", value = "udp" }, { type = "dst-port", value = 443 }]
+# target = "REJECT"
+
+# [[rules]]
+# type = "or"
+# rules = [{ type = "dst-port", value = 22 }, { type = "dst-port", value = 2222 }]
+# target = "DIRECT"
+
+# [[rules]]
+# type = "not"
+# rules = [{ type = "network", value = "tcp" }]
+# target = "DIRECT"
+
+## Transport protocol: tcp or udp. Applies to every remaining flow of that kind.
+# [[rules]]
+# type = "network"
+# value = "tcp"
+# target = "DIRECT"
+
+## Unconditional fallback. No value. Change to REJECT for default-deny routing.
+[[rules]]
+type = "match"
+target = "DIRECT"
