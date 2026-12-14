@@ -998,9 +998,7 @@ impl Resolver {
         endpoint: &NameserverKind,
         direct_only: bool,
     ) -> Result<UpstreamRoute, DnsError> {
-        let by_rules = self.respect_rules
-            && server.proxy.is_none()
-            && !matches!(server.kind, NameserverKind::System);
+        let by_rules = self.respect_rules && server.proxy.is_none();
         let pinned =
             !direct_only && (by_rules || (self.strict && server.effective_proxy().is_some()));
         if self.strict && !direct_only && !pinned {
@@ -1064,10 +1062,10 @@ impl Resolver {
                 "proxy-bootstrap"
             } else if server.proxy.is_some() {
                 "selector"
-            } else if matches!(server.kind, NameserverKind::System) {
-                "system"
             } else if self.respect_rules {
                 "rules"
+            } else if matches!(server.kind, NameserverKind::System) {
+                "system"
             } else {
                 "untagged"
             };
