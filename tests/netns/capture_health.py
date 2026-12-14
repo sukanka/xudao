@@ -38,19 +38,43 @@ def routing():
     return result
 
 
-def check_traffic(listener, captured):
-    # A direct connection reaches our socket. A captured connection instead
-    # reaches xudao's REJECT rule and closes without a peer accept.
-    with socket.create_connection(TARGET, timeout=3) as client:
-        if captured:
-            try:
-                client.sendall(b"test")
-                assert not client.recv(1)
-            except ConnectionResetError:
-                pass
-        else:
-            peer, _ = listener.accept()
-            peer.close()
+def check_uncaptured(listener):
+    with socket.create_connection(TARGET, timeout=3):
+        peer, _ = listener.accept()
+        peer.close()
+
+
+def check_closed(target):
+    with socket.create_connection(target, timeout=3) as client:
+        host, port = client.getsockname()
+        try:
+            client.sendall(b"test")
+            assert not client.recv(1), "unexpected TCP response"
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        return f"{host}:{port}"
+
+
+def tcp_event(text, message, peer, target, outbound):
+    lines = [line for line in text.splitlines() if message in line]
+    assert len(lines) == 1, text
+    line = lines[0]
+    assert {
+        f"peer={peer}",
+        f"target={target[0]}:{target[1]}",
+        f"outbound={outbound}",
+    } <= set(line.split()), line
+    assert "cannot determine original destination" not in text, text
+    return line
+
+
+def check_reject_log(text, peer):
+    route = tcp_event(text, "TCP route", peer, TARGET, "REJECT")
+    assert {"DEBUG", f"rule=DstPort,{TARGET[1]}"} <= set(route.split()), route
+    assert 'groups=["Outer", "Inner"]' in route, route
+    assert "TCP connect failed" not in text, text
+    assert "TCP relay failed" not in text, text
+    assert "tproxy connection closed with error" not in text, text
 
 
 @contextmanager
@@ -58,20 +82,29 @@ def daemon(directory, hybrid, conflict=False, *, dual_tcp=False, loss=None):
     config = directory / "config.toml"
     listen = "0.0.0.0" if dual_tcp else "127.0.0.1"
     config.write_text(f'''version = 1
-[general]
-log_level = "info"
 [inbounds.tproxy]
 listen = "{listen}:17893"
 transparent = true
 [ebpf]
 enable = false
+[proxy-groups.Outer]
+type = "select"
+proxies = ["Inner"]
+[proxy-groups.Inner]
+type = "select"
+proxies = ["REJECT"]
+[[rules]]
+type = "dst-port"
+value = {TARGET[1]}
+target = "Outer"
 [[rules]]
 type = "match"
-target = "REJECT"
+target = "DIRECT"
 ''' + (f'[tun]\nenable = true\ndevice = "{TUN}"\n' if hybrid else ""))
     log = directory / "daemon.log"
     with log.open("w") as output, subprocess.Popen(
-        [os.environ["XUDAO_BIN"], "run", "-f", config], stdout=output, stderr=output
+        [os.environ["XUDAO_BIN"], "run", "-f", config], stdout=output, stderr=output,
+        env=dict(os.environ, RUST_LOG="debug"),
     ) as child:
         try:
             if not conflict:
@@ -132,12 +165,12 @@ def exercise(directory, listener):
         else:
             assert table("xudao") == replacement, "foreign replacement changed"
 
-    check_traffic(listener, False)
+    check_uncaptured(listener)
     with daemon(directory, hybrid=True, dual_tcp=True):
-        check_traffic(listener, True)
+        check_closed(TARGET)
         run("nft", "delete table inet xudao")
     cleaned()
-    check_traffic(listener, False)
+    check_uncaptured(listener)
 
     # Simulate Restart=on-failure with the same config and namespace. Wait for
     # one healthy sample before removing just the UDP output rules.
@@ -146,24 +179,37 @@ def exercise(directory, listener):
         run("ip", "-6", "route", "add", *lower)
         time.sleep(11)
         assert child.poll() is None
-        check_traffic(listener, True)
+        check_closed(TARGET)
         run("nft", "flush chain inet xudao output_udp")
     run("ip", "-6", "route", "del", *lower)
     cleaned()
 
+    # Each standalone daemon gets a fresh log. Check it after exit so even
+    # listener errors emitted after the socket closes are visible.
+    log = directory / "daemon.log"
     with daemon(directory, hybrid=False):
-        check_traffic(listener, True)
+        peer = check_closed(TARGET)
         run("nft", "add table inet xudao { flags dormant; }")
+    check_reject_log(log.read_text(), peer)
     cleaned()
 
     # A narrower rule can match a deletion that omits iif, even with protocol 242.
     tcp = ("pref", "100", "fwmark", "1/1", "table", "2023", "protocol", "242")
     with daemon(directory, hybrid=False, loss="IPv4 TCP capture policy rule") as child:
+        # Keep the port bound but not listening so the outbound dial gets ECONNREFUSED.
+        with socket.socket() as refused:
+            refused.bind((TARGET[0], 0))
+            target = refused.getsockname()
+            peer = check_closed(target)
         time.sleep(11)
         assert child.poll() is None
         run("ip", "-4", "rule", "del", *tcp)
         run("ip", "-4", "rule", "add", *tcp, "iif", "lo")
     run("ip", "-4", "rule", "del", *tcp, "iif", "lo")
+    text = log.read_text()
+    failure = tcp_event(text, "TCP connect failed", peer, target, "DIRECT")
+    assert failure.partition(" error=")[2].strip(), failure
+    assert "E_TCP_HANDLER" in text, text
     cleaned()
 
     # A foreign replacement must survive cleanup even with the same device,
