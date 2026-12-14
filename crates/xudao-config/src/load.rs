@@ -1517,6 +1517,84 @@ rules:
     }
 
     #[test]
+    fn native_dns_infrastructure_and_filters_match_mihomo() {
+        let yaml = parse_mihomo(&format!(
+            r#"{YAML_CONFIG}dns:
+  strict: true
+  listen: 127.0.0.1:1053
+  enhanced-mode: fake-ip
+  default-nameserver: ['192.0.2.1', '2001:db8::1']
+  proxy-server-nameserver: ['udp://192.0.2.2:53#DIRECT']
+  direct-nameserver: ['system#proxy']
+  fake-ip-filter: ['+.internal.test', '*.lan']
+  fake-ip-filter-mode: whitelist
+"#
+        ))
+        .expect("mihomo DNS");
+        let fields = r#"default_nameservers = ['192.0.2.1', '2001:db8::1']
+proxy_server_nameservers = ['udp://192.0.2.2:53#DIRECT']
+direct_nameservers = ['system#proxy']
+fake_ip_filter = ['+.internal.test', '*.lan']
+fake_ip_filter_mode = 'WHITELIST'
+"#;
+        for fields in [
+            fields.to_owned(),
+            fields.replace("nameservers", "nameserver"),
+        ] {
+            for settings in [&fields, &fields.replace('_', "-")] {
+                let loaded = parse_native(&format!(
+                    "{TOML_CONFIG}[dns]\nenable = true\nstrict = true\nlisten = '127.0.0.1:1053'\nmode = 'fake-ip'\n{settings}"
+                )).expect("native DNS");
+                assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+                assert_eq!(loaded.config.dns, yaml.config.dns, "{settings}");
+            }
+        }
+    }
+
+    #[test]
+    fn dns_infrastructure_and_filters_reject_invalid_values() {
+        for key in [
+            "default_nameservers",
+            "proxy_server_nameservers",
+            "direct_nameservers",
+        ] {
+            let error = parse_native(&format!(
+                "{TOML_CONFIG}[dns]\n{key} = ['bad://private-value']"
+            ))
+            .expect_err(key)
+            .to_string();
+            assert!(
+                error.contains(key) && !error.contains("private-value"),
+                "{error}"
+            );
+        }
+        for setting in [
+            "default-nameserver = '192.0.2.1'",
+            "proxy_server_nameservers = [false]",
+            "direct_nameservers = {}",
+            "fake_ip_filter = '*.lan'",
+            "fake-ip-filter = [1]",
+            "fake_ip_filter_mode = 'typo'",
+            "fake-ip-filter-mode = false",
+            "default_nameservers = []\ndefault-nameserver = []",
+        ] {
+            parse_native(&format!("{TOML_CONFIG}[dns]\n{setting}")).expect_err(setting);
+        }
+        for setting in [
+            "fake-ip-filter-mode: typo",
+            "fake-ip-filter-mode: null",
+            "fake-ip-filter-mode: [whitelist]",
+            "fake-ip-filter: [false]",
+            "fake-ip-filter: null",
+            "default-nameserver: '192.0.2.1'",
+            "proxy-server-nameserver: [null]",
+            "direct-nameserver: [1]",
+        ] {
+            parse_mihomo(&format!("{YAML_CONFIG}dns:\n  {setting}\n")).expect_err(setting);
+        }
+    }
+
+    #[test]
     fn max_tcp_connections_is_optional_and_accepts_both_bounds_without_warnings() {
         assert_eq!(Config::default().max_tcp_connections, None);
         for result in [parse_native(TOML_CONFIG), parse_mihomo(YAML_CONFIG)] {

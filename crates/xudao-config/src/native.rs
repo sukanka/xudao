@@ -8,7 +8,7 @@ use xudao_common::vless::VlessUdpMode;
 use xudao_rules::{Network, Rule};
 
 use crate::BuildResult;
-use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
+use crate::dns_conf::{HostsValue, parse_fake_ip_filter_mode, parse_hosts, parse_servers};
 use crate::error::ConfigError;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
@@ -520,8 +520,30 @@ pub(crate) struct NativeDns {
     pub(crate) mode: Option<String>,
     pub(crate) nameservers: Option<Vec<String>>,
     pub(crate) fallback: Option<Vec<String>>,
+    #[serde(
+        alias = "default-nameservers",
+        alias = "default-nameserver",
+        alias = "default_nameserver"
+    )]
+    pub(crate) default_nameservers: Option<Vec<String>>,
+    #[serde(
+        alias = "proxy-server-nameservers",
+        alias = "proxy-server-nameserver",
+        alias = "proxy_server_nameserver"
+    )]
+    pub(crate) proxy_server_nameservers: Option<Vec<String>>,
+    #[serde(
+        alias = "direct-nameservers",
+        alias = "direct-nameserver",
+        alias = "direct_nameserver"
+    )]
+    pub(crate) direct_nameservers: Option<Vec<String>>,
     #[serde(alias = "fake-ip-range")]
     pub(crate) fake_ip_range: Option<String>,
+    #[serde(alias = "fake-ip-filter")]
+    pub(crate) fake_ip_filter: Option<Vec<String>>,
+    #[serde(alias = "fake-ip-filter-mode")]
+    pub(crate) fake_ip_filter_mode: Option<String>,
     #[serde(alias = "use-hosts")]
     pub(crate) use_hosts: Option<bool>,
     #[serde(alias = "use-system-hosts")]
@@ -1731,7 +1753,24 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
             "dns.nameservers",
         )?,
         fallback: parse_servers(dns.fallback.as_deref().unwrap_or_default(), "dns.fallback")?,
+        default_nameservers: parse_servers(
+            dns.default_nameservers.as_deref().unwrap_or_default(),
+            "dns.default_nameservers",
+        )?,
+        proxy_server_nameservers: parse_servers(
+            dns.proxy_server_nameservers.as_deref().unwrap_or_default(),
+            "dns.proxy_server_nameservers",
+        )?,
+        direct_nameservers: parse_servers(
+            dns.direct_nameservers.as_deref().unwrap_or_default(),
+            "dns.direct_nameservers",
+        )?,
         fake_ip_range,
+        fake_ip_filter: dns.fake_ip_filter.unwrap_or_default(),
+        fake_ip_filter_mode: parse_fake_ip_filter_mode(
+            dns.fake_ip_filter_mode.as_deref(),
+            "dns.fake_ip_filter_mode",
+        )?,
         hosts: hosts.addresses,
         host_aliases: hosts.aliases,
         use_hosts: dns.use_hosts.unwrap_or(true),

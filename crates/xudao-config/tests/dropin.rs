@@ -2,7 +2,7 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use xudao_config::{LoadedConfig, Outbound, load_from_path};
+use xudao_config::{FakeIpFilterMode, LoadedConfig, Outbound, load_from_path};
 use xudao_rules::Rule;
 
 fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
@@ -259,6 +259,53 @@ fn invalid_dns_flags_cannot_be_masked_by_an_overlay() {
         );
         load_from_path(&path).expect_err("DNS flags must be booleans in both inputs");
     }
+}
+
+#[test]
+fn dns_infrastructure_and_filters_inherit_replace_and_clear_independently() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        r#"mixed-port: 7890
+rules: ['MATCH,DIRECT']
+dns:
+  listen: 127.0.0.1:1053
+  default-nameserver: ['192.0.2.1']
+  proxy-server-nameserver: ['192.0.2.2']
+  direct-nameserver: ['192.0.2.3']
+  fake-ip-filter-mode: whitelist
+  fake-ip-filter: ['+.old.test']
+"#,
+    );
+    let inherited = load(dir.path(), "profile.yaml", "[dns]\nstrict = true")
+        .config
+        .dns;
+    assert_eq!(inherited.default_nameservers[0].value, "192.0.2.1");
+    assert_eq!(inherited.proxy_server_nameservers[0].value, "192.0.2.2");
+    assert_eq!(inherited.direct_nameservers[0].value, "192.0.2.3");
+    assert_eq!(inherited.fake_ip_filter_mode, FakeIpFilterMode::Whitelist);
+    assert_eq!(inherited.fake_ip_filter, ["+.old.test"]);
+
+    let loaded = load(
+        dir.path(),
+        "profile.yaml",
+        r#"[dns]
+strict = true
+default_nameservers = []
+proxy-server-nameserver = ['192.0.2.4']
+direct_nameservers = []
+fake-ip-filter-mode = 'blacklist'
+fake_ip_filter = []
+"#,
+    );
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    let dns = loaded.config.dns;
+    assert!(dns.strict && dns.default_nameservers.is_empty() && dns.direct_nameservers.is_empty());
+    assert_eq!(dns.proxy_server_nameservers.len(), 1);
+    assert_eq!(dns.proxy_server_nameservers[0].value, "192.0.2.4");
+    assert_eq!(dns.fake_ip_filter_mode, FakeIpFilterMode::Blacklist);
+    assert!(dns.fake_ip_filter.is_empty());
 }
 
 #[test]

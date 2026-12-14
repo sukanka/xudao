@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::error::ConfigError;
-use crate::model::{DnsConfig, DnsServerSpec};
+use crate::model::{DnsConfig, DnsServerSpec, FakeIpFilterMode};
 
 const KNOWN_SCHEMES: &[&str] = &["udp", "tcp", "https", "tls", "quic"];
 
@@ -21,7 +21,21 @@ impl DnsConfig {
     }
 }
 
-/// Parse a mihomo DNS server list, validating each entry lightly.
+pub(crate) fn parse_fake_ip_filter_mode(
+    value: Option<&str>,
+    field: &str,
+) -> Result<FakeIpFilterMode, ConfigError> {
+    let Some(value) = value else {
+        return Ok(FakeIpFilterMode::default());
+    };
+    FakeIpFilterMode::parse(value).ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "{field}: expected blacklist or whitelist [dns-fake-ip-filter-mode]"
+        ))
+    })
+}
+
+/// Parse a DNS server list, validating each entry lightly.
 pub(crate) fn parse_servers(
     values: &[String],
     field: &str,
@@ -167,12 +181,12 @@ fn validate_value(value: &str, field: &str) -> Result<(), ConfigError> {
         let scheme = scheme.to_ascii_lowercase();
         if !KNOWN_SCHEMES.contains(&scheme.as_str()) {
             return Err(ConfigError::Invalid(format!(
-                "{field}: DNS server `{value}` uses unsupported scheme `{scheme}`; expected udp, tcp, https, tls, or quic"
+                "{field}: DNS server uses an unsupported scheme; expected udp, tcp, https, tls, or quic"
             )));
         }
         if rest.trim().is_empty() || rest.starts_with('/') {
             return Err(ConfigError::Invalid(format!(
-                "{field}: DNS server `{value}` is missing a host"
+                "{field}: DNS server is missing a host"
             )));
         }
         return Ok(());
@@ -183,7 +197,7 @@ fn validate_value(value: &str, field: &str) -> Result<(), ConfigError> {
     }
 
     Err(ConfigError::Invalid(format!(
-        "{field}: DNS server `{value}` must be `system`, an IP address, or a udp://, tcp://, https://, tls://, or quic:// URL"
+        "{field}: DNS server must be `system`, an IP address, or a udp://, tcp://, https://, tls://, or quic:// URL"
     )))
 }
 

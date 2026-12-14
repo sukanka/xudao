@@ -8,18 +8,18 @@ use serde::Deserialize;
 use xudao_common::vless::VlessUdpMode;
 use xudao_rules::Rule;
 
-use crate::dns_conf::{HostsValue, parse_hosts, parse_servers};
+use crate::dns_conf::{HostsValue, parse_fake_ip_filter_mode, parse_hosts, parse_servers};
 use crate::error::ConfigError;
 use crate::fetch::{resolve_http_cache_path, resolve_path};
 use crate::filter::CompiledFilter;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
-    EbpfConfig, ExternalControllerCors, FakeIpFilterMode, FindProcessMode, GroupKind,
-    HealthCheckConfig, HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode,
-    Outbound, ProfileInput, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT,
-    ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
-    VmessOutbound, WsOptions,
+    EbpfConfig, ExternalControllerCors, FindProcessMode, GroupKind, HealthCheckConfig,
+    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
+    ProfileInput, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
+    Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
+    WsOptions,
 };
 use crate::native;
 use crate::provider_files::ProviderFiles;
@@ -370,9 +370,9 @@ struct MihomoDns {
     enhanced_mode: Option<String>,
     #[serde(default)]
     fake_ip_range: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_dns_string")]
     fake_ip_filter_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
     fake_ip_filter: Vec<String>,
     #[serde(default)]
     use_hosts: Option<bool>,
@@ -380,9 +380,9 @@ struct MihomoDns {
     use_system_hosts: Option<bool>,
     #[serde(default)]
     respect_rules: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
     default_nameserver: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
     proxy_server_nameserver: Vec<String>,
     #[serde(default)]
     nameserver: Vec<String>,
@@ -390,7 +390,7 @@ struct MihomoDns {
     fallback: Vec<String>,
     #[serde(default)]
     nameserver_policy: IndexMap<String, StringOrList>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
     direct_nameserver: Vec<String>,
     #[serde(default)]
     direct_nameserver_follow_policy: Option<bool>,
@@ -402,6 +402,26 @@ struct MihomoDns {
     fallback_filter: Option<serde_yaml_ng::Value>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+// YAML coerces scalars such as `false` into strings when decoding String directly.
+// The untagged input preserves their types, including in an overridden YAML field.
+fn deserialize_dns_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    match StringOrList::deserialize(deserializer)? {
+        StringOrList::One(value) => Ok(Some(value)),
+        StringOrList::Many(_) => Err(serde::de::Error::custom("expected a string")),
+    }
+}
+
+fn deserialize_dns_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    match StringOrList::deserialize(deserializer)? {
+        StringOrList::Many(values) => Ok(values),
+        StringOrList::One(_) => Err(serde::de::Error::custom("expected a list of strings")),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -614,6 +634,10 @@ impl MihomoConfig {
         yaml.listen = dns.listen.or(yaml.listen.take());
         yaml.enhanced_mode = dns.mode.or(yaml.enhanced_mode.take());
         yaml.fake_ip_range = dns.fake_ip_range.or(yaml.fake_ip_range.take());
+        yaml.fake_ip_filter_mode = dns.fake_ip_filter_mode.or(yaml.fake_ip_filter_mode.take());
+        if let Some(filter) = dns.fake_ip_filter {
+            yaml.fake_ip_filter = filter;
+        }
         yaml.use_hosts = dns.use_hosts.or(yaml.use_hosts);
         yaml.use_system_hosts = dns.use_system_hosts.or(yaml.use_system_hosts);
         yaml.cache_algorithm = dns.cache_algorithm.or(yaml.cache_algorithm.take());
@@ -622,6 +646,15 @@ impl MihomoConfig {
         }
         if let Some(servers) = dns.fallback {
             yaml.fallback = servers;
+        }
+        if let Some(servers) = dns.default_nameservers {
+            yaml.default_nameserver = servers;
+        }
+        if let Some(servers) = dns.proxy_server_nameservers {
+            yaml.proxy_server_nameserver = servers;
+        }
+        if let Some(servers) = dns.direct_nameservers {
+            yaml.direct_nameserver = servers;
         }
         if dns.hosts.is_empty() {
             return;
@@ -2572,14 +2605,10 @@ fn convert_dns(
             Ok(network)
         })
         .transpose()?;
-    let fake_ip_filter_mode = match dns.fake_ip_filter_mode.as_deref() {
-        Some(value) => FakeIpFilterMode::parse(value).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "unknown fake-ip-filter-mode `{value}`; expected blacklist or whitelist"
-            ))
-        })?,
-        None => FakeIpFilterMode::default(),
-    };
+    let fake_ip_filter_mode = parse_fake_ip_filter_mode(
+        dns.fake_ip_filter_mode.as_deref(),
+        "dns.fake-ip-filter-mode",
+    )?;
 
     let mut nameserver_policy = IndexMap::new();
     for (key, values) in dns.nameserver_policy {
