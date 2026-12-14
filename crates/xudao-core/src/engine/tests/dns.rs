@@ -34,6 +34,55 @@ fn dns_engine(rules: &[&str]) -> Engine {
     Engine::new(config).expect("DNS engine")
 }
 
+#[tokio::test]
+async fn strict_empty_policy_stops_client_direct_and_xudp_target_lookups() {
+    let config = xudao_config::parse_mihomo(
+        r#"
+mixed-port: 7890
+dns:
+  enable: true
+  strict: true
+  use-hosts: false
+  use-system-hosts: false
+  nameserver: ['127.0.0.1#REJECT']
+  fallback: ['127.0.0.2#REJECT']
+  nameserver-policy:
+    blocked.test: []
+proxies:
+  - {name: tunnel, type: vless, server: 127.0.0.1, port: 1,
+     uuid: 11111111-1111-4111-8111-111111111111, udp: true, packet-encoding: xudp}
+rules: ['MATCH,tunnel']
+"#,
+    )
+    .expect("strict DNS config");
+    let engine = Engine::new(config.config).expect("engine");
+    let state = engine.current();
+    let (_, tunnel) = state.find_outbound("tunnel").expect("XUDP outbound");
+
+    // REJECT gives any fallthrough a distinct error without opening a socket.
+    for (name, expected) in [
+        ("blocked.test", "E_DNS_POLICY"),
+        ("unmatched.test", "E_DNS_RESOLVE"),
+    ] {
+        let client = state
+            .resolver
+            .resolve(name, RecordType::A)
+            .await
+            .unwrap_err();
+        assert_eq!(client.code(), expected, "client: {name}");
+        let direct = state.resolver.resolve_direct(name).await.unwrap_err();
+        assert_eq!(direct.code(), expected, "DIRECT: {name}");
+
+        let target = Target::new(TargetHost::Domain(name.into()), 443).unwrap();
+        let Err(ProxyError::Dns { source, .. }) = tunnel.connect_udp(&target, &state.dialer).await
+        else {
+            panic!("XUDP must fail during target resolution for {name}");
+        };
+        let error = source.downcast_ref::<DnsError>().expect("XUDP DNS error");
+        assert_eq!(error.code(), expected, "XUDP: {name}");
+    }
+}
+
 #[test]
 fn dns_rules_match_only_the_upstream_endpoint() {
     let engine = dns_engine(&[

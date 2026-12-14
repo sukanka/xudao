@@ -4553,10 +4553,9 @@ fn load_dns_geosites(
 fn build_dns_policy(dns: &DnsConfig) -> Vec<(String, Vec<String>)> {
     dns.nameserver_policy
         .iter()
-        .filter_map(|(pattern, servers)| {
-            let values = dns_server_values(servers);
-            (!values.is_empty()).then(|| (pattern.clone(), values))
-        })
+        // An empty strict match is terminal, not permission to try other upstreams.
+        .filter(|(_, servers)| dns.strict || !servers.is_empty())
+        .map(|(pattern, servers)| (pattern.clone(), dns_server_values(servers)))
         .collect()
 }
 
