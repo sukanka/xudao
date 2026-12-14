@@ -358,6 +358,10 @@ TCP 名额用尽时关闭超额连接。转发的 TCP DNS 仍须先通过
 当上游选择器最终选中 `DIRECT` 时，解析器通过 `default-nameserver` 引导解析上游主机名，
 避免再次进入选中该上游的 DNS 策略。选中 `REJECT` 或选择器未知时，本次上游请求失败。
 
+Fake-IP 模式下，符合合成条件的域名在 AAAA、HTTPS 和 SVCB 查询中返回空 NOERROR 应答，
+客户端无法利用这些记录中的真实地址提示绕过合成映射，也不会从这些应答获得基于记录的
+ECH 或 ALPN。其他记录类型照常转发；被过滤的域名仍解析真实地址，redir-host 行为不变。
+
 [English](../../config.md#52-dns-resolver-and-engine-integration)
 
 # DNS 应答缓存

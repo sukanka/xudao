@@ -1854,8 +1854,12 @@ Resolution behavior:
   first host address, bounded at 64k entries) with a TTL-bounded reverse map.
   `fake-ip-filter-mode` supports blacklist and whitelist; filter entries use the
   same left-to-right pattern matcher. A answers use a 1-second TTL (clamped to
-  1-60); AAAA answers are empty NOERROR responses. Other query types are
-  forwarded. Filtered names resolve real addresses.
+  1-60). For names eligible for a synthetic A answer, AAAA, HTTPS, and SVCB
+  queries return empty NOERROR responses, so clients cannot use real-IP hints
+  from those records to bypass the synthetic mapping; such clients also do not
+  receive record-based ECH or ALPN parameters from those replies. Other query
+  types are forwarded. Filtered names resolve real addresses, and `redir-host`
+  behavior is unchanged.
 - A bounded response cache (8192 entries by default) keys on lowercased qname,
   qtype, qclass, and upstream-list identity. Entries expire with the smallest
   answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
@@ -1875,7 +1879,8 @@ Resolution behavior:
 
 Known DNS deviations:
 
-- Fake-IP ranges must be IPv4; AAAA fake answers are empty by design.
+- Fake-IP ranges must be IPv4; AAAA, HTTPS, and SVCB queries return empty
+  NOERROR responses by design in fake-IP mode.
 - `respect-rules` and `prefer-h3` remain configuration-only or unsupported.
 - A direct DNS dialer only accepts an IP literal. If a hostname reaches that
   path it returns a clear error instead of recursively querying itself.
