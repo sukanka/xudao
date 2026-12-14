@@ -50,6 +50,74 @@ fn assert_answer(response: Message, last: u8) {
     assert_eq!(response.answers[0].data, RData::A(A::new(192, 0, 2, last)));
 }
 
+#[test]
+fn servfail_preserves_question_without_reflecting_extensions() {
+    let mut query = Message::from_vec(&request()).expect("query");
+    query.metadata.recursion_desired = true;
+    query.metadata.checking_disabled = true;
+    query.set_edns(Default::default());
+    let bytes = query.to_vec().expect("encode query");
+    let reply = servfail(&bytes).expect("SERVFAIL");
+    assert!(reply.len() < bytes.len());
+    let reply = Message::from_vec(&reply).expect("parse response");
+    assert_eq!(reply.metadata.message_type, MessageType::Response);
+    assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+    assert_eq!(reply.metadata.id, query.metadata.id);
+    assert!(reply.metadata.recursion_desired);
+    assert!(reply.metadata.recursion_available);
+    assert!(reply.metadata.checking_disabled);
+    assert_eq!(reply.queries, query.queries);
+    assert!(reply.answers.is_empty());
+    assert!(reply.edns.is_none());
+}
+
+#[test]
+fn servfail_ignores_invalid_or_non_query_packets() {
+    assert!(servfail(&[]).is_none());
+    assert!(servfail(&[0; 12]).is_none());
+    let mut bytes = request();
+    bytes.pop();
+    assert!(servfail(&bytes).is_none());
+    let mut query = Message::from_vec(&request()).expect("query");
+    query.metadata.message_type = MessageType::Response;
+    assert!(servfail(&query.to_vec().expect("response")).is_none());
+    query.metadata.message_type = MessageType::Query;
+    query.add_query(query.queries[0].clone());
+    assert!(servfail(&query.to_vec().expect("two questions")).is_none());
+}
+
+#[tokio::test]
+async fn non_strict_failure_still_drops_udp_and_closes_tcp() -> io::Result<()> {
+    let service = start_with_resolver(ListenerOptions {
+        listen: (Ipv4Addr::LOCALHOST, 0).into(),
+        resolver: local_resolver(1),
+        mark: None,
+    })
+    .await
+    .expect("listener");
+    let address = service.listen_addr();
+    let request = request();
+    timeout(Duration::from_secs(3), async {
+        let mut stream = TcpStream::connect(address).await?;
+        assert_answer(tcp_query(&mut stream, &request).await, 1);
+        assert_answer(udp_query(address, &request).await, 1);
+
+        // A proxied upstream without a dialer fails before any outbound I/O.
+        let options = ResolverOptions::new(["udp://127.0.0.1:53#missing"]);
+        service.replace_resolver(Arc::new(Resolver::new(options).expect("resolver")));
+        stream.write_u16(request.len() as u16).await?;
+        stream.write_all(&request).await?;
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        assert!(
+            timeout(Duration::from_millis(100), udp_query(address, &request))
+                .await
+                .is_err()
+        );
+        Ok(())
+    })
+    .await?
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn unmarked_listener_does_not_claim_loopback() -> io::Result<()> {

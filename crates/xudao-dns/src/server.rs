@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use hickory_proto::op::{Message, OpCode};
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -353,27 +353,18 @@ async fn udp_loop(
         // applies to the whole request or not at all.
         let resolver = resolver.load_full();
         requests.spawn(async move {
-            let max_payload = max_udp_payload(&request);
-            match timeout(REQUEST_TIMEOUT, resolver.query(&request)).await {
-                Ok(Ok(response)) => {
-                    let response = truncate_udp_response(&request, &response, max_payload);
-                    match timeout(CLIENT_IO_TIMEOUT, socket.reply(&response, peer, source)).await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => tracing::debug!(%peer, %error, "DNS UDP send failed"),
-                        Err(_) => tracing::debug!(%peer, "DNS UDP send timed out"),
-                    }
+            let response = match resolve_query(&resolver, &request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::debug!(%peer, code = error.code(), "DNS UDP query failed");
+                    return;
                 }
-                Ok(Err(error)) => {
-                    tracing::debug!(
-                        %peer,
-                        code = error.code(),
-                        %error,
-                        "DNS query failed"
-                    );
-                }
-                Err(_) => {
-                    tracing::debug!(%peer, "DNS query timed out");
-                }
+            };
+            let response = truncate_udp_response(&request, &response, max_udp_payload(&request));
+            match timeout(CLIENT_IO_TIMEOUT, socket.reply(&response, peer, source)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::debug!(%peer, %error, "DNS UDP send failed"),
+                Err(_) => tracing::debug!(%peer, "DNS UDP send timed out"),
             }
         });
     }
@@ -403,12 +394,7 @@ async fn tcp_loop(mut listeners: Vec<TcpListener>, resolver: Arc<ArcSwap<Resolve
         let resolver = Arc::clone(&resolver);
         sessions.spawn(async move {
             if let Err(error) = handle_tcp(stream, &resolver).await {
-                tracing::debug!(
-                    %peer,
-                    code = error.code(),
-                    %error,
-                    "DNS TCP query failed"
-                );
+                tracing::debug!(%peer, code = error.code(), "DNS TCP query failed");
             }
         });
     }
@@ -440,9 +426,7 @@ async fn handle_tcp(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> Resu
             .map_err(|_| DnsError::Resolve("timeout reading DNS TCP request".to_string()))??;
 
         // A persistent connection can carry requests across resolver reloads.
-        let response = timeout(REQUEST_TIMEOUT, resolver.load_full().query(&request))
-            .await
-            .map_err(|_| DnsError::Resolve("timeout resolving DNS TCP request".to_string()))??;
+        let response = resolve_query(&resolver.load_full(), &request).await?;
         if response.len() > u16::MAX as usize {
             return Err(DnsError::Invalid(
                 "DNS TCP response is larger than 65535 bytes".to_string(),
@@ -460,6 +444,50 @@ async fn handle_tcp(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> Resu
             .await
             .map_err(|_| DnsError::Resolve("timeout writing DNS TCP response".to_string()))??;
     }
+}
+
+async fn resolve_query(resolver: &Resolver, request: &[u8]) -> Result<Vec<u8>, DnsError> {
+    let (error, reason) = match timeout(REQUEST_TIMEOUT, resolver.query(request)).await {
+        Ok(Ok(response)) => return Ok(response),
+        Ok(Err(error)) => (error, "upstream failure"),
+        Err(_) => (DnsError::Resolve("DNS query timed out".into()), "timeout"),
+    };
+    // A resolver error can contain the question or an upstream URL. Only
+    // the stable code and a fixed reason belong in listener diagnostics.
+    if resolver.strict()
+        && let Some(response) = servfail(request)
+    {
+        tracing::debug!(
+            code = error.code(),
+            reason,
+            "strict DNS query returned SERVFAIL"
+        );
+        return Ok(response);
+    }
+    Err(error)
+}
+
+fn servfail(request: &[u8]) -> Option<Vec<u8>> {
+    let query = Message::from_vec(request).ok()?;
+    if query.metadata.message_type != MessageType::Query
+        || query.metadata.op_code != OpCode::Query
+        || query.metadata.response_code != ResponseCode::NoError
+        || query.metadata.truncation
+        || query.queries.len() != 1
+    {
+        return None;
+    }
+
+    // Never echo records or EDNS options. Even a compressed question must
+    // not turn a resolution failure into a larger UDP response.
+    let mut response = Message::response(query.metadata.id, OpCode::Query);
+    response.metadata.response_code = ResponseCode::ServFail;
+    response.metadata.recursion_available = true;
+    response.metadata.recursion_desired = query.metadata.recursion_desired;
+    response.metadata.checking_disabled = query.metadata.checking_disabled;
+    response.queries = query.queries;
+    let bytes = response.to_vec().ok()?;
+    (bytes.len() <= request.len()).then_some(bytes)
 }
 
 /// Effective UDP response budget from the request EDNS payload, defaulting to
