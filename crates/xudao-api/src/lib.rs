@@ -34,8 +34,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use xudao_config::{
-    ApiConfig, Config, ExternalControllerCors, Mode, Outbound, ProviderSource, ProxyGroup,
-    ProxyProvider, ProxyProviderKind, RuleProvider,
+    ApiConfig, Config, ExternalControllerCors, GroupKind, Mode, Outbound, ProviderSource,
+    ProxyGroup, ProxyProvider, ProxyProviderKind, RuleProvider,
 };
 use xudao_core::Engine;
 use xudao_core::health::{
@@ -95,6 +95,9 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         live: live::Streams::new(controller_closed),
     });
 
+    let proxy_routes = get(proxy)
+        .put(update_group_selection)
+        .delete(update_group_selection);
     let app = Router::new()
         .route("/version", get(version))
         .route("/configs", get(configs).patch(update_configs))
@@ -102,7 +105,8 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .route("/cache/dns/flush", post(dns::flush))
         .route("/cache/fakeip/flush", post(flush_fake_ip))
         .route("/proxies", get(proxies))
-        .route("/proxies/{name}", get(proxy).put(select_proxy))
+        .route("/proxies/{name}", proxy_routes.clone())
+        .route("/proxies/{name}/", proxy_routes)
         .route("/proxies/{name}/delay", get(proxy_delay))
         .route("/group", get(groups))
         .route("/group/", get(groups))
@@ -570,6 +574,9 @@ fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup)
     } else {
         json!(group.members)
     };
+    if matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback) {
+        value["fixed"] = Value::String(state.engine.group_fixed(name).unwrap_or_default());
+    }
     if let Some(icon) = &group.icon
         && let Some(object) = value.as_object_mut()
     {
@@ -774,10 +781,10 @@ struct SelectRequest {
     name: String,
 }
 
-async fn select_proxy(
+async fn update_group_selection(
     State(state): State<Arc<ApiState>>,
     mut request: Request,
-) -> Result<Json<Value>, mutation::Error> {
+) -> Result<Response, mutation::Error> {
     mutation::authorize(&state, request.headers())?;
     let invalid_selection = || {
         mutation::error(
@@ -790,6 +797,16 @@ async fn select_proxy(
         .extract_parts::<Path<String>>()
         .await
         .map_err(|_| invalid_selection())?;
+    if request.method() == Method::DELETE {
+        mutation::run(state, move |engine| {
+            engine
+                .clear_group_selection(&group)
+                .map_err(|_| invalid_selection())
+        })
+        .await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
     let SelectRequest { name } = mutation::json(request).await?;
     mutation::run(state, move |engine| {
         engine
@@ -797,7 +814,7 @@ async fn select_proxy(
             .map_err(|_| invalid_selection())
     })
     .await?;
-    Ok(Json(json!({})))
+    Ok(Json(json!({})).into_response())
 }
 
 const MAX_DELAY_QUERY_BYTES: usize = 8 * 1024;

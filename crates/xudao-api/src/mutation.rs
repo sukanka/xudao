@@ -33,7 +33,7 @@ pub(super) async fn run(
                 "Too many concurrent dashboard updates",
             )
         })?;
-    // Both writes take the generation lock. Keep queued and running work counted
+    // Dashboard writes take the generation lock. Keep queued and running work counted
     // even if the HTTP request is cancelled before the worker finishes.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -130,6 +130,7 @@ mod tests {
     const PLAIN: &str = "Content-Type: text/plain;charset=UTF-8\r\n";
     const JSON: &str = "Content-Type: application/json\r\n";
     const GROUP: &str = "/proxies/%F0%9F%8C%90%20EU%2FWest";
+    const AUTO: &str = "/proxies/auto";
     const NODE: &str = "Zürich 🇨🇭";
 
     fn config() -> Config {
@@ -141,11 +142,17 @@ mod tests {
             ..Config::default()
         };
         config.outbounds.insert(NODE.to_string(), Outbound::Direct);
-        let group = "🌐 EU/West";
-        config.groups.insert(
-            group.to_string(),
-            ProxyGroup::new(group, GroupKind::Select, vec!["DIRECT".into(), NODE.into()]),
-        );
+        for (group, kind) in [
+            ("🌐 EU/West", GroupKind::Select),
+            ("auto", GroupKind::UrlTest),
+            ("backup", GroupKind::Fallback),
+            ("balance", GroupKind::LoadBalance),
+        ] {
+            config.groups.insert(
+                group.to_string(),
+                ProxyGroup::new(group, kind, vec!["DIRECT".into(), NODE.into()]),
+            );
+        }
         config
     }
 
@@ -234,6 +241,7 @@ mod tests {
         let patch = r#"{"mode":"direct"}"#;
         for (method, path, body) in [
             ("PUT", GROUP, r#"{"name":"Zürich 🇨🇭"}"#),
+            ("DELETE", AUTO, ""),
             ("PATCH", "/configs", patch),
         ] {
             let response = send(&server, method, path, &headers, body).await;
@@ -265,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn dashboard_switches_nodes_and_modes_after_preflight() {
         let server = dashboard(config(), Some("test-secret")).await;
-        for (method, path) in [("PUT", GROUP), ("PATCH", "/configs")] {
+        for (method, path) in [("PUT", GROUP), ("DELETE", AUTO), ("PATCH", "/configs")] {
             let headers = format!(
                 "Access-Control-Request-Method: {method}\r\nAccess-Control-Request-Headers: authorization,content-type\r\nAccess-Control-Request-Private-Network: true\r\n"
             );
@@ -273,7 +281,7 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 204"), "{response}");
             let lower = response.to_ascii_lowercase();
             assert!(lower.contains("access-control-allow-headers: authorization, content-type"));
-            assert!(lower.contains("access-control-allow-methods: get, put, patch"));
+            assert!(lower.contains("access-control-allow-methods: get, put, patch, delete"));
             assert!(lower.contains("access-control-allow-private-network: true"));
         }
         assert_eq!(get(&server, GROUP).await["now"], "DIRECT");
@@ -308,13 +316,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_groups_require_authorization_to_clear_a_fixed_member() {
+        let server = dashboard(config(), Some("test-secret")).await;
+        let body = json!({"name": NODE}).to_string();
+        for (path, clear_path) in [(AUTO, AUTO), ("/proxies/backup", "/proxies/backup/")] {
+            assert_eq!(get(&server, path).await["fixed"], "");
+            let put = send(&server, "PUT", path, AUTH, &body).await;
+            assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+            assert_eq!(response_body(&put), "{}");
+
+            let denied = send(&server, "DELETE", clear_path, "", "").await;
+            assert_error(&denied, 401, "E_API_UNAUTHORIZED");
+            let group = get(&server, path).await;
+            assert_eq!(group["fixed"], NODE);
+            assert_eq!(group["now"], NODE);
+
+            let cleared = send(&server, "DELETE", clear_path, AUTH, "").await;
+            assert!(cleared.starts_with("HTTP/1.1 204"), "{cleared}");
+            assert_eq!(response_body(&cleared), "");
+            let group = get(&server, path).await;
+            assert_eq!(group["fixed"], "");
+            assert_eq!(group["now"], "DIRECT");
+        }
+    }
+
+    #[tokio::test]
     async fn mutations_check_bearer_and_browser_origin_before_reading_the_body() {
         for (secret, origin, status, code) in [
             (Some("test-secret"), ORIGIN, 401, "E_API_UNAUTHORIZED"),
             (None, "https://other.example", 403, "E_API_FORBIDDEN"),
         ] {
             let server = dashboard(config(), secret).await;
-            for (method, path) in [("PUT", GROUP), ("PATCH", "/configs")] {
+            for (method, path) in [("PUT", GROUP), ("DELETE", AUTO), ("PATCH", "/configs")] {
                 let headers = format!(
                     "{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\n{JSON}Expect: 100-continue\r\nContent-Length: 32\r\nConnection: close\r\n\r\n"
                 );
@@ -391,22 +424,28 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_selections_and_modes_are_redacted_and_leave_state_unchanged() {
-        let mut config = config();
-        config.groups.insert(
-            "auto".into(),
-            ProxyGroup::new("auto", GroupKind::UrlTest, vec!["DIRECT".into()]),
-        );
-        let server = dashboard(config, Some("test-secret")).await;
+        let server = dashboard(config(), Some("test-secret")).await;
         let headers = format!("{AUTH}{JSON}");
         for (path, member) in [
             ("/proxies/test-secret", "DIRECT"),
             ("/proxies/%FF", "DIRECT"),
             ("/proxies/DIRECT", "DIRECT"),
-            ("/proxies/auto", "DIRECT"),
+            ("/proxies/balance", "DIRECT"),
+            (AUTO, "test-secret"),
             (GROUP, "test-secret"),
         ] {
             let body = json!({"name": member}).to_string();
             let response = send(&server, "PUT", path, &headers, &body).await;
+            assert_error(&response, 400, "E_API_INVALID_SELECTION");
+        }
+        for path in [
+            GROUP,
+            "/proxies/balance",
+            "/proxies/DIRECT",
+            "/proxies/test-secret",
+            "/proxies/%FF",
+        ] {
+            let response = send(&server, "DELETE", path, AUTH, "").await;
             assert_error(&response, 400, "E_API_INVALID_SELECTION");
         }
         for body in [r#"{"mode":"test-secret"}"#, "{}", r#"{"mode":null}"#] {
