@@ -454,13 +454,13 @@ async fn resolve_query(resolver: &Resolver, request: &[u8]) -> Result<Vec<u8>, D
     };
     // A resolver error can contain the question or an upstream URL. Only
     // the stable code and a fixed reason belong in listener diagnostics.
-    if resolver.strict()
+    if resolver.policy_enabled()
         && let Some(response) = servfail(request)
     {
         tracing::debug!(
             code = error.code(),
             reason,
-            "strict DNS query returned SERVFAIL"
+            "DNS policy query returned SERVFAIL"
         );
         return Ok(response);
     }
