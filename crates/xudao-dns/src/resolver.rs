@@ -456,6 +456,10 @@ impl Resolver {
         self.strict
     }
 
+    pub(crate) fn policy_enabled(&self) -> bool {
+        self.strict || self.respect_rules
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -980,8 +984,7 @@ impl Resolver {
 
     fn trace_path(&self, set_id: Option<u64>, path: &'static str, outcome: &'static str) {
         static EVENTS: AtomicU64 = AtomicU64::new(0);
-        if !(self.strict || self.respect_rules)
-            || !tracing::enabled!(target: "xudao_dns", tracing::Level::DEBUG)
+        if !self.policy_enabled() || !tracing::enabled!(target: "xudao_dns", tracing::Level::DEBUG)
         {
             return;
         }
