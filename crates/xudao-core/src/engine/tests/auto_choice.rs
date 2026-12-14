@@ -1,0 +1,298 @@
+use super::*;
+
+fn group(name: &str, kind: GroupKind) -> ProxyGroup {
+    ProxyGroup::new(name, kind, vec![DIRECT.into(), REJECT.into()])
+}
+
+#[test]
+fn only_explicit_choices_are_fixed_and_only_automatic_choices_can_be_cleared() {
+    let mut config = Config::default();
+    for (name, kind) in [
+        ("Pick", GroupKind::Select),
+        ("Fast", GroupKind::UrlTest),
+        ("Backup", GroupKind::Fallback),
+        ("Pool", GroupKind::LoadBalance),
+    ] {
+        let mut group = group(name, kind);
+        group.default_selected = Some(REJECT.into());
+        config.groups.insert(name.into(), group);
+    }
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    assert_eq!(engine.group_now("Pick").as_deref(), Some(REJECT));
+    assert_eq!(engine.group_fixed("Pick"), None);
+    assert_eq!(engine.group_fixed("missing"), None);
+    assert!(engine.select_group("Pool", DIRECT).is_err());
+    for name in ["Pick", "Pool", "missing"] {
+        assert!(engine.clear_group_selection(name).is_err());
+    }
+    engine.select_group("pick", "reject").unwrap();
+    assert_eq!(engine.group_fixed("Pick").as_deref(), Some(REJECT));
+    for name in ["fast", "backup"] {
+        let before = state.group_selection.load_full();
+        assert_eq!(engine.group_now(name).as_deref(), Some(DIRECT));
+        assert_eq!(engine.group_fixed(name), None);
+        engine.select_group(name, "reject").unwrap();
+        let pinned = state.group_selection.load_full();
+        assert_eq!(pinned.revision, before.revision + 1);
+        assert_eq!(engine.group_fixed(name).as_deref(), Some(REJECT));
+        assert_eq!(engine.group_now(name).as_deref(), Some(REJECT));
+        assert!(engine.select_group(name, "missing").is_err());
+        engine.select_group(name, REJECT).unwrap();
+        assert!(Arc::ptr_eq(&pinned, &state.group_selection.load()));
+
+        engine.clear_group_selection(name).unwrap();
+        let cleared = state.group_selection.load_full();
+        assert_eq!(cleared.revision, pinned.revision + 1);
+        engine.clear_group_selection(name).unwrap();
+        assert!(Arc::ptr_eq(&cleared, &state.group_selection.load()));
+        assert_eq!(engine.group_fixed(name), None);
+        assert_eq!(engine.group_now(name).as_deref(), Some(DIRECT));
+        assert_eq!(
+            state.walk_route(name, 0, &pinned, &mut |_| {}).unwrap().0,
+            REJECT
+        );
+    }
+    assert_eq!(engine.group_fixed("Pick").as_deref(), Some(REJECT));
+}
+
+#[test]
+fn url_test_tracks_automatic_winner_while_fixed_and_restores_after_recovery() {
+    let engine = engine(GroupKind::UrlTest, &[DIRECT, REJECT]);
+    let state = engine.current();
+    engine.health().record(DIRECT, Some(10));
+    engine.health().record(REJECT, Some(150));
+    engine.select_group("auto", REJECT).unwrap();
+    let pinned = state.group_selection.load_full();
+    state.refresh_url_test("auto");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some(DIRECT));
+    assert_eq!(engine.group_now("auto").as_deref(), Some(REJECT));
+    assert_eq!(engine.delay("auto"), Some(150));
+
+    engine.health().record(REJECT, None);
+    state.refresh_url_test("auto");
+    assert_eq!(engine.group_fixed("auto").as_deref(), Some(REJECT));
+    assert_eq!(engine.group_now("auto").as_deref(), Some(DIRECT));
+    assert_eq!(engine.delay("auto"), Some(10));
+    engine.health().record(REJECT, Some(200));
+    assert_eq!(engine.group_now("auto").as_deref(), Some(REJECT));
+    assert!(Arc::ptr_eq(&pinned, &state.group_selection.load()));
+    engine.clear_group_selection("auto").unwrap();
+    assert_eq!(engine.group_now("auto").as_deref(), Some(DIRECT));
+}
+
+#[tokio::test]
+async fn nested_preferences_drive_tcp_chains_delays_and_dashboard_probes() {
+    let mut config = Config::default();
+    config
+        .groups
+        .insert("Inner".into(), group("Inner", GroupKind::Fallback));
+    config.groups.insert(
+        "Outer".into(),
+        ProxyGroup::new(
+            "Outer",
+            GroupKind::UrlTest,
+            vec![DIRECT.into(), "Inner".into()],
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.health().record(DIRECT, Some(10));
+    engine.health().record(REJECT, Some(120));
+    engine.select_group(GLOBAL, "outer").unwrap();
+    engine.select_group("Outer", "inner").unwrap();
+    engine.select_group("Inner", REJECT).unwrap();
+    let route = state.resolve_flow_route(GLOBAL, None).unwrap();
+    assert_eq!(route.groups, [GLOBAL, "Outer", "Inner"]);
+    assert_eq!(route.outbound_name, REJECT);
+    assert_eq!(engine.delay(GLOBAL), Some(120));
+    let url = format!("http://{}/status", status_server(204).await);
+    assert!(engine.probe_delay(GLOBAL, &url).await.is_err());
+    engine.clear_group_selection("Inner").unwrap();
+    engine.probe_delay(GLOBAL, &url).await.unwrap();
+    assert_eq!(route.outbound_name, REJECT);
+    assert_eq!(
+        state
+            .resolve_flow_route(GLOBAL, None)
+            .unwrap()
+            .outbound_name,
+        DIRECT
+    );
+}
+
+#[test]
+fn a_preferred_selector_is_only_as_healthy_as_its_selected_route() {
+    let mut config = Config::default();
+    config
+        .groups
+        .insert("Pick".into(), group("Pick", GroupKind::Select));
+    for (name, kind) in [
+        ("Fast", GroupKind::UrlTest),
+        ("Backup", GroupKind::Fallback),
+    ] {
+        config.groups.insert(
+            name.into(),
+            ProxyGroup::new(name, kind, vec![DIRECT.into(), "Pick".into()]),
+        );
+    }
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.select_group("Pick", REJECT).unwrap();
+    engine.health().record(DIRECT, Some(10));
+    for name in ["Fast", "Backup"] {
+        engine.select_group(name, "Pick").unwrap();
+        assert_eq!(state.resolve_route(name, 0).unwrap().0, REJECT);
+    }
+    engine.health().record(REJECT, None);
+    for name in ["Fast", "Backup"] {
+        assert_eq!(engine.group_now(name).as_deref(), Some(DIRECT));
+        assert_eq!(state.resolve_route(name, 0).unwrap().0, DIRECT);
+        assert_eq!(engine.delay(name), Some(10));
+    }
+    let manual_revision = state.group_selection.load().manual_revision;
+    state.clear_failed_fallbacks(manual_revision);
+    assert_eq!(engine.group_fixed("Backup"), None);
+    assert_eq!(engine.group_fixed("Fast").as_deref(), Some("Pick"));
+    engine.health().record(REJECT, Some(100));
+    assert_eq!(state.resolve_route("Fast", 0).unwrap().0, REJECT);
+    assert_eq!(state.resolve_route("Backup", 0).unwrap().0, DIRECT);
+}
+
+#[tokio::test]
+async fn failed_fallback_is_cleared_by_group_checks_only_at_its_threshold() {
+    let mut config = Config::default();
+    let mut backup = group("Backup", GroupKind::Fallback);
+    backup.url = Some(format!("http://{}/status", status_server(204).await));
+    backup.max_failed_times = Some(2);
+    config.groups.insert("Backup".into(), backup);
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    let plan = &state.group_health["Backup"];
+    engine.select_group("Backup", REJECT).unwrap();
+    let pinned = state.group_selection.load_full();
+    state
+        .check_targets("Backup", &plan.targets, &plan.settings, Some(plan))
+        .await;
+    assert_eq!(engine.group_now("Backup").as_deref(), Some(REJECT));
+    state
+        .check_targets("Backup", &plan.targets, &plan.settings, Some(plan))
+        .await;
+    assert_eq!(engine.group_fixed("Backup"), None);
+    assert_eq!(state.group_selection.load().revision, pinned.revision + 1);
+    engine.health().record(REJECT, Some(1));
+    assert_eq!(engine.group_now("Backup").as_deref(), Some(DIRECT));
+}
+
+#[tokio::test]
+async fn provider_failures_clear_shared_but_not_group_local_preferences() {
+    let mut config = Config::default();
+    let url = format!("http://{}/status", status_server(204).await);
+    config.proxy_providers.insert(
+        "sub".into(),
+        proxy_provider(
+            vec![DIRECT.into()],
+            HealthCheckConfig {
+                enabled: true,
+                url: Some(url.clone()),
+                expected_status: Some(200),
+                ..Default::default()
+            },
+        ),
+    );
+    for (name, status) in [("Shared", 200), ("Local", 204)] {
+        let mut backup = ProxyGroup::new(name, GroupKind::Fallback, vec![DIRECT.into()]);
+        backup.url = Some(url.clone());
+        backup.expected_status = Some(status);
+        config.groups.insert(name.into(), backup);
+    }
+    let engine = Engine::new(config).unwrap();
+    engine.select_group("Shared", DIRECT).unwrap();
+    engine.select_group("Local", DIRECT).unwrap();
+    let state = engine.current();
+    assert!(state.group_health["Shared"].targets.is_empty());
+    let plan = &state.provider_health["sub"];
+    state
+        .check_targets("sub", &plan.nodes, &plan.settings, None)
+        .await;
+    assert_eq!(engine.group_fixed("Shared"), None);
+    assert_eq!(engine.group_fixed("Local").as_deref(), Some(DIRECT));
+}
+
+#[test]
+fn overlapping_health_rounds_can_expire_independent_fallbacks() {
+    let mut config = Config::default();
+    for name in ["First", "Second"] {
+        config
+            .groups
+            .insert(name.into(), group(name, GroupKind::Fallback));
+    }
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.select_group("First", DIRECT).unwrap();
+    engine.select_group("Second", REJECT).unwrap();
+    let start = state.group_selection.load_full();
+    engine.health().record(DIRECT, None);
+    state.clear_failed_fallbacks(start.manual_revision);
+    assert_eq!(engine.group_fixed("First"), None);
+    assert_eq!(engine.group_fixed("Second").as_deref(), Some(REJECT));
+    engine.health().record(REJECT, None);
+    state.clear_failed_fallbacks(start.manual_revision);
+    assert_eq!(engine.group_fixed("Second"), None);
+    assert_eq!(state.group_selection.load().revision, start.revision + 2);
+}
+
+#[test]
+fn failed_fallback_reads_are_pure_and_stale_health_cannot_clear_a_new_choice() {
+    let engine = engine(GroupKind::Fallback, &[DIRECT, REJECT]);
+    let state = engine.current();
+    engine.select_group("auto", REJECT).unwrap();
+    let stale = state.group_selection.load_full();
+    engine.clear_group_selection("auto").unwrap();
+    engine.select_group("auto", REJECT).unwrap();
+    let current = state.group_selection.load_full();
+    engine.health().record(REJECT, None);
+    state.clear_failed_fallbacks(stale.manual_revision);
+    assert_eq!(engine.group_now("auto").as_deref(), Some(DIRECT));
+    assert!(matches!(
+        state.provider_route("auto").unwrap().0,
+        ProxyOutbound::Direct
+    ));
+    assert_eq!(engine.group_fixed("auto").as_deref(), Some(REJECT));
+    assert!(Arc::ptr_eq(&current, &state.group_selection.load()));
+    state.retire();
+    state.clear_failed_fallbacks(current.manual_revision);
+    assert!(state.clear_group_selection("auto").is_err());
+    assert!(Arc::ptr_eq(&current, &state.group_selection.load()));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reload_recanonicalizes_valid_choices_and_drops_stale_or_read_only_ones() {
+    let mut config = Config::default();
+    for (name, kind) in [
+        ("Fast", GroupKind::UrlTest),
+        ("Backup", GroupKind::Fallback),
+    ] {
+        let mut group = group(name, kind);
+        group.lazy = Some(true);
+        config.groups.insert(name.into(), group);
+    }
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let mut server = server_without_listeners(&engine);
+    let old = engine.current();
+    engine.select_group("Fast", REJECT).unwrap();
+    engine.select_group("Backup", REJECT).unwrap();
+    let mut renamed = config.groups.remove("Fast").unwrap();
+    renamed.name = "fast".into();
+    renamed.members[1] = "Reject".into();
+    config.groups.insert("fast".into(), renamed);
+    server.reload(config.clone()).unwrap();
+    assert_eq!(engine.group_fixed("Fast").as_deref(), Some("Reject"));
+    assert_eq!(engine.group_fixed("Backup").as_deref(), Some(REJECT));
+    assert!(old.clear_group_selection("Fast").is_err());
+    config.groups.get_mut("fast").unwrap().members.pop();
+    config.groups.get_mut("Backup").unwrap().kind = GroupKind::LoadBalance;
+    server.reload(config).unwrap();
+    assert_eq!(engine.group_fixed("Fast"), None);
+    assert_eq!(engine.group_fixed("Backup"), None);
+}

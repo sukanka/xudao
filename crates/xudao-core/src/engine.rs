@@ -232,6 +232,8 @@ struct SelectorChoice {
 struct Selections {
     groups: HashMap<String, SelectorChoice>,
     revision: u64,
+    // Overlapping probe rounds must fence user edits, not each other's expirations.
+    manual_revision: u64,
 }
 
 impl Selections {
@@ -245,9 +247,10 @@ impl Selections {
         let mut next = Self {
             groups: HashMap::new(),
             revision: self.revision,
+            manual_revision: self.manual_revision,
         };
         for (name, group) in groups {
-            if group.kind != GroupKind::Select {
+            if group.kind == GroupKind::LoadBalance {
                 continue;
             }
             let retained = explicit.get(&name.to_ascii_lowercase()).and_then(|member| {
@@ -256,7 +259,11 @@ impl Selections {
                     .iter()
                     .find(|candidate| candidate.eq_ignore_ascii_case(member))
             });
-            if let Some(member) = retained.or_else(|| group.default_member()) {
+            let member = match group.kind {
+                GroupKind::Select => retained.or_else(|| group.default_member()),
+                _ => retained,
+            };
+            if let Some(member) = member {
                 next.groups.insert(
                     name.clone(),
                     SelectorChoice {
@@ -267,6 +274,20 @@ impl Selections {
             }
         }
         next
+    }
+
+    fn fixed(&self, name: &str) -> Option<&String> {
+        self.groups
+            .get(name)
+            .filter(|choice| choice.explicit)
+            .map(|choice| &choice.member)
+    }
+
+    fn preference(&self, name: &str, group: &ProxyGroup) -> Option<&String> {
+        match group.kind {
+            GroupKind::UrlTest | GroupKind::Fallback => self.fixed(name),
+            GroupKind::Select | GroupKind::LoadBalance => None,
+        }
     }
 
     fn member<'a>(&'a self, name: &str, group: &'a ProxyGroup) -> Option<&'a String> {
@@ -2710,17 +2731,23 @@ impl EngineState {
         let first = group.members.first()?;
         let health = self.group_health_view(canonical, group);
         self.activate_group(canonical);
+        let preference = selected.preference(canonical, group);
+        let alive =
+            |member: &str| self.member_alive(member, 0, health, preference.map(|_| selected));
+        if let Some(member) = preference.filter(|member| alive(member)) {
+            return Some(member.clone());
+        }
         match group.kind {
             GroupKind::Select => selected.member(canonical, group).cloned(),
             GroupKind::UrlTest => {
                 if let Some(current) = self.shared.health.selected(canonical)
-                    && self.member_alive(&current, 0, health)
+                    && alive(&current)
                 {
                     return Some(current);
                 }
                 let mut best: Option<(String, u32)> = None;
                 for member in &group.members {
-                    if !self.member_alive(member, 0, health) {
+                    if !alive(member) {
                         continue;
                     }
                     let delay = self
@@ -2736,7 +2763,7 @@ impl EngineState {
                 group
                     .members
                     .iter()
-                    .find(|member| self.member_alive(member, 0, health))
+                    .find(|member| alive(member))
                     .unwrap_or(first)
                     .clone(),
             ),
@@ -2744,7 +2771,7 @@ impl EngineState {
                 let alive: Vec<&String> = group
                     .members
                     .iter()
-                    .filter(|member| self.member_alive(member, 0, health))
+                    .filter(|member| alive(member))
                     .collect();
                 let members: Vec<&String> = if alive.is_empty() {
                     group.members.iter().collect()
@@ -2829,7 +2856,13 @@ impl EngineState {
         self.shared.health.status(canonical)
     }
 
-    fn member_alive(&self, name: &str, depth: usize, health: HealthView<'_>) -> bool {
+    fn member_alive(
+        &self,
+        name: &str,
+        depth: usize,
+        health: HealthView<'_>,
+        preferred_path: Option<&Selections>,
+    ) -> bool {
         if depth > 16 {
             return false;
         }
@@ -2841,10 +2874,19 @@ impl EngineState {
             if health.activate_nested_groups {
                 self.activate_group(canonical);
             }
+            // An unused sibling cannot make a preferred selector's route healthy.
+            // Ordinary automatic ranking keeps its existing aggregate group view.
+            if group.kind == GroupKind::Select
+                && let Some(selected) = preferred_path
+            {
+                return selected.member(canonical, group).is_some_and(|member| {
+                    self.member_alive(member, depth + 1, health, preferred_path)
+                });
+            }
             group
                 .members
                 .iter()
-                .any(|member| self.member_alive(member, depth + 1, health))
+                .any(|member| self.member_alive(member, depth + 1, health, preferred_path))
         })
     }
 
@@ -2867,6 +2909,13 @@ impl EngineState {
         if health.activate_nested_groups {
             self.activate_group(canonical);
         }
+        let preference = selected.preference(canonical, group);
+        let alive = |member: &str| {
+            self.member_alive(member, depth + 1, health, preference.map(|_| selected))
+        };
+        if let Some(member) = preference.filter(|member| alive(member)) {
+            return self.member_delay(member, depth + 1, health, selected);
+        }
         match group.kind {
             GroupKind::Select => {
                 let member = selected.member(canonical, group)?;
@@ -2875,7 +2924,7 @@ impl EngineState {
             GroupKind::Fallback => group
                 .members
                 .iter()
-                .find(|member| self.member_alive(member, depth + 1, health))
+                .find(|member| alive(member))
                 .and_then(|member| self.member_delay(member, depth + 1, health, selected))
                 .or_else(|| {
                     group
@@ -2886,7 +2935,7 @@ impl EngineState {
             GroupKind::UrlTest | GroupKind::LoadBalance => group
                 .members
                 .iter()
-                .filter(|member| self.member_alive(member, depth + 1, health))
+                .filter(|member| alive(member))
                 .filter_map(|member| self.member_delay(member, depth + 1, health, selected))
                 .min(),
         }
@@ -3213,7 +3262,7 @@ impl EngineState {
 
     /// Whether an outbound or group currently has a healthy route.
     fn is_alive(&self, name: &str) -> bool {
-        self.member_alive(name, 0, self.activate_health(name))
+        self.member_alive(name, 0, self.activate_health(name), None)
     }
 
     /// Latest delay in milliseconds for an outbound or group.
@@ -3282,7 +3331,7 @@ impl EngineState {
         let (canonical, group) = self
             .find_group(name)
             .ok_or_else(|| format!("unknown proxy group `{name}`"))?;
-        if group.kind != GroupKind::Select {
+        if group.kind == GroupKind::LoadBalance {
             return Err(format!("proxy group `{name}` is not a selector"));
         }
         let member = group
@@ -3290,6 +3339,24 @@ impl EngineState {
             .iter()
             .find(|candidate| candidate.eq_ignore_ascii_case(member))
             .ok_or_else(|| format!("proxy group `{name}` has no member `{member}`"))?;
+        self.write_group_selection(canonical, Some(member))
+    }
+
+    fn clear_group_selection(&self, name: &str) -> Result<(), String> {
+        let (canonical, group) = self
+            .find_group(name)
+            .ok_or_else(|| format!("unknown proxy group `{name}`"))?;
+        if !matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback) {
+            return Err(format!("proxy group `{name}` is not an automatic selector"));
+        }
+        self.write_group_selection(canonical, None)
+    }
+
+    fn write_group_selection(
+        &self,
+        canonical: &str,
+        member: Option<&String>,
+    ) -> Result<(), String> {
         // Also serialize writers before a running server has been registered.
         let active = self
             .generation_active
@@ -3299,24 +3366,30 @@ impl EngineState {
             return Err("proxy group belongs to a retired generation".into());
         }
         let selected = self.group_selection.load();
-        if selected
-            .groups
-            .get(canonical)
-            .is_some_and(|choice| choice.explicit && choice.member == *member)
-        {
+        if selected.fixed(canonical) == member {
             return Ok(());
         }
-        let mut selected = Selections::clone(&selected);
-        selected.groups.insert(
-            canonical.to_owned(),
-            SelectorChoice {
-                member: member.clone(),
-                explicit: true,
-            },
-        );
-        selected.revision = selected.revision.wrapping_add(1);
-        self.group_selection.store(Arc::new(selected));
+        let mut next = Selections::clone(&selected);
+        if let Some(member) = member {
+            next.groups.insert(
+                canonical.to_owned(),
+                SelectorChoice {
+                    member: member.clone(),
+                    explicit: true,
+                },
+            );
+        } else {
+            next.groups.remove(canonical);
+        }
+        next.manual_revision = next.manual_revision.wrapping_add(1);
+        self.publish_selections(next);
         Ok(())
+    }
+
+    // Callers hold the generation write guard through publication.
+    fn publish_selections(&self, mut next: Selections) {
+        next.revision = next.revision.wrapping_add(1);
+        self.group_selection.store(Arc::new(next));
     }
 
     async fn run_group_health_loop(&self, name: &str) {
@@ -3359,6 +3432,8 @@ impl EngineState {
         group: Option<&GroupHealthPlan>,
     ) {
         let semaphore = &self.shared.health_probes;
+        let manual_revision = self.group_selection.load().manual_revision;
+        let mut failed = false;
         let mut targets = targets.iter();
         let mut tasks = JoinSet::new();
         loop {
@@ -3414,6 +3489,7 @@ impl EngineState {
                 ),
                 Err(error) => {
                     tracing::debug!(%owner, outbound = %name, %error, "health check failed");
+                    failed = true;
                     None
                 }
             };
@@ -3428,6 +3504,49 @@ impl EngineState {
                 .filter(|plan| plan.overrides.contains(&name))
                 .map_or(&*self.shared.health, |plan| &plan.observations);
             health.record(&name, delay);
+        }
+        if failed {
+            self.clear_failed_fallbacks(manual_revision);
+        }
+    }
+
+    fn clear_failed_fallbacks(&self, manual_revision: u64) {
+        // Both provider and group probes can update shared health. Recheck each
+        // preference against its own observations, without waking lazy groups.
+        if self.group_selection.load().groups.is_empty() {
+            return;
+        }
+        // Never upgrade a probe's read guard. Fence retirement, recovery and
+        // newer dashboard choices (including clear followed by re-selection).
+        let active = self
+            .generation_active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let selected = self.group_selection.load();
+        if !*active || selected.manual_revision != manual_revision {
+            return;
+        }
+        let mut next = None;
+        for (name, choice) in &selected.groups {
+            let Some(group) = self
+                .groups
+                .get(name)
+                .filter(|group| choice.explicit && group.kind == GroupKind::Fallback)
+            else {
+                continue;
+            };
+            let health = HealthView {
+                activate_nested_groups: false,
+                ..self.group_health_view(name, group)
+            };
+            if !self.member_alive(&choice.member, 0, health, Some(&selected)) {
+                next.get_or_insert_with(|| Selections::clone(&selected))
+                    .groups
+                    .remove(name);
+            }
+        }
+        if let Some(next) = next {
+            self.publish_selections(next);
         }
     }
 
@@ -3498,7 +3617,7 @@ impl EngineState {
         let fastest = group
             .members
             .iter()
-            .filter(|member| self.member_alive(member, 0, health))
+            .filter(|member| self.member_alive(member, 0, health, None))
             .filter_map(|member| {
                 self.member_delay(member, 0, health, &selected)
                     .map(|delay| (member.clone(), delay))
@@ -3514,7 +3633,7 @@ impl EngineState {
             .health
             .selected(canonical)
             .and_then(|current| {
-                if !self.member_alive(&current, 0, health) {
+                if !self.member_alive(&current, 0, health, None) {
                     return None;
                 }
                 let current_delay = self
@@ -3652,6 +3771,13 @@ impl Engine {
         self.current().group_now(name)
     }
 
+    /// Explicit preference in the group's configured spelling, independent of health.
+    pub fn group_fixed(&self, name: &str) -> Option<String> {
+        let state = self.current();
+        let (canonical, _) = state.find_group(name)?;
+        state.group_selection.load().fixed(canonical).cloned()
+    }
+
     pub fn health(&self) -> &HealthState {
         &self.shared.health
     }
@@ -3754,13 +3880,26 @@ impl Engine {
         self.current().health_entry(name)
     }
 
+    /// Select a member, or prefer it while healthy in a URL-test or fallback group.
     pub fn select_group(&self, name: &str, member: &str) -> Result<(), String> {
+        self.update_group_selection(|state| state.select_group(name, member))
+    }
+
+    /// Return a URL-test or fallback group to automatic selection.
+    pub fn clear_group_selection(&self, name: &str) -> Result<(), String> {
+        self.update_group_selection(|state| state.clear_group_selection(name))
+    }
+
+    fn update_group_selection(
+        &self,
+        update: impl FnOnce(&EngineState) -> Result<(), String>,
+    ) -> Result<(), String> {
         let live = self.running();
         let _generation = live.as_ref().map(|live| {
             live.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        self.current().select_group(name, member)
+        update(&self.current())
     }
 }
 
@@ -4757,6 +4896,7 @@ mod tests {
 
     use super::*;
 
+    mod auto_choice;
     mod dns;
     #[cfg(target_os = "linux")]
     mod fake_ip;
