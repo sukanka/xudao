@@ -74,7 +74,7 @@ systemd 的 pacman 钩子会应用 sysusers 和 tmpfiles 文件。软件包不�
 发布前，`build-arch.sh` 核对文件名和 `.PKGINFO` 中的版本、发行号及主机架构，并检查文件清单、属主、权限、ELF 文件头、服务账号、能力集以及 sysusers 和 tmpfiles 条目。包内不得包含 `/etc` 或 `/var`，且 `.INSTALL` 必须与已提交的 `xudao.install` 逐字节一致。可以手动检查本地构建的包。
 
 ```sh
-candidate=./target/packages/xudao-0.1.2-1-x86_64.pkg.tar.zst
+candidate=./target/packages/xudao-0.1.3-1-x86_64.pkg.tar.zst
 bsdtar -xOf "$candidate" .PKGINFO
 bsdtar -xOf "$candidate" .INSTALL
 bsdtar -tvf "$candidate"
@@ -107,7 +107,7 @@ systemd 会按需启动 `xudao-process@<uid>.service`。
 **升级前**保留旧软件包，妥善备份 `/etc/xudao` 和 `/var/lib/xudao`。此时 `/usr/bin/xudao` 仍是旧版本，应从可信的候选软件包中提取新程序，用它检查当前配置。临时目录所在的文件系统必须允许执行程序，且 `xudao` 账号要能访问该路径。以服务账号在单元指定的工作目录中运行 `check --offline`。若覆盖过 `-d` 或 `-f`，请使用服务实际采用的参数。随包提供的 `-d /etc/xudao` 会在 `/etc/xudao` 下解析文件型 provider 的相对路径，在 `/var/lib/xudao` 下查找相对路径的 HTTP 缓存、托管地理数据和命令行程序的 profile。
 
 ```sh
-previous=./target/packages/xudao-0.1.1-1-x86_64.pkg.tar.zst
+previous=./target/packages/xudao-0.1.2-1-x86_64.pkg.tar.zst
 check_arch_package() (
     work=$(mktemp -d /var/tmp/xudao-check.XXXXXX) || exit 1
     trap 'rm -rf -- "$work"' EXIT
