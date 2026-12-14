@@ -929,7 +929,7 @@ impl Resolver {
             if direct_only && server.effective_proxy().is_some() {
                 continue;
             }
-            let servers: Vec<Nameserver> = match &server.kind {
+            let servers = match &server.kind {
                 NameserverKind::System => {
                     if self.system.servers.is_empty() {
                         remember_dns_error(
@@ -938,14 +938,16 @@ impl Resolver {
                         );
                         continue;
                     }
-                    self.system.servers.clone()
+                    self.system.servers.as_slice()
                 }
-                _ => vec![server.clone()],
+                _ => std::slice::from_ref(server),
             };
-            for nameserver in &servers {
-                if direct_only && nameserver.effective_proxy().is_some() {
-                    continue;
-                }
+            for endpoint in servers {
+                // The system file supplies addresses, not routing decisions.
+                let nameserver = &Nameserver {
+                    kind: endpoint.kind.clone(),
+                    proxy: server.proxy.clone(),
+                };
                 attempted = true;
                 let label = nameserver.to_string();
                 let mut budget = self.connect_timeout + self.read_timeout;
@@ -2174,6 +2176,9 @@ where
 
 #[cfg(all(test, not(target_os = "android")))]
 mod protection_tests;
+
+#[cfg(test)]
+mod routing_tests;
 
 #[cfg(test)]
 mod tests {
