@@ -468,9 +468,10 @@ listen = "127.0.0.1:7890"
 # proxies = ["ss", "tuic"]
 
 ## Automatic groups skip UDP-ineligible routes. For UDP/443, url-test prefers
-## its current TCP choice when usable. A fixed member is used while available,
-## regardless of cooling. Explicit selections do not silently fall back to
-## DIRECT. Probes measure HTTP, not UDP reachability.
+## its current TCP choice when it is healthy, UDP-capable, and not cooling;
+## otherwise it uses its normal UDP fallback. A fixed member in an automatic
+## group follows the same rule. A `select` group does not fall back to DIRECT.
+## Probes measure HTTP, not UDP reachability.
 
 ## 7. Rule providers ----------------------------------------------------------
 

@@ -2614,7 +2614,8 @@ returns the group or `404` if `GLOBAL` is a standalone outbound.
 - `PUT /proxies/{name}` changes the selected member without switching modes.
   For `select`, `url-test`, and `fallback` groups, send a name from `all`, for
   example `{"name":"auto"}`. Success returns `200 OK` with `{}`.
-  `PUT /proxies/GLOBAL` works only when `type` is `Selector`.
+  `PUT /proxies/GLOBAL` follows the configured group kind; a standalone
+  `GLOBAL` outbound is not selectable.
 - A `PUT` on a `url-test` or `fallback` group stores a fixed preference.
   `fixed` reports that member, or an empty string while the group is automatic.
   `now` still reports the actual route, which can differ while health fallback
@@ -2622,12 +2623,13 @@ returns the group or `404` if `GLOBAL` is a standalone outbound.
   selection, and returns `204 No Content`; only these two automatic group types
   support it. `load-balance` groups cannot be pinned manually.
 - A `url-test` group keeps a fixed preference while its member is unhealthy and
-  resumes that preference when health recovers. A `fallback` group drops the
-  preference when the fixed member fails and resumes automatic selection.
+  resumes that preference when health recovers. A `fallback` group clears the
+  preference after the fixed member's health checks reach the configured
+  `max-failed-times` threshold and resumes automatic selection.
 - A fixed member applies to new flows; existing connections keep their member.
-  For UDP, the fixed member is used while it is available and can carry UDP;
-  cooling does not override the explicit choice. If it is unavailable or
-  cannot carry UDP, the group uses its UDP-aware order.
+  For UDP, an automatic group honors the fixed member only while it is healthy,
+  UDP-capable, and not cooling; otherwise the normal UDP fallback order applies.
+  A `select` group uses its chosen member as-is.
 - `PATCH /configs` accepts `{"mode":"global"}`, `{"mode":"rule"}` or
   `{"mode":"direct"}`. Success returns `204 No Content`, including when the
   requested mode is already active. Only new TCP connections and UDP flows

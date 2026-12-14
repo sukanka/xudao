@@ -124,13 +124,16 @@ name, then the first proxy by name, then `DIRECT`.
 preference; `DELETE /proxies/<name>` clears it, resumes automatic selection,
 and returns `204`. `load-balance` groups are not selectable. A `url-test`
 preference resumes when the member recovers, while a `fallback` preference is
-dropped after a failure. Changes apply to new flows, and existing connections
-keep their member. For UDP, a fixed member is used while it is available and
-UDP-capable; cooling does not override it. `PUT /proxies/GLOBAL` works only
-when `type` is `Selector`; pick a name from `all` to change the current member
-(`now`). `PATCH /configs` sets `rule`, `global`, or `direct` for new flows and
-returns `204` even if the mode is already active. Existing flows keep their
-routes and the configuration file stays unchanged.
+cleared after the fixed member's health checks reach the configured
+`max-failed-times` threshold. Changes apply to new flows, and existing
+connections keep their member. For UDP, an automatic group honors the fixed
+member only while it is healthy, UDP-capable, and not cooling; otherwise the
+normal UDP fallback order applies. A `select` group uses its chosen member
+as-is. When `GLOBAL` is a group, `PUT /proxies/GLOBAL` follows its configured
+kind (`Selector`, `url-test`, or `fallback`); pick a name from `all` to change
+the current member (`now`). `PATCH /configs` sets `rule`, `global`, or `direct`
+for new flows and returns `204` even if the mode is already active. Existing
+flows keep their routes and the configuration file stays unchanged.
 
 Mode changes work after optional eBPF fallback. If the requested mode conflicts
 with `ebpf.require = true` or xudao cannot switch safely, PATCH returns

@@ -108,10 +108,11 @@ HTTP 429。写入超时 5 秒后断开连接。
 对 `select`、`url-test` 和 `fallback` 组，可用 `PUT /proxies/<name>` 发送
 `{"name":"<成员>"}` 更换成员，路由模式保持不变，成功返回 `200` 和 `{}`。对 `url-test` 和
 `fallback` 组，这会保存固定偏好；`DELETE /proxies/<name>` 清除偏好、恢复自动选择并返回 `204`。
-`load-balance` 组不可选择。`url-test` 在成员恢复健康后继续使用固定偏好，`fallback` 在成员失败后
-丢弃偏好。变更只影响新流量，已有连接保持原成员。UDP 在成员可用且支持 UDP 时使用固定成员，
-冷却状态不会覆盖显式选择。仅当 `type` 为 `Selector` 时，才能用 `PUT /proxies/GLOBAL`
-选择 `all` 中的成员。
+`load-balance` 组不可选择。`url-test` 在成员恢复健康后继续使用固定偏好，`fallback` 在固定成员的健康检查达到
+配置的 `max-failed-times` 阈值后清除偏好。变更只影响新流量，已有连接保持原成员。对自动组，UDP 仅在固定成员
+健康、支持 UDP 且不在冷却期时使用该成员，否则按正常的 UDP 回退顺序选择；`select` 组按原样使用选定成员。
+当 `GLOBAL` 为代理组时，`PUT /proxies/GLOBAL` 按其配置类型（`Selector`、`url-test` 或 `fallback`）工作，
+从 `all` 中选择成员以更改当前成员（`now`）。
 `PATCH /configs` 可将新连接和 UDP 流的路由模式切换为 `rule`、`global` 或 `direct`。
 切换成功或重复设置当前模式均返回 `204`。已有流量沿用原来的路由，切换结果不会写回配置文件。
 

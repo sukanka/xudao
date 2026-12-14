@@ -621,9 +621,11 @@ xudao 暂不支持 mihomo 顶层的 `authentication`、`lan-allowed-ips` 和 `la
   自动选择时为空字符串；`now` 仍返回实际路由，健康回退生效时可能与 `fixed` 不同。
   `DELETE /proxies/{name}` 清除偏好、恢复自动选择并返回 `204 No Content`，只有这两种自动组支持该操作，
   `load-balance` 组不能手动固定。`url-test` 组在成员恢复健康后继续使用固定偏好，
-  `fallback` 组在固定成员失败后丢弃偏好。固定偏好只影响新流量，已有连接保持原成员；
-  UDP 在成员可用且支持 UDP 时使用固定成员，冷却状态不会覆盖显式选择。
-  仅当 `type` 为 `Selector` 时，才能用 `PUT /proxies/GLOBAL` 选择 `all` 中的成员。
+  `fallback` 组在固定成员的健康检查达到配置的 `max-failed-times` 阈值后清除偏好。
+  固定偏好只影响新流量，已有连接保持原成员；
+  对自动组，UDP 仅在固定成员健康、支持 UDP 且不在冷却期时使用该成员，否则按正常的 UDP 回退顺序选择；
+  `select` 组按原样使用选定成员。
+  当 `GLOBAL` 为代理组时，`PUT /proxies/GLOBAL` 按其配置类型（`Selector`、`url-test` 或 `fallback`）工作。
 - `PATCH /configs` 接受 `{"mode":"global"}`、`{"mode":"rule"}` 或 `{"mode":"direct"}`。
   切换成功或重复设置当前模式均返回 `204 No Content`。只有新建的 TCP 连接和 UDP 流使用新路由，
   切换结果不会写回配置文件。
