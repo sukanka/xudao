@@ -5,7 +5,7 @@ mod live;
 mod mutation;
 mod provider_update;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use axum::{RequestExt, Router};
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -419,36 +419,72 @@ async fn update_configs(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const GLOBAL: &str = "GLOBAL";
+
+// Take each live declaration once, then fill gaps in deterministic map order.
+fn configured_group_names(config: &Config) -> impl Iterator<Item = &str> {
+    let mut remaining: HashSet<_> = config.groups.keys().map(String::as_str).collect();
+    config
+        .group_order
+        .iter()
+        .chain(config.groups.keys())
+        .filter_map(move |name| remaining.take(name.as_str()))
+}
+
+fn group_entries<'a>(
+    state: &'a ApiState,
+    config: &'a Config,
+    groups: &'a BTreeMap<String, ProxyGroup>,
+) -> impl Iterator<Item = (&'a str, Value)> {
+    let implicit_global = (!config.groups.contains_key(GLOBAL)).then_some(GLOBAL);
+    configured_group_names(config)
+        .chain(implicit_global)
+        .filter_map(move |name| {
+            let group = groups.get(name)?;
+            Some((name, group_json(state, config, name, group)))
+        })
+}
+
+#[derive(Serialize)]
+struct ProxyList<T> {
+    proxies: T,
+}
+
+struct ProxyMap(Arc<ApiState>);
+
+impl Serialize for ProxyMap {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let state = &self.0;
+        let view = state.engine.proxy_view();
+        let outbounds =
+            view.config().outbounds.iter().map(|(name, outbound)| {
+                (name.as_str(), outbound_json(state, name, Some(outbound)))
+            });
+        // Going through serde_json::Value here would sort the keys again.
+        serializer.collect_map(outbounds.chain(group_entries(state, view.config(), view.groups())))
+    }
+}
+
 async fn proxies(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ProxyList<ProxyMap>>, StatusCode> {
     authorize(&state, &headers)?;
-    let view = state.engine.proxy_view();
-    let mut proxies = Map::new();
-
-    for (name, outbound) in &view.config().outbounds {
-        proxies.insert(name.clone(), outbound_json(&state, name, Some(outbound)));
-    }
-    for (name, group) in view.groups() {
-        proxies.insert(name.clone(), group_json(&state, name, group));
-    }
-
-    Ok(Json(json!({ "proxies": proxies })))
+    Ok(Json(ProxyList {
+        proxies: ProxyMap(state),
+    }))
 }
 
 async fn groups(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ProxyList<Vec<Value>>>, StatusCode> {
     authorize(&state, &headers)?;
     let view = state.engine.proxy_view();
-    let groups: Vec<_> = view
-        .groups()
-        .iter()
-        .map(|(name, group)| group_json(&state, name, group))
+    let proxies = group_entries(&state, view.config(), view.groups())
+        .map(|(_, group)| group)
         .collect();
-    Ok(Json(json!({ "proxies": groups })))
+    Ok(Json(ProxyList { proxies }))
 }
 
 async fn group(
@@ -461,9 +497,11 @@ async fn group(
     // The singular group endpoint otherwise requires the exact configured spelling.
     let found = view
         .find_group(&name)
-        .filter(|(canonical, _)| *canonical == name || name.eq_ignore_ascii_case("GLOBAL"));
+        .filter(|(canonical, _)| *canonical == name || name.eq_ignore_ascii_case(GLOBAL));
     Ok(match found {
-        Some((canonical, group)) => Json(group_json(&state, canonical, group)).into_response(),
+        Some((canonical, group)) => {
+            Json(group_json(&state, view.config(), canonical, group)).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "message": "Resource not found" })),
@@ -483,7 +521,7 @@ async fn proxy(
         return Ok(Json(outbound_json(&state, canonical, Some(outbound))));
     }
     let (canonical, group) = view.find_group(&name).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(group_json(&state, canonical, group)))
+    Ok(Json(group_json(&state, view.config(), canonical, group)))
 }
 
 fn outbound_json(state: &ApiState, name: &str, outbound: Option<&Outbound>) -> Value {
@@ -497,7 +535,7 @@ fn outbound_json(state: &ApiState, name: &str, outbound: Option<&Outbound>) -> V
     })
 }
 
-fn group_json(state: &ApiState, name: &str, group: &ProxyGroup) -> Value {
+fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup) -> Value {
     let now = state.engine.group_now(name).unwrap_or_default();
     // The engine records health per outbound. A group's delay and history
     // therefore reflect its currently selected member.
@@ -517,11 +555,21 @@ fn group_json(state: &ApiState, name: &str, group: &ProxyGroup) -> Value {
         "name": name,
         "type": group.kind.clash_type(),
         "now": now,
-        "all": group.members,
         "alive": state.engine.is_alive(name),
         "delay": delay,
         "history": history,
     });
+    value["all"] = if name == GLOBAL && !config.groups.contains_key(GLOBAL) {
+        // Only reorder the display: the first runtime member sets the default route.
+        let nodes = group
+            .members
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !config.groups.contains_key(*name));
+        configured_group_names(config).chain(nodes).collect()
+    } else {
+        json!(group.members)
+    };
     if let Some(icon) = &group.icon
         && let Some(object) = value.as_object_mut()
     {
@@ -1557,6 +1605,26 @@ mod tests {
         assert_eq!(value["interface-name"], "eth0");
         assert_eq!(value["routing-mark"], 100);
         assert_eq!(value["sniffing"], true);
+    }
+
+    #[test]
+    fn group_order_skips_stale_and_duplicate_names_then_fills_gaps() {
+        let mut config = Config::default();
+        for name in ["c", "a", "b"] {
+            config.groups.insert(
+                name.into(),
+                ProxyGroup::new(name, GroupKind::Select, vec!["DIRECT".into()]),
+            );
+        }
+        assert_eq!(
+            configured_group_names(&config).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        config.group_order = ["missing", "c", GLOBAL, "c"].map(String::from).into();
+        assert_eq!(
+            configured_group_names(&config).collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
     }
 
     #[tokio::test]
