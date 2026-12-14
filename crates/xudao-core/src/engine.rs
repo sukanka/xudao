@@ -2228,7 +2228,14 @@ impl EngineState {
         .with_socket_policy(sockets.clone())
         .with_tcp_options(tcp_options_for(&config));
         let sniffer = SnifferSettings::from_config(&config.sniffer);
-        tracing::debug!(mark = ?outbound_mark, sniffer = ?sniffer.is_some(), "engine configured");
+        tracing::debug!(
+            mark = ?outbound_mark,
+            sniffer = sniffer.is_some(),
+            dns_enabled = config.dns.enable,
+            dns_strict = config.dns.strict,
+            dns_respect_rules = config.dns.respect_rules,
+            "engine configured"
+        );
         let mut state = Self {
             config: Arc::new(config),
             rules,
@@ -3064,9 +3071,9 @@ impl EngineState {
         port: u16,
         network: Network,
     ) -> Result<(&str, &ProxyOutbound, Target), DnsError> {
-        let target_host = match host.parse::<IpAddr>() {
-            Ok(address) => TargetHost::Ip(address),
-            Err(_) => TargetHost::Domain(host.to_string()),
+        let target_host = match dns_upstream_ip(host) {
+            Some(address) => TargetHost::Ip(address),
+            None => TargetHost::Domain(host.to_string()),
         };
         let target = Target::new(target_host, port).map_err(|error| {
             DnsError::Resolve(format!(
@@ -4108,6 +4115,34 @@ impl udp::QueuedUdpHandler for Engine {
     }
 }
 
+fn dns_upstream_ip(host: &str) -> Option<IpAddr> {
+    // URL hosts can retain the brackets around IPv6 literals.
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse()
+        .ok()
+}
+
+fn dns_rule_flow(host: &str, port: u16, network: Network) -> Flow<'_> {
+    // Match only the endpoint as configured. Resolving a hostname here could
+    // re-enter the very DNS policy whose upstream we are selecting.
+    let dst_ip = dns_upstream_ip(host);
+    Flow {
+        domain: dst_ip.is_none().then_some(host),
+        dst_ip,
+        dst_port: port,
+        network,
+        src_ip: None,
+        src_port: 0,
+        inbound: None,
+        inbound_port: 0,
+        process_name: None,
+        process_path: None,
+        uid: None,
+    }
+}
+
 struct EngineDnsDialer {
     engine: OnceLock<Weak<EngineState>>,
 }
@@ -4138,6 +4173,36 @@ impl DnsDialer for EngineDnsDialer {
         // All routes use Dialer, including DIRECT bootstrap. Unsupported
         // library-owned socket paths are rejected by the outbound itself.
         true
+    }
+
+    fn select_upstream(
+        &self,
+        selector: Option<&str>,
+        host: &str,
+        port: u16,
+        udp: bool,
+    ) -> Result<String, DnsError> {
+        let engine = self.engine()?;
+        let network = if udp { Network::Udp } else { Network::Tcp };
+        let (source, proxy) = match selector {
+            Some(proxy) => ("selector", proxy),
+            None => match engine.mode() {
+                Mode::Direct => ("direct", DIRECT),
+                Mode::Global => ("global", GLOBAL),
+                Mode::Rule => {
+                    let flow = dns_rule_flow(host, port, network);
+                    let proxy = engine.rules.route(&flow).ok_or_else(|| {
+                        DnsError::Resolve("no rule matched the DNS upstream".into())
+                    })?;
+                    ("rule", proxy)
+                }
+            },
+        };
+        let (name, outbound, _) = engine.dns_route(proxy, host, port, network)?;
+        let direct = matches!(outbound, ProxyOutbound::Direct);
+        tracing::debug!(target: "xudao_dns", source, ?network, direct, "selected DNS upstream route");
+        // A named DIRECT alias must not look like a proxy to strict DNS.
+        Ok(if direct { DIRECT } else { name }.to_owned())
     }
 
     async fn dial(&self, proxy: Option<&str>, host: &str, port: u16) -> Result<BoxedIo, DnsError> {
@@ -4356,7 +4421,7 @@ fn build_resolver(
     let mut nameservers = dns_server_values(&dns.nameservers);
     let mut proxy_server_nameservers = dns_server_values(&dns.proxy_server_nameservers);
     let mut fallback = dns_server_values(&dns.fallback);
-    if !dns.enable && !nameservers.iter().any(|value| !is_system_server(value)) {
+    if !dns.strict && !dns.enable && nameservers.iter().all(|value| is_system_server(value)) {
         // DNS is disabled, but hostnames still need resolution. Prefer the
         // system resolver locally, falling back to public defaults.
         if nameservers.is_empty() {
@@ -4375,6 +4440,8 @@ fn build_resolver(
     }
 
     let options = ResolverOptions {
+        strict: dns.strict,
+        respect_rules: dns.respect_rules,
         mode: if dns.enable && dns.mode == ConfigDnsMode::FakeIp {
             DnsMode::FakeIp
         } else {
@@ -4653,6 +4720,7 @@ mod tests {
 
     use super::*;
 
+    mod dns;
     #[cfg(target_os = "linux")]
     mod fake_ip;
     #[cfg(target_os = "linux")]
