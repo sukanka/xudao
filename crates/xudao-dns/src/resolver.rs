@@ -764,8 +764,13 @@ impl Resolver {
                 );
                 Some(synth_response(request, Some(record)))
             }
-            // Fake-IP mode returns an empty NOERROR AAAA answer.
-            RecordType::AAAA if self.fake_eligible(name) => Some(synth_response(request, None)),
+            // Fake-IP mode returns an empty NOERROR answer for AAAA so clients
+            // fall back to the synthesized A record. HTTPS/SVCB carry ipv4hint
+            // and ipv6hint addresses, so forwarding them would leak real
+            // addresses outside the fake map; suppress them too (mihomo parity).
+            RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB if self.fake_eligible(name) => {
+                Some(synth_response(request, None))
+            }
             _ => None,
         }
     }
