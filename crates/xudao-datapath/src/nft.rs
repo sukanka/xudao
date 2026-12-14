@@ -91,11 +91,36 @@ impl DnsListener {
                 udp.remove_loopback(localhost);
             }
         }
-        Self {
+        let listener = Self {
             port: listen.port(),
             tcp,
             udp,
+        };
+        let DnsRedirect {
+            udp_v4,
+            udp_v6,
+            tcp_v4,
+            tcp_v6,
+            ..
+        } = listener.redirect();
+        tracing::info!(
+            udp_v4,
+            udp_v6,
+            tcp_v4,
+            tcp_v6,
+            "local DNS redirect coverage"
+        );
+        if !(udp_v4 && udp_v6 && tcp_v4 && tcp_v6) {
+            tracing::warn!(
+                code = "dns.redirect.unavailable",
+                udp_v4,
+                udp_v6,
+                tcp_v4,
+                tcp_v6,
+                "local port 53 traffic will be dropped for uncovered families and transports"
+            );
         }
+        listener
     }
 
     pub(crate) fn redirect(self) -> DnsRedirect {
