@@ -31,7 +31,7 @@ use xudao_proxy::udp::{
     self, InboundPackets, OutboundReplies, Queued, QueuedUdpHandler, UDP_CHANNEL_CAPACITY,
     UDP_IDLE_TIMEOUT, UdpFlow, UdpQueues, UdpSession,
 };
-use xudao_proxy::{ConnectionMeta, InboundType, Target, TargetHost, TrafficHandler};
+use xudao_proxy::{ConnectionMeta, InboundType, ProxyError, Target, TargetHost, TrafficHandler};
 
 use crate::nft::{self, UdpCapture};
 use crate::tproxy;
@@ -976,6 +976,9 @@ impl ActiveFlow {
         let FlowKey { client, target } = self.key;
         match result {
             Ok(()) => tracing::debug!(%client, %target, "UDP flow closed"),
+            Err(ProxyError::Rejected) => {
+                tracing::debug!(%client, %target, "UDP flow rejected")
+            }
             Err(error) => tracing::debug!(%client, %target, %error, "UDP flow closed with error"),
         }
     }
