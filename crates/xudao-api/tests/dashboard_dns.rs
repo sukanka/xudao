@@ -469,6 +469,73 @@ proxy-groups:
     assert_eq!(global["now"], "REJECT");
 }
 
+async fn put_member(addr: SocketAddr, path: &str, member: &str, status: u16) -> Value {
+    let body = json!({"name": member}).to_string();
+    let headers = format!(
+        "{BEARER}Content-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    let response = call_with_body(addr, "PUT", path, &headers, &body, status).await;
+    serde_json::from_str(&response).unwrap()
+}
+
+async fn assert_automatic_choice(addr: SocketAddr, name: &str, fixed: &str, now: &str) {
+    let group = get(addr, &format!("/group/{name}")).await;
+    assert_eq!(group["fixed"], fixed, "{group}");
+    assert_eq!(group["now"], now, "{group}");
+    assert_eq!(get(addr, &format!("/proxies/{name}")).await, group);
+    assert_eq!(get(addr, "/proxies").await["proxies"][name], group);
+    let listing = get(addr, "/group").await;
+    assert!(
+        listing["proxies"].as_array().unwrap().contains(&group),
+        "missing {group} in {listing}"
+    );
+}
+
+#[tokio::test]
+async fn url_test_and_fallback_accept_authenticated_overrides_and_resume_on_delete() {
+    let server = yaml_dashboard(DASHBOARD_GROUPS).await;
+    let addr = server.address();
+    for (name, kind) in [("Z-auto", "URLTest"), ("B-backup", "Fallback")] {
+        let path = format!("/proxies/{name}");
+        assert_eq!(get(addr, &path).await["type"], kind);
+        call(addr, "PUT", &path, "", 401).await;
+        assert_automatic_choice(addr, name, "", "node-a").await;
+
+        assert_eq!(put_member(addr, &path, "node-b", 200).await, json!({}));
+        assert_automatic_choice(addr, name, "node-b", "node-b").await;
+
+        // DIRECT exists but is not a member of either automatic group.
+        assert_eq!(
+            put_member(addr, &path, "DIRECT", 400).await["code"],
+            "E_API_INVALID_SELECTION"
+        );
+        call(addr, "DELETE", &path, "", 401).await;
+        assert_automatic_choice(addr, name, "node-b", "node-b").await;
+
+        assert!(call(addr, "DELETE", &path, BEARER, 204).await.is_empty());
+        assert_automatic_choice(addr, name, "", "node-a").await;
+    }
+}
+
+#[tokio::test]
+async fn load_balance_rejects_overrides_and_select_rejects_delete() {
+    let server = yaml_dashboard(DASHBOARD_GROUPS).await;
+    let addr = server.address();
+    let pool = "/proxies/C-pool";
+    assert_eq!(get(addr, pool).await["type"], "LoadBalance");
+    assert_eq!(
+        put_member(addr, pool, "node-b", 400).await["code"],
+        "E_API_INVALID_SELECTION"
+    );
+    call(addr, "DELETE", pool, BEARER, 400).await;
+
+    let manual = "/proxies/A-manual";
+    assert_eq!(put_member(addr, manual, "REJECT", 200).await, json!({}));
+    call(addr, "DELETE", manual, BEARER, 400).await;
+    assert_eq!(get(addr, manual).await["now"], "REJECT");
+}
+
 #[tokio::test]
 async fn singular_group_route_lists_only_group_objects() {
     let mut config = Config::default();
@@ -524,13 +591,10 @@ async fn global_selection_is_shared_by_proxy_and_group_reads_and_delays() {
     );
     assert_eq!(get(addr, "/proxies").await["proxies"]["GLOBAL"], initial);
 
-    let body = r#"{"name":"node"}"#;
-    let headers = format!(
-        "{BEARER}Content-Type: application/json\r\nContent-Length: {}\r\n",
-        body.len()
+    assert_eq!(
+        put_member(addr, "/proxies/GLOBAL", "node", 200).await,
+        json!({})
     );
-    let response = call_with_body(addr, "PUT", "/proxies/GLOBAL", &headers, body, 200).await;
-    assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), json!({}));
     assert_eq!(engine.group_now("GLOBAL").as_deref(), Some("node"));
     let selected = get(addr, "/proxies/GLOBAL").await;
     assert_eq!(selected["now"], "node");
