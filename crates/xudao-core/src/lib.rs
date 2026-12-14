@@ -169,9 +169,7 @@ async fn prepare_config_inner(
 #[cfg(target_os = "linux")]
 fn download_dialer(live: Option<&engine::EngineState>, capture: bool) -> xudao_proxy::Dialer {
     match live {
-        // Keep geo origins and redirects on system DNS. Engine DNS can depend
-        // on the data being fetched, and its bootstrap defaults are public.
-        Some(state) => state.dialer_with_resolver(None),
+        Some(state) => state.direct_download_dialer(),
         None => xudao_proxy::Dialer::new(capture.then_some(xudao_datapath::OUTBOUND_MARK), None),
     }
 }

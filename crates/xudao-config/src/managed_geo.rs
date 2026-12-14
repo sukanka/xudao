@@ -112,6 +112,16 @@ impl ManagedGeo {
                 .any(|db| required[db.index()] && !missing[db.index()]);
             return Ok((used_cache.then_some(geo), None));
         };
+        // A full load has no validated resolver for the candidate yet. Even
+        // literal origins can redirect to a host requiring a DNS lookup.
+        if config.dns.strict
+            && let Some(db) = Database::ALL.into_iter().find(|db| missing[db.index()])
+        {
+            return Err(ConfigError::Invalid(format!(
+                "managed {} needs a local file or matching cache before strict DNS is active [dns-strict-geo]",
+                db.key()
+            )));
+        }
         geo.allow_refresh = true;
         let (geo, publication) =
             geo.prepare(config, fetch, unix_time(), missing, Some(warnings))?;
@@ -1586,6 +1596,38 @@ rules: ['RULE-SET,sites,DIRECT', 'MATCH,DIRECT']
             fs::read(base.join(BUNDLE_FILE)).expect("unchanged cache"),
             bundle
         );
+    }
+
+    #[test]
+    fn strict_geo_requires_local_data_before_invoking_the_bootstrap_transport() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        let text = format!("{SETTINGS}{BOTH}");
+        let strict = format!("{text}\ndns: {{strict: true}}\n");
+        let error = prepare(base, &strict, &no_fetch).err().unwrap().to_string();
+        assert!(
+            error.contains("geoip") && error.contains("[dns-strict-geo]"),
+            "{error}"
+        );
+        assert!(!error.contains("data.invalid") && !error.contains("version=first"));
+        assert!(!base.join(BUNDLE_FILE).exists());
+
+        prepare(base, &text, &fetch).unwrap().publish().unwrap();
+        let cached = prepare(base, &strict, &no_fetch)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert!(cached.config.geo_refresh_enabled());
+        let changed = strict.replace("https://data.invalid/site", "http://127.0.0.1/private");
+        let error = prepare(base, &changed, &no_fetch)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("geosite") && error.contains("[dns-strict-geo]"),
+            "{error}"
+        );
+        assert!(!error.contains("127.0.0.1") && !error.contains("private"));
     }
 
     #[test]

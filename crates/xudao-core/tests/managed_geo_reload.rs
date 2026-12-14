@@ -388,6 +388,47 @@ async fn reload_retires_an_in_flight_pending_geosite_download() {
 }
 
 #[tokio::test]
+async fn strict_scheduled_geo_keeps_direct_transport_and_engine_dns_across_redirects() {
+    let data = tempfile::tempdir().unwrap();
+    let base = data.path();
+    let path = base.join("profile.yaml");
+    let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let profile = profile(addr)
+        .replace("http://127.0.0.1:", "http://mirror.invalid:")
+        .replace("MATCH,DIRECT", "MATCH,REJECT");
+    fs::write(&path, &profile).unwrap();
+    fs::write(base.join("rules.txt"), PROVIDER).unwrap();
+    xudao_config::prepare_daemon_config(&path, base, None, &|_, _| Ok(geosite(FIRST)))
+        .unwrap()
+        .publish()
+        .unwrap();
+    age_geosite_v1(&base.join(BUNDLE));
+    let strict = profile.replace(
+        "dns:\n",
+        "hosts: {mirror.invalid: 127.0.0.1, cdn.invalid: 127.0.0.1}\ndns:\n  strict: true\n",
+    );
+    fs::write(&path, strict).unwrap();
+    let engine = build_engine(prepare_cached(&path, &origin).await);
+    let _server = Arc::clone(&engine).start().await.unwrap();
+    let mut stream = accept_geosite(&origin, GEOSITE).await;
+    let redirect = format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://cdn.invalid:{}{REPLACEMENT}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(redirect.as_bytes()).await.unwrap();
+    drop(stream);
+    serve_geosite(&origin, REPLACEMENT, &geosite(ROTATED)).await;
+    timeout(WAIT, async {
+        while !routes_to_reject(&engine, ROTATED) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("publish strict scheduled GeoSite update");
+}
+
+#[tokio::test]
 async fn scheduled_and_rejected_geo_downloads_use_system_dns() {
     use xudao_config::DnsServerSpec;
 

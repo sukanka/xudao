@@ -2552,6 +2552,16 @@ impl EngineState {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn direct_download_dialer(&self) -> Dialer {
+        if self.config.dns.strict {
+            self.dialer.clone()
+        } else {
+            // Compatibility mode keeps private mirror names away from public DNS defaults.
+            self.dialer_with_resolver(None)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn geo_route(
         &self,
         host: &str,
@@ -2586,7 +2596,7 @@ impl EngineState {
             .map_err(|_| "geo-route-unavailable")?;
         match outbound {
             ProxyOutbound::Reject => Err("geo-route-rejected"),
-            ProxyOutbound::Direct => Ok((outbound, self.dialer_with_resolver(None))),
+            ProxyOutbound::Direct => Ok((outbound, self.direct_download_dialer())),
             _ => Ok((outbound, dialer.clone())),
         }
     }

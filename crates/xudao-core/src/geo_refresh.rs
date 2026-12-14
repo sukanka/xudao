@@ -228,6 +228,36 @@ rules:
         assert!(matches!(route("other.test", 80), Ok(Outbound::Direct)));
     }
 
+    #[tokio::test]
+    async fn strict_direct_retry_keeps_the_engine_resolver() {
+        let loaded = xudao_config::parse_mihomo(
+            r#"
+mixed-port: 7890
+dns: {strict: true, use-system-hosts: false, nameserver: ['127.0.0.1']}
+hosts: {mirror.invalid: 192.0.2.8}
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let engine = Engine::new(loaded.config).unwrap();
+        let state = engine.current();
+        let (outbound, dialer) = state.geo_route("mirror.invalid", 443).unwrap();
+        assert!(matches!(outbound, Outbound::Direct));
+        assert_eq!(
+            dialer
+                .resolve_direct_addresses("mirror.invalid", 443)
+                .await
+                .unwrap(),
+            ["192.0.2.8:443".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        assert!(
+            dialer
+                .resolve_direct_addresses("localhost", 443)
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn geo_route_does_not_bypass_missing_rules_or_outbounds() {
         let engine = Engine::new(Config {
