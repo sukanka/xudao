@@ -372,7 +372,9 @@ async fn accept(
                         _ = shutdown.changed() => return,
                         result = handle_connection(stream, meta, delivery, handler) => result,
                     };
-                    if let Err(error) = result {
+                    if let Err(error) = result
+                        && !error.is_policy_rejection()
+                    {
                         tracing::debug!(%peer, %error, "tproxy connection closed with error");
                     }
                 });
@@ -430,7 +432,7 @@ async fn handle_connection(
     handler
         .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
         .await
-        .map_err(|error| DataPathError::OriginalDestination(error.to_string()))
+        .map_err(DataPathError::TcpHandler)
 }
 
 fn original_dst(
@@ -546,6 +548,8 @@ fn parse_original_dst_v6(address: &libc::sockaddr_in6) -> Result<SocketAddr, Dat
 
 #[cfg(test)]
 mod tests {
+    use xudao_proxy::ProxyError;
+
     use super::*;
 
     #[test]
@@ -614,5 +618,42 @@ mod tests {
             "127.0.0.1:7893".parse().expect("loopback")
         ));
         assert!(!needs_ipv6_sibling("[::]:7893".parse().expect("IPv6")));
+    }
+
+    #[test]
+    fn tcp_handler_error_maps_and_preserves_proxy_source() {
+        let result: xudao_proxy::Result<()> = Err(ProxyError::Connect("upstream refused".into()));
+        let mapped = result
+            .map_err(DataPathError::TcpHandler)
+            .expect_err("handler failure must surface");
+        let text = mapped.to_string();
+        assert!(text.starts_with("E_TCP_HANDLER:"), "{text}");
+        assert!(text.contains("upstream refused"), "{text}");
+        assert!(!mapped.is_policy_rejection(), "{text}");
+
+        let source = std::error::Error::source(&mapped).expect("proxy error must be the source");
+        assert!(source.downcast_ref::<ProxyError>().is_some());
+
+        let success: xudao_proxy::Result<()> = Ok(());
+        assert!(success.map_err(DataPathError::TcpHandler).is_ok());
+    }
+
+    #[test]
+    fn only_rejected_tcp_handler_errors_are_policy_rejections() {
+        assert!(DataPathError::TcpHandler(ProxyError::Rejected).is_policy_rejection());
+
+        for source in [
+            ProxyError::Connect("upstream refused".into()),
+            ProxyError::Timeout("relay stalled".into()),
+            ProxyError::Unsupported("UDP".into()),
+        ] {
+            let error = DataPathError::TcpHandler(source);
+            assert!(!error.is_policy_rejection(), "{error}");
+        }
+
+        assert!(
+            !DataPathError::OriginalDestination("missing original destination".into())
+                .is_policy_rejection()
+        );
     }
 }

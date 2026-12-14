@@ -74,6 +74,8 @@ pub enum DataPathError {
         #[source]
         source: xudao_proxy::ProxyError,
     },
+    #[error("E_TCP_HANDLER: TCP handler failed: {0}")]
+    TcpHandler(#[source] xudao_proxy::ProxyError),
     #[error("transparent proxy port must not be zero")]
     ZeroPort,
     #[error("invalid TUN device name `{0}`")]
@@ -94,4 +96,13 @@ pub enum DataPathError {
     #[cfg(all(feature = "ebpf", target_os = "linux"))]
     #[error("E_UDP_SOCKET_LINK: eBPF UDP socket assignment unavailable: {0}")]
     UdpSocketLink(#[source] ebpf::EbpfError),
+}
+
+#[cfg(target_os = "linux")]
+impl DataPathError {
+    /// A policy rejection is expected traffic, not a datapath fault. Listeners
+    /// use this to avoid reporting it as a connection error.
+    pub(crate) fn is_policy_rejection(&self) -> bool {
+        matches!(self, Self::TcpHandler(xudao_proxy::ProxyError::Rejected))
+    }
 }
