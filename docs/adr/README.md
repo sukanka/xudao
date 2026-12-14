@@ -33,6 +33,10 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0047: Include one mihomo YAML file in native TOML](0047-mihomo-dropin.md)
 - [0056: Defer failed managed geo downloads at cold startup](0056-deferred-managed-geo.md)
 
+## DNS
+
+- [0059: Strict DNS leak protection](0059-dns-leak-protection.md)
+
 ## Outbounds
 
 - [0029: TUIC v5 outbound](0029-tuic-v5-outbound.md)
