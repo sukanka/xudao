@@ -781,14 +781,15 @@ class Traffic:
             roundtrip(client, label.encode())
             return client
 
-    def dns(self, host, forwarded):
-        # IPv4 is answered by the daemon's static hosts entry. IPv6 must
-        # bypass the IPv4-only listener and reach the private mock DNS server.
-        expected = "127.0.0.1" if ":" in host else "192.0.2.53"
+    def dns(self, host, forwarded, *, source_port=0):
+        # Both families must use the daemon's hosts entry, not the peer's 127.0.0.1.
+        expected = "192.0.2.53"
         label = f"{'forwarded' if forwarded else 'local'} DNS {host}"
+        if source_port:
+            label += f" from port {source_port}"
         query = build_query("socket.test", 0x4567)
         before = self.snapshot()
-        with udp_socket(host) as client:
+        with udp_socket(host, source_port) as client:
             client.sendto(query, (host, 53))
             reply, sender = client.recvfrom(4096)
             require(
@@ -799,7 +800,7 @@ class Traffic:
             )
         # A dedicated forwarded DNS rule can precede the generic UDP counter.
         diff = counter_delta(before, self.snapshot())
-        if forwarded and ":" not in host:
+        if forwarded and self.mode != "hybrid":
             require(diff.pop("forwarded") in (0, 1), f"{label}: duplicate DNS capture")
         require(
             not any(diff.values()),
@@ -1007,7 +1008,15 @@ def exercise(traffic, client, tun, daemon, config, log):
                     )
                 lan_tcp = traffic.tcp(stack, proxy, f"forwarded TCP {proxy}")
                 traffic.dns(direct, True)
+                traffic.dns(direct, True, source_port=53)
             held.append((sock, proxy, gateway, local_tcp, lan_tcp))
+
+        # The excluded peer echoes UDP/53. Its 53 -> 53 reply to the LAN
+        # client must remain on the forwarding path, not enter DNS capture.
+        with inside(client), udp_socket(TRANSPORT6, 53) as lan:
+            traffic.udp(
+                lan, TRANSPORT6, 53, "excluded UDP/53 reply", None, source=CLIENT6
+            )
 
         with udp_socket(PROXY4) as options:
             options.setsockopt(

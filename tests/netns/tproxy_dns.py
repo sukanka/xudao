@@ -73,11 +73,9 @@ def serve():
     signal.pause()
 
 
-def client(expected_v4, expected_v6):
+def client():
     # A new name for each query forces both TCP and UDP to use the resolver.
-    for family, target, expected in zip(
-        (socket.AF_INET, socket.AF_INET6), TARGETS, (expected_v4, expected_v6)
-    ):
+    for family, target in zip((socket.AF_INET, socket.AF_INET6), TARGETS):
         for protocol, kind in (("tcp", socket.SOCK_STREAM), ("udp", socket.SOCK_DGRAM)):
             for mark in (0, 4):
                 with socket.socket(family, kind) as conn:
@@ -98,8 +96,10 @@ def client(expected_v4, expected_v6):
                             response = conn.recv(4096)
                     except OSError as error:
                         raise RuntimeError(f"{context}: {error}") from error
-                    want = DIRECT if mark else expected
-                    assert response[:2] == request[:2] and response[6:8] == b"\x00\x01", context
+                    want = DIRECT if mark else REDIRECTED
+                    assert (
+                        response[:2] == request[:2] and response[6:8] == b"\x00\x01"
+                    ), context
                     actual = socket.inet_ntoa(response[-4:])
                     assert actual == want, f"{context}: expected {want}, got {actual}"
 
@@ -171,13 +171,8 @@ def check_cleanup(ns, dns_port):
         assert not sockets, sockets
 
 
-def test_case(ns, peer, binary, temp, listen, only_v6, expected, upstream, ipv6_loopback=True):
-    run(*netns(ns, "sysctl", "-qw", f"net.ipv6.bindv6only={only_v6}"))
-    run(*netns(ns, "sysctl", "-qw", f"net.ipv6.conf.lo.disable_ipv6={int(not ipv6_loopback)}"))
-    # An IPv6 transparent TCP listener requires a policy route on lo even
-    # though DNS eligibility is independent of the transparent TCP sockets.
-    tproxy_host = "0.0.0.0" if ipv6_loopback else "127.0.0.1"
-    # Ordinary TCP is rejected so mismatches must bypass the generic redirect.
+def write_config(temp, listen, upstream, tproxy_host="0.0.0.0"):
+    # Ordinary TCP is rejected so the generic redirect cannot mask a DNS miss.
     config = temp / "tproxy.toml"
     config.write_text(f'''version = 1
 
@@ -197,15 +192,27 @@ enable = true
 listen = "{listen}"
 nameservers = ["{upstream}:53"]
 ''')
+    return config
+
+
+def test_case(ns, peer, binary, temp, listen, only_v6, siblings, upstream):
+    run(*netns(ns, "sysctl", "-qw", f"net.ipv6.bindv6only={only_v6}"))
+    config = write_config(temp, listen, upstream)
     log = temp / "xudao.log"
     with process(netns(ns, binary, "run", "-f", str(config)), log) as child:
         wait_ready(child, log, "xudao is running")
         dns_line = next(line for line in log.read_text().splitlines() if "inbound=dns " in line)
         dns_port = int(dns_line.rsplit(":", 1)[1])
         assert dns_port != 0, dns_line
+        # REDIRECT alone cannot tell a loopback sibling from a new wildcard.
+        sockets = run(*netns(ns, "ss", "-H", "-ltun", f"sport = :{dns_port}")).stdout
+        bound = {(row[0], row[4]) for row in map(str.split, sockets.splitlines())}
+        for address in siblings:
+            for protocol in ("tcp", "udp"):
+                assert (protocol, f"{address}:{dns_port}") in bound, (listen, sockets)
         rules = run(*netns(ns, "nft", "list", "table", "inet", "xudao")).stdout
         assert "output_udp" not in rules, rules
-        client_run = run(*netns(ns, sys.executable, __file__, "client", *expected), check=False)
+        client_run = run(*netns(ns, sys.executable, __file__, "client"), check=False)
         assert client_run.returncode == 0, client_run.stderr + log.read_text()[-3000:]
         if listen == "[::]:0" and only_v6:
             scoped = run(*netns(peer, sys.executable, __file__, "scoped-client", str(dns_port)), check=False)
@@ -213,7 +220,45 @@ nameservers = ["{upstream}:53"]
         child.terminate()
         assert child.wait(timeout=5) == 0, log.read_text()[-3000:]
     check_cleanup(ns, dns_port)
-    print(f"{listen} bindv6only={only_v6} IPv6 loopback={ipv6_loopback}: passed", flush=True)
+    print(f"{listen} bindv6only={only_v6}: passed", flush=True)
+
+
+def expect_dns_failure(ns, binary, temp, config):
+    log = temp / "xudao.log"
+    with process(netns(ns, binary, "run", "-f", str(config)), log) as child:
+        try:
+            status = child.wait(timeout=5)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(
+                f"DNS capture did not fail closed: {log.read_text()[-3000:]}"
+            ) from error
+    output = log.read_text()
+    assert status > 0 and "xudao is running" not in output, output
+    assert "dns" in output.partition("failed to start listeners")[2].lower(), output
+
+
+def test_unavailable(ns, binary, temp):
+    port = 11053
+    upstream = f"udp://{UPSTREAMS[0]}"
+    config = write_config(temp, f"127.0.0.1:{port}", upstream)
+    mock = Path(__file__).with_name("mock_dns.py")
+    for protocol in ("udp", "tcp"):
+        log = temp / "blocker.log"
+        args = netns(ns, sys.executable, str(mock), "::1", str(port), protocol)
+        with process(args, log) as blocker:
+            wait_ready(blocker, log, "mock DNS listening")
+            expect_dns_failure(ns, binary, temp, config)
+            assert blocker.poll() is None, log.read_text()
+        check_cleanup(ns, port)
+        print(f"occupied {protocol} sibling on [::1]:{port}: failed closed", flush=True)
+
+    # The peer remains reachable over IPv6, but a wildcard bind no longer
+    # guarantees ::1 delivery. Avoid needing an unrelated IPv6 TPROXY route.
+    run(*netns(ns, "sysctl", "-qw", "net.ipv6.conf.lo.disable_ipv6=1"))
+    config = write_config(temp, f"[::]:{port}", upstream, tproxy_host="127.0.0.1")
+    expect_dns_failure(ns, binary, temp, config)
+    check_cleanup(ns, port)
+    print("IPv6 loopback unavailable: failed closed", flush=True)
 
 
 def main():
@@ -248,18 +293,22 @@ def main():
             log = temp / "peer.log"
             with process(netns(peer, sys.executable, __file__, "serve"), log) as child:
                 wait_ready(child, log, "ready")
-                for listen, only_v6, expected, upstream, ipv6_loopback in (
-                    ("127.0.0.1:0", 0, (REDIRECTED, DIRECT), f"udp://{UPSTREAMS[0]}", True),
-                    ("0.0.0.0:0", 0, (REDIRECTED, DIRECT), f"udp://{UPSTREAMS[0]}", True),
-                    ("[::ffff:127.0.0.1]:0", 0, (REDIRECTED, DIRECT), f"udp://{UPSTREAMS[0]}", True),
-                    ("[::1]:0", 0, (DIRECT, REDIRECTED), f"tcp://[{UPSTREAMS[1]}]", True),
-                    ("[::]:0", 1, (DIRECT, REDIRECTED), f"udp://[{UPSTREAMS[1]}]", True),
-                    ("[::]:0", 0, (REDIRECTED, REDIRECTED), f"udp://[{UPSTREAMS[1]}]", True),
-                    ("198.51.100.1:0", 0, (DIRECT, DIRECT), f"udp://{UPSTREAMS[0]}", True),
-                    ("[2001:db8::1]:0", 0, (DIRECT, DIRECT), f"udp://[{UPSTREAMS[1]}]", True),
-                    ("[::]:0", 0, (REDIRECTED, DIRECT), f"udp://{UPSTREAMS[0]}", False),
+                udp4, udp6 = f"udp://{UPSTREAMS[0]}", f"udp://[{UPSTREAMS[1]}]"
+                v4, v6 = "127.0.0.1", "[::1]"
+                for listen, only_v6, siblings, upstream in (
+                    ("127.0.0.1:0", 0, (v6,), udp4),
+                    ("0.0.0.0:0", 0, (v6,), udp4),
+                    ("[::ffff:127.0.0.1]:0", 0, (v6,), udp4),
+                    ("[::1]:0", 0, (v4,), f"tcp://[{UPSTREAMS[1]}]"),
+                    ("[::]:0", 1, (v4,), udp6),
+                    ("[::]:0", 0, (), udp6),
+                    ("198.51.100.1:0", 0, (v4, v6), udp4),
+                    ("[2001:db8::1]:0", 0, (v4, v6), udp6),
                 ):
-                    test_case(proxy, peer, str(binary), temp, listen, only_v6, expected, upstream, ipv6_loopback)
+                    test_case(
+                        proxy, peer, binary, temp, listen, only_v6, siblings, upstream
+                    )
+                test_unavailable(proxy, binary, temp)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(error.stderr) from error
     finally:
@@ -270,8 +319,8 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:] == ["serve"]:
         serve()
-    elif sys.argv[1:2] == ["client"]:
-        client(*sys.argv[2:])
+    elif sys.argv[1:] == ["client"]:
+        client()
     elif sys.argv[1:2] == ["scoped-client"]:
         scoped_client(int(sys.argv[2]))
     else:

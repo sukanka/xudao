@@ -207,6 +207,12 @@ ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.default.rp_filter=0
 ip netns exec "$ECHO_NS" sysctl -qw net.ipv4.conf.veth-e.rp_filter=0
 
+# Private LAN and route-excluded DNS destinations behind the same WAN peer.
+ip netns exec "$ECHO_NS" ip addr add 192.168.33.2/32 dev lo
+ip netns exec "$ECHO_NS" ip -6 addr add 2001:db8:3::2/128 dev lo nodad
+ip netns exec "$NS" ip route add 192.168.33.2/32 via 198.51.100.2
+ip netns exec "$NS" ip -6 route add 2001:db8:3::2/128 via 2001:db8:2::2
+
 ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_dns.py" >"$TMP/dns.log" 2>&1 &
 ip netns exec "$NS" python3 "$ROOT/tests/netns/mock_socks5.py" >"$TMP/socks.log" 2>&1 &
 ip netns exec "$NS" python3 "$ROOT/tests/netns/echo_servers.py" >"$TMP/echo.log" 2>&1 &
@@ -215,6 +221,9 @@ ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/echo_servers.py" 2001:db8:2:
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 198.51.100.2 53 >"$TMP/dns-v4.log" 2>&1 &
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 198.51.100.2 53 tcp >"$TMP/dns-tcp.log" 2>&1 &
 ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 2001:db8:2::2 53 >"$TMP/dns-v6.log" 2>&1 &
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 2001:db8:2::2 53 tcp >"$TMP/dns-tcp-v6.log" 2>&1 &
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 192.168.33.2 53 >"$TMP/dns-lan.log" 2>&1 &
+ip netns exec "$ECHO_NS" python3 "$ROOT/tests/netns/mock_dns.py" 2001:db8:3::2 53 >"$TMP/dns-excluded.log" 2>&1 &
 sleep 1
 
 start_hybrid() {
@@ -350,8 +359,8 @@ output_nat=$(ip netns exec "$NS" nft list chain inet xudao output_nat)
 if printf '%s\n' "$output_nat" | grep -Fq "meta nfproto ipv6 return"; then
     fail "output_nat still returns unconditionally for IPv6"
 fi
-printf '%s\n' "$output_nat" | grep -Fq "meta nfproto ipv6 tcp dport 53 return" ||
-    fail "IPv6 TCP DNS bypass is missing from output_nat"
+printf '%s\n' "$output_nat" | grep -Fq "meta nfproto ipv6 tcp dport 53 redirect to :11053" ||
+    fail "IPv6 TCP DNS redirect to the loopback sibling is missing from output_nat"
 
 assert_egress() {
     target_v4=${4:-$egress_v4}
@@ -476,6 +485,9 @@ ip netns exec "$NS" python3 "$ROOT/tests/netns/client_forwarded.py" local-tcp-dn
     fail "local TCP DNS failed"
 ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" ||
     fail "forwarded client failed"
+if grep -Fq 'query from' "$TMP/dns-v4.log" "$TMP/dns-v6.log"; then
+    fail "captured UDP DNS escaped to the original peer"
+fi
 check_outbound_routes
 [ "$(ip netns exec "$NS" ip -6 -j rule show pref 110)" = "$disjoint_rule" ] ||
     fail "hybrid startup or cleanup changed the disjoint IPv6 rule"
@@ -497,10 +509,19 @@ ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" udp-o
     fail "UDP-only forwarded DNS hijack failed"
 stop_hybrid
 assert_hybrid_cleanup
-mv "$TMP/config-both.yaml" "$TMP/config.yaml"
+sed '/^  dns-hijack:/,/^    - tcp:/d' "$TMP/config-both.yaml" >"$TMP/config.yaml"
+start_hybrid
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" no-hijack ||
+    fail "forwarded DNS was hijacked without selectors"
+ip netns exec "$NS" python3 "$ROOT/tests/netns/client_forwarded.py" local-tcp-dns ||
+    fail "disabling forwarded DNS hijack disabled local capture"
+stop_hybrid
+assert_hybrid_cleanup
 
 # Disable IPv6 on every existing interface, then leave IPv6 enabled for new
 # interfaces. The new TUN must not make this IPv4-only namespace look dual-stack.
+# Disable DNS to test IPv4-only TUN fallback without requesting dual-stack DNS.
+sed '/^dns:$/,/^$/s/^  enable: true/  enable: false/' "$TMP/config-both.yaml" >"$TMP/config.yaml"
 ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=1
 ip netns exec "$NS" sysctl -qw net.ipv6.conf.default.disable_ipv6=0
 start_hybrid
@@ -514,8 +535,10 @@ ip netns exec "$NS" nft list table inet xudao | awk '
     /meta mark set 0x0*2( |$)/ { if ($0 !~ /meta nfproto ipv4/) invalid = 1; found = 1 }
     END { exit (!found || invalid) }
 ' || fail "IPv4-only startup must restrict UDP marking to IPv4"
+ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/client_forwarded.py" dns-off-v4 ||
+    fail "forwarded DNS was hijacked with the DNS service disabled"
 ip netns exec "$NS" env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/tests/netns" \
-    python3 -c 'from client import UDP_ECHO_PORT, query, udp_roundtrip; udp_roundtrip(query("echo.test", 0x1004), UDP_ECHO_PORT, b"ipv4-only-tun")' ||
+    python3 -c 'from client import TRANSPARENT_TARGET, SOCKS_UDP_PORT, udp_roundtrip; udp_roundtrip(TRANSPARENT_TARGET[0], SOCKS_UDP_PORT, b"ipv4-only-tun")' ||
     fail "IPv4-only TUN UDP round trip failed"
 echo "IPv6 UDP conflict rollback, retry, and IPv4-only UDP fallback ok"
 stop_hybrid

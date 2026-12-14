@@ -1,7 +1,7 @@
 import socket
 import struct
 
-DNS_TARGET = ("8.8.8.8", 53)
+V4_DNS_TARGET = ("198.51.100.2", 53)
 V6_DNS_TARGET = ("2001:db8:2::2", 53)
 UDP_ECHO_PORT = 19001
 SOCKS_UDP_PORT = 19002
@@ -51,21 +51,20 @@ def build_query(name, identifier):
     return request + struct.pack("!HH", 1, 1)
 
 
-def query(name, identifier):
-    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    client.settimeout(5)
-    client.sendto(build_query(name, identifier), DNS_TARGET)
-    response, _peer = client.recvfrom(4096)
-    return parse_a(response)
-
-
-def query_v6_bypass(name, identifier):
-    client = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-    client.settimeout(5)
-    client.sendto(build_query(name, identifier), V6_DNS_TARGET)
-    response, peer = client.recvfrom(4096)
-    assert peer[:2] == V6_DNS_TARGET, f"unexpected DNS reply source {peer}"
-    return parse_a(response)
+def query(name, identifier, target=V4_DNS_TARGET, *, source_port=0):
+    v6 = ":" in target[0]
+    with socket.socket(
+        socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM
+    ) as client:
+        client.settimeout(5)
+        if source_port:
+            client.bind(("::" if v6 else "0.0.0.0", source_port))
+        request = build_query(name, identifier)
+        client.sendto(request, target)
+        response, peer = client.recvfrom(4096)
+        assert peer[:2] == target, f"unexpected DNS reply source {peer}"
+        assert response[:2] == request[:2], f"wrong DNS transaction via {target}"
+        return parse_a(response)
 
 
 def udp_roundtrip(fake_ip, port, payload):
@@ -139,12 +138,10 @@ def main():
     udp_roundtrip_v6(V6_UDP_TARGET[0], V6_UDP_TARGET[1], b"direct-udp-v6")
     print("DIRECT UDP IPv6 ok", flush=True)
 
-    # The DNS listener is IPv4-only, so IPv6 DNS must bypass capture. The mock
-    # IPv6 DNS server answers 127.0.0.1; a hijack to the xudao DNS service would
-    # answer with a 198.18.x fake IP instead.
-    bypass = query_v6_bypass("echo.test", 0x1003)
-    assert bypass == "127.0.0.1", bypass
-    print("IPv6 DNS bypass ok", flush=True)
+    # The IPv6 loopback sibling shares the IPv4 listener's fake-IP mapping.
+    ipv6_answer = query("echo.test", 0x1003, V6_DNS_TARGET)
+    assert ipv6_answer == fake, ipv6_answer
+    print("IPv6 DNS capture ok", flush=True)
 
     veth_tcp = socket.create_connection(VETH_TCP_TARGET, 5)
     veth_tcp.settimeout(5)

@@ -309,9 +309,10 @@ def exercise(traffic, client, dns, tun, daemon, config, log):
                     datagrams.udp(
                         sock, direct, UDP_PORT, f"DIRECT UDP {direct}", source=gateway
                     )
-        # Only IPv6 has a peer DNS listener. IPv4 must use the daemon's hosts.
+        # The IPv6 peer logs before replying with the same A record as hosts.
         require(
-            "TCP query from" in read_line(dns, 3), "IPv6 DNS did not bypass capture"
+            not select.select([dns.stdout], [], [], 0)[0],
+            "IPv6 TCP DNS reached the peer",
         )
         # IHL > 5 fails socket selection in OUTPUT, before the TCX hook.
         traffic.tcp(PROXY4, "redirect", ip_options=True)
