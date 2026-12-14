@@ -1,6 +1,8 @@
 use std::io;
 use std::net::SocketAddr;
+use std::task::{Context, Poll, ready};
 
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
 #[cfg(target_os = "linux")]
@@ -33,21 +35,26 @@ impl Listener {
         })
     }
 
-    pub(super) async fn recv(
+    pub(super) fn poll_recv(
         &self,
+        cx: &mut Context<'_>,
         buffer: &mut [u8],
-    ) -> io::Result<(usize, SocketAddr, Option<ReplySource>)> {
+    ) -> Poll<io::Result<(usize, SocketAddr, Option<ReplySource>)>> {
         #[cfg(target_os = "linux")]
         if self.packet_info {
-            return self
-                .socket
-                .async_io(tokio::io::Interest::READABLE, || {
+            loop {
+                ready!(self.socket.poll_recv_ready(cx))?;
+                match self.socket.try_io(tokio::io::Interest::READABLE, || {
                     linux::recv(&self.socket, buffer)
-                })
-                .await;
+                }) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => return Poll::Ready(result),
+                }
+            }
         }
-        let (length, peer) = self.socket.recv_from(buffer).await?;
-        Ok((length, peer, None))
+        let mut buffer = ReadBuf::new(buffer);
+        let peer = ready!(self.socket.poll_recv_from(cx, &mut buffer))?;
+        Poll::Ready(Ok((buffer.filled().len(), peer, None)))
     }
 
     pub(super) async fn reply(

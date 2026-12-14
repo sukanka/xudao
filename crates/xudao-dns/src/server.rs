@@ -1,6 +1,8 @@
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -16,6 +18,10 @@ use crate::resolver::{Resolver, ResolverOptions};
 
 pub use crate::error::DnsError;
 
+#[cfg(target_os = "linux")]
+mod capture;
+#[cfg(test)]
+mod protection_tests;
 mod udp;
 
 const EPHEMERAL_BIND_RETRIES: usize = 8;
@@ -47,6 +53,7 @@ pub struct ListenerOptions {
 
 pub struct DnsService {
     listen: SocketAddr,
+    capture: SocketAddr,
     #[cfg(target_os = "linux")]
     ipv6_only: (bool, bool),
     resolver: Arc<ArcSwap<Resolver>>,
@@ -58,8 +65,14 @@ impl DnsService {
         self.listen
     }
 
-    /// Whether the bound TCP and UDP sockets, respectively, have IPV6_V6ONLY
-    /// set. Both values are false for IPv4 sockets.
+    /// Effective address for local DNS capture. A dual-stack wildcard here
+    /// can represent separate loopback sockets; it is not a bind address.
+    pub fn capture_addr(&self) -> SocketAddr {
+        self.capture
+    }
+
+    /// Effective TCP and UDP IPV6_V6ONLY modes for [`Self::capture_addr`].
+    /// Both values are false for IPv4 or dual-stack coverage.
     #[cfg(target_os = "linux")]
     pub fn ipv6_only(&self) -> (bool, bool) {
         self.ipv6_only
@@ -67,7 +80,7 @@ impl DnsService {
 
     /// Replace the resolver used by subsequent UDP and TCP requests.
     ///
-    /// Both listening sockets stay bound; requests already in flight keep the
+    /// All listening sockets stay bound; requests already in flight keep the
     /// resolver they started with. Returns the previous resolver.
     pub fn replace_resolver(&self, resolver: Arc<Resolver>) -> Arc<Resolver> {
         self.resolver.swap(resolver)
@@ -134,38 +147,64 @@ pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService,
     #[cfg(not(target_os = "linux"))]
     let per_transport = MAX_PER_TRANSPORT;
 
-    let (listen, udp, tcp) = bind_pair(
-        options.listen,
-        |address| bind_udp(address, options.mark),
-        |address| bind_tcp(address, options.mark),
-    )?;
+    let listeners = Listeners::bind(options.listen, options.mark)?;
     #[cfg(target_os = "linux")]
-    let ipv6_only = if listen.is_ipv6() {
-        (
-            socket2::SockRef::from(&tcp).only_v6()?,
-            socket2::SockRef::from(&udp).only_v6()?,
-        )
+    let listeners = if options.mark.is_some() {
+        listeners.with_loopbacks(options.mark)?
     } else {
-        (false, false)
+        listeners
     };
-    let udp = udp::Listener::new(udp)?;
-    let tcp = TcpListener::from_std(tcp)?;
+    Ok(listeners.start(options.resolver, per_transport))
+}
 
-    let resolver = Arc::new(ArcSwap::from(options.resolver));
-    let udp_handle = tokio::spawn(udp_loop(
-        Arc::new(udp),
-        Arc::clone(&resolver),
-        per_transport,
-    ));
-    let tcp_handle = tokio::spawn(tcp_loop(tcp, Arc::clone(&resolver), per_transport));
+struct Listeners {
+    listen: SocketAddr,
+    capture: SocketAddr,
+    #[cfg(target_os = "linux")]
+    ipv6_only: (bool, bool),
+    udp: Vec<Arc<udp::Listener>>,
+    tcp: Vec<TcpListener>,
+}
 
-    Ok(DnsService {
-        listen,
+impl Listeners {
+    fn bind(listen: SocketAddr, mark: Option<u32>) -> io::Result<Self> {
+        let (listen, udp, tcp) = bind_pair(
+            listen,
+            |address| bind_udp(address, mark),
+            |address| bind_tcp(address, mark),
+        )?;
         #[cfg(target_os = "linux")]
-        ipv6_only,
-        resolver,
-        handles: vec![udp_handle, tcp_handle],
-    })
+        let ipv6_only = if listen.is_ipv6() {
+            (
+                socket2::SockRef::from(&tcp).only_v6()?,
+                socket2::SockRef::from(&udp).only_v6()?,
+            )
+        } else {
+            (false, false)
+        };
+        Ok(Self {
+            listen,
+            capture: listen,
+            #[cfg(target_os = "linux")]
+            ipv6_only,
+            udp: vec![Arc::new(udp::Listener::new(udp)?)],
+            tcp: vec![TcpListener::from_std(tcp)?],
+        })
+    }
+
+    fn start(self, resolver: Arc<Resolver>, per_transport: usize) -> DnsService {
+        let resolver = Arc::new(ArcSwap::from(resolver));
+        let udp_handle = tokio::spawn(udp_loop(self.udp, Arc::clone(&resolver), per_transport));
+        let tcp_handle = tokio::spawn(tcp_loop(self.tcp, Arc::clone(&resolver), per_transport));
+        DnsService {
+            listen: self.listen,
+            capture: self.capture,
+            #[cfg(target_os = "linux")]
+            ipv6_only: self.ipv6_only,
+            resolver,
+            handles: vec![udp_handle, tcp_handle],
+        }
+    }
 }
 
 fn bind_pair(
@@ -199,7 +238,11 @@ fn bind_udp(address: SocketAddr, mark: Option<u32>) -> io::Result<std::net::UdpS
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
-    socket.set_reuse_address(true)?;
+    // Linux can otherwise deliver redirected queries to a competing UDP
+    // socket if both sockets opt into SO_REUSEADDR.
+    if !cfg!(target_os = "linux") || mark.is_none() {
+        socket.set_reuse_address(true)?;
+    }
     if let Some(mark) = mark {
         socket.set_mark(mark)?;
     }
@@ -260,7 +303,29 @@ impl ListenerBackoff {
     }
 }
 
-async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>, limit: usize) {
+// Poll at most three sockets in round-robin order. One loop per transport
+// keeps the request buffer, admission limit and shutdown shared across binds.
+async fn next_ready<L, T>(
+    listeners: &mut [L],
+    mut poll: impl FnMut(&L, &mut Context<'_>) -> Poll<T>,
+) -> T {
+    poll_fn(|cx| {
+        for (index, listener) in listeners.iter().enumerate() {
+            if let Poll::Ready(result) = poll(listener, cx) {
+                listeners.rotate_left(index + 1);
+                return Poll::Ready(result);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn udp_loop(
+    mut sockets: Vec<Arc<udp::Listener>>,
+    resolver: Arc<ArcSwap<Resolver>>,
+    limit: usize,
+) {
     let mut backoff = ListenerBackoff::default();
     let mut buffer = vec![0u8; 65_535];
     let mut requests = JoinSet::new();
@@ -268,9 +333,11 @@ async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>, 
         let received = tokio::select! {
             biased;
             _ = requests.join_next(), if !requests.is_empty() => continue,
-            received = socket.recv(&mut buffer), if requests.len() < limit => received,
+            received = next_ready(&mut sockets, |socket, cx| {
+                socket.poll_recv(cx, &mut buffer).map_ok(|packet| (Arc::clone(socket), packet))
+            }), if requests.len() < limit => received,
         };
-        let (length, peer, source) = match received {
+        let (socket, (length, peer, source)) = match received {
             Ok(result) => result,
             Err(error) => {
                 backoff.wait(error, "DNS UDP receive failed").await;
@@ -282,7 +349,6 @@ async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>, 
             continue;
         }
         let request = buffer[..length].to_vec();
-        let socket = Arc::clone(&socket);
         // Load the resolver once per request so a concurrent reload either
         // applies to the whole request or not at all.
         let resolver = resolver.load_full();
@@ -313,14 +379,14 @@ async fn udp_loop(socket: Arc<udp::Listener>, resolver: Arc<ArcSwap<Resolver>>, 
     }
 }
 
-async fn tcp_loop(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>, limit: usize) {
+async fn tcp_loop(mut listeners: Vec<TcpListener>, resolver: Arc<ArcSwap<Resolver>>, limit: usize) {
     let mut backoff = ListenerBackoff::default();
     let mut sessions = JoinSet::new();
     loop {
         let accepted = tokio::select! {
             biased;
             _ = sessions.join_next(), if !sessions.is_empty() => continue,
-            accepted = listener.accept() => accepted,
+            accepted = next_ready(&mut listeners, TcpListener::poll_accept) => accepted,
         };
         let (stream, peer) = match accepted {
             Ok(result) => result,
@@ -521,7 +587,7 @@ mod tests {
     use hickory_proto::rr::{Name, RData, Record, RecordType};
     use tokio::net::UdpSocket;
 
-    fn request() -> Vec<u8> {
+    pub(super) fn request() -> Vec<u8> {
         let mut query = Message::new(1234, MessageType::Query, OpCode::Query);
         query.add_query(Query::query(
             Name::from_ascii("example.com.").expect("name"),
