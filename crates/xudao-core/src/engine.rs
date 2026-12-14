@@ -3021,7 +3021,26 @@ impl EngineState {
         host: &str,
         port: u16,
     ) -> Result<Box<dyn DnsDatagramSession>, DnsError> {
-        let (outbound_name, outbound, target) = self.dns_route(proxy, host, port, Network::Udp)?;
+        let (outbound_name, outbound, mut target) =
+            self.dns_route(proxy, host, port, Network::Udp)?;
+        if let ProxyOutbound::Vless {
+            udp: VlessUdpMode::Xudp,
+            ..
+        } = outbound
+            && let Some(domain) = target.domain()
+        {
+            // XUDP needs a numeric peer. Bootstrap only the DNS endpoint so
+            // target policy cannot recurse and the proxy node keeps its own resolver.
+            tracing::debug!(target: "xudao_dns", "bootstrapping XUDP DNS endpoint");
+            let address = self
+                .resolver
+                .bootstrap_host(domain)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| DnsError::NoAddresses(domain.to_owned()))?;
+            target.host = TargetHost::Ip(address);
+        }
         let bootstrap_dialer;
         let dialer = if matches!(outbound, ProxyOutbound::Direct) && target.domain().is_some() {
             bootstrap_dialer = self.dns_bootstrap_dialer();
