@@ -464,6 +464,24 @@ async fn cancelling_the_managed_listener_releases_handshakes_and_relays() {
 }
 
 #[tokio::test]
+async fn policy_rejection_is_not_a_connection_error_but_task_failure_is() {
+    assert!(!connection_failed(&Ok(Ok(()))));
+    assert!(!connection_failed(&Ok(Err(ProxyError::Rejected))));
+    assert!(connection_failed(&Ok(Err(ProxyError::Timeout(
+        "relay".to_string()
+    )))));
+    assert!(is_rejection(&ProxyError::Rejected));
+    assert!(!is_rejection(&ProxyError::Unsupported(
+        "disabled".to_string()
+    )));
+
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let cancelled = task.await.expect_err("cancelled task");
+    assert!(connection_failed(&Err(cancelled)));
+}
+
+#[tokio::test]
 async fn default_handler_keeps_unbounded_peek_and_socks_but_times_out_http_heads() {
     assert!(Unmanaged.tcp_admission().is_none());
     let (address, _task) = listen(Arc::new(Unmanaged), false).await;

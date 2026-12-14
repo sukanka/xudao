@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 
 use crate::BoxedPeekableStream;
@@ -235,6 +235,24 @@ pub async fn serve_with_options(
     }
 }
 
+/// Whether a policy rejection, which is a routing decision rather than a
+/// transport fault, should stay out of connection-error accounting and logs.
+fn is_rejection(error: &ProxyError) -> bool {
+    matches!(error, ProxyError::Rejected)
+}
+
+/// Whether a joined connection task counts as an inbound connection error.
+///
+/// A [`ProxyError::Rejected`] result is expected traffic. A task that panicked
+/// or was cancelled is a real failure even though it carries no [`ProxyError`].
+fn connection_failed(result: &std::result::Result<Result<()>, JoinError>) -> bool {
+    match result {
+        Ok(Ok(())) => false,
+        Ok(Err(error)) => !is_rejection(error),
+        Err(_) => true,
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     inbound: Arc<str>,
@@ -254,7 +272,7 @@ async fn accept_loop(
         let accepted = tokio::select! {
             biased;
             Some(result) = connections.join_next(), if !connections.is_empty() => {
-                if !matches!(result, Ok(Ok(()))) {
+                if connection_failed(&result) {
                     connection_errors = connection_errors.saturating_add(1);
                     if connection_errors.is_power_of_two() {
                         tracing::debug!(%inbound, connection_errors, "inbound connections closed with errors");
@@ -312,7 +330,9 @@ async fn accept_loop(
             connections.spawn(connection);
         } else {
             tokio::spawn(async move {
-                if let Err(error) = connection.await {
+                if let Err(error) = connection.await
+                    && !is_rejection(&error)
+                {
                     tracing::debug!(%peer, %error, "connection closed with error");
                 }
             });
