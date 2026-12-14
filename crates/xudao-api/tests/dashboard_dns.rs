@@ -383,6 +383,92 @@ async fn authentication_disabled_dns_and_input_boundaries() {
     assert_eq!(root["Question"][0]["Name"], ".");
 }
 
+const DASHBOARD_GROUPS: &str = r#"
+mixed-port: 7890
+mode: global
+proxies:
+  - {name: node-a, type: direct}
+  - {name: node-b, type: direct}
+proxy-groups:
+  - {name: Z-auto, type: url-test, proxies: [node-a, node-b], url: http://127.0.0.1/}
+  - {name: A-manual, type: select, proxies: [DIRECT, REJECT]}
+  - {name: C-pool, type: load-balance, proxies: [node-a, node-b], url: http://127.0.0.1/}
+  - {name: B-backup, type: fallback, proxies: [node-a, node-b], url: http://127.0.0.1/}
+"#;
+
+async fn yaml_dashboard(yaml: &str) -> ApiServer {
+    let config = xudao_config::parse_mihomo(yaml).unwrap().config;
+    let engine = Arc::new(Engine::new(config).unwrap());
+    api(&engine, Some("secret")).await
+}
+
+async fn assert_group_order(addr: SocketAddr, expected: &[&str]) -> Value {
+    let listing = get(addr, "/group").await;
+    let groups = listing["proxies"].as_array().unwrap();
+    assert_eq!(groups.len(), expected.len());
+    let body = call(addr, "GET", "/proxies", BEARER, 200).await;
+    let proxies = serde_json::from_str::<Value>(&body).unwrap();
+    // Value can sort object keys. Match keys (not member names in `all`) on the wire.
+    let mut remaining = body.as_str();
+    for (group, &name) in groups.iter().zip(expected) {
+        assert_eq!(group["name"], name);
+        assert_eq!(group, &proxies["proxies"][name]);
+        remaining = remaining
+            .split_once(&format!("\"{name}\":"))
+            .unwrap_or_else(|| panic!("missing or out-of-order key {name} in {body}"))
+            .1;
+    }
+    proxies
+}
+
+#[tokio::test]
+async fn yaml_group_order_changes_the_dashboard_but_not_the_global_route() {
+    let server = yaml_dashboard(DASHBOARD_GROUPS).await;
+    let addr = server.address();
+    let listing = assert_group_order(
+        addr,
+        &["Z-auto", "A-manual", "C-pool", "B-backup", "GLOBAL"],
+    )
+    .await;
+    let proxies = &listing["proxies"];
+    assert_eq!(proxies["Z-auto"]["type"], "URLTest");
+    assert_eq!(proxies["A-manual"]["type"], "Selector");
+    assert_eq!(
+        proxies["GLOBAL"]["all"],
+        json!([
+            "Z-auto", "A-manual", "C-pool", "B-backup", "node-a", "node-b", "DIRECT", "REJECT"
+        ])
+    );
+    assert_eq!(proxies["GLOBAL"]["now"], "A-manual");
+
+    // The local probe must reach DIRECT via A-manual, not node-a via Z-auto.
+    let query = format!("url=http://{addr}/version&expected=401");
+    let delay = get(addr, &format!("/proxies/GLOBAL/delay?{query}")).await;
+    assert!(delay["delay"].as_u64().unwrap() > 0);
+    assert_eq!(get(addr, "/proxies/DIRECT").await["delay"], delay["delay"]);
+    assert_eq!(get(addr, "/proxies/node-a").await["delay"], 0);
+}
+
+#[tokio::test]
+async fn explicit_global_keeps_its_declared_position_members_and_default() {
+    let server = yaml_dashboard(
+        r#"
+mixed-port: 7890
+mode: global
+proxy-groups:
+  - {name: Z-first, type: select, proxies: [DIRECT]}
+  - {name: GLOBAL, type: select, proxies: [DIRECT, REJECT], default-selected: REJECT}
+  - {name: Y-last, type: select, proxies: [REJECT]}
+"#,
+    )
+    .await;
+    let listing = assert_group_order(server.address(), &["Z-first", "GLOBAL", "Y-last"]).await;
+    let global = &listing["proxies"]["GLOBAL"];
+    assert_eq!(global["type"], "Selector");
+    assert_eq!(global["all"], json!(["DIRECT", "REJECT"]));
+    assert_eq!(global["now"], "REJECT");
+}
+
 #[tokio::test]
 async fn singular_group_route_lists_only_group_objects() {
     let mut config = Config::default();
@@ -401,7 +487,7 @@ async fn singular_group_route_lists_only_group_objects() {
     assert_eq!(global["now"], "manual");
     assert_eq!(global["all"], json!(["manual", "DIRECT", "REJECT"]));
     for path in ["/group", "/group/"] {
-        assert_eq!(get(addr, path).await, json!({"proxies":[global, group]}));
+        assert_eq!(get(addr, path).await, json!({"proxies":[group, global]}));
     }
     for path in ["/group/manual", "/group/manual/"] {
         assert_eq!(get(addr, path).await, group);
@@ -450,7 +536,7 @@ async fn global_selection_is_shared_by_proxy_and_group_reads_and_delays() {
     assert_eq!(selected["now"], "node");
     assert_eq!(get(addr, "/group/GLOBAL").await, selected);
     assert_eq!(get(addr, "/proxies").await["proxies"]["GLOBAL"], selected);
-    assert_eq!(get(addr, "/group").await["proxies"][0], selected);
+    assert_eq!(get(addr, "/group").await["proxies"][1], selected);
 
     // The test controller itself returns 401 to unauthenticated probes.
     let query = format!("url=http://{addr}/version&expected=401");
