@@ -11,7 +11,7 @@ xudao（隧道）是一款用 Rust 编写的透明代理，面向 Linux 和 Andr
 fake-IP DNS、规则分流和可选的 eBPF 加速。出站协议包括 Shadowsocks、Trojan、VLESS、
 VMess AEAD、Hysteria2 和 TUIC v5。Android 的 `VpnService` 库已可用，应用仍在开发中。
 
-[安装指南](docs/i18n/zh-CN/install.md) · [从 mihomo 迁移](#从-mihomo-快速迁移并启用-ebpf) · [构建与运行](docs/i18n/zh-CN/cli.md) · [功能与限制](docs/i18n/zh-CN/features.md)
+[安装指南](docs/i18n/zh-CN/install.md) · [选择配置](#选择配置) · [从 mihomo 迁移](#从-mihomo-快速迁移并启用-ebpf) · [构建与运行](docs/i18n/zh-CN/cli.md) · [功能与限制](docs/i18n/zh-CN/features.md)
 
 ## 下载 Linux 版
 
@@ -25,6 +25,24 @@ Linux 6.18 及以上版本可下载[最新稳定版](https://github.com/sukanka/
 
 从同一版本下载 `SHA256SUMS`。在下载目录中运行 `sha256sum --check --ignore-missing SHA256SUMS`，
 确认下载的文件通过校验后再安装。
+
+## 选择配置
+
+| 需求                                    | 从这里开始                                                                                                                        |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 在 `127.0.0.1:7890` 试用 HTTP 或 SOCKS5 | [最简 TOML](examples/minimal.toml) — 默认 `DIRECT`，不接管系统流量                                                                |
+| 查找原生配置项                          | [中文完整注释版 TOML](docs/i18n/zh-CN/full.toml) · [配置指南](docs/i18n/zh-CN/config.md)                                          |
+| 沿用已有的 mihomo 配置                  | [最简 YAML](examples/minimal.yaml) · [兼容范围](docs/config.md#5-mihomo-yaml-frontend) · [在 TOML 中引用 YAML](#准备-mihomo-配置) |
+| 在 Linux 上接管流量                     | [混合 TUN](examples/tun.toml) · [显式 TPROXY](examples/tproxy.toml) · [运行要求](docs/i18n/zh-CN/linux-capture.md)                |
+
+完整参考示例默认也只监听回环地址，流量全部走 `DIRECT`。可选配置（包括依赖外部数据的示例）均已注释。
+请只将需要的设置复制到私有 `.toml` 文件中。在仓库根目录执行以下命令可检查示例，也可将路径换成编辑后的文件：
+
+```sh
+xudao check --offline --strict -f docs/i18n/zh-CN/full.toml
+```
+
+通过软件包安装？[查找随包示例并检查服务配置](docs/i18n/zh-CN/install.md#准备服务配置)。
 
 ## 从 mihomo 快速迁移并启用 eBPF
 
@@ -50,8 +68,8 @@ include = "mihomo.yaml"
 ```
 
 [TOML 中显式设置的值](docs/i18n/zh-CN/config.md#引用单个-mihomo-yaml-文件)优先。
-要保留 YAML 的规则，请在 TOML 中省略 `rules`。即使跳过下一步，也请检查从 YAML 继承的
-监听端口、`tun` 和 `ebpf` 设置。
+要保留 YAML 的规则，请在 TOML 中省略 `rules`。保留示例中的 `[[rules]]` 会把 YAML 的**全部规则**替换为 `DIRECT`。
+即使跳过下一步，也请检查从 YAML 继承的监听端口、`tun` 和 `ebpf` 设置。
 
 ### 可选的桌面 eBPF 配置
 
@@ -83,11 +101,11 @@ require = false
 
 ```sh
 sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
-  /usr/bin/xudao check --offline -d /etc/xudao -f /etc/xudao/config.toml
+  /usr/bin/xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml
 ```
 
-`--offline` 遇到缺失的 provider 数据或必需的 Geo 数据库时会报错。可加上 `--strict`，
-让配置加载警告也导致检查失败。若允许 `check` 联网下载并写入缓存，可去掉 `--offline`。
+`--offline` 遇到缺失的 provider 数据或必需的 Geo 数据库时会报错。`--strict` 会将配置加载警告视为错误。
+若允许 `check` 联网下载并写入缓存，可去掉 `--offline`。
 `check` 通过直连下载托管的 Geo 数据，下载失败就会报错。
 
 冷启动时，若 Geo 下载源暂时不可用，`run` 可以先启动，再按当前路由模式重试。

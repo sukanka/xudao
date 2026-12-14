@@ -25,7 +25,9 @@ and verify the embedded eBPF object. Pacman hooks create the `xudao` account and
 private directories. First install leaves the service disabled.
 
 Seed a missing `/etc/xudao/config.toml` from `/usr/share/xudao/config.toml.example`
-(`xudao:xudao`, `0600`). The [unit](../packaging/common/xudao.service) has read-only access
+(`xudao:xudao`, `0600`). Consult the [installed TOML references](../INSTALL.md#prepare-the-service-configuration)
+for optional settings; edit only your private copy.
+The [unit](../packaging/common/xudao.service) has read-only access
 to `/etc/xudao`. Relative HTTP provider caches and profile state use `/var/lib/xudao`.
 
 For local access, you can keep the controller on loopback. On other addresses,
@@ -72,11 +74,12 @@ limit firewall reloads to the firewall's own tables.
 
 ## Start, verify and recover
 
-Plain `check` may download providers and geo data and update caches. For mihomo
-imports, `check --offline --strict` fails on any warning during configuration loading.
+Plain `check` may download providers and geo data and update caches. The
+read-only check below fails on missing required data or configuration load warnings.
 
 ```sh
-sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml &&
+sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+  /usr/bin/xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml &&
     sudo systemctl start xudao.service
 systemctl status xudao.service --no-pager
 sudo journalctl -b -u xudao.service -n 40 --no-pager

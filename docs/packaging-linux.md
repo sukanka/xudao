@@ -12,6 +12,15 @@ the same version. [Package recipes](../packaging/)
 The manual installation guide covers the service layout, systemd unit, and
 permissions. [Manual systemd installation](../packaging/README.md)
 
+## Configuration files
+
+Debian, RPM and Arch install the [minimal TOML](../examples/minimal.toml) as
+`/usr/share/xudao/config.toml.example` plus two annotated native TOML references:
+[English](../examples/full.toml) and [Simplified Chinese](i18n/zh-CN/full.toml).
+The Linux tarball puts `config.full.toml` and `config.full.zh-CN.toml` alongside
+`minimal.toml`. Neither reference is the active config. [Prepare and check the
+service config](../INSTALL.md#prepare-the-service-configuration) before starting.
+
 ## Publish a Linux release
 
 1. Set `version` under `[workspace.package]` in `Cargo.toml` to `X.Y.Z` and
@@ -167,16 +176,21 @@ a newer distribution will require that newer `libc6`.
 
 The payload contains only:
 
-| Path                                       | Mode             | Purpose                  |
-| ------------------------------------------ | ---------------- | ------------------------ |
-| `/usr/bin/xudao`                           | `0755 root:root` | daemon                   |
-| `/usr/lib/systemd/system/xudao.service`    | `0644 root:root` | unit for packages        |
-| `/usr/lib/sysusers.d/xudao.conf`           | `0644 root:root` | service account          |
-| `/usr/lib/tmpfiles.d/xudao.conf`           | `0644 root:root` | config/state directories |
-| `/usr/share/xudao/config.toml.example`     | `0644 root:root` | sample config            |
-| `/usr/share/doc/xudao/copyright`           | `0644 root:root` | GPL-3.0-only notice      |
-| `/usr/share/doc/xudao/SOURCE-NOTICES.txt`  | `0644 root:root` | vendored source notices  |
-| `/usr/share/doc/xudao/changelog.Debian.gz` | `0644 root:root` | generated changelog      |
+| Path                                                         | Mode             | Purpose                  |
+| ------------------------------------------------------------ | ---------------- | ------------------------ |
+| `/usr/bin/xudao`                                             | `0755 root:root` | daemon                   |
+| `/usr/lib/systemd/system/xudao.service`                      | `0644 root:root` | unit for packages        |
+| `/usr/lib/systemd/system/xudao-process@.socket`              | `0644 root:root` | process observer socket  |
+| `/usr/lib/systemd/system/xudao-process@.service`             | `0644 root:root` | process observer service |
+| `/usr/lib/systemd/system/user@.service.d/xudao-process.conf` | `0644 root:root` | observer login drop-in   |
+| `/usr/lib/sysusers.d/xudao.conf`                             | `0644 root:root` | service account          |
+| `/usr/lib/tmpfiles.d/xudao.conf`                             | `0644 root:root` | config/state directories |
+| `/usr/share/xudao/config.toml.example`                       | `0644 root:root` | minimal config seed      |
+| `/usr/share/xudao/config.full.toml`                          | `0644 root:root` | English TOML reference   |
+| `/usr/share/xudao/config.full.zh-CN.toml`                    | `0644 root:root` | Chinese TOML reference   |
+| `/usr/share/doc/xudao/copyright`                             | `0644 root:root` | GPL-3.0-only notice      |
+| `/usr/share/doc/xudao/SOURCE-NOTICES.txt`                    | `0644 root:root` | vendored source notices  |
+| `/usr/share/doc/xudao/changelog.Debian.gz`                   | `0644 root:root` | generated changelog      |
 
 `/etc/xudao` and `/var/lib/xudao` are intentionally not in the payload.
 
@@ -258,8 +272,8 @@ target/packages/xudao-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst
 `packaging/arch/PKGBUILD` is a source-package template. It has no committed
 release archive, so running `makepkg` directly in `packaging/arch` is not
 supported. The package is named `xudao`, conflicts with and replaces
-`xudao-bin`, and takes its runtime files from `packaging/common/` and
-`examples/minimal.toml`.
+`xudao-bin`, and takes its units and account definitions from `packaging/common/`.
+The [configuration files](#configuration-files) come from the same source archive.
 
 The build needs nightly Cargo and rustc, matching Rust sources and `bpf-linker`.
 On a split nightly installation, `cargo-nightly` pulls in `rust-nightly`.
@@ -282,7 +296,9 @@ The following files are owned by `root:root`.
 | `/usr/lib/systemd/system/user@.service.d/xudao-process.conf` | `0644` | observer login drop-in   |
 | `/usr/lib/sysusers.d/xudao.conf`                             | `0644` | service account          |
 | `/usr/lib/tmpfiles.d/xudao.conf`                             | `0644` | config/state directories |
-| `/usr/share/xudao/config.toml.example`                       | `0644` | sample config            |
+| `/usr/share/xudao/config.toml.example`                       | `0644` | minimal config seed      |
+| `/usr/share/xudao/config.full.toml`                          | `0644` | English TOML reference   |
+| `/usr/share/xudao/config.full.zh-CN.toml`                    | `0644` | Chinese TOML reference   |
 | `/usr/share/licenses/xudao/LICENSE`                          | `0644` | GPL-3.0-only text        |
 | `/usr/share/licenses/xudao/SOURCE-NOTICES.txt`               | `0644` | vendored source notices  |
 
@@ -325,12 +341,13 @@ config is absent. The CLI infers the format from the filename, so give the
 copy a `.toml` extension. Edit it and validate it before starting the service.
 
 ```sh
-if ! sudo test -e /etc/xudao/config.toml; then
+if sudo test ! -e /etc/xudao/config.toml && sudo test ! -L /etc/xudao/config.toml; then
     sudo install -o xudao -g xudao -m0600 \
       /usr/share/xudao/config.toml.example /etc/xudao/config.toml
 fi
 sudoedit /etc/xudao/config.toml
-sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml
+sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+  /usr/bin/xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml
 ```
 
 **Optional process names in an existing session.** Starting `xudao.service`
@@ -446,15 +463,20 @@ glibc you intend to support.
 The payload path and mode layout matches the Arch package; RPM keeps the
 prebuilt binary unstripped:
 
-| Path                                           | Mode             | Purpose                  |
-| ---------------------------------------------- | ---------------- | ------------------------ |
-| `/usr/bin/xudao`                               | `0755 root:root` | daemon                   |
-| `/usr/lib/systemd/system/xudao.service`        | `0644 root:root` | unit                     |
-| `/usr/lib/sysusers.d/xudao.conf`               | `0644 root:root` | service account          |
-| `/usr/lib/tmpfiles.d/xudao.conf`               | `0644 root:root` | config/state directories |
-| `/usr/share/xudao/config.toml.example`         | `0644 root:root` | sample config            |
-| `/usr/share/licenses/xudao/LICENSE`            | `0644 root:root` | GPL-3.0-only text        |
-| `/usr/share/licenses/xudao/SOURCE-NOTICES.txt` | `0644 root:root` | vendored source notices  |
+| Path                                                         | Mode             | Purpose                  |
+| ------------------------------------------------------------ | ---------------- | ------------------------ |
+| `/usr/bin/xudao`                                             | `0755 root:root` | daemon                   |
+| `/usr/lib/systemd/system/xudao.service`                      | `0644 root:root` | unit                     |
+| `/usr/lib/systemd/system/xudao-process@.socket`              | `0644 root:root` | process observer socket  |
+| `/usr/lib/systemd/system/xudao-process@.service`             | `0644 root:root` | process observer service |
+| `/usr/lib/systemd/system/user@.service.d/xudao-process.conf` | `0644 root:root` | observer login drop-in   |
+| `/usr/lib/sysusers.d/xudao.conf`                             | `0644 root:root` | service account          |
+| `/usr/lib/tmpfiles.d/xudao.conf`                             | `0644 root:root` | config/state directories |
+| `/usr/share/xudao/config.toml.example`                       | `0644 root:root` | minimal config seed      |
+| `/usr/share/xudao/config.full.toml`                          | `0644 root:root` | English TOML reference   |
+| `/usr/share/xudao/config.full.zh-CN.toml`                    | `0644 root:root` | Chinese TOML reference   |
+| `/usr/share/licenses/xudao/LICENSE`                          | `0644 root:root` | GPL-3.0-only text        |
+| `/usr/share/licenses/xudao/SOURCE-NOTICES.txt`               | `0644 root:root` | vendored source notices  |
 
 `/etc/xudao` and `/var/lib/xudao` are not in the payload.
 

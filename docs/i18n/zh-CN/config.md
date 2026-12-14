@@ -1,3 +1,38 @@
+# 配置指南
+
+[英文完整参考](../../config.md) · [随包示例的位置](install.md#准备服务配置) · [检查服务配置](install.md#检查配置并按需启动)
+
+## 选择示例
+
+- **新建配置：**[最简 TOML](../../../examples/minimal.toml) 只监听回环地址，流量全部走 `DIRECT`。
+- **查找配置项：**[中文完整注释版 TOML](full.toml)（[英文版](../../../examples/full.toml)）默认也只监听回环地址并直连。可选配置（包括需要外部数据的示例）均已注释。
+- **沿用 mihomo 配置：**[最简 YAML](../../../examples/minimal.yaml) · [兼容范围](../../config.md#5-mihomo-yaml-frontend) · [引用本地 YAML](#引用单个-mihomo-yaml-文件)。
+- **Linux 透明代理：**[混合 TUN](../../../examples/tun.toml) · [显式 TPROXY](../../../examples/tproxy.toml) · [运行要求](linux-capture.md)。
+
+按需复制到私有配置文件，替换占位值，将具体规则放在兜底的 `match` 之前。使用 `include` 时，
+如需保留 YAML 规则，请省略 TOML 中的 `rules`，即使只有一条 `[[rules]]` 也会替换整个规则列表。
+
+## 按功能查找
+
+- **监听与访问：**[原生 TOML 表](../../config.md#4-native-toml) · [控制接口与代理端口](#控制接口与代理端口的访问控制) · [TCP 准入](#linux-tcp-准入)
+- **分流：**[出站协议](../../config.md#proxy-types-and-transports) · [规则](../../config.md#routing-rules) · [规则提供者](../../config.md#rule-providers) · [节点订阅与代理组](../../config.md#proxy-providers-and-groups) · [进程与 UID](#linux-进程归属)
+- **DNS 与数据：**[上游路由](#dns-上游路由) · [应答缓存](#dns-应答缓存) · [地理数据](geosite.md) · [提供者缓存](#提供者缓存路径)
+- **Linux 网络：**[出站接口](#linux-出站接口) · [UDP 队列](#linux-透明-udp-队列) · [TUN 与 DNS 劫持](#linux-混合-tun-与-dns-劫持) · [eBPF](#ebpf-快速路径)
+- **应用配置：**[离线检查](#离线检查) · [重载或重启](#linux-配置重载) · [控制 API](control-api.md)
+
+## 离线检查
+
+`check` 和 `run` 根据扩展名选择格式：`.toml` 使用原生 TOML，`.yaml` 或 `.yml` 使用 mihomo 兼容前端。
+工作副本也要保留相应扩展名。在仓库根目录执行：
+
+```sh
+xudao check --offline --strict -f docs/i18n/zh-CN/full.toml
+xudao check --offline --strict -f examples/minimal.yaml
+```
+
+运行前将 `-f` 改为自己编辑的文件路径。`--offline` 仅读取本地文件和已有缓存，不下载、不写盘，缺少必需数据时检查失败。
+`--strict` 将配置加载警告视为错误。[软件包安装的服务](install.md#检查配置并按需启动)应使用服务账号、工作目录和实际的 `-d` 路径检查。
+
 # 引用单个 mihomo YAML 文件
 
 原生 TOML 版本 1 支持一个可选的顶层 `include` 键，须放在任何表头之前。
@@ -34,7 +69,7 @@ TOML 按以下规则覆盖基础配置。
 重载前离线校验这对文件。
 
 ```sh
-xudao check --offline -f xudao.toml
+xudao check --offline --strict -f xudao.toml
 ```
 
 重载会把两个文件作为一个快照读取，无效重载保留当前配置。只更新订阅时，仍使用上次加载的配置。其他修改需等待下一次重载。 [ADR 0047](../../adr/0047-mihomo-dropin.md)

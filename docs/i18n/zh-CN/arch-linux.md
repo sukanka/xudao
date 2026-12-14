@@ -23,7 +23,7 @@
 pacman 钩子会创建 `xudao` 账号和私有目录。首次安装不会自动启用服务。
 
 仅在 `/etc/xudao/config.toml` 不存在时，才将 `/usr/share/xudao/config.toml.example`
-复制到该路径，属主和权限设为 `xudao:xudao`、`0600`。
+复制到该路径，属主和权限设为 `xudao:xudao`、`0600`。可选配置见[随包安装的 TOML 参考示例](install.md#准备服务配置)，请只编辑私有副本。
 [服务单元](../../../packaging/common/xudao.service)以只读方式访问 `/etc/xudao`，
 相对路径的 HTTP 提供者缓存和配置状态保存在 `/var/lib/xudao` 下。
 
@@ -67,11 +67,12 @@ IPv4 和 IPv6 下，TCP 使用优先级 100、标记 `0x1` 和路由表 2023，U
 
 ## 启动、验证与恢复
 
-普通 `check` 可能会下载提供者内容和地理数据并更新缓存。导入 mihomo 配置时，
-使用 `check --offline --strict` 进行只读校验，配置加载阶段的任何警告都会使检查失败。
+普通 `check` 可能会下载提供者内容和地理数据并更新缓存。以下命令执行只读校验，
+缺少必需数据或配置加载阶段出现警告都会使检查失败。
 
 ```sh
-sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml &&
+sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+  /usr/bin/xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml &&
     sudo systemctl start xudao.service
 systemctl status xudao.service --no-pager
 sudo journalctl -b -u xudao.service -n 40 --no-pager

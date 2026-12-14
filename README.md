@@ -12,7 +12,7 @@ and UDP, fake-IP DNS, rule-based routing and optional eBPF. Outbounds include
 Shadowsocks, Trojan, VLESS, VMess AEAD, Hysteria2 and TUIC v5. The Android
 `VpnService` library is available while the app is still in development.
 
-[Install](INSTALL.md) · [Migrate from mihomo](#migrate-from-mihomo-and-enable-ebpf) · [Build and run](docs/cli.md) · [Features and limits](docs/features.md)
+[Install](INSTALL.md) · [Choose a configuration](#choose-a-configuration) · [Migrate from mihomo](#migrate-from-mihomo-and-enable-ebpf) · [Build and run](docs/cli.md) · [Features and limits](docs/features.md)
 
 ## Linux downloads
 
@@ -27,6 +27,26 @@ For Linux 6.18+, download the [latest stable release](https://github.com/sukanka
 
 Download `SHA256SUMS` from the same release. Run `sha256sum --check --ignore-missing SHA256SUMS`
 in the download directory and confirm your file passes before installing.
+
+## Choose a configuration
+
+| Goal                                   | Start here                                                                                                                                                 |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Try HTTP or SOCKS5 on `127.0.0.1:7890` | [Minimal TOML](examples/minimal.toml) — `DIRECT`, no transparent capture                                                                                   |
+| Look up native settings                | [Full annotated TOML](examples/full.toml) · [Configuration reference](docs/config.md)                                                                      |
+| Use an existing mihomo profile         | [Minimal YAML](examples/minimal.yaml) · [Supported subset](docs/config.md#5-mihomo-yaml-frontend) · [Include YAML from TOML](#prepare-your-mihomo-profile) |
+| Capture Linux traffic                  | [Hybrid TUN](examples/tun.toml) · [Explicit TPROXY](examples/tproxy.toml) · [Requirements](docs/linux-capture.md)                                          |
+
+The full reference also listens only on loopback and routes via `DIRECT`.
+Optional sections, including those needing external data, are commented out.
+Copy only what you need into a private `.toml` file. From the repository root,
+check the reference or replace the path with your edited file:
+
+```sh
+xudao check --offline --strict -f examples/full.toml
+```
+
+Using a package? [Find the examples and check the service config](INSTALL.md#prepare-the-service-configuration).
 
 ## Migrate from mihomo and enable eBPF
 
@@ -53,8 +73,9 @@ include = "mihomo.yaml"
 ```
 
 [Explicit TOML settings](docs/config.md#including-one-mihomo-yaml-file) take precedence.
-Leave `rules` out of TOML to keep the YAML rules. Review inherited listeners,
-`tun` and `ebpf` settings even if you skip the next step.
+Omit `rules` in TOML: keeping the example's `[[rules]]` would replace **all** YAML
+rules with `DIRECT`. Review inherited listeners, `tun` and `ebpf` settings even
+if you skip the next step.
 
 ### Optional desktop eBPF setup
 
@@ -87,11 +108,11 @@ With `require = false`, TCP can fall back to REDIRECT and UDP to TUN independent
 
 ```sh
 sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
-  /usr/bin/xudao check --offline -d /etc/xudao -f /etc/xudao/config.toml
+  /usr/bin/xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml
 ```
 
-`--offline` fails on missing provider data or required Geo databases. Add `--strict`
-to reject configuration warnings. Omit `--offline` only if you want `check` to
+`--offline` fails on missing provider data or required Geo databases. `--strict`
+rejects configuration load warnings. Omit `--offline` only if you want `check` to
 fetch and cache data. It downloads managed Geo data directly and fails if it is unavailable.
 
 On a cold start, `run` can defer a temporarily unavailable Geo download and retry

@@ -22,13 +22,26 @@ Debian 和 RPM 软件包升级时可能会重启正在运行的服务。Arch 需
 | [Fedora](../../packaging-linux.md#install-upgrade-and-remove-1) | `sudo dnf install ./xudao-0.1.2-1.x86_64.rpm`       | 仅在 `config.toml` 不存在时复制示例 |
 | [Arch Linux](packaging-linux.md#安装升级回滚与卸载)             | `sudo pacman -U ./xudao-0.1.2-1-x86_64.pkg.tar.zst` | 需要自行准备 `config.toml`          |
 
-首次安装不会启动 `xudao.service`，也不会设置开机自启。`.tar.gz` 压缩包内有程序和
-`minimal.toml`，解压不会创建服务账号或安装 systemd 单元。详见[手动安装指南](../../../packaging/README.md)。
+首次安装不会启动 `xudao.service`，也不会设置开机自启。`.tar.gz` 压缩包中的 `config.full.toml` 和
+`config.full.zh-CN.toml` 与 `minimal.toml`、`xudao` 位于同一目录。解压不会创建服务账号或安装
+systemd 单元。详见[手动安装指南](../../../packaging/README.md)。
 
 ## 准备服务配置
 
-先检查并备份 `/etc/xudao` 中已有的文件，保留原来的 mihomo 配置。
-首次迁移时，把 mihomo 配置的副本放在 `/etc/xudao/mihomo.yaml`。
+服务读取的是 **`/etc/xudao/config.toml`**，请先备份再编辑。Debian、RPM 和 Arch 软件包都提供以下示例，
+所有用户均可读取，请勿在其中填写密钥。
+
+| 安装路径                                  | 用途                                                      |
+| ----------------------------------------- | --------------------------------------------------------- |
+| `/usr/share/xudao/config.toml.example`    | 用于新建配置的[最简 TOML](../../../examples/minimal.toml) |
+| `/usr/share/xudao/config.full.toml`       | [英文原生 TOML 完整注释版](../../../examples/full.toml)   |
+| `/usr/share/xudao/config.full.zh-CN.toml` | [中文原生 TOML 完整注释版](full.toml)                     |
+
+**新建原生配置。** Debian 和 RPM 首次安装时仅在配置文件不存在时复制最简示例。Arch 用户需[在文件不存在时手动复制](packaging-linux.md#安装升级回滚与卸载)。
+最简示例和完整示例默认都只监听回环地址，流量全部走 `DIRECT`。完整示例中的可选配置（包括依赖外部数据的部分）均已注释。
+请按需复制配置项，已有的表只合并键值，不要重复声明表头。替换占位值，并将具体规则放在兜底的 `match` **之前**。[启动前先检查配置](#检查配置并按需启动)。
+
+**沿用 mihomo YAML。** 保留原配置。首次迁移时，把副本放在 `/etc/xudao/mihomo.yaml`。
 整个 `/etc/xudao/config.toml` 可以只写下面两行。
 
 ```toml
@@ -37,10 +50,10 @@ include = "mihomo.yaml"
 ```
 
 已有 TOML 配置时，请先对照[合并规则](config.md#引用单个-mihomo-yaml-文件)检查。
-显式写入的 TOML 设置优先。例如，保留 `/usr/share/xudao/config.toml.example` 中的
+显式写入的 TOML 设置优先。例如，保留最简或完整示例中的
 `[[rules]]` 会把 YAML 的**全部规则**替换成一条 `DIRECT` 规则。
 
-- [服务](../../../packaging/common/xudao.service)以 `xudao:xudao` 身份运行。两份配置的属主和属组都应设为
+- [服务](../../../packaging/common/xudao.service)以 `xudao:xudao` 身份运行。主配置和引用的 YAML 文件的属主和属组都应设为
   `xudao:xudao`，权限设为 `0600`。`ProtectHome=yes` 会隐藏用户主目录，通过符号链接也无法访问。
 - 文件型 provider 的相对路径从只读的 `/etc/xudao` 解析。HTTP provider 的相对缓存路径和 profile
   状态文件位于可写的 `/var/lib/xudao`。也要检查绝对路径。[下载订阅需要走代理](provider-fetch-routing.md)时，

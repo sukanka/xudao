@@ -1,6 +1,13 @@
 # Linux 发行版打包
 
-本页翻译了[英文指南](../../packaging-linux.md)的发布流程和第 4 节，其余章节待翻译。以英文版为准。
+本页翻译了[英文指南](../../packaging-linux.md)的配置文件说明、发布流程和第 4 节，其余章节待翻译。以英文版为准。
+
+## 配置文件
+
+Debian、RPM 和 Arch 软件包均将[最简 TOML](../../../examples/minimal.toml) 安装为
+`/usr/share/xudao/config.toml.example`，并提供[英文](../../../examples/full.toml)和[中文](full.toml)两份原生 TOML 完整注释版。
+Linux 压缩包中的 `config.full.toml` 和 `config.full.zh-CN.toml` 与 `minimal.toml` 位于同一目录。
+两份参考示例都不是服务的实际配置。启动前请[准备并检查服务配置](install.md#准备服务配置)。
 
 ## 发布 Linux 版
 
@@ -37,7 +44,7 @@ packaging/arch/build-arch.sh --pkgrel 2
 target/packages/xudao-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst
 ```
 
-仓库只提供 `PKGBUILD` 模板，不包含发布用的源码归档，请通过脚本构建。软件包名为 `xudao`，与 `xudao-bin` 冲突并替代它。运行时文件来自 `packaging/common/` 和 `examples/minimal.toml`。
+仓库只提供 `PKGBUILD` 模板，不包含发布用的源码归档，请通过脚本构建。软件包名为 `xudao`，与 `xudao-bin` 冲突并替代它。服务单元和账号定义来自 `packaging/common/`，[配置文件](#配置文件)取自同一份源码归档。
 
 构建需要 nightly 版 Cargo 和 rustc、配套的 Rust 源码和 `bpf-linker`。在拆分打包的环境下，`cargo-nightly` 依赖 `rust-nightly`。可运行 `pacman -T glibc gcc-libs cargo-nightly rust-src-nightly bpf-linker binutils python` 检查依赖。缓存好 Cargo 和 nightly `build-std` 的依赖后，可设置 `CARGO_NET_OFFLINE=true` 离线构建。如果 `/tmp` 空间不足，将 `TMPDIR` 设为有足够空间的目录的绝对路径。可以用 `CARGO_TARGET_DIR` 在多次构建间复用守护进程的编译缓存。由于 `xtask` 会记录源码目录的路径，每次构建都在独立的临时目录中编译它。
 
@@ -52,7 +59,9 @@ target/packages/xudao-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst
 | `/usr/lib/systemd/system/user@.service.d/xudao-process.conf` | `0644` | 登录时启用进程归属查询的配置 |
 | `/usr/lib/sysusers.d/xudao.conf`                             | `0644` | 服务账号                     |
 | `/usr/lib/tmpfiles.d/xudao.conf`                             | `0644` | 配置和状态目录               |
-| `/usr/share/xudao/config.toml.example`                       | `0644` | 示例配置                     |
+| `/usr/share/xudao/config.toml.example`                       | `0644` | 用于新建配置的最简示例       |
+| `/usr/share/xudao/config.full.toml`                          | `0644` | 英文 TOML 参考示例           |
+| `/usr/share/xudao/config.full.zh-CN.toml`                    | `0644` | 中文 TOML 参考示例           |
 | `/usr/share/licenses/xudao/LICENSE`                          | `0644` | GPL-3.0-only 许可证          |
 | `/usr/share/licenses/xudao/SOURCE-NOTICES.txt`               | `0644` | 随附源码声明                 |
 
@@ -78,12 +87,13 @@ bsdtar -tvf "$candidate"
 以下步骤由管理员手动执行。构建脚本和软件包不会写入运行配置，也不会自动启用、启动、重新加载或重启 `xudao.service`。首次安装时运行 `sudo pacman -U "$candidate"`。等 pacman 钩子创建账号和目录后，仅在配置文件不存在时复制示例。命令行程序根据扩展名识别格式，副本应以 `.toml` 结尾。编辑并检查配置后再启动服务。
 
 ```sh
-if ! sudo test -e /etc/xudao/config.toml; then
+if sudo test ! -e /etc/xudao/config.toml && sudo test ! -L /etc/xudao/config.toml; then
     sudo install -o xudao -g xudao -m0600 \
       /usr/share/xudao/config.toml.example /etc/xudao/config.toml
 fi
 sudoedit /etc/xudao/config.toml
-sudo -u xudao /usr/bin/xudao check -d /etc/xudao -f /etc/xudao/config.toml
+sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+  /usr/bin/xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml
 ```
 
 **在现有会话中获取进程名（可选）。** 启动 `xudao.service` 不会启动 `xudao-process@<uid>.socket`。systemd 启动新的用户管理器（`user@<uid>.service`）时，会根据随包提供的 drop-in 配置拉起对应的套接字。如果安装或升级时用户管理器已在运行，想让新连接显示[进程名](linux-process.md)，可以在该普通用户的登录 shell 中执行以下命令。这样，shell 会在运行 `sudo` 前展开 `$(id -u)`。

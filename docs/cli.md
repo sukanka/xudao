@@ -77,7 +77,8 @@ Validate TOML or mihomo YAML without starting listeners. For a read-only
 import check, combine the two optional flags.
 
 ```sh
-cargo run -p xudao -- check -f examples/minimal.yaml
+cargo run -p xudao -- check --offline --strict -f examples/full.toml
+cargo run -p xudao -- check --offline --strict -f examples/minimal.yaml
 cargo run -p xudao -- check --offline --strict -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 ```
 
@@ -116,11 +117,10 @@ untrusted network.
 
 ## Configuration
 
-- `examples/minimal.toml` uses the native TOML format.
-- `examples/minimal.yaml` uses the mihomo-compatible YAML frontend.
-- `examples/tun.toml` starts the Linux hybrid datapath from native TOML.
-- `include = "mihomo.yaml"` layers native TOML over one local mihomo profile.
-  See [Mihomo YAML include](config.md#including-one-mihomo-yaml-file).
+- [Minimal TOML](../examples/minimal.toml) starts a loopback proxy with `DIRECT` routing.
+- [Full TOML](../examples/full.toml) is an annotated reference with optional settings commented out. [Installed copies](../INSTALL.md#prepare-the-service-configuration) are not the service config.
+- [Minimal YAML](../examples/minimal.yaml) uses the mihomo-compatible frontend. To [include a local YAML file](config.md#including-one-mihomo-yaml-file), omit TOML `rules` unless replacing all YAML rules.
+- [Hybrid TUN](../examples/tun.toml) and [explicit TPROXY](../examples/tproxy.toml) are [Linux capture](linux-capture.md) examples.
 - On Linux, set `interface_name` under `[general]` in TOML or top-level
   `interface-name` in YAML to [pin outbound proxy and DNS sockets](config.md#linux-outbound-interface).
   Pin changes apply to new flows on reload, even without a TUN.

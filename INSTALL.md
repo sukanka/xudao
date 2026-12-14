@@ -25,14 +25,31 @@ Run `sha256sum --check --ignore-missing SHA256SUMS` and confirm your file report
 | [Arch Linux](docs/packaging-linux.md#install-upgrade-roll-back-and-remove) | `sudo pacman -U ./xudao-0.1.2-1-x86_64.pkg.tar.zst` | You supply `config.toml`                       |
 
 Fresh installs leave `xudao.service` stopped and disabled. Unpacking the
-`.tar.gz` gives you `xudao` and `minimal.toml` but creates no service account
-or systemd units. See [manual installation](packaging/README.md).
+`.tar.gz` puts `config.full.toml` and `config.full.zh-CN.toml` next to
+`minimal.toml` and `xudao`. It creates no service account or systemd units.
+See [manual installation](packaging/README.md).
 
 ## Prepare the service configuration
 
-Inspect `/etc/xudao` and back up existing files before editing. Keep the
-original mihomo profile. For a fresh migration, copy it to `/etc/xudao/mihomo.yaml`
-and use this as the entire `/etc/xudao/config.toml`.
+The service reads **`/etc/xudao/config.toml`**. Back it up before editing.
+Debian, RPM and Arch packages ship these public examples; never put secrets in them.
+
+| Installed file                            | Use                                                               |
+| ----------------------------------------- | ----------------------------------------------------------------- |
+| `/usr/share/xudao/config.toml.example`    | [Minimal TOML](examples/minimal.toml) to seed a new config        |
+| `/usr/share/xudao/config.full.toml`       | [Annotated native TOML reference](examples/full.toml)             |
+| `/usr/share/xudao/config.full.zh-CN.toml` | [Same reference in Simplified Chinese](docs/i18n/zh-CN/full.toml) |
+
+**New native config.** Debian and RPM seed the minimal file on first install if
+missing. On Arch, [copy it only if absent](docs/packaging-linux.md#install-upgrade-roll-back-and-remove).
+The minimal and full examples listen on loopback and route via `DIRECT`.
+Optional sections, including those that need external data, are commented out.
+Copy only the settings you need, merging keys into existing tables rather than
+repeating table headers. Replace placeholders and put specific rules **before**
+the final `match`. [Check before starting](#check-and-start-when-ready).
+
+**Existing mihomo YAML.** Keep the original profile. For a fresh migration,
+copy it to `/etc/xudao/mihomo.yaml` and use this as the entire `/etc/xudao/config.toml`.
 
 ```toml
 version = 1
@@ -40,12 +57,12 @@ include = "mihomo.yaml"
 ```
 
 [Explicit TOML settings win](docs/config.md#including-one-mihomo-yaml-file).
-Keeping `[[rules]]` from `/usr/share/xudao/config.toml.example` would replace
-**all** YAML rules with `DIRECT`.
+Keeping `[[rules]]` from the minimal or full example would replace **all** YAML
+rules with `DIRECT`.
 
 - The [service](packaging/common/xudao.service) runs as `xudao:xudao`. Use that
-  owner and mode `0600` for both configs. `ProtectHome=yes` hides home directories
-  even through symlinks.
+  owner and mode `0600` for the active config and any included YAML.
+  `ProtectHome=yes` hides home directories even through symlinks.
 - Relative file providers use read-only `/etc/xudao`. Relative HTTP provider
   caches and profile state use writable `/var/lib/xudao`. Check absolute paths
   too. For [proxied downloads](docs/provider-fetch-routing.md), supply trusted

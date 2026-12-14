@@ -3,6 +3,27 @@
 Status: draft. The TOML schema is not final; lock it with an ADR before treating
 it as stable.
 
+[Simplified Chinese guide](i18n/zh-CN/config.md) · [Installed examples](../INSTALL.md#prepare-the-service-configuration) · [Check a file](#3-format-selection)
+
+## Choose a starting point
+
+- **New config:** [minimal TOML](../examples/minimal.toml) listens on loopback and routes via `DIRECT`.
+- **Look up an option:** [full annotated TOML](../examples/full.toml) keeps the same loopback-only, `DIRECT` setup. Optional examples, including those requiring external data, are commented out.
+- **Existing profile:** [minimal YAML](../examples/minimal.yaml) · [mihomo compatibility](#5-mihomo-yaml-frontend) · [include one local YAML file](#including-one-mihomo-yaml-file).
+- **Linux capture:** [hybrid TUN](../examples/tun.toml) · [explicit TPROXY](../examples/tproxy.toml) · [prerequisites](linux-capture.md).
+
+Copy the settings you need into a private file, replace placeholders and put
+specific rules before the catch-all `match`. When using `include`, omit TOML
+`rules` to keep the YAML rules: even one `[[rules]]` replaces the entire list.
+
+## Find a setting
+
+- **Listeners and access:** [native tables](#4-native-toml) · [controller and proxy ports](#controller-and-proxy-access) · [TCP limits](#linux-tcp-admission)
+- **Routing:** [outbounds](#proxy-types-and-transports) · [rules](#routing-rules) · [rule providers](#rule-providers) · [proxy providers and groups](#proxy-providers-and-groups) · [process and UID](#56-process-and-uid-attribution-linux)
+- **DNS and data:** [resolver and fake-IP](#52-dns-resolver-and-engine-integration) · [hosts](#dns-hosts) · [sniffing](#53-domain-sniffing-and-plain-http-forwarding) · [Geo data](#geo-data)
+- **Linux networking:** [outbound interface](#linux-outbound-interface) · [UDP](#54-udp-relay) · [TUN](#55-tun-datapath-mapping-linux) · [eBPF](#41-ebpf-fast-path)
+- **Apply changes:** [validation](#7-validation) · [reload or restart](#57-in-process-reload) · [control API](#58-control-api-compatibility)
+
 ## 1. Goals
 
 - **Native TOML is canonical** for new deployments and for xudao-specific
@@ -51,25 +72,24 @@ the source where possible so the API and subscriptions remain compatible.
 
 ## 3. Format selection
 
-Planned CLI behavior:
+`check` and `run` select native TOML for `.toml` and mihomo YAML for `.yaml`
+or `.yml`. Keep that extension on working copies. From the repository root:
 
 ```sh
-xudao run --config xudao.toml
-xudao run --config config.yaml
-xudao run --config - --config-format toml
-xudao config check --config config.yaml
-xudao config convert --from mihomo-yaml --to toml
+xudao check --offline --strict -f examples/full.toml
+xudao check --offline --strict -f examples/minimal.yaml
 ```
 
-- `.toml` selects the native frontend.
-- `.yaml`/`.yml` selects the mihomo frontend.
-- `--config-format` overrides extension detection.
-- Reading from stdin requires an explicit format.
-- A future `xudao:` block may identify the format explicitly.
+Point `-f` at your edited file before running it. `--offline` uses only local
+files and existing caches, without downloads or writes. Missing required data
+fails the check. `--strict` treats configuration load warnings as errors.
+For the [packaged service](../INSTALL.md#check-and-start-when-ready), check as
+`xudao` with the unit's working directory and `-d` path.
 
 ## 4. Native TOML
 
-Draft shape; names and nesting may change before the schema is locked.
+This schema sketch enables capture and contains placeholders. For a runnable
+example without capture, use the [annotated reference](../examples/full.toml).
 
 ```toml
 version = 1
@@ -1182,10 +1202,9 @@ with a zero or missing interval. [Live provider updates](provider-live-updates.m
 ### General configuration rules
 
 - `version` is required for native configs; migrations are explicit.
-- `${VAR}` expands environment variables. Missing variables are errors unless the
-  field is optional and marked with a default.
-- Secrets should come from environment variables, a secret file, or the API, not
-  from world-readable config.
+- Treat `${VAR}` in examples as a placeholder, not automatic environment
+  expansion. Keep credentials in private configuration files, never in the
+  world-readable examples.
 - Unknown tables/keys warn; misspelled security keys are errors.
 - Durations use explicit units (`30s`, `5m`); sizes use bytes or IEC units.
 - Addresses use `host:port`; IPv6 literals use brackets.
@@ -1340,7 +1359,7 @@ TOML values override the base configuration as follows.
 Validate the pair offline before reloading.
 
 ```sh
-xudao check --offline -f xudao.toml
+xudao check --offline --strict -f xudao.toml
 ```
 
 A full reload reads both files as one snapshot, and an invalid reload keeps the
@@ -1393,6 +1412,8 @@ Compatibility rules:
 - YAML tags are rejected unless explicitly supported.
 - Bound file size, nesting depth, alias count/expansion, and string length.
 
+### Proxy types and transports
+
 Supported proxy types are `DIRECT`, `REJECT`, `socks5`, `http`,
 `ss`/`shadowsocks`, `trojan`, `vless`, `vmess`, and `hysteria2`. Trojan,
 ordinary VLESS, and VMess AEAD support TCP, WebSocket, and gRPC. Ordinary
@@ -1434,6 +1455,8 @@ HTTP transport options conflict with WebSocket settings. Unknown nested
 options warn, including gRPC pooling and keepalive settings. Native TOML
 uses the corresponding `http`, `h2`, and `grpc` tables with the same
 [defaults and limits](#stream-transports).
+
+### Routing rules
 
 Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`,
 `IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`,
@@ -1505,6 +1528,8 @@ Native TOML spells `PROCESS-NAME`, `PROCESS-PATH`, and `UID` as
 can supply all three fields for local sockets (see 5.6). The Android VPN UDP
 dispatcher can supply a UID on API 29+. A condition with a missing field
 evaluates false and the flow continues. [Android UID lookup](android-owner-uid.md)
+
+### Rule providers
 
 Rule providers are supported in both frontends. `RULE-SET` compiles in place at
 load time, so rule order is preserved and an entire provider becomes one rule.
@@ -1588,6 +1613,8 @@ scheduler watches at most 512 file providers and performs at most 64 file
 metadata checks per polling iteration. Excess file providers are skipped with
 a warning. Each provider commits independently.
 [Live provider updates](provider-live-updates.md)
+
+### Proxy providers and groups
 
 Proxy providers inject their nodes into `outbounds` before group expansion:
 
@@ -1699,7 +1726,7 @@ Use `-d/--directory` to set the data directory and `-f/--config` for the config
 path:
 
 ```sh
-xudao check -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
+xudao check --offline --strict -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 ```
 
 Known deviations from mihomo in this package:

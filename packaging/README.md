@@ -77,6 +77,9 @@ cargo test --workspace
 | `/usr/bin/xudao`                                     | daemon binary                                               | `root:root`, `0755`   |
 | `/usr/lib/systemd/system/xudao.service`              | unit for distribution packages                              | `root:root`, `0644`   |
 | `/etc/systemd/system/xudao.service`                  | unit for local/manual installs                              | `root:root`, `0644`   |
+| `/usr/share/xudao/config.toml.example`               | packaged minimal seed, not the active configuration         | `root:root`, `0644`   |
+| `/usr/share/xudao/config.full.toml`                  | packaged native TOML reference (English)                    | `root:root`, `0644`   |
+| `/usr/share/xudao/config.full.zh-CN.toml`            | packaged native TOML reference (Simplified Chinese)         | `root:root`, `0644`   |
 | `/etc/xudao/`                                        | configuration and read-only data                            | `xudao:xudao`, `0700` |
 | `/etc/xudao/config.toml`                             | main configuration; may contain secrets                     | `xudao:xudao`, `0600` |
 | `/etc/xudao/GeoIP.dat`, `/etc/xudao/GeoSite.dat`     | optional geo databases                                      | `xudao:xudao`, `0644` |
@@ -147,6 +150,15 @@ login, [check the socket and start it if needed](../docs/linux-process.md#first-
 The helper runs on demand as the login user.
 
 ## Configuration
+
+Edit `/etc/xudao/config.toml`, not the public examples. The [English](../examples/full.toml)
+and [Simplified Chinese](../docs/i18n/zh-CN/full.toml) native TOML references ship
+under `/usr/share/xudao` in Debian, RPM and Arch packages. The Linux tarball
+places `config.full.toml` and `config.full.zh-CN.toml` beside `minimal.toml`.
+Both references use loopback and `DIRECT` by default. Copy only the settings you
+need, replace placeholders and leave unused external data sources commented out.
+When [including YAML](../docs/config.md#including-one-mihomo-yaml-file), omit
+`rules` in TOML to preserve the YAML rules. Even one `[[rules]]` replaces them all.
 
 A minimal `/etc/xudao/config.toml` equivalent to
 [`../examples/minimal.toml`](../examples/minimal.toml) is:
@@ -239,7 +251,7 @@ File providers and Geo databases are inputs below `/etc/xudao` (the
 `--directory` value) and are only read during load or reload. Relative HTTP
 rule-provider and proxy-provider cache `path` values resolve below the writable
 state directory `/var/lib/xudao`, preserving subdirectories, so a config can
-keep a relative cache path. For example, add:
+keep a relative cache path. For example, insert this before the catch-all `match`:
 
 ```toml
 [rule-providers.ads]
@@ -262,15 +274,21 @@ location. With the unit's `UMask=0077`, missing parent directories are created
 as `0700`, and cache files are replaced atomically with mode `0600`. A relative
 cache path that would escape `/var/lib/xudao` is rejected.
 
-Run configuration checks as the service user so it owns any newly created
-cache. The example above uses a direct download on a cache miss. With an
-explicit `proxy`, provide a usable route to the origin or a trusted cache.
-[Provider download routing](../docs/provider-fetch-routing.md)
+### Check before starting
+
+Check as the service user in the unit's working directory:
 
 ```sh
-sudo -u xudao /usr/bin/xudao check --directory /etc/xudao \
-  --config /etc/xudao/config.toml
+sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+  /usr/bin/xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml
 ```
+
+`--strict` rejects configuration load warnings. `--offline` makes no requests
+or writes and fails on missing provider bodies or required geo data. Supply
+trusted files or deliberately omit `--offline` to allow downloads and cache
+writes as the service user. The example above downloads directly on a cache
+miss. With an explicit `proxy`, provide a usable route to the origin or a
+trusted cache. [Provider download routing](../docs/provider-fetch-routing.md)
 
 If caches or state files were created by an earlier root run, restore
 ownership before starting the service:
@@ -421,20 +439,20 @@ not forward UDP. Loose mode (`2`) or `0` is recommended. See
 
 ## Upgrade and reload
 
-1. Build the new binary and validate the current configuration:
+1. Build and stage the new binary, then use it to validate the current configuration:
 
    ```sh
-   cargo build --release -p xudao
-   sudo -u xudao /usr/bin/xudao check --directory /etc/xudao \
-     --config /etc/xudao/config.toml
+   cargo build --release -p xudao &&
+     sudo install -m0755 target/release/xudao /usr/bin/xudao.new &&
+     sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+       /usr/bin/xudao.new check --offline --strict -d /etc/xudao -f /etc/xudao/config.toml
    ```
 
-2. Replace a running binary without `ETXTBSY`, then restart:
+2. Only after the check passes, replace the running binary without `ETXTBSY` and restart:
 
    ```sh
-   sudo install -m0755 target/release/xudao /usr/bin/xudao.new
-   sudo mv /usr/bin/xudao.new /usr/bin/xudao
-   sudo systemctl restart xudao.service
+   sudo mv /usr/bin/xudao.new /usr/bin/xudao &&
+     sudo systemctl restart xudao.service
    ```
 
    The `mv` is an atomic rename within `/usr/bin`; the running process keeps
@@ -444,11 +462,11 @@ not forward UDP. Loose mode (`2`) or `0` is recommended. See
    rename it over the old one and reload:
 
    ```sh
-   sudo install -o xudao -g xudao -m0600 new.toml /etc/xudao/config.toml.new
-   sudo -u xudao /usr/bin/xudao check --directory /etc/xudao \
-     --config /etc/xudao/config.toml.new
-   sudo mv /etc/xudao/config.toml.new /etc/xudao/config.toml
-   sudo systemctl reload xudao.service
+   sudo install -o xudao -g xudao -m0600 new.toml /etc/xudao/config.new.toml &&
+     sudo -u xudao /usr/bin/env --chdir=/var/lib/xudao \
+       /usr/bin/xudao check --offline --strict -d /etc/xudao -f /etc/xudao/config.new.toml &&
+     sudo mv /etc/xudao/config.new.toml /etc/xudao/config.toml &&
+     sudo systemctl reload xudao.service
    ```
 
    `systemctl reload` runs `ExecReload=/bin/kill -HUP $MAINPID`. The daemon

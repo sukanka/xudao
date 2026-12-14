@@ -103,7 +103,8 @@ cargo run -p xudao -- run --config examples/minimal.toml
 校验 TOML 或 mihomo YAML 配置时不会启动监听。导入前可组合两个可选参数进行只读检查。
 
 ```sh
-cargo run -p xudao -- check -f examples/minimal.yaml
+cargo run -p xudao -- check --offline --strict -f docs/i18n/zh-CN/full.toml
+cargo run -p xudao -- check --offline --strict -f examples/minimal.yaml
 cargo run -p xudao -- check --offline --strict -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
 ```
 
@@ -127,10 +128,10 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 
 ## 配置
 
-- `examples/minimal.toml` 使用原生 TOML。
-- `examples/minimal.yaml` 使用 mihomo 兼容 YAML 前端。
-- `examples/tun.toml` 使用原生 TOML 启动 Linux 混合数据面。
-- 如需用原生 TOML 覆盖本地 mihomo 配置，见[引用单个 mihomo YAML 文件](config.md#引用单个-mihomo-yaml-文件)。
+- [最简 TOML](../../../examples/minimal.toml) 只监听回环地址，默认走 `DIRECT`。
+- [完整注释版 TOML](full.toml) 供查阅，可选配置均已注释。[随包安装的示例](install.md#准备服务配置)不是服务的实际配置。
+- [最简 YAML](../../../examples/minimal.yaml) 使用 mihomo 兼容前端。[引用本地 YAML](config.md#引用单个-mihomo-yaml-文件) 时，除非要替换全部 YAML 规则，否则应省略 TOML 中的 `rules`。
+- [混合 TUN](../../../examples/tun.toml) 和[显式 TPROXY](../../../examples/tproxy.toml) 用于 [Linux 流量接管](linux-capture.md)。
 - Linux 上可在 TOML 的 `[general]` 下设置 `interface_name`，或在 YAML 顶层设置 `interface-name`，
   为代理和 DNS 套接字[指定出站接口](config.md#linux-出站接口)。无需启用 TUN，重载后对新流生效。
 - 配置格式与兼容性说明见[中文配置指南](config.md)和 [`docs/config.md`](../../config.md)。
