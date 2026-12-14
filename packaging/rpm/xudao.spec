@@ -27,6 +27,8 @@ Source6:        SOURCE-NOTICES.txt
 Source7:        xudao-process@.socket
 Source8:        xudao-process@.service
 Source9:        xudao-process-login.conf
+Source10:       config.full.toml
+Source11:       config.full.zh-CN.toml
 
 Requires(pre):  /usr/bin/getent
 Requires(pre):  /usr/sbin/groupadd
@@ -58,6 +60,8 @@ install -Dm0644 %{SOURCE9} %{buildroot}%{_unitdir}/user@.service.d/xudao-process
 install -Dm0644 %{SOURCE2} %{buildroot}%{_sysusersdir}/xudao.conf
 install -Dm0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/xudao.conf
 install -Dm0644 %{SOURCE4} %{buildroot}%{_datadir}/xudao/config.toml.example
+install -Dm0644 %{SOURCE10} %{buildroot}%{_datadir}/xudao/config.full.toml
+install -Dm0644 %{SOURCE11} %{buildroot}%{_datadir}/xudao/config.full.zh-CN.toml
 install -Dm0644 %{SOURCE5} %{buildroot}%{_licensedir}/xudao/LICENSE
 install -Dm0644 %{SOURCE6} %{buildroot}%{_licensedir}/xudao/SOURCE-NOTICES.txt
 find %{buildroot} -type f -exec touch -d "@%{xudao_source_date_epoch}" {} +
@@ -127,6 +131,8 @@ fi
 %attr(0644,root,root) %{_sysusersdir}/xudao.conf
 %attr(0644,root,root) %{_tmpfilesdir}/xudao.conf
 %attr(0644,root,root) %{_datadir}/xudao/config.toml.example
+%attr(0644,root,root) %{_datadir}/xudao/config.full.toml
+%attr(0644,root,root) %{_datadir}/xudao/config.full.zh-CN.toml
 %license %{_licensedir}/xudao/LICENSE
 %license %{_licensedir}/xudao/SOURCE-NOTICES.txt
 

@@ -66,6 +66,8 @@ jobs:
         run: |
           mkdir "$PACKAGE" dist
           cp target/release/xudao LICENSE examples/minimal.toml "$PACKAGE/"
+          cp examples/full.toml "$PACKAGE/config.full.toml"
+          cp docs/i18n/zh-CN/full.toml "$PACKAGE/config.full.zh-CN.toml"
           sh packaging/common/source-notices.sh "$GITHUB_WORKSPACE" > "$PACKAGE/SOURCE-NOTICES.txt"
           tar -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
       - name: Build and validate Debian package

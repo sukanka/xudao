@@ -18,6 +18,8 @@ repo_root=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 
 binary="$repo_root/target/release/xudao"
 config="$repo_root/examples/minimal.toml"
+config_full="$repo_root/examples/full.toml"
+config_full_zh_cn="$repo_root/docs/i18n/zh-CN/full.toml"
 unit="$repo_root/packaging/common/xudao.service"
 ebpf_object="${XUDAO_EBPF_OBJECT:-$repo_root/target/ebpf/xudao-ebpf.o}"
 output_dir="$repo_root/target/packages"
@@ -107,6 +109,14 @@ done
     echo "error: config not found: $config" >&2
     exit 1
 }
+[ -f "$config_full" ] || {
+    echo "error: full config not found: $config_full" >&2
+    exit 1
+}
+[ -f "$config_full_zh_cn" ] || {
+    echo "error: translated full config not found: $config_full_zh_cn" >&2
+    exit 1
+}
 [ -f "$unit" ] || {
     echo "error: systemd unit not found: $unit" >&2
     exit 1
@@ -191,6 +201,8 @@ cp "$script_dir/../common/xudao-process@.socket" "$script_dir/../common/xudao-pr
 cp "$script_dir/../common/xudao.sysusers" "$top/SOURCES/xudao.sysusers"
 cp "$script_dir/../common/xudao.tmpfiles" "$top/SOURCES/xudao.tmpfiles"
 cp "$config" "$top/SOURCES/config.toml.example"
+cp "$config_full" "$top/SOURCES/config.full.toml"
+cp "$config_full_zh_cn" "$top/SOURCES/config.full.zh-CN.toml"
 cp "$repo_root/LICENSE" "$top/SOURCES/LICENSE"
 sh "$script_dir/../common/source-notices.sh" "$repo_root" >"$top/SOURCES/SOURCE-NOTICES.txt"
 
@@ -254,7 +266,7 @@ printf '%s\n' "$changelog" | grep -q "$version" ||
 
 file_list=$(rpmq -l "$rpm_file")
 file_count=$(printf '%s\n' "$file_list" | grep -c .)
-[ "$file_count" -eq 10 ] || fail "unexpected payload file count: $file_count"
+[ "$file_count" -eq 12 ] || fail "unexpected payload file count: $file_count"
 for path in \
     /usr/bin/xudao \
     /usr/lib/systemd/system/xudao.service \
@@ -264,6 +276,8 @@ for path in \
     /usr/lib/sysusers.d/xudao.conf \
     /usr/lib/tmpfiles.d/xudao.conf \
     /usr/share/xudao/config.toml.example \
+    /usr/share/xudao/config.full.toml \
+    /usr/share/xudao/config.full.zh-CN.toml \
     /usr/share/licenses/xudao/LICENSE \
     /usr/share/licenses/xudao/SOURCE-NOTICES.txt; do
     printf '%s\n' "$file_list" | grep -qx "$path" || fail "missing $path"
@@ -284,6 +298,8 @@ for path in \
     /usr/lib/sysusers.d/xudao.conf \
     /usr/lib/tmpfiles.d/xudao.conf \
     /usr/share/xudao/config.toml.example \
+    /usr/share/xudao/config.full.toml \
+    /usr/share/xudao/config.full.zh-CN.toml \
     /usr/share/licenses/xudao/LICENSE \
     /usr/share/licenses/xudao/SOURCE-NOTICES.txt; do
     case "$path" in

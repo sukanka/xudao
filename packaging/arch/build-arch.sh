@@ -230,6 +230,8 @@ expected_payload=$(printf '%s\n' \
     usr/lib/sysusers.d/xudao.conf \
     usr/lib/tmpfiles.d/xudao.conf \
     usr/share/xudao/config.toml.example \
+    usr/share/xudao/config.full.toml \
+    usr/share/xudao/config.full.zh-CN.toml \
     usr/share/licenses/xudao/LICENSE \
     usr/share/licenses/xudao/SOURCE-NOTICES.txt | LC_ALL=C sort)
 [ "$actual_payload" = "$expected_payload" ] ||
@@ -253,6 +255,8 @@ for path in \
     usr/lib/sysusers.d/xudao.conf \
     usr/lib/tmpfiles.d/xudao.conf \
     usr/share/xudao/config.toml.example \
+    usr/share/xudao/config.full.toml \
+    usr/share/xudao/config.full.zh-CN.toml \
     usr/share/licenses/xudao/LICENSE \
     usr/share/licenses/xudao/SOURCE-NOTICES.txt; do
     line=$(printf '%s\n' "$listing" | grep " $path$" || true)

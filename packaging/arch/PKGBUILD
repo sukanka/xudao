@@ -93,6 +93,10 @@ package() {
         "$pkgdir/usr/lib/tmpfiles.d/xudao.conf"
     install -Dm0644 examples/minimal.toml \
         "$pkgdir/usr/share/xudao/config.toml.example"
+    install -Dm0644 examples/full.toml \
+        "$pkgdir/usr/share/xudao/config.full.toml"
+    install -Dm0644 docs/i18n/zh-CN/full.toml \
+        "$pkgdir/usr/share/xudao/config.full.zh-CN.toml"
     install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/xudao/LICENSE"
     sh packaging/common/source-notices.sh . >"$srcdir/SOURCE-NOTICES.txt"
     install -Dm0644 "$srcdir/SOURCE-NOTICES.txt" "$pkgdir/usr/share/licenses/xudao/SOURCE-NOTICES.txt"

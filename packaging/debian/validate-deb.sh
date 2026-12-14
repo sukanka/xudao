@@ -52,6 +52,8 @@ for path in \
     ./usr/lib/sysusers.d/xudao.conf \
     ./usr/lib/tmpfiles.d/xudao.conf \
     ./usr/share/xudao/config.toml.example \
+    ./usr/share/xudao/config.full.toml \
+    ./usr/share/xudao/config.full.zh-CN.toml \
     ./usr/share/doc/xudao/copyright \
     ./usr/share/doc/xudao/SOURCE-NOTICES.txt \
     ./usr/share/doc/xudao/changelog.Debian.gz; do
@@ -82,6 +84,8 @@ for path in \
     ./usr/lib/sysusers.d/xudao.conf \
     ./usr/lib/tmpfiles.d/xudao.conf \
     ./usr/share/xudao/config.toml.example \
+    ./usr/share/xudao/config.full.toml \
+    ./usr/share/xudao/config.full.zh-CN.toml \
     ./usr/share/doc/xudao/copyright \
     ./usr/share/doc/xudao/SOURCE-NOTICES.txt \
     ./usr/share/doc/xudao/changelog.Debian.gz; do

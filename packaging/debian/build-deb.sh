@@ -16,6 +16,8 @@ repo_root=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 
 binary="$repo_root/target/release/xudao"
 config="$repo_root/examples/minimal.toml"
+config_full="$repo_root/examples/full.toml"
+config_full_zh_cn="$repo_root/docs/i18n/zh-CN/full.toml"
 unit="$repo_root/packaging/common/xudao.service"
 ebpf_object="${XUDAO_EBPF_OBJECT:-$repo_root/target/ebpf/xudao-ebpf.o}"
 output_dir="$repo_root/target/packages"
@@ -120,6 +122,14 @@ done
 }
 [ -f "$config" ] || {
     echo "error: config not found: $config" >&2
+    exit 1
+}
+[ -f "$config_full" ] || {
+    echo "error: full config not found: $config_full" >&2
+    exit 1
+}
+[ -f "$config_full_zh_cn" ] || {
+    echo "error: translated full config not found: $config_full_zh_cn" >&2
     exit 1
 }
 [ -f "$unit" ] || {
@@ -232,6 +242,9 @@ install -Dm0644 "$script_dir/../common/xudao.sysusers" \
 install -Dm0644 "$script_dir/../common/xudao.tmpfiles" \
     "$pkgroot/usr/lib/tmpfiles.d/xudao.conf"
 install -Dm0644 "$config" "$pkgroot/usr/share/xudao/config.toml.example"
+install -Dm0644 "$config_full" "$pkgroot/usr/share/xudao/config.full.toml"
+install -Dm0644 "$config_full_zh_cn" \
+    "$pkgroot/usr/share/xudao/config.full.zh-CN.toml"
 install -Dm0644 "$script_dir/copyright" "$pkgroot/usr/share/doc/xudao/copyright"
 sh "$script_dir/../common/source-notices.sh" "$repo_root" >"$pkgroot/usr/share/doc/xudao/SOURCE-NOTICES.txt"
 
