@@ -27,7 +27,12 @@ impl Listeners {
         };
         self.capture = SocketAddr::new(target, self.listen.port());
         self.ipv6_only = (!ipv4, !ipv4);
-        tracing::info!(listen = %self.listen, ipv4, ipv6, "DNS TCP and UDP loopback capture bound");
+        tracing::info!(
+            listen = %self.listen,
+            bound_for_ipv4 = ipv4,
+            bound_for_ipv6 = ipv6,
+            "DNS TCP and UDP sockets bound; datapath checks loopback reachability"
+        );
         Ok(self)
     }
 
