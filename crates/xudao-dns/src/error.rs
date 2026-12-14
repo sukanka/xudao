@@ -33,6 +33,8 @@ pub enum DnsError {
     },
     #[error("unsupported DNS upstream: {0}")]
     Unsupported(String),
+    #[error("DNS routing policy: {0}")]
+    Policy(&'static str),
     #[error("DNS listen port must not be zero")]
     ZeroPort,
     #[error("system DNS is not available: no usable nameservers in {0}")]
@@ -57,6 +59,7 @@ impl DnsError {
             | Self::NoAddresses(_)
             | Self::Upstream { .. } => "E_DNS_RESOLVE",
             Self::Unsupported(_) => "E_DNS_UNSUPPORTED",
+            Self::Policy(_) => "E_DNS_POLICY",
             Self::ZeroPort => "E_DNS_PORT",
             Self::SystemUnavailable(_) => "E_DNS_SYSTEM",
             Self::Bootstrap(_, _) => "E_DNS_BOOTSTRAP",

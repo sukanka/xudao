@@ -34,7 +34,7 @@ use crate::error::DnsError;
 use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpAllocator, FakeIpFilterMode, FakeIpSnapshot};
 use crate::hosts::{HostMatch, HostsTable, ResolverHosts};
 use crate::policy::{DomainSet, PolicySet};
-use crate::upstream::{Nameserver, NameserverKind, NameserverSet, parse_nameservers};
+use crate::upstream::{Nameserver, NameserverKind, NameserverSet};
 
 const HOSTS_TTL: u32 = 60;
 const BOOTSTRAP_CACHE_CAPACITY: usize = 256;
@@ -84,6 +84,21 @@ pub trait DnsDialer: Send + Sync {
         false
     }
 
+    /// Resolve a selector, or route the upstream endpoint when untagged. Return
+    /// the canonical leaf name (including `DIRECT` for aliases), never a group.
+    /// Reject unknown or rejected routes without dialing or resolving the host.
+    fn select_upstream(
+        &self,
+        _selector: Option<&str>,
+        _host: &str,
+        _port: u16,
+        _udp: bool,
+    ) -> Result<String, DnsError> {
+        Err(DnsError::Unsupported(
+            "DNS upstream route selection is unavailable".into(),
+        ))
+    }
+
     async fn dial(&self, proxy: Option<&str>, host: &str, port: u16) -> Result<BoxedIo, DnsError>;
 
     async fn dial_udp(
@@ -107,6 +122,8 @@ pub enum DnsMode {
 
 pub struct ResolverOptions {
     pub mode: DnsMode,
+    /// Route untagged regular upstreams by their endpoint, not the question name.
+    pub respect_rules: bool,
     pub nameservers: Vec<String>,
     pub fallback: Vec<String>,
     pub default_nameservers: Vec<String>,
@@ -173,6 +190,7 @@ impl Default for ResolverOptions {
     fn default() -> Self {
         Self {
             mode: DnsMode::Normal,
+            respect_rules: false,
             nameservers: Vec::new(),
             fallback: Vec::new(),
             default_nameservers: Vec::new(),
@@ -232,6 +250,27 @@ struct SystemResolvers {
     source: String,
 }
 
+/// One expanded endpoint. A pinned proxy is already a leaf, not a selector
+/// that the transport may expand again on an address or protocol retry.
+struct UpstreamRoute {
+    server: Nameserver,
+    pinned: bool,
+}
+
+impl UpstreamRoute {
+    fn check_session(&self, session: &dyn DnsDatagramSession) -> Result<(), DnsError> {
+        if self.pinned
+            && let Some(actual) = session.tcp_proxy()
+            && Some(actual) != self.server.proxy.as_deref()
+        {
+            return Err(DnsError::Policy(
+                "datagram session changed the pinned route",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct BootstrapCache {
     entries: HashMap<String, BootstrapEntry>,
@@ -244,6 +283,7 @@ struct BootstrapEntry {
 
 pub struct Resolver {
     mode: DnsMode,
+    respect_rules: bool,
     normal: Arc<NameserverSet>,
     fallback: Option<Arc<NameserverSet>>,
     proxy_resolution_sets: Vec<Arc<NameserverSet>>,
@@ -284,11 +324,11 @@ impl Resolver {
     ) -> Result<Self, DnsError> {
         let mut warnings = Vec::new();
 
-        let nameservers = build_nameserver_set(&options.nameservers)?;
-        let default_set = build_nameserver_set(&options.default_nameservers)?;
-        let proxy_servers = build_nameserver_set(&options.proxy_server_nameservers)?;
-        let fallback = build_nameserver_set(&options.fallback)?;
-        let direct = build_nameserver_set(&options.direct_nameservers)?;
+        let nameservers = build_nameserver_set(&options.nameservers, options.respect_rules)?;
+        let default_set = build_nameserver_set(&options.default_nameservers, false)?;
+        let proxy_servers = build_nameserver_set(&options.proxy_server_nameservers, false)?;
+        let fallback = build_nameserver_set(&options.fallback, options.respect_rules)?;
+        let direct = build_nameserver_set(&options.direct_nameservers, options.respect_rules)?;
 
         let normal = nameservers
             .clone()
@@ -359,6 +399,7 @@ impl Resolver {
 
         Ok(Self {
             mode: options.mode,
+            respect_rules: options.respect_rules,
             normal,
             fallback,
             proxy_resolution_sets,
@@ -914,6 +955,40 @@ impl Resolver {
         Ok(response)
     }
 
+    fn upstream_route(
+        &self,
+        server: &Nameserver,
+        endpoint: &NameserverKind,
+        direct_only: bool,
+    ) -> Result<UpstreamRoute, DnsError> {
+        let by_rules = self.respect_rules
+            && server.proxy.is_none()
+            && !matches!(server.kind, NameserverKind::System);
+        let pinned = !direct_only && by_rules;
+        let proxy = if pinned {
+            let (host, port, udp) = endpoint
+                .endpoint()
+                .ok_or(DnsError::Policy("unexpanded system resolver"))?;
+            let dialer = self.dialer.as_deref().ok_or_else(|| {
+                DnsError::Unsupported("DNS route selection requires a dialer".into())
+            })?;
+            let leaf = dialer.select_upstream(server.proxy.as_deref(), &host, port, udp)?;
+            if leaf.trim().is_empty() || leaf.eq_ignore_ascii_case("REJECT") {
+                return Err(DnsError::Policy("invalid DNS upstream route"));
+            }
+            Some(leaf)
+        } else {
+            server.proxy.clone()
+        };
+        Ok(UpstreamRoute {
+            server: Nameserver {
+                kind: endpoint.clone(),
+                proxy,
+            },
+            pinned,
+        })
+    }
+
     async fn query_set(
         &self,
         request: &[u8],
@@ -944,11 +1019,16 @@ impl Resolver {
             };
             for endpoint in servers {
                 // The system file supplies addresses, not routing decisions.
-                let nameserver = &Nameserver {
-                    kind: endpoint.kind.clone(),
-                    proxy: server.proxy.clone(),
-                };
                 attempted = true;
+                let route = match self.upstream_route(server, &endpoint.kind, direct_only) {
+                    Ok(route) => route,
+                    Err(error) if error.is_socket_policy_error() => return Err(error),
+                    Err(error) => {
+                        remember_dns_error(&mut last_error, error);
+                        continue;
+                    }
+                };
+                let nameserver = &route.server;
                 let label = nameserver.to_string();
                 let mut budget = self.connect_timeout + self.read_timeout;
                 if matches!(
@@ -959,7 +1039,7 @@ impl Resolver {
                     // Allow a fresh connect and exchange if UDP needs a TCP retry.
                     budget = budget.saturating_mul(2);
                 }
-                let result = timeout(budget, self.query_nameserver(nameserver, request)).await;
+                let result = timeout(budget, self.query_nameserver(&route, request)).await;
                 let error = match result {
                     Ok(Ok(response)) => match Message::from_vec(&response) {
                         Ok(message)
@@ -1027,9 +1107,10 @@ impl Resolver {
 
     async fn query_nameserver(
         &self,
-        nameserver: &Nameserver,
+        route: &UpstreamRoute,
         request: &[u8],
     ) -> Result<Vec<u8>, DnsError> {
+        let nameserver = &route.server;
         match &nameserver.kind {
             NameserverKind::System => Err(DnsError::Resolve(
                 "system resolver was not expanded".to_string(),
@@ -1041,7 +1122,7 @@ impl Resolver {
                             proxy,
                             &address.ip().to_string(),
                             address.port(),
-                            nameserver,
+                            route,
                             request,
                         )
                         .await;
@@ -1054,12 +1135,13 @@ impl Resolver {
                 }
             }
             NameserverKind::UdpHost { host, port } => {
-                let proxy = nameserver.effective_proxy().ok_or_else(|| {
+                // A rule-selected DIRECT leaf also needs the dialer's hostname bootstrap.
+                let proxy = nameserver.proxy.as_deref().ok_or_else(|| {
                     DnsError::Unsupported(format!(
                         "UDP DNS upstream `{nameserver}` requires a proxy"
                     ))
                 })?;
-                self.query_udp_proxied(proxy, host, *port, nameserver, request)
+                self.query_udp_proxied(proxy, host, *port, route, request)
                     .await
             }
             NameserverKind::Tcp(address) => {
@@ -1097,7 +1179,7 @@ impl Resolver {
                     .await
             }
             NameserverKind::Quic { host, port } => {
-                self.query_doq(host, *port, nameserver, request).await
+                self.query_doq(host, *port, route, request).await
             }
         }
     }
@@ -1106,9 +1188,10 @@ impl Resolver {
         &self,
         host: &str,
         port: u16,
-        label: &Nameserver,
+        route: &UpstreamRoute,
         request: &[u8],
     ) -> Result<Vec<u8>, DnsError> {
+        let label = &route.server;
         let config = self.quic_doq.as_ref().map_err(|error| {
             DnsError::Config(format!(
                 "TLS configuration for {label} cannot use QUIC: {error}"
@@ -1129,7 +1212,11 @@ impl Resolver {
         };
 
         let mut last_error = None;
-        let mut pinned_proxy = None;
+        let mut pinned_proxy = if route.pinned {
+            label.effective_proxy().map(str::to_owned)
+        } else {
+            None
+        };
         for ip in addresses {
             let address = SocketAddr::new(ip, port);
             let started = tokio::time::Instant::now();
@@ -1141,6 +1228,7 @@ impl Resolver {
                     self.sockets
                         .check_delegate(|| dialer.supports_socket_protection(selector))?;
                     let session = dialer.dial_udp(selector, &ip.to_string(), port).await?;
+                    route.check_session(session.as_ref())?;
                     if pinned_proxy.is_none() {
                         pinned_proxy = session.tcp_proxy().map(str::to_owned);
                     }
@@ -1500,9 +1588,10 @@ impl Resolver {
         proxy: &str,
         host: &str,
         port: u16,
-        label: &Nameserver,
+        route: &UpstreamRoute,
         request: &[u8],
     ) -> Result<Vec<u8>, DnsError> {
+        let label = &route.server;
         if request.len() > MAX_DNS_DATAGRAM_BYTES {
             return Err(DnsError::Invalid(format!(
                 "DNS datagram request exceeds {MAX_DNS_DATAGRAM_BYTES} bytes"
@@ -1514,6 +1603,7 @@ impl Resolver {
             .map_err(|_| {
                 DnsError::Unavailable(format!("timeout connecting to {label} over UDP"))
             })??;
+        route.check_session(session.as_ref())?;
         let response = timeout(self.read_timeout, async {
             session.send(request).await?;
             session.recv().await
@@ -1535,7 +1625,12 @@ impl Resolver {
             )));
         }
 
-        let proxy = session.tcp_proxy().unwrap_or(proxy).to_owned();
+        let proxy = if route.pinned {
+            proxy
+        } else {
+            session.tcp_proxy().unwrap_or(proxy)
+        }
+        .to_owned();
         drop(session);
         let mut stream = timeout(
             self.connect_timeout,
@@ -1667,8 +1762,14 @@ fn bind_udp_socket(
     Ok(socket)
 }
 
-fn build_nameserver_set(values: &[String]) -> Result<Option<Arc<NameserverSet>>, DnsError> {
-    let servers = parse_nameservers(values)?;
+fn build_nameserver_set(
+    values: &[String],
+    respect_rules: bool,
+) -> Result<Option<Arc<NameserverSet>>, DnsError> {
+    let servers = values
+        .iter()
+        .map(|value| Nameserver::parse_with_rules(value, respect_rules))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((!servers.is_empty()).then(|| NameserverSet::new(servers)))
 }
 
@@ -1738,7 +1839,7 @@ fn build_policy(
         builder.define_geosite(code, Arc::clone(matcher));
     }
     for (pattern, values) in &options.nameserver_policy {
-        match build_nameserver_set(values)? {
+        match build_nameserver_set(values, options.respect_rules)? {
             Some(set) => {
                 builder.add_rule(pattern.clone(), set);
             }

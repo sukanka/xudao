@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use crate::error::DnsError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nameserver {
     pub kind: NameserverKind,
-    /// Proxy selector from `url#proxy`; `None` means a direct upstream.
+    /// Explicit selector from `url#proxy`; untagged endpoints may follow routing rules.
     pub proxy: Option<String>,
 }
 
@@ -38,8 +39,32 @@ pub enum NameserverKind {
     Quic { host: String, port: u16 },
 }
 
+impl NameserverKind {
+    /// Endpoint for outbound selection, before any hostname bootstrap.
+    pub(crate) fn endpoint(&self) -> Option<(Cow<'_, str>, u16, bool)> {
+        let udp = matches!(
+            self,
+            Self::Udp(_) | Self::UdpHost { .. } | Self::Quic { .. }
+        );
+        match self {
+            Self::System => None,
+            Self::Udp(addr) | Self::Tcp(addr) => {
+                Some((addr.ip().to_string().into(), addr.port(), udp))
+            }
+            Self::UdpHost { host, port }
+            | Self::Tls { host, port }
+            | Self::Https { host, port, .. }
+            | Self::Quic { host, port } => Some((host.as_str().into(), *port, udp)),
+        }
+    }
+}
+
 impl Nameserver {
     pub fn parse(raw: &str) -> Result<Self, DnsError> {
+        Self::parse_with_rules(raw, false)
+    }
+
+    pub(crate) fn parse_with_rules(raw: &str, respect_rules: bool) -> Result<Self, DnsError> {
         let raw = raw.trim();
         if raw.is_empty() {
             return Err(DnsError::Config("DNS server must not be empty".to_string()));
@@ -65,7 +90,10 @@ impl Nameserver {
         } else if let Some(rest) = value.strip_prefix("udp://") {
             match parse_ip_socket(rest, 53, value) {
                 Ok(address) => NameserverKind::Udp(address),
-                Err(DnsError::Unsupported(_)) if effective_proxy(proxy.as_deref()).is_some() => {
+                Err(DnsError::Unsupported(_))
+                    if effective_proxy(proxy.as_deref()).is_some()
+                        || (respect_rules && proxy.is_none()) =>
+                {
                     let (host, port) = parse_host_port(rest, 53, value)?;
                     if rest.trim_start().starts_with('[')
                         || ServerName::try_from(host.as_str()).is_err()
