@@ -31,8 +31,10 @@
 - DNS service over UDP/TCP with fake-IP, ordered nameserver policies, DoH, DoT,
   and DoQ upstreams, direct/proxy-server resolver lists, `hosts` maps, and
   real-IP-to-domain association for rules. UDP, TCP, DoT, DoH, and DoQ nameservers
-  support proxy selectors. Truncated UDP responses retry over TCP through the
-  same outbound. Hosts entries support exact names, whole-label wildcards,
+  support proxy selectors and endpoint-based routing. [Strict DNS](config.md#strict-dns)
+  requires a proxy for client and target lookups, not infrastructure bootstrap.
+  Truncated UDP responses retry over TCP through the same outbound.
+  Hosts entries support exact names, whole-label wildcards,
   suffixes, and domain aliases up to 16 hops. [DNS hosts](config.md#dns-hosts)
 - TCP domain sniffing for bare-IP connections: HTTP/1.x `Host` and TLS
   ClientHello SNI feed domain rules and connection tracking. `parse-pure-ip`,
@@ -217,12 +219,14 @@ sudo tests/netns/tproxy_dns.py
 
 The hybrid test covers DNS hijack, DIRECT and SOCKS5 UDP through fake-IP,
 mixed-inbound TCP, local and forwarded IPv4 and IPv6 transparent TCP, IPv6 UDP,
-IPv6 DNS bypass with a v4-only DNS listener, IPv6 UDP route conflict rollback
-and retry, IPv4-only fallback, and shutdown cleanup.
-The standalone test checks IPv4 and IPv6 DNS redirect and bypass over TCP and
-UDP with TUN disabled, including ephemeral ports, IPv6 link-local UDP replies,
-and shutdown cleanup. The same harness is available as the ignored Cargo test
-`netns_tproxy_dns` with `XUDAO_NETNS_E2E=1`.
+dual-stack DNS with an IPv4 primary bind, forwarded UDP/53 queries from port
+53, replies and exclusions, IPv6 UDP route conflict rollback and retry,
+IPv4-only fallback, and shutdown cleanup.
+The standalone test checks IPv4 and IPv6 DNS redirects over TCP and UDP with
+TUN disabled, including extra loopback binds, unavailable IPv6 loopback,
+ephemeral ports, IPv6 link-local UDP replies and shutdown cleanup. The same
+harness is available as the ignored Cargo test `netns_tproxy_dns` with
+`XUDAO_NETNS_E2E=1`.
 
 The manual namespace job includes UDP GSO, TCP admission and interface pinning.
 Run [HTTP/3 and UDP pressure checks](engineering.md#http3-and-udp-pressure)

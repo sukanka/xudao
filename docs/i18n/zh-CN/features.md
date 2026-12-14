@@ -26,8 +26,9 @@
   见 [eBPF 快速路径](linux-capture.md#ebpf-快速路径linux)。
 - DNS 服务支持 UDP/TCP 监听、fake-IP、有序 nameserver-policy、DoH/DoT 和 DoQ 上游、
   直连与 proxy-server 解析列表、`hosts` 映射，并把真实 IP 关联回域名，供透明
-  规则使用。UDP、TCP、DoT、DoH 和 DoQ 上游支持代理选择器。UDP 应答被截断时，
-  会通过同一出站改用 TCP 重试。`hosts` 支持精确域名、整段标签通配、后缀和最多
+  规则使用。UDP、TCP、DoT、DoH 和 DoQ 上游支持代理选择器和按端点选路。
+  [严格 DNS](config.md#严格-dns) 要求客户端查询和目标域名解析走代理，基础设施的引导解析除外。
+  UDP 应答被截断时，会通过同一出站改用 TCP 重试。`hosts` 支持精确域名、整段标签通配、后缀和最多
   16 跳的域名别名。[DNS hosts 配置](../../config.md#dns-hosts)
 - 纯 IP 连接的 TCP 域名嗅探：HTTP/1.x `Host` 和 TLS ClientHello SNI 会参与
   域名规则与连接跟踪。支持 `parse-pure-ip`、`force-dns-mapping`、
@@ -179,9 +180,10 @@ sudo tests/netns/tproxy_dns.py
 ```
 
 混合数据面测试覆盖 DNS 劫持、fake-IP 下的 DIRECT 与 SOCKS5 UDP、混合入站 TCP、本机与转发
-的 IPv4/IPv6 透明 TCP、IPv6 UDP、v4-only DNS 监听器下的 IPv6 DNS 绕过、IPv6 UDP
-路由冲突回滚与重试、仅 IPv4 回退，以及退出清理。独立透明入站测试在关闭 TUN 时检查 IPv4/IPv6
-TCP 与 UDP DNS 的重定向及绕过，同时验证临时端口、IPv6 链路本地 UDP 应答和退出清理。
+的 IPv4/IPv6 透明 TCP、IPv6 UDP、主监听地址为 IPv4 时的双栈 DNS、源端口为 53 的转发 UDP/53
+查询、应答及排除网段、IPv6 UDP 路由冲突回滚与重试、仅 IPv4 回退和退出清理。
+独立透明入站测试在关闭 TUN 时检查 IPv4/IPv6 TCP 与 UDP DNS 重定向，验证补充回环监听、
+IPv6 回环不可用、临时端口、IPv6 链路本地 UDP 应答和退出清理。
 设置 `XUDAO_NETNS_E2E=1` 后，也可运行默认忽略的 Cargo 测试 `netns_tproxy_dns`。
 
 手动触发的网络命名空间任务已包含 UDP GSO、TCP 准入和出站接口绑定检查。

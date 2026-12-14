@@ -191,14 +191,26 @@ eligible local UDP DNS. Set `tun.enable` to capture general UDP through the
 [default TUN](#55-tun-datapath-mapping-linux) or [UDP sockets](#udp-socket-datapath).
 Only the TUN path needs `/dev/net/tun`.
 
-With `dns.enable`, transparent capture redirects local TCP/53 and UDP/53 for
-each family whose DNS socket accepts the corresponding loopback destination.
-Use `127.0.0.1` or `0.0.0.0` for IPv4, and `::1` or `::` for IPv6. A `[::]`
-wildcard accepts IPv4 REDIRECT as well when the bound socket has
-`IPV6_V6ONLY=0`. A specific address other than the redirect destination or an
-unavailable loopback family leaves that traffic on its original path. With
-Linux transparent capture, `dns.listen` can specify port `0`. The service binds
-TCP and UDP to the same kernel-assigned port and uses it in the redirect rules.
+With `dns.enable`, a Linux transparent inbound or `tun.enable` redirects
+eligible local TCP/53 and UDP/53 on both IPv4 and IPv6. This is independent of
+[`dns.strict`](#strict-dns) and the [forwarded DNS selectors](#55-tun-datapath-mapping-linux).
+Without transparent capture only the configured DNS address is bound.
+
+Keep `dns.listen = "127.0.0.1:1053"` for local use. With capture, xudao keeps
+that bind and adds missing TCP and UDP sockets on `127.0.0.1` and `::1` at the
+same port. It never adds a wildcard. A configured wildcard or LAN address
+remains exposed. Port `0` lets Linux choose one shared port for capture.
+
+Reserve the port for **both protocols on both loopbacks**. For example, another
+service on `[::1]:1053` can now prevent startup even with an IPv4 `dns.listen`.
+A bind conflict or permission error aborts startup and releases partial binds;
+`check` cannot detect it. Free the port or choose another and restart. If a
+loopback family is unavailable (for example `::1` is disabled), capture can
+start with the other family. Uncovered local DNS is dropped, not sent to the
+original resolver. Check the startup log for IPv4 and IPv6 coverage. With the
+listener above and both stacks available, test `dig @127.0.0.1 -p 1053 example.org A`
+and `dig @::1 -p 1053 example.org A`, then repeat each with `+tcp`.
+
 The DNS TCP listener handles multiple two-byte length-prefixed requests per
 connection, with a 10-second idle timeout while waiting for the next request.
 The resolver records a TTL-bounded IP-to-domain map. `nameservers` accepts bare
@@ -1770,6 +1782,7 @@ restrict access to trusted clients on **both** TCP and UDP. `dns.strict` does
 not authenticate clients.
 
 The DNS listener limits concurrent UDP requests and TCP sessions independently.
+All bound addresses share the same resolver and one limit per transport.
 On Linux each limit is `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))` at
 listener startup, leaving room for dials and probes. A soft limit of 1024 allows
 64 of each. Other platforms allow 256 of each. At capacity the listener pauses
@@ -2256,19 +2269,27 @@ their traffic to loopback.
   Existing connections keep their device. The option covers sockets created
   by the proxy dialer or DNS resolver, including Hysteria2 QUIC.
   [Linux hybrid datapath](adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
-- Forwarded `dns-hijack` requires `dns.enable`. `any:53` and `udp://any:53`
-  select UDP/53. `tcp://any:53` selects TCP/53. Other selectors produce a warning.
-  Both UDP paths require a DNS socket reachable in the query family.
-  Forwarded TCP uses the transparent TCP listener and relays to the
-  bound DNS service, so the client and DNS socket can use different IP families.
-  Both use the configured DNS policy, including fake IP and upstream selection.
-- Local TCP/53 and UDP/53 continue to use the loopback redirect eligibility
-  above, independent of the forwarded `dns-hijack` selectors. When TCP hijack is
-  configured and the DNS bind limits local TCP redirects, startup reports that
-  limitation. Android VPN applies its own port 53 capture when DNS is enabled.
+- With `dns.enable`, local TCP/53 and UDP/53 use loopback redirects on both
+  stacks. [Strict DNS](#strict-dns) applies to both but does not enable capture.
+  For **forwarded** DNS, enable `tun.enable` and set
+  `dns_hijack = ["any:53", "tcp://any:53"]` under `[tun]` (YAML `dns-hijack`).
+  `any:53` means UDP only, like `udp://any:53`; `tcp://any:53` selects TCP.
+  Other selectors warn. An empty list (default) leaves forwarded DNS out of
+  the DNS service. Restart after
+  changing `tun` settings, enabling/disabling DNS or changing `dns.listen`.
+- Both UDP backends need a reachable DNS target and UDP capture in the query's
+  address family. Forwarded TCP can relay across families through a marked
+  socket. With hijack enabled, missing UDP coverage or a failed TCP TPROXY
+  lookup drops the query instead of forwarding it to the requested resolver.
+  These packet drops are not resolver `SERVFAIL` responses.
+- Capture bypass marks and `route_exclude_address` (YAML `route-exclude-address`)
+  take precedence over DNS redirects. Built-in private ranges bypass forwarded
+  DNS capture, but a local query to a LAN resolver is still intercepted unless
+  explicitly excluded. Forwarded replies are exempt. A UDP query from port 53
+  **to** port 53 is still captured, even on an established tuple; source port
+  alone does not identify a reply.
+- Android VPN applies its own port 53 capture when DNS is enabled.
   [Mihomo TUN reference](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](android-udp.md)
-- Built-in bypass ranges and `route-exclude-address` CIDRs apply to forwarded
-  TCP and UDP, including forwarded DNS.
 - If no transparent inbound exists, an implicit transparent TCP listener starts
   at `0.0.0.0:7893` (up to ten consecutive ports are tried). It also binds a
   v6-only `[::]:7893` socket with `IPV6_V6ONLY=1` on the same port. An explicit
@@ -2281,9 +2302,9 @@ their traffic to loopback.
   destination as the accepted socket's local address. For IPv6 REDIRECT,
   xudao recovers the destination with `IP6T_SO_ORIGINAL_DST` at `SOL_IPV6`
   and closes the connection if recovery fails.
-- Link-local (`fe80::/10`), unique-local (`fc00::/7`), multicast (`ff00::/8`),
-  loopback, and configured exclude ranges bypass IPv6 capture. There is no
-  NAT64/464XLAT translation.
+- Except for local DNS redirects, link-local (`fe80::/10`), unique-local
+  (`fc00::/7`), multicast (`ff00::/8`) and loopback destinations bypass IPv6
+  capture. Explicit exclusions always apply. There is no NAT64/464XLAT translation.
 - UDP marking starts after policy routes and rules are installed. If an
   existing interface has IPv6 enabled, hybrid startup requires an empty IPv6
   table `2024`. At IPv6 priority `110`, rules that could match mark `0x2`
@@ -2299,11 +2320,12 @@ their traffic to loopback.
 The [root-only e2e harness](features.md#udp-support) `tests/netns/udp_hybrid.sh`
 covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, local and forwarded TCP DNS
 with multiple requests, TCP-only and UDP-only forwarded selectors, DNS policy
-and marked TCP upstream traffic. It also covers IPv6 DNS bypass where the
-listener cannot accept local IPv6 DNS or relay forwarded IPv6 UDP, IPv6 UDP
-route conflict rollback and retry, IPv4-only fallback, and shutdown cleanup.
+and marked TCP upstream traffic. It also covers dual-stack DNS with an IPv4
+primary bind, forwarded UDP queries from port 53, replies and exclusions,
+IPv6 UDP route conflict rollback and retry, IPv4-only fallback and cleanup.
 `tests/netns/tproxy_dns.py` exercises local IPv4 and IPv6 DNS over TCP and UDP
-with TUN disabled, including mismatched binds, `bindv6only`, and ephemeral ports.
+with TUN disabled, including loopback-only extra binds, `bindv6only`, ephemeral
+ports and unavailable IPv6 loopback.
 
 [Chinese](i18n/zh-CN/config.md#linux-混合-tun-与-dns-劫持)
 

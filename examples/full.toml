@@ -112,10 +112,11 @@ listen = "127.0.0.1:7890"
 # stack = ""
 ## Follow default-route changes for new outbound sockets (default off).
 # auto_detect_interface = true
-## Additional destination CIDRs to bypass, including forwarded DNS (default []).
+## Destination CIDRs to bypass, including local and forwarded DNS (default []).
 # route_exclude_address = ["203.0.113.0/24", "2001:db8:1::/48"]
 ## Forwarded DNS only; requires [dns] enable = true. Default []. any:53 means
 ## udp://any:53; add tcp://any:53 for TCP. Local DNS redirects are independent.
+## Restart after changing these selectors or exclusions, even with strict DNS.
 # dns_hijack = ["any:53", "tcp://any:53"]
 
 ## Optional eBPF paths require the ebpf build feature (Linux CLI default),
@@ -144,10 +145,14 @@ listen = "127.0.0.1:7890"
 
 ## DNS defaults off. With no settings internal lookups use system DNS, then
 ## 1.1.1.1 and 8.8.8.8. With DNS on and strict off, empty nameservers use
-## default_nameservers or those public resolvers. Strip '# ' only as needed.
+## default_nameservers or those public resolvers.
 # [dns]
 # enable = true
 # listen = "127.0.0.1:1053"             # UDP and TCP; omitting it uses this address and warns.
+## Keep DNS on loopback unless serving trusted clients. Linux transparent
+## capture adds missing TCP/UDP binds on 127.0.0.1 and ::1, never a wildcard.
+## A conflict on either loopback fails startup. Reserve both or use port 0
+## with capture. Restart to enable, disable or rebind DNS; policy can reload.
 ## strict needs enable = true and a working proxy for client and target DNS,
 ## even for DIRECT targets. No implicit public fallback. A failed lookup can
 ## return SERVFAIL. This is not a traffic kill switch or the CLI --strict flag.

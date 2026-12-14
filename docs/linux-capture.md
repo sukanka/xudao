@@ -80,15 +80,21 @@ The datapath disables `rp_filter` on its TUN interface; if
 dropped, so use loose mode (`2`) or disable it. UDP fragments and IPv6 extension
 headers are dropped, and oversized replies rely on kernel fragmentation.
 
-When `[dns]` is enabled, all Linux transparent inbounds
-redirect local TCP and UDP port 53 to the xudao DNS service in each family
-whose socket accepts the kernel's loopback destination (`127.0.0.1` or `::1`).
-A `[::]` listener also accepts IPv4 when its socket is dual-stack. Traffic in
-an unsupported family goes to the originally requested DNS server. A listen
-port of `0` uses the kernel-assigned port for both TCP and UDP. With a
-UDP/53 entry in `tun.dns-hijack`, both UDP paths relay forwarded UDP/53 when the
-DNS listener can receive that family. With `tcp://any:53`, the transparent
-TCP listener relays forwarded TCP/53 to the DNS service over a marked socket.
+With `dns.enable`, Linux transparent capture redirects local TCP/53 and UDP/53
+on IPv4 and IPv6, even without [strict DNS](config.md#strict-dns). xudao keeps
+`dns.listen` and binds any missing sockets on `127.0.0.1` and `::1` at the same
+port (`0` selects a shared ephemeral port). Extra binds are loopback only.
+A port conflict on either loopback aborts startup. If a family is unavailable,
+local DNS for that family is dropped rather than sent to the original server.
+
+[Forwarded DNS](config.md#55-tun-datapath-mapping-linux) needs `tun.enable`
+and explicit `tun.dns_hijack` entries: `any:53` for UDP and `tcp://any:53` for
+TCP. Both UDP paths require same-family coverage. TCP can relay to the DNS
+service across families over a marked socket. Missing UDP coverage and TCP
+TPROXY misses drop selected queries. Bypass marks and explicit route exclusions
+apply first. Forwarded LAN bypass ranges and replies remain exempt; UDP source
+port 53 alone does not exempt a query to port 53.
+
 Real answers are recorded in a TTL-bounded
 real-IP-to-domain map so domain rules still work for transparent TCP, while
 fake-IP mode maps allocated addresses back to their domains before routing and

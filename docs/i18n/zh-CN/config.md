@@ -332,26 +332,44 @@ Hysteria2 的 QUIC 套接字也由拨号器创建，采用同一出站标记和�
 同一 QUIC 连接跳端口时复用套接字，重连时按当前出站策略创建新套接字。
 [Linux 混合数据路径](../../adr/0002-hybrid-linux-datapath.md#outbound-interface-selection)
 
-启用 `dns.enable` 后，`any:53` 和 `udp://any:53` 匹配转发的 UDP/53，
-`tcp://any:53` 匹配转发的 TCP/53。其他选择器会产生警告。两种 UDP 路径都要求 DNS
-套接字可通过查询所用的 IP 地址族访问。转发的 TCP DNS 连接由
-透明 TCP 监听器接收，再通过带标记的套接字交给内置 DNS 服务，因此客户端和 DNS
-监听地址可以使用不同的地址族。TCP DNS 使用两字节长度前缀，支持同一连接上的
-多次查询，等待下一条请求时的空闲超时为 10 秒。两种传输均使用配置中的 DNS 策略，
-包括 Fake IP 和上游选择。
+启用 `dns.enable` 后，Linux 透明入站或 `tun.enable` 会重定向本机 IPv4 和 IPv6 的 TCP/53
+及 UDP/53 查询。两种地址族都遵循[严格 DNS](#严格-dns) 设置，但 `dns.strict` 本身不会开启捕获。
+本机重定向与转发选择器无关。没有透明捕获时，DNS 只绑定配置的地址。
 
-本机 TCP/53 和 UDP/53 的重定向由 DNS 监听地址能否接收对应地址族的回环连接决定，
-与转发流量的 `dns-hijack` 选择器无关。配置 TCP 劫持后，如果 DNS 绑定条件限制了
-本机 TCP/53 重定向，启动时会提示。转发的 DNS 仍遵循内置绕过网段和
-`route-exclude-address`。Android VPN 在启用 DNS 时按端口 53 捕获流量，
-使用自身的数据路径。 [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)
+本机使用建议保留 `dns.listen = "127.0.0.1:1053"`。透明捕获会保留原绑定，并在同一端口上为
+`127.0.0.1` 和 `::1` 补齐缺少的 TCP 和 UDP 套接字，不会新建通配监听。显式配置的通配地址或
+局域网地址仍对外监听。透明捕获时，端口 `0` 表示由内核分配一个共用的临时端口。
+
+请在**两个回环地址上同时预留 TCP 和 UDP 端口**。即使 `dns.listen` 只写了 IPv4，其他服务占用
+`[::1]:1053` 也可能导致启动失败。端口冲突或权限不足会中止启动并释放已绑定的套接字，`check`
+无法发现这些问题。请释放端口或改用其他端口后重启。若某个地址族不可用（如禁用了 `::1`），
+可仅使用另一地址族启动；未覆盖的本机 DNS 会被丢弃，不会发往原解析器。请查看启动日志确认双栈覆盖情况。
+使用上述监听地址且双栈可用时，分别运行 `dig @127.0.0.1 -p 1053 example.org A` 和
+`dig @::1 -p 1053 example.org A`，再分别加上 `+tcp` 重试。
+
+要劫持**转发的 DNS**，还需启用 `tun.enable` 并在 `[tun]` 下设置
+`dns_hijack = ["any:53", "tcp://any:53"]`（YAML 为 `dns-hijack`）。`any:53` 与 `udp://any:53`
+都只选择 UDP，`tcp://any:53` 选择 TCP。其他选择器会告警。列表为空（默认）时，转发的 DNS
+不交给内置 DNS 服务。修改 `tun` 设置、启停 DNS 或修改 `dns.listen` 后需要重启。
+
+两种 UDP 路径都要求查询所用地址族支持 UDP 捕获，且有可达的同族 DNS 目标。透明 TCP 监听器
+可通过带标记的套接字跨地址族中继。启用相应劫持后，UDP 覆盖不足或 TCP TPROXY 查找失败时
+会丢弃查询，不会转发给原解析器。丢包不同于解析器返回 `SERVFAIL`。TCP DNS 使用两字节长度前缀，
+支持同一连接上的多次查询，等待下一条请求时的空闲超时为 10 秒。
+
+绕过捕获的标记和 `route_exclude_address`（YAML 为 `route-exclude-address`）优先于 DNS 重定向。
+转发的 DNS 仍绕过内置私网网段；本机发往局域网解析器的查询则会被捕获，除非显式排除。
+转发的应答不会被劫持。即使连接跟踪状态为已建立，源端口和目的端口均为 53 的 UDP 查询仍会被捕获，
+不能仅凭源端口判断是应答。Android VPN 在启用 DNS 时使用自己的 53 端口捕获路径。
+[Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](../../android-udp.md)
 
 `dns.enable` 启动 TCP 和 UDP 监听器。原生 TOML 默认关闭；mihomo YAML 写出 `dns:` 映射时默认开启。
 即使关闭监听，xudao 仍使用配置的上游进行内部解析，默认尝试系统 DNS，失败时回退到公共 DNS。
 Linux 下省略 `listen` 会使用 `127.0.0.1:1053` 并告警。除非需要为其他主机提供服务，否则请只监听回环地址。
 绑定局域网或通配地址可能暴露递归解析器，请将 TCP 和 UDP 访问都限制在可信客户端内。`dns.strict` 不验证客户端身份。
 
-DNS 监听器分别限制并发 UDP 请求和 TCP 会话。Linux 在监听器启动时将两者的上限分别设为
+DNS 监听器分别限制并发 UDP 请求和 TCP 会话。所有监听地址共享解析器和每种传输的额度。
+Linux 在监听器启动时将两者的上限分别设为
 `min(256, max(1, floor(soft RLIMIT_NOFILE / 16)))`，为拨号和探测预留文件描述符。
 例如软限制为 1024 时各有 64 个名额。其他平台各有 256 个名额。UDP 名额用尽时暂停读取，
 TCP 名额用尽时关闭超额连接。转发的 TCP DNS 仍须先通过
