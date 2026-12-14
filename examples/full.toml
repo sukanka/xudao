@@ -56,6 +56,8 @@ version = 1
 ## working directory, not -d. Prefer absolute paths. Otherwise try the matching
 ## XUDAO_GEOIP_PATH / XUDAO_GEOSITE_PATH, then the data directory, then the
 ## working directory (GeoIP.dat or geoip.dat; GeoSite.dat or geosite.dat).
+## With dns.strict, required managed databases from included YAML need local
+## files or source-matching caches before startup, check or reload.
 # geoip_path = "/etc/xudao/GeoIP.dat"
 # geosite_path = "/etc/xudao/GeoSite.dat"
 
@@ -495,9 +497,10 @@ listen = "127.0.0.1:7890"
 ## required. Never reuse a config or input file as a cache. Offline checks need
 ## a populated cache. Online checks can download and write data. Optional header
 ## values are strings or lists. Avoid routing and framing headers such as Host.
-## proxy selects a configured outbound/group for downloads. Omit for the separate
-## direct downloader. For a cold start use a static route or preseed the cache;
-## avoid circular dependencies. Android VPN rejects remote definitions.
+## proxy selects the download outbound/group. Without it, downloads stay direct.
+## With dns.strict they use engine DNS, never the separate direct downloader.
+## Preseed the cache if safe bootstrap is unavailable. Avoid circular dependencies.
+## Android VPN rejects remote definitions.
 ## On cold startup, a transient download failure can leave a rule set pending.
 ## It matches nothing until loaded. Do not rely on it alone to deny traffic.
 # [rule-providers.office]

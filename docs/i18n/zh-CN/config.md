@@ -108,13 +108,13 @@ ASCII 空白字符、`/` 或 `:`。`check` 只校验名称，不探测设备。
 不会改用未绑定接口的套接字重试。单独指定接口不会添加标记，透明捕获仍保留 `0x4` 绕过标记。
 
 重载时可添加、更改或清除指定的接口。新流使用新策略，已有套接字沿用原接口，重载失败时旧策略
-继续生效。准备 SIGHUP 重载时，以 IP 字面量为目标且指定 `proxy: DIRECT` 的提供者首次下载和
+继续生效。准备 SIGHUP 重载时，允许通过 `DIRECT` 从 IP 字面地址首次下载的提供者和
 托管 geo 数据下载所用的 TCP 连接都沿用**当前生效**的接口策略、绕过标记和 TCP 选项。新接口仅在重载成功后生效。
-定时更新 geo 数据和运行时刷新指定了 `proxy` 的提供者也使用当前引擎的套接字策略。
+定时更新 geo 数据，以及运行时刷新指定了 `proxy` 或启用了严格 DNS 的提供者，也使用当前引擎的套接字策略。
 
 冷启动和在线 `check` 引导下载提供者及 geo 数据时不使用全局接口设置。启动后的 geo
-重试使用运行中配置选出的出站。未指定 `proxy` 的提供者
-始终使用独立的直连下载器。内核直接放行的 DIRECT 流量和引擎外的系统解析沿用各自的路由。
+重试使用运行中配置选出的出站。未指定 `proxy` 的提供者只在未开启严格 DNS 时
+使用独立的直连下载器。内核直接放行的 DIRECT 流量和引擎外的系统解析沿用各自的路由。
 不支持节点级接口设置。Android VPN 使用 `VpnService.protect()`。
 [ADR 0053](../../adr/0053-linux-interface-pin.md) · [English](../../config.md#linux-outbound-interface)
 
@@ -135,6 +135,11 @@ ASCII 空白字符、`/` 或 `:`。`check` 只校验名称，不探测设备。
 原生 TOML 中的开关名为 `skip_cert_verify`。所有模式都会验证 TLS 握手签名。指纹不匹配或固定的证书链无效时，握手在发送 Hysteria2 认证请求之前终止。TCP、UDP 和健康检查均遵循这一规则。固定签发者时会校验配置的 TLS 名称，IP 地址必须匹配证书中的 IP SAN。指纹与单独的 `name-cert-verify` 名称覆盖同时设置时，配置校验以 `[hy2-fingerprint-name]` 拒绝。更换固定的证书时须同步更新指纹。 [mihomo TLS 配置](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/config.go)
 
 # 提供者订阅恢复
+
+开启 `dns.strict` 后，未指定 `proxy` 的 HTTP 提供者仍直连下载，但首次下载和运行时刷新都使用
+引擎的 `DIRECT` 传输，源站域名遵循严格的目标 DNS 策略，不使用系统 DNS。显式选择器仍优先。
+DNS 或路由失败时不会改用独立的直连下载器。若没有可用的安全引导路径，请预先准备缓存
+（未指定选择器时错误码为 `[dns-strict-provider]`）。
 
 冷启动时，HTTP 提供者可通过嵌套的 `select` 组下载缺失的缓存，成员可以来自文件、缓存或本次加载中暂存的订阅。如果下载路由依赖运行时选择或暂不可用的订阅成员，守护进程启动时会通过原选择器尝试一次。间隔为零或省略时，后续重试需手动 PUT。`interval` 为正值时，临时下载故障会触发重试，恢复后按配置的间隔定时刷新，最短间隔为 60 秒。[提供者下载路由](provider-fetch-routing.md)
 
@@ -275,7 +280,18 @@ UDP/443 应答，或具备冷启动时的原生偏好，也不能取代选中的
 
 代理提供者遵循同一规则：`type = "file"` 是相对数据目录解析的输入，`type = "http"` 在使用 `-d /etc/xudao` 时缓存到 `/var/lib/xudao` 下。
 
-Linux 上的 mihomo YAML 还可从配置的来源获取缺失的 GeoIP 和 GeoSite 数据库。打包服务将托管缓存保存在 `/var/lib/xudao/.xudao-geo/`。冷启动、SIGHUP 和定时获取使用 HTTP(S) 直连，启动后的重试使用当前模式选出的出站，并在重定向时沿用该出站。直连下载的源站和重定向目标主机名由系统 DNS 解析，查询遵循系统路由。经代理出站时由代理解析源站域名。SIGHUP 和定时更新时，每个出站 TCP 套接字都沿用[当前出站接口策略](#linux-出站接口)，按需绑定接口并设置绕过标记。冷启动和在线 `check` 引导时不使用全局接口设置。冷启动时，每个缺失数据库的直连尝试最多 5 秒，超时、网络连接失败或服务器返回错误状态时，xudao 会先启动，记录 `[geo-download-deferred]` 告警并立即重试。没有本地文件、缓存或配置来源的缺失数据库仍会失败。[自动获取和定时更新](geosite.md#linux-自动获取) · [ADR 0056](../../adr/0056-deferred-managed-geo.md)
+Linux 上的 mihomo YAML 可配置 GeoIP 和 GeoSite 的托管来源。打包服务将托管缓存保存在
+`/var/lib/xudao/.xudao-geo/`。**开启 `dns.strict` 后**，`run`、`check` 和 SIGHUP 都要求事先备好
+所需托管数据库的本地文件或来源 URL 匹配的缓存，包括仅 DNS 使用的 GeoSite。缺失时加载失败
+（`[dns-strict-geo]`），不会尝试下载或推迟到启动后再试。定时更新仍使用 HTTP(S) 直连；严格模式下，
+定时下载和运行时 `DIRECT` 重试都通过当前引擎解析源站及重定向目标域名，不回退到系统 DNS。
+
+**未开启严格 DNS 时**，冷启动、在线 `check` 和 SIGHUP 可直连下载缺失的数据库，直连下载使用系统 DNS。
+冷启动时，每个缺失数据库的直连尝试最多 5 秒，超时、连接失败或服务器返回错误状态时，xudao 会先启动，
+记录 `[geo-download-deferred]` 告警，再立即按当前模式选择出站重试，重定向时沿用该出站。
+经代理出站时由代理解析源站域名。SIGHUP 和定时更新的 TCP 套接字沿用[当前出站接口策略](#linux-出站接口)，
+按需绑定接口并设置绕过标记。冷启动和在线 `check` 引导时不使用全局接口设置。
+[自动获取和定时更新](geosite.md#linux-自动获取) · [ADR 0056](../../adr/0056-deferred-managed-geo.md)
 
 Linux CLI 可通过 `profile.store-selected` 保存手动选择的组成员，通过 `profile.store-fake-ip` 保存 Fake-IP 映射。这两个开关默认关闭。[CLI 配置状态持久化](cli-profile.md)
 
@@ -428,8 +444,11 @@ target = "DIRECT"
   `SERVFAIL`。内部解析失败时不会拨号连接目标。
   调试日志可查看 DNS 选路、引导解析路径和错误码（如 `E_DNS_POLICY`）。
 
-**保护范围：** 严格 DNS 不是全局断网开关。它只保护由 xudao 处理的 DNS，不覆盖排除的流量、
-应用自带的 DoH/DoT、未被捕获的其他解析器或直连下载地理数据时的系统解析，也不改变
+**启用严格 DNS 前**，请检查 [HTTP 提供者的引导路径](#提供者订阅恢复)，并为[托管地理数据](geosite.md#linux-自动获取)
+备好本地文件或来源匹配的缓存。单独开启 `respect_rules` 不会施加这些下载限制。
+
+**保护范围：** 严格 DNS 不是全局断网开关。它只保护由 xudao 处理的 DNS，不覆盖被排除的转发流量、
+应用自带的 DoH/DoT 或未被捕获的其他解析器，也不改变
 Android VPN 的捕获方式。明文 DNS 离开代理后仍是明文；如需加密到解析器，请用 DoH、DoT
 或 DoQ。直连引导解析可能暴露基础设施域名。
 

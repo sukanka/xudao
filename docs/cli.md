@@ -162,8 +162,11 @@ failed fetch or validation preserves the last good cache and routes.
 
 Set `proxy` to choose the download route. Cold startup can download a missing
 cache through a static outbound or through nested `select` groups that
-initially select one. File providers poll modification time and length. The scheduler watches up to 512 files and checks at most 64
-per iteration. [Live provider updates](provider-live-updates.md) · [HTTP provider download routing](provider-fetch-routing.md)
+initially select one. With `dns.strict`, omitting `proxy` keeps downloads direct
+but uses engine DNS. Preseed the cache if safe bootstrap is unavailable.
+File providers poll modification time and length. The scheduler watches up to
+512 files and checks at most 64 per iteration.
+[Live provider updates](provider-live-updates.md) · [HTTP provider download routing](provider-fetch-routing.md)
 
 Native TOML rule providers support `type = "http"` with `url`, `interval`
 (seconds or a duration such as `30s`, `5m`, or `1h`), `proxy`, and `header`
@@ -214,6 +217,14 @@ can use `geodata-mode: true` and `geodata-loader: standard` to fetch missing
 databases from `geox-url.geoip` and `geox-url.geosite`. Readable local files
 and caches matching the source URL take precedence.
 
+With `dns.strict` on, `run`, `check` and SIGHUP require a local file or a
+source-matching cache for every required managed database, including DNS-only
+GeoSite. Missing data fails the load (`[dns-strict-geo]`); there is no initial
+download or deferred retry. Scheduled direct updates use the active engine's
+DNS for the origin and redirects. This is independent of the CLI `--strict` flag.
+
+With `dns.strict` off:
+
 - A cold `run` makes one direct attempt per missing database with a configured
   source, allowing up to five seconds each. On timeout, connection failure or
   HTTP error status, xudao logs `[geo-download-deferred]` and continues startup.
@@ -221,10 +232,11 @@ and caches matching the source URL take precedence.
   active mode, even with `geo-auto-update` disabled.
 - Online `check` (including `--strict`) and SIGHUP can download and cache
   data directly. A download error stops validation without a deferred retry.
-- `check --offline` only reads local files and matching caches. It fails if
-  required data is missing, even when only DNS needs GeoSite.
 
-If a `geox-url` host is reachable only through a proxy, you can route retries
+With either DNS setting, `check --offline` only reads local files and matching
+caches. It fails if required data is missing, even when only DNS needs GeoSite.
+
+For deferred downloads, if a `geox-url` host needs a proxy, route retries
 through a working outbound that does not depend on geo data. In `rule` mode,
 you can place an explicit `DOMAIN` or `DOMAIN-SUFFIX` rule for each source
 host before the final fallback and any broader rule that would match first.

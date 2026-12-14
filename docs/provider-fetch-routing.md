@@ -47,7 +47,16 @@ The loader uses existing caches offline. Use a trusted copy of the
 subscription or rule set when seeding a cache, and give each provider its own
 cache path. [Provider cache paths](config.md#5-mihomo-yaml-frontend)
 
-On a cold `check` or `run`, a missing cache can be downloaded through a known
+With [strict DNS](config.md#strict-dns), omitting `proxy` keeps the HTTP(S)
+connection direct but uses the engine's `DIRECT` transport for initial, scheduled
+and manual downloads. Origin names follow strict target DNS. The routed client's
+same-origin redirect and header limits apply even to an IP-literal URL. Explicit
+selectors still win. Neither DNS nor route failure falls back to the separate
+direct client. If no safe bootstrap transport is available, supply a seed cache
+(`[dns-strict-provider]` for an untagged provider). With strict DNS off, omitting
+`proxy` uses the separate direct downloader.
+
+On a cold online `check` or `run`, a missing cache can be downloaded through a known
 outbound, including through nested `select` groups. A valid saved selection
 takes precedence over a matching `default-selected` and the first member.
 The loader can use members expanded from local files, caches, and downloads
@@ -64,12 +73,11 @@ original selector. A zero or omitted interval gives that provider one
 post-start attempt and allows manual updates. A positive interval enables
 retries and regular polling after recovery. An unreadable saved-selection
 snapshot still requires a seed when it prevents resolving the cold route.
-A missing cache with no routed bootstrap transport still reports
-`provider-route-cache-required`. A selected proxy uses the runtime proxy
+For an explicit selector, a missing cache with no routed bootstrap transport
+reports `provider-route-cache-required`. A selected proxy uses the runtime proxy
 transport and a failed route fails the download.
-DIRECT origins can use hostnames and the configured direct DNS policy, with
-static routes available for DNS upstreams. Providers without `proxy` keep the
-existing direct download path. [CLI profile persistence](cli-profile.md)
+DIRECT origins can use hostnames, with static routes available for DNS
+upstreams. [CLI profile persistence](cli-profile.md)
 
 During a routed cold load, a DNS upstream can name a group omitted from the
 startup routing table because its live selection depends on subscriptions.
@@ -93,9 +101,9 @@ refreshes. [Managed geo data](config.md#automatic-acquisition-on-linux)
 The loader holds cache-miss downloads in memory until it has validated the
 complete configuration. The CLI also validates the engine snapshot before
 publishing new seeds. Bootstrap staging is limited to 64 MiB in aggregate.
-On SIGHUP, explicit routes use existing caches, with literal-IP `DIRECT`
-bootstrap still available. This avoids applying startup group defaults in
-place of live selections.
+On SIGHUP, explicit routes and strict untagged downloads need existing caches,
+except that `DIRECT` can still download from an IP-literal origin. This avoids
+applying startup group defaults in place of live selections.
 
 Selectors use case-insensitive outbound and group names. Validation follows
 nested select defaults against expanded members. A selected provider node
@@ -116,16 +124,18 @@ configured interval with a 60-second minimum. [Cold-start recovery](provider-liv
 ## Routing and HTTP limits
 
 The scheduler uses the current selection and health policy of the named
-outbound or group. Providers bypass the traffic mode and rule list. A failed
-route or download leaves the cache in place. For direct routing, explicitly
-choose `DIRECT` or select a configured DIRECT group member. The engine's
+outbound or group. Traffic mode and rules do not select the provider download
+route, but `respect_rules` can still route its DNS upstreams. A failed route
+or download leaves the cache in place. For an explicit direct route, choose
+`DIRECT` or select a configured DIRECT group member. The engine's
 outbound socket mark and DNS policies apply. A proxied origin hostname is sent
 to the outbound as a hostname. Proxy endpoint names use the proxy-server DNS
-policy, and DIRECT origin names use the direct DNS policy.
+policy. DIRECT origin names use strict target DNS when enabled and the
+configured direct DNS policy otherwise.
 
 When `dns.ipv6` is enabled, a hostname-based HTTPS provider on `DIRECT` can
-use either address family. A and AAAA lookups run independently through the
-direct DNS policy. Both connections use the outbound socket mark. The first
+use either address family. A and AAAA lookups run independently under the
+same target DNS policy. Both connections use the outbound socket mark. The first
 connection to verify TLS for the origin carries the GET and its configured
 headers. Both attempts share the download deadline. A successful DNS reply
 without an address for one family leaves the other family eligible. When

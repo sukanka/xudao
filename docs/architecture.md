@@ -339,9 +339,11 @@ compare kernel plans with userspace first match.
 - Each snapshot carries the explicit Linux outbound interface pin. The dialer
   and resolver apply it to eligible new sockets independently of TUN detection.
   The live capture device and optional route monitor survive pin changes.
-  SIGHUP uses the published socket policy for literal-IP `proxy: DIRECT` seeds
-  and TCP connections for managed geo downloads. Scheduled geo refreshes use
-  the same policy. The system resolver handles geo origin and redirect hostnames.
+  SIGHUP uses the published socket policy for permitted literal-IP `DIRECT`
+  seeds and managed geo downloads. Scheduled geo refreshes use the same policy.
+  [Strict DNS](config.md#strict-dns) requires local or cached managed geo data
+  at load time. Live direct geo downloads then resolve origins and redirects
+  through the engine rather than the system resolver.
   [Cold-start exceptions](config.md#linux-outbound-interface) · [ADR 0053](adr/0053-linux-interface-pin.md)
 - Linux rejects changes to `max_tcp_connections` on reload. Restart to add,
   remove, rename or rebind inbounds, change their protocols or `block_quic`,

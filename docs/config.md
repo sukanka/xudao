@@ -1083,13 +1083,12 @@ be rewritten in Rust syntax. [ADR 0017](adr/0017-bounded-geosite-regex.md) · [S
 `GEOIP,LAN` and `GEOIP,PRIVATE` use built-in ranges. If a required database
 is missing, the loader warns and leaves the affected routing rules unexpanded.
 `check` (including `--offline` and `--strict`), SIGHUP, and other reloads
-reject those rules. A cold Linux `run` can defer a configured download that
-times out, cannot connect, or receives an error response. See
-[automatic acquisition on Linux](#automatic-acquisition-on-linux). Without a
-local file, cache, or configured source, a missing database is still fatal. If
-only DNS `geosite:CODE` patterns need the missing database, the resolver warns
-and skips those patterns. An explicit path to an unreadable database fails
-validation.
+reject those rules. Only with `dns.strict` off can a cold Linux `run` defer a
+configured download that times out, cannot connect, or receives an error
+response. See [automatic acquisition on Linux](#automatic-acquisition-on-linux).
+Without a local file, cache or configured source, missing data is fatal for
+routing rules. If only DNS `geosite:CODE` patterns need that data, the resolver
+warns and skips those patterns. An unreadable explicit path fails validation.
 
 #### Automatic acquisition on Linux
 
@@ -1117,11 +1116,18 @@ including logical conditions and used classical rule providers. GeoSite is
 also used by `geosite:CODE` in `nameserver-policy` and `fake-ip-filter`, including
 DNS-only profiles. `GEOIP,LAN` and `GEOIP,PRIVATE` use built-in ranges.
 
-On a cold Linux `run` of a file-backed mihomo profile, including a YAML included
-by native TOML, readable local files and matching cache entries take
-precedence. For each missing database with a configured source, xudao makes one
-direct attempt of at most five seconds. A timeout, network connection failure,
-or HTTP error status defers that database and logs one
+**With `dns.strict` enabled**, provide a readable local file or a validated
+cache matching the configured source URL for each required managed database
+**before** `run`, `check` or SIGHUP. This includes YAML loaded from TOML and
+GeoSite used only for DNS. A missing or mismatched cache without a local file
+fails the full load (`[dns-strict-geo]`) instead of downloading or deferring.
+The candidate resolver is not ready yet; even an IP-literal source can redirect
+to a hostname. Changing the URL invalidates the match.
+
+**With `dns.strict` off**, a cold Linux `run` prefers readable local files
+and matching caches. For each missing database with a configured source, xudao
+makes one direct attempt of at most five seconds. A timeout, connection
+failure or HTTP error status defers that database and logs one
 `[geo-download-deferred]` warning. Other attempts use the full 180-second limit
 and other transport bounds below. Invalid URLs, unreadable
 explicit paths, malformed data, unknown codes, cache I/O errors, certificate
@@ -1161,8 +1167,8 @@ not defer. They validate and publish data or keep the last accepted
 configuration. [ADR 0056](adr/0056-deferred-managed-geo.md)
 
 `run`, `check`, and SIGHUP validate and reuse matching-source cache entries
-regardless of age. A missing entry or a changed URL triggers acquisition from
-the configured source, even if `geo-auto-update` is absent or false or
+regardless of age. Outside strict DNS, a missing entry or a changed URL triggers
+acquisition from the source even if `geo-auto-update` is absent or false or
 `geo-update-interval` is zero. The running daemon refreshes overdue entries
 only when `geo-auto-update: true` and the interval is positive. The interval
 is in hours and defaults to 24. The first check runs immediately when the
@@ -1182,11 +1188,13 @@ The candidate must pass routing, DNS and engine validation before publication.
 A failed load leaves the last accepted cache in place. Failed SIGHUP and
 scheduled attempts keep the running snapshot in place as well.
 
-Direct downloads resolve origin and redirect names with the system resolver,
-following system routing even when the socket is pinned. Cold bootstrap, SIGHUP,
-and scheduled attempts use direct HTTP(S). A retry after startup uses the
-outbound selected by the active mode and keeps it across redirects. A routed
-proxy outbound keeps the origin name for proxy-side resolution. During SIGHUP
+Scheduled refreshes use direct HTTP(S) even with strict DNS. In strict mode,
+these downloads and any live `DIRECT` retries resolve origin and redirect
+hostnames through the active engine, never by falling back to the system
+resolver. Outside strict DNS, direct downloads use system DNS, including for
+cold bootstrap and SIGHUP. A retry after startup keeps the outbound selected
+by the active mode across redirects. A proxy receives the origin name for
+remote resolution. During SIGHUP
 and scheduled refreshes, each TCP connection uses the
 [active socket policy](#linux-outbound-interface), including any applicable
 interface pin and bypass mark. Cold `run` and online `check` bootstrap without
@@ -1210,6 +1218,13 @@ supports proxy providers (see section 5). Providers with a
 positive `interval` refresh automatically: HTTP providers fetch their cache, and
 file providers poll local metadata for changes. Both support on-demand PUT
 with a zero or missing interval. [Live provider updates](provider-live-updates.md) · [Download routing](provider-fetch-routing.md)
+
+With `dns.strict`, HTTP providers without `proxy` still download directly, but
+use the engine's `DIRECT` transport for initial downloads and live refreshes.
+Origin names follow strict target DNS, not system DNS. Explicit selectors still
+apply. A DNS or route failure never retries through the separate direct client.
+If no safe bootstrap transport is available, preseed the provider cache
+(`[dns-strict-provider]` for an untagged provider).
 
 ### General configuration rules
 
@@ -1307,17 +1322,18 @@ adds no mark. Transparent capture keeps its `0x4` bypass mark.
 
 Add, change or clear the pin on reload. New flows use the new policy, existing
 sockets keep their device and a rejected reload leaves the old policy in force.
-During SIGHUP, TCP sockets for literal-IP `proxy: DIRECT` provider seeds and
+During SIGHUP, permitted literal-IP `DIRECT` provider seeds and
 [managed geo downloads](#automatic-acquisition-on-linux) use the **current**
 interface policy, bypass mark and TCP options. A new pin takes effect only
 once the reload succeeds. Scheduled geo updates and live provider refreshes
-with a `proxy` selector also use the running engine's socket policy.
+with a `proxy` selector or strict DNS also use the running engine's socket policy.
 
-Cold `run` and online `check` bootstrap provider and geo data without the
-global pin. A deferred geo retry after startup uses the running configuration's
-selected outbound. Providers without a `proxy` selector always use a separate
-direct downloader. Kernel DIRECT bypass and system lookups outside the engine keep
-their own routing. Per-node pins are unsupported. Android VPN uses
+When cold `run` or online `check` can download provider or geo data, those
+connections do not use the global pin. Deferred geo retries use the running
+configuration's selected outbound. Providers without `proxy` use the separate
+direct downloader only when strict DNS is off. Kernel DIRECT bypass and system
+lookups outside the engine keep their own routing. Per-node pins are
+unsupported. Android VPN uses
 `VpnService.protect()`. [ADR 0053](adr/0053-linux-interface-pin.md) · [zh-CN](i18n/zh-CN/config.md#linux-出站接口)
 
 ### Including one mihomo YAML file
@@ -1764,11 +1780,10 @@ Known deviations from mihomo in this package:
   lack an attributable local socket tuple. Android API 29+ can supply a UID for
   admitted local VPN UDP handler flows. [Android UID lookup](android-owner-uid.md)
 - `check` rejects unexpanded geo routing rules. A cold Linux `run` can defer a
-  configured download that times out, cannot connect, or receives an error
-  response, skip dependent top-level rules, and retry through the running
-  configuration. Without automatic acquisition, `run` still rejects unexpanded
-  routing rules. DNS-only GeoSite patterns with no discovered database are
-  skipped with a warning.
+  failed managed download and skip dependent rules only with `dns.strict` off.
+  Strict DNS requires [local data or a matching cache](#automatic-acquisition-on-linux).
+  Without automatic acquisition, `run` still rejects unexpanded routing rules
+  but warns and skips DNS-only GeoSite patterns with no discovered database.
 
 ### 5.2 DNS resolver and engine integration
 
@@ -1860,11 +1875,15 @@ may need no upstream exchange. The example does not install
   At debug level, check the DNS route, bootstrap path and failure code (for
   example `E_DNS_POLICY`).
 
+**Before enabling strict DNS**, check [HTTP provider bootstrap](#provider-refresh)
+and supply local files or matching caches for [managed geo data](#automatic-acquisition-on-linux).
+`respect_rules` alone does not impose these download restrictions.
+
 **Limits:** This is not a kill switch. It protects DNS handled by xudao, not
-excluded traffic, application-managed DoH/DoT, other resolvers outside capture,
-or system lookups such as direct geo downloads. It does not change Android VPN
-capture. Plain DNS stays plaintext beyond the proxy; use DoH, DoT or DoQ for
-encryption to the resolver. Direct bootstrap can disclose infrastructure names.
+excluded forwarded traffic, application-managed DoH/DoT or other resolvers
+outside capture. It does not change Android VPN capture. Plain DNS stays
+plaintext beyond the proxy; use DoH, DoT or DoQ for encryption to the resolver.
+Direct bootstrap can disclose infrastructure names.
 
 #### DNS upstream routing
 

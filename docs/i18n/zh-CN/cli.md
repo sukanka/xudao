@@ -166,7 +166,8 @@ HTTP 和文件型的 proxy provider 与 rule provider 会按配置的正 `interv
 成功后以 `0600` 权限原子替换该提供者的 HTTP 缓存。抓取或校验失败时保留原缓存和路由。
 
 用 `proxy` 选择下载出站或组。首次启动时可通过静态出站下载缺失的缓存，也可经由初始
-选择指向该出站的嵌套 `select` 组下载。选定路由连接失败时，本次下载终止。[HTTP 提供者下载路由](provider-fetch-routing.md)
+选择指向该出站的嵌套 `select` 组下载。开启 `dns.strict` 后，省略 `proxy` 时仍直连下载，但使用引擎 DNS。
+没有可用的安全引导路径时请预先准备缓存。选定路由连接失败时，本次下载终止。[HTTP 提供者下载路由](provider-fetch-routing.md)
 
 文件型 provider 轮询文件的修改时间与长度。文件不可读或内容无效时，保留上一份可用快照。
 最多监视 512 个文件型 provider，每轮轮询最多执行 64 次文件元数据检查。每个提供者独立提交。
@@ -210,15 +211,22 @@ Rust regex 语法，并按 code 与 attribute 组合限制为最多 512 条、�
 `geodata-mode: true` 和 `geodata-loader: standard`，从 `geox-url.geoip` 和
 `geox-url.geosite` 获取缺失的数据库。xudao 优先使用可读的本地文件和来源 URL 匹配的缓存。
 
+开启 `dns.strict` 后，`run`、`check` 和 SIGHUP 都要求事先备好所需托管数据库的本地文件或来源匹配的缓存，
+包括仅供 DNS 使用的 GeoSite。缺失时加载失败（`[dns-strict-geo]`），不会首次下载或推迟到启动后重试。
+直连定时更新时，源站和重定向目标域名由当前引擎解析。此行为与命令行 `--strict` 无关。
+
+未开启 `dns.strict` 时：
+
 - 冷启动 `run` 时，xudao 对每个缺失且已配置来源的数据库尝试直连下载一次，分别限时 5 秒。超时、
   连接失败或服务器返回错误状态时，xudao 记录 `[geo-download-deferred]` 告警并继续启动。
   开始监听后，xudao 立即通过当前模式选出的出站重试，即使关闭 `geo-auto-update` 也会重试。
 - 在线 `check`（包括 `--strict`）和 SIGHUP 可以直连下载并缓存数据。下载失败时，
   检查或重载也会失败，不会延迟下载。
-- `check --offline` 仅读取本地文件和来源匹配的缓存。缺少必需的数据时检查失败，
-  即使只有 DNS 需要 GeoSite 也一样。
 
-如果只能通过代理访问 `geox-url` 的源站，可以让 xudao 通过不依赖 GEO 数据的可用出站重试。
+无论是否启用严格 DNS，`check --offline` 都仅读取本地文件和来源匹配的缓存。
+缺少必需的数据时检查失败，即使只有 DNS 需要 GeoSite 也一样。
+
+对于延迟下载，如果只能通过代理访问 `geox-url` 的源站，可以让 xudao 通过不依赖 GEO 数据的可用出站重试。
 在 `rule` 模式下，可为每个源站域名显式添加 `DOMAIN` 或 `DOMAIN-SUFFIX` 规则，
 放在最终回退规则和其他可能先匹配该域名的规则之前。例如，在 `MATCH,DIRECT`
 之前添加 `DOMAIN,geo-origin.example.net,Proxy`，让该源站的重试使用已有的 `Proxy` 出站。
