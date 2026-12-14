@@ -2388,15 +2388,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_ip_aaaa_answers_are_empty() {
-        let resolver = Resolver::new(fake_options()).expect("resolver");
-        let response = resolver
-            .query(&query_bytes("example.com.", RecordType::AAAA))
-            .await
-            .expect("query");
-        let message = Message::from_vec(&response).expect("parse");
-        assert!(message.answers.is_empty());
-        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+    async fn fake_ip_aaaa_svcb_and_https_answers_are_empty() {
+        let mut resolver = Resolver::new(fake_options()).expect("resolver");
+        // Make accidental forwarding fail without contacting a real upstream.
+        resolver.normal = NameserverSet::new(Vec::new());
+        for qtype in [RecordType::AAAA, RecordType::SVCB, RecordType::HTTPS] {
+            let request = build_query("example.test.", qtype).expect("query");
+            let response = resolver
+                .query(&request.to_vec().expect("encode"))
+                .await
+                .unwrap_or_else(|error| panic!("expected local {qtype} response: {error}"));
+            let message = Message::from_vec(&response).expect("parse");
+            assert_eq!(message.metadata.message_type, MessageType::Response);
+            assert_eq!(message.metadata.id, request.metadata.id);
+            assert_eq!(message.queries, request.queries);
+            assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+            assert!(message.answers.is_empty(), "unexpected {qtype} answers");
+        }
+    }
+
+    #[test]
+    fn fake_ip_forwards_svcb_and_https_for_filtered_names_and_redir_host() {
+        for (mode, filter, name) in [
+            (DnsMode::FakeIp, FakeIpFilterMode::Blacklist, "printer.lan"),
+            (DnsMode::FakeIp, FakeIpFilterMode::Whitelist, "example.test"),
+            (DnsMode::Normal, FakeIpFilterMode::Blacklist, "example.test"),
+        ] {
+            let mut options = fake_options();
+            options.mode = mode;
+            options.fake_ip_filter_mode = filter;
+            let resolver = Resolver::new(options).expect("resolver");
+            for qtype in [RecordType::SVCB, RecordType::HTTPS] {
+                let request = build_query(name, qtype).expect("query");
+                assert!(resolver.fake_response(&request, name).is_none());
+            }
+        }
     }
 
     #[tokio::test]
