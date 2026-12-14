@@ -2,6 +2,7 @@
 """Test standalone Linux DNS redirects. Run with sudo after building xudao."""
 
 import contextlib
+import errno
 import os
 from pathlib import Path
 import signal
@@ -51,6 +52,7 @@ def serve():
     def tcp(listener, ip):
         while True:
             conn, _ = listener.accept()
+            print("tcp", listener.getsockname()[0], flush=True)
             with conn:
                 conn.settimeout(2)
                 conn.sendall(frame(answer(read_frame(conn), ip)))
@@ -58,6 +60,7 @@ def serve():
     def udp(listener, ip):
         while True:
             request, peer = listener.recvfrom(4096)
+            print("udp", listener.getsockname()[0], flush=True)
             listener.sendto(answer(request, ip), peer)
 
     for addresses, ip in ((TARGETS, DIRECT), (UPSTREAMS, REDIRECTED)):
@@ -73,21 +76,22 @@ def serve():
     signal.pause()
 
 
-def client():
+def client(*, drop_ipv6=False):
     # A new name for each query forces both TCP and UDP to use the resolver.
     for family, target in zip((socket.AF_INET, socket.AF_INET6), TARGETS):
         for protocol, kind in (("tcp", socket.SOCK_STREAM), ("udp", socket.SOCK_DGRAM)):
             for mark in (0, 4):
                 with socket.socket(family, kind) as conn:
-                    conn.settimeout(4)
+                    blocked = drop_ipv6 and family == socket.AF_INET6 and not mark
+                    conn.settimeout(1 if blocked else 4)
                     if mark:
                         conn.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
-                    conn.connect((target, 53))
                     name = f"{protocol}-{mark}-{family}".encode()
                     request = struct.pack("!6H", 0x3210, 0x0100, 1, 0, 0, 0)
                     request += bytes([len(name)]) + name + b"\x04test\x00\x00\x01\x00\x01"
                     context = f"{protocol.upper()} {target}:53 mark={mark}"
                     try:
+                        conn.connect((target, 53))
                         if protocol == "tcp":
                             conn.sendall(frame(request))
                             response = read_frame(conn)
@@ -95,7 +99,14 @@ def client():
                             conn.sendall(request)
                             response = conn.recv(4096)
                     except OSError as error:
+                        # OUTPUT drops can fail the send immediately or leave it unanswered.
+                        if blocked and (
+                            error.errno == errno.EPERM
+                            or isinstance(error, TimeoutError)
+                        ):
+                            continue
                         raise RuntimeError(f"{context}: {error}") from error
+                    assert not blocked, f"{context}: expected a drop, got {response!r}"
                     want = DIRECT if mark else REDIRECTED
                     assert (
                         response[:2] == request[:2] and response[6:8] == b"\x00\x01"
@@ -237,7 +248,7 @@ def expect_dns_failure(ns, binary, temp, config):
     assert "dns" in output.partition("failed to start listeners")[2].lower(), output
 
 
-def test_unavailable(ns, binary, temp):
+def test_unavailable(ns, binary, temp, peer_log):
     port = 11053
     upstream = f"udp://{UPSTREAMS[0]}"
     config = write_config(temp, f"127.0.0.1:{port}", upstream)
@@ -256,9 +267,32 @@ def test_unavailable(ns, binary, temp):
     # guarantees ::1 delivery. Avoid needing an unrelated IPv6 TPROXY route.
     run(*netns(ns, "sysctl", "-qw", "net.ipv6.conf.lo.disable_ipv6=1"))
     config = write_config(temp, f"[::]:{port}", upstream, tproxy_host="127.0.0.1")
-    expect_dns_failure(ns, binary, temp, config)
+    log = temp / "xudao.log"
+    with process(netns(ns, binary, "run", "-f", str(config)), log) as child:
+        wait_ready(child, log, "xudao is running")
+        rules = run(
+            *netns(ns, "nft", "list", "chain", "inet", "xudao", "output_nat")
+        ).stdout
+        for protocol in ("udp", "tcp"):
+            assert f"meta nfproto ipv6 {protocol} dport 53 drop" in rules, rules
+
+        # Only the marked control for each transport may reach the IPv6 peer.
+        with peer_log.open() as events:
+            events.seek(0, os.SEEK_END)
+            result = run(
+                *netns(ns, sys.executable, __file__, "client-drop-v6"), check=False
+            )
+            assert result.returncode == 0, result.stderr + log.read_text()[-3000:]
+            received = events.read().splitlines()
+        for protocol in ("udp", "tcp"):
+            assert received.count(f"{protocol} {TARGETS[1]}") == 1, received
+        child.terminate()
+        assert child.wait(timeout=5) == 0, log.read_text()[-3000:]
     check_cleanup(ns, port)
-    print("IPv6 loopback unavailable: failed closed", flush=True)
+    print(
+        "IPv6 loopback unavailable: IPv6 dropped, IPv4 redirected, marks bypassed",
+        flush=True,
+    )
 
 
 def main():
@@ -308,7 +342,7 @@ def main():
                     test_case(
                         proxy, peer, binary, temp, listen, only_v6, siblings, upstream
                     )
-                test_unavailable(proxy, binary, temp)
+                test_unavailable(proxy, binary, temp, log)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(error.stderr) from error
     finally:
@@ -321,6 +355,8 @@ if __name__ == "__main__":
         serve()
     elif sys.argv[1:] == ["client"]:
         client()
+    elif sys.argv[1:] == ["client-drop-v6"]:
+        client(drop_ipv6=True)
     elif sys.argv[1:2] == ["scoped-client"]:
         scoped_client(int(sys.argv[2]))
     else:
