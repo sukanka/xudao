@@ -52,6 +52,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0052: Preserve fake-IP assignments across Linux configuration reloads](0052-fake-ip-reload.md)
 - [0053: Honor explicit Linux outbound interface pins independently of TUN detection](0053-linux-interface-pin.md)
 - [0054: Bound queued memory for Linux transparent UDP](0054-linux-udp-memory.md)
+- [0058: TCP connection diagnostics](0058-tcp-diagnostics.md)
 
 ## Template
 
