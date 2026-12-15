@@ -11,35 +11,21 @@ use crate::tracker::TrackedConnection;
 #[cfg(target_os = "linux")]
 use crate::tracker::{DomainMetadata, DomainSource, DomainStatus};
 
-// Programmatic builds bypass the parser's private routing validator. Check
-// configured names before the runtime adds an implicit GLOBAL selector.
+// SOCKS can carry an IP in a domain field. Recognize the same literals as
+// the dialer before checking fake-IP mappings or accepting an explicit name.
 #[cfg(target_os = "linux")]
-pub(super) fn validate_routing(config: &Config) -> Result<(), CoreError> {
-    let routing = &config.routing;
-    if routing.strict && routing.unknown_domain.is_none() {
-        return Err(CoreError::InvalidConfig(
-            "routing.strict requires routing.unknown_domain [routing-strict]".into(),
-        ));
-    }
-    for (key, target) in [
-        ("unknown_domain", &routing.unknown_domain),
-        ("ambiguous_domain", &routing.ambiguous_domain),
-        ("conflicting_metadata", &routing.conflicting_metadata),
-    ] {
-        let Some(target) = target else { continue };
-        if target.trim().is_empty()
-            || (config.resolve_outbound(target).is_none()
-                && !config
-                    .groups
-                    .keys()
-                    .any(|name| name.eq_ignore_ascii_case(target)))
-        {
-            return Err(CoreError::InvalidConfig(format!(
-                "routing.{key} must name a configured outbound or group [routing-target]"
-            )));
+fn canonical_target(mut target: Target) -> Target {
+    if let Some(host) = target.domain() {
+        let host = host.trim();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = host.trim_end_matches('.').parse::<IpAddr>() {
+            target.host = TargetHost::Ip(ip);
         }
     }
-    Ok(())
+    target
 }
 
 /// The advertised routing name can differ from both the original and dial targets.
@@ -56,11 +42,16 @@ pub(super) struct Lookup {
     pub(super) flow: FlowTarget,
     #[cfg(target_os = "linux")]
     dns: DomainCandidates,
+    // Sniff eligibility and route selection must agree across a first-payload wait.
+    #[cfg(target_os = "linux")]
+    mode: Mode,
     rewrite: bool,
 }
 
 impl EngineState {
     pub(super) fn lookup_target(&self, target: Target) -> Result<Lookup, ProxyError> {
+        #[cfg(target_os = "linux")]
+        let target = canonical_target(target);
         let original_ip = target.ip();
         let (target, host) = self.map_target(target)?;
         #[cfg(target_os = "linux")]
@@ -97,6 +88,8 @@ impl EngineState {
             },
             #[cfg(target_os = "linux")]
             dns,
+            #[cfg(target_os = "linux")]
+            mode: self.mode(),
             rewrite: false,
         })
     }
@@ -111,8 +104,12 @@ impl EngineState {
             return None;
         }
         #[cfg(target_os = "linux")]
-        if sniffer.force_dns_mapping() && matches!(lookup.dns, DomainCandidates::Unique(_)) {
-            return None;
+        if sniffer.force_dns_mapping() {
+            match lookup.dns {
+                DomainCandidates::Unique(_) => return None,
+                DomainCandidates::Ambiguous { .. } if lookup.mode != Mode::Rule => return None,
+                _ => {}
+            }
         }
         sniffer.protocols_for_port(lookup.flow.target.port, network)
     }
@@ -178,6 +175,9 @@ impl EngineState {
         network: Network,
     ) -> Result<(FlowTarget, Route<'a>), ProxyError> {
         self.resolve_domain(&mut lookup, sniffed);
+        #[cfg(target_os = "linux")]
+        let mode = lookup.mode;
+        #[cfg(not(target_os = "linux"))]
         let mode = self.mode();
         if self.process_resolution == FindProcessMode::Always {
             self.enrich_process(meta, network).await;

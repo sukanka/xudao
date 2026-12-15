@@ -2193,7 +2193,9 @@ impl EngineState {
         previous: Option<&Self>,
     ) -> Result<Arc<Self>, CoreError> {
         #[cfg(target_os = "linux")]
-        domain::validate_routing(&config)?;
+        config
+            .validate_routing()
+            .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
         config
             .validate_provider_routes()
             .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;

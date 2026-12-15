@@ -53,16 +53,17 @@ async fn record(
     network: Network,
     sniff: Option<SniffProtocol>,
 ) -> Arc<ConnectionRecord> {
-    try_record(state, authority, network, sniff).await.unwrap()
+    let target = Target::parse_authority(authority).unwrap();
+    let lookup = state.lookup_target(target).unwrap();
+    try_record(state, lookup, network, sniff).await.unwrap()
 }
 
 async fn try_record(
     state: &EngineState,
-    authority: &str,
+    lookup: domain::Lookup,
     network: Network,
     sniff: Option<SniffProtocol>,
 ) -> Result<Arc<ConnectionRecord>, ProxyError> {
-    let target = Target::parse_authority(authority).unwrap();
     let mut meta = ConnectionMeta {
         inbound: "test".into(),
         inbound_port: 7890,
@@ -70,7 +71,6 @@ async fn try_record(
         client_remote: Some(ADDRESS.parse().unwrap()),
         process: None,
     };
-    let lookup = state.lookup_target(target).unwrap();
     let sniffed = sniff.map(|protocol| {
         assert!(
             state
@@ -139,7 +139,10 @@ async fn definite_no_match_cannot_be_replaced_by_a_policy_or_missing_name() {
         (state(config, &["a.test"]), Some(SniffProtocol::Tls)),
         (state(candidates, &["a.test", "b.test"]), None),
     ] {
-        let result = try_record(&state, ADDRESS, Network::Tcp, sniff).await;
+        let lookup = state
+            .lookup_target(Target::parse_authority(ADDRESS).unwrap())
+            .unwrap();
+        let result = try_record(&state, lookup, Network::Tcp, sniff).await;
         assert!(
             matches!(result, Err(ProxyError::Protocol(message)) if message == format!("no rule matched target {ADDRESS}"))
         );
@@ -335,6 +338,44 @@ async fn dns_questions_and_quic_preserve_the_peer_and_only_complete_history_can_
 }
 
 #[tokio::test]
+async fn forced_shared_dns_uses_one_mode_for_sniffing_and_routing() {
+    let mut config = sniffing(&["DOMAIN,seen.test,REJECT", "MATCH,DIRECT"]);
+    config.sniffer.force_dns_mapping = true;
+    let engine = Engine::new(config).unwrap();
+    engine.select_group(GLOBAL, REJECT).unwrap();
+    let state = engine.current();
+    let target = Target::parse_authority(ADDRESS).unwrap();
+    for name in ["a.test", "b.test"] {
+        state
+            .shared
+            .domain_map
+            .insert(target.ip().unwrap(), name, 60);
+    }
+    for (mode, outbound) in [(Mode::Direct, DIRECT), (Mode::Global, REJECT)] {
+        engine.set_mode(mode).unwrap();
+        let lookup = state.lookup_target(target.clone()).unwrap();
+        assert!(state.sniff_protocols(&lookup, Network::Tcp).is_none());
+        assert!(state.sniff_protocols(&lookup, Network::Udp).is_none());
+        engine.set_mode(Mode::Rule).unwrap();
+        let result = try_record(&state, lookup, Network::Tcp, None)
+            .await
+            .unwrap();
+        assert_eq!(result.destination, ADDRESS);
+        assert_eq!(result.outbound, outbound);
+        assert!(result.rule.is_none() && result.host.is_none());
+        assert_eq!(result.domain.status, DomainStatus::Ambiguous);
+    }
+    let lookup = state.lookup_target(target).unwrap();
+    engine.set_mode(Mode::Direct).unwrap();
+    let result = try_record(&state, lookup, Network::Tcp, Some(SniffProtocol::Tls))
+        .await
+        .unwrap();
+    assert_eq!(result.destination, "seen.test:443");
+    assert_eq!(result.outbound, REJECT);
+    assert_eq!(result.rule.as_deref(), Some("Domain,seen.test"));
+}
+
+#[tokio::test]
 async fn global_and_direct_keep_their_route_and_override_on_conflict() {
     let mut config = sniffing(&["DOMAIN,seen.test,REJECT", "MATCH,DIRECT"]);
     config.routing.conflicting_metadata = Some(REJECT.into());
@@ -359,6 +400,58 @@ async fn global_and_direct_keep_their_route_and_override_on_conflict() {
         assert!(result.rule.is_none());
         assert_eq!(result.domain.status, DomainStatus::Conflict);
     }
+}
+
+#[tokio::test]
+async fn socks_domain_literals_follow_ip_policy_and_preserve_the_original_ip() {
+    let mut config = config(&["DOMAIN,blocked.test,REJECT", "MATCH,DIRECT"]);
+    config.routing.unknown_domain = Some(REJECT.into());
+    let state = state(config, &[]);
+    for (literal, network) in [("192.0.2.1", Network::Tcp), ("2001:db8::1", Network::Udp)] {
+        let ip = literal.parse::<IpAddr>().unwrap();
+        let target = Target::new(TargetHost::Domain(literal.into()), 443).unwrap();
+        let lookup = state.lookup_target(target).unwrap();
+        let result = try_record(&state, lookup, network, None).await.unwrap();
+        assert_eq!(result.rule.as_deref(), Some("UnknownDomain"));
+        assert_eq!(result.outbound, REJECT);
+        assert_eq!(result.destination_ip, Some(ip));
+        assert_eq!(result.destination, SocketAddr::new(ip, 443).to_string());
+        assert_eq!(result.domain, DomainMetadata::default());
+        assert!(result.host.is_none());
+
+        state.shared.domain_map.insert(ip, "blocked.test", 60);
+        let host = match ip {
+            IpAddr::V4(_) => format!("{ip}."),
+            IpAddr::V6(_) => format!(" [{ip}] "),
+        };
+        let target = Target::new(TargetHost::Domain(host), 443).unwrap();
+        let lookup = state.lookup_target(target).unwrap();
+        let result = try_record(&state, lookup, network, None).await.unwrap();
+        assert_eq!(result.domain.source, DomainSource::DnsAssociation);
+        assert_eq!(result.rule.as_deref(), Some("Domain,blocked.test"));
+        assert_eq!(result.destination_ip, Some(ip));
+    }
+}
+
+#[tokio::test]
+async fn socks_domain_literals_require_a_live_fake_ip_mapping() {
+    let mut config = config(&["DOMAIN,seen.test,DIRECT", "MATCH,REJECT"]);
+    config.dns.enable = true;
+    config.dns.mode = ConfigDnsMode::FakeIp;
+    config.dns.fake_ip_range = Some("198.18.0.0/24".parse().unwrap());
+    let state = state(config, &[]);
+    let lookup = |host| state.lookup_target(Target::new(TargetHost::Domain(host), 443).unwrap());
+    assert!(
+        matches!(lookup("198.18.0.254".into()), Err(ProxyError::Protocol(message)) if message.contains("no domain mapping"))
+    );
+    let ip = state.resolver.fake_ip_for("seen.test").unwrap();
+    let result = try_record(&state, lookup(ip.to_string()).unwrap(), Network::Udp, None)
+        .await
+        .unwrap();
+    assert_eq!(result.destination_ip, Some(ip));
+    assert_eq!(result.destination, "seen.test:443");
+    assert_eq!(result.domain.source, DomainSource::FakeIp);
+    assert_eq!(result.outbound, DIRECT);
 }
 
 #[tokio::test]
