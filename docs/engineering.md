@@ -352,6 +352,16 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   real Linux TUN coverage, including mixed TCP/UDP and DNS on one interface.
   Kotlin JVM tests cover per-app routing and service lifecycle. Forwarding through a real
   Android VPN requires device instrumentation. [Service tests](android-service.md#build-and-validation) · [Native tests](android-native.md#build-and-verify)
+- The rootless isolated exec fixture needs no network access or sudo. It
+  builds a debug `xudao` and runs `tests/netns/isolated_exec.py` as an ordinary
+  user. Prerequisites are util-linux, iproute2, unprivileged user namespaces,
+  network and mount namespaces, Python 3.12+ and `/dev/net/tun`.
+
+  ```sh
+  cargo build -p xudao
+  python3 -B tests/netns/isolated_exec.py
+  ```
+
 - **Compatibility:** the self-contained mihomo configuration corpus in
   `tests/compat/mihomo/` runs through `crates/xudao-config/tests/mihomo_corpus.rs`
   with semantic assertions and no network, root, or eBPF requirements:
