@@ -5,6 +5,8 @@
 //! and preserve the original server address and port on replies.
 
 #[cfg(target_os = "linux")]
+pub mod isolation;
+#[cfg(target_os = "linux")]
 pub mod nft;
 pub mod process;
 #[cfg(target_os = "linux")]
