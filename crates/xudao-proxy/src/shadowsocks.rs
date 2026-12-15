@@ -49,13 +49,69 @@ pub(crate) async fn connect(
 
     let (client, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
     let target = target.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         if let Err(error) = relay(server_side, tcp, kind, key, target).await {
             tracing::debug!(%error, "shadowsocks stream closed with error");
         }
     });
 
+    #[cfg(target_os = "linux")]
+    if dialer.isolated_proxy() {
+        return Ok(Box::new(isolated::Stream { client, task }));
+    }
+    drop(task);
     Ok(Box::new(client))
+}
+
+#[cfg(target_os = "linux")]
+mod isolated {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::task::JoinHandle;
+
+    pub(super) struct Stream {
+        pub(super) client: DuplexStream,
+        pub(super) task: JoinHandle<()>,
+    }
+
+    impl AsyncRead for Stream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.client).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Stream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.client).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.client).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.client).poll_shutdown(cx)
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // A half-close still allows replies. Only full drop cancels a
+            // downlink that could otherwise outlive the isolated TCP handler.
+            self.task.abort();
+        }
+    }
 }
 
 pub(crate) async fn connect_udp(
@@ -1123,6 +1179,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_tcp_relay_survives_half_close_and_stops_on_drop() -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let dialer = Dialer::default().with_isolated_proxy();
+            let client = connect(
+                "127.0.0.1",
+                listener.local_addr()?.port(),
+                "aes-128-gcm",
+                "test",
+                &sample_target(),
+                &dialer,
+            )
+            .await?;
+            let (mut peer, _) = listener.accept().await?;
+            let (mut reader, mut writer) = split(client);
+            writer.shutdown().await?;
+            drop(writer);
+            let mut request = Vec::new();
+            peer.read_to_end(&mut request).await?;
+            assert!(!request.is_empty());
+
+            let kind = "aes-128-gcm".parse().expect("AEAD method");
+            let salt = key_16();
+            let mut cipher = Cipher::new(kind, &derive_key(kind, "test")?, &salt);
+            peer.write_all(&salt).await?;
+            write_frames(&mut peer, &mut cipher, b"pong", MAX_V1_CHUNK).await?;
+            let mut reply = [0; 4];
+            reader.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"pong");
+
+            // The relay is the only spawned task. Keep the peer open and silent
+            // so the pending downlink cannot finish by seeing EOF.
+            let metrics = tokio::runtime::Handle::current().metrics();
+            assert_eq!(metrics.num_alive_tasks(), 1);
+            drop(reader);
+            while metrics.num_alive_tasks() != 0 {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        })
+        .await
+        .expect("dropping the last stream half must stop the idle relay")
     }
 
     #[tokio::test]
