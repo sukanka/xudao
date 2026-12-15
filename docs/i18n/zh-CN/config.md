@@ -15,7 +15,7 @@
 ## 按功能查找
 
 - **监听与访问：**[原生 TOML 表](../../config.md#4-native-toml) · [控制接口与代理端口](#控制接口与代理端口的访问控制) · [TCP 准入](#linux-tcp-准入)
-- **分流：**[出站协议](../../config.md#proxy-types-and-transports) · [规则](../../config.md#routing-rules) · [规则提供者](../../config.md#rule-providers) · [节点订阅与代理组](../../config.md#proxy-providers-and-groups) · [进程与 UID](#linux-进程归属)
+- **分流：**[出站协议](../../config.md#proxy-types-and-transports) · [规则](../../config.md#routing-rules) · [规则提供者](../../config.md#rule-providers) · [节点订阅与代理组](../../config.md#proxy-providers-and-groups) · [Linux 域名路由](#linux-域名路由) · [进程与 UID](#linux-进程归属)
 - **DNS 与数据：**[严格 DNS](#严格-dns) · [上游路由](#dns-上游路由) · [应答缓存](#dns-应答缓存) · [地理数据](geosite.md) · [提供者缓存](#提供者缓存路径)
 - **Linux 网络：**[出站接口](#linux-出站接口) · [UDP 队列](#linux-透明-udp-队列) · [TUN 与 DNS 劫持](#linux-混合-tun-与-dns-劫持) · [eBPF](#ebpf-快速路径)
 - **应用配置：**[离线检查](#离线检查) · [重载或重启](#linux-配置重载) · [控制 API](control-api.md)
@@ -117,6 +117,33 @@ ASCII 空白字符、`/` 或 `:`。`check` 只校验名称，不探测设备。
 使用独立的直连下载器。内核直接放行的 DIRECT 流量和引擎外的系统解析沿用各自的路由。
 不支持节点级接口设置。Android VPN 使用 `VpnService.protect()`。
 [ADR 0053](../../adr/0053-linux-interface-pin.md) · [English](../../config.md#linux-outbound-interface)
+
+# Linux 域名路由
+
+以下策略仅在 Rule 模式下生效，Global 和 Direct 模式保持不变。Linux 流量通常只带目标 IP。xudao 最多使用一个路由名，优先级依次为显式域名或 Fake-IP 映射、无歧义的实 IP DNS 关联（需在 `[sniffer]` 中启用 `force-dns-mapping`）、已接受的 HTTP `Host`、TLS SNI、QUIC SNI 或 DNS 问题嗅探，最后是真实 DNS 历史。只有 Fake-IP 映射和 `override-destination` 会改变拨号目标。DNS 问题与历史只参与规则和元数据，不会改写目标地址。
+
+`[routing]` 是 Linux 上的原生 TOML 配置，可在不改变 YAML schema 的前提下覆盖引用的 mihomo YAML（[引用单个 mihomo YAML 文件](#引用单个-mihomo-yaml-文件)）。Android VPN 配置会以 `[routing-unsupported]` 拒绝它。这里只有三个字符串设置用于指定出站或代理组，即 `unknown_domain`、`ambiguous_domain` 和 `conflicting_metadata`。`strict` 是布尔值，默认为 `false`，启用时要求同时设置 `unknown_domain`。无效重载会保留之前的快照。需要失败即拒绝时，可使用内置目标。
+
+```toml
+version = 1
+include = "mihomo.yaml"
+
+[routing]
+strict = true
+unknown_domain = "REJECT"
+ambiguous_domain = "REJECT"
+conflicting_metadata = "REJECT"
+```
+
+**共享 IP（默认行为）。** 无论是否配置 `[routing]`，当一个目标 IP 对应多个有效的 DNS 域名时，只有所有候选都选中同一首匹配策略才会应用该策略一次，且不声称具体域名。否则依次应用 `ambiguous_domain`、`unknown_domain`，再回落到无需域名的普通规则。更早出现的、与域名无关的确定规则仍然优先。这取代了此前最后写入者胜出的做法，后者会在共享 IP 上悄悄选中一个域名。
+
+**缺失与冲突的域名。** 仅当保守的三值匹配无法在未知域名下证明唯一目标时，缺失的域名才使用 `unknown_domain`。参与判断的有 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、域名类 `RULE-SET`、`GEOSITE` 以及 `AND`、`OR`、`NOT`。更早的确定匹配仍然优先，否则流量落到 `unknown_domain`，未设置时则使用普通规则。冲突指已接受的 HTTP `Host`、TLS SNI 或 QUIC SNI 域名不在当前、未截断且非空的 DNS 集合中，DNS 问题不参与冲突判断。默认以嗅探结果为准。配置 `conflicting_metadata` 后，冲突会抑制任何目标改写，按原始连接进行路由，只有该判断仍未确定时才应用所配置的兜底。
+
+**严格模式。** `strict = true` 会把记录历史之外的未知域名也视为风险。单个不确定域名使用 `unknown_domain`，多个域名（包括全体一致）先使用 `ambiguous_domain`，再使用 `unknown_domain`。只有策略对所有域名都成立，包括未见过的域名，流量才正常路由。规则顺序仍具有语义，这些回退只在没有确定的首次匹配后生效。
+
+**限制。** 每个真实地址最多保留 8 个域名，每个域名最多 253 字节，按应答 TTL 保留且最长 1 小时，地址总数最多 8192 个。集合已满或溢出时可能保守地多报歧义，证据随 TTL 过期。路由决策按流进行，新流取一次快照，之后 DNS 变化不会改变已建立的流。
+
+此处的 `strict` 与 [`dns.strict`](#严格-dns) 无关，后者强制 DNS 经代理转发。[ADR 0061](../../adr/0061-linux-domain-routing.md) · [English](../../config.md#linux-domain-routing)
 
 # Linux 进程归属
 

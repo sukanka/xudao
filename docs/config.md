@@ -19,7 +19,7 @@ specific rules before the catch-all `match`. When using `include`, omit TOML
 ## Find a setting
 
 - **Listeners and access:** [native tables](#4-native-toml) · [controller and proxy ports](#controller-and-proxy-access) · [TCP limits](#linux-tcp-admission)
-- **Routing:** [outbounds](#proxy-types-and-transports) · [rules](#routing-rules) · [rule providers](#rule-providers) · [proxy providers and groups](#proxy-providers-and-groups) · [process and UID](#56-process-and-uid-attribution-linux)
+- **Routing:** [outbounds](#proxy-types-and-transports) · [rules](#routing-rules) · [rule providers](#rule-providers) · [proxy providers and groups](#proxy-providers-and-groups) · [Linux domain routing](#linux-domain-routing) · [process and UID](#56-process-and-uid-attribution-linux)
 - **DNS and data:** [strict DNS](#strict-dns) · [resolver and fake-IP](#52-dns-resolver-and-engine-integration) · [hosts](#dns-hosts) · [sniffing](#53-domain-sniffing-and-plain-http-forwarding) · [Geo data](#geo-data)
 - **Linux networking:** [outbound interface](#linux-outbound-interface) · [UDP](#54-udp-relay) · [TUN](#55-tun-datapath-mapping-linux) · [eBPF](#41-ebpf-fast-path)
 - **Apply changes:** [validation](#7-validation) · [reload or restart](#57-in-process-reload) · [control API](#58-control-api-compatibility)
@@ -1341,6 +1341,70 @@ direct downloader only when strict DNS is off. Kernel DIRECT bypass and system
 lookups outside the engine keep their own routing. Per-node pins are
 unsupported. Android VPN uses
 `VpnService.protect()`. [ADR 0053](adr/0053-linux-interface-pin.md) · [zh-CN](i18n/zh-CN/config.md#linux-出站接口)
+
+### Linux domain routing
+
+This policy applies only in Rule mode. Global and Direct modes are unchanged.
+Linux flows often arrive with only a destination IP. xudao derives at most one
+routing name, in order: an explicit domain or fake-IP mapping; with `[sniffer]`
+`force-dns-mapping`, only an unambiguous real-IP DNS association; an accepted
+HTTP `Host`, TLS SNI, QUIC SNI, or DNS-question sniff; then real DNS history. Only fake-IP mapping and `override-destination` change
+the dial target. DNS questions and history inform rules and metadata but never
+rewrite the destination.
+
+`[routing]` is native TOML for Linux and overlays an included mihomo YAML
+without changing the YAML schema ([one local YAML](#including-one-mihomo-yaml-file)).
+Android VPN profiles reject it with `[routing-unsupported]`. Only the three
+string keys `unknown_domain`, `ambiguous_domain`, and `conflicting_metadata`
+name an outbound or group. `strict` is a boolean, defaults to `false`, and
+requires `unknown_domain` when enabled. An invalid reload keeps the previous
+snapshot. For a fail-closed policy, use built-ins:
+
+```toml
+version = 1
+include = "mihomo.yaml"
+
+[routing]
+strict = true
+unknown_domain = "REJECT"
+ambiguous_domain = "REJECT"
+conflicting_metadata = "REJECT"
+```
+
+**Shared IPs (default).** With or without `[routing]`, a destination IP with
+several live DNS names applies a policy only when every candidate selects the
+same first-match policy. It then applies that policy once without claiming a
+name. Otherwise xudao applies `ambiguous_domain`, then `unknown_domain`, then
+ordinary no-domain rules. An earlier definite rule that does not depend on the
+domain still wins. This replaces the previous latest-write choice, which
+silently picked one name for a shared IP.
+
+**Missing and conflicting names.** A missing name uses `unknown_domain` only
+when conservative three-valued matching cannot prove one target across unseen
+names (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, domain `RULE-SET`,
+`GEOSITE`, and `AND`/`OR`/`NOT`). A definite earlier match still wins; otherwise
+the flow falls to `unknown_domain`, or to ordinary rules when it is unset. A
+conflict is an accepted HTTP `Host`, TLS SNI, or QUIC SNI name absent from the
+live, untruncated, non-empty DNS set; DNS questions are excluded. The sniff wins
+by default. When `conflicting_metadata` is configured, a conflict suppresses any
+destination override, routes on the original tuple, and applies the configured
+fallback only if that evaluation stays unresolved.
+
+**Strict mode.** `strict = true` treats unseen names as risky even outside the
+recorded DNS history. One uncertain name uses `unknown_domain`, while several
+names, including a unanimous set, use `ambiguous_domain`, then
+`unknown_domain`. A policy routes normally only when it holds for every name,
+including unseen ones. Rule order stays semantic, and these fallbacks apply
+only after no definite first match.
+
+**Limits.** Per real address xudao keeps at most 8 names of up to 253 bytes
+each, for the answer TTL capped at 1 hour, across at most 8192 addresses. A full
+or overflowing set can conservatively overreport ambiguity, and evidence expires
+with its TTL. The decision is per flow: a new flow takes one snapshot, and
+later DNS changes do not re-route an established flow.
+
+This `strict` is unrelated to [`dns.strict`](#strict-dns), which forces DNS
+through proxies. [ADR 0061](adr/0061-linux-domain-routing.md) · [zh-CN](i18n/zh-CN/config.md#linux-域名路由)
 
 ### Including one mihomo YAML file
 
