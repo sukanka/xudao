@@ -15,7 +15,7 @@ use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
     EbpfConfig, FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound,
-    InboundProtocols, LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, REJECT,
+    InboundProtocols, LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, REJECT, RoutingConfig,
     ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
     VmessOutbound, WsOptions,
 };
@@ -88,6 +88,8 @@ pub(crate) struct NativeConfig {
     pub(crate) proxy_groups: IndexMap<toml::Spanned<String>, NativeGroup>,
     #[serde(default)]
     pub(crate) rules: Option<Vec<NativeRule>>,
+    #[serde(default, deserialize_with = "routing_table")]
+    pub(crate) routing: Option<RoutingConfig>,
     #[serde(default)]
     pub(crate) dns: NativeDns,
     #[serde(default)]
@@ -110,6 +112,16 @@ impl NativeConfig {
         names.sort_unstable_by_key(|name| name.span().start);
         names.into_iter().map(toml::Spanned::get_ref)
     }
+}
+
+fn routing_table<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RoutingConfig>, D::Error> {
+    // Deriving Deserialize for a struct also accepts a positional array.
+    let fields = toml::Table::deserialize(deserializer)?;
+    RoutingConfig::deserialize(toml::Value::Table(fields))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -587,6 +599,12 @@ pub(crate) fn parse_input(
     if raw.include.is_some() != included {
         return Err(include_error());
     }
+    if raw.routing.is_some() && (!cfg!(target_os = "linux") || files.embedded()) {
+        return Err(ConfigError::Unsupported(
+            "[routing] is only supported on Linux outside VPN profiles [routing-unsupported]"
+                .into(),
+        ));
+    }
     // Native TOML implements rule providers. Its extension map can also contain
     // an imported mihomo proxy-provider section that Linux reports as unknown.
     if let Some(providers) = raw
@@ -922,6 +940,7 @@ pub(crate) fn parse_with_files(
         groups,
         group_order,
         rules,
+        routing: raw.routing.unwrap_or_default(),
         dns,
         rule_providers,
         rule_provider_caches,

@@ -976,9 +976,7 @@ pub(crate) fn validate(
     let mut names = RouteNames::new(&config.outbounds)?;
 
     for (index, rule) in config.rules.iter().enumerate() {
-        if config.resolve_outbound(rule.target()).is_none()
-            && find_group(config, rule.target()).is_none()
-        {
+        if !is_rule_target(config, rule.target()) {
             return Err(ConfigError::Invalid(format!(
                 "rule {} targets unknown outbound or group `{}`",
                 index + 1,
@@ -986,6 +984,7 @@ pub(crate) fn validate(
             )));
         }
     }
+    validate_routing(config)?;
     validate_groups(config, &mut names)?;
     config.validate_provider_routes()?;
 
@@ -1328,6 +1327,33 @@ impl RouteNames {
     }
 }
 
+fn is_rule_target(config: &Config, name: &str) -> bool {
+    config.resolve_outbound(name).is_some() || find_group(config, name).is_some()
+}
+
+fn validate_routing(config: &Config) -> Result<(), ConfigError> {
+    let routing = &config.routing;
+    if routing.strict && routing.unknown_domain.is_none() {
+        return Err(ConfigError::Invalid(
+            "routing.strict requires routing.unknown_domain [routing-strict]".into(),
+        ));
+    }
+    for (key, target) in [
+        ("unknown_domain", &routing.unknown_domain),
+        ("ambiguous_domain", &routing.ambiguous_domain),
+        ("conflicting_metadata", &routing.conflicting_metadata),
+    ] {
+        if let Some(target) = target
+            && (target.trim().is_empty() || !is_rule_target(config, target))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "routing.{key} must name a configured outbound or group [routing-target]"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_groups(config: &Config, names: &mut RouteNames) -> Result<(), ConfigError> {
     let provider_nodes: BTreeSet<_> = config
         .proxy_providers
@@ -1486,6 +1512,109 @@ proxy-groups:
             assert_eq!(config.groups["Zippy"].members, ["REJECT", "DIRECT"]);
         }
         assert!(Config::default().group_order.is_empty());
+    }
+
+    #[test]
+    fn routing_is_opt_in_and_mihomo_keeps_its_unknown_key_warning() {
+        let defaults = crate::RoutingConfig::default();
+        assert_eq!(Config::default().routing, defaults);
+        assert_eq!(parse_native(TOML_CONFIG).unwrap().config.routing, defaults);
+        assert_eq!(parse_mihomo(YAML_CONFIG).unwrap().config.routing, defaults);
+        let yaml = format!("{YAML_CONFIG}routing: {{strict: true, unknown_domain: REJECT}}");
+        let loaded = parse_mihomo(&yaml).expect("unsupported YAML key");
+        assert_eq!(loaded.config.routing, defaults);
+        assert_eq!(
+            loaded.warnings,
+            ["top-level mihomo config has unsupported keys: routing"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_routing_accepts_rule_targets_without_a_file_path() {
+        let loaded = parse_native(&format!(
+            "{TOML_CONFIG}\n[outbounds.Exit]\ntype = 'direct'\n\
+             [proxy-groups.Pool]\ntype = 'select'\nproxies = ['Exit']\n\
+             [routing]\nstrict = true\nunknown_domain = 'reject'\n\
+             ambiguous_domain = 'EXIT'\nconflicting_metadata = 'pool'"
+        ))
+        .expect("routing targets");
+        assert!(loaded.warnings.is_empty());
+        assert_eq!(
+            loaded.config.routing,
+            crate::RoutingConfig {
+                strict: true,
+                unknown_domain: Some("reject".into()),
+                ambiguous_domain: Some("EXIT".into()),
+                conflicting_metadata: Some("pool".into()),
+            }
+        );
+        let loaded = parse_native(&format!(
+            "{TOML_CONFIG}[routing]\nambiguous_domain = 'DIRECT'"
+        ))
+        .expect("standalone ambiguous target");
+        let routing = loaded.config.routing;
+        assert!(!routing.strict && routing.unknown_domain.is_none());
+        assert_eq!(routing.ambiguous_domain.as_deref(), Some("DIRECT"));
+        assert!(routing.conflicting_metadata.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_routing_rejects_invalid_settings() {
+        for field in ["unknown_domain", "ambiguous_domain", "conflicting_metadata"] {
+            for target in ["", "  ", "missing"] {
+                let text = format!("{TOML_CONFIG}[routing]\n{field} = '{target}'");
+                let error = parse_native(&text).expect_err("invalid target").to_string();
+                assert!(
+                    error.contains(field) && error.contains("[routing-target]"),
+                    "{error}"
+                );
+            }
+        }
+        let text = format!("{TOML_CONFIG}[routing]\nstrict = true\nambiguous_domain = 'DIRECT'");
+        let error = parse_native(&text).expect_err("missing unknown_domain");
+        assert!(error.to_string().contains("[routing-strict]"));
+        for setting in [
+            "routing.strcit = true",
+            "routing.strict = 'false'",
+            "routing.unknown_domain = 1",
+            "routing = []",
+            "routing = [true, 'DIRECT']",
+        ] {
+            let text = format!("{setting}\n{TOML_CONFIG}");
+            assert!(
+                matches!(parse_native(&text), Err(ConfigError::Toml(_))),
+                "{setting}"
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn native_routing_is_rejected_outside_linux() {
+        let error = parse_native(&format!("{TOML_CONFIG}[routing]")).expect_err("Linux only");
+        assert!(error.to_string().contains("[routing-unsupported]"));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn private_vpn_profiles_reject_even_empty_native_routing_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(dir.path().join("mihomo.yaml"), YAML_CONFIG).unwrap();
+        for text in [
+            format!("{TOML_CONFIG}[routing]"),
+            "version = 1\ninclude = 'mihomo.yaml'\n[routing]\nstrict = false".into(),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error =
+                load_private_config(&path, Arc::new(|path| std::fs::File::open(path)), |_, _| {
+                    Ok(())
+                })
+                .expect_err("VPN profiles do not support routing");
+            assert!(error.to_string().contains("[routing-unsupported]"));
+        }
     }
 
     #[test]

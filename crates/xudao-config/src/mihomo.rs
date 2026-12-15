@@ -1046,6 +1046,7 @@ pub(crate) fn parse_with_files(
         groups,
         group_order,
         rules,
+        routing: native.routing.unwrap_or_default(),
         dns,
         proxy_providers,
         rule_providers,
