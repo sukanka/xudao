@@ -2192,6 +2192,10 @@ impl EngineState {
         shared: Arc<SharedState>,
         previous: Option<&Self>,
     ) -> Result<Arc<Self>, CoreError> {
+        #[cfg(target_os = "linux")]
+        config
+            .validate_routing()
+            .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
         config
             .validate_provider_routes()
             .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
@@ -6368,6 +6372,41 @@ rules: ['MATCH,adopted']"
         engine.health().record("REJECT", Some(10));
         state.refresh_url_test("auto");
         assert_eq!(engine.health().selected("auto").as_deref(), Some("REJECT"));
+    }
+
+    #[tokio::test]
+    async fn programmatic_routing_validation_precedes_snapshot_publication() {
+        let mut config = Config::default();
+        config.routing.strict = true;
+        assert!(
+            matches!(Engine::new(config.clone()), Err(CoreError::InvalidConfig(message)) if message.contains("[routing-strict]"))
+        );
+
+        config.groups.insert(
+            "Pool".into(),
+            ProxyGroup::new("Pool", GroupKind::Select, vec![DIRECT.into()]),
+        );
+        config.routing.unknown_domain = Some("pool".into());
+        config.routing.ambiguous_domain = Some("reject".into());
+        let engine = Arc::new(Engine::new(config.clone()).unwrap());
+        let mut server = server_without_listeners(&engine);
+        let previous = engine.current();
+        for (key, target) in [
+            ("unknown_domain", " "),
+            ("ambiguous_domain", "missing"),
+            ("conflicting_metadata", GLOBAL),
+        ] {
+            let mut invalid = config.clone();
+            match key {
+                "unknown_domain" => invalid.routing.unknown_domain = Some(target.into()),
+                "ambiguous_domain" => invalid.routing.ambiguous_domain = Some(target.into()),
+                _ => invalid.routing.conflicting_metadata = Some(target.into()),
+            }
+            assert!(
+                matches!(server.reload(invalid), Err(CoreError::InvalidConfig(message)) if message.contains(key) && message.contains("[routing-target]"))
+            );
+            assert!(Arc::ptr_eq(&previous, &engine.current()));
+        }
     }
 
     #[tokio::test]

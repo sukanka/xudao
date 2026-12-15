@@ -221,10 +221,17 @@ fn routing_validates_included_groups_on_load_reload_and_offline_check() {
     assert_eq!(routing.unknown_domain.as_deref(), Some("POOL"));
     assert_eq!(check().unwrap().config.routing, *routing);
 
+    let mut config = loaded.config;
+    config.groups.remove("Pool");
+    let error = config.validate_routing().expect_err("removed group");
+    assert!(error.to_string().contains("[routing-target]"), "{error}");
+
     fs::write(profile, yaml).unwrap();
     for result in [load_from_path(&path), check()] {
-        let error = result.expect_err("removed group");
-        assert!(error.to_string().contains("[routing-target]"), "{error}");
+        assert_eq!(
+            result.expect_err("removed group").to_string(),
+            error.to_string()
+        );
     }
 }
 

@@ -984,7 +984,7 @@ pub(crate) fn validate(
             )));
         }
     }
-    validate_routing(config)?;
+    config.validate_routing()?;
     validate_groups(config, &mut names)?;
     config.validate_provider_routes()?;
 
@@ -1331,27 +1331,30 @@ fn is_rule_target(config: &Config, name: &str) -> bool {
     config.resolve_outbound(name).is_some() || find_group(config, name).is_some()
 }
 
-fn validate_routing(config: &Config) -> Result<(), ConfigError> {
-    let routing = &config.routing;
-    if routing.strict && routing.unknown_domain.is_none() {
-        return Err(ConfigError::Invalid(
-            "routing.strict requires routing.unknown_domain [routing-strict]".into(),
-        ));
-    }
-    for (key, target) in [
-        ("unknown_domain", &routing.unknown_domain),
-        ("ambiguous_domain", &routing.ambiguous_domain),
-        ("conflicting_metadata", &routing.conflicting_metadata),
-    ] {
-        if let Some(target) = target
-            && (target.trim().is_empty() || !is_rule_target(config, target))
-        {
-            return Err(ConfigError::Invalid(format!(
-                "routing.{key} must name a configured outbound or group [routing-target]"
-            )));
+impl Config {
+    /// Validate strict mode and domain routing targets after provider and group expansion.
+    pub fn validate_routing(&self) -> Result<(), ConfigError> {
+        let routing = &self.routing;
+        if routing.strict && routing.unknown_domain.is_none() {
+            return Err(ConfigError::Invalid(
+                "routing.strict requires routing.unknown_domain [routing-strict]".into(),
+            ));
         }
+        for (key, target) in [
+            ("unknown_domain", &routing.unknown_domain),
+            ("ambiguous_domain", &routing.ambiguous_domain),
+            ("conflicting_metadata", &routing.conflicting_metadata),
+        ] {
+            if let Some(target) = target
+                && (target.trim().is_empty() || !is_rule_target(self, target))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "routing.{key} must name a configured outbound or group [routing-target]"
+                )));
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn validate_groups(config: &Config, names: &mut RouteNames) -> Result<(), ConfigError> {
