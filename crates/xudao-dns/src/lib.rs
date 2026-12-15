@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod cache;
+#[cfg(not(target_os = "linux"))]
+mod domain_map;
+#[cfg(target_os = "linux")]
+#[path = "domain_map_linux.rs"]
 mod domain_map;
 mod doq;
 mod doq_relay;
@@ -13,6 +17,8 @@ mod server;
 mod upstream;
 
 pub use cache::CacheAlgorithm;
+#[cfg(target_os = "linux")]
+pub use domain_map::DomainCandidates;
 pub use domain_map::DomainMap;
 pub use fake_ip::{FakeIpFilterMode, FakeIpSnapshot};
 pub use hosts::HostsTable;
