@@ -303,14 +303,15 @@ impl Outbound {
                 password,
             } => {
                 let stream = dialer.connect_proxy_server(server, *port).await?;
-                socks5_udp_associate(
+                let session = socks5_udp_associate(
                     stream,
                     target,
                     username.as_deref(),
                     password.as_deref(),
                     dialer,
                 )
-                .await
+                .await?;
+                Ok(Box::new(session))
             }
             Self::Shadowsocks {
                 server,
@@ -497,7 +498,56 @@ struct Socks5UdpSession {
     socket: UdpSocket,
     relay: SocketAddr,
     target: Target,
-    _control: TcpStream,
+    control: Socks5UdpControl,
+}
+
+enum Socks5UdpControl {
+    KeepAlive {
+        _stream: TcpStream,
+    },
+    #[cfg(target_os = "linux")]
+    Isolated(TcpStream),
+    #[cfg(target_os = "linux")]
+    Closed(std::io::ErrorKind),
+}
+
+impl Socks5UdpControl {
+    async fn while_open<T>(&mut self, udp: impl Future<Output = Result<T>>) -> Result<T> {
+        match self {
+            Self::KeepAlive { .. } => udp.await,
+            #[cfg(target_os = "linux")]
+            Self::Isolated(stream) => {
+                // A pending receive can be cancelled for a send. Poll the cancel-safe
+                // TCP read first in both directions, even when UDP is already ready.
+                let error = tokio::select! {
+                    biased;
+                    error = Self::wait_for_close(stream) => error,
+                    result = udp => return result,
+                };
+                *self = Self::Closed(error.kind());
+                Err(error.into())
+            }
+            #[cfg(target_os = "linux")]
+            Self::Closed(kind) => Err(std::io::Error::from(*kind).into()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_close(stream: &mut TcpStream) -> std::io::Error {
+        let mut buf = [0; 64];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => {
+                    return std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "SOCKS5 UDP control connection closed",
+                    );
+                }
+                Ok(_) => continue,
+                Err(error) => return error,
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -513,8 +563,12 @@ impl UdpSession for Socks5UdpSession {
                 datagram.len()
             )));
         }
-        self.socket.send_to(&datagram, self.relay).await?;
-        Ok(())
+        self.control
+            .while_open(async {
+                self.socket.send_to(&datagram, self.relay).await?;
+                Ok(())
+            })
+            .await
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
@@ -527,10 +581,10 @@ impl UdpSession for Socks5UdpSession {
                 };
                 matched = true;
                 Ok(payload.to_vec())
-            })
-            .await?;
+            });
+            let payload = self.control.while_open(reply).await?;
             if matched {
-                return Ok(reply);
+                return Ok(payload);
             }
         }
     }
@@ -591,7 +645,7 @@ async fn socks5_udp_associate(
     username: Option<&str>,
     password: Option<&str>,
     dialer: &Dialer,
-) -> Result<Box<dyn UdpSession>> {
+) -> Result<Socks5UdpSession> {
     let bound = timeout(UDP_HANDSHAKE_TIMEOUT, async {
         socks5_authenticate(&mut stream, username, password).await?;
         socks5_request(&mut stream, SOCKS5_UDP_ASSOCIATE, None).await
@@ -599,12 +653,47 @@ async fn socks5_udp_associate(
     .await
     .map_err(|_| ProxyError::Timeout("SOCKS5 UDP ASSOCIATE".to_string()))??;
 
+    let (relay, control) = socks5_udp_relay(stream, bound, dialer).await?;
+    let socket = dialer.bind_udp(relay).await?;
+    Ok(Socks5UdpSession {
+        socket,
+        relay,
+        target: target.clone(),
+        control,
+    })
+}
+
+async fn socks5_udp_relay(
+    stream: TcpStream,
+    bound: Socks5Bound,
+    dialer: &Dialer,
+) -> Result<(SocketAddr, Socks5UdpControl)> {
     if bound.port == 0 {
         return Err(ProxyError::Protocol(
             "SOCKS5 UDP relay returned port zero".to_string(),
         ));
     }
     let peer = stream.peer_addr()?;
+    #[cfg(target_os = "linux")]
+    if dialer.isolated_proxy() {
+        let TargetHost::Ip(ip) = bound.host else {
+            return Err(ProxyError::Protocol(
+                "isolated SOCKS5 UDP relay must be an IP address".into(),
+            ));
+        };
+        let ip = ip.to_canonical();
+        let peer_ip = peer.ip().to_canonical();
+        if !ip.is_unspecified() && ip != peer_ip {
+            return Err(ProxyError::Protocol(
+                "isolated SOCKS5 UDP relay must match the control peer IP".into(),
+            ));
+        }
+        return Ok((
+            SocketAddr::new(peer_ip, bound.port),
+            Socks5UdpControl::Isolated(stream),
+        ));
+    }
+
     let relay = match bound.host {
         TargetHost::Ip(ip) if ip.is_unspecified() => SocketAddr::new(peer.ip(), bound.port),
         TargetHost::Ip(ip) => SocketAddr::new(ip, bound.port),
@@ -620,13 +709,7 @@ async fn socks5_udp_associate(
             })?,
     };
 
-    let socket = dialer.bind_udp(relay).await?;
-    Ok(Box::new(Socks5UdpSession {
-        socket,
-        relay,
-        target: target.clone(),
-        _control: stream,
-    }))
+    Ok((relay, Socks5UdpControl::KeepAlive { _stream: stream }))
 }
 
 async fn socks5_authenticate(
@@ -1029,6 +1112,149 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    mod socks5_udp_isolation {
+        use super::*;
+        use std::io::ErrorKind;
+        use std::net::IpAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const WAIT: Duration = Duration::from_secs(2);
+
+        async fn associate(dialer: &Dialer, relay: &str) -> Result<(Socks5UdpSession, TcpStream)> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let stream = TcpStream::connect(listener.local_addr()?).await?;
+            let (mut peer, _) = listener.accept().await?;
+            let target = Target::parse_authority("192.0.2.1:53")?;
+            let mut reply = vec![5, 0, 5, 0, 0];
+            encode_socks_addr(&Target::parse_authority(relay)?, &mut reply)?;
+            peer.write_all(&reply).await?;
+            let session = socks5_udp_associate(stream, &target, None, None, dialer).await?;
+            // Drain the greeting and ASSOCIATE request before closing the control peer.
+            peer.read_exact(&mut [0; 13]).await?;
+            Ok((session, peer))
+        }
+
+        async fn echo(session: &mut Socks5UdpSession, relay: &UdpSocket) -> Result<()> {
+            session.send(b"ping").await?;
+            let mut packet = [0; 64];
+            let (len, source) = timeout(WAIT, relay.recv_from(&mut packet))
+                .await
+                .expect("upload")?;
+            relay.send_to(&packet[..len], source).await?;
+            assert_eq!(
+                timeout(WAIT, session.recv()).await.expect("reply")?,
+                b"ping"
+            );
+            Ok(())
+        }
+
+        fn assert_closed<T: std::fmt::Debug>(result: Result<T>, kind: ErrorKind) {
+            let error = result.expect_err("closed SOCKS5 UDP association");
+            assert!(
+                matches!(&error, ProxyError::Io(e) if e.kind() == kind),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn only_isolated_sessions_pin_the_relay_before_dns() -> Result<()> {
+            struct Resolver(AtomicUsize);
+            #[async_trait]
+            impl crate::HostResolver for Resolver {
+                async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>> {
+                    assert_eq!(host, "relay.test");
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    Ok(vec![IpAddr::from([127, 0, 0, 1])])
+                }
+
+                async fn resolve_direct(&self, _: &str) -> Result<Vec<IpAddr>> {
+                    panic!("unexpected direct lookup")
+                }
+            }
+
+            let resolver = Arc::new(Resolver(AtomicUsize::new(0)));
+            let ordinary = Dialer::new(None, Some(resolver.clone()));
+            let isolated = ordinary.clone().with_isolated_proxy();
+            for relay in [
+                "127.0.0.2:1234",
+                "[::ffff:127.0.0.2]:1234",
+                "relay.test:1234",
+            ] {
+                let result = associate(&isolated, relay).await;
+                assert!(matches!(result, Err(ProxyError::Protocol(_))), "{relay}");
+            }
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1234));
+            for relay in ["0.0.0.0:1234", "[::]:1234", "[::ffff:127.0.0.1]:1234"] {
+                let (session, _) = associate(&isolated, relay).await?;
+                assert_eq!(session.relay, peer);
+            }
+            assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
+
+            let (session, _) = associate(&ordinary, "127.0.0.2:1234").await?;
+            assert_eq!(session.relay, SocketAddr::from(([127, 0, 0, 2], 1234)));
+            let (session, _) = associate(&ordinary, "relay.test:1234").await?;
+            assert_eq!(session.relay, peer);
+            assert_eq!(resolver.0.load(Ordering::Relaxed), 1);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn control_loss_wakes_receive_and_stops_later_sends() -> Result<()> {
+            let dialer = Dialer::default().with_isolated_proxy();
+            let relay = UdpSocket::bind("127.0.0.1:0").await?;
+            for kind in [ErrorKind::UnexpectedEof, ErrorKind::ConnectionReset] {
+                let (mut session, peer) =
+                    associate(&dialer, &relay.local_addr()?.to_string()).await?;
+                tokio::select! {
+                    biased;
+                    _ = session.recv() => panic!("expected a pending receive"),
+                    _ = std::future::ready(()) => {}
+                }
+                echo(&mut session, &relay).await?;
+                if kind == ErrorKind::ConnectionReset {
+                    socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO))?;
+                }
+                let (received, ()) = timeout(WAIT, async {
+                    tokio::join!(biased; session.recv(), async { drop(peer) })
+                })
+                .await
+                .expect("control loss wakes a pending receive");
+                assert_closed(received, kind);
+                assert_closed(session.send(b"late").await, kind);
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn ready_control_eof_preempts_only_isolated_sends() -> Result<()> {
+            let relay = UdpSocket::bind("127.0.0.1:0").await?;
+            for dialer in [Dialer::default(), Dialer::default().with_isolated_proxy()] {
+                let (mut session, mut peer) =
+                    associate(&dialer, &relay.local_addr()?.to_string()).await?;
+                peer.shutdown().await?;
+                let stream = match &session.control {
+                    Socks5UdpControl::KeepAlive { _stream } => _stream,
+                    Socks5UdpControl::Isolated(stream) => stream,
+                    Socks5UdpControl::Closed(_) => panic!("premature control failure"),
+                };
+                let eof = timeout(WAIT, stream.peek(&mut [0]))
+                    .await
+                    .expect("control EOF")?;
+                assert_eq!(eof, 0);
+                session.socket.writable().await?;
+                if dialer.isolated_proxy() {
+                    assert_closed(session.send(b"late").await, ErrorKind::UnexpectedEof);
+                    let received = timeout(WAIT, session.recv()).await.expect("closed session");
+                    assert_closed(received, ErrorKind::UnexpectedEof);
+                } else {
+                    echo(&mut session, &relay).await?;
+                }
+            }
+            Ok(())
+        }
+    }
+
     async fn socks5_udp_session(target: &str) -> Result<(Socks5UdpSession, UdpSocket)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let control = TcpStream::connect(listener.local_addr()?).await?;
@@ -1037,7 +1263,7 @@ mod tests {
             socket: UdpSocket::bind("127.0.0.1:0").await?,
             relay: relay.local_addr()?,
             target: Target::parse_authority(target)?,
-            _control: control,
+            control: Socks5UdpControl::KeepAlive { _stream: control },
         };
         Ok((session, relay))
     }

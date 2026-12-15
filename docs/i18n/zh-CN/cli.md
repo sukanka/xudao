@@ -131,6 +131,69 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 
 入站没有认证，并且只绑定回环地址。不要把端口暴露到不可信网络。
 
+## 隔离执行（Linux，实验性）
+
+`xudao exec` 在一次性网络命名空间中运行一个命令及其子进程，对外只能经一个固定的代理访问。它不需要 root。
+
+```text
+xudao exec -f FILE [-d DATA] --proxy NAME [--dns IP] -- PROGRAM ARGS...
+```
+
+`--proxy` 指定配置中的代理或 `select` 分组。嵌套的 `select` 分组在启用
+`profile.store-selected` 时使用已保存的选择，否则使用默认或第一个成员。`-d`
+与其他命令一样设置数据目录。示例配置把一个支持 UDP 的 SOCKS5 代理放在选择组后面。
+示例中的监听仅在离线校验时使用，永远不会绑定。请把示例里的保留地址替换为你实际使用的
+代理、DNS 服务器和目标地址。
+
+```yaml
+mixed-port: 7890
+proxies:
+  - { name: Japan, type: socks5, server: 203.0.113.10, port: 1080, udp: true }
+proxy-groups:
+  - { name: Edge, type: select, proxies: [Japan] }
+rules: ["MATCH,DIRECT"]
+```
+
+```sh
+xudao exec -f profile.yaml --proxy Edge --dns 192.0.2.53 -- curl https://example.com
+```
+
+命令以同一个非特权用户在私有的 user、mount 和 network 命名空间中运行。启动时创建
+一个非持久 TUN，外部 IPv4 和 IPv6 默认路由只指向它，并启用 `lo`。子进程看到只读的
+`/etc`，其中包含私有的 `/etc/resolv.conf` 和 `/etc/nsswitch.conf`。这通常需要
+OverlayFS 支持，主机 `/etc` 存在子挂载时改用绑定挂载。私有 `/run` 保留桌面会话的
+`/run/user`，但隐藏其他 `/run` 服务，包括系统总线。所有外部 TCP 和 UDP（含 DNS）都
+带着原始目标经固定代理转发。主机路由、防火墙规则和主机解析器保持不变。子进程以
+`no_new_privs` 且无任何 capability 运行。
+
+前台命令拥有整个生命周期。Ctrl-C、`SIGTERM` 和 `SIGHUP` 会转发给它，因信号退出时
+状态为 `128 + signal`。前台命令退出后，已分离的孙进程会失去网络。
+
+`--dns` 应选一个固定代理能够访问的外部字面量地址，或让 xudao 使用配置中第一个
+可用且字面量位于 53 端口的普通 DNS 服务器。回环、链路本地、组播和保留地址都不符合
+条件。没有可用的配置项时必须传入 `--dns`。
+
+以下限制适用。
+
+- `--proxy` 必须解析到一个具有字面量 IP、非零端口并支持 UDP 的具名代理。`DIRECT`、
+  `REJECT`、自动分组（`url-test`、`fallback`、`load-balance`）、主机名端点以及仅
+  支持 TCP 的代理都会被拒绝。分组选择缺失、成环或已失效时不会启动，也不会等待无关的
+  显式代理节点。
+- 运行期间没有 provider 下载、守护进程设置、健康检查或规则切换。配置中的 `mode`
+  和 `rules` 不生效。
+- 子进程有自己的回环。主机回环上的服务不可访问，主机进程也无法访问子进程的回环。
+- 这里只隔离网络路由和解析器挂载，并不是程序沙箱。除这些挂载外，子进程沿用主机的
+  文件系统，因此主机文件系统 IPC 仍然可用，浏览器也可能转交给已有实例。主机上已有的
+  流量接管仍可能拦截监督进程的流量。
+- 子进程需要非特权的 user、mount 和 network 命名空间、`/dev/net/tun` 以及可信的
+  `iproute2` `ip`。root 或提升的 capability 会被拒绝，基于套接字的标准输入、输出
+  或错误也会被拒绝。
+- 隔离使用的 SOCKS5 UDP 中继应答必须给出对端 IP 或未指定地址。控制连接丢失会关闭
+  关联。
+- 代理失效会终止受影响的流，监督进程丢失会移除 TUN。两种情况都不会回退到直连。
+
+参见 [ADR 0062](../../adr/0062-linux-isolated-exec.md)。
+
 ## 配置
 
 - [最简 TOML](../../../examples/minimal.toml) 只监听回环地址，默认走 `DIRECT`。

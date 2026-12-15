@@ -4,6 +4,8 @@ use std::net::IpAddr;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+use hickory_proto::rr::Name as DnsName;
+
 // At most 16,580,608 bytes of name data, plus bounded per-address metadata.
 const MAX_ADDRESSES: usize = 8192;
 const MAX_NAMES: usize = 8;
@@ -46,7 +48,10 @@ impl Entry {
         {
             // A shorter answer cannot invalidate an earlier client's cached answer.
             name.expires = name.expires.max(expires);
-        } else if self.names.len() == MAX_NAMES || domain.len() > MAX_NAME_BYTES {
+        } else if self.names.len() == MAX_NAMES
+            || domain.len() > MAX_NAME_BYTES
+            || !domain.is_ascii()
+        {
             self.overflow_until = self.overflow_until.max(expires);
         } else {
             self.names.push(Name {
@@ -101,7 +106,13 @@ impl History {
         let expires = expires.min(now + MAX_TTL);
         self.gc(now, GC_BATCH);
         let entry = if let Some(entry) = self.entries.get_mut(&address) {
-            self.deadlines.remove(&(entry.expires(), address));
+            let previous = entry.expires();
+            if expires <= previous {
+                // A replay can add a name without moving the address deadline.
+                entry.record(domain, expires, now);
+                return;
+            }
+            self.deadlines.remove(&(previous, address));
             entry
         } else {
             if self.entries.len() >= MAX_ADDRESSES {
@@ -156,7 +167,16 @@ impl DomainMap {
     pub fn insert(&self, address: IpAddr, domain: impl Into<String>, ttl: u32) {
         if ttl != 0 {
             let ttl = Duration::from_secs(u64::from(ttl)).min(MAX_TTL);
-            self.insert_until(address, &domain.into(), Instant::now() + ttl);
+            let mut domain = domain.into();
+            // Direct hosts lookups can supply Unicode without a DNS wire name.
+            // Unrepresentable names count as omitted evidence, never a singleton.
+            if !domain.is_ascii()
+                && domain.len() <= MAX_NAME_BYTES * 4 + 1
+                && let Ok(name) = DnsName::from_utf8(domain.trim())
+            {
+                domain = name.to_ascii();
+            }
+            self.insert_until(address, &domain, Instant::now() + ttl);
         }
     }
 
@@ -172,6 +192,14 @@ impl DomainMap {
             return DomainCandidates::Unknown;
         };
         history.candidates(address, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidates_at(&self, address: &IpAddr, now: Instant) -> DomainCandidates {
+        self.history
+            .read()
+            .expect("history")
+            .candidates(address, now)
     }
 
     pub fn lookup(&self, address: &IpAddr) -> Option<String> {

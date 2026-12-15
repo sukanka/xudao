@@ -1,0 +1,528 @@
+use std::sync::atomic::AtomicUsize;
+
+use xudao_config::{PortRange, SnifferProtocol};
+use xudao_datapath::process::SocketIdentity;
+use xudao_proxy::sniff::{SniffProtocol, Sniffed};
+
+use super::*;
+use crate::tracker::{ConnectionRecord, DomainMetadata, DomainSource, DomainStatus};
+
+const ADDRESS: &str = "192.0.2.1:443";
+
+fn config(rules: &[&str]) -> Config {
+    Config {
+        rules: rules
+            .iter()
+            .map(|rule| Rule::parse_mihomo(rule).unwrap())
+            .collect(),
+        ..Config::default()
+    }
+}
+
+fn sniffing(rules: &[&str]) -> Config {
+    let mut config = config(rules);
+    config.sniffer.enable = true;
+    config.sniffer.parse_pure_ip = true;
+    config.sniffer.override_destination = true;
+    for protocol in [
+        SnifferProtocol::Http,
+        SnifferProtocol::Tls,
+        SnifferProtocol::Quic,
+        SnifferProtocol::Dns,
+    ] {
+        config
+            .sniffer
+            .protocols
+            .insert(protocol, vec![PortRange::new(443, 443).unwrap()]);
+    }
+    config
+}
+
+fn state(config: Config, names: &[&str]) -> Arc<EngineState> {
+    let state = Engine::new(config).unwrap().current();
+    let address: SocketAddr = ADDRESS.parse().unwrap();
+    for name in names {
+        state.shared.domain_map.insert(address.ip(), *name, 60);
+    }
+    state
+}
+
+async fn record(
+    state: &EngineState,
+    authority: &str,
+    network: Network,
+    sniff: Option<SniffProtocol>,
+) -> Arc<ConnectionRecord> {
+    let target = Target::parse_authority(authority).unwrap();
+    let lookup = state.lookup_target(target).unwrap();
+    try_record(state, lookup, network, sniff).await.unwrap()
+}
+
+async fn try_record(
+    state: &EngineState,
+    lookup: domain::Lookup,
+    network: Network,
+    sniff: Option<SniffProtocol>,
+) -> Result<Arc<ConnectionRecord>, ProxyError> {
+    let mut meta = ConnectionMeta {
+        inbound: "test".into(),
+        inbound_port: 7890,
+        source: "192.0.2.2:1234".parse().unwrap(),
+        client_remote: Some(ADDRESS.parse().unwrap()),
+        process: None,
+    };
+    let sniffed = sniff.map(|protocol| {
+        assert!(
+            state
+                .sniff_protocols(&lookup, network)
+                .unwrap()
+                .contains(&protocol)
+        );
+        Sniffed {
+            domain: "seen.test".into(),
+            protocol,
+            alpn: None,
+        }
+    });
+    let (mut flow, mut route) = state
+        .select_flow(lookup, sniffed, &mut meta, network)
+        .await?;
+    let network = match network {
+        Network::Tcp => ConnectionNetwork::Tcp,
+        Network::Udp => ConnectionNetwork::Udp,
+    };
+    let tracked = flow
+        .track(
+            &state.shared.tracker,
+            &mut route,
+            &meta,
+            network,
+            InboundType::Tun,
+        )
+        .unwrap();
+    Ok(Arc::clone(tracked.record()))
+}
+
+async fn dns(state: &EngineState) -> Arc<ConnectionRecord> {
+    record(state, ADDRESS, Network::Tcp, None).await
+}
+
+#[tokio::test]
+async fn bare_ip_without_unknown_policy_keeps_ordinary_matching_and_lazy_lookup() {
+    let resolver = Arc::new(Unavailable::default());
+    let shared = Arc::new(SharedState {
+        process_resolver: resolver.clone(),
+        ..SharedState::new()
+    });
+    let config = config(&[
+        "AND,((DOMAIN,a.test),(UID,1000)),DIRECT",
+        "DOMAIN,a.test,DIRECT",
+        "MATCH,DIRECT",
+    ]);
+    let state = Engine::with_shared(config, shared).unwrap().current();
+    let result = dns(&state).await;
+    assert_eq!(result.rule.as_deref(), Some("Match"));
+    assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn definite_no_match_cannot_be_replaced_by_a_policy_or_missing_name() {
+    let mut config = sniffing(&["NETWORK,udp,DIRECT"]);
+    config.routing.unknown_domain = Some(DIRECT.into());
+    config.routing.ambiguous_domain = Some(DIRECT.into());
+    config.routing.conflicting_metadata = Some(DIRECT.into());
+    let mut candidates = config.clone();
+    // Both observed names miss, but an ordinary empty-domain evaluation would match.
+    candidates.rules = vec![Rule::parse_mihomo("NOT,((DOMAIN-SUFFIX,test)),DIRECT").unwrap()];
+    for (state, sniff) in [
+        (state(config.clone(), &[]), None),
+        (state(config, &["a.test"]), Some(SniffProtocol::Tls)),
+        (state(candidates, &["a.test", "b.test"]), None),
+    ] {
+        let lookup = state
+            .lookup_target(Target::parse_authority(ADDRESS).unwrap())
+            .unwrap();
+        let result = try_record(&state, lookup, Network::Tcp, sniff).await;
+        assert!(
+            matches!(result, Err(ProxyError::Protocol(message)) if message == format!("no rule matched target {ADDRESS}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_domain_requires_an_uncertain_policy_for_fallback() {
+    for (first, outbound, reason) in [
+        ("DOMAIN,a.test,DIRECT", REJECT, "UnknownDomain"),
+        ("IP-CIDR,192.0.2.0/24,DIRECT", DIRECT, "IPCIDR,192.0.2.0/24"),
+        ("DOMAIN,a.test,REJECT", REJECT, "DomainConsensus"),
+    ] {
+        let mut config = config(&[first, "MATCH,REJECT"]);
+        config.routing.unknown_domain = Some(REJECT.into());
+        let result = dns(&state(config, &[])).await;
+        assert_eq!(result.domain, DomainMetadata::default());
+        assert!(result.host.is_none());
+        assert_eq!(result.outbound, outbound);
+        assert_eq!(result.rule.as_deref(), Some(reason));
+    }
+}
+
+#[tokio::test]
+async fn disagreement_falls_back_in_order_without_publishing_a_host() {
+    for (ambiguous, unknown, outbound, reason) in [
+        (Some(DIRECT), Some(REJECT), DIRECT, "AmbiguousDomain"),
+        (None, Some(REJECT), REJECT, "UnknownDomain"),
+        (None, None, DIRECT, "Match"),
+    ] {
+        let mut config = config(&["DOMAIN,a.test,REJECT", "MATCH,DIRECT"]);
+        config.routing.ambiguous_domain = ambiguous.map(str::to_owned);
+        config.routing.unknown_domain = unknown.map(str::to_owned);
+        let result = dns(&state(config, &["a.test", "b.test"])).await;
+        assert_eq!(result.domain.source, DomainSource::DnsAssociation);
+        assert_eq!(result.domain.status, DomainStatus::Ambiguous);
+        assert!(result.host.is_none());
+        assert_eq!(result.destination, ADDRESS);
+        assert_eq!(result.outbound, outbound);
+        assert_eq!(result.rule.as_deref(), Some(reason));
+    }
+}
+
+#[tokio::test]
+async fn agreement_compares_named_policies_and_rotates_the_group_once() {
+    let mut config = config(&["DOMAIN,a.test,Pool", "DOMAIN,b.test,pool", "MATCH,REJECT"]);
+    config
+        .outbounds
+        .insert("second".into(), ConfigOutbound::Direct);
+    config.groups.insert(
+        "Pool".into(),
+        ProxyGroup::new(
+            "Pool",
+            GroupKind::LoadBalance,
+            vec![DIRECT.into(), "second".into()],
+        ),
+    );
+    let state = state(config, &["a.test", "b.test"]);
+    for (network, count, expected) in [(Network::Tcp, 1, DIRECT), (Network::Udp, 2, "second")] {
+        let result = record(&state, ADDRESS, network, None).await;
+        assert_eq!(result.domain.status, DomainStatus::Consensus);
+        assert_eq!(result.rule.as_deref(), Some("DomainConsensus"));
+        assert_eq!(result.chains().collect::<Vec<_>>(), [expected, "Pool"]);
+        assert!(result.host.is_none());
+        assert_eq!(state.balance_index("Pool", Rotation::Shared, false), count);
+    }
+}
+
+#[tokio::test]
+async fn strict_and_overflow_include_unseen_names_but_preserve_earlier_rules() {
+    let names = [
+        "a.test", "b.test", "c.test", "d.test", "e.test", "f.test", "g.test", "h.test", "i.test",
+    ];
+    for (strict, count, status, reason) in [
+        (false, 1, DomainStatus::Known, "DomainSuffix,test"),
+        (false, 2, DomainStatus::Consensus, "DomainSuffix,test"),
+        (true, 1, DomainStatus::Unknown, "UnknownDomain"),
+        (true, 2, DomainStatus::Ambiguous, "AmbiguousDomain"),
+        (false, 9, DomainStatus::Ambiguous, "AmbiguousDomain"),
+    ] {
+        let mut config = config(&["DOMAIN-SUFFIX,test,DIRECT", "MATCH,REJECT"]);
+        config.routing.strict = strict;
+        config.routing.unknown_domain = Some(REJECT.into());
+        config.routing.ambiguous_domain = Some(REJECT.into());
+        let result = dns(&state(config, &names[..count])).await;
+        assert_eq!(result.domain.source, DomainSource::DnsAssociation);
+        assert_eq!(result.domain.status, status);
+        assert_eq!(
+            result.host.as_deref(),
+            (status == DomainStatus::Known).then_some("a.test")
+        );
+        assert_eq!(result.rule.as_deref(), Some(reason));
+        assert_eq!(result.destination, ADDRESS);
+    }
+    let mut config = config(&[
+        "DST-PORT,443,DIRECT",
+        "DOMAIN,a.test,REJECT",
+        "MATCH,DIRECT",
+    ]);
+    config.routing.ambiguous_domain = Some(REJECT.into());
+    let result = dns(&state(config, &names)).await;
+    assert_eq!(result.outbound, DIRECT);
+    assert_eq!(result.rule.as_deref(), Some("DstPort,443"));
+    assert!(result.host.is_none());
+}
+
+#[tokio::test]
+async fn conflicts_use_the_original_tuple_before_any_override() {
+    let mut config = sniffing(&["DOMAIN,seen.test,REJECT", "MATCH,DIRECT"]);
+    let names = ["other.test"];
+    let default = state(config.clone(), &names);
+    let result = record(&default, ADDRESS, Network::Tcp, Some(SniffProtocol::Http)).await;
+    assert_eq!(result.domain.source, DomainSource::HttpHost);
+    assert_eq!(result.domain.status, DomainStatus::Conflict);
+    assert_eq!(result.destination, "seen.test:443");
+    assert_eq!(
+        result.destination_ip,
+        Some(ADDRESS.parse::<SocketAddr>().unwrap().ip())
+    );
+    assert_eq!(result.outbound, REJECT);
+
+    config.routing.conflicting_metadata = Some(DIRECT.into());
+    let guarded = state(config.clone(), &names);
+    let result = record(&guarded, ADDRESS, Network::Tcp, Some(SniffProtocol::Tls)).await;
+    assert_eq!(result.domain.source, DomainSource::TlsSni);
+    assert_eq!(result.domain.status, DomainStatus::Conflict);
+    assert_eq!(result.destination, ADDRESS);
+    assert_eq!(result.rule.as_deref(), Some("ConflictingMetadata"));
+    assert_eq!(result.outbound, DIRECT);
+
+    let agreeing = state(config.clone(), &["other.test", "SEEN.TEST."]);
+    let result = record(&agreeing, ADDRESS, Network::Tcp, Some(SniffProtocol::Tls)).await;
+    assert_eq!(result.domain.status, DomainStatus::Known);
+    assert_eq!(result.destination, "seen.test:443");
+    assert_eq!(result.outbound, REJECT);
+
+    config
+        .rules
+        .insert(0, Rule::parse_mihomo("DST-PORT,443,REJECT").unwrap());
+    let independent = state(config.clone(), &names);
+    let result = record(
+        &independent,
+        ADDRESS,
+        Network::Tcp,
+        Some(SniffProtocol::Http),
+    )
+    .await;
+    assert_eq!(result.domain.status, DomainStatus::Conflict);
+    assert_eq!(result.destination, ADDRESS);
+    assert_eq!(result.rule.as_deref(), Some("DstPort,443"));
+
+    for (first, fallback) in [(DIRECT, REJECT), (REJECT, DIRECT)] {
+        config.routing.conflicting_metadata = Some(fallback.into());
+        config.rules = vec![
+            Rule::parse_mihomo(&format!("IP-CIDR,192.0.2.0/24,{first}")).unwrap(),
+            Rule::parse_mihomo(&format!("MATCH,{fallback}")).unwrap(),
+        ];
+        let guarded = state(config.clone(), &names);
+        let result = record(&guarded, ADDRESS, Network::Tcp, Some(SniffProtocol::Http)).await;
+        assert_eq!(result.outbound, first);
+        assert_eq!(result.destination, ADDRESS);
+        assert_eq!(result.rule.as_deref(), Some("IPCIDR,192.0.2.0/24"));
+    }
+}
+
+#[tokio::test]
+async fn dns_questions_and_quic_preserve_the_peer_and_only_complete_history_can_conflict() {
+    let mut config = sniffing(&["DOMAIN,seen.test,DIRECT", "MATCH,REJECT"]);
+    config.routing.conflicting_metadata = Some(REJECT.into());
+    let state = state(config, &["a.test", "b.test"]);
+    for network in [Network::Tcp, Network::Udp] {
+        let result = record(&state, ADDRESS, network, Some(SniffProtocol::Dns)).await;
+        assert_eq!(result.domain.source, DomainSource::DnsQuestion);
+        assert_eq!(result.domain.status, DomainStatus::Known);
+        assert_eq!(result.destination, ADDRESS);
+        assert_eq!(result.outbound, DIRECT);
+    }
+    let quic = async || record(&state, ADDRESS, Network::Udp, Some(SniffProtocol::Quic)).await;
+    let result = quic().await;
+    assert_eq!(result.domain.source, DomainSource::QuicSni);
+    assert_eq!(result.domain.status, DomainStatus::Conflict);
+    assert_eq!(result.destination, ADDRESS);
+    assert_eq!(result.outbound, REJECT);
+    for i in 0..7 {
+        state
+            .shared
+            .domain_map
+            .insert(result.destination_ip.unwrap(), format!("{i}.test"), 60);
+    }
+    let result = quic().await;
+    assert_eq!(result.domain.status, DomainStatus::Known);
+    assert_eq!(result.outbound, DIRECT);
+}
+
+#[tokio::test]
+async fn forced_shared_dns_uses_one_mode_for_sniffing_and_routing() {
+    let mut config = sniffing(&["DOMAIN,seen.test,REJECT", "MATCH,DIRECT"]);
+    config.sniffer.force_dns_mapping = true;
+    let engine = Engine::new(config).unwrap();
+    engine.select_group(GLOBAL, REJECT).unwrap();
+    let state = engine.current();
+    let target = Target::parse_authority(ADDRESS).unwrap();
+    for name in ["a.test", "b.test"] {
+        state
+            .shared
+            .domain_map
+            .insert(target.ip().unwrap(), name, 60);
+    }
+    for (mode, outbound) in [(Mode::Direct, DIRECT), (Mode::Global, REJECT)] {
+        engine.set_mode(mode).unwrap();
+        let lookup = state.lookup_target(target.clone()).unwrap();
+        assert!(state.sniff_protocols(&lookup, Network::Tcp).is_none());
+        assert!(state.sniff_protocols(&lookup, Network::Udp).is_none());
+        engine.set_mode(Mode::Rule).unwrap();
+        let result = try_record(&state, lookup, Network::Tcp, None)
+            .await
+            .unwrap();
+        assert_eq!(result.destination, ADDRESS);
+        assert_eq!(result.outbound, outbound);
+        assert!(result.rule.is_none() && result.host.is_none());
+        assert_eq!(result.domain.status, DomainStatus::Ambiguous);
+    }
+    let lookup = state.lookup_target(target).unwrap();
+    engine.set_mode(Mode::Direct).unwrap();
+    let result = try_record(&state, lookup, Network::Tcp, Some(SniffProtocol::Tls))
+        .await
+        .unwrap();
+    assert_eq!(result.destination, "seen.test:443");
+    assert_eq!(result.outbound, REJECT);
+    assert_eq!(result.rule.as_deref(), Some("Domain,seen.test"));
+}
+
+#[tokio::test]
+async fn global_and_direct_keep_their_route_and_override_on_conflict() {
+    let mut config = sniffing(&["DOMAIN,seen.test,REJECT", "MATCH,DIRECT"]);
+    config.routing.conflicting_metadata = Some(REJECT.into());
+    let engine = Engine::new(config).unwrap();
+    engine.select_group(GLOBAL, REJECT).unwrap();
+    engine.shared.domain_map.insert(
+        ADDRESS.parse::<SocketAddr>().unwrap().ip(),
+        "other.test",
+        60,
+    );
+    for (mode, outbound) in [(Mode::Direct, DIRECT), (Mode::Global, REJECT)] {
+        engine.set_mode(mode).unwrap();
+        let result = record(
+            &engine.current(),
+            ADDRESS,
+            Network::Tcp,
+            Some(SniffProtocol::Tls),
+        )
+        .await;
+        assert_eq!(result.destination, "seen.test:443");
+        assert_eq!(result.outbound, outbound);
+        assert!(result.rule.is_none());
+        assert_eq!(result.domain.status, DomainStatus::Conflict);
+    }
+}
+
+#[tokio::test]
+async fn socks_domain_literals_follow_ip_policy_and_preserve_the_original_ip() {
+    let mut config = config(&["DOMAIN,blocked.test,REJECT", "MATCH,DIRECT"]);
+    config.routing.unknown_domain = Some(REJECT.into());
+    let state = state(config, &[]);
+    for (literal, network) in [("192.0.2.1", Network::Tcp), ("2001:db8::1", Network::Udp)] {
+        let ip = literal.parse::<IpAddr>().unwrap();
+        let target = Target::new(TargetHost::Domain(literal.into()), 443).unwrap();
+        let lookup = state.lookup_target(target).unwrap();
+        let result = try_record(&state, lookup, network, None).await.unwrap();
+        assert_eq!(result.rule.as_deref(), Some("UnknownDomain"));
+        assert_eq!(result.outbound, REJECT);
+        assert_eq!(result.destination_ip, Some(ip));
+        assert_eq!(result.destination, SocketAddr::new(ip, 443).to_string());
+        assert_eq!(result.domain, DomainMetadata::default());
+        assert!(result.host.is_none());
+
+        state.shared.domain_map.insert(ip, "blocked.test", 60);
+        let host = match ip {
+            IpAddr::V4(_) => format!("{ip}."),
+            IpAddr::V6(_) => format!(" [{ip}] "),
+        };
+        let target = Target::new(TargetHost::Domain(host), 443).unwrap();
+        let lookup = state.lookup_target(target).unwrap();
+        let result = try_record(&state, lookup, network, None).await.unwrap();
+        assert_eq!(result.domain.source, DomainSource::DnsAssociation);
+        assert_eq!(result.rule.as_deref(), Some("Domain,blocked.test"));
+        assert_eq!(result.destination_ip, Some(ip));
+    }
+}
+
+#[tokio::test]
+async fn socks_domain_literals_require_a_live_fake_ip_mapping() {
+    let mut config = config(&["DOMAIN,seen.test,DIRECT", "MATCH,REJECT"]);
+    config.dns.enable = true;
+    config.dns.mode = ConfigDnsMode::FakeIp;
+    config.dns.fake_ip_range = Some("198.18.0.0/24".parse().unwrap());
+    let state = state(config, &[]);
+    let lookup = |host| state.lookup_target(Target::new(TargetHost::Domain(host), 443).unwrap());
+    assert!(
+        matches!(lookup("198.18.0.254".into()), Err(ProxyError::Protocol(message)) if message.contains("no domain mapping"))
+    );
+    let ip = state.resolver.fake_ip_for("seen.test").unwrap();
+    let result = try_record(&state, lookup(ip.to_string()).unwrap(), Network::Udp, None)
+        .await
+        .unwrap();
+    assert_eq!(result.destination_ip, Some(ip));
+    assert_eq!(result.destination, "seen.test:443");
+    assert_eq!(result.domain.source, DomainSource::FakeIp);
+    assert_eq!(result.outbound, DIRECT);
+}
+
+#[tokio::test]
+async fn explicit_and_fake_ip_are_authoritative_even_in_strict_mode() {
+    let mut config = sniffing(&["DOMAIN,seen.test,DIRECT", "MATCH,REJECT"]);
+    config.routing.strict = true;
+    config.routing.unknown_domain = Some(REJECT.into());
+    config.dns.enable = true;
+    config.dns.mode = ConfigDnsMode::FakeIp;
+    let state = state(config, &[]);
+    let ip = state.resolver.fake_ip_for("seen.test").unwrap();
+    state.shared.domain_map.insert(ip, "other.test", 60);
+    for (authority, source) in [
+        ("seen.test:443".to_owned(), DomainSource::ExplicitProxy),
+        (format!("{ip}:443"), DomainSource::FakeIp),
+    ] {
+        let lookup = state
+            .lookup_target(Target::parse_authority(&authority).unwrap())
+            .unwrap();
+        assert!(state.sniff_protocols(&lookup, Network::Tcp).is_none());
+        let result = record(&state, &authority, Network::Tcp, None).await;
+        assert_eq!(result.domain.source, source);
+        assert_eq!(result.domain.status, DomainStatus::Known);
+        assert_eq!(result.host.as_deref(), Some("seen.test"));
+        assert_eq!(result.destination, "seen.test:443");
+        assert_eq!(result.outbound, DIRECT);
+    }
+}
+
+#[derive(Default)]
+struct Unavailable(AtomicUsize);
+
+impl ProcessResolver for Unavailable {
+    fn verify_socket(&self, _: ProcessQuery) -> Option<SocketIdentity> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn resolve_process(
+        &self,
+        _: ProcessQuery,
+        _: SocketIdentity,
+    ) -> Option<xudao_proxy::ProcessMetadata> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn lazy_lookup_runs_once_even_when_ambiguity_falls_back_to_ordinary_matching() {
+    let resolver = Arc::new(Unavailable::default());
+    let shared = Arc::new(SharedState {
+        process_resolver: resolver.clone(),
+        ..SharedState::new()
+    });
+    let config = config(&[
+        "NETWORK,udp,DIRECT",
+        "UID,1000,REJECT",
+        "DOMAIN,a.test,REJECT",
+        "MATCH,DIRECT",
+    ]);
+    let state = Engine::with_shared(config, shared).unwrap().current();
+    for name in ["a.test", "b.test"] {
+        state
+            .shared
+            .domain_map
+            .insert(ADDRESS.parse::<SocketAddr>().unwrap().ip(), name, 60);
+    }
+    record(&state, ADDRESS, Network::Udp, None).await;
+    assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
+    let result = dns(&state).await;
+    assert_eq!(result.domain.status, DomainStatus::Ambiguous);
+    assert_eq!(result.rule.as_deref(), Some("Match"));
+    assert_eq!(resolver.0.load(Ordering::Relaxed), 1);
+}

@@ -138,8 +138,7 @@ async fn protected_hostname_resolution_keeps_proxy_server_and_direct_roles() {
     let mut dialer = Dialer {
         sockets: OutboundSockets::protected(slot.clone()),
         resolver: Some(Arc::new(StaticResolver { protected: false })),
-        mark: None,
-        tcp: TcpOptions::default(),
+        ..Dialer::default()
     };
     assert!(matches!(
         dialer.resolve_direct_addresses("node.test", 443).await,
@@ -278,8 +277,7 @@ async fn tuic_refuses_protected_tcp_and_udp_before_resolving_or_binding() {
     let dialer = Dialer {
         sockets: OutboundSockets::protected(slot),
         resolver: Some(Arc::new(UnusedResolver)),
-        mark: None,
-        tcp: TcpOptions::default(),
+        ..Dialer::default()
     };
     let target = Target::parse_authority("target.test:53").unwrap();
     for server in ["node.test", "127.0.0.1"] {
@@ -314,8 +312,7 @@ async fn yamux_uses_the_protected_proxy_dial_and_rejects_a_conflicting_mark() {
     let mut dialer = Dialer {
         sockets: OutboundSockets::protected(slot),
         resolver: Some(Arc::new(StaticResolver { protected: true })),
-        mark: None,
-        tcp: TcpOptions::default(),
+        ..Dialer::default()
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();

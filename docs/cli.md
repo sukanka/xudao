@@ -118,6 +118,81 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 The inbound has no authentication and binds to loopback. Do not expose it to an
 untrusted network.
 
+## Isolated exec (Linux, experimental)
+
+`xudao exec` runs one command and its children in a disposable network
+namespace that reaches the outside world only through one pinned proxy. It
+needs no root.
+
+```text
+xudao exec -f FILE [-d DATA] --proxy NAME [--dns IP] -- PROGRAM ARGS...
+```
+
+`--proxy` names a proxy or a `select` group in the profile. Nested `select`
+groups use a saved choice when `profile.store-selected` is on, otherwise the
+default or first member. `-d` sets the data directory like `check` and `run`.
+The example profile keeps one UDP-capable SOCKS5 proxy behind a selector. Its
+listener is validated offline and never bound. Replace the reserved example
+addresses with the proxy, DNS server and target you use.
+
+```yaml
+mixed-port: 7890
+proxies:
+  - { name: Japan, type: socks5, server: 203.0.113.10, port: 1080, udp: true }
+proxy-groups:
+  - { name: Edge, type: select, proxies: [Japan] }
+rules: ["MATCH,DIRECT"]
+```
+
+```sh
+xudao exec -f profile.yaml --proxy Edge --dns 192.0.2.53 -- curl https://example.com
+```
+
+The command runs as the same unprivileged user in private user, mount and
+network namespaces. The launch creates a nonpersistent TUN carrying the only
+external IPv4 and IPv6 default routes and brings up `lo`. The child sees a
+read-only `/etc` with a private `/etc/resolv.conf` and `/etc/nsswitch.conf`,
+which normally needs OverlayFS support and falls back to bind mounts when the
+host `/etc` has submounts. A private `/run` keeps `/run/user` for the desktop
+session but hides other `/run` services, including the system bus. All external
+TCP and UDP, including DNS, goes through the pinned proxy with the original
+destination. Host routes, firewall rules and the host resolver stay unchanged.
+The child runs with `no_new_privs` and no capabilities.
+
+The foreground command owns the lifetime. Ctrl-C, `SIGTERM` and `SIGHUP` are
+forwarded to it, and a signal exit maps to `128 + signal`. Detached
+grandchildren lose networking when the foreground command exits.
+
+Choose `--dns` as an external literal that the pinned proxy can reach, or let
+xudao use the first usable plain nameserver from the profile whose literal is
+on port 53. Loopback, link-local, multicast and reserved addresses do not
+qualify. Pass `--dns` when no configured nameserver qualifies.
+
+Several limits apply.
+
+- `--proxy` must resolve to a named proxy with a literal IP, a nonzero port
+  and UDP support. `DIRECT`, `REJECT`, automatic groups (`url-test`,
+  `fallback`, `load-balance`), hostname endpoints and TCP-only proxies are
+  refused. A missing, cyclic or stale saved choice fails the launch, and
+  selecting a proxy does not wait for unrelated explicit nodes.
+- The run has no provider downloads, daemon settings, health checks or rule
+  switching. The profile's `mode` and `rules` do not apply.
+- The child has its own loopback. Services on the host loopback are not
+  reachable, and host processes cannot reach the child's loopback.
+- This isolates network routes and resolver mounts, not arbitrary programs.
+  The child keeps the host filesystem except for those mounts, so host
+  filesystem IPC remains available and a browser may hand off to an existing
+  instance. Existing host capture can still intercept supervisor traffic.
+- The child needs unprivileged user namespaces, network and mount namespaces,
+  `/dev/net/tun` and a trusted `iproute2` `ip`. Root or elevated capabilities
+  are rejected, and socket-backed standard input, output or error is refused.
+- An isolated SOCKS5 UDP relay reply must give a peer IP or an unspecified
+  address. Losing the control connection closes the association.
+- A proxy failure stops the affected flows, and losing the supervisor removes
+  the TUN. Neither case falls back to a direct path.
+
+See [ADR 0062](adr/0062-linux-isolated-exec.md).
+
 ## Configuration
 
 - [Minimal TOML](../examples/minimal.toml) starts a loopback proxy with `DIRECT` routing.
