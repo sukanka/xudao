@@ -194,6 +194,47 @@ EXTRA = { type = 'select', proxies = ['extra-node', 'DIRECT'] }
     assert!(matches!(&config.rules[1], Rule::Match { target } if target == "PROXY"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn routing_validates_included_groups_on_load_reload_and_offline_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = "mixed-port: 7890\nrules: ['MATCH,DIRECT']\n";
+    let profile = write(
+        dir.path(),
+        "mihomo.yaml",
+        &format!("{yaml}proxy-groups: [{{name: Pool, type: select, proxies: [DIRECT]}}]"),
+    );
+    let path = write(
+        dir.path(),
+        "config.toml",
+        "version = 1\ninclude = 'mihomo.yaml'\n\
+        [routing]\nstrict = true\nunknown_domain = 'POOL'",
+    );
+    let check = || {
+        xudao_config::prepare_offline_config(&path, dir.path(), &|| Ok(Default::default()))
+            .map(|prepared| prepared.loaded)
+    };
+    let loaded = load_from_path(&path).expect("included group");
+    assert!(loaded.warnings.is_empty());
+    let routing = &loaded.config.routing;
+    assert!(routing.strict);
+    assert_eq!(routing.unknown_domain.as_deref(), Some("POOL"));
+    assert_eq!(check().unwrap().config.routing, *routing);
+
+    let mut config = loaded.config;
+    config.groups.remove("Pool");
+    let error = config.validate_routing().expect_err("removed group");
+    assert!(error.to_string().contains("[routing-target]"), "{error}");
+
+    fs::write(profile, yaml).unwrap();
+    for result in [load_from_path(&path), check()] {
+        assert_eq!(
+            result.expect_err("removed group").to_string(),
+            error.to_string()
+        );
+    }
+}
+
 #[test]
 fn dns_protection_checks_the_composed_flags_and_preserves_explicit_false() {
     let dir = tempfile::tempdir().expect("temp dir");

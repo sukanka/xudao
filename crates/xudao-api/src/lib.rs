@@ -1484,6 +1484,17 @@ mod tests {
             response.contains("\"processPath\":\"/usr/bin/curl\""),
             "{response}"
         );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                response.contains("\"domainSource\":\"unknown\""),
+                "{response}"
+            );
+            assert!(
+                response.contains("\"domainStatus\":\"unknown\""),
+                "{response}"
+            );
+        }
 
         let id = tracked.record().id;
         let closed = request(

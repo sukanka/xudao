@@ -55,10 +55,10 @@ pub use model::{
     EBPF_MAX_RULES_DEFAULT, EBPF_MAX_RULES_HARD, EbpfConfig, ExternalControllerCors,
     FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound,
     Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound, PortRange,
-    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, RuleProvider,
-    RuleProviderCache, ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound,
-    StreamTransport, TrojanOutbound, TuicOutbound, TunConfig, VlessOutbound, VmessOutbound,
-    WsOptions,
+    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, RoutingConfig,
+    RuleProvider, RuleProviderCache, ShadowsocksOutbound, SnifferConfig, SnifferProtocol,
+    Socks5Outbound, StreamTransport, TrojanOutbound, TuicOutbound, TunConfig, VlessOutbound,
+    VmessOutbound, WsOptions,
 };
 pub use provider_files::{
     DirectSeedFetcher, ProviderFileIdentity, ProviderSeedFetcher, SelectionLoader,

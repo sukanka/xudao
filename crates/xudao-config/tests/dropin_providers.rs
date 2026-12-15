@@ -74,6 +74,55 @@ rule-providers:
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn routing_revalidates_the_accepted_target_on_provider_refresh() {
+    let dir = tempdir().unwrap();
+    let nodes = dir.path().join("nodes.yaml");
+    fs::write(&nodes, "proxies: [{name: old, type: direct}]").unwrap();
+    let yaml = r"
+proxy-providers:
+  feed: {type: http, path: nodes.yaml, url: 'http://127.0.0.1:1/nodes'}
+rules: ['MATCH,DIRECT']
+";
+    let native = "[routing]\nunknown_domain = 'old'";
+    let path = write_dropin(dir.path(), native, yaml);
+    let load = || load_from_path_with_base(&path, dir.path()).unwrap().config;
+    let config = load();
+    write_dropin(dir.path(), &native.replace("old", "new"), yaml);
+    let both = b"proxies: [{name: old, type: direct}, {name: new, type: direct}]";
+    let mut update = config
+        .prepare_provider_update(
+            &config.rules,
+            ProviderSource::Proxy,
+            "feed",
+            Some(both.to_vec()),
+        )
+        .unwrap();
+    let updated = update.config.take().unwrap();
+    assert_eq!(updated.routing.unknown_domain.as_deref(), Some("old"));
+    update.publish(|| {}).unwrap();
+
+    let new = b"proxies: [{name: new, type: direct}]";
+    let error = updated
+        .prepare_provider_update(
+            &updated.rules,
+            ProviderSource::Proxy,
+            "feed",
+            Some(new.to_vec()),
+        )
+        .err()
+        .expect("refresh would drop the active target");
+    assert_eq!(error.code(), "provider-candidate-invalid");
+    let source = updated.provider_source.as_ref().unwrap();
+    let error = source
+        .publish_candidate(&nodes, new.to_vec(), |_| Ok(()))
+        .expect_err("replay must validate the accepted overlay before publication");
+    assert_eq!(error.code(), "provider-candidate-invalid");
+    assert_eq!(fs::read(&nodes).unwrap(), both);
+    assert_eq!(load().routing.unknown_domain.as_deref(), Some("new"));
+}
+
 #[test]
 fn proxy_refresh_and_http_publication_keep_the_accepted_routes_until_reload() {
     let configs = tempdir().unwrap();

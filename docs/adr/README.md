@@ -34,6 +34,11 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0056: Defer failed managed geo downloads at cold startup](0056-deferred-managed-geo.md)
 - [0060: Dashboard proxy-group order](0060-dashboard-group-order.md)
 
+## Routing
+
+- [0061: Linux domain-aware network policy](0061-linux-domain-routing.md)
+- [0062: Isolated application networking with `xudao exec` on Linux](0062-linux-isolated-exec.md)
+
 ## DNS
 
 - [0059: Strict DNS leak protection](0059-dns-leak-protection.md)

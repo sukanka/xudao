@@ -68,6 +68,9 @@ use crate::provider_refresh::{ProviderRefreshTask, ProviderUpdates, ReloadNotifi
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
+mod domain;
+#[cfg(all(test, target_os = "linux"))]
+mod domain_tests;
 mod geo_rules;
 #[cfg(all(test, target_os = "linux"))]
 mod process_tests;
@@ -313,6 +316,8 @@ enum Rotation {
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
     sockets: OutboundSockets,
+    #[cfg(target_os = "linux")]
+    isolated_exec: bool,
     // Capture identity and the optional route monitor survive pin changes on reload.
     #[cfg(target_os = "linux")]
     egress: OnceLock<Arc<Egress>>,
@@ -336,6 +341,8 @@ impl SharedState {
     fn new() -> Self {
         Self {
             sockets: OutboundSockets::default(),
+            #[cfg(target_os = "linux")]
+            isolated_exec: false,
             #[cfg(target_os = "linux")]
             egress: OnceLock::new(),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
@@ -1805,9 +1812,9 @@ impl Engine {
     /// Reload and embedded users use this to preserve connection tracking and
     /// health history across configuration changes.
     pub(crate) fn with_shared(config: Config, shared: Arc<SharedState>) -> Result<Self, CoreError> {
-        // Only daemon engines own inbound listeners. Embedded hosts admit their own flows.
+        // The exec TUN uses daemon admission limits without owning a listener.
         #[cfg(target_os = "linux")]
-        let tcp_admission = if config.inbounds.is_empty() {
+        let tcp_admission = if !shared.isolated_exec && config.inbounds.is_empty() {
             None
         } else {
             let limit = tcp_admission_limit(
@@ -2189,6 +2196,10 @@ impl EngineState {
         shared: Arc<SharedState>,
         previous: Option<&Self>,
     ) -> Result<Arc<Self>, CoreError> {
+        #[cfg(target_os = "linux")]
+        config
+            .validate_routing()
+            .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
         config
             .validate_provider_routes()
             .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
@@ -2248,6 +2259,12 @@ impl EngineState {
         )
         .with_socket_policy(sockets.clone())
         .with_tcp_options(tcp_options_for(&config));
+        #[cfg(target_os = "linux")]
+        let dialer = if shared.isolated_exec {
+            dialer.with_isolated_proxy()
+        } else {
+            dialer
+        };
         let sniffer = SnifferSettings::from_config(&config.sniffer);
         tracing::debug!(
             mark = ?outbound_mark,
@@ -2435,6 +2452,7 @@ impl EngineState {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     async fn select<'a>(
         &'a self,
         target: &Target,
@@ -2442,14 +2460,26 @@ impl EngineState {
         meta: &mut ConnectionMeta,
         network: Network,
     ) -> Result<Route<'a>, ProxyError> {
-        let mode = self.mode();
-        let resolve = |name: &str, rule| match network {
-            Network::Tcp => self.resolve_flow_route(name, rule),
-            Network::Udp => self.resolve_udp_route(name, rule, target.port),
-        };
-        if self.process_resolution == FindProcessMode::Always {
-            self.enrich_process(meta, network).await;
+        let mut lookup = self.lookup_target(target.clone())?;
+        if let Some(host) = domain {
+            lookup.flow.host = Some(host.to_owned());
         }
+        self.select_flow(lookup, None, meta, network)
+            .await
+            .map(|(_, route)| route)
+    }
+
+    fn resolve_policy(
+        &self,
+        mode: Mode,
+        target: &Target,
+        network: Network,
+        policy: Option<(&str, String)>,
+    ) -> Result<Route<'_>, ProxyError> {
+        let resolve = |name: &str| match network {
+            Network::Tcp => self.resolve_flow_route(name, None),
+            Network::Udp => self.resolve_udp_route(name, None, target.port),
+        };
         match mode {
             Mode::Direct => {
                 let (outbound_name, outbound) = self.find_outbound(DIRECT).ok_or_else(|| {
@@ -2463,32 +2493,17 @@ impl EngineState {
                     udp: None,
                 })
             }
-            Mode::Global => resolve(GLOBAL, None)
+            Mode::Global => resolve(GLOBAL)
                 .ok_or_else(|| ProxyError::Protocol("GLOBAL has no available route".into())),
             Mode::Rule => {
-                let flow = rule_flow(target, domain, meta, network);
-                let matched = if self.process_resolution == FindProcessMode::Strict
-                    && meta.process.is_none()
-                    && meta.client_remote.is_some()
-                {
-                    match self.rules.match_until_process(&flow) {
-                        std::ops::ControlFlow::Continue(matched) => matched,
-                        std::ops::ControlFlow::Break(remaining) => {
-                            self.enrich_process(meta, network).await;
-                            let enriched = rule_flow(target, domain, meta, network);
-                            remaining.iter().find(|rule| rule.matches(&enriched))
-                        }
-                    }
-                } else {
-                    self.rules.route_with_rule(&flow).map(|(_, rule)| rule)
-                };
-                let rule = matched.ok_or_else(|| {
+                let (name, reason) = policy.ok_or_else(|| {
                     ProxyError::Protocol(format!("no rule matched target {target}"))
                 })?;
-                let name = rule.target();
-                resolve(name, Some(rule)).ok_or_else(|| {
+                let mut route = resolve(name).ok_or_else(|| {
                     ProxyError::Protocol(format!("rule targets unknown outbound `{name}`"))
-                })
+                })?;
+                route.rule = Some(reason);
+                Ok(route)
             }
         }
     }
@@ -2945,8 +2960,7 @@ impl EngineState {
     ///
     /// Fake-IP destinations are replaced by their associated domain so rules and
     /// outbounds never see or dial a fake-IP address. Domain targets are
-    /// returned as-is. Real-IP associations are resolved later by
-    /// [`Self::resolve_domain`] so that sniffing can take precedence.
+    /// returned as-is. Real-IP associations are considered separately for routing.
     fn map_target(&self, target: Target) -> Result<(Target, Option<String>), ProxyError> {
         let Some(address) = target.ip() else {
             let domain = target.domain().map(str::to_string);
@@ -2962,54 +2976,6 @@ impl EngineState {
             return Ok((mapped, Some(domain)));
         }
         Ok((target, None))
-    }
-
-    /// Choose the domain used for rule matching and tracking.
-    ///
-    /// Fake-IP and explicit domain targets are never sniffed. For bare-IP
-    /// targets, `parse-pure-ip` enables a peek-based sniff on ports configured
-    /// for the destination protocol. `force-dns-mapping` gives the
-    /// real-IP-to-domain map precedence over sniffing; otherwise the map is
-    /// only consulted when sniffing produced no usable domain. A sniff failure
-    /// or timeout leaves the connection untouched.
-    async fn resolve_domain(
-        &self,
-        target: &mut Target,
-        mapped: Option<String>,
-        stream: &mut dyn xudao_proxy::PeekableStream,
-    ) -> Result<Option<String>, ProxyError> {
-        if mapped.is_some() || target.ip().is_none() {
-            return Ok(mapped);
-        }
-        let Some(address) = target.ip() else {
-            return Ok(None);
-        };
-        let Some(sniffer) = &self.sniffer else {
-            return Ok(self.shared.domain_map.lookup(&address));
-        };
-
-        if sniffer.force_dns_mapping()
-            && let Some(domain) = self.shared.domain_map.lookup(&address)
-        {
-            return Ok(Some(domain));
-        }
-
-        if let Some(protocols) = sniffer.protocols_for_port(target.port, Network::Tcp)
-            && let Some(found) =
-                sniff::sniff_stream(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
-            && !sniffer.is_skipped(&found.domain)
-        {
-            if sniffer.override_destination(found.protocol) {
-                *target = Target::new(TargetHost::Domain(found.domain.clone()), target.port)?;
-            }
-            return Ok(Some(found.domain));
-        }
-
-        if sniffer.force_dns_mapping() {
-            Ok(None)
-        } else {
-            Ok(self.shared.domain_map.lookup(&address))
-        }
     }
 
     async fn dial_dns_upstream(
@@ -3979,7 +3945,7 @@ impl EngineState {
         let peer = meta.source;
         let original_ip = target.ip();
         let port = target.port;
-        let (mut target, mapped_domain) = self.map_target(target).inspect_err(|error| {
+        let lookup = self.lookup_target(target).inspect_err(|error| {
             if let Some(ip) = original_ip {
                 log_tcp_failure(
                     peer,
@@ -3990,73 +3956,36 @@ impl EngineState {
                 );
             }
         })?;
-        let domain = self
-            .resolve_domain(&mut target, mapped_domain, stream.as_mut())
-            .await
-            .inspect_err(|error| {
-                log_tcp_failure(
-                    peer,
-                    TcpTarget(&target),
-                    None,
-                    error,
-                    "TCP domain resolution failed",
-                );
-            })?;
-        let route = self
-            .select(&target, domain.as_deref(), &mut meta, Network::Tcp)
-            .await
-            .inspect_err(|error| {
-                log_tcp_failure(
-                    peer,
-                    TcpTarget(&target),
-                    None,
-                    error,
-                    "TCP route selection failed",
-                );
-            })?;
+        let sniffed = self.sniff_tcp(&lookup, stream.as_mut()).await;
+        let (mut flow, mut route) = self
+            .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
+            .await?;
         let outbound = route.outbound_name;
-        let destination = TcpTarget(&target);
         tracing::debug!(
             %peer,
-            target = %destination,
-            host = domain.as_deref()
-                .filter(|host| Some(*host) != target.domain())
+            target = %TcpTarget(&flow.target),
+            host = flow.host.as_deref()
+                .filter(|host| Some(*host) != flow.target.domain())
                 .map(|host| tracing::field::display(tcp_log_host(host))),
             rule = %route.rule.as_deref().unwrap_or("-"),
             groups = ?route.groups,
             %outbound,
             "TCP route"
         );
-        let process = meta.process.as_deref();
-        let info = ConnectionInfo {
-            source: meta.source,
-            inbound: meta.inbound.to_string(),
-            inbound_port: meta.inbound_port,
-            destination: target.authority(),
-            host: domain.or_else(|| target.domain().map(str::to_string)),
-            destination_ip: original_ip,
-            destination_port: target.port,
-            outbound: route.outbound_name.to_string(),
-            rule: route.rule,
-            uid: process.map(|process| process.uid),
-            process_name: process
-                .and_then(|process| process.name.as_deref())
-                .map(str::to_string),
-            process_path: process
-                .and_then(|process| process.path.as_deref())
-                .map(str::to_string),
-        };
-        let tracked = self.shared.tracker.track_with_inbound_type(
-            info,
+        let tracked = flow.track(
+            &self.shared.tracker,
+            &mut route,
+            &meta,
             ConnectionNetwork::Tcp,
             inbound_type,
-            route.groups,
         );
+        let target = &flow.target;
+        let destination = TcpTarget(target);
         let failure = |error: &ProxyError, message| {
             log_tcp_failure(peer, &destination, Some(outbound), error, message);
         };
         let relay = async {
-            let remote = setup_outbound(route.outbound.connect(&target, &self.dialer))
+            let remote = setup_outbound(route.outbound.connect(target, &self.dialer))
                 .await
                 .inspect_err(|error| failure(error, "TCP connect failed"))?;
             match &tracked {
@@ -4096,22 +4025,10 @@ impl EngineState {
         replies: udp::OutboundReplies,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
-        let original_ip = flow.target.ip();
-        let (target, mut domain) = self.map_target(flow.target)?;
-        let idle = udp::UDP_IDLE_TIMEOUT;
-        let mut first_packet = None;
-        if let Some(address) = target.ip().filter(|_| domain.is_none()) {
-            let prefer_dns = self
-                .sniffer
-                .as_ref()
-                .is_some_and(SnifferSettings::force_dns_mapping);
-            if prefer_dns {
-                domain = self.shared.domain_map.lookup(&address);
-            }
-            if domain.is_none()
-                && let Some(sniffer) = &self.sniffer
-                && let Some(protocols) = sniffer.protocols_for_port(target.port, Network::Udp)
-            {
+        let lookup = self.lookup_target(flow.target)?;
+        let (sniffed, first_packet) =
+            if let Some(protocols) = self.sniff_protocols(&lookup, Network::Udp) {
+                let idle = udp::UDP_IDLE_TIMEOUT;
                 let packet = tokio::time::timeout(idle, packets.recv())
                     .await
                     .map_err(|_| {
@@ -4120,24 +4037,18 @@ impl EngineState {
                 let Some(packet) = packet else {
                     return Ok(());
                 };
-                // QUIC SNI and DNS questions describe the flow for routing only.
-                domain = sniff::sniff_udp(&packet, &protocols)
-                    .filter(|found| !sniffer.is_skipped(&found.domain))
-                    .map(|found| found.domain);
-                first_packet = Some(packet);
-            }
-            if domain.is_none() && !prefer_dns {
-                domain = self.shared.domain_map.lookup(&address);
-            }
-        }
+                (sniff::sniff_udp(&packet, &protocols), Some(packet))
+            } else {
+                (None, None)
+            };
 
         // The datapath reports the client separately; use it for source rules.
         let mut meta = ConnectionMeta {
             source: flow.client,
             ..flow.meta
         };
-        let mut route = self
-            .select(&target, domain.as_deref(), &mut meta, Network::Udp)
+        let (mut admitted, mut route) = self
+            .select_flow(lookup, sniffed, &mut meta, Network::Udp)
             .await?;
         let mut retry = udp_relay::RetryRoute::capture(self, &route);
         let mut client = udp_relay::Client {
@@ -4146,38 +4057,19 @@ impl EngineState {
             first_packet,
             retry_deadline: None,
         };
-        let process = meta.process.as_deref();
         loop {
-            let info = ConnectionInfo {
-                source: flow.client,
-                inbound: meta.inbound.to_string(),
-                inbound_port: meta.inbound_port,
-                destination: target.authority(),
-                host: domain
-                    .clone()
-                    .or_else(|| target.domain().map(str::to_string)),
-                destination_ip: original_ip,
-                destination_port: target.port,
-                outbound: route.outbound_name.to_string(),
-                rule: route.rule.take(),
-                uid: process.map(|process| process.uid),
-                process_name: process
-                    .and_then(|process| process.name.as_deref())
-                    .map(str::to_string),
-                process_path: process
-                    .and_then(|process| process.path.as_deref())
-                    .map(str::to_string),
-            };
-            let tracked = self.shared.tracker.track_with_inbound_type(
-                info,
+            let tracked = admitted.track(
+                &self.shared.tracker,
+                &mut route,
+                &meta,
                 ConnectionNetwork::Udp,
                 inbound_type,
-                std::mem::take(&mut route.groups),
             );
+            let target = &admitted.target;
             tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
             let next = client
-                .relay(&route, &target, &self.dialer, tracked.as_ref())
+                .relay(&route, target, &self.dialer, tracked.as_ref())
                 .await;
             drop(tracked);
             match next {
@@ -4210,7 +4102,7 @@ impl TrafficHandler for Engine {
 
     #[cfg(target_os = "linux")]
     fn queued_udp(self: Arc<Self>) -> Option<Arc<dyn udp::QueuedUdpHandler>> {
-        if self.state.load().config.inbounds.is_empty() {
+        if !self.shared.isolated_exec && self.state.load().config.inbounds.is_empty() {
             return None;
         }
         Some(self)
@@ -6493,6 +6385,41 @@ rules: ['MATCH,adopted']"
     }
 
     #[tokio::test]
+    async fn programmatic_routing_validation_precedes_snapshot_publication() {
+        let mut config = Config::default();
+        config.routing.strict = true;
+        assert!(
+            matches!(Engine::new(config.clone()), Err(CoreError::InvalidConfig(message)) if message.contains("[routing-strict]"))
+        );
+
+        config.groups.insert(
+            "Pool".into(),
+            ProxyGroup::new("Pool", GroupKind::Select, vec![DIRECT.into()]),
+        );
+        config.routing.unknown_domain = Some("pool".into());
+        config.routing.ambiguous_domain = Some("reject".into());
+        let engine = Arc::new(Engine::new(config.clone()).unwrap());
+        let mut server = server_without_listeners(&engine);
+        let previous = engine.current();
+        for (key, target) in [
+            ("unknown_domain", " "),
+            ("ambiguous_domain", "missing"),
+            ("conflicting_metadata", GLOBAL),
+        ] {
+            let mut invalid = config.clone();
+            match key {
+                "unknown_domain" => invalid.routing.unknown_domain = Some(target.into()),
+                "ambiguous_domain" => invalid.routing.ambiguous_domain = Some(target.into()),
+                _ => invalid.routing.conflicting_metadata = Some(target.into()),
+            }
+            assert!(
+                matches!(server.reload(invalid), Err(CoreError::InvalidConfig(message)) if message.contains(key) && message.contains("[routing-target]"))
+            );
+            assert!(Arc::ptr_eq(&previous, &engine.current()));
+        }
+    }
+
+    #[tokio::test]
     async fn rule_evaluation_uses_connection_metadata() {
         let config = Config {
             rules: vec![
@@ -6836,24 +6763,6 @@ proxy-groups:
         );
     }
 
-    fn sniffing_engine(port: u16, force_dns_mapping: bool, override_destination: bool) -> Engine {
-        let config = Config {
-            sniffer: SnifferConfig {
-                enable: true,
-                force_dns_mapping,
-                parse_pure_ip: true,
-                override_destination,
-                protocols: BTreeMap::from([(
-                    SnifferProtocol::Http,
-                    vec![PortRange::new(port, port).expect("sniff port")],
-                )]),
-                skip_domain: Vec::new(),
-            },
-            ..Config::default()
-        };
-        Engine::new(config).expect("engine")
-    }
-
     async fn http_sniff_stream(host: &str) -> tokio::net::TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -6952,78 +6861,60 @@ proxy-groups:
 
     #[tokio::test]
     async fn sniffer_precedence_and_override_destination() {
-        let mut stream = http_sniff_stream("sniffed.test").await;
-        let address = stream.local_addr().expect("stream address");
-        let mut target =
-            Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
-
-        let engine = sniffing_engine(address.port(), false, false);
-        let state = engine.current();
-        let domain = state
-            .resolve_domain(&mut target, None, &mut stream)
-            .await
-            .expect("domain");
-        assert_eq!(domain.as_deref(), Some("sniffed.test"));
-        assert_eq!(target.ip(), Some(address.ip()));
-
-        let mut stream = http_sniff_stream("sniffed.test").await;
-        let address = stream.local_addr().expect("stream address");
-        let mut target =
-            Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
-        let engine = sniffing_engine(address.port(), false, true);
-        let state = engine.current();
-        let domain = state
-            .resolve_domain(&mut target, None, &mut stream)
-            .await
-            .expect("domain");
-        assert_eq!(domain.as_deref(), Some("sniffed.test"));
-        assert_eq!(target.domain(), Some("sniffed.test"));
-
-        let mut stream = http_sniff_stream("sniffed.test").await;
-        let address = stream.local_addr().expect("stream address");
-        let mut target =
-            Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
-        let engine = sniffing_engine(address.port(), true, false);
-        engine
-            .shared
-            .domain_map
-            .insert(address.ip(), "mapped.test", 60);
-        let state = engine.current();
-        let domain = state
-            .resolve_domain(&mut target, None, &mut stream)
-            .await
-            .expect("domain");
-        assert_eq!(domain.as_deref(), Some("mapped.test"));
-
-        let mut stream = http_sniff_stream("sniffed.test").await;
-        let address = stream.local_addr().expect("stream address");
-        let mut target =
-            Target::parse_authority(&format!("127.0.0.1:{}", address.port())).expect("target");
-        let config = Config {
-            sniffer: SnifferConfig {
-                enable: true,
-                force_dns_mapping: false,
-                parse_pure_ip: true,
-                override_destination: false,
-                protocols: BTreeMap::from([(
-                    SnifferProtocol::Http,
-                    vec![PortRange::new(address.port(), address.port()).expect("sniff port")],
-                )]),
-                skip_domain: vec!["+.sniffed.test".to_string()],
-            },
-            ..Config::default()
-        };
-        let engine = Engine::new(config).expect("engine");
-        engine
-            .shared
-            .domain_map
-            .insert(address.ip(), "mapped.test", 60);
-        let state = engine.current();
-        let domain = state
-            .resolve_domain(&mut target, None, &mut stream)
-            .await
-            .expect("domain");
-        assert_eq!(domain.as_deref(), Some("mapped.test"));
+        for (force_dns_mapping, override_destination, skip, names, expected) in [
+            (false, false, false, 0, "sniffed.test"),
+            (false, true, false, 0, "sniffed.test"),
+            (true, true, false, 1, "mapped.test"),
+            (false, true, true, 1, "mapped.test"),
+            (true, true, false, 2, "sniffed.test"),
+        ] {
+            let mut stream = http_sniff_stream("sniffed.test").await;
+            let address = stream.local_addr().unwrap();
+            let port = address.port();
+            let config = Config {
+                sniffer: SnifferConfig {
+                    enable: true,
+                    force_dns_mapping,
+                    parse_pure_ip: true,
+                    override_destination,
+                    protocols: BTreeMap::from([(
+                        SnifferProtocol::Http,
+                        vec![PortRange::new(port, port).unwrap()],
+                    )]),
+                    skip_domain: if skip {
+                        vec!["+.sniffed.test".into()]
+                    } else {
+                        vec![]
+                    },
+                },
+                rules: vec![Rule::parse_mihomo("MATCH,DIRECT").unwrap()],
+                ..Config::default()
+            };
+            let state = Engine::new(config).unwrap().current();
+            for name in &["mapped.test", "other.test"][..names] {
+                state.shared.domain_map.insert(address.ip(), *name, 60);
+            }
+            let mut meta = ConnectionMeta {
+                inbound: "mixed".into(),
+                inbound_port: port,
+                source: stream.peer_addr().unwrap(),
+                client_remote: None,
+                process: None,
+            };
+            let target = Target::parse_authority(&address.to_string()).unwrap();
+            let lookup = state.lookup_target(target.clone()).unwrap();
+            let sniffed = state.sniff_tcp(&lookup, &mut stream).await;
+            let (flow, _) = state
+                .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
+                .await
+                .unwrap();
+            assert_eq!(flow.host.as_deref(), Some(expected));
+            if override_destination && expected == "sniffed.test" {
+                assert_eq!(flow.target.domain(), Some(expected));
+            } else {
+                assert_eq!(flow.target, target);
+            }
+        }
     }
 
     #[test]

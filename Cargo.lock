@@ -4388,6 +4388,7 @@ dependencies = [
  "tracing",
  "xudao-common",
  "xudao-ebpf",
+ "xudao-netstack",
  "xudao-proxy",
 ]
 

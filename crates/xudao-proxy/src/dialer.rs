@@ -95,6 +95,8 @@ pub struct Dialer {
     resolver: Option<Arc<dyn HostResolver>>,
     sockets: OutboundSockets,
     tcp: TcpOptions,
+    #[cfg(target_os = "linux")]
+    isolated_proxy: bool,
 }
 
 impl Dialer {
@@ -102,8 +104,7 @@ impl Dialer {
         Self {
             mark,
             resolver,
-            sockets: OutboundSockets::default(),
-            tcp: TcpOptions::default(),
+            ..Self::default()
         }
     }
 
@@ -119,6 +120,18 @@ impl Dialer {
         self
     }
 
+    /// Enable the isolated proxy policy for `exec` across outbound transports.
+    #[cfg(target_os = "linux")]
+    pub fn with_isolated_proxy(mut self) -> Self {
+        self.isolated_proxy = true;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn isolated_proxy(&self) -> bool {
+        self.isolated_proxy
+    }
+
     pub fn mark(&self) -> Option<u32> {
         self.mark
     }
@@ -128,6 +141,10 @@ impl Dialer {
     }
 
     pub(crate) fn shares_context(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.isolated_proxy() != other.isolated_proxy() {
+            return false;
+        }
         self.mark == other.mark
             && self.sockets.shares_policy(&other.sockets)
             && match (&self.resolver, &other.resolver) {
@@ -614,6 +631,23 @@ async fn bind_udp(
         Ok(Err(error)) => Err(error),
         Err(_) => Err(ProxyError::Timeout(format!("binding UDP for {remote}"))),
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn socks5_isolation_separates_dialer_contexts() {
+    let ordinary = Dialer::new(None, None).with_tcp_options(TcpOptions::new(true, None));
+    let isolated = ordinary.clone().with_isolated_proxy();
+    assert!(!Dialer::default().isolated_proxy());
+    assert!(!ordinary.isolated_proxy());
+    assert!(isolated.isolated_proxy());
+    assert!(!isolated.shares_context(&ordinary));
+    assert!(isolated.shares_context(&isolated.clone()));
+    assert!(
+        isolated
+            .with_tcp_options(TcpOptions::default())
+            .isolated_proxy()
+    );
 }
 
 #[cfg(all(test, not(target_os = "android")))]

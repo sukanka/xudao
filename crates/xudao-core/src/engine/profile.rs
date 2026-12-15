@@ -13,6 +13,7 @@ use xudao_dns::FakeIpSnapshot;
 use xudao_proxy::{Dialer, Outbound};
 
 use super::{CoreError, Engine, EngineState, SelectorChoice};
+mod isolated;
 mod storage;
 pub use storage::ProfileStore;
 use storage::{FAKE_IP, SELECTED, SnapshotFile, invalid};
