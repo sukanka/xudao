@@ -53,6 +53,15 @@ async fn record(
     network: Network,
     sniff: Option<SniffProtocol>,
 ) -> Arc<ConnectionRecord> {
+    try_record(state, authority, network, sniff).await.unwrap()
+}
+
+async fn try_record(
+    state: &EngineState,
+    authority: &str,
+    network: Network,
+    sniff: Option<SniffProtocol>,
+) -> Result<Arc<ConnectionRecord>, ProxyError> {
     let target = Target::parse_authority(authority).unwrap();
     let mut meta = ConnectionMeta {
         inbound: "test".into(),
@@ -77,8 +86,7 @@ async fn record(
     });
     let (mut flow, mut route) = state
         .select_flow(lookup, sniffed, &mut meta, network)
-        .await
-        .unwrap();
+        .await?;
     let network = match network {
         Network::Tcp => ConnectionNetwork::Tcp,
         Network::Udp => ConnectionNetwork::Udp,
@@ -92,11 +100,50 @@ async fn record(
             InboundType::Tun,
         )
         .unwrap();
-    Arc::clone(tracked.record())
+    Ok(Arc::clone(tracked.record()))
 }
 
 async fn dns(state: &EngineState) -> Arc<ConnectionRecord> {
     record(state, ADDRESS, Network::Tcp, None).await
+}
+
+#[tokio::test]
+async fn bare_ip_without_unknown_policy_keeps_ordinary_matching_and_lazy_lookup() {
+    let resolver = Arc::new(Unavailable::default());
+    let shared = Arc::new(SharedState {
+        process_resolver: resolver.clone(),
+        ..SharedState::new()
+    });
+    let config = config(&[
+        "AND,((DOMAIN,a.test),(UID,1000)),DIRECT",
+        "DOMAIN,a.test,DIRECT",
+        "MATCH,DIRECT",
+    ]);
+    let state = Engine::with_shared(config, shared).unwrap().current();
+    let result = dns(&state).await;
+    assert_eq!(result.rule.as_deref(), Some("Match"));
+    assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn definite_no_match_cannot_be_replaced_by_a_policy_or_missing_name() {
+    let mut config = sniffing(&["NETWORK,udp,DIRECT"]);
+    config.routing.unknown_domain = Some(DIRECT.into());
+    config.routing.ambiguous_domain = Some(DIRECT.into());
+    config.routing.conflicting_metadata = Some(DIRECT.into());
+    let mut candidates = config.clone();
+    // Both observed names miss, but an ordinary empty-domain evaluation would match.
+    candidates.rules = vec![Rule::parse_mihomo("NOT,((DOMAIN-SUFFIX,test)),DIRECT").unwrap()];
+    for (state, sniff) in [
+        (state(config.clone(), &[]), None),
+        (state(config, &["a.test"]), Some(SniffProtocol::Tls)),
+        (state(candidates, &["a.test", "b.test"]), None),
+    ] {
+        let result = try_record(&state, ADDRESS, Network::Tcp, sniff).await;
+        assert!(
+            matches!(result, Err(ProxyError::Protocol(message)) if message == format!("no rule matched target {ADDRESS}"))
+        );
+    }
 }
 
 #[tokio::test]
@@ -241,17 +288,21 @@ async fn conflicts_use_the_original_tuple_before_any_override() {
     )
     .await;
     assert_eq!(result.domain.status, DomainStatus::Conflict);
-    assert_eq!(result.destination, "seen.test:443");
+    assert_eq!(result.destination, ADDRESS);
     assert_eq!(result.rule.as_deref(), Some("DstPort,443"));
 
-    config.rules = vec![
-        Rule::parse_mihomo("IP-CIDR,192.0.2.0/24,REJECT").unwrap(),
-        Rule::parse_mihomo("MATCH,DIRECT").unwrap(),
-    ];
-    let guarded = state(config, &names);
-    let result = record(&guarded, ADDRESS, Network::Tcp, Some(SniffProtocol::Http)).await;
-    assert_eq!(result.outbound, REJECT);
-    assert_eq!(result.rule.as_deref(), Some("IPCIDR,192.0.2.0/24"));
+    for (first, fallback) in [(DIRECT, REJECT), (REJECT, DIRECT)] {
+        config.routing.conflicting_metadata = Some(fallback.into());
+        config.rules = vec![
+            Rule::parse_mihomo(&format!("IP-CIDR,192.0.2.0/24,{first}")).unwrap(),
+            Rule::parse_mihomo(&format!("MATCH,{fallback}")).unwrap(),
+        ];
+        let guarded = state(config.clone(), &names);
+        let result = record(&guarded, ADDRESS, Network::Tcp, Some(SniffProtocol::Http)).await;
+        assert_eq!(result.outbound, first);
+        assert_eq!(result.destination, ADDRESS);
+        assert_eq!(result.rule.as_deref(), Some("IPCIDR,192.0.2.0/24"));
+    }
 }
 
 #[tokio::test]

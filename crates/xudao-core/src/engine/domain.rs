@@ -11,6 +11,37 @@ use crate::tracker::TrackedConnection;
 #[cfg(target_os = "linux")]
 use crate::tracker::{DomainMetadata, DomainSource, DomainStatus};
 
+// Programmatic builds bypass the parser's private routing validator. Check
+// configured names before the runtime adds an implicit GLOBAL selector.
+#[cfg(target_os = "linux")]
+pub(super) fn validate_routing(config: &Config) -> Result<(), CoreError> {
+    let routing = &config.routing;
+    if routing.strict && routing.unknown_domain.is_none() {
+        return Err(CoreError::InvalidConfig(
+            "routing.strict requires routing.unknown_domain [routing-strict]".into(),
+        ));
+    }
+    for (key, target) in [
+        ("unknown_domain", &routing.unknown_domain),
+        ("ambiguous_domain", &routing.ambiguous_domain),
+        ("conflicting_metadata", &routing.conflicting_metadata),
+    ] {
+        let Some(target) = target else { continue };
+        if target.trim().is_empty()
+            || (config.resolve_outbound(target).is_none()
+                && !config
+                    .groups
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case(target)))
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "routing.{key} must name a configured outbound or group [routing-target]"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The advertised routing name can differ from both the original and dial targets.
 pub(super) struct FlowTarget {
     pub(super) target: Target,
@@ -156,7 +187,11 @@ impl EngineState {
                 && meta.process.is_none()
                 && meta.client_remote.is_some();
             loop {
-                match self.match_policy(&mut lookup, meta, network, defer) {
+                #[cfg(target_os = "linux")]
+                let result = self.domain_policy(&mut lookup, meta, network, defer);
+                #[cfg(not(target_os = "linux"))]
+                let result = self.ordinary_policy(&lookup, meta, network, defer);
+                match result {
                     Continue(policy) => break policy,
                     Break(()) => {
                         self.enrich_process(meta, network).await;
@@ -189,18 +224,13 @@ impl EngineState {
         Ok((flow, route))
     }
 
-    /// Compare named policies before touching any group, including on a process retry.
-    fn match_policy<'a>(
+    fn ordinary_policy<'a>(
         &'a self,
-        lookup: &mut Lookup,
+        lookup: &Lookup,
         meta: &ConnectionMeta,
         network: Network,
         defer: bool,
     ) -> ControlFlow<(), Option<(&'a str, String)>> {
-        #[cfg(target_os = "linux")]
-        if let Some(policy) = self.domain_policy(lookup, meta, network, defer)? {
-            return Continue(Some(policy));
-        }
         let flow = &lookup.flow;
         let mut tuple = rule_flow(&flow.target, flow.host.as_deref(), meta, network);
         // Ordinary HTTP/TLS overrides match the same domain-only tuple as the dialer.
@@ -230,11 +260,15 @@ impl EngineState {
             .as_deref()
             .map(|name| (name, "UnknownDomain"));
         let fallback = match flow.domain.status {
-            DomainStatus::Conflict if config.conflicting_metadata.is_some() => config
-                .conflicting_metadata
-                .as_deref()
-                .map(|name| (name, "ConflictingMetadata")),
-            DomainStatus::Unknown => unknown,
+            DomainStatus::Conflict if config.conflicting_metadata.is_some() => {
+                // A definite IP policy authorizes only the original destination.
+                lookup.rewrite = false;
+                config
+                    .conflicting_metadata
+                    .as_deref()
+                    .map(|name| (name, "ConflictingMetadata"))
+            }
+            DomainStatus::Unknown if unknown.is_some() => unknown,
             DomainStatus::Known
                 if config.strict && flow.domain.source == DomainSource::DnsAssociation =>
             {
@@ -245,9 +279,8 @@ impl EngineState {
                 .as_deref()
                 .map(|name| (name, "AmbiguousDomain"))
                 .or(unknown),
-            _ => return Continue(None),
+            _ => return self.ordinary_policy(lookup, meta, network, defer),
         };
-        // A rewrite must never hide a definite earlier match on the original IP.
         let tuple = rule_flow(&flow.target, None, meta, network);
         let decision = match &lookup.dns {
             DomainCandidates::Ambiguous {
@@ -261,13 +294,16 @@ impl EngineState {
         let policy = match decision {
             DomainDecision::Certain(rule) => (rule.target(), describe_rule(rule)),
             DomainDecision::Consensus(name) => (name, "DomainConsensus".into()),
-            DomainDecision::Uncertain | DomainDecision::NoMatch => {
-                lookup.rewrite = false;
+            DomainDecision::NoMatch => return Continue(None),
+            DomainDecision::Uncertain => {
                 if flow.domain.status == DomainStatus::Known {
                     flow.domain.status = DomainStatus::Unknown;
                     flow.host = None;
                 }
-                return Continue(fallback.map(|(name, reason)| (name, reason.into())));
+                let Some((name, reason)) = fallback else {
+                    return self.ordinary_policy(lookup, meta, network, defer);
+                };
+                return Continue(Some((name, reason.into())));
             }
         };
         if flow.domain.status == DomainStatus::Ambiguous {
