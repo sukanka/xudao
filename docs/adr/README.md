@@ -37,6 +37,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 ## Routing
 
 - [0061: Linux domain-aware network policy](0061-linux-domain-routing.md)
+- [0062: Isolated application networking with `xudao exec` on Linux](0062-linux-isolated-exec.md)
 
 ## DNS
 
