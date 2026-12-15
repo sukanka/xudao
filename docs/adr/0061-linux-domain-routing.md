@@ -10,7 +10,7 @@
 - Implementation: [rule matching](../../crates/xudao-rules/src/rule.rs),
   [engine routing](../../crates/xudao-core/src/engine.rs),
   [sniffer settings](../../crates/xudao-core/src/sniffer.rs),
-  [real-IP map](../../crates/xudao-dns/src/domain_map.rs),
+  [real-IP map](../../crates/xudao-dns/src/domain_map_linux.rs),
   [tracking](../../crates/xudao-core/src/tracker.rs),
   [connections API](../../crates/xudao-api/src/live.rs)
 
@@ -88,9 +88,11 @@ three-valued evaluation must match ordered first-match for fully known names.
 
 ## Limitations
 
-Sniffing is best effort: Encrypted ClientHello, TLS record coalescing, QUIC
-coalescing, and truncated DNS can hide names, so the flow falls back to DNS
-history, `unknown_domain`, or ordinary rules.
+Sniffing is best effort: Encrypted ClientHello and truncated DNS can hide names,
+so the flow falls back to DNS history, `unknown_domain`, or ordinary rules. HTTP/2
+and HTTP/3 connection coalescing let multiple origins share one encrypted
+connection even with a visible original SNI, and routing cannot split them
+midstream.
 
 ## Roadmap
 

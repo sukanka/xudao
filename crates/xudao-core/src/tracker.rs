@@ -26,6 +26,88 @@ impl ConnectionNetwork {
     }
 }
 
+/// Where the routing name attached to a Linux flow came from.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DomainSource {
+    /// No routing name is known for this flow.
+    #[default]
+    Unknown,
+    /// An explicit domain target supplied a name.
+    ExplicitProxy,
+    /// A fake-IP mapping resolved to a name.
+    FakeIp,
+    /// An accepted HTTP `Host` sniff supplied a name.
+    HttpHost,
+    /// An accepted TLS SNI sniff supplied a name.
+    TlsSni,
+    /// An accepted QUIC SNI sniff supplied a name.
+    QuicSni,
+    /// An accepted DNS question supplied a name.
+    DnsQuestion,
+    /// A name recorded from the real-IP-to-domain DNS association map.
+    DnsAssociation,
+}
+
+#[cfg(target_os = "linux")]
+impl DomainSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::ExplicitProxy => "explicit-proxy",
+            Self::FakeIp => "fake-ip",
+            Self::HttpHost => "http-host",
+            Self::TlsSni => "tls-sni",
+            Self::QuicSni => "quic-sni",
+            Self::DnsQuestion => "dns-question",
+            Self::DnsAssociation => "dns-association",
+        }
+    }
+}
+
+/// Resolution state of the routing name attached to a Linux flow.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DomainStatus {
+    /// A routing name was resolved without disagreement.
+    Known,
+    /// No routing name is known for this flow.
+    #[default]
+    Unknown,
+    /// Candidate names disagreed or the candidate set overflowed.
+    Ambiguous,
+    /// Every candidate agreed on the same first-match named policy.
+    Consensus,
+    /// A sniffed name conflicts with the recorded DNS history.
+    Conflict,
+}
+
+#[cfg(target_os = "linux")]
+impl DomainStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Known => "known",
+            Self::Unknown => "unknown",
+            Self::Ambiguous => "ambiguous",
+            Self::Consensus => "consensus",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+/// Routing-name provenance and resolution state stored with a connection.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DomainMetadata {
+    pub source: DomainSource,
+    pub status: DomainStatus,
+}
+
+#[cfg(target_os = "linux")]
+type DomainArg = DomainMetadata;
+#[cfg(not(target_os = "linux"))]
+type DomainArg = ();
+
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub source: SocketAddr,
@@ -66,6 +148,9 @@ pub struct ConnectionRecord {
     pub network: ConnectionNetwork,
     /// Flow ingress as observed by the caller that accepted it.
     pub inbound_type: InboundType,
+    /// Routing-name provenance and resolution state for Linux flows.
+    #[cfg(target_os = "linux")]
+    pub domain: DomainMetadata,
     pub started: SystemTime,
     /// Canonical names in selection order, outermost first.
     groups: Vec<String>,
@@ -156,6 +241,47 @@ impl Tracker {
         inbound_type: InboundType,
         groups: Vec<String>,
     ) -> Option<TrackedConnection> {
+        #[cfg(target_os = "linux")]
+        {
+            self.track_with_domain(
+                info,
+                network,
+                inbound_type,
+                groups,
+                DomainMetadata::default(),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.track_record(info, network, inbound_type, groups, ())
+        }
+    }
+
+    /// Register a new connection that carries domain provenance metadata.
+    ///
+    /// Returns `None` when the tracking limit is reached; the connection itself
+    /// should continue without tracking.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn track_with_domain(
+        self: &Arc<Self>,
+        info: ConnectionInfo,
+        network: ConnectionNetwork,
+        inbound_type: InboundType,
+        groups: Vec<String>,
+        domain: DomainMetadata,
+    ) -> Option<TrackedConnection> {
+        self.track_record(info, network, inbound_type, groups, domain)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn track_record(
+        self: &Arc<Self>,
+        info: ConnectionInfo,
+        network: ConnectionNetwork,
+        inbound_type: InboundType,
+        groups: Vec<String>,
+        domain: DomainArg,
+    ) -> Option<TrackedConnection> {
         let mut inner = lock(&self.inner);
         if inner.active.len() >= self.max_connections {
             return None;
@@ -182,6 +308,8 @@ impl Tracker {
             process_path: info.process_path,
             network,
             inbound_type,
+            #[cfg(target_os = "linux")]
+            domain,
             started: SystemTime::now(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
@@ -456,6 +584,48 @@ mod tests {
         assert_eq!(record.uid, Some(1000));
         assert_eq!(record.process_name.as_deref(), Some("curl"));
         assert_eq!(record.process_path.as_deref(), Some("/usr/bin/curl"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracks_domain_metadata() {
+        let tracker = Arc::new(Tracker::new(2));
+        let default = tracker.track(info("example.com")).expect("track default");
+        assert_eq!(default.record().domain.source, DomainSource::Unknown);
+        assert_eq!(default.record().domain.status, DomainStatus::Unknown);
+
+        let tracked = tracker
+            .track_with_domain(
+                info("example.org"),
+                ConnectionNetwork::Tcp,
+                InboundType::Unknown,
+                Vec::new(),
+                DomainMetadata {
+                    source: DomainSource::TlsSni,
+                    status: DomainStatus::Known,
+                },
+            )
+            .expect("track with domain");
+        assert_eq!(tracked.record().domain.source, DomainSource::TlsSni);
+        assert_eq!(tracked.record().domain.status, DomainStatus::Known);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn domain_metadata_strings_are_stable() {
+        assert_eq!(DomainSource::Unknown.as_str(), "unknown");
+        assert_eq!(DomainSource::ExplicitProxy.as_str(), "explicit-proxy");
+        assert_eq!(DomainSource::FakeIp.as_str(), "fake-ip");
+        assert_eq!(DomainSource::HttpHost.as_str(), "http-host");
+        assert_eq!(DomainSource::TlsSni.as_str(), "tls-sni");
+        assert_eq!(DomainSource::QuicSni.as_str(), "quic-sni");
+        assert_eq!(DomainSource::DnsQuestion.as_str(), "dns-question");
+        assert_eq!(DomainSource::DnsAssociation.as_str(), "dns-association");
+        assert_eq!(DomainStatus::Known.as_str(), "known");
+        assert_eq!(DomainStatus::Unknown.as_str(), "unknown");
+        assert_eq!(DomainStatus::Ambiguous.as_str(), "ambiguous");
+        assert_eq!(DomainStatus::Consensus.as_str(), "consensus");
+        assert_eq!(DomainStatus::Conflict.as_str(), "conflict");
     }
 
     #[test]
