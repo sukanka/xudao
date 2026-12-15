@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -181,6 +181,7 @@ pub(crate) struct ProviderFiles<'a> {
     bootstrap: Option<SeedFetcher<'a>>,
     bootstrap_config: Option<Config>,
     pub(crate) selections: Option<BTreeMap<String, String>>,
+    pub(crate) ignored_group_defaults: BTreeSet<String>,
     selection_error: Option<&'static str>,
     selections_loaded: bool,
     capture: bool,
@@ -213,6 +214,7 @@ impl<'a> ProviderFiles<'a> {
             bootstrap,
             bootstrap_config: None,
             selections: Some(BTreeMap::new()),
+            ignored_group_defaults: BTreeSet::new(),
             selection_error: None,
             selections_loaded: false,
             capture: false,
@@ -273,6 +275,7 @@ impl<'a> ProviderFiles<'a> {
     }
 
     pub(crate) fn restart_parse(&mut self) {
+        self.ignored_group_defaults.clear();
         let inputs = self.inputs.get_mut();
         let deferred = std::mem::take(&mut inputs.deferred);
         *inputs = ProviderInputs::default();

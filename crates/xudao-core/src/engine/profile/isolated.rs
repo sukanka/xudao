@@ -69,6 +69,11 @@ fn selected_proxy<'a>(
                 "exec cannot pin an automatic proxy group [exec-proxy-automatic]".into(),
             ));
         }
+        if prepared.selection_load_failed {
+            return Err(CoreError::InvalidConfig(
+                "exec cannot pin a group with an unreadable selector snapshot [profile-selected-invalid]".into(),
+            ));
+        }
         member = if config.profile.store_selected
             && let Some(saved) = prepared.selections.get(&name.to_ascii_lowercase())
         {
@@ -77,8 +82,11 @@ fn selected_proxy<'a>(
                 .members
                 .iter()
                 .find(|item| item.eq_ignore_ascii_case(saved))
+        } else if group.default_selected.is_some() || prepared.ignored_group_defaults.contains(name)
+        {
+            group.default_member()
         } else {
-            group.default_member().or_else(|| group.members.first())
+            group.members.first()
         }
         .ok_or_else(missing)?;
     }
@@ -385,6 +393,80 @@ rules: ['MATCH,DIRECT']
             );
             assert!(!error.contains("sensitive") && !error.contains("private.invalid"));
         }
+    }
+
+    #[tokio::test]
+    async fn unreadable_snapshot_blocks_only_selects_that_use_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        store.write(SELECTED, &"sensitive").unwrap();
+        let prepared = offline(dir.path(), "profile.yaml", YAML).await;
+        assert!(prepared.selections.is_empty());
+        assert!(
+            prepared
+                .loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("[profile-selected-invalid]"))
+        );
+        let disabled = YAML.replace("store-selected: true", "store-selected: false");
+        let disabled = offline(dir.path(), "profile.yaml", &disabled).await;
+        store.build_isolated(&disabled, "Nested", None).unwrap();
+
+        store.write(SELECTED, &[("Nested", "Edge")]).unwrap();
+        let error = store
+            .build_isolated(&prepared, "Nested", None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("[profile-selected-invalid]"), "{error}");
+        assert!(!error.contains("sensitive"));
+        store.build_isolated(&prepared, "Edge", None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_default_requires_a_saved_choice_only_on_the_selected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        let yaml = r#"
+mixed-port: 7890
+mode: global
+profile: {store-selected: true}
+proxies:
+  - {name: First, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: Chosen, type: socks5, server: 127.0.0.1, port: 1081}
+proxy-groups:
+  - {name: GLOBAL, type: fallback, proxies: [First]}
+  - {name: Outer, type: select, proxies: [inner, Chosen]}
+  - {name: Inner, type: select, proxies: [First, Chosen], default-selected: sensitive}
+dns: {nameserver: [192.0.2.53]}
+rules: ['MATCH,GLOBAL']
+"#;
+        let prepared = offline(dir.path(), "profile.yaml", yaml).await;
+        assert!(
+            prepared.loaded.config.groups["Inner"]
+                .default_selected
+                .is_none()
+        );
+        let engine = store.build_engine(&prepared).unwrap();
+        assert_eq!(engine.group_now("Inner").as_deref(), Some("First"));
+        store.build_isolated(&prepared, "Chosen", None).unwrap();
+        let error = store
+            .build_isolated(&prepared, "Outer", None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("[exec-proxy-missing]"), "{error}");
+        assert!(!error.contains("sensitive"));
+
+        store.write(SELECTED, &[("INNER", "chosen")]).unwrap();
+        let prepared = offline(dir.path(), "profile.yaml", yaml).await;
+        let (name, proxy) = selected_proxy(&prepared, "outer").unwrap();
+        assert_eq!(name, "Chosen");
+        let isolated = Isolated::new(name, proxy, None).unwrap();
+        assert!(isolated.state.groups.is_empty());
+        assert_eq!(isolated.state.outbounds.len(), 1);
+        assert!(isolated.state.outbounds.contains_key("Chosen"));
     }
 
     #[tokio::test]

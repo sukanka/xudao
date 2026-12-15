@@ -92,6 +92,10 @@ pub struct PreparedConfig {
     pub loaded: LoadedConfig,
     /// The same choices that governed cold provider bootstrap, checked against expanded groups by the CLI.
     pub selections: BTreeMap<String, String>,
+    /// Distinguish an unreadable selector snapshot from an absent or empty one.
+    pub selection_load_failed: bool,
+    /// Canonical names of groups whose configured default was dropped during expansion.
+    pub ignored_group_defaults: BTreeSet<String>,
     seeds: BTreeMap<PathBuf, Vec<u8>>,
     observed: ObservedProviders,
     #[cfg(target_os = "linux")]
@@ -694,11 +698,15 @@ impl ProviderConfigSource {
     ) -> Result<PreparedConfig, ConfigError> {
         let mut files = self.files(bootstrap);
         let loaded = self.load(&mut files, prepare_geo)?;
+        let selection_load_failed = files.selections.is_none();
         let selections = files.selections.take().unwrap_or_default();
+        let ignored_group_defaults = std::mem::take(&mut files.ignored_group_defaults);
         let (seeds, observed) = files.into_staging();
         Ok(PreparedConfig {
             loaded,
             selections,
+            selection_load_failed,
+            ignored_group_defaults,
             seeds,
             observed,
             #[cfg(target_os = "linux")]
