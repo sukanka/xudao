@@ -6,6 +6,9 @@ use ipnet::IpNet;
 use regex::{RegexSet, RegexSetBuilder};
 use thiserror::Error;
 
+#[cfg(target_os = "linux")]
+pub(super) mod domain;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
     Tcp,
