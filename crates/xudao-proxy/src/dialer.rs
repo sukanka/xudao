@@ -75,6 +75,9 @@ pub struct TcpOptions {
     concurrent: bool,
     /// `None` leaves `SO_KEEPALIVE` disabled for new sockets.
     keep_alive: Option<KeepAliveOptions>,
+    /// Bind proxy associations to the TCP control peer and its lifetime.
+    #[cfg(target_os = "linux")]
+    isolated_proxy: bool,
 }
 
 impl TcpOptions {
@@ -82,6 +85,8 @@ impl TcpOptions {
         Self {
             concurrent,
             keep_alive,
+            #[cfg(target_os = "linux")]
+            isolated_proxy: false,
         }
     }
 }
@@ -115,8 +120,25 @@ impl Dialer {
 
     /// Apply the configured TCP concurrency and keep-alive policy.
     pub fn with_tcp_options(mut self, tcp: TcpOptions) -> Self {
+        #[cfg(target_os = "linux")]
+        let tcp = TcpOptions {
+            isolated_proxy: self.isolated_proxy(),
+            ..tcp
+        };
         self.tcp = tcp;
         self
+    }
+
+    /// Pin SOCKS5 UDP associations to their control peer for isolated `exec`.
+    #[cfg(target_os = "linux")]
+    pub fn with_isolated_proxy(mut self) -> Self {
+        self.tcp.isolated_proxy = true;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn isolated_proxy(&self) -> bool {
+        self.tcp.isolated_proxy
     }
 
     pub fn mark(&self) -> Option<u32> {
@@ -128,6 +150,10 @@ impl Dialer {
     }
 
     pub(crate) fn shares_context(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.isolated_proxy() != other.isolated_proxy() {
+            return false;
+        }
         self.mark == other.mark
             && self.sockets.shares_policy(&other.sockets)
             && match (&self.resolver, &other.resolver) {
@@ -614,6 +640,23 @@ async fn bind_udp(
         Ok(Err(error)) => Err(error),
         Err(_) => Err(ProxyError::Timeout(format!("binding UDP for {remote}"))),
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn socks5_isolation_separates_dialer_contexts() {
+    let ordinary = Dialer::new(None, None).with_tcp_options(TcpOptions::new(true, None));
+    let isolated = ordinary.clone().with_isolated_proxy();
+    assert!(!Dialer::default().isolated_proxy());
+    assert!(!ordinary.isolated_proxy());
+    assert!(isolated.isolated_proxy());
+    assert!(!isolated.shares_context(&ordinary));
+    assert!(isolated.shares_context(&isolated.clone()));
+    assert!(
+        isolated
+            .with_tcp_options(TcpOptions::default())
+            .isolated_proxy()
+    );
 }
 
 #[cfg(all(test, not(target_os = "android")))]
