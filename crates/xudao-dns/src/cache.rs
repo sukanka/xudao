@@ -440,7 +440,7 @@ impl ResponseCache {
         self.insert_at(key, response, Instant::now());
     }
 
-    fn insert_at(&self, key: CacheKey, response: &[u8], now: Instant) {
+    pub(crate) fn insert_at(&self, key: CacheKey, response: &[u8], now: Instant) {
         let Some(ttl) = cache_ttl(response) else {
             return;
         };

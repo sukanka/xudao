@@ -308,8 +308,6 @@ pub struct Resolver {
     cache: ResponseCache,
     domain_map: Arc<DomainMap>,
     hosts: ResolverHosts,
-    #[cfg(target_os = "linux")]
-    has_host_aliases: bool,
     system: SystemResolvers,
     bootstrap: Arc<NameserverSet>,
     bootstrap_cache: Mutex<BootstrapCache>,
@@ -440,8 +438,6 @@ impl Resolver {
             cache: ResponseCache::new(options.cache_size, options.cache_algorithm),
             domain_map: options.domain_map,
             hosts,
-            #[cfg(target_os = "linux")]
-            has_host_aliases: options.use_hosts && !options.host_aliases.is_empty(),
             system,
             bootstrap,
             bootstrap_cache: Mutex::new(BootstrapCache::default()),
@@ -692,12 +688,12 @@ impl Resolver {
                 {
                     Ok((_, message)) => {
                         #[cfg(target_os = "linux")]
-                        self.learn_answers(
-                            &request,
-                            &message,
-                            (_original != host).then_some(_original),
-                            None,
-                        );
+                        if let Ok(alias) = (_original != host)
+                            .then(|| Name::from_str_relaxed(_original))
+                            .transpose()
+                        {
+                            self.learn_answers(&request, &message, alias.as_ref(), None);
+                        }
                         return Ok(extract_addresses(&message, *qtype));
                     }
                     Err(error) if error.is_socket_policy_error() => return Err(error),
@@ -833,10 +829,12 @@ impl Resolver {
     fn hosts_response(
         &self,
         request: &Message,
-        name: &str,
+        _name: &str,
         addresses: &[IpAddr],
     ) -> Option<Message> {
         let query = request.queries.first()?;
+        #[cfg(target_os = "linux")]
+        let evidence = evidence::address_question(request).map(|query| query.name().to_ascii());
         let mut response = None;
         for &address in addresses {
             let data = match (query.query_type, address) {
@@ -848,14 +846,11 @@ impl Resolver {
                 .get_or_insert_with(|| synth_response(request, None))
                 .add_answer(Record::from_rdata(query.name().clone(), HOSTS_TTL, data));
             #[cfg(target_os = "linux")]
-            if request.metadata.op_code == OpCode::Query
-                && request.queries.len() == 1
-                && query.query_class == DNSClass::IN
-            {
+            if let Some(name) = &evidence {
                 self.learn_host(name, address);
             }
             #[cfg(not(target_os = "linux"))]
-            self.domain_map.insert(address, name, HOSTS_TTL);
+            self.domain_map.insert(address, _name, HOSTS_TTL);
         }
         response
     }
@@ -918,9 +913,7 @@ impl Resolver {
                     }
                 }
                 Some(HostMatch::Alias(target)) if single_in => {
-                    return self
-                        .resolve_wire_alias(request, &name, target, allow_fake)
-                        .await;
+                    return self.resolve_wire_alias(request, target, allow_fake).await;
                 }
                 _ => {}
             }
@@ -938,13 +931,13 @@ impl Resolver {
     async fn resolve_wire_alias(
         &self,
         request: &Message,
-        original: &str,
         target: &str,
         allow_fake: bool,
     ) -> Result<Vec<u8>, DnsError> {
         let mut rewritten = request.clone();
         let target_name = alias_name(target)?;
-        let cname = hosts_cname(&request.queries[0], target_name.clone());
+        let original = &request.queries[0];
+        let cname = hosts_cname(original, target_name.clone());
         rewritten.queries[0].set_name(target_name);
 
         let mut response = if let Some(response) = allow_fake
@@ -955,7 +948,7 @@ impl Resolver {
         } else {
             let bytes = encode_message_ref(&rewritten)?;
             let response = self
-                .resolve_upstream(&rewritten, &bytes, target, Some(original))
+                .resolve_upstream(&rewritten, &bytes, target, Some(original.name()))
                 .await?;
             Message::from_vec(&response).map_err(|error| DnsError::Invalid(error.to_string()))?
         };
@@ -970,7 +963,7 @@ impl Resolver {
         request: &Message,
         request_bytes: &[u8],
         name: &str,
-        alias: Option<&str>,
+        alias: Option<&Name>,
     ) -> Result<Vec<u8>, DnsError> {
         let mut last_error = None;
         for set in self.candidate_sets(name, None) {
@@ -992,7 +985,7 @@ impl Resolver {
         &self,
         request: &Message,
         request_bytes: &[u8],
-        _alias: Option<&str>,
+        _alias: Option<&Name>,
         set: &Arc<NameserverSet>,
     ) -> Result<Vec<u8>, DnsError> {
         let request_id = request.metadata.id;
@@ -1010,10 +1003,10 @@ impl Resolver {
             if cached.len() >= 2 {
                 cached[0..2].copy_from_slice(&request_id.to_be_bytes());
             }
-            // Aliases share the target's cache key. A hit can serve a different
-            // original name, but must never restart the upstream TTL.
+            // The cache can outlive routing evidence. Only address questions
+            // need decoding, and a hit must never restart the upstream TTL.
             #[cfg(target_os = "linux")]
-            if self.has_host_aliases
+            if evidence::address_question(request).is_some()
                 && let Ok(message) = Message::from_vec(&cached)
             {
                 self.learn_answers(request, &message, _alias, Some(_expires));

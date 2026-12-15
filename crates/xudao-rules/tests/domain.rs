@@ -93,6 +93,40 @@ fn domain_predicates_are_unknown_and_stop_fast_path_compilation() {
 }
 
 #[test]
+fn empty_compiled_domain_sets_always_miss_and_their_negations_always_match() {
+    let empty = Arc::new(DomainMatcher::new().build());
+    for predicate in [
+        Rule::GeoSiteSet {
+            code: "EMPTY".into(),
+            matcher: Arc::clone(&empty),
+            target: "proxy".into(),
+        },
+        Rule::RuleSet {
+            name: "empty".into(),
+            behavior: RuleSetBehavior::Domain,
+            matcher: RuleSetMatcher::Domain(empty),
+            target: "proxy".into(),
+        },
+    ] {
+        let engine = Engine::new(vec![predicate.clone()]);
+        assert_eq!(
+            engine.match_unknown_domain(&flow(), false),
+            Continue(NoMatch)
+        );
+
+        let negated = Rule::Not {
+            rules: vec![predicate],
+            target: "DIRECT".into(),
+        };
+        let engine = Engine::new(vec![negated, rule("UID,1000,REJECT")]);
+        assert_eq!(
+            engine.match_unknown_domain(&flow(), true),
+            Continue(Certain(&engine.rules()[0]))
+        );
+    }
+}
+
+#[test]
 fn ip_matchers_decide_before_later_domain_and_process_rules() {
     let mut ips = IpMatcher::new();
     ips.push("192.0.2.0/24".parse().expect("cidr"));
