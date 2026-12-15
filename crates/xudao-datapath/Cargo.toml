@@ -41,3 +41,4 @@ serde.workspace = true
 serde_json.workspace = true
 xudao-common = { path = "../xudao-common", optional = true }
 xudao-ebpf = { path = "../xudao-ebpf", optional = true }
+xudao-netstack = { path = "../xudao-netstack" }
