@@ -319,6 +319,11 @@ fn connection_json(record: &ConnectionRecord) -> Value {
         "rule": record.rule.as_deref().unwrap_or_default(),
         "rulePayload": "",
     });
+    #[cfg(target_os = "linux")]
+    {
+        connection["metadata"]["domainSource"] = json!(record.domain.source.as_str());
+        connection["metadata"]["domainStatus"] = json!(record.domain.status.as_str());
+    }
     connection["chains"] = record.chains().collect();
     connection
 }

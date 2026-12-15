@@ -157,6 +157,11 @@ async fn connections_websocket_streams_live_snapshots() {
     assert_eq!(item["metadata"]["destinationPort"], "443");
     assert_eq!(item["metadata"]["remoteDestination"], "example.org:443");
     assert_eq!(item["metadata"]["host"], "example.org");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(item["metadata"]["domainSource"], "unknown");
+        assert_eq!(item["metadata"]["domainStatus"], "unknown");
+    }
     assert_eq!(item["chains"], json!(["DIRECT"]));
     assert_eq!(item["rule"], "DomainSuffix,example.org");
     assert_eq!(item["rulePayload"], "");
