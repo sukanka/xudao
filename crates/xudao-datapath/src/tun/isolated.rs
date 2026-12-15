@@ -227,7 +227,7 @@ impl AsyncWrite for PeekableTcp {
 mod tests {
     use std::future::poll_fn;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-    use std::os::fd::OwnedFd;
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::time::Duration;
 
     use async_trait::async_trait;
@@ -383,10 +383,18 @@ mod tests {
     async fn setup_rejects_unpollable_files_and_allows_rollback() -> io::Result<()> {
         let (handler, mut dropped) = echo();
         assert!(start_isolated(File::open("/dev/null")?, handler.clone()).is_err());
-        let (tun, peer) = device()?;
+        let (tun, _peer) = device()?;
+        let fd_path = format!("/proc/self/fd/{}", tun.as_raw_fd());
+        let socket = std::fs::read_link(&fd_path)?;
         let pump = start_isolated(tun, handler)?;
         drop(pump);
-        assert!(peer.into_std()?.send(b"probe").is_err());
+        // A forked helper can keep the socket alive until exec, and another
+        // test can reuse the descriptor number in this process.
+        match std::fs::read_link(&fd_path) {
+            Ok(current) => assert_ne!(current, socket, "pump left {fd_path} open"),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         assert_eq!(
             dropped.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
