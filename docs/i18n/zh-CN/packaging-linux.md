@@ -16,10 +16,11 @@ Linux 压缩包中的 `config.full.toml` 和 `config.full.zh-CN.toml` 与 `minim
 2. 可在 `docs/releases/vX.Y.Z.md` 和 `docs/i18n/zh-CN/releases/vX.Y.Z.md` 中分别撰写英文和简体中文亮点，
    只写 Markdown 无序列表，不加标题。CI 会自动汇总自上一个可达的稳定版标签以来的约定式提交，生成中英文摘要。
 3. 最后一次提交的标题必须严格写成 `release: vX.Y.Z`，版本号与工作区一致。
-   推送到 `master` 时，确保该提交位于分支顶端。CI 会自动创建标签，在 GitHub 上发布正式版并标为
-   [Latest](https://github.com/sukanka/xudao/releases/latest)，无需手动打标签。
+   推送到 `master` 时，确保该提交位于分支顶端。这次推送只运行 Release 工作流，跳过常规 CI 检查，
+   随后自动创建标签，在 GitHub 上发布正式版并标为 [Latest](https://github.com/sukanka/xudao/releases/latest)，无需手动打标签。
 
 向 `master` 的其他推送会触发[每夜构建](https://github.com/sukanka/xudao/releases)，发布的预发行版不会改变 Latest。
+常规 CI 检查与打包并行执行，发布无需等待检查完成。
 标签 `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` 使用 UTC 提交时间，软件包版本号为 `<Cargo 版本号>.r<工作流运行编号>.g<提交 SHA 前 7 位>`。
 
 ## 4. Arch 软件包

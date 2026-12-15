@@ -31,12 +31,15 @@ service config](../INSTALL.md#prepare-the-service-configuration) before starting
    CI automatically summarizes Conventional Commits since the previous reachable
    stable tag in English and Simplified Chinese.
 3. Use the exact subject `release: vX.Y.Z` for the final commit, matching the
-   workspace version. Push that commit as the tip of `master`. CI creates the
-   tag and publishes the official GitHub release as [Latest](https://github.com/sukanka/xudao/releases/latest).
+   workspace version. Push that commit as the tip of `master`. Only the Release
+   workflow runs on this push. It skips regular CI checks, creates the tag, and
+   publishes the official GitHub release as [Latest](https://github.com/sukanka/xudao/releases/latest).
    No manual tag is needed.
 
 Other pushes to `master` publish [nightly prereleases](https://github.com/sukanka/xudao/releases)
-without changing Latest. Tags use `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` (UTC commit time).
+without changing Latest. Regular CI checks run in parallel with packaging, and
+publishing does not wait for them. Tags use
+`nightly-YYYY-MM-DDTHHMMSSZ-<sha>` (UTC commit time).
 Package versions use `<Cargo version>.r<workflow run number>.g<7-char SHA>`.
 
 ## 1. Requirements

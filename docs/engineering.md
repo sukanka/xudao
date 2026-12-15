@@ -7,7 +7,8 @@ contains the rules that must not change.
 
 - The workspace baseline is Rust edition 2024 and Rust 1.88 for libraries and
   the lean `xudao --no-default-features` graph. The `msrv` CI job checks that
-  lean graph on Rust 1.88.0. The `check` job runs on current stable Rust.
+  lean graph on Rust 1.88.0. General CI and packaging use the nightly pinned in
+  `.github/actions/rust-nightly/action.yml`, currently `nightly-2026-12-10`.
   Clippy reads the workspace minimum from `Cargo.toml`.
 - The default `xudao` daemon graph enables eBPF and needs Rust 1.98+ for `aya`
   0.16. A developer build without the embedded object still falls back at
@@ -485,7 +486,13 @@ is an independent fixture, not an upstream-product cross-check.
 
 ## 13. CI matrix
 
-The workflow lives in `.github/workflows/ci.yml`.
+`.github/workflows/nightly.yml` is the Release workflow and the only push entry
+point on `master`. It calls `.github/workflows/ci.yml` through `workflow_call`
+for nightly channels, running the checks in parallel with packaging, and
+publishing does not wait for them. A `release: vX.Y.Z` tip matching the
+workspace version runs Release alone without those checks. Non-`master` pushes,
+tags, pull requests and manual CI dispatch still run `.github/workflows/ci.yml`
+directly.
 
 - `check` (GitHub-hosted): `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
