@@ -6,8 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use xudao_config::{
-    Config, DnsConfig, DnsServerSpec, EbpfConfig, GroupKind, Inbound, InboundProtocols, Mode,
-    Outbound, PreparedConfig,
+    Config, DnsConfig, DnsServerSpec, EbpfConfig, GroupKind, Mode, Outbound, PreparedConfig,
 };
 use xudao_proxy::udp::{InboundPackets, OutboundReplies, QueuedUdpHandler, UdpQueues};
 use xudao_proxy::{
@@ -17,7 +16,7 @@ use xudao_proxy::{
 use xudao_rules::Rule;
 
 use super::{CoreError, Engine, EngineState, ProfileStore};
-use crate::engine::{GLOBAL, dns_upstream_ip};
+use crate::engine::{GLOBAL, SharedState, dns_upstream_ip};
 
 impl ProfileStore {
     /// Pin one proxy from [`crate::prepare_config_offline`] and return the child's
@@ -185,7 +184,7 @@ impl Isolated {
         max_tcp_connections: Option<usize>,
     ) -> Result<Self, CoreError> {
         validate_endpoint(proxy)?;
-        let engine = Arc::new(Engine::new(Config {
+        let config = Config {
             mode: Mode::Rule,
             outbounds: [(name.to_owned(), proxy.clone())].into(),
             rules: vec![Rule::Match {
@@ -193,28 +192,25 @@ impl Isolated {
             }],
             // Suppress the implicit selector that would advertise DIRECT and REJECT.
             startup_pending_dns_groups: [GLOBAL.to_ascii_lowercase()].into(),
-            // Empty strict bootstrap also denies SOCKS5 relay hostnames.
+            // Keep bootstrap empty and disable host overrides.
             dns: DnsConfig {
                 strict: true,
                 use_hosts: false,
                 use_system_hosts: false,
                 ..Default::default()
             },
-            // A logical inbound enables Linux admission and byte accounting. It is never bound.
-            inbounds: vec![Inbound {
-                name: "exec".into(),
-                listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                protocols: InboundProtocols::MIXED,
-                transparent: false,
-                block_quic: false,
-            }],
             max_tcp_connections,
             ebpf: EbpfConfig {
                 enable: false,
                 ..Default::default()
             },
             ..Default::default()
-        })?);
+        };
+        let shared = SharedState {
+            isolated_exec: true,
+            ..SharedState::new()
+        };
+        let engine = Arc::new(Engine::with_shared(config, Arc::new(shared))?);
         let state = engine.current();
         if !state
             .outbounds
@@ -669,6 +665,8 @@ target = "DIRECT"
                 assert!(queues.snapshot().replies.charged_bytes > 0);
                 assert_eq!(reply.into_inner(), DNS_QUERY);
                 drop(tx);
+                // Keep the control connection alive until the relay drains its input.
+                peer
             };
             tokio::join!(relay, proxy).0.unwrap();
             assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
@@ -676,6 +674,64 @@ target = "DIRECT"
         })
         .await
         .expect("local SOCKS5 proxy");
+    }
+
+    #[tokio::test]
+    async fn only_exec_rejects_a_socks_udp_relay_on_another_ip_before_sending() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let [hi, lo] = relay.local_addr().unwrap().port().to_be_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        let profile = YAML
+            .replace(
+                "port: 1080",
+                &format!("port: {}", listener.local_addr().unwrap().port()),
+            )
+            .replace("mode: direct", "mode: rule")
+            .replace("MATCH,DIRECT", "MATCH,Edge");
+        let prepared = offline(dir.path(), "profile.yaml", &profile).await;
+        let (isolated, _) = store.build_isolated(&prepared, "Edge", None).unwrap();
+        let daemon = store.build_engine(&prepared).unwrap();
+        let mut config = prepared.loaded.config;
+        config.inbounds.clear();
+        let embedded = Engine::new(config).unwrap();
+        let send = async |handler: &dyn TrafficHandler| {
+            let (tx, packets) = mpsc::channel(1);
+            tx.try_send(DNS_QUERY.to_vec()).unwrap();
+            drop(tx);
+            let (replies, _rx) = mpsc::channel(1);
+            let flow = UdpFlow {
+                target: Target::parse_authority("192.0.2.53:53").unwrap(),
+                client: meta().source,
+                meta: meta(),
+            };
+            let proxy = async {
+                let mut peer = socks_request(&listener, &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 2, hi, lo])
+                    .await
+                    .unwrap();
+                peer
+            };
+            tokio::join!(handler.handle_udp(flow, packets, replies), proxy).0
+        };
+        timeout(Duration::from_secs(3), async {
+            let result = send(isolated.as_ref()).await;
+            assert!(matches!(result, Err(ProxyError::Protocol(_))), "{result:?}");
+            let mut packet = [0; 64];
+            assert!(
+                timeout(Duration::from_millis(50), relay.recv(&mut packet))
+                    .await
+                    .is_err()
+            );
+            for engine in [&daemon, &embedded] {
+                send(engine).await.unwrap();
+                let len = relay.recv(&mut packet).await.unwrap();
+                assert_eq!(&packet[10..len], DNS_QUERY);
+            }
+        })
+        .await
+        .expect("local SOCKS5 relay policy");
     }
 
     #[tokio::test]
@@ -700,13 +756,7 @@ target = "DIRECT"
                     .unwrap();
             };
             let (result, ()) = tokio::join!(run("192.0.2.53:53"), proxy);
-            assert!(matches!(
-                result,
-                Err(ProxyError::Dns {
-                    temporary: false,
-                    ..
-                })
-            ));
+            assert!(matches!(result, Err(ProxyError::Protocol(_))), "{result:?}");
         })
         .await
         .expect("no DNS bootstrap");

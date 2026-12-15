@@ -316,6 +316,8 @@ enum Rotation {
 /// State that survives a reload and is shared by every snapshot.
 pub(crate) struct SharedState {
     sockets: OutboundSockets,
+    #[cfg(target_os = "linux")]
+    isolated_exec: bool,
     // Capture identity and the optional route monitor survive pin changes on reload.
     #[cfg(target_os = "linux")]
     egress: OnceLock<Arc<Egress>>,
@@ -339,6 +341,8 @@ impl SharedState {
     fn new() -> Self {
         Self {
             sockets: OutboundSockets::default(),
+            #[cfg(target_os = "linux")]
+            isolated_exec: false,
             #[cfg(target_os = "linux")]
             egress: OnceLock::new(),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
@@ -1808,9 +1812,9 @@ impl Engine {
     /// Reload and embedded users use this to preserve connection tracking and
     /// health history across configuration changes.
     pub(crate) fn with_shared(config: Config, shared: Arc<SharedState>) -> Result<Self, CoreError> {
-        // Only daemon engines own inbound listeners. Embedded hosts admit their own flows.
+        // The exec TUN uses daemon admission limits without owning a listener.
         #[cfg(target_os = "linux")]
-        let tcp_admission = if config.inbounds.is_empty() {
+        let tcp_admission = if !shared.isolated_exec && config.inbounds.is_empty() {
             None
         } else {
             let limit = tcp_admission_limit(
@@ -2255,6 +2259,12 @@ impl EngineState {
         )
         .with_socket_policy(sockets.clone())
         .with_tcp_options(tcp_options_for(&config));
+        #[cfg(target_os = "linux")]
+        let dialer = if shared.isolated_exec {
+            dialer.with_isolated_proxy()
+        } else {
+            dialer
+        };
         let sniffer = SnifferSettings::from_config(&config.sniffer);
         tracing::debug!(
             mark = ?outbound_mark,
@@ -4092,7 +4102,7 @@ impl TrafficHandler for Engine {
 
     #[cfg(target_os = "linux")]
     fn queued_udp(self: Arc<Self>) -> Option<Arc<dyn udp::QueuedUdpHandler>> {
-        if self.state.load().config.inbounds.is_empty() {
+        if !self.shared.isolated_exec && self.state.load().config.inbounds.is_empty() {
             return None;
         }
         Some(self)
