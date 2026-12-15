@@ -70,6 +70,17 @@ provider 条目：`RULE-SET`、`GEOSITE` 或 `GEOIP` 条目仍是一条规则，
 Linux 快照还包含 `udpQueues`，显示透明 UDP 队列的字节上限、预留字节数、峰值和丢包计数。
 `DELETE /connections` 或 `DELETE /connections/<id>` 可终止受跟踪的 TCP 和 UDP 流，
 包括取消正在建立的出站连接。
+
+在 Linux 上，每条连接原有的 `metadata` 字段保持不变，并新增 `domainSource` 和
+`domainStatus` 两个小写字符串。`domainSource` 的取值为 `unknown`（默认，无路由名）、
+`explicit-proxy`、`fake-ip`、`http-host`、`tls-sni`、`quic-sni`、`dns-question`
+或 `dns-association`。`domainStatus` 的取值为 `known`、`unknown`（默认）、
+`ambiguous`、`consensus` 或 `conflict`。API 只返回一个来源和一个状态，不会返回候选列表。
+
+当 Linux 域名路由选择兜底时，`rule` 取值为 `DomainConsensus`、`UnknownDomain`、
+`AmbiguousDomain` 或 `ConflictingMetadata`。参见
+[Linux 域名路由](config.md#linux-域名路由)。
+
 `/traffic` 是 WebSocket，每秒发送一次 Clash 风格的
 `{"up":<增量>,"down":<增量>}`；`/logs` 是 WebSocket，推送
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。每个控制器的 `/traffic` 和 `/logs`

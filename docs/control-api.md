@@ -77,6 +77,19 @@ Linux snapshots also include `udpQueues` with transparent UDP queue limits,
 reservations, peaks and drops.
 `DELETE /connections` or `DELETE /connections/<id>` cancels tracked TCP and UDP
 flows, including pending outbound setup.
+
+On Linux, each connection's existing `metadata` fields are unchanged, and it
+also carries `domainSource` and `domainStatus` as lower-case strings.
+`domainSource` is one of `unknown` (default, no routing name), `explicit-proxy`,
+`fake-ip`, `http-host`, `tls-sni`, `quic-sni`, `dns-question`, or
+`dns-association`. `domainStatus` is one of `known`, `unknown` (default),
+`ambiguous`, `consensus`, or `conflict`. The API reports one source and status
+and never returns a candidate list.
+
+When Linux domain routing selects a fallback, `rule` is `DomainConsensus`,
+`UnknownDomain`, `AmbiguousDomain`, or `ConflictingMetadata`. See
+[Linux domain routing](config.md#linux-domain-routing).
+
 `/traffic` is a WebSocket that sends Clash-style
 `{"up":<delta>,"down":<delta>}` messages once per second. `/logs` is a
 WebSocket that streams `{"type":"info","payload":"..."}` records from the
