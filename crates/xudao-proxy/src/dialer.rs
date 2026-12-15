@@ -75,9 +75,6 @@ pub struct TcpOptions {
     concurrent: bool,
     /// `None` leaves `SO_KEEPALIVE` disabled for new sockets.
     keep_alive: Option<KeepAliveOptions>,
-    /// Bind proxy associations to the TCP control peer and its lifetime.
-    #[cfg(target_os = "linux")]
-    isolated_proxy: bool,
 }
 
 impl TcpOptions {
@@ -85,8 +82,6 @@ impl TcpOptions {
         Self {
             concurrent,
             keep_alive,
-            #[cfg(target_os = "linux")]
-            isolated_proxy: false,
         }
     }
 }
@@ -100,6 +95,8 @@ pub struct Dialer {
     resolver: Option<Arc<dyn HostResolver>>,
     sockets: OutboundSockets,
     tcp: TcpOptions,
+    #[cfg(target_os = "linux")]
+    isolated_proxy: bool,
 }
 
 impl Dialer {
@@ -107,8 +104,7 @@ impl Dialer {
         Self {
             mark,
             resolver,
-            sockets: OutboundSockets::default(),
-            tcp: TcpOptions::default(),
+            ..Self::default()
         }
     }
 
@@ -120,25 +116,20 @@ impl Dialer {
 
     /// Apply the configured TCP concurrency and keep-alive policy.
     pub fn with_tcp_options(mut self, tcp: TcpOptions) -> Self {
-        #[cfg(target_os = "linux")]
-        let tcp = TcpOptions {
-            isolated_proxy: self.isolated_proxy(),
-            ..tcp
-        };
         self.tcp = tcp;
         self
     }
 
-    /// Pin SOCKS5 UDP associations to their control peer for isolated `exec`.
+    /// Enable the isolated proxy policy for `exec` across outbound transports.
     #[cfg(target_os = "linux")]
     pub fn with_isolated_proxy(mut self) -> Self {
-        self.tcp.isolated_proxy = true;
+        self.isolated_proxy = true;
         self
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn isolated_proxy(&self) -> bool {
-        self.tcp.isolated_proxy
+        self.isolated_proxy
     }
 
     pub fn mark(&self) -> Option<u32> {
