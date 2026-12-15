@@ -246,6 +246,15 @@ the performance path. Benchmark against gVisor before locking the choice.
 
 ## 6. Datapath backends
 
+Linux has three ingress modes. With **explicit** proxying, applications use a
+[SOCKS5 or HTTP listener](config.md#controller-and-proxy-access). With **isolated**
+proxying, [`xudao exec`](cli.md#isolated-exec-linux-experimental) pins one proxy
+for a foreground command in a private network namespace
+([ADR 0062](adr/0062-linux-isolated-exec.md)). **Transparent** capture handles
+local or forwarded traffic and is the only mode that uses eBPF. In Rule mode,
+the daemon applies [Linux domain routing](config.md#linux-domain-routing)
+([ADR 0061](adr/0061-linux-domain-routing.md)) to explicit and transparent flows.
+
 | Backend  | Platform              | Requires                                                      | Role                                                                                                  |
 | -------- | --------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | `ebpf`   | Linux, rooted Android | kernel features above, BTF, root or `CAP_BPF`/`CAP_NET_ADMIN` | Linux forwarded DIRECT, guarded IPv4 UDP TUN delivery, local TCP DIRECT and TCP/UDP socket assignment |
@@ -434,6 +443,7 @@ summarized in `README.md`. Linux supports local process and UID attribution,
 and the Android TCP and UDP adapters can supply a UID on API 29+.
 [Linux attribution](adr/0008-process-metadata.md) · [Android UID lookup](android-owner-uid.md)
 
+Linux per-command isolation takes priority over expanding the eBPF rule set.
 The first Linux forwarded-ingress eBPF DIRECT and guarded IPv4 UDP TUN slices
 are implemented, with a conditional IPv4 TCP fallback for DIRECT. Local-output
 TCP DIRECT is implemented in ADR 0039 and exercised by the privileged local
