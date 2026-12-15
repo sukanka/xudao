@@ -1,4 +1,4 @@
-//! Hybrid Linux datapath: TCP TPROXY plus UDP via TUN or transparent sockets.
+//! Linux hybrid capture and isolated application TUN transport.
 //!
 //! UDP cannot use TPROXY for locally generated datagrams because the kernel
 //! rejects `tproxy` in the output hook. REDIRECT loses the original destination
@@ -37,8 +37,11 @@ use crate::nft::{self, UdpCapture};
 use crate::tproxy;
 use crate::{DataPathError, OUTBOUND_MARK};
 
+mod isolated;
 #[cfg(any(feature = "ebpf", test))]
 mod socket;
+
+pub use isolated::start_isolated;
 
 /// Device name used when the hybrid TUN configuration omits one.
 pub const DEFAULT_DEVICE: &str = "xudao0";
