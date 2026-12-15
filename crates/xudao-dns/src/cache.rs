@@ -79,14 +79,14 @@ impl LruCache {
         seq
     }
 
-    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<Vec<u8>> {
+    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<(Vec<u8>, Instant)> {
         let mut entry = self.entries.remove(key)?;
         self.order.remove(entry.seq);
         if entry.expires <= now {
             return None;
         }
         entry.seq = self.next_seq();
-        let response = entry.response.clone();
+        let response = (entry.response.clone(), entry.expires);
         self.order.insert(entry.seq, key.clone());
         self.entries.insert(key.clone(), entry);
         Some(response)
@@ -158,7 +158,7 @@ impl ArcCache {
         seq
     }
 
-    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<Vec<u8>> {
+    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<(Vec<u8>, Instant)> {
         let mut entry = self.take_cached(key)?;
         if entry.expires <= now {
             return None;
@@ -166,7 +166,7 @@ impl ArcCache {
         // Case I hit: both T1 and T2 entries move to the most-recent T2 slot.
         entry.seq = self.next_seq();
         let seq = entry.seq;
-        let response = entry.response.clone();
+        let response = (entry.response.clone(), entry.expires);
         self.t2.insert(key.clone(), entry);
         self.t2_order.insert(seq, key.clone());
         Some(response)
@@ -383,7 +383,7 @@ impl CacheInner {
         }
     }
 
-    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<Vec<u8>> {
+    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<(Vec<u8>, Instant)> {
         match self {
             Self::Lru(cache) => cache.get(key, now),
             Self::Arc(cache) => cache.get(key, now),
@@ -427,7 +427,7 @@ impl ResponseCache {
         Ok(())
     }
 
-    pub(crate) fn get(&self, key: &CacheKey) -> Option<Vec<u8>> {
+    pub(crate) fn get(&self, key: &CacheKey) -> Option<(Vec<u8>, Instant)> {
         let now = Instant::now();
         let mut inner = match self.inner.lock() {
             Ok(inner) => inner,
@@ -520,7 +520,8 @@ mod tests {
             let cache = cache(algorithm, 8);
             let now = Instant::now();
             cache.insert_at(key(1), &response(60), now - Duration::from_secs(59));
-            assert!(cache.get(&key(1)).is_some(), "{algorithm:?}");
+            let (_, expires) = cache.get(&key(1)).expect("live cached response");
+            assert_eq!(expires, now + Duration::from_secs(1), "{algorithm:?}");
             cache.insert_at(key(2), &response(60), now - Duration::from_secs(61));
             assert!(cache.get(&key(2)).is_none(), "{algorithm:?}");
         }

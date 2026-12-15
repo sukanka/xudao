@@ -979,6 +979,16 @@ pub struct ProfileConfig {
     pub store_fake_ip: bool,
 }
 
+/// Native Linux routing policy for flows with missing or conflicting domain evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingConfig {
+    pub strict: bool,
+    pub unknown_domain: Option<String>,
+    pub ambiguous_domain: Option<String>,
+    pub conflicting_metadata: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub mode: Mode,
@@ -990,6 +1000,7 @@ pub struct Config {
     /// Group names in declaration order for display, not routing. Empty if unspecified.
     pub group_order: Vec<String>,
     pub rules: Vec<Rule>,
+    pub routing: RoutingConfig,
     pub dns: DnsConfig,
     pub geoip_path: Option<PathBuf>,
     pub geosite_path: Option<PathBuf>,
@@ -1043,6 +1054,7 @@ impl Default for Config {
             groups: BTreeMap::new(),
             group_order: Vec::new(),
             rules: Vec::new(),
+            routing: RoutingConfig::default(),
             dns: DnsConfig::default(),
             geoip_path: None,
             geosite_path: None,

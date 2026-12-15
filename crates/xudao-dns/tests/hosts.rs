@@ -339,6 +339,51 @@ async fn hosts_aliases_follow_patterns_and_preserve_dns_question() {
     upstream_task.await.expect("upstream task");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn aliases_share_cached_bytes_but_keep_distinct_query_names() {
+    use xudao_dns::DomainCandidates::{Ambiguous, Unique};
+
+    let ip = IpAddr::from([192, 0, 2, 55]);
+    let (upstream, server) = support::udp_upstream([192, 0, 2, 55], 1).await;
+    let resolver = Resolver::new(ResolverOptions {
+        use_hosts: true,
+        host_aliases: vec![("*.alias.test".into(), "target.test".into())],
+        read_timeout: Duration::from_millis(500),
+        ..ResolverOptions::new([upstream.to_string()])
+    })
+    .expect("resolver");
+    let map = resolver.domain_map();
+    resolver
+        .resolve("one.alias.test", RecordType::A)
+        .await
+        .expect("upstream");
+    server.await.expect("single upstream response");
+    assert_eq!(map.candidates(&ip), Unique("one.alias.test".into()));
+    for name in ["two.alias.test", "target.test", "ONE.ALIAS.TEST."] {
+        assert_eq!(
+            resolver
+                .resolve(name, RecordType::A)
+                .await
+                .expect("cache hit"),
+            [ip]
+        );
+    }
+    resolver.flush_cache().expect("flush");
+    assert_eq!(map.lookup(&ip), None);
+    assert_eq!(
+        map.candidates(&ip),
+        Ambiguous {
+            names: vec![
+                "one.alias.test".into(),
+                "two.alias.test".into(),
+                "target.test".into()
+            ],
+            overflow: false,
+        }
+    );
+}
+
 #[test]
 fn resolver_bounds_alias_chains_and_detects_pattern_cycles() {
     for (aliases, expected_error) in [
