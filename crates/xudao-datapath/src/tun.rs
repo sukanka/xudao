@@ -1300,38 +1300,50 @@ struct TunDevice {
     file: Option<File>,
 }
 
+fn open_tun_file() -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/net/tun")
+}
+
+fn create_interface(file: &File, name: &str) -> io::Result<()> {
+    let mut request = IfReq {
+        name: [0; libc::IFNAMSIZ],
+        flags: (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short,
+        padding: [0; 22],
+    };
+    for (slot, byte) in request.name.iter_mut().zip(name.as_bytes()) {
+        *slot = *byte as libc::c_char;
+    }
+    // SAFETY: `file` owns the TUN descriptor throughout the ioctl. Both the
+    // fixed name and validated custom names fit in the zeroed ifreq name field
+    // with a trailing NUL. The kernel can read and update the entire request.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create an exclusive, nonpersistent `xudao0` in the caller's private network
+/// namespace. The caller configures the link and can pass this nonblocking,
+/// close-on-exec descriptor to the supervisor. The last close removes the link.
+pub fn open_isolated_tun() -> io::Result<File> {
+    let file = open_tun_file()?;
+    create_interface(&file, DEFAULT_DEVICE)?;
+    Ok(file)
+}
+
 impl TunDevice {
     fn create(name: Option<&str>, mtu: u16) -> Result<Self, DataPathError> {
         let name = name.unwrap_or(DEFAULT_DEVICE);
         validate_device_name(name)?;
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open("/dev/net/tun")?;
-
-        let mut request = IfReq {
-            name: [0; libc::IFNAMSIZ],
-            flags: 0,
-            padding: [0; 22],
-        };
-        for (slot, byte) in request.name.iter_mut().zip(name.as_bytes()) {
-            *slot = *byte as libc::c_char;
-        }
-        request.flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
-
-        // SAFETY: `file` owns a valid TUN character-device descriptor for the
-        // duration of the call, and `request` points to an initialized `ifreq`
-        // whose name is NUL-terminated because `validate_device_name` limits the
-        // length to IFNAMSIZ - 1. The kernel copies the name and flags.
-        let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) };
-        if result != 0 {
-            return Err(DataPathError::Tun(format!(
-                "failed to create TUN device `{name}`: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        let file = open_tun_file()?;
+        create_interface(&file, name).map_err(|error| {
+            DataPathError::Tun(format!("failed to create TUN device `{name}`: {error}"))
+        })?;
 
         let mtu = mtu.to_string();
         nft::run_ip(&["link", "set", "dev", name, "up", "mtu", &mtu])?;
