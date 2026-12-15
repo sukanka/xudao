@@ -1,0 +1,14 @@
+name: Install nightly Rust
+description: Install the pinned Rust nightly for CI and release builds
+inputs:
+  components:
+    description: Comma-separated Rust components to install
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: nightly-2026-12-10
+        components: ${{ inputs.components }}
