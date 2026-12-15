@@ -112,12 +112,12 @@ impl Rule {
             Self::Domain { .. }
             | Self::DomainSuffix { .. }
             | Self::DomainKeyword { .. }
-            | Self::GeoSite { .. }
-            | Self::GeoSiteSet { .. }
+            | Self::GeoSite { .. } => Continue(Unknown),
+            Self::GeoSiteSet { matcher, .. }
             | Self::RuleSet {
-                matcher: RuleSetMatcher::Domain(_),
+                matcher: RuleSetMatcher::Domain(matcher),
                 ..
-            } => Continue(Unknown),
+            } => Continue(if matcher.is_empty() { No } else { Unknown }),
             Self::And { rules, .. } | Self::Or { rules, .. } => {
                 if rules.is_empty() {
                     return Continue(No);
