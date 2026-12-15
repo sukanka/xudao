@@ -26,6 +26,7 @@ TCP, UDP = socket.SOCK_STREAM, socket.SOCK_DGRAM
 PROXY = ("127.0.0.1", 11080)
 V4, V6 = ("203.0.113.8", 18080), ("2001:db8::8", 18081)
 DNS = ("192.0.2.53", 53)
+NSS = "passwd: files\nhosts: resolve\ngroup: files\n"
 CASES = [(kind, dst) for dst in (V4, V6, DNS) for kind in (TCP, UDP)]
 QUESTION = b"\x05xudao\x04test\0\0\x01\0\x01"
 QUERY = b"\x12\x34\x01\0\0\x01" + bytes(6) + QUESTION
@@ -111,9 +112,19 @@ def exchange(kind, dst, online):
             assert not reply, ("unexpected reply after failure", dst, reply)
 
 
+def check_resolver():
+    for path in ("/etc", "/run"):
+        assert os.statvfs(path).f_flag & os.ST_RDONLY, path
+    assert Path("/etc/resolv.conf").read_text() == f"nameserver {DNS[0]}\n"
+    assert Path("/etc/nsswitch.conf").read_text() == NSS.replace("resolve", "files dns")
+    assert Path("/run/user").samefile("run/user")
+    assert Path("/var/run").samefile("/run") and not Path("/run/nscd").exists()
+
+
 def probe(loss, uid, *host):
     assert os.getuid() == os.geteuid() == int(uid) != 0
     assert all(a != b for a, b in zip(namespaces(), host, strict=True))
+    assert not any(fd.is_socket() for fd in Path("/proc/self/fd").iterdir())
     status = dict(
         line.split(":", 1)
         for line in Path("/proc/self/status").read_text().splitlines()
@@ -131,18 +142,12 @@ def probe(loss, uid, *host):
     for family in ("-4", "-6"):
         routes = ip(family, "route", "show", "default")
         assert [r.get("dev") for r in routes] == ["xudao0"], routes
-    resolv = Path("/etc/resolv.conf").read_text().splitlines()
-    assert [s.split()[1] for s in resolv if s.strip().startswith("nameserver")] == [
-        DNS[0]
-    ], resolv
-    assert ["hosts:", "files", "dns"] in [
-        s.split() for s in Path("/etc/nsswitch.conf").read_text().splitlines()
-    ]
-    assert not Path("/var/run/nscd/socket").is_socket(), "host resolver exposed"
+    check_resolver()
     for kind, dst in CASES:
         exchange(kind, dst, True)
     Path(f"{loss}.ready").touch()
     wait_for(Path(f"{loss}.go").exists, "failure injection")
+    check_resolver()
     if loss == "supervisor":
         wait_for(lambda: socket.if_nameindex() == [(1, "lo")], "TUN removal")
         for family in ("-4", "-6"):
@@ -225,14 +230,44 @@ def command(proxy, *args):
     return ["setpriv", *drop, "--", *cli, "--dns", DNS[0], "--", *args]
 
 
-def exercise(loss, before):
+def bind_fixture(name):
+    subprocess.run(["mount", "-n", "--bind", name, f"/{name}"], check=True, timeout=3)
+    assert Path(name).samefile(f"/{name}")
+
+
+def publish_resolver(server, nss):
+    # Write only in the test directory, never through the absolute mount points.
+    staged = Path("etc/new")
+    staged.write_text(f"nameserver {server}\n")
+    staged.replace("etc/resolv.conf")
+    staged.write_text(nss)
+    staged.replace("etc/nsswitch.conf")
+
+
+def check_rejections(sock):
+    marker = [sys.executable, "-IBc", "open('launched', 'x').close()"]
+    invalid = ("Auto", "Backup", "Balance", "DIRECT", "REJECT", "Missing")
+    for name in (*invalid, "Japan"):
+        stdin = sock if name == "Japan" else None
+        result = subprocess.run(
+            command(name, *marker), stdin=stdin, timeout=5, capture_output=True
+        )
+        assert result.returncode > 0 and not Path("launched").exists(), result
+        if stdin is not None:
+            assert b"socket-backed stdio" in result.stderr, result
+
+
+def exercise(loss, before, inherited):
     with ExitStack() as stack:
         tcp = listen(stack, TCP, PROXY)
         child = [sys.executable, "-IB", SCRIPT, "probe", loss, str(os.getuid())]
-        proc = subprocess.Popen(command("Japan", *child, *namespaces()))
+        cmd = command("Japan", *child, *namespaces())
+        proc = subprocess.Popen(cmd, pass_fds=(inherited,))
         try:
             serve(stack, tcp, proc, Path(f"{loss}.ready"))
             assert host_state() == before, "host network changed during exec"
+            publish_resolver("127.0.0.2", "hosts: files\n")
+            Path("run/nscd").mkdir()
             if loss == "proxy":
                 stack.close()
             else:
@@ -243,35 +278,39 @@ def exercise(loss, before):
             if loss == "proxy":
                 assert proc.wait(timeout=15) == 37, proc.returncode
             wait_for(Path(f"{loss}.done").exists, f"child after {loss} loss", 15)
+            Path("run/nscd").rmdir()
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=3)
 
 
-def host(original_net):
-    assert os.getpid() == 1 and namespaces()[-1] != original_net
-    assert socket.if_nameindex() == [(1, "lo")]
+def host(*outer):
+    assert os.getpid() == 1 and socket.if_nameindex() == [(1, "lo")]
+    assert all(a != b for a, b in zip(namespaces(), outer, strict=True))
+    assert " shared:" not in Path("/proc/self/mountinfo").read_text()
+    Path("run/user").mkdir(parents=True)
+    Path("etc").mkdir()
+    Path("etc/hosts").touch()
+    bind_fixture("run")
+    bind_fixture("etc")
     ip("link", "set", "lo", "up")
     for addr, _ in (V4, V6, DNS):
         ip("address", "add", addr + ("/128" if ":" in addr else "/32"), "dev", "lo")
     before = host_state()
-    profile = Path("file.yaml")
-    profile.write_text("mode: direct\n" + CONFIG)
     with ExitStack() as stack:
         # Never accept or drain these sockets. Even a failed direct attempt queues here.
         traps = [listen(stack, kind, dst) for kind, dst in CASES]
-        marker = [sys.executable, "-IBc", "open('launched', 'x').close()"]
-        for name in ("Auto", "Backup", "Balance", "DIRECT", "REJECT", "Missing"):
-            result = subprocess.run(
-                command(name, *marker), timeout=5, capture_output=True
-            )
-            assert result.returncode > 0 and not Path("launched").exists(), result
-        for loss in ("proxy", "supervisor"):
-            if loss == "supervisor":
-                profile.write_text("mode: rule\n" + CONFIG)
+        for loss, mode in (("proxy", "direct"), ("supervisor", "rule")):
+            publish_resolver("127.0.0.1", NSS)
+            Path("file.yaml").write_text(f"mode: {mode}\n" + CONFIG)
+            if loss == "proxy":
+                check_rejections(traps[-1])
+            else:
+                # Exercise the staging fallback for an inherited /etc submount too.
+                bind_fixture("etc/hosts")
             try:
-                exercise(loss, before)
+                exercise(loss, before, traps[-1].fileno())
             finally:
                 leaks = select.select(traps, [], [], 0)[0]
                 assert not leaks, [(s.type, s.getsockname()) for s in leaks]
@@ -292,7 +331,7 @@ def main():
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise SystemExit(f"Build xudao or set XUDAO_BIN (missing executable: {binary})")
     # Killing unshare also kills namespace PID 1 and all remaining descendants.
-    with tempfile.TemporaryDirectory(prefix="xudao-exec-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="xudao-exec-", dir="/tmp") as tmp:
         env = dict(
             PATH="/usr/sbin:/usr/bin:/sbin:/bin",
             HOME=tmp,
@@ -302,9 +341,9 @@ def main():
         )
         isolate = ["--user", "--map-current-user", "--net", "--mount", "--keep-caps"]
         reap = ["--pid", "--fork", "--kill-child", "--mount-proc"]
-        runner = [sys.executable, "-IB", SCRIPT, "host", namespaces()[-1]]
+        runner = [sys.executable, "-IB", SCRIPT, "host", *namespaces()]
         subprocess.run(
-            ["unshare", *isolate, *reap, "--", *runner],
+            ["unshare", *isolate, "--propagation", "private", *reap, "--", *runner],
             cwd=tmp,
             env=env,
             stdin=subprocess.DEVNULL,
