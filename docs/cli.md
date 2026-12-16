@@ -165,8 +165,9 @@ xudao netns delete work
 
 Define a policy with a native TOML `[policy.NAME]` table. The
 [configuration reference](config.md#isolated-path-policies) shows a complete
-example. Pass its name to `--policy` on `exec` or `netns create`. The selection
-is fixed when the environment starts.
+example. Pass its name to `--policy` on `exec` or `netns create`. For
+`--policy`, only the candidate pool is frozen when the environment starts.
+Each new flow still selects from it.
 
 ```sh
 xudao exec -f xudao.toml --policy work --dns 192.0.2.53 -- curl https://example.com
@@ -202,8 +203,8 @@ code.
 Deletion or supervisor loss removes the TUN and cuts external connectivity for
 existing processes without killing them. Neither case falls back to host routes
 or DNS. Joining a named environment reuses its selection, private DNS and
-resolver mounts without reloading the profile. The joining command keeps its
-identity, working directory and argument vector.
+resolver mounts without reloading the profile. The join keeps the caller's
+UID/GID and argument vector. A changed working-directory identity is refused.
 
 A one-shot launch gives the foreground command ownership of the lifetime.
 Ctrl-C, `SIGTERM` and `SIGHUP` are forwarded to it, and a signal exit maps to
@@ -221,11 +222,13 @@ one candidate pool after applying region and cost constraints. Every new TCP or
 UDP flow, including DNS, selects one leaf from that pool. Selection never
 re-expands groups or re-applies constraints per flow. Automatic groups expand in
 configured order and `select` groups use their saved or default choice. The
-launch sends no test requests. A failed leaf is excluded for 10 seconds for the
-affected target prefix and transport. A new flow is refused when every eligible
-leaf is cooling down. Observations stay in memory for the environment, expire
-after 5 minutes, and do not measure RTT. Region and cost labels do not verify
-location or billing. There is no direct fallback. See
+launch sends no test requests. Only demonstrated setup or transport failures
+start a 10-second cooldown. Idle expiry and cancellation are neutral. A new
+flow is refused when every eligible leaf is cooling down. Observations stay in
+memory for the environment and expire after 5 minutes. TCP timings measure
+proxy setup and UDP timings measure the first successful send to the first
+reply. Neither is network RTT. Region and cost labels do not verify location or
+billing. There is no direct fallback. See
 [path policies](config.md#isolated-path-policies) and
 [ADR 0064](adr/0064-isolated-policy.md).
 
@@ -244,6 +247,10 @@ Several limits apply.
   missing member, stale selection, cycle, limit violation, invalid constraint
   or empty eligible set fails the launch. The launch neither resolves proxy
   hostnames nor refreshes its snapshot.
+- An explicit `udp: false` or `udp=false` on a node disables it for isolated
+  launches. `--proxy` and `--policy` refuse that path even when a group selects
+  it.
+- `xudao netns create` is refused inside either isolated mode.
 - A run has no provider downloads, daemon settings, health checks or rule
   switching. The profile's `mode` and `rules` do not apply.
 - The child has its own loopback. Services on the host loopback are not
