@@ -1050,6 +1050,7 @@ pub(crate) fn parse_with_files(
         group_order,
         rules,
         routing: native.routing.unwrap_or_default(),
+        policies: native.policies.unwrap_or_default(),
         dns,
         proxy_providers,
         rule_providers,

@@ -123,6 +123,64 @@ rules: ['MATCH,DIRECT']
     assert_eq!(load().routing.unknown_domain.as_deref(), Some("new"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn policy_checks_the_composed_snapshot_on_offline_load_and_provider_replay() {
+    let dir = tempdir().unwrap();
+    let nodes = dir.path().join("nodes.yaml");
+    let original = "proxies: [{name: Tokyo, type: socks5, server: 192.0.2.1, port: 1080}]";
+    fs::write(&nodes, original).unwrap();
+    let yaml = r"
+proxy-providers:
+  feed: {type: http, path: nodes.yaml, url: 'http://127.0.0.1:1/nodes'}
+proxy-groups:
+  - {name: Auto, type: url-test, use: [feed]}
+rules: ['MATCH,DIRECT']
+";
+    let native = r"
+[policy.work]
+allowed_paths = ['auto']
+objective = 'lowest-latency'
+regions = { TOKYO = 'JP' }
+";
+    let path = write_dropin(dir.path(), native, yaml);
+    let offline =
+        || xudao_config::prepare_offline_config(&path, dir.path(), &|| Ok(BTreeMap::new()));
+    let config = load_from_path_with_base(&path, dir.path()).unwrap().config;
+    assert_eq!(config.policies["work"].allowed_paths, ["auto"]);
+    assert_eq!(offline().unwrap().loaded.config.policies, config.policies);
+
+    // A refresh must use the accepted metadata, even if the overlay changes on disk.
+    write_dropin(dir.path(), &native.replace("TOKYO", "OSAKA"), yaml);
+    let changed = original.replace("1080", "1081").into_bytes();
+    let refreshed = config
+        .prepare_provider_update(&config.rules, ProviderSource::Proxy, "feed", Some(changed))
+        .unwrap()
+        .config
+        .expect("changed proxy port");
+    assert_eq!(refreshed.policies, config.policies);
+
+    let replacement = original.replace("Tokyo", "Osaka").into_bytes();
+    let error = config
+        .prepare_provider_update(
+            &config.rules,
+            ProviderSource::Proxy,
+            "feed",
+            Some(replacement.clone()),
+        )
+        .err()
+        .expect("active metadata would lose its leaf");
+    assert_eq!(error.code(), "provider-candidate-invalid");
+    let source = config.provider_source.as_ref().unwrap();
+    let error = source
+        .publish_candidate(&nodes, replacement, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.code(), "provider-candidate-invalid");
+    assert_eq!(fs::read_to_string(nodes).unwrap(), original);
+    let error = offline().err().expect("new overlay requires Osaka");
+    assert!(error.to_string().contains("[policy-metadata]"), "{error}");
+}
+
 #[test]
 fn proxy_refresh_and_http_publication_keep_the_accepted_routes_until_reload() {
     let configs = tempdir().unwrap();

@@ -994,6 +994,7 @@ pub(crate) fn validate(
     }
     config.validate_routing()?;
     validate_groups(config, &mut names)?;
+    validate_policy_targets(config, names)?;
     config.validate_provider_routes()?;
 
     if config.mode == Mode::Rule && config.rules.is_empty() {
@@ -1363,6 +1364,40 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn validate_policy_targets(config: &Config, names: RouteNames) -> Result<(), ConfigError> {
+    if config.policies.is_empty() {
+        return Ok(());
+    }
+    // Reuse the composed route index, excluding aliases by outbound type. Core
+    // resolves group choices against the saved snapshot at isolated launch.
+    let mut proxies = names.outbounds;
+    for (name, outbound) in &config.outbounds {
+        if matches!(outbound, Outbound::Direct | Outbound::Reject) {
+            proxies.remove(&name.to_ascii_lowercase());
+        }
+    }
+    for policy in config.policies.values() {
+        for path in &policy.allowed_paths {
+            let key = path.to_ascii_lowercase();
+            if !proxies.contains(&key) && !names.groups.contains(&key) {
+                return Err(ConfigError::Invalid(
+                    "policy allowed_paths must name configured proxies or groups [policy-path]"
+                        .into(),
+                ));
+            }
+        }
+        for leaf in policy.regions.keys().chain(policy.costs.keys()) {
+            if !proxies.contains(&leaf.to_ascii_lowercase()) {
+                return Err(ConfigError::Invalid(
+                    "policy regions and costs must name configured proxy leaves [policy-metadata]"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_groups(config: &Config, names: &mut RouteNames) -> Result<(), ConfigError> {
