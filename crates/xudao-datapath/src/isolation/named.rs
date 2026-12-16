@@ -16,7 +16,8 @@ use rustix::net::{self, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, 
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
+use xudao_proxy::AcceptBackoff;
 
 use super::{Reap, control, monitor, namespace, session};
 use registry::Registry;
@@ -201,14 +202,44 @@ async fn request(peer: OwnedFd) -> io::Result<(u8, OwnedFd)> {
     Ok((tag, peer.into_inner()))
 }
 
+async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<OwnedFd> {
+    let mut backoff = AcceptBackoff::default();
+    loop {
+        let peer = listener
+            .async_io(Interest::READABLE, |fd| {
+                Ok(net::accept_with(
+                    fd,
+                    SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                )?)
+            })
+            .await;
+        let Err(error) = peer else { return peer };
+        match error.raw_os_error() {
+            Some(
+                libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EINTR
+                | libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::EPROTO,
+            ) => sleep(backoff.delay(&error)).await,
+            _ => return Err(error),
+        }
+    }
+}
+
 async fn requests(listener: AsyncFd<OwnedFd>, ns: &session::Namespaces) -> io::Result<OwnedFd> {
     let mut clients = JoinSet::new();
+    // Keep the retry timer alive while existing clients finish and free descriptors.
+    let accepting = accept(&listener);
+    tokio::pin!(accepting);
     loop {
         tokio::select! {
-            peer = listener.async_io(Interest::READABLE, |fd| {
-                Ok(net::accept_with(fd, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)?)
-            }), if clients.len() < MAX_CLIENTS => {
+            peer = &mut accepting, if clients.len() < MAX_CLIENTS => {
                 clients.spawn(request(peer?));
+                accepting.set(accept(&listener));
             }
             Some(reply) = clients.join_next(), if !clients.is_empty() => {
                 if let Ok(Ok((tag, peer))) = reply {
