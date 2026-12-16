@@ -2,6 +2,7 @@
 //! apart from resolver mounts, so applications can still use host filesystem IPC.
 
 mod control;
+pub mod named;
 mod namespace;
 mod resolver;
 pub mod session;
