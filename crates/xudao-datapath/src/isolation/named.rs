@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::net::{self, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, SocketFlags};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
@@ -28,6 +29,7 @@ const DELETE: u8 = b'D';
 const ACK: u8 = b'K';
 const MAX_CLIENTS: usize = 32;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(6);
+const CLEANUP_GRACE: Duration = Duration::from_millis(500);
 const SEED_TIMEOUT: Duration = Duration::from_secs(4);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
@@ -57,7 +59,17 @@ pub fn create(mut server: Command) -> io::Result<()> {
         .take()
         .ok_or_else(|| io::Error::other("missing readiness pipe"))
         .and_then(confirm);
-    if result.is_err() {
+    if let Err(error) = &result {
+        // Slow offline preparation can leave less than SEED_TIMEOUT. Let the
+        // supervisor reap its seed and unlink its entries before forcing exit.
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+        ) && let Ok(pidfd) = pidfd_open(Pid::from_child(&child), PidfdFlags::empty())
+            && pidfd_send_signal(&pidfd, Signal::TERM).is_ok()
+        {
+            let _ = wait_readable(&pidfd, CLEANUP_GRACE);
+        }
         drop(Reap(child));
     }
     result
@@ -126,6 +138,7 @@ where
     let mut pipe = startup_pipe()?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     let mut reservation = Registry::open()
         .and_then(|r| r.reserve(name))
         .inspect_err(|e| {
@@ -138,8 +151,9 @@ where
     let mut notify = Some(pipe);
     let result = tokio::select! {
         biased;
-        _ = interrupt.recv() => return Ok(()),
-        _ = terminate.recv() => return Ok(()),
+        _ = interrupt.recv() => None,
+        _ = terminate.recv() => None,
+        _ = hangup.recv() => None,
         result = async {
             // Give the seed's reaper time to run before create's hard deadline.
             let (tun, namespaces) = timeout(SEED_TIMEOUT, session::prepare(dns)).await??;
@@ -159,7 +173,7 @@ where
                     requests(listener, &namespaces).await
                 } => peer,
             }
-        } => result,
+        } => Some(result),
     };
     // Both select futures (including the pump) have dropped. Unpublish and
     // release the name before acknowledging deletion or reporting failure.
@@ -167,7 +181,10 @@ where
     if let Some(mut pipe) = notify {
         let _ = pipe.write_all(b"SETUP");
     }
-    send(&result?, ACK)
+    if let Some(result) = result {
+        send(&result?, ACK)?;
+    }
+    Ok(())
 }
 
 fn send(peer: &OwnedFd, tag: u8) -> io::Result<()> {
