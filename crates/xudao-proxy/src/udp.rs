@@ -208,6 +208,10 @@ pub trait UdpObserver: Sync {
     /// The session returned its first valid datagram, before reply queue admission.
     fn on_reply(&self);
 
+    /// The relay's idle timer expired before the first valid reply.
+    #[cfg(target_os = "linux")]
+    fn on_idle(&self) {}
+
     /// Called at most once for unanswered QUIC Initial retries. Return `true`
     /// to retire this session, or `false` to keep relaying and await a late reply.
     fn on_unanswered_initials(&self) -> bool;
@@ -390,6 +394,10 @@ pub async fn run_queued_observed(
                     }
                 }
                 _ = &mut idle_timer => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(observer) = observer {
+                        observer.on_idle();
+                    }
                     return Err(ProxyError::Timeout(format!("UDP flow idle for {}s", idle.as_secs())));
                 }
             }
