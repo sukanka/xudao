@@ -1,0 +1,416 @@
+//! Passive path selection for one frozen Linux isolation environment.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ipnet::IpNet;
+use tokio::time::Instant;
+use xudao_config::PathObjective;
+use xudao_proxy::Target;
+use xudao_rules::Network;
+
+const MAX_TARGETS: usize = 512;
+const SAMPLE_TTL: Duration = Duration::from_secs(300);
+const COOLDOWN: Duration = Duration::from_secs(10);
+
+pub(super) struct Policy {
+    objective: PathObjective,
+    candidates: Vec<(String, u32)>,
+    history: Mutex<History>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    prefix: IpNet,
+    udp: bool,
+}
+
+impl Key {
+    fn new(target: &Target, network: Network) -> Option<Self> {
+        let ip = target.ip()?.to_canonical();
+        if target.port == 0 || ip.is_unspecified() || ip.is_multicast() {
+            return None;
+        }
+        Some(Self {
+            prefix: IpNet::new(ip, if ip.is_ipv4() { 24 } else { 48 })
+                .ok()?
+                .trunc(),
+            udp: network == Network::Udp,
+        })
+    }
+}
+
+#[derive(Default)]
+struct History {
+    targets: HashMap<Key, TargetHistory>,
+    order: VecDeque<Key>,
+}
+
+struct TargetHistory {
+    // Indices never change during the lifetime of this isolated engine.
+    leaves: Box<[Observation]>,
+    next_cold: Option<(usize, Instant)>,
+}
+
+#[derive(Clone, Default)]
+struct Observation {
+    latency: Option<(Duration, Instant)>,
+    cooling_until: Option<Instant>,
+}
+
+impl Observation {
+    fn latency(&self, now: Instant) -> Option<Duration> {
+        self.latency
+            .filter(|&(_, until)| now < until)
+            .map(|(ewma, _)| ewma)
+    }
+
+    fn record(&mut self, now: Instant, elapsed: Option<Duration>) {
+        if let Some(sample) = elapsed {
+            let ewma = self
+                .latency(now)
+                .map_or(sample, |old| (old * 3 + sample) / 4);
+            // Success on a concurrent flow must not undo a recent failure.
+            self.latency = Some((ewma, now + SAMPLE_TTL));
+        } else {
+            self.cooling_until = Some(now + COOLDOWN);
+        }
+    }
+}
+
+impl History {
+    fn target(&mut self, key: Key, count: usize) -> &mut TargetHistory {
+        // FIFO bounds both structures without a table sweep under the lock.
+        if !self.targets.contains_key(&key) {
+            if self.order.len() == MAX_TARGETS
+                && let Some(old) = self.order.pop_front()
+            {
+                self.targets.remove(&old);
+            }
+            self.order.push_back(key);
+        }
+        self.targets.entry(key).or_insert_with(|| TargetHistory {
+            leaves: vec![Observation::default(); count].into_boxed_slice(),
+            next_cold: None,
+        })
+    }
+}
+
+impl Policy {
+    pub(super) fn new(objective: PathObjective, candidates: Vec<(String, u32)>) -> Self {
+        const MAX_CANDIDATES: usize = 64;
+        // Keep one slot per canonical leaf so a duplicate cannot escape cooldown.
+        let mut unique: Vec<(String, u32)> =
+            Vec::with_capacity(candidates.len().min(MAX_CANDIDATES));
+        for (name, cost) in candidates {
+            if unique
+                .iter()
+                .any(|(leaf, _)| name.eq_ignore_ascii_case(leaf))
+            {
+                continue;
+            }
+            if unique.len() == MAX_CANDIDATES {
+                // Never silently truncate an invalid pool to a different policy.
+                unique.clear();
+                break;
+            }
+            unique.push((name, cost));
+        }
+        Self {
+            objective,
+            candidates: unique,
+            history: Mutex::default(),
+        }
+    }
+
+    pub(super) fn pick(&self, target: &Target, network: Network) -> Option<&str> {
+        let key = Key::new(target, network)?;
+        let mut history = self.history.lock().ok()?;
+        let target = history.target(key, self.candidates.len());
+        let now = Instant::now();
+        let mut ready = target
+            .leaves
+            .iter()
+            .enumerate()
+            .filter(|(_, leaf)| leaf.cooling_until.is_none_or(|until| now >= until));
+        let index = match self.objective {
+            PathObjective::Availability => ready.next()?.0,
+            PathObjective::LowestCost => ready.min_by_key(|&(i, _)| self.candidates[i].1)?.0,
+            PathObjective::LowestLatency => {
+                // None sorts before a measured latency. Rotate only cold ties so
+                // concurrent connections and one-way UDP can explore the pool.
+                let next = target
+                    .next_cold
+                    .filter(|&(_, until)| now < until)
+                    .map_or(0, |(i, _)| i);
+                let (index, leaf) = ready.min_by_key(|&(i, leaf)| {
+                    let latency = leaf.latency(now);
+                    (latency, latency.is_none() && i < next)
+                })?;
+                if leaf.latency(now).is_none() {
+                    target.next_cold = Some((index + 1, now + SAMPLE_TTL));
+                }
+                index
+            }
+        };
+        Some(&self.candidates[index].0)
+    }
+
+    pub(super) fn record(
+        &self,
+        target: &Target,
+        network: Network,
+        name: &str,
+        elapsed: Option<Duration>,
+    ) {
+        let Some(key) = Key::new(target, network) else {
+            return;
+        };
+        let Some(index) = self.candidates.iter().position(|(leaf, _)| leaf == name) else {
+            return;
+        };
+        if let Ok(mut history) = self.history.lock() {
+            let target = history.target(key, self.candidates.len());
+            target.leaves[index].record(Instant::now(), elapsed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{advance, timeout};
+    use xudao_config::Mode;
+    use xudao_proxy::{ConnectionMeta, ProxyError, TrafficHandler};
+    use xudao_rules::Network::{Tcp, Udp};
+
+    use super::*;
+    use crate::engine::{Engine, SharedState};
+
+    fn target(address: &str) -> Target {
+        Target::parse_authority(address).unwrap()
+    }
+
+    fn pair(objective: PathObjective) -> Policy {
+        Policy::new(objective, vec![("a".into(), 8), ("b".into(), 1)])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn latency_explores_pending_leaves_and_expires_each_average_independently() {
+        let policy = pair(PathObjective::LowestLatency);
+        let dst = target("192.0.2.4:53");
+        let sample = |name, ms| policy.record(&dst, Tcp, name, Some(Duration::from_millis(ms)));
+        assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        sample("a", 20);
+        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        sample("b", 20);
+        assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+        sample("a", 60); // 30 ms
+        sample("b", 40); // 25 ms
+        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        sample("a", 26); // 29 ms, still slower despite the faster latest sample.
+        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        advance(Duration::from_secs(1)).await;
+        sample("b", 25);
+        advance(SAMPLE_TTL - Duration::from_secs(1)).await;
+        assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+        sample("a", 20);
+        assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+        advance(SAMPLE_TTL).await;
+        assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_is_private_to_environment_prefix_and_transport() {
+        for (address, same, adjacent) in [
+            ("192.0.2.1:443", "192.0.2.254:53", "192.0.3.1:443"),
+            (
+                "[2001:db8:1::1]:53",
+                "[2001:db8:1:ffff::1]:443",
+                "[2001:db8:2::1]:53",
+            ),
+        ] {
+            let policy = pair(PathObjective::Availability);
+            let dst = target(address);
+            policy.record(&dst, Tcp, "a", None);
+            policy.record(&dst, Tcp, "a", Some(Duration::ZERO));
+            assert_eq!(policy.pick(&target(same), Tcp), Some("b"));
+            assert_eq!(policy.pick(&target(adjacent), Tcp), Some("a"));
+            assert_eq!(policy.pick(&dst, Udp), Some("a"));
+            assert_eq!(pair(PathObjective::Availability).pick(&dst, Tcp), Some("a"));
+            policy.record(&dst, Tcp, "b", None);
+            advance(COOLDOWN - Duration::from_millis(1)).await;
+            assert_eq!(policy.pick(&dst, Tcp), None);
+            advance(Duration::from_millis(1)).await;
+            assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+        }
+    }
+
+    #[test]
+    fn cost_and_availability_keep_stable_priorities_without_exploration() {
+        let dst = target("192.0.2.3:80");
+        for (objective, best, next) in [
+            (PathObjective::Availability, "a", "b"),
+            (PathObjective::LowestCost, "b", "c"),
+        ] {
+            let policy = Policy::new(
+                objective,
+                vec![("a".into(), u32::MAX), ("b".into(), 0), ("c".into(), 0)],
+            );
+            policy.record(&dst, Udp, best, Some(Duration::from_secs(1)));
+            for _ in 0..3 {
+                assert_eq!(policy.pick(&dst, Udp), Some(best));
+            }
+            policy.record(&dst, Udp, best, None);
+            assert_eq!(policy.pick(&dst, Udp), Some(next));
+        }
+    }
+
+    #[test]
+    fn duplicate_leaves_share_cooldown_and_an_oversized_pool_fails_closed() {
+        let dst = target("192.0.2.4:53");
+        let policy = Policy::new(
+            PathObjective::Availability,
+            vec![("a".into(), 0), ("A".into(), 0)],
+        );
+        policy.record(&dst, Tcp, "a", None);
+        assert_eq!(policy.pick(&dst, Tcp), None);
+        let candidates = (0..65).map(|i| (i.to_string(), 0)).collect();
+        let oversized = Policy::new(PathObjective::Availability, candidates);
+        assert_eq!(oversized.pick(&dst, Udp), None);
+    }
+
+    #[test]
+    fn observations_and_fifo_are_bounded_under_prefix_churn() {
+        let policy = pair(PathObjective::Availability);
+        for i in 0..=MAX_TARGETS {
+            let dst = target(&format!("10.{}.{}.7:80", i / 256, i % 256));
+            policy.pick(&dst, Tcp);
+            policy.record(&dst, Tcp, "a", None);
+        }
+        let history = policy.history.lock().unwrap();
+        assert_eq!(history.targets.len(), MAX_TARGETS);
+        assert_eq!(history.order.len(), MAX_TARGETS);
+        assert!(
+            !history
+                .targets
+                .contains_key(&Key::new(&target("10.0.0.7:80"), Tcp).unwrap())
+        );
+    }
+
+    fn engine(policy: Policy, port: u16) -> Engine {
+        let config = xudao_config::parse_mihomo(&format!(
+            "mixed-port: 7890
+proxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: {port}}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: {port}}}
+rules: ['MATCH,a']"
+        ))
+        .unwrap()
+        .config;
+        let shared = SharedState {
+            isolated_exec: true,
+            isolated_policy: Some(policy),
+            ..SharedState::new()
+        };
+        Engine::with_shared(config, Arc::new(shared)).unwrap()
+    }
+
+    fn meta() -> ConnectionMeta {
+        ConnectionMeta {
+            inbound: "exec".into(),
+            inbound_port: 0,
+            source: "192.0.2.1:1234".parse().unwrap(),
+            client_remote: None,
+            process: None,
+        }
+    }
+
+    async fn socks_request(listener: &TcpListener, expected: [u8; 10]) -> TcpStream {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        peer.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        peer.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0; 10];
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, expected);
+        peer
+    }
+
+    #[tokio::test]
+    async fn tcp_records_socks_refusal_and_setup_before_relay_finishes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = engine(pair(PathObjective::Availability), addr.port());
+        let policy = engine.shared.isolated_policy().unwrap();
+        let dst = target("192.0.2.42:53");
+        timeout(Duration::from_secs(5), async {
+            for refused in [true, false] {
+                let mut app = TcpStream::connect(addr).await.unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let connect = engine.handle_tcp(dst.clone(), Box::new(stream), meta());
+                let proxy = async {
+                    let mut peer =
+                        socks_request(&listener, [5, 1, 0, 1, 192, 0, 2, 42, 0, 53]).await;
+                    if refused {
+                        peer.write_all(&[5, 5, 0, 1]).await.unwrap();
+                        return;
+                    }
+                    peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1])
+                        .await
+                        .unwrap();
+                    peer.write_u8(42).await.unwrap();
+                    assert_eq!(app.read_u8().await.unwrap(), 42);
+                    drop(app);
+                    let key = Key::new(&dst, Tcp).unwrap();
+                    let history = policy.history.lock().unwrap();
+                    assert!(history.targets[&key].leaves[1].latency.is_some());
+                };
+                let (result, ()) = tokio::join!(connect, proxy);
+                if refused {
+                    assert!(matches!(result, Err(ProxyError::Protocol(_))));
+                    assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+                } else {
+                    result.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn only_a_checked_pick_can_route_even_with_a_valid_fallback_rule() {
+        let state = engine(pair(PathObjective::LowestCost), 1080).current();
+        let dst = target("192.0.2.1:53");
+        let route =
+            |dst: &Target| state.resolve_policy(Mode::Rule, dst, Udp, Some(("a", "Match".into())));
+        let chosen = route(&dst).unwrap();
+        assert_eq!(chosen.outbound_name, "b");
+        assert!(chosen.udp.is_none() && chosen.groups.is_empty());
+        let mut zero_port = dst.clone();
+        zero_port.port = 0;
+        for invalid in [target("example.test:53"), target("[::]:53"), zero_port] {
+            assert!(matches!(route(&invalid), Err(ProxyError::Rejected)));
+        }
+        let policy = state.shared.isolated_policy().unwrap();
+        for name in ["a", "b"] {
+            policy.record(&dst, Udp, name, None);
+        }
+        assert!(matches!(route(&dst), Err(ProxyError::Rejected)));
+        for name in ["missing", "DIRECT", "REJECT", "GLOBAL"] {
+            let policy = Policy::new(PathObjective::Availability, vec![(name.into(), 0)]);
+            let state = engine(policy, 1080).current();
+            assert!(matches!(
+                state.resolve_policy(Mode::Direct, &dst, Tcp, None),
+                Err(ProxyError::Rejected)
+            ));
+        }
+    }
+}
