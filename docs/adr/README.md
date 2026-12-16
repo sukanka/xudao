@@ -38,6 +38,8 @@ configuration schema, security boundaries, licensing, and dependency choices.
 
 - [0061: Linux domain-aware network policy](0061-linux-domain-routing.md)
 - [0062: Isolated application networking with `xudao exec` on Linux](0062-linux-isolated-exec.md)
+- [0063: Named rootless network namespaces on Linux](0063-named-linux-netns.md)
+- [0064: Constrained egress selection for isolated Linux flows](0064-isolated-policy.md)
 
 ## DNS
 
