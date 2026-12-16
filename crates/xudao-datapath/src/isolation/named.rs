@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -105,6 +106,10 @@ fn confirm(mut pipe: std::process::ChildStdout) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "invalid namespace name",
         )),
+        b"ISOLATED" => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot create a named namespace inside xudao isolation",
+        )),
         b"REGISTRY" => Err(io::Error::other(
             "cannot open private namespace registry under XDG_RUNTIME_DIR",
         )),
@@ -137,6 +142,12 @@ where
     P: Future<Output = io::Result<()>>,
 {
     let mut pipe = startup_pipe()?;
+    // A nested seed would have the wrong parent user namespace for host joins.
+    // Only xudao's private /run carries this marker, including for one-shot exec.
+    if Path::new("/run/.xudao-isolated").try_exists()? {
+        pipe.write_all(b"ISOLATED")?;
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
