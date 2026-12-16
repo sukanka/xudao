@@ -915,6 +915,7 @@ pub(crate) fn parse_with_files(
             )));
         }
         let key_file_base = if files.embedded() { None } else { base };
+        let udp = proxy.udp;
         if let Some(outbound) = convert_proxy(
             proxy,
             key_file_base,
@@ -922,6 +923,7 @@ pub(crate) fn parse_with_files(
             &mut stats,
             &mut warnings,
         )? {
+            files.record_outbound_udp(&name, udp);
             stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
             outbounds.insert(name, outbound);
         }
@@ -1051,6 +1053,7 @@ pub(crate) fn parse_with_files(
         rules,
         routing: native.routing.unwrap_or_default(),
         policies: native.policies.unwrap_or_default(),
+        isolated_udp_disabled: std::mem::take(&mut files.isolated_udp_disabled),
         dns,
         proxy_providers,
         rule_providers,
@@ -2334,9 +2337,11 @@ fn convert_proxy_providers(
             }
 
             proxy.name = final_name.clone();
+            let udp = proxy.udp;
             if let Some(outbound) =
                 convert_proxy(proxy, None, global_client_fingerprint, stats, warnings)?
             {
+                files.record_outbound_udp(&final_name, udp);
                 stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
                 outbounds.insert(final_name.clone(), outbound);
                 nodes.push(final_name);
@@ -3992,6 +3997,19 @@ rules: ['MATCH,vm']
 "#;
         let error = parse(config).expect_err("max-connections exceeds the supported cap");
         assert!(error.to_string().contains("smux.max-connections"));
+    }
+
+    #[test]
+    fn ordinary_socks5_conversion_preserves_udp_defaults() {
+        let yaml = r#"
+mixed-port: 7890
+proxies: [{name: Edge, type: socks5, server: 127.0.0.1, port: 1080, udp: false}]
+rules: ['MATCH,Edge']
+"#;
+        let disabled = parse(yaml).unwrap();
+        let omitted = parse(&yaml.replace(", udp: false", "")).unwrap();
+        assert_eq!(disabled.config, omitted.config);
+        assert_eq!(disabled.warnings, omitted.warnings);
     }
 
     #[test]

@@ -1030,6 +1030,10 @@ pub struct Config {
     /// Up to 64 isolated Linux policies keyed by original spelling, unique ignoring
     /// ASCII case. Policy, path and metadata names are limited to 4096 bytes each.
     pub policies: BTreeMap<String, PathPolicy>,
+    /// Canonical outbound names with explicit `udp = false` in Linux offline snapshots.
+    /// Only isolated launches consult this, independently of transport support.
+    #[doc(hidden)]
+    pub isolated_udp_disabled: BTreeSet<String>,
     pub dns: DnsConfig,
     pub geoip_path: Option<PathBuf>,
     pub geosite_path: Option<PathBuf>,
@@ -1085,6 +1089,7 @@ impl Default for Config {
             rules: Vec::new(),
             routing: RoutingConfig::default(),
             policies: BTreeMap::new(),
+            isolated_udp_disabled: BTreeSet::new(),
             dns: DnsConfig::default(),
             geoip_path: None,
             geosite_path: None,

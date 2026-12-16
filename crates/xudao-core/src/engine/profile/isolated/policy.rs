@@ -121,7 +121,7 @@ pub(super) fn freeze(prepared: &PreparedConfig, name: &str) -> Result<FrozenPoli
     let mut outbounds = BTreeMap::new();
     let mut candidates = Vec::new();
     for (name, proxy) in expansion.leaves {
-        validate_endpoint(proxy)?;
+        validate_endpoint(config, name, proxy)?;
         let Some(cost) = eligible_cost(policy, name) else {
             continue;
         };

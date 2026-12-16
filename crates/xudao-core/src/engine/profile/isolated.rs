@@ -37,7 +37,7 @@ impl ProfileStore {
     ) -> Result<(Arc<dyn TrafficHandler>, IpAddr), CoreError> {
         let (name, proxy) = selected_proxy(prepared, selector)?;
         let config = &prepared.loaded.config;
-        let handler = Isolated::new(name, proxy, config.max_tcp_connections)?;
+        let handler = Isolated::new(config, name, proxy)?;
         let dns = child_dns(&config.dns, dns)?;
         Ok((Arc::new(handler), dns))
     }
@@ -180,7 +180,7 @@ fn udp_required() -> CoreError {
     CoreError::InvalidConfig("exec requires a UDP-capable proxy [exec-proxy-udp]".into())
 }
 
-fn validate_endpoint(proxy: &Outbound) -> Result<(), CoreError> {
+fn validate_endpoint(config: &Config, name: &str, proxy: &Outbound) -> Result<(), CoreError> {
     let (server, port) = match proxy {
         Outbound::Direct | Outbound::Reject => {
             return Err(CoreError::InvalidConfig(
@@ -201,8 +201,8 @@ fn validate_endpoint(proxy: &Outbound) -> Result<(), CoreError> {
             "exec requires a dialable literal proxy IP and port [exec-proxy-endpoint]".into(),
         ));
     }
-    // Check transport-specific capability locally before any policy filtering.
-    if !convert_outbound(proxy)?.supports_udp() {
+    // Both the effective declaration and the transport must permit UDP before filtering.
+    if config.isolated_udp_disabled.contains(name) || !convert_outbound(proxy)?.supports_udp() {
         return Err(udp_required());
     }
     Ok(())
@@ -216,16 +216,12 @@ struct Isolated {
 }
 
 impl Isolated {
-    fn new(
-        name: &str,
-        proxy: &Outbound,
-        max_tcp_connections: Option<usize>,
-    ) -> Result<Self, CoreError> {
-        validate_endpoint(proxy)?;
+    fn new(config: &Config, name: &str, proxy: &Outbound) -> Result<Self, CoreError> {
+        validate_endpoint(config, name, proxy)?;
         let config = Self::config(
             name.to_owned(),
             [(name.to_owned(), proxy.clone())].into(),
-            max_tcp_connections,
+            config.max_tcp_connections,
         );
         let shared = SharedState {
             isolated_exec: true,
@@ -369,6 +365,8 @@ max-tcp-connections: 1
 profile: {store-selected: true, store-fake-ip: true}
 proxies:
   - {name: Edge, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: TcpOnly, type: socks5, server: 127.0.0.1, port: 1082, udp: false}
+  - {name: TcpVmess, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-0000-0000-000000000001, udp: false}
   - {name: Bypass, type: direct}
   - {name: Block, type: reject}
   - {name: Web, type: http, server: 127.0.0.1, port: 8080}
@@ -415,6 +413,8 @@ rules: ['MATCH,DIRECT']
             ("Named", "endpoint"),
             ("Invalid", "endpoint"),
             ("Web", "udp"),
+            ("tcponly", "udp"),
+            ("TcpVmess", "udp"),
             ("Disabled", "udp"),
             ("Indirect", "automatic"),
             ("Backup", "automatic"),
@@ -504,7 +504,7 @@ rules: ['MATCH,GLOBAL']
         let prepared = offline(dir.path(), "profile.yaml", yaml).await;
         let (name, proxy) = selected_proxy(&prepared, "outer").unwrap();
         assert_eq!(name, "Chosen");
-        let isolated = Isolated::new(name, proxy, None).unwrap();
+        let isolated = Isolated::new(&prepared.loaded.config, name, proxy).unwrap();
         assert!(isolated.state.groups.is_empty());
         assert_eq!(isolated.state.outbounds.len(), 1);
         assert!(isolated.state.outbounds.contains_key("Chosen"));

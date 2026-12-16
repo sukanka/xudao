@@ -791,7 +791,7 @@ pub(crate) fn convert_inbounds(
 pub(crate) fn convert_outbounds(
     entries: BTreeMap<String, toml::Table>,
     base: Option<&Path>,
-    files: &ProviderFiles<'_>,
+    files: &mut ProviderFiles<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Outbound>, ConfigError> {
     let mut outbounds = BTreeMap::new();
@@ -802,7 +802,9 @@ pub(crate) fn convert_outbounds(
             )));
         }
         let key_file_base = if files.embedded() { None } else { base };
+        let udp = outbound.get("udp").and_then(toml::Value::as_bool);
         let outbound = convert_outbound(outbound, &name, key_file_base, warnings)?;
+        files.record_outbound_udp(&name, udp);
         if outbound.skips_certificate_verification() {
             warnings.push(format!(
                 "outbound `{name}` enables skip_cert_verify and disables TLS certificate verification"
@@ -1036,6 +1038,7 @@ pub(crate) fn parse_with_files(
         rules,
         routing: raw.routing.unwrap_or_default(),
         policies: raw.policies.unwrap_or_default(),
+        isolated_udp_disabled: std::mem::take(&mut files.isolated_udp_disabled),
         dns,
         rule_providers,
         rule_provider_caches,

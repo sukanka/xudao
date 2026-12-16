@@ -182,6 +182,7 @@ pub(crate) struct ProviderFiles<'a> {
     bootstrap_config: Option<Config>,
     pub(crate) selections: Option<BTreeMap<String, String>>,
     pub(crate) ignored_group_defaults: BTreeSet<String>,
+    pub(crate) isolated_udp_disabled: BTreeSet<String>,
     selection_error: Option<&'static str>,
     selections_loaded: bool,
     capture: bool,
@@ -215,6 +216,7 @@ impl<'a> ProviderFiles<'a> {
             bootstrap_config: None,
             selections: Some(BTreeMap::new()),
             ignored_group_defaults: BTreeSet::new(),
+            isolated_udp_disabled: BTreeSet::new(),
             selection_error: None,
             selections_loaded: false,
             capture: false,
@@ -238,6 +240,23 @@ impl<'a> ProviderFiles<'a> {
 
     pub(crate) fn embedded(&self) -> bool {
         self.embedded
+    }
+
+    fn cache_only(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.bootstrap, Some(SeedFetcher::CacheOnly(_)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn record_outbound_udp(&mut self, name: &str, udp: Option<bool>) {
+        if udp == Some(false) && self.cache_only() {
+            self.isolated_udp_disabled.insert(name.to_owned());
+        }
     }
 
     pub(crate) fn check_definition(&self, kind: &str, has_url: bool) -> Result<(), ConfigError> {
@@ -323,8 +342,7 @@ impl<'a> ProviderFiles<'a> {
             return Ok(());
         }
 
-        #[cfg(target_os = "linux")]
-        if matches!(self.bootstrap, Some(SeedFetcher::CacheOnly(_))) {
+        if self.cache_only() {
             return Err(ConfigError::Invalid(format!(
                 "offline check requires a cache for {kind} {name:?} at {} [provider-cache-missing]",
                 path.display()

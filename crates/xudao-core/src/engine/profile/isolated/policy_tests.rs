@@ -200,6 +200,71 @@ async fn filtering_cannot_mask_forbidden_or_unsupported_paths() {
 }
 
 #[tokio::test]
+async fn isolated_udp_opt_out_follows_replacements_and_prefixed_provider_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let store = ProfileStore::new(base);
+    fs::write(
+        base.join("nodes.yaml"),
+        "proxies: [{name: Edge, type: socks5, server: 127.0.0.1, port: 1080, udp: false}]",
+    )
+    .unwrap();
+    fs::write(
+        base.join("profile.yaml"),
+        r#"
+mixed-port: 7890
+proxies:
+  - {name: Edge, type: socks5, server: 127.0.0.1, port: 1081, udp: true}
+  - {name: Off, type: socks5, server: 127.0.0.1, port: 1082, udp: false}
+  - {name: Reset, type: socks5, server: 127.0.0.1, port: 1083, udp: false}
+  - {name: Override, type: socks5, server: 127.0.0.1, port: 1084, udp: true}
+proxy-providers:
+  local: {type: file, path: nodes.yaml, override: {additional-prefix: 'Sub-'}}
+proxy-groups:
+  - {name: Pick, type: select, use: [local]}
+dns: {nameserver: [192.0.2.53]}
+rules: ['MATCH,DIRECT']
+"#,
+    )
+    .unwrap();
+    let path = base.join("config.toml");
+    fs::write(
+        &path,
+        r#"
+version = 1
+include = 'profile.yaml'
+outbounds.RESET = { type = 'socks5', server = '127.0.0.1', port = 1085 }
+outbounds.override = { type = 'socks5', server = '127.0.0.1', port = 1086, udp = false }
+policy.included = { allowed_paths = ['Edge', 'oFF'], max_cost = 1, costs = { Edge = 1 } }
+policy.replaced.allowed_paths = ['OVERRIDE']
+policy.provider.allowed_paths = ['pICK']
+policy.usable.allowed_paths = ['edge', 'reset']
+"#,
+    )
+    .unwrap();
+    let prepared = prepare_config_offline(path, base.into()).await.unwrap();
+    fs::remove_file(base.join("nodes.yaml")).unwrap();
+    let daemon = store.build_engine(&prepared).unwrap();
+    assert!(daemon.current().outbounds["Off"].udp.is_some());
+    for selector in ["off", "Override", "sUB-eDGE", "pick"] {
+        rejects(
+            store.build_isolated(&prepared, selector, None),
+            "[exec-proxy-udp]",
+        );
+    }
+    for policy in ["included", "replaced", "provider"] {
+        rejects(
+            store.build_isolated_policy(&prepared, policy, None),
+            "[exec-proxy-udp]",
+        );
+    }
+    assert_eq!(
+        freeze(&prepared, "usable").unwrap().candidates,
+        [("Edge".into(), 0), ("RESET".into(), 0)]
+    );
+}
+
+#[tokio::test]
 async fn unreadable_selections_and_dropped_defaults_do_not_fall_back_to_first() {
     let dir = tempfile::tempdir().unwrap();
     let store = ProfileStore::new(dir.path());
