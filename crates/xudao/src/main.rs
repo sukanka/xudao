@@ -9,11 +9,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Context;
+#[cfg(target_os = "linux")]
+use clap::{Args, builder::NonEmptyStringValueParser};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use xudao_common::init_logging;
 use xudao_core::{
     CoreError, ProfileStore, prepare_config, prepare_config_for_run, prepare_config_offline,
+};
+#[cfg(target_os = "linux")]
+use xudao_datapath::{
+    isolation::{self, named, session},
+    tun,
 };
 
 #[derive(Debug, Parser)]
@@ -44,21 +51,30 @@ enum Command {
         #[arg(short = 'f', long = "config")]
         config: PathBuf,
     },
-    /// Run a program in a private network namespace through one proxy.
+    /// Manage named private network namespaces.
     #[cfg(target_os = "linux")]
-    Exec {
-        /// Path to a TOML or mihomo YAML configuration file.
-        #[arg(short = 'f', long = "config", value_name = "FILE")]
-        config: PathBuf,
-        /// Data directory for cached providers and saved proxy selections.
-        #[arg(short = 'd', long = "directory", value_name = "DATA")]
-        directory: Option<PathBuf>,
-        /// Proxy or select group to pin for this invocation.
-        #[arg(long = "proxy", value_name = "NAME")]
-        selector: String,
-        /// DNS server IP (defaults to the first usable plain nameserver).
+    #[command(subcommand)]
+    Netns(Netns),
+    #[cfg(target_os = "linux")]
+    #[command(name = "__netns-serve", hide = true, disable_help_flag = true)]
+    NetnsServe(NamedProfile),
+    #[cfg(target_os = "linux")]
+    #[command(name = "__netns-seed", hide = true)]
+    NetnsSeed {
         #[arg(long, value_name = "IP")]
-        dns: Option<IpAddr>,
+        dns: IpAddr,
+    },
+    /// Run a program in a new or named private network namespace.
+    #[cfg(target_os = "linux")]
+    #[command(
+        override_usage = "xudao exec -f FILE [-d DATA] (--proxy NAME | --policy NAME) [--dns IP] -- PROGRAM [ARGS]...\n       xudao exec --netns NAME -- PROGRAM [ARGS]..."
+    )]
+    Exec {
+        /// Join a named namespace with its existing egress and DNS settings.
+        #[arg(long, value_name = "NAME", conflicts_with = "profile", value_parser = NonEmptyStringValueParser::new())]
+        netns: Option<String>,
+        #[command(flatten)]
+        profile: Option<IsolatedProfile>,
         /// Program and arguments to run after `--`.
         #[arg(last = true, required = true, value_name = "PROGRAM")]
         command: Vec<OsString>,
@@ -88,34 +104,92 @@ enum Command {
     },
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Subcommand)]
+enum Netns {
+    /// Start a namespace with a fixed offline profile.
+    Create(NamedProfile),
+    /// Print live namespace names, one per line.
+    List,
+    /// Disconnect a namespace and release its name.
+    Delete { name: String },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Args)]
+struct NamedProfile {
+    name: String,
+    #[command(flatten)]
+    profile: IsolatedProfile,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Args)]
+#[group(id = "profile")]
+struct IsolatedProfile {
+    /// Path to a TOML or mihomo YAML configuration file.
+    #[arg(short = 'f', long, value_name = "FILE", requires = "egress")]
+    config: PathBuf,
+    /// Data directory for cached providers and saved proxy selections.
+    #[arg(short = 'd', long, value_name = "DATA")]
+    directory: Option<PathBuf>,
+    /// Proxy or select group to pin.
+    #[arg(long, value_name = "NAME", group = "egress", value_parser = NonEmptyStringValueParser::new())]
+    proxy: Option<String>,
+    /// Named policy for selecting an eligible proxy per flow.
+    #[arg(long, value_name = "NAME", group = "egress", value_parser = NonEmptyStringValueParser::new())]
+    policy: Option<String>,
+    /// DNS server IP (defaults to the first usable plain nameserver).
+    #[arg(long, value_name = "IP")]
+    dns: Option<IpAddr>,
+}
+
 fn cli_error(error: clap::Error) -> ! {
-    // Clap can quote a sensitive value or a program supplied without `--`.
     #[cfg(target_os = "linux")]
     if error.use_stderr()
-        && let Some(name) = std::env::args_os().nth(1)
-        && (name == "exec" || name == "__exec-child")
+        && let Some(redacted) = isolation_error(&error, std::env::args_os().skip(1))
     {
-        use clap::CommandFactory;
-        use clap::error::{ContextKind, ErrorKind};
-
-        let mut cli = Cli::command();
-        cli.build();
-        if let Some(cmd) = cli.find_subcommand_mut(name) {
-            let kind = error.kind();
-            let message = match (kind, error.get(ContextKind::InvalidArg)) {
-                (ErrorKind::MissingRequiredArgument, Some(args)) => format!("missing {args}"),
-                (ErrorKind::InvalidValue | ErrorKind::ValueValidation, Some(arg)) => {
-                    format!("invalid or missing value for {arg}")
-                }
-                (ErrorKind::UnknownArgument, _) => {
-                    "unexpected argument, use -- before the program".into()
-                }
-                _ => kind.to_string(),
-            };
-            cmd.error(kind, format!("{message} [exec-usage]")).exit();
-        }
+        redacted.exit();
     }
     error.exit()
+}
+
+// Clap can quote a sensitive value or a program supplied without `--`.
+#[cfg(target_os = "linux")]
+fn isolation_error(
+    error: &clap::Error,
+    mut args: impl Iterator<Item = OsString>,
+) -> Option<clap::Error> {
+    use clap::CommandFactory;
+    use clap::error::{ContextKind, ErrorKind};
+
+    let name = args.next()?;
+    let code = match name.to_str()? {
+        "exec" | "__exec-child" => "exec-usage",
+        "netns" | "__netns-seed" | "__netns-serve" => "netns-usage",
+        _ => return None,
+    };
+    let kind = error.kind();
+    let message = match (kind, error.get(ContextKind::InvalidArg)) {
+        (ErrorKind::MissingRequiredArgument, Some(args)) => format!("missing {args}"),
+        (ErrorKind::InvalidValue | ErrorKind::ValueValidation, Some(arg)) => {
+            format!("invalid or missing value for {arg}")
+        }
+        (ErrorKind::UnknownArgument, _) if code == "exec-usage" => {
+            "unexpected argument, use -- before the program".into()
+        }
+        _ => kind.to_string(),
+    };
+    let mut cli = Cli::command();
+    cli.build();
+    let cmd = cli.find_subcommand_mut(&name)?;
+    let message = format!("{message} [{code}]");
+    if name == "netns"
+        && let Some(action) = args.next().and_then(|arg| cmd.find_subcommand_mut(arg))
+    {
+        return Some(action.error(kind, message));
+    }
+    Some(cmd.error(kind, message))
 }
 
 fn main() -> anyhow::Result<ExitCode> {
@@ -132,19 +206,56 @@ fn main() -> anyhow::Result<ExitCode> {
             anyhow::bail!("expected a nonempty program after -- [exec-program]");
         }
         #[cfg(target_os = "linux")]
+        // Set up or enter namespaces before any runtime or worker threads exist.
         Command::ExecChild { dns, command } => {
-            // Namespace setup must run before any runtime or worker threads exist.
-            xudao_datapath::isolation::child(dns, command)
+            isolation::child(dns, command)
                 .context("failed to launch isolated program [exec-child]")?;
         }
         #[cfg(target_os = "linux")]
+        Command::NetnsSeed { dns } => {
+            session::seed(dns).context("failed to initialize namespace [netns-seed]")?;
+        }
+        #[cfg(target_os = "linux")]
+        Command::Netns(action) => match action {
+            Netns::Create(_) => {
+                let exe = std::env::current_exe().context("failed to locate xudao [netns-exe]")?;
+                let mut server = std::process::Command::new(exe);
+                // Both entry points parse NamedProfile. Replay only the validated
+                // arguments after `xudao netns create`, preserving raw path bytes.
+                server
+                    .arg("__netns-serve")
+                    .args(std::env::args_os().skip(3));
+                named::create(server).context("failed to create namespace [netns-create]")?;
+            }
+            Netns::List => {
+                use std::io::{self, Write};
+
+                let mut stdout = io::stdout().lock();
+                for name in named::list().context("failed to list namespaces [netns-list]")? {
+                    writeln!(stdout, "{name}")
+                        .context("failed to write namespace name [netns-write]")?;
+                }
+            }
+            Netns::Delete { name } => {
+                named::delete(&name).context("failed to delete namespace [netns-delete]")?;
+            }
+        },
+        #[cfg(target_os = "linux")]
+        Command::NetnsServe(NamedProfile { name, profile }) => {
+            return isolated(profile, Launch::Serve(name));
+        }
+        #[cfg(target_os = "linux")]
         Command::Exec {
-            config,
-            directory,
-            selector,
-            dns,
+            netns,
+            profile,
             command,
-        } => return exec(config, directory, selector, dns, command),
+        } => match (netns, profile) {
+            (Some(name), None) => {
+                named::join(&name, command).context("failed to join namespace [netns-join]")?;
+            }
+            (None, Some(profile)) => return isolated(profile, Launch::Exec(command)),
+            _ => anyhow::bail!("expected a profile or --netns [exec-usage]"),
+        },
         Command::Run { directory, config } => run(config, directory)?,
         Command::Check {
             directory,
@@ -202,33 +313,45 @@ fn config_load_error(error: CoreError, redact: bool) -> CoreError {
 }
 
 #[cfg(target_os = "linux")]
+enum Launch {
+    Exec(Vec<OsString>),
+    Serve(String),
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::main]
-async fn exec(
-    path: PathBuf,
-    directory: Option<PathBuf>,
-    selector: String,
-    dns: Option<IpAddr>,
-    command: Vec<OsString>,
-) -> anyhow::Result<ExitCode> {
+async fn isolated(profile: IsolatedProfile, launch: Launch) -> anyhow::Result<ExitCode> {
+    // The supervisor's stdout belongs to named::serve. Preparation failures
+    // close the readiness pipe without publishing the name or emitting logs.
     let (handler, dns) = {
-        let base = base_directory(&path, directory);
-        let profile = ProfileStore::new(&base);
-        let prepared = prepare_config_offline(path, base)
+        let base = base_directory(&profile.config, profile.directory);
+        let store = ProfileStore::new(&base);
+        let prepared = prepare_config_offline(profile.config, base)
             .await
             .map_err(|error| config_load_error(error, true))
             .context("failed to load offline configuration [exec-config]")?;
-        profile
-            .build_isolated(&prepared, &selector, dns)
-            .context("failed to prepare isolated networking [exec-prepare]")?
+        match (profile.proxy, profile.policy) {
+            (Some(name), None) => store.build_isolated(&prepared, &name, profile.dns),
+            (None, Some(name)) => store.build_isolated_policy(&prepared, &name, profile.dns),
+            _ => anyhow::bail!("expected exactly one of --proxy or --policy [exec-usage]"),
+        }
+        .context("failed to prepare isolated networking [exec-prepare]")?
     };
-    drop(selector);
-
-    let status = xudao_datapath::isolation::run(dns, command, move |file| {
-        xudao_datapath::tun::start_isolated(file, handler)
-    })
-    .await
-    .context("failed to run isolated program [exec-run]")?;
-    Ok(command_exit_code(status))
+    let start = move |file| tun::start_isolated(file, handler);
+    match launch {
+        Launch::Exec(command) => {
+            let status = isolation::run(dns, command, start)
+                .await
+                .context("failed to run isolated program [exec-run]")?;
+            Ok(command_exit_code(status))
+        }
+        Launch::Serve(name) => {
+            named::serve(&name, dns, start)
+                .await
+                .context("failed to serve namespace [netns-serve]")?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -422,11 +545,81 @@ mod tests {
     use super::*;
 
     const EXEC: &[&str] = &["xudao", "exec", "-f", "config.yaml", "--proxy", "Edge"];
+    const POLICY: &[&str] = &["xudao", "exec", "-f", "config.toml", "--policy", "work"];
+    const JOIN: &[&str] = &["xudao", "exec", "--netns", "blue"];
     const CHILD: &[&str] = &["xudao", "__exec-child", "--dns", "192.0.2.53"];
 
     #[test]
+    fn profile_requires_a_config_and_exactly_one_selector() {
+        for (prefix, suffix) in [
+            (&["xudao", "exec"][..], &["--", "program"][..]),
+            (&["xudao", "netns", "create", "blue"], &[]),
+            (&["xudao", "__netns-serve", "blue"], &[]),
+        ] {
+            let parse =
+                |args: &[&str]| Cli::try_parse_from(prefix.iter().chain(args).chain(suffix));
+            for selector in ["--proxy", "--policy"] {
+                assert!(parse(&[selector, "work"]).is_err());
+                assert!(parse(&["-f", "file", selector, ""]).is_err());
+                parse(&[
+                    "-f",
+                    "file",
+                    "-d",
+                    "data",
+                    selector,
+                    "work",
+                    "--dns",
+                    "2001:db8::1",
+                ])
+                .unwrap();
+            }
+            assert!(parse(&[]).is_err());
+            assert!(parse(&["-f", "file"]).is_err());
+            assert!(parse(&["-f", "file", "--proxy", "Edge", "--policy", "work"]).is_err());
+        }
+    }
+
+    #[test]
+    fn join_rejects_all_profile_options() {
+        for option in [
+            ["-f", "file"],
+            ["-d", "data"],
+            ["--proxy", "Edge"],
+            ["--policy", "work"],
+            ["--dns", "192.0.2.53"],
+        ] {
+            let args = JOIN.iter().chain(&option).chain(&["--", "program"]);
+            assert!(Cli::try_parse_from(args).is_err(), "{option:?}");
+        }
+    }
+
+    #[test]
+    fn isolation_errors_omit_unexpected_programs_and_values() {
+        for prefix in [
+            EXEC,
+            POLICY,
+            JOIN,
+            CHILD,
+            &["xudao", "exec", "--dns"],
+            &[
+                "xudao", "netns", "create", "blue", "-f", "file", "--proxy", "Edge", "--",
+            ],
+            &["xudao", "__netns-seed", "--dns"],
+        ] {
+            let args = prefix
+                .iter()
+                .copied()
+                .chain(["private-marker"])
+                .map(OsString::from);
+            let error = Cli::try_parse_from(args.clone()).unwrap_err();
+            let diagnostic = isolation_error(&error, args.skip(1)).unwrap().to_string();
+            assert!(!diagnostic.contains("private-marker"), "{diagnostic}");
+        }
+    }
+
+    #[test]
     fn exec_and_child_require_a_program_after_the_separator() {
-        for prefix in [EXEC, CHILD] {
+        for prefix in [EXEC, POLICY, JOIN, CHILD] {
             for suffix in [&[][..], &["--"], &["program"]] {
                 assert!(Cli::try_parse_from(prefix.iter().chain(suffix)).is_err());
             }
@@ -442,7 +635,7 @@ mod tests {
             "".into(),
             OsString::from_vec(vec![0xfe]),
         ];
-        for prefix in [EXEC, CHILD] {
+        for prefix in [EXEC, POLICY, JOIN, CHILD] {
             let args = prefix
                 .iter()
                 .copied()
