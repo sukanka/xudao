@@ -12,6 +12,7 @@ use xudao_rules::Network;
 
 const MAX_TARGETS: usize = 512;
 const SAMPLE_TTL: Duration = Duration::from_secs(300);
+const COLD_RETRY: Duration = Duration::from_secs(10);
 const COOLDOWN: Duration = Duration::from_secs(10);
 
 pub(super) struct Policy {
@@ -56,6 +57,7 @@ struct TargetHistory {
 #[derive(Clone, Default)]
 struct Observation {
     latency: Option<(Duration, Instant)>,
+    explore_after: Option<Instant>,
     cooling_until: Option<Instant>,
 }
 
@@ -138,17 +140,19 @@ impl Policy {
             PathObjective::Availability => ready.next()?.0,
             PathObjective::LowestCost => ready.min_by_key(|&(i, _)| self.candidates[i].1)?.0,
             PathObjective::LowestLatency => {
-                // None sorts before a measured latency. Rotate only cold ties so
-                // concurrent connections and one-way UDP can explore the pool.
+                // Try an unmeasured leaf once per interval ahead of measured
+                // paths. Pending or one-way flows never make a leaf unavailable.
                 let next = target
                     .next_cold
                     .filter(|&(_, until)| now < until)
                     .map_or(0, |(i, _)| i);
                 let (index, leaf) = ready.min_by_key(|&(i, leaf)| {
                     let latency = leaf.latency(now);
-                    (latency, latency.is_none() && i < next)
+                    let recent = latency.is_none() && leaf.explore_after.is_some_and(|at| now < at);
+                    (recent, latency, latency.is_none() && i < next)
                 })?;
                 if leaf.latency(now).is_none() {
+                    target.leaves[index].explore_after = Some(now + COLD_RETRY);
                     target.next_cold = Some((index + 1, now + SAMPLE_TTL));
                 }
                 index
@@ -266,10 +270,12 @@ mod tests {
         let policy = pair(PathObjective::LowestLatency);
         let dst = target("192.0.2.4:53");
         let sample = |name, ms| policy.record(&dst, Tcp, name, Some(Duration::from_millis(ms)));
-        assert_eq!(policy.pick(&dst, Tcp), Some("a"));
-        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        for _ in 0..2 {
+            assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+            assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        }
         sample("a", 20);
-        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        assert_eq!(policy.pick(&dst, Tcp), Some("a")); // b is already pending.
         sample("b", 20);
         assert_eq!(policy.pick(&dst, Tcp), Some("a"));
         sample("a", 60); // 30 ms
@@ -285,6 +291,34 @@ mod tests {
         assert_eq!(policy.pick(&dst, Tcp), Some("a"));
         advance(SAMPLE_TTL).await;
         assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_cold_leaf_yields_to_samples_until_the_next_trial() {
+        let policy = pair(PathObjective::LowestLatency);
+        let dns = target("192.0.2.4:53");
+        let same = target("192.0.2.254:443");
+        let other = target("192.0.3.4:53");
+        for (dst, network) in [(&dns, Udp), (&other, Udp), (&dns, Tcp)] {
+            assert_eq!(policy.pick(dst, network), Some("a"));
+            policy.record(dst, network, "a", Some(Duration::from_millis(20)));
+        }
+        assert_eq!(policy.pick(&dns, Udp), Some("b"));
+        let silent = UdpFeedback::new(&policy, &dns, "b");
+        silent.on_first_send();
+        for _ in 0..8 {
+            assert_eq!(policy.pick(&dns, Udp), Some("a"));
+        }
+        assert_eq!(policy.pick(&other, Udp), Some("b"));
+        assert_eq!(policy.pick(&dns, Tcp), Some("b"));
+        advance(COLD_RETRY - Duration::from_millis(1)).await;
+        assert_eq!(policy.pick(&same, Udp), Some("a"));
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(policy.pick(&same, Udp), Some("b"));
+        assert_eq!(policy.pick(&dns, Udp), Some("a"));
+        // A recent trial remains usable when the measured alternative fails.
+        policy.record(&dns, Udp, "a", None);
+        assert_eq!(policy.pick(&dns, Udp), Some("b"));
     }
 
     #[tokio::test(start_paused = true)]
