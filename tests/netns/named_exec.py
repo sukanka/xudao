@@ -8,6 +8,7 @@ Requires the same Linux namespace, TUN and userspace support as isolated_exec.py
 
 import errno
 import os
+import resource
 import select
 import signal
 import socket
@@ -15,7 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, chdir
 from pathlib import Path
 
 # The disposable host and joined commands run with Python's isolated mode.
@@ -67,7 +68,7 @@ def supervisor(runtime):
             pid, uid, gid = struct.unpack("iII", creds)
             assert pid > 1 and uid == os.getuid() and gid == os.getgid()
             assert Path(f"/proc/{pid}/exe").samefile(os.environ["XUDAO_BIN"])
-            return pid
+            return pid, path
     raise AssertionError(path)
 
 
@@ -95,16 +96,92 @@ def joined(role, uid, gid, *outer):
     return iso.probe("supervisor", uid, *outer)
 
 
+def check_overmount():
+    # The same absolute cwd now resolves to a different ./tool in the two mounts.
+    cwd, source = Path("work"), Path("new-work")
+    cwd.mkdir()
+    source.mkdir()
+    (cwd / "tool").symlink_to(sys.executable)
+    (source / "tool").symlink_to("/bin/true")
+    subprocess.run(["mount", "-n", "--bind", source, cwd], check=True, timeout=3)
+    assert cwd.samefile(source)
+    with chdir(cwd):
+        run(*JOIN, "./tool", "-IBc", "open('../wrong-cwd', 'x').close()", status=None)
+    assert not Path("wrong-cwd").exists(), "ran the covered directory's program"
+
+
+def check_nested():
+    # Both callers can still reach the profile and the private runtime under /tmp.
+    nested = (os.environ["XUDAO_BIN"], "netns", "create", "nested", *PROFILE)
+    for launch in (JOIN, ("exec", *PROFILE, "--")):
+        run(*launch, *nested, status=None)
+        check_list(NAME)
+
+
+def check_low_fds(pid, path):
+    # Leave room for some, but not all, of the idle control connections.
+    limits = resource.prlimit(pid, resource.RLIMIT_NOFILE)
+    budget = len(list(Path(f"/proc/{pid}/fd").iterdir())) + 6
+    with ExitStack() as stack:
+        soft = min(budget, limits[0])
+        resource.prlimit(pid, resource.RLIMIT_NOFILE, (soft, limits[1]))
+        stack.callback(resource.prlimit, pid, resource.RLIMIT_NOFILE, limits)
+        peers = []
+        for _ in range(12):
+            peer = stack.enter_context(
+                socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            )
+            peer.settimeout(1)
+            # Shedding clients under pressure is fine if the next join works.
+            if peer.connect_ex(str(path)):
+                break
+            peers.append(peer)
+        assert peers and select.select(peers, [], [], 3)[0], (
+            "idle clients never released"
+        )
+    check_list(NAME)
+    run(*JOIN, "/bin/true")
+
+
+def check_lifecycle(runtime):
+    run("netns", "create", NAME, *PROFILE)
+    pid, path = supervisor(runtime)
+    check_overmount()
+    check_nested()
+    check_low_fds(pid, path)
+    path.unlink()
+    iso.wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0], "supervisor after unlink", 5)
+
+
+def check_replacement(loss, runtime):
+    run("netns", "create", NAME, *PROFILE)
+    pid, path = supervisor(runtime)
+    if loss == "runtime":
+        runtime.rename("old-runtime")
+        runtime.mkdir(mode=0o700)
+    elif loss == "registry":
+        path.parent.rename("old-registry")
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    # Atomic socket replacement also catches checks that only test existence.
+    staged = path.with_suffix(".new")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as other:
+        other.bind(str(staged))
+        other.listen(1)
+        replacement = staged.stat()
+        staged.replace(path)
+        iso.wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0], f"{loss} replacement", 5)
+        assert os.path.samestat(replacement, path.stat()), path
+        path.unlink()
+
+
 def exercise(loss, runtime, before, trap):
-    iso.publish_resolver("127.0.0.1", iso.NSS)
-    Path("file.yaml").write_text("mode: direct\n" + iso.CONFIG)
     marker = (sys.executable, "-IBc", "open('launched', 'x').close()")
     if loss == "kill":
         run(*JOIN, *marker, status=None)
         run("netns", "create", "bad/name", *PROFILE, status=None)
         check_list()
     run("netns", "create", NAME, *PROFILE)
-    pid = supervisor(runtime)
+    pid, _ = supervisor(runtime)
     check_list(NAME)
     if loss == "kill":
         run("netns", "create", NAME, *PROFILE, status=None)
@@ -169,9 +246,16 @@ def host(*outer):
             for kind in (iso.TCP, iso.UDP):
                 traps.append(iso.listen(stack, kind, (server, 53)))
         # Recreate the same name after SIGKILL leaves a stale control socket.
-        for loss in ("kill", "delete"):
+        for loss in ("kill", "delete", "unlink", "socket", "registry", "runtime"):
+            iso.publish_resolver("127.0.0.1", iso.NSS)
+            Path("file.yaml").write_text("mode: direct\n" + iso.CONFIG)
             try:
-                exercise(loss, runtime, before, traps[-1])
+                if loss in ("kill", "delete"):
+                    exercise(loss, runtime, before, traps[-1])
+                elif loss == "unlink":
+                    check_lifecycle(runtime)
+                else:
+                    check_replacement(loss, runtime)
             finally:
                 leaks = select.select(traps, [], [], 0)[0]
                 assert not leaks, [(s.type, s.getsockname()) for s in leaks]
