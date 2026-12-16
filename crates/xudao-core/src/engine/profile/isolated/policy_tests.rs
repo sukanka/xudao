@@ -376,6 +376,39 @@ async fn rejects_invalid_references_and_cycles_in_a_changed_snapshot() {
 }
 
 #[tokio::test]
+async fn bounds_names_of_each_group_and_leaf_reached_during_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let limit = "é".repeat(2048);
+    fs::write(
+        &path,
+        format!(
+            r#"
+version = 1
+inbounds.mixed.listen = '127.0.0.1:7890'
+outbounds.'{limit}' = {{ type = 'socks5', server = '127.0.0.1', port = 1080 }}
+outbounds.'{limit}x' = {{ type = 'socks5', server = '127.0.0.1', port = 1081 }}
+proxy-groups.'g{limit}' = {{ type = 'select', proxies = ['{limit}'] }}
+proxy-groups.Pick = {{ type = 'select', proxies = ['{limit}', 'g{limit}'] }}
+proxy-groups.Nested = {{ type = 'select', proxies = ['g{limit}'] }}
+proxy-groups.Pool = {{ type = 'fallback', proxies = ['{limit}x'] }}
+policy.valid.allowed_paths = ['pick']
+policy.group.allowed_paths = ['nested']
+policy.leaf.allowed_paths = ['pool']
+rules = [{{ type = 'match', target = 'DIRECT' }}]
+"#
+        ),
+    )
+    .unwrap();
+    let prepared = prepare_config_offline(path, dir.path().into())
+        .await
+        .unwrap();
+    assert_eq!(freeze(&prepared, "valid").unwrap().candidates, [(limit, 0)]);
+    rejects(freeze(&prepared, "group"), "[exec-policy-limit]");
+    rejects(freeze(&prepared, "leaf"), "[exec-policy-limit]");
+}
+
+#[tokio::test]
 async fn bounds_group_depth_and_counts_every_visit_including_duplicates() {
     let dir = tempfile::tempdir().unwrap();
     let mut prepared = offline(dir.path(), "allowed_paths = ['Backup']").await;

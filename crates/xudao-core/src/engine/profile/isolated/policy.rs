@@ -8,7 +8,7 @@ use super::{
     CoreError, Isolated, MAX_GROUP_DEPTH, SharedState, group_depth, missing_proxy, named,
     selected_member, validate_endpoint, validate_snapshot,
 };
-use crate::engine::quality;
+use crate::engine::{profile::MAX_NAME_BYTES, quality};
 
 const MAX_VISITS: usize = 4096;
 const MAX_CANDIDATES: usize = 64;
@@ -23,6 +23,11 @@ struct Expansion<'a> {
 
 impl<'a> Expansion<'a> {
     fn visit(&mut self, prepared: &'a PreparedConfig, path: &str) -> Result<(), CoreError> {
+        if path.len() > MAX_NAME_BYTES {
+            return Err(CoreError::InvalidConfig(format!(
+                "exec policy path name exceeds {MAX_NAME_BYTES} bytes [exec-policy-limit]"
+            )));
+        }
         // Shared subgraphs and duplicate leaves still consume the traversal budget.
         if self.visits == MAX_VISITS {
             return Err(CoreError::InvalidConfig(format!(
