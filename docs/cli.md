@@ -118,19 +118,30 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 The inbound has no authentication and binds to loopback. Do not expose it to an
 untrusted network.
 
-## Isolated exec (Linux, experimental)
+## Isolated exec and named networks (Linux, experimental)
 
-`xudao exec` runs one command and its children in a disposable network
-namespace that reaches the outside world only through one pinned proxy. It
-needs no root.
+`xudao exec` runs one command and its children in a private network namespace
+that reaches the outside world only through a selected proxy path. It needs no
+root. A one-shot launch is disposable. A named network retains the same private
+environment between commands.
 
 ```text
 xudao exec -f FILE [-d DATA] --proxy NAME [--dns IP] -- PROGRAM ARGS...
+xudao exec -f FILE [-d DATA] --policy NAME [--dns IP] -- PROGRAM ARGS...
+xudao netns create NAME -f FILE [-d DATA] (--proxy NAME | --policy NAME) [--dns IP]
+xudao netns list
+xudao netns delete NAME
+xudao exec --netns NAME -- PROGRAM ARGS...
 ```
 
-`--proxy` names a proxy or a `select` group in the profile. Nested `select`
-groups use a saved choice when `profile.store-selected` is on, otherwise the
-default or first member. `-d` sets the data directory like `check` and `run`.
+`-f` selects a TOML or mihomo YAML profile. `-d` sets the data directory like
+`check` and `run`. `--proxy` pins one exit and keeps its existing behavior. It
+names a proxy or a `select` group. Nested `select` groups use a saved choice
+when `profile.store-selected` is on, otherwise the default or first member.
+`--policy` opts into constrained selection from a native TOML `[policy.NAME]`
+table. It is mutually exclusive with `--proxy`. Ordinary daemon routing and
+mihomo YAML behavior stay unchanged.
+
 The example profile keeps one UDP-capable SOCKS5 proxy behind a selector. Its
 listener is validated offline and never bound. Replace the reserved example
 addresses with the proxy, DNS server and target you use.
@@ -146,27 +157,77 @@ rules: ["MATCH,DIRECT"]
 
 ```sh
 xudao exec -f profile.yaml --proxy Edge --dns 192.0.2.53 -- curl https://example.com
+xudao netns create work -f profile.yaml --proxy Edge --dns 192.0.2.53
+xudao exec --netns work -- curl https://example.com
+xudao netns list
+xudao netns delete work
 ```
 
-The command runs as the same unprivileged user in private user, mount and
-network namespaces. The launch creates a nonpersistent TUN carrying the only
+Define a policy with a native TOML `[policy.NAME]` table. The
+[configuration reference](config.md#isolated-path-policies) shows a complete
+example. Pass its name to `--policy` on `exec` or `netns create`. The selection
+is fixed when the environment starts.
+
+```sh
+xudao exec -f xudao.toml --policy work --dns 192.0.2.53 -- curl https://example.com
+xudao netns create work -f xudao.toml --policy work --dns 192.0.2.53
+```
+
+The example `192.0.2.53` is reserved. Replace it with a DNS server reachable
+through the policy.
+
+The command runs as the same unprivileged login user in private user, mount
+and network namespaces. The launch creates a nonpersistent TUN carrying the only
 external IPv4 and IPv6 default routes and brings up `lo`. The child sees a
 read-only `/etc` with a private `/etc/resolv.conf` and `/etc/nsswitch.conf`,
 which normally needs OverlayFS support and falls back to bind mounts when the
 host `/etc` has submounts. A private `/run` keeps `/run/user` for the desktop
 session but hides other `/run` services, including the system bus. All external
-TCP and UDP, including DNS, goes through the pinned proxy with the original
+TCP and UDP, including DNS, goes through the selected path with the original
 destination. Host routes, firewall rules and the host resolver stay unchanged.
 The child runs with `no_new_privs` and no capabilities.
 
-The foreground command owns the lifetime. Ctrl-C, `SIGTERM` and `SIGHUP` are
-forwarded to it, and a signal exit maps to `128 + signal`. Detached
-grandchildren lose networking when the foreground command exits.
+A named network keeps its supervisor and TUN alive after a command exits. Create
+it once, run any number of commands in it, and delete it when finished. A name
+has 1–64 ASCII letters, digits, `.`, `_` or `-` and starts with a letter or
+digit. A duplicate name is rejected without disturbing the live environment.
+`netns list` reports live names. Names do not survive reboot. The control
+directory is `$XDG_RUNTIME_DIR/xudao-netns`. `XDG_RUNTIME_DIR` must be an
+absolute canonical directory owned by the login user with mode `0700`, and the
+control directory uses mode `0700`. Both peers require the same UID. Commands
+in one environment share loopback and can reach each other's local services.
+They trust other processes of the same user. This is not a sandbox for hostile
+code.
 
-Choose `--dns` as an external literal that the pinned proxy can reach, or let
+Deletion or supervisor loss removes the TUN and cuts external connectivity for
+existing processes without killing them. Neither case falls back to host routes
+or DNS. Joining a named environment reuses its selection, private DNS and
+resolver mounts without reloading the profile. The joining command keeps its
+identity, working directory and argument vector.
+
+A one-shot launch gives the foreground command ownership of the lifetime.
+Ctrl-C, `SIGTERM` and `SIGHUP` are forwarded to it, and a signal exit maps to
+`128 + signal`. Detached grandchildren lose networking when the foreground
+command exits. In a named network, command exit leaves the environment running.
+
+Choose `--dns` as an external literal that the selected path can reach, or let
 xudao use the first usable plain nameserver from the profile whose literal is
 on port 53. Loopback, link-local, multicast and reserved addresses do not
-qualify. Pass `--dns` when no configured nameserver qualifies.
+qualify. Pass `--dns` when no configured nameserver qualifies. Named joins use
+the DNS stored at creation.
+
+`--policy` expands the allowed paths once from the offline snapshot and freezes
+one candidate pool after applying region and cost constraints. Every new TCP or
+UDP flow, including DNS, selects one leaf from that pool. Selection never
+re-expands groups or re-applies constraints per flow. Automatic groups expand in
+configured order and `select` groups use their saved or default choice. The
+launch sends no test requests. A failed leaf is excluded for 10 seconds for the
+affected target prefix and transport. A new flow is refused when every eligible
+leaf is cooling down. Observations stay in memory for the environment, expire
+after 5 minutes, and do not measure RTT. Region and cost labels do not verify
+location or billing. There is no direct fallback. See
+[path policies](config.md#isolated-path-policies) and
+[ADR 0064](adr/0064-isolated-policy.md).
 
 Several limits apply.
 
@@ -175,10 +236,19 @@ Several limits apply.
   `fallback`, `load-balance`), hostname endpoints and TCP-only proxies are
   refused. A missing, cyclic or stale saved choice fails the launch, and
   selecting a proxy does not wait for unrelated explicit nodes.
-- The run has no provider downloads, daemon settings, health checks or rule
+- `--policy` requires configured node or group names in `allowed_paths`.
+  `DIRECT`, `REJECT` and their aliases are refused. Automatic groups expand as
+  candidate lists. Traversal is bounded to 16 nested groups and 4096 visits,
+  and the frozen pool holds at most 64 eligible proxies. Every expanded leaf
+  needs isolated TCP and UDP support, a literal IP and a nonzero port. A
+  missing member, stale selection, cycle, limit violation, invalid constraint
+  or empty eligible set fails the launch. The launch neither resolves proxy
+  hostnames nor refreshes its snapshot.
+- A run has no provider downloads, daemon settings, health checks or rule
   switching. The profile's `mode` and `rules` do not apply.
 - The child has its own loopback. Services on the host loopback are not
-  reachable, and host processes cannot reach the child's loopback.
+  reachable, and host processes cannot reach the child's loopback. Separate
+  named environments have separate loopbacks.
 - This isolates network routes and resolver mounts, not arbitrary programs.
   The child keeps the host filesystem except for those mounts, so host
   filesystem IPC remains available and a browser may hand off to an existing
@@ -188,10 +258,12 @@ Several limits apply.
   are rejected, and socket-backed standard input, output or error is refused.
 - An isolated SOCKS5 UDP relay reply must give a peer IP or an unspecified
   address. Losing the control connection closes the association.
-- A proxy failure stops the affected flows, and losing the supervisor removes
-  the TUN. Neither case falls back to a direct path.
+- A proxy or leaf failure stops the affected flows. Losing the supervisor
+  removes the TUN. Neither case falls back to a direct path.
 
-See [ADR 0062](adr/0062-linux-isolated-exec.md).
+See [ADR 0062](adr/0062-linux-isolated-exec.md),
+[ADR 0063](adr/0063-named-linux-netns.md) and
+[ADR 0064](adr/0064-isolated-policy.md).
 
 ## Configuration
 

@@ -1465,6 +1465,89 @@ active configuration. When only subscriptions are updated, the last loaded
 configuration remains in use. Unrelated edits wait for a full reload.
 [ADR 0047](adr/0047-mihomo-dropin.md)
 
+### Isolated path policies
+
+`xudao exec --policy` and `xudao netns create --policy` read optional
+`[policy.NAME]` tables from native TOML. The daemon does not use these tables
+and mihomo YAML does not define them. A policy can sit beside an unchanged
+`include` file. Android VPN profiles reject `[policy]` with
+`[policy-unsupported]`.
+
+The example keeps `Japan` as a node and `Auto` as a group containing `Tokyo`.
+The `regions` and `costs` maps name proxy leaves, not groups.
+
+```yaml
+mixed-port: 7890
+proxies:
+  - { name: Japan, type: socks5, server: 203.0.113.10, port: 1080, udp: true }
+  - { name: Tokyo, type: socks5, server: 203.0.113.11, port: 1080, udp: true }
+proxy-groups:
+  - { name: Auto, type: url-test, proxies: [Tokyo] }
+rules: ["MATCH,DIRECT"]
+dns: { enable: true, listen: 127.0.0.1:1053, nameserver: [192.0.2.53] }
+```
+
+The example proxy and DNS addresses are reserved. Replace them before use.
+
+Native TOML adds the policy table.
+
+```toml
+version = 1
+include = "mihomo.yaml"
+
+[policy.work]
+allowed_paths = ["Japan", "Auto"]
+objective = "lowest-latency"
+required_region = "JP"
+max_cost = 5
+regions = { Japan = "JP", Tokyo = "JP" }
+costs = { Japan = 3, Tokyo = 1 }
+allow_direct = false
+```
+
+`allowed_paths` is required and lists 1–64 configured proxy or group names.
+Names match routing names ignoring ASCII case. Automatic groups expand as
+candidate lists and `select` groups follow their saved or default choice.
+`DIRECT`, `REJECT` and their aliases are rejected. An invalid snapshot, a
+missing member, a stale selection, a cycle or a limit violation aborts the
+launch. Each expanded leaf must support isolated TCP and UDP and have a
+dialable literal IP and nonzero port. A launch never resolves a proxy hostname
+or refreshes the snapshot.
+
+Traversal is bounded to 16 nested groups and 4096 visits. The launch freezes a
+candidate pool of at most 64 eligible proxies after applying constraints. Every
+new TCP or UDP flow selects one leaf from that pool, and selection never
+re-expands groups or re-applies constraints per flow.
+
+`objective` accepts `lowest-latency` (default), `availability` or
+`lowest-cost`. Constraints apply before ranking. `required_region` accepts two
+ASCII letters. `max_cost` accepts a nonnegative `u32`. `regions` and `costs`
+hold at most 1024 leaf labels each. Region values use two ASCII letters. Costs
+and limits use nonnegative `u32` relative units chosen by the user.
+`allow_direct` defaults to `false` and `true` is rejected. Missing metadata
+makes a leaf ineligible when a constraint or `lowest-cost` needs it. A launch
+with no eligible leaf fails.
+
+Policies send no test requests. `lowest-latency` lets real new flows establish
+observations before preferring the lowest exponentially weighted moving
+average. `availability` takes the first available leaf in configured order.
+`lowest-cost` prefers the smallest declared cost.
+
+Observations stay in memory for one environment. They are keyed by leaf,
+original target prefix (IPv4 `/24` or IPv6 `/48`) and transport. History holds
+at most 512 prefix-and-transport entries. Each timing expires after 5 minutes,
+and the EWMA gives the latest sample 25% weight. A failure ends the affected
+flow and excludes that leaf for 10 seconds for the same prefix and transport.
+A new flow is refused while every eligible leaf is cooling down. Each
+environment learns only from its own traffic. These timings include proxy
+negotiation and server processing and do not measure network RTT. Region and
+cost labels neither verify location nor measure actual charges. Every eligible
+exit can see real destinations and DNS traffic, so allow only trusted proxies.
+
+At most 64 policies are accepted. A policy, path or metadata name must be
+nonblank, unique ignoring ASCII case and at most 4096 bytes.
+[ADR 0064](adr/0064-isolated-policy.md) · [zh-CN](i18n/zh-CN/config.md#隔离路径策略)
+
 ## 5. mihomo YAML frontend
 
 The frontend is a typed mapping layer, not a generic YAML-to-TOML dump. It
