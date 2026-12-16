@@ -400,10 +400,14 @@ mod tests {
     }
 
     fn engine(policy: Policy, port: u16) -> Engine {
+        engine_with_primary(policy, port, "type: socks5")
+    }
+
+    fn engine_with_primary(policy: Policy, port: u16, primary: &str) -> Engine {
         let config = xudao_config::parse_mihomo(&format!(
             "mixed-port: 7890
 proxies:
-  - {{name: a, type: socks5, server: 127.0.0.1, port: {port}}}
+  - {{name: a, {primary}, server: 127.0.0.1, port: {port}}}
   - {{name: b, type: socks5, server: 127.0.0.1, port: {port}}}
 rules: ['MATCH,a']"
         ))
@@ -517,6 +521,44 @@ rules: ['MATCH,a']"
         unsolicited.on_reply();
         unsolicited.failed();
         assert!(policy.history.lock().unwrap().targets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn udp_local_encoding_errors_preserve_a_healthy_path() {
+        for protocol in ["vmess, cipher: auto", "vless, packet-encoding: xudp"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let engine = engine_with_primary(
+                pair(PathObjective::Availability),
+                listener.local_addr().unwrap().port(),
+                &format!("type: {protocol}, uuid: 00000000-0000-0000-0000-000000000000, udp: true"),
+            );
+            let policy = engine.shared.isolated_policy().unwrap();
+            let dst = target("192.0.2.42:53");
+            let sample = Duration::from_millis(15);
+            policy.record(&dst, Udp, "a", Some(sample));
+            let flow = UdpFlow {
+                client: meta().source,
+                target: dst.clone(),
+                meta: meta(),
+            };
+            let (tx, packets) = mpsc::channel(1);
+            let (replies, _rx) = mpsc::channel(1);
+            tx.try_send(Vec::new()).unwrap();
+            let result = timeout(
+                Duration::from_secs(5),
+                engine.handle_udp(flow, packets, replies),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                Err(ProxyError::Protocol(_) | ProxyError::Unsupported(_))
+            ));
+            assert_eq!(policy.pick(&dst, Udp), Some("a"), "{protocol}");
+            let history = policy.history.lock().unwrap();
+            let leaf = &history.targets[&Key::new(&dst, Udp).unwrap()].leaves[0];
+            assert_eq!(leaf.latency(Instant::now()), Some(sample));
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
