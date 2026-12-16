@@ -989,6 +989,32 @@ pub struct RoutingConfig {
     pub conflicting_metadata: Option<String>,
 }
 
+/// Ranking strategy for eligible proxy leaves in an isolated Linux environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PathObjective {
+    #[default]
+    LowestLatency,
+    Availability,
+    LowestCost,
+}
+
+/// Native `[policy.NAME]` for isolated Linux `--policy` launches only.
+/// The 1–64 path references and up to 1024 keys per metadata map retain their
+/// spelling and match routing names ignoring ASCII case. Group selection and
+/// eligibility are fixed at launch.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathPolicy {
+    pub allowed_paths: Vec<String>,
+    pub objective: PathObjective,
+    pub required_region: Option<String>,
+    pub max_cost: Option<u32>,
+    pub regions: BTreeMap<String, String>,
+    pub costs: BTreeMap<String, u32>,
+    pub allow_direct: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub mode: Mode,
@@ -1001,6 +1027,9 @@ pub struct Config {
     pub group_order: Vec<String>,
     pub rules: Vec<Rule>,
     pub routing: RoutingConfig,
+    /// Up to 64 isolated Linux policies keyed by original spelling, unique ignoring
+    /// ASCII case. Policy, path and metadata names are limited to 4096 bytes each.
+    pub policies: BTreeMap<String, PathPolicy>,
     pub dns: DnsConfig,
     pub geoip_path: Option<PathBuf>,
     pub geosite_path: Option<PathBuf>,
@@ -1055,6 +1084,7 @@ impl Default for Config {
             group_order: Vec::new(),
             rules: Vec::new(),
             routing: RoutingConfig::default(),
+            policies: BTreeMap::new(),
             dns: DnsConfig::default(),
             geoip_path: None,
             geosite_path: None,
@@ -1098,6 +1128,13 @@ impl Config {
         self.outbounds
             .entry(REJECT.to_string())
             .or_insert(Outbound::Reject);
+    }
+
+    pub fn resolve_policy(&self, name: &str) -> Option<&PathPolicy> {
+        self.policies
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, policy)| policy)
     }
 
     pub fn resolve_outbound(&self, name: &str) -> Option<&Outbound> {
