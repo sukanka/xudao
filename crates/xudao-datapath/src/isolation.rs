@@ -4,6 +4,7 @@
 mod control;
 mod namespace;
 mod resolver;
+pub mod session;
 
 use std::ffi::OsString;
 use std::fs::File;
