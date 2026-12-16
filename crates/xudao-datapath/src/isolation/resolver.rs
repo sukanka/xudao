@@ -146,6 +146,9 @@ pub(super) fn install(dns: IpAddr) -> io::Result<()> {
         fs::create_dir(dir)?;
         fs::set_permissions(dir, Permissions::from_mode(0o755))?;
     }
+    // Seal the isolation marker with the private /run so nested supervisors
+    // cannot publish namespaces that host clients cannot join.
+    File::create_new("/tmp/run/.xudao-isolated")?.set_permissions(Permissions::from_mode(0o444))?;
     fs::write("/tmp/etc/resolv.conf", format!("nameserver {dns}\n"))?;
     fs::write("/tmp/etc/nsswitch.conf", nss)?;
     for file in ["/tmp/etc/resolv.conf", "/tmp/etc/nsswitch.conf"] {
