@@ -993,9 +993,10 @@ healthy member falls back to its first member. These policies apply while the
 group is automatic. A manual preference on a `url-test` or `fallback` group
 takes precedence while its member is healthy; see
 [dashboard proxy selection](#dashboard-proxy-selection-and-mode-switching).
-Without a saved choice,
-configured `select` groups start at `default-selected` when it names a
-member, otherwise at their first member. The runtime-only
+Without a saved choice, configured `select` groups start at `default-selected`
+or `default_selected` when either names a member, otherwise at their first
+member. Native TOML accepts either spelling for daemon and CLI configurations.
+The mihomo YAML frontend keeps `default-selected` only. The runtime-only
 [`GLOBAL` selector](#dashboard-proxy-selection-and-mode-switching) preserves
 the previous global routing order.
 
@@ -1536,12 +1537,17 @@ average. `availability` takes the first available leaf in configured order.
 Observations stay in memory for one environment. They are keyed by leaf,
 original target prefix (IPv4 `/24` or IPv6 `/48`) and transport. History holds
 at most 512 prefix-and-transport entries. Each timing expires after 5 minutes,
-and the EWMA gives the latest sample 25% weight. A failure ends the affected
-flow and excludes that leaf for 10 seconds for the same prefix and transport.
-A new flow is refused while every eligible leaf is cooling down. Each
-environment learns only from its own traffic. These timings include proxy
-negotiation and server processing and do not measure network RTT. Region and
-cost labels neither verify location nor measure actual charges. Every eligible
+and the EWMA gives the latest sample 25% weight. Only demonstrated setup or
+transport failures start the cooldown. Idle expiry and cancellation are
+neutral. A failure ends the affected flow and excludes that leaf for 10 seconds
+for the same prefix and transport. While measured leaves exist, an unmeasured
+candidate takes priority at most once every 10 seconds. Protocols that defer
+negotiation may supply no sample, and ordinary application errors are not
+tracked. A new flow is refused while every eligible leaf is cooling down. Each
+environment learns only from its own traffic. TCP timings measure proxy setup
+duration. UDP timings measure the first successful send to the first reply and
+can include remote processing. Neither is network RTT. Region and cost labels
+neither verify location nor measure actual charges. Every eligible
 exit can see real destinations and DNS traffic, so allow only trusted proxies.
 
 At most 64 policies are accepted. A policy, path or metadata name must be
@@ -2844,7 +2850,8 @@ them yet.
 
 - **Rule order:** first match wins unless the rule type documents otherwise.
 - **Proxy groups:** health checks are side-effect free and do not rewrite the
-  configured member list. `default-selected` applies at startup, and
+  configured member list. `default-selected` or `default_selected` applies at
+  startup, and
   `max-failed-times` uses consecutive failures with reset on success.
 - **DNS:** fake-IP and redir-host behavior is explicit in config; no hidden
   fallback that changes routing.
