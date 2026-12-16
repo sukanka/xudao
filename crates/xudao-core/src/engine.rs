@@ -4115,9 +4115,7 @@ impl EngineState {
             let target = &admitted.target;
             tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
-            let next = client
-                .relay(&route, target, &self.dialer, tracked.as_ref())
-                .await;
+            let next = client.relay(&route, target, self, tracked.as_ref()).await;
             drop(tracked);
             match next {
                 Ok(Some(next)) => client = next,

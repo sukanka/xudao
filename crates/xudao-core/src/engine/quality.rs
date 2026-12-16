@@ -1,13 +1,13 @@
 //! Passive path selection for one frozen Linux isolation environment.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use ipnet::IpNet;
 use tokio::time::Instant;
 use xudao_config::PathObjective;
-use xudao_proxy::Target;
+use xudao_proxy::{Target, udp};
 use xudao_rules::Network;
 
 const MAX_TARGETS: usize = 512;
@@ -177,15 +177,66 @@ impl Policy {
     }
 }
 
+pub(super) struct UdpFeedback<'a> {
+    policy: &'a Policy,
+    target: &'a Target,
+    name: &'a str,
+    first_send: OnceLock<Instant>,
+    reported: OnceLock<()>,
+}
+
+impl<'a> UdpFeedback<'a> {
+    pub(super) fn new(policy: &'a Policy, target: &'a Target, name: &'a str) -> Self {
+        Self {
+            policy,
+            target,
+            name,
+            first_send: OnceLock::new(),
+            reported: OnceLock::new(),
+        }
+    }
+
+    // A session can fail after the first reply. Only its first outcome counts.
+    fn report(&self, elapsed: Option<Duration>) {
+        self.reported.get_or_init(|| {
+            self.policy
+                .record(self.target, Network::Udp, self.name, elapsed);
+        });
+    }
+
+    pub(super) fn failed(&self) {
+        self.report(None);
+    }
+}
+
+impl udp::UdpObserver for UdpFeedback<'_> {
+    fn on_first_send(&self) {
+        self.first_send.get_or_init(Instant::now);
+    }
+
+    fn on_reply(&self) {
+        if let Some(sent) = self.first_send.get() {
+            self.report(Some(sent.elapsed()));
+        }
+    }
+
+    fn on_unanswered_initials(&self) -> bool {
+        self.failed();
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::{advance, timeout};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+    use tokio::sync::mpsc;
+    use tokio::time::{advance, pause, resume, timeout};
     use xudao_config::Mode;
-    use xudao_proxy::{ConnectionMeta, ProxyError, TrafficHandler};
+    use xudao_proxy::udp::UdpObserver;
+    use xudao_proxy::{ConnectionMeta, ProxyError, TrafficHandler, UdpFlow};
     use xudao_rules::Network::{Tcp, Udp};
 
     use super::*;
@@ -383,6 +434,153 @@ rules: ['MATCH,a']"
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_times_only_the_first_successful_send_to_the_first_reply() {
+        let policy = pair(PathObjective::Availability);
+        let dst = target("192.0.2.42:53");
+        let path = UdpFeedback::new(&policy, &dst, "a");
+        advance(Duration::from_secs(3)).await;
+        path.on_first_send();
+        advance(Duration::from_millis(40)).await;
+        path.on_first_send();
+        advance(Duration::from_millis(10)).await;
+        path.on_reply();
+        advance(Duration::from_secs(1)).await;
+        path.on_reply();
+        path.failed();
+        assert_eq!(policy.pick(&dst, Udp), Some("a"));
+        let key = Key::new(&dst, Udp).unwrap();
+        let history = policy.history.lock().unwrap();
+        assert_eq!(
+            history.targets[&key].leaves[0].latency(Instant::now()),
+            Some(Duration::from_millis(50))
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum End {
+        Refused,
+        Cancelled,
+        LostControl,
+        Replied,
+        Idle,
+        Unanswered,
+    }
+
+    #[tokio::test]
+    async fn udp_only_cools_failed_flows_and_never_replays_or_reselects() {
+        const INITIAL: &[u8] =
+            include_bytes!("../../../../tests/fixtures/quic/rfc9001-client-initial.bin");
+        for end in [
+            End::Refused,
+            End::Cancelled,
+            End::LostControl,
+            End::Replied,
+            End::Idle,
+            End::Unanswered,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let engine = engine(
+                pair(PathObjective::Availability),
+                listener.local_addr().unwrap().port(),
+            );
+            let policy = engine.shared.isolated_policy().unwrap();
+            let dst = target("192.0.2.42:443");
+            let flow = UdpFlow {
+                client: meta().source,
+                target: dst.clone(),
+                meta: meta(),
+            };
+            let (tx, packets) = mpsc::channel(1);
+            let (replies, mut rx) = mpsc::channel(1);
+            let relay = engine.handle_udp(flow, packets, replies);
+            let proxy = async {
+                let mut peer = socks_request(&listener, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                if end == End::Cancelled {
+                    rx.close();
+                    return peer;
+                }
+                if end == End::Refused {
+                    peer.write_all(&[5, 5, 0, 1]).await.unwrap();
+                    return peer;
+                }
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let [hi, lo] = socket.local_addr().unwrap().port().to_be_bytes();
+                peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, hi, lo])
+                    .await
+                    .unwrap();
+                let payload = if end == End::Unanswered {
+                    INITIAL
+                } else {
+                    b"hello"
+                };
+                let send = async || {
+                    tx.try_send(payload.to_vec()).unwrap();
+                    let mut buf = [0; 1500];
+                    let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..10], &[0, 0, 0, 1, 192, 0, 2, 42, 1, 187]);
+                    assert_eq!(&buf[10..n], payload);
+                    (buf[..n].to_vec(), from)
+                };
+                let (packet, from) = send().await;
+                if end == End::Replied {
+                    socket.send_to(&packet, from).await.unwrap();
+                    assert_eq!(rx.recv().await.unwrap(), payload);
+                }
+                match end {
+                    End::Idle => pause(),
+                    End::Unanswered => {
+                        pause();
+                        advance(Duration::from_millis(250)).await;
+                        resume();
+                        send().await;
+                        pause();
+                    }
+                    _ => peer.shutdown().await.unwrap(),
+                }
+                // Keep the control connection alive across the virtual deadline.
+                peer
+            };
+            let mut limit = Duration::from_secs(5);
+            if end == End::Idle {
+                limit += udp::UDP_IDLE_TIMEOUT;
+            }
+            let (result, _) = timeout(limit, async { tokio::join!(relay, proxy) })
+                .await
+                .unwrap();
+            if matches!(end, End::Idle | End::Unanswered) {
+                resume();
+            }
+            match end {
+                End::Refused => assert!(matches!(result, Err(ProxyError::Protocol(_)))),
+                End::Cancelled => result.unwrap(),
+                End::LostControl | End::Replied => {
+                    assert!(matches!(result, Err(ProxyError::Io(_))))
+                }
+                End::Idle => assert!(matches!(result, Err(ProxyError::Timeout(_)))),
+                End::Unanswered => {
+                    assert!(
+                        matches!(result, Err(ProxyError::Timeout(reason)) if reason.contains("udp-quic-no-reply"))
+                    );
+                    assert_eq!(engine.tracker().totals(), (2 * INITIAL.len() as u64, 0));
+                }
+            }
+            assert!(tx.is_closed());
+            let failed = matches!(end, End::Refused | End::LostControl | End::Unanswered);
+            assert_eq!(
+                policy.pick(&dst, Udp),
+                Some(if failed { "b" } else { "a" }),
+                "{end:?}"
+            );
+            let key = Key::new(&dst, Udp).unwrap();
+            let history = policy.history.lock().unwrap();
+            assert_eq!(
+                history.targets[&key].leaves[0].latency.is_some(),
+                end == End::Replied
+            );
+        }
     }
 
     #[test]
