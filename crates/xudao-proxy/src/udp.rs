@@ -200,6 +200,11 @@ pub trait UdpSession: Send {
 
 /// Passive, per-flow feedback for the outbound selected by the caller.
 pub trait UdpObserver: Sync {
+    /// The session sent its first datagram successfully, before the first reply.
+    /// Linux-only so other platforms pay nothing for the extra callback.
+    #[cfg(target_os = "linux")]
+    fn on_first_send(&self) {}
+
     /// The session returned its first valid datagram, before reply queue admission.
     fn on_reply(&self);
 
@@ -338,6 +343,8 @@ pub async fn run_queued_observed(
     mut observer: Option<&dyn UdpObserver>,
 ) -> Result<RelayExit> {
     let mut initials = Initials::Waiting;
+    #[cfg(target_os = "linux")]
+    let mut first_send_reported = false;
     loop {
         let idle_timer = sleep(idle);
         tokio::pin!(idle_timer);
@@ -401,6 +408,11 @@ pub async fn run_queued_observed(
                     .map_err(|_| ProxyError::Timeout("UDP send timed out".to_string()))?;
                 send?;
                 if observer.is_some() {
+                    #[cfg(target_os = "linux")]
+                    if !first_send_reported && let Some(observer) = observer {
+                        first_send_reported = true;
+                        observer.on_first_send();
+                    }
                     initials.sent(&payload);
                 }
                 if let Some(counters) = &counters {

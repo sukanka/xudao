@@ -42,6 +42,28 @@ impl UdpObserver for Observer {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct FirstSendObserver {
+    first_sends: AtomicU64,
+    replies: AtomicU64,
+}
+
+#[cfg(target_os = "linux")]
+impl UdpObserver for FirstSendObserver {
+    fn on_first_send(&self) {
+        self.first_sends.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_reply(&self) {
+        self.replies.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_unanswered_initials(&self) -> bool {
+        false
+    }
+}
+
 struct Peer {
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -449,4 +471,48 @@ async fn observation_never_extends_or_replaces_an_earlier_idle_timeout() {
     flow.retry().await;
     advance(Duration::from_secs(3)).await;
     flow.pending();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn first_send_is_reported_once_across_uploads() {
+    let observer = FirstSendObserver::default();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    for payload in [b"one".as_slice(), b"two", V1, b"three"] {
+        flow.send(payload);
+    }
+    assert_eq!(observer.first_sends.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.replies.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn first_send_is_reported_before_the_first_reply() {
+    let observer = FirstSendObserver::default();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.send(b"upload");
+    assert_eq!(observer.first_sends.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.replies.load(Ordering::Relaxed), 0);
+    flow.remote.tx.try_send(b"reply".to_vec()).expect("reply");
+    flow.pending();
+    assert_eq!(flow.client.rx.try_recv().expect("delivered"), b"reply");
+    assert_eq!(observer.replies.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.first_sends.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn failed_send_does_not_report_first_send() {
+    let observer = FirstSendObserver::default();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.remote.rx.close();
+    flow.client
+        .tx
+        .try_send(b"upload".to_vec())
+        .expect("enqueue");
+    assert!(matches!(
+        poll_once(flow.relay.as_mut()),
+        Poll::Ready(Err(ProxyError::Rejected))
+    ));
+    assert_eq!(observer.first_sends.load(Ordering::Relaxed), 0);
 }
