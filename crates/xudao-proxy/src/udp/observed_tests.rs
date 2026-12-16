@@ -13,6 +13,8 @@ struct Observer {
     retire: bool,
     unanswered: AtomicU64,
     replies: AtomicU64,
+    #[cfg(target_os = "linux")]
+    idle: AtomicU64,
 }
 
 impl Observer {
@@ -34,6 +36,11 @@ impl Observer {
 impl UdpObserver for Observer {
     fn on_reply(&self) {
         self.replies.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn on_idle(&self) {
+        self.idle.fetch_add(1, Ordering::Relaxed);
     }
 
     fn on_unanswered_initials(&self) -> bool {
@@ -250,7 +257,10 @@ async fn ready_reply_wins_at_deadline_and_permanently_disables_monitoring() {
     flow.retry().await;
     advance(Duration::from_secs(3)).await;
     flow.pending();
+    assert!(matches!(flow.relay.await, Err(ProxyError::Timeout(_))));
     assert_eq!(observer.counts(), (0, 1));
+    #[cfg(target_os = "linux")]
+    assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -445,6 +455,8 @@ async fn cancellation_and_channel_shutdown_are_not_silence() {
         }
         assert_eq!(observer.counts(), (0, 0));
     }
+    #[cfg(target_os = "linux")]
+    assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -460,17 +472,33 @@ async fn observation_never_extends_or_replaces_an_earlier_idle_timeout() {
         } else {
             advance(Duration::from_secs(idle)).await;
         }
-        assert!(
-            matches!(poll_once(flow.relay.as_mut()), Poll::Ready(Err(ProxyError::Timeout(message)))
-            if message.starts_with("UDP flow idle"))
-        );
+        assert!(matches!(
+            poll_once(flow.relay.as_mut()),
+            Poll::Ready(Err(ProxyError::Timeout(_)))
+        ));
         assert_eq!(observer.counts(), (reports, 0));
+        #[cfg(target_os = "linux")]
+        assert_eq!(observer.idle.load(Ordering::Relaxed), 1);
     }
 
     let mut flow = Flow::new(None, UDP_IDLE_TIMEOUT);
     flow.retry().await;
     advance(Duration::from_secs(3)).await;
     flow.pending();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_blocked_send_times_out_without_reporting_idle() {
+    let observer = Observer::default();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.client.tx.try_send(vec![1]).expect("fill slot");
+    flow.pending();
+    flow.client.tx.try_send(vec![2]).expect("enqueue");
+    let started = Instant::now();
+    assert!(matches!(flow.relay.await, Err(ProxyError::Timeout(_))));
+    assert_eq!(started.elapsed(), UDP_SEND_TIMEOUT);
+    assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
 }
 
 #[cfg(target_os = "linux")]

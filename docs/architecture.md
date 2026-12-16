@@ -248,9 +248,13 @@ the performance path. Benchmark against gVisor before locking the choice.
 
 Linux has three ingress modes. With **explicit** proxying, applications use a
 [SOCKS5 or HTTP listener](config.md#controller-and-proxy-access). With **isolated**
-proxying, [`xudao exec`](cli.md#isolated-exec-linux-experimental) pins one proxy
-for a foreground command in a private network namespace
-([ADR 0062](adr/0062-linux-isolated-exec.md)). **Transparent** capture handles
+proxying, [`xudao exec`](cli.md#isolated-exec-and-named-networks-linux-experimental)
+runs a command in a private network namespace through a pinned proxy or a
+constrained [path policy](config.md#isolated-path-policies). Named environments
+keep that namespace and its TUN across commands
+([ADR 0062](adr/0062-linux-isolated-exec.md),
+[ADR 0063](adr/0063-named-linux-netns.md),
+[ADR 0064](adr/0064-isolated-policy.md)). **Transparent** capture handles
 local or forwarded traffic and is the only mode that uses eBPF. In Rule mode,
 the daemon applies [Linux domain routing](config.md#linux-domain-routing)
 ([ADR 0061](adr/0061-linux-domain-routing.md)) to explicit and transparent flows.

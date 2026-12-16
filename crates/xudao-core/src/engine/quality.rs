@@ -182,7 +182,7 @@ pub(super) struct UdpFeedback<'a> {
     target: &'a Target,
     name: &'a str,
     first_send: OnceLock<Instant>,
-    reported: OnceLock<()>,
+    finished: OnceLock<()>,
 }
 
 impl<'a> UdpFeedback<'a> {
@@ -192,16 +192,20 @@ impl<'a> UdpFeedback<'a> {
             target,
             name,
             first_send: OnceLock::new(),
-            reported: OnceLock::new(),
+            finished: OnceLock::new(),
         }
     }
 
-    // A session can fail after the first reply. Only its first outcome counts.
+    // Only the first outcome counts, even when the relay later returns an error.
     fn report(&self, elapsed: Option<Duration>) {
-        self.reported.get_or_init(|| {
+        self.finished.get_or_init(|| {
             self.policy
                 .record(self.target, Network::Udp, self.name, elapsed);
         });
+    }
+
+    fn finish_neutral(&self) {
+        let _ = self.finished.set(());
     }
 
     pub(super) fn failed(&self) {
@@ -217,7 +221,14 @@ impl udp::UdpObserver for UdpFeedback<'_> {
     fn on_reply(&self) {
         if let Some(sent) = self.first_send.get() {
             self.report(Some(sent.elapsed()));
+        } else {
+            // Even an unsolicited reply detaches the observer before idle expiry.
+            self.finish_neutral();
         }
+    }
+
+    fn on_idle(&self) {
+        self.finish_neutral();
     }
 
     fn on_unanswered_initials(&self) -> bool {
@@ -457,6 +468,21 @@ rules: ['MATCH,a']"
             history.targets[&key].leaves[0].latency(Instant::now()),
             Some(Duration::from_millis(50))
         );
+    }
+
+    #[test]
+    fn udp_idle_and_unsolicited_replies_leave_no_sample_or_cooldown() {
+        let policy = pair(PathObjective::Availability);
+        let dst = target("192.0.2.42:53");
+        let idle = UdpFeedback::new(&policy, &dst, "a");
+        idle.on_first_send();
+        idle.on_idle();
+        idle.failed();
+
+        let unsolicited = UdpFeedback::new(&policy, &dst, "b");
+        unsolicited.on_reply();
+        unsolicited.failed();
+        assert!(policy.history.lock().unwrap().targets.is_empty());
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

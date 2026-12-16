@@ -178,11 +178,7 @@ impl Client {
                         "unanswered QUIC Initials [udp-quic-no-reply]".into(),
                     )),
                     Err(error) => {
-                        // The relay uses the same Timeout variant for idleness and send failures.
-                        if !matches!(&error, ProxyError::Timeout(reason) if reason.starts_with("UDP flow idle for "))
-                        {
-                            path.failed();
-                        }
+                        path.failed();
                         Err(error)
                     }
                 };
