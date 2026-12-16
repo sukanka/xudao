@@ -196,6 +196,41 @@ EXTRA = { type = 'select', proxies = ['extra-node', 'DIRECT'] }
 
 #[cfg(target_os = "linux")]
 #[test]
+fn native_policy_uses_effective_paths_without_changing_included_yaml_routing() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = write(
+        dir.path(),
+        "profile.yaml",
+        r"
+mixed-port: 7890
+proxies:
+  - {name: Japan, type: socks5, server: 192.0.2.1, port: 1080}
+proxy-groups:
+  - {name: Auto, type: select, proxies: [DIRECT, Japan]}
+rules: ['MATCH,DIRECT']
+",
+    );
+    let policy = "[policy.work]\nallowed_paths = ['JAPAN', 'auto']\ncosts = { japan = 3 }";
+    let mut loaded = load(dir.path(), "profile.yaml", policy);
+    assert_eq!(loaded.config.policies["work"].costs["japan"], 3);
+    loaded.config.policies.clear();
+    let plain = load_from_path(&yaml).unwrap();
+    assert_eq!(loaded.config, plain.config);
+    assert_eq!(loaded.warnings, plain.warnings);
+
+    let path = write(
+        dir.path(),
+        "config.toml",
+        &format!(
+            "version = 1\ninclude = 'profile.yaml'\noutbounds.Japan.type = 'direct'\n{policy}"
+        ),
+    );
+    let error = load_from_path(&path).unwrap_err();
+    assert!(error.to_string().contains("[policy-path]"), "{error}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn routing_validates_included_groups_on_load_reload_and_offline_check() {
     let dir = tempfile::tempdir().unwrap();
     let yaml = "mixed-port: 7890\nrules: ['MATCH,DIRECT']\n";

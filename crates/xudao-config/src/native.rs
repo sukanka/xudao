@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -15,9 +15,9 @@ use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
     EbpfConfig, FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound,
-    InboundProtocols, LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, REJECT, RoutingConfig,
-    ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound,
-    VmessOutbound, WsOptions,
+    InboundProtocols, LogLevel, Mode, Outbound, PathPolicy, ProfileInput, ProxyGroup, REJECT,
+    RoutingConfig, ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig,
+    VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::provider_files::ProviderFiles;
 use crate::providers::{ProviderSet, RuleProviderInput};
@@ -90,6 +90,8 @@ pub(crate) struct NativeConfig {
     pub(crate) rules: Option<Vec<NativeRule>>,
     #[serde(default, deserialize_with = "routing_table")]
     pub(crate) routing: Option<RoutingConfig>,
+    #[serde(default, rename = "policy", deserialize_with = "policy_table")]
+    pub(crate) policies: Option<BTreeMap<String, PathPolicy>>,
     #[serde(default)]
     pub(crate) dns: NativeDns,
     #[serde(default)]
@@ -122,6 +124,89 @@ fn routing_table<'de, D: serde::Deserializer<'de>>(
     RoutingConfig::deserialize(toml::Value::Table(fields))
         .map(Some)
         .map_err(serde::de::Error::custom)
+}
+
+fn policy_table<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, PathPolicy>>, D::Error> {
+    // Serde also accepts positional structs and externally tagged enum tables.
+    let entries = BTreeMap::<String, toml::Table>::deserialize(deserializer)?;
+    let mut policies = BTreeMap::new();
+    for (name, fields) in entries {
+        if fields.get("objective").is_some_and(|value| !value.is_str()) {
+            return Err(serde::de::Error::custom(
+                "policy objective must be a string",
+            ));
+        }
+        let policy = PathPolicy::deserialize(toml::Value::Table(fields))
+            .map_err(serde::de::Error::custom)?;
+        policies.insert(name, policy);
+    }
+    Ok(Some(policies))
+}
+
+const MAX_POLICIES: usize = 64;
+const MAX_ALLOWED_PATHS: usize = 64;
+// A single allowed group may expand to many individually labelled leaves.
+const MAX_POLICY_LABELS: usize = 1024;
+const MAX_POLICY_NAME_BYTES: usize = 4096;
+
+fn validate_policy_names<'a>(
+    field: &str,
+    names: impl ExactSizeIterator<Item = &'a String>,
+    limit: usize,
+) -> Result<(), ConfigError> {
+    if names.len() > limit {
+        return Err(ConfigError::Invalid(format!(
+            "{field} allows at most {limit} entries [policy-limit]"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if name.trim().is_empty() || name.len() > MAX_POLICY_NAME_BYTES {
+            return Err(ConfigError::Invalid(format!(
+                "{field} names must be nonblank and at most {MAX_POLICY_NAME_BYTES} bytes [policy-name]"
+            )));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(ConfigError::Invalid(format!(
+                "{field} names must be unique ignoring ASCII case [policy-name]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_policies(policies: &BTreeMap<String, PathPolicy>) -> Result<(), ConfigError> {
+    validate_policy_names("policy", policies.keys(), MAX_POLICIES)?;
+    for policy in policies.values() {
+        if policy.allow_direct {
+            return Err(ConfigError::Invalid(
+                "policy allow_direct must be false [policy-direct]".into(),
+            ));
+        }
+        if policy.allowed_paths.is_empty() {
+            return Err(ConfigError::Invalid(
+                "policy allowed_paths must not be empty [policy-path]".into(),
+            ));
+        }
+        validate_policy_names(
+            "allowed_paths",
+            policy.allowed_paths.iter(),
+            MAX_ALLOWED_PATHS,
+        )?;
+        validate_policy_names("regions", policy.regions.keys(), MAX_POLICY_LABELS)?;
+        validate_policy_names("costs", policy.costs.keys(), MAX_POLICY_LABELS)?;
+        for region in policy.required_region.iter().chain(policy.regions.values()) {
+            if region.len() != 2 || !region.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+                return Err(ConfigError::Invalid(
+                    "policy required_region and regions must use two ASCII letters [policy-region]"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -345,6 +430,8 @@ pub(crate) struct NativeGroup {
     kind: String,
     #[serde(default)]
     proxies: Vec<String>,
+    #[serde(default, rename = "default-selected", alias = "default_selected")]
+    default_selected: Option<String>,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -605,6 +692,15 @@ pub(crate) fn parse_input(
                 .into(),
         ));
     }
+    if let Some(policies) = &raw.policies {
+        if !cfg!(target_os = "linux") || files.embedded() {
+            return Err(ConfigError::Unsupported(
+                "[policy] is only supported on Linux outside VPN profiles [policy-unsupported]"
+                    .into(),
+            ));
+        }
+        validate_policies(policies)?;
+    }
     // Native TOML implements rule providers. Its extension map can also contain
     // an imported mihomo proxy-provider section that Linux reports as unknown.
     if let Some(providers) = raw
@@ -697,7 +793,7 @@ pub(crate) fn convert_inbounds(
 pub(crate) fn convert_outbounds(
     entries: BTreeMap<String, toml::Table>,
     base: Option<&Path>,
-    files: &ProviderFiles<'_>,
+    files: &mut ProviderFiles<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Outbound>, ConfigError> {
     let mut outbounds = BTreeMap::new();
@@ -708,7 +804,9 @@ pub(crate) fn convert_outbounds(
             )));
         }
         let key_file_base = if files.embedded() { None } else { base };
+        let udp = outbound.get("udp").and_then(toml::Value::as_bool);
         let outbound = convert_outbound(outbound, &name, key_file_base, warnings)?;
+        files.record_outbound_udp(&name, udp);
         if outbound.skips_certificate_verification() {
             warnings.push(format!(
                 "outbound `{name}` enables skip_cert_verify and disables TLS certificate verification"
@@ -721,6 +819,7 @@ pub(crate) fn convert_outbounds(
 
 pub(crate) fn convert_groups(
     entries: IndexMap<toml::Spanned<String>, NativeGroup>,
+    ignored_group_defaults: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, ProxyGroup>, ConfigError> {
     let mut groups = BTreeMap::new();
@@ -757,6 +856,21 @@ pub(crate) fn convert_groups(
             )));
         }
         let mut parsed_group = ProxyGroup::new(name.clone(), kind, group.proxies);
+        if kind == GroupKind::Select {
+            parsed_group.default_selected = group.default_selected;
+            if parsed_group.default_selected.is_some() && parsed_group.default_member().is_none() {
+                // A saved choice can still resolve this selector at isolated launch.
+                ignored_group_defaults.insert(name.clone());
+                parsed_group.default_selected = None;
+                warnings.push(format!(
+                    "proxy group `{name}` default-selected is not a member and was ignored"
+                ));
+            }
+        } else if group.default_selected.is_some() {
+            warnings.push(format!(
+                "proxy group `{name}` default-selected only applies to select groups"
+            ));
+        }
         parsed_group.url = group.url;
         parsed_group.interval_secs = interval_secs;
         parsed_group.tolerance_ms = tolerance_ms;
@@ -879,7 +993,11 @@ pub(crate) fn parse_with_files(
 
     let outbounds = convert_outbounds(raw.outbounds, base, files, &mut warnings)?;
     // Routed seeds need group membership and DNS policy before provider I/O.
-    let groups = convert_groups(raw.proxy_groups, &mut warnings)?;
+    let groups = convert_groups(
+        raw.proxy_groups,
+        &mut files.ignored_group_defaults,
+        &mut warnings,
+    )?;
     let dns = convert_dns(raw.dns)?;
     dns.validate_strict()?;
     files.set_download_policy(
@@ -941,6 +1059,8 @@ pub(crate) fn parse_with_files(
         group_order,
         rules,
         routing: raw.routing.unwrap_or_default(),
+        policies: raw.policies.unwrap_or_default(),
+        isolated_udp_disabled: std::mem::take(&mut files.isolated_udp_disabled),
         dns,
         rule_providers,
         rule_provider_caches,
@@ -2206,6 +2326,28 @@ target = "auto"
         assert_eq!(
             result.config.groups["auto"].kind,
             crate::model::GroupKind::Select
+        );
+    }
+
+    #[test]
+    fn native_select_defaults_accept_either_spelling_once() {
+        let config = r#"
+version = 1
+[proxy-groups.pick]
+type = "select"
+proxies = ["DIRECT", "REJECT"]
+"#;
+        for field in ["default-selected", "default_selected"] {
+            let loaded = parse(&format!("{config}{field} = 'reject'")).unwrap();
+            let group = &loaded.config.groups["pick"];
+            assert_eq!(group.default_member().map(String::as_str), Some("REJECT"));
+            assert!(loaded.warnings.is_empty());
+        }
+        assert!(
+            parse(&format!(
+                "{config}default-selected = 'DIRECT'\ndefault_selected = 'REJECT'"
+            ))
+            .is_err()
         );
     }
 

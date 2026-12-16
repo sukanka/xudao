@@ -76,6 +76,8 @@ mod geo_rules;
 mod process_tests;
 #[cfg(target_os = "linux")]
 pub mod profile;
+#[cfg(target_os = "linux")]
+mod quality;
 mod udp_relay;
 mod udp_route;
 
@@ -318,6 +320,8 @@ pub(crate) struct SharedState {
     sockets: OutboundSockets,
     #[cfg(target_os = "linux")]
     isolated_exec: bool,
+    #[cfg(target_os = "linux")]
+    isolated_policy: Option<quality::Policy>,
     // Capture identity and the optional route monitor survive pin changes on reload.
     #[cfg(target_os = "linux")]
     egress: OnceLock<Arc<Egress>>,
@@ -344,6 +348,8 @@ impl SharedState {
             #[cfg(target_os = "linux")]
             isolated_exec: false,
             #[cfg(target_os = "linux")]
+            isolated_policy: None,
+            #[cfg(target_os = "linux")]
             egress: OnceLock::new(),
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
             health: Arc::new(HealthState::new()),
@@ -356,6 +362,15 @@ impl SharedState {
             group_counters: RwLock::new(HashMap::new()),
             #[cfg(test)]
             health_task_peak: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn isolated_policy(&self) -> Option<&quality::Policy> {
+        if self.isolated_exec {
+            self.isolated_policy.as_ref()
+        } else {
+            None
         }
     }
 
@@ -2476,6 +2491,25 @@ impl EngineState {
         network: Network,
         policy: Option<(&str, String)>,
     ) -> Result<Route<'_>, ProxyError> {
+        #[cfg(target_os = "linux")]
+        if let Some(paths) = self.shared.isolated_policy() {
+            // The ordinary Match rule only satisfies snapshot validation. A
+            // policy flow can use exactly one canonical leaf, or no route.
+            let name = paths.pick(target, network).ok_or(ProxyError::Rejected)?;
+            let leaf = self.outbounds.get(name).ok_or(ProxyError::Rejected)?;
+            if leaf.udp.is_none()
+                || matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
+            {
+                return Err(ProxyError::Rejected);
+            }
+            return Ok(Route {
+                outbound_name: name,
+                outbound: &leaf.proxy,
+                groups: Vec::new(),
+                rule: None,
+                udp: None,
+            });
+        }
         let resolve = |name: &str| match network {
             Network::Tcp => self.resolve_flow_route(name, None),
             Network::Udp => self.resolve_udp_route(name, None, target.port),
@@ -3985,9 +4019,18 @@ impl EngineState {
             log_tcp_failure(peer, &destination, Some(outbound), error, message);
         };
         let relay = async {
-            let remote = setup_outbound(route.outbound.connect(target, &self.dialer))
-                .await
-                .inspect_err(|error| failure(error, "TCP connect failed"))?;
+            #[cfg(target_os = "linux")]
+            let timing = self
+                .shared
+                .isolated_policy()
+                .map(|paths| (paths, Instant::now()));
+            let setup = setup_outbound(route.outbound.connect(target, &self.dialer)).await;
+            #[cfg(target_os = "linux")]
+            let setup = match timing {
+                Some((paths, started)) => paths.tcp_setup(target, &route, started, setup),
+                None => setup,
+            };
+            let remote = setup.inspect_err(|error| failure(error, "TCP connect failed"))?;
             match &tracked {
                 Some(connection) => {
                     xudao_proxy::relay::relay_counted(
@@ -4068,9 +4111,7 @@ impl EngineState {
             let target = &admitted.target;
             tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
 
-            let next = client
-                .relay(&route, target, &self.dialer, tracked.as_ref())
-                .await;
+            let next = client.relay(&route, target, self, tracked.as_ref()).await;
             drop(tracked);
             match next {
                 Ok(Some(next)) => client = next,

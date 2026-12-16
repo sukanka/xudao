@@ -15,7 +15,7 @@
 ## 按功能查找
 
 - **监听与访问：**[原生 TOML 表](../../config.md#4-native-toml) · [控制接口与代理端口](#控制接口与代理端口的访问控制) · [TCP 准入](#linux-tcp-准入)
-- **分流：**[出站协议](../../config.md#proxy-types-and-transports) · [规则](../../config.md#routing-rules) · [规则提供者](../../config.md#rule-providers) · [节点订阅与代理组](../../config.md#proxy-providers-and-groups) · [Linux 域名路由](#linux-域名路由) · [进程与 UID](#linux-进程归属)
+- **分流：**[出站协议](../../config.md#proxy-types-and-transports) · [规则](../../config.md#routing-rules) · [规则提供者](../../config.md#rule-providers) · [节点订阅与代理组](../../config.md#proxy-providers-and-groups) · [Linux 域名路由](#linux-域名路由) · [隔离路径策略](#隔离路径策略) · [进程与 UID](#linux-进程归属)
 - **DNS 与数据：**[严格 DNS](#严格-dns) · [上游路由](#dns-上游路由) · [应答缓存](#dns-应答缓存) · [地理数据](geosite.md) · [提供者缓存](#提供者缓存路径)
 - **Linux 网络：**[出站接口](#linux-出站接口) · [UDP 队列](#linux-透明-udp-队列) · [TUN 与 DNS 劫持](#linux-混合-tun-与-dns-劫持) · [eBPF](#ebpf-快速路径)
 - **应用配置：**[离线检查](#离线检查) · [重载或重启](#linux-配置重载) · [控制 API](control-api.md)
@@ -144,6 +144,79 @@ conflicting_metadata = "REJECT"
 **限制。** 每个真实地址最多保留 8 个域名，每个域名最多 253 字节，按应答 TTL 保留且最长 1 小时，地址总数最多 8192 个。集合已满或溢出时可能保守地多报歧义，证据随 TTL 过期。路由决策按流进行，新流取一次快照，之后 DNS 变化不会改变已建立的流。
 
 此处的 `strict` 与 [`dns.strict`](#严格-dns) 无关，后者强制 DNS 经代理转发。[ADR 0061](../../adr/0061-linux-domain-routing.md) · [English](../../config.md#linux-domain-routing)
+
+# 隔离路径策略
+
+`xudao exec --policy` 和 `xudao netns create --policy` 从原生 TOML 读取可选的
+`[policy.NAME]` 表。守护进程不使用这些表，mihomo YAML 也没有对应定义。策略可以与未修改的
+`include` 文件放在一起。Android VPN 配置会以 `[policy-unsupported]` 拒绝 `[policy]`。
+
+下面的示例中 `Japan` 是节点，`Auto` 是包含 `Tokyo` 的代理组。`regions` 和 `costs`
+的键名是代理叶子节点，不是代理组。
+
+```yaml
+mixed-port: 7890
+proxies:
+  - { name: Japan, type: socks5, server: 203.0.113.10, port: 1080, udp: true }
+  - { name: Tokyo, type: socks5, server: 203.0.113.11, port: 1080, udp: true }
+proxy-groups:
+  - { name: Auto, type: url-test, proxies: [Tokyo] }
+rules: ["MATCH,DIRECT"]
+dns: { enable: true, listen: 127.0.0.1:1053, nameserver: [192.0.2.53] }
+```
+
+示例中的代理和 DNS 地址均为保留地址，使用前请替换。
+
+原生 TOML 添加策略表。
+
+```toml
+version = 1
+include = "mihomo.yaml"
+
+[policy.work]
+allowed_paths = ["Japan", "Auto"]
+objective = "lowest-latency"
+required_region = "JP"
+max_cost = 5
+regions = { Japan = "JP", Tokyo = "JP" }
+costs = { Japan = 3, Tokyo = 1 }
+allow_direct = false
+```
+
+`allowed_paths` 必填，列出 1–64 个已配置的代理或代理组名称。名称按路由名匹配，忽略
+ASCII 大小写。自动分组按配置顺序展开为候选列表。`select` 分组沿用已保存的选择，未设置
+时使用默认或第一个成员。`DIRECT`、`REJECT` 及其别名都会被拒绝。快照无效、成员缺失、
+选择过期、出现环或超出限制时不会启动。展开后的每个叶子节点都必须支持隔离环境中的 TCP
+和 UDP，并具有可拨号的字面量 IP 和非零端口。启动期间不会解析代理主机名，也不会刷新快照。
+
+遍历最多 16 层嵌套分组和 4096 次访问。启动时在应用约束后冻结一个候选池，最多包含 64
+个符合条件的代理。每条新的 TCP 或 UDP 流从该池中选择一个叶子节点，选择过程不会重新展开
+分组或重新应用约束。
+
+`objective` 可取 `lowest-latency`（默认）、`availability` 或 `lowest-cost`。约束先于
+排序生效。`required_region` 使用两个 ASCII 字母。`max_cost` 使用非负 `u32`。
+`regions` 和 `costs` 各最多包含 1024 个叶子节点标签。区域值使用两个 ASCII 字母。
+费用和上限使用非负 `u32`，单位由用户自行约定。`allow_direct` 默认为 `false`，设为
+`true` 会被拒绝。缺少约束或 `lowest-cost` 所需的元数据时，叶子节点不符合条件。没有
+符合条件的叶子节点时启动失败。
+
+策略不会发送测试请求。`lowest-latency` 先让真实新流建立观测，再优先选择指数加权移动
+平均值最低的叶子节点。`availability` 选择配置顺序中第一个可用的叶子节点。
+`lowest-cost` 优先选择声明费用最低的叶子节点。
+
+观测数据只保存在单个环境的内存中，按叶子节点、原始目标前缀（IPv4 `/24` 或 IPv6
+`/48`）和传输协议区分。历史记录最多保存 512 个前缀与传输协议组合。每次计时在 5 分钟后
+过期，指数加权移动平均给最新样本 25% 的权重。只有已确认的建立连接或传输失败才会触发
+冷却。空闲过期和取消不会触发冷却。失败会终止受影响的流，并把该叶子节点从相同前缀和
+传输协议的后续选择中排除 10 秒。存在已测量的叶子节点时，未测量的候选节点每 10 秒最多
+获得一次优先机会。延迟协商的协议可能不提供样本，普通应用错误不计入。所有符合条件的
+叶子节点都处于冷却期时，新流会被拒绝。每个环境只根据自身流量学习。TCP 计时测量代理建立
+所需时间。UDP 计时测量从首次成功发送到首次收到应答的时间，可能包含远端处理。两者都
+不是网络 RTT。区域和费用标签既不验证位置，也不衡量实际费用。每个符合条件的出口都
+可能看到真实目标地址和 DNS 流量，请只允许可信代理。
+
+最多接受 64 个策略。策略、路径和元数据名称不能为空，忽略 ASCII 大小写后必须唯一，
+且最多 4096 字节。[ADR 0064](../../adr/0064-isolated-policy.md) · [English](../../config.md#isolated-path-policies)
 
 # Linux 进程归属
 

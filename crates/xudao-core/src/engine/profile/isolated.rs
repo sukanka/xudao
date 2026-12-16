@@ -1,5 +1,6 @@
-//! Read-only outbound policy for a single Linux `exec` invocation.
+//! Read-only outbound policy for one isolated Linux environment.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use xudao_config::{
     Config, DnsConfig, DnsServerSpec, EbpfConfig, GroupKind, Mode, Outbound, PreparedConfig,
+    ProxyGroup,
 };
 use xudao_proxy::udp::{InboundPackets, OutboundReplies, QueuedUdpHandler, UdpQueues};
 use xudao_proxy::{
@@ -16,7 +18,13 @@ use xudao_proxy::{
 use xudao_rules::Rule;
 
 use super::{CoreError, Engine, EngineState, ProfileStore};
-use crate::engine::{GLOBAL, SharedState, dns_upstream_ip};
+use crate::engine::{GLOBAL, SharedState, convert_outbound, dns_upstream_ip};
+
+mod policy;
+#[cfg(test)]
+mod policy_tests;
+
+const MAX_GROUP_DEPTH: usize = 16;
 
 impl ProfileStore {
     /// Pin one proxy from [`crate::prepare_config_offline`] and return the child's
@@ -29,10 +37,69 @@ impl ProfileStore {
     ) -> Result<(Arc<dyn TrafficHandler>, IpAddr), CoreError> {
         let (name, proxy) = selected_proxy(prepared, selector)?;
         let config = &prepared.loaded.config;
-        let handler = Isolated::new(name, proxy, config.max_tcp_connections)?;
+        let handler = Isolated::new(config, name, proxy)?;
         let dns = child_dns(&config.dns, dns)?;
         Ok((Arc::new(handler), dns))
     }
+
+    /// Freeze a named Linux policy from [`crate::prepare_config_offline`]. Each
+    /// new flow chooses among the eligible leaves in this environment only.
+    pub fn build_isolated_policy(
+        &self,
+        prepared: &PreparedConfig,
+        policy: &str,
+        dns: Option<IpAddr>,
+    ) -> Result<(Arc<dyn TrafficHandler>, IpAddr), CoreError> {
+        let handler = policy::freeze(prepared, policy)?.build()?;
+        let dns = child_dns(&prepared.loaded.config.dns, dns)?;
+        Ok((Arc::new(handler), dns))
+    }
+}
+
+fn missing_proxy() -> CoreError {
+    CoreError::InvalidConfig("exec proxy or selected member is missing [exec-proxy-missing]".into())
+}
+
+fn group_depth() -> CoreError {
+    CoreError::InvalidConfig(format!(
+        "exec proxy selection is cyclic or exceeds {MAX_GROUP_DEPTH} groups [exec-proxy-depth]"
+    ))
+}
+
+fn named<'a, T>(items: &'a BTreeMap<String, T>, name: &str) -> Option<(&'a String, &'a T)> {
+    items
+        .get_key_value(name)
+        .or_else(|| items.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)))
+}
+
+fn validate_snapshot(prepared: &PreparedConfig) -> Result<(), CoreError> {
+    if prepared.selection_load_failed {
+        return Err(CoreError::InvalidConfig(
+            "exec cannot use an unreadable selector snapshot [profile-selected-invalid]".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn selected_member<'a>(
+    prepared: &PreparedConfig,
+    name: &str,
+    group: &'a ProxyGroup,
+) -> Result<&'a str, CoreError> {
+    let member = if prepared.loaded.config.profile.store_selected
+        && let Some(saved) = prepared.selections.get(&name.to_ascii_lowercase())
+    {
+        // A vanished choice must not silently switch an invocation to a different proxy.
+        group
+            .members
+            .iter()
+            .find(|item| item.eq_ignore_ascii_case(saved))
+    } else if group.default_selected.is_some() || prepared.ignored_group_defaults.contains(name) {
+        group.default_member()
+    } else {
+        group.members.first()
+    };
+    member.map(String::as_str).ok_or_else(missing_proxy)
 }
 
 fn selected_proxy<'a>(
@@ -40,58 +107,25 @@ fn selected_proxy<'a>(
     selector: &str,
 ) -> Result<(&'a str, &'a Outbound), CoreError> {
     let config = &prepared.loaded.config;
-    let missing = || {
-        CoreError::InvalidConfig(
-            "exec proxy or selected member is missing [exec-proxy-missing]".into(),
-        )
-    };
     // Walk only configured names, before the engine can synthesize GLOBAL.
     let mut member = selector;
-    for depth in 0..=16 {
-        if let Some((name, proxy)) = config
-            .outbounds
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(member))
-        {
+    for depth in 0..=MAX_GROUP_DEPTH {
+        if let Some((name, proxy)) = named(&config.outbounds, member) {
             return Ok((name, proxy));
         }
-        if depth == 16 {
+        if depth == MAX_GROUP_DEPTH {
             break;
         }
-        let (name, group) = config
-            .groups
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(member))
-            .ok_or_else(missing)?;
+        let (name, group) = named(&config.groups, member).ok_or_else(missing_proxy)?;
         if group.kind != GroupKind::Select {
             return Err(CoreError::InvalidConfig(
                 "exec cannot pin an automatic proxy group [exec-proxy-automatic]".into(),
             ));
         }
-        if prepared.selection_load_failed {
-            return Err(CoreError::InvalidConfig(
-                "exec cannot pin a group with an unreadable selector snapshot [profile-selected-invalid]".into(),
-            ));
-        }
-        member = if config.profile.store_selected
-            && let Some(saved) = prepared.selections.get(&name.to_ascii_lowercase())
-        {
-            // A vanished choice must not silently switch an invocation to a different proxy.
-            group
-                .members
-                .iter()
-                .find(|item| item.eq_ignore_ascii_case(saved))
-        } else if group.default_selected.is_some() || prepared.ignored_group_defaults.contains(name)
-        {
-            group.default_member()
-        } else {
-            group.members.first()
-        }
-        .ok_or_else(missing)?;
+        validate_snapshot(prepared)?;
+        member = selected_member(prepared, name, group)?;
     }
-    Err(CoreError::InvalidConfig(
-        "exec proxy selection is cyclic or exceeds 16 groups [exec-proxy-depth]".into(),
-    ))
+    Err(group_depth())
 }
 
 fn dialable(ip: IpAddr) -> bool {
@@ -146,7 +180,7 @@ fn udp_required() -> CoreError {
     CoreError::InvalidConfig("exec requires a UDP-capable proxy [exec-proxy-udp]".into())
 }
 
-fn validate_endpoint(proxy: &Outbound) -> Result<(), CoreError> {
+fn validate_endpoint(config: &Config, name: &str, proxy: &Outbound) -> Result<(), CoreError> {
     let (server, port) = match proxy {
         Outbound::Direct | Outbound::Reject => {
             return Err(CoreError::InvalidConfig(
@@ -167,6 +201,10 @@ fn validate_endpoint(proxy: &Outbound) -> Result<(), CoreError> {
             "exec requires a dialable literal proxy IP and port [exec-proxy-endpoint]".into(),
         ));
     }
+    // Both the effective declaration and the transport must permit UDP before filtering.
+    if config.isolated_udp_disabled.contains(name) || !convert_outbound(proxy)?.supports_udp() {
+        return Err(udp_required());
+    }
     Ok(())
 }
 
@@ -178,18 +216,29 @@ struct Isolated {
 }
 
 impl Isolated {
-    fn new(
-        name: &str,
-        proxy: &Outbound,
+    fn new(config: &Config, name: &str, proxy: &Outbound) -> Result<Self, CoreError> {
+        validate_endpoint(config, name, proxy)?;
+        let config = Self::config(
+            name.to_owned(),
+            [(name.to_owned(), proxy.clone())].into(),
+            config.max_tcp_connections,
+        );
+        let shared = SharedState {
+            isolated_exec: true,
+            ..SharedState::new()
+        };
+        Self::from_config(config, shared)
+    }
+
+    fn config(
+        target: String,
+        outbounds: BTreeMap<String, Outbound>,
         max_tcp_connections: Option<usize>,
-    ) -> Result<Self, CoreError> {
-        validate_endpoint(proxy)?;
-        let config = Config {
+    ) -> Config {
+        Config {
             mode: Mode::Rule,
-            outbounds: [(name.to_owned(), proxy.clone())].into(),
-            rules: vec![Rule::Match {
-                target: name.to_owned(),
-            }],
+            outbounds,
+            rules: vec![Rule::Match { target }],
             // Suppress the implicit selector that would advertise DIRECT and REJECT.
             startup_pending_dns_groups: [GLOBAL.to_ascii_lowercase()].into(),
             // Keep bootstrap empty and disable host overrides.
@@ -205,20 +254,12 @@ impl Isolated {
                 ..Default::default()
             },
             ..Default::default()
-        };
-        let shared = SharedState {
-            isolated_exec: true,
-            ..SharedState::new()
-        };
+        }
+    }
+
+    fn from_config(config: Config, shared: SharedState) -> Result<Self, CoreError> {
         let engine = Arc::new(Engine::with_shared(config, Arc::new(shared))?);
         let state = engine.current();
-        if !state
-            .outbounds
-            .get(name)
-            .is_some_and(|leaf| leaf.proxy.supports_udp())
-        {
-            return Err(udp_required());
-        }
         let (Some(admission), Some(udp)) = (engine.tcp_admission(), engine.queued_udp()) else {
             return Err(CoreError::InvalidConfig(
                 "exec requires Linux TCP and UDP admission [exec-admission]".into(),
@@ -324,6 +365,8 @@ max-tcp-connections: 1
 profile: {store-selected: true, store-fake-ip: true}
 proxies:
   - {name: Edge, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: TcpOnly, type: socks5, server: 127.0.0.1, port: 1082, udp: false}
+  - {name: TcpVmess, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-0000-0000-000000000001, udp: false}
   - {name: Bypass, type: direct}
   - {name: Block, type: reject}
   - {name: Web, type: http, server: 127.0.0.1, port: 8080}
@@ -370,6 +413,8 @@ rules: ['MATCH,DIRECT']
             ("Named", "endpoint"),
             ("Invalid", "endpoint"),
             ("Web", "udp"),
+            ("tcponly", "udp"),
+            ("TcpVmess", "udp"),
             ("Disabled", "udp"),
             ("Indirect", "automatic"),
             ("Backup", "automatic"),
@@ -459,7 +504,7 @@ rules: ['MATCH,GLOBAL']
         let prepared = offline(dir.path(), "profile.yaml", yaml).await;
         let (name, proxy) = selected_proxy(&prepared, "outer").unwrap();
         assert_eq!(name, "Chosen");
-        let isolated = Isolated::new(name, proxy, None).unwrap();
+        let isolated = Isolated::new(&prepared.loaded.config, name, proxy).unwrap();
         assert!(isolated.state.groups.is_empty());
         assert_eq!(isolated.state.outbounds.len(), 1);
         assert!(isolated.state.outbounds.contains_key("Chosen"));

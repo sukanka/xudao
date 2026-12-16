@@ -131,19 +131,28 @@ curl --proxy http://127.0.0.1:7890 https://example.com
 
 入站没有认证，并且只绑定回环地址。不要把端口暴露到不可信网络。
 
-## 隔离执行（Linux，实验性）
+## 隔离执行与命名网络（Linux，实验性）
 
-`xudao exec` 在一次性网络命名空间中运行一个命令及其子进程，对外只能经一个固定的代理访问。它不需要 root。
+`xudao exec` 在私有网络命名空间中运行一个命令及其子进程，对外只能经所选代理路径访问。
+它不需要 root。一次性启动在使用后即销毁。命名网络会在多条命令之间保留同一套私有环境。
 
 ```text
 xudao exec -f FILE [-d DATA] --proxy NAME [--dns IP] -- PROGRAM ARGS...
+xudao exec -f FILE [-d DATA] --policy NAME [--dns IP] -- PROGRAM ARGS...
+xudao netns create NAME -f FILE [-d DATA] (--proxy NAME | --policy NAME) [--dns IP]
+xudao netns list
+xudao netns delete NAME
+xudao exec --netns NAME -- PROGRAM ARGS...
 ```
 
-`--proxy` 指定配置中的代理或 `select` 分组。嵌套的 `select` 分组在启用
-`profile.store-selected` 时使用已保存的选择，否则使用默认或第一个成员。`-d`
-与其他命令一样设置数据目录。示例配置把一个支持 UDP 的 SOCKS5 代理放在选择组后面。
-示例中的监听仅在离线校验时使用，永远不会绑定。请把示例里的保留地址替换为你实际使用的
-代理、DNS 服务器和目标地址。
+`-f` 指定 TOML 或 mihomo YAML 配置。`-d` 与 `check`、`run` 一样设置数据目录。
+`--proxy` 固定一个出口，行为与之前一致。它指定代理或 `select` 分组。启用
+`profile.store-selected` 时，嵌套的 `select` 分组使用已保存的选择，否则使用默认或
+第一个成员。`--policy` 使用原生 TOML `[policy.NAME]` 表启用受约束的选择。它不能与
+`--proxy` 同时使用。守护进程路由和 mihomo YAML 的行为保持不变。
+
+示例配置把一个支持 UDP 的 SOCKS5 代理放在选择组后面。示例中的监听仅在离线校验时使用，
+永远不会绑定。请把示例里的保留地址替换为你实际使用的代理、DNS 服务器和目标地址。
 
 ```yaml
 mixed-port: 7890
@@ -156,22 +165,61 @@ rules: ["MATCH,DIRECT"]
 
 ```sh
 xudao exec -f profile.yaml --proxy Edge --dns 192.0.2.53 -- curl https://example.com
+xudao netns create work -f profile.yaml --proxy Edge --dns 192.0.2.53
+xudao exec --netns work -- curl https://example.com
+xudao netns list
+xudao netns delete work
 ```
 
-命令以同一个非特权用户在私有的 user、mount 和 network 命名空间中运行。启动时创建
+用原生 TOML 的 `[policy.NAME]` 表定义策略。[配置指南](config.md#隔离路径策略)提供了
+完整示例。在 `exec` 或 `netns create` 中通过 `--policy` 传入策略名称。使用
+`--policy` 时，只有环境启动时冻结的候选池是固定的。每条新流仍会从中选择。
+
+```sh
+xudao exec -f xudao.toml --policy work --dns 192.0.2.53 -- curl https://example.com
+xudao netns create work -f xudao.toml --policy work --dns 192.0.2.53
+```
+
+示例中的 `192.0.2.53` 是保留地址。请替换为策略能够访问的 DNS 服务器。
+
+命令以同一个非特权登录用户在私有的 user、mount 和 network 命名空间中运行。启动时创建
 一个非持久 TUN，外部 IPv4 和 IPv6 默认路由只指向它，并启用 `lo`。子进程看到只读的
 `/etc`，其中包含私有的 `/etc/resolv.conf` 和 `/etc/nsswitch.conf`。这通常需要
 OverlayFS 支持，主机 `/etc` 存在子挂载时改用绑定挂载。私有 `/run` 保留桌面会话的
 `/run/user`，但隐藏其他 `/run` 服务，包括系统总线。所有外部 TCP 和 UDP（含 DNS）都
-带着原始目标经固定代理转发。主机路由、防火墙规则和主机解析器保持不变。子进程以
+带着原始目标经所选路径转发。主机路由、防火墙规则和主机解析器保持不变。子进程以
 `no_new_privs` 且无任何 capability 运行。
 
-前台命令拥有整个生命周期。Ctrl-C、`SIGTERM` 和 `SIGHUP` 会转发给它，因信号退出时
-状态为 `128 + signal`。前台命令退出后，已分离的孙进程会失去网络。
+命名网络在前台命令退出后继续保留监督进程和 TUN。创建一次后，可用多条命令加入，完成后
+用 `netns delete` 删除。名称由 1–64 个 ASCII 字母、数字、`.`、`_` 或 `-` 组成，并以
+字母或数字开头。重复创建同名网络会被拒绝，且不会影响正在运行的实例。`netns list` 列出
+当前存活的名称。重启后名称不会保留。控制目录为 `$XDG_RUNTIME_DIR/xudao-netns`。
+`XDG_RUNTIME_DIR` 必须是登录用户拥有的绝对规范目录，权限为 `0700`，控制目录也使用
+`0700`。通信双方必须具有相同 UID。同一环境中的命令共享回环，可以访问彼此在本机回环上的
+服务。它们信任同一用户的其他进程。这不是针对恶意代码的沙箱。
 
-`--dns` 应选一个固定代理能够访问的外部字面量地址，或让 xudao 使用配置中第一个
-可用且字面量位于 53 端口的普通 DNS 服务器。回环、链路本地、组播和保留地址都不符合
-条件。没有可用的配置项时必须传入 `--dns`。
+删除网络或监督进程丢失会移除 TUN，使已有进程失去外部网络，但不会终止它们。两种情况
+都不会回退到主机路由或 DNS。加入命名网络时沿用已有的出口选择、私有 DNS 和解析器挂载，
+不会重新加载配置。加入时保留调用者的 UID/GID 和参数。工作目录身份发生变化时，
+加入会被拒绝。
+
+一次性启动时，前台命令拥有整个生命周期。Ctrl-C、`SIGTERM` 和 `SIGHUP` 会转发给它，
+因信号退出时状态为 `128 + signal`。前台命令退出后，已分离的孙进程会失去网络。命名
+网络中的命令退出后环境继续运行。
+
+`--dns` 应选一个所选路径能够访问的外部字面量地址，或让 xudao 使用配置中第一个可用且
+字面量位于 53 端口的普通 DNS 服务器。回环、链路本地、组播和保留地址都不符合条件。
+没有可用的配置项时必须传入 `--dns`。加入命名网络时使用创建时保存的 DNS。
+
+`--policy` 从离线快照中展开一次允许路径，并在应用区域和费用约束后冻结一个候选池。每条
+新的 TCP 或 UDP 流（包括 DNS）都从该池中选择一个叶子节点。选择过程不会按流重新展开分组
+或重新应用约束。自动分组按配置顺序展开，`select` 分组使用已保存或默认的选择。启动时
+不会发送测试请求。只有已确认的建立连接或传输失败才会触发 10 秒冷却。空闲过期和取消
+不会触发冷却。所有符合条件的叶子节点都处于冷却期时，新流会被拒绝。观测数据只保存在
+环境内存中，并在 5 分钟后过期。TCP 计时测量代理建立时间，UDP 计时测量首次成功发送到
+首次收到应答的时间。两者都不是网络 RTT。区域和费用标签不验证位置，也不代表实际
+计费。不会回退到直连。参见[路径策略](config.md#隔离路径策略)和
+[ADR 0064](../../adr/0064-isolated-policy.md)。
 
 以下限制适用。
 
@@ -179,9 +227,19 @@ OverlayFS 支持，主机 `/etc` 存在子挂载时改用绑定挂载。私有 `
   `REJECT`、自动分组（`url-test`、`fallback`、`load-balance`）、主机名端点以及仅
   支持 TCP 的代理都会被拒绝。分组选择缺失、成环或已失效时不会启动，也不会等待无关的
   显式代理节点。
+- `--policy` 的 `allowed_paths` 必须使用已配置的节点或代理组名称。`DIRECT`、
+  `REJECT` 及其别名都会被拒绝。自动分组按候选列表展开。遍历最多 16 层嵌套分组和 4096
+  次访问，冻结的候选池最多包含 64 个符合条件的代理。展开后的每个叶子节点都必须支持
+  隔离环境中的 TCP 和 UDP，并具有字面量 IP 和非零端口。成员缺失、选择过期、出现环、
+  超出限制、约束无效或没有符合条件的节点时不会启动。启动期间不会解析代理主机名，也不会
+  刷新快照。
+- 节点上显式设置 `udp: false` 或 `udp=false` 会使其无法用于隔离启动。即使代理组选择了
+  该节点，`--proxy` 和 `--policy` 也会拒绝这条路径。
+- 在两种隔离模式中，`xudao netns create` 都会被拒绝。
 - 运行期间没有 provider 下载、守护进程设置、健康检查或规则切换。配置中的 `mode`
   和 `rules` 不生效。
-- 子进程有自己的回环。主机回环上的服务不可访问，主机进程也无法访问子进程的回环。
+- 子进程有自己的回环。主机回环上的服务不可访问，主机进程也无法访问子进程的回环。不同
+  命名网络之间也各有独立的回环。
 - 这里只隔离网络路由和解析器挂载，并不是程序沙箱。除这些挂载外，子进程沿用主机的
   文件系统，因此主机文件系统 IPC 仍然可用，浏览器也可能转交给已有实例。主机上已有的
   流量接管仍可能拦截监督进程的流量。
@@ -190,9 +248,12 @@ OverlayFS 支持，主机 `/etc` 存在子挂载时改用绑定挂载。私有 `
   或错误也会被拒绝。
 - 隔离使用的 SOCKS5 UDP 中继应答必须给出对端 IP 或未指定地址。控制连接丢失会关闭
   关联。
-- 代理失效会终止受影响的流，监督进程丢失会移除 TUN。两种情况都不会回退到直连。
+- 代理或叶子节点失效会终止受影响的流，监督进程丢失会移除 TUN。两种情况都不会回退到
+  直连。
 
-参见 [ADR 0062](../../adr/0062-linux-isolated-exec.md)。
+参见 [ADR 0062](../../adr/0062-linux-isolated-exec.md)、
+[ADR 0063](../../adr/0063-named-linux-netns.md) 和
+[ADR 0064](../../adr/0064-isolated-policy.md)。
 
 ## 配置
 

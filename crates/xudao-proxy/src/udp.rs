@@ -200,8 +200,17 @@ pub trait UdpSession: Send {
 
 /// Passive, per-flow feedback for the outbound selected by the caller.
 pub trait UdpObserver: Sync {
+    /// The session sent its first datagram successfully, before the first reply.
+    /// Linux-only so other platforms pay nothing for the extra callback.
+    #[cfg(target_os = "linux")]
+    fn on_first_send(&self) {}
+
     /// The session returned its first valid datagram, before reply queue admission.
     fn on_reply(&self);
+
+    /// The relay's idle timer expired before the first valid reply.
+    #[cfg(target_os = "linux")]
+    fn on_idle(&self) {}
 
     /// Called at most once for unanswered QUIC Initial retries. Return `true`
     /// to retire this session, or `false` to keep relaying and await a late reply.
@@ -338,6 +347,8 @@ pub async fn run_queued_observed(
     mut observer: Option<&dyn UdpObserver>,
 ) -> Result<RelayExit> {
     let mut initials = Initials::Waiting;
+    #[cfg(target_os = "linux")]
+    let mut first_send_reported = false;
     loop {
         let idle_timer = sleep(idle);
         tokio::pin!(idle_timer);
@@ -383,6 +394,10 @@ pub async fn run_queued_observed(
                     }
                 }
                 _ = &mut idle_timer => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(observer) = observer {
+                        observer.on_idle();
+                    }
                     return Err(ProxyError::Timeout(format!("UDP flow idle for {}s", idle.as_secs())));
                 }
             }
@@ -401,6 +416,11 @@ pub async fn run_queued_observed(
                     .map_err(|_| ProxyError::Timeout("UDP send timed out".to_string()))?;
                 send?;
                 if observer.is_some() {
+                    #[cfg(target_os = "linux")]
+                    if !first_send_reported && let Some(observer) = observer {
+                        first_send_reported = true;
+                        observer.on_first_send();
+                    }
                     initials.sent(&payload);
                 }
                 if let Some(counters) = &counters {

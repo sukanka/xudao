@@ -101,12 +101,23 @@ impl Client {
         self,
         route: &Route<'_>,
         target: &Target,
-        dialer: &Dialer,
+        state: &EngineState,
         tracked: Option<&TrackedConnection>,
     ) -> xudao_proxy::Result<Option<Self>> {
         let relay = async {
-            let setup = setup_outbound(route.outbound.connect_udp(target, dialer));
+            #[cfg(target_os = "linux")]
+            let path = state
+                .shared
+                .isolated_policy()
+                .map(|policy| quality::UdpFeedback::new(policy, target, route.outbound_name));
+            let setup = setup_outbound(route.outbound.connect_udp(target, &state.dialer));
             let result = match self.retry_deadline {
+                #[cfg(target_os = "linux")]
+                None if path.is_some() => tokio::select! {
+                    biased;
+                    _ = self.replies.closed() => return Ok(None),
+                    result = setup => result,
+                },
                 None => setup.await,
                 Some(deadline) => tokio::select! {
                     biased;
@@ -118,6 +129,11 @@ impl Client {
             let session = match result {
                 Ok(session) => session,
                 Err(error) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(path) = &path {
+                        path.failed();
+                        return Err(error);
+                    }
                     if let Some(feedback) = &route.udp {
                         feedback.on_setup_error(&error);
                     }
@@ -138,6 +154,11 @@ impl Client {
                 .udp
                 .as_ref()
                 .map(|feedback| feedback as &dyn udp::UdpObserver);
+            #[cfg(target_os = "linux")]
+            let observer = path
+                .as_ref()
+                .map(|path| path as &dyn udp::UdpObserver)
+                .or(observer);
             let exit = udp::run_queued_observed(
                 session,
                 self.packets,
@@ -147,12 +168,40 @@ impl Client {
                 self.first_packet,
                 observer,
             )
-            .await?;
+            .await;
+            #[cfg(target_os = "linux")]
+            if let Some(path) = path {
+                // A policy stall ends this flow. Never hand its channels to a retry.
+                return match exit {
+                    Ok(udp::RelayExit::Closed) => Ok(None),
+                    Ok(udp::RelayExit::Stalled { .. }) => Err(ProxyError::Timeout(
+                        "unanswered QUIC Initials [udp-quic-no-reply]".into(),
+                    )),
+                    Err(error) => {
+                        // The relay can return Protocol or Unsupported while encoding
+                        // a local datagram. Only transport failures implicate the path.
+                        let failed = match &error {
+                            ProxyError::Io(err) => {
+                                xudao_common::net::is_transient_connection_error(err.kind())
+                                    || err.kind() == io::ErrorKind::UnexpectedEof
+                            }
+                            ProxyError::Connect(_)
+                            | ProxyError::Tls(..)
+                            | ProxyError::Timeout(_) => true,
+                            _ => false,
+                        };
+                        if failed {
+                            path.failed();
+                        }
+                        Err(error)
+                    }
+                };
+            }
             let udp::RelayExit::Stalled {
                 packets,
                 replies,
                 idle_deadline,
-            } = exit
+            } = exit?
             else {
                 return Ok(None);
             };
@@ -289,7 +338,7 @@ rules: ['MATCH,DIRECT']",
                 retry_deadline: replacement.then_some(deadline),
             };
             tx.try_send(vec![2]).unwrap();
-            let result = client.relay(&route, &target, &state.dialer, None).await;
+            let result = client.relay(&route, &target, &state, None).await;
             if !replacement {
                 assert!(matches!(result, Err(ProxyError::Rejected)));
                 continue;
@@ -297,7 +346,7 @@ rules: ['MATCH,DIRECT']",
             let next = result.unwrap().unwrap();
             assert_eq!(next.first_packet.as_deref(), Some([2].as_slice()));
             time::advance(Duration::from_secs(2)).await;
-            let result = next.relay(&route, &target, &state.dialer, None).await;
+            let result = next.relay(&route, &target, &state, None).await;
             assert!(matches!(result, Err(ProxyError::Timeout(_))));
             assert_eq!(Instant::now(), deadline);
             assert!(tx.is_closed());
