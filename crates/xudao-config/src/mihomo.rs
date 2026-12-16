@@ -553,6 +553,7 @@ impl MihomoConfig {
     fn overlay(
         &mut self,
         native: &mut native::NativeConfig,
+        ignored_group_defaults: &mut BTreeSet<String>,
         warnings: &mut Vec<String>,
     ) -> Result<(), ConfigError> {
         if self.extra.contains_key("include") {
@@ -618,7 +619,7 @@ impl MihomoConfig {
             }
         }
         self.overlay_dns(std::mem::take(&mut native.dns));
-        self.overlay_entries(native, warnings)
+        self.overlay_entries(native, ignored_group_defaults, warnings)
     }
 
     fn overlay_dns(&mut self, dns: native::NativeDns) {
@@ -672,6 +673,7 @@ impl MihomoConfig {
     fn overlay_entries(
         &mut self,
         native: &mut native::NativeConfig,
+        ignored_group_defaults: &mut BTreeSet<String>,
         warnings: &mut Vec<String>,
     ) -> Result<(), ConfigError> {
         for name in native.inbounds.keys() {
@@ -691,7 +693,11 @@ impl MihomoConfig {
             self.proxies
                 .retain(|proxy| !names.contains(&proxy.name.to_ascii_lowercase()));
         }
-        let groups = native::convert_groups(std::mem::take(&mut native.proxy_groups), warnings)?;
+        let groups = native::convert_groups(
+            std::mem::take(&mut native.proxy_groups),
+            ignored_group_defaults,
+            warnings,
+        )?;
         let names: BTreeSet<_> = groups
             .keys()
             .map(|name| name.to_ascii_lowercase())
@@ -705,6 +711,7 @@ impl MihomoConfig {
                 name: group.name,
                 kind: group.kind.as_str().into(),
                 proxies: group.members,
+                default_selected: group.default_selected,
                 url: group.url,
                 interval: group.interval_secs,
                 tolerance: group.tolerance_ms,
@@ -755,7 +762,11 @@ pub(crate) fn parse_with_files(
             .into_values()
             .cloned()
             .collect();
-        raw.overlay(&mut native, &mut warnings)?;
+        raw.overlay(
+            &mut native,
+            &mut files.ignored_group_defaults,
+            &mut warnings,
+        )?;
         for path in [
             &mut native.general.geoip_path,
             &mut native.general.geosite_path,
@@ -915,6 +926,7 @@ pub(crate) fn parse_with_files(
             )));
         }
         let key_file_base = if files.embedded() { None } else { base };
+        let udp = proxy.udp;
         if let Some(outbound) = convert_proxy(
             proxy,
             key_file_base,
@@ -922,6 +934,7 @@ pub(crate) fn parse_with_files(
             &mut stats,
             &mut warnings,
         )? {
+            files.record_outbound_udp(&name, udp);
             stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
             outbounds.insert(name, outbound);
         }
@@ -1051,6 +1064,7 @@ pub(crate) fn parse_with_files(
         rules,
         routing: native.routing.unwrap_or_default(),
         policies: native.policies.unwrap_or_default(),
+        isolated_udp_disabled: std::mem::take(&mut files.isolated_udp_disabled),
         dns,
         proxy_providers,
         rule_providers,
@@ -2334,9 +2348,11 @@ fn convert_proxy_providers(
             }
 
             proxy.name = final_name.clone();
+            let udp = proxy.udp;
             if let Some(outbound) =
                 convert_proxy(proxy, None, global_client_fingerprint, stats, warnings)?
             {
+                files.record_outbound_udp(&final_name, udp);
                 stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
                 outbounds.insert(final_name.clone(), outbound);
                 nodes.push(final_name);
@@ -3992,6 +4008,19 @@ rules: ['MATCH,vm']
 "#;
         let error = parse(config).expect_err("max-connections exceeds the supported cap");
         assert!(error.to_string().contains("smux.max-connections"));
+    }
+
+    #[test]
+    fn ordinary_socks5_conversion_preserves_udp_defaults() {
+        let yaml = r#"
+mixed-port: 7890
+proxies: [{name: Edge, type: socks5, server: 127.0.0.1, port: 1080, udp: false}]
+rules: ['MATCH,Edge']
+"#;
+        let disabled = parse(yaml).unwrap();
+        let omitted = parse(&yaml.replace(", udp: false", "")).unwrap();
+        assert_eq!(disabled.config, omitted.config);
+        assert_eq!(disabled.warnings, omitted.warnings);
     }
 
     #[test]

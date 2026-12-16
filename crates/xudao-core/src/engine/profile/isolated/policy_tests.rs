@@ -200,6 +200,71 @@ async fn filtering_cannot_mask_forbidden_or_unsupported_paths() {
 }
 
 #[tokio::test]
+async fn isolated_udp_opt_out_follows_replacements_and_prefixed_provider_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let store = ProfileStore::new(base);
+    fs::write(
+        base.join("nodes.yaml"),
+        "proxies: [{name: Edge, type: socks5, server: 127.0.0.1, port: 1080, udp: false}]",
+    )
+    .unwrap();
+    fs::write(
+        base.join("profile.yaml"),
+        r#"
+mixed-port: 7890
+proxies:
+  - {name: Edge, type: socks5, server: 127.0.0.1, port: 1081, udp: true}
+  - {name: Off, type: socks5, server: 127.0.0.1, port: 1082, udp: false}
+  - {name: Reset, type: socks5, server: 127.0.0.1, port: 1083, udp: false}
+  - {name: Override, type: socks5, server: 127.0.0.1, port: 1084, udp: true}
+proxy-providers:
+  local: {type: file, path: nodes.yaml, override: {additional-prefix: 'Sub-'}}
+proxy-groups:
+  - {name: Pick, type: select, use: [local]}
+dns: {nameserver: [192.0.2.53]}
+rules: ['MATCH,DIRECT']
+"#,
+    )
+    .unwrap();
+    let path = base.join("config.toml");
+    fs::write(
+        &path,
+        r#"
+version = 1
+include = 'profile.yaml'
+outbounds.RESET = { type = 'socks5', server = '127.0.0.1', port = 1085 }
+outbounds.override = { type = 'socks5', server = '127.0.0.1', port = 1086, udp = false }
+policy.included = { allowed_paths = ['Edge', 'oFF'], max_cost = 1, costs = { Edge = 1 } }
+policy.replaced.allowed_paths = ['OVERRIDE']
+policy.provider.allowed_paths = ['pICK']
+policy.usable.allowed_paths = ['edge', 'reset']
+"#,
+    )
+    .unwrap();
+    let prepared = prepare_config_offline(path, base.into()).await.unwrap();
+    fs::remove_file(base.join("nodes.yaml")).unwrap();
+    let daemon = store.build_engine(&prepared).unwrap();
+    assert!(daemon.current().outbounds["Off"].udp.is_some());
+    for selector in ["off", "Override", "sUB-eDGE", "pick"] {
+        rejects(
+            store.build_isolated(&prepared, selector, None),
+            "[exec-proxy-udp]",
+        );
+    }
+    for policy in ["included", "replaced", "provider"] {
+        rejects(
+            store.build_isolated_policy(&prepared, policy, None),
+            "[exec-proxy-udp]",
+        );
+    }
+    assert_eq!(
+        freeze(&prepared, "usable").unwrap().candidates,
+        [("Edge".into(), 0), ("RESET".into(), 0)]
+    );
+}
+
+#[tokio::test]
 async fn unreadable_selections_and_dropped_defaults_do_not_fall_back_to_first() {
     let dir = tempfile::tempdir().unwrap();
     let store = ProfileStore::new(dir.path());
@@ -219,6 +284,69 @@ async fn unreadable_selections_and_dropped_defaults_do_not_fall_back_to_first() 
         freeze(&prepared, "work").unwrap().candidates,
         [("Osaka".into(), 0)]
     );
+}
+
+#[tokio::test]
+async fn native_select_defaults_and_saved_choices_apply_to_pins_and_policies() {
+    for (header, key) in [
+        (
+            "inbounds.mixed.listen = '127.0.0.1:7890'",
+            "default-selected",
+        ),
+        ("include = 'profile.yaml'", "default_selected"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let store = ProfileStore::new(base);
+        fs::write(base.join("profile.yaml"), YAML).unwrap();
+        let path = base.join("config.toml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+version = 1
+{header}
+profile.store-selected = true
+outbounds.First = {{ type = 'socks5', server = '127.0.0.1', port = 1080 }}
+outbounds.Chosen = {{ type = 'socks5', server = '127.0.0.1', port = 1081 }}
+proxy-groups.PICK = {{ type = 'select', proxies = ['First', 'cHosen'], {key} = 'CHOSEN' }}
+proxy-groups.Stale = {{ type = 'select', proxies = ['First', 'Chosen'], {key} = 'sensitive' }}
+policy.work.allowed_paths = ['pICK']
+policy.stale.allowed_paths = ['STALE']
+rules = [{{ type = 'match', target = 'DIRECT' }}]
+"#
+            ),
+        )
+        .unwrap();
+        let prepared = prepare_config_offline(path.clone(), base.into())
+            .await
+            .unwrap();
+        assert!(prepared.ignored_group_defaults.contains("Stale"));
+        assert!(
+            !prepared
+                .loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("sensitive"))
+        );
+        assert_eq!(selected_proxy(&prepared, "pick").unwrap().0, "Chosen");
+        assert_eq!(
+            freeze(&prepared, "work").unwrap().candidates,
+            [("Chosen".into(), 0)]
+        );
+        rejects(selected_proxy(&prepared, "stale"), "[exec-proxy-missing]");
+        rejects(freeze(&prepared, "stale"), "[exec-proxy-missing]");
+
+        store
+            .write(SELECTED, &[("pick", "first"), ("STALE", "chosen")])
+            .unwrap();
+        let saved = prepare_config_offline(path, base.into()).await.unwrap();
+        assert_eq!(selected_proxy(&saved, "Pick").unwrap().0, "First");
+        assert_eq!(
+            freeze(&saved, "stale").unwrap().candidates,
+            [("Chosen".into(), 0)]
+        );
+    }
 }
 
 #[tokio::test]
@@ -245,6 +373,39 @@ async fn rejects_invalid_references_and_cycles_in_a_changed_snapshot() {
         config.groups.get_mut("Backup").unwrap().members[1] = path.into();
         rejects(freeze(&prepared, "work"), code);
     }
+}
+
+#[tokio::test]
+async fn bounds_names_of_each_group_and_leaf_reached_during_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let limit = "é".repeat(2048);
+    fs::write(
+        &path,
+        format!(
+            r#"
+version = 1
+inbounds.mixed.listen = '127.0.0.1:7890'
+outbounds.'{limit}' = {{ type = 'socks5', server = '127.0.0.1', port = 1080 }}
+outbounds.'{limit}x' = {{ type = 'socks5', server = '127.0.0.1', port = 1081 }}
+proxy-groups.'g{limit}' = {{ type = 'select', proxies = ['{limit}'] }}
+proxy-groups.Pick = {{ type = 'select', proxies = ['{limit}', 'g{limit}'] }}
+proxy-groups.Nested = {{ type = 'select', proxies = ['g{limit}'] }}
+proxy-groups.Pool = {{ type = 'fallback', proxies = ['{limit}x'] }}
+policy.valid.allowed_paths = ['pick']
+policy.group.allowed_paths = ['nested']
+policy.leaf.allowed_paths = ['pool']
+rules = [{{ type = 'match', target = 'DIRECT' }}]
+"#
+        ),
+    )
+    .unwrap();
+    let prepared = prepare_config_offline(path, dir.path().into())
+        .await
+        .unwrap();
+    assert_eq!(freeze(&prepared, "valid").unwrap().candidates, [(limit, 0)]);
+    rejects(freeze(&prepared, "group"), "[exec-policy-limit]");
+    rejects(freeze(&prepared, "leaf"), "[exec-policy-limit]");
 }
 
 #[tokio::test]

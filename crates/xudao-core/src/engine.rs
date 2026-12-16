@@ -4026,14 +4026,10 @@ impl EngineState {
                 .map(|paths| (paths, Instant::now()));
             let setup = setup_outbound(route.outbound.connect(target, &self.dialer)).await;
             #[cfg(target_os = "linux")]
-            if let Some((paths, started)) = timing {
-                paths.record(
-                    target,
-                    Network::Tcp,
-                    outbound,
-                    setup.is_ok().then(|| started.elapsed()),
-                );
-            }
+            let setup = match timing {
+                Some((paths, started)) => paths.tcp_setup(target, &route, started, setup),
+                None => setup,
+            };
             let remote = setup.inspect_err(|error| failure(error, "TCP connect failed"))?;
             match &tracked {
                 Some(connection) => {

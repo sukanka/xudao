@@ -178,7 +178,21 @@ impl Client {
                         "unanswered QUIC Initials [udp-quic-no-reply]".into(),
                     )),
                     Err(error) => {
-                        path.failed();
+                        // The relay can return Protocol or Unsupported while encoding
+                        // a local datagram. Only transport failures implicate the path.
+                        let failed = match &error {
+                            ProxyError::Io(err) => {
+                                xudao_common::net::is_transient_connection_error(err.kind())
+                                    || err.kind() == io::ErrorKind::UnexpectedEof
+                            }
+                            ProxyError::Connect(_)
+                            | ProxyError::Tls(..)
+                            | ProxyError::Timeout(_) => true,
+                            _ => false,
+                        };
+                        if failed {
+                            path.failed();
+                        }
                         Err(error)
                     }
                 };

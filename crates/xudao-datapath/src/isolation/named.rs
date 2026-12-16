@@ -9,17 +9,20 @@ use std::net::IpAddr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::net::{self, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, SocketFlags};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{self, sleep, timeout};
+use xudao_proxy::AcceptBackoff;
 
 use super::{Reap, control, monitor, namespace, session};
-use registry::Registry;
+use registry::{Registry, Reservation};
 
 const STATUS: u8 = b'S';
 const JOIN: u8 = b'J';
@@ -27,9 +30,11 @@ const DELETE: u8 = b'D';
 const ACK: u8 = b'K';
 const MAX_CLIENTS: usize = 32;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(6);
+const CLEANUP_GRACE: Duration = Duration::from_millis(500);
 const SEED_TIMEOUT: Duration = Duration::from_secs(4);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+const REGISTRY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Start the hidden `__netns-serve` command synchronously. Its stdout is a
 /// private readiness pipe. Leave it untouched during offline preparation and
@@ -56,7 +61,17 @@ pub fn create(mut server: Command) -> io::Result<()> {
         .take()
         .ok_or_else(|| io::Error::other("missing readiness pipe"))
         .and_then(confirm);
-    if result.is_err() {
+    if let Err(error) = &result {
+        // Slow offline preparation can leave less than SEED_TIMEOUT. Let the
+        // supervisor reap its seed and unlink its entries before forcing exit.
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+        ) && let Ok(pidfd) = pidfd_open(Pid::from_child(&child), PidfdFlags::empty())
+            && pidfd_send_signal(&pidfd, Signal::TERM).is_ok()
+        {
+            let _ = wait_readable(&pidfd, CLEANUP_GRACE);
+        }
         drop(Reap(child));
     }
     result
@@ -91,6 +106,10 @@ fn confirm(mut pipe: std::process::ChildStdout) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "invalid namespace name",
         )),
+        b"ISOLATED" => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot create a named namespace inside xudao isolation",
+        )),
         b"REGISTRY" => Err(io::Error::other(
             "cannot open private namespace registry under XDG_RUNTIME_DIR",
         )),
@@ -123,8 +142,15 @@ where
     P: Future<Output = io::Result<()>>,
 {
     let mut pipe = startup_pipe()?;
+    // A nested seed would have the wrong parent user namespace for host joins.
+    // Only xudao's private /run carries this marker, including for one-shot exec.
+    if Path::new("/run/.xudao-isolated").try_exists()? {
+        pipe.write_all(b"ISOLATED")?;
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     let mut reservation = Registry::open()
         .and_then(|r| r.reserve(name))
         .inspect_err(|e| {
@@ -137,8 +163,9 @@ where
     let mut notify = Some(pipe);
     let result = tokio::select! {
         biased;
-        _ = interrupt.recv() => return Ok(()),
-        _ = terminate.recv() => return Ok(()),
+        _ = interrupt.recv() => None,
+        _ = terminate.recv() => None,
+        _ = hangup.recv() => None,
         result = async {
             // Give the seed's reaper time to run before create's hard deadline.
             let (tun, namespaces) = timeout(SEED_TIMEOUT, session::prepare(dns)).await??;
@@ -155,10 +182,10 @@ where
                     if let Some(mut pipe) = notify.take() {
                         pipe.write_all(b"READY")?;
                     }
-                    requests(listener, &namespaces).await
+                    requests(listener, &namespaces, &reservation).await
                 } => peer,
             }
-        } => result,
+        } => Some(result),
     };
     // Both select futures (including the pump) have dropped. Unpublish and
     // release the name before acknowledging deletion or reporting failure.
@@ -166,7 +193,10 @@ where
     if let Some(mut pipe) = notify {
         let _ = pipe.write_all(b"SETUP");
     }
-    send(&result?, ACK)
+    if let Some(result) = result {
+        send(&result?, ACK)?;
+    }
+    Ok(())
 }
 
 fn send(peer: &OwnedFd, tag: u8) -> io::Result<()> {
@@ -201,15 +231,52 @@ async fn request(peer: OwnedFd) -> io::Result<(u8, OwnedFd)> {
     Ok((tag, peer.into_inner()))
 }
 
-async fn requests(listener: AsyncFd<OwnedFd>, ns: &session::Namespaces) -> io::Result<OwnedFd> {
+async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<OwnedFd> {
+    let mut backoff = AcceptBackoff::default();
+    loop {
+        let peer = listener
+            .async_io(Interest::READABLE, |fd| {
+                Ok(net::accept_with(
+                    fd,
+                    SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                )?)
+            })
+            .await;
+        let Err(error) = peer else { return peer };
+        match error.raw_os_error() {
+            Some(
+                libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EINTR
+                | libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::EPROTO,
+            ) => sleep(backoff.delay(&error)).await,
+            _ => return Err(error),
+        }
+    }
+}
+
+async fn requests(
+    listener: AsyncFd<OwnedFd>,
+    ns: &session::Namespaces,
+    reservation: &Reservation,
+) -> io::Result<OwnedFd> {
+    let mut checks = time::interval_at(
+        time::Instant::now() + REGISTRY_CHECK_INTERVAL,
+        REGISTRY_CHECK_INTERVAL,
+    );
+    checks.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut clients = JoinSet::new();
+    // Keep the retry timer alive while existing clients finish and free descriptors.
+    let accepting = accept(&listener);
+    tokio::pin!(accepting);
     loop {
         tokio::select! {
-            peer = listener.async_io(Interest::READABLE, |fd| {
-                Ok(net::accept_with(fd, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)?)
-            }), if clients.len() < MAX_CLIENTS => {
-                clients.spawn(request(peer?));
-            }
+            biased;
+            _ = checks.tick() => reservation.check()?,
             Some(reply) = clients.join_next(), if !clients.is_empty() => {
                 if let Ok(Ok((tag, peer))) = reply {
                     // All responses are nonblocking. A disconnected or malformed
@@ -221,6 +288,10 @@ async fn requests(listener: AsyncFd<OwnedFd>, ns: &session::Namespaces) -> io::R
                         _ => (),
                     }
                 }
+            }
+            peer = &mut accepting, if clients.len() < MAX_CLIENTS => {
+                clients.spawn(request(peer?));
+                accepting.set(accept(&listener));
             }
         }
         // A continuously readable accept queue must yield to the packet pump.

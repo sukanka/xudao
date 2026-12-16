@@ -1,17 +1,22 @@
 //! Passive path selection for one frozen Linux isolation environment.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use ipnet::IpNet;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use xudao_config::PathObjective;
-use xudao_proxy::{Target, udp};
+use xudao_proxy::{AsyncStream, BoxedStream, Outbound, Target, udp};
 use xudao_rules::Network;
 
 const MAX_TARGETS: usize = 512;
 const SAMPLE_TTL: Duration = Duration::from_secs(300);
+const COLD_RETRY: Duration = Duration::from_secs(10);
 const COOLDOWN: Duration = Duration::from_secs(10);
 
 pub(super) struct Policy {
@@ -56,6 +61,7 @@ struct TargetHistory {
 #[derive(Clone, Default)]
 struct Observation {
     latency: Option<(Duration, Instant)>,
+    explore_after: Option<Instant>,
     cooling_until: Option<Instant>,
 }
 
@@ -138,17 +144,19 @@ impl Policy {
             PathObjective::Availability => ready.next()?.0,
             PathObjective::LowestCost => ready.min_by_key(|&(i, _)| self.candidates[i].1)?.0,
             PathObjective::LowestLatency => {
-                // None sorts before a measured latency. Rotate only cold ties so
-                // concurrent connections and one-way UDP can explore the pool.
+                // Try an unmeasured leaf once per interval ahead of measured
+                // paths. Pending or one-way flows never make a leaf unavailable.
                 let next = target
                     .next_cold
                     .filter(|&(_, until)| now < until)
                     .map_or(0, |(i, _)| i);
                 let (index, leaf) = ready.min_by_key(|&(i, leaf)| {
                     let latency = leaf.latency(now);
-                    (latency, latency.is_none() && i < next)
+                    let recent = latency.is_none() && leaf.explore_after.is_some_and(|at| now < at);
+                    (recent, latency, latency.is_none() && i < next)
                 })?;
                 if leaf.latency(now).is_none() {
+                    target.leaves[index].explore_after = Some(now + COLD_RETRY);
                     target.next_cold = Some((index + 1, now + SAMPLE_TTL));
                 }
                 index
@@ -157,13 +165,38 @@ impl Policy {
         Some(&self.candidates[index].0)
     }
 
-    pub(super) fn record(
-        &self,
-        target: &Target,
-        network: Network,
-        name: &str,
-        elapsed: Option<Duration>,
-    ) {
+    pub(super) fn tcp_setup<'a>(
+        &'a self,
+        target: &'a Target,
+        route: &super::Route<'a>,
+        started: Instant,
+        setup: xudao_proxy::Result<BoxedStream>,
+    ) -> xudao_proxy::Result<Box<dyn AsyncStream + 'a>> {
+        let name = route.outbound_name;
+        let inner = setup.inspect_err(|_| self.record(target, Network::Tcp, name, None))?;
+        let elapsed = started.elapsed();
+        // These streams return before the response header or mux status is read.
+        // Keep the setup duration independent of application response time.
+        if matches!(
+            route.outbound,
+            Outbound::Vless { .. }
+                | Outbound::Vmess { .. }
+                | Outbound::Trojan { smux: Some(_), .. }
+        ) {
+            return Ok(Box::new(PendingTcpSetup {
+                inner,
+                policy: self,
+                target,
+                name,
+                elapsed: Some(elapsed),
+                deadline: started + super::OUTBOUND_SETUP_TIMEOUT,
+            }));
+        }
+        self.record(target, Network::Tcp, name, Some(elapsed));
+        Ok(inner)
+    }
+
+    fn record(&self, target: &Target, network: Network, name: &str, elapsed: Option<Duration>) {
         let Some(key) = Key::new(target, network) else {
             return;
         };
@@ -174,6 +207,76 @@ impl Policy {
             let target = history.target(key, self.candidates.len());
             target.leaves[index].record(Instant::now(), elapsed);
         }
+    }
+}
+
+// Observe only the upstream read. The combined relay error loses the direction,
+// and a codec task can expose a handshake error as an indistinguishable clean EOF.
+struct PendingTcpSetup<'a> {
+    inner: BoxedStream,
+    policy: &'a Policy,
+    target: &'a Target,
+    name: &'a str,
+    elapsed: Option<Duration>,
+    deadline: Instant,
+}
+
+impl AsyncRead for PendingTcpSetup<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        use io::ErrorKind::{ConnectionRefused, ConnectionReset, InvalidData, UnexpectedEof};
+
+        let this = self.get_mut();
+        let before = buf.remaining();
+        let result = ready!(Pin::new(&mut this.inner).poll_read(cx, buf));
+        if before > 0
+            && let Some(elapsed) = this.elapsed.take()
+            && Instant::now() < this.deadline
+        {
+            let sample = match result.as_ref().err().map(io::Error::kind) {
+                None if buf.remaining() < before => Some(elapsed),
+                Some(ConnectionRefused | ConnectionReset | InvalidData | UnexpectedEof) => None,
+                _ => return Poll::Ready(result),
+            };
+            this.policy
+                .record(this.target, Network::Tcp, this.name, sample);
+        }
+        Poll::Ready(result)
+    }
+}
+
+impl AsyncWrite for PendingTcpSetup<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Client EOF can itself trigger a remote close.
+        self.elapsed = None;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -266,10 +369,12 @@ mod tests {
         let policy = pair(PathObjective::LowestLatency);
         let dst = target("192.0.2.4:53");
         let sample = |name, ms| policy.record(&dst, Tcp, name, Some(Duration::from_millis(ms)));
-        assert_eq!(policy.pick(&dst, Tcp), Some("a"));
-        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        for _ in 0..2 {
+            assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+            assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        }
         sample("a", 20);
-        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        assert_eq!(policy.pick(&dst, Tcp), Some("a")); // b is already pending.
         sample("b", 20);
         assert_eq!(policy.pick(&dst, Tcp), Some("a"));
         sample("a", 60); // 30 ms
@@ -285,6 +390,34 @@ mod tests {
         assert_eq!(policy.pick(&dst, Tcp), Some("a"));
         advance(SAMPLE_TTL).await;
         assert_eq!(policy.pick(&dst, Tcp), Some("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_cold_leaf_yields_to_samples_until_the_next_trial() {
+        let policy = pair(PathObjective::LowestLatency);
+        let dns = target("192.0.2.4:53");
+        let same = target("192.0.2.254:443");
+        let other = target("192.0.3.4:53");
+        for (dst, network) in [(&dns, Udp), (&other, Udp), (&dns, Tcp)] {
+            assert_eq!(policy.pick(dst, network), Some("a"));
+            policy.record(dst, network, "a", Some(Duration::from_millis(20)));
+        }
+        assert_eq!(policy.pick(&dns, Udp), Some("b"));
+        let silent = UdpFeedback::new(&policy, &dns, "b");
+        silent.on_first_send();
+        for _ in 0..8 {
+            assert_eq!(policy.pick(&dns, Udp), Some("a"));
+        }
+        assert_eq!(policy.pick(&other, Udp), Some("b"));
+        assert_eq!(policy.pick(&dns, Tcp), Some("b"));
+        advance(COLD_RETRY - Duration::from_millis(1)).await;
+        assert_eq!(policy.pick(&same, Udp), Some("a"));
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(policy.pick(&same, Udp), Some("b"));
+        assert_eq!(policy.pick(&dns, Udp), Some("a"));
+        // A recent trial remains usable when the measured alternative fails.
+        policy.record(&dns, Udp, "a", None);
+        assert_eq!(policy.pick(&dns, Udp), Some("b"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -366,10 +499,14 @@ mod tests {
     }
 
     fn engine(policy: Policy, port: u16) -> Engine {
+        engine_with_primary(policy, port, "type: socks5")
+    }
+
+    fn engine_with_primary(policy: Policy, port: u16, primary: &str) -> Engine {
         let config = xudao_config::parse_mihomo(&format!(
             "mixed-port: 7890
 proxies:
-  - {{name: a, type: socks5, server: 127.0.0.1, port: {port}}}
+  - {{name: a, {primary}, server: 127.0.0.1, port: {port}}}
   - {{name: b, type: socks5, server: 127.0.0.1, port: {port}}}
 rules: ['MATCH,a']"
         ))
@@ -447,6 +584,136 @@ rules: ['MATCH,a']"
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn tcp_initial_upstream_rejection_cools_the_path_without_a_success_sample() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = engine_with_primary(
+            pair(PathObjective::Availability),
+            addr.port(),
+            "type: vless, uuid: 00000000-0000-0000-0000-000000000000, udp: true, \
+             smux: {enabled: true, protocol: smux}",
+        );
+        let policy = engine.shared.isolated_policy().unwrap();
+        let dst = target("192.0.2.42:53");
+        timeout(Duration::from_secs(5), async {
+            let _client = TcpStream::connect(addr).await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let relay = engine.handle_tcp(dst.clone(), Box::new(stream), meta());
+            let reject = async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                // VLESS domain header, mux host, preface, SYN and PSH frames.
+                let mut header = [0; 23];
+                peer.read_exact(&mut header).await.unwrap();
+                let mut open = vec![0; usize::from(header[22]) + 2 + 8 + 8];
+                peer.read_exact(&mut open).await.unwrap();
+                let mut request = [0; 9];
+                peer.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, [0, 0, 1, 192, 0, 2, 42, 0, 53]);
+                // VLESS success followed by a sing-mux refusal on stream 3.
+                peer.write_all(&[0, 0, 1, 2, 1, 0, 3, 0, 0, 0, 1])
+                    .await
+                    .unwrap();
+                peer
+            };
+            let (result, _) = tokio::join!(relay, reject);
+            assert!(matches!(
+                result, Err(ProxyError::Io(err)) if err.kind() == io::ErrorKind::ConnectionRefused
+            ));
+        })
+        .await
+        .unwrap();
+        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        let history = policy.history.lock().unwrap();
+        assert!(
+            history.targets[&Key::new(&dst, Tcp).unwrap()].leaves[0]
+                .latency
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_codec_errors_exposed_as_clean_eof_are_neutral() {
+        for protocol in ["vmess, cipher: auto", "vless"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let state = engine_with_primary(
+                pair(PathObjective::Availability),
+                listener.local_addr().unwrap().port(),
+                &format!("type: {protocol}, uuid: 00000000-0000-0000-0000-000000000000, udp: true"),
+            )
+            .current();
+            let dst = target("192.0.2.42:53");
+            let route = state.resolve_policy(Mode::Rule, &dst, Tcp, None).unwrap();
+            let policy = state.shared.isolated_policy().unwrap();
+            timeout(Duration::from_secs(5), async {
+                let started = Instant::now();
+                let setup = route.outbound.connect(&dst, &state.dialer).await;
+                let mut remote = policy.tcp_setup(&dst, &route, started, setup).unwrap();
+                let (mut peer, _) = listener.accept().await.unwrap();
+                // Invalid version for VLESS and invalid authenticated length for VMess.
+                peer.write_all(&[1; 18]).await.unwrap();
+                assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+            })
+            .await
+            .unwrap();
+            let history = policy.history.lock().unwrap();
+            let leaf = &history.targets[&Key::new(&dst, Tcp).unwrap()].leaves[0];
+            assert!(leaf.cooling_until.is_none() && leaf.latency.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_deferred_setup_only_counts_confirmed_upstream_data_within_the_budget() {
+        let state = engine_with_primary(
+            pair(PathObjective::Availability),
+            1080,
+            "type: vmess, uuid: 00000000-0000-0000-0000-000000000000, cipher: auto, udp: true",
+        )
+        .current();
+        let dst = target("192.0.2.42:53");
+        let route = state.resolve_policy(Mode::Rule, &dst, Tcp, None).unwrap();
+        let policy = state.shared.isolated_policy().unwrap();
+        let open = |started| {
+            let (stream, peer) = tokio::io::duplex(32);
+            let stream = policy
+                .tcp_setup(&dst, &route, started, Ok(Box::new(stream)))
+                .unwrap();
+            (stream, peer)
+        };
+        let sample = || {
+            let history = policy.history.lock().unwrap();
+            let leaf = &history.targets[&Key::new(&dst, Tcp).unwrap()].leaves[0];
+            assert!(leaf.cooling_until.is_none());
+            leaf.latency(Instant::now())
+        };
+
+        drop(open(Instant::now())); // Cancel before the first read.
+        let (stream, mut peer) = open(Instant::now());
+        let (client, app) = tokio::io::duplex(32);
+        drop(app);
+        peer.write_u8(1).await.unwrap();
+        let result = xudao_proxy::relay::relay(client, stream).await;
+        assert!(
+            matches!(result, Err(ProxyError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe)
+        );
+
+        let (mut stream, mut peer) = open(Instant::now());
+        advance(crate::engine::OUTBOUND_SETUP_TIMEOUT).await;
+        peer.write_u8(2).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 2);
+        assert_eq!(sample(), None);
+
+        let started = Instant::now();
+        let setup = Duration::from_millis(15);
+        advance(setup).await;
+        let (mut stream, mut peer) = open(started);
+        assert_eq!(sample(), None);
+        advance(Duration::from_secs(1)).await;
+        peer.write_u8(3).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 3);
+        assert_eq!(sample(), Some(setup));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn udp_times_only_the_first_successful_send_to_the_first_reply() {
         let policy = pair(PathObjective::Availability);
@@ -483,6 +750,44 @@ rules: ['MATCH,a']"
         unsolicited.on_reply();
         unsolicited.failed();
         assert!(policy.history.lock().unwrap().targets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn udp_local_encoding_errors_preserve_a_healthy_path() {
+        for protocol in ["vmess, cipher: auto", "vless, packet-encoding: xudp"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let engine = engine_with_primary(
+                pair(PathObjective::Availability),
+                listener.local_addr().unwrap().port(),
+                &format!("type: {protocol}, uuid: 00000000-0000-0000-0000-000000000000, udp: true"),
+            );
+            let policy = engine.shared.isolated_policy().unwrap();
+            let dst = target("192.0.2.42:53");
+            let sample = Duration::from_millis(15);
+            policy.record(&dst, Udp, "a", Some(sample));
+            let flow = UdpFlow {
+                client: meta().source,
+                target: dst.clone(),
+                meta: meta(),
+            };
+            let (tx, packets) = mpsc::channel(1);
+            let (replies, _rx) = mpsc::channel(1);
+            tx.try_send(Vec::new()).unwrap();
+            let result = timeout(
+                Duration::from_secs(5),
+                engine.handle_udp(flow, packets, replies),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                Err(ProxyError::Protocol(_) | ProxyError::Unsupported(_))
+            ));
+            assert_eq!(policy.pick(&dst, Udp), Some("a"), "{protocol}");
+            let history = policy.history.lock().unwrap();
+            let leaf = &history.targets[&Key::new(&dst, Udp).unwrap()].leaves[0];
+            assert_eq!(leaf.latency(Instant::now()), Some(sample));
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
