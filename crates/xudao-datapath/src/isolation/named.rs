@@ -17,11 +17,11 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{self, sleep, timeout};
 use xudao_proxy::AcceptBackoff;
 
 use super::{Reap, control, monitor, namespace, session};
-use registry::Registry;
+use registry::{Registry, Reservation};
 
 const STATUS: u8 = b'S';
 const JOIN: u8 = b'J';
@@ -33,6 +33,7 @@ const CLEANUP_GRACE: Duration = Duration::from_millis(500);
 const SEED_TIMEOUT: Duration = Duration::from_secs(4);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+const REGISTRY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Start the hidden `__netns-serve` command synchronously. Its stdout is a
 /// private readiness pipe. Leave it untouched during offline preparation and
@@ -170,7 +171,7 @@ where
                     if let Some(mut pipe) = notify.take() {
                         pipe.write_all(b"READY")?;
                     }
-                    requests(listener, &namespaces).await
+                    requests(listener, &namespaces, &reservation).await
                 } => peer,
             }
         } => Some(result),
@@ -247,17 +248,24 @@ async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<OwnedFd> {
     }
 }
 
-async fn requests(listener: AsyncFd<OwnedFd>, ns: &session::Namespaces) -> io::Result<OwnedFd> {
+async fn requests(
+    listener: AsyncFd<OwnedFd>,
+    ns: &session::Namespaces,
+    reservation: &Reservation,
+) -> io::Result<OwnedFd> {
+    let mut checks = time::interval_at(
+        time::Instant::now() + REGISTRY_CHECK_INTERVAL,
+        REGISTRY_CHECK_INTERVAL,
+    );
+    checks.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut clients = JoinSet::new();
     // Keep the retry timer alive while existing clients finish and free descriptors.
     let accepting = accept(&listener);
     tokio::pin!(accepting);
     loop {
         tokio::select! {
-            peer = &mut accepting, if clients.len() < MAX_CLIENTS => {
-                clients.spawn(request(peer?));
-                accepting.set(accept(&listener));
-            }
+            biased;
+            _ = checks.tick() => reservation.check()?,
             Some(reply) = clients.join_next(), if !clients.is_empty() => {
                 if let Ok(Ok((tag, peer))) = reply {
                     // All responses are nonblocking. A disconnected or malformed
@@ -269,6 +277,10 @@ async fn requests(listener: AsyncFd<OwnedFd>, ns: &session::Namespaces) -> io::R
                         _ => (),
                     }
                 }
+            }
+            peer = &mut accepting, if clients.len() < MAX_CLIENTS => {
+                clients.spawn(request(peer?));
+                accepting.set(accept(&listener));
             }
         }
         // A continuously readable accept queue must yield to the packet pump.

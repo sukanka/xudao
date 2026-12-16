@@ -23,19 +23,28 @@ fn valid(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
 fn private_dir(path: &Path, uid: u32) -> io::Result<File> {
     let dir = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)?;
-    let meta = dir.metadata()?;
-    if meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
+    check_dir(path, &dir, uid)?;
+    Ok(dir)
+}
+
+fn check_dir(path: &Path, dir: &File, uid: u32) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !same_inode(&meta, &dir.metadata()?) || meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "expected a private 0700 runtime directory",
         ));
     }
-    Ok(dir)
+    Ok(())
 }
 
 // Linux has no bindat. Resolve all entries relative to the verified, open
@@ -44,7 +53,19 @@ fn pinned(dir: &File) -> PathBuf {
     format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
+fn registry_path(runtime: &Path, root: &File) -> io::Result<PathBuf> {
+    let path = pinned(root);
+    if !runtime.is_absolute() || fs::read_link(&path)?.as_os_str() != runtime.as_os_str() {
+        return Err(io::Error::other(
+            "XDG_RUNTIME_DIR must be an absolute canonical path",
+        ));
+    }
+    Ok(path.join("xudao-netns"))
+}
+
 pub(super) struct Registry {
+    runtime: PathBuf,
+    root: File,
     dir: File,
     uid: u32,
 }
@@ -59,19 +80,14 @@ impl Registry {
 
     fn under(runtime: &Path, uid: u32) -> io::Result<Self> {
         let root = private_dir(runtime, uid)?;
-        if !runtime.is_absolute()
-            || fs::read_link(pinned(&root))?.as_os_str() != runtime.as_os_str()
-        {
-            return Err(io::Error::other(
-                "XDG_RUNTIME_DIR must be an absolute canonical path",
-            ));
-        }
-        let path = pinned(&root).join("xudao-netns");
+        let path = registry_path(runtime, &root)?;
         match fs::DirBuilder::new().mode(0o700).create(&path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
             result => result?,
         }
         Ok(Self {
+            runtime: runtime.to_owned(),
+            root,
             dir: private_dir(&path, uid)?,
             uid,
         })
@@ -192,10 +208,26 @@ struct Entry {
     meta: Metadata,
 }
 
+impl Entry {
+    fn check(&self) -> io::Result<()> {
+        let now = fs::symlink_metadata(&self.path)?;
+        if !same_inode(&now, &self.meta)
+            || now.uid() != self.meta.uid()
+            || now.gid() != self.meta.gid()
+            || now.mode() != self.meta.mode()
+            || now.nlink() != 1
+            || now.len() != self.meta.len()
+        {
+            return Err(io::Error::other("namespace registry entry changed"));
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Entry {
     fn drop(&mut self) {
         if let Ok(now) = fs::symlink_metadata(&self.path)
-            && (now.dev(), now.ino()) == (self.meta.dev(), self.meta.ino())
+            && same_inode(&now, &self.meta)
         {
             let _ = fs::remove_file(&self.path);
         }
@@ -211,7 +243,22 @@ pub(super) struct Reservation {
 }
 
 impl Reservation {
+    // Check the public path as well as the pinned tree. Never reopen files here:
+    // the supervisor may be out of descriptors while clients are connected.
+    pub fn check(&self) -> io::Result<()> {
+        let registry = &self.registry;
+        check_dir(&registry.runtime, &registry.root, registry.uid)?;
+        let path = registry_path(&registry.runtime, &registry.root)?;
+        check_dir(&path, &registry.dir, registry.uid)?;
+        self.lock.check()?;
+        if let Some(socket) = &self.socket {
+            socket.check()?;
+        }
+        Ok(())
+    }
+
     pub fn publish(&mut self) -> io::Result<AsyncFd<OwnedFd>> {
+        self.check()?;
         let listener = socket()?;
         let path = self.lock.path.with_extension("pending");
         net::bind(&listener, &SocketAddrUnix::new(&path)?)?;
@@ -228,13 +275,15 @@ impl Reservation {
             path,
             meta: pending.meta.clone(),
         });
+        drop(pending);
+        self.check()?;
         Ok(listener)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
 
@@ -283,10 +332,65 @@ mod tests {
         let _peer = open()?.connect("blue")?;
         fs::remove_file(&path)?;
         fs::write(&path, "replacement")?;
+        assert!(reservation.check().is_err());
         drop(listener);
         drop(reservation);
         assert_eq!(fs::read_to_string(&path)?, "replacement");
         assert!(!dir.join("blue.lock").exists());
         fs::remove_dir_all(root)
+    }
+
+    #[tokio::test]
+    async fn reservation_requires_the_original_private_tree() -> io::Result<()> {
+        let uid = rustix::process::getuid().as_raw();
+        let base = env::temp_dir()
+            .canonicalize()?
+            .join(format!("xudao-lease-{}", std::process::id()));
+        let mkdir = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path);
+        mkdir(&base)?;
+        let root = base.join("runtime");
+        mkdir(&root)?;
+        let dir = root.join("xudao-netns");
+        let lock = dir.join("blue.lock");
+        let socket = dir.join("blue.sock");
+        let mut reservation = Registry::under(&root, uid)?.reserve("blue")?;
+        let listener = reservation.publish()?;
+        for path in [&root, &dir, &lock, &socket] {
+            let mode = path.metadata()?.mode();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode ^ 0o040))?;
+            assert!(reservation.check().is_err(), "{}", path.display());
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            reservation.check()?;
+        }
+
+        // Moving the intact registry back under a new root must still fail.
+        let saved = base.join("saved");
+        fs::rename(&root, &saved)?;
+        mkdir(&root)?;
+        fs::rename(saved.join("xudao-netns"), &dir)?;
+        assert!(reservation.check().is_err());
+        fs::rename(&dir, saved.join("xudao-netns"))?;
+        fs::remove_dir(&root)?;
+        fs::rename(&saved, &root)?;
+        reservation.check()?;
+
+        fs::rename(&dir, &saved)?;
+        mkdir(&dir)?;
+        assert!(reservation.check().is_err());
+        fs::remove_dir(&dir)?;
+        fs::rename(&saved, &dir)?;
+        reservation.check()?;
+
+        fs::remove_file(&lock)?;
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock)?;
+        assert!(reservation.check().is_err());
+        drop(listener);
+        drop(reservation);
+        assert!(lock.exists() && !socket.exists());
+        fs::remove_dir_all(base)
     }
 }
