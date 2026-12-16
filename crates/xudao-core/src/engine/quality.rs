@@ -1,13 +1,17 @@
 //! Passive path selection for one frozen Linux isolation environment.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use ipnet::IpNet;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use xudao_config::PathObjective;
-use xudao_proxy::{Target, udp};
+use xudao_proxy::{AsyncStream, BoxedStream, Outbound, Target, udp};
 use xudao_rules::Network;
 
 const MAX_TARGETS: usize = 512;
@@ -161,13 +165,38 @@ impl Policy {
         Some(&self.candidates[index].0)
     }
 
-    pub(super) fn record(
-        &self,
-        target: &Target,
-        network: Network,
-        name: &str,
-        elapsed: Option<Duration>,
-    ) {
+    pub(super) fn tcp_setup<'a>(
+        &'a self,
+        target: &'a Target,
+        route: &super::Route<'a>,
+        started: Instant,
+        setup: xudao_proxy::Result<BoxedStream>,
+    ) -> xudao_proxy::Result<Box<dyn AsyncStream + 'a>> {
+        let name = route.outbound_name;
+        let inner = setup.inspect_err(|_| self.record(target, Network::Tcp, name, None))?;
+        let elapsed = started.elapsed();
+        // These streams return before the response header or mux status is read.
+        // Keep the setup duration independent of application response time.
+        if matches!(
+            route.outbound,
+            Outbound::Vless { .. }
+                | Outbound::Vmess { .. }
+                | Outbound::Trojan { smux: Some(_), .. }
+        ) {
+            return Ok(Box::new(PendingTcpSetup {
+                inner,
+                policy: self,
+                target,
+                name,
+                elapsed: Some(elapsed),
+                deadline: started + super::OUTBOUND_SETUP_TIMEOUT,
+            }));
+        }
+        self.record(target, Network::Tcp, name, Some(elapsed));
+        Ok(inner)
+    }
+
+    fn record(&self, target: &Target, network: Network, name: &str, elapsed: Option<Duration>) {
         let Some(key) = Key::new(target, network) else {
             return;
         };
@@ -178,6 +207,76 @@ impl Policy {
             let target = history.target(key, self.candidates.len());
             target.leaves[index].record(Instant::now(), elapsed);
         }
+    }
+}
+
+// Observe only the upstream read. The combined relay error loses the direction,
+// and a codec task can expose a handshake error as an indistinguishable clean EOF.
+struct PendingTcpSetup<'a> {
+    inner: BoxedStream,
+    policy: &'a Policy,
+    target: &'a Target,
+    name: &'a str,
+    elapsed: Option<Duration>,
+    deadline: Instant,
+}
+
+impl AsyncRead for PendingTcpSetup<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        use io::ErrorKind::{ConnectionRefused, ConnectionReset, InvalidData, UnexpectedEof};
+
+        let this = self.get_mut();
+        let before = buf.remaining();
+        let result = ready!(Pin::new(&mut this.inner).poll_read(cx, buf));
+        if before > 0
+            && let Some(elapsed) = this.elapsed.take()
+            && Instant::now() < this.deadline
+        {
+            let sample = match result.as_ref().err().map(io::Error::kind) {
+                None if buf.remaining() < before => Some(elapsed),
+                Some(ConnectionRefused | ConnectionReset | InvalidData | UnexpectedEof) => None,
+                _ => return Poll::Ready(result),
+            };
+            this.policy
+                .record(this.target, Network::Tcp, this.name, sample);
+        }
+        Poll::Ready(result)
+    }
+}
+
+impl AsyncWrite for PendingTcpSetup<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Client EOF can itself trigger a remote close.
+        self.elapsed = None;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -483,6 +582,136 @@ rules: ['MATCH,a']"
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_initial_upstream_rejection_cools_the_path_without_a_success_sample() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = engine_with_primary(
+            pair(PathObjective::Availability),
+            addr.port(),
+            "type: vless, uuid: 00000000-0000-0000-0000-000000000000, udp: true, \
+             smux: {enabled: true, protocol: smux}",
+        );
+        let policy = engine.shared.isolated_policy().unwrap();
+        let dst = target("192.0.2.42:53");
+        timeout(Duration::from_secs(5), async {
+            let _client = TcpStream::connect(addr).await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let relay = engine.handle_tcp(dst.clone(), Box::new(stream), meta());
+            let reject = async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                // VLESS domain header, mux host, preface, SYN and PSH frames.
+                let mut header = [0; 23];
+                peer.read_exact(&mut header).await.unwrap();
+                let mut open = vec![0; usize::from(header[22]) + 2 + 8 + 8];
+                peer.read_exact(&mut open).await.unwrap();
+                let mut request = [0; 9];
+                peer.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, [0, 0, 1, 192, 0, 2, 42, 0, 53]);
+                // VLESS success followed by a sing-mux refusal on stream 3.
+                peer.write_all(&[0, 0, 1, 2, 1, 0, 3, 0, 0, 0, 1])
+                    .await
+                    .unwrap();
+                peer
+            };
+            let (result, _) = tokio::join!(relay, reject);
+            assert!(matches!(
+                result, Err(ProxyError::Io(err)) if err.kind() == io::ErrorKind::ConnectionRefused
+            ));
+        })
+        .await
+        .unwrap();
+        assert_eq!(policy.pick(&dst, Tcp), Some("b"));
+        let history = policy.history.lock().unwrap();
+        assert!(
+            history.targets[&Key::new(&dst, Tcp).unwrap()].leaves[0]
+                .latency
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_codec_errors_exposed_as_clean_eof_are_neutral() {
+        for protocol in ["vmess, cipher: auto", "vless"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let state = engine_with_primary(
+                pair(PathObjective::Availability),
+                listener.local_addr().unwrap().port(),
+                &format!("type: {protocol}, uuid: 00000000-0000-0000-0000-000000000000, udp: true"),
+            )
+            .current();
+            let dst = target("192.0.2.42:53");
+            let route = state.resolve_policy(Mode::Rule, &dst, Tcp, None).unwrap();
+            let policy = state.shared.isolated_policy().unwrap();
+            timeout(Duration::from_secs(5), async {
+                let started = Instant::now();
+                let setup = route.outbound.connect(&dst, &state.dialer).await;
+                let mut remote = policy.tcp_setup(&dst, &route, started, setup).unwrap();
+                let (mut peer, _) = listener.accept().await.unwrap();
+                // Invalid version for VLESS and invalid authenticated length for VMess.
+                peer.write_all(&[1; 18]).await.unwrap();
+                assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+            })
+            .await
+            .unwrap();
+            let history = policy.history.lock().unwrap();
+            let leaf = &history.targets[&Key::new(&dst, Tcp).unwrap()].leaves[0];
+            assert!(leaf.cooling_until.is_none() && leaf.latency.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_deferred_setup_only_counts_confirmed_upstream_data_within_the_budget() {
+        let state = engine_with_primary(
+            pair(PathObjective::Availability),
+            1080,
+            "type: vmess, uuid: 00000000-0000-0000-0000-000000000000, cipher: auto, udp: true",
+        )
+        .current();
+        let dst = target("192.0.2.42:53");
+        let route = state.resolve_policy(Mode::Rule, &dst, Tcp, None).unwrap();
+        let policy = state.shared.isolated_policy().unwrap();
+        let open = |started| {
+            let (stream, peer) = tokio::io::duplex(32);
+            let stream = policy
+                .tcp_setup(&dst, &route, started, Ok(Box::new(stream)))
+                .unwrap();
+            (stream, peer)
+        };
+        let sample = || {
+            let history = policy.history.lock().unwrap();
+            let leaf = &history.targets[&Key::new(&dst, Tcp).unwrap()].leaves[0];
+            assert!(leaf.cooling_until.is_none());
+            leaf.latency(Instant::now())
+        };
+
+        drop(open(Instant::now())); // Cancel before the first read.
+        let (stream, mut peer) = open(Instant::now());
+        let (client, app) = tokio::io::duplex(32);
+        drop(app);
+        peer.write_u8(1).await.unwrap();
+        let result = xudao_proxy::relay::relay(client, stream).await;
+        assert!(
+            matches!(result, Err(ProxyError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe)
+        );
+
+        let (mut stream, mut peer) = open(Instant::now());
+        advance(crate::engine::OUTBOUND_SETUP_TIMEOUT).await;
+        peer.write_u8(2).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 2);
+        assert_eq!(sample(), None);
+
+        let started = Instant::now();
+        let setup = Duration::from_millis(15);
+        advance(setup).await;
+        let (mut stream, mut peer) = open(started);
+        assert_eq!(sample(), None);
+        advance(Duration::from_secs(1)).await;
+        peer.write_u8(3).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 3);
+        assert_eq!(sample(), Some(setup));
     }
 
     #[tokio::test(start_paused = true)]
