@@ -287,6 +287,69 @@ async fn unreadable_selections_and_dropped_defaults_do_not_fall_back_to_first() 
 }
 
 #[tokio::test]
+async fn native_select_defaults_and_saved_choices_apply_to_pins_and_policies() {
+    for (header, key) in [
+        (
+            "inbounds.mixed.listen = '127.0.0.1:7890'",
+            "default-selected",
+        ),
+        ("include = 'profile.yaml'", "default_selected"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let store = ProfileStore::new(base);
+        fs::write(base.join("profile.yaml"), YAML).unwrap();
+        let path = base.join("config.toml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+version = 1
+{header}
+profile.store-selected = true
+outbounds.First = {{ type = 'socks5', server = '127.0.0.1', port = 1080 }}
+outbounds.Chosen = {{ type = 'socks5', server = '127.0.0.1', port = 1081 }}
+proxy-groups.PICK = {{ type = 'select', proxies = ['First', 'cHosen'], {key} = 'CHOSEN' }}
+proxy-groups.Stale = {{ type = 'select', proxies = ['First', 'Chosen'], {key} = 'sensitive' }}
+policy.work.allowed_paths = ['pICK']
+policy.stale.allowed_paths = ['STALE']
+rules = [{{ type = 'match', target = 'DIRECT' }}]
+"#
+            ),
+        )
+        .unwrap();
+        let prepared = prepare_config_offline(path.clone(), base.into())
+            .await
+            .unwrap();
+        assert!(prepared.ignored_group_defaults.contains("Stale"));
+        assert!(
+            !prepared
+                .loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("sensitive"))
+        );
+        assert_eq!(selected_proxy(&prepared, "pick").unwrap().0, "Chosen");
+        assert_eq!(
+            freeze(&prepared, "work").unwrap().candidates,
+            [("Chosen".into(), 0)]
+        );
+        rejects(selected_proxy(&prepared, "stale"), "[exec-proxy-missing]");
+        rejects(freeze(&prepared, "stale"), "[exec-proxy-missing]");
+
+        store
+            .write(SELECTED, &[("pick", "first"), ("STALE", "chosen")])
+            .unwrap();
+        let saved = prepare_config_offline(path, base.into()).await.unwrap();
+        assert_eq!(selected_proxy(&saved, "Pick").unwrap().0, "First");
+        assert_eq!(
+            freeze(&saved, "stale").unwrap().candidates,
+            [("Chosen".into(), 0)]
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejects_invalid_references_and_cycles_in_a_changed_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let mut prepared = offline(dir.path(), "allowed_paths = ['Backup']").await;

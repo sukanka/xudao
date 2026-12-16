@@ -430,6 +430,8 @@ pub(crate) struct NativeGroup {
     kind: String,
     #[serde(default)]
     proxies: Vec<String>,
+    #[serde(default, rename = "default-selected", alias = "default_selected")]
+    default_selected: Option<String>,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -817,6 +819,7 @@ pub(crate) fn convert_outbounds(
 
 pub(crate) fn convert_groups(
     entries: IndexMap<toml::Spanned<String>, NativeGroup>,
+    ignored_group_defaults: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, ProxyGroup>, ConfigError> {
     let mut groups = BTreeMap::new();
@@ -853,6 +856,21 @@ pub(crate) fn convert_groups(
             )));
         }
         let mut parsed_group = ProxyGroup::new(name.clone(), kind, group.proxies);
+        if kind == GroupKind::Select {
+            parsed_group.default_selected = group.default_selected;
+            if parsed_group.default_selected.is_some() && parsed_group.default_member().is_none() {
+                // A saved choice can still resolve this selector at isolated launch.
+                ignored_group_defaults.insert(name.clone());
+                parsed_group.default_selected = None;
+                warnings.push(format!(
+                    "proxy group `{name}` default-selected is not a member and was ignored"
+                ));
+            }
+        } else if group.default_selected.is_some() {
+            warnings.push(format!(
+                "proxy group `{name}` default-selected only applies to select groups"
+            ));
+        }
         parsed_group.url = group.url;
         parsed_group.interval_secs = interval_secs;
         parsed_group.tolerance_ms = tolerance_ms;
@@ -975,7 +993,11 @@ pub(crate) fn parse_with_files(
 
     let outbounds = convert_outbounds(raw.outbounds, base, files, &mut warnings)?;
     // Routed seeds need group membership and DNS policy before provider I/O.
-    let groups = convert_groups(raw.proxy_groups, &mut warnings)?;
+    let groups = convert_groups(
+        raw.proxy_groups,
+        &mut files.ignored_group_defaults,
+        &mut warnings,
+    )?;
     let dns = convert_dns(raw.dns)?;
     dns.validate_strict()?;
     files.set_download_policy(
@@ -2304,6 +2326,28 @@ target = "auto"
         assert_eq!(
             result.config.groups["auto"].kind,
             crate::model::GroupKind::Select
+        );
+    }
+
+    #[test]
+    fn native_select_defaults_accept_either_spelling_once() {
+        let config = r#"
+version = 1
+[proxy-groups.pick]
+type = "select"
+proxies = ["DIRECT", "REJECT"]
+"#;
+        for field in ["default-selected", "default_selected"] {
+            let loaded = parse(&format!("{config}{field} = 'reject'")).unwrap();
+            let group = &loaded.config.groups["pick"];
+            assert_eq!(group.default_member().map(String::as_str), Some("REJECT"));
+            assert!(loaded.warnings.is_empty());
+        }
+        assert!(
+            parse(&format!(
+                "{config}default-selected = 'DIRECT'\ndefault_selected = 'REJECT'"
+            ))
+            .is_err()
         );
     }
 
