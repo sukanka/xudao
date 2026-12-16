@@ -2,11 +2,11 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -152,6 +152,11 @@ pub fn enter(socket: OwnedFd, command: Vec<OsString>) -> io::Result<()> {
     let fds = control::receive_fds(socket.as_fd(), JOIN)?;
     drop(socket);
     let ns = Namespaces::validate(fds, ids.0)?;
+    // Pin the inode across setns, even for an execute-only working directory.
+    let original_cwd = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(".")?;
     let cwd = env::current_dir()?;
     control::close_on_exec(3)?;
     namespace::no_new_privs()?;
@@ -171,9 +176,22 @@ pub fn enter(socket: OwnedFd, command: Vec<OsString>) -> io::Result<()> {
             "namespace changed the caller's UID or GID",
         ));
     }
-    // setns resets cwd to the mount root. Resolve the old absolute path again
-    // without capabilities so covered host directories cannot survive the join.
-    env::set_current_dir(cwd)?;
+    // Resolve inside the joined mount tree, never fchdir back into a covered
+    // host directory. A bind mount can give the same path a different meaning.
+    env::set_current_dir(cwd).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("cannot restore working directory in the joined namespace: {err}"),
+        )
+    })?;
+    let expected = original_cwd.metadata()?;
+    let actual = fs::metadata(".")?;
+    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(io::Error::other(
+            "working directory changed or is covered in the joined namespace",
+        ));
+    }
+    drop(original_cwd);
     Err(Command::new(program).args(args).exec())
 }
 
