@@ -101,6 +101,22 @@ fn ip_path() -> io::Result<&'static str> {
     Err(io::Error::other("trusted iproute2 executable unavailable"))
 }
 
+pub(super) fn drop_bounding_set() -> io::Result<()> {
+    let last = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
+        .trim()
+        .parse::<u32>()
+        .map_err(io::Error::other)?;
+    for cap in 0..=last {
+        prctl(libc::PR_CAPBSET_DROP, cap, 0)?;
+    }
+    Ok(())
+}
+
+pub(super) fn clear_capabilities() -> io::Result<()> {
+    // Clearing permitted and inheritable also clears the ambient set.
+    set_caps(0, 0)
+}
+
 fn configure_links(ip: &str) -> io::Result<()> {
     // Nonzero mapped UIDs lose capabilities at exec. Pass only NET_ADMIN
     // in the new user namespace to ip, and empty the bounding set for good.
@@ -111,13 +127,7 @@ fn configure_links(ip: &str) -> io::Result<()> {
         libc::PR_CAP_AMBIENT_RAISE as u32,
         CAP_NET_ADMIN,
     )?;
-    let last = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
-        .trim()
-        .parse::<u32>()
-        .map_err(io::Error::other)?;
-    for cap in 0..=last {
-        prctl(libc::PR_CAPBSET_DROP, cap, 0)?;
-    }
+    drop_bounding_set()?;
     set_caps(admin, admin)?;
     for args in [
         &["link", "set", "dev", "lo", "up"][..],
@@ -147,8 +157,7 @@ fn configure_links(ip: &str) -> io::Result<()> {
             )));
         }
     }
-    // Clearing permitted and inheritable also clears the ambient set.
-    set_caps(0, 0)
+    clear_capabilities()
 }
 
 pub(super) fn setup((uid, gid): (u32, u32), dns: IpAddr) -> io::Result<File> {
