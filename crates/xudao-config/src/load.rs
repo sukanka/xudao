@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
+use indexmap::IndexSet;
+
 use crate::BuildResult;
 use crate::embedded::{GeoDescriptors, PrivateFiles, bounded_bytes};
 use crate::error::ConfigError;
@@ -1287,7 +1289,8 @@ fn rule_uses_process_metadata(rule: &xudao_rules::Rule) -> bool {
 #[derive(Default)]
 pub(crate) struct RouteNames {
     outbounds: BTreeSet<String>,
-    groups: BTreeSet<String>,
+    // Insertion positions index the group slice built in validate_groups.
+    groups: IndexSet<String>,
 }
 
 impl RouteNames {
@@ -1406,20 +1409,22 @@ fn validate_groups(config: &Config, names: &mut RouteNames) -> Result<(), Config
         .values()
         .flat_map(|provider| provider.nodes.iter().map(|name| name.to_ascii_lowercase()))
         .collect();
+    let mut groups = Vec::with_capacity(config.groups.len());
     for (name, group) in &config.groups {
         names.add_group(name)?;
+        groups.push((name.as_str(), group));
         if group.members.is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "proxy group `{name}` has no members"
             )));
         }
-        if let Some(fallback) = &group.empty_fallback
-            && (config.resolve_outbound(fallback).is_none()
-                || provider_nodes.contains(&fallback.to_ascii_lowercase()))
-        {
-            return Err(ConfigError::Invalid(format!(
-                "proxy group `{name}` empty-fallback `{fallback}` must name a concrete configured outbound [provider-empty-fallback]"
-            )));
+        if let Some(fallback) = &group.empty_fallback {
+            let key = fallback.to_ascii_lowercase();
+            if !names.outbounds.contains(&key) || provider_nodes.contains(&key) {
+                return Err(ConfigError::Invalid(format!(
+                    "proxy group `{name}` empty-fallback `{fallback}` must name a concrete configured outbound [provider-empty-fallback]"
+                )));
+            }
         }
         if group.interval_secs == Some(0) {
             return Err(ConfigError::Invalid(format!(
@@ -1442,46 +1447,61 @@ fn validate_groups(config: &Config, names: &mut RouteNames) -> Result<(), Config
         }
     }
 
-    for name in config.groups.keys() {
-        let mut stack = Vec::new();
-        validate_group_members(config, name, &mut stack)?;
-    }
-    Ok(())
+    validate_group_members(&groups, names)
 }
 
 fn validate_group_members(
-    config: &Config,
-    name: &str,
-    stack: &mut Vec<String>,
+    groups: &[(&str, &ProxyGroup)],
+    names: &RouteNames,
 ) -> Result<(), ConfigError> {
-    let Some((canonical, group)) = find_group(config, name) else {
-        return Err(ConfigError::Invalid(format!(
-            "unknown proxy group `{name}`"
-        )));
-    };
-    if stack
-        .iter()
-        .any(|entry| entry.eq_ignore_ascii_case(canonical))
-    {
-        return Err(ConfigError::Invalid(format!(
-            "proxy group cycle involving `{canonical}`"
-        )));
+    #[derive(Clone, Copy)]
+    enum Visit {
+        Unseen,
+        Active,
+        Complete,
     }
 
-    stack.push(canonical.to_string());
-    for member in &group.members {
-        if config.resolve_outbound(member).is_some() {
+    // Resume each parent at its next member to preserve DFS error order. Only
+    // active groups occupy the stack, and completed subgraphs are shared by all roots.
+    let mut visits = vec![Visit::Unseen; groups.len()];
+    let mut stack = Vec::new();
+    for (root, (_, group)) in groups.iter().enumerate() {
+        if matches!(visits[root], Visit::Complete) {
             continue;
         }
-        if find_group(config, member).is_some() {
-            validate_group_members(config, member, stack)?;
-        } else {
-            return Err(ConfigError::Invalid(format!(
-                "proxy group `{canonical}` references unknown member `{member}`"
-            )));
+        visits[root] = Visit::Active;
+        stack.push((root, group.members.iter()));
+        while let Some((current, members)) = stack.last_mut() {
+            let Some(member) = members.next() else {
+                visits[*current] = Visit::Complete;
+                stack.pop();
+                continue;
+            };
+            let key = member.to_ascii_lowercase();
+            if names.outbounds.contains(&key) {
+                continue;
+            }
+            let Some(child) = names.groups.get_index_of(&key) else {
+                let (canonical, _) = groups[*current];
+                return Err(ConfigError::Invalid(format!(
+                    "proxy group `{canonical}` references unknown member `{member}`"
+                )));
+            };
+            let (canonical, group) = groups[child];
+            match visits[child] {
+                Visit::Complete => continue,
+                Visit::Active => {
+                    return Err(ConfigError::Invalid(format!(
+                        "proxy group cycle involving `{canonical}`"
+                    )));
+                }
+                Visit::Unseen => {
+                    visits[child] = Visit::Active;
+                    stack.push((child, group.members.iter()));
+                }
+            }
         }
     }
-    stack.pop();
     Ok(())
 }
 
@@ -1558,6 +1578,58 @@ proxy-groups:
             assert_eq!(config.groups["Zippy"].members, ["REJECT", "DIRECT"]);
         }
         assert!(Config::default().group_order.is_empty());
+    }
+
+    #[test]
+    fn validates_repeated_diamonds_and_a_long_acyclic_chain() {
+        let mut config = Config::default();
+        let mut add = |name: String, members| {
+            let group = ProxyGroup::new(&name, GroupKind::Select, members);
+            config.groups.insert(name, group);
+        };
+        for i in 0..10 {
+            add(
+                format!("Branch{i}"),
+                vec![format!("left{i}"), format!("RIGHT{i}")],
+            );
+            for side in ["Left", "Right"] {
+                add(format!("{side}{i}"), vec![format!("branch{}", i + 1)]);
+            }
+        }
+        add("Branch10".into(), vec!["direct".into()]);
+
+        for i in 0..512 {
+            add(format!("Chain{i:03}"), vec![format!("chain{:03}", i + 1)]);
+        }
+        add("Chain512".into(), vec!["reject".into()]);
+
+        let mut names = RouteNames::new(&config.outbounds).unwrap();
+        validate_groups(&config, &mut names).expect("valid groups without a policy depth limit");
+    }
+
+    #[test]
+    fn group_errors_preserve_depth_first_order_and_original_spelling() {
+        for (member, expected) in [
+            ("TyPo", "proxy group `Sub` references unknown member `TyPo`"),
+            ("sUb", "proxy group cycle involving `Sub`"),
+            ("ROOT", "proxy group cycle involving `Root`"),
+        ] {
+            let text = format!(
+                r#"{TOML_CONFIG}
+[proxy-groups.Done]
+type = 'select'
+proxies = ['DIRECT']
+[proxy-groups.Root]
+type = 'select'
+proxies = ['done', 'sub', 'later-missing']
+[proxy-groups.Sub]
+type = 'select'
+proxies = ['DONE', '{member}']
+"#
+            );
+            let error = parse_native(&text).expect_err("invalid nested member");
+            assert_eq!(error.to_string(), format!("invalid config: {expected}"));
+        }
     }
 
     #[test]
