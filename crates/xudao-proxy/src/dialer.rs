@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -14,6 +15,8 @@ use crate::error::{ProxyError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXY_ATTEMPT_BUDGET_MIN: Duration = Duration::from_secs(1);
+const PROXY_ATTEMPT_BUDGET_MAX: Duration = Duration::from_secs(2);
 
 /// Resolves hostnames for outbound connections.
 ///
@@ -318,7 +321,10 @@ impl Dialer {
                 .map(Some);
         }
 
-        let addresses = self.resolve(&host, port, kind).await?;
+        let mut addresses = self.resolve(&host, port, kind).await?;
+        if matches!(kind, ResolveKind::ProxyServer) && !self.tcp.concurrent {
+            dedupe_addresses(&mut addresses);
+        }
         if addresses.is_empty() {
             return Ok(None);
         }
@@ -345,6 +351,7 @@ impl Dialer {
                     &self.sockets,
                     self.tcp,
                     deadline,
+                    matches!(kind, ResolveKind::ProxyServer),
                 )
                 .await
             }
@@ -489,6 +496,28 @@ fn remember_dial_error(last: &mut Option<ProxyError>, error: ProxyError) {
     }
 }
 
+/// Drop repeated addresses while preserving resolver order.
+fn dedupe_addresses(addresses: &mut Vec<IpAddr>) {
+    if addresses.len() <= 2 {
+        addresses.dedup();
+        return;
+    }
+    let mut seen = HashSet::with_capacity(addresses.len());
+    addresses.retain(|address| seen.insert(*address));
+}
+
+/// Give each nonfinal proxy-server candidate a fair share of the shared
+/// deadline so one stalled address cannot starve the rest of its family.
+fn sequential_attempt_budget(remaining: Duration, candidates: usize) -> Duration {
+    if candidates <= 1 {
+        return remaining;
+    }
+    let candidates = u32::try_from(candidates).unwrap_or(u32::MAX);
+    (remaining / candidates)
+        .clamp(PROXY_ATTEMPT_BUDGET_MIN, PROXY_ATTEMPT_BUDGET_MAX)
+        .min(remaining)
+}
+
 async fn dial_sequential(
     addresses: &[IpAddr],
     port: u16,
@@ -496,12 +525,21 @@ async fn dial_sequential(
     sockets: &OutboundSockets,
     tcp: TcpOptions,
     deadline: Instant,
+    fair_budget: bool,
 ) -> Result<TcpStream> {
     let mut last_error = None;
-    for address in addresses {
-        let address = SocketAddr::new(*address, port);
+    for (index, address) in addresses.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match connect_addr_until(address, mark, sockets, tcp, remaining).await {
+        if fair_budget && remaining.is_zero() {
+            break;
+        }
+        let limit = if fair_budget {
+            sequential_attempt_budget(remaining, addresses.len() - index)
+        } else {
+            remaining
+        };
+        let address = SocketAddr::new(*address, port);
+        match connect_addr_until(address, mark, sockets, tcp, limit).await {
             Ok(stream) => return Ok(stream),
             Err(error @ ProxyError::Io(_)) => {
                 remember_dial_error(&mut last_error, error);
@@ -542,6 +580,7 @@ async fn dial_dual_stack(
     sockets: &OutboundSockets,
     tcp: TcpOptions,
     deadline: Instant,
+    fair_budget: bool,
 ) -> Result<TcpStream> {
     let (ipv4, ipv6): (Vec<IpAddr>, Vec<IpAddr>) = addresses
         .iter()
@@ -549,8 +588,12 @@ async fn dial_dual_stack(
         .partition(|address| address.is_ipv4());
     match (ipv4.is_empty(), ipv6.is_empty()) {
         (true, true) => Err(ProxyError::Connect("no addresses returned".to_string())),
-        (false, true) => dial_sequential(&ipv4, port, mark, sockets, tcp, deadline).await,
-        (true, false) => dial_sequential(&ipv6, port, mark, sockets, tcp, deadline).await,
+        (false, true) => {
+            dial_sequential(&ipv4, port, mark, sockets, tcp, deadline, fair_budget).await
+        }
+        (true, false) => {
+            dial_sequential(&ipv6, port, mark, sockets, tcp, deadline, fair_budget).await
+        }
         // With no per-outbound address-family preference, mihomo races the two
         // family groups and keeps the first success, dialing sequentially
         // inside each family.
@@ -559,7 +602,7 @@ async fn dial_dual_stack(
             for family in [ipv4, ipv6] {
                 let sockets = OutboundSockets::clone(sockets);
                 tasks.spawn(async move {
-                    dial_sequential(&family, port, mark, &sockets, tcp, deadline).await
+                    dial_sequential(&family, port, mark, &sockets, tcp, deadline, fair_budget).await
                 });
             }
             collect_first(tasks).await
