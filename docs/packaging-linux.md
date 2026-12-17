@@ -141,7 +141,7 @@ export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
 ### Build
 
 ```sh
-packaging/debian/build-deb.sh --version 0.2.0
+packaging/debian/build-deb.sh --version 0.2.1
 ```
 
 The script stages the payload under a temporary directory and writes:
@@ -202,9 +202,9 @@ The payload contains only:
 The package is never installed by the build or validation scripts:
 
 ```sh
-packaging/debian/validate-deb.sh target/packages/xudao_0.2.0-1_amd64.deb
-dpkg-deb --info target/packages/xudao_0.2.0-1_amd64.deb
-dpkg-deb --contents target/packages/xudao_0.2.0-1_amd64.deb
+packaging/debian/validate-deb.sh target/packages/xudao_0.2.1-1_amd64.deb
+dpkg-deb --info target/packages/xudao_0.2.1-1_amd64.deb
+dpkg-deb --contents target/packages/xudao_0.2.1-1_amd64.deb
 ```
 
 The validator checks the control fields, the exact payload, root ownership and
@@ -220,7 +220,7 @@ tests:
 ```sh
 # Install or upgrade. The package seeds /etc/xudao/config.toml only on a fresh
 # install and never replaces an existing file.
-sudo apt install ./target/packages/xudao_0.2.0-1_amd64.deb
+sudo apt install ./target/packages/xudao_0.2.1-1_amd64.deb
 
 # Remove the package and stop the service; keep configuration and state.
 sudo apt remove xudao
@@ -325,7 +325,7 @@ user and capabilities, and the sysusers and tmpfiles entries. The packaged
 For example, inspect a local rebuild with these commands.
 
 ```sh
-candidate=./target/packages/xudao-0.2.0-1-x86_64.pkg.tar.zst
+candidate=./target/packages/xudao-0.2.1-1-x86_64.pkg.tar.zst
 bsdtar -xOf "$candidate" .PKGINFO
 bsdtar -xOf "$candidate" .INSTALL
 bsdtar -tvf "$candidate"
@@ -377,7 +377,7 @@ and resolves relative HTTP caches, managed geo data and the CLI profile under
 `/var/lib/xudao`.
 
 ```sh
-previous=./target/packages/xudao-0.1.6-1-x86_64.pkg.tar.zst
+previous=./target/packages/xudao-0.2.0-1-x86_64.pkg.tar.zst
 check_arch_package() (
     work=$(mktemp -d /var/tmp/xudao-check.XXXXXX) || exit 1
     trap 'rm -rf -- "$work"' EXIT
@@ -430,7 +430,7 @@ credentials before removing these directories manually.
 ### Build
 
 ```sh
-packaging/rpm/build-rpm.sh --version 0.2.0
+packaging/rpm/build-rpm.sh --version 0.2.1
 ```
 
 The wrapper stages the binary and support files as `Source*` entries in a
@@ -510,10 +510,10 @@ inspect it again on a non-RPM host, use a temporary RPM database:
 ```sh
 db=$(mktemp -d)
 rpm --dbpath "$db" --initdb
-rpm --dbpath "$db" -qp --info target/packages/xudao-0.2.0-1.x86_64.rpm
-rpm --dbpath "$db" -qpl target/packages/xudao-0.2.0-1.x86_64.rpm
-rpm --dbpath "$db" -qp --scripts target/packages/xudao-0.2.0-1.x86_64.rpm
-rpm2cpio target/packages/xudao-0.2.0-1.x86_64.rpm | cpio -itv
+rpm --dbpath "$db" -qp --info target/packages/xudao-0.2.1-1.x86_64.rpm
+rpm --dbpath "$db" -qpl target/packages/xudao-0.2.1-1.x86_64.rpm
+rpm --dbpath "$db" -qp --scripts target/packages/xudao-0.2.1-1.x86_64.rpm
+rpm2cpio target/packages/xudao-0.2.1-1.x86_64.rpm | cpio -itv
 rm -rf "$db"
 ```
 
@@ -522,8 +522,8 @@ rm -rf "$db"
 Documentation only; not run by the build or tests:
 
 ```sh
-sudo dnf install ./target/packages/xudao-0.2.0-1.x86_64.rpm   # Fedora
-sudo rpm -Uvh ./target/packages/xudao-0.2.0-1.x86_64.rpm     # generic RPM
+sudo dnf install ./target/packages/xudao-0.2.1-1.x86_64.rpm   # Fedora
+sudo rpm -Uvh ./target/packages/xudao-0.2.1-1.x86_64.rpm     # generic RPM
 sudo rpm -e xudao
 ```
 
@@ -632,7 +632,7 @@ systemd-analyze verify packaging/common/xudao.service
 
 # Real artifacts.
 packaging/debian/build-deb.sh
-packaging/debian/validate-deb.sh target/packages/xudao_0.2.0-1_amd64.deb
+packaging/debian/validate-deb.sh target/packages/xudao_0.2.1-1_amd64.deb
 packaging/arch/build-arch.sh
 packaging/rpm/build-rpm.sh
 ```
