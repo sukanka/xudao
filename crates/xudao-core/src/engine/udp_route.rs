@@ -5,11 +5,13 @@ use crate::tracker::UdpQuality;
 
 const COOLDOWN_MS: i64 = 30_000;
 const REPLY_MS: i64 = 60_000;
+const FAILURE_WINDOW_MS: i64 = 60_000;
 
 /// Monotonic milliseconds since the shared epoch. Replies never end a cooldown.
 pub(super) struct UdpHealth {
     last_reply: AtomicI64,
     last_failure: AtomicI64,
+    previous_failure: AtomicI64,
 }
 
 impl Default for UdpHealth {
@@ -17,6 +19,7 @@ impl Default for UdpHealth {
         Self {
             last_reply: AtomicI64::new(i64::MIN),
             last_failure: AtomicI64::new(i64::MIN),
+            previous_failure: AtomicI64::new(i64::MIN),
         }
     }
 }
@@ -27,10 +30,27 @@ impl UdpHealth {
             previous.last_reply.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        self.previous_failure.store(
+            previous.previous_failure.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         self.last_failure.store(
             previous.last_failure.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+    }
+
+    fn record_failure(&self, now: i64) {
+        // Keep the two newest samples even when reports arrive out of order
+        // or two different sessions fail in the same millisecond.
+        let last = self.last_failure.fetch_max(now, Ordering::Relaxed);
+        self.previous_failure
+            .fetch_max(last.min(now), Ordering::Relaxed);
+    }
+
+    fn repeatedly_failing(&self, now: i64) -> bool {
+        self.previous_failure.load(Ordering::Relaxed) > now - FAILURE_WINDOW_MS
+            && self.last_failure.load(Ordering::Relaxed) > now - COOLDOWN_MS
     }
 
     fn status(&self, now: i64) -> (Availability, bool) {
@@ -73,9 +93,7 @@ impl Feedback<'_> {
         counter.fetch_add(1, Ordering::Relaxed);
         // A stall followed by a transport error is still one failed session.
         if !self.failed.swap(true, Ordering::Relaxed) {
-            self.health
-                .last_failure
-                .fetch_max(self.state.udp_now(), Ordering::Relaxed);
+            self.health.record_failure(self.state.udp_now());
         }
     }
 }
@@ -217,6 +235,55 @@ struct Planner<'a, 's> {
 impl EngineState {
     fn udp_now(&self) -> i64 {
         self.shared.udp_epoch.elapsed().as_millis() as i64
+    }
+
+    /// Check the actual application UDP winner without activating probes, taking
+    /// a rotation, or publishing a preference that could outlive the cooldown.
+    pub(super) fn udp_alternative<'a>(
+        &self,
+        name: &str,
+        group: &'a ProxyGroup,
+        selected: &Selections,
+        member_depth: usize,
+        winner: &str,
+    ) -> Option<&'a String> {
+        #[cfg(target_os = "linux")]
+        if self.shared.isolated_exec {
+            return None;
+        }
+        if group.kind != GroupKind::UrlTest
+            || group.members.len() < 2
+            || selected.fixed(name).is_some()
+        {
+            return None;
+        }
+        let (_, leaf) = self.find_runtime(winner)?;
+        if matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
+            || !leaf.udp.as_ref()?.repeatedly_failing(self.udp_now())
+            || !group
+                .members
+                .iter()
+                .any(|member| member.eq_ignore_ascii_case(winner))
+        {
+            return None;
+        }
+        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application);
+        let next = plan.automatic(name, group, member_depth, false)?.candidate;
+        let health = self.group_health_view(name, group);
+        if next.via.is_some()
+            || next.availability != Availability::Ready
+            || matches!(
+                next.leaf.proxy,
+                ProxyOutbound::Direct | ProxyOutbound::Reject
+            )
+            || self.outbound_health(next.name, health).0 >= health.max_failed_times
+        {
+            return None;
+        }
+        group
+            .members
+            .iter()
+            .find(|member| member.eq_ignore_ascii_case(next.name))
     }
 
     pub(super) fn resolve_udp_route(

@@ -145,6 +145,266 @@ async fn unusable_live_tcp_backup_ranks_udp_alternatives_without_old_http_affini
     assert_eq!(route(&state, "cooling").outbound_name, "a");
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeated_stalls_align_tcp_with_the_verified_alternative_without_editing_http_health() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, hy, B]}
+  - {name: verified, type: fallback, proxies: [b]}
+  - {name: other, type: url-test, proxies: [web, a, hy]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    for (name, delay) in [("a", 50), ("hy", 5), ("b", 100)] {
+        engine.health().record(name, Some(delay));
+    }
+    engine.health().set_selected("auto", "a");
+    engine.health().set_selected("other", "web");
+    route(&state, "verified").udp.unwrap().on_reply();
+    let first = route(&state, "auto").udp.unwrap();
+    let second = route(&state, "auto").udp.unwrap();
+    let late = route(&state, "auto").udp.unwrap();
+    first.on_reply();
+    second.on_reply();
+    first.on_quic_stall();
+    first.on_relay_error(&ProxyError::Io(io::ErrorKind::BrokenPipe.into()));
+    let tcp = || {
+        state
+            .resolve_flow_route("auto", None)
+            .unwrap()
+            .outbound_name
+    };
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(tcp(), "a");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+
+    second.on_quic_stall();
+    late.on_reply();
+    assert_eq!(tcp(), "b");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("B"));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(route(&state, "other").outbound_name, "hy");
+    assert_eq!(engine.group_now("other").as_deref(), Some("web"));
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("a"));
+    let raw = engine.health_entry("a").unwrap();
+    assert!(raw.alive);
+    assert_eq!(raw.delay, Some(50));
+    assert_eq!(raw.consecutive_failures, 0);
+    assert_eq!(raw.history.len(), 1);
+
+    engine.health().record("b", None);
+    assert_eq!(tcp(), "hy");
+    engine.health().record("hy", None);
+    // UDP may try an HTTP-dead leaf. TCP still has a working HTTP exit.
+    assert_eq!(tcp(), "a");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    engine.health().record("b", Some(100));
+    assert_eq!(tcp(), "b");
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(tcp(), "a");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_failures_follow_the_live_tcp_preference_and_leave_its_expiry_intact() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, hy, b]}
+  - {name: verified, type: fallback, proxies: [b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    for (name, delay) in [("a", 5), ("hy", 10), ("b", 100)] {
+        engine.health().record(name, Some(delay));
+    }
+    engine.health().set_selected("auto", "a");
+    confirm_backup(&state, "auto").await;
+    route(&state, "verified").udp.unwrap().on_reply();
+    let first = route(&state, "auto");
+    let second = route(&state, "auto");
+    assert_eq!(first.outbound_name, "hy");
+    assert!(first.udp.unwrap().on_unanswered_initials());
+    assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
+    advance(Duration::from_secs(10)).await;
+    second
+        .udp
+        .unwrap()
+        .on_setup_error(&ProxyError::Unsupported("negotiation".into()));
+    let tcp = || {
+        state
+            .resolve_flow_route("auto", None)
+            .unwrap()
+            .outbound_name
+    };
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(tcp(), "b");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("a"));
+    advance(Duration::from_secs(29)).await;
+    assert_eq!(tcp(), "b");
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(tcp(), "hy");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
+    advance(Duration::from_secs(20)).await;
+    assert_eq!(tcp(), "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_requires_two_failures_in_the_trailing_minute_and_an_active_cooldown() {
+    let engine = Engine::new(config("  - {name: auto, type: url-test, proxies: [a, b]}")).unwrap();
+    let state = engine.current();
+    let fail = || {
+        let session = route(&state, "auto");
+        assert_eq!(session.outbound_name, "a");
+        session
+            .udp
+            .unwrap()
+            .on_relay_error(&ProxyError::Timeout("send".into()));
+    };
+    fail();
+    advance(Duration::from_secs(40)).await;
+    fail();
+    advance(Duration::from_secs(19)).await;
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    advance(Duration::from_secs(10)).await;
+    fail();
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    advance(Duration::from_secs(60)).await;
+    fail();
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+}
+
+fn fail_two_sessions(state: &EngineState, group: &str) {
+    let one = route(state, group);
+    let two = route(state, group);
+    assert_eq!(one.outbound_name, two.outbound_name);
+    for session in [one, two] {
+        session
+            .udp
+            .unwrap()
+            .on_setup_error(&ProxyError::Timeout("setup".into()));
+    }
+}
+
+#[test]
+fn alignment_only_applies_to_unpinned_application_url_test_routes() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, b]}
+  - {name: pick, type: select, proxies: [auto, a]}
+  - {name: ordered, type: fallback, proxies: [a, b]}
+  - {name: parent, type: fallback, proxies: [auto, b]}
+  - {name: pool, type: load-balance, proxies: [auto, a, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.select_group(GLOBAL, "pick").unwrap();
+    fail_two_sessions(&state, GLOBAL);
+    let tcp = |name| state.resolve_flow_route(name, None).unwrap().outbound_name;
+    let chosen = state.resolve_flow_route(GLOBAL, None).unwrap();
+    assert_eq!(chosen.outbound_name, "b");
+    assert_eq!(chosen.groups, [GLOBAL, "pick", "auto"]);
+    assert_eq!(engine.group_now("pick").as_deref(), Some("auto"));
+    assert_eq!(tcp("a"), "a");
+    assert_eq!(tcp("ordered"), "a");
+    assert_eq!(tcp("parent"), "a");
+    assert_eq!([tcp("pool"), tcp("pool"), tcp("pool")], ["a", "a", "b"]);
+    let dns = Target::parse_authority("127.0.0.1:53").unwrap();
+    assert_eq!(
+        state
+            .resolve_policy(Mode::Global, &dns, Network::Tcp, None)
+            .unwrap()
+            .outbound_name,
+        "a"
+    );
+    assert_eq!(
+        state
+            .dns_route(GLOBAL, "dns.test", 443, Network::Tcp)
+            .unwrap()
+            .0,
+        "a"
+    );
+    let a = state.find_outbound("a").unwrap().1;
+    assert!(std::ptr::eq(state.provider_route(GLOBAL).unwrap().0, a));
+    assert!(std::ptr::eq(state.geo_route("geo.test", 443).unwrap().0, a));
+
+    engine.select_group("auto", "a").unwrap();
+    assert_eq!(tcp(GLOBAL), "a");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    assert_eq!(route(&state, GLOBAL).outbound_name, "b");
+    assert_eq!(
+        state
+            .resolve_udp_route(GLOBAL, None, 8443)
+            .unwrap()
+            .outbound_name,
+        "a"
+    );
+    engine.clear_group_selection("auto").unwrap();
+    assert_eq!(tcp(GLOBAL), "b");
+    engine.select_group("pick", "a").unwrap();
+    assert_eq!(tcp(GLOBAL), "a");
+    assert_eq!(route(&state, GLOBAL).outbound_name, "a");
+}
+
+#[test]
+fn alignment_never_descends_into_groups_or_substitutes_a_non_proxy() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, pool, b]}
+  - {name: pool, type: load-balance, proxies: [b, hy], lazy: true}
+  - {name: local, type: url-test, proxies: [a, DIRECT, b]}
+  - {name: unsupported, type: url-test, proxies: [a, REJECT, web]}
+  - {name: bypass, type: url-test, proxies: [DIRECT, b]}
+  - {name: plain, type: url-test, proxies: [a, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.health().set_selected("auto", "a");
+    fail_two_sessions(&state, "auto");
+    for group in ["auto", "local", "unsupported"] {
+        assert_eq!(engine.group_now(group).as_deref(), Some("a"));
+        assert_eq!(
+            state.resolve_flow_route(group, None).unwrap().outbound_name,
+            "a"
+        );
+    }
+    assert!(
+        !state.group_health["pool"]
+            .activation
+            .as_ref()
+            .unwrap()
+            .is_active()
+    );
+    assert_eq!(state.balance_index("pool", Rotation::Shared, false), 0);
+    assert_eq!(route(&state, "local").outbound_name, DIRECT);
+    fail_two_sessions(&state, "bypass");
+    assert_eq!(engine.group_now("bypass").as_deref(), Some(DIRECT));
+    assert_eq!(route(&state, "plain").outbound_name, "b");
+    fail_two_sessions(&state, "plain");
+    assert_eq!(engine.group_now("plain").as_deref(), Some("a"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn isolated_execution_does_not_align_tcp_to_udp() {
+    let shared = SharedState {
+        isolated_exec: true,
+        ..SharedState::new()
+    };
+    let config = config("  - {name: auto, type: url-test, proxies: [a, b]}");
+    let engine = Engine::with_shared(config, Arc::new(shared)).unwrap();
+    let state = engine.current();
+    fail_two_sessions(&state, "auto");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    assert_eq!(
+        state
+            .resolve_flow_route("auto", None)
+            .unwrap()
+            .outbound_name,
+        "a"
+    );
+}
+
 #[test]
 fn follows_only_the_chosen_selector_and_preserves_explicit_failures() {
     let engine = Engine::new(config(
@@ -561,8 +821,13 @@ async fn relay_only_penalizes_typed_transient_transport_errors() {
 
 #[tokio::test(start_paused = true)]
 async fn concurrent_and_late_first_replies_cannot_erase_a_session_failure() {
-    let engine = Engine::new(config("  - {name: auto, type: url-test, proxies: [a, b]}")).unwrap();
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, b]}
+  - {name: other, type: url-test, proxies: [web, b, a]}",
+    ))
+    .unwrap();
     let state = engine.current();
+    assert_eq!(route(&state, "other").outbound_name, "b");
     let session = || route(&state, "auto").udp.unwrap();
     let established = session();
     let concurrent = session();
@@ -588,6 +853,8 @@ async fn concurrent_and_late_first_replies_cannot_erase_a_session_failure() {
     assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
     advance(Duration::from_secs(1)).await;
     assert_eq!(route(&state, "auto").outbound_name, "a");
+    // A newer first reply can rank alternatives once the cooldown ends.
+    assert_eq!(route(&state, "other").outbound_name, "a");
 
     let silent = session();
     let other = session();
@@ -834,7 +1101,10 @@ fn lazy_groups_honor_provider_overrides_and_failure_thresholds() {
 
 #[tokio::test(start_paused = true)]
 async fn reload_copies_only_unchanged_leaves_and_isolates_late_observations() {
-    let mut config = config("  - {name: auto, type: fallback, proxies: [a, b], lazy: true}");
+    let mut config = config(
+        "  - {name: auto, type: fallback, proxies: [a, b], lazy: true}
+  - {name: fast, type: url-test, proxies: [a, b], lazy: true}",
+    );
     let engine = Arc::new(Engine::new(config.clone()).unwrap());
     let mut server = server_without_listeners(&engine);
     let old = engine.current();
@@ -843,6 +1113,8 @@ async fn reload_copies_only_unchanged_leaves_and_isolates_late_observations() {
     advance(Duration::from_secs(10)).await;
     server.reload(config.clone()).unwrap();
     late.on_reply();
+    late.on_quic_stall();
+    assert_eq!(engine.group_now("fast").as_deref(), Some("a"));
     let current = engine.current();
     assert_eq!(route(&current, "auto").outbound_name, "b");
     advance(Duration::from_secs(20)).await;
@@ -854,6 +1126,9 @@ async fn reload_copies_only_unchanged_leaves_and_isolates_late_observations() {
             .unwrap()
             .on_unanswered_initials()
     );
+    assert_eq!(engine.group_now("fast").as_deref(), Some("b"));
+    server.reload(config.clone()).unwrap();
+    assert_eq!(engine.group_now("fast").as_deref(), Some("b"));
     let ConfigOutbound::Vless(a) = config.outbounds.get_mut("a").unwrap() else {
         panic!()
     };
@@ -861,4 +1136,5 @@ async fn reload_copies_only_unchanged_leaves_and_isolates_late_observations() {
     server.reload(config).unwrap();
     assert!(!late.on_unanswered_initials());
     assert_eq!(route(&engine.current(), "auto").outbound_name, "a");
+    assert_eq!(engine.group_now("fast").as_deref(), Some("a"));
 }
