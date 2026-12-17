@@ -40,6 +40,35 @@ fn include_accepts_relative_and_absolute_yaml_and_yml() {
 }
 
 #[test]
+fn native_groups_keep_max_failed_times_when_composed_with_yaml() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        r"
+mixed-port: 7890
+proxy-groups:
+  - {name: Auto, type: url-test, proxies: [DIRECT], url: 'https://example.com/generate_204', interval: 300}
+rules: ['MATCH,Auto']
+",
+    );
+    for key in ["max-failed-times", "max_failed_times"] {
+        let body = format!(
+            r"
+[proxy-groups.Auto]
+type = 'url-test'
+proxies = ['DIRECT']
+url = 'https://example.com/generate_204'
+interval = 300
+{key} = 2"
+        );
+        let loaded = load(dir.path(), "profile.yaml", &body);
+        assert_eq!(loaded.config.groups["Auto"].max_failed_times, Some(2));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+}
+
+#[test]
 fn max_tcp_connections_only_overrides_an_included_limit_when_explicit() {
     let dir = tempfile::tempdir().expect("temp dir");
     write(

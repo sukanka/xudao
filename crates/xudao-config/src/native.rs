@@ -438,6 +438,8 @@ pub(crate) struct NativeGroup {
     interval: Option<IntervalValue>,
     #[serde(default)]
     tolerance: Option<u64>,
+    #[serde(default, rename = "max-failed-times", alias = "max_failed_times")]
+    max_failed_times: Option<u32>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -874,6 +876,7 @@ pub(crate) fn convert_groups(
         parsed_group.url = group.url;
         parsed_group.interval_secs = interval_secs;
         parsed_group.tolerance_ms = tolerance_ms;
+        parsed_group.max_failed_times = group.max_failed_times;
         groups.insert(name, parsed_group);
     }
 
@@ -2376,6 +2379,49 @@ target = "auto"
         );
         assert_eq!(group.interval_secs, Some(300));
         assert_eq!(group.tolerance_ms, Some(100));
+    }
+
+    #[test]
+    fn native_proxy_groups_accept_max_failed_times_spellings() {
+        let config = |setting: &str| {
+            format!(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[proxy-groups.auto]
+type = "url-test"
+proxies = ["DIRECT"]
+url = "https://example.com/generate_204"
+{setting}
+[[rules]]
+type = "match"
+target = "auto"
+"#
+            )
+        };
+        for (setting, expected) in [
+            ("", None),
+            ("max-failed-times = 2", Some(2)),
+            ("max_failed_times = 2", Some(2)),
+            ("max-failed-times = 0", Some(0)),
+        ] {
+            let result = parse(&config(setting)).expect("config should parse");
+            assert_eq!(
+                result.config.groups["auto"].max_failed_times, expected,
+                "{setting}"
+            );
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        }
+        for setting in [
+            "max-failed-times = 2\nmax_failed_times = 2",
+            "max-failed-times = -1",
+            "max-failed-times = 1.5",
+            "max-failed-times = '2'",
+            "max-failed-times = true",
+        ] {
+            assert!(parse(&config(setting)).is_err(), "{setting}");
+        }
     }
 
     #[test]
