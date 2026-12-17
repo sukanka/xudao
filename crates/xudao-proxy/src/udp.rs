@@ -272,6 +272,7 @@ impl Initials {
 
 enum Observation {
     AwaitingReply(Initials),
+    AwaitingNewReply,
     Established,
     Sampling {
         first: Instant,
@@ -287,6 +288,14 @@ impl Observation {
     fn sent(&mut self, payload: &[u8]) {
         match self {
             Self::AwaitingReply(initials) => initials.sent(payload),
+            Self::AwaitingNewReply | Self::Done => {}
+            // A reused tuple can carry another connection. Discard its predecessor's
+            // samples and deadline without re-enabling Initial retirement.
+            _ if payload.first().is_some_and(|byte| byte & 0x80 != 0)
+                && quic_initial_id(payload).is_some() =>
+            {
+                *self = Self::AwaitingNewReply;
+            }
             Self::Established => {
                 *self = Self::Sampling {
                     first: Instant::now(),
@@ -315,7 +324,7 @@ impl Observation {
                     *second = Some(now);
                 }
             }
-            Self::Armed { .. } | Self::Done => {}
+            Self::Armed { .. } => {}
         }
     }
 
@@ -331,7 +340,9 @@ impl Observation {
                 };
                 observer.on_reply();
             }
-            Self::Sampling { .. } | Self::Armed { .. } => *self = Self::Established,
+            Self::AwaitingNewReply | Self::Sampling { .. } | Self::Armed { .. } => {
+                *self = Self::Established;
+            }
             Self::Established | Self::Done => {}
         }
     }
@@ -442,7 +453,8 @@ enum Datagram {
 /// Two matching QUIC Initials sent at least 200 ms apart arm a retirement
 /// deadline two seconds from the first send. A later retry can arm it immediately.
 /// After a reply, three sends spaced at least 200 ms apart over at least one
-/// second can signal a stall four seconds from the first send. Relaying continues.
+/// second can signal a stall four seconds from the first send. A new Initial
+/// clears the window and pauses sampling until another reply. Relaying continues.
 pub async fn run_queued_observed(
     mut session: Box<dyn UdpSession>,
     mut packets: InboundPackets,
