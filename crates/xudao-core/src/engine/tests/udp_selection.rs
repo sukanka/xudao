@@ -384,6 +384,45 @@ fn alignment_never_descends_into_groups_or_substitutes_a_non_proxy() {
     assert_eq!(engine.group_now("plain").as_deref(), Some("a"));
 }
 
+#[cfg(not(target_os = "android"))]
+#[test]
+fn protected_tcp_and_preview_require_a_permitted_udp_winner() {
+    let mut config = config(
+        "  - {name: auto, type: url-test, proxies: [a, b, tuic]}
+  - {name: native, type: url-test, proxies: [a, b, hy]}
+  - {name: tunnel, type: url-test, proxies: [a, b]}",
+    );
+    config.inbounds.clear();
+    let slot = Arc::new(xudao_common::net::ProtectorSlot::default());
+    slot.install(|_: std::os::fd::BorrowedFd<'_>| Ok(()))
+        .unwrap();
+    let engine =
+        Engine::new_protected(config, OutboundSockets::protected(Arc::clone(&slot))).unwrap();
+    let state = engine.current();
+    engine.health().record("a", Some(1));
+    for flow in [route(&state, "auto"), route(&state, "auto")] {
+        assert_eq!(flow.outbound_name, "a");
+        let feedback = flow.udp.unwrap();
+        feedback.on_reply();
+        feedback.on_quic_stall();
+    }
+    let check = |group, expected| {
+        assert_eq!(
+            state.resolve_flow_route(group, None).unwrap().outbound_name,
+            expected
+        );
+        assert_eq!(engine.group_now(group).as_deref(), Some(expected));
+    };
+    // TUIC is the actual cold UDP winner. Do not substitute the runner-up for TCP.
+    assert_eq!(route(&state, "auto").outbound_name, "tuic");
+    check("auto", "a");
+    check("native", "hy");
+    check("tunnel", "b");
+    slot.revoke();
+    check("native", "a");
+    check("tunnel", "a");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn isolated_execution_does_not_align_tcp_to_udp() {

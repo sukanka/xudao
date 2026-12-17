@@ -269,13 +269,18 @@ impl EngineState {
         }
         let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application);
         let next = plan.automatic(name, group, member_depth, false)?.candidate;
+        // Native transports open their own sockets even for TCP streams.
+        // Actual socket creation still requires per-descriptor approval.
+        let path = match next.leaf.proxy {
+            ProxyOutbound::Direct | ProxyOutbound::Reject => return None,
+            ProxyOutbound::Tuic(_) => SocketPath::Tuic,
+            ProxyOutbound::Hysteria2(_) => SocketPath::Hysteria2,
+            _ => SocketPath::DialerTcp,
+        };
         let health = self.group_health_view(name, group);
         if next.via.is_some()
             || next.availability != Availability::Ready
-            || matches!(
-                next.leaf.proxy,
-                ProxyOutbound::Direct | ProxyOutbound::Reject
-            )
+            || !self.sockets.permits(path)
             || self.outbound_health(next.name, health).0 >= health.max_failed_times
         {
             return None;
