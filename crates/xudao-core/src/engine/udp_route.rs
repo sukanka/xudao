@@ -7,11 +7,12 @@ const COOLDOWN_MS: i64 = 30_000;
 const REPLY_MS: i64 = 60_000;
 const FAILURE_WINDOW_MS: i64 = 60_000;
 
-/// Monotonic milliseconds since the shared epoch. Replies never end a cooldown.
+/// Monotonic milliseconds since the shared epoch.
 pub(super) struct UdpHealth {
+    // DNS and DIRECT eligibility retain the v0.2.1 signed, last-writer deadline.
+    baseline_until: AtomicI64,
+    // Application replies cannot erase a failure from another session.
     last_reply: AtomicI64,
-    // DNS shares setup and unanswered Initials, but never transfer failures.
-    last_establishment_failure: AtomicI64,
     last_failure: AtomicI64,
     previous_failure: AtomicI64,
 }
@@ -19,8 +20,8 @@ pub(super) struct UdpHealth {
 impl Default for UdpHealth {
     fn default() -> Self {
         Self {
+            baseline_until: AtomicI64::new(0),
             last_reply: AtomicI64::new(i64::MIN),
-            last_establishment_failure: AtomicI64::new(i64::MIN),
             last_failure: AtomicI64::new(i64::MIN),
             previous_failure: AtomicI64::new(i64::MIN),
         }
@@ -29,12 +30,12 @@ impl Default for UdpHealth {
 
 impl UdpHealth {
     pub(super) fn inherit(&self, previous: &Self) {
-        self.last_reply.store(
-            previous.last_reply.load(Ordering::Relaxed),
+        self.baseline_until.store(
+            previous.baseline_until.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        self.last_establishment_failure.store(
-            previous.last_establishment_failure.load(Ordering::Relaxed),
+        self.last_reply.store(
+            previous.last_reply.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.previous_failure.store(
@@ -49,8 +50,8 @@ impl UdpHealth {
 
     fn record_failure(&self, now: i64, failure: Failure) {
         if matches!(failure, Failure::Setup | Failure::UnansweredInitials) {
-            self.last_establishment_failure
-                .fetch_max(now, Ordering::Relaxed);
+            self.baseline_until
+                .store(-(now + COOLDOWN_MS), Ordering::Relaxed);
         }
         // Keep the two newest samples even when reports arrive out of order
         // or two different sessions fail in the same millisecond.
@@ -64,21 +65,15 @@ impl UdpHealth {
             && self.last_failure.load(Ordering::Relaxed) > now - COOLDOWN_MS
     }
 
-    fn status(&self, now: i64, view: &mut TransferView) -> (Availability, bool) {
-        let failed = if *view == TransferView::Ignore {
-            self.last_establishment_failure.load(Ordering::Relaxed)
-        } else {
-            let failed = self.last_failure.load(Ordering::Relaxed);
-            // A transfer failure can also invalidate earlier positive evidence
-            // for the remainder of the reply window.
-            if *view == TransferView::Apply
-                && failed > now - REPLY_MS
-                && failed > self.last_establishment_failure.load(Ordering::Relaxed)
-            {
-                *view = TransferView::Affected;
-            }
-            failed
-        };
+    fn baseline(&self, now: i64) -> (Availability, bool) {
+        match self.baseline_until.load(Ordering::Relaxed) {
+            until if until < -now => (Availability::Cooling, false),
+            until => (Availability::Ready, until > now),
+        }
+    }
+
+    fn status(&self, now: i64) -> (Availability, bool) {
+        let failed = self.last_failure.load(Ordering::Relaxed);
         if failed > now - COOLDOWN_MS {
             return (Availability::Cooling, false);
         }
@@ -114,8 +109,17 @@ impl Feedback<'_> {
     }
 
     pub(super) fn on_setup_error(&self, error: &ProxyError) {
-        // An otherwise capable peer can refuse UDP during negotiation.
-        if matches!(error, ProxyError::Unsupported(_)) || transient_transport_error(error) {
+        // Preserve the original UDP negotiation classifier. EOF on an established
+        // control stream is a relay failure, but EOF during setup stays neutral.
+        let unavailable = match error {
+            ProxyError::Io(error) => xudao_common::net::is_transient_connection_error(error.kind()),
+            ProxyError::Tls(_, error) => {
+                xudao_common::net::is_transient_connection_error(error.kind())
+            }
+            ProxyError::Timeout(_) | ProxyError::Unsupported(_) => true,
+            _ => false,
+        };
+        if unavailable {
             self.fail(Failure::Setup);
         }
     }
@@ -139,9 +143,11 @@ impl Feedback<'_> {
 impl udp::UdpObserver for Feedback<'_> {
     fn on_reply(&self) {
         self.quality().first_replies.fetch_add(1, Ordering::Relaxed);
+        let now = self.state.udp_now();
         self.health
-            .last_reply
-            .fetch_max(self.state.udp_now(), Ordering::Relaxed);
+            .baseline_until
+            .store(now + REPLY_MS, Ordering::Relaxed);
+        self.health.last_reply.fetch_max(now, Ordering::Relaxed);
     }
 
     fn on_quic_stall(&self) {
@@ -461,7 +467,16 @@ impl<'a, 's> Planner<'a, 's> {
             }
             let (availability, verified) = match (&leaf.udp, self.now) {
                 (None, _) => (Availability::Unsupported, false),
-                (Some(health), Some(now)) => health.status(now, &mut self.transfer),
+                (Some(health), Some(now)) if self.transfer == TransferView::Ignore => {
+                    health.baseline(now)
+                }
+                (Some(health), Some(now)) => {
+                    let status = health.status(now);
+                    if self.transfer == TransferView::Apply && status != health.baseline(now) {
+                        self.transfer = TransferView::Affected;
+                    }
+                    status
+                }
                 _ => (Availability::Ready, false),
             };
             return Some(Candidate {
