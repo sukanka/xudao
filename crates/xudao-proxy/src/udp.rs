@@ -215,6 +215,10 @@ pub trait UdpObserver: Sync {
     /// Called at most once for unanswered QUIC Initial retries. Return `true`
     /// to retire this session, or `false` to keep relaying and await a late reply.
     fn on_unanswered_initials(&self) -> bool;
+
+    /// The session failed to send or receive, including a relay send timeout.
+    /// The caller decides which errors are transient.
+    fn on_relay_error(&self, _error: &ProxyError) {}
 }
 
 enum Initials {
@@ -344,8 +348,14 @@ pub async fn run_queued_observed(
     idle: Duration,
     counters: Option<UdpCounters<'_>>,
     mut first_packet: Option<Vec<u8>>,
-    mut observer: Option<&dyn UdpObserver>,
+    observer: Option<&dyn UdpObserver>,
 ) -> Result<RelayExit> {
+    let report_error = |error: &ProxyError| {
+        if let Some(observer) = observer {
+            observer.on_relay_error(error);
+        }
+    };
+    let mut awaiting_reply = observer;
     let mut initials = Initials::Waiting;
     #[cfg(target_os = "linux")]
     let mut first_send_reported = false;
@@ -379,12 +389,12 @@ pub async fn run_queued_observed(
                     }
                 } => {
                     if let Some(reply) = reply {
-                        break Datagram::Reply(reply?);
+                        break Datagram::Reply(reply.inspect_err(report_error)?);
                     }
                     initials = Initials::Reported;
                     if !packets.is_closed() && !replies.is_closed()
                         && !idle_timer.is_elapsed()
-                        && observer.is_some_and(UdpObserver::on_unanswered_initials)
+                        && awaiting_reply.is_some_and(UdpObserver::on_unanswered_initials)
                     {
                         return Ok(RelayExit::Stalled {
                             packets,
@@ -395,7 +405,7 @@ pub async fn run_queued_observed(
                 }
                 _ = &mut idle_timer => {
                     #[cfg(target_os = "linux")]
-                    if let Some(observer) = observer {
+                    if let Some(observer) = awaiting_reply {
                         observer.on_idle();
                     }
                     return Err(ProxyError::Timeout(format!("UDP flow idle for {}s", idle.as_secs())));
@@ -411,13 +421,13 @@ pub async fn run_queued_observed(
                         payload.len()
                     )));
                 }
-                let send = timeout(UDP_SEND_TIMEOUT, session.send(&payload))
+                timeout(UDP_SEND_TIMEOUT, session.send(&payload))
                     .await
-                    .map_err(|_| ProxyError::Timeout("UDP send timed out".to_string()))?;
-                send?;
-                if observer.is_some() {
+                    .unwrap_or_else(|_| Err(ProxyError::Timeout("UDP send timed out".to_string())))
+                    .inspect_err(report_error)?;
+                if awaiting_reply.is_some() {
                     #[cfg(target_os = "linux")]
-                    if !first_send_reported && let Some(observer) = observer {
+                    if !first_send_reported && let Some(observer) = awaiting_reply {
                         first_send_reported = true;
                         observer.on_first_send();
                     }
@@ -436,7 +446,7 @@ pub async fn run_queued_observed(
                         reply.len()
                     )));
                 }
-                if let Some(observer) = observer.take() {
+                if let Some(observer) = awaiting_reply.take() {
                     initials = Initials::Reported;
                     observer.on_reply();
                 }
