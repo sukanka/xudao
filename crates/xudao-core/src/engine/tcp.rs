@@ -1,0 +1,697 @@
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use xudao_proxy::AsyncStream;
+
+use super::*;
+use crate::tracker::TrackedConnection;
+
+const STALL: Duration = Duration::from_secs(5);
+const PREFERENCE_TTL: Duration = Duration::from_secs(60);
+
+pub(super) struct Preference {
+    member: usize,
+    revision: u64,
+    until: Instant,
+}
+
+impl Preference {
+    fn active(&self, revision: u64) -> bool {
+        self.revision == revision && Instant::now() < self.until
+    }
+}
+
+/// Use the configured spelling for the dashboard. Both routing paths still
+/// check HTTP health, and UDP checks capability and cooldown as well.
+pub(super) fn preferred<'a>(
+    group: &'a ProxyGroup,
+    health: HealthView<'_>,
+    selected: &Selections,
+) -> Option<&'a String> {
+    let preference = health.group?.tcp_preference.load();
+    let preference = preference.as_ref()?;
+    if !preference.active(selected.revision) {
+        return None;
+    }
+    group.members.get(preference.member)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Retry<'a> {
+    state: &'a EngineState,
+    name: &'a str,
+    group: &'a ProxyGroup,
+    revision: u64,
+}
+
+pub(super) struct Backup<'a> {
+    pub(super) name: &'a str,
+    pub(super) outbound: &'a ProxyOutbound,
+    member: usize,
+    previous: Option<Arc<Preference>>,
+    reused: bool,
+}
+
+impl<'a> Retry<'a> {
+    pub(super) fn capture(
+        state: &'a EngineState,
+        groups: &[String],
+        outbound: &ProxyOutbound,
+        selected: &Selections,
+    ) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        if state.shared.isolated_exec {
+            return None;
+        }
+        let (last, outer) = groups.split_last()?;
+        let (name, group) = state.groups.get_key_value(last)?;
+        if !matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback)
+            || group.members.len() < 2
+            || selected.fixed(name).is_some()
+            || matches!(outbound, ProxyOutbound::Direct | ProxyOutbound::Reject)
+            || !outer.iter().all(|name| {
+                state
+                    .groups
+                    .get(name)
+                    .is_some_and(|g| g.kind == GroupKind::Select)
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            state,
+            name,
+            group,
+            revision: selected.revision,
+        })
+    }
+
+    fn current(&self) -> Option<std::sync::RwLockReadGuard<'a, bool>> {
+        let active = self.state.generation_active.try_read().ok()?;
+        (*active && self.state.group_selection.load().revision == self.revision).then_some(active)
+    }
+
+    fn backup(&self, primary: &str) -> Option<Backup<'a>> {
+        // A saved HTTP winner can outlive changes to the group in another snapshot.
+        if !self
+            .group
+            .members
+            .iter()
+            .any(|member| member.eq_ignore_ascii_case(primary))
+        {
+            return None;
+        }
+        let health = self.state.group_health_view(self.name, self.group);
+        let previous = health.group?.tcp_preference.load_full();
+        // Do not descend into child groups, wake their probes or advance a cursor.
+        let candidate = |member: usize| {
+            let (name, outbound) = self.state.find_outbound(self.group.members.get(member)?)?;
+            if name == primary || matches!(outbound, ProxyOutbound::Direct | ProxyOutbound::Reject)
+            {
+                return None;
+            }
+            let (failures, delay) = self.state.outbound_health(name, health);
+            (failures < health.max_failed_times).then_some((
+                member,
+                name,
+                outbound,
+                delay.unwrap_or(u32::MAX),
+            ))
+        };
+        // A concurrent flow may have confirmed an exit during our first attempt.
+        let preferred = previous
+            .as_ref()
+            .filter(|p| p.active(self.revision))
+            .and_then(|p| candidate(p.member));
+        let (member, name, outbound, _) = preferred.or_else(|| {
+            let mut candidates = (0..self.group.members.len()).filter_map(candidate);
+            match self.group.kind {
+                GroupKind::Fallback => candidates.next(),
+                GroupKind::UrlTest => candidates.min_by_key(|(.., delay)| *delay),
+                _ => None,
+            }
+        })?;
+        let _active = self.current()?;
+        Some(Backup {
+            name,
+            outbound,
+            member,
+            previous,
+            reused: preferred.is_some(),
+        })
+    }
+
+    pub(super) fn observe(
+        self,
+        backup: Backup<'a>,
+        stream: Box<dyn AsyncStream + 'a>,
+        deadline: Instant,
+    ) -> Box<dyn AsyncStream + 'a> {
+        if backup.reused {
+            return stream;
+        }
+        Box::new(ConfirmOnRead {
+            stream,
+            pending: Some((self, backup)),
+            deadline,
+        })
+    }
+
+    fn confirm(&self, backup: &Backup<'_>) {
+        let health = self.state.group_health_view(self.name, self.group);
+        if let Some(plan) = health.group
+            && self.state.outbound_health(backup.name, health).0 < health.max_failed_times
+            && let Some(_active) = self.current()
+        {
+            // Another retry may have already confirmed a different exit.
+            let preference = Preference {
+                member: backup.member,
+                revision: self.revision,
+                until: Instant::now() + PREFERENCE_TTL,
+            };
+            plan.tcp_preference
+                .compare_and_swap(&backup.previous, Some(Arc::new(preference)));
+        }
+    }
+}
+
+// Some protocols finish negotiation during relay. Observe the first real
+// upstream read without delaying client writes or retrying any relayed bytes.
+struct ConfirmOnRead<'a> {
+    stream: Box<dyn AsyncStream + 'a>,
+    pending: Option<(Retry<'a>, Backup<'a>)>,
+    deadline: Instant,
+}
+
+impl AsyncRead for ConfirmOnRead<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.remaining();
+        let result = ready!(Pin::new(&mut this.stream).poll_read(cx, buf));
+        if before > 0
+            && let Some((retry, backup)) = this.pending.take()
+            && result.is_ok()
+            && buf.remaining() < before
+            && Instant::now() < this.deadline
+        {
+            retry.confirm(&backup);
+        }
+        Poll::Ready(result)
+    }
+}
+
+impl AsyncWrite for ConfirmOnRead<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+fn transient(error: &ProxyError) -> bool {
+    use std::io::ErrorKind::{NetworkDown, NetworkUnreachable, UnexpectedEof};
+
+    match error {
+        ProxyError::Dns { .. } => false,
+        // Local uplink policy can return NetworkUnreachable (E_TUN_EGRESS).
+        ProxyError::Io(e) if matches!(e.kind(), NetworkUnreachable | NetworkDown) => false,
+        // Plain SOCKS and HTTP handshakes use read_exact for the peer's reply.
+        ProxyError::Io(e) if e.kind() == UnexpectedEof => true,
+        _ => error.is_transient_transport(),
+    }
+}
+
+/// Untracked flows keep one close-all subscription across both attempts.
+pub(super) async fn while_open<T>(
+    tracked: Option<&TrackedConnection>,
+    untracked_close: impl Future<Output = ()>,
+    setup: impl Future<Output = T>,
+) -> Option<T> {
+    let closed = async {
+        match tracked {
+            Some(connection) => connection.closed().await,
+            None => untracked_close.await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = closed => None,
+        result = setup => Some(result),
+    }
+}
+
+pub(super) enum Attempt<'a, T> {
+    Connected(T),
+    Retry(Backup<'a>),
+}
+
+pub(super) async fn attempt<'a, T>(
+    retry: Option<Retry<'a>>,
+    primary: &str,
+    connect: impl Future<Output = xudao_proxy::Result<T>>,
+) -> xudao_proxy::Result<Attempt<'a, T>> {
+    let Some(retry) = retry else {
+        return connect.await.map(Attempt::Connected);
+    };
+    tokio::pin!(connect);
+    let result = match tokio::time::timeout(STALL, &mut connect).await {
+        Ok(result) => result,
+        // Timing out a borrow leaves the original setup intact if there is no backup.
+        Err(_) => match retry.backup(primary) {
+            Some(backup) => return Ok(Attempt::Retry(backup)),
+            None => connect.await,
+        },
+    };
+    if let Err(error) = &result
+        && transient(error)
+        && let Some(backup) = retry.backup(primary)
+    {
+        return Ok(Attempt::Retry(backup));
+    }
+    result.map(Attempt::Connected)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::time::advance;
+
+    use super::*;
+
+    fn config(groups: &str) -> Config {
+        let mut config = xudao_config::parse_mihomo(&format!(
+            r#"
+mixed-port: 7890
+proxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: 1}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: 2}}
+  - {{name: c, type: socks5, server: 127.0.0.1, port: 3}}
+  - {{name: web, type: http, server: 127.0.0.1, port: 4}}
+proxy-groups:
+{groups}
+rules: ['MATCH,auto']
+"#
+        ))
+        .unwrap()
+        .config;
+        config
+            .outbounds
+            .insert("local".into(), ConfigOutbound::Direct);
+        config
+            .outbounds
+            .insert("deny".into(), ConfigOutbound::Reject);
+        config
+    }
+
+    #[test]
+    fn only_direct_proxy_siblings_are_ranked_by_http_health_and_group_order() {
+        let mut config = config(
+            "  - {name: auto, type: url-test, proxies: [a, child, DIRECT, REJECT, B, c]}
+  - {name: child, type: select, proxies: [web]}
+  - {name: ordered, type: fallback, proxies: [a, child, DIRECT, REJECT, B, c]}
+  - {name: pick, type: select, proxies: [auto]}",
+        );
+        for group in ["auto", "ordered"] {
+            let members = &mut config.groups.get_mut(group).unwrap().members;
+            members.splice(1..1, ["local".into(), "deny".into(), "A".into()]);
+        }
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        engine.select_group(GLOBAL, "pick").unwrap();
+        engine.health().set_selected("auto", "a");
+        engine.health().record("web", Some(1));
+        engine.health().record("b", Some(30));
+        engine.health().record("c", Some(10));
+        let route = state.resolve_flow_route(GLOBAL, None).unwrap();
+        assert_eq!(route.groups, [GLOBAL, "pick", "auto"]);
+        let retry = route.tcp.unwrap();
+        let ordered = state
+            .resolve_flow_route("ordered", None)
+            .unwrap()
+            .tcp
+            .unwrap();
+        assert_eq!(retry.backup("a").unwrap().name, "c");
+        assert_eq!(ordered.backup("a").unwrap().name, "b");
+        assert!(retry.backup("web").is_none());
+        engine.health().record("c", None);
+        assert_eq!(retry.backup("a").unwrap().name, "b");
+        engine.health().record("b", None);
+        assert!(retry.backup("a").is_none());
+        assert!(ordered.backup("a").is_none());
+    }
+
+    #[test]
+    fn explicit_nested_balanced_and_non_proxy_routes_never_retry() {
+        let mut config = config(
+            "  - {name: auto, type: url-test, proxies: [a, b]}
+  - {name: pick, type: select, proxies: [a, b]}
+  - {name: parent, type: fallback, proxies: [auto, c]}
+  - {name: nested, type: fallback, proxies: [pick, c]}
+  - {name: pool, type: load-balance, proxies: [a, auto]}
+  - {name: bypass, type: fallback, proxies: [DIRECT, a]}
+  - {name: block, type: fallback, proxies: [REJECT, b]}",
+        );
+        config.groups.get_mut("bypass").unwrap().members[0] = "local".into();
+        config.groups.get_mut("block").unwrap().members[0] = "deny".into();
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        for name in [
+            "a", "pick", "parent", "nested", "pool", "pool", "bypass", "block",
+        ] {
+            assert!(
+                state.resolve_flow_route(name, None).unwrap().tcp.is_none(),
+                "{name}"
+            );
+        }
+        engine.select_group("auto", "a").unwrap();
+        engine.health().record("a", None);
+        let route = state.resolve_flow_route("auto", None).unwrap();
+        assert_eq!(route.outbound_name, "b");
+        assert!(route.tcp.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn isolated_execution_disables_setup_retry_even_for_automatic_routes() {
+        let shared = SharedState {
+            isolated_exec: true,
+            ..SharedState::new()
+        };
+        let config = config("  - {name: auto, type: fallback, proxies: [a, b]}");
+        let engine = Engine::with_shared(config, Arc::new(shared)).unwrap();
+        let state = engine.current();
+        assert!(
+            state
+                .resolve_flow_route("auto", None)
+                .unwrap()
+                .tcp
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn selector_edits_and_retirement_fence_retries_and_late_success() {
+        let engine =
+            Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}")).unwrap();
+        let state = engine.current();
+        let capture = || state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        let retry = capture();
+        let backup = retry.backup("a").unwrap();
+        engine.select_group("auto", "a").unwrap();
+        engine.clear_group_selection("auto").unwrap();
+        assert!(retry.backup("a").is_none());
+        retry.confirm(&backup);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        let retry = capture();
+        state.retire();
+        assert!(retry.backup("a").is_none());
+        retry.confirm(&backup);
+        assert!(state.group_health["auto"].tcp_preference.load().is_none());
+    }
+
+    #[test]
+    fn overlapping_retries_do_not_displace_a_newly_confirmed_exit() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, b, c]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        let slow = retry.backup("a").unwrap();
+        assert_eq!(slow.name, "b");
+        engine.health().record("c", Some(3));
+        let fast = retry.backup("a").unwrap();
+        assert_eq!(fast.name, "c");
+        retry.confirm(&fast);
+        retry.confirm(&slow);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("c"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_stall_reuses_a_healthy_exit_without_extending_its_expiry() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, b, c]}
+  - {name: ordered, type: fallback, proxies: [a, b, c]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        engine.health().record("a", Some(1));
+        engine.health().record("c", Some(50));
+        for group in ["auto", "ordered"] {
+            engine.health().record("b", None);
+            let retry = state.resolve_flow_route(group, None).unwrap().tcp.unwrap();
+            retry.confirm(&retry.backup("a").unwrap());
+            engine.health().record("b", Some(5));
+            advance(Duration::from_secs(59)).await;
+            let overlap = retry.backup("a").unwrap();
+            assert_eq!(overlap.name, "c");
+            assert_eq!(retry.backup("c").unwrap().name, "a");
+            let (stream, mut peer) = duplex(16);
+            let mut remote = retry.observe(
+                overlap,
+                Box::new(stream),
+                Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+            );
+            peer.write_u8(1).await.unwrap();
+            assert_eq!(remote.read_u8().await.unwrap(), 1);
+            advance(Duration::from_secs(1)).await;
+            assert_eq!(retry.backup("a").unwrap().name, "b");
+            assert_eq!(engine.group_now(group).as_deref(), Some("a"));
+            retry.confirm(&retry.backup("a").unwrap());
+            engine.health().record("b", None);
+            assert_eq!(retry.backup("a").unwrap().name, "c");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_positive_upstream_read_confirms_a_backup() {
+        let engine =
+            Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}")).unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        let (stream, mut peer) = duplex(16);
+        let mut remote = retry.observe(
+            retry.backup("a").unwrap(),
+            Box::new(stream),
+            Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+        );
+        remote.write_all(b"ping").await.unwrap();
+        let mut request = [0; 4];
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"ping");
+        peer.write_all(b"ok").await.unwrap();
+        assert_eq!(remote.read(&mut []).await.unwrap(), 0);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        advance(Duration::from_secs(10)).await;
+        assert_eq!(remote.read_u8().await.unwrap(), b'o');
+        assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+        advance(Duration::from_secs(59)).await;
+        assert_eq!(remote.read_u8().await.unwrap(), b'k');
+        assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eof_and_data_after_the_shared_setup_deadline_do_not_confirm_a_backup() {
+        let engine =
+            Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}")).unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        let deadline = Instant::now() + OUTBOUND_SETUP_TIMEOUT;
+        let observe =
+            |stream| retry.observe(retry.backup("a").unwrap(), Box::new(stream), deadline);
+        let (stream, peer) = duplex(16);
+        let mut remote = observe(stream);
+        drop(peer);
+        assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        advance(STALL).await;
+        let (stream, mut peer) = duplex(16);
+        let mut remote = observe(stream);
+        advance(OUTBOUND_SETUP_TIMEOUT - STALL).await;
+        peer.write_u8(7).await.unwrap();
+        assert_eq!(remote.read_u8().await.unwrap(), 7);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn retry_only_typed_transient_setup_failures() {
+        for error in [
+            ProxyError::Io(ErrorKind::ConnectionRefused.into()),
+            ProxyError::Io(ErrorKind::UnexpectedEof.into()),
+            ProxyError::Tls(
+                "handshake".into(),
+                Arc::new(ErrorKind::ConnectionReset.into()),
+            ),
+            ProxyError::Timeout("connect".into()),
+        ] {
+            assert!(transient(&error));
+        }
+        for error in [
+            ProxyError::Dns {
+                context: String::new(),
+                source: Arc::new(std::io::Error::from(ErrorKind::TimedOut)),
+                temporary: true,
+            },
+            ProxyError::SocketMark(Arc::new(ErrorKind::TimedOut.into())),
+            ProxyError::Protect(ProtectError),
+            ProxyError::Protocol("authentication failed".into()),
+            ProxyError::Rejected,
+            ProxyError::Connect("connection refused".into()),
+            ProxyError::Unsupported("proxy protocol".into()),
+            ProxyError::Tls(
+                "certificate".into(),
+                Arc::new(ErrorKind::InvalidData.into()),
+            ),
+            ProxyError::Io(ErrorKind::PermissionDenied.into()),
+            ProxyError::Io(ErrorKind::NetworkDown.into()),
+            ProxyError::Io(std::io::Error::new(
+                ErrorKind::NetworkUnreachable,
+                "E_TUN_EGRESS: no usable default uplink",
+            )),
+        ] {
+            assert!(!transient(&error));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn untracked_setup_observes_close_all_between_attempts() {
+        let tracker = Tracker::new(1);
+        let mut closed = std::pin::pin!(tracker.all_closed());
+        let first = while_open(None, closed.as_mut(), std::future::ready(1)).await;
+        assert_eq!(first, Some(1));
+        tracker.close_all();
+        let second = while_open(None, closed.as_mut(), std::future::ready(2)).await;
+        assert_eq!(second, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_transient_setup_error_can_trigger_a_retry() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: fallback, proxies: [a, b, c]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp;
+        let refused =
+            || async { Err::<(), _>(ProxyError::Io(ErrorKind::ConnectionRefused.into())) };
+        let started = Instant::now();
+        assert!(matches!(
+            attempt(retry, "a", refused()).await,
+            Ok(Attempt::Retry(Backup { name: "b", .. }))
+        ));
+        assert!(matches!(
+            attempt(None, "b", refused()).await,
+            Err(ProxyError::Io(_))
+        ));
+        assert!(matches!(
+            attempt(retry, "a", async { Err::<(), _>(ProxyError::Rejected) }).await,
+            Err(ProxyError::Rejected)
+        ));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_only_replaces_setup_with_a_viable_backup_within_the_original_deadline() {
+        let engine =
+            Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}")).unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp;
+        let started = Instant::now();
+        let deadline = started + OUTBOUND_SETUP_TIMEOUT;
+        let pending = std::future::pending::<xudao_proxy::Result<()>>;
+        let first = setup_until(deadline, attempt(retry, "a", pending()))
+            .await
+            .unwrap();
+        assert!(matches!(first, Attempt::Retry(Backup { name: "b", .. })));
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        let second = setup_until(deadline, attempt(None, "b", pending())).await;
+        assert!(matches!(second, Err(ProxyError::Timeout(_))));
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        engine.health().record("b", None);
+        let slow = attempt(retry, "a", async {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            Ok(42)
+        })
+        .await;
+        assert!(matches!(slow, Ok(Attempt::Connected(42))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_preference_expires_and_respects_udp_readiness_and_manual_pins() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, B]}
+  - {name: ordered, type: fallback, proxies: [a, b]}
+  - {name: http, type: fallback, proxies: [a, web]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        let udp = |name, port| state.resolve_udp_route(name, None, port).unwrap();
+        let tcp = |name| state.resolve_flow_route(name, None).unwrap();
+        engine.health().set_selected("auto", "a");
+        for group in ["auto", "ordered", "http"] {
+            assert_eq!(tcp(group).outbound_name, "a");
+            let retry = tcp(group).tcp.unwrap();
+            let backup = retry.backup("a").unwrap();
+            retry.confirm(&backup);
+            assert_eq!(tcp(group).outbound_name, backup.name);
+            assert_eq!(
+                udp(group, 443).outbound_name,
+                if group == "http" { "a" } else { "b" }
+            );
+            assert_eq!(udp(group, 8443).outbound_name, "a");
+        }
+        assert_eq!(engine.group_now("auto").as_deref(), Some("B"));
+        assert_eq!(engine.health().selected("auto").as_deref(), Some("a"));
+        udp("auto", 443)
+            .udp
+            .unwrap()
+            .on_setup_error(&ProxyError::Timeout("UDP".into()));
+        assert_eq!(udp("auto", 443).outbound_name, "a");
+        assert_eq!(tcp("auto").outbound_name, "b");
+        advance(Duration::from_secs(59)).await;
+        assert_eq!(udp("ordered", 443).outbound_name, "b");
+        engine.health().record("web", None);
+        assert_eq!(tcp("http").outbound_name, "a");
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(tcp("auto").outbound_name, "a");
+        assert_eq!(udp("ordered", 443).outbound_name, "a");
+        let retry = tcp("auto").tcp.unwrap();
+        retry.confirm(&retry.backup("a").unwrap());
+        engine.select_group("auto", "a").unwrap();
+        assert_eq!(tcp("auto").outbound_name, "a");
+        assert_eq!(udp("auto", 443).outbound_name, "a");
+    }
+}
