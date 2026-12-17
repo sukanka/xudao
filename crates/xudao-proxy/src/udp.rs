@@ -45,8 +45,10 @@ pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_UDP_DATAGRAM: usize = 65_535;
 
 const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const INITIAL_RETRY_GAP: Duration = Duration::from_millis(200);
+const QUIC_SEND_GAP: Duration = Duration::from_millis(200);
 const INITIAL_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const QUIC_STALL_MIN_SPAN: Duration = Duration::from_secs(1);
+const QUIC_STALL_TIMEOUT: Duration = Duration::from_secs(4);
 
 thread_local! {
     static RECV_SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_UDP_DATAGRAM]);
@@ -216,6 +218,10 @@ pub trait UdpObserver: Sync {
     /// to retire this session, or `false` to keep relaying and await a late reply.
     fn on_unanswered_initials(&self) -> bool;
 
+    /// Sustained sends after a QUIC reply went unanswered. Reported at most
+    /// once per session, without retiring it or replaying any payload.
+    fn on_quic_stall(&self) {}
+
     /// The session failed to send or receive, including a relay send timeout.
     /// The caller decides which errors are transient.
     fn on_relay_error(&self, _error: &ProxyError) {}
@@ -244,7 +250,7 @@ impl Initials {
         };
         match self {
             Self::First { id: first, sent } if *first == id => {
-                if sent.elapsed() >= INITIAL_RETRY_GAP {
+                if sent.elapsed() >= QUIC_SEND_GAP {
                     *self = Self::Retried {
                         id,
                         deadline: *sent + INITIAL_REPLY_TIMEOUT,
@@ -260,6 +266,100 @@ impl Initials {
                     sent: Instant::now(),
                 }
             }
+        }
+    }
+}
+
+enum Observation {
+    AwaitingReply(Initials),
+    Established,
+    Sampling {
+        first: Instant,
+        second: Option<Instant>,
+    },
+    Armed {
+        deadline: Instant,
+    },
+    Done,
+}
+
+impl Observation {
+    fn sent(&mut self, payload: &[u8]) {
+        match self {
+            Self::AwaitingReply(initials) => initials.sent(payload),
+            Self::Established => {
+                *self = Self::Sampling {
+                    first: Instant::now(),
+                    second: None,
+                };
+            }
+            Self::Sampling { first, second } => {
+                let now = Instant::now();
+                if now - *first >= QUIC_STALL_TIMEOUT {
+                    // Only a still-recent second send can start the next window.
+                    *first = second
+                        .take()
+                        .filter(|&sent| now - sent < QUIC_STALL_TIMEOUT)
+                        .unwrap_or(now);
+                }
+                let span = now - *first;
+                if let Some(second) = second {
+                    // Keep the earliest eligible second send. A burst between it
+                    // and the third send cannot move the deadline or shorten the span.
+                    if span >= QUIC_STALL_MIN_SPAN && now - *second >= QUIC_SEND_GAP {
+                        *self = Self::Armed {
+                            deadline: *first + QUIC_STALL_TIMEOUT,
+                        };
+                    }
+                } else if span >= QUIC_SEND_GAP {
+                    *second = Some(now);
+                }
+            }
+            Self::Armed { .. } | Self::Done => {}
+        }
+    }
+
+    fn reply(&mut self, observer: &dyn UdpObserver) {
+        match self {
+            Self::AwaitingReply(initials) => {
+                // Only a successfully forwarded Initial before the first reply
+                // identifies the session. Later QUIC payloads can stay opaque.
+                *self = if matches!(initials, Initials::Waiting) {
+                    Self::Done
+                } else {
+                    Self::Established
+                };
+                observer.on_reply();
+            }
+            Self::Sampling { .. } | Self::Armed { .. } => *self = Self::Established,
+            Self::Established | Self::Done => {}
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::AwaitingReply(Initials::Retried { deadline, .. }) | Self::Armed { deadline } => {
+                Some(*deadline)
+            }
+            _ => None,
+        }
+    }
+
+    /// Only unanswered Initials can relinquish the client channels.
+    fn expire(&mut self, observer: Option<&dyn UdpObserver>) -> bool {
+        match self {
+            Self::AwaitingReply(initials) => {
+                *initials = Initials::Reported;
+                observer.is_some_and(UdpObserver::on_unanswered_initials)
+            }
+            Self::Armed { .. } => {
+                *self = Self::Done;
+                if let Some(observer) = observer {
+                    observer.on_quic_stall();
+                }
+                false
+            }
+            _ => false,
         }
     }
 }
@@ -338,9 +438,11 @@ enum Datagram {
     Reply(Vec<u8>),
 }
 
-/// Relay like [`run_queued`], optionally observing the first reply. Two successful
-/// sends of the same connection's QUIC Initial at least 200 ms apart arm a
+/// Relay like [`run_queued`], optionally observing session progress and errors.
+/// Two matching QUIC Initials sent at least 200 ms apart arm a retirement
 /// deadline two seconds from the first send. A later retry can arm it immediately.
+/// After a reply, three sends spaced at least 200 ms apart over at least one
+/// second can signal a stall four seconds from the first send. Relaying continues.
 pub async fn run_queued_observed(
     mut session: Box<dyn UdpSession>,
     mut packets: InboundPackets,
@@ -355,8 +457,7 @@ pub async fn run_queued_observed(
             observer.on_relay_error(error);
         }
     };
-    let mut awaiting_reply = observer;
-    let mut initials = Initials::Waiting;
+    let mut observation = Observation::AwaitingReply(Initials::Waiting);
     #[cfg(target_os = "linux")]
     let mut first_send_reported = false;
     loop {
@@ -364,12 +465,9 @@ pub async fn run_queued_observed(
         tokio::pin!(idle_timer);
         let mut recv = session.recv();
         let datagram = loop {
-            let deadline = match initials {
-                Initials::Retried { deadline, .. } if deadline < idle_timer.deadline() => {
-                    Some(deadline)
-                }
-                _ => None,
-            };
+            let deadline = observation
+                .deadline()
+                .filter(|&at| at < idle_timer.deadline());
             tokio::select! {
                 packet = async {
                     match first_packet.take() {
@@ -391,11 +489,10 @@ pub async fn run_queued_observed(
                     if let Some(reply) = reply {
                         break Datagram::Reply(reply.inspect_err(report_error)?);
                     }
-                    initials = Initials::Reported;
-                    if !packets.is_closed() && !replies.is_closed()
-                        && !idle_timer.is_elapsed()
-                        && awaiting_reply.is_some_and(UdpObserver::on_unanswered_initials)
-                    {
+                    let active = observer.filter(|_| {
+                        !packets.is_closed() && !replies.is_closed() && !idle_timer.is_elapsed()
+                    });
+                    if observation.expire(active) {
                         return Ok(RelayExit::Stalled {
                             packets,
                             replies,
@@ -405,7 +502,9 @@ pub async fn run_queued_observed(
                 }
                 _ = &mut idle_timer => {
                     #[cfg(target_os = "linux")]
-                    if let Some(observer) = awaiting_reply {
+                    if let Observation::AwaitingReply(_) = observation
+                        && let Some(observer) = observer
+                    {
                         observer.on_idle();
                     }
                     return Err(ProxyError::Timeout(format!("UDP flow idle for {}s", idle.as_secs())));
@@ -425,13 +524,16 @@ pub async fn run_queued_observed(
                     .await
                     .unwrap_or_else(|_| Err(ProxyError::Timeout("UDP send timed out".to_string())))
                     .inspect_err(report_error)?;
-                if awaiting_reply.is_some() {
+                if observer.is_some() {
                     #[cfg(target_os = "linux")]
-                    if !first_send_reported && let Some(observer) = awaiting_reply {
+                    if !first_send_reported
+                        && let Observation::AwaitingReply(_) = observation
+                        && let Some(observer) = observer
+                    {
                         first_send_reported = true;
                         observer.on_first_send();
                     }
-                    initials.sent(&payload);
+                    observation.sent(&payload);
                 }
                 if let Some(counters) = &counters {
                     counters
@@ -446,9 +548,8 @@ pub async fn run_queued_observed(
                         reply.len()
                     )));
                 }
-                if let Some(observer) = awaiting_reply.take() {
-                    initials = Initials::Reported;
-                    observer.on_reply();
+                if let Some(observer) = observer {
+                    observation.reply(observer);
                 }
                 if let Some(counters) = &counters {
                     counters

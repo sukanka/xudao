@@ -7,11 +7,13 @@ use super::*;
 
 const V1: &[u8] = include_bytes!("../../../../tests/fixtures/quic/rfc9001-client-initial.bin");
 const V2: &[u8] = include_bytes!("../../../../tests/fixtures/quic/rfc9369-client-initial.bin");
+const DATA: &[u8] = b"\x40opaque QUIC payload";
 
 #[derive(Default)]
 struct Observer {
     retire: bool,
     unanswered: AtomicU64,
+    stalls: AtomicU64,
     replies: AtomicU64,
     errors: AtomicU64,
     timeouts: AtomicU64,
@@ -48,6 +50,10 @@ impl UdpObserver for Observer {
     fn on_unanswered_initials(&self) -> bool {
         self.unanswered.fetch_add(1, Ordering::Relaxed);
         self.retire
+    }
+
+    fn on_quic_stall(&self) {
+        self.stalls.fetch_add(1, Ordering::Relaxed);
     }
 
     fn on_relay_error(&self, error: &ProxyError) {
@@ -162,6 +168,19 @@ impl<'a> Flow<'a> {
         assert_eq!(self.client.rx.try_recv().expect("delivered"), payload);
     }
 
+    fn establish(&mut self) {
+        self.send(V1);
+        self.reply(b"handshake");
+    }
+
+    async fn uploads(&mut self, gaps_ms: &[u64]) {
+        self.send(DATA);
+        for &gap in gaps_ms {
+            advance(Duration::from_millis(gap)).await;
+            self.send(DATA);
+        }
+    }
+
     async fn retry(&mut self) {
         self.send(V1);
         advance(Duration::from_millis(200)).await;
@@ -259,7 +278,7 @@ async fn sniffed_charged_initial_and_late_retry_are_sent_once_before_retirement(
 }
 
 #[tokio::test(start_paused = true)]
-async fn ready_reply_wins_at_deadline_and_permanently_disables_monitoring() {
+async fn ready_reply_wins_at_deadline_and_permanently_disables_retirement() {
     let observer = Observer::retiring();
     let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
     flow.retry().await;
@@ -292,6 +311,158 @@ async fn declining_retirement_allows_late_success_without_reporting_again() {
         assert_eq!(flow.client.rx.try_recv().expect("late reply"), [byte]);
     }
     assert_eq!(observer.counts(), (1, 1));
+    flow.uploads(&[200, 800]).await;
+    advance(Duration::from_secs(3)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quic_stall_reports_once_without_retirement_replay_or_losing_late_replies() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.establish();
+    flow.uploads(&[200, 800]).await;
+    advance(Duration::from_millis(2999)).await;
+    flow.send(DATA);
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+    advance(Duration::from_millis(1)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 1);
+    assert!(flow.remote.rx.is_empty());
+
+    flow.reply(b"late reply");
+    flow.uploads(&[800, 200]).await;
+    advance(Duration::from_secs(4)).await;
+    flow.pending();
+    flow.reply(b"still connected");
+    assert_eq!(observer.counts(), (0, 1));
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 1);
+    drop(flow.remote.tx);
+    assert!(matches!(flow.relay.await, Err(ProxyError::Rejected)));
+    assert_eq!(observer.errors.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_reply_resets_partial_samples_and_wins_at_the_stall_deadline() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.send(V2);
+    flow.reply(b"first");
+    flow.uploads(&[200]).await;
+    advance(Duration::from_millis(800)).await;
+    flow.reply(b"progress");
+    flow.send(DATA);
+    advance(Duration::from_secs(3)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+
+    flow.reply(b"progress");
+    flow.uploads(&[800, 200]).await;
+    advance(Duration::from_secs(3)).await;
+    flow.reply(b"");
+    advance(Duration::from_secs(5)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+    flow.uploads(&[200, 200, 600]).await;
+    advance(Duration::from_secs(3)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.counts(), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalls_require_a_recognized_initial_before_the_first_reply() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.send(V1);
+    flow.uploads(&[200, 800]).await;
+    assert!(matches!(flow.relay.await, Err(ProxyError::Timeout(_))));
+    assert_eq!(observer.counts(), (0, 0));
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+
+    for first in [None, Some(b"ordinary UDP".as_slice()), Some(&V1[..1199])] {
+        let observer = Observer::retiring();
+        let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+        if let Some(payload) = first {
+            flow.send(payload);
+        }
+        flow.reply(b"first");
+        flow.establish();
+        flow.uploads(&[200, 800]).await;
+        assert!(matches!(flow.relay.await, Err(ProxyError::Timeout(_))));
+        assert_eq!(observer.counts(), (0, 1));
+        assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bursts_short_spans_and_idle_expiry_are_not_stalls() {
+    for gaps in [[0, 0], [199, 801], [801, 199], [200, 799]] {
+        let observer = Observer::retiring();
+        let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+        flow.establish();
+        flow.uploads(&gaps).await;
+        assert!(matches!(flow.relay.await, Err(ProxyError::Timeout(_))));
+        assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+        assert_eq!(observer.errors.load(Ordering::Relaxed), 0);
+    }
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), Duration::from_secs(3));
+    flow.establish();
+    flow.uploads(&[200, 800]).await;
+    assert!(matches!(flow.relay.await, Err(ProxyError::Timeout(_))));
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_recent_sends_survive_an_incomplete_window() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.establish();
+    flow.uploads(&[3900, 200, 800]).await;
+    let last_send = Instant::now();
+    advance(Duration::from_millis(2999)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+    advance(Duration::from_millis(1)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 1);
+    assert!(matches!(flow.relay.await, Err(ProxyError::Timeout(_))));
+    assert_eq!(last_send.elapsed(), UDP_IDLE_TIMEOUT);
+    assert_eq!(observer.errors.load(Ordering::Relaxed), 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_send_cannot_complete_a_stale_window() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.establish();
+    flow.send(DATA);
+    advance(Duration::from_millis(200)).await;
+    flow.client.tx.try_send(DATA.to_vec()).expect("fill slot");
+    flow.pending();
+    advance(Duration::from_millis(800)).await;
+    flow.client.tx.try_send(DATA.to_vec()).expect("blocked");
+    flow.pending();
+    advance(Duration::from_secs(6)).await;
+    assert_eq!(flow.remote.rx.try_recv().expect("second"), DATA);
+    flow.pending();
+    assert_eq!(flow.remote.rx.try_recv().expect("third"), DATA);
+    advance(Duration::from_millis(200)).await;
+    flow.uploads(&[800]).await;
+    advance(Duration::from_millis(2999)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+    advance(Duration::from_millis(1)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -318,9 +489,9 @@ async fn ordinary_first_reply_is_observed_before_a_blocked_enqueue() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reply_pressure_cannot_hide_a_success() {
+async fn reply_pressure_cannot_hide_success_or_later_progress() {
     let queues = Arc::new(UdpQueues::new(0, 0));
-    let (_tx, rx) = mpsc::channel(1);
+    let (tx, rx) = mpsc::channel(1);
     let (replies, mut client) = mpsc::channel(1);
     let (session, mut remote) = pair();
     let observer = Observer::retiring();
@@ -339,6 +510,18 @@ async fn reply_pressure_cannot_hide_a_success() {
     assert!(poll_once(relay.as_mut()).is_pending());
     assert!(client.try_recv().is_err());
     assert_eq!(queues.snapshot().replies.byte_drops, 1);
+    for gap in [0, 200, 800] {
+        advance(Duration::from_millis(gap)).await;
+        tx.try_send(DATA.to_vec()).expect("enqueue");
+        assert!(poll_once(relay.as_mut()).is_pending());
+        assert_eq!(remote.rx.try_recv().expect("sent"), DATA);
+    }
+    remote.tx.try_send(vec![2]).expect("progress");
+    assert!(poll_once(relay.as_mut()).is_pending());
+    assert_eq!(queues.snapshot().replies.byte_drops, 2);
+    advance(Duration::from_secs(4)).await;
+    assert!(poll_once(relay.as_mut()).is_pending());
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
     assert_eq!(observer.counts(), (0, 1));
     assert_eq!(observer.errors.load(Ordering::Relaxed), 0);
 }
@@ -475,30 +658,39 @@ async fn session_send_and_receive_errors_remain_visible_after_a_reply() {
 
 #[tokio::test(start_paused = true)]
 async fn cancellation_and_channel_shutdown_are_not_silence() {
-    let observer = Observer::retiring();
-    for close in [None, Some(true), Some(false)] {
-        let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
-        flow.retry().await;
-        advance(Duration::from_secs(2)).await;
-        match close {
-            None => drop(flow),
-            Some(true) => {
-                drop(flow.client.tx);
-                assert!(matches!(
-                    poll_once(flow.relay.as_mut()),
-                    Poll::Ready(Ok(RelayExit::Closed))
-                ));
+    for established in [false, true] {
+        for close in [None, Some(true), Some(false)] {
+            let observer = Observer::retiring();
+            let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+            if established {
+                flow.establish();
+                flow.uploads(&[200, 800]).await;
+                advance(Duration::from_secs(3)).await;
+            } else {
+                flow.retry().await;
+                advance(Duration::from_secs(2)).await;
             }
-            Some(false) => {
-                flow.client.rx.close();
-                flow.pending();
+            match close {
+                None => drop(flow),
+                Some(true) => {
+                    drop(flow.client.tx);
+                    assert!(matches!(
+                        poll_once(flow.relay.as_mut()),
+                        Poll::Ready(Ok(RelayExit::Closed))
+                    ));
+                }
+                Some(false) => {
+                    flow.client.rx.close();
+                    flow.pending();
+                }
             }
+            assert_eq!(observer.counts(), (0, u64::from(established)));
+            assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+            assert_eq!(observer.errors.load(Ordering::Relaxed), 0);
+            #[cfg(target_os = "linux")]
+            assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
         }
-        assert_eq!(observer.counts(), (0, 0));
-        assert_eq!(observer.errors.load(Ordering::Relaxed), 0);
     }
-    #[cfg(target_os = "linux")]
-    assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -566,9 +758,9 @@ async fn first_send_is_reported_before_the_first_reply() {
     flow.send(b"upload");
     assert_eq!(observer.first_sends.load(Ordering::Relaxed), 1);
     assert_eq!(observer.replies.load(Ordering::Relaxed), 0);
-    flow.remote.tx.try_send(b"reply".to_vec()).expect("reply");
-    flow.pending();
-    assert_eq!(flow.client.rx.try_recv().expect("delivered"), b"reply");
+    flow.reply(b"reply");
+    flow.send(b"another upload");
+    flow.reply(b"another reply");
     assert_eq!(observer.replies.load(Ordering::Relaxed), 1);
     assert_eq!(observer.first_sends.load(Ordering::Relaxed), 1);
 }
