@@ -151,7 +151,7 @@ fn transient(error: &ProxyError) -> bool {
             || matches!(error, ProxyError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof))
 }
 
-/// A retry can gain a tracking slot that was unavailable on the first attempt.
+/// Untracked flows keep one close-all subscription across both attempts.
 pub(super) async fn while_open<T>(
     tracked: Option<&TrackedConnection>,
     untracked_close: impl Future<Output = ()>,
@@ -393,38 +393,14 @@ rules: ['MATCH,auto']
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_full_tracker_allows_close_all_and_a_later_registration_obeys_close_by_id() {
-        let tracker = Arc::new(Tracker::new(1));
-        let info = ConnectionInfo {
-            source: "127.0.0.1:1234".parse().unwrap(),
-            inbound: "test".into(),
-            inbound_port: 7890,
-            destination: "example.org:443".into(),
-            host: Some("example.org".into()),
-            destination_ip: None,
-            destination_port: 443,
-            outbound: "a".into(),
-            rule: Some("MATCH".into()),
-            uid: None,
-            process_name: None,
-            process_path: None,
-        };
-        let occupied = tracker.track(info.clone()).unwrap();
-        let first = tracker.track(info.clone());
-        assert!(first.is_none());
-        let untracked = while_open(first.as_ref(), tracker.all_closed(), std::future::ready(()));
+    async fn untracked_setup_observes_close_all_between_attempts() {
+        let tracker = Tracker::new(1);
+        let mut closed = std::pin::pin!(tracker.all_closed());
+        let first = while_open(None, closed.as_mut(), std::future::ready(1)).await;
+        assert_eq!(first, Some(1));
         tracker.close_all();
-        assert!(untracked.await.is_none());
-        drop(occupied);
-        let second = tracker
-            .track(ConnectionInfo {
-                outbound: "b".into(),
-                ..info
-            })
-            .unwrap();
-        let tracked = while_open(Some(&second), tracker.all_closed(), std::future::ready(()));
-        assert!(tracker.close(second.record().id));
-        assert!(tracked.await.is_none());
+        let second = while_open(None, closed.as_mut(), std::future::ready(2)).await;
+        assert_eq!(second, None);
     }
 
     #[tokio::test(start_paused = true)]

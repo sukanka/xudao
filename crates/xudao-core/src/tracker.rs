@@ -161,13 +161,12 @@ pub struct ConnectionRecord {
 }
 
 impl ConnectionRecord {
-    fn close(&self) {
+    // Mark under the registry lock so retargeting cannot miss a close.
+    // Wake the handler after releasing the lock.
+    fn mark_closed(self: &Arc<Self>) -> Arc<Self> {
         self.closed.store(true, Ordering::Release);
-        self.close_notify.notify_one();
+        Arc::clone(self)
     }
-}
-
-impl ConnectionRecord {
     /// The selected route in mihomo wire order, from leaf to outermost group.
     pub fn chains(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.outbound.as_str()).chain(self.groups.iter().rev().map(String::as_str))
@@ -356,10 +355,13 @@ impl Tracker {
     ///
     /// Returns `false` when the connection is no longer tracked.
     pub fn close(&self, id: u64) -> bool {
-        let record = lock(&self.inner).active.get(&id).cloned();
+        let record = lock(&self.inner)
+            .active
+            .get(&id)
+            .map(ConnectionRecord::mark_closed);
         match record {
             Some(record) => {
-                record.close();
+                record.close_notify.notify_one();
                 true
             }
             None => false,
@@ -373,10 +375,14 @@ impl Tracker {
 
     /// Request that all tracked connections stop relaying.
     pub fn close_all(&self) {
-        let records: Vec<_> = lock(&self.inner).active.values().cloned().collect();
+        let records: Vec<_> = lock(&self.inner)
+            .active
+            .values()
+            .map(ConnectionRecord::mark_closed)
+            .collect();
         self.close_all.notify_waiters();
         for record in records {
-            record.close();
+            record.close_notify.notify_one();
         }
     }
 }
@@ -389,6 +395,43 @@ pub struct TrackedConnection {
 impl TrackedConnection {
     pub fn record(&self) -> &Arc<ConnectionRecord> {
         &self.record
+    }
+
+    /// Replace only the leaf before relay starts. Existing API snapshots keep
+    /// the first attempt and cannot acquire bytes from the replacement.
+    pub(crate) fn retarget(&mut self, outbound: &str) {
+        let old = &self.record;
+        let next = Arc::new(ConnectionRecord {
+            id: old.id,
+            source: old.source,
+            inbound: old.inbound.clone(),
+            inbound_port: old.inbound_port,
+            destination: old.destination.clone(),
+            host: old.host.clone(),
+            destination_ip: old.destination_ip,
+            destination_port: old.destination_port,
+            outbound: outbound.to_owned(),
+            rule: old.rule.clone(),
+            uid: old.uid,
+            process_name: old.process_name.clone(),
+            process_path: old.process_path.clone(),
+            network: old.network,
+            inbound_type: old.inbound_type,
+            #[cfg(target_os = "linux")]
+            domain: old.domain,
+            started: old.started,
+            groups: old.groups.clone(),
+            upload: AtomicU64::new(0),
+            download: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            close_notify: Notify::new(),
+        });
+        let mut inner = lock(&self.tracker.inner);
+        if old.closed.load(Ordering::Acquire) {
+            return;
+        }
+        inner.active.insert(old.id, Arc::clone(&next));
+        self.record = next;
     }
 
     pub fn upload_counter(&self) -> &AtomicU64 {
@@ -543,6 +586,63 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), second.closed())
             .await
             .expect("close notification");
+    }
+
+    #[tokio::test]
+    async fn retarget_keeps_the_slot_identity_and_metadata_but_only_the_backup_gets_bytes() {
+        let tracker = Arc::new(Tracker::new(1));
+        let mut connection = tracker
+            .track_with_inbound_type(
+                info("example.org"),
+                ConnectionNetwork::Tcp,
+                InboundType::Tun,
+                vec!["GLOBAL".into(), "auto".into()],
+            )
+            .unwrap();
+        let old = Arc::clone(connection.record());
+        connection.retarget("backup");
+        assert!(tracker.track(info("busy")).is_none());
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.connections.len(), 1);
+        let current = &snapshot.connections[0];
+        assert!(Arc::ptr_eq(current, connection.record()));
+        assert_eq!((current.id, current.started), (old.id, old.started));
+        assert_eq!(current.inbound_type, InboundType::Tun);
+        assert_eq!(current.host, old.host);
+        assert_eq!(current.rule, old.rule);
+        assert_eq!(current.outbound, "backup");
+        assert!(current.chains().eq(["backup", "auto", "GLOBAL"]));
+        assert!(old.chains().eq(["proxy", "auto", "GLOBAL"]));
+        connection.download_counter().store(17, Ordering::Relaxed);
+        assert_eq!(old.download(), 0);
+        assert!(tracker.close(old.id));
+        tokio::time::timeout(Duration::from_secs(1), connection.closed())
+            .await
+            .unwrap();
+        drop(connection);
+        assert_eq!(tracker.totals(), (0, 17));
+    }
+
+    #[tokio::test]
+    async fn retarget_cannot_lose_a_close_racing_with_publication() {
+        for all in [false, true] {
+            let tracker = Arc::new(Tracker::new(1));
+            let mut connection = tracker.track(info("example.org")).unwrap();
+            let id = connection.record().id;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    if all {
+                        tracker.close_all();
+                    } else {
+                        assert!(tracker.close(id));
+                    }
+                });
+                connection.retarget("backup");
+            });
+            tokio::time::timeout(Duration::from_secs(1), connection.closed())
+                .await
+                .unwrap();
+        }
     }
 
     #[test]

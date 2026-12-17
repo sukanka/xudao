@@ -4010,95 +4010,85 @@ impl EngineState {
         let (mut flow, mut route) = self
             .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
             .await?;
-        let log_route = |flow: &domain::FlowTarget, route: &Route<'_>| {
-            tracing::debug!(
-                %peer,
-                target = %TcpTarget(&flow.target),
-                host = flow.host.as_deref()
-                    .filter(|host| Some(*host) != flow.target.domain())
-                    .map(|host| tracing::field::display(tcp_log_host(host))),
-                rule = %route.rule.as_deref().unwrap_or("-"),
-                groups = ?route.groups,
-                outbound = %route.outbound_name,
-                "TCP route"
-            );
-        };
+        tracing::debug!(
+            %peer,
+            target = %TcpTarget(&flow.target),
+            host = flow.host.as_deref()
+                .filter(|host| Some(*host) != flow.target.domain())
+                .map(|host| tracing::field::display(tcp_log_host(host))),
+            rule = %route.rule.as_deref().unwrap_or("-"),
+            groups = ?route.groups,
+            outbound = %route.outbound_name,
+            "TCP route"
+        );
         let tracker = &self.shared.tracker;
+        let close_all = tracker.all_closed();
+        let mut tracked = flow.track(
+            tracker,
+            &mut route,
+            &meta,
+            ConnectionNetwork::Tcp,
+            inbound_type,
+        );
+        let target = &flow.target;
         let retry = route.tcp.take().filter(|_| port != 53);
         let mut backup = None;
         let deadline = Instant::now() + OUTBOUND_SETUP_TIMEOUT;
-        let (tracked, remote) = loop {
-            let outbound = route.outbound_name;
-            let first = retry.filter(|_| backup.is_none());
-            // Tracking takes the chain, rule and host even when at capacity.
-            // Preserve them only for a possible second registration.
-            let saved =
-                first.map(|_| (flow.host.clone(), route.rule.clone(), route.groups.clone()));
-            if saved.is_none() {
-                log_route(&flow, &route);
-            }
-            let close_all = tracker.all_closed();
-            let tracked = flow.track(
-                tracker,
-                &mut route,
-                &meta,
-                ConnectionNetwork::Tcp,
-                inbound_type,
-            );
-            if let Some(metadata) = saved {
-                (flow.host, route.rule, route.groups) = metadata;
-            }
-            let target = &flow.target;
-            #[cfg(target_os = "linux")]
-            let timing = self
-                .shared
-                .isolated_policy()
-                .map(|paths| (paths, Instant::now()));
-            let connect = route.outbound.connect(target, &self.dialer);
-            let setup = setup_until(deadline, tcp::attempt(first, outbound, connect));
-            let result = tcp::while_open(tracked.as_ref(), close_all, setup).await;
-            if first.is_some() && !matches!(result, Some(Ok(tcp::Attempt::Retry(_)))) {
-                log_route(&flow, &route);
-            }
-            let Some(result) = result else {
-                tracing::debug!(%peer, target = %TcpTarget(target), %outbound, "connection closed through the API");
-                return Ok(());
-            };
-            let setup = match result {
-                Ok(tcp::Attempt::Retry(next)) => {
-                    tracing::debug!(%peer, target = %TcpTarget(target), previous = %outbound, outbound = %next.name, "retrying TCP setup");
-                    route.outbound_name = next.name;
-                    route.outbound = next.outbound;
-                    self.activate_provider_node(next.name);
-                    backup = Some(next);
-                    continue;
+        let remote = {
+            tokio::pin!(close_all);
+            loop {
+                let outbound = route.outbound_name;
+                let first = retry.filter(|_| backup.is_none());
+                #[cfg(target_os = "linux")]
+                let timing = self
+                    .shared
+                    .isolated_policy()
+                    .map(|paths| (paths, Instant::now()));
+                let connect = route.outbound.connect(target, &self.dialer);
+                let setup = setup_until(deadline, tcp::attempt(first, outbound, connect));
+                let Some(result) =
+                    tcp::while_open(tracked.as_ref(), close_all.as_mut(), setup).await
+                else {
+                    tracing::debug!(%peer, target = %TcpTarget(target), %outbound, "connection closed through the API");
+                    return Ok(());
+                };
+                let setup = match result {
+                    Ok(tcp::Attempt::Retry(next)) => {
+                        tracing::debug!(%peer, target = %TcpTarget(target), previous = %outbound, outbound = %next.name, "retrying TCP setup");
+                        if let Some(connection) = &mut tracked {
+                            connection.retarget(next.name);
+                        }
+                        route.outbound_name = next.name;
+                        route.outbound = next.outbound;
+                        self.activate_provider_node(next.name);
+                        backup = Some(next);
+                        continue;
+                    }
+                    Ok(tcp::Attempt::Connected(remote)) => Ok(remote),
+                    Err(error) => Err(error),
+                };
+                #[cfg(target_os = "linux")]
+                let setup = match timing {
+                    Some((paths, started)) => paths.tcp_setup(target, &route, started, setup),
+                    None => setup,
+                };
+                let remote = setup.inspect_err(|error| {
+                    log_tcp_failure(
+                        peer,
+                        TcpTarget(target),
+                        Some(outbound),
+                        error,
+                        "TCP connect failed",
+                    );
+                })?;
+                if let (Some(retry), Some(backup)) = (retry, backup) {
+                    retry.confirm(&backup);
                 }
-                Ok(tcp::Attempt::Connected(remote)) => Ok(remote),
-                Err(error) => Err(error),
-            };
-            #[cfg(target_os = "linux")]
-            let setup = match timing {
-                Some((paths, started)) => paths.tcp_setup(target, &route, started, setup),
-                None => setup,
-            };
-            let remote = setup.inspect_err(|error| {
-                log_tcp_failure(
-                    peer,
-                    TcpTarget(target),
-                    Some(outbound),
-                    error,
-                    "TCP connect failed",
-                );
-            })?;
-            if let (Some(retry), Some(backup)) = (retry, backup) {
-                retry.confirm(&backup);
+                break remote;
             }
-            break (tracked, remote);
         };
         let outbound = route.outbound_name;
-        drop(route);
-        drop(flow.host);
-        let destination = TcpTarget(&flow.target);
+        let destination = TcpTarget(target);
         let relay = async {
             match &tracked {
                 Some(connection) => {
