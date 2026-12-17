@@ -433,6 +433,50 @@ fn alignment_never_descends_into_groups_or_substitutes_a_non_proxy() {
     assert_eq!(engine.group_now("plain").as_deref(), Some("a"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn transfer_failures_do_not_open_a_new_direct_route() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, DIRECT, b]}
+  - {name: ordered, type: fallback, proxies: [a, DIRECT, b]}
+  - {name: only, type: url-test, proxies: [a, DIRECT]}
+  - {name: original, type: url-test, proxies: [DIRECT, a, b]}
+  - {name: confirmed, type: url-test, proxies: [DIRECT, a, b]}
+  - {name: pool, type: load-balance, proxies: [a, DIRECT, b]}
+  - {name: explicit, type: select, proxies: [DIRECT]}
+  - {name: nested, type: url-test, proxies: [a, explicit, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.health().set_selected("confirmed", "b");
+    confirm_backup(&state, "confirmed").await;
+    engine.health().set_selected("confirmed", DIRECT);
+    assert_eq!(route(&state, "confirmed").outbound_name, "a");
+    let first = route(&state, "auto").udp.unwrap();
+    let second = route(&state, "auto").udp.unwrap();
+    first.on_reply();
+    first.on_quic_stall();
+    for group in ["auto", "ordered", "nested", "confirmed"] {
+        assert_eq!(route(&state, group).outbound_name, "b", "{group}");
+    }
+    assert_eq!(route(&state, "only").outbound_name, "a");
+    assert_eq!(route(&state, "pool").outbound_name, "b");
+    assert_eq!(state.balance_index("pool", Rotation::FilteredUdp, false), 1);
+    assert_eq!(state.balance_index("pool", Rotation::Shared, false), 0);
+    assert_eq!(route(&state, "original").outbound_name, DIRECT);
+    assert_eq!(route(&state, "explicit").outbound_name, DIRECT);
+    second.on_relay_error(&ProxyError::Timeout("send".into()));
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    assert_eq!(engine.group_now("only").as_deref(), Some("a"));
+    engine.select_group("auto", DIRECT).unwrap();
+    assert_eq!(route(&state, "auto").outbound_name, DIRECT);
+    engine.clear_group_selection("auto").unwrap();
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    for expected in ["a", DIRECT, "b"] {
+        assert_eq!(route(&state, "pool").outbound_name, expected);
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 #[test]
 fn protected_tcp_and_preview_require_a_permitted_udp_winner() {
