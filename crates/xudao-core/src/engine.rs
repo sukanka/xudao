@@ -2487,7 +2487,16 @@ impl EngineState {
             .await
             .map(|(_, route)| route)
     }
+}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoutePurpose {
+    Application,
+    Infrastructure,
+    Preview,
+}
+
+impl EngineState {
     fn resolve_policy(
         &self,
         mode: Mode,
@@ -2516,6 +2525,9 @@ impl EngineState {
             });
         }
         let resolve = |name: &str| match network {
+            Network::Tcp if target.port == 53 => {
+                self.resolve_tcp_route(name, None, RoutePurpose::Infrastructure)
+            }
             Network::Tcp => self.resolve_flow_route(name, None),
             Network::Udp => self.resolve_udp_route(name, None, target.port),
         };
@@ -2591,7 +2603,7 @@ impl EngineState {
         if !name.eq_ignore_ascii_case(GLOBAL) || self.config.groups.contains_key(GLOBAL) {
             return None;
         }
-        self.choose_member(GLOBAL, self.groups.get(GLOBAL)?, false, selected)
+        selected.member(GLOBAL, self.groups.get(GLOBAL)?).cloned()
     }
 
     pub(crate) fn stage_provider(
@@ -2729,15 +2741,29 @@ impl EngineState {
     }
 
     fn resolve_flow_route(&self, name: &str, rule: Option<&Rule>) -> Option<Route<'_>> {
+        self.resolve_tcp_route(name, rule, RoutePurpose::Application)
+    }
+
+    fn resolve_tcp_route(
+        &self,
+        name: &str,
+        rule: Option<&Rule>,
+        purpose: RoutePurpose,
+    ) -> Option<Route<'_>> {
         let mut groups = Vec::new();
         let selected = self.group_selection.load();
-        let (outbound_name, outbound) = self.walk_route(name, 0, &selected, &mut |group| {
-            groups.push(group.to_owned())
-        })?;
+        let (outbound_name, outbound) =
+            self.walk_tcp(name, 0, &selected, purpose, &mut |group| {
+                groups.push(group.to_owned())
+            })?;
         Some(Route {
             outbound_name,
             outbound,
-            tcp: tcp::Retry::capture(self, &groups, outbound, &selected),
+            tcp: if purpose == RoutePurpose::Application {
+                tcp::Retry::capture(self, &groups, outbound, &selected)
+            } else {
+                None
+            },
             groups,
             rule: rule.map(describe_rule),
             udp: None,
@@ -2759,6 +2785,18 @@ impl EngineState {
         selected: &Selections,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
+        let purpose = RoutePurpose::Infrastructure;
+        self.walk_tcp(name, depth, selected, purpose, on_group)
+    }
+
+    fn walk_tcp<'a>(
+        &'a self,
+        name: &str,
+        depth: usize,
+        selected: &Selections,
+        purpose: RoutePurpose,
+        on_group: &mut impl FnMut(&str),
+    ) -> Option<(&'a str, &'a ProxyOutbound)> {
         if depth > 16 {
             return None;
         }
@@ -2772,16 +2810,16 @@ impl EngineState {
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
-        let member = self.choose_member(canonical, group, true, selected)?;
+        let member = self.choose_member(canonical, group, purpose, selected)?;
         on_group(canonical);
-        self.walk_route(&member, depth + 1, selected, on_group)
+        self.walk_tcp(&member, depth + 1, selected, purpose, on_group)
     }
 
     fn choose_member(
         &self,
         canonical: &str,
         group: &ProxyGroup,
-        advance: bool,
+        purpose: RoutePurpose,
         selected: &Selections,
     ) -> Option<String> {
         let first = group.members.first()?;
@@ -2789,7 +2827,12 @@ impl EngineState {
         self.activate_group(canonical);
         let preference = selected
             .preference(canonical, group)
-            .or_else(|| tcp::preferred(group, health, selected));
+            .or_else(|| match purpose {
+                RoutePurpose::Application | RoutePurpose::Preview => {
+                    tcp::preferred(group, health, selected)
+                }
+                RoutePurpose::Infrastructure => None,
+            });
         let alive =
             |member: &str| self.member_alive(member, 0, health, preference.map(|_| selected));
         if let Some(member) = preference.filter(|member| alive(member)) {
@@ -2836,6 +2879,7 @@ impl EngineState {
                 } else {
                     alive
                 };
+                let advance = purpose != RoutePurpose::Preview;
                 let index = self.balance_index(canonical, Rotation::Shared, advance);
                 members
                     .get(index % members.len())
@@ -3174,7 +3218,7 @@ impl EngineState {
         let (name, outbound) = match network {
             Network::Tcp => self.resolve_route(proxy, 0),
             Network::Udp => self
-                .walk_udp(proxy, port, |_| {})
+                .walk_udp(proxy, port, RoutePurpose::Infrastructure, |_| {})
                 .map(|(name, outbound, _)| (name, outbound)),
         }
         .ok_or_else(|| {
@@ -3251,7 +3295,8 @@ impl EngineState {
 
     fn group_now(&self, name: &str) -> Option<String> {
         let (canonical, group) = self.find_group(name)?;
-        self.choose_member(canonical, group, false, &self.group_selection.load())
+        let selected = self.group_selection.load();
+        self.choose_member(canonical, group, RoutePurpose::Preview, &selected)
     }
 
     fn activate_health(&self, name: &str) -> HealthView<'_> {

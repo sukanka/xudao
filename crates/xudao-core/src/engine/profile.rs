@@ -12,7 +12,7 @@ use xudao_config::{DnsMode, GroupKind, PreparedConfig, ProfileConfig, ProviderRe
 use xudao_dns::FakeIpSnapshot;
 use xudao_proxy::{Dialer, Outbound};
 
-use super::{CoreError, Engine, EngineState, SelectorChoice};
+use super::{CoreError, Engine, EngineState, RoutePurpose, SelectorChoice};
 mod isolated;
 mod storage;
 pub use storage::ProfileStore;
@@ -233,7 +233,7 @@ impl EngineState {
             }
             let (canonical, group) = self.find_group(&member).ok_or_else(unavailable)?;
             member = self
-                .choose_member(canonical, group, true, &selected)
+                .choose_member(canonical, group, RoutePurpose::Infrastructure, &selected)
                 .ok_or_else(unavailable)?;
             if fallbacks.contains(canonical)
                 && group

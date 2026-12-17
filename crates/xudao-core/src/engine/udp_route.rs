@@ -72,7 +72,7 @@ impl udp::UdpObserver for Feedback<'_> {
         let Some(group) = self.state.groups.get(self.group) else {
             return false;
         };
-        let mut plan = Planner::new(self.state, &selected, 443);
+        let mut plan = Planner::new(self.state, &selected, 443, RoutePurpose::Application);
         let Some(choice) = plan.automatic(self.group, group, self.member_depth, false) else {
             return false;
         };
@@ -172,6 +172,7 @@ struct Planner<'a, 's> {
     state: &'a EngineState,
     selected: &'s Selections,
     now: Option<i64>,
+    prefer_backup: bool,
     choices: HashMap<(&'a str, usize), Option<Choice<'a>>>,
 }
 
@@ -188,7 +189,9 @@ impl EngineState {
     ) -> Option<Route<'_>> {
         let mut groups = Vec::new();
         let (outbound_name, outbound, udp) =
-            self.walk_udp(name, port, |group| groups.push(group.to_owned()))?;
+            self.walk_udp(name, port, RoutePurpose::Application, |group| {
+                groups.push(group.to_owned())
+            })?;
         Some(Route {
             outbound_name,
             outbound,
@@ -203,6 +206,7 @@ impl EngineState {
         &self,
         name: &str,
         port: u16,
+        purpose: RoutePurpose,
         mut on_group: impl FnMut(&str),
     ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
         let selected = self.group_selection.load();
@@ -231,7 +235,7 @@ impl EngineState {
         };
         self.activate_group(name);
         let member_depth = depth;
-        let mut plan = Planner::new(self, &selected, port);
+        let mut plan = Planner::new(self, &selected, port, purpose);
         let mut next = plan.automatic(name, group, depth, true)?.candidate;
         while let Some(group) = next.via {
             let choice = plan.choices.get(&(group, depth))?.as_ref()?;
@@ -264,11 +268,17 @@ impl EngineState {
 }
 
 impl<'a, 's> Planner<'a, 's> {
-    fn new(state: &'a EngineState, selected: &'s Selections, port: u16) -> Self {
+    fn new(
+        state: &'a EngineState,
+        selected: &'s Selections,
+        port: u16,
+        purpose: RoutePurpose,
+    ) -> Self {
         Self {
             state,
             selected,
             now: (port == 443).then(|| state.udp_now()),
+            prefer_backup: port == 443 && purpose == RoutePurpose::Application,
             choices: HashMap::new(),
         }
     }
@@ -319,24 +329,32 @@ impl<'a, 's> Planner<'a, 's> {
         advance: bool,
     ) -> Option<Choice<'a>> {
         let health = self.state.group_health_view(name, group);
-        if matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback)
-            && let Some(member) = self.selected.fixed(name).or_else(|| {
-                self.now?;
-                tcp::preferred(group, health, self.selected)
-            })
+        let url_test = group.kind == GroupKind::UrlTest;
+        let manual = self.selected.preference(name, group);
+        let preferred = if self.prefer_backup && (url_test || group.kind == GroupKind::Fallback) {
+            manual.or_else(|| tcp::preferred(group, health, self.selected))
+        } else {
+            manual
+        };
+        let mut use_http_choice = url_test;
+        if let Some(member) = preferred
             && let Some(candidate) = self.candidate(member, depth)
-            && candidate.availability == Availability::Ready
             && self.state.outbound_health(candidate.name, health).0 < health.max_failed_times
         {
-            return Some(Choice::fixed(candidate));
+            if candidate.availability == Availability::Ready {
+                return Some(Choice::fixed(candidate));
+            }
+            // A live TCP backup replaces the HTTP winner even when UDP needs an alternative.
+            if manual.is_none() {
+                use_http_choice = false;
+            }
         }
-        let url_test = group.kind == GroupKind::UrlTest;
-        let selected = if url_test {
+        let selected = if use_http_choice {
             self.state.shared.health.selected(name)
         } else {
             None
         };
-        let tcp_affinity = url_test && self.now.is_some();
+        let tcp_affinity = use_http_choice && self.now.is_some();
         let mut current = None;
         let mut fastest_http: Option<Ranked<'a>> = None;
         let mut best: Option<Ranked<'a>> = None;
