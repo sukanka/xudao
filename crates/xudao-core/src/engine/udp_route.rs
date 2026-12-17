@@ -7,11 +7,12 @@ const COOLDOWN_MS: i64 = 30_000;
 const REPLY_MS: i64 = 60_000;
 const FAILURE_WINDOW_MS: i64 = 60_000;
 
-/// Monotonic milliseconds since the shared epoch. Replies never end a cooldown.
+/// Monotonic milliseconds since the shared epoch.
 pub(super) struct UdpHealth {
+    // DNS and DIRECT eligibility retain the v0.2.1 signed, last-writer deadline.
+    baseline_until: AtomicI64,
+    // Application replies cannot erase a failure from another session.
     last_reply: AtomicI64,
-    // DNS shares setup and unanswered Initials, but never transfer failures.
-    last_establishment_failure: AtomicI64,
     last_failure: AtomicI64,
     previous_failure: AtomicI64,
 }
@@ -19,8 +20,8 @@ pub(super) struct UdpHealth {
 impl Default for UdpHealth {
     fn default() -> Self {
         Self {
+            baseline_until: AtomicI64::new(0),
             last_reply: AtomicI64::new(i64::MIN),
-            last_establishment_failure: AtomicI64::new(i64::MIN),
             last_failure: AtomicI64::new(i64::MIN),
             previous_failure: AtomicI64::new(i64::MIN),
         }
@@ -29,12 +30,12 @@ impl Default for UdpHealth {
 
 impl UdpHealth {
     pub(super) fn inherit(&self, previous: &Self) {
-        self.last_reply.store(
-            previous.last_reply.load(Ordering::Relaxed),
+        self.baseline_until.store(
+            previous.baseline_until.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        self.last_establishment_failure.store(
-            previous.last_establishment_failure.load(Ordering::Relaxed),
+        self.last_reply.store(
+            previous.last_reply.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.previous_failure.store(
@@ -49,8 +50,8 @@ impl UdpHealth {
 
     fn record_failure(&self, now: i64, failure: Failure) {
         if matches!(failure, Failure::Setup | Failure::UnansweredInitials) {
-            self.last_establishment_failure
-                .fetch_max(now, Ordering::Relaxed);
+            self.baseline_until
+                .store(-(now + COOLDOWN_MS), Ordering::Relaxed);
         }
         // Keep the two newest samples even when reports arrive out of order
         // or two different sessions fail in the same millisecond.
@@ -64,21 +65,15 @@ impl UdpHealth {
             && self.last_failure.load(Ordering::Relaxed) > now - COOLDOWN_MS
     }
 
-    fn status(&self, now: i64, view: &mut TransferView) -> (Availability, bool) {
-        let failed = if *view == TransferView::Ignore {
-            self.last_establishment_failure.load(Ordering::Relaxed)
-        } else {
-            let failed = self.last_failure.load(Ordering::Relaxed);
-            // A transfer failure can also invalidate earlier positive evidence
-            // for the remainder of the reply window.
-            if *view == TransferView::Apply
-                && failed > now - REPLY_MS
-                && failed > self.last_establishment_failure.load(Ordering::Relaxed)
-            {
-                *view = TransferView::Affected;
-            }
-            failed
-        };
+    fn baseline(&self, now: i64) -> (Availability, bool) {
+        match self.baseline_until.load(Ordering::Relaxed) {
+            until if until < -now => (Availability::Cooling, false),
+            until => (Availability::Ready, until > now),
+        }
+    }
+
+    fn status(&self, now: i64) -> (Availability, bool) {
+        let failed = self.last_failure.load(Ordering::Relaxed);
         if failed > now - COOLDOWN_MS {
             return (Availability::Cooling, false);
         }
@@ -114,8 +109,17 @@ impl Feedback<'_> {
     }
 
     pub(super) fn on_setup_error(&self, error: &ProxyError) {
-        // An otherwise capable peer can refuse UDP during negotiation.
-        if matches!(error, ProxyError::Unsupported(_)) || transient_transport_error(error) {
+        // Preserve the original UDP negotiation classifier. EOF on an established
+        // control stream is a relay failure, but EOF during setup stays neutral.
+        let unavailable = match error {
+            ProxyError::Io(error) => xudao_common::net::is_transient_connection_error(error.kind()),
+            ProxyError::Tls(_, error) => {
+                xudao_common::net::is_transient_connection_error(error.kind())
+            }
+            ProxyError::Timeout(_) | ProxyError::Unsupported(_) => true,
+            _ => false,
+        };
+        if unavailable {
             self.fail(Failure::Setup);
         }
     }
@@ -139,9 +143,11 @@ impl Feedback<'_> {
 impl udp::UdpObserver for Feedback<'_> {
     fn on_reply(&self) {
         self.quality().first_replies.fetch_add(1, Ordering::Relaxed);
+        let now = self.state.udp_now();
         self.health
-            .last_reply
-            .fetch_max(self.state.udp_now(), Ordering::Relaxed);
+            .baseline_until
+            .store(now + REPLY_MS, Ordering::Relaxed);
+        self.health.last_reply.fetch_max(now, Ordering::Relaxed);
     }
 
     fn on_quic_stall(&self) {
@@ -260,23 +266,14 @@ impl<'a> Choice<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TransferView {
-    Ignore,
-    Apply,
-    /// An application-only failure may have changed the result.
-    Affected,
-    ProxiesOnly,
-}
-
-/// Resolve each nested group once per remaining depth. Only the winning path
-/// consumes round-robin slots and contributes names to the connection chain.
+/// Resolve each nested group once per remaining depth and pass. The baseline
+/// owns rotation slots. Only the routed path contributes names to the chain.
 struct Planner<'a, 's> {
     state: &'a EngineState,
     selected: &'s Selections,
     now: Option<i64>,
-    prefer_backup: bool,
-    transfer: TransferView,
+    application_443: bool,
+    proxies_only: bool,
     choices: HashMap<(&'a str, usize), Option<Choice<'a>>>,
 }
 
@@ -394,25 +391,17 @@ impl EngineState {
         self.activate_group(name);
         let member_depth = depth;
         let mut plan = Planner::new(self, &selected, port, purpose);
-        let mut next = plan.choose(name, group, depth, true)?.candidate;
-        while let Some(group) = next.via {
-            let choice = plan.choices.get(&(group, depth))?.as_ref()?;
+        let next = plan.choose(name, group, depth, true)?.candidate;
+        plan.follow(next, depth, |group| {
             self.activate_group(group);
-            if let Some(rotation) = choice.rotation {
-                // Charge the winning path once. A concurrent advance must not
-                // substitute a leaf that the parent never ranked.
-                self.balance_index(group, rotation, true);
-            }
-            next = choice.candidate;
             on_group(group);
-            depth += 1;
-        }
+        })?;
         self.activate_provider_node(next.name);
         let udp = next
             .leaf
             .udp
             .as_ref()
-            .filter(|_| port == 443)
+            .filter(|_| plan.application_443)
             .map(|health| Feedback {
                 state: self,
                 revision: selected.revision,
@@ -434,17 +423,12 @@ impl<'a, 's> Planner<'a, 's> {
         port: u16,
         purpose: RoutePurpose,
     ) -> Self {
-        let application = port == 443 && purpose == RoutePurpose::Application;
         Self {
             state,
             selected,
             now: (port == 443).then(|| state.udp_now()),
-            prefer_backup: application,
-            transfer: if application {
-                TransferView::Apply
-            } else {
-                TransferView::Ignore
-            },
+            application_443: port == 443 && purpose == RoutePurpose::Application,
+            proxies_only: false,
             choices: HashMap::new(),
         }
     }
@@ -454,14 +438,15 @@ impl<'a, 's> Planner<'a, 's> {
             return None;
         }
         if let Some((name, leaf)) = self.state.find_runtime(name) {
-            if self.transfer == TransferView::ProxiesOnly
+            if self.proxies_only
                 && matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
             {
                 return None;
             }
             let (availability, verified) = match (&leaf.udp, self.now) {
                 (None, _) => (Availability::Unsupported, false),
-                (Some(health), Some(now)) => health.status(now, &mut self.transfer),
+                (Some(health), Some(now)) if self.proxies_only => health.status(now),
+                (Some(health), Some(now)) => health.baseline(now),
                 _ => (Availability::Ready, false),
             };
             return Some(Candidate {
@@ -492,6 +477,26 @@ impl<'a, 's> Planner<'a, 's> {
         })
     }
 
+    /// Charge nested baseline pools once, retaining the leaf the parent ranked
+    /// even if another flow has advanced a cursor since the preview.
+    fn follow(
+        &self,
+        mut candidate: Candidate<'a>,
+        mut depth: usize,
+        mut on_group: impl FnMut(&str),
+    ) -> Option<()> {
+        while let Some(group) = candidate.via {
+            let choice = self.choices.get(&(group, depth))?.as_ref()?;
+            if let Some(rotation) = choice.rotation {
+                self.state.balance_index(group, rotation, true);
+            }
+            on_group(group);
+            candidate = choice.candidate;
+            depth += 1;
+        }
+        Some(())
+    }
+
     fn choose(
         &mut self,
         name: &str,
@@ -499,34 +504,42 @@ impl<'a, 's> Planner<'a, 's> {
         depth: usize,
         advance: bool,
     ) -> Option<Choice<'a>> {
-        let mut choice = self.automatic(name, group, depth, advance)?;
-        if self.transfer != TransferView::Affected {
-            return Some(choice);
+        // Reserve the original turn before applying application feedback. A
+        // smaller pool must never determine whether this is a DIRECT turn.
+        let mut baseline = self.automatic(name, group, depth, advance)?;
+        let winner = &mut baseline.candidate;
+        if !self.application_443
+            || winner.availability != Availability::Ready
+            || matches!(
+                winner.leaf.proxy,
+                ProxyOutbound::Direct | ProxyOutbound::Reject
+            )
+            || winner.leaf.udp.as_ref()?.status(self.now?).0 != Availability::Cooling
+        {
+            return Some(baseline);
         }
-        if matches!(choice.candidate.leaf.proxy, ProxyOutbound::Direct) {
-            // Compare the same application route, including its TCP preference.
-            // Only exclude DIRECT if transfer evidence displaced a usable proxy.
-            let mut baseline = Self {
-                transfer: TransferView::Ignore,
-                choices: HashMap::new(),
-                ..*self
-            };
-            let original = baseline.automatic(name, group, depth, false)?.candidate;
-            if original.availability == Availability::Ready
-                && !matches!(
-                    original.leaf.proxy,
-                    ProxyOutbound::Direct | ProxyOutbound::Reject
-                )
-            {
-                self.transfer = TransferView::ProxiesOnly;
-                self.choices.clear();
-                choice = self.automatic(name, group, depth, false)?;
-            }
+        // Without a usable proxy sibling keep this leaf, but do not advertise
+        // it as a viable target for Initial retirement or TCP alignment.
+        winner.availability = Availability::Cooling;
+        winner.verified = false;
+        let mut proxies = Self {
+            proxies_only: true,
+            choices: HashMap::new(),
+            ..*self
+        };
+        let Some(alternative) = proxies
+            .automatic(name, group, depth, false)
+            .filter(|choice| choice.candidate.availability == Availability::Ready)
+        else {
+            return Some(baseline);
+        };
+        if advance {
+            // Nested turns belong to the baseline path even when the replacement
+            // takes a different branch. The proxy-only pass never consumes turns.
+            self.follow(*winner, depth, |_| {})?;
         }
-        if advance && let Some(rotation) = choice.rotation {
-            self.state.balance_index(name, rotation, true);
-        }
-        Some(choice)
+        *self = proxies;
+        Some(alternative)
     }
 
     fn automatic(
@@ -539,7 +552,7 @@ impl<'a, 's> Planner<'a, 's> {
         let health = self.state.group_health_view(name, group);
         let url_test = group.kind == GroupKind::UrlTest;
         let manual = self.selected.preference(name, group);
-        let preferred = if self.prefer_backup && (url_test || group.kind == GroupKind::Fallback) {
+        let preferred = if self.application_443 && (url_test || group.kind == GroupKind::Fallback) {
             manual.or_else(|| tcp::preferred(group, health, self.selected))
         } else {
             manual
@@ -636,17 +649,10 @@ impl<'a, 's> Planner<'a, 's> {
             } else {
                 Rotation::Shared
             };
-            // Defer only a possible DIRECT comparison. Ordinary top-level
-            // pools still reserve their turn with a single atomic increment.
-            let compare = self.transfer == TransferView::Affected
-                && pool
-                    .iter()
-                    .any(|candidate| matches!(candidate.leaf.proxy, ProxyOutbound::Direct));
-            let reserve = advance && !compare;
-            let index = self.state.balance_index(name, rotation, reserve);
+            let index = self.state.balance_index(name, rotation, advance);
             return Some(Choice {
                 candidate: pool[index % pool.len()],
-                rotation: (!reserve).then_some(rotation),
+                rotation: (!self.proxies_only).then_some(rotation),
             });
         }
         if let Some(current) = current

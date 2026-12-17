@@ -21,6 +21,7 @@ pub const MAX_UDP_SIZE: usize = 4096;
 
 const MAX_UDP_PAYLOAD: usize = u16::MAX as usize;
 const MAX_INCOMPLETE: usize = 4;
+const EXPIRE_AFTER_DATAGRAMS: u8 = 4;
 const MAX_RETAINED_BYTES: usize = 128 * 1024;
 const MAX_RECENT_IDS: usize = 16;
 const REASSEMBLY_TTL: Duration = Duration::from_secs(2);
@@ -327,6 +328,7 @@ struct Incomplete {
     session_id: u32,
     addr: String,
     expires: Instant,
+    intervening: u8,
     fragments: Fragments,
     received: usize,
     bytes: usize,
@@ -347,6 +349,9 @@ impl Defragger {
         if m.frag_id >= m.frag_count || m.data.len() > MAX_UDP_PAYLOAD {
             return None;
         }
+        if m.frag_count == 1 && self.pending.is_empty() {
+            return Some(m);
+        }
         // Only the newest entry can lack fragment zero. Allow contiguous reverse
         // order, but never carry an orphan tail across a different packet. A
         // colliding head and tail with no intervening packet remain ambiguous.
@@ -355,10 +360,25 @@ impl Defragger {
         }) {
             self.bytes -= self.pending.pop_back()?.bytes;
         }
-        if m.frag_count == 1 {
-            return Some(m);
+        let delivered = if m.frag_count == 1 {
+            m
+        } else {
+            self.feed_fragment(m, Instant::now())?
+        };
+
+        // At high packet rates an ID may recur well before the TTL. Age only
+        // on complete datagrams and release old heads without blocking ID reuse.
+        for packet in &mut self.pending {
+            packet.intervening += 1;
         }
-        self.feed_fragment(m, Instant::now())
+        while self
+            .pending
+            .front()
+            .is_some_and(|p| p.intervening >= EXPIRE_AFTER_DATAGRAMS)
+        {
+            self.remove(0)?;
+        }
+        Some(delivered)
     }
 
     fn remove(&mut self, index: usize) -> Option<Incomplete> {
@@ -418,6 +438,7 @@ impl Defragger {
                 session_id: m.session_id,
                 addr: m.addr,
                 expires: now + REASSEMBLY_TTL,
+                intervening: 0,
                 fragments,
                 received: 1,
                 bytes: size,
@@ -555,6 +576,37 @@ mod tests {
             assert!(d.feed(msg(&[byte; 1100], 0, 2, id)).is_none());
             let out = d.feed(msg(&[byte; 100], 1, 2, id)).unwrap();
             assert_eq!(out.data, [byte; 1200]);
+        }
+    }
+
+    #[test]
+    fn defrag_forgets_heads_after_four_other_datagrams() {
+        for fragmented in [false, true] {
+            let mut d = Defragger::default();
+            assert!(d.feed(msg(b"stale", 0, 2, 20)).is_none());
+            for id in 1..=4 {
+                if fragmented {
+                    assert!(d.feed(msg(b"x", 0, 2, id)).is_none());
+                    assert!(d.feed(msg(b"y", 1, 2, id)).is_some());
+                } else {
+                    assert!(d.feed(msg(b"whole", 0, 1, 0)).is_some());
+                }
+            }
+            assert_eq!(d.bytes, 0);
+            assert!(d.feed(msg(b"tail", 1, 2, 20)).is_none());
+            assert_eq!(d.feed(msg(b"fresh", 0, 2, 20)).unwrap().data, b"freshtail");
+        }
+    }
+
+    #[test]
+    fn defrag_keeps_four_interleaved_packets_until_completion() {
+        let mut d = Defragger::default();
+        for id in 1..=4 {
+            assert!(d.feed(msg(&[id as u8], 0, 2, id)).is_none());
+        }
+        for id in (1..=4).rev() {
+            let out = d.feed(msg(b"!", 1, 2, id)).unwrap();
+            assert_eq!(out.data, [id as u8, b'!']);
         }
     }
 

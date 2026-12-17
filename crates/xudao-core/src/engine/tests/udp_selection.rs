@@ -114,6 +114,10 @@ async fn udp_dns_keeps_setup_and_reply_evidence_but_ignores_transfer_failures() 
     };
     assert_eq!(dns("auto"), "a");
     assert_eq!(dns("backup"), "b");
+    let (_, _, observer) = state
+        .walk_udp("auto", 443, RoutePurpose::Infrastructure, |_| {})
+        .unwrap();
+    assert!(observer.is_none());
     let stalled = route(&state, "app").udp.unwrap();
     stalled.on_reply();
     advance(Duration::from_secs(4)).await;
@@ -441,7 +445,6 @@ async fn transfer_failures_do_not_open_a_new_direct_route() {
   - {name: only, type: url-test, proxies: [a, DIRECT]}
   - {name: original, type: url-test, proxies: [DIRECT, a, b]}
   - {name: confirmed, type: url-test, proxies: [DIRECT, a, b]}
-  - {name: pool, type: load-balance, proxies: [a, DIRECT, b]}
   - {name: explicit, type: select, proxies: [DIRECT]}
   - {name: nested, type: url-test, proxies: [a, explicit, b]}",
     ))
@@ -459,9 +462,6 @@ async fn transfer_failures_do_not_open_a_new_direct_route() {
         assert_eq!(route(&state, group).outbound_name, "b", "{group}");
     }
     assert_eq!(route(&state, "only").outbound_name, "a");
-    assert_eq!(route(&state, "pool").outbound_name, "b");
-    assert_eq!(state.balance_index("pool", Rotation::FilteredUdp, false), 1);
-    assert_eq!(state.balance_index("pool", Rotation::Shared, false), 0);
     assert_eq!(route(&state, "original").outbound_name, DIRECT);
     assert_eq!(route(&state, "explicit").outbound_name, DIRECT);
     second.on_relay_error(&ProxyError::Timeout("send".into()));
@@ -472,8 +472,88 @@ async fn transfer_failures_do_not_open_a_new_direct_route() {
     engine.clear_group_selection("auto").unwrap();
     advance(Duration::from_secs(30)).await;
     assert_eq!(route(&state, "auto").outbound_name, "a");
-    for expected in ["a", DIRECT, "b"] {
-        assert_eq!(route(&state, "pool").outbound_name, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_pools_charge_only_the_baseline_turn_and_keep_direct_in_its_slot() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: load-balance, proxies: [a, DIRECT]}
+  - {name: mixed, type: load-balance, proxies: [a, DIRECT, b]}
+  - {name: filtered, type: load-balance, proxies: [web, a, DIRECT, b]}
+  - {name: outer, type: url-test, proxies: [pick]}
+  - {name: pick, type: select, proxies: [inner]}
+  - {name: inner, type: load-balance, proxies: [a, DIRECT, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    let first = route(&state, "auto");
+    assert_eq!(first.outbound_name, "a");
+    let feedback = first.udp.unwrap();
+    feedback.on_reply();
+    feedback.on_quic_stall();
+    for _ in 0..3 {
+        for expected in [DIRECT, "a"] {
+            assert_eq!(route(&state, "auto").outbound_name, expected);
+        }
+    }
+    assert_eq!(state.balance_index("auto", Rotation::Shared, false), 7);
+    assert_eq!(state.balance_index("auto", Rotation::FilteredUdp, false), 0);
+    for group in ["mixed", "filtered", "outer"] {
+        for expected in ["b", DIRECT, "b", "b", DIRECT, "b"] {
+            let chosen = route(&state, group);
+            assert_eq!(chosen.outbound_name, expected, "{group}");
+            if group == "outer" {
+                assert_eq!(chosen.groups, ["outer", "pick", "inner"]);
+            }
+        }
+    }
+    for group in ["mixed", "inner"] {
+        assert_eq!(state.balance_index(group, Rotation::Shared, false), 6);
+        assert_eq!(state.balance_index(group, Rotation::FilteredUdp, false), 0);
+    }
+    assert_eq!(
+        state.balance_index("filtered", Rotation::FilteredUdp, false),
+        6
+    );
+    assert_eq!(state.balance_index("filtered", Rotation::Shared, false), 0);
+    advance(Duration::from_secs(30)).await;
+    for group in ["mixed", "filtered", "outer"] {
+        for expected in ["a", DIRECT, "b"] {
+            assert_eq!(route(&state, group).outbound_name, expected, "{group}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_a_nested_proxy_still_charges_its_original_mixed_pool() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [pool, b]}
+  - {name: pool, type: load-balance, proxies: [a, DIRECT]}
+  - {name: seed, type: fallback, proxies: [a]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.health().set_selected("auto", "pool");
+    let failed = route(&state, "seed").udp.unwrap();
+    let late = route(&state, "seed").udp.unwrap();
+    failed.on_setup_error(&ProxyError::Timeout("setup".into()));
+    late.on_reply();
+    for turn in 0..6 {
+        assert_eq!(engine.group_now("auto").as_deref(), Some("pool"));
+        assert_eq!(state.balance_index("pool", Rotation::Shared, false), turn);
+        let chosen = route(&state, "auto");
+        if turn % 2 == 0 {
+            assert_eq!(chosen.outbound_name, "b");
+            assert_eq!(chosen.groups, ["auto"]);
+        } else {
+            assert_eq!(chosen.outbound_name, DIRECT);
+            assert_eq!(chosen.groups, ["auto", "pool"]);
+        }
+        assert_eq!(
+            state.balance_index("pool", Rotation::Shared, false),
+            turn + 1
+        );
+        assert_eq!(state.balance_index("pool", Rotation::FilteredUdp, false), 0);
     }
 }
 
@@ -863,6 +943,100 @@ fn timeout_preview_does_not_activate_a_nested_pool_or_its_provider() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn last_writer_controls_dns_and_direct_but_cannot_clear_application_cooldown() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, DIRECT]}
+  - {name: ordered, type: fallback, proxies: [a, DIRECT]}
+  - {name: pinned, type: url-test, proxies: [a, DIRECT]}
+  - {name: mixed, type: url-test, proxies: [a, DIRECT, b]}
+  - {name: proxies, type: url-test, proxies: [a, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.select_group("pinned", "a").unwrap();
+    let dns = || {
+        state
+            .dns_dialer
+            .select_upstream(Some("auto"), "127.0.0.1", 443, true)
+            .unwrap()
+    };
+    for initial in [false, true] {
+        let failed = route(&state, "auto").udp.unwrap();
+        let concurrent = route(&state, "auto").udp.unwrap();
+        if initial {
+            assert!(failed.on_unanswered_initials());
+        } else {
+            failed.on_setup_error(&ProxyError::Timeout("setup".into()));
+        }
+        assert_eq!(dns(), DIRECT);
+        assert_eq!(route(&state, "auto").outbound_name, DIRECT);
+        // Exercise both an equal timestamp and a reply after the failure.
+        if !initial {
+            advance(Duration::from_millis(20)).await;
+        }
+        concurrent.on_reply();
+        assert_eq!(dns(), "a");
+        for group in ["auto", "ordered", "pinned"] {
+            assert_eq!(route(&state, group).outbound_name, "a", "{group}");
+        }
+        for group in ["mixed", "proxies"] {
+            assert_eq!(route(&state, group).outbound_name, "b", "{group}");
+        }
+        advance(Duration::from_secs(30)).await;
+        assert_eq!(route(&state, "proxies").outbound_name, "a");
+    }
+}
+
+#[tokio::test]
+async fn socks_udp_setup_eof_keeps_the_proxy_for_application_and_dns() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config("  - {name: auto, type: url-test, proxies: [b, DIRECT]}");
+    let ConfigOutbound::Socks5(server) = config.outbounds.get_mut("b").unwrap() else {
+        unreachable!()
+    };
+    server.port = listener.local_addr().unwrap().port();
+    let engine = Engine::new(config).unwrap();
+    engine.select_group("auto", "b").unwrap();
+    let state = engine.current();
+    let selected = route(&state, "auto");
+    let target = Target::parse_authority("127.0.0.1:443").unwrap();
+    let (_tx, packets) = mpsc::channel(1);
+    let (replies, _rx) = mpsc::channel(1);
+    let client = udp_relay::Client {
+        packets: udp::InboundPackets::Plain(packets),
+        replies: udp::OutboundReplies::Plain(replies),
+        first_packet: None,
+        retry_deadline: None,
+    };
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        stream.write_all(&[5, 0]).await.unwrap();
+        let mut associate = [0; 10];
+        stream.read_exact(&mut associate).await.unwrap();
+        assert_eq!(&associate[..4], &[5, 3, 0, 1]);
+        stream.shutdown().await.unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(4), async {
+        tokio::join!(client.relay(&selected, &target, &state, None), peer)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(ProxyError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(
+        state
+            .dns_route("auto", "127.0.0.1", 443, Network::Udp)
+            .unwrap()
+            .0,
+        "b"
+    );
+    assert_eq!(engine.tracker().udp_quality_snapshot().setup_failures, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
     let state = Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}"))
         .unwrap()
@@ -877,8 +1051,11 @@ async fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
         ProxyError::Protect(ProtectError),
         ProxyError::SocketMark(Arc::new(io::Error::from(io::ErrorKind::PermissionDenied))),
         ProxyError::Io(io::ErrorKind::Interrupted.into()),
-        ProxyError::Io(io::ErrorKind::NetworkUnreachable.into()),
-        ProxyError::Io(io::ErrorKind::NetworkDown.into()),
+        ProxyError::Io(io::ErrorKind::UnexpectedEof.into()),
+        ProxyError::Tls(
+            "handshake".into(),
+            Arc::new(io::ErrorKind::UnexpectedEof.into()),
+        ),
         ProxyError::Protocol("authentication failed".into()),
         ProxyError::Rejected,
     ] {
@@ -887,6 +1064,8 @@ async fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
     }
     for error in [
         ProxyError::Io(io::ErrorKind::ConnectionRefused.into()),
+        ProxyError::Io(io::ErrorKind::NetworkUnreachable.into()),
+        ProxyError::Io(io::ErrorKind::NetworkDown.into()),
         ProxyError::Timeout("outbound setup".into()),
         ProxyError::Timeout(context.into()),
         ProxyError::Unsupported("UDP negotiation failed".into()),
@@ -899,7 +1078,7 @@ async fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
     }
     assert_eq!(
         state.shared.tracker.udp_quality_snapshot().setup_failures,
-        4
+        6
     );
 }
 
