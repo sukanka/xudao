@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use xudao_config::parse_mihomo;
+use xudao_core::tracker::UdpQualitySnapshot;
 use xudao_core::{Engine, RunningServer};
 use xudao_proxy::sniff::parse_quic_initial;
 use xudao_proxy::{ConnectionMeta, InboundType, Target, TrafficHandler, UdpFlow};
@@ -366,4 +368,193 @@ async fn silent_vless_retry_preserves_the_sniffed_route_on_the_same_udp_flow() {
     })
     .await
     .expect("VLESS UDP regression timed out");
+}
+
+struct SocksQuicFlow {
+    control: TcpStream,
+    socket: UdpSocket,
+    response: [u8; 12],
+    packets: mpsc::Sender<Vec<u8>>,
+    replies: mpsc::Receiver<Vec<u8>>,
+    task: JoinHandle<xudao_proxy::Result<()>>,
+}
+
+impl SocksQuicFlow {
+    async fn reply(&mut self) {
+        self.socket.send(&self.response).await.unwrap();
+        assert_eq!(self.replies.recv().await.unwrap(), b"ok");
+    }
+
+    async fn send(&self, seq: u8) {
+        let payload = [0x40, seq];
+        self.packets.send(payload.to_vec()).await.unwrap();
+        let mut buf = [0; 1500];
+        let n = self.socket.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..10], &self.response[..10]);
+        assert_eq!(&buf[10..n], payload, "replayed or reordered datagram");
+    }
+
+    async fn stall(flows: &mut [&mut Self]) {
+        // Confirm sends at 0, 600 and 1200 ms, then cross the four-second deadline.
+        for (seq, wait_ms) in [(1, 600), (2, 600), (3, 3000)] {
+            for flow in flows.iter() {
+                flow.send(seq).await;
+            }
+            skip_to(Instant::now() + Duration::from_millis(wait_ms)).await;
+        }
+        // A fresh datagram and a late reply still use each original association.
+        for flow in flows {
+            flow.send(4).await;
+            flow.reply().await;
+        }
+    }
+
+    async fn close(mut self) {
+        drop(self.packets);
+        self.task.await.unwrap().unwrap();
+        assert_eq!(self.control.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(
+            self.socket.try_recv(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_reply_quic_stalls_redirect_only_new_url_test_flows() {
+    time::timeout(Duration::from_secs(15), async {
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = parse_mihomo(&format!(
+            r#"
+mixed-port: 7890
+proxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: {}}}
+proxy-groups:
+  - {{name: auto, type: url-test, proxies: [a, b]}}
+rules: ['MATCH,auto']
+"#,
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port(),
+        ))
+        .unwrap()
+        .config;
+        let engine = Arc::new(Engine::new(config).unwrap());
+        engine.health().record("a", Some(5));
+        engine.health().record("b", Some(50));
+        engine.health().set_selected("auto", "a");
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+
+        let accept = async |command, port: u16| {
+            let (member, mut peer) = tokio::select! {
+                peer = accept_socks(&a, command) => ("a", peer),
+                peer = accept_socks(&b, command) => ("b", peer),
+            };
+            let [hi, lo] = port.to_be_bytes();
+            peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, hi, lo])
+                .await
+                .unwrap();
+            (member, peer)
+        };
+        let open = async |host: u8| {
+            let mut flow = tun_flow(45000 + u16::from(host));
+            flow.target = Target::parse_authority(&format!("127.0.0.{host}:443")).unwrap();
+            let (packets, input) = mpsc::channel(1);
+            let (output, replies) = mpsc::channel(1);
+            let handler = Arc::clone(&engine);
+            let task = tokio::spawn(async move { handler.handle_udp(flow, input, output).await });
+            packets.send(INITIAL.to_vec()).await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (member, control) = accept(3, socket.local_addr().unwrap().port()).await;
+            let mut buf = [0; 1500];
+            let (n, source) = socket.recv_from(&mut buf).await.unwrap();
+            let response = [0, 0, 0, 1, 127, 0, 0, host, 1, 187, b'o', b'k'];
+            assert_eq!(&buf[..10], &response[..10]);
+            assert_eq!(&buf[10..n], INITIAL);
+            socket.connect(source).await.unwrap();
+            let flow = SocksQuicFlow {
+                control,
+                socket,
+                response,
+                packets,
+                replies,
+                task,
+            };
+            (member, flow)
+        };
+
+        let new_flows = async |host| {
+            let (udp_member, mut fresh) = open(host).await;
+            fresh.reply().await;
+            fresh.close().await;
+
+            let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(inbound.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, source) = inbound.accept().await.unwrap();
+            let target = Target::parse_authority("127.0.0.5:80").unwrap();
+            let tcp = engine.handle_tcp(target, Box::new(stream), tun_flow(source.port()).meta);
+            let (result, tcp_member) = tokio::join!(tcp, async {
+                client
+                    .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.5\r\n\r\n")
+                    .await
+                    .unwrap();
+                client.shutdown().await.unwrap();
+                let (member, peer) = accept(1, 1).await;
+                respond_http(peer).await;
+                let mut response = Vec::new();
+                client.read_to_end(&mut response).await.unwrap();
+                assert!(response.starts_with(b"HTTP/1.1 204"));
+                member
+            });
+            result.unwrap();
+            (udp_member, tcp_member)
+        };
+
+        let (one, mut first) = open(1).await;
+        let (two, mut second) = open(2).await;
+        assert_eq!((one, two), ("a", "a"));
+        first.reply().await;
+        SocksQuicFlow::stall(&mut [&mut first]).await;
+        // A concurrent session's first reply must not erase the cooldown.
+        second.reply().await;
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        let quality = engine.tracker().udp_quality_snapshot();
+        let after_one = new_flows(3).await;
+
+        // Only the second session can contribute a new stall.
+        SocksQuicFlow::stall(&mut [&mut first, &mut second]).await;
+        let after_two = new_flows(4).await;
+        first.close().await;
+        second.close().await;
+        assert_eq!(
+            after_one,
+            ("b", "a"),
+            "new (UDP, TCP) after one stall, {quality:?}"
+        );
+        assert_eq!((quality.first_replies, quality.quic_stalls), (2, 1));
+        assert_eq!(after_two, ("b", "b"), "new (UDP, TCP) after two stalls");
+        assert_eq!(
+            engine.tracker().udp_quality_snapshot(),
+            UdpQualitySnapshot {
+                first_replies: 4,
+                setup_failures: 0,
+                unanswered_initials: 0,
+                quic_stalls: 2,
+                relay_failures: 0,
+            }
+        );
+        assert_eq!(engine.health().selected("auto").as_deref(), Some("a"));
+        for (member, delay) in [("a", 5), ("b", 50)] {
+            let health = engine.health_entry(member).unwrap();
+            assert!(health.alive);
+            assert_eq!(health.delay, Some(delay));
+            assert_eq!(health.history.len(), 1);
+        }
+        assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    })
+    .await
+    .expect("post-reply QUIC routing regression timed out");
 }
