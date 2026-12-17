@@ -10,6 +10,8 @@ const FAILURE_WINDOW_MS: i64 = 60_000;
 /// Monotonic milliseconds since the shared epoch. Replies never end a cooldown.
 pub(super) struct UdpHealth {
     last_reply: AtomicI64,
+    // DNS shares setup and unanswered Initials, but never transfer failures.
+    last_establishment_failure: AtomicI64,
     last_failure: AtomicI64,
     previous_failure: AtomicI64,
 }
@@ -18,6 +20,7 @@ impl Default for UdpHealth {
     fn default() -> Self {
         Self {
             last_reply: AtomicI64::new(i64::MIN),
+            last_establishment_failure: AtomicI64::new(i64::MIN),
             last_failure: AtomicI64::new(i64::MIN),
             previous_failure: AtomicI64::new(i64::MIN),
         }
@@ -30,6 +33,10 @@ impl UdpHealth {
             previous.last_reply.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        self.last_establishment_failure.store(
+            previous.last_establishment_failure.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         self.previous_failure.store(
             previous.previous_failure.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -40,7 +47,11 @@ impl UdpHealth {
         );
     }
 
-    fn record_failure(&self, now: i64) {
+    fn record_failure(&self, now: i64, failure: Failure) {
+        if matches!(failure, Failure::Setup | Failure::UnansweredInitials) {
+            self.last_establishment_failure
+                .fetch_max(now, Ordering::Relaxed);
+        }
         // Keep the two newest samples even when reports arrive out of order
         // or two different sessions fail in the same millisecond.
         let last = self.last_failure.fetch_max(now, Ordering::Relaxed);
@@ -53,8 +64,12 @@ impl UdpHealth {
             && self.last_failure.load(Ordering::Relaxed) > now - COOLDOWN_MS
     }
 
-    fn status(&self, now: i64) -> (Availability, bool) {
-        let failed = self.last_failure.load(Ordering::Relaxed);
+    fn status(&self, now: i64, application: bool) -> (Availability, bool) {
+        let failed = if application {
+            self.last_failure.load(Ordering::Relaxed)
+        } else {
+            self.last_establishment_failure.load(Ordering::Relaxed)
+        };
         if failed > now - COOLDOWN_MS {
             return (Availability::Cooling, false);
         }
@@ -64,6 +79,13 @@ impl UdpHealth {
             replied > failed && replied > now - REPLY_MS,
         )
     }
+}
+
+enum Failure {
+    Setup,
+    UnansweredInitials,
+    QuicStall,
+    Relay,
 }
 
 pub(super) struct Feedback<'a> {
@@ -85,15 +107,22 @@ impl Feedback<'_> {
     pub(super) fn on_setup_error(&self, error: &ProxyError) {
         // An otherwise capable peer can refuse UDP during negotiation.
         if matches!(error, ProxyError::Unsupported(_)) || transient_transport_error(error) {
-            self.fail(&self.quality().setup_failures);
+            self.fail(Failure::Setup);
         }
     }
 
-    fn fail(&self, counter: &AtomicU64) {
+    fn fail(&self, failure: Failure) {
+        let quality = self.quality();
+        let counter = match failure {
+            Failure::Setup => &quality.setup_failures,
+            Failure::UnansweredInitials => &quality.unanswered_initials,
+            Failure::QuicStall => &quality.quic_stalls,
+            Failure::Relay => &quality.relay_failures,
+        };
         counter.fetch_add(1, Ordering::Relaxed);
         // A stall followed by a transport error is still one failed session.
         if !self.failed.swap(true, Ordering::Relaxed) {
-            self.health.record_failure(self.state.udp_now());
+            self.health.record_failure(self.state.udp_now(), failure);
         }
     }
 }
@@ -107,18 +136,18 @@ impl udp::UdpObserver for Feedback<'_> {
     }
 
     fn on_quic_stall(&self) {
-        self.fail(&self.quality().quic_stalls);
+        self.fail(Failure::QuicStall);
         tracing::debug!(outbound = %self.outbound, "[udp-quic-stall] suspected QUIC stall after a reply, keeping the established UDP session");
     }
 
     fn on_relay_error(&self, error: &ProxyError) {
         if transient_transport_error(error) {
-            self.fail(&self.quality().relay_failures);
+            self.fail(Failure::Relay);
         }
     }
 
     fn on_unanswered_initials(&self) -> bool {
-        self.fail(&self.quality().unanswered_initials);
+        self.fail(Failure::UnansweredInitials);
         // A concurrent flow may have cooled a backup since admission. Re-rank
         // from the first automatic group without consuming a turn or waking probes.
         let selected = self.state.group_selection.load();
@@ -228,7 +257,7 @@ struct Planner<'a, 's> {
     state: &'a EngineState,
     selected: &'s Selections,
     now: Option<i64>,
-    prefer_backup: bool,
+    application_443: bool,
     choices: HashMap<(&'a str, usize), Option<Choice<'a>>>,
 }
 
@@ -390,7 +419,7 @@ impl<'a, 's> Planner<'a, 's> {
             state,
             selected,
             now: (port == 443).then(|| state.udp_now()),
-            prefer_backup: port == 443 && purpose == RoutePurpose::Application,
+            application_443: port == 443 && purpose == RoutePurpose::Application,
             choices: HashMap::new(),
         }
     }
@@ -402,7 +431,7 @@ impl<'a, 's> Planner<'a, 's> {
         if let Some((name, leaf)) = self.state.find_runtime(name) {
             let (availability, verified) = match (&leaf.udp, self.now) {
                 (None, _) => (Availability::Unsupported, false),
-                (Some(health), Some(now)) => health.status(now),
+                (Some(health), Some(now)) => health.status(now, self.application_443),
                 _ => (Availability::Ready, false),
             };
             return Some(Candidate {
@@ -443,7 +472,7 @@ impl<'a, 's> Planner<'a, 's> {
         let health = self.state.group_health_view(name, group);
         let url_test = group.kind == GroupKind::UrlTest;
         let manual = self.selected.preference(name, group);
-        let preferred = if self.prefer_backup && (url_test || group.kind == GroupKind::Fallback) {
+        let preferred = if self.application_443 && (url_test || group.kind == GroupKind::Fallback) {
             manual.or_else(|| tcp::preferred(group, health, self.selected))
         } else {
             manual

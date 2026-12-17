@@ -97,6 +97,55 @@ async fn tcp_backup_only_affects_application_tcp_udp_443_and_group_now() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn udp_dns_keeps_setup_and_reply_evidence_but_ignores_transfer_failures() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, DIRECT]}
+  - {name: app, type: url-test, proxies: [a, b]}
+  - {name: backup, type: url-test, proxies: [web, b, a]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.select_group("auto", "a").unwrap();
+    let dns = |group| {
+        state
+            .dns_dialer
+            .select_upstream(Some(group), "127.0.0.1", 443, true)
+            .unwrap()
+    };
+    assert_eq!(dns("auto"), "a");
+    assert_eq!(dns("backup"), "b");
+    let stalled = route(&state, "app").udp.unwrap();
+    stalled.on_reply();
+    advance(Duration::from_secs(4)).await;
+    stalled.on_quic_stall();
+    assert_eq!(route(&state, "app").outbound_name, "b");
+    assert_eq!(dns("auto"), "a");
+    assert_eq!(dns("backup"), "a");
+    advance(Duration::from_secs(30)).await;
+    let relay = route(&state, "app").udp.unwrap();
+    let setup = route(&state, "app").udp.unwrap();
+    relay.on_relay_error(&ProxyError::Io(io::ErrorKind::BrokenPipe.into()));
+    assert_eq!(route(&state, "app").outbound_name, "b");
+    assert_eq!(dns("auto"), "a");
+    assert_eq!(dns("backup"), "a");
+    advance(Duration::from_secs(26)).await;
+    assert_eq!(dns("backup"), "b");
+
+    setup.on_setup_error(&ProxyError::Timeout("setup".into()));
+    assert_eq!(dns("app"), "b");
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(dns("app"), "a");
+    let late = route(&state, "app").udp.unwrap();
+    assert!(route(&state, "app").udp.unwrap().on_unanswered_initials());
+    assert_eq!(dns("app"), "b");
+    advance(Duration::from_secs(10)).await;
+    late.on_relay_error(&ProxyError::Timeout("send".into()));
+    advance(Duration::from_secs(20)).await;
+    assert_eq!(dns("app"), "a");
+    assert_eq!(route(&state, "app").outbound_name, "b");
+}
+
+#[tokio::test(start_paused = true)]
 async fn unusable_live_tcp_backup_ranks_udp_alternatives_without_old_http_affinity() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, web, b]}
