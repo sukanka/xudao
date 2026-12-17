@@ -10,6 +10,12 @@ pub(super) struct Preference {
     until: Instant,
 }
 
+impl Preference {
+    fn active(&self, revision: u64) -> bool {
+        self.revision == revision && Instant::now() < self.until
+    }
+}
+
 /// Use the configured spelling for the dashboard. Both routing paths still
 /// check HTTP health, and UDP checks capability and cooldown as well.
 pub(super) fn preferred<'a>(
@@ -19,7 +25,7 @@ pub(super) fn preferred<'a>(
 ) -> Option<&'a String> {
     let preference = health.group?.tcp_preference.load();
     let preference = preference.as_ref()?;
-    if preference.revision != selected.revision || Instant::now() >= preference.until {
+    if !preference.active(selected.revision) {
         return None;
     }
     group.members.get(preference.member)
@@ -38,6 +44,7 @@ pub(super) struct Backup<'a> {
     pub(super) outbound: &'a ProxyOutbound,
     member: usize,
     previous: Option<Arc<Preference>>,
+    reused: bool,
 }
 
 impl<'a> Retry<'a> {
@@ -92,41 +99,47 @@ impl<'a> Retry<'a> {
         let health = self.state.group_health_view(self.name, self.group);
         let previous = health.group?.tcp_preference.load_full();
         // Do not descend into child groups, wake their probes or advance a cursor.
-        let mut candidates = self
-            .group
-            .members
-            .iter()
-            .enumerate()
-            .filter_map(|(member, child)| {
-                let (name, outbound) = self.state.find_outbound(child)?;
-                if name == primary
-                    || matches!(outbound, ProxyOutbound::Direct | ProxyOutbound::Reject)
-                {
-                    return None;
-                }
-                let (failures, delay) = self.state.outbound_health(name, health);
-                (failures < health.max_failed_times).then_some((
-                    member,
-                    name,
-                    outbound,
-                    delay.unwrap_or(u32::MAX),
-                ))
-            });
-        let (member, name, outbound, _) = match self.group.kind {
-            GroupKind::Fallback => candidates.next(),
-            GroupKind::UrlTest => candidates.min_by_key(|(.., delay)| *delay),
-            _ => None,
-        }?;
+        let candidate = |member: usize| {
+            let (name, outbound) = self.state.find_outbound(self.group.members.get(member)?)?;
+            if name == primary || matches!(outbound, ProxyOutbound::Direct | ProxyOutbound::Reject)
+            {
+                return None;
+            }
+            let (failures, delay) = self.state.outbound_health(name, health);
+            (failures < health.max_failed_times).then_some((
+                member,
+                name,
+                outbound,
+                delay.unwrap_or(u32::MAX),
+            ))
+        };
+        // A concurrent flow may have confirmed an exit during our first attempt.
+        let preferred = previous
+            .as_ref()
+            .filter(|p| p.active(self.revision))
+            .and_then(|p| candidate(p.member));
+        let (member, name, outbound, _) = preferred.or_else(|| {
+            let mut candidates = (0..self.group.members.len()).filter_map(candidate);
+            match self.group.kind {
+                GroupKind::Fallback => candidates.next(),
+                GroupKind::UrlTest => candidates.min_by_key(|(.., delay)| *delay),
+                _ => None,
+            }
+        })?;
         let _active = self.current()?;
         Some(Backup {
             name,
             outbound,
             member,
             previous,
+            reused: preferred.is_some(),
         })
     }
 
     pub(super) fn confirm(&self, backup: &Backup<'_>) {
+        if backup.reused {
+            return;
+        }
         let health = self.state.group_health_view(self.name, self.group);
         if let Some(plan) = health.group
             && self.state.outbound_health(backup.name, health).0 < health.max_failed_times
@@ -145,10 +158,16 @@ impl<'a> Retry<'a> {
 }
 
 fn transient(error: &ProxyError) -> bool {
-    // Plain SOCKS and HTTP handshakes use read_exact for the peer's reply.
-    !matches!(error, ProxyError::Dns { .. })
-        && (error.is_transient_transport()
-            || matches!(error, ProxyError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof))
+    use std::io::ErrorKind::{NetworkDown, NetworkUnreachable, UnexpectedEof};
+
+    match error {
+        ProxyError::Dns { .. } => false,
+        // Local uplink policy can return NetworkUnreachable (E_TUN_EGRESS).
+        ProxyError::Io(e) if matches!(e.kind(), NetworkUnreachable | NetworkDown) => false,
+        // Plain SOCKS and HTTP handshakes use read_exact for the peer's reply.
+        ProxyError::Io(e) if e.kind() == UnexpectedEof => true,
+        _ => error.is_transient_transport(),
+    }
 }
 
 /// Untracked flows keep one close-all subscription across both attempts.
@@ -357,6 +376,35 @@ rules: ['MATCH,auto']
         assert_eq!(engine.group_now("auto").as_deref(), Some("c"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_later_stall_reuses_a_healthy_exit_without_extending_its_expiry() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, b, c]}
+  - {name: ordered, type: fallback, proxies: [a, b, c]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        engine.health().record("a", Some(1));
+        engine.health().record("c", Some(50));
+        for group in ["auto", "ordered"] {
+            engine.health().record("b", None);
+            let retry = state.resolve_flow_route(group, None).unwrap().tcp.unwrap();
+            retry.confirm(&retry.backup("a").unwrap());
+            engine.health().record("b", Some(5));
+            advance(Duration::from_secs(59)).await;
+            let overlap = retry.backup("a").unwrap();
+            assert_eq!(overlap.name, "c");
+            assert_eq!(retry.backup("c").unwrap().name, "a");
+            retry.confirm(&overlap);
+            advance(Duration::from_secs(1)).await;
+            assert_eq!(retry.backup("a").unwrap().name, "b");
+            assert_eq!(engine.group_now(group).as_deref(), Some("a"));
+            retry.confirm(&retry.backup("a").unwrap());
+            engine.health().record("b", None);
+            assert_eq!(retry.backup("a").unwrap().name, "c");
+        }
+    }
+
     #[test]
     fn retry_only_typed_transient_setup_failures() {
         for error in [
@@ -387,6 +435,11 @@ rules: ['MATCH,auto']
                 Arc::new(ErrorKind::InvalidData.into()),
             ),
             ProxyError::Io(ErrorKind::PermissionDenied.into()),
+            ProxyError::Io(ErrorKind::NetworkDown.into()),
+            ProxyError::Io(std::io::Error::new(
+                ErrorKind::NetworkUnreachable,
+                "E_TUN_EGRESS: no usable default uplink",
+            )),
         ] {
             assert!(!transient(&error));
         }
