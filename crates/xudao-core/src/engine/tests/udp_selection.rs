@@ -26,6 +26,125 @@ fn route<'a>(state: &'a EngineState, name: &str) -> Route<'a> {
     state.resolve_udp_route(name, None, 443).unwrap()
 }
 
+async fn confirm_backup(state: &EngineState, name: &str) {
+    let primary = state.resolve_flow_route(name, None).unwrap();
+    let refused = async { Err::<(), _>(ProxyError::Io(io::ErrorKind::ConnectionRefused.into())) };
+    let tcp::Attempt::Retry(backup) = tcp::attempt(primary.tcp, primary.outbound_name, refused)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a TCP backup for {name}");
+    };
+    let (stream, mut peer) = tokio::io::duplex(1);
+    let mut remote = primary.tcp.unwrap().observe(
+        backup,
+        Box::new(stream),
+        Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+    );
+    peer.write_u8(1).await.unwrap();
+    assert_eq!(remote.read_u8().await.unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_backup_only_affects_application_tcp_udp_443_and_group_now() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, b]}
+  - {name: pick, type: select, proxies: [auto]}
+  - {name: pool, type: load-balance, proxies: [auto, web]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.select_group(GLOBAL, "pick").unwrap();
+    engine.health().set_selected("auto", "a");
+    confirm_backup(&state, GLOBAL).await;
+    let flow = |network, port| {
+        let target = Target::new(TargetHost::Ip(Ipv4Addr::LOCALHOST.into()), port).unwrap();
+        state
+            .resolve_policy(Mode::Global, &target, network, None)
+            .unwrap()
+    };
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    assert_eq!(flow(Network::Tcp, 443).outbound_name, "b");
+    assert_eq!(flow(Network::Udp, 443).outbound_name, "b");
+    assert_eq!(flow(Network::Udp, 8443).outbound_name, "a");
+    let dns = flow(Network::Tcp, 53);
+    assert_eq!(dns.outbound_name, "a");
+    assert_eq!(dns.groups, [GLOBAL, "pick", "auto"]);
+    assert!(dns.tcp.is_none());
+
+    let upstream = |network, port| {
+        state
+            .dns_route(GLOBAL, "dns.test", port, network)
+            .unwrap()
+            .0
+    };
+    for port in [53, 443, 853] {
+        assert_eq!(upstream(Network::Tcp, port), "a");
+        assert_eq!(upstream(Network::Udp, port), "a");
+    }
+    assert_eq!(state.resolve_route(GLOBAL, 0).unwrap().0, "a");
+    let a = state.find_outbound("a").unwrap().1;
+    assert_eq!(engine.group_now("pool").as_deref(), Some("auto"));
+    assert!(std::ptr::eq(state.provider_route("pool").unwrap().0, a));
+    assert_eq!(engine.group_now("pool").as_deref(), Some("web"));
+    assert!(std::ptr::eq(state.geo_route("geo.test", 443).unwrap().0, a));
+
+    engine.select_group("auto", "b").unwrap();
+    assert_eq!(flow(Network::Tcp, 53).outbound_name, "b");
+    assert_eq!(upstream(Network::Tcp, 443), "b");
+    assert_eq!(upstream(Network::Udp, 443), "b");
+    assert_eq!(state.resolve_route(GLOBAL, 0).unwrap().0, "b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unusable_live_tcp_backup_ranks_udp_alternatives_without_old_http_affinity() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, web, b]}
+  - {name: cooling, type: url-test, proxies: [a, hy, b]}
+  - {name: unsaved, type: url-test, proxies: [a, web, b]}
+  - {name: ordered, type: fallback, proxies: [a, web, b]}
+  - {name: verified, type: fallback, proxies: [b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    for (name, delay) in [("a", 5), ("web", 10), ("hy", 10), ("b", 100)] {
+        engine.health().record(name, Some(delay));
+    }
+    engine.health().set_selected("auto", "a");
+    engine.health().set_selected("cooling", "a");
+    for group in ["auto", "cooling", "unsaved", "ordered"] {
+        confirm_backup(&state, group).await;
+    }
+    assert_eq!(engine.group_now("auto").as_deref(), Some("web"));
+    // The old HTTP winner must not survive via tolerance either.
+    engine.health().record("a", Some(110));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    engine.health().record("a", Some(5));
+    route(&state, "verified").udp.unwrap().on_reply();
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(route(&state, "unsaved").outbound_name, "b");
+    assert_eq!(route(&state, "ordered").outbound_name, "a");
+    let first = route(&state, "cooling");
+    assert_eq!(first.outbound_name, "hy");
+    assert!(first.udp.unwrap().on_unanswered_initials());
+    assert_eq!(route(&state, "cooling").outbound_name, "b");
+    assert_eq!(
+        state
+            .dns_route("cooling", "dns.test", 443, Network::Udp)
+            .unwrap()
+            .0,
+        "a"
+    );
+
+    engine.health().record("web", None);
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(route(&state, "cooling").outbound_name, "hy");
+    route(&state, "verified").udp.unwrap().on_reply();
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(route(&state, "cooling").outbound_name, "a");
+}
+
 #[test]
 fn follows_only_the_chosen_selector_and_preserves_explicit_failures() {
     let engine = Engine::new(config(
@@ -491,7 +610,7 @@ fn a_concurrent_rotation_cannot_substitute_an_unranked_nested_leaf() {
     }
     let mut interleaved = false;
     let (chosen, _, _) = state
-        .walk_udp("auto", 443, |group| {
+        .walk_udp("auto", 443, RoutePurpose::Application, |group| {
             // The parent already ranked a. Another flow consumes that slot before
             // this walk reaches the pool, whose next leaf b would lose to hy.
             if group == "manual" {

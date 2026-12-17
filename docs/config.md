@@ -971,7 +971,9 @@ Proxy groups are supported for `select`, `url-test`, `fallback`, and
 `load-balance`. `url-test`, `fallback`, and `load-balance` groups run periodic
 HTTP/HTTPS health checks. `select`, `url-test`, and `fallback` groups can be
 switched through the control API; `load-balance` groups cannot. Health-check
-settings are optional:
+settings are optional. A same-named TOML proxy group replaces the YAML group as
+a whole, not field by field. Native TOML groups accept `url`, `interval`,
+`tolerance`, and `max-failed-times`, including the `max_failed_times` alias.
 
 ```toml
 [proxy-groups.auto]
@@ -979,17 +981,19 @@ type = "url-test"
 proxies = ["proxy", "direct"]
 url = "http://www.gstatic.com/generate_204"  # default
 interval = "5m"                              # seconds or duration, default 300s
-timeout = 5000                               # milliseconds, default 5000
-expected-status = 204                        # exact status; default any 2xx
-max-failed-times = 2                         # consecutive failures, default 1
-lazy = false                                 # defer checks until first use
+max-failed-times = 2                         # or max_failed_times
 tolerance = 50                               # milliseconds, url-test only
 ```
 
-`url-test` chooses the member with the lowest observed latency, keeping the
-current member when it is within `tolerance`. `fallback` chooses the first
-healthy member. `load-balance` rotates over healthy members. A group with no
-healthy member falls back to its first member. These policies apply while the
+The mihomo YAML frontend also accepts `timeout` (default 5000 milliseconds),
+`expected-status` (default any 2xx), and `lazy` (default false). Those keys stay
+YAML-only.
+
+`url-test` chooses the fastest member by a short median of recent probes and
+keeps the current member when it is within `tolerance`. See
+[automatic group stability](#automatic-group-stability). `fallback` chooses the
+first healthy member. `load-balance` rotates over healthy members. A group with
+no healthy member falls back to its first member. These policies apply while the
 group is automatic. A manual preference on a `url-test` or `fallback` group
 takes precedence while its member is healthy; see
 [dashboard proxy selection](#dashboard-proxy-selection-and-mode-switching).
@@ -1049,13 +1053,73 @@ an explicit negotiation refusal, or unanswered QUIC Initials cools the path for
 not prove QUIC failure and does not cool a member or move a flow.
 
 Non-443 UDP, including proxied DNS, keeps its existing behavior, so its cold
-native preference is unchanged. `fallback` and `load-balance` are also
-unchanged. Passive evidence is recorded per outbound, and the group runs no
-active UDP probe. The API reports the current TCP choice in `now` and each
+native preference is unchanged. `load-balance` is also unchanged. For UDP/443,
+`fallback` keeps configured order until a backup becomes preferred. It can then
+follow the 60-second preference when the backup carries UDP and is not cooling.
+Passive evidence is recorded per outbound, and the group runs no active UDP
+probe. The API reports the current TCP choice in `now` and each
 flow's actual outbound in `/connections` → `chains`. A later probe, a different
 rule, or nested load balancing can still produce different paths. Existing
 flows keep their member.
 [ADR 0057](adr/0057-url-test-udp-443.md)
+
+### Automatic group stability
+
+On weak links, the periodic `url-test` refresh ranks members by the median of
+their latest three consecutive successful probes. A member with one or two
+consecutive successes is ranked by its latest delay. A missing latest probe
+cannot win from older history. The median only affects ranking. Per-probe
+history, the latest delay, HTTP status handling, and probe schedules keep
+reporting raw results. A saved choice survives missing observations while
+consecutive failures stay below `max-failed-times`. `tolerance` still decides
+whether it is close enough to the fastest member.
+
+For stable browsing, use a `url-test` group of trusted proxies that exit in one
+region and keep that region fixed.
+
+```yaml
+proxy-groups:
+  - name: stable
+    type: url-test
+    proxies: [hk-a, hk-b, hk-c]
+    url: http://www.gstatic.com/generate_204
+    interval: 30
+    tolerance: 100
+    max-failed-times: 2
+```
+
+An interval of 30–60 seconds catches a real failure without probing too often.
+`tolerance: 100` (milliseconds) keeps the current member through small latency
+differences, and `max-failed-times: 2` keeps it through one failed probe. Avoid
+`load-balance` for sessions that depend on the public IP because each connection
+can use a different exit. When the same public IP matters, use a `select` group
+with a single stable proxy. A pin on a `url-test` or `fallback` group can still
+fail over when the HTTP health check marks that member dead.
+
+A new TCP flow through an unpinned `url-test` or `fallback` group can make one
+sequential setup retry to a different healthy proxy leaf in the same group. The
+retry applies only when the first attempt fails with a transient transport error
+or stalls. Manual `select` layers above the automatic group are allowed. With a
+healthy alternate, a stalled first attempt is dropped after 5 seconds, and that
+window includes name resolution. The retry still finishes within the original
+30-second outbound setup deadline. The scope is narrow. The automatic group must
+list proxy nodes directly, with no group between it and the leaf, no other
+automatic group in the path, no implicit `DIRECT` or `REJECT`, and no
+isolated-policy flow. A returned typed DNS error is terminal. Socket-policy
+failures and TCP port 53 are not retried. Protocol rejection, authentication
+failure, and certificate failure are terminal. Manual selection wins, existing
+flows stay on their original path, and no application byte is replayed.
+
+A backup becomes preferred only after it carries the first actual upstream data
+within the original 30-second setup deadline. The group then prefers it for new
+connections for 60 seconds while it stays healthy. The preference covers
+application TCP except port 53 and application UDP/443 when the backup carries
+UDP and is not cooling. Internal DNS, health probes, and subscription downloads
+do not follow it. The UDP rules above still apply. `/connections` displays the
+leaf that carried the flow. Automatic retry and ranking do not guarantee
+third-party site verification, risk checks, or captcha outcomes. No setting is
+added.
+[ADR 0065](adr/0065-automatic-proxy-stability.md)
 
 `/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
 (milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
@@ -2828,9 +2892,13 @@ connection.
   (default) races the IPv4 and IPv6 families, dialing addresses sequentially
   within each family and keeping the first success. A single address is dialed
   directly.
-- The whole hostname dial shares one connect budget. Each attempt uses the time
-  that remains, so a dead address cannot multiply the timeout by the number of
-  resolved addresses.
+- The whole hostname dial shares one connect budget, so a dead address cannot
+  multiply the timeout by the number of resolved addresses. With
+  `tcp-concurrent: false`, proxy-server dialing gives each non-final IP of a
+  family one to two seconds, capped by the time remaining, and the last IP the
+  rest of the original 10-second budget, so a stalled first address cannot hide
+  a later one. No extra concurrent sockets are opened, and `DIRECT` target
+  dialing is unchanged.
 - `keep-alive-idle` and `keep-alive-interval` are seconds. Setting either value
   enables `SO_KEEPALIVE` and writes the corresponding `TCP_KEEPIDLE` or
   `TCP_KEEPINTVL`. Omitting both enables keep-alive with operating-system
@@ -2842,6 +2910,9 @@ connection.
   reports the time of a second `HEAD` request on that connection, excluding
   connection establishment. If the second request fails on an HTTP health-check
   URL, the first response and its full elapsed time are reported.
+
+Sequential proxy-server budget sharing follows
+[ADR 0065](adr/0065-automatic-proxy-stability.md).
 
 These options are read from the mihomo frontend. Native TOML does not expose
 them yet.

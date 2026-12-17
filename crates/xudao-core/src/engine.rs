@@ -78,6 +78,7 @@ mod process_tests;
 pub mod profile;
 #[cfg(target_os = "linux")]
 mod quality;
+mod tcp;
 mod udp_relay;
 mod udp_route;
 
@@ -422,6 +423,7 @@ struct Route<'a> {
     outbound: &'a ProxyOutbound,
     groups: Vec<String>,
     rule: Option<String>,
+    tcp: Option<tcp::Retry<'a>>,
     udp: Option<udp_route::Feedback<'a>>,
 }
 
@@ -459,6 +461,7 @@ struct GroupHealthPlan {
     /// Provider-owned nodes that require a distinct check for this group.
     overrides: BTreeSet<String>,
     observations: HealthState,
+    tcp_preference: arc_swap::ArcSwapOption<tcp::Preference>,
 }
 
 #[derive(Clone, Copy)]
@@ -2411,6 +2414,7 @@ impl EngineState {
                     shared_providers,
                     overrides,
                     observations: HealthState::new(),
+                    tcp_preference: arc_swap::ArcSwapOption::empty(),
                 },
             );
         }
@@ -2483,7 +2487,16 @@ impl EngineState {
             .await
             .map(|(_, route)| route)
     }
+}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoutePurpose {
+    Application,
+    Infrastructure,
+    Preview,
+}
+
+impl EngineState {
     fn resolve_policy(
         &self,
         mode: Mode,
@@ -2507,10 +2520,14 @@ impl EngineState {
                 outbound: &leaf.proxy,
                 groups: Vec::new(),
                 rule: None,
+                tcp: None,
                 udp: None,
             });
         }
         let resolve = |name: &str| match network {
+            Network::Tcp if target.port == 53 => {
+                self.resolve_tcp_route(name, None, RoutePurpose::Infrastructure)
+            }
             Network::Tcp => self.resolve_flow_route(name, None),
             Network::Udp => self.resolve_udp_route(name, None, target.port),
         };
@@ -2524,6 +2541,7 @@ impl EngineState {
                     outbound,
                     groups: Vec::new(),
                     rule: None,
+                    tcp: None,
                     udp: None,
                 })
             }
@@ -2585,7 +2603,7 @@ impl EngineState {
         if !name.eq_ignore_ascii_case(GLOBAL) || self.config.groups.contains_key(GLOBAL) {
             return None;
         }
-        self.choose_member(GLOBAL, self.groups.get(GLOBAL)?, false, selected)
+        selected.member(GLOBAL, self.groups.get(GLOBAL)?).cloned()
     }
 
     pub(crate) fn stage_provider(
@@ -2723,14 +2741,29 @@ impl EngineState {
     }
 
     fn resolve_flow_route(&self, name: &str, rule: Option<&Rule>) -> Option<Route<'_>> {
+        self.resolve_tcp_route(name, rule, RoutePurpose::Application)
+    }
+
+    fn resolve_tcp_route(
+        &self,
+        name: &str,
+        rule: Option<&Rule>,
+        purpose: RoutePurpose,
+    ) -> Option<Route<'_>> {
         let mut groups = Vec::new();
+        let selected = self.group_selection.load();
         let (outbound_name, outbound) =
-            self.walk_route(name, 0, &self.group_selection.load(), &mut |group| {
+            self.walk_tcp(name, 0, &selected, purpose, &mut |group| {
                 groups.push(group.to_owned())
             })?;
         Some(Route {
             outbound_name,
             outbound,
+            tcp: if purpose == RoutePurpose::Application {
+                tcp::Retry::capture(self, &groups, outbound, &selected)
+            } else {
+                None
+            },
             groups,
             rule: rule.map(describe_rule),
             udp: None,
@@ -2752,6 +2785,18 @@ impl EngineState {
         selected: &Selections,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
+        let purpose = RoutePurpose::Infrastructure;
+        self.walk_tcp(name, depth, selected, purpose, on_group)
+    }
+
+    fn walk_tcp<'a>(
+        &'a self,
+        name: &str,
+        depth: usize,
+        selected: &Selections,
+        purpose: RoutePurpose,
+        on_group: &mut impl FnMut(&str),
+    ) -> Option<(&'a str, &'a ProxyOutbound)> {
         if depth > 16 {
             return None;
         }
@@ -2765,22 +2810,29 @@ impl EngineState {
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
-        let member = self.choose_member(canonical, group, true, selected)?;
+        let member = self.choose_member(canonical, group, purpose, selected)?;
         on_group(canonical);
-        self.walk_route(&member, depth + 1, selected, on_group)
+        self.walk_tcp(&member, depth + 1, selected, purpose, on_group)
     }
 
     fn choose_member(
         &self,
         canonical: &str,
         group: &ProxyGroup,
-        advance: bool,
+        purpose: RoutePurpose,
         selected: &Selections,
     ) -> Option<String> {
         let first = group.members.first()?;
         let health = self.group_health_view(canonical, group);
         self.activate_group(canonical);
-        let preference = selected.preference(canonical, group);
+        let preference = selected
+            .preference(canonical, group)
+            .or_else(|| match purpose {
+                RoutePurpose::Application | RoutePurpose::Preview => {
+                    tcp::preferred(group, health, selected)
+                }
+                RoutePurpose::Infrastructure => None,
+            });
         let alive =
             |member: &str| self.member_alive(member, 0, health, preference.map(|_| selected));
         if let Some(member) = preference.filter(|member| alive(member)) {
@@ -2827,6 +2879,7 @@ impl EngineState {
                 } else {
                     alive
                 };
+                let advance = purpose != RoutePurpose::Preview;
                 let index = self.balance_index(canonical, Rotation::Shared, advance);
                 members
                     .get(index % members.len())
@@ -2895,14 +2948,20 @@ impl EngineState {
         }
     }
 
-    fn outbound_health(&self, canonical: &str, health: HealthView<'_>) -> (u32, Option<u32>) {
-        if let Some(plan) = health
+    fn outbound_observations<'a>(
+        &'a self,
+        canonical: &str,
+        health: HealthView<'a>,
+    ) -> &'a HealthState {
+        health
             .group
             .filter(|plan| plan.overrides.contains(canonical))
-        {
-            return plan.observations.status(canonical);
-        }
-        self.shared.health.status(canonical)
+            .map_or(&self.shared.health, |plan| &plan.observations)
+    }
+
+    fn outbound_health(&self, canonical: &str, health: HealthView<'_>) -> (u32, Option<u32>) {
+        self.outbound_observations(canonical, health)
+            .status(canonical)
     }
 
     fn member_alive(
@@ -2946,13 +3005,26 @@ impl EngineState {
         health: HealthView<'_>,
         selected: &Selections,
     ) -> Option<u32> {
+        self.member_delay_by(name, depth, health, selected, |observations, name| {
+            observations.status(name).1
+        })
+    }
+
+    fn member_delay_by(
+        &self,
+        name: &str,
+        depth: usize,
+        health: HealthView<'_>,
+        selected: &Selections,
+        delay: impl Fn(&HealthState, &str) -> Option<u32> + Copy,
+    ) -> Option<u32> {
         if depth > 16 {
             return None;
         }
         let global = self.implicit_global_member(name, selected);
         let name = global.as_deref().unwrap_or(name);
         if let Some((canonical, _)) = self.find_outbound(name) {
-            return self.outbound_health(canonical, health).1;
+            return delay(self.outbound_observations(canonical, health), canonical);
         }
         let (canonical, group) = self.find_group(name)?;
         if health.activate_nested_groups {
@@ -2962,30 +3034,24 @@ impl EngineState {
         let alive = |member: &str| {
             self.member_alive(member, depth + 1, health, preference.map(|_| selected))
         };
+        let nested_delay =
+            |member: &String| self.member_delay_by(member, depth + 1, health, selected, delay);
         if let Some(member) = preference.filter(|member| alive(member)) {
-            return self.member_delay(member, depth + 1, health, selected);
+            return nested_delay(member);
         }
         match group.kind {
-            GroupKind::Select => {
-                let member = selected.member(canonical, group)?;
-                self.member_delay(member, depth + 1, health, selected)
-            }
+            GroupKind::Select => selected.member(canonical, group).and_then(nested_delay),
             GroupKind::Fallback => group
                 .members
                 .iter()
                 .find(|member| alive(member))
-                .and_then(|member| self.member_delay(member, depth + 1, health, selected))
-                .or_else(|| {
-                    group
-                        .members
-                        .first()
-                        .and_then(|member| self.member_delay(member, depth + 1, health, selected))
-                }),
+                .and_then(nested_delay)
+                .or_else(|| group.members.first().and_then(nested_delay)),
             GroupKind::UrlTest | GroupKind::LoadBalance => group
                 .members
                 .iter()
                 .filter(|member| alive(member))
-                .filter_map(|member| self.member_delay(member, depth + 1, health, selected))
+                .filter_map(nested_delay)
                 .min(),
         }
     }
@@ -3165,7 +3231,7 @@ impl EngineState {
         let (name, outbound) = match network {
             Network::Tcp => self.resolve_route(proxy, 0),
             Network::Udp => self
-                .walk_udp(proxy, port, |_| {})
+                .walk_udp(proxy, port, RoutePurpose::Infrastructure, |_| {})
                 .map(|(name, outbound, _)| (name, outbound)),
         }
         .ok_or_else(|| {
@@ -3242,7 +3308,8 @@ impl EngineState {
 
     fn group_now(&self, name: &str) -> Option<String> {
         let (canonical, group) = self.find_group(name)?;
-        self.choose_member(canonical, group, false, &self.group_selection.load())
+        let selected = self.group_selection.load();
+        self.choose_member(canonical, group, RoutePurpose::Preview, &selected)
     }
 
     fn activate_health(&self, name: &str) -> HealthView<'_> {
@@ -3614,35 +3681,37 @@ impl EngineState {
             return;
         }
         let selected = self.group_selection.load();
-        let fastest = group
-            .members
-            .iter()
-            .filter(|member| self.member_alive(member, 0, health, None))
-            .filter_map(|member| {
-                self.member_delay(member, 0, health, &selected)
-                    .map(|delay| (member.clone(), delay))
-            })
-            .min_by_key(|(_, delay)| *delay);
+        let current = self.shared.health.selected(canonical);
+        let mut current_delay = None;
+        let mut fastest: Option<(&str, u32)> = None;
+        for member in &group.members {
+            let saved = current
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(member));
+            let Some(delay) =
+                self.member_delay_by(member, 0, health, &selected, HealthState::url_test_delay)
+            else {
+                // Only the selected path can keep a nested selector alive through a missed probe.
+                if saved && self.member_alive(member, 0, health, Some(&selected)) {
+                    return;
+                }
+                continue;
+            };
+            if saved {
+                current_delay = Some(delay);
+            }
+            if fastest.is_none_or(|(_, best)| delay < best) {
+                fastest = Some((member, delay));
+            }
+        }
         let Some((fastest_member, fastest_delay)) = fastest else {
             return;
         };
         let tolerance = u32::try_from(group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS))
             .unwrap_or(u32::MAX);
-        let chosen = self
-            .shared
-            .health
-            .selected(canonical)
-            .and_then(|current| {
-                if !self.member_alive(&current, 0, health, None) {
-                    return None;
-                }
-                let current_delay = self
-                    .member_delay(&current, 0, health, &selected)
-                    .unwrap_or(u32::MAX);
-                (current_delay <= fastest_delay.saturating_add(tolerance)).then_some(current)
-            })
-            .unwrap_or(fastest_member);
-        self.shared.health.set_selected(canonical, &chosen);
+        if current_delay.is_none_or(|delay| delay > fastest_delay.saturating_add(tolerance)) {
+            self.shared.health.set_selected(canonical, fastest_member);
+        }
     }
 }
 
@@ -3906,7 +3975,14 @@ impl Engine {
 async fn setup_outbound<T>(
     connect: impl Future<Output = xudao_proxy::Result<T>>,
 ) -> xudao_proxy::Result<T> {
-    tokio::time::timeout(OUTBOUND_SETUP_TIMEOUT, connect)
+    setup_until(Instant::now() + OUTBOUND_SETUP_TIMEOUT, connect).await
+}
+
+async fn setup_until<T>(
+    deadline: Instant,
+    connect: impl Future<Output = xudao_proxy::Result<T>>,
+) -> xudao_proxy::Result<T> {
+    timeout_at(deadline, connect)
         .await
         .map_err(|_| ProxyError::Timeout("outbound setup [outbound-setup-timeout]".into()))?
 }
@@ -3994,7 +4070,6 @@ impl EngineState {
         let (mut flow, mut route) = self
             .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
             .await?;
-        let outbound = route.outbound_name;
         tracing::debug!(
             %peer,
             target = %TcpTarget(&flow.target),
@@ -4003,34 +4078,78 @@ impl EngineState {
                 .map(|host| tracing::field::display(tcp_log_host(host))),
             rule = %route.rule.as_deref().unwrap_or("-"),
             groups = ?route.groups,
-            %outbound,
+            outbound = %route.outbound_name,
             "TCP route"
         );
-        let tracked = flow.track(
-            &self.shared.tracker,
+        let tracker = &self.shared.tracker;
+        let close_all = tracker.all_closed();
+        let mut tracked = flow.track(
+            tracker,
             &mut route,
             &meta,
             ConnectionNetwork::Tcp,
             inbound_type,
         );
         let target = &flow.target;
-        let destination = TcpTarget(target);
-        let failure = |error: &ProxyError, message| {
-            log_tcp_failure(peer, &destination, Some(outbound), error, message);
+        let retry = route.tcp.take().filter(|_| port != 53);
+        let mut backup = None;
+        let deadline = Instant::now() + OUTBOUND_SETUP_TIMEOUT;
+        let remote = {
+            tokio::pin!(close_all);
+            loop {
+                let outbound = route.outbound_name;
+                let first = retry.filter(|_| backup.is_none());
+                #[cfg(target_os = "linux")]
+                let timing = self
+                    .shared
+                    .isolated_policy()
+                    .map(|paths| (paths, Instant::now()));
+                let connect = route.outbound.connect(target, &self.dialer);
+                let setup = setup_until(deadline, tcp::attempt(first, outbound, connect));
+                let Some(result) =
+                    tcp::while_open(tracked.as_ref(), close_all.as_mut(), setup).await
+                else {
+                    tracing::debug!(%peer, target = %TcpTarget(target), %outbound, "connection closed through the API");
+                    return Ok(());
+                };
+                let setup = match result {
+                    Ok(tcp::Attempt::Retry(next)) => {
+                        tracing::debug!(%peer, target = %TcpTarget(target), previous = %outbound, outbound = %next.name, "retrying TCP setup");
+                        if let Some(connection) = &mut tracked {
+                            connection.retarget(next.name);
+                        }
+                        route.outbound_name = next.name;
+                        route.outbound = next.outbound;
+                        self.activate_provider_node(next.name);
+                        backup = Some(next);
+                        continue;
+                    }
+                    Ok(tcp::Attempt::Connected(remote)) => Ok(remote),
+                    Err(error) => Err(error),
+                };
+                #[cfg(target_os = "linux")]
+                let setup = match timing {
+                    Some((paths, started)) => paths.tcp_setup(target, &route, started, setup),
+                    None => setup,
+                };
+                let remote = setup.inspect_err(|error| {
+                    log_tcp_failure(
+                        peer,
+                        TcpTarget(target),
+                        Some(outbound),
+                        error,
+                        "TCP connect failed",
+                    );
+                })?;
+                if let (Some(retry), Some(backup)) = (retry, backup) {
+                    break retry.observe(backup, remote, deadline);
+                }
+                break remote;
+            }
         };
+        let outbound = route.outbound_name;
+        let destination = TcpTarget(target);
         let relay = async {
-            #[cfg(target_os = "linux")]
-            let timing = self
-                .shared
-                .isolated_policy()
-                .map(|paths| (paths, Instant::now()));
-            let setup = setup_outbound(route.outbound.connect(target, &self.dialer)).await;
-            #[cfg(target_os = "linux")]
-            let setup = match timing {
-                Some((paths, started)) => paths.tcp_setup(target, &route, started, setup),
-                None => setup,
-            };
-            let remote = setup.inspect_err(|error| failure(error, "TCP connect failed"))?;
             match &tracked {
                 Some(connection) => {
                     xudao_proxy::relay::relay_counted(
@@ -4043,7 +4162,15 @@ impl EngineState {
                 }
                 None => xudao_proxy::relay::relay(stream, remote).await,
             }
-            .inspect_err(|error| failure(error, "TCP relay failed"))
+            .inspect_err(|error| {
+                log_tcp_failure(
+                    peer,
+                    &destination,
+                    Some(outbound),
+                    error,
+                    "TCP relay failed",
+                )
+            })
         };
         let (uplink, downlink) = match &tracked {
             Some(connection) => tokio::select! {
