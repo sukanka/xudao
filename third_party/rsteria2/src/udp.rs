@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Mutex, MutexGuard, Weak,
     },
 };
 
@@ -48,22 +48,34 @@ impl UdpSessionManager {
         mgr
     }
 
+    fn sessions(&self) -> MutexGuard<'_, HashMap<u32, mpsc::Sender<UdpMessage>>> {
+        self.sessions.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     /// Open a new UDP session with a fresh Session ID.
-    pub(crate) fn new_session(self: &Arc<Self>) -> UdpSession {
+    pub(crate) fn new_session(self: &Arc<Self>) -> Result<UdpSession> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(SESSION_CHAN_SIZE);
-        self.sessions.lock().unwrap().insert(id, tx);
-        UdpSession {
+        {
+            // Check under the same lock as receive-loop cleanup. If Quinn closes
+            // after this check, cleanup will still see and drop this sender.
+            let mut sessions = self.sessions();
+            if let Some(reason) = self.conn.close_reason() {
+                return Err(reason.into());
+            }
+            sessions.insert(id, tx);
+        }
+        Ok(UdpSession {
             id,
             conn: self.conn.clone(),
             rx,
             defrag: Defragger::default(),
             mgr: Arc::downgrade(self),
-        }
+        })
     }
 
     fn dispatch(&self, msg: UdpMessage) {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions();
         if let Some(tx) = sessions.get(&msg.session_id) {
             // Non-blocking: drop the datagram if the session queue is full or
             // its receiver is gone (Go's `default:` case in udp.go).
@@ -73,24 +85,30 @@ impl UdpSessionManager {
     }
 
     fn remove(&self, id: u32) {
-        self.sessions.lock().unwrap().remove(&id);
+        self.sessions().remove(&id);
     }
 }
 
 async fn receive_loop(conn: quinn::Connection, mgr: Weak<UdpSessionManager>) {
-    loop {
-        match conn.read_datagram().await {
-            Ok(data) => {
-                if let Some(msg) = UdpMessage::parse(&data) {
-                    match mgr.upgrade() {
-                        Some(m) => m.dispatch(msg),
-                        None => return, // manager dropped
-                    }
-                }
-                // Invalid datagram — skip, like Go.
+    while let Ok(data) = conn.read_datagram().await {
+        if let Some(msg) = UdpMessage::parse(&data) {
+            match mgr.upgrade() {
+                Some(m) => m.dispatch(msg),
+                None => return, // manager dropped
             }
-            Err(_) => return, // connection closed; senders drop, sessions see EOF
         }
+    }
+    // A cached client can outlive Quinn. Drop the senders so receivers drain
+    // their queues before observing the connection's close reason.
+    if let Some(mgr) = mgr.upgrade() {
+        mgr.sessions().clear();
+    }
+}
+
+fn send_error(error: quinn::SendDatagramError) -> Error {
+    match error {
+        quinn::SendDatagramError::ConnectionLost(reason) => Error::Connection(reason),
+        other => Error::Protocol(format!("send datagram: {other}")),
     }
 }
 
@@ -128,7 +146,7 @@ impl UdpSession {
             match self.conn.send_datagram(Bytes::copy_from_slice(&buf[..n])) {
                 Ok(()) => return Ok(()),
                 Err(quinn::SendDatagramError::TooLarge) => { /* fall through to fragment */ }
-                Err(e) => return Err(Error::Protocol(format!("send datagram: {e}"))),
+                Err(e) => return Err(send_error(e)),
             }
         }
 
@@ -139,12 +157,16 @@ impl UdpSession {
             .unwrap_or(MAX_DATAGRAM_FRAME_SIZE as usize);
         let mut frag = msg;
         frag.packet_id = rand::rng().random_range(1..=u16::MAX);
-        for f in frag_udp_message(&frag, max) {
+        let fragments = frag_udp_message(&frag, max);
+        if fragments.is_empty() {
+            return Err(Error::Protocol("UDP message cannot be fragmented".into()));
+        }
+        for f in fragments {
             let mut fbuf = vec![0u8; f.size()];
             if let Some(n) = f.serialize(&mut fbuf) {
                 self.conn
                     .send_datagram(Bytes::copy_from_slice(&fbuf[..n]))
-                    .map_err(|e| Error::Protocol(format!("send fragment: {e}")))?;
+                    .map_err(send_error)?;
             }
         }
         Ok(())
@@ -154,11 +176,12 @@ impl UdpSession {
     /// Returns an error once the session or connection is closed.
     pub async fn recv(&mut self) -> Result<(Vec<u8>, String)> {
         loop {
-            let msg = self
-                .rx
-                .recv()
-                .await
-                .ok_or_else(|| Error::Protocol("udp session closed".into()))?;
+            let msg = self.rx.recv().await.ok_or_else(|| {
+                self.conn
+                    .close_reason()
+                    .map(Error::Connection)
+                    .unwrap_or_else(|| Error::Protocol("udp session closed".into()))
+            })?;
             if let Some(full) = self.defrag.feed(msg) {
                 return Ok((full.data, full.addr));
             }
