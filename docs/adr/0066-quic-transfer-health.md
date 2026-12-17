@@ -4,7 +4,7 @@
 - Date: 2026-12-18
 - Amends: [0055](0055-udp-group-routing.md), [0057](0057-url-test-udp-443.md), [0065](0065-automatic-proxy-stability.md)
 - Related: [0046](0046-connection-chains.md), [0054](0054-linux-udp-memory.md)
-- Implementation: [udp.rs](../../crates/xudao-proxy/src/udp.rs) (`Observation`, `UdpObserver`), [udp_route.rs](../../crates/xudao-core/src/engine/udp_route.rs) (`UdpHealth`, `TransferView`, `udp_alternative`), [engine.rs](../../crates/xudao-core/src/engine.rs) (`walk_tcp`, `group_now`), [tracker.rs](../../crates/xudao-core/src/tracker.rs) (`UdpQuality`), [live.rs](../../crates/xudao-api/src/live.rs) (`udpQuality`)
+- Implementation: [udp.rs](../../crates/xudao-proxy/src/udp.rs) (`Observation`, `UdpObserver`), [udp_route.rs](../../crates/xudao-core/src/engine/udp_route.rs) (`UdpHealth`, `Planner::choose`, `udp_alternative`), [engine.rs](../../crates/xudao-core/src/engine.rs) (`walk_tcp`, `group_now`), [tracker.rs](../../crates/xudao-core/src/tracker.rs) (`UdpQuality`), [live.rs](../../crates/xudao-api/src/live.rs) (`udpQuality`)
 
 ## Context
 
@@ -35,14 +35,22 @@ failure and applies the existing transient transport classification. Idle
 expiry stays neutral. DNS and socket-policy errors do not count, and nothing is
 logged per packet or per byte.
 
-**Cooldown and shared health.** `UdpHealth` stores separate reply and failure
-timestamps. Cooling comes from the latest failure and a reply never ends an
-active cooldown. The verified flag requires a reply newer than the latest
-failure and inside the reply window. A failure is recorded once per session, so
-a stall followed by a transport error counts once. UDP health shared with
-infrastructure flows keeps setup and unanswered-Initial failures, and transfer
-failures leave those flows unchanged. This evidence stays separate from raw
-HTTP health, so probes, history, and schedules are untouched.
+**Baseline health.** `UdpHealth` keeps a signed baseline deadline for DNS and
+`DIRECT` eligibility with the v0.2.1 last-writer behavior. A reply writes a
+positive value and a setup or unanswered-Initial failure writes a negative one,
+so the newest write decides eligibility. Application health uses separate reply
+and failure timestamps. Cooling comes from the latest application failure and a
+reply never ends an active cooldown. The verified flag requires a reply newer
+than the latest failure and inside the reply window. A failure is recorded once
+per session, so a stall followed by a transport error counts once. This evidence
+stays separate from raw HTTP health, so probes, history, and schedules are
+untouched.
+
+**Application reranking.** For application UDP/443 the baseline pass runs first
+and reserves exactly one original rotation. A proxy-only replacement pass runs
+only when the baseline winner is a cooling application proxy with a Ready proxy
+sibling, and it advances no cursor. The nested baseline path is charged once,
+and the replacement pass never selects `DIRECT` or `REJECT`.
 
 **Exit consistency for application TCP.** Two failures within the failure
 window, with the latest inside the cooldown, mark a leaf as repeatedly failing.
@@ -54,10 +62,10 @@ path to pass the socket policy gate. It publishes no stored backup preference,
 takes no rotation, and activates no probes. The result applies to new
 application TCP flows and the group preview. Manual routes, control traffic such
 as DNS, providers, health probes or subscription refreshes, rule crossing, and
-isolated-policy flows keep their behavior. Transfer evidence never displaces a
-usable proxy with `DIRECT`. A baseline lookup without transfer evidence bounds
-the result, so `DIRECT` remains only when that baseline also selects it.
-Qualifying UDP/443 flows still require a UDP-capable leaf that is not cooling.
+isolated-policy flows keep their behavior. The baseline signed health keeps
+`DIRECT` eligibility, so transfer evidence never displaces a usable proxy with
+`DIRECT`. Qualifying UDP/443 flows still require a UDP-capable leaf that is not
+cooling.
 
 **Diagnostics.** `/connections` adds a top-level `udpQuality` object with
 engine-lifetime counters for first replies, setup failures, unanswered Initials,
