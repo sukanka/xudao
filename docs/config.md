@@ -1055,6 +1055,11 @@ QUIC Initial retries or a stall after a reply](#54-udp-relay). DNS and local
 socket or uplink policy errors, idle expiry, cancellation and queue pressure
 do not count. No active UDP probes run and HTTP health stays unchanged.
 
+DNS upstream selection over UDP/443 uses first replies and cooldowns from
+setup failures or unanswered Initials. It ignores application QUIC stalls and
+relay failures. In mixed groups, these transfer failures alone cannot switch
+application UDP/443 to `DIRECT` if the group would otherwise use a ready proxy.
+
 ### Automatic group stability
 
 On weak links, the periodic `url-test` refresh ranks members by the median of
@@ -1115,7 +1120,8 @@ and **at least two distinct UDP/443 sessions** on it have failed in the rolling
 60-second window, new application TCP connections and the group's `now` preview
 follow the same proxy the group would choose for application UDP/443. Both
 proxies must be direct members of the group. The alternative must be HTTP-live,
-UDP-capable and out of cooldown. Otherwise TCP keeps its usual choice.
+UDP-capable and out of cooldown, and socket policy must permit its transport.
+Otherwise TCP keeps its usual choice.
 [ADR 0066](adr/0066-quic-transfer-health.md)
 
 This excludes TCP/53, internal DNS, probes, provider and geo downloads, and
@@ -2393,9 +2399,11 @@ relay watches for two signs of QUIC trouble.
   forwarded a recognized Initial before that reply. A stall requires at least
   three successful outbound sends, spaced at least 200 ms apart and spanning
   at least 1 second, within 4 seconds of the first such send. Any valid reply
-  resets the window before queue admission. If the window expires without a
-  reply, the relay logs `[udp-quic-stall]` at most once per session and keeps
-  relaying without migration or replay.
+  resets the window before queue admission. Forwarding another recognized
+  Initial clears the window and pauses sampling until the next reply, without
+  re-enabling early retirement. If the window expires without a reply, the
+  relay logs `[udp-quic-stall]` at most once per session and keeps relaying
+  without migration or replay.
 
 Silence alone, short bursts and ordinary one-way UDP cannot trigger a stall.
 A reply does not guarantee continued reachability.
