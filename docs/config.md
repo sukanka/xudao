@@ -1023,45 +1023,37 @@ for group routing and liveness. Other nodes use the group's effective settings
 and the shared outbound history. Group probes expand nested groups to their
 unique leaf outbounds.
 
-Automatic groups select UDP-capable members for UDP traffic. Only `url-test`,
-`fallback`, and `load-balance` apply this selection. They skip members whose
-outbound cannot carry UDP, including members reached through nested groups. A
-nested `select` resolves its explicit choice. An explicit selector or rule that
-reaches a member without UDP support fails, and no implicit `DIRECT`
-substitution occurs. HTTP and SSH lack UDP, VLESS support follows its UDP mode
-and transport, and Hysteria2 and TUIC carry UDP natively. Proxied UDP DNS uses
-the same UDP-capable selection. HTTP probes stay unchanged, and no new setting
-is added. [ADR 0055](adr/0055-udp-group-routing.md)
+### UDP routing in automatic groups
 
-For UDP/443 without a manual preference, `url-test` tracks real-traffic
-replies separately from HTTP health. A new flow uses the group's current TCP
-choice when it resolves through nested groups to a UDP-capable leaf that is
-not cooling. That choice is the
-saved live selection while HTTP health considers it alive. If the saved node is
-HTTP-dead, `url-test` recomputes the fastest live HTTP choice over the resolved
-leaves and uses that leaf. Positive UDP/443 replies or a cold native preference
-on another leaf cannot displace the chosen leaf. Without a saved live choice,
-`url-test` orders eligible leaves by HTTP delay and then configured order,
-including unmeasured cold leaves.
+For UDP, including proxied DNS, `url-test`, `fallback` and `load-balance` skip
+members without UDP support. Nested `select` groups resolve to their explicit
+choice. An explicit selector or rule leading to an unsupported outbound fails
+without substituting `DIRECT`. HTTP and SSH lack UDP, VLESS support depends on
+its mode and transport, and Hysteria2 and TUIC carry UDP natively.
+[ADR 0055](adr/0055-udp-group-routing.md)
 
-If the preferred leaf is UDP-unsupported or cooling, or no live HTTP choice
-resolves, `url-test` uses the UDP-aware order for alternatives. It prefers a
-positive UDP/443 reply from the last 60 seconds, then HTTP delay, then a cold
-Hysteria2 or TUIC preference, then configured order. A transient setup failure,
-an explicit negotiation refusal, or unanswered QUIC Initials cools the path for
-30 seconds, while DNS and socket-policy errors do not. Idle expiry alone does
-not prove QUIC failure and does not cool a member or move a flow.
+For UDP/443, automatic groups rank ready leaves (UDP-capable and out of
+cooldown) ahead of cooling ones, then favor HTTP-live members. An unpinned
+`url-test` follows its usual TCP choice for new application UDP/443 flows
+when that leaf is ready. A preferred [TCP backup](#automatic-group-stability)
+takes precedence over the saved live HTTP choice. Without either, `url-test`
+ranks live leaves by HTTP delay, then configured order, including unmeasured
+leaves.
 
-Non-443 UDP, including proxied DNS, keeps its existing behavior, so its cold
-native preference is unchanged. `load-balance` is also unchanged. For UDP/443,
-`fallback` keeps configured order until a backup becomes preferred. It can then
-follow the 60-second preference when the backup carries UDP and is not cooling.
-Passive evidence is recorded per outbound, and the group runs no active UDP
-probe. The API reports the current TCP choice in `now` and each
-flow's actual outbound in `/connections` → `chains`. A later probe, a different
-rule, or nested load balancing can still produce different paths. Existing
-flows keep their member.
-[ADR 0057](adr/0057-url-test-udp-443.md)
+If that choice lacks UDP support, is cooling or is unavailable, `url-test`
+favors alternatives with a first UDP/443 reply in the last 60 seconds that
+is newer than any failure. Ties favor lower HTTP delay, then Hysteria2 or
+TUIC on cold starts, then configured order. `fallback` keeps configured order
+unless a preferred backup is eligible. `load-balance` keeps rotating. Other
+UDP ports retain their usual ranking. [ADR 0057](adr/0057-url-test-udp-443.md)
+
+Automatic groups track UDP/443 health per outbound from real traffic. Only
+the first failure per session starts or renews a 30-second cooldown. Late or
+concurrent replies cannot clear it. Failures include transient transport errors
+during setup or relay, UDP negotiation refusal during setup, and [unanswered
+QUIC Initial retries or a stall after a reply](#54-udp-relay). DNS and local
+socket or uplink policy errors, idle expiry, cancellation and queue pressure
+do not count. No active UDP probes run and HTTP health stays unchanged.
 
 ### Automatic group stability
 
@@ -1115,11 +1107,24 @@ within the original 30-second setup deadline. The group then prefers it for new
 connections for 60 seconds while it stays healthy. The preference covers
 application TCP except port 53 and application UDP/443 when the backup carries
 UDP and is not cooling. Internal DNS, health probes, and subscription downloads
-do not follow it. The UDP rules above still apply. `/connections` displays the
-leaf that carried the flow. Automatic retry and ranking do not guarantee
-third-party site verification, risk checks, or captcha outcomes. No setting is
-added.
-[ADR 0065](adr/0065-automatic-proxy-stability.md)
+do not follow it. [ADR 0065](adr/0065-automatic-proxy-stability.md)
+
+If the first automatic group is an unpinned `url-test`, it checks its usual
+TCP choice, including any preferred backup. While that outbound is cooling
+and **at least two distinct UDP/443 sessions** on it have failed in the rolling
+60-second window, new application TCP connections and the group's `now` preview
+follow the same proxy the group would choose for application UDP/443. Both
+proxies must be direct members of the group. The alternative must be HTTP-live,
+UDP-capable and out of cooldown. Otherwise TCP keeps its usual choice.
+[ADR 0066](adr/0066-quic-transfer-health.md)
+
+This excludes TCP/53, internal DNS, probes, provider and geo downloads, and
+isolated execution. The check never substitutes `DIRECT` or `REJECT`, guesses
+a domain, changes the matched rule, or creates or extends a TCP preference.
+Different rules, later probes or nested groups can still yield different exits.
+See `/connections` → `chains` for each flow's actual path. UDP/443 observation
+adds no settings. Automatic selection cannot guarantee site verification,
+risk checks or captcha outcomes.
 
 `/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
 (milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
@@ -2373,21 +2378,27 @@ domain targets through the engine resolver, and records the flow with network
 `udp`. Transparent `block_quic` still drops UDP/443 before sniffing. Unsupported
 UDP outbounds return an error and send no reply.
 
-On UDP/443 the relay tracks replies from real traffic separately. Two
-successfully sent QUIC v1 or v2 Initial datagrams with matching connection IDs,
-at least 200 ms apart, start a two-second deadline from the first successful
-send. A later Initial retry can start it immediately. If no reply arrives by the
-deadline and the route passes through an automatic group with another suitable
-member, the relay retires only the outbound session. The handler, target, rule,
-sniffed domain, and existing channels stay. On the next client datagram only,
-the flow reselects inside the matched group, so retries without a complete
-ClientHello do not re-evaluate rules. If the replacement session fails setup,
-the admitted route stays for the next fresh client datagram within the idle
-deadline. The relay logs `[udp-quic-no-reply]`,
-replays no payload, and keeps the member of a flow that already received a
-reply. A single or ordinary one-way UDP flow and UDP on other ports keep their
-behavior. This covers UDP/443 only and makes no reachability guarantee for an
-individual server.
+For UDP/443 through [automatic groups](#udp-routing-in-automatic-groups), the
+relay watches for two signs of QUIC trouble.
+
+- **Before the first reply**, two QUIC v1 or v2 Initials with matching
+  connection IDs sent successfully at least 200 ms apart set a deadline of
+  2 seconds from the first send. A later retry can trigger it immediately.
+  Expiry counts as a failure even without a backup. With another ready member,
+  the relay can retire just the outbound session and log `[udp-quic-no-reply]`.
+  It reselects within the group on the next client datagram, keeping the
+  target, rule, sniffed domain and channels. If setup fails, the route stays
+  available for a fresh datagram until the idle deadline.
+- **After the first reply**, the relay checks for stalls only if it successfully
+  forwarded a recognized Initial before that reply. A stall requires at least
+  three successful outbound sends, spaced at least 200 ms apart and spanning
+  at least 1 second, within 4 seconds of the first such send. Any valid reply
+  resets the window before queue admission. If the window expires without a
+  reply, the relay logs `[udp-quic-stall]` at most once per session and keeps
+  relaying without migration or replay.
+
+Silence alone, short bursts and ordinary one-way UDP cannot trigger a stall.
+A reply does not guarantee continued reachability.
 
 SOCKS-enabled inbounds (mixed or SOCKS-only) also accept `UDP ASSOCIATE`
 (command 0x03). At startup every inbound that enables `socks` binds one UDP
@@ -2699,9 +2710,9 @@ probe nodes outside any group. Lazy schedules start on first use. A group can
 reuse compatible provider results as described in section 4. [Live provider updates](provider-live-updates.md)
 
 `GET /connections` returns one snapshot with `downloadTotal`, `uploadTotal`,
-`memory`, and a `connections` array. Each entry contains a string ID, connection
-metadata, byte counters, a start timestamp, the selected route path in `chains`,
-and rule information. The source and destination ports are strings.
+`memory`, `udpQuality` and a `connections` array. Each entry contains a string
+ID, connection metadata, byte counters, a start timestamp, the selected route
+path in `chains` and rule information. Source and destination ports are strings.
 `metadata.type` uses mihomo labels for each flow. HTTP forwarding is `HTTP`,
 HTTP CONNECT is `HTTPS`, and SOCKS5 TCP and UDP are `Socks5`. Linux transparent
 TCP reports `Redir` when the recovered destination differs from the accepted
@@ -2714,6 +2725,23 @@ WebSocket upgrades send a complete snapshot immediately and then every
 The default is 1,000 ms, and values outside 250–60,000 ms return 400. An empty
 tracker yields `connections: []`. The HTTP DELETE methods can still close all
 tracked connections or one by its ID.
+
+On all platforms, HTTP and WebSocket `/connections` snapshots include the
+top-level `udpQuality` object. Its five counters aggregate UDP/443 events in
+[automatic groups](#udp-routing-in-automatic-groups) for the lifetime of the
+engine and survive reloads.
+
+| Counter              | Event                                                                                   |
+| -------------------- | --------------------------------------------------------------------------------------- |
+| `firstReplies`       | First valid reply per session before queue admission, including non-QUIC traffic        |
+| `setupFailures`      | Transient setup transport error or UDP negotiation refusal                              |
+| `unansweredInitials` | QUIC Initial retry deadline expired without a reply, even if the session stayed open    |
+| `quicStalls`         | Suspected [post-reply stall](#54-udp-relay), at most once per session                   |
+| `relayFailures`      | Transient send or receive error before or after the first reply, including send timeout |
+
+A single session can record a reply, a stall and a relay error, so the totals
+do not count unique connections. They are independent of Linux `udpQueues`
+and cannot prove packet loss or HTTP progress inside QUIC.
 
 On Linux, `/connections` HTTP and WebSocket snapshots include a top-level `tcpAdmission`
 object. `limit` is the [effective TCP limit](#linux-tcp-admission). `active`
@@ -2835,10 +2863,10 @@ returns the group or `404` if `GLOBAL` is a standalone outbound.
   `GLOBAL` outbound is not selectable.
 - A `PUT` on a `url-test` or `fallback` group stores a fixed preference.
   `fixed` reports that member, or an empty string while the group is automatic.
-  `now` still reports the actual route, which can differ while health fallback
-  applies. `DELETE /proxies/{name}` clears the preference, resumes automatic
-  selection, and returns `204 No Content`; only these two automatic group types
-  support it. `load-balance` groups cannot be pinned manually.
+  `now` previews the group's application TCP choice, which can differ from
+  `fixed` during health fallback. `DELETE /proxies/{name}` clears the preference,
+  resumes automatic selection and returns `204 No Content`. Only these two group
+  types support it. `load-balance` groups cannot be pinned manually.
 - A `url-test` group keeps a fixed preference while its member is unhealthy and
   resumes that preference when health recovers. A `fallback` group clears the
   preference after the fixed member's health checks reach the configured
