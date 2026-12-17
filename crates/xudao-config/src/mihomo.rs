@@ -715,6 +715,7 @@ impl MihomoConfig {
                 url: group.url,
                 interval: group.interval_secs,
                 tolerance: group.tolerance_ms,
+                max_failed_times: group.max_failed_times,
                 ..MihomoGroup::default()
             }));
         self.rule_providers.extend(native::convert_rule_providers(

@@ -88,7 +88,7 @@ async fn sequential_and_parallel_modes_skip_a_refused_address() {
         let stream = if concurrent {
             dial_parallel(&addresses, port, None, &sockets, tcp, deadline).await
         } else {
-            dial_dual_stack(&addresses, port, None, &sockets, tcp, deadline).await
+            dial_dual_stack(&addresses, port, None, &sockets, tcp, deadline, false).await
         }
         .expect("a reachable address should connect");
         assert_eq!(
@@ -117,7 +117,7 @@ async fn dual_stack_races_both_address_families() {
     let tcp = TcpOptions::new(false, None);
     let deadline = Instant::now() + Duration::from_secs(5);
 
-    let stream = dial_dual_stack(&addresses, port, None, &sockets, tcp, deadline)
+    let stream = dial_dual_stack(&addresses, port, None, &sockets, tcp, deadline, false)
         .await
         .expect("the reachable IPv6 address should connect");
     assert_eq!(
@@ -138,7 +138,135 @@ async fn an_empty_address_list_is_rejected() {
         &sockets,
         TcpOptions::default(),
         Instant::now(),
+        false,
     )
     .await;
     assert!(matches!(result, Err(ProxyError::Connect(_))));
+}
+
+#[test]
+fn proxy_attempt_budget_is_fair_and_bounded() {
+    assert_eq!(
+        sequential_attempt_budget(Duration::from_secs(10), 2),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        sequential_attempt_budget(Duration::from_secs(10), 8),
+        Duration::from_millis(1250)
+    );
+    assert_eq!(
+        sequential_attempt_budget(Duration::from_secs(10), 20),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        sequential_attempt_budget(Duration::from_millis(1500), 4),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        sequential_attempt_budget(Duration::from_millis(500), 4),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        sequential_attempt_budget(Duration::from_secs(10), 1),
+        Duration::from_secs(10)
+    );
+    assert!(sequential_attempt_budget(Duration::ZERO, 3).is_zero());
+}
+
+#[test]
+fn duplicate_proxy_addresses_are_removed_in_order() {
+    let mut addresses = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+    ];
+    dedupe_addresses(&mut addresses);
+    assert_eq!(
+        addresses,
+        vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ]
+    );
+
+    let mut pair = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+    ];
+    dedupe_addresses(&mut pair);
+    assert_eq!(pair, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+}
+
+#[tokio::test]
+async fn sequential_proxy_dial_stops_when_the_deadline_is_gone() {
+    let addresses = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let result = dial_sequential(
+        &addresses,
+        1,
+        None,
+        &OutboundSockets::default(),
+        TcpOptions::new(false, None),
+        Instant::now(),
+        true,
+    )
+    .await;
+    assert!(matches!(result, Err(ProxyError::Connect(_))));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn proxy_server_sequential_dial_retries_a_stalled_same_family_address() {
+    use tokio::net::{TcpSocket, TcpStream};
+
+    struct FixedResolver(Vec<IpAddr>);
+
+    #[async_trait]
+    impl HostResolver for FixedResolver {
+        async fn resolve_proxy_server(&self, _: &str) -> Result<Vec<IpAddr>> {
+            Ok(self.0.clone())
+        }
+
+        async fn resolve_direct(&self, _: &str) -> Result<Vec<IpAddr>> {
+            unreachable!()
+        }
+    }
+
+    // A zero-backlog listener queues one completed connection. Keeping that
+    // slot filled makes Linux drop further SYNs, so the first loopback address
+    // stalls without any external network or a real black hole route.
+    let stalled = TcpSocket::new_v4().expect("stalled socket");
+    stalled
+        .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .expect("bind stalled");
+    let stalled = stalled.listen(0).expect("listen stalled");
+    let port = stalled.local_addr().expect("port").port();
+    let good = TcpListener::bind(("127.0.0.2", port))
+        .await
+        .expect("listener");
+    let filler = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .expect("filler connection fills the accept queue");
+
+    let dialer = Dialer::new(
+        None,
+        Some(Arc::new(FixedResolver(vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ]))),
+    )
+    .with_tcp_options(TcpOptions::new(false, None));
+    let stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        dialer.connect_proxy_server("proxy.test", port),
+    )
+    .await
+    .expect("dial should finish")
+    .expect("the second address should be tried after the first stalls");
+    assert_eq!(
+        stream.peer_addr().expect("peer address").ip(),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
+    );
+    good.accept().await.expect("accept");
+    drop(filler);
+    drop(stalled);
 }
