@@ -1,3 +1,10 @@
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use xudao_proxy::AsyncStream;
+
 use super::*;
 use crate::tracker::TrackedConnection;
 
@@ -136,10 +143,23 @@ impl<'a> Retry<'a> {
         })
     }
 
-    pub(super) fn confirm(&self, backup: &Backup<'_>) {
+    pub(super) fn observe(
+        self,
+        backup: Backup<'a>,
+        stream: Box<dyn AsyncStream + 'a>,
+        deadline: Instant,
+    ) -> Box<dyn AsyncStream + 'a> {
         if backup.reused {
-            return;
+            return stream;
         }
+        Box::new(ConfirmOnRead {
+            stream,
+            pending: Some((self, backup)),
+            deadline,
+        })
+    }
+
+    fn confirm(&self, backup: &Backup<'_>) {
         let health = self.state.group_health_view(self.name, self.group);
         if let Some(plan) = health.group
             && self.state.outbound_health(backup.name, health).0 < health.max_failed_times
@@ -154,6 +174,65 @@ impl<'a> Retry<'a> {
             plan.tcp_preference
                 .compare_and_swap(&backup.previous, Some(Arc::new(preference)));
         }
+    }
+}
+
+// Some protocols finish negotiation during relay. Observe the first real
+// upstream read without delaying client writes or retrying any relayed bytes.
+struct ConfirmOnRead<'a> {
+    stream: Box<dyn AsyncStream + 'a>,
+    pending: Option<(Retry<'a>, Backup<'a>)>,
+    deadline: Instant,
+}
+
+impl AsyncRead for ConfirmOnRead<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.remaining();
+        let result = ready!(Pin::new(&mut this.stream).poll_read(cx, buf));
+        if before > 0
+            && let Some((retry, backup)) = this.pending.take()
+            && result.is_ok()
+            && buf.remaining() < before
+            && Instant::now() < this.deadline
+        {
+            retry.confirm(&backup);
+        }
+        Poll::Ready(result)
+    }
+}
+
+impl AsyncWrite for ConfirmOnRead<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -223,6 +302,7 @@ pub(super) async fn attempt<'a, T>(
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::time::advance;
 
     use super::*;
@@ -395,7 +475,14 @@ rules: ['MATCH,auto']
             let overlap = retry.backup("a").unwrap();
             assert_eq!(overlap.name, "c");
             assert_eq!(retry.backup("c").unwrap().name, "a");
-            retry.confirm(&overlap);
+            let (stream, mut peer) = duplex(16);
+            let mut remote = retry.observe(
+                overlap,
+                Box::new(stream),
+                Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+            );
+            peer.write_u8(1).await.unwrap();
+            assert_eq!(remote.read_u8().await.unwrap(), 1);
             advance(Duration::from_secs(1)).await;
             assert_eq!(retry.backup("a").unwrap().name, "b");
             assert_eq!(engine.group_now(group).as_deref(), Some("a"));
@@ -403,6 +490,58 @@ rules: ['MATCH,auto']
             engine.health().record("b", None);
             assert_eq!(retry.backup("a").unwrap().name, "c");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_positive_upstream_read_confirms_a_backup() {
+        let engine =
+            Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}")).unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        let (stream, mut peer) = duplex(16);
+        let mut remote = retry.observe(
+            retry.backup("a").unwrap(),
+            Box::new(stream),
+            Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+        );
+        remote.write_all(b"ping").await.unwrap();
+        let mut request = [0; 4];
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"ping");
+        peer.write_all(b"ok").await.unwrap();
+        assert_eq!(remote.read(&mut []).await.unwrap(), 0);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        advance(Duration::from_secs(10)).await;
+        assert_eq!(remote.read_u8().await.unwrap(), b'o');
+        assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+        advance(Duration::from_secs(59)).await;
+        assert_eq!(remote.read_u8().await.unwrap(), b'k');
+        assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eof_and_data_after_the_shared_setup_deadline_do_not_confirm_a_backup() {
+        let engine =
+            Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}")).unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        let deadline = Instant::now() + OUTBOUND_SETUP_TIMEOUT;
+        let observe =
+            |stream| retry.observe(retry.backup("a").unwrap(), Box::new(stream), deadline);
+        let (stream, peer) = duplex(16);
+        let mut remote = observe(stream);
+        drop(peer);
+        assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        advance(STALL).await;
+        let (stream, mut peer) = duplex(16);
+        let mut remote = observe(stream);
+        advance(OUTBOUND_SETUP_TIMEOUT - STALL).await;
+        peer.write_u8(7).await.unwrap();
+        assert_eq!(remote.read_u8().await.unwrap(), 7);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
     }
 
     #[test]

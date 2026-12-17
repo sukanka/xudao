@@ -4082,7 +4082,7 @@ impl EngineState {
                     );
                 })?;
                 if let (Some(retry), Some(backup)) = (retry, backup) {
-                    retry.confirm(&backup);
+                    break retry.observe(backup, remote, deadline);
                 }
                 break remote;
             }
