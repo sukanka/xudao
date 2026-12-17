@@ -96,6 +96,16 @@ async fn connections_websocket_streams_live_snapshots() {
     assert_eq!(empty["connections"], json!([]));
     assert_eq!(empty["uploadTotal"], 0);
     assert_eq!(empty["downloadTotal"], 0);
+    assert_eq!(
+        empty["udpQuality"],
+        json!({
+            "firstReplies": 0,
+            "setupFailures": 0,
+            "unansweredInitials": 0,
+            "quicStalls": 0,
+            "relayFailures": 0,
+        })
+    );
     #[cfg(target_os = "linux")]
     {
         assert_eq!(empty["tcpAdmission"]["active"], 0);
@@ -190,6 +200,7 @@ async fn connections_websocket_streams_live_snapshots() {
     assert_eq!(http.get("tcpAdmission"), empty.get("tcpAdmission"));
     assert_eq!(updated.get("udpQueues"), empty.get("udpQueues"));
     assert_eq!(http.get("udpQueues"), empty.get("udpQueues"));
+    assert_eq!(http["udpQuality"], empty["udpQuality"]);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(http["memory"].as_u64().expect("RSS") > 0);
     let close = request(

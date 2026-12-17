@@ -187,6 +187,26 @@ pub struct TrackerSnapshot {
     pub download_total: u64,
 }
 
+/// Engine-lifetime UDP/443 relay quality counters.
+#[derive(Debug, Default)]
+pub(crate) struct UdpQuality {
+    pub(crate) first_replies: AtomicU64,
+    pub(crate) setup_failures: AtomicU64,
+    pub(crate) unanswered_initials: AtomicU64,
+    pub(crate) quic_stalls: AtomicU64,
+    pub(crate) relay_failures: AtomicU64,
+}
+
+/// A consistent-at-sample-time view of the UDP/443 quality counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpQualitySnapshot {
+    pub first_replies: u64,
+    pub setup_failures: u64,
+    pub unanswered_initials: u64,
+    pub quic_stalls: u64,
+    pub relay_failures: u64,
+}
+
 struct Inner {
     next_id: u64,
     active: BTreeMap<u64, Arc<ConnectionRecord>>,
@@ -199,6 +219,7 @@ pub struct Tracker {
     inner: Mutex<Inner>,
     max_connections: usize,
     close_all: Notify,
+    pub(crate) udp_quality: UdpQuality,
 }
 
 impl Tracker {
@@ -212,6 +233,7 @@ impl Tracker {
             }),
             max_connections: max_connections.max(1),
             close_all: Notify::new(),
+            udp_quality: UdpQuality::default(),
         }
     }
 
@@ -349,6 +371,17 @@ impl Tracker {
             download = download.saturating_add(record.download());
         }
         (upload, download)
+    }
+
+    /// Aggregate UDP/443 quality observations for the engine lifetime.
+    pub fn udp_quality_snapshot(&self) -> UdpQualitySnapshot {
+        UdpQualitySnapshot {
+            first_replies: self.udp_quality.first_replies.load(Ordering::Relaxed),
+            setup_failures: self.udp_quality.setup_failures.load(Ordering::Relaxed),
+            unanswered_initials: self.udp_quality.unanswered_initials.load(Ordering::Relaxed),
+            quic_stalls: self.udp_quality.quic_stalls.load(Ordering::Relaxed),
+            relay_failures: self.udp_quality.relay_failures.load(Ordering::Relaxed),
+        }
     }
 
     /// Request that a tracked connection stops relaying.
@@ -657,6 +690,51 @@ mod tests {
         assert_eq!(udp.record().network, ConnectionNetwork::Udp);
         assert!(udp.record().chains().eq(["proxy"]));
         assert_eq!(udp.record().network.as_str(), "udp");
+    }
+
+    #[test]
+    fn udp_quality_snapshot_starts_at_zero_and_reads_relaxed_counters() {
+        let tracker = Arc::new(Tracker::new(1));
+        assert_eq!(
+            tracker.udp_quality_snapshot(),
+            UdpQualitySnapshot {
+                first_replies: 0,
+                setup_failures: 0,
+                unanswered_initials: 0,
+                quic_stalls: 0,
+                relay_failures: 0,
+            }
+        );
+        tracker
+            .udp_quality
+            .first_replies
+            .fetch_add(2, Ordering::Relaxed);
+        tracker
+            .udp_quality
+            .setup_failures
+            .fetch_add(1, Ordering::Relaxed);
+        tracker
+            .udp_quality
+            .unanswered_initials
+            .fetch_add(3, Ordering::Relaxed);
+        tracker
+            .udp_quality
+            .quic_stalls
+            .fetch_add(4, Ordering::Relaxed);
+        tracker
+            .udp_quality
+            .relay_failures
+            .fetch_add(5, Ordering::Relaxed);
+        assert_eq!(
+            tracker.udp_quality_snapshot(),
+            UdpQualitySnapshot {
+                first_replies: 2,
+                setup_failures: 1,
+                unanswered_initials: 3,
+                quic_stalls: 4,
+                relay_failures: 5,
+            }
+        );
     }
 
     #[test]

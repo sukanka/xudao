@@ -245,10 +245,18 @@ impl Snapshot {
         match self {
             Self::Connections => {
                 let snapshot = state.engine.tracker().snapshot();
+                let quality = state.engine.tracker().udp_quality_snapshot();
                 let mut response = json!({
                     "downloadTotal": snapshot.download_total,
                     "uploadTotal": snapshot.upload_total,
                     "memory": rss.unwrap_or(0),
+                    "udpQuality": {
+                        "firstReplies": quality.first_replies,
+                        "setupFailures": quality.setup_failures,
+                        "unansweredInitials": quality.unanswered_initials,
+                        "quicStalls": quality.quic_stalls,
+                        "relayFailures": quality.relay_failures,
+                    },
                 });
                 response["connections"] = snapshot
                     .connections
