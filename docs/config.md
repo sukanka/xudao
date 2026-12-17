@@ -1032,33 +1032,42 @@ without substituting `DIRECT`. HTTP and SSH lack UDP, VLESS support depends on
 its mode and transport, and Hysteria2 and TUIC carry UDP natively.
 [ADR 0055](adr/0055-udp-group-routing.md)
 
-For UDP/443, automatic groups rank ready leaves (UDP-capable and out of
-cooldown) ahead of cooling ones, then favor HTTP-live members. An unpinned
-`url-test` follows its usual TCP choice for new application UDP/443 flows
+For UDP/443, the first pass decides when to use `DIRECT` and how to route
+infrastructure traffic, including DNS. It uses the latest result per outbound.
+A session's first reply counts for 60 seconds and can immediately supersede a
+30-second cooldown from a setup failure or [unanswered QUIC Initial retries](#54-udp-relay).
+This pass ignores post-reply QUIC stalls and relay failures.
+
+Automatic groups rank ready leaves (UDP-capable and out of cooldown) ahead
+of cooling ones, then favor HTTP-live members. For new application UDP/443
+flows, an unpinned `url-test` prefers its usual TCP choice in the first pass
 when that leaf is ready. A preferred [TCP backup](#automatic-group-stability)
 takes precedence over the saved live HTTP choice. Without either, `url-test`
 ranks live leaves by HTTP delay, then configured order, including unmeasured
 leaves.
 
 If that choice lacks UDP support, is cooling or is unavailable, `url-test`
-favors alternatives with a first UDP/443 reply in the last 60 seconds that
-is newer than any failure. Ties favor lower HTTP delay, then Hysteria2 or
-TUIC on cold starts, then configured order. `fallback` keeps configured order
-unless a preferred backup is eligible. `load-balance` keeps rotating. Other
-UDP ports retain their usual ranking. [ADR 0057](adr/0057-url-test-udp-443.md)
+favors alternatives with a recent first UDP/443 reply. Ties favor lower HTTP
+delay, then Hysteria2 or TUIC on cold starts, then configured order. `fallback`
+keeps configured order unless a preferred backup is eligible. `load-balance`
+keeps rotating. Other UDP ports retain their usual ranking.
+[ADR 0057](adr/0057-url-test-udp-443.md)
 
-Automatic groups track UDP/443 health per outbound from real traffic. Only
-the first failure per session starts or renews a 30-second cooldown. Late or
-concurrent replies cannot clear it. Failures include transient transport errors
-during setup or relay, UDP negotiation refusal during setup, and [unanswered
-QUIC Initial retries or a stall after a reply](#54-udp-relay). DNS and local
-socket or uplink policy errors, idle expiry, cancellation and queue pressure
-do not count. No active UDP probes run and HTTP health stays unchanged.
+Application UDP/443 also counts post-reply QUIC stalls and transient relay
+errors. Only the first failure per session starts or renews the outbound's
+separate 30-second application cooldown. No reply can clear it.
 
-DNS upstream selection over UDP/443 uses first replies and cooldowns from
-setup failures or unanswered Initials. It ignores application QUIC stalls and
-relay failures. In mixed groups, these transfer failures alone cannot switch
-application UDP/443 to `DIRECT` if the group would otherwise use a ready proxy.
+For application UDP/443, a second pass runs only if the first pass selects a
+proxy it considers ready while that proxy's application cooldown is active.
+It ranks proxies only, using application cooldowns and first replies newer
+than the latest failure. If none are ready, the original proxy stays selected.
+Only the first pass consumes round-robin turns, even in nested groups.
+
+UDP setup failures include timeouts, negotiation refusals and transient I/O
+or TLS transport errors such as `NetworkUnreachable` and `NetworkDown`.
+Unexpected EOF during setup, DNS errors, socket-policy errors, idle expiry,
+cancellation and queue pressure do not count. No active UDP probes run and
+HTTP health stays unchanged.
 
 ### Automatic group stability
 
@@ -2735,9 +2744,9 @@ tracker yields `connections: []`. The HTTP DELETE methods can still close all
 tracked connections or one by its ID.
 
 On all platforms, HTTP and WebSocket `/connections` snapshots include the
-top-level `udpQuality` object. Its five counters aggregate UDP/443 events in
-[automatic groups](#udp-routing-in-automatic-groups) for the lifetime of the
-engine and survive reloads.
+top-level `udpQuality` object. Its five counters aggregate application UDP/443
+events in [automatic groups](#udp-routing-in-automatic-groups) for the lifetime
+of the engine and survive reloads.
 
 | Counter              | Event                                                                                   |
 | -------------------- | --------------------------------------------------------------------------------------- |
