@@ -53,6 +53,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0036: VLESS REALITY client transport](0036-vless-reality-client.md)
 - [0055: UDP-aware automatic group routing](0055-udp-group-routing.md)
 - [0057: URL-test UDP/443 affinity](0057-url-test-udp-443.md)
+- [0065: Automatic proxy stability on weak links](0065-automatic-proxy-stability.md)
 
 ## Daemon
 
