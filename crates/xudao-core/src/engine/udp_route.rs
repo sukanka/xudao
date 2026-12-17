@@ -194,6 +194,7 @@ impl EngineState {
             outbound,
             groups,
             rule: rule.map(describe_rule),
+            tcp: None,
             udp,
         })
     }
@@ -319,8 +320,11 @@ impl<'a, 's> Planner<'a, 's> {
     ) -> Option<Choice<'a>> {
         let health = self.state.group_health_view(name, group);
         if matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback)
-            && let Some(choice) = self.selected.groups.get(name).filter(|c| c.explicit)
-            && let Some(candidate) = self.candidate(&choice.member, depth)
+            && let Some(member) = self.selected.fixed(name).or_else(|| {
+                self.now?;
+                tcp::preferred(group, health, self.selected)
+            })
+            && let Some(candidate) = self.candidate(member, depth)
             && candidate.availability == Availability::Ready
             && self.state.outbound_health(candidate.name, health).0 < health.max_failed_times
         {

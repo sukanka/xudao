@@ -78,6 +78,7 @@ mod process_tests;
 pub mod profile;
 #[cfg(target_os = "linux")]
 mod quality;
+mod tcp;
 mod udp_relay;
 mod udp_route;
 
@@ -422,6 +423,7 @@ struct Route<'a> {
     outbound: &'a ProxyOutbound,
     groups: Vec<String>,
     rule: Option<String>,
+    tcp: Option<tcp::Retry<'a>>,
     udp: Option<udp_route::Feedback<'a>>,
 }
 
@@ -459,6 +461,7 @@ struct GroupHealthPlan {
     /// Provider-owned nodes that require a distinct check for this group.
     overrides: BTreeSet<String>,
     observations: HealthState,
+    tcp_preference: arc_swap::ArcSwapOption<tcp::Preference>,
 }
 
 #[derive(Clone, Copy)]
@@ -2411,6 +2414,7 @@ impl EngineState {
                     shared_providers,
                     overrides,
                     observations: HealthState::new(),
+                    tcp_preference: arc_swap::ArcSwapOption::empty(),
                 },
             );
         }
@@ -2507,6 +2511,7 @@ impl EngineState {
                 outbound: &leaf.proxy,
                 groups: Vec::new(),
                 rule: None,
+                tcp: None,
                 udp: None,
             });
         }
@@ -2524,6 +2529,7 @@ impl EngineState {
                     outbound,
                     groups: Vec::new(),
                     rule: None,
+                    tcp: None,
                     udp: None,
                 })
             }
@@ -2724,13 +2730,14 @@ impl EngineState {
 
     fn resolve_flow_route(&self, name: &str, rule: Option<&Rule>) -> Option<Route<'_>> {
         let mut groups = Vec::new();
-        let (outbound_name, outbound) =
-            self.walk_route(name, 0, &self.group_selection.load(), &mut |group| {
-                groups.push(group.to_owned())
-            })?;
+        let selected = self.group_selection.load();
+        let (outbound_name, outbound) = self.walk_route(name, 0, &selected, &mut |group| {
+            groups.push(group.to_owned())
+        })?;
         Some(Route {
             outbound_name,
             outbound,
+            tcp: tcp::Retry::capture(self, &groups, outbound, &selected),
             groups,
             rule: rule.map(describe_rule),
             udp: None,
@@ -2780,7 +2787,9 @@ impl EngineState {
         let first = group.members.first()?;
         let health = self.group_health_view(canonical, group);
         self.activate_group(canonical);
-        let preference = selected.preference(canonical, group);
+        let preference = selected
+            .preference(canonical, group)
+            .or_else(|| tcp::preferred(group, health, selected));
         let alive =
             |member: &str| self.member_alive(member, 0, health, preference.map(|_| selected));
         if let Some(member) = preference.filter(|member| alive(member)) {
@@ -3906,7 +3915,14 @@ impl Engine {
 async fn setup_outbound<T>(
     connect: impl Future<Output = xudao_proxy::Result<T>>,
 ) -> xudao_proxy::Result<T> {
-    tokio::time::timeout(OUTBOUND_SETUP_TIMEOUT, connect)
+    setup_until(Instant::now() + OUTBOUND_SETUP_TIMEOUT, connect).await
+}
+
+async fn setup_until<T>(
+    deadline: Instant,
+    connect: impl Future<Output = xudao_proxy::Result<T>>,
+) -> xudao_proxy::Result<T> {
+    timeout_at(deadline, connect)
         .await
         .map_err(|_| ProxyError::Timeout("outbound setup [outbound-setup-timeout]".into()))?
 }
@@ -3994,43 +4010,96 @@ impl EngineState {
         let (mut flow, mut route) = self
             .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
             .await?;
-        let outbound = route.outbound_name;
-        tracing::debug!(
-            %peer,
-            target = %TcpTarget(&flow.target),
-            host = flow.host.as_deref()
-                .filter(|host| Some(*host) != flow.target.domain())
-                .map(|host| tracing::field::display(tcp_log_host(host))),
-            rule = %route.rule.as_deref().unwrap_or("-"),
-            groups = ?route.groups,
-            %outbound,
-            "TCP route"
-        );
-        let tracked = flow.track(
-            &self.shared.tracker,
-            &mut route,
-            &meta,
-            ConnectionNetwork::Tcp,
-            inbound_type,
-        );
-        let target = &flow.target;
-        let destination = TcpTarget(target);
-        let failure = |error: &ProxyError, message| {
-            log_tcp_failure(peer, &destination, Some(outbound), error, message);
+        let log_route = |flow: &domain::FlowTarget, route: &Route<'_>| {
+            tracing::debug!(
+                %peer,
+                target = %TcpTarget(&flow.target),
+                host = flow.host.as_deref()
+                    .filter(|host| Some(*host) != flow.target.domain())
+                    .map(|host| tracing::field::display(tcp_log_host(host))),
+                rule = %route.rule.as_deref().unwrap_or("-"),
+                groups = ?route.groups,
+                outbound = %route.outbound_name,
+                "TCP route"
+            );
         };
-        let relay = async {
+        let tracker = &self.shared.tracker;
+        let retry = route.tcp.take().filter(|_| port != 53);
+        let mut backup = None;
+        let deadline = Instant::now() + OUTBOUND_SETUP_TIMEOUT;
+        let (tracked, remote) = loop {
+            let outbound = route.outbound_name;
+            let first = retry.filter(|_| backup.is_none());
+            // Tracking takes the chain, rule and host even when at capacity.
+            // Preserve them only for a possible second registration.
+            let saved =
+                first.map(|_| (flow.host.clone(), route.rule.clone(), route.groups.clone()));
+            if saved.is_none() {
+                log_route(&flow, &route);
+            }
+            let close_all = tracker.all_closed();
+            let tracked = flow.track(
+                tracker,
+                &mut route,
+                &meta,
+                ConnectionNetwork::Tcp,
+                inbound_type,
+            );
+            if let Some(metadata) = saved {
+                (flow.host, route.rule, route.groups) = metadata;
+            }
+            let target = &flow.target;
             #[cfg(target_os = "linux")]
             let timing = self
                 .shared
                 .isolated_policy()
                 .map(|paths| (paths, Instant::now()));
-            let setup = setup_outbound(route.outbound.connect(target, &self.dialer)).await;
+            let connect = route.outbound.connect(target, &self.dialer);
+            let setup = setup_until(deadline, tcp::attempt(first, outbound, connect));
+            let result = tcp::while_open(tracked.as_ref(), close_all, setup).await;
+            if first.is_some() && !matches!(result, Some(Ok(tcp::Attempt::Retry(_)))) {
+                log_route(&flow, &route);
+            }
+            let Some(result) = result else {
+                tracing::debug!(%peer, target = %TcpTarget(target), %outbound, "connection closed through the API");
+                return Ok(());
+            };
+            let setup = match result {
+                Ok(tcp::Attempt::Retry(next)) => {
+                    tracing::debug!(%peer, target = %TcpTarget(target), previous = %outbound, outbound = %next.name, "retrying TCP setup");
+                    route.outbound_name = next.name;
+                    route.outbound = next.outbound;
+                    self.activate_provider_node(next.name);
+                    backup = Some(next);
+                    continue;
+                }
+                Ok(tcp::Attempt::Connected(remote)) => Ok(remote),
+                Err(error) => Err(error),
+            };
             #[cfg(target_os = "linux")]
             let setup = match timing {
                 Some((paths, started)) => paths.tcp_setup(target, &route, started, setup),
                 None => setup,
             };
-            let remote = setup.inspect_err(|error| failure(error, "TCP connect failed"))?;
+            let remote = setup.inspect_err(|error| {
+                log_tcp_failure(
+                    peer,
+                    TcpTarget(target),
+                    Some(outbound),
+                    error,
+                    "TCP connect failed",
+                );
+            })?;
+            if let (Some(retry), Some(backup)) = (retry, backup) {
+                retry.confirm(&backup);
+            }
+            break (tracked, remote);
+        };
+        let outbound = route.outbound_name;
+        drop(route);
+        drop(flow.host);
+        let destination = TcpTarget(&flow.target);
+        let relay = async {
             match &tracked {
                 Some(connection) => {
                     xudao_proxy::relay::relay_counted(
@@ -4043,7 +4112,15 @@ impl EngineState {
                 }
                 None => xudao_proxy::relay::relay(stream, remote).await,
             }
-            .inspect_err(|error| failure(error, "TCP relay failed"))
+            .inspect_err(|error| {
+                log_tcp_failure(
+                    peer,
+                    &destination,
+                    Some(outbound),
+                    error,
+                    "TCP relay failed",
+                )
+            })
         };
         let (uplink, downlink) = match &tracked {
             Some(connection) => tokio::select! {

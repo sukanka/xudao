@@ -199,6 +199,7 @@ struct Inner {
 pub struct Tracker {
     inner: Mutex<Inner>,
     max_connections: usize,
+    close_all: Notify,
 }
 
 impl Tracker {
@@ -211,6 +212,7 @@ impl Tracker {
                 finished_download: 0,
             }),
             max_connections: max_connections.max(1),
+            close_all: Notify::new(),
         }
     }
 
@@ -364,9 +366,15 @@ impl Tracker {
         }
     }
 
+    /// A full tracker has no per-connection ID to cancel during TCP setup.
+    pub(crate) fn all_closed(&self) -> impl Future<Output = ()> + '_ {
+        self.close_all.notified()
+    }
+
     /// Request that all tracked connections stop relaying.
     pub fn close_all(&self) {
         let records: Vec<_> = lock(&self.inner).active.values().cloned().collect();
+        self.close_all.notify_waiters();
         for record in records {
             record.close();
         }
