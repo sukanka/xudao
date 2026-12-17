@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use rsteria2::{Config, DuplexStream, HysteriaClient};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::OnceCell;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::BoxedStream;
 use crate::dialer::Dialer;
@@ -196,13 +196,12 @@ impl Hysteria2Outbound {
         timeout(UDP_OPEN_TIMEOUT, async {
             let mut slot = self.shared.slot(dialer);
             let mut client = self.shared.client(&slot).await?;
-            // A waiter can wake after its connection closed. rsteria2's udp()
-            // only checks the UDP capability negotiated during authentication.
+            // A waiter can wake after its connection closed. Retry once on a fresh slot.
             if client.connection().close_reason().is_some() {
                 slot = self.shared.slot(dialer);
                 client = self.shared.client(&slot).await?;
                 if let Some(reason) = client.connection().close_reason() {
-                    return Err(connect_error(reason.into()));
+                    return Err(udp_error(reason.into()));
                 }
             }
             if !client.udp_enabled() {
@@ -210,10 +209,12 @@ impl Hysteria2Outbound {
                     "hysteria2: UDP relay not enabled by server".into(),
                 ));
             }
-            let session = client.udp().map_err(connect_error)?;
+            let session = client.udp().map_err(udp_error)?;
             Ok(Box::new(DatagramSession {
                 session,
                 target: target.authority(),
+                unanswered_send: None,
+                max_idle_timeout: self.shared.config.quic.max_idle_timeout,
                 _slot: slot,
             }) as Box<dyn UdpSession>)
         })
@@ -394,9 +395,45 @@ impl AsyncWrite for TcpStream {
     }
 }
 
+// Only an authenticated UDP relay reaches here. A peer close during the
+// handshake can instead be a certificate or authentication failure.
+fn udp_error(error: rsteria2::Error) -> ProxyError {
+    use quinn::{ConnectionError, TransportErrorCode as Code};
+    use rsteria2::Error::Connection;
+
+    // Omit peer-supplied close text and keep protocol and TLS alerts terminal.
+    let lost = || {
+        io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "hysteria2: QUIC connection lost",
+        )
+        .into()
+    };
+    let code = match error {
+        Connection(ConnectionError::TimedOut | ConnectionError::Reset) => {
+            return connect_error(error);
+        }
+        Connection(ConnectionError::ApplicationClosed(_)) => return lost(),
+        Connection(ConnectionError::ConnectionClosed(close)) => close.error_code,
+        Connection(ConnectionError::TransportError(error)) => error.code,
+        Connection(ConnectionError::LocallyClosed) => {
+            return ProxyError::Io(io::ErrorKind::NotConnected.into());
+        }
+        _ => return ProxyError::Protocol(format!("hysteria2: {error}")),
+    };
+    match code {
+        Code::NO_ERROR | Code::INTERNAL_ERROR | Code::CONNECTION_REFUSED | Code::NO_VIABLE_PATH => {
+            lost()
+        }
+        _ => ProxyError::Protocol(format!("hysteria2: QUIC transport error {code}")),
+    }
+}
+
 struct DatagramSession {
     session: rsteria2::UdpSession,
     target: String,
+    unanswered_send: Option<Instant>,
+    max_idle_timeout: Duration,
     _slot: Arc<ClientSlot>,
 }
 
@@ -405,15 +442,32 @@ impl UdpSession for DatagramSession {
     async fn send(&mut self, payload: &[u8]) -> Result<()> {
         self.session
             .send(payload, &self.target)
-            .map_err(|error| ProxyError::Protocol(format!("hysteria2: {error}")))
+            .map_err(udp_error)?;
+        self.unanswered_send = Some(Instant::now());
+        Ok(())
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        self.session
-            .recv()
-            .await
-            .map(|(payload, _source)| payload)
-            .map_err(|error| ProxyError::Protocol(format!("hysteria2: {error}")))
+        match self.session.recv().await {
+            Ok((payload, _source)) => {
+                self.unanswered_send = None;
+                Ok(payload)
+            }
+            // The outer QUIC idle timer can expire before the UDP relay's.
+            // A quiet session supplies no evidence of a failed transfer.
+            Err(rsteria2::Error::Connection(quinn::ConnectionError::TimedOut))
+                if self
+                    .unanswered_send
+                    .is_none_or(|sent| sent.elapsed() >= self.max_idle_timeout) =>
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "hysteria2: idle QUIC connection expired",
+                )
+                .into())
+            }
+            Err(error) => Err(udp_error(error)),
+        }
     }
 }
 
@@ -632,6 +686,119 @@ mod tests {
     async fn assert_pending(mut open: Pin<&mut impl Future>) {
         let poll = std::future::poll_fn(|cx| Poll::Ready(open.as_mut().poll(cx))).await;
         assert!(poll.is_pending());
+    }
+
+    #[tokio::test]
+    async fn cached_client_drains_udp_replies_and_wakes_receivers_on_quic_close() -> TestResult {
+        let (endpoint, Outbound::Hysteria2(outbound), target) = loopback_outbound()? else {
+            unreachable!()
+        };
+        let (dialer, _) = loopback_dialer(1);
+        timeout(Duration::from_secs(5), async {
+            let (peer, session) =
+                tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &dialer));
+            let (peer, _h3) = peer?;
+            let mut session = session?;
+            let slot = outbound.shared.slot(&dialer);
+            let client = outbound.shared.client(&slot).await?;
+            let mut queued = client.udp()?;
+
+            // Wait for a second echo so the first has reached the receive loop before close.
+            queued.send(b"queued", &target.authority())?;
+            peer.send_datagram(peer.read_datagram().await?)?;
+            session.send(b"ready").await?;
+            peer.send_datagram(peer.read_datagram().await?)?;
+            assert_eq!(session.recv().await?, b"ready");
+
+            let mut pending = session.recv();
+            assert_pending(Pin::new(&mut pending)).await;
+            peer.close(0u32.into(), b"shutdown");
+            client.connection().closed().await;
+            assert!(matches!(
+                pending.await,
+                Err(ProxyError::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset
+            ));
+            assert_eq!(queued.recv().await?.0, b"queued");
+            assert!(matches!(
+                queued.recv().await,
+                Err(rsteria2::Error::Connection(
+                    quinn::ConnectionError::ApplicationClosed(_)
+                ))
+            ));
+            assert!(matches!(
+                session.send(b"closed").await,
+                Err(ProxyError::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset
+            ));
+            assert!(matches!(
+                client.udp(),
+                Err(rsteria2::Error::Connection(
+                    quinn::ConnectionError::ApplicationClosed(_)
+                ))
+            ));
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn idle_quic_expiry_is_neutral_for_a_quiet_udp_session() -> TestResult {
+        let (endpoint, Outbound::Hysteria2(mut outbound), target) = loopback_outbound()? else {
+            unreachable!()
+        };
+        let quic = &mut Arc::get_mut(&mut outbound.shared)
+            .expect("new outbound")
+            .config
+            .quic;
+        quic.max_idle_timeout = Duration::from_millis(300);
+        let (dialer, _) = loopback_dialer(1);
+        timeout(Duration::from_secs(5), async {
+            let (peer, session) =
+                tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &dialer));
+            let (peer, _h3) = peer?;
+            let mut session = session?;
+            session.send(b"one way").await?;
+            assert!(peer.read_datagram().await?.ends_with(b"one way"));
+            let error = session
+                .recv()
+                .await
+                .expect_err("idle QUIC connection expired");
+            assert!(!error.is_transient_transport());
+            assert!(matches!(error, ProxyError::Io(e) if e.kind() == io::ErrorKind::NotConnected));
+            Ok(())
+        })
+        .await?
+    }
+
+    #[test]
+    fn udp_transport_failures_exclude_local_shutdown_and_tls_alerts() {
+        use quinn::{ConnectionError, TransportErrorCode};
+        let failure = |reason: ConnectionError| udp_error(reason.into());
+        assert!(matches!(
+            failure(ConnectionError::TimedOut),
+            ProxyError::Timeout(_)
+        ));
+        assert!(failure(ConnectionError::Reset).is_transient_transport());
+        assert!(!failure(ConnectionError::LocallyClosed).is_transient_transport());
+        let alert = ConnectionError::TransportError(TransportErrorCode::crypto(42).into());
+        assert!(!failure(alert).is_transient_transport());
+    }
+
+    #[tokio::test]
+    async fn udp_send_rejects_a_header_larger_than_the_datagram_limit() -> TestResult {
+        let (endpoint, outbound, _) = loopback_outbound()?;
+        let (dialer, _) = loopback_dialer(1);
+        let target = Target::parse_authority(&format!("{}:53", "a".repeat(2040)))?;
+        timeout(Duration::from_secs(5), async {
+            let (peer, session) =
+                tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &dialer));
+            let _peer = peer?;
+            assert!(matches!(
+                session?.send(b"data").await,
+                Err(ProxyError::Protocol(_))
+            ));
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]

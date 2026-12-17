@@ -71,11 +71,11 @@ impl HysteriaClient {
         Ok(stream)
     }
 
-    /// Open a new UDP relay session. Returns an error if the server did not
-    /// advertise UDP support during authentication.
+    /// Open a new UDP relay session. Returns an error if the connection closed
+    /// or the server did not advertise UDP support during authentication.
     pub fn udp(&self) -> Result<UdpSession> {
         match &self.udp_sm {
-            Some(sm) => Ok(sm.new_session()),
+            Some(sm) => sm.new_session(),
             None => Err(Error::Protocol("UDP relay not enabled by server".into())),
         }
     }
