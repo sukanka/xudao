@@ -1,26 +1,68 @@
 use std::sync::atomic::AtomicI64;
 
 use super::*;
+use crate::tracker::UdpQuality;
 
 const COOLDOWN_MS: i64 = 30_000;
 const REPLY_MS: i64 = 60_000;
+const FAILURE_WINDOW_MS: i64 = 60_000;
 
-/// One monotonic deadline per capable leaf. Its sign distinguishes a reply
-/// from a cooldown, so concurrent flows always see one complete observation.
-#[derive(Default)]
-pub(super) struct UdpHealth(AtomicI64);
+/// Monotonic milliseconds since the shared epoch. Replies never end a cooldown.
+pub(super) struct UdpHealth {
+    last_reply: AtomicI64,
+    last_failure: AtomicI64,
+    previous_failure: AtomicI64,
+}
+
+impl Default for UdpHealth {
+    fn default() -> Self {
+        Self {
+            last_reply: AtomicI64::new(i64::MIN),
+            last_failure: AtomicI64::new(i64::MIN),
+            previous_failure: AtomicI64::new(i64::MIN),
+        }
+    }
+}
 
 impl UdpHealth {
     pub(super) fn inherit(&self, previous: &Self) {
-        self.0
-            .store(previous.0.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.last_reply.store(
+            previous.last_reply.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.previous_failure.store(
+            previous.previous_failure.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.last_failure.store(
+            previous.last_failure.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn record_failure(&self, now: i64) {
+        // Keep the two newest samples even when reports arrive out of order
+        // or two different sessions fail in the same millisecond.
+        let last = self.last_failure.fetch_max(now, Ordering::Relaxed);
+        self.previous_failure
+            .fetch_max(last.min(now), Ordering::Relaxed);
+    }
+
+    fn repeatedly_failing(&self, now: i64) -> bool {
+        self.previous_failure.load(Ordering::Relaxed) > now - FAILURE_WINDOW_MS
+            && self.last_failure.load(Ordering::Relaxed) > now - COOLDOWN_MS
     }
 
     fn status(&self, now: i64) -> (Availability, bool) {
-        match self.0.load(Ordering::Relaxed) {
-            until if until < -now => (Availability::Cooling, false),
-            until => (Availability::Ready, until > now),
+        let failed = self.last_failure.load(Ordering::Relaxed);
+        if failed > now - COOLDOWN_MS {
+            return (Availability::Cooling, false);
         }
+        let replied = self.last_reply.load(Ordering::Relaxed);
+        (
+            Availability::Ready,
+            replied > failed && replied > now - REPLY_MS,
+        )
     }
 }
 
@@ -29,40 +71,54 @@ pub(super) struct Feedback<'a> {
     revision: u64,
     pub(super) stalled_selection: OnceLock<Arc<Selections>>,
     health: &'a UdpHealth,
+    outbound: &'a str,
+    failed: AtomicBool,
     group: &'a str,
     member_depth: usize,
 }
 
 impl Feedback<'_> {
+    fn quality(&self) -> &UdpQuality {
+        &self.state.shared.tracker.udp_quality
+    }
+
     pub(super) fn on_setup_error(&self, error: &ProxyError) {
-        // DNS and socket policy failures say nothing about this leaf's UDP path.
-        let unavailable = match error {
-            ProxyError::Io(error) => xudao_common::net::is_transient_connection_error(error.kind()),
-            ProxyError::Tls(_, error) => {
-                xudao_common::net::is_transient_connection_error(error.kind())
-            }
-            ProxyError::Timeout(_) | ProxyError::Unsupported(_) => true,
-            _ => false,
-        };
-        if unavailable {
-            self.cool_down();
+        // An otherwise capable peer can refuse UDP during negotiation.
+        if matches!(error, ProxyError::Unsupported(_)) || transient_transport_error(error) {
+            self.fail(&self.quality().setup_failures);
         }
     }
 
-    fn cool_down(&self) {
-        let until = self.state.udp_now() + COOLDOWN_MS;
-        self.health.0.store(-until, Ordering::Relaxed);
+    fn fail(&self, counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+        // A stall followed by a transport error is still one failed session.
+        if !self.failed.swap(true, Ordering::Relaxed) {
+            self.health.record_failure(self.state.udp_now());
+        }
     }
 }
 
 impl udp::UdpObserver for Feedback<'_> {
     fn on_reply(&self) {
-        let until = self.state.udp_now() + REPLY_MS;
-        self.health.0.store(until, Ordering::Relaxed);
+        self.quality().first_replies.fetch_add(1, Ordering::Relaxed);
+        self.health
+            .last_reply
+            .fetch_max(self.state.udp_now(), Ordering::Relaxed);
+    }
+
+    fn on_quic_stall(&self) {
+        self.fail(&self.quality().quic_stalls);
+        tracing::debug!(outbound = %self.outbound, "[udp-quic-stall] suspected QUIC stall after a reply, keeping the established UDP session");
+    }
+
+    fn on_relay_error(&self, error: &ProxyError) {
+        if transient_transport_error(error) {
+            self.fail(&self.quality().relay_failures);
+        }
     }
 
     fn on_unanswered_initials(&self) -> bool {
-        self.cool_down();
+        self.fail(&self.quality().unanswered_initials);
         // A concurrent flow may have cooled a backup since admission. Re-rank
         // from the first automatic group without consuming a turn or waking probes.
         let selected = self.state.group_selection.load();
@@ -181,6 +237,55 @@ impl EngineState {
         self.shared.udp_epoch.elapsed().as_millis() as i64
     }
 
+    /// Check the actual application UDP winner without activating probes, taking
+    /// a rotation, or publishing a preference that could outlive the cooldown.
+    pub(super) fn udp_alternative<'a>(
+        &self,
+        name: &str,
+        group: &'a ProxyGroup,
+        selected: &Selections,
+        member_depth: usize,
+        winner: &str,
+    ) -> Option<&'a String> {
+        #[cfg(target_os = "linux")]
+        if self.shared.isolated_exec {
+            return None;
+        }
+        if group.kind != GroupKind::UrlTest
+            || group.members.len() < 2
+            || selected.fixed(name).is_some()
+        {
+            return None;
+        }
+        let (_, leaf) = self.find_runtime(winner)?;
+        if matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
+            || !leaf.udp.as_ref()?.repeatedly_failing(self.udp_now())
+            || !group
+                .members
+                .iter()
+                .any(|member| member.eq_ignore_ascii_case(winner))
+        {
+            return None;
+        }
+        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application);
+        let next = plan.automatic(name, group, member_depth, false)?.candidate;
+        let health = self.group_health_view(name, group);
+        if next.via.is_some()
+            || next.availability != Availability::Ready
+            || matches!(
+                next.leaf.proxy,
+                ProxyOutbound::Direct | ProxyOutbound::Reject
+            )
+            || self.outbound_health(next.name, health).0 >= health.max_failed_times
+        {
+            return None;
+        }
+        group
+            .members
+            .iter()
+            .find(|member| member.eq_ignore_ascii_case(next.name))
+    }
+
     pub(super) fn resolve_udp_route(
         &self,
         name: &str,
@@ -260,6 +365,8 @@ impl EngineState {
                 revision: selected.revision,
                 stalled_selection: OnceLock::new(),
                 health,
+                outbound: next.name,
+                failed: AtomicBool::new(false),
                 group: name,
                 member_depth,
             });

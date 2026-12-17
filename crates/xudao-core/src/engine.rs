@@ -2492,6 +2492,8 @@ impl EngineState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RoutePurpose {
     Application,
+    /// Below another automatic group, keep TCP preferences but never change exits for UDP.
+    NestedApplication,
     Infrastructure,
     Preview,
 }
@@ -2812,7 +2814,18 @@ impl EngineState {
         let (canonical, group) = self.find_group(name)?;
         let member = self.choose_member(canonical, group, purpose, selected)?;
         on_group(canonical);
-        self.walk_tcp(&member, depth + 1, selected, purpose, on_group)
+        let (member, purpose) = if purpose == RoutePurpose::Application
+            && group.kind != GroupKind::Select
+        {
+            let alternative = self.udp_alternative(canonical, group, selected, depth + 1, &member);
+            (
+                alternative.unwrap_or(&member),
+                RoutePurpose::NestedApplication,
+            )
+        } else {
+            (&member, purpose)
+        };
+        self.walk_tcp(member, depth + 1, selected, purpose, on_group)
     }
 
     fn choose_member(
@@ -2828,9 +2841,9 @@ impl EngineState {
         let preference = selected
             .preference(canonical, group)
             .or_else(|| match purpose {
-                RoutePurpose::Application | RoutePurpose::Preview => {
-                    tcp::preferred(group, health, selected)
-                }
+                RoutePurpose::Application
+                | RoutePurpose::NestedApplication
+                | RoutePurpose::Preview => tcp::preferred(group, health, selected),
                 RoutePurpose::Infrastructure => None,
             });
         let alive =
@@ -3309,7 +3322,12 @@ impl EngineState {
     fn group_now(&self, name: &str) -> Option<String> {
         let (canonical, group) = self.find_group(name)?;
         let selected = self.group_selection.load();
-        self.choose_member(canonical, group, RoutePurpose::Preview, &selected)
+        let member = self.choose_member(canonical, group, RoutePurpose::Preview, &selected)?;
+        Some(
+            self.udp_alternative(canonical, group, &selected, 1, &member)
+                .cloned()
+                .unwrap_or(member),
+        )
     }
 
     fn activate_health(&self, name: &str) -> HealthView<'_> {
@@ -3969,6 +3987,19 @@ impl Engine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
         update(&self.current())
+    }
+}
+
+fn transient_transport_error(error: &ProxyError) -> bool {
+    use std::io::ErrorKind::{NetworkDown, NetworkUnreachable, UnexpectedEof};
+
+    match error {
+        ProxyError::Dns { .. } => false,
+        // Local uplink policy can return NetworkUnreachable (E_TUN_EGRESS).
+        ProxyError::Io(e) if matches!(e.kind(), NetworkUnreachable | NetworkDown) => false,
+        // A peer can close during a handshake or drop a UDP control stream.
+        ProxyError::Io(e) if e.kind() == UnexpectedEof => true,
+        _ => error.is_transient_transport(),
     }
 }
 
