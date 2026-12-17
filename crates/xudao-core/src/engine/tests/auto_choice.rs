@@ -81,6 +81,78 @@ fn url_test_tracks_automatic_winner_while_fixed_and_restores_after_recovery() {
     assert_eq!(engine.group_now("auto").as_deref(), Some(DIRECT));
 }
 
+#[test]
+fn url_test_refresh_ignores_a_spike_and_a_dip_but_tracks_sustained_changes() {
+    let mut config = Config::default();
+    let mut auto = group("auto", GroupKind::UrlTest);
+    auto.tolerance_ms = Some(10);
+    config.groups.insert("auto".into(), auto);
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    for (direct, reject, expected) in [
+        (100, 200, DIRECT),
+        (100, 200, DIRECT),
+        (900, 200, DIRECT),
+        (100, 200, DIRECT),
+        (100, 1, DIRECT),
+        (100, 90, DIRECT), // The median is exactly within tolerance.
+        (100, 80, REJECT),
+    ] {
+        engine.health().record(DIRECT, Some(direct));
+        engine.health().record(REJECT, Some(reject));
+        state.refresh_url_test("auto");
+        assert_eq!(engine.group_now("auto").as_deref(), Some(expected));
+        assert_eq!(engine.delay("auto"), Some(direct.min(reject)));
+    }
+    let entry = engine.health_entry(REJECT).unwrap();
+    assert_eq!(entry.delay, Some(80));
+    let delays = entry.history.iter().map(|probe| probe.delay);
+    assert!(delays.eq([200, 200, 200, 200, 1, 90, 80].map(Some)));
+}
+
+#[test]
+fn url_test_ranks_local_observations_without_waking_nested_checks() {
+    let mut config = Config::default();
+    config.proxy_providers.insert(
+        "sub".into(),
+        proxy_provider(
+            vec![DIRECT.into()],
+            HealthCheckConfig {
+                enabled: true,
+                lazy: Some(true),
+                ..Default::default()
+            },
+        ),
+    );
+    let mut inner = ProxyGroup::new("Inner", GroupKind::UrlTest, vec![DIRECT.into()]);
+    inner.lazy = Some(true);
+    config.groups.insert("Inner".into(), inner);
+    config.groups.insert(
+        "auto".into(),
+        ProxyGroup::new(
+            "auto",
+            GroupKind::UrlTest,
+            vec!["Inner".into(), REJECT.into()],
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.health().record(DIRECT, Some(400));
+    engine.health().record(REJECT, Some(100));
+    let local = &state.group_health["auto"].observations;
+    for delay in [10, 20, 900] {
+        local.record(DIRECT, Some(delay));
+    }
+    state.refresh_url_test("auto");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("Inner"));
+    let inner = state.group_health["Inner"].activation.as_ref().unwrap();
+    let provider = state.provider_health["sub"].activation.as_ref().unwrap();
+    assert!(!inner.is_active());
+    assert!(!provider.is_active());
+    assert_eq!(engine.delay("auto"), Some(100));
+    assert_eq!(engine.delay(DIRECT), Some(400));
+}
+
 #[tokio::test]
 async fn nested_preferences_drive_tcp_chains_delays_and_dashboard_probes() {
     let mut config = Config::default();

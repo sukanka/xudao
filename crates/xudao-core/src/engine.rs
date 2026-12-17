@@ -2895,14 +2895,20 @@ impl EngineState {
         }
     }
 
-    fn outbound_health(&self, canonical: &str, health: HealthView<'_>) -> (u32, Option<u32>) {
-        if let Some(plan) = health
+    fn outbound_observations<'a>(
+        &'a self,
+        canonical: &str,
+        health: HealthView<'a>,
+    ) -> &'a HealthState {
+        health
             .group
             .filter(|plan| plan.overrides.contains(canonical))
-        {
-            return plan.observations.status(canonical);
-        }
-        self.shared.health.status(canonical)
+            .map_or(&self.shared.health, |plan| &plan.observations)
+    }
+
+    fn outbound_health(&self, canonical: &str, health: HealthView<'_>) -> (u32, Option<u32>) {
+        self.outbound_observations(canonical, health)
+            .status(canonical)
     }
 
     fn member_alive(
@@ -2946,13 +2952,26 @@ impl EngineState {
         health: HealthView<'_>,
         selected: &Selections,
     ) -> Option<u32> {
+        self.member_delay_by(name, depth, health, selected, |observations, name| {
+            observations.status(name).1
+        })
+    }
+
+    fn member_delay_by(
+        &self,
+        name: &str,
+        depth: usize,
+        health: HealthView<'_>,
+        selected: &Selections,
+        delay: impl Fn(&HealthState, &str) -> Option<u32> + Copy,
+    ) -> Option<u32> {
         if depth > 16 {
             return None;
         }
         let global = self.implicit_global_member(name, selected);
         let name = global.as_deref().unwrap_or(name);
         if let Some((canonical, _)) = self.find_outbound(name) {
-            return self.outbound_health(canonical, health).1;
+            return delay(self.outbound_observations(canonical, health), canonical);
         }
         let (canonical, group) = self.find_group(name)?;
         if health.activate_nested_groups {
@@ -2962,30 +2981,24 @@ impl EngineState {
         let alive = |member: &str| {
             self.member_alive(member, depth + 1, health, preference.map(|_| selected))
         };
+        let nested_delay =
+            |member: &String| self.member_delay_by(member, depth + 1, health, selected, delay);
         if let Some(member) = preference.filter(|member| alive(member)) {
-            return self.member_delay(member, depth + 1, health, selected);
+            return nested_delay(member);
         }
         match group.kind {
-            GroupKind::Select => {
-                let member = selected.member(canonical, group)?;
-                self.member_delay(member, depth + 1, health, selected)
-            }
+            GroupKind::Select => selected.member(canonical, group).and_then(nested_delay),
             GroupKind::Fallback => group
                 .members
                 .iter()
                 .find(|member| alive(member))
-                .and_then(|member| self.member_delay(member, depth + 1, health, selected))
-                .or_else(|| {
-                    group
-                        .members
-                        .first()
-                        .and_then(|member| self.member_delay(member, depth + 1, health, selected))
-                }),
+                .and_then(nested_delay)
+                .or_else(|| group.members.first().and_then(nested_delay)),
             GroupKind::UrlTest | GroupKind::LoadBalance => group
                 .members
                 .iter()
                 .filter(|member| alive(member))
-                .filter_map(|member| self.member_delay(member, depth + 1, health, selected))
+                .filter_map(nested_delay)
                 .min(),
         }
     }
@@ -3614,35 +3627,33 @@ impl EngineState {
             return;
         }
         let selected = self.group_selection.load();
-        let fastest = group
-            .members
-            .iter()
-            .filter(|member| self.member_alive(member, 0, health, None))
-            .filter_map(|member| {
-                self.member_delay(member, 0, health, &selected)
-                    .map(|delay| (member.clone(), delay))
-            })
-            .min_by_key(|(_, delay)| *delay);
+        let current = self.shared.health.selected(canonical);
+        let mut current_delay = None;
+        let mut fastest: Option<(&str, u32)> = None;
+        for member in &group.members {
+            let saved = current
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(member));
+            let Some(delay) =
+                self.member_delay_by(member, 0, health, &selected, HealthState::url_test_delay)
+            else {
+                continue;
+            };
+            if saved {
+                current_delay = Some(delay);
+            }
+            if fastest.is_none_or(|(_, best)| delay < best) {
+                fastest = Some((member, delay));
+            }
+        }
         let Some((fastest_member, fastest_delay)) = fastest else {
             return;
         };
         let tolerance = u32::try_from(group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS))
             .unwrap_or(u32::MAX);
-        let chosen = self
-            .shared
-            .health
-            .selected(canonical)
-            .and_then(|current| {
-                if !self.member_alive(&current, 0, health, None) {
-                    return None;
-                }
-                let current_delay = self
-                    .member_delay(&current, 0, health, &selected)
-                    .unwrap_or(u32::MAX);
-                (current_delay <= fastest_delay.saturating_add(tolerance)).then_some(current)
-            })
-            .unwrap_or(fastest_member);
-        self.shared.health.set_selected(canonical, &chosen);
+        if current_delay.is_none_or(|delay| delay > fastest_delay.saturating_add(tolerance)) {
+            self.shared.health.set_selected(canonical, fastest_member);
+        }
     }
 }
 

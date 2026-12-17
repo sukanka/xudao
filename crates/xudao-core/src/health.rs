@@ -130,6 +130,27 @@ impl HealthState {
             .unwrap_or_default()
     }
 
+    /// Rank only the current run of successes. A failed latest probe has no rank.
+    pub(crate) fn url_test_delay(&self, name: &str) -> Option<u32> {
+        let entries = read_lock(&self.entries);
+        let mut delays = entries
+            .get(name)?
+            .history
+            .iter()
+            .rev()
+            .map_while(|probe| probe.delay);
+        let latest = delays.next()?;
+        if let Some(previous) = delays.next()
+            && let Some(older) = delays.next()
+        {
+            let mut window = [latest, previous, older];
+            window.sort_unstable();
+            Some(window[1])
+        } else {
+            Some(latest)
+        }
+    }
+
     pub fn snapshot(&self) -> BTreeMap<String, MemberHealth> {
         read_lock(&self.entries).clone()
     }
@@ -245,6 +266,26 @@ mod tests {
             state.get("proxy").expect("entry").history.len(),
             MAX_HEALTH_HISTORY
         );
+    }
+
+    #[test]
+    fn url_test_delay_uses_only_the_latest_three_consecutive_successes() {
+        let state = HealthState::new();
+        assert_eq!(state.url_test_delay("proxy"), None);
+        for (probe, rank) in [
+            (Some(10), Some(10)),
+            (Some(20), Some(20)),
+            (Some(5), Some(10)),
+            (Some(30), Some(20)),
+            (None, None),
+            (Some(500), Some(500)),
+            (Some(1), Some(1)),
+            (Some(u32::MAX), Some(500)),
+        ] {
+            state.record("proxy", probe);
+            assert_eq!(state.url_test_delay("proxy"), rank);
+            assert_eq!(state.status("proxy").1, probe);
+        }
     }
 
     #[test]
