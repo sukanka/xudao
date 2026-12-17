@@ -97,6 +97,55 @@ async fn tcp_backup_only_affects_application_tcp_udp_443_and_group_now() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn udp_dns_keeps_setup_and_reply_evidence_but_ignores_transfer_failures() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, DIRECT]}
+  - {name: app, type: url-test, proxies: [a, b]}
+  - {name: backup, type: url-test, proxies: [web, b, a]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.select_group("auto", "a").unwrap();
+    let dns = |group| {
+        state
+            .dns_dialer
+            .select_upstream(Some(group), "127.0.0.1", 443, true)
+            .unwrap()
+    };
+    assert_eq!(dns("auto"), "a");
+    assert_eq!(dns("backup"), "b");
+    let stalled = route(&state, "app").udp.unwrap();
+    stalled.on_reply();
+    advance(Duration::from_secs(4)).await;
+    stalled.on_quic_stall();
+    assert_eq!(route(&state, "app").outbound_name, "b");
+    assert_eq!(dns("auto"), "a");
+    assert_eq!(dns("backup"), "a");
+    advance(Duration::from_secs(30)).await;
+    let relay = route(&state, "app").udp.unwrap();
+    let setup = route(&state, "app").udp.unwrap();
+    relay.on_relay_error(&ProxyError::Io(io::ErrorKind::BrokenPipe.into()));
+    assert_eq!(route(&state, "app").outbound_name, "b");
+    assert_eq!(dns("auto"), "a");
+    assert_eq!(dns("backup"), "a");
+    advance(Duration::from_secs(26)).await;
+    assert_eq!(dns("backup"), "b");
+
+    setup.on_setup_error(&ProxyError::Timeout("setup".into()));
+    assert_eq!(dns("app"), "b");
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(dns("app"), "a");
+    let late = route(&state, "app").udp.unwrap();
+    assert!(route(&state, "app").udp.unwrap().on_unanswered_initials());
+    assert_eq!(dns("app"), "b");
+    advance(Duration::from_secs(10)).await;
+    late.on_relay_error(&ProxyError::Timeout("send".into()));
+    advance(Duration::from_secs(20)).await;
+    assert_eq!(dns("app"), "a");
+    assert_eq!(route(&state, "app").outbound_name, "b");
+}
+
+#[tokio::test(start_paused = true)]
 async fn unusable_live_tcp_backup_ranks_udp_alternatives_without_old_http_affinity() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, web, b]}
@@ -382,6 +431,89 @@ fn alignment_never_descends_into_groups_or_substitutes_a_non_proxy() {
     assert_eq!(route(&state, "plain").outbound_name, "b");
     fail_two_sessions(&state, "plain");
     assert_eq!(engine.group_now("plain").as_deref(), Some("a"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfer_failures_do_not_open_a_new_direct_route() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, DIRECT, b]}
+  - {name: ordered, type: fallback, proxies: [a, DIRECT, b]}
+  - {name: only, type: url-test, proxies: [a, DIRECT]}
+  - {name: original, type: url-test, proxies: [DIRECT, a, b]}
+  - {name: confirmed, type: url-test, proxies: [DIRECT, a, b]}
+  - {name: pool, type: load-balance, proxies: [a, DIRECT, b]}
+  - {name: explicit, type: select, proxies: [DIRECT]}
+  - {name: nested, type: url-test, proxies: [a, explicit, b]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.health().set_selected("confirmed", "b");
+    confirm_backup(&state, "confirmed").await;
+    engine.health().set_selected("confirmed", DIRECT);
+    assert_eq!(route(&state, "confirmed").outbound_name, "a");
+    let first = route(&state, "auto").udp.unwrap();
+    let second = route(&state, "auto").udp.unwrap();
+    first.on_reply();
+    first.on_quic_stall();
+    for group in ["auto", "ordered", "nested", "confirmed"] {
+        assert_eq!(route(&state, group).outbound_name, "b", "{group}");
+    }
+    assert_eq!(route(&state, "only").outbound_name, "a");
+    assert_eq!(route(&state, "pool").outbound_name, "b");
+    assert_eq!(state.balance_index("pool", Rotation::FilteredUdp, false), 1);
+    assert_eq!(state.balance_index("pool", Rotation::Shared, false), 0);
+    assert_eq!(route(&state, "original").outbound_name, DIRECT);
+    assert_eq!(route(&state, "explicit").outbound_name, DIRECT);
+    second.on_relay_error(&ProxyError::Timeout("send".into()));
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    assert_eq!(engine.group_now("only").as_deref(), Some("a"));
+    engine.select_group("auto", DIRECT).unwrap();
+    assert_eq!(route(&state, "auto").outbound_name, DIRECT);
+    engine.clear_group_selection("auto").unwrap();
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    for expected in ["a", DIRECT, "b"] {
+        assert_eq!(route(&state, "pool").outbound_name, expected);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn protected_tcp_and_preview_require_a_permitted_udp_winner() {
+    let mut config = config(
+        "  - {name: auto, type: url-test, proxies: [a, b, tuic]}
+  - {name: native, type: url-test, proxies: [a, b, hy]}
+  - {name: tunnel, type: url-test, proxies: [a, b]}",
+    );
+    config.inbounds.clear();
+    let slot = Arc::new(xudao_common::net::ProtectorSlot::default());
+    slot.install(|_: std::os::fd::BorrowedFd<'_>| Ok(()))
+        .unwrap();
+    let engine =
+        Engine::new_protected(config, OutboundSockets::protected(Arc::clone(&slot))).unwrap();
+    let state = engine.current();
+    engine.health().record("a", Some(1));
+    for flow in [route(&state, "auto"), route(&state, "auto")] {
+        assert_eq!(flow.outbound_name, "a");
+        let feedback = flow.udp.unwrap();
+        feedback.on_reply();
+        feedback.on_quic_stall();
+    }
+    let check = |group, expected| {
+        assert_eq!(
+            state.resolve_flow_route(group, None).unwrap().outbound_name,
+            expected
+        );
+        assert_eq!(engine.group_now(group).as_deref(), Some(expected));
+    };
+    // TUIC is the actual cold UDP winner. Do not substitute the runner-up for TCP.
+    assert_eq!(route(&state, "auto").outbound_name, "tuic");
+    check("auto", "a");
+    check("native", "hy");
+    check("tunnel", "b");
+    slot.revoke();
+    check("native", "a");
+    check("tunnel", "a");
 }
 
 #[cfg(target_os = "linux")]

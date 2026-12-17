@@ -332,6 +332,8 @@ async fn quic_stall_reports_once_without_retirement_replay_or_losing_late_replie
     assert!(flow.remote.rx.is_empty());
 
     flow.reply(b"late reply");
+    flow.send(V2);
+    flow.reply(b"new connection");
     flow.uploads(&[800, 200]).await;
     advance(Duration::from_secs(4)).await;
     flow.pending();
@@ -341,6 +343,51 @@ async fn quic_stall_reports_once_without_retirement_replay_or_losing_late_replie
     drop(flow.remote.tx);
     assert!(matches!(flow.relay.await, Err(ProxyError::Rejected)));
     assert_eq!(observer.errors.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_reply_initial_cannot_complete_the_previous_connections_sample() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.establish();
+    flow.uploads(&[200]).await;
+    advance(Duration::from_millis(3799)).await;
+    flow.send(V2);
+    advance(Duration::from_millis(1)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+
+    advance(Duration::from_millis(9)).await;
+    flow.reply(b"new handshake");
+    flow.uploads(&[200, 800]).await;
+    advance(Duration::from_secs(3)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.counts(), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_reply_initial_cancels_an_armed_deadline_until_a_reply() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.establish();
+    flow.uploads(&[200, 800]).await;
+    advance(Duration::from_millis(2999)).await;
+    // Even a retry with the same version and IDs starts a fresh window.
+    flow.send(V1);
+    advance(Duration::from_millis(1)).await;
+    flow.pending();
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+
+    advance(Duration::from_millis(199)).await;
+    flow.send(V1);
+    flow.uploads(&[200, 800]).await;
+    advance(Duration::from_secs(4)).await;
+    flow.pending();
+    assert!(flow.remote.rx.is_empty());
+    flow.reply(b"late handshake");
+    assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+    assert_eq!(observer.counts(), (0, 1));
 }
 
 #[tokio::test(start_paused = true)]
