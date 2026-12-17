@@ -3972,6 +3972,19 @@ impl Engine {
     }
 }
 
+fn transient_transport_error(error: &ProxyError) -> bool {
+    use std::io::ErrorKind::{NetworkDown, NetworkUnreachable, UnexpectedEof};
+
+    match error {
+        ProxyError::Dns { .. } => false,
+        // Local uplink policy can return NetworkUnreachable (E_TUN_EGRESS).
+        ProxyError::Io(e) if matches!(e.kind(), NetworkUnreachable | NetworkDown) => false,
+        // A peer can close during a handshake or drop a UDP control stream.
+        ProxyError::Io(e) if e.kind() == UnexpectedEof => true,
+        _ => error.is_transient_transport(),
+    }
+}
+
 async fn setup_outbound<T>(
     connect: impl Future<Output = xudao_proxy::Result<T>>,
 ) -> xudao_proxy::Result<T> {

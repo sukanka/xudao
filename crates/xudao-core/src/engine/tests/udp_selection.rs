@@ -388,8 +388,8 @@ fn dead_or_missing_saved_member_follows_tcp_over_a_verified_udp_leaf() {
     assert_eq!(route(&state, "auto").outbound_name, "b");
 }
 
-#[test]
-fn all_http_dead_still_skips_unsupported_and_cooled_leaves() {
+#[tokio::test(start_paused = true)]
+async fn all_http_dead_still_skips_unsupported_and_cooled_leaves() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [web, a, b]}
   - {name: alias, type: select, proxies: [a, b]}
@@ -404,7 +404,7 @@ fn all_http_dead_still_skips_unsupported_and_cooled_leaves() {
     assert_eq!(sole.outbound_name, "a");
     let feedback = sole.udp.unwrap();
     assert!(!feedback.on_unanswered_initials());
-    feedback.on_reply();
+    advance(Duration::from_secs(30)).await;
     let first = route(&state, "auto");
     assert_eq!(first.outbound_name, "a");
     assert!(first.udp.unwrap().on_unanswered_initials());
@@ -470,8 +470,8 @@ fn timeout_preview_does_not_activate_a_nested_pool_or_its_provider() {
     assert_eq!(route(&state, "auto").outbound_name, "b");
 }
 
-#[test]
-fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
+#[tokio::test(start_paused = true)]
+async fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
     let state = Engine::new(config("  - {name: auto, type: fallback, proxies: [a, b]}"))
         .unwrap()
         .current();
@@ -485,6 +485,9 @@ fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
         ProxyError::Protect(ProtectError),
         ProxyError::SocketMark(Arc::new(io::Error::from(io::ErrorKind::PermissionDenied))),
         ProxyError::Io(io::ErrorKind::Interrupted.into()),
+        ProxyError::Io(io::ErrorKind::NetworkUnreachable.into()),
+        ProxyError::Io(io::ErrorKind::NetworkDown.into()),
+        ProxyError::Protocol("authentication failed".into()),
         ProxyError::Rejected,
     ] {
         route(&state, "auto").udp.unwrap().on_setup_error(&error);
@@ -499,8 +502,108 @@ fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
         let feedback = route(&state, "auto").udp.unwrap();
         feedback.on_setup_error(&error);
         assert_eq!(route(&state, "auto").outbound_name, "b", "{error}");
-        feedback.on_reply();
+        advance(Duration::from_secs(30)).await;
+        assert_eq!(route(&state, "auto").outbound_name, "a");
     }
+    assert_eq!(
+        state.shared.tracker.udp_quality_snapshot().setup_failures,
+        4
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_only_penalizes_typed_transient_transport_errors() {
+    use std::io::ErrorKind;
+
+    let engine = Engine::new(config("  - {name: auto, type: url-test, proxies: [a, b]}")).unwrap();
+    let state = engine.current();
+    for error in [
+        ProxyError::Dns {
+            context: "resolving".into(),
+            source: Arc::new(io::Error::from(ErrorKind::TimedOut)),
+            temporary: true,
+        },
+        ProxyError::Protect(ProtectError),
+        ProxyError::SocketMark(Arc::new(ErrorKind::TimedOut.into())),
+        ProxyError::Io(ErrorKind::PermissionDenied.into()),
+        ProxyError::Io(ErrorKind::NetworkDown.into()),
+        ProxyError::Io(ErrorKind::NetworkUnreachable.into()),
+        ProxyError::Io(ErrorKind::Interrupted.into()),
+        ProxyError::Tls(
+            "certificate".into(),
+            Arc::new(ErrorKind::InvalidData.into()),
+        ),
+        ProxyError::Connect("connection reset".into()),
+        ProxyError::Protocol("timed out".into()),
+        ProxyError::Unsupported("encoding".into()),
+        ProxyError::Rejected,
+    ] {
+        route(&state, "auto").udp.unwrap().on_relay_error(&error);
+        assert_eq!(route(&state, "auto").outbound_name, "a", "{error}");
+    }
+    assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 0);
+    for error in [
+        ProxyError::Io(ErrorKind::BrokenPipe.into()),
+        ProxyError::Io(ErrorKind::UnexpectedEof.into()),
+        ProxyError::Tls(
+            "transport".into(),
+            Arc::new(ErrorKind::ConnectionReset.into()),
+        ),
+        ProxyError::Timeout("send".into()),
+    ] {
+        route(&state, "auto").udp.unwrap().on_relay_error(&error);
+        assert_eq!(route(&state, "auto").outbound_name, "b", "{error}");
+        advance(Duration::from_secs(30)).await;
+        assert_eq!(route(&state, "auto").outbound_name, "a");
+    }
+    assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_and_late_first_replies_cannot_erase_a_session_failure() {
+    let engine = Engine::new(config("  - {name: auto, type: url-test, proxies: [a, b]}")).unwrap();
+    let state = engine.current();
+    let session = || route(&state, "auto").udp.unwrap();
+    let established = session();
+    let concurrent = session();
+    let late = session();
+    established.on_reply();
+    let barrier = std::sync::Barrier::new(2);
+    let clock = tokio::runtime::Handle::current();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _guard = clock.enter();
+            barrier.wait();
+            concurrent.on_reply();
+        });
+        barrier.wait();
+        established.on_quic_stall();
+    });
+    assert!(established.stalled_selection.get().is_none());
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    advance(Duration::from_secs(29)).await;
+    late.on_reply();
+    established.on_relay_error(&ProxyError::Timeout("send".into()));
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+
+    let silent = session();
+    let other = session();
+    assert!(silent.on_unanswered_initials());
+    other.on_reply();
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(
+        engine.tracker().udp_quality_snapshot(),
+        crate::tracker::UdpQualitySnapshot {
+            first_replies: 4,
+            setup_failures: 0,
+            unanswered_initials: 1,
+            quic_stalls: 1,
+            relay_failures: 1,
+        }
+    );
 }
 
 #[test]

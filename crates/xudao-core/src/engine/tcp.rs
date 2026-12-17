@@ -236,19 +236,6 @@ impl AsyncWrite for ConfirmOnRead<'_> {
     }
 }
 
-fn transient(error: &ProxyError) -> bool {
-    use std::io::ErrorKind::{NetworkDown, NetworkUnreachable, UnexpectedEof};
-
-    match error {
-        ProxyError::Dns { .. } => false,
-        // Local uplink policy can return NetworkUnreachable (E_TUN_EGRESS).
-        ProxyError::Io(e) if matches!(e.kind(), NetworkUnreachable | NetworkDown) => false,
-        // Plain SOCKS and HTTP handshakes use read_exact for the peer's reply.
-        ProxyError::Io(e) if e.kind() == UnexpectedEof => true,
-        _ => error.is_transient_transport(),
-    }
-}
-
 /// Untracked flows keep one close-all subscription across both attempts.
 pub(super) async fn while_open<T>(
     tracked: Option<&TrackedConnection>,
@@ -291,7 +278,7 @@ pub(super) async fn attempt<'a, T>(
         },
     };
     if let Err(error) = &result
-        && transient(error)
+        && transient_transport_error(error)
         && let Some(backup) = retry.backup(primary)
     {
         return Ok(Attempt::Retry(backup));
@@ -555,7 +542,7 @@ rules: ['MATCH,auto']
             ),
             ProxyError::Timeout("connect".into()),
         ] {
-            assert!(transient(&error));
+            assert!(transient_transport_error(&error));
         }
         for error in [
             ProxyError::Dns {
@@ -580,7 +567,7 @@ rules: ['MATCH,auto']
                 "E_TUN_EGRESS: no usable default uplink",
             )),
         ] {
-            assert!(!transient(&error));
+            assert!(!transient_transport_error(&error));
         }
     }
 
