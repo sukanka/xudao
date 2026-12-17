@@ -1,6 +1,9 @@
 //! Hysteria2 wire protocol: QUIC varints, TCP request/response framing, padding.
 //! Mirrors the official Go implementation (core/internal/protocol).
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 use bytes::{BufMut, Bytes, BytesMut};
 use rand::Rng;
 
@@ -13,8 +16,14 @@ pub const MAX_PADDING_LENGTH: u64 = 4096;
 
 /// Largest QUIC datagram frame Hysteria2 advertises (Go `MaxDatagramFrameSize`).
 pub const MAX_DATAGRAM_FRAME_SIZE: u64 = 1200;
-/// Largest reassembled UDP payload buffer (Go `MaxUDPSize`).
+/// Initial send scratch size (Go `MaxUDPSize`).
 pub const MAX_UDP_SIZE: usize = 4096;
+
+const MAX_UDP_PAYLOAD: usize = u16::MAX as usize;
+const MAX_INCOMPLETE: usize = 4;
+const MAX_RETAINED_BYTES: usize = 128 * 1024;
+const MAX_RECENT_IDS: usize = 16;
+const REASSEMBLY_TTL: Duration = Duration::from_secs(2);
 
 const PADDING_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -270,8 +279,11 @@ fn put_varint_slice(buf: &mut [u8], v: u64) -> usize {
 
 /// Split a UDP message into fragments no larger than `max_size` bytes on the
 /// wire (Go `FragUDPMessage`). Returns the fragments in order, or an empty
-/// vec if even a single header doesn't fit.
+/// vec if the payload, header or fragment count cannot fit.
 pub fn frag_udp_message(m: &UdpMessage, max_size: usize) -> Vec<UdpMessage> {
+    if m.data.len() > MAX_UDP_PAYLOAD {
+        return Vec::new();
+    }
     if m.size() <= max_size {
         return vec![m.clone()];
     }
@@ -279,83 +291,160 @@ pub fn frag_udp_message(m: &UdpMessage, max_size: usize) -> Vec<UdpMessage> {
     if max_payload == 0 {
         return Vec::new();
     }
-    let frag_count = m.data.len().div_ceil(max_payload);
-    let mut frags = Vec::with_capacity(frag_count);
-    let mut off = 0;
-    let mut frag_id = 0u8;
-    while off < m.data.len() {
-        let end = (off + max_payload).min(m.data.len());
-        frags.push(UdpMessage {
+    let Ok(frag_count) = u8::try_from(m.data.len().div_ceil(max_payload)) else {
+        return Vec::new();
+    };
+    (0..frag_count)
+        .zip(m.data.chunks(max_payload))
+        .map(|(frag_id, data)| UdpMessage {
             session_id: m.session_id,
             packet_id: m.packet_id,
             frag_id,
-            frag_count: frag_count as u8,
+            frag_count,
             addr: m.addr.clone(),
-            data: m.data[off..end].to_vec(),
-        });
-        off = end;
-        frag_id += 1;
-    }
-    frags
+            data: data.to_vec(),
+        })
+        .collect()
 }
 
-/// Reassembles fragmented UDP messages. Like the Go `Defragger`, it only
-/// tracks one packet ID at a time; a new packet ID discards prior state.
+// Most tunneled QUIC packets need just two fragments. Keep their slots inline.
+enum Fragments {
+    Pair([Option<Vec<u8>>; 2]),
+    Many(Vec<Option<Vec<u8>>>),
+}
+
+impl Fragments {
+    fn slots(&mut self) -> &mut [Option<Vec<u8>>] {
+        match self {
+            Self::Pair(parts) => parts,
+            Self::Many(parts) => parts,
+        }
+    }
+}
+
+struct Incomplete {
+    packet_id: u16,
+    session_id: u32,
+    addr: String,
+    expires: Instant,
+    fragments: Fragments,
+    received: usize,
+    bytes: usize,
+}
+
+/// Per-session window for interleaved QUIC DATAGRAMs, ordered by first arrival.
 #[derive(Default)]
 pub struct Defragger {
-    pkt_id: u16,
-    frags: Vec<Option<UdpMessage>>,
-    count: u8,
-    size: usize,
+    pending: VecDeque<Incomplete>,
+    recent: VecDeque<(u16, Instant)>,
+    bytes: usize,
 }
 
 impl Defragger {
-    /// Feed a (possibly fragmented) message. Returns the fully reassembled
-    /// message once all fragments have arrived, otherwise `None`.
     pub fn feed(&mut self, m: UdpMessage) -> Option<UdpMessage> {
-        if m.frag_count <= 1 {
-            return Some(m);
-        }
-        if m.frag_id >= m.frag_count {
+        if m.frag_id >= m.frag_count || m.data.len() > MAX_UDP_PAYLOAD {
             return None;
         }
-        if m.packet_id != self.pkt_id || m.frag_count as usize != self.frags.len() {
-            // New message — reset state.
-            self.pkt_id = m.packet_id;
-            self.frags = vec![None; m.frag_count as usize];
-            self.size = m.data.len();
-            self.count = 1;
-            let frag_id = m.frag_id as usize;
-            self.frags[frag_id] = Some(m);
-            None
-        } else if self.frags[m.frag_id as usize].is_none() {
-            self.size += m.data.len();
-            self.count += 1;
-            let frag_id = m.frag_id as usize;
-            self.frags[frag_id] = Some(m);
-            if self.count as usize == self.frags.len() {
-                // All fragments present — assemble in order.
-                let mut data = Vec::with_capacity(self.size);
-                let mut first: Option<UdpMessage> = None;
-                for slot in self.frags.iter_mut() {
-                    if let Some(frag) = slot.take() {
-                        data.extend_from_slice(&frag.data);
-                        if first.is_none() {
-                            first = Some(frag);
-                        }
-                    }
-                }
-                let mut out = first?;
-                out.data = data;
-                out.frag_id = 0;
-                out.frag_count = 1;
-                Some(out)
-            } else {
-                None
-            }
-        } else {
-            None
+        if m.frag_count == 1 {
+            return Some(m);
         }
+        self.feed_fragment(m, Instant::now())
+    }
+
+    // Keep a bounded history so late fragments cannot immediately seed a new packet.
+    fn retire(&mut self, index: usize, now: Instant) -> Option<Incomplete> {
+        let packet = self.pending.remove(index)?;
+        self.bytes -= packet.bytes;
+        if self.recent.len() == MAX_RECENT_IDS {
+            self.recent.pop_front();
+        }
+        self.recent
+            .push_back((packet.packet_id, now + REASSEMBLY_TTL));
+        Some(packet)
+    }
+
+    fn feed_fragment(&mut self, mut m: UdpMessage, now: Instant) -> Option<UdpMessage> {
+        // Expiry is lazy. Start the late-fragment guard at the original deadline
+        // so an idle session can reuse IDs immediately after a long gap.
+        while let Some(packet) = self.pending.front() {
+            if packet.expires > now {
+                break;
+            }
+            self.retire(0, packet.expires)?;
+        }
+        while self
+            .recent
+            .front()
+            .is_some_and(|&(_, expiry)| expiry <= now)
+        {
+            self.recent.pop_front();
+        }
+
+        let id = m.packet_id;
+        let part = usize::from(m.frag_id);
+        let total = usize::from(m.frag_count);
+        let size = m.data.len();
+        let Some(index) = self.pending.iter().position(|p| p.packet_id == id) else {
+            if self.recent.iter().any(|&(recent, _)| recent == id) {
+                return None;
+            }
+            // Missing tails must not block fresh packets for the entire TTL.
+            while self.pending.len() == MAX_INCOMPLETE || self.bytes + size > MAX_RETAINED_BYTES {
+                self.retire(0, now)?;
+            }
+            let mut fragments = if total == 2 {
+                Fragments::Pair([None, None])
+            } else {
+                Fragments::Many(vec![None; total])
+            };
+            fragments.slots()[part] = Some(m.data);
+            self.pending.push_back(Incomplete {
+                packet_id: id,
+                session_id: m.session_id,
+                addr: m.addr,
+                expires: now + REASSEMBLY_TTL,
+                fragments,
+                received: 1,
+                bytes: size,
+            });
+            self.bytes += size;
+            return None;
+        };
+
+        let packet = &mut self.pending[index];
+        let slots = packet.fragments.slots();
+        if packet.session_id != m.session_id || packet.addr != m.addr || slots.len() != total {
+            self.retire(index, now);
+            return None;
+        }
+        if let Some(previous) = &slots[part] {
+            if *previous != m.data {
+                self.retire(index, now);
+            }
+            return None;
+        }
+        if packet.bytes + size > MAX_UDP_PAYLOAD || self.bytes + size > MAX_RETAINED_BYTES {
+            self.retire(index, now);
+            return None;
+        }
+        slots[part] = Some(m.data);
+        packet.received += 1;
+        packet.bytes += size;
+        self.bytes += size;
+        if packet.received < total {
+            return None;
+        }
+
+        let mut packet = self.retire(index, now)?;
+        let slots = packet.fragments.slots();
+        m.data = slots[0].take()?;
+        m.data.reserve_exact(packet.bytes - m.data.len());
+        for data in &slots[1..] {
+            m.data.extend_from_slice(data.as_deref()?);
+        }
+        m.frag_id = 0;
+        m.frag_count = 1;
+        Some(m)
     }
 }
 
@@ -427,21 +516,153 @@ mod tests {
     }
 
     #[test]
-    fn defrag_new_packet_id_resets_state() {
-        let p1: Vec<u8> = vec![1; 300];
-        let m1 = msg(&p1, 0, 2, 1); // only first frag of packet 1
-        let p2: Vec<u8> = vec![2; 200];
-        let f2 = frag_udp_message(&msg(&p2, 0, 1, 2), msg(&p2, 0, 1, 2).header_size() + 50);
+    fn defrag_interleaved_packets_in_either_completion_order() {
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut d = Defragger::default();
+            assert!(d.feed(msg(b"A", 0, 2, 1)).is_none());
+            assert!(d.feed(msg(b"B", 0, 2, 2)).is_none());
+            assert_eq!(d.feed(msg(b"single", 0, 1, 0)).unwrap().data, b"single");
+            for id in [first, second] {
+                let out = d.feed(msg(&[id as u8], 1, 2, id)).unwrap();
+                assert_eq!(out.packet_id, id);
+                assert_eq!((out.frag_id, out.frag_count), (0, 1));
+                assert_eq!(out.data, [b'A' + id as u8 - 1, id as u8]);
+            }
+            assert!(d.pending.is_empty());
+            assert_eq!(d.bytes, 0);
+        }
+    }
+
+    #[test]
+    fn defrag_duplicates_do_not_count_or_redeliver() {
+        let mut d = Defragger::default();
+        let head = msg(b"head", 0, 2, 7);
+        let tail = msg(b"tail", 1, 2, 7);
+        assert!(d.feed(tail.clone()).is_none());
+        assert!(d.feed(tail.clone()).is_none());
+        assert_eq!(d.bytes, 4);
+        assert_eq!(d.feed(head.clone()).unwrap().data, b"headtail");
+        assert!(d.feed(tail).is_none());
+        assert!(d.feed(head).is_none());
+        assert_eq!(d.bytes, 0);
+    }
+
+    #[test]
+    fn defrag_conflicts_discard_only_the_ambiguous_packet() {
+        let head = msg(b"first", 0, 2, 1);
+        let tail = msg(b"last", 1, 2, 1);
+        let mut other_session = tail.clone();
+        other_session.session_id += 1;
+        let mut other_addr = tail.clone();
+        other_addr.addr = "other.example:53".into();
+        for conflict in [
+            other_session,
+            other_addr,
+            msg(b"wrong count", 2, 3, 1),
+            msg(b"different", 0, 2, 1),
+        ] {
+            let mut d = Defragger::default();
+            assert!(d.feed(head.clone()).is_none());
+            assert!(d.feed(msg(b"x", 0, 2, 2)).is_none());
+            assert!(d.feed(conflict).is_none());
+            assert!(d.feed(tail.clone()).is_none());
+            assert!(d.feed(head.clone()).is_none());
+            assert_eq!(d.bytes, 1);
+            assert_eq!(d.feed(msg(b"y", 1, 2, 2)).unwrap().data, b"xy");
+        }
+    }
+
+    #[test]
+    fn defrag_rejects_invalid_numbers_and_oversized_payloads() {
+        let mut d = Defragger::default();
+        for (index, count) in [(0, 0), (1, 1), (2, 2), (255, 255)] {
+            assert!(d.feed(msg(b"x", index, count, 1)).is_none());
+        }
+        let large = vec![0; MAX_UDP_PAYLOAD + 1];
+        assert!(d.feed(msg(&large, 0, 1, 0)).is_none());
+        assert!(d
+            .feed(msg(&large[..MAX_UDP_PAYLOAD - 1], 0, 2, 1))
+            .is_none());
+        assert!(d.feed(msg(b"xx", 1, 2, 1)).is_none());
+        assert!(d.pending.is_empty());
+        assert_eq!(d.bytes, 0);
+    }
+
+    #[test]
+    fn defrag_bounds_packet_count_and_retained_payload() {
+        let mut d = Defragger::default();
+        for id in 1..=MAX_INCOMPLETE as u16 + 1 {
+            assert!(d.feed(msg(b"x", 0, 2, id)).is_none());
+        }
+        assert_eq!(d.pending.len(), MAX_INCOMPLETE);
+        assert!(d.feed(msg(b"late", 1, 2, 1)).is_none());
+        assert_eq!(d.feed(msg(b"y", 1, 2, 2)).unwrap().data, b"xy");
 
         let mut d = Defragger::default();
-        assert!(d.feed(m1).is_none());
-        // A different packet arrives; previous partial state is dropped.
-        let mut out = None;
-        for f in f2 {
-            if let Some(full) = d.feed(f) {
-                out = Some(full);
-            }
+        let chunk = vec![0; MAX_RETAINED_BYTES / 4];
+        for id in 1..=4 {
+            assert!(d.feed(msg(&chunk, 0, 2, id)).is_none());
         }
-        assert_eq!(out.unwrap().data, p2);
+        assert_eq!(d.bytes, MAX_RETAINED_BYTES);
+        assert!(d.feed(msg(b"x", 1, 2, 1)).is_none());
+        assert_eq!(d.bytes, MAX_RETAINED_BYTES - chunk.len());
+        assert_eq!(
+            d.feed(msg(b"y", 1, 2, 2)).unwrap().data.len(),
+            chunk.len() + 1
+        );
+    }
+
+    #[test]
+    fn defrag_expiry_starts_at_first_arrival_and_recent_ids_are_bounded() {
+        let mut d = Defragger::default();
+        let start = Instant::now();
+        let later = start + REASSEMBLY_TTL / 2;
+        let expiry = start + REASSEMBLY_TTL;
+        assert!(d.feed_fragment(msg(b"a", 0, 3, 1), start).is_none());
+        assert!(d.feed_fragment(msg(b"b", 1, 3, 1), later).is_none());
+        assert!(d.feed_fragment(msg(b"c", 2, 3, 1), expiry).is_none());
+        // The delayed tail must not seed a new packet with a reused ID.
+        assert!(d.feed_fragment(msg(b"X", 0, 3, 1), expiry).is_none());
+        assert!(d.feed_fragment(msg(b"Y", 1, 3, 1), expiry).is_none());
+        assert_eq!(d.bytes, 0);
+        for id in 2..=MAX_RECENT_IDS as u16 + 2 {
+            assert!(d.feed_fragment(msg(b"x", 0, 2, id), expiry).is_none());
+            assert!(d.feed_fragment(msg(b"y", 1, 2, id), expiry).is_some());
+        }
+        assert_eq!(d.recent.len(), MAX_RECENT_IDS);
+        let reuse = expiry + REASSEMBLY_TTL;
+        assert!(d.feed_fragment(msg(b"y", 1, 2, 3), reuse).is_none());
+        assert!(d.recent.is_empty());
+        assert_eq!(
+            d.feed_fragment(msg(b"x", 0, 2, 3), reuse).unwrap().data,
+            b"xy"
+        );
+        assert_eq!(d.bytes, 0);
+    }
+
+    #[test]
+    fn defrag_allows_id_reuse_after_a_long_idle_gap() {
+        let mut d = Defragger::default();
+        let start = Instant::now();
+        let reuse = start + REASSEMBLY_TTL * 2;
+        assert!(d.feed_fragment(msg(b"old", 0, 2, 7), start).is_none());
+        assert!(d.feed_fragment(msg(b"new", 0, 2, 7), reuse).is_none());
+        let out = d.feed_fragment(msg(b" tail", 1, 2, 7), reuse).unwrap();
+        assert_eq!(out.data, b"new tail");
+    }
+
+    #[test]
+    fn fragment_count_fits_one_byte_without_truncating_large_datagrams() {
+        let payload: Vec<_> = (0..MAX_UDP_PAYLOAD).map(|i| i as u8).collect();
+        let packet = msg(&payload, 0, 1, 42);
+        let header = packet.header_size();
+        assert!(frag_udp_message(&packet, header).is_empty());
+        assert!(frag_udp_message(&packet, header + 256).is_empty());
+        let fragments = frag_udp_message(&packet, header + 257);
+        assert_eq!(fragments.len(), 255);
+        let mut d = Defragger::default();
+        let out = fragments.into_iter().rev().find_map(|f| d.feed(f)).unwrap();
+        assert_eq!(out.data, payload);
+        assert_eq!(d.bytes, 0);
     }
 }
