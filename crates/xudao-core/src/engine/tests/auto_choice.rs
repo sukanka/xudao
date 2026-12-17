@@ -111,6 +111,64 @@ fn url_test_refresh_ignores_a_spike_and_a_dip_but_tracks_sustained_changes() {
 }
 
 #[test]
+fn url_test_keeps_a_missing_choice_only_until_its_failure_threshold() {
+    let mut config = Config::default();
+    let mut auto = group("auto", GroupKind::UrlTest);
+    auto.max_failed_times = Some(2);
+    config.groups.insert("auto".into(), auto);
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.health().record(DIRECT, Some(10));
+    engine.health().record(REJECT, Some(200));
+    state.refresh_url_test("auto");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some(DIRECT));
+
+    for expected in [DIRECT, REJECT] {
+        engine.health().record(DIRECT, None);
+        state.refresh_url_test("auto");
+        assert_eq!(engine.health().selected("auto").as_deref(), Some(expected));
+        assert_eq!(engine.group_now("auto").as_deref(), Some(expected));
+        assert_eq!(engine.delay(DIRECT), None);
+        assert!(!engine.is_alive(DIRECT));
+    }
+
+    // A candidate below its threshold still needs a current success to win back the group.
+    engine.health().record(DIRECT, Some(10));
+    engine.health().record(DIRECT, None);
+    state.refresh_url_test("auto");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some(REJECT));
+}
+
+#[test]
+fn url_test_drops_a_saved_selector_when_its_chosen_leaf_dies() {
+    let mut config = Config::default();
+    config
+        .groups
+        .insert("Pick".into(), group("Pick", GroupKind::Select));
+    let mut auto = ProxyGroup::new(
+        "auto",
+        GroupKind::UrlTest,
+        vec!["Pick".into(), DIRECT.into()],
+    );
+    auto.max_failed_times = Some(2);
+    config.groups.insert("auto".into(), auto);
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.select_group("Pick", REJECT).unwrap();
+    engine.health().record(DIRECT, Some(200));
+    engine.health().record(REJECT, Some(10));
+    state.refresh_url_test("auto");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("Pick"));
+
+    for expected in ["Pick", DIRECT] {
+        engine.health().record(REJECT, None);
+        state.refresh_url_test("auto");
+        assert_eq!(engine.health().selected("auto").as_deref(), Some(expected));
+    }
+    assert_eq!(engine.group_now("Pick").as_deref(), Some(REJECT));
+}
+
+#[test]
 fn url_test_ranks_local_observations_without_waking_nested_checks() {
     let mut config = Config::default();
     config.proxy_providers.insert(

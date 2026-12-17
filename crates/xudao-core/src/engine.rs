@@ -3637,6 +3637,10 @@ impl EngineState {
             let Some(delay) =
                 self.member_delay_by(member, 0, health, &selected, HealthState::url_test_delay)
             else {
+                // Only the selected path can keep a nested selector alive through a missed probe.
+                if saved && self.member_alive(member, 0, health, Some(&selected)) {
+                    return;
+                }
                 continue;
             };
             if saved {
