@@ -16,4 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "xudao-android"
 
-include(":vpn")
+include(":app", ":vpn")

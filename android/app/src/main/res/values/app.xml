@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Xudao</string>
+
+    <color name="launcher_background">#0B1225</color>
+    <style name="Theme.Xudao" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/launcher_background</item>
+        <item name="android:colorAccent">#51E3CB</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/launcher_background</item>
+    </style>
+</resources>
