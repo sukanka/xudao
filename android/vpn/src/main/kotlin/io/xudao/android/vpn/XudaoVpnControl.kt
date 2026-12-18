@@ -3,6 +3,8 @@ package io.xudao.android.vpn
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import io.xudao.android.NativeBridge
+import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 
@@ -27,7 +29,34 @@ sealed interface XudaoVpnStartResult {
  * to routing all applications.
  */
 object XudaoVpnControl {
-    val status: VpnServiceStatus get() = VpnManagement.status
+    private val controls = VpnControlQueue(currentGeneration = {
+        VpnManagement.snapshot.generation?.takeIf(NativeBridge::isActive)
+    })
+
+    val status: VpnServiceStatus get() = VpnManagement.snapshot.status
+
+    /** Start time on the SystemClock.elapsedRealtime() clock, or zero while idle. */
+    val startedAtMillis: Long get() = VpnManagement.snapshot.startedAtMillis
+    val activeProfile: String? get() = VpnManagement.snapshot.activeProfile
+
+    /** Preflight a private profile without starting a service or requesting VPN consent. */
+    fun validate(context: Context, profileName: String): CompletableFuture<Int> {
+        val app = context.applicationContext
+        return controls.validate(profileName) { app.noBackupFilesDir }
+    }
+
+    /** JSON for the generation running at submission. Code 4 means stopped, 11 includes queue refusal. */
+    fun control(request: String): CompletableFuture<String> = controls.control(request)
+
+    /** Call before connecting. The caller retains the socket and must abandon it on failure. */
+    fun protectSocket(socket: Socket): Boolean {
+        val snapshot = VpnManagement.snapshot
+        return when (snapshot.status.state) {
+            VpnLifecycleState.STOPPED -> true
+            VpnLifecycleState.RUNNING -> NativeBridge.protectSocket(snapshot.generation ?: return false, socket)
+            else -> false
+        }
+    }
 
     /** Results are ADR 0011 codes. A topology change requires an explicit reconnect. */
     fun reload(profileName: String): CompletableFuture<Int> = VpnManagement.submit {
@@ -93,13 +122,21 @@ object XudaoVpnControl {
 
 data class VpnServiceStatus(val state: VpnLifecycleState, val error: VpnError? = null)
 
+/** Publish the running generation and its metadata together for readers outside the lifecycle executor. */
+internal class VpnSnapshot(
+    val status: VpnServiceStatus,
+    val generation: Long? = null,
+    val startedAtMillis: Long = 0L,
+    val activeProfile: String? = null,
+)
+
 /** Service lifetimes may overlap after onDestroy. Commands and events share this executor. */
 internal object VpnManagement {
     private val executor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "xudao-vpn-lifecycle").apply { isDaemon = true }
     }
     var active: XudaoVpnService? = null
-    @Volatile var status = VpnServiceStatus(VpnLifecycleState.STOPPED)
+    @Volatile var snapshot = VpnSnapshot(VpnServiceStatus(VpnLifecycleState.STOPPED))
     private var generation = 0L
     fun nextGeneration(): Long = ++generation
     fun execute(task: () -> Unit) = executor.execute(task)

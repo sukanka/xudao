@@ -13,6 +13,7 @@ import android.system.OsConstants.S_IWUSR
 import io.xudao.android.NativeBridge
 import io.xudao.android.vpn.*
 import java.io.File
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
@@ -49,12 +50,23 @@ class ServiceForwardingTest : Instrumentation() {
             check(VpnPermission.isGranted(app) && XudaoVpnControl.status.state == VpnLifecycleState.STOPPED)
             val route = PerAppRequest(PerAppMode.ALLOW, allowPackages = listOf(pkg))
             val bad = profile("dns: [")
-            val good = profile("dns: {enable: false}\nrules: ['MATCH,DIRECT']\n")
+            val config = "dns: {enable: false}\nrules: ['MATCH,DIRECT']\n"
+            val good = profile(config)
+            val replacement = profile(config)
+            check(XudaoVpnControl.validate(app, bad).get(8, TimeUnit.SECONDS) == NativeErrorCode.CONFIG)
+            check(XudaoVpnControl.validate(app, good).get(8, TimeUnit.SECONDS) == NativeErrorCode.OK)
+            check(XudaoVpnControl.status.state == VpnLifecycleState.STOPPED)
             check(XudaoVpnControl.startIfGranted(app, bad, route) == XudaoVpnStartResult.Started)
             submitted = true
             await { XudaoVpnControl.status.error?.code == "E_CONFIG" }
             check(XudaoVpnControl.startIfGranted(app, good, route) == XudaoVpnStartResult.Started)
             await { XudaoVpnControl.status.state == VpnLifecycleState.RUNNING }
+            val started = XudaoVpnControl.startedAtMillis
+            check(started in 1..SystemClock.elapsedRealtime() && XudaoVpnControl.activeProfile == good)
+            Socket().use { tcp ->
+                check(XudaoVpnControl.protectSocket(tcp))
+                check(!tcp.isBound && !tcp.isConnected && !tcp.isClosed)
+            }
             val socket = Os.socket(AF_INET, SOCK_DGRAM, 0)
             try {
                 ParcelFileDescriptor.dup(socket).use { check(NativeBridge.protectFd(it.fd)) }
@@ -64,10 +76,13 @@ class ServiceForwardingTest : Instrumentation() {
             val stats = JSONObject(XudaoVpnControl.stats().get(8, TimeUnit.SECONDS))
             check(stats.getInt("code") == 0 && stats.has("tcp") && stats.has("udp"))
             check(XudaoVpnControl.reload(bad).get(8, TimeUnit.SECONDS) == NativeErrorCode.CONFIG)
-            check(XudaoVpnControl.reload(good).get(8, TimeUnit.SECONDS) == NativeErrorCode.OK)
+            check(XudaoVpnControl.activeProfile == good)
+            check(XudaoVpnControl.reload(replacement).get(8, TimeUnit.SECONDS) == NativeErrorCode.OK)
+            check(XudaoVpnControl.activeProfile == replacement && XudaoVpnControl.startedAtMillis == started)
             check(XudaoVpnControl.stop(app).get(8, TimeUnit.SECONDS) == NativeErrorCode.OK)
             check(XudaoVpnControl.stop(app).get(8, TimeUnit.SECONDS) == NativeErrorCode.OK)
             await { XudaoVpnControl.status.state == VpnLifecycleState.STOPPED }
+            check(XudaoVpnControl.activeProfile == null && XudaoVpnControl.startedAtMillis == 0L)
             check(JSONObject(XudaoVpnControl.stats().get(8, TimeUnit.SECONDS)).getInt("code") == NativeErrorCode.NOT_RUNNING)
             result.putString("stream", "Service startup failure, forwarding startup, stats, reload and stop passed.")
             true

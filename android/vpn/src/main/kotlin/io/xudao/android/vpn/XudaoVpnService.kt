@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import io.xudao.android.NativeBridge
 import java.io.IOException
@@ -15,8 +16,8 @@ import java.io.IOException
 /**
  * Non-UI VpnService lifecycle.
  *
- * The process lifecycle executor owns the original PFD and sequences all native
- * management calls. Platform revocation invalidates callbacks immediately.
+ * The process lifecycle executor owns the original PFD and sequences lifecycle
+ * changes. Platform revocation invalidates callbacks immediately.
  */
 class XudaoVpnService : VpnService() {
 
@@ -97,7 +98,7 @@ class XudaoVpnService : VpnService() {
             return
         }
         VpnManagement.active = this
-        VpnManagement.status = VpnServiceStatus(VpnLifecycleState.STARTING)
+        VpnManagement.snapshot = VpnSnapshot(VpnServiceStatus(VpnLifecycleState.STARTING))
         if (!granted()) {
             Log.w(TAG, VpnErrorCode.NOT_PREPARED)
             stop(StopReason.UNEXPECTED, startId, VpnError(VpnErrorCode.NOT_PREPARED, "VPN consent is required."))
@@ -175,7 +176,9 @@ class XudaoVpnService : VpnService() {
             EngineStartResult.Failed(VpnError(VpnErrorCode.ENGINE_START_FAILED, "Engine start failed."))
         }
         val actions = when (result) {
-            EngineStartResult.Started -> lifecycle.onEngineStarted(action.generation).also { publishStatus() }
+            EngineStartResult.Started -> lifecycle.onEngineStarted(action.generation).also {
+                if (!terminal) publishStatus()
+            }
             is EngineStartResult.Failed -> {
                 Log.w(TAG, result.error.code)
                 lifecycle.onEngineFailed(action.generation, result.error)
@@ -190,20 +193,29 @@ class XudaoVpnService : VpnService() {
         return engine.stopCode
     }
 
-    internal fun reload(profileName: String): Int = engine.reload(profileName)
+    internal fun reload(profileName: String): Int = engine.reload(profileName).also { code ->
+        if (code == NativeErrorCode.OK && !terminal) publishStatus()
+    }
     internal fun stats(): String = engine.stats()
 
     internal fun onWorkerExit(generation: Long, code: Int) {
         if (engine.id != generation || lifecycle.state != VpnLifecycleState.RUNNING) return
         val error = NativeErrorCode.error(if (code == NativeErrorCode.OK) NativeErrorCode.INTERNAL else code)
         Log.w(TAG, error.code)
-        lifecycle.onEngineFailed(generation, error).forEach { cleanup(it, handledStartId) }
+        NativeBridge.invalidate(this)
+        val actions = lifecycle.onEngineFailed(generation, error)
+        publishStatus()
+        actions.forEach { cleanup(it, handledStartId) }
     }
 
     private fun publishStatus() {
-        if (VpnManagement.active === this) {
-            VpnManagement.status = VpnServiceStatus(lifecycle.state, lifecycle.lastError)
-        }
+        if (VpnManagement.active !== this) return
+        val status = VpnServiceStatus(lifecycle.state, lifecycle.lastError)
+        VpnManagement.snapshot = if (status.state == VpnLifecycleState.RUNNING) {
+            val previous = VpnManagement.snapshot
+            val started = if (previous.generation == engine.id) previous.startedAtMillis else SystemClock.elapsedRealtime()
+            VpnSnapshot(status, engine.id, started, engine.profileName)
+        } else VpnSnapshot(status)
     }
 
     private fun stop(reason: StopReason, startId: Int, error: VpnError? = null) {
@@ -211,7 +223,7 @@ class XudaoVpnService : VpnService() {
         val actions = lifecycle.requestStop(reason).actions
         if (error != null) {
             lifecycle.onStopError(error)
-            if (VpnManagement.active == null) VpnManagement.status = VpnServiceStatus(lifecycle.state, error)
+            if (VpnManagement.active == null) VpnManagement.snapshot = VpnSnapshot(VpnServiceStatus(lifecycle.state, error))
         }
         publishStatus()
         if (actions.isEmpty()) cleanup(VpnAction.StopSelf, startId)

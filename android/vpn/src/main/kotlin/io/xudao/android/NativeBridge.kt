@@ -8,6 +8,7 @@ import android.os.Build
 import io.xudao.android.vpn.ConnectionOwnerLookup
 import io.xudao.android.vpn.NativeErrorCode
 import io.xudao.android.vpn.VpnManagement
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -97,6 +98,25 @@ object NativeBridge {
         }
     }
 
+    private fun activeRegistration(generation: Long): Registration? {
+        val current = slot.get() as? Registration ?: return null
+        return current.takeIf { it.generation == generation && it.active.get() }
+    }
+
+    internal fun isActive(generation: Long): Boolean = activeRegistration(generation) != null
+
+    internal fun protectSocket(generation: Long, socket: Socket): Boolean {
+        val current = activeRegistration(generation) ?: return false
+        return try {
+            if (socket.isClosed || socket.isConnected) return false
+            // Materialize a lazy Socket descriptor without binding or connecting it.
+            socket.tcpNoDelay
+            current.service.protect(socket) && current.active.get() && slot.get() === current
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @JvmStatic
     fun protectFd(fd: Int): Boolean {
         val current = slot.get() as? Registration ?: return false
@@ -127,7 +147,10 @@ object NativeBridge {
         nativeCode { nativeStart(id, root, profile, fd, mtu) }
     internal fun reload(id: Long, profile: String): Int = nativeCode { nativeUpdateConfig(id, profile) }
     internal fun stop(id: Long): Int = nativeCode { nativeStop(id) }
-    internal fun stats(id: Long): String = try { nativeStats(id) ?: "{\"code\":9}" }
+    internal fun stats(id: Long): String = nativeJson { nativeStats(id) }
+    internal fun control(id: Long, request: String): String = nativeJson { nativeControl(id, request) }
+
+    private inline fun nativeJson(call: () -> String?): String = try { call() ?: "{\"code\":9}" }
         catch (_: LinkageError) { "{\"code\":11}" }
         catch (_: RuntimeException) { "{\"code\":9}" }
 
@@ -136,6 +159,7 @@ object NativeBridge {
     @JvmStatic private external fun nativeUpdateConfig(id: Long, profile: String): Int
     @JvmStatic private external fun nativeStop(id: Long): Int
     @JvmStatic private external fun nativeStats(id: Long): String?
+    @JvmStatic private external fun nativeControl(id: Long, request: String): String?
     @JvmStatic private external fun nativeInstallOwnerUid(ipv4: String, ipv6: String): Boolean
     @JvmStatic external fun nativeInstallSocketProtector(): Int
     @JvmStatic external fun nativeRevokeSocketProtector(): Int
