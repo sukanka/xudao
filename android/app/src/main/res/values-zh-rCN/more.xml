@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="more_connections">连接</string>
+    <string name="more_logs">活动日志</string>
+
+    <string name="more_theme">主题</string>
+    <string name="more_theme_system">跟随系统</string>
+    <string name="more_theme_light">浅色</string>
+    <string name="more_theme_dark">深色</string>
+    <string name="more_dynamic_colors">动态配色</string>
+
+    <string name="more_network">网络</string>
+    <string name="more_interface">IPv4 + IPv6 · MTU %1$d</string>
+    <string name="more_dns_ipv6">DNS 处理方式和 IPv6 地址查询由配置文件控制。</string>
+
+    <string name="more_subscriptions">订阅</string>
+    <string name="more_daily_refresh">每日更新</string>
+    <string name="more_refresh_detail">仅在隧道处于前台时，刷新距上次更新已满 24 小时的订阅。下载不经过 VPN。</string>
+</resources>
