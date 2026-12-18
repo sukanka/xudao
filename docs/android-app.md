@@ -22,9 +22,9 @@ runs as root.
   select a member, restore automatic selection for `url-test` and `fallback`,
   and probe a delay on demand.
 - **Profiles** — add a subscription, import a file, or create and edit a local
-  YAML/TOML profile, including the built-in direct template. Refresh, remove a
-  non-active profile, and switch profiles; switching while connected validates
-  and reloads, and a rejected reload keeps the running configuration.
+  YAML/TOML profile, including the built-in direct template. Refresh subscriptions,
+  remove inactive profiles or switch profiles. When connected, the app validates
+  and reloads the selected profile. A rejected reload keeps the current profile.
 - **More** — connections, activity logs, theme and dynamic color, per-app
   routing, interface details, opt-in foreground subscription updates, version
   and bundled licenses.
@@ -57,10 +57,10 @@ credentials, payloads or subscription URLs.
 
 The template sends every connection `DIRECT`. It verifies startup and the
 tunnel but **does not proxy traffic**; replace it with a profile or subscription
-that defines working proxies and rules for real use. The embedded loader clears
-desktop listeners and the control API, disables the profile's own TUN settings,
-requires an explicit `tun.mtu` to match the VPN MTU, and fails closed with
-`E_UNSUPPORTED` for capture settings it cannot honor.
+that defines working proxies and rules for real use. Android manages the TUN.
+The embedded loader clears desktop listeners and the control API, requires any
+explicit `tun.mtu` to match the VPN MTU and rejects unsupported capture settings
+with `E_UNSUPPORTED`.
 
 ## Profiles and subscriptions
 
@@ -70,8 +70,8 @@ mode `0600`, limited to 4 MiB, and named with an extension that selects YAML
 installed; a failed validation never replaces or applies it. The loader rejects
 symlinks and unsafe paths. [Private configuration](android-private-config.md)
 
-A subscription is a **raw** profile document fetched over HTTPS, not a base64
-node list, share link or HTML page:
+The app requests a **raw profile** over HTTPS with `User-Agent: clashmeta`.
+Subscriptions cannot be base64 node lists, share links or HTML pages.
 
 - `https` only, with a host and without userinfo or a fragment, at most 8192
   characters.
@@ -85,17 +85,49 @@ node list, share link or HTML page:
 - The response is validated as a private profile before it is installed.
   Subscription names and URLs are stored encrypted with an Android Keystore
   key.
-- The body must contain routing content: rules, proxy groups, or at least one
-  non-`DIRECT` outbound. A document with only general settings fails validation
-  with `E_CONFIG`.
+- The profile must include rules, proxy groups or at least one non-`DIRECT` outbound.
 
-Remote proxy or rule providers declared by URL inside a profile still return
-`E_UNSUPPORTED`; there is no silent fallback to an unprotected fetch. Local
-file providers and local Geo databases work.
+Only subscriptions support **Refresh**. With daily updates enabled, the app
+refreshes subscriptions last updated at least 24 hours ago. This runs only
+while the app is in the foreground.
 
-**Daily updates are opt-in and foreground-only.** While the app is visible and
-the option is enabled, subscriptions last updated at least 24 hours ago are
-refreshed. There is no background scheduler, boot receiver or WorkManager job.
+### Offline import for Clash YAML
+
+The app prompts for **offline import** when you import a file, create a local
+profile in the editor or first add a subscription. This applies only to Clash
+YAML with HTTPS `proxy-providers` or `rule-providers`, supported
+`tun.route-exclude-address` entries, or both.
+
+The prompt shows the number of linked resources. Only if you confirm will the
+app download them **directly outside the VPN**, overriding any provider `proxy`
+selector for this import. If you cancel, the app skips all linked downloads.
+
+The embedded loader works offline. Once the generated profile and local data
+pass validation, the app stores them together as an immutable snapshot in private
+storage, separate from the original. A failed import leaves the active profile
+unchanged. **Reimport the original to update the snapshot.** Editor saves and
+automatic subscription refreshes never fetch linked resources.
+[ADR 0068](adr/0068-android-profile-import.md)
+
+- Each import can download up to 32 linked resources over HTTPS to public unicast
+  addresses only. Redirects are refused. The only custom header allowed is a
+  single `User-Agent` (default `clashmeta`).
+- Providers are limited to 8 MiB each and 64 MiB combined. Each proxy provider
+  must be a Clash YAML mapping with a top-level `proxies` list.
+- Each GeoIP or GeoSite `.dat` file linked through `geox-url` can be up to 64 MiB.
+
+`tun.route-exclude-address` accepts up to 64 non-overlapping numeric IPv4 or IPv6
+prefixes in canonical CIDR notation. These destinations bypass the VPN.
+`VpnService.Builder` routes exactly the remaining address space through the VPN.
+Import fails if this requires more than 512 routes. Changes to the VPN routes
+require a restart. Stop the VPN and reconnect.
+
+| Error                     | Cause                                            |
+| ------------------------- | ------------------------------------------------ |
+| `E_SUBSCRIPTION_DOCUMENT` | The subscription document is invalid.            |
+| `E_PROVIDER_IMPORT`       | A proxy or rule provider failed to import.       |
+| `E_GEO_IMPORT`            | A GeoIP or GeoSite database failed to import.    |
+| `E_SNAPSHOT_CONFIG`       | The generated profile failed offline validation. |
 
 ## DNS, MTU and live state
 
@@ -124,8 +156,7 @@ to routing every app.
   rejects TUIC flows with `E_PROTECT` before a socket is opened.
 - No background start, always-on VPN, lockdown, boot start, battery exemption,
   quick-settings tile, HTTP control API, WebView or telemetry.
-- No remote provider fetching, per-packet or per-domain logging, or raw
-  connection and DNS payload data in the UI.
+- No per-packet or per-domain logging. The UI hides raw connection and DNS payloads.
 - Profiles over 4 MiB, unsupported features and non-HTTPS subscriptions fail
   closed.
 - The client UI is implemented, but emulator, device, battery and throughput

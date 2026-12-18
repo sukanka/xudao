@@ -12,6 +12,8 @@ The loader walks from a directory descriptor with `openat` and `O_NOFOLLOW`. It 
 
 The configuration limit is 4 MiB. File rule providers work in both frontends. The mihomo frontend also expands file proxy providers and their groups. Relative provider paths resolve beside the configuration file. Each provider has an 8 MiB limit and a load accepts up to 64 MiB of provider data. Unused local rule providers receive the same file checks. Scheduled polls, manual refreshes and publication checks use the original directory descriptor even after the directory is renamed. An invalid replacement leaves the last accepted provider active. `AndroidForwarder::reload` also reads the profile through the directory descriptor opened at startup. [Packet forwarder](android-forwarder.md)
 
+The embedded loader stays offline. The app's [offline import for Clash YAML](android-app.md#offline-import-for-clash-yaml) converts linked providers to local files and prepares route exclusions for `VpnService.Builder` before loading.
+
 HTTP providers and providers declaring a `url` return `E_UNSUPPORTED`, including unused definitions, preseeded caches and `DIRECT` download selectors. The check runs before cache lookup and HTTP bootstrap. Group and provider health-check URLs remain configuration data during loading.
 
 Local GeoIP and GeoSite databases support explicit paths or discovery beside the configuration file, with a 256 MiB limit per database. The snapshot holds the checked geo descriptors. Later DNS matcher construction opens those same inodes through `/proc/self/fd`. Keep the configuration snapshot alive while using its geo paths.
