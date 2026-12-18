@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xudao_vpn_channel_name">VPN</string>
+    <string name="xudao_vpn_channel_description">保持 xudao VPN 连接。</string>
+    <string name="xudao_vpn_notification_title">xudao VPN</string>
+    <string name="xudao_vpn_notification_text">VPN 服务正在启动。</string>
+    <string name="xudao_vpn_notification_disconnect">断开连接</string>
+</resources>

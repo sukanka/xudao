@@ -10,13 +10,11 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import io.xudao.android.R
 
-/**
- * Ongoing foreground notification. There is no content intent because this
- * slice has no activity; the only action is an immutable disconnect command.
- */
+/** Ongoing notification with an optional host launcher and an immutable disconnect command. */
 internal object VpnNotifications {
     const val CHANNEL_ID = "io.xudao.android.vpn.status"
     const val NOTIFICATION_ID = 0x5855
+    private const val REQUEST_OPEN = 0
     private const val REQUEST_STOP = 1
 
     fun ensureChannel(context: Context) {
@@ -46,6 +44,11 @@ internal object VpnNotifications {
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(context)
+        }
+        context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { launch ->
+            builder.setContentIntent(PendingIntent.getActivity(
+                context, REQUEST_OPEN, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            ))
         }
         return builder
             .setSmallIcon(R.drawable.ic_xudao_vpn)
