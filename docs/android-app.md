@@ -2,10 +2,10 @@
 
 [Android VPN service library](android-service.md) · [Private configuration](android-private-config.md) · [ADR 0067](adr/0067-android-client.md)
 
-**Status: early development.** The `:app` module, client state, engine bridge,
-profile storage and subscription import are implemented; the Compose UI and
-device qualification are still in progress. The build commands below match the
-current Gradle configuration.
+**Status: client UI implemented; qualification pending.** The Compose client and
+its profile, subscription, monitoring and settings flows are implemented.
+Emulator, device, battery and throughput qualification is still pending. The
+build commands below match the current Gradle configuration.
 
 The native client is a Kotlin Jetpack Compose Material 3 application
 (`io.xudao.android`, `minSdk` 24) backed by the `:vpn` library and the embedded
@@ -16,45 +16,51 @@ runs as root.
 ## Client layout
 
 - **Dashboard** — connect and disconnect with the Android VPN consent flow,
-  survive lifecycle and error state, show the current mode, session totals,
-  live rate and active connection count. Live connections are fetched only
-  while their list is open and can be closed individually or all at once.
-- **Proxies** — groups and members from the running engine; select a member,
-  restore automatic selection for `url-test` and `fallback`, probe a delay on
-  demand, and switch between `RULE`, `GLOBAL` and `DIRECT`.
-- **Profiles** — import a local file, create or edit a YAML/TOML profile, add
-  an HTTPS subscription, refresh, delete a profile that is not active, and
-  switch profiles. Switching while connected validates and reloads; a rejected
-  reload keeps the running configuration.
-- **More** — theme and dynamic color, optional per-app routing, opt-in
-  foreground subscription updates, the app activity list, and version details.
+  show lifecycle and error state, traffic totals and a live rate chart, the
+  routing mode, current profile, proxy-group preview and connection count.
+- **Proxies** — groups and members from the running engine; search and sort,
+  select a member, restore automatic selection for `url-test` and `fallback`,
+  and probe a delay on demand.
+- **Profiles** — add a subscription, import a file, or create and edit a local
+  YAML/TOML profile, including the built-in direct template. Refresh, remove a
+  non-active profile, and switch profiles; switching while connected validates
+  and reloads, and a rejected reload keeps the running configuration.
+- **More** — connections, activity logs, theme and dynamic color, per-app
+  routing, interface details, opt-in foreground subscription updates, version
+  and bundled licenses.
 
-Activity is a bounded, sanitized list of lifecycle transitions, user actions
-and errors with stable codes. It is not the engine's raw log or packet capture,
-and it never contains profile contents, credentials, payloads or subscription
-URLs.
+The **Connections** screen lists live targets, rule kind, route, upload and
+download counters, with search and per-connection or all-connection disconnect
+that leaves the VPN running. The **Logs** screen keeps at most the latest 200
+app events in memory, with search, an errors-only filter and clearing. It is an
+activity log of lifecycle changes, user actions and sanitized errors, not the
+engine's raw log or packet capture; it never contains profile contents,
+credentials, payloads or subscription URLs.
 
 ## Quick start
 
 1. Build and install a debug or signed release APK ([Build](#build)).
-2. Open **Profiles**, create a profile in the editor and paste a self-contained
-   YAML document:
+2. Open **Profiles**, choose **Create local profile**, and use **Use direct
+   template**, which inserts:
 
    ```yaml
    mode: rule
-   log-level: info
+   proxy-groups:
+     - name: Route
+       type: select
+       proxies: [DIRECT, REJECT]
    rules:
-     - MATCH,DIRECT
+     - MATCH,Route
    ```
 
-3. Select the profile and connect; accept the Android VPN request.
+3. Save, select the profile and connect; accept the Android VPN request.
 
-This example sends every connection `DIRECT`. It exercises startup and the
-tunnel but **does not proxy traffic**; replace it with a profile that defines
-working proxies and rules for real use. The embedded loader clears desktop
-listeners and the control API, disables the profile's own TUN settings, requires
-an explicit `tun.mtu` to match the VPN MTU, and fails closed with `E_UNSUPPORTED`
-for capture settings it cannot honor.
+The template sends every connection `DIRECT`. It verifies startup and the
+tunnel but **does not proxy traffic**; replace it with a profile or subscription
+that defines working proxies and rules for real use. The embedded loader clears
+desktop listeners and the control API, disables the profile's own TUN settings,
+requires an explicit `tun.mtu` to match the VPN MTU, and fails closed with
+`E_UNSUPPORTED` for capture settings it cannot honor.
 
 ## Profiles and subscriptions
 
@@ -79,6 +85,9 @@ node list, share link or HTML page:
 - The response is validated as a private profile before it is installed.
   Subscription names and URLs are stored encrypted with an Android Keystore
   key.
+- The body must contain routing content: rules, proxy groups, or at least one
+  non-`DIRECT` outbound. A document with only general settings fails validation
+  with `E_CONFIG`.
 
 Remote proxy or rule providers declared by URL inside a profile still return
 `E_UNSUPPORTED`; there is no silent fallback to an unprotected fetch. Local
@@ -88,25 +97,39 @@ file providers and local Geo databases work.
 the option is enabled, subscriptions last updated at least 24 hours ago are
 refreshed. There is no background scheduler, boot receiver or WorkManager job.
 
+## DNS, MTU and live state
+
+The VPN interface is dual-stack with MTU 1500. With DNS disabled in the profile,
+the app does not advertise a VPN DNS server and Android inherits the default
+network's DNS. Enabling DNS in the profile points clients at the embedded,
+protected proxy DNS resolver.
+
+Selecting a different profile starts from that profile's defaults. Refreshing or
+saving the same active profile path keeps valid group overrides and a routing
+mode changed at runtime.
+
 ## Per-app routing
 
-In **More**, choose `ALL`, `ALLOW` or `DENY`. `ALLOW` requires at least one
-selected app. The app itself is always excluded from the tunnel. Changes apply
-on the next start, so stop and reconnect; unavailable or invalid package
-selections are rejected instead of falling back to routing every app.
+In **More**, choose **All**, **Allow** or **Deny** (`ALL`, `ALLOW`, `DENY`).
+`ALLOW` requires at least one selected app. The app itself is always excluded
+from the tunnel. Changes apply on the next start, so stop and reconnect;
+unavailable or invalid package selections are rejected instead of falling back
+to routing every app.
 
 ## Limits
 
 - Unrooted `VpnService` only. eBPF and the root helper are not part of this
   client.
+- Android does not support TUIC v5 outbounds: mandatory socket protection
+  rejects TUIC flows with `E_PROTECT` before a socket is opened.
 - No background start, always-on VPN, lockdown, boot start, battery exemption,
   quick-settings tile, HTTP control API, WebView or telemetry.
 - No remote provider fetching, per-packet or per-domain logging, or raw
   connection and DNS payload data in the UI.
 - Profiles over 4 MiB, unsupported features and non-HTTPS subscriptions fail
   closed.
-- Device, emulator, battery and throughput qualification is not part of the
-  current build validation.
+- The client UI is implemented, but emulator, device, battery and throughput
+  qualification is still pending.
 
 ## Build
 
@@ -159,7 +182,7 @@ alignment script must pass before packaging.
 `android/app/build/outputs/apk/release/`; sign it with your own keystore before
 installing, for example with `apksigner sign --ks <keystore> <apk>`. Keep that
 key: an app signed with a different key cannot update an installed copy. Debug
-builds use the debug key.
+builds use temporary debug signing keys; do not distribute them.
 
 The Gradle unit tests run on the host JVM:
 
@@ -170,3 +193,18 @@ gradle -p android --max-workers=1 :app:testDebugUnitTest
 Device instrumentation is opt-in and requires a dedicated unrooted device; see
 [device instrumentation](android-service.md#device-instrumentation). Passing
 the host build does not qualify device behavior, battery use or throughput.
+
+## Continuous integration
+
+The GitHub Actions workflow `.github/workflows/android.yml` runs for
+Android-related pushes and pull requests and on manual dispatch. Its host-JNI
+job runs formatting, clippy, the Rust tests and the host JNI fixture. The APK
+job builds the three API 24 ABIs, verifies 16 KB ELF and ZIP alignment and the
+packaged libraries, and uploads the `xudao-android-debug` artifact containing
+`xudao-debug.apk` and `xudao-debug.apk.sha256` (7 days). A dependent smoke job
+verifies the checksum and boots an Android 14 (API 34, x86_64, SELinux
+enforcing) emulator to run `.github/scripts/android_smoke.py`; it uploads
+`android-smoke-screenshots` (7 days, even when the script fails).
+
+Debug APKs use temporary debug signing keys, not distribution keys. This guide
+does not claim that a CI run has passed.
