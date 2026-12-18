@@ -1,9 +1,9 @@
 //! Offline planning for a user-confirmed Android profile import (ADR 0068).
 
 use ipnet::IpNet;
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 use serde_yaml_ng::{Mapping, Value};
-use xudao_config::{routed_provider_request, DIRECT, REJECT};
+use xudao_config::{DIRECT, REJECT, routed_provider_request};
 
 use crate::ForwarderError::{self, Config, Unsupported};
 
@@ -13,7 +13,9 @@ const MAX_RESOURCES: usize = 32;
 const DEFAULT_AGENT: &str = "clashmeta";
 
 pub(crate) fn plan(text: &str) -> Result<serde_json::Value, crate::ForwarderError> {
-    guard_input(text)?;
+    if text.len() > MAX_BYTES || text.contains('\0') {
+        return Err(Config);
+    }
     // Keep recursive deserialization and drop off the small Java caller stack.
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -25,40 +27,28 @@ pub(crate) fn plan(text: &str) -> Result<serde_json::Value, crate::ForwarderErro
     })
 }
 
-// Bound potential collections before constructing a Value. Even a few aliases
-// can amplify a large scalar. Count indicators conservatively, including in
-// comments and strings, without trying to interpret YAML quoting.
-fn guard_input(text: &str) -> Result<(), ForwarderError> {
-    if text.len() > MAX_BYTES || text.contains('\0') {
+fn parse(text: &str) -> Result<Value, ForwarderError> {
+    // serde_yaml_ng 0.10 limits recursion to 128 but buffers document events.
+    // Give block and flow collections a shared budget before building the tree.
+    let separators = text
+        .matches([
+            '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '[', '{', ',', ':', '?',
+        ])
+        .count();
+    let blocks = text.split_whitespace().filter(|s| *s == "-").count();
+    if separators + blocks > 256 * 1024 {
         return Err(Config);
     }
-    for (i, _) in text.match_indices(['&', '*', '!']) {
-        let before = &text[..i];
-        if before.is_empty()
-            || before.ends_with(char::is_whitespace)
-            || before.ends_with(['\u{feff}', '[', '{', ',', ':'])
-            || (before.ends_with('?') && !before.ends_with("(?"))
-        {
-            return Err(Unsupported);
-        }
+
+    // The parser limits alias jumps to 100 times the event count, which still
+    // permits many copies of a large scalar. Give definitions and references
+    // disjoint prefixes in a probe so real aliases fail before expansion. Let
+    // the YAML scanner distinguish them from comments and scalar content.
+    if text.contains('&') && text.contains('*') {
+        let probe = text.replace('&', "&a").replace('*', "*b");
+        serde_yaml_ng::from_str::<Value>(&probe).map_err(|_| Unsupported)?;
     }
-    let mut flow = 0;
-    let mut separators = 0;
-    for line in text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{feff}']) {
-        flow += line.matches(['[', '{']).count();
-        separators += 1 + line.matches([',', ':']).count();
-        let compact = line
-            .split_whitespace()
-            .filter(|s| matches!(*s, "-" | "?" | ":"));
-        if flow > 512
-            || separators > 256 * 1024
-            || line.len() - line.trim_start().len() > 64
-            || compact.count() > MAX_DEPTH
-        {
-            return Err(Config);
-        }
-    }
-    Ok(())
+    serde_yaml_ng::from_str(text).map_err(|_| Config)
 }
 
 fn validate(value: &Value, depth: usize) -> Result<(), ForwarderError> {
@@ -69,7 +59,9 @@ fn validate(value: &Value, depth: usize) -> Result<(), ForwarderError> {
         Value::Mapping(map) => {
             // serde_yaml_ng's Mapping deserializer rejects duplicate keys.
             for (key, value) in map {
-                let key = key.as_str().ok_or(Unsupported)?;
+                let Value::String(key) = key else {
+                    return Err(Unsupported);
+                };
                 if key.is_empty()
                     || key != key.trim()
                     || key == "<<"
@@ -94,7 +86,7 @@ fn validate(value: &Value, depth: usize) -> Result<(), ForwarderError> {
 }
 
 fn rewrite(text: &str) -> Result<Json, ForwarderError> {
-    let mut document: Value = serde_yaml_ng::from_str(text).map_err(|_| Config)?;
+    let mut document = parse(text)?;
     validate(&document, 0)?;
     let root = document.as_mapping_mut().ok_or(Unsupported)?;
     let exclude = exclusions(root)?;
@@ -110,24 +102,7 @@ fn rewrite(text: &str) -> Result<Json, ForwarderError> {
             localize(provider, kind, &file, &mut resources)?;
         }
     }
-    let geo = root.shift_remove("geox-url");
-    if geo.is_some() || root.contains_key("geo-auto-update") {
-        root.insert("geo-auto-update".into(), Value::Bool(false));
-    }
-    if let Some(geo) = geo {
-        let sources = geo.as_mapping().ok_or(Config)?;
-        for key in sources.keys() {
-            match key.as_str() {
-                Some("geoip" | "geosite" | "mmdb" | "asn") => {}
-                _ => return Err(Unsupported),
-            }
-        }
-        for (kind, file) in [("geoip", "GeoIP.dat"), ("geosite", "GeoSite.dat")] {
-            if let Some(url) = sources.get(kind) {
-                resource(&mut resources, kind, file, url, DEFAULT_AGENT, false)?;
-            }
-        }
-    }
+    localize_geo(root, &mut resources)?;
     if resources.is_empty() && exclude.is_empty() {
         return Err(Unsupported);
     }
@@ -138,6 +113,55 @@ fn rewrite(text: &str) -> Result<Json, ForwarderError> {
         return Err(Config);
     }
     Ok(json!({"code": 0, "yaml": yaml, "resources": resources, "exclude": exclude}))
+}
+
+fn localize_geo(root: &mut Mapping, resources: &mut Vec<Json>) -> Result<(), ForwarderError> {
+    // An explicit local override must never fall back to bundle discovery.
+    let general = root.get("general").and_then(Value::as_mapping);
+    for key in ["geoip-path", "geosite-path", "geoip_path", "geosite_path"] {
+        if root.contains_key(key) || general.is_some_and(|map| map.contains_key(key)) {
+            return Err(Unsupported);
+        }
+    }
+    let geo = root.shift_remove("geox-url");
+    if geo.is_some() || root.contains_key("geo-auto-update") {
+        root.insert("geo-auto-update".into(), Value::Bool(false));
+    }
+    let Some(geo) = geo else {
+        return Ok(());
+    };
+    let sources = geo.as_mapping().ok_or(Config)?;
+    let dat = root.get("geodata-mode").and_then(Value::as_bool) == Some(true)
+        && sources.contains_key("geoip");
+    for (key, source) in sources {
+        match key.as_str() {
+            Some("geoip" | "geosite") => {}
+            // Only discard inactive companion URLs. A DAT file cannot stand
+            // in for a selected MMDB or answer an ASN lookup.
+            Some("mmdb") if dat && source.is_string() => {}
+            Some("asn") if dat && source.is_string() && !uses_asn(root) => {}
+            _ => return Err(Unsupported),
+        }
+    }
+    for (kind, file) in [("geoip", "GeoIP.dat"), ("geosite", "GeoSite.dat")] {
+        if let Some(url) = sources.get(kind) {
+            resource(resources, kind, file, url, DEFAULT_AGENT, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn uses_asn(root: &Mapping) -> bool {
+    root.get("rules")
+        .and_then(Value::as_sequence)
+        .is_some_and(|rules| {
+            rules.iter().filter_map(Value::as_str).any(|rule| {
+                rule.split(['(', ',']).any(|field| {
+                    let field = field.trim();
+                    field.eq_ignore_ascii_case("IP-ASN") || field.eq_ignore_ascii_case("SRC-IP-ASN")
+                })
+            })
+        })
 }
 
 fn localize(
@@ -202,8 +226,9 @@ fn user_agent(header: Option<&Value>) -> Result<&str, ForwarderError> {
         value => value,
     };
     let agent = agent.as_str().ok_or(Config)?;
-    if agent.trim().is_empty()
-        || agent.len() > 8192
+    if agent.is_empty()
+        || agent.len() > 512
+        || agent != agent.trim()
         || !agent.bytes().all(|b| (32..=126).contains(&b))
     {
         return Err(Config);
