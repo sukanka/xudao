@@ -87,6 +87,19 @@ class ProfileTest {
     }
 
     @Test
+    fun onlyIdenticalDownloadsAdvanceTheTimestampWithoutPublication() {
+        val target = folder.newFile("active.yml").apply { writeText("old") }
+        assertTrue(target.setLastModified(1_600_000_000_000L))
+        val previous = target.readBytes()
+        val timestamp = target.lastModified()
+        assertFalse(target.touchIfUnchanged(previous, "new".encodeToByteArray()))
+        assertEquals(timestamp, target.lastModified())
+        assertTrue(target.touchIfUnchanged(previous, previous.copyOf()))
+        assertTrue(target.lastModified() > timestamp)
+        assertEquals("old", target.readText())
+    }
+
+    @Test
     fun unreadableMetadataFallsBackToTheGeneratedNameWithoutAUrl() {
         val file = "profile-" + "b".repeat(32) + ".toml"
         val missing = ProfileMetadata.load(file) { throw IOException("private metadata") }

@@ -74,6 +74,12 @@ internal fun profileBytes(text: String): ByteArray {
     return bytes
 }
 
+internal fun File.touchIfUnchanged(previous: ByteArray, downloaded: ByteArray): Boolean {
+    if (!previous.contentEquals(downloaded)) return false
+    checkProfile(setLastModified(System.currentTimeMillis()), NativeErrorCode.IO)
+    return true
+}
+
 // All paths are siblings. Android implements renameTo with rename(2).
 internal fun File.renameOver(target: File) {
     checkProfile(renameTo(target), NativeErrorCode.IO)
