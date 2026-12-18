@@ -14,12 +14,6 @@ val debugAbis = (releaseAbis + "x86").filter { abi ->
     debugJniDir.resolve("$abi/libxudao_android.so").isFile
 }
 
-val debugLicenseDir = layout.buildDirectory.dir("generated/assets/debugLicense")
-val prepareDebugLicense by tasks.registering(Sync::class) {
-    from(rootProject.file("../LICENSE")) { into("xudao/licenses") }
-    into(debugLicenseDir)
-}
-
 android {
     namespace = "io.xudao.android.app"
     compileSdk = 36
@@ -38,10 +32,7 @@ android {
         getByName("release").ndk.abiFilters += releaseAbis
     }
 
-    sourceSets.getByName("debug") {
-        jniLibs.srcDir(debugJniDir)
-        assets.srcDir(debugLicenseDir)
-    }
+    sourceSets.getByName("debug").jniLibs.srcDir(debugJniDir)
 
     packaging.jniLibs {
         useLegacyPackaging = false
@@ -55,6 +46,38 @@ android {
 
     buildFeatures {
         compose = true
+    }
+}
+
+abstract class GenerateLicenseAssets : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val licenses: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @get:Inject
+    abstract val fileSystem: FileSystemOperations
+
+    @TaskAction
+    fun generate() {
+        fileSystem.sync {
+            from(licenses) { into("xudao/licenses") }
+            into(outputDirectory)
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        val prepareDebugLicense = tasks.register<GenerateLicenseAssets>("prepareDebugLicense") {
+            licenses.from(rootProject.file("../LICENSE"))
+            providers.gradleProperty("xudaoNativeBundle").orNull?.let { bundle ->
+                licenses.from(rootProject.file(bundle).resolve("assets/xudao/licenses/THIRD-PARTY-NOTICES.txt"))
+            }
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(prepareDebugLicense, GenerateLicenseAssets::outputDirectory)
     }
 }
 
@@ -84,7 +107,6 @@ val verifyReleaseBundle by tasks.registering {
 
 tasks.configureEach {
     when (name) {
-        "mergeDebugAssets" -> dependsOn(prepareDebugLicense)
         "mergeDebugNativeLibs" -> dependsOn(verifyDebugJni)
         "mergeReleaseNativeLibs" -> dependsOn(verifyReleaseBundle)
     }
