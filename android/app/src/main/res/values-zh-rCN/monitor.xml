@@ -37,4 +37,26 @@
     <string name="monitor_test">测速</string>
     <string name="monitor_test_node">测试 %1$s 的延迟</string>
     <string name="monitor_testing_node">正在测试 %1$s 的延迟</string>
+
+    <string name="monitor_active">活跃连接</string>
+    <string name="monitor_search_targets">搜索目标地址</string>
+    <string name="monitor_connections_offline">连接 VPN 后即可查看实时连接及其路由。</string>
+    <string name="monitor_connections_loading">正在加载连接…</string>
+    <string name="monitor_connections_empty">暂无活跃连接</string>
+    <string name="monitor_connections_hint">打开使用 VPN 的应用，即可在此查看相关连接。</string>
+    <string name="monitor_connections_truncated">部分连接未显示，搜索范围仅限已显示的连接。</string>
+    <string name="monitor_rule">规则 · %1$s</string>
+    <string name="monitor_no_rule">暂无规则信息</string>
+    <string name="monitor_route">路由链</string>
+    <string name="monitor_no_route">暂无路由信息</string>
+    <string name="monitor_uploaded">已上传</string>
+    <string name="monitor_downloaded">已下载</string>
+    <string name="monitor_disconnect">断开</string>
+    <string name="monitor_disconnect_target">断开与 %1$s 的连接</string>
+    <string name="monitor_disconnect_all">全部断开</string>
+    <string name="monitor_disconnect_title">断开此连接？</string>
+    <string name="monitor_disconnect_all_title">断开所有连接？</string>
+    <string name="monitor_disconnect_message">将断开与 %1$s 的连接。VPN 会保持连接。</string>
+    <string name="monitor_disconnect_all_message">将断开所有活跃连接，包括列表中未显示的连接。VPN 会保持连接。</string>
+    <string name="monitor_cancel">取消</string>
 </resources>

@@ -38,4 +38,26 @@
     <string name="monitor_test">Test</string>
     <string name="monitor_test_node">Test delay for %1$s</string>
     <string name="monitor_testing_node">Testing delay for %1$s</string>
+
+    <string name="monitor_active">Active</string>
+    <string name="monitor_search_targets">Search targets</string>
+    <string name="monitor_connections_offline">Connect the VPN to see live connections and their routes.</string>
+    <string name="monitor_connections_loading">Loading connections…</string>
+    <string name="monitor_connections_empty">No active connections</string>
+    <string name="monitor_connections_hint">Open an app that uses the VPN to see its connections here.</string>
+    <string name="monitor_connections_truncated">Some connections are hidden. Search covers only the entries shown.</string>
+    <string name="monitor_rule">Rule · %1$s</string>
+    <string name="monitor_no_rule">No rule reported</string>
+    <string name="monitor_route">Route</string>
+    <string name="monitor_no_route">No route reported</string>
+    <string name="monitor_uploaded">Uploaded</string>
+    <string name="monitor_downloaded">Downloaded</string>
+    <string name="monitor_disconnect">Disconnect</string>
+    <string name="monitor_disconnect_target">Disconnect %1$s</string>
+    <string name="monitor_disconnect_all">Disconnect all</string>
+    <string name="monitor_disconnect_title">Disconnect this connection?</string>
+    <string name="monitor_disconnect_all_title">Disconnect all connections?</string>
+    <string name="monitor_disconnect_message">The connection to %1$s will close. The VPN will stay connected.</string>
+    <string name="monitor_disconnect_all_message">This will close every active connection, including any hidden from this list. The VPN will stay connected.</string>
+    <string name="monitor_cancel">Cancel</string>
 </resources>
