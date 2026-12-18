@@ -1,7 +1,13 @@
 package io.xudao.android;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -13,6 +19,7 @@ public final class NativeBridge {
     private static native int nativeStop(long generation);
     private static native int nativeUpdateConfig(long generation, String profile);
     private static native String nativeStats(long generation);
+    private static native String nativeControl(long generation, String request);
     private static native int nativeInstallSocketProtector();
     private static native boolean nativeInstallOwnerUid(String ipv4, String ipv6);
     private static native int nativeRevokeSocketProtector();
@@ -21,8 +28,17 @@ public final class NativeBridge {
     private static final CountDownLatch protecting = new CountDownLatch(1);
     private static final CountDownLatch release = new CountDownLatch(1);
     private static volatile boolean ownerFound;
+    private static volatile boolean probing;
+    private static volatile boolean probeProtected;
+    private static final String DASHBOARD = "{\"op\":\"dashboard\"}";
+    private static final String STOPPED = "{\"code\":4}";
+    private static final String OK = "{\"code\":0}";
 
     public static boolean protectFd(int fd) throws InterruptedException {
+        if (probing) {
+            probeProtected = fd >= 0;
+            return probeProtected;
+        }
         expect(fd >= 0 && ownerFound);
         protecting.countDown();
         expect(release.await(20, TimeUnit.SECONDS));
@@ -35,7 +51,8 @@ public final class NativeBridge {
     }
     public static void onNativeEvent(long generation, int code) {
         // A synchronous reentry must see the retired session without deadlocking.
-        expect(nativeStats(generation).equals("{\"code\":4}"));
+        expect(nativeStats(generation).equals(STOPPED));
+        expect(nativeControl(generation, DASHBOARD).equals(STOPPED));
         events.add(generation + "/" + code);
     }
 
@@ -54,6 +71,66 @@ public final class NativeBridge {
         }
     }
 
+    private static void checkRequest(BufferedReader reader, String firstLine) throws Exception {
+        expect(firstLine.equals(reader.readLine()));
+        while (!reader.readLine().isEmpty()) { /* consume headers */ }
+    }
+
+    private static void checkControlsAndStop(String root) throws Exception {
+        expect(STOPPED.equals(nativeControl(2, DASHBOARD)));
+        for (String invalid : new String[] { null, "", "{", DASHBOARD + " ".repeat(8192), "\ud800",
+                "{\"op\":\"mode\",\"mode\":12}", "{\"op\":\"probe\",\"name\":\"DIRECT\",\"url\":\"private\"}" }) {
+            expect("{\"code\":1}".equals(nativeControl(3, invalid)));
+        }
+        expect(OK.equals(nativeControl(3, "{\"op\":\"mode\",\"mode\":\"global\"}")));
+        expect(nativeControl(3, DASHBOARD).contains("\"mode\":\"global\""));
+        expect(OK.equals(nativeControl(3, "{\"op\":\"closeAll\"}")));
+
+        // Terminate CONNECT locally. The bridge must use the protected proxy and
+        // the fixed health target without contacting an external endpoint.
+        try (var proxy = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            proxy.setSoTimeout(3000);
+            String node = "test-\ud83d\ude80";
+            Path profile = Files.createTempFile(Path.of(root), "probe", ".yaml");
+            Files.writeString(profile, """
+                dns: {enable: false}
+                proxies:
+                  - {name: %s, type: http, server: 127.0.0.1, port: %d, username: local, password: secret}
+                rules: ['MATCH,DIRECT']
+                """.formatted(node, proxy.getLocalPort()));
+            expect(nativeUpdateConfig(3, profile.toString()) == 0);
+            String probe = "{\"op\":\"probe\",\"name\":\"" + node + "\"}";
+            expect(OK.equals(nativeControl(3, "{\"op\":\"select\",\"group\":\"GLOBAL\",\"name\":\"" + node + "\"}")));
+            probing = true;
+            var success = CompletableFuture.supplyAsync(() -> nativeControl(3, probe));
+            try (var socket = proxy.accept()) {
+                socket.setSoTimeout(3000);
+                var reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                var out = socket.getOutputStream();
+                checkRequest(reader, "CONNECT www.gstatic.com:80 HTTP/1.1");
+                out.write("HTTP/1.1 200 OK\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                checkRequest(reader, "GET /generate_204 HTTP/1.1");
+                out.write("HTTP/1.1 204 No Content\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                expect(probeProtected && success.get(2, TimeUnit.SECONDS).matches("\\{\"code\":0,\"delay\":[1-9][0-9]*\\}"));
+            }
+            String groups = nativeControl(3, "{\"op\":\"groups\"}");
+            expect(groups.contains("\"now\":\"" + node + "\"") && groups.matches(".*\"delay\":[1-9][0-9]*.*"));
+            expect(!groups.contains("secret") && !groups.contains("127.0.0.1"));
+            var timeout = CompletableFuture.supplyAsync(() -> nativeControl(3, probe));
+            try (var silent = proxy.accept()) {
+                expect("{\"code\":11}".equals(timeout.get(7, TimeUnit.SECONDS)));
+            }
+            var pending = CompletableFuture.supplyAsync(() -> nativeControl(3, probe));
+            try (var held = proxy.accept()) {
+                expect(nativeControl(3, DASHBOARD).contains("\"code\":0"));
+                expect(CompletableFuture.supplyAsync(() -> nativeStop(3)).get(2, TimeUnit.SECONDS) == 0);
+                expect(STOPPED.equals(pending.get(2, TimeUnit.SECONDS)));
+            }
+        } finally {
+            probing = false;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         System.load(args[0]);
         String root = args[1];
@@ -63,6 +140,7 @@ public final class NativeBridge {
         int blocking = Integer.parseInt(args[4]);
         int traffic = Integer.parseInt(args[5]);
         expect(nativeStop(1) == 0 && nativeUpdateConfig(1, profile) == 4);
+        expect(STOPPED.equals(nativeControl(1, DASHBOARD)));
         expect(nativeValidateConfig(root, profile, 1500) == 0);
         expect(nativeValidateConfig(null, profile, 1500) == 1);
         expect(nativeValidateConfig(root, "/" + "a".repeat(4096), 1500) == 1);
@@ -85,16 +163,23 @@ public final class NativeBridge {
         expect(nativeUpdateConfig(3, profile) == 0);
         String stats = nativeStats(3);
         expect(stats.length() < 2048 && stats.contains("\"tcp\":{") && stats.contains("\"flows_opened\":0"));
-        expect(nativeStop(3) == 0 && nativeStop(3) == 0 && aliases(idle) == 1);
+        checkControlsAndStop(root);
+        expect(nativeStop(3) == 0 && aliases(idle) == 1);
         expect("3/0".equals(events.poll(5, TimeUnit.SECONDS)));
 
         expect(nativeStart(4, root, profile, hangup, 1500) == 0);
         expect("4/5".equals(events.poll(5, TimeUnit.SECONDS)));
         expect(aliases(hangup) == 1 && nativeStop(4) == 0);
-        expect(nativeStart(5, root, profile, traffic, 1500) == 0);
+        expect(nativeStart(5, root, root + "/flow.yaml", traffic, 1500) == 0);
         try {
             expect(protecting.await(5, TimeUnit.SECONDS));
+            String flows = nativeControl(5, "{\"op\":\"connections\"}");
+            expect(flows.contains("\"chain\":[\"DIRECT\",\"Inner\",\"Outer\"]"));
+            expect(flows.contains("\"target\":\"127.0.0.1:39001\"") && !flows.contains("10.111.0.1"));
+            expect(flows.contains("\"network\":\"udp\"") && flows.contains("\"id\":1"));
+            expect(OK.equals(nativeControl(5, "{\"op\":\"close\",\"id\":1}")));
             expect(nativeStop(5) == 12 && nativeStop(5) == 12);
+            expect(STOPPED.equals(nativeControl(5, DASHBOARD)));
             expect(nativeRevokeSocketProtector() == 0 && nativeInstallSocketProtector() == 3);
             expect(nativeStart(6, root, profile, idle, 1500) == 3);
         } finally {

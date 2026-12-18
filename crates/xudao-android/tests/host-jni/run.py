@@ -18,6 +18,12 @@ with tempfile.TemporaryDirectory() as tmp:
         "vpn.yaml": "dns: {enable: false}\nrules: ['MATCH,DIRECT']\n",
         "dns.yaml": "dns: {enable: true}\nrules: ['MATCH,DIRECT']\n",
         "bad.yaml": "dns: [",
+        "flow.yaml": """dns: {enable: false}
+proxy-groups:
+  - {name: Outer, type: select, proxies: [Inner]}
+  - {name: Inner, type: select, proxies: [DIRECT]}
+rules: ['MATCH,Outer']
+""",
     }.items():
         with os.fdopen(
             os.open(root / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
@@ -57,4 +63,4 @@ with tempfile.TemporaryDirectory() as tmp:
         assert peer.recv(1) == b"", (
             "process exit must release the original and its worker duplicate"
         )
-        print("Host JNI service lifecycle and process-exit checks passed")
+        print("Host JNI controls, service lifecycle and process-exit checks passed")
