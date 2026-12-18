@@ -72,6 +72,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 
 - [0011: Unrooted Android VpnService vertical slice](0011-android-vpnservice.md)
 - [0067: Native Compose Android client](0067-android-client.md)
+- [0068: Offline Clash profile import on Android](0068-android-profile-import.md)
 
 ## Template
 
