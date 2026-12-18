@@ -145,8 +145,8 @@ def tap_node(node) -> None:
 
 
 def swipe(direction: str) -> None:
-    y1, y2 = (int(SCREEN_H * 0.8), int(SCREEN_H * 0.4)) if direction == "up" else (
-        int(SCREEN_H * 0.4), int(SCREEN_H * 0.8))
+    y1, y2 = (int(SCREEN_H * 0.68), int(SCREEN_H * 0.30)) if direction == "up" else (
+        int(SCREEN_H * 0.30), int(SCREEN_H * 0.68))
     must(run(["shell", "input", "swipe", str(SCREEN_W // 2), str(y1),
               str(SCREEN_W // 2), str(y2), "300"], timeout=20), "input swipe")
     time.sleep(0.7)
@@ -212,8 +212,8 @@ def wait(label: str, timeout: int = 45, contains: bool = False):
 def http_ok() -> bool:
     payload = (f"GET /payload HTTP/1.0\r\nHost: 10.0.2.2\r\n"
                f"Connection: close\r\n\r\n").encode()
-    for tool in ("toybox", "nc"):
-        proc = run(["shell", tool, "nc", "-w", "6", "10.0.2.2",
+    for command in (("toybox", "nc"), ("nc",)):
+        proc = run(["shell", *command, "-w", "6", "10.0.2.2",
                     str(FIXTURE_PORT)], timeout=14, data=payload, binary=True)
         if b"xudao-local-ok" in (proc.stdout or b""):
             return True
@@ -273,6 +273,10 @@ def main() -> int:
     if len(sys.argv) != 2:
         print("usage: android_smoke.py <apk path>", file=sys.stderr)
         return 2
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        print("GITHUB_ACTIONS=true is required for this CI-only smoke test",
+              file=sys.stderr)
+        return 2
     apk = Path(sys.argv[1]).resolve()
     if not apk.is_file():
         print("APK not found", file=sys.stderr)
@@ -295,10 +299,9 @@ def main() -> int:
         validate()
         SCREEN_W, SCREEN_H = screen_size()
         shell("wm", "density", "300", timeout=20)
-        try:
-            run(["uninstall", PACKAGE], timeout=60)
-        except Exception:
-            pass
+        existing = run(["shell", "pm", "path", PACKAGE], timeout=20)
+        if existing.returncode == 0 and "package:" in (existing.stdout or ""):
+            raise SmokeError("APK already installed; use a fresh emulator")
         installed = run(["install", "-r", "-t", str(apk)], timeout=180)
         must(installed, "adb install")
         if "Success" not in text(installed):
@@ -309,9 +312,7 @@ def main() -> int:
         wait("Add a profile", 45)
         screenshot("first-launch.png")
         tap("Add a profile")
-        wait("Create local profile")
         tap("Create local profile")
-        wait("Use direct template")
         tap("Use direct template")
         wait("MATCH,Route", 15, contains=True)
         tap("Save profile", 40)
