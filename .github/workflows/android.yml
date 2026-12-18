@@ -2,18 +2,18 @@ name: Android
 
 on:
   push:
-    branches: [master, 'feat/**', 'feature/**']
+    branches: [master, "feat/**", "feature/**"]
     paths: &android-paths
-      - 'android/**'
-      - 'crates/**'
-      - 'third_party/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/**'
-      - 'LICENSE'
-      - '.github/actions/rust-nightly/**'
-      - '.github/scripts/android_smoke.py'
-      - '.github/workflows/android.yml'
+      - "android/**"
+      - "crates/**"
+      - "third_party/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "LICENSE"
+      - ".github/actions/rust-nightly/**"
+      - ".github/scripts/android_smoke.py"
+      - ".github/workflows/android.yml"
   pull_request:
     paths: *android-paths
   workflow_dispatch:
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - &checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -40,16 +40,17 @@ jobs:
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
       - uses: ./.github/actions/rust-nightly
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - run: cargo fmt --all --check
+      - run: cargo fmt --all -- --check
       - run: cargo clippy --locked -p xudao-android --features jni --all-targets -- -D warnings
       - run: cargo test --locked -p xudao-android --features jni
+      - run: cargo test --locked -p xudao-core --test embedded
       - run: cargo build --locked -p xudao-android --features jni
       - run: python3 crates/xudao-android/tests/host-jni/run.py target/debug/libxudao_android.so
 
@@ -57,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      NDK_VERSION: '27.3.13750724'
+      NDK_VERSION: "27.3.13750724"
       JNI_DIR: ${{ github.workspace }}/target/android/jniLibs
       CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
@@ -71,7 +72,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
         with:
-          gradle-version: '8.13'
+          gradle-version: "8.13"
       - name: Install Android SDK, NDK and Rust targets
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
@@ -89,7 +90,8 @@ jobs:
       - name: Test, lint and assemble the universal debug APK
         run: |
           gradle -p android --no-daemon --max-workers=2 -PxudaoJniDir="$JNI_DIR" \
-            :app:testDebugUnitTest :vpn:testDebugUnitTest :app:lintDebug :vpn:lintDebug :app:assembleDebug
+            :app:testDebugUnitTest :vpn:testDebugUnitTest :vpn:compileDebugAndroidTestKotlin \
+            :app:lintDebug :vpn:lintDebug :app:assembleDebug
       - name: Verify APK signature, 16 KB ZIP alignment and packaged libraries
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk xudao-debug.apk
@@ -148,11 +150,12 @@ jobs:
           profile: pixel_6
           emulator-boot-timeout: 360
           disable-linux-hw-accel: false
-          emulator-options: -accel on -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim
+          emulator-options: -accel on -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -skin 1080x1920
           # The runner waits for boot and sets ANDROID_SERIAL for each command.
           script: |
-            test "$(timeout 15s adb shell getenforce)" = Enforcing
-            timeout 5m python3 .github/scripts/android_smoke.py target/android/xudao-debug.apk
+            test "$(timeout 15s adb shell getenforce | tr -d '\r')" = Enforcing
+            # Allow one minute for cleanup after the script's six-minute deadline.
+            timeout 7m python3 .github/scripts/android_smoke.py target/android/xudao-debug.apk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
