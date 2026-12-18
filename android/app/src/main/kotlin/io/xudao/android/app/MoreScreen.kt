@@ -25,8 +25,10 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Palette
@@ -42,12 +44,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -58,6 +62,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.xudao.android.vpn.XudaoVpnService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private enum class MorePanel { APPS, LICENSES }
 
 @Composable
 fun MoreScreen(
@@ -67,7 +75,7 @@ fun MoreScreen(
     onLogs: () -> Unit,
 ) {
     val preferences = state.preferences
-    var showApps by rememberSaveable { mutableStateOf(false) }
+    var panel by rememberSaveable { mutableStateOf<MorePanel?>(null) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 24.dp),
@@ -101,7 +109,7 @@ fun MoreScreen(
             MoreGroup(stringResource(R.string.more_network)) {
                 MoreLink(
                     Icons.Rounded.Apps, stringResource(R.string.more_apps),
-                    onClick = { showApps = true }, detail = routingSummary(preferences),
+                    onClick = { panel = MorePanel.APPS }, detail = routingSummary(preferences),
                 )
                 MoreDivider()
                 MoreRow(
@@ -121,10 +129,37 @@ fun MoreScreen(
                 )
             }
         }
+        item {
+            MoreGroup(stringResource(R.string.more_about)) {
+                VersionRow()
+                MoreDivider()
+                MoreLink(
+                    Icons.Rounded.Gavel, stringResource(R.string.more_licenses),
+                    onClick = { panel = MorePanel.LICENSES }, secondary = true,
+                )
+            }
+        }
     }
-    if (showApps) {
-        AppsScreen(preferences, vm::setPerAppMode, vm::setPackage, onDismiss = { showApps = false })
+    when (panel) {
+        MorePanel.APPS -> AppsScreen(preferences, vm::setPerAppMode, vm::setPackage) { panel = null }
+        MorePanel.LICENSES -> LicensesScreen { panel = null }
+        null -> Unit
     }
+}
+
+@Composable
+private fun VersionRow() {
+    val context = LocalContext.current
+    val version by produceState<String?>(null, context) {
+        value = withContext(Dispatchers.IO) {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }
+    }
+    MoreRow(
+        Icons.Rounded.Info, stringResource(R.string.app_name),
+        detail = version?.let { stringResource(R.string.more_version, it) },
+    )
 }
 
 @Composable

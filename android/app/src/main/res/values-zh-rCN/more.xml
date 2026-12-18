@@ -35,4 +35,12 @@
     <string name="more_subscriptions">订阅</string>
     <string name="more_daily_refresh">每日更新</string>
     <string name="more_refresh_detail">仅在隧道处于前台时，刷新距上次更新已满 24 小时的订阅。下载不经过 VPN。</string>
+
+    <string name="more_about">关于</string>
+    <string name="more_version">版本 %1$s</string>
+    <string name="more_licenses">开源许可</string>
+    <string name="more_gpl">GNU GPL v3</string>
+    <string name="more_third_party">第三方声明</string>
+    <string name="more_license_unavailable">无法读取应用内的许可文件。</string>
+    <string name="more_license_limit">仅显示此文件的前 1 MiB。</string>
 </resources>
