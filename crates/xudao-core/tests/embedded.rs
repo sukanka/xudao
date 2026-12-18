@@ -23,6 +23,72 @@ const DEADLINE: Duration = Duration::from_secs(5);
 const EPHEMERAL: &str = "127.0.0.1:0";
 
 #[tokio::test]
+async fn embedded_profile_switch_resets_live_choices_only_on_success() {
+    let mut config = Config::default();
+    let mut group = ProxyGroup::new(
+        "manual",
+        GroupKind::Select,
+        vec!["DIRECT".into(), "REJECT".into()],
+    );
+    group.default_selected = Some("REJECT".into());
+    config.groups.insert("manual".into(), group);
+    let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+    let mut server = Arc::clone(&engine).start_embedded().await.expect("start");
+    engine.set_mode(Mode::Direct).expect("override mode");
+    engine.select_group("GLOBAL", "DIRECT").expect("select");
+    engine.select_group("manual", "DIRECT").expect("select");
+
+    let mut incompatible = config.clone();
+    incompatible.dns.enable = true;
+    assert!(matches!(
+        server.reload_embedded_profile(incompatible, false),
+        Err(CoreError::RestartRequired("DNS listener"))
+    ));
+    assert_eq!(engine.mode(), Mode::Direct);
+    assert_eq!(engine.group_fixed("GLOBAL").as_deref(), Some("DIRECT"));
+    assert_eq!(engine.group_fixed("manual").as_deref(), Some("DIRECT"));
+
+    config.mode = Mode::Global;
+    server
+        .reload_embedded_profile(config, false)
+        .expect("switch profile");
+    assert_eq!(engine.mode(), Mode::Global);
+    assert_eq!(engine.group_fixed("GLOBAL"), None);
+    assert_eq!(engine.group_fixed("manual"), None);
+    assert_eq!(engine.group_now("GLOBAL").as_deref(), Some("manual"));
+    assert_eq!(engine.group_now("manual").as_deref(), Some("REJECT"));
+}
+
+#[tokio::test]
+async fn embedded_profile_refresh_preserves_only_live_overrides() {
+    let mut config = Config::default();
+    let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+    let mut server = Arc::clone(&engine).start_embedded().await.expect("start");
+    engine.set_mode(Mode::Global).expect("override mode");
+    engine.select_group("GLOBAL", "REJECT").expect("select");
+
+    config.mode = Mode::Direct;
+    server
+        .reload_embedded_profile(config.clone(), true)
+        .expect("refresh profile");
+    assert_eq!(engine.mode(), Mode::Global);
+    assert_eq!(engine.config().mode, Mode::Direct);
+    assert_eq!(engine.group_fixed("GLOBAL").as_deref(), Some("REJECT"));
+
+    engine.set_mode(Mode::Direct).expect("restore default");
+    config.mode = Mode::Rule;
+    server
+        .reload_embedded_profile(config.clone(), true)
+        .expect("refresh without override");
+    assert_eq!(engine.mode(), Mode::Rule);
+
+    engine.set_mode(Mode::Global).expect("override mode");
+    server.reload(config).expect("standard reload");
+    assert_eq!(engine.mode(), Mode::Rule);
+    assert_eq!(engine.group_fixed("GLOBAL").as_deref(), Some("REJECT"));
+}
+
+#[tokio::test]
 async fn embedded_handler_pins_flows_across_reload_without_inbounds() {
     timeout(DEADLINE, async {
         let config = Config {
@@ -316,6 +382,7 @@ rules: ['RULE-SET,local,REJECT', 'MATCH,DIRECT']
         let engine = server.engine();
         let dns = server.addresses()[0].1;
 
+        engine.set_mode(Mode::Global).expect("override mode");
         fs::write(rules, "first.example\nsecond.example\n").expect("update rules");
         engine
             .refresh_provider(ProviderSource::Rule, "local")
@@ -325,6 +392,13 @@ rules: ['RULE-SET,local,REJECT', 'MATCH,DIRECT']
         assert!(engine.config().inbounds.is_empty());
         assert_eq!(engine.config().dns.listen, config.dns.listen);
         assert_eq!(server.addresses()[0].1, dns);
+
+        let snapshot = engine.config();
+        assert!(matches!(
+            server.reload_embedded_profile(config.clone(), false),
+            Err(CoreError::Config(_))
+        ));
+        assert!(Arc::ptr_eq(&snapshot, &engine.config()));
 
         config.rule_provider_caches.insert(
             "remote".into(),
@@ -337,12 +411,21 @@ rules: ['RULE-SET,local,REJECT', 'MATCH,DIRECT']
                 proxy: None,
             },
         );
-        let snapshot = engine.config();
         assert!(matches!(
             server.reload(config),
             Err(CoreError::Unsupported(_))
         ));
         assert!(Arc::ptr_eq(&snapshot, &engine.config()));
+
+        let mut refreshed = xudao_config::load_from_path(&path)
+            .expect("reload config")
+            .config;
+        refreshed.inbounds.clear();
+        refreshed.dns = snapshot.dns.clone();
+        server
+            .reload_embedded_profile(refreshed, true)
+            .expect("refresh after provider update");
+        assert_eq!(engine.mode(), Mode::Global);
     })
     .await
     .expect("provider deadline");

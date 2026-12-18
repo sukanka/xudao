@@ -187,6 +187,9 @@ pub(crate) struct EngineState {
     provider_nodes: BTreeMap<String, String>,
     /// Fence selector writes, provider routes and health writes against retirement.
     generation_active: RwLock<bool>,
+    // Provider snapshots copy the live mode into config.mode. Keep the last
+    // full load's mode as the baseline for embedded profile refreshes.
+    profile_mode: Mode,
     mode: RwLock<Mode>,
     outbound_mark: Option<u32>,
     sockets: OutboundSockets,
@@ -485,6 +488,13 @@ pub struct RunningServer {
     _start_guard: OwnedMutexGuard<()>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadPolicy {
+    Standard,
+    RefreshProfile,
+    SwitchProfile,
+}
+
 struct RunningControl {
     generation: Weak<Mutex<RunningGeneration>>,
     updates: ProviderUpdates,
@@ -616,8 +626,27 @@ impl RunningServer {
     /// new snapshot with eBPF disabled. DNS, group, health, and provider-refresh
     /// updates only run after every fallible barrier decision has succeeded.
     pub fn reload(&mut self, config: Config) -> Result<(), CoreError> {
+        self.reload_loaded(config, ReloadPolicy::Standard)
+    }
+
+    /// Refreshing the same embedded profile retains valid selections and a live
+    /// mode override. Switching profiles starts with the new profile's defaults.
+    pub fn reload_embedded_profile(
+        &mut self,
+        config: Config,
+        same_profile: bool,
+    ) -> Result<(), CoreError> {
+        let policy = if same_profile {
+            ReloadPolicy::RefreshProfile
+        } else {
+            ReloadPolicy::SwitchProfile
+        };
+        self.reload_loaded(config, policy)
+    }
+
+    fn reload_loaded(&mut self, config: Config, policy: ReloadPolicy) -> Result<(), CoreError> {
         let source = config.provider_source.clone();
-        self.reload_with(config, || {
+        self.reload_inner(config, policy, || {
             ProviderCachePublication::for_loaded(source.as_deref())
         })
     }
@@ -637,6 +666,15 @@ impl RunningServer {
         config: Config,
         publish: impl FnOnce() -> Result<ProviderCachePublication, ConfigError>,
     ) -> Result<(), CoreError> {
+        self.reload_inner(config, ReloadPolicy::Standard, publish)
+    }
+
+    fn reload_inner(
+        &mut self,
+        config: Config,
+        policy: ReloadPolicy,
+        publish: impl FnOnce() -> Result<ProviderCachePublication, ConfigError>,
+    ) -> Result<(), CoreError> {
         let mut live = self
             .generation
             .lock()
@@ -646,12 +684,22 @@ impl RunningServer {
         if live.embedded {
             validate_embedded_config(&config)?;
             require_embedded_socket_protection(&live.engine.shared.sockets)?;
+        } else if policy != ReloadPolicy::Standard {
+            return Err(CoreError::Unsupported(
+                "profile reload requires an embedded server".into(),
+            ));
         }
         let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
+        if policy == ReloadPolicy::RefreshProfile {
+            let mode = current.mode();
+            if mode != current.profile_mode {
+                state.set_mode(mode, None).map_err(CoreError::Unsupported)?;
+            }
+        }
         let staged = live.prepare_kernel(&current, &state)?;
         let _publication = live.publish_reload(&current, staged, publish)?;
         current.retire();
-        live.install_state(&current, &state, staged);
+        live.install_state(&current, &state, staged, policy);
         live.start_updates(&state.config, Arc::downgrade(&self.generation));
         Ok(())
     }
@@ -843,7 +891,7 @@ impl RunningGeneration {
                     });
             }
         }
-        self.install_state(current, state, staged);
+        self.install_state(current, state, staged, ReloadPolicy::Standard);
     }
 
     fn prepare_kernel(
@@ -1047,10 +1095,15 @@ impl RunningGeneration {
         current: &EngineState,
         state: &Arc<EngineState>,
         _staged: KernelStage,
+        policy: ReloadPolicy,
     ) {
-        // Provider and geo candidates may have been staged before the latest API
-        // selection. Both callers have fenced writes to the retiring generation.
-        state.initialize_groups(&current.group_selection.load());
+        if policy == ReloadPolicy::SwitchProfile {
+            state.initialize_groups(&Selections::default());
+        } else {
+            // Provider and geo candidates may predate the latest selection. Both
+            // callers have fenced writes to the retiring generation.
+            state.initialize_groups(&current.group_selection.load());
+        }
         self.engine.shared.retain_health(state, current);
         // Retire the old allocator only after all fallible checks and group work.
         // Provider and geo updates already share it, so handoff is a no-op there.
@@ -2302,6 +2355,7 @@ impl EngineState {
             provider_health: BTreeMap::new(),
             provider_nodes: BTreeMap::new(),
             generation_active: RwLock::new(true),
+            profile_mode: previous.map_or(initial_mode, |state| state.profile_mode),
             mode: RwLock::new(initial_mode),
             outbound_mark,
             sockets,

@@ -4,7 +4,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc as sync};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -129,11 +129,17 @@ pub(crate) struct Ready {
 }
 
 type Startup = sync::Receiver<Ready>;
-type Reload = (Box<Config>, sync::SyncSender<Result<(), ForwarderError>>);
+
+struct Reload {
+    config: Box<Config>,
+    same_profile: bool,
+    reply: sync::SyncSender<Result<(), ForwarderError>>,
+}
 
 /// Owns the stop pipe, worker and its embedded core. Management calls may block.
 pub struct AndroidForwarder {
     profiles: Option<config::ProfileLoader>,
+    active_profile: PathBuf,
     dns: Option<SocketAddr>,
     stats: Option<mpsc::Sender<StatsRequest>>,
     reloads: mpsc::Sender<Reload>,
@@ -213,6 +219,7 @@ impl AndroidForwarder {
             .map_err(|_| ForwarderError::Io)?;
         let forwarder = Self {
             profiles: Some(profiles),
+            active_profile: path.to_owned(),
             dns: None,
             stats: Some(stats),
             reloads,
@@ -280,12 +287,21 @@ impl AndroidForwarder {
             .load(path)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
         let (reply, result) = sync::sync_channel(1);
+        let same_profile = self.active_profile == path;
         self.reloads
-            .try_send((Box::new(loaded.config), reply))
+            .try_send(Reload {
+                config: Box::new(loaded.config),
+                same_profile,
+                reply,
+            })
             .map_err(|_| ForwarderError::NotRunning)?;
         // Wait for publication or worker exit. An acknowledged config error must
         // never race a later successful publication of the same request.
-        result.recv().map_err(|_| ForwarderError::NotRunning)?
+        result.recv().map_err(|_| ForwarderError::NotRunning)??;
+        if !same_profile {
+            self.active_profile = path.to_owned();
+        }
+        Ok(())
     }
 
     pub fn stop(&mut self) -> Result<ForwarderReport, ForwarderError> {
@@ -383,8 +399,11 @@ impl Worker {
         let (serving, server_lost) = oneshot::channel();
         let control = tokio::spawn(async move {
             let _serving = serving;
-            while let Some((config, reply)) = changes.recv().await {
-                let _ = reply.try_send(server.reload(*config).map_err(ForwarderError::core));
+            while let Some(change) = changes.recv().await {
+                let result = server
+                    .reload_embedded_profile(*change.config, change.same_profile)
+                    .map_err(ForwarderError::core);
+                let _ = change.reply.try_send(result);
             }
         });
         let _ = self.ready.try_send(ready);

@@ -49,6 +49,13 @@ forbidden. Stop, revoke, process death, and invalid reload follow ADR 0011: an
 invalid profile keeps the active configuration, and topology changes require an
 explicit stop and fresh start.
 
+The Rust forwarder identifies the active profile by the last successfully
+loaded private path. A refresh at that path retains valid explicit group
+selections and the live mode if it differs from the last full load's configured
+mode. A different path starts with the new profile's mode and group defaults,
+including `GLOBAL`. The engine applies these choices before publishing the
+snapshot. A failed reload leaves the active path and choices unchanged.
+
 Embedded reloads follow [ADR 0052](0052-fake-ip-reload.md) for fake-IP state.
 After publication checks succeed, the new resolver inherits eligible mappings
 and address reservations for a compatible pool. The engine publishes the new
