@@ -12,7 +12,7 @@ use jni::{Env, EnvUnowned, JValue, Outcome, jni_sig, jni_str};
 use crate::boundary::{DescriptorSlot, catch_status};
 use crate::owner_uid::ANDROID_OWNERS;
 use crate::protect::{android_protector, install_protect_fd};
-use crate::{ForwarderError, ForwarderStats, management};
+use crate::{ForwarderError, ForwarderStats, control, management};
 
 static DESCRIPTOR: DescriptorSlot = DescriptorSlot::new();
 const E_ALREADY_RUNNING: jint = 3;
@@ -106,7 +106,7 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeInstallSocketPro
 }
 
 // Java strings can contain lone UTF-16 surrogates. Check the length before
-// copying and reject malformed paths instead of opening a lossy replacement.
+// copying and reject malformed input instead of accepting a lossy replacement.
 fn bounded_string(
     env: &mut Env<'_>,
     value: &JString<'_>,
@@ -276,6 +276,24 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStats<'l>(
         Ok(env
             .new_string(stats_json(management::stats(id)).to_string())?
             .into_raw())
+    })
+}
+
+// SAFETY: matches NativeBridge.nativeControl(long, String): String. Only the
+// checked UTF-8 copy leaves this frame, and the result is a local reference.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeControl<'l>(
+    env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    id: jlong,
+    request: JString<'l>,
+) -> jstring {
+    native_call(env, std::ptr::null_mut(), |env| {
+        let response = bounded_string(env, &request, control::MAX_REQUEST_BYTES)?
+            .ok_or(ForwarderError::InvalidArgument)
+            .and_then(|text| management::control(id, text))
+            .unwrap_or_else(|error| serde_json::json!({"code": error.code()}).to_string());
+        Ok(env.new_string(response)?.into_raw())
     })
 }
 

@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc;
 
 use crate::boundary::catch_status;
+use crate::control::Controls;
 use crate::{AndroidForwarder, ForwarderError as Error, ForwarderOptions, ForwarderStats};
 
 type Reply<T> = sync::SyncSender<T>;
@@ -21,6 +22,13 @@ enum Command {
 struct Session {
     id: i64,
     commands: mpsc::Sender<Command>,
+    phase: Phase,
+}
+
+enum Phase {
+    Starting,
+    Running(Controls),
+    Stopping,
 }
 
 struct Owner {
@@ -66,7 +74,11 @@ pub(crate) fn start(start: Start, event: impl FnOnce(i32) + Send + 'static) -> i
         else {
             return Error::Io.code();
         };
-        owner.session = Some(Session { id, commands });
+        owner.session = Some(Session {
+            id,
+            commands,
+            phase: Phase::Starting,
+        });
         owner.thread.replace(thread)
     };
     if let Some(thread) = retired
@@ -104,7 +116,15 @@ fn run_session(
             Ok(pair) => pair,
             Err(error) => return error.code(),
         };
-        let status = engine.wait_ready(ready);
+        let status = engine.wait_ready(ready).map(|ready| {
+            let mut owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = owner.session.as_mut()
+                && session.id == start.id
+                && matches!(session.phase, Phase::Starting)
+            {
+                session.phase = Phase::Running(ready.controls);
+            }
+        });
         if let Err(error) = status
             && error != Error::ShutdownTimeout
         {
@@ -215,9 +235,32 @@ pub(crate) fn stats(id: i64) -> Result<ForwarderStats, Error> {
     result.recv().map_err(|_| Error::NotRunning)?
 }
 
+pub(crate) fn control(id: i64, text: String) -> Result<String, Error> {
+    let pending = {
+        let owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Session {
+            phase: Phase::Running(controls),
+            ..
+        }) = owner.session.as_ref().filter(|s| s.id == id)
+        else {
+            return Err(Error::NotRunning);
+        };
+        controls.submit(text)?
+    };
+    // Neither the lifecycle lock nor the management queue is held while waiting.
+    pending.wait()
+}
+
 pub(crate) fn stop(id: i64) -> i32 {
     let (reply, result) = sync::sync_channel(1);
-    let Ok(commands) = commands(id) else { return 0 };
+    let commands = {
+        let mut owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = owner.session.as_mut().filter(|s| s.id == id) else {
+            return 0;
+        };
+        session.phase = Phase::Stopping;
+        session.commands.clone()
+    };
     // A full management queue must not discard cancellation. A retired
     // receiver means the worker has already exited or another stop won.
     if commands.blocking_send(Command::Stop(reply)).is_err() {

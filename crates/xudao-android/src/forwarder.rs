@@ -122,7 +122,13 @@ impl ForwarderError {
 }
 
 type Outcome = Result<ForwarderReport, ForwarderError>;
-type Startup = sync::Receiver<Option<SocketAddr>>;
+pub(crate) struct Ready {
+    dns: Option<SocketAddr>,
+    #[cfg(feature = "jni")]
+    pub(crate) controls: crate::control::Controls,
+}
+
+type Startup = sync::Receiver<Ready>;
 type Reload = (Box<Config>, sync::SyncSender<Result<(), ForwarderError>>);
 
 /// Owns the stop pipe, worker and its embedded core. Management calls may block.
@@ -218,11 +224,11 @@ impl AndroidForwarder {
         Ok((forwarder, started))
     }
 
-    pub(crate) fn wait_ready(&mut self, started: Startup) -> Result<(), ForwarderError> {
+    pub(crate) fn wait_ready(&mut self, started: Startup) -> Result<Ready, ForwarderError> {
         match started.recv_timeout(START_TIMEOUT) {
-            Ok(dns) => {
-                self.dns = dns;
-                Ok(())
+            Ok(ready) => {
+                self.dns = ready.dns;
+                Ok(ready)
             }
             Err(error) => {
                 let fallback = match error {
@@ -316,7 +322,7 @@ struct Worker {
     engine: Arc<Engine>,
     requests: mpsc::Receiver<StatsRequest>,
     changes: mpsc::Receiver<Reload>,
-    ready: sync::SyncSender<Option<SocketAddr>>,
+    ready: sync::SyncSender<Ready>,
 }
 
 impl Worker {
@@ -353,6 +359,11 @@ impl Worker {
         {
             return Err(ForwarderError::Internal);
         }
+        let ready = Ready {
+            dns,
+            #[cfg(feature = "jni")]
+            controls: crate::control::Controls::new(&self.engine),
+        };
         let mut udp = UdpEngineOptions::new(self.mtu, "vpn", self.engine, Handle::current());
         udp.owner_uid = self.options.owner_uid;
         udp.limits = self.options.udp_limits;
@@ -376,7 +387,7 @@ impl Worker {
                 let _ = reply.try_send(server.reload(*config).map_err(ForwarderError::core));
             }
         });
-        let _ = self.ready.try_send(dns);
+        let _ = self.ready.try_send(ready);
         drop(self.ready);
         let outcome = pump.run(self.requests, server_lost).await;
         control.abort();

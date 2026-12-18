@@ -44,6 +44,8 @@ pub use udp::{
 mod boundary;
 
 #[cfg(feature = "jni")]
+mod control;
+#[cfg(feature = "jni")]
 mod jni;
 #[cfg(feature = "jni")]
 mod management;
