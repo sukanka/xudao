@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::io;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -20,6 +21,8 @@ static DESCRIPTOR: DescriptorSlot = DescriptorSlot::new();
 const E_ALREADY_RUNNING: jint = 3;
 const E_PROTECT: jint = 8;
 const E_INTERNAL: jint = 9;
+const MAX_IMPORT_YAML_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMPORT_RESPONSE_BYTES: usize = 9 * 1024 * 1024;
 
 #[cfg(panic = "abort")]
 compile_error!("The Android JNI bridge requires panic = \"unwind\"");
@@ -244,6 +247,47 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeProfileInfo<'l>(
             "routing": info.routing
         });
         Ok(env.new_string(response.to_string())?.into_raw())
+    })
+}
+
+// Bound the escaped JSON as it is written, before allocating a Java string.
+struct ImportResponse(Vec<u8>);
+
+impl io::Write for ImportResponse {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_IMPORT_RESPONSE_BYTES - self.0.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn import_plan_json(yaml: &str) -> Result<String, ForwarderError> {
+    let plan = crate::import::plan(yaml)?;
+    let mut response = ImportResponse(Vec::new());
+    serde_json::to_writer(&mut response, &plan).map_err(|_| ForwarderError::Config)?;
+    String::from_utf8(response.0).map_err(|_| ForwarderError::Internal)
+}
+
+// SAFETY: matches NativeBridge.nativeImportPlan(String): String.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeImportPlan<'l>(
+    env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    yaml: JString<'l>,
+) -> jstring {
+    native_call(env, std::ptr::null_mut(), |env| {
+        let response = bounded_string(env, &yaml, MAX_IMPORT_YAML_BYTES)?
+            .as_deref()
+            .ok_or(ForwarderError::InvalidArgument)
+            .and_then(import_plan_json)
+            .unwrap_or_else(|error| serde_json::json!({"code": error.code()}).to_string());
+        Ok(env.new_string(response)?.into_raw())
     })
 }
 

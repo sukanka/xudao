@@ -50,6 +50,9 @@ object XudaoVpnControl {
         return controls.validate(profileName, requireRouting) { app.noBackupFilesDir }
     }
 
+    /** Plan an offline import. The returned JSON may contain credentials and must stay private. */
+    fun planImport(yaml: String): CompletableFuture<String> = controls.planImport(yaml)
+
     /** JSON for the generation running at submission. Code 4 means stopped, 11 includes queue refusal. */
     fun control(request: String): CompletableFuture<String> = controls.control(request)
 

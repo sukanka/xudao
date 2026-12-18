@@ -23,8 +23,14 @@ internal class VpnControlQueue(
         requireRouting: Boolean = false,
         privateDirectory: () -> File,
     ): CompletableFuture<Int> {
-        if (!VpnProfiles.valid(profileName)) return CompletableFuture.completedFuture(NativeErrorCode.INVALID_ARGUMENT)
+        if (!VpnProfiles.canValidate(profileName)) return CompletableFuture.completedFuture(NativeErrorCode.INVALID_ARGUMENT)
         return submit(NativeErrorCode.IO) { VpnProfiles.validate(profileName, privateDirectory, requireRouting).code }
+    }
+
+    fun planImport(yaml: String): CompletableFuture<String> {
+        // Bound queued UTF-16 strings here. JNI checks strict UTF-8 size on the worker.
+        if (yaml.length !in 1..MAX_IMPORT_CHARS) return CompletableFuture.completedFuture("{\"code\":1}")
+        return submit("{\"code\":11}") { NativeBridge.importPlan(yaml) }
     }
 
     fun control(request: String): CompletableFuture<String> {
@@ -47,5 +53,6 @@ internal class VpnControlQueue(
     private companion object {
         const val STOPPED = "{\"code\":4}"
         const val MAX_REQUEST_CHARS = 64 * 1024
+        const val MAX_IMPORT_CHARS = 4 * 1024 * 1024
     }
 }

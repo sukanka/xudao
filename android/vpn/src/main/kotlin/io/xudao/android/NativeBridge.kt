@@ -146,6 +146,8 @@ object NativeBridge {
 
     internal fun profileInfo(root: String, profile: String, mtu: Int): String =
         if (load()) nativeJson { nativeProfileInfo(root, profile, mtu) } else "{\"code\":11}"
+    internal fun importPlan(yaml: String): String =
+        if (load()) nativeJson { nativeImportPlan(yaml) } else "{\"code\":11}"
     internal fun start(id: Long, root: String, profile: String, fd: Int, mtu: Int): Int =
         nativeCode { nativeStart(id, root, profile, fd, mtu) }
     internal fun reload(id: Long, profile: String): Int = nativeCode { nativeUpdateConfig(id, profile) }
@@ -158,6 +160,7 @@ object NativeBridge {
         catch (_: RuntimeException) { "{\"code\":9}" }
 
     @JvmStatic private external fun nativeProfileInfo(root: String, profile: String, mtu: Int): String?
+    @JvmStatic private external fun nativeImportPlan(yaml: String): String?
     @JvmStatic private external fun nativeStart(id: Long, root: String, profile: String, fd: Int, mtu: Int): Int
     @JvmStatic private external fun nativeUpdateConfig(id: Long, profile: String): Int
     @JvmStatic private external fun nativeStop(id: Long): Int

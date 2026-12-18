@@ -46,6 +46,8 @@ mod boundary;
 #[cfg(feature = "jni")]
 mod control;
 #[cfg(feature = "jni")]
+mod import;
+#[cfg(feature = "jni")]
 mod jni;
 #[cfg(feature = "jni")]
 mod management;
