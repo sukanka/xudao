@@ -195,9 +195,10 @@ fn profile_info(
     let dns = config.dns.enable;
     let routing = !config.rules.is_empty()
         || !config.groups.is_empty()
-        || config.outbounds.keys().any(|name| {
-            !name.eq_ignore_ascii_case(DIRECT) && !name.eq_ignore_ascii_case(REJECT)
-        });
+        || config
+            .outbounds
+            .keys()
+            .any(|name| !name.eq_ignore_ascii_case(DIRECT) && !name.eq_ignore_ascii_case(REJECT));
 
     // Construct the resolver and routes offline. Only nativeStart needs the
     // service's socket protector and starts listeners or health probes.
