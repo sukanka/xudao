@@ -3,6 +3,8 @@ package io.xudao.android.vpn
 import io.xudao.android.NativeBridge
 import java.io.File
 import java.io.IOException
+import org.json.JSONException
+import org.json.JSONObject
 
 interface VpnEngine {
     /** Runs on the lifecycle executor before the interface exists. */
@@ -26,9 +28,9 @@ internal object VpnProfiles {
     private val basename = Regex("[A-Za-z0-9][A-Za-z0-9._-]*\\.(toml|yaml|yml)")
     fun valid(name: String): Boolean = name.length in 1..255 && basename.matches(name)
 
-    class Validation(val code: Int, val root: File? = null)
+    class Validation(val code: Int, val root: File? = null, val dnsEnabled: Boolean = false)
 
-    fun validate(name: String, privateDirectory: () -> File): Validation {
+    fun validate(name: String, privateDirectory: () -> File, requireRouting: Boolean = false): Validation {
         if (!valid(name)) return Validation(NativeErrorCode.INVALID_ARGUMENT)
         return try {
             // Resolve Android system aliases in the trusted parent only. Rust checks
@@ -36,8 +38,15 @@ internal object VpnProfiles {
             val storage = privateDirectory()
             val parent = storage.parentFile ?: return Validation(NativeErrorCode.CONFIG)
             val root = File(parent.canonicalFile, storage.name)
-            val code = NativeBridge.validate(root.path, File(root, name).path, XudaoVpnService.DEFAULT_MTU)
-            Validation(code, root.takeIf { code == NativeErrorCode.OK })
+            val info = JSONObject(NativeBridge.profileInfo(root.path, File(root, name).path, XudaoVpnService.DEFAULT_MTU))
+            val code = info.opt("code") as? Int ?: return Validation(NativeErrorCode.INTERNAL)
+            if (code != NativeErrorCode.OK) return Validation(code)
+            val dns = info.opt("dns") as? Boolean ?: return Validation(NativeErrorCode.INTERNAL)
+            val routing = info.opt("routing") as? Boolean ?: return Validation(NativeErrorCode.INTERNAL)
+            if (requireRouting && !routing) return Validation(NativeErrorCode.CONFIG)
+            Validation(code, root, dns)
+        } catch (_: JSONException) {
+            Validation(NativeErrorCode.INTERNAL)
         } catch (_: IOException) {
             Validation(NativeErrorCode.IO)
         } catch (_: SecurityException) {
@@ -50,19 +59,20 @@ internal object VpnProfiles {
 internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEngine {
     var id = 0L
     var profileName = VpnProfiles.DEFAULT
-    private var directory: File? = null
+    private var validated: VpnProfiles.Validation? = null
+    val dnsEnabled: Boolean get() = validated?.dnsEnabled == true
     var stopCode = NativeErrorCode.OK
         private set
 
     override fun readiness(): EngineReadiness {
         val validation = VpnProfiles.validate(profileName, privateDirectory)
-        directory = validation.root
+        validated = validation
         return if (validation.code == NativeErrorCode.OK) EngineReadiness.Ready
         else EngineReadiness.Unavailable(NativeErrorCode.error(validation.code))
     }
 
     override fun start(tunFd: Int): EngineStartResult {
-        val root = directory ?: return EngineStartResult.Failed(NativeErrorCode.error(NativeErrorCode.CONFIG))
+        val root = validated?.root ?: return EngineStartResult.Failed(NativeErrorCode.error(NativeErrorCode.CONFIG))
         val code = NativeBridge.start(id, root.path, File(root, profileName).path, tunFd, XudaoVpnService.DEFAULT_MTU)
         return if (code == NativeErrorCode.OK) EngineStartResult.Started
         else EngineStartResult.Failed(NativeErrorCode.error(code))
@@ -70,7 +80,7 @@ internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEn
 
     fun reload(name: String): Int {
         if (!VpnProfiles.valid(name)) return NativeErrorCode.INVALID_ARGUMENT
-        val root = directory ?: return NativeErrorCode.NOT_RUNNING
+        val root = validated?.root ?: return NativeErrorCode.NOT_RUNNING
         val code = NativeBridge.reload(id, File(root, name).path)
         if (code == NativeErrorCode.OK) profileName = name
         return code
@@ -80,6 +90,6 @@ internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEn
 
     override fun stop() {
         stopCode = NativeBridge.stop(id)
-        directory = null
+        validated = null
     }
 }

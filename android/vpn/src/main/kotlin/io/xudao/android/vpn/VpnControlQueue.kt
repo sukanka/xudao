@@ -18,9 +18,13 @@ internal class VpnControlQueue(
         { task -> Thread(task, "xudao-vpn-control").apply { isDaemon = true } },
     ).apply { allowCoreThreadTimeOut(true) }
 
-    fun validate(profileName: String, privateDirectory: () -> File): CompletableFuture<Int> {
+    fun validate(
+        profileName: String,
+        requireRouting: Boolean = false,
+        privateDirectory: () -> File,
+    ): CompletableFuture<Int> {
         if (!VpnProfiles.valid(profileName)) return CompletableFuture.completedFuture(NativeErrorCode.INVALID_ARGUMENT)
-        return submit(NativeErrorCode.IO) { VpnProfiles.validate(profileName, privateDirectory).code }
+        return submit(NativeErrorCode.IO) { VpnProfiles.validate(profileName, privateDirectory, requireRouting).code }
     }
 
     fun control(request: String): CompletableFuture<String> {

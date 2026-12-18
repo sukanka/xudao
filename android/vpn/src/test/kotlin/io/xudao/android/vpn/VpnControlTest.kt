@@ -1,5 +1,6 @@
 package io.xudao.android.vpn
 
+import android.content.Context
 import io.xudao.android.NativeBridge
 import java.io.File
 import java.lang.reflect.Modifier
@@ -51,6 +52,19 @@ class VpnControlTest {
         assertEquals(NativeErrorCode.INVALID_ARGUMENT, queue.validate("../bad.yaml") { error("read storage") }.get(2, SECONDS))
         assertEquals(NativeErrorCode.CONFIG, queue.validate("work.yaml") { File("no-parent") }.get(2, SECONDS))
         assertEquals(NativeErrorCode.IO, queue.validate("work.yaml") { throw SecurityException() }.get(2, SECONDS))
+    }
+
+    @Test
+    fun profileInfoAndBothValidationOverloadsKeepTheirJvmSignatures() {
+        val string = String::class.java
+        val method = NativeBridge::class.java.getDeclaredMethod("nativeProfileInfo", string, string, Int::class.javaPrimitiveType)
+        assertTrue(Modifier.isPrivate(method.modifiers) && Modifier.isStatic(method.modifiers) && Modifier.isNative(method.modifiers))
+        assertEquals(string, method.returnType)
+        val control = XudaoVpnControl::class.java
+        val original = control.getMethod("validate", Context::class.java, string)
+        val extended = control.getMethod("validate", Context::class.java, string, Boolean::class.javaPrimitiveType)
+        assertEquals(java.util.concurrent.CompletableFuture::class.java, original.returnType)
+        assertEquals(original.returnType, extended.returnType)
     }
 
     @Test

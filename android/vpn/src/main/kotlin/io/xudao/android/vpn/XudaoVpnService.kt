@@ -139,7 +139,8 @@ class XudaoVpnService : VpnService() {
             val builder = Builder().setSession(SESSION_NAME).setMtu(DEFAULT_MTU).setBlocking(false)
                 .addAddress(ADDRESS_V4, 32).addAddress(ADDRESS_V6, 128)
                 .addRoute("0.0.0.0", 0).addRoute("::", 0)
-                .addDnsServer(DNS_V4).addDnsServer(DNS_V6)
+            // Without an embedded resolver, inherit DNS from the default network.
+            if (engine.dnsEnabled) builder.addDnsServer(DNS_V4).addDnsServer(DNS_V6)
             when (val route = (plan as PerAppDecision.Accepted).plan) {
                 is PerAppPlan.AllowOnly -> route.packages.forEach(builder::addAllowedApplication)
                 is PerAppPlan.AllApps -> route.excludedPackages.forEach(builder::addDisallowedApplication)

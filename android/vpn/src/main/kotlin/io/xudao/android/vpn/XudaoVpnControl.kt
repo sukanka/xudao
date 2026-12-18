@@ -39,10 +39,15 @@ object XudaoVpnControl {
     val startedAtMillis: Long get() = VpnManagement.snapshot.startedAtMillis
     val activeProfile: String? get() = VpnManagement.snapshot.activeProfile
 
-    /** Preflight a private profile without starting a service or requesting VPN consent. */
-    fun validate(context: Context, profileName: String): CompletableFuture<Int> {
+    /** Preflight a private profile without starting the VPN. Subscriptions can require routing content. */
+    @JvmOverloads
+    fun validate(
+        context: Context,
+        profileName: String,
+        requireRouting: Boolean = false,
+    ): CompletableFuture<Int> {
         val app = context.applicationContext
-        return controls.validate(profileName) { app.noBackupFilesDir }
+        return controls.validate(profileName, requireRouting) { app.noBackupFilesDir }
     }
 
     /** JSON for the generation running at submission. Code 4 means stopped, 11 includes queue refusal. */

@@ -53,8 +53,17 @@ class ServiceForwardingTest : Instrumentation() {
             val config = "dns: {enable: false}\nrules: ['MATCH,DIRECT']\n"
             val good = profile(config)
             val replacement = profile(config)
+            val noRouting = profile("dns: {enable: false}\n")
+            val withDns = profile("dns: {enable: true, nameserver: ['1.1.1.1']}\nrules: ['MATCH,DIRECT']\n")
             check(XudaoVpnControl.validate(app, bad).get(8, TimeUnit.SECONDS) == NativeErrorCode.CONFIG)
-            check(XudaoVpnControl.validate(app, good).get(8, TimeUnit.SECONDS) == NativeErrorCode.OK)
+            check(XudaoVpnControl.validate(app, noRouting).get(8, TimeUnit.SECONDS) == NativeErrorCode.OK)
+            check(XudaoVpnControl.validate(app, noRouting, requireRouting = true).get(8, TimeUnit.SECONDS) == NativeErrorCode.CONFIG)
+            check(XudaoVpnControl.validate(app, good, requireRouting = true).get(8, TimeUnit.SECONDS) == NativeErrorCode.OK)
+            val engine = NativeVpnEngine { app.noBackupFilesDir }
+            engine.profileName = withDns
+            check(engine.readiness() == EngineReadiness.Ready && engine.dnsEnabled)
+            engine.profileName = good
+            check(engine.readiness() == EngineReadiness.Ready && !engine.dnsEnabled)
             check(XudaoVpnControl.status.state == VpnLifecycleState.STOPPED)
             check(XudaoVpnControl.startIfGranted(app, bad, route) == XudaoVpnStartResult.Started)
             submitted = true

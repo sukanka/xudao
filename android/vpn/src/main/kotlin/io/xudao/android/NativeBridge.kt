@@ -141,8 +141,8 @@ object NativeBridge {
         catch (_: LinkageError) { NativeErrorCode.IO }
         catch (_: RuntimeException) { NativeErrorCode.INTERNAL }
 
-    internal fun validate(root: String, profile: String, mtu: Int): Int =
-        if (load()) nativeCode { nativeValidateConfig(root, profile, mtu) } else NativeErrorCode.IO
+    internal fun profileInfo(root: String, profile: String, mtu: Int): String =
+        if (load()) nativeJson { nativeProfileInfo(root, profile, mtu) } else "{\"code\":11}"
     internal fun start(id: Long, root: String, profile: String, fd: Int, mtu: Int): Int =
         nativeCode { nativeStart(id, root, profile, fd, mtu) }
     internal fun reload(id: Long, profile: String): Int = nativeCode { nativeUpdateConfig(id, profile) }
@@ -154,7 +154,7 @@ object NativeBridge {
         catch (_: LinkageError) { "{\"code\":11}" }
         catch (_: RuntimeException) { "{\"code\":9}" }
 
-    @JvmStatic private external fun nativeValidateConfig(root: String, profile: String, mtu: Int): Int
+    @JvmStatic private external fun nativeProfileInfo(root: String, profile: String, mtu: Int): String?
     @JvmStatic private external fun nativeStart(id: Long, root: String, profile: String, fd: Int, mtu: Int): Int
     @JvmStatic private external fun nativeUpdateConfig(id: Long, profile: String): Int
     @JvmStatic private external fun nativeStop(id: Long): Int
