@@ -87,6 +87,18 @@ class ProfileTest {
     }
 
     @Test
+    fun unreadableMetadataFallsBackToTheGeneratedNameWithoutAUrl() {
+        val file = "profile-" + "b".repeat(32) + ".toml"
+        val missing = ProfileMetadata.load(file) { throw IOException("private metadata") }
+        assertEquals(file, missing.name)
+        assertNull(missing.url)
+        val corrupt = ProfileMetadata.load(file) { byteArrayOf(1, 2, 3) }
+        assertEquals(file, corrupt.name)
+        assertNull(corrupt.url)
+        assertThrows(ProfileError::class.java) { ProfileMetadata.load("../$file") { byteArrayOf() } }
+    }
+
+    @Test
     fun displayNamesNeverBecomeStoragePaths() {
         val file = "profile-" + "a".repeat(32) + ".yaml"
         assertTrue(profileFiles.matches(file))

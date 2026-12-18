@@ -36,12 +36,25 @@ internal class ProfileMetadata(val name: String, val url: String? = null) {
             }
         }
 
-        fun decrypt(file: String, bytes: ByteArray): ProfileMetadata {
+        fun load(file: String, read: () -> ByteArray): ProfileMetadata {
+            checkProfile(profileFiles.matches(file))
+            return try {
+                decrypt(file, read())
+            } catch (_: Exception) {
+                // Keep the encrypted record intact if the key is only temporarily unavailable.
+                ProfileMetadata(file)
+            }
+        }
+
+        private fun decrypt(file: String, bytes: ByteArray): ProfileMetadata {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, IV_BYTES))
             cipher.updateAAD(file.encodeToByteArray())
-            val record = cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES).decodeToString()
-            return ProfileMetadata(profileName(record.substringBefore("\n")), record.substringAfter("\n").ifEmpty { null })
+            val record = cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES).decodeToString(throwOnInvalidSequence = true)
+            checkProfile('\n' in record)
+            val url = record.substringAfter('\n').ifEmpty { null }
+            if (url != null) subscriptionUri(url)
+            return ProfileMetadata(profileName(record.substringBefore('\n')), url)
         }
     }
 }

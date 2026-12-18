@@ -95,7 +95,11 @@ class ProfileStore(context: Context) {
             val current = entry(file)
             checkProfile(file != XudaoVpnControl.activeProfile, NativeErrorCode.ALREADY_RUNNING)
             Os.remove(current.target.path)
-            Os.remove(record(file).path)
+            try {
+                record(file).delete()
+            } catch (_: Exception) {
+                // The profile is gone even if the metadata directory is inaccessible.
+            }
         }
     }
 
@@ -103,9 +107,9 @@ class ProfileStore(context: Context) {
         fun profile() = Profile(target.name, metadata.name, metadata.url != null, target.lastModified())
     }
 
-    private fun record(file: String): File {
+    private fun record(file: String, create: Boolean = false): File {
         val directory = File(root, "profile-metadata")
-        if (!directory.exists()) Os.mkdir(directory.path, OsConstants.S_IRWXU)
+        if (create && directory.statIfPresent() == null) Os.mkdir(directory.path, OsConstants.S_IRWXU)
         directory.checkDirectory()
         return File(directory, file + ".bin")
     }
@@ -116,7 +120,7 @@ class ProfileStore(context: Context) {
         // An outstanding backup means publication did not finish before process death.
         target.restoreBackup()
         target.privateStat()
-        return Entry(target, ProfileMetadata.decrypt(file, record(file).readPrivate(16 * 1024)))
+        return Entry(target, ProfileMetadata.load(file) { record(file).readPrivate(16 * 1024) })
     }
 
     private suspend fun create(metadata: ProfileMetadata, extension: String?, bytes: ByteArray): Profile {
@@ -132,7 +136,7 @@ class ProfileStore(context: Context) {
             val file = "profile-" + UUID.randomUUID().toString().replace("-", "") + "." + candidate.extension
             val target = File(root, file)
             checkProfile(target.statIfPresent() == null && target.profileBackup.statIfPresent() == null, NativeErrorCode.IO)
-            val record = record(file)
+            val record = record(file, create = true)
             record.writeNew(metadata.encrypt(file))
             try {
                 candidate.renameOver(target)
