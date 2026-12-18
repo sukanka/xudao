@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="state_invalid">Check the profile name, file type, HTTPS link or selection and try again.</string>
+    <string name="state_config">Profile rejected. Check the syntax, file type and 4 MiB size limit.</string>
+    <string name="state_running">Stop the VPN before deleting its profile or starting again.</string>
+    <string name="state_not_running">Connect the VPN and try again.</string>
+    <string name="state_tunnel">The VPN engine failed. Check the profile and reconnect.</string>
+    <string name="state_restart">This change requires a restart. Stop the VPN, retry the change and reconnect.</string>
+    <string name="state_protect">Socket protection failed. Reconnect the VPN and retry.</string>
+    <string name="state_internal">The operation failed. Recheck VPN status and try again.</string>
+    <string name="state_unsupported">Remove unsupported profile features or choose another profile.</string>
+    <string name="state_io">Check file access and network connectivity, then try again.</string>
+    <string name="state_timeout">VPN shutdown timed out. Wait a moment before reconnecting.</string>
+    <string name="state_consent">Tap Connect and accept the Android VPN request.</string>
+    <string name="state_refused">Android refused to start the VPN. Keep Xudao open and try again.</string>
+    <string name="state_establish">Check VPN permissions and disconnect any other VPN, then try again.</string>
+    <string name="state_busy">Wait for the current operation to finish and try again.</string>
+    <string name="state_empty_allow">Select at least one app to route through the VPN.</string>
+    <string name="state_apps">Review the per-app list. Remove Xudao and unavailable apps, then retry.</string>
+    <string name="state_pick_profile">Import or select a profile first.</string>
+    <string name="state_preferences_failed">Could not save settings. Check storage space and try again.</string>
+    <string name="state_starting">Starting VPN</string>
+    <string name="state_connected">VPN connected</string>
+    <string name="state_stopping">Stopping VPN</string>
+    <string name="state_stopped">VPN disconnected</string>
+    <string name="state_checked">Profile validated</string>
+    <string name="state_selected">Proxy selected</string>
+    <string name="state_reset">Automatic selection restored</string>
+    <string name="state_mode">Routing mode changed</string>
+    <string name="state_probe">Probe completed in %1$d ms</string>
+    <string name="state_closed">Connection closed</string>
+    <string name="state_closed_all">All connections closed</string>
+    <string name="state_imported">Profile imported</string>
+    <string name="state_created">Profile created</string>
+    <string name="state_subscribed">Subscription added</string>
+    <string name="state_refreshed">Subscription updated</string>
+    <string name="state_saved">Profile saved</string>
+    <string name="state_removed">Profile deleted</string>
+    <string name="state_switched">Profile selected</string>
+    <string name="state_preferences">Settings updated</string>
+    <string name="state_per_app">App selection will apply on the next VPN start.</string>
+</resources>
