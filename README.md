@@ -9,8 +9,9 @@ native TOML and [a subset of mihomo YAML](docs/config.md#5-mihomo-yaml-frontend)
 
 **Early development.** Linux supports HTTP and SOCKS5 listeners, transparent TCP
 and UDP, fake-IP DNS, rule-based routing and optional eBPF. Outbounds include
-Shadowsocks, Trojan, VLESS, VMess AEAD, Hysteria2 and TUIC v5. The Android
-`VpnService` library is available while the app is still in development.
+Shadowsocks, Trojan, VLESS, VMess AEAD, Hysteria2 and TUIC v5. Android runs
+through the unrooted `VpnService` library; a native Compose client is in
+development — see [Android app](docs/android-app.md).
 
 [Install](INSTALL.md) · [Choose a configuration](#choose-a-configuration) · [Migrate from mihomo](#migrate-from-mihomo-and-enable-ebpf) · [Build and run](docs/cli.md) · [Features and limits](docs/features.md)
 
@@ -152,7 +153,7 @@ If inactive and needed now, run `sudo systemctl start "xudao-process@$(id -u).so
 ## Documentation
 
 - [Configuration](docs/config.md) · <a id="reload"></a>[Reload](docs/cli.md#reload) · [Control API](docs/control-api.md)
-- <a id="protocol-interop-tests"></a>[Protocol interop tests](docs/features.md#protocol-interop-tests) · [UDP support](docs/features.md#udp-support) · [Android VPN](docs/android-service.md)
+- <a id="protocol-interop-tests"></a>[Protocol interop tests](docs/features.md#protocol-interop-tests) · [UDP support](docs/features.md#udp-support) · [Android app](docs/android-app.md) · [Android VPN service](docs/android-service.md)
 - [Architecture](docs/architecture.md) · [Engineering](docs/engineering.md) · [Internationalization](docs/i18n.md)
 
 ## License

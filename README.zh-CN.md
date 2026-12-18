@@ -9,7 +9,8 @@ xudao（隧道）是一款用 Rust 编写的透明代理，面向 Linux 和 Andr
 
 **项目仍处于早期开发阶段。** Linux 版支持 HTTP 和 SOCKS5 入站、TCP 和 UDP 透明代理、
 fake-IP DNS、规则分流和可选的 eBPF 加速。出站协议包括 Shadowsocks、Trojan、VLESS、
-VMess AEAD、Hysteria2 和 TUIC v5。Android 的 `VpnService` 库已可用，应用仍在开发中。
+VMess AEAD、Hysteria2 和 TUIC v5。Android 通过免 root 的 `VpnService` 运行；
+原生 Compose 客户端仍在开发中，见 [Android 应用](docs/i18n/zh-CN/android-app.md)。
 
 [安装指南](docs/i18n/zh-CN/install.md) · [选择配置](#选择配置) · [从 mihomo 迁移](#从-mihomo-快速迁移并启用-ebpf) · [构建与运行](docs/i18n/zh-CN/cli.md) · [功能与限制](docs/i18n/zh-CN/features.md)
 
@@ -144,7 +145,7 @@ sudo journalctl -u xudao.service -b -n 100 --no-pager
 ## 文档
 
 - [配置参考](docs/i18n/zh-CN/config.md) · <a id="重载"></a>[配置重载](docs/i18n/zh-CN/cli.md#重载) · [控制 API](docs/i18n/zh-CN/control-api.md)
-- <a id="协议互通测试"></a>[协议互通测试](docs/i18n/zh-CN/features.md#协议互通测试) · [UDP 支持](docs/i18n/zh-CN/features.md#udp-支持) · [Android VPN](docs/android-service.md)
+- <a id="协议互通测试"></a>[协议互通测试](docs/i18n/zh-CN/features.md#协议互通测试) · [UDP 支持](docs/i18n/zh-CN/features.md#udp-支持) · [Android 应用](docs/i18n/zh-CN/android-app.md) · [Android VPN 服务](docs/android-service.md)
 - [架构](docs/architecture.md) · [工程规范](docs/engineering.md) · [国际化](docs/i18n.md)
 
 ## 许可证

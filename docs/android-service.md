@@ -1,6 +1,6 @@
 # Android VPN service library
 
-The `:vpn` library in `android/` connects an unrooted `VpnService` to `AndroidForwarder` on API 24+. The release AAR contains Kotlin classes, resources, the service manifest and JNI consumer rules. A host can supply its own matching JNI libraries or use a release AAR that bundles the three supported ABIs. The host supplies the UI and presents the system consent dialog. [Build a bundled AAR](#bundle-the-native-libraries)
+The `:vpn` library in `android/` connects an unrooted `VpnService` to `AndroidForwarder` on API 24+. The release AAR contains Kotlin classes, resources, the service manifest and JNI consumer rules. A host can supply its own matching JNI libraries or use a release AAR that bundles the three supported ABIs. The host supplies the UI and presents the system consent dialog. The Compose client that consumes this library is described in [Android app](android-app.md). [Build a bundled AAR](#bundle-the-native-libraries)
 
 ## Consent and startup
 
