@@ -1,23 +1,29 @@
 package io.xudao.android.app
 
 import io.xudao.android.vpn.NativeErrorCode
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.asExecutor
+import io.xudao.android.vpn.XudaoVpnControl
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.DataInputStream
-import java.io.InputStream
-import java.net.InetSocketAddress
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.ConnectionSpec
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import java.net.InetAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.URI
 import java.net.URISyntaxException
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLSocket
+import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-private val transport = Dispatchers.IO.limitedParallelism(1).asExecutor()
-private const val TIMEOUT_MS = 10_000
-private const val HEADER_LIMIT = 32 * 1024
+private const val DEADLINE_MS = 30_000L
+private val subscriptions by lazy { subscriptionClient(XudaoVpnControl::protectSocket) }
 
 internal fun subscriptionUri(url: String): URI {
     checkProfile(url.length in 1..8192 && url.all { it.code in 33..126 })
@@ -34,81 +40,73 @@ internal fun subscriptionUri(url: String): URI {
     return uri
 }
 
-// Android HttpsURLConnection connects TCP before calling its TLS factory. Protect
-// the actual socket first, then layer the platform trust and hostname checks on it.
-internal suspend fun downloadSubscription(uri: URI, protect: (Socket) -> Boolean): ByteArray =
-    withTimeoutOrNull(30_000) {
+private class ProtectionRefused : IOException()
+
+private class ProtectedSockets(private val protect: (Socket) -> Boolean) : SocketFactory() {
+    override fun createSocket(): Socket {
+        val socket = Socket(Proxy.NO_PROXY)
+        val allowed = try {
+            protect(socket)
+        } catch (_: Exception) {
+            false
+        }
+        if (allowed) return socket
+        socket.close()
+        throw ProtectionRefused()
+    }
+
+    // Only OkHttp may connect the protected socket, under its connect timeout.
+    override fun createSocket(host: String, port: Int): Socket = throw ProtectionRefused()
+    override fun createSocket(host: InetAddress, port: Int): Socket = throw ProtectionRefused()
+    override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = throw ProtectionRefused()
+    override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = throw ProtectionRefused()
+}
+
+internal fun subscriptionClient(protect: (Socket) -> Boolean): OkHttpClient = OkHttpClient.Builder()
+    .proxy(Proxy.NO_PROXY)
+    .socketFactory(ProtectedSockets(protect))
+    // Never reuse a connection made before VPN startup or under another generation.
+    .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+    .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
+    .followRedirects(false)
+    .followSslRedirects(false)
+    .retryOnConnectionFailure(false)
+    .callTimeout(DEADLINE_MS, TimeUnit.MILLISECONDS)
+    .build()
+
+internal suspend fun downloadSubscription(uri: URI, client: OkHttpClient = subscriptions): ByteArray =
+    // Include time in the dispatcher queue and any blocking platform DNS lookup.
+    withTimeoutOrNull(DEADLINE_MS) {
+        val request = Request.Builder().url(uri.toASCIIString())
+            .header("User-Agent", "Clash.Meta/1.19.0 (compatible, xudao)")
+            .build()
         suspendCancellableCoroutine { reply ->
-            val socket = Socket(Proxy.NO_PROXY)
-            reply.invokeOnCancellation { runCatching { socket.close() } }
-            // Platform DNS can block independently of the socket's connect timeout.
-            transport.execute {
-                if (reply.isActive) reply.resumeWith(runCatching { socket.use { fetch(it, uri, protect) } })
-            }
+            val call = client.newCall(request)
+            reply.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    val code = if (e is ProtectionRefused) NativeErrorCode.PROTECT else NativeErrorCode.IO
+                    reply.resumeWithException(ProfileError(code))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val bytes = try {
+                        response.use { it.profileBody() }
+                    } catch (error: Exception) {
+                        reply.resumeWithException(ProfileError((error as? ProfileError)?.code ?: NativeErrorCode.IO))
+                        return
+                    }
+                    reply.resume(bytes)
+                }
+            })
         }
     } ?: throw ProfileError(NativeErrorCode.IO)
 
-private fun fetch(socket: Socket, uri: URI, protect: (Socket) -> Boolean): ByteArray {
-    // Android creates the descriptor lazily. Setting an option creates it without binding.
-    socket.soTimeout = TIMEOUT_MS
-    val protected = try {
-        protect(socket)
-    } catch (_: Exception) {
-        false
-    }
-    checkProfile(protected, NativeErrorCode.PROTECT)
-    val host = uri.host.removeSurrounding("[", "]")
-    val port = if (uri.port == -1) 443 else uri.port
-    socket.connect(InetSocketAddress(host, port), TIMEOUT_MS)
-    val factory = HttpsURLConnection.getDefaultSSLSocketFactory()
-    return (factory.createSocket(socket, host, port, true) as SSLSocket).use { tls ->
-        tls.soTimeout = TIMEOUT_MS
-        tls.sslParameters = tls.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
-        tls.startHandshake()
-        checkProfile(HttpsURLConnection.getDefaultHostnameVerifier().verify(host, tls.session), NativeErrorCode.IO)
-        val path = uri.rawPath.ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: "")
-        val request = "GET $path HTTP/1.0\r\nHost: ${uri.rawAuthority}\r\n" +
-            "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
-        tls.outputStream.write(request.toByteArray(Charsets.US_ASCII))
-        subscriptionResponse(tls.inputStream.buffered())
-    }
-}
-
-// Only a single fixed-length identity response is accepted. No redirect, trailer,
-// compression, transfer coding or connection reuse can change the document boundary.
-internal fun subscriptionResponse(input: InputStream): ByteArray {
-    var remaining = HEADER_LIMIT
-    fun line(): String = buildString {
-        while (true) {
-            checkProfile(--remaining > 0, NativeErrorCode.IO)
-            val next = input.read()
-            if (next == 13) {
-                checkProfile(--remaining >= 0 && input.read() == 10, NativeErrorCode.IO)
-                break
-            }
-            checkProfile(next in 32..126 || next == 9, NativeErrorCode.IO)
-            append(next.toChar())
-        }
-    }
-
-    checkProfile(Regex("HTTP/1\\.[01] 200( .*)?").matches(line()), NativeErrorCode.IO)
-    var length: Int? = null
-    while (true) {
-        val header = line()
-        if (header.isEmpty()) break
-        val key = header.substringBefore(":", "")
-        checkProfile(key.isNotEmpty() && key.all { it.isLetterOrDigit() || it == '-' }, NativeErrorCode.IO)
-        val value = header.substringAfter(":").trim()
-        when (key.lowercase()) {
-            "transfer-encoding", "content-range" -> throw ProfileError(NativeErrorCode.IO)
-            "content-encoding" -> checkProfile(value.equals("identity", true), NativeErrorCode.IO)
-            "content-length" -> {
-                checkProfile(length == null && value.all(Char::isDigit), NativeErrorCode.IO)
-                length = value.toIntOrNull() ?: throw ProfileError(NativeErrorCode.IO)
-            }
-        }
-    }
-    val size = length ?: throw ProfileError(NativeErrorCode.IO)
-    checkProfile(size in 1..PROFILE_LIMIT, NativeErrorCode.CONFIG)
-    return ByteArray(size).also { DataInputStream(input).readFully(it) }
+private fun Response.profileBody(): ByteArray {
+    checkProfile(code == 200 && header("Content-Range") == null, NativeErrorCode.IO)
+    // OkHttp removes the gzip encoding and length when it decodes the stream.
+    checkProfile(headers("Content-Encoding").all { it.equals("identity", true) }, NativeErrorCode.IO)
+    val content = body ?: throw ProfileError(NativeErrorCode.IO)
+    checkProfile(content.contentLength() <= PROFILE_LIMIT, NativeErrorCode.CONFIG)
+    return content.byteStream().boundedBytes()
 }

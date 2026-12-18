@@ -2,6 +2,8 @@ package io.xudao.android.app
 
 import io.xudao.android.vpn.NativeErrorCode
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -11,13 +13,29 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
-import java.io.EOFException
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.CountDownLatch
+import java.security.KeyStore
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+import java.util.zip.GZIPOutputStream
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 class SubscriptionTest {
+    @get:Rule val folder = TemporaryFolder()
+
     @Test
     fun httpsOnlyWithNoCredentialsOrLocalPaths() {
         val uri = subscriptionUri("https://example.org:8443/p.yml?q=a%2Fb")
@@ -38,55 +56,106 @@ class SubscriptionTest {
     @Test
     fun protectRefusalClosesTheUnconnectedSocket() {
         lateinit var socket: Socket
+        val client = subscriptionClient {
+            socket = it
+            false
+        }
+        assertEquals(Proxy.NO_PROXY, client.proxy)
+        assertTrue(client.connectionSpecs.all { it.isTls })
+        assertTrue(client.callTimeoutMillis in 1..30_000)
         val error = assertThrows(ProfileError::class.java) {
-            runBlocking {
-                downloadSubscription(subscriptionUri("https://example.invalid/profile")) {
-                    socket = it
-                    assertFalse(it.isConnected)
-                    assertFalse(it.isBound)
-                    false
-                }
-            }
+            runBlocking { downloadSubscription(subscriptionUri("https://127.0.0.1/profile"), client) }
         }
         assertEquals(NativeErrorCode.PROTECT, error.code)
+        assertFalse(socket.isConnected)
+        assertFalse(socket.isBound)
         assertTrue(socket.isClosed)
     }
 
     @Test
-    fun cancellationClosesTheSocketWhileTheWorkerIsBlocked() = runBlocking {
-        val started = CompletableDeferred<Socket>()
-        val release = CountDownLatch(1)
-        val pending = launch {
-            downloadSubscription(subscriptionUri("https://example.invalid/p")) {
-                started.complete(it)
-                release.await(5, TimeUnit.SECONDS)
-                false
+    fun cancellationClosesTheSocketDuringTlsHandshake() = runBlocking {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5_000
+            val started = CompletableDeferred<Socket>()
+            val client = subscriptionClient { started.complete(it) }
+            val pending = launch {
+                downloadSubscription(subscriptionUri("https://127.0.0.1:${server.localPort}/p"), client)
             }
-        }
-        try {
             val socket = withTimeout(5_000) { started.await() }
-            pending.cancelAndJoin()
-            assertTrue(socket.isClosed)
-        } finally {
-            release.countDown()
+            server.accept().use {
+                pending.cancelAndJoin()
+                assertTrue(socket.isClosed)
+            }
         }
     }
 
     @Test
-    fun rejectRedirectsAndAmbiguousOrOversizedBodies() {
-        fun response(headers: String, status: String = "200 OK") =
-            subscriptionResponse(("HTTP/1.1 " + status + "\r\n" + headers + "\r\n\r\nabc").byteInputStream())
+    fun streamChunkedGzipUnderTheDecodedLimitAndRejectRedirects() {
+        val (tls, trust) = loopbackTls()
+        val protected = AtomicInteger()
+        val client = subscriptionClient {
+            protected.incrementAndGet()
+            !it.isConnected && !it.isBound
+        }.newBuilder().sslSocketFactory(tls.socketFactory, trust).build()
+        tls.serverSocketFactory.createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5_000
+            val uri = subscriptionUri("https://127.0.0.1:${server.localPort}/profile")
+            fun fetch(response: ByteArray) = runBlocking {
+                val pending = async(start = CoroutineStart.UNDISPATCHED) { downloadSubscription(uri, client) }
+                server.accept().use { peer ->
+                    peer.soTimeout = 5_000
+                    val headers = peer.getInputStream().bufferedReader().lineSequence().takeWhile { it.isNotEmpty() }.toList()
+                    assertTrue(headers.any { it.startsWith("User-Agent: Clash.Meta/") })
+                    peer.getOutputStream().write(response)
+                }
+                pending.await()
+            }
 
-        val length = "Content-Length: 3"
-        assertEquals("abc", response("content-length: 3").decodeToString())
-        assertThrows(ProfileError::class.java) { response("Location: https://other.invalid\r\n" + length, "302 Found") }
-        for (headers in listOf(
-            "Content-Length: -1", "Content-Length: 4194305", "Content-Length: 999999999999",
-            length + "\r\n" + length, "Transfer-Encoding: chunked\r\n" + length, "Content-Encoding: gzip\r\n" + length,
-            "X-Pad: " + "a".repeat(32768) + "\r\n" + length, " " + length, "X-Only: test",
-        )) {
-            assertThrows(ProfileError::class.java) { response(headers) }
+            val yaml = "rules: ['MATCH,DIRECT']\n".encodeToByteArray()
+            assertTrue(yaml.contentEquals(fetch(chunkedGzip(yaml))))
+            val oversized = assertThrows(ProfileError::class.java) { fetch(chunkedGzip(ByteArray(PROFILE_LIMIT + 1))) }
+            assertEquals(NativeErrorCode.CONFIG, oversized.code)
+            val redirect = assertThrows(ProfileError::class.java) {
+                fetch("HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n".encodeToByteArray())
+            }
+            assertEquals(NativeErrorCode.IO, redirect.code)
+            assertNull(redirect.cause)
+            assertEquals(3, protected.get())
         }
-        assertThrows(EOFException::class.java) { response("Content-Length: 4") }
+    }
+
+    private fun chunkedGzip(bytes: ByteArray): ByteArray {
+        val gzip = ByteArrayOutputStream()
+        GZIPOutputStream(gzip).use { it.write(bytes) }
+        val headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
+        return (headers + gzip.size().toString(16) + "\r\n").encodeToByteArray() +
+            gzip.toByteArray() + "\r\n0\r\n\r\n".encodeToByteArray()
+    }
+
+    // Generate a short-lived loopback identity with the test JDK. Trust it only on this client.
+    private fun loopbackTls(): Pair<SSLContext, X509TrustManager> {
+        val store = folder.root.resolve("loopback.p12")
+        val password = UUID.randomUUID().toString()
+        val process = ProcessBuilder(
+            File(System.getProperty("java.home"), "bin/keytool").path,
+            "-genkeypair", "-alias", "loopback", "-keyalg", "EC", "-validity", "1",
+            "-dname", "CN=localhost", "-ext", "SAN=ip:127.0.0.1", "-storetype", "PKCS12",
+            "-keystore", store.path, "-storepass", password, "-noprompt",
+        ).start()
+        try {
+            assertTrue(process.waitFor(15, TimeUnit.SECONDS))
+            assertEquals(0, process.exitValue())
+        } finally {
+            process.destroyForcibly()
+        }
+        val keys = KeyStore.getInstance("PKCS12")
+        store.inputStream().use { keys.load(it, password.toCharArray()) }
+        val identity = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        identity.init(keys, password.toCharArray())
+        val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        trust.init(keys)
+        val tls = SSLContext.getInstance("TLS")
+        tls.init(identity.keyManagers, trust.trustManagers, null)
+        return tls to (trust.trustManagers.single() as X509TrustManager)
     }
 }

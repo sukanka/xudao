@@ -63,7 +63,7 @@ class ProfileStore(context: Context) {
     suspend fun subscribe(name: String, url: String): Profile = subscription {
         val metadata = ProfileMetadata(profileName(name), url)
         val uri = subscriptionUri(url)
-        val bytes = downloadSubscription(uri, XudaoVpnControl::protectSocket)
+        val bytes = downloadSubscription(uri)
         storage.withLock { create(metadata, profileExtension(uri.rawPath), bytes) }
     }
 
@@ -72,7 +72,7 @@ class ProfileStore(context: Context) {
         val url = before.metadata.url ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
         // Pin this revision so a concurrent edit cannot recycle its inode while we download.
         before.target.withPrivateFile { _, original ->
-            val bytes = downloadSubscription(subscriptionUri(url), XudaoVpnControl::protectSocket)
+            val bytes = downloadSubscription(subscriptionUri(url))
             storage.withLock {
                 checkProfile(original.st_ino == before.target.privateStat().st_ino, NativeErrorCode.IO)
                 update(before, bytes)
