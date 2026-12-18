@@ -10,6 +10,25 @@
     <string name="more_dynamic_colors">Dynamic colors</string>
 
     <string name="more_network">Network</string>
+    <string name="more_apps">Per-app routing</string>
+    <string name="more_apps_all">All</string>
+    <string name="more_apps_allow">Allow</string>
+    <string name="more_apps_deny">Deny</string>
+    <string name="more_apps_all_summary">All apps except Xudao</string>
+    <string name="more_apps_allow_summary">Only selected apps (%1$d)</string>
+    <string name="more_apps_deny_summary">All except selected apps (%1$d)</string>
+    <string name="more_apps_all_hint">All apps except Xudao use the VPN. Choose Allow or Deny to select apps.</string>
+    <string name="more_apps_allow_hint">Only selected apps use the VPN.</string>
+    <string name="more_apps_deny_hint">Selected apps bypass the VPN.</string>
+    <string name="more_apps_next_start">Changes apply the next time the VPN starts.</string>
+    <string name="more_apps_empty_allow">Select at least one app before starting the VPN.</string>
+    <string name="more_apps_search">App name or package</string>
+    <string name="more_apps_clear">Clear search</string>
+    <string name="more_apps_none">No launcher apps found.</string>
+    <string name="more_apps_no_match">No matching apps.</string>
+    <string name="more_apps_missing">Missing from launcher</string>
+    <string name="more_apps_remove">Remove from selection</string>
+    <string name="more_close">Close</string>
     <string name="more_interface">IPv4 + IPv6 · MTU %1$d</string>
     <string name="more_dns_ipv6">Your profile controls DNS handling and IPv6 address lookups.</string>
 

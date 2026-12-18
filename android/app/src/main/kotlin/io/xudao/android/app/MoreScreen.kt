@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -20,6 +22,8 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Hub
@@ -30,11 +34,16 @@ import androidx.compose.material.icons.rounded.SettingsBrightness
 import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +55,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import io.xudao.android.vpn.XudaoVpnService
 
 @Composable
@@ -56,6 +67,7 @@ fun MoreScreen(
     onLogs: () -> Unit,
 ) {
     val preferences = state.preferences
+    var showApps by rememberSaveable { mutableStateOf(false) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 24.dp),
@@ -87,6 +99,11 @@ fun MoreScreen(
         }
         item {
             MoreGroup(stringResource(R.string.more_network)) {
+                MoreLink(
+                    Icons.Rounded.Apps, stringResource(R.string.more_apps),
+                    onClick = { showApps = true }, detail = routingSummary(preferences),
+                )
+                MoreDivider()
                 MoreRow(
                     Icons.Rounded.Lan,
                     stringResource(R.string.more_interface, XudaoVpnService.DEFAULT_MTU),
@@ -102,6 +119,41 @@ fun MoreScreen(
                     preferences.autoUpdate, vm::setAutoUpdate,
                     detail = stringResource(R.string.more_refresh_detail),
                 )
+            }
+        }
+    }
+    if (showApps) {
+        AppsScreen(preferences, vm::setPerAppMode, vm::setPackage, onDismiss = { showApps = false })
+    }
+}
+
+@Composable
+internal fun MoreDialog(title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Box(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), contentAlignment = Alignment.Center) {
+            Surface(
+                modifier = Modifier.sizeIn(maxWidth = 560.dp, maxHeight = 760.dp).fillMaxSize(),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                Column {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 20.dp, top = 8.dp, end = 8.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            title, Modifier.weight(1f).semantics { heading() },
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Rounded.Close, stringResource(R.string.more_close))
+                        }
+                    }
+                    content()
+                }
             }
         }
     }
@@ -142,7 +194,8 @@ private fun MoreLink(
         if (count != null && count > 0) {
             Text(
                 count.toString(),
-                modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest, RoundedCornerShape(12.dp))
+                modifier = Modifier
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, RoundedCornerShape(12.dp))
                     .padding(horizontal = 9.dp, vertical = 2.dp),
                 style = MaterialTheme.typography.labelMedium,
             )
@@ -224,7 +277,10 @@ private fun ThemePicker(current: AppTheme, onSelect: (AppTheme) -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Icon(icon, null, Modifier.size(20.dp), tint = foreground)
-                Text(stringResource(label), color = foreground, textAlign = TextAlign.Center, style = MaterialTheme.typography.labelLarge)
+                Text(
+                    stringResource(label), color = foreground, textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
         }
     }
