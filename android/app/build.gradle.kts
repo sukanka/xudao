@@ -1,3 +1,4 @@
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -47,6 +48,23 @@ android {
     buildFeatures {
         compose = true
     }
+}
+
+// CI consumes this local manifest before assembly. Gradle cache paths must stay out of assets.
+tasks.register("collectDebugNoticesInputs") {
+    val artifacts = configurations.getByName("debugRuntimeClasspath").incoming.artifactView {
+        componentFilter { it is ModuleComponentIdentifier }
+    }.artifacts
+    val entries = artifacts.resolvedArtifacts.map { resolved ->
+        resolved.map { artifact ->
+            val id = artifact.id.componentIdentifier as ModuleComponentIdentifier
+            "${id.group}:${id.module}:${id.version}\t${artifact.file.absolutePath}"
+        }.sorted().joinToString("\n")
+    }
+    val manifest = layout.buildDirectory.file("debug-notices.tsv")
+    inputs.property("entries", entries)
+    outputs.file(manifest)
+    doLast { manifest.get().asFile.writeText(entries.get()) }
 }
 
 abstract class GenerateLicenseAssets : DefaultTask() {
