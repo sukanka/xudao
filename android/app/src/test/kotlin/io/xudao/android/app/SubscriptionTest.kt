@@ -105,7 +105,7 @@ class SubscriptionTest {
                 server.accept().use { peer ->
                     peer.soTimeout = 5_000
                     val headers = peer.getInputStream().bufferedReader().lineSequence().takeWhile { it.isNotEmpty() }.toList()
-                    assertTrue(headers.any { it.startsWith("User-Agent: Clash.Meta/") })
+                    assertEquals("User-Agent: clashmeta", headers.single { it.startsWith("User-Agent:", ignoreCase = true) })
                     peer.getOutputStream().write(response)
                 }
                 pending.await()

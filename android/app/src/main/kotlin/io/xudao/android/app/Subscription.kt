@@ -78,7 +78,7 @@ internal suspend fun downloadSubscription(uri: URI, client: OkHttpClient = subsc
     // Include time in the dispatcher queue and any blocking platform DNS lookup.
     withTimeoutOrNull(DEADLINE_MS) {
         val request = Request.Builder().url(uri.toASCIIString())
-            .header("User-Agent", "Clash.Meta/1.19.0 (compatible, xudao)")
+            .header("User-Agent", "clashmeta")
             .build()
         suspendCancellableCoroutine { reply ->
             val call = client.newCall(request)
