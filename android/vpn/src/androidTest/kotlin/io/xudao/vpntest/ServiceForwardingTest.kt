@@ -68,6 +68,10 @@ class ServiceForwardingTest : Instrumentation() {
             check(XudaoVpnControl.startIfGranted(app, bad, route) == XudaoVpnStartResult.Started)
             submitted = true
             await { XudaoVpnControl.status.error?.code == "E_CONFIG" }
+            Socket().use { tcp ->
+                await { XudaoVpnControl.protectSocket(tcp) }
+                check(!tcp.isBound && !tcp.isConnected && !tcp.isClosed)
+            }
             check(XudaoVpnControl.startIfGranted(app, good, route) == XudaoVpnStartResult.Started)
             await { XudaoVpnControl.status.state == VpnLifecycleState.RUNNING }
             val started = XudaoVpnControl.startedAtMillis

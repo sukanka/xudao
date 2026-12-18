@@ -32,7 +32,7 @@ class VpnControlTest {
         val original = VpnManagement.snapshot
         try {
             Socket().use { socket ->
-                for (state in listOf(VpnLifecycleState.STARTING, VpnLifecycleState.STOPPING, VpnLifecycleState.ERROR)) {
+                for (state in listOf(VpnLifecycleState.STARTING, VpnLifecycleState.STOPPING)) {
                     VpnManagement.snapshot = VpnSnapshot(VpnServiceStatus(state))
                     assertFalse(XudaoVpnControl.protectSocket(socket))
                 }
@@ -41,6 +41,22 @@ class VpnControlTest {
                 assertEquals("{\"code\":4}", XudaoVpnControl.control("{}").get(2, SECONDS))
                 assertFalse(socket.isClosed || socket.isConnected || socket.isBound)
             }
+        } finally {
+            VpnManagement.snapshot = original
+        }
+    }
+
+    @Test
+    fun retainedStartupErrorAllowsSubscriptionSocketsAfterCleanup() {
+        val original = VpnManagement.snapshot
+        try {
+            val error = NativeErrorCode.error(NativeErrorCode.CONFIG)
+            VpnManagement.snapshot = VpnSnapshot(VpnServiceStatus(VpnLifecycleState.ERROR, error))
+            Socket().use { socket ->
+                assertTrue(XudaoVpnControl.protectSocket(socket))
+                assertFalse(socket.isClosed || socket.isConnected || socket.isBound)
+            }
+            assertEquals(error, XudaoVpnControl.status.error)
         } finally {
             VpnManagement.snapshot = original
         }

@@ -57,7 +57,9 @@ object XudaoVpnControl {
     fun protectSocket(socket: Socket): Boolean {
         val snapshot = VpnManagement.snapshot
         return when (snapshot.status.state) {
-            VpnLifecycleState.STOPPED -> true
+            // ERROR can describe either ongoing teardown or a completed, rejected start.
+            VpnLifecycleState.STOPPED, VpnLifecycleState.ERROR ->
+                VpnManagement.active == null && NativeBridge.isUnregistered() && VpnManagement.snapshot === snapshot
             VpnLifecycleState.RUNNING -> NativeBridge.protectSocket(snapshot.generation ?: return false, socket)
             else -> false
         }
@@ -140,7 +142,7 @@ internal object VpnManagement {
     private val executor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "xudao-vpn-lifecycle").apply { isDaemon = true }
     }
-    var active: XudaoVpnService? = null
+    @Volatile var active: XudaoVpnService? = null
     @Volatile var snapshot = VpnSnapshot(VpnServiceStatus(VpnLifecycleState.STOPPED))
     private var generation = 0L
     fun nextGeneration(): Long = ++generation

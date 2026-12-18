@@ -105,6 +105,9 @@ object NativeBridge {
 
     internal fun isActive(generation: Long): Boolean = activeRegistration(generation) != null
 
+    // A changing or invalidated registration still belongs to a service until removal.
+    internal fun isUnregistered(): Boolean = slot.get() == null
+
     internal fun protectSocket(generation: Long, socket: Socket): Boolean {
         val current = activeRegistration(generation) ?: return false
         return try {
