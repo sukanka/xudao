@@ -18,6 +18,13 @@ with tempfile.TemporaryDirectory() as tmp:
         "vpn.yaml": "dns: {enable: false}\nrules: ['MATCH,DIRECT']\n",
         "dns.yaml": "dns: {enable: true}\nrules: ['MATCH,DIRECT']\n",
         "bad.yaml": "dns: [",
+        "bad-dns.yaml": "dns: {enable: true, nameserver: ['127.0.0.1:0']}\nrules: ['MATCH,DIRECT']\n",
+        "dns-only.yaml": "dns: {enable: true}\n",
+        "proxy-only.yaml": "proxies: [{name: local, type: http, server: 127.0.0.1, port: 8080}]\n",
+        "group-only.yaml": "proxy-groups: [{name: pick, type: select, proxies: [DIRECT]}]\n",
+        "defaults.yaml": "{}\n",
+        "expired.yaml": "message: expired\n",
+        "unsupported.yaml": "routing-mark: 42\n",
         "flow.yaml": """dns: {enable: false}
 proxy-groups:
   - {name: Outer, type: select, proxies: [Inner]}

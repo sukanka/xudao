@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit;
 /** Linux fixture for the service ABI, including callbacks from a Rust-created thread. */
 public final class NativeBridge {
     private static native int nativeValidateConfig(String directory, String profile, int mtu);
+    private static native String nativeProfileInfo(String root, String profile, int mtu);
     private static native int nativeStart(long generation, String root, String profile, int fd, int mtu);
     private static native int nativeStop(long generation);
     private static native int nativeUpdateConfig(long generation, String profile);
@@ -60,6 +61,13 @@ public final class NativeBridge {
         if (!value) throw new AssertionError();
     }
 
+    private static void expectProfile(String root, String file, int code, boolean dns, boolean routing) {
+        String profile = root + "/" + file;
+        String expected = "{\"code\":" + code + ",\"dns\":" + dns + ",\"routing\":" + routing + "}";
+        expect(expected.equals(nativeProfileInfo(root, profile, 1500)));
+        expect(nativeValidateConfig(root, profile, 1500) == code);
+    }
+
     private static long aliases(int fd) throws Exception {
         Path directory = Path.of("/proc/self/fd");
         Path inode = Files.readSymbolicLink(directory.resolve(Integer.toString(fd)));
@@ -85,8 +93,9 @@ public final class NativeBridge {
         expect(OK.equals(nativeControl(3, "{\"op\":\"mode\",\"mode\":\"global\"}")));
         String live = nativeControl(3, DASHBOARD);
         expect(live.contains("\"mode\":\"global\""));
-        expect(nativeValidateConfig(root, root + "/dns.yaml", 1500) == 0);
-        expect(nativeValidateConfig(root, root + "/bad.yaml", 1500) == 2);
+        expectProfile(root, "dns.yaml", 0, true, true);
+        expectProfile(root, "bad.yaml", 2, false, false);
+        expectProfile(root, "bad-dns.yaml", 2, false, false);
         expect(live.equals(nativeControl(3, DASHBOARD)));
         expect(nativeInstallSocketProtector() == 3);
         expect(OK.equals(nativeControl(3, "{\"op\":\"closeAll\"}")));
@@ -146,7 +155,16 @@ public final class NativeBridge {
         int traffic = Integer.parseInt(args[5]);
         expect(nativeStop(1) == 0 && nativeUpdateConfig(1, profile) == 4);
         expect(STOPPED.equals(nativeControl(1, DASHBOARD)));
-        expect(nativeValidateConfig(root, profile, 1500) == 0);
+        // Offline preflight must work before socket protection is registered.
+        expectProfile(root, "vpn.yaml", 0, false, true);
+        expectProfile(root, "dns-only.yaml", 0, true, false);
+        expectProfile(root, "proxy-only.yaml", 0, false, true);
+        expectProfile(root, "group-only.yaml", 0, false, true);
+        expectProfile(root, "defaults.yaml", 0, false, false);
+        expectProfile(root, "expired.yaml", 0, false, false);
+        expectProfile(root, "bad-dns.yaml", 2, false, false);
+        expectProfile(root, "unsupported.yaml", 10, false, false);
+        expect("{\"code\":1,\"dns\":false,\"routing\":false}".equals(nativeProfileInfo(root, profile, 0)));
         expect(nativeValidateConfig(null, profile, 1500) == 1);
         expect(nativeValidateConfig(root, "/" + "a".repeat(4096), 1500) == 1);
         expect(nativeValidateConfig(root, root + "/" + (char) 0xd800, 1500) == 1);

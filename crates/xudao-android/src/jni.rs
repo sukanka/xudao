@@ -8,6 +8,8 @@ use jni::sys::{
     JNI_ERR, JNI_OK, JNI_VERSION_1_6, JNIEnv, JavaVM, jclass, jint, jlong, jstring, jvalue,
 };
 use jni::{Env, EnvUnowned, JValue, Outcome, jni_sig, jni_str};
+use xudao_config::{DIRECT, REJECT};
+use xudao_core::{CoreError, Engine};
 
 use crate::boundary::{DescriptorSlot, catch_status};
 use crate::owner_uid::ANDROID_OWNERS;
@@ -162,6 +164,54 @@ fn native_call<'local, T: Copy>(
     .unwrap_or(fallback)
 }
 
+struct ProfileInfo {
+    code: jint,
+    dns: bool,
+    routing: bool,
+}
+
+fn profile_info(
+    env: &mut Env<'_>,
+    root: &JString<'_>,
+    profile: &JString<'_>,
+    mtu: jint,
+) -> jni::errors::Result<ProfileInfo> {
+    let failure = |code| ProfileInfo {
+        code,
+        dns: false,
+        routing: false,
+    };
+    let (Some(root), Some(profile)) = (path_arg(env, root)?, path_arg(env, profile)?) else {
+        return Ok(failure(1));
+    };
+    if !(1280..=65535).contains(&mtu) {
+        return Ok(failure(1));
+    }
+    let config = match crate::config::load(&root, &profile, mtu) {
+        Ok(loaded) => loaded.config,
+        Err(error) => return Ok(failure(error.code())),
+    };
+    // Count expanded rules and configured groups before the engine adds GLOBAL.
+    let dns = config.dns.enable;
+    let routing = !config.rules.is_empty()
+        || !config.groups.is_empty()
+        || config.outbounds.keys().any(|name| {
+            !name.eq_ignore_ascii_case(DIRECT) && !name.eq_ignore_ascii_case(REJECT)
+        });
+
+    // Construct the resolver and routes offline. Only nativeStart needs the
+    // service's socket protector and starts listeners or health probes.
+    Ok(match Engine::new(config) {
+        Ok(_) => ProfileInfo {
+            code: JNI_OK,
+            dns,
+            routing,
+        },
+        Err(CoreError::Unsupported(_)) => failure(ForwarderError::Unsupported.code()),
+        Err(_) => failure(ForwarderError::Config.code()),
+    })
+}
+
 // SAFETY: matches NativeBridge.nativeValidateConfig(String, String, int): int.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeValidateConfig<'l>(
@@ -172,16 +222,27 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeValidateConfig<'
     mtu: jint,
 ) -> jint {
     native_call(env, E_INTERNAL, |env| {
-        let (Some(directory), Some(profile)) =
-            (path_arg(env, &directory)?, path_arg(env, &profile)?)
-        else {
-            return Ok(1);
-        };
-        if !(1280..=65535).contains(&mtu) {
-            return Ok(1);
-        }
-        // Preflight reads a private offline snapshot and never publishes it to the live engine.
-        Ok(crate::config::load(&directory, &profile, mtu).map_or_else(|e| e.code(), |_| JNI_OK))
+        Ok(profile_info(env, &directory, &profile, mtu)?.code)
+    })
+}
+
+// SAFETY: matches NativeBridge.nativeProfileInfo(String, String, int): String.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeProfileInfo<'l>(
+    env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    root: JString<'l>,
+    profile: JString<'l>,
+    mtu: jint,
+) -> jstring {
+    native_call(env, std::ptr::null_mut(), |env| {
+        let info = profile_info(env, &root, &profile, mtu)?;
+        let response = serde_json::json!({
+            "code": info.code,
+            "dns": info.dns,
+            "routing": info.routing
+        });
+        Ok(env.new_string(response.to_string())?.into_raw())
     })
 }
 
