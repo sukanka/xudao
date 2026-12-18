@@ -68,6 +68,11 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0054: Bound queued memory for Linux transparent UDP](0054-linux-udp-memory.md)
 - [0058: TCP connection diagnostics](0058-tcp-diagnostics.md)
 
+## Android
+
+- [0011: Unrooted Android VpnService vertical slice](0011-android-vpnservice.md)
+- [0067: Native Compose Android client](0067-android-client.md)
+
 ## Template
 
 ```markdown
