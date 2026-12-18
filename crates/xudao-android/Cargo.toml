@@ -9,7 +9,7 @@ rust-version.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [features]
-jni = ["dep:jni", "dep:futures-executor", "dep:serde_json"]
+jni = ["dep:jni", "dep:futures-executor", "dep:ipnet", "dep:serde_json", "dep:serde_yaml_ng"]
 ssh = ["xudao-config/ssh", "xudao-proxy/ssh", "xudao-core/ssh"]
 
 [dependencies]
@@ -29,7 +29,9 @@ rustix = { version = "1", features = ["event", "fs", "pipe", "process"] }
 
 jni = { version = "0.22", optional = true }
 futures-executor = { version = "0.3", optional = true }
+ipnet = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+serde_yaml_ng = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
 hickory-proto.workspace = true
