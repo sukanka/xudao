@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profiles_loading">正在加载配置…</string>
+    <string name="profiles_load_failed">无法加载配置</string>
+    <string name="profiles_retry">重试</string>
+    <string name="profiles_welcome">添加首个配置</string>
+    <string name="profiles_intro">配置决定了隧道如何转发流量。请选择一种方式添加配置。</string>
+    <string name="profiles_saved">已保存（%1$d）</string>
+    <string name="profiles_add">添加配置</string>
+    <string name="profiles_subscribe">添加订阅</string>
+    <string name="profiles_subscribe_hint">通过 HTTPS 链接下载配置</string>
+    <string name="profiles_import">导入文件</string>
+    <string name="profiles_import_hint">.toml、.yaml 或 .yml，最大 4 MiB</string>
+    <string name="profiles_create">新建本地配置</string>
+    <string name="profiles_create_hint">粘贴或编写 YAML 或 TOML 配置</string>
+
+    <string name="profiles_subscription">订阅 · %1$s</string>
+    <string name="profiles_local">本地 · %1$s</string>
+    <string name="profiles_updated">更新于 %1$s</string>
+    <string name="profiles_select">选择</string>
+    <string name="profiles_selected">已选中</string>
+    <string name="profiles_active">使用中</string>
+    <string name="profiles_refresh">刷新“%1$s”</string>
+    <string name="profiles_edit_named">编辑“%1$s”</string>
+    <string name="profiles_remove_named">移除“%1$s”</string>
+    <string name="profiles_remove_active">请先停止 VPN，再移除“%1$s”</string>
+    <string name="profiles_remove_title">移除配置？</string>
+    <string name="profiles_remove_message">将从隧道中永久删除“%1$s”及其内容。</string>
+    <string name="profiles_remove">移除</string>
+    <string name="profiles_cancel">取消</string>
+
+    <string name="profiles_back">返回配置列表</string>
+    <string name="profiles_edit">编辑配置</string>
+    <string name="profiles_name">配置名称</string>
+    <string name="profiles_url">HTTPS 订阅链接</string>
+    <string name="profiles_url_hint">请粘贴完整链接。下载订阅时不会经过 VPN。</string>
+    <string name="profiles_file_name">文件名</string>
+    <string name="profiles_default_file">profile.yaml</string>
+    <string name="profiles_file_hint">文件名须以 .yaml、.yml 或 .toml 结尾</string>
+    <string name="profiles_content">配置内容</string>
+    <string name="profiles_paste">粘贴或输入配置内容</string>
+    <string name="profiles_template">使用直连模板</string>
+    <string name="profiles_template_hint">此 YAML 模板会让所有流量直连，不经过代理。</string>
+    <string name="profiles_refresh_warning">刷新订阅时会覆盖你的修改。</string>
+    <string name="profiles_active_warning">保存后，正在运行的 VPN 会重新加载此配置。</string>
+    <string name="profiles_save">保存配置</string>
+    <string name="profiles_discard_title">放弃更改？</string>
+    <string name="profiles_discard_message">未保存的更改将丢失。</string>
+    <string name="profiles_discard">放弃</string>
+    <string name="profiles_keep_editing">继续编辑</string>
+</resources>
