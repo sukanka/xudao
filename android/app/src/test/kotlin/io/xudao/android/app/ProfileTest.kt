@@ -70,9 +70,17 @@ class ProfileTest {
         )) {
             assertThrows(ProfileError::class.java) { profileName(name) }
         }
-        assertEquals("yml", profileExtension("Office.YML"))
-        assertEquals("toml", profileExtension("Office.Toml"))
-        assertNull(profileExtension("Office.yaml.txt"))
+    }
+
+    @Test
+    fun localProfilesRequireASupportedExtension() {
+        assertEquals("yaml", localProfileExtension("Office.yaml"))
+        assertEquals("yml", localProfileExtension("Office.YML"))
+        assertEquals("toml", localProfileExtension("Office.Toml"))
+        for (name in listOf("Office", "Office.", "Office.yaml.txt", "Office.json")) {
+            val error = assertThrows(ProfileError::class.java) { localProfileExtension(name) }
+            assertEquals(NativeErrorCode.INVALID_ARGUMENT, error.code)
+        }
     }
 
     @Test

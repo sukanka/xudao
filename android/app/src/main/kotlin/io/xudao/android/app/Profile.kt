@@ -41,6 +41,9 @@ internal fun profileName(input: String): String {
 internal fun profileExtension(name: String): String? =
     name.substringAfterLast(".", "").lowercase().takeIf { it == "yaml" || it == "yml" || it == "toml" }
 
+internal fun localProfileExtension(name: String): String =
+    profileExtension(name) ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
+
 internal fun InputStream.boundedBytes(limit: Int = PROFILE_LIMIT): ByteArray {
     val output = ByteArrayOutputStream()
     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)

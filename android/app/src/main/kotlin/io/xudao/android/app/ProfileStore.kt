@@ -36,6 +36,10 @@ class ProfileStore(context: Context) {
         }
     }
 
+    suspend fun createLocal(name: String, text: String): Profile = profileIo {
+        createLocalProfile(name) { profileBytes(text) }
+    }
+
     suspend fun importFile(uri: Uri): Profile = profileIo {
         checkProfile(uri.scheme == ContentResolver.SCHEME_CONTENT && !uri.authority.isNullOrBlank())
         val resolver = app.contentResolver
@@ -44,10 +48,16 @@ class ProfileStore(context: Context) {
             val index = cursor.getColumnIndex(column)
             if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
         } ?: uri.lastPathSegment ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
+        createLocalProfile(display) {
+            resolver.openInputStream(uri)?.use { it.boundedBytes() } ?: throw ProfileError(NativeErrorCode.IO)
+        }
+    }
+
+    private suspend fun createLocalProfile(display: String, readBytes: () -> ByteArray): Profile {
         val name = profileName(display)
-        val extension = profileExtension(name) ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
-        val bytes = resolver.openInputStream(uri)?.use { it.boundedBytes() } ?: throw ProfileError(NativeErrorCode.IO)
-        storage.withLock { create(ProfileMetadata(name), extension, bytes) }
+        val extension = localProfileExtension(name)
+        val bytes = readBytes()
+        return storage.withLock { create(ProfileMetadata(name), extension, bytes) }
     }
 
     suspend fun subscribe(name: String, url: String): Profile = subscription {
