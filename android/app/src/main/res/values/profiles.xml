@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profiles_loading">Loading profiles…</string>
+    <string name="profiles_load_failed">Could not load profiles</string>
+    <string name="profiles_retry">Try again</string>
+    <string name="profiles_welcome">Add your first profile</string>
+    <string name="profiles_intro">A profile tells Xudao how to route your traffic. Choose a source to get started.</string>
+    <string name="profiles_saved">Saved (%1$d)</string>
+    <string name="profiles_add">Add profile</string>
+    <string name="profiles_subscribe">Add subscription</string>
+    <string name="profiles_subscribe_hint">Download from an HTTPS link</string>
+    <string name="profiles_import">Import file</string>
+    <string name="profiles_import_hint">.toml, .yaml or .yml · Up to 4 MiB</string>
+    <string name="profiles_create">Create local profile</string>
+    <string name="profiles_create_hint">Paste or write YAML or TOML</string>
+
+    <string name="profiles_subscription">Subscription · %1$s</string>
+    <string name="profiles_local">Local · %1$s</string>
+    <string name="profiles_updated">Updated %1$s</string>
+    <string name="profiles_select">Select</string>
+    <string name="profiles_selected">Selected</string>
+    <string name="profiles_active">In use</string>
+    <string name="profiles_refresh">Refresh %1$s</string>
+    <string name="profiles_edit_named">Edit %1$s</string>
+    <string name="profiles_remove_named">Remove %1$s</string>
+    <string name="profiles_remove_active">Stop the VPN to remove %1$s</string>
+    <string name="profiles_remove_title">Remove profile?</string>
+    <string name="profiles_remove_message">This permanently deletes “%1$s” and its contents from Xudao.</string>
+    <string name="profiles_remove">Remove</string>
+    <string name="profiles_cancel">Cancel</string>
+
+    <string name="profiles_back">Back to profiles</string>
+    <string name="profiles_edit">Edit profile</string>
+    <string name="profiles_name">Profile name</string>
+    <string name="profiles_url">HTTPS subscription URL</string>
+    <string name="profiles_url_hint">Paste the full link. Xudao downloads subscriptions outside the VPN.</string>
+    <string name="profiles_file_name">File name</string>
+    <string name="profiles_default_file">profile.yaml</string>
+    <string name="profiles_file_hint">End the name with .yaml, .yml or .toml</string>
+    <string name="profiles_content">Configuration</string>
+    <string name="profiles_paste">Paste or type your configuration</string>
+    <string name="profiles_template">Use direct template</string>
+    <string name="profiles_template_hint">This YAML template sends all traffic directly, without a proxy.</string>
+    <string name="profiles_refresh_warning">Refreshing this subscription will replace your edits.</string>
+    <string name="profiles_active_warning">Saving will reload this profile in the running VPN.</string>
+    <string name="profiles_save">Save profile</string>
+    <string name="profiles_discard_title">Discard changes?</string>
+    <string name="profiles_discard_message">Your unsaved changes will be lost.</string>
+    <string name="profiles_discard">Discard</string>
+    <string name="profiles_keep_editing">Keep editing</string>
+</resources>
