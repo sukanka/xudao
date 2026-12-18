@@ -11,6 +11,7 @@ import io.xudao.android.vpn.VpnLifecycleState
 import io.xudao.android.vpn.VpnServiceStatus
 import io.xudao.android.vpn.XudaoVpnControl
 import io.xudao.android.vpn.XudaoVpnStartResult
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -64,6 +65,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var scheduledRefresh: Pair<String, Job>? = null
     private var connectionsOpen = false
     private var commanding = false
+    private val mutating get() = current.busy || commanding || current.probing != null
     private var pollError: Issue? = null
 
     init {
@@ -118,7 +120,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Called only in response to a user gesture after the system consent flow. */
     fun start() {
         observeService()
-        if (!current.ready || current.busy || writing.isLocked || current.transitioning) return warn(R.string.state_busy)
+        if (!current.ready || mutating || writing.isLocked || current.transitioning) return warn(R.string.state_busy)
         if (current.running) return report(Issue.E_ALREADY_RUNNING)
         val file = current.selected?.file ?: return warn(R.string.state_pick_profile)
         val request = current.preferences.routing()
@@ -195,8 +197,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (connectionsOpen) current = current.copy(connections = page.items, connectionsTruncated = page.truncated)
             }
             if (elapsedRealtime() >= nextGroups) {
+                val previous = current.groups
                 val page = engine.groups()
-                if (!valid(version)) return
+                // A probe can publish a newer delay while this page is in flight.
+                if (!valid(version) || current.groups !== previous) return
                 current = current.copy(groups = page.items, groupsTruncated = page.truncated)
                 nextGroups = elapsedRealtime() + 5_000
             }
@@ -221,10 +225,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun command(message: Int, refreshGroups: Boolean = false, action: suspend () -> Unit) {
+        if (mutating) return warn(R.string.state_busy)
         val version = revision
         if (!valid(version)) return report(Issue.E_NOT_RUNNING)
-        if (commanding) return warn(R.string.state_busy)
-        viewModelScope.launch {
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             commanding = true
             try {
                 if (attempt(action) != null && valid(version)) {
@@ -254,20 +258,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun closeAll() = command(R.string.state_closed_all) { engine.closeAll() }
 
     fun probe(name: String) {
-        if (!valid()) return report(Issue.E_NOT_RUNNING)
-        if (current.probing != null || elapsedRealtime() < nextProbe) return warn(R.string.state_busy)
+        if (mutating || elapsedRealtime() < nextProbe) return warn(R.string.state_busy)
+        val version = revision
+        if (!valid(version)) return report(Issue.E_NOT_RUNNING)
         nextProbe = elapsedRealtime() + 1_000
         current = current.copy(probing = name)
         probeJob = viewModelScope.launch {
             val delay = attempt { engine.probe(name) }
-            current = current.copy(probing = null)
-            if (delay != null && valid()) {
+            if (delay != null && valid(version)) {
                 val groups = current.groups.map { group ->
                     group.copy(members = group.members.map { if (it.name == name) it.copy(delay = delay) else it })
                 }
                 current = current.copy(groups = groups)
                 record(app.getString(R.string.state_probe, delay), notify = true)
             }
+            current = current.copy(probing = null)
         }
     }
 
@@ -284,16 +289,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun profileTask(readOnly: Boolean = false, action: suspend () -> Unit) {
+    private fun profileTask(readOnly: Boolean = false, onSuccess: () -> Unit = {}, action: suspend () -> Unit) {
         observeService()
-        if (current.busy || (!readOnly && current.transitioning)) return warn(R.string.state_busy)
-        viewModelScope.launch { runProfileTask(action) }
+        if (mutating || (!readOnly && current.transitioning)) return warn(R.string.state_busy)
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (runProfileTask(action)) onSuccess()
+        }
     }
 
-    private suspend fun runProfileTask(action: suspend () -> Unit) {
+    private suspend fun runProfileTask(action: suspend () -> Unit): Boolean {
         current = current.copy(busy = true)
-        try {
-            attempt(action)
+        return try {
+            attempt(action) != null
         } finally {
             current = current.copy(busy = false)
             observeService()
@@ -308,11 +315,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (profile.file == current.activeFile) resetSession()
     }
 
-    private fun save(message: Int, onSuccess: () -> Unit = {}, action: suspend () -> Profile) = profileTask {
-        upsert(action())
-        record(app.getString(message), notify = true)
-        onSuccess()
-    }
+    private fun save(message: Int, onSuccess: () -> Unit = {}, action: suspend () -> Profile) =
+        profileTask(onSuccess = onSuccess) {
+            upsert(action())
+            record(app.getString(message), notify = true)
+        }
 
     fun importFile(uri: Uri) = save(R.string.state_imported) { store.importFile(uri) }
     fun createLocal(name: String, text: String, onSuccess: () -> Unit = {}) =
@@ -354,7 +361,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun autoUpdate() {
         state.map { it.ready && it.preferences.autoUpdate }.distinctUntilChanged().collectLatest { enabled ->
             while (enabled && currentCoroutineContext().isActive) {
-                if (!current.busy && !current.transitioning && elapsedRealtime() >= nextUpdate) {
+                if (!mutating && !current.transitioning && elapsedRealtime() >= nextUpdate) {
                     val due = current.due(System.currentTimeMillis()).filterNot { it.file == editingFile }
                     for (profile in due) refreshDue(profile)
                 }
@@ -366,7 +373,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // Give the editor a cancellable download without cancelling the foreground scheduler.
     private suspend fun refreshDue(profile: Profile) = coroutineScope {
         launch {
-            if (current.busy || current.transitioning || !current.preferences.autoUpdate) return@launch
+            if (mutating || current.transitioning || !current.preferences.autoUpdate) return@launch
             if (profile.file == editingFile || profile !in current.profiles) return@launch
             scheduledRefresh = profile.file to coroutineContext.job
             try {
