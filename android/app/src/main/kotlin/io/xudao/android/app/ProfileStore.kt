@@ -82,8 +82,9 @@ class ProfileStore(context: Context) {
         readBytes: () -> ByteArray,
     ): Profile {
         val metadata = ProfileMetadata(profileName(display))
+        val extension = localProfileExtension(metadata.name)
         val bytes = readBytes()
-        return storage.withLock { create(metadata, profileExtension(metadata.name), bytes) }
+        return storage.withLock { create(metadata, extension, bytes) }
             ?: snapshot(metadata, bytes, approve)
     }
 
@@ -172,12 +173,10 @@ class ProfileStore(context: Context) {
         } catch (error: ProfileError) {
             if (extension != "toml" && error.code == NativeErrorCode.UNSUPPORTED) return null
             if (extension != null || error.code != NativeErrorCode.CONFIG) throw error
-            checkProfile(requireRouting)
             stage("toml", bytes, requireRouting)
         }
         try {
-            // Unknown local suffixes are eligible for snapshots only.
-            if (!requireRouting) localProfileExtension(metadata.name)
+
             val file = "profile-" + UUID.randomUUID().toString().replace("-", "") + "." + candidate.extension
             val target = File(root, file)
             checkProfile(target.statIfPresent() == null && target.profileBackup.statIfPresent() == null, NativeErrorCode.IO)

@@ -74,7 +74,7 @@ private fun JsonReader.resource(): Resource {
         else -> false
     })
     subscriptionUri(url)
-    require(userAgent.length <= 8192 && userAgent.all { it.code in 32..126 })
+    require(userAgent.length in 1..512 && userAgent == userAgent.trim() && userAgent.all { it.code in 32..126 })
     return Resource(file, url, userAgent, viaProxy)
 }
 
@@ -118,6 +118,7 @@ internal class ProfileBundle private constructor(
         File(directory, "routes.json").writeNew(routes.toString().encodeToByteArray())
         File(directory, METADATA).writeNew(ProfileMetadata(name).encrypt(file))
         val code = XudaoVpnControl.validate(app, "${directory.name}/profile.yaml", requireRouting = true).await()
+        if (code == NativeErrorCode.CONFIG) throw ProfileError(105)
         checkProfile(code == NativeErrorCode.OK, code)
     }
 
