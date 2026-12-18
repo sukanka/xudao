@@ -11,7 +11,9 @@ on:
       - "Cargo.lock"
       - ".cargo/**"
       - "LICENSE"
+      - "packaging/common/source-notices.sh"
       - ".github/actions/rust-nightly/**"
+      - ".github/scripts/android_notices.py"
       - ".github/scripts/android_smoke.py"
       - ".github/workflows/android.yml"
   pull_request:
@@ -75,12 +77,17 @@ jobs:
           gradle-version: "8.13"
       - name: Install Android SDK, NDK and Rust targets
         run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             'platforms;android-36' 'build-tools;35.0.0' "ndk;$NDK_VERSION"
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-          cargo install --locked --version 4.1.2 cargo-ndk
+      - name: Collect debug APK license notices
+        # Supplying xudaoNativeBundle makes :vpn require all three libraries at configuration time.
+        run: |
+          gradle -p android --no-daemon --max-workers=2 :app:collectDebugNoticesInputs
+          python3 .github/scripts/android_notices.py target/android
       - name: Build optimized API 24 libraries and verify 16 KB ELF alignment
         run: |
+          cargo install --locked --version 4.1.2 cargo-ndk
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" ANDROID_NDK="$ANDROID_NDK_HOME"
           cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 -o "$JNI_DIR" \
@@ -89,10 +96,11 @@ jobs:
           bash crates/xudao-android/verify-load-alignment.sh "$JNI_DIR"/*/libxudao_android.so
       - name: Test, lint and assemble the universal debug APK
         run: |
-          gradle -p android --no-daemon --max-workers=2 -PxudaoJniDir="$JNI_DIR" \
+          gradle -p android --no-daemon --max-workers=2 \
+            -PxudaoJniDir="$JNI_DIR" "-PxudaoNativeBundle=../target/android" \
             :app:testDebugUnitTest :vpn:testDebugUnitTest :vpn:compileDebugAndroidTestKotlin \
             :app:lintDebug :vpn:lintDebug :app:assembleDebug
-      - name: Verify APK signature, 16 KB ZIP alignment and packaged libraries
+      - name: Verify APK signature, 16 KB ZIP alignment, libraries and licenses
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk xudao-debug.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
@@ -104,6 +112,11 @@ jobs:
           from zipfile import ZIP_STORED, ZipFile
 
           with ZipFile('xudao-debug.apk') as apk:
+              for name in ('LICENSE', 'THIRD-PARTY-NOTICES.txt'):
+                  asset = f'assets/xudao/licenses/{name}'
+                  expected = (Path('target/android') / asset).read_bytes()
+                  if not expected or apk.read(asset) != expected:
+                      raise SystemExit(f'Empty or modified license asset: {asset}')
               abis = {p.split('/')[1] for p in apk.namelist() if p.startswith('lib/') and p.endswith('.so')}
               if abis != {'arm64-v8a', 'armeabi-v7a', 'x86_64'}:
                   raise SystemExit(f'Unexpected APK ABIs: {sorted(abis)}')
