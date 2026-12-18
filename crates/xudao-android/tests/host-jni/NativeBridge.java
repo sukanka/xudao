@@ -83,7 +83,12 @@ public final class NativeBridge {
             expect("{\"code\":1}".equals(nativeControl(3, invalid)));
         }
         expect(OK.equals(nativeControl(3, "{\"op\":\"mode\",\"mode\":\"global\"}")));
-        expect(nativeControl(3, DASHBOARD).contains("\"mode\":\"global\""));
+        String live = nativeControl(3, DASHBOARD);
+        expect(live.contains("\"mode\":\"global\""));
+        expect(nativeValidateConfig(root, root + "/dns.yaml", 1500) == 0);
+        expect(nativeValidateConfig(root, root + "/bad.yaml", 1500) == 2);
+        expect(live.equals(nativeControl(3, DASHBOARD)));
+        expect(nativeInstallSocketProtector() == 3);
         expect(OK.equals(nativeControl(3, "{\"op\":\"closeAll\"}")));
 
         // Terminate CONNECT locally. The bridge must use the protected proxy and

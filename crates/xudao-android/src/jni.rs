@@ -180,9 +180,7 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeValidateConfig<'
         if !(1280..=65535).contains(&mtu) {
             return Ok(1);
         }
-        if management::occupied() {
-            return Ok(E_ALREADY_RUNNING);
-        }
+        // Preflight reads a private offline snapshot and never publishes it to the live engine.
         Ok(crate::config::load(&directory, &profile, mtu).map_or_else(|e| e.code(), |_| JNI_OK))
     })
 }
