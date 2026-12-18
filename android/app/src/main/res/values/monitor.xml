@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="monitor_starting">Connecting to VPN…</string>
+    <string name="monitor_stopping">Disconnecting VPN…</string>
+    <string name="monitor_offline">VPN disconnected</string>
+    <string name="monitor_error">VPN unavailable</string>
+    <string name="monitor_clear_search">Clear search</string>
+    <string name="monitor_no_matches">No matches. Try a different search.</string>
+
+    <string name="monitor_proxies_offline">Select a profile and connect the VPN to choose a proxy or test a node.</string>
+    <string name="monitor_groups_loading">Loading proxy groups…</string>
+    <string name="monitor_groups_empty">No proxy groups available</string>
+    <string name="monitor_groups_hint">Choose a profile with proxy groups to see its nodes here.</string>
+    <string name="monitor_groups_truncated">Some groups or nodes are hidden. Search and sorting apply only to the nodes shown.</string>
+    <string name="monitor_nodes_empty">No nodes to display. Check the members of this group in your profile.</string>
+    <string name="monitor_kind_select">Manual selection</string>
+    <string name="monitor_kind_url_test">URL test</string>
+    <string name="monitor_kind_fallback">Fallback</string>
+    <string name="monitor_kind_balance">Load balancing</string>
+    <plurals name="monitor_node_count">
+        <item quantity="one">%1$d node</item>
+        <item quantity="other">%1$d nodes</item>
+    </plurals>
+    <string name="monitor_current">Current</string>
+    <string name="monitor_preview">Preview</string>
+    <string name="monitor_preferred">Preferred</string>
+    <string name="monitor_choice">%1$s · %2$s</string>
+    <string name="monitor_auto_hint">Tap a node to prefer it while it is healthy.</string>
+    <string name="monitor_balance_hint">The group picks a node for each connection.</string>
+    <string name="monitor_reset">Restore automatic selection</string>
+    <string name="monitor_search_nodes">Search nodes</string>
+    <string name="monitor_sort_nodes">Sort nodes. Current order is %1$s</string>
+    <string name="monitor_sort_profile">Profile order</string>
+    <string name="monitor_sort_name">Name</string>
+    <string name="monitor_sort_delay">Lowest delay</string>
+    <string name="monitor_delay">%1$d ms</string>
+    <string name="monitor_delay_unknown">No data</string>
+    <string name="monitor_test">Test</string>
+    <string name="monitor_test_node">Test delay for %1$s</string>
+    <string name="monitor_testing_node">Testing delay for %1$s</string>
+</resources>

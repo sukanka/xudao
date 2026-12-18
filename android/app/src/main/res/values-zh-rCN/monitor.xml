@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="monitor_starting">正在连接 VPN…</string>
+    <string name="monitor_stopping">正在断开 VPN…</string>
+    <string name="monitor_offline">VPN 未连接</string>
+    <string name="monitor_error">VPN 不可用</string>
+    <string name="monitor_clear_search">清除搜索内容</string>
+    <string name="monitor_no_matches">没有匹配项，请尝试其他关键词。</string>
+
+    <string name="monitor_proxies_offline">请选择配置并连接 VPN，即可选择代理或测试节点延迟。</string>
+    <string name="monitor_groups_loading">正在加载代理组…</string>
+    <string name="monitor_groups_empty">暂无可用的代理组</string>
+    <string name="monitor_groups_hint">请选择包含代理组的配置，以查看其中的节点。</string>
+    <string name="monitor_groups_truncated">部分代理组或节点未显示。搜索和排序仅适用于已显示的节点。</string>
+    <string name="monitor_nodes_empty">暂无可显示的节点，请检查配置中的代理组成员。</string>
+    <string name="monitor_kind_select">手动选择</string>
+    <string name="monitor_kind_url_test">自动测速</string>
+    <string name="monitor_kind_fallback">故障转移</string>
+    <string name="monitor_kind_balance">负载均衡</string>
+    <plurals name="monitor_node_count">
+        <item quantity="other">%1$d 个节点</item>
+    </plurals>
+    <string name="monitor_current">当前节点</string>
+    <string name="monitor_preview">预览节点</string>
+    <string name="monitor_preferred">首选节点</string>
+    <string name="monitor_choice">%1$s · %2$s</string>
+    <string name="monitor_auto_hint">点按节点即可在其可用时优先使用。</string>
+    <string name="monitor_balance_hint">此代理组会为每个连接自动分配节点。</string>
+    <string name="monitor_reset">恢复自动选择</string>
+    <string name="monitor_search_nodes">搜索组内节点</string>
+    <string name="monitor_sort_nodes">节点排序，当前为%1$s</string>
+    <string name="monitor_sort_profile">配置顺序</string>
+    <string name="monitor_sort_name">名称</string>
+    <string name="monitor_sort_delay">延迟从低到高</string>
+    <string name="monitor_delay">%1$d 毫秒</string>
+    <string name="monitor_delay_unknown">暂无数据</string>
+    <string name="monitor_test">测速</string>
+    <string name="monitor_test_node">测试 %1$s 的延迟</string>
+    <string name="monitor_testing_node">正在测试 %1$s 的延迟</string>
+</resources>
