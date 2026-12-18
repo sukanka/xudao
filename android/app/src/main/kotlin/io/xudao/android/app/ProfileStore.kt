@@ -31,8 +31,10 @@ class ProfileStore(context: Context) {
 
     suspend fun list(): List<Profile> = profileIo {
         storage.withLock {
-            val names = root.list() ?: throw ProfileError(NativeErrorCode.IO)
-            names.filter(profileFiles::matches).map { entry(it).profile() }.sortedByDescending { it.updatedAt }
+            val directory = root
+            val names = directory.list() ?: throw ProfileError(NativeErrorCode.IO)
+            names.forEach { File(directory, it).discardPending() }
+            profileNames(names).map { entry(it).profile() }.sortedByDescending { it.updatedAt }
         }
     }
 
@@ -111,6 +113,8 @@ class ProfileStore(context: Context) {
     private fun entry(file: String): Entry {
         checkProfile(profileFiles.matches(file))
         val target = File(root, file)
+        // An outstanding backup means publication did not finish before process death.
+        target.restoreBackup()
         target.privateStat()
         return Entry(target, ProfileMetadata.decrypt(file, record(file).readPrivate(16 * 1024)))
     }
@@ -127,11 +131,11 @@ class ProfileStore(context: Context) {
         try {
             val file = "profile-" + UUID.randomUUID().toString().replace("-", "") + "." + candidate.extension
             val target = File(root, file)
+            checkProfile(target.statIfPresent() == null && target.profileBackup.statIfPresent() == null, NativeErrorCode.IO)
             val record = record(file)
             record.writeNew(metadata.encrypt(file))
             try {
-                // link publishes without replacing even a pre-existing unlisted file.
-                Os.link(candidate.path, target.path)
+                candidate.renameOver(target)
             } catch (error: Exception) {
                 record.delete()
                 throw error
@@ -143,7 +147,7 @@ class ProfileStore(context: Context) {
     }
 
     private suspend fun stage(extension: String, bytes: ByteArray): File {
-        val candidate = File(root, "pending-" + UUID.randomUUID() + "." + extension)
+        val candidate = root.pendingFile(extension)
         candidate.writeNew(bytes)
         try {
             val code = XudaoVpnControl.validate(app, candidate.name).await()
@@ -164,9 +168,7 @@ class ProfileStore(context: Context) {
             // previous inode even if the calling screen has been dismissed.
             withContext(NonCancellable) {
                 val backup = if (target.name == XudaoVpnControl.activeProfile) {
-                    val previous = File(root, "previous-" + UUID.randomUUID())
-                    Os.link(target.path, previous.path)
-                    previous
+                    target.prepareBackup(target.readPrivate(PROFILE_LIMIT))
                 } else null
                 publishUpdate(target, candidate, backup) { XudaoVpnControl.reload(it).await() }
             }

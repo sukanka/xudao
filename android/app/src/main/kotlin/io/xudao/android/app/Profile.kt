@@ -15,6 +15,12 @@ class ProfileError(val code: Int) : Exception()
 
 internal const val PROFILE_LIMIT = 4 * 1024 * 1024
 internal val profileFiles = Regex("profile-[a-f0-9]{32}\\.(toml|yaml|yml)")
+internal val pendingFiles = Regex("pending-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\\.(toml|yaml|yml|bak)")
+private const val BACKUP_SUFFIX = ".bak"
+internal val File.profileBackup get() = File(parentFile, name + BACKUP_SUFFIX)
+
+internal fun profileNames(names: Array<String>): List<String> =
+    names.map { it.removeSuffix(BACKUP_SUFFIX) }.filter(profileFiles::matches).distinct()
 
 internal fun checkProfile(condition: Boolean, code: Int = NativeErrorCode.INVALID_ARGUMENT) {
     if (!condition) throw ProfileError(code)
@@ -68,24 +74,34 @@ internal fun profileBytes(text: String): ByteArray {
     return bytes
 }
 
+// All paths are siblings. Android implements renameTo with rename(2).
+internal fun File.renameOver(target: File) {
+    checkProfile(renameTo(target), NativeErrorCode.IO)
+}
+
 internal suspend fun publishUpdate(
     target: File,
     candidate: File,
     backup: File?,
     reload: suspend (String) -> Int,
 ) {
-    // All paths are in one directory. Android implements renameTo with rename(2).
-    if (!candidate.renameTo(target)) {
+    try {
+        candidate.renameOver(target)
+    } catch (failure: Throwable) {
         backup?.delete()
-        throw ProfileError(NativeErrorCode.IO)
+        throw failure
     }
     if (backup == null) return
+    var applied = false
     try {
         val code = reload(target.name)
         checkProfile(code == NativeErrorCode.OK, code)
+        applied = true
+        checkProfile(backup.delete(), NativeErrorCode.IO)
     } catch (failure: Throwable) {
-        checkProfile(backup.renameTo(target), NativeErrorCode.IO)
+        backup.renameOver(target)
+        // If committing the accepted update failed, restore the running snapshot too.
+        if (applied) reload(target.name)
         throw failure
     }
-    backup.delete()
 }

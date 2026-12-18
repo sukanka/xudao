@@ -10,11 +10,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.io.IOException
-import java.nio.file.Files
 
 class ProfileTest {
     @get:Rule val folder = TemporaryFolder()
+
+    private fun File.copyForRollback(): File {
+        val pending = folder.newFile("pending.bak")
+        pending.outputStream().use { out ->
+            out.write(inputStream().use { it.boundedBytes() })
+            assertTrue(pending.setLastModified(lastModified()))
+            out.fd.sync()
+        }
+        pending.renameOver(profileBackup)
+        return profileBackup
+    }
+
+    @Test
+    fun interruptedUpdatesUseOnlyCompleteBackupsAndOwnedPendingNames() {
+        val name = "profile-" + "a".repeat(32) + ".yaml"
+        val target = folder.newFile(name).apply { writeText("original") }
+        val backup = target.copyForRollback()
+        assertEquals("original", target.readText())
+        folder.newFile("candidate.yaml").apply { writeText("replacement") }.renameOver(target)
+        assertEquals("original", backup.readText())
+        assertEquals(listOf(name), profileNames(arrayOf(name, backup.name, "unrelated.bak")))
+        assertEquals(listOf(name), profileNames(arrayOf(backup.name)))
+        backup.renameOver(target)
+        assertEquals("original", target.readText())
+        val pending = "pending-12345678-1234-1234-1234-123456789abc"
+        assertTrue(pendingFiles.matches("$pending.bak"))
+        assertTrue(pendingFiles.matches("$pending.yml"))
+        assertFalse(pendingFiles.matches("pending-personal.yml"))
+        assertFalse(pendingFiles.matches("$pending.yml.extra"))
+        assertFalse(pendingFiles.matches(backup.name))
+    }
 
     @Test
     fun rejectedReloadRestoresThePreviousFile() = runBlocking {
@@ -22,8 +53,7 @@ class ProfileTest {
         val timestamp = target.lastModified()
         for (code in listOf(NativeErrorCode.RESTART_REQUIRED, NativeErrorCode.CONFIG, NativeErrorCode.IO)) {
             val candidate = folder.newFile("pending.yaml").apply { writeText("new") }
-            val backup = folder.root.resolve("previous")
-            Files.createLink(backup.toPath(), target.toPath())
+            val backup = target.copyForRollback()
             try {
                 publishUpdate(target, candidate, backup) {
                     assertEquals(target.name, it)
@@ -45,9 +75,8 @@ class ProfileTest {
 
     @Test
     fun acceptedReloadCleansUpAndInactiveEditSkipsReload() = runBlocking {
-        val target = folder.newFile("profile.toml")
-        val backup = folder.root.resolve("previous")
-        Files.createLink(backup.toPath(), target.toPath())
+        val target = folder.newFile("profile.toml").apply { writeText("previous") }
+        val backup = target.copyForRollback()
         val candidate = folder.newFile("pending.toml").apply { writeText("one") }
         publishUpdate(target, candidate, backup) { NativeErrorCode.OK }
         assertFalse(backup.exists())
