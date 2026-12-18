@@ -8,7 +8,10 @@
     <string name="state_restart">此更改需要重启 VPN。请先停止 VPN，重新应用更改后再连接。</string>
     <string name="state_protect">套接字保护失败。请重新连接 VPN 后重试。</string>
     <string name="state_internal">操作失败。请重新检查 VPN 状态后重试。</string>
-    <string name="state_unsupported">请移除不支持的配置项或选择其他配置。</string>
+    <string name="state_unsupported">此配置使用了 Android 端不支持的功能。请检查代理类型、提供者链接（仅支持 HTTPS）和 TUN 设置。</string>
+    <string name="state_provider_import">无法导入关联的提供者。请检查其 HTTPS 链接和文件格式。</string>
+    <string name="state_geo_import">无法导入地理数据。请确认各 HTTPS 链接均指向有效的 .dat 文件。</string>
+    <string name="state_subscription_document">订阅返回的文档无效或格式不受支持。请使用指向完整 Clash YAML 或隧道 TOML 配置的直链。</string>
     <string name="state_io">请检查文件访问权限和网络连接后重试。</string>
     <string name="state_timeout">停止 VPN 超时。请稍候再连接。</string>
     <string name="state_consent">请点按连接并允许 Android 的 VPN 请求。</string>
@@ -31,6 +34,7 @@
     <string name="state_closed">连接已关闭</string>
     <string name="state_closed_all">所有连接已关闭</string>
     <string name="state_imported">已导入配置</string>
+    <string name="state_snapshot_imported">已导入只读快照</string>
     <string name="state_created">已创建配置</string>
     <string name="state_subscribed">已添加订阅</string>
     <string name="state_refreshed">已更新订阅</string>

@@ -34,6 +34,11 @@ data class Connection(
 
 data class LogEntry(val timeMillis: Long, val message: String, val error: Boolean)
 
+class ImportPrompt internal constructor(
+    internal val summary: ImportSummary,
+    internal val answer: (Boolean) -> Unit,
+)
+
 data class AppState(
     val ready: Boolean = false,
     val busy: Boolean = false,
@@ -51,6 +56,7 @@ data class AppState(
     val connections: List<Connection> = emptyList(),
     val connectionsTruncated: Boolean = false,
     val logs: List<LogEntry> = emptyList(),
+    val importPrompt: ImportPrompt? = null,
 ) {
     val running get() = status == VpnLifecycleState.RUNNING
     val selected get() = profiles.find { it.file == (activeFile ?: preferences.selectedFile) }
@@ -95,7 +101,7 @@ data class AppState(
 
     internal fun record(entry: LogEntry) = copy(logs = (logs + entry).takeLast(200))
 
-    internal fun due(now: Long) = profiles.filter { it.subscription && now - it.updatedAt >= 86_400_000L }
+    internal fun due(now: Long) = profiles.filter { it.subscription && !it.snapshot && now - it.updatedAt >= 86_400_000L }
 }
 
 // Only allowlisted codes reach the UI. Neither exception text nor service messages are displayable.
@@ -110,6 +116,9 @@ internal enum class Issue(val message: Int, val native: Int? = null) {
     E_PROTECT(R.string.state_protect, NativeErrorCode.PROTECT),
     E_INTERNAL(R.string.state_internal, NativeErrorCode.INTERNAL),
     E_UNSUPPORTED(R.string.state_unsupported, NativeErrorCode.UNSUPPORTED),
+    E_PROVIDER_IMPORT(R.string.state_provider_import),
+    E_GEO_IMPORT(R.string.state_geo_import),
+    E_SUBSCRIPTION_DOCUMENT(R.string.state_subscription_document),
     E_IO(R.string.state_io, NativeErrorCode.IO),
     E_SHUTDOWN_TIMEOUT(R.string.state_timeout, NativeErrorCode.SHUTDOWN_TIMEOUT),
     E_NOT_PREPARED(R.string.state_consent),

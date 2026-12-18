@@ -384,7 +384,11 @@ private fun ProfileCard(
                     )
                     Text(
                         stringResource(
-                            if (profile.subscription) R.string.profiles_subscription else R.string.profiles_local,
+                            when {
+                                profile.snapshot -> R.string.profiles_snapshot
+                                profile.subscription -> R.string.profiles_subscription
+                                else -> R.string.profiles_local
+                            },
                             profile.file.substringAfterLast('.').uppercase(),
                         ),
                         style = MaterialTheme.typography.labelMedium,
@@ -409,13 +413,15 @@ private fun ProfileCard(
                     style = MaterialTheme.typography.labelLarge,
                     color = if (selected) colors.primary else colors.onSurfaceVariant,
                 )
-                if (profile.subscription) {
-                    IconButton(onClick = onRefresh, enabled = enabled) {
-                        Icon(Icons.Rounded.Refresh, stringResource(R.string.profiles_refresh, profile.name))
+                if (!profile.snapshot) {
+                    if (profile.subscription) {
+                        IconButton(onClick = onRefresh, enabled = enabled) {
+                            Icon(Icons.Rounded.Refresh, stringResource(R.string.profiles_refresh, profile.name))
+                        }
                     }
-                }
-                IconButton(onClick = onEdit, enabled = enabled) {
-                    Icon(Icons.Rounded.Edit, stringResource(R.string.profiles_edit_named, profile.name))
+                    IconButton(onClick = onEdit, enabled = enabled) {
+                        Icon(Icons.Rounded.Edit, stringResource(R.string.profiles_edit_named, profile.name))
+                    }
                 }
                 IconButton(
                     onClick = onRemove,
@@ -428,6 +434,24 @@ private fun ProfileCard(
             }
         }
     }
+}
+
+@Composable
+internal fun ImportConfirmation(prompt: ImportPrompt) {
+    val summary = prompt.summary
+    ProfileConfirmation(
+        title = stringResource(R.string.profiles_snapshot_title),
+        message = stringResource(
+            R.string.profiles_snapshot_message,
+            summary.providers.toLong() + summary.geoFiles, summary.providers, summary.geoFiles,
+            summary.overrides, summary.exclusions,
+        ),
+        confirm = stringResource(R.string.profiles_snapshot_confirm),
+        cancel = stringResource(R.string.profiles_cancel),
+        enabled = true,
+        onDismiss = { prompt.answer(false) },
+        onConfirm = { prompt.answer(true) },
+    )
 }
 
 @Composable

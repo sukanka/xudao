@@ -11,6 +11,7 @@ import io.xudao.android.vpn.VpnLifecycleState
 import io.xudao.android.vpn.VpnServiceStatus
 import io.xudao.android.vpn.XudaoVpnControl
 import io.xudao.android.vpn.XudaoVpnStartResult
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,7 +87,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         action()
     } catch (failure: Exception) {
         currentCoroutineContext().ensureActive()
-        report(failure.issue())
+        // A declined import must release the editor without reporting an error or triggering onSuccess.
+        if (failure !is ProfileError || failure.code != 101) report(failure.issue())
         null
     }
 
@@ -317,15 +319,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun save(message: Int, onSuccess: () -> Unit = {}, action: suspend () -> Profile) =
         profileTask(onSuccess = onSuccess) {
-            upsert(action())
-            record(app.getString(message), notify = true)
+            val profile = action()
+            upsert(profile)
+            record(app.getString(if (profile.snapshot) R.string.state_snapshot_imported else message), notify = true)
         }
 
-    fun importFile(uri: Uri) = save(R.string.state_imported) { store.importFile(uri) }
+    private suspend fun approveImport(summary: ImportSummary): Boolean = withContext(Dispatchers.Main.immediate) {
+        if (current.importPrompt != null) return@withContext false
+        val decision = CompletableDeferred<Boolean>()
+        current = current.copy(importPrompt = ImportPrompt(summary) { decision.complete(it) })
+        try {
+            decision.await()
+        } finally {
+            current = current.copy(importPrompt = null)
+        }
+    }
+
+    fun importFile(uri: Uri) = save(R.string.state_imported) { store.importFile(uri, ::approveImport) }
     fun createLocal(name: String, text: String, onSuccess: () -> Unit = {}) =
-        save(R.string.state_created, onSuccess) { store.createLocal(name, text) }
+        save(R.string.state_created, onSuccess) { store.createLocal(name, text, ::approveImport) }
     fun subscribe(name: String, url: String, onSuccess: () -> Unit = {}) =
-        save(R.string.state_subscribed, onSuccess) { store.subscribe(name, url) }
+        save(R.string.state_subscribed, onSuccess) { store.subscribe(name, url, ::approveImport) }
     fun refresh(file: String) = save(R.string.state_refreshed) { store.refresh(file) }
 
     fun editingProfile(file: String?) {
@@ -419,6 +433,11 @@ private val AppState.transitioning get() = status == VpnLifecycleState.STARTING 
 
 private fun Exception.issue() = when (this) {
     is EngineError -> Issue.from(code)
-    is ProfileError -> Issue.from(code)
+    is ProfileError -> when (code) {
+        102 -> Issue.E_PROVIDER_IMPORT
+        103 -> Issue.E_GEO_IMPORT
+        104 -> Issue.E_SUBSCRIPTION_DOCUMENT
+        else -> Issue.from(code)
+    }
     else -> Issue.E_INTERNAL
 }

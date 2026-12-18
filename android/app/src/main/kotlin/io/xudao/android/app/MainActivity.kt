@@ -160,6 +160,7 @@ private fun AppShell(state: AppState, vm: AppViewModel) {
             }
         }
     }
+    state.importPrompt?.let { ImportConfirmation(it) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

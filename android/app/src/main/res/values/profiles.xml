@@ -16,6 +16,10 @@
 
     <string name="profiles_subscription">Subscription · %1$s</string>
     <string name="profiles_local">Local · %1$s</string>
+    <string name="profiles_snapshot">Read-only snapshot · %1$s</string>
+    <string name="profiles_snapshot_title">Import a snapshot?</string>
+    <string name="profiles_snapshot_message">Linked downloads: %1$d\nProviders: %2$d · Geo files: %3$d\nProxy overrides: %4$d · Excluded networks: %5$d\n\nXudao downloads these files directly outside the VPN, overriding any configured provider download proxies. Traffic to excluded networks bypasses the VPN.\n\nThe snapshot is read-only. Re-import the profile to update it.</string>
+    <string name="profiles_snapshot_confirm">Download and import</string>
     <string name="profiles_updated">Updated %1$s</string>
     <string name="profiles_select">Select</string>
     <string name="profiles_selected">Selected</string>

@@ -8,7 +8,10 @@
     <string name="state_restart">This change requires a restart. Stop the VPN, retry the change and reconnect.</string>
     <string name="state_protect">Socket protection failed. Reconnect the VPN and retry.</string>
     <string name="state_internal">The operation failed. Recheck VPN status and try again.</string>
-    <string name="state_unsupported">Remove unsupported profile features or choose another profile.</string>
+    <string name="state_unsupported">This profile uses features unsupported on Android. Check proxy types, provider links (HTTPS only) and TUN settings.</string>
+    <string name="state_provider_import">Could not import a linked provider. Check its HTTPS link and file format.</string>
+    <string name="state_geo_import">Could not import geo data. Check that each HTTPS link points to a valid .dat file.</string>
+    <string name="state_subscription_document">The subscription returned an invalid or unsupported document. Use a direct link to a complete Clash YAML or Xudao TOML profile.</string>
     <string name="state_io">Check file access and network connectivity, then try again.</string>
     <string name="state_timeout">VPN shutdown timed out. Wait a moment before reconnecting.</string>
     <string name="state_consent">Tap Connect and accept the Android VPN request.</string>
@@ -31,6 +34,7 @@
     <string name="state_closed">Connection closed</string>
     <string name="state_closed_all">All connections closed</string>
     <string name="state_imported">Profile imported</string>
+    <string name="state_snapshot_imported">Read-only snapshot imported</string>
     <string name="state_created">Profile created</string>
     <string name="state_subscribed">Subscription added</string>
     <string name="state_refreshed">Subscription updated</string>
