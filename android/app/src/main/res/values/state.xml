@@ -12,6 +12,7 @@
     <string name="state_provider_import">Could not import a linked provider. Check its HTTPS link and file format.</string>
     <string name="state_geo_import">Could not import geo data. Check that each HTTPS link points to a valid .dat file.</string>
     <string name="state_subscription_document">The subscription returned an invalid or unsupported document. Use a direct link to a complete Clash YAML or Xudao TOML profile.</string>
+    <string name="state_snapshot_config">Linked downloads completed, but the combined profile failed offline validation. Check that each proxy provider returns Clash YAML with a “proxies” list, each rule provider matches its declared format, and the geo data is valid.</string>
     <string name="state_io">Check file access and network connectivity, then try again.</string>
     <string name="state_timeout">VPN shutdown timed out. Wait a moment before reconnecting.</string>
     <string name="state_consent">Tap Connect and accept the Android VPN request.</string>

@@ -437,6 +437,7 @@ private fun Exception.issue() = when (this) {
         102 -> Issue.E_PROVIDER_IMPORT
         103 -> Issue.E_GEO_IMPORT
         104 -> Issue.E_SUBSCRIPTION_DOCUMENT
+        105 -> Issue.E_SNAPSHOT_CONFIG
         else -> Issue.from(code)
     }
     else -> Issue.E_INTERNAL

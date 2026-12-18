@@ -439,14 +439,23 @@ private fun ProfileCard(
 @Composable
 internal fun ImportConfirmation(prompt: ImportPrompt) {
     val summary = prompt.summary
+    val downloads = summary.providers.toLong() + summary.geoFiles
+    val message: String
+    val confirm: Int
+    if (downloads == 0L) {
+        message = stringResource(R.string.profiles_snapshot_exclusions, summary.exclusions)
+        confirm = R.string.profiles_snapshot_import
+    } else {
+        message = stringResource(
+            R.string.profiles_snapshot_message, downloads, summary.providers, summary.geoFiles,
+            summary.overrides, summary.exclusions,
+        )
+        confirm = R.string.profiles_snapshot_confirm
+    }
     ProfileConfirmation(
         title = stringResource(R.string.profiles_snapshot_title),
-        message = stringResource(
-            R.string.profiles_snapshot_message,
-            summary.providers.toLong() + summary.geoFiles, summary.providers, summary.geoFiles,
-            summary.overrides, summary.exclusions,
-        ),
-        confirm = stringResource(R.string.profiles_snapshot_confirm),
+        message = message,
+        confirm = stringResource(confirm),
         cancel = stringResource(R.string.profiles_cancel),
         enabled = true,
         onDismiss = { prompt.answer(false) },

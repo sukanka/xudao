@@ -20,6 +20,8 @@
     <string name="profiles_snapshot_title">导入配置快照？</string>
     <string name="profiles_snapshot_message">关联下载共 %1$d 项\n提供者 %2$d 个 · 地理数据文件 %3$d 个\n覆盖下载代理设置 %4$d 项 · 排除网段 %5$d 个\n\n隧道会绕过 VPN 直接下载这些文件，忽略为提供者配置的所有下载代理。访问排除网段的流量也会绕过 VPN。\n\n快照为只读。如需更新，请重新导入配置。</string>
     <string name="profiles_snapshot_confirm">下载并导入</string>
+    <string name="profiles_snapshot_exclusions">排除网段 %1$d 个\n\n访问这些网段的流量会绕过 VPN。本次导入无需下载关联文件。\n\n快照为只读。如需更新，请重新导入配置。</string>
+    <string name="profiles_snapshot_import">导入快照</string>
     <string name="profiles_updated">更新于 %1$s</string>
     <string name="profiles_select">选择</string>
     <string name="profiles_selected">已选中</string>

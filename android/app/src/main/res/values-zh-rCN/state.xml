@@ -12,6 +12,7 @@
     <string name="state_provider_import">无法导入关联的提供者。请检查其 HTTPS 链接和文件格式。</string>
     <string name="state_geo_import">无法导入地理数据。请确认各 HTTPS 链接均指向有效的 .dat 文件。</string>
     <string name="state_subscription_document">订阅返回的文档无效或格式不受支持。请使用指向完整 Clash YAML 或隧道 TOML 配置的直链。</string>
+    <string name="state_snapshot_config">关联文件已下载，但合并后的配置未通过离线验证。请确认各代理提供者返回的 Clash YAML 包含 proxies 列表，各规则提供者的内容符合声明的格式，且地理数据有效。</string>
     <string name="state_io">请检查文件访问权限和网络连接后重试。</string>
     <string name="state_timeout">停止 VPN 超时。请稍候再连接。</string>
     <string name="state_consent">请点按连接并允许 Android 的 VPN 请求。</string>
