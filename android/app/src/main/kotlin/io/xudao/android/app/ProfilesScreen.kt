@@ -55,9 +55,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,36 +77,44 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.xudao.android.vpn.VpnLifecycleState
+import androidx.lifecycle.viewmodel.compose.viewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfilesScreen(state: AppState, vm: AppViewModel) {
     val list = rememberLazyListState()
-    var editor by remember { mutableStateOf<ProfileEditor?>(null) }
+    val drafts: ProfileDraftViewModel = viewModel()
     var adding by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<Profile?>(null) }
     val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.importFile(uri)
     }
-    val enabled = state.ready && !state.busy && state.status != VpnLifecycleState.STARTING &&
-        state.status != VpnLifecycleState.STOPPING
-    val current = editor
+    val enabled = state.profileActionsEnabled
+    val current = drafts.current
     if (current != null) {
-        ProfileEditorScreen(current, state, vm, enabled, onClose = { editor = null })
+        CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+            ProfileEditorScreen(
+                draft = current,
+                state = state,
+                enabled = enabled,
+                onSave = { drafts.save(vm, current) },
+                onClose = { drafts.close(vm, current) },
+            )
+        }
         return
     }
 
+    val defaultFile = stringResource(R.string.profiles_default_file)
     val sources: @Composable () -> Unit = {
         ProfileSources(
             enabled = enabled,
             onSubscribe = {
                 adding = false
-                editor = ProfileEditor.Subscription
+                drafts.open(vm, ProfileEditor.Subscription)
             },
             onCreate = {
                 adding = false
-                editor = ProfileEditor.Local
+                drafts.open(vm, ProfileEditor.Local, defaultFile)
             },
             onImport = {
                 adding = false
@@ -171,7 +181,7 @@ fun ProfilesScreen(state: AppState, vm: AppViewModel) {
                         enabled = enabled,
                         onSelect = { vm.switchProfile(profile.file) },
                         onRefresh = { vm.refresh(profile.file) },
-                        onEdit = { editor = ProfileEditor.Existing(profile) },
+                        onEdit = { drafts.open(vm, ProfileEditor.Existing(profile)) },
                         onRemove = { removing = profile },
                         modifier = Modifier.animateItem(),
                     )

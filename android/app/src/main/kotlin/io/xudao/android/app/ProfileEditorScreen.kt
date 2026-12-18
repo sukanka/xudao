@@ -69,67 +69,36 @@ private val directTemplate = """
 
 @Composable
 internal fun ProfileEditorScreen(
-    editor: ProfileEditor,
+    draft: ProfileDraft,
     state: AppState,
-    vm: AppViewModel,
     enabled: Boolean,
+    onSave: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val profile = (editor as? ProfileEditor.Existing)?.profile
+    val editor = draft.editor
+    val profile = draft.profile
     val subscription = editor == ProfileEditor.Subscription
-    val defaultFile = stringResource(R.string.profiles_default_file)
-    val initialName = if (editor == ProfileEditor.Local) defaultFile else ""
-    // Drafts can contain credentials. Keep both the URL and configuration out of saved instance state.
-    var name by remember { mutableStateOf(initialName) }
-    var original by remember { mutableStateOf(if (profile == null) "" else null) }
-    var draft by remember { mutableStateOf("") }
     var discarding by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
-    var previousError by remember { mutableStateOf<LogEntry?>(null) }
-    var failure by remember { mutableStateOf<String?>(null) }
-    val latestError = state.logs.lastOrNull { it.error }
-    val changed = original != null && (draft != original || name != initialName)
-    val canSave = enabled && !saving && changed && draft.isNotEmpty() && (profile != null || name.isNotBlank())
+    val saving = draft.saving
+    val canSave = enabled && !saving && draft.changed && draft.text.isNotEmpty() &&
+        (profile != null || draft.name.isNotBlank())
     val scroll = rememberScrollState()
     val focus = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
 
-    LaunchedEffect(profile?.file) {
-        if (profile != null) {
-            val text = vm.readProfile(profile.file)
-            if (text == null) {
-                onClose()
-            } else {
-                original = text
-                draft = text
-            }
-        }
-    }
-    // The shell consumes events. Only surface a new, sanitized error from this save attempt.
-    LaunchedEffect(saving, state.busy, latestError) {
-        if (saving && !state.busy && latestError != null && latestError !== previousError) {
-            saving = false
-            failure = latestError.message
-            scroll.scrollTo(0)
-        }
+    LaunchedEffect(draft.failure) {
+        if (draft.failure != null) scroll.scrollTo(0)
     }
 
     fun closeEditor() {
         if (saving) return
-        if (changed) discarding = true else onClose()
+        if (draft.changed) discarding = true else onClose()
     }
 
     fun saveEditor() {
         if (!canSave) return
         focus.clearFocus()
-        previousError = latestError
-        failure = null
-        saving = true
-        when (editor) {
-            ProfileEditor.Subscription -> vm.subscribe(name, draft.trim(), onClose)
-            ProfileEditor.Local -> vm.createLocal(name, draft, onClose)
-            is ProfileEditor.Existing -> vm.saveProfile(editor.profile.file, draft, onClose)
-        }
+        onSave()
     }
 
     BackHandler(onBack = ::closeEditor)
@@ -148,9 +117,9 @@ internal fun ProfileEditorScreen(
             }
             Text(stringResource(title), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
         }
-        if (original == null || state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (original == null) return@Column
-        failure?.let { message ->
+        if (draft.original == null || state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (draft.original == null) return@Column
+        draft.failure?.let { message ->
             Surface(shape = RoundedCornerShape(20.dp), color = colors.errorContainer) {
                 Text(
                     message,
@@ -165,10 +134,10 @@ internal fun ProfileEditorScreen(
                 if (profile == null) {
                     val label = if (subscription) R.string.profiles_name else R.string.profiles_file_name
                     OutlinedTextField(
-                        value = name,
+                        value = draft.name,
                         onValueChange = {
-                            name = it
-                            failure = null
+                            draft.name = it
+                            draft.failure = null
                         },
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text(stringResource(label)) },
@@ -185,20 +154,20 @@ internal fun ProfileEditorScreen(
                     if (profile.subscription) Text(stringResource(R.string.profiles_refresh_warning))
                     if (profile.file == state.activeFile) Text(stringResource(R.string.profiles_active_warning))
                 }
-                ProfileDraftField(draft, subscription, saving) {
-                    draft = it
-                    failure = null
+                ProfileDraftField(draft.text, subscription, saving) {
+                    draft.text = it
+                    draft.failure = null
                 }
-                if (editor == ProfileEditor.Local && (draft.isEmpty() || draft == directTemplate)) {
-                    DirectTemplateOption(showButton = draft.isEmpty(), enabled = enabled && !saving) {
-                        val file = name.trim().ifEmpty { defaultFile }
-                        name = when (profileExtension(file)) {
+                if (editor == ProfileEditor.Local && (draft.text.isEmpty() || draft.text == directTemplate)) {
+                    DirectTemplateOption(showButton = draft.text.isEmpty(), enabled = enabled && !saving) {
+                        val file = draft.name.trim().ifEmpty { draft.initialName }
+                        draft.name = when (profileExtension(file)) {
                             "yaml", "yml" -> file
                             "toml" -> file.substringBeforeLast('.') + ".yaml"
                             else -> "$file.yaml"
                         }
-                        draft = directTemplate
-                        failure = null
+                        draft.text = directTemplate
+                        draft.failure = null
                         focus.clearFocus()
                     }
                 }
