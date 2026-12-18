@@ -9,12 +9,19 @@ import java.io.File
 import java.io.InputStream
 import java.nio.charset.CharacterCodingException
 
-data class Profile(val file: String, val name: String, val subscription: Boolean, val updatedAt: Long)
+data class Profile(val file: String, val name: String, val subscription: Boolean, val updatedAt: Long) {
+    val snapshot: Boolean get() = bundleFiles.matches(file)
+}
+
+data class ImportSummary(val providers: Int, val geoFiles: Int, val exclusions: Int, val overrides: Int)
 
 class ProfileError(val code: Int) : Exception()
 
 internal const val PROFILE_LIMIT = 4 * 1024 * 1024
 internal val profileFiles = Regex("profile-[a-f0-9]{32}\\.(toml|yaml|yml)")
+internal val bundleDirectories = Regex("bundle-[a-f0-9]{32}")
+internal val bundleFiles = Regex("${bundleDirectories.pattern}/profile\\.yaml")
+internal val stagingDirectories = Regex("staging-[a-f0-9]{32}")
 internal val pendingFiles = Regex("pending-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\\.(toml|yaml|yml|bak)")
 private const val BACKUP_SUFFIX = ".bak"
 internal val File.profileBackup get() = File(parentFile, name + BACKUP_SUFFIX)

@@ -37,12 +37,12 @@ internal class ProfileMetadata(val name: String, val url: String? = null) {
         }
 
         fun load(file: String, read: () -> ByteArray): ProfileMetadata {
-            checkProfile(profileFiles.matches(file))
+            checkProfile(profileFiles.matches(file) || bundleFiles.matches(file))
             return try {
                 decrypt(file, read())
             } catch (_: Exception) {
                 // Keep the encrypted record intact if the key is only temporarily unavailable.
-                ProfileMetadata(file)
+                ProfileMetadata(file.substringBefore('/'))
             }
         }
 
@@ -53,7 +53,10 @@ internal class ProfileMetadata(val name: String, val url: String? = null) {
             val record = cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES).decodeToString(throwOnInvalidSequence = true)
             checkProfile('\n' in record)
             val url = record.substringAfter('\n').ifEmpty { null }
-            if (url != null) subscriptionUri(url)
+            if (url != null) {
+                checkProfile(profileFiles.matches(file))
+                subscriptionUri(url)
+            }
             return ProfileMetadata(profileName(record.substringBefore('\n')), url)
         }
     }
