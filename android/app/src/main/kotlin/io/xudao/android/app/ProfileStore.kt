@@ -8,6 +8,7 @@ import android.system.Os
 import android.system.OsConstants
 import io.xudao.android.vpn.NativeErrorCode
 import io.xudao.android.vpn.XudaoVpnControl
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -20,9 +21,13 @@ import java.util.UUID
 
 private val storage = Mutex()
 private val downloads = Mutex()
+private val activeStaging = mutableSetOf<String>() // Guarded by storage across all ProfileStore instances.
 
-private suspend fun <T> subscription(block: suspend () -> T): T = profileIo {
-    downloads.withLock { block() }
+private suspend fun <T> subscriptionResponse(block: suspend () -> T): T = try {
+    block()
+} catch (error: ProfileError) {
+    if (error.code == NativeErrorCode.CONFIG) throw ProfileError(104)
+    throw error
 }
 
 class ProfileStore(context: Context) {
@@ -33,16 +38,32 @@ class ProfileStore(context: Context) {
         storage.withLock {
             val directory = root
             val names = directory.list() ?: throw ProfileError(NativeErrorCode.IO)
-            names.forEach { File(directory, it).discardPending() }
-            profileNames(names).map { entry(it).profile() }.sortedByDescending { it.updatedAt }
+            val profiles = mutableListOf<Profile>()
+            for (name in names) {
+                val item = File(directory, name)
+                when {
+                    stagingDirectories.matches(name) && name !in activeStaging -> item.removeStaging()
+                    bundleDirectories.matches(name) -> item.bundleProfile()?.let(profiles::add)
+                    else -> item.discardPending()
+                }
+            }
+            profileNames(names).mapTo(profiles) { entry(it).profile() }
+            profiles.sortedByDescending { it.updatedAt }
         }
     }
 
-    suspend fun createLocal(name: String, text: String): Profile = profileIo {
-        createLocalProfile(name) { profileBytes(text) }
+    suspend fun createLocal(
+        name: String,
+        text: String,
+        approve: suspend (ImportSummary) -> Boolean = { false },
+    ): Profile = profileIo {
+        createLocalProfile(name, approve) { profileBytes(text) }
     }
 
-    suspend fun importFile(uri: Uri): Profile = profileIo {
+    suspend fun importFile(
+        uri: Uri,
+        approve: suspend (ImportSummary) -> Boolean = { false },
+    ): Profile = profileIo {
         checkProfile(uri.scheme == ContentResolver.SCHEME_CONTENT && !uri.authority.isNullOrBlank())
         val resolver = app.contentResolver
         val column = OpenableColumns.DISPLAY_NAME
@@ -50,34 +71,45 @@ class ProfileStore(context: Context) {
             val index = cursor.getColumnIndex(column)
             if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
         } ?: uri.lastPathSegment ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
-        createLocalProfile(display) {
+        createLocalProfile(display, approve) {
             resolver.openInputStream(uri)?.use { it.boundedBytes() } ?: throw ProfileError(NativeErrorCode.IO)
         }
     }
 
-    private suspend fun createLocalProfile(display: String, readBytes: () -> ByteArray): Profile {
-        val name = profileName(display)
-        val extension = localProfileExtension(name)
+    private suspend fun createLocalProfile(
+        display: String,
+        approve: suspend (ImportSummary) -> Boolean,
+        readBytes: () -> ByteArray,
+    ): Profile {
+        val metadata = ProfileMetadata(profileName(display))
         val bytes = readBytes()
-        return storage.withLock { create(ProfileMetadata(name), extension, bytes) }
+        return storage.withLock { create(metadata, profileExtension(metadata.name), bytes) }
+            ?: snapshot(metadata, bytes, approve)
     }
 
-    suspend fun subscribe(name: String, url: String): Profile = subscription {
+    suspend fun subscribe(
+        name: String,
+        url: String,
+        approve: suspend (ImportSummary) -> Boolean = { false },
+    ): Profile = profileIo {
         val metadata = ProfileMetadata(profileName(name), url)
         val uri = subscriptionUri(url)
-        val bytes = downloadSubscription(uri)
-        storage.withLock { create(metadata, profileExtension(uri.rawPath), bytes) }
+        val bytes = subscriptionResponse { downloads.withLock { downloadSubscription(uri) } }
+        subscriptionResponse { storage.withLock { create(metadata, profileExtension(uri.rawPath), bytes) } }
+            ?: snapshot(metadata, bytes, approve)
     }
 
-    suspend fun refresh(file: String): Profile = subscription {
-        val before = storage.withLock { entry(file) }
-        val url = before.metadata.url ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
-        // Pin this revision so a concurrent edit cannot recycle its inode while we download.
-        before.target.withPrivateFile { _, original ->
-            val bytes = downloadSubscription(subscriptionUri(url))
-            storage.withLock {
-                checkProfile(original.st_ino == before.target.privateStat().st_ino, NativeErrorCode.IO)
-                update(before, bytes, refreshing = true)
+    suspend fun refresh(file: String): Profile = profileIo {
+        downloads.withLock {
+            val before = storage.withLock { entry(file) }
+            val url = before.metadata.url ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
+            // Pin this revision so a concurrent edit cannot recycle its inode while we download.
+            before.target.withPrivateFile { _, original ->
+                val bytes = subscriptionResponse { downloadSubscription(subscriptionUri(url)) }
+                storage.withLock {
+                    checkProfile(original.st_ino == before.target.privateStat().st_ino, NativeErrorCode.IO)
+                    update(before, bytes, refreshing = true)
+                }
             }
         }
     }
@@ -92,8 +124,17 @@ class ProfileStore(context: Context) {
 
     suspend fun remove(file: String): Unit = profileIo {
         storage.withLock {
-            val current = entry(file)
             checkProfile(file != XudaoVpnControl.activeProfile, NativeErrorCode.ALREADY_RUNNING)
+            if (bundleFiles.matches(file)) {
+                val directory = root
+                val bundle = File(directory, file.substringBefore('/'))
+                val staging = File(directory, bundle.name.replaceFirst("bundle-", "staging-"))
+                checkProfile(bundle.isBundleDirectory() && staging.statIfPresent() == null, NativeErrorCode.IO)
+                bundle.renameOver(staging)
+                checkProfile(staging.removeStaging(), NativeErrorCode.IO)
+                return@withLock
+            }
+            val current = entry(file)
             Os.remove(current.target.path)
             try {
                 record(file).delete()
@@ -123,17 +164,20 @@ class ProfileStore(context: Context) {
         return Entry(target, ProfileMetadata.load(file) { record(file).readPrivate(16 * 1024) })
     }
 
-    private suspend fun create(metadata: ProfileMetadata, extension: String?, bytes: ByteArray): Profile {
-        // Direct subscription URLs need not have a suffix. Only retry a parse
-        // rejection, never an unsupported feature or an I/O failure.
+    // Only an unsupported original YAML candidate may request an offline import.
+    private suspend fun create(metadata: ProfileMetadata, extension: String?, bytes: ByteArray): Profile? {
         val requireRouting = metadata.url != null
         val candidate = try {
             stage(extension ?: "yaml", bytes, requireRouting)
         } catch (error: ProfileError) {
+            if (extension != "toml" && error.code == NativeErrorCode.UNSUPPORTED) return null
             if (extension != null || error.code != NativeErrorCode.CONFIG) throw error
+            checkProfile(requireRouting)
             stage("toml", bytes, requireRouting)
         }
         try {
+            // Unknown local suffixes are eligible for snapshots only.
+            if (!requireRouting) localProfileExtension(metadata.name)
             val file = "profile-" + UUID.randomUUID().toString().replace("-", "") + "." + candidate.extension
             val target = File(root, file)
             checkProfile(target.statIfPresent() == null && target.profileBackup.statIfPresent() == null, NativeErrorCode.IO)
@@ -148,6 +192,44 @@ class ProfileStore(context: Context) {
             return Entry(target, metadata).profile()
         } finally {
             candidate.delete()
+        }
+    }
+
+    private suspend fun snapshot(
+        metadata: ProfileMetadata,
+        bytes: ByteArray,
+        approve: suspend (ImportSummary) -> Boolean,
+    ): Profile {
+        val bundle = ProfileBundle.plan(bytes, metadata.url)
+        checkProfile(withContext(Dispatchers.Main) { approve(bundle.summary) }, 101)
+
+        val id = UUID.randomUUID().toString().replace("-", "")
+        val directory = root
+        val staging = File(directory, "staging-$id")
+        val target = File(directory, "bundle-$id")
+        val file = "${target.name}/profile.yaml"
+        storage.withLock {
+            Os.mkdir(staging.path, OsConstants.S_IRWXU)
+            activeStaging.add(staging.name)
+        }
+        try {
+            downloads.withLock { bundle.stage(app, staging, file, metadata.name) }
+            return storage.withLock {
+                currentCoroutineContext().ensureActive()
+                checkProfile(target.statIfPresent() == null, NativeErrorCode.IO)
+                val profile = Profile(file, metadata.name, false, File(staging, "profile.yaml").lastModified())
+                staging.renameOver(target)
+                activeStaging.remove(staging.name)
+                profile
+            }
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) {
+                storage.withLock {
+                    activeStaging.remove(staging.name)
+                    staging.removeStaging()
+                }
+            }
+            throw failure
         }
     }
 
@@ -167,7 +249,11 @@ class ProfileStore(context: Context) {
 
     private suspend fun update(current: Entry, bytes: ByteArray, refreshing: Boolean = false): Profile {
         val target = current.target
-        val candidate = stage(target.extension, bytes, requireRouting = current.metadata.url != null)
+        val candidate = if (refreshing) {
+            subscriptionResponse { stage(target.extension, bytes, requireRouting = true) }
+        } else {
+            stage(target.extension, bytes, requireRouting = current.metadata.url != null)
+        }
         try {
             // Once the live pathname changes, finish the reload or restore the
             // previous inode even if the calling screen has been dismissed.
