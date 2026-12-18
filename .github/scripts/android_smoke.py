@@ -79,9 +79,81 @@ def screen_size() -> tuple[int, int]:
     return (int(match.group(1)), int(match.group(2))) if match else (1080, 1920)
 
 
-def has_tun0() -> bool:
-    proc = run(["shell", "ip", "-o", "link", "show", "tun0"], timeout=20)
-    return proc.returncode == 0 and "tun0" in (proc.stdout or "")
+VPN_ADDR = "10.111.0.1"
+
+
+def _current_networks(output: str) -> str:
+    start = output.find("Current Networks:")
+    if start < 0:
+        return ""
+    section = output[start + len("Current Networks:"):]
+    for marker in ("Network Requests:", "Historical", "Messages:"):
+        end = section.find(marker)
+        if end >= 0:
+            section = section[:end]
+            break
+    return section
+
+
+def _dumpsys_vpn(section: str) -> bool:
+    for block in section.split("NetworkAgentInfo{")[1:]:
+        if (re.search(r"InterfaceName:\s*tun\d+", block) and
+                re.search(r"LinkAddresses:\s*\[[^\]]*" + re.escape(VPN_ADDR) + r"/", block) and
+                re.search(r"Transports:[\s\S]*?\bVPN\b", block)):
+            return True
+    return False
+
+
+def _ip_vpn(output: str) -> bool:
+    iface = ""
+    for line in output.splitlines():
+        match = re.match(r"\d+:\s*([^:\s]+):", line)
+        if match:
+            iface = match.group(1)
+        if iface.startswith("tun") and re.match(
+                r"\s*inet\s+" + re.escape(VPN_ADDR) + r"/\d+", line):
+            return True
+    return False
+
+
+def vpn_state() -> tuple[str, str]:
+    dumpsys = run(["shell", "dumpsys", "connectivity"], timeout=45)
+    ip_addr = run(["shell", "ip", "addr", "show"], timeout=30)
+    section = _current_networks(dumpsys.stdout or "") if dumpsys.returncode == 0 else ""
+    if _dumpsys_vpn(section) or (ip_addr.returncode == 0 and _ip_vpn(ip_addr.stdout or "")):
+        return "present", "dumpsys/ip addr evidence"
+    diagnostics = []
+    if dumpsys.returncode == 0:
+        lines = [line for line in section.splitlines()
+                 if re.search(r"InterfaceName|VPN|tun|" + re.escape(VPN_ADDR), line)]
+        diagnostics.append("dumpsys current VPN lines: " + " | ".join(lines[:4]))
+    else:
+        diagnostics.append(f"dumpsys connectivity rc={dumpsys.returncode}: "
+                           f"{text(dumpsys).strip()[:200]}")
+    if ip_addr.returncode == 0:
+        lines = [line for line in ip_addr.stdout.splitlines()
+                 if re.search(r"tun|" + re.escape(VPN_ADDR), line)]
+        diagnostics.append("ip addr tun lines: " + " | ".join(lines[:4]))
+    else:
+        diagnostics.append(f"ip addr show rc={ip_addr.returncode}: "
+                           f"{text(ip_addr).strip()[:200]}")
+    if dumpsys.returncode != 0 and ip_addr.returncode != 0:
+        return "error", "\n".join(diagnostics)
+    return "absent", "\n".join(diagnostics)
+
+
+def wait_vpn(state: str, timeout: int) -> None:
+    end = time.monotonic() + timeout
+    delay = 0.5
+    last = ("unknown", "")
+    while time.monotonic() < end:
+        current, diagnostics = vpn_state()
+        last = (current, diagnostics)
+        if current == state:
+            return
+        time.sleep(delay)
+        delay = min(delay * 1.6, 3.0)
+    raise SmokeError(f"VPN evidence {state!r} not found (last={last[0]})\n{last[1]}")
 
 
 def screenshot(name: str) -> None:
@@ -123,7 +195,9 @@ def find(root, text_value: str | None = None, contains: str | None = None):
         if contains is not None:
             if contains.lower() not in value.lower():
                 continue
-        elif text_value is not None and text_value not in value.splitlines():
+        elif text_value is not None and not any(
+                line == text_value or line.startswith(text_value + " ")
+                for line in value.splitlines()):
             continue
         candidates.append(node)
     for node in candidates:
@@ -172,7 +246,9 @@ def dialog(root) -> bool:
                 screenshot(shot)
             except Exception:
                 pass
-        target = clickable(node, parent) or node
+        target = clickable(node, parent)
+        if target is None:
+            target = node
         tap_node(target)
         return True
     return False
@@ -322,8 +398,7 @@ def main() -> int:
         wait("Tap to connect")
         tap("Tap to connect")
         wait("Connected", 75)
-        if not has_tun0():
-            raise SmokeError("VPN tun0 missing after connect")
+        wait_vpn("present", 45)
         tap("Global")
         time.sleep(1)
         tap("Rule")
@@ -360,8 +435,7 @@ def main() -> int:
         tap("Connected for", 20, contains=True)
         wait("Disconnected", 30)
         screenshot("disconnected.png")
-        if has_tun0():
-            raise SmokeError("tun0 still present after disconnect")
+        wait_vpn("absent", 30)
         print("PASS: Android 34 x86_64 smoke test")
         return 0
     except Exception as exc:
