@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shell_dashboard">Dashboard</string>
+    <string name="shell_proxies">Proxies</string>
+    <string name="shell_profiles">Profiles</string>
+    <string name="shell_more">More</string>
+    <string name="shell_connections">Connections</string>
+    <string name="shell_logs">Logs</string>
+    <string name="shell_back">Back</string>
+
+    <string name="shell_connected">Connected</string>
+    <string name="shell_disconnected">Disconnected</string>
+    <string name="shell_connecting">Connecting…</string>
+    <string name="shell_disconnecting">Disconnecting…</string>
+    <string name="shell_error">VPN error</string>
+    <string name="shell_busy">Working…</string>
+    <string name="shell_loading">Loading…</string>
+    <string name="shell_reload">Reload profiles</string>
+    <string name="shell_connect">Tap to connect</string>
+    <string name="shell_disconnect">Disconnect VPN</string>
+    <string name="shell_add">Add a profile</string>
+    <string name="shell_select">Choose a profile</string>
+    <string name="shell_duration">Connected for %1$s</string>
+
+    <string name="shell_upload">Upload</string>
+    <string name="shell_download">Download</string>
+    <string name="shell_rate">%1$s/s</string>
+    <string name="shell_total">Total %1$s</string>
+    <string name="shell_offline">Connect to see live traffic</string>
+    <string name="shell_sampling">Measuring traffic…</string>
+    <string name="shell_mode">Routing mode</string>
+    <string name="shell_rule">Rule</string>
+    <string name="shell_global">Global</string>
+    <string name="shell_direct">Direct</string>
+    <string name="shell_profile">Profile</string>
+    <string name="shell_group">Group preview</string>
+    <string name="shell_unavailable">Unavailable</string>
+</resources>
