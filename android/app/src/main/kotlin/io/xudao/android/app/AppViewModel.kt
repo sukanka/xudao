@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -27,13 +28,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
-    private val app = application.applicationContext
+    private val app: Application = application
     private val store = ProfileStore(app)
     private val engine = EngineClient()
     private val vpn = XudaoVpnControl
@@ -58,6 +60,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var nextProbe = 0L
     private var probeJob: Job? = null
     private var nextUpdate = 0L
+    private var editingFile: String? = null
+    private var scheduledRefresh: Pair<String, Job>? = null
     private var connectionsOpen = false
     private var commanding = false
     private var pollError: Issue? = null
@@ -316,6 +320,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun subscribe(name: String, url: String, onSuccess: () -> Unit = {}) =
         save(R.string.state_subscribed, onSuccess) { store.subscribe(name, url) }
     fun refresh(file: String) = save(R.string.state_refreshed) { store.refresh(file) }
+
+    fun editingProfile(file: String?) {
+        editingFile = file
+        scheduledRefresh?.let { (downloading, job) -> if (file == downloading) job.cancel() }
+    }
+
     suspend fun readProfile(file: String): String? = withContext(Dispatchers.Main.immediate) { attempt { store.read(file) } }
     fun saveProfile(file: String, text: String, onSuccess: () -> Unit = {}) =
         save(R.string.state_saved, onSuccess) { store.save(file, text) }
@@ -345,17 +355,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         state.map { it.ready && it.preferences.autoUpdate }.distinctUntilChanged().collectLatest { enabled ->
             while (enabled && currentCoroutineContext().isActive) {
                 if (!current.busy && !current.transitioning && elapsedRealtime() >= nextUpdate) {
-                    val due = current.due(System.currentTimeMillis())
-                    for (profile in due) {
-                        if (current.busy || current.transitioning) break
-                        runProfileTask {
-                            upsert(store.refresh(profile.file))
-                            record(app.getString(R.string.state_refreshed))
-                        }
-                    }
-                    if (due.isNotEmpty()) nextUpdate = elapsedRealtime() + 3_600_000
+                    val due = current.due(System.currentTimeMillis()).filterNot { it.file == editingFile }
+                    for (profile in due) refreshDue(profile)
                 }
                 delay(60_000)
+            }
+        }
+    }
+
+    // Give the editor a cancellable download without cancelling the foreground scheduler.
+    private suspend fun refreshDue(profile: Profile) = coroutineScope {
+        launch {
+            if (current.busy || current.transitioning || !current.preferences.autoUpdate) return@launch
+            if (profile.file == editingFile || profile !in current.profiles) return@launch
+            scheduledRefresh = profile.file to coroutineContext.job
+            try {
+                runProfileTask {
+                    upsert(store.refresh(profile.file))
+                    record(app.getString(R.string.state_refreshed))
+                }
+                nextUpdate = elapsedRealtime() + 3_600_000
+            } finally {
+                scheduledRefresh = null
             }
         }
     }
