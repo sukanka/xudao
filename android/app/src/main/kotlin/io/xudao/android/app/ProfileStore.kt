@@ -1,0 +1,168 @@
+package io.xudao.android.app
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
+import io.xudao.android.vpn.NativeErrorCode
+import io.xudao.android.vpn.XudaoVpnControl
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.future.await
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+private val storage = Mutex()
+private val downloads = Mutex()
+
+private suspend fun <T> subscription(block: suspend () -> T): T = profileIo {
+    downloads.withLock { block() }
+}
+
+class ProfileStore(context: Context) {
+    private val app = context.applicationContext
+    private val root get() = app.noBackupFilesDir.also { it.checkDirectory() }
+
+    suspend fun list(): List<Profile> = profileIo {
+        storage.withLock {
+            val names = root.list() ?: throw ProfileError(NativeErrorCode.IO)
+            names.filter(profileFiles::matches).map { entry(it).profile() }.sortedByDescending { it.updatedAt }
+        }
+    }
+
+    suspend fun importFile(uri: Uri): Profile = profileIo {
+        checkProfile(uri.scheme == ContentResolver.SCHEME_CONTENT && !uri.authority.isNullOrBlank())
+        val resolver = app.contentResolver
+        val column = OpenableColumns.DISPLAY_NAME
+        val display = resolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(column)
+            if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
+        } ?: uri.lastPathSegment ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
+        val name = profileName(display)
+        val extension = profileExtension(name) ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
+        val bytes = resolver.openInputStream(uri)?.use { it.boundedBytes() } ?: throw ProfileError(NativeErrorCode.IO)
+        storage.withLock { create(ProfileMetadata(name), extension, bytes) }
+    }
+
+    suspend fun subscribe(name: String, url: String): Profile = subscription {
+        val metadata = ProfileMetadata(profileName(name), url)
+        val uri = subscriptionUri(url)
+        val bytes = downloadSubscription(uri, XudaoVpnControl::protectSocket)
+        storage.withLock { create(metadata, profileExtension(uri.rawPath), bytes) }
+    }
+
+    suspend fun refresh(file: String): Profile = subscription {
+        val before = storage.withLock { entry(file) }
+        val url = before.metadata.url ?: throw ProfileError(NativeErrorCode.INVALID_ARGUMENT)
+        // Pin this revision so a concurrent edit cannot recycle its inode while we download.
+        before.target.withPrivateFile { _, original ->
+            val bytes = downloadSubscription(subscriptionUri(url), XudaoVpnControl::protectSocket)
+            storage.withLock {
+                checkProfile(original.st_ino == before.target.privateStat().st_ino, NativeErrorCode.IO)
+                update(before, bytes)
+            }
+        }
+    }
+
+    suspend fun read(file: String): String = profileIo {
+        storage.withLock { entry(file).target.readPrivate(PROFILE_LIMIT).decodeToString(throwOnInvalidSequence = true) }
+    }
+
+    suspend fun save(file: String, text: String): Profile = profileIo {
+        storage.withLock { update(entry(file), profileBytes(text)) }
+    }
+
+    suspend fun remove(file: String): Unit = profileIo {
+        storage.withLock {
+            val current = entry(file)
+            checkProfile(file != XudaoVpnControl.activeProfile, NativeErrorCode.ALREADY_RUNNING)
+            Os.remove(current.target.path)
+            Os.remove(record(file).path)
+        }
+    }
+
+    private class Entry(val target: File, val metadata: ProfileMetadata) {
+        fun profile() = Profile(target.name, metadata.name, metadata.url != null, target.lastModified())
+    }
+
+    private fun record(file: String): File {
+        val directory = File(root, "profile-metadata")
+        if (!directory.exists()) Os.mkdir(directory.path, OsConstants.S_IRWXU)
+        directory.checkDirectory()
+        return File(directory, file + ".bin")
+    }
+
+    private fun entry(file: String): Entry {
+        checkProfile(profileFiles.matches(file))
+        val target = File(root, file)
+        target.privateStat()
+        return Entry(target, ProfileMetadata.decrypt(file, record(file).readPrivate(16 * 1024)))
+    }
+
+    private suspend fun create(metadata: ProfileMetadata, extension: String?, bytes: ByteArray): Profile {
+        // Direct subscription URLs need not have a suffix. Only retry a parse
+        // rejection, never an unsupported feature or an I/O failure.
+        val candidate = try {
+            stage(extension ?: "yaml", bytes)
+        } catch (error: ProfileError) {
+            if (extension != null || error.code != NativeErrorCode.CONFIG) throw error
+            stage("toml", bytes)
+        }
+        try {
+            val file = "profile-" + UUID.randomUUID().toString().replace("-", "") + "." + candidate.extension
+            val target = File(root, file)
+            val record = record(file)
+            record.writeNew(metadata.encrypt(file))
+            try {
+                // link publishes without replacing even a pre-existing unlisted file.
+                Os.link(candidate.path, target.path)
+            } catch (error: Exception) {
+                record.delete()
+                throw error
+            }
+            return Entry(target, metadata).profile()
+        } finally {
+            candidate.delete()
+        }
+    }
+
+    private suspend fun stage(extension: String, bytes: ByteArray): File {
+        val candidate = File(root, "pending-" + UUID.randomUUID() + "." + extension)
+        candidate.writeNew(bytes)
+        try {
+            val code = XudaoVpnControl.validate(app, candidate.name).await()
+            checkProfile(code == NativeErrorCode.OK, code)
+            currentCoroutineContext().ensureActive()
+            return candidate
+        } catch (failure: Throwable) {
+            candidate.delete()
+            throw failure
+        }
+    }
+
+    private suspend fun update(current: Entry, bytes: ByteArray): Profile {
+        val target = current.target
+        val candidate = stage(target.extension, bytes)
+        try {
+            // Once the live pathname changes, finish the reload or restore the
+            // previous inode even if the calling screen has been dismissed.
+            withContext(NonCancellable) {
+                val backup = if (target.name == XudaoVpnControl.activeProfile) {
+                    val previous = File(root, "previous-" + UUID.randomUUID())
+                    Os.link(target.path, previous.path)
+                    previous
+                } else null
+                publishUpdate(target, candidate, backup) { XudaoVpnControl.reload(it).await() }
+            }
+            return current.profile()
+        } finally {
+            candidate.delete()
+        }
+    }
+}
