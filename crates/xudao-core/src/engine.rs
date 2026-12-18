@@ -1052,12 +1052,9 @@ impl RunningGeneration {
         // selection. Both callers have fenced writes to the retiring generation.
         state.initialize_groups(&current.group_selection.load());
         self.engine.shared.retain_health(state, current);
-        #[cfg(target_os = "linux")]
-        if !self.embedded {
-            // Retire the old allocator only after all fallible checks and group work.
-            // Provider and geo updates already share it, so handoff is a no-op there.
-            state.resolver.inherit_fake_ip(&current.resolver);
-        }
+        // Retire the old allocator only after all fallible checks and group work.
+        // Provider and geo updates already share it, so handoff is a no-op there.
+        state.resolver.inherit_fake_ip(&current.resolver);
         // New flows must see the reverse map before DNS can issue its first new answer.
         self.engine.state.store(Arc::clone(state));
         if let Some(dns) = &self.dns {

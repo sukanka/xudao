@@ -12,7 +12,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use xudao_config::{
-    Config, DnsServerSpec, GroupKind, Mode, ProxyGroup, ProxyProviderKind, RuleProviderCache,
+    Config, DnsMode, DnsServerSpec, GroupKind, Mode, ProxyGroup, ProxyProviderKind,
+    RuleProviderCache,
 };
 use xudao_core::{CoreError, Engine, ProviderSource};
 use xudao_proxy::{ConnectionMeta, ProxyError, Target, TargetHost, TrafficHandler, UdpFlow};
@@ -196,6 +197,34 @@ async fn embedded_dns_shares_one_loopback_port_and_rolls_back_invalid_reload() {
     })
     .await
     .expect("embedded DNS deadline");
+}
+
+#[tokio::test]
+async fn embedded_reload_hands_off_cached_fake_ips_only_on_success() {
+    let mut config = Config::default();
+    config.dns.enable = true;
+    config.dns.mode = DnsMode::FakeIp;
+    config.dns.use_system_hosts = false;
+    let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+    let mut server = Arc::clone(&engine).start_embedded().await.expect("start");
+    let old = engine.enabled_dns_resolver().expect("old resolver");
+    let cached = old.fake_ip_for("cached.test").expect("cached answer");
+
+    let mut invalid = config.clone();
+    invalid.dns.enable = false;
+    assert!(matches!(
+        server.reload(invalid),
+        Err(CoreError::RestartRequired("DNS listener"))
+    ));
+    let filtered = old.fake_ip_for("filtered.test").expect("still allocating");
+
+    config.dns.fake_ip_filter.push("filtered.test".into());
+    server.reload(config).expect("reload");
+    let live = engine.enabled_dns_resolver().expect("new resolver");
+    assert_eq!(live.domain_for_ip(cached).as_deref(), Some("cached.test"));
+    assert_eq!(live.domain_for_ip(filtered), None);
+    assert_eq!(live.fake_ip_for("cached.test"), Some(cached));
+    assert_eq!(old.fake_ip_for("late.test"), None);
 }
 
 #[tokio::test]

@@ -49,6 +49,11 @@ forbidden. Stop, revoke, process death, and invalid reload follow ADR 0011: an
 invalid profile keeps the active configuration, and topology changes require an
 explicit stop and fresh start.
 
+Embedded reloads follow [ADR 0052](0052-fake-ip-reload.md) for fake-IP state.
+After publication checks succeed, the new resolver inherits eligible mappings
+and address reservations for a compatible pool. The engine publishes the new
+routing snapshot before switching the DNS listener.
+
 No background start occurs without a user gesture. The client presents
 configuration and status in a foreground UI; background state is limited to the
 foreground service and its notification. The client does not request boot
