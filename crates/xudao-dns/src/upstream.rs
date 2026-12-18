@@ -121,6 +121,7 @@ impl Nameserver {
             }
             parse_quic(rest, value)?
         } else if let Ok(address) = value.parse::<SocketAddr>() {
+            validate_port(address.port(), value)?;
             NameserverKind::Udp(address)
         } else if let Ok(ip) = value.parse::<IpAddr>() {
             NameserverKind::Udp(SocketAddr::new(ip, 53))
@@ -189,11 +190,7 @@ fn parse_ip_socket(rest: &str, default_port: u16, original: &str) -> Result<Sock
         )));
     }
     if let Ok(address) = rest.parse::<SocketAddr>() {
-        if address.port() == 0 {
-            return Err(DnsError::Config(format!(
-                "DNS server `{original}` uses port 0"
-            )));
-        }
+        validate_port(address.port(), original)?;
         return Ok(address);
     }
     let unbracketed = rest
@@ -282,12 +279,17 @@ fn parse_port(value: &str, original: &str) -> Result<u16, DnsError> {
             "DNS server `{original}` has an invalid port `{value}`"
         ))
     })?;
+    validate_port(port, original)?;
+    Ok(port)
+}
+
+fn validate_port(port: u16, original: &str) -> Result<(), DnsError> {
     if port == 0 {
         return Err(DnsError::Config(format!(
             "DNS server `{original}` uses port 0"
         )));
     }
-    Ok(port)
+    Ok(())
 }
 
 fn parse_quic(rest: &str, original: &str) -> Result<NameserverKind, DnsError> {
@@ -586,10 +588,18 @@ mod tests {
             Nameserver::parse("https://"),
             Err(DnsError::Config(_))
         ));
-        assert!(matches!(
-            Nameserver::parse("tls://dns.example:0"),
-            Err(DnsError::Config(_))
-        ));
+        for raw in [
+            "127.0.0.1:0",
+            "[::1]:0",
+            "127.0.0.1:0#proxy",
+            "[::1]:0#DIRECT",
+            "udp://127.0.0.1:0",
+            "tcp://[::1]:0",
+            "tls://dns.example:0",
+        ] {
+            let result = Nameserver::parse(raw);
+            assert!(matches!(result, Err(DnsError::Config(_))), "{raw}");
+        }
         assert!(matches!(
             Nameserver::parse("tls://dns.example/path"),
             Err(DnsError::Config(_))
