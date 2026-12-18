@@ -59,4 +59,21 @@
     <string name="monitor_disconnect_message">将断开与 %1$s 的连接。VPN 会保持连接。</string>
     <string name="monitor_disconnect_all_message">将断开所有活跃连接，包括列表中未显示的连接。VPN 会保持连接。</string>
     <string name="monitor_cancel">取消</string>
+
+    <plurals name="monitor_log_count">
+        <item quantity="other">%1$d 条记录</item>
+    </plurals>
+    <string name="monitor_log_memory">仅在内存中保留最近 200 条活动记录。</string>
+    <string name="monitor_search_logs">搜索活动记录</string>
+    <string name="monitor_errors_only">仅看错误（%1$d）</string>
+    <string name="monitor_filtered_count">显示 %1$d 条，共 %2$d 条</string>
+    <string name="monitor_log_error">错误</string>
+    <string name="monitor_log_info">信息</string>
+    <string name="monitor_log_empty">暂无活动记录</string>
+    <string name="monitor_log_hint">VPN 和配置相关的活动将显示在这里。</string>
+    <string name="monitor_no_errors">活动日志中暂无错误</string>
+    <string name="monitor_clear_filters">清除筛选条件</string>
+    <string name="monitor_clear_log">清空日志</string>
+    <string name="monitor_clear_log_title">清空活动日志？</string>
+    <string name="monitor_clear_log_message">所有记录都将被移除，包括被筛选条件隐藏的记录。</string>
 </resources>

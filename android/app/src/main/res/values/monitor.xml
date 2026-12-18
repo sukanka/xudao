@@ -60,4 +60,22 @@
     <string name="monitor_disconnect_message">The connection to %1$s will close. The VPN will stay connected.</string>
     <string name="monitor_disconnect_all_message">This will close every active connection, including any hidden from this list. The VPN will stay connected.</string>
     <string name="monitor_cancel">Cancel</string>
+
+    <plurals name="monitor_log_count">
+        <item quantity="one">%1$d event</item>
+        <item quantity="other">%1$d events</item>
+    </plurals>
+    <string name="monitor_log_memory">Only the latest 200 events are kept in memory.</string>
+    <string name="monitor_search_logs">Search activity</string>
+    <string name="monitor_errors_only">Errors only (%1$d)</string>
+    <string name="monitor_filtered_count">Showing %1$d of %2$d</string>
+    <string name="monitor_log_error">Error</string>
+    <string name="monitor_log_info">Info</string>
+    <string name="monitor_log_empty">No activity yet</string>
+    <string name="monitor_log_hint">VPN and profile activity will appear here.</string>
+    <string name="monitor_no_errors">No errors in the activity log</string>
+    <string name="monitor_clear_filters">Clear filters</string>
+    <string name="monitor_clear_log">Clear log</string>
+    <string name="monitor_clear_log_title">Clear the activity log?</string>
+    <string name="monitor_clear_log_message">This will remove all events, including any hidden by filters.</string>
 </resources>
