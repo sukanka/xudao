@@ -1,0 +1,10 @@
+# actionlint runner-label catalog. `xudao-netns` is the custom self-hosted
+# label used by the privileged netns and benchmark jobs. The Ubuntu 26.04
+# labels are valid GitHub-hosted runners on this repository but are newer than
+# actionlint's built-in label list. This file only teaches actionlint the
+# labels; it does not change the runners selected by any workflow.
+self-hosted-runner:
+  labels:
+    - xudao-netns
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

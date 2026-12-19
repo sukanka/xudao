@@ -118,15 +118,20 @@ jobs:
             exit 1
           fi
           if [ "$EXPECT_STATIC" = yes ]; then
-            if readelf -l "$binary" | grep -q 'INTERP'; then
+            program_headers=$(readelf -l "$binary")
+            if grep -q 'INTERP' <<<"$program_headers"; then
               echo 'musl cross binary has a PT_INTERP segment' >&2
               exit 1
             fi
-            if readelf -d "$binary" 2>&1 | grep -q 'NEEDED'; then
+            # A static binary has no dynamic section, so readelf -d exits
+            # non-zero; that is the expected case for the musl target.
+            dynamic_section=$(readelf -d "$binary" 2>&1 || true)
+            if grep -q 'NEEDED' <<<"$dynamic_section"; then
               echo 'musl cross binary has dynamic NEEDED entries' >&2
               exit 1
             fi
-            if ! file "$binary" | grep -Eq 'static(ally|-pie)? linked'; then
+            file_description=$(file "$binary")
+            if ! grep -Eq 'static(ally|-pie)? linked' <<<"$file_description"; then
               echo 'musl cross binary is not reported as static' >&2
               exit 1
             fi

@@ -149,6 +149,10 @@ jobs:
           ARTIFACT_NAME: mihomo-protocol-interop-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
+          # Backticks below delimit literal Markdown code spans in the step
+          # summary. GitHub Actions expressions are already resolved through
+          # `env`, so these strings must not undergo shell expansion.
+          # shellcheck disable=SC2016
           {
             echo '## Mihomo protocol wire interop'
             echo
