@@ -6,6 +6,7 @@ pub mod log_bus;
 pub mod logging;
 #[cfg(unix)]
 pub mod net;
+pub mod subscription;
 pub mod vless;
 
 pub use fast_path::{
