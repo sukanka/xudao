@@ -4210,7 +4210,9 @@ impl EngineState {
                     .shared
                     .isolated_policy()
                     .map(|paths| (paths, Instant::now()));
-                let connect = route.outbound.connect(target, &self.dialer);
+                // The dialer setup future is large; box it so idle tracked flows
+                // keep a pointer instead of inlining that state in this future.
+                let connect = Box::pin(route.outbound.connect(target, &self.dialer));
                 let setup = setup_until(deadline, tcp::attempt(first, outbound, connect));
                 let Some(result) =
                     tcp::while_open(tracked.as_ref(), close_all.as_mut(), setup).await
