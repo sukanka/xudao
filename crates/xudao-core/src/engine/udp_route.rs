@@ -296,15 +296,13 @@ impl EngineState {
         if self.shared.isolated_exec {
             return None;
         }
-        if group.kind != GroupKind::UrlTest
-            || group.members.len() < 2
-            || selected.fixed(name).is_some()
-        {
+        if group.kind != GroupKind::UrlTest || group.members.len() < 2 {
             return None;
         }
         let (_, leaf) = self.find_runtime(winner)?;
         if matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
             || !leaf.udp.as_ref()?.repeatedly_failing(self.udp_now())
+            || self.live_preference(name, group, selected).is_some()
             || !group
                 .members
                 .iter()

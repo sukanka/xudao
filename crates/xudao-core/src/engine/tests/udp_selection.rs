@@ -310,6 +310,60 @@ async fn repeated_stalls_align_tcp_with_the_verified_alternative_without_editing
 }
 
 #[tokio::test(start_paused = true)]
+async fn dead_nested_pin_allows_alignment_after_repeated_quic_stalls_without_waking_probes() {
+    let mut config = config(
+        "  - {name: auto, type: url-test, proxies: [Pick, a, b], url: 'http://group.test/'}
+  - {name: Pick, type: select, proxies: [tuic, Lazy]}
+  - {name: Lazy, type: fallback, proxies: [hy], lazy: true}",
+    );
+    config.proxy_providers.insert(
+        "sub".into(),
+        proxy_provider(
+            vec!["hy".into()],
+            HealthCheckConfig {
+                enabled: true,
+                lazy: Some(true),
+                ..Default::default()
+            },
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.select_group("Pick", "Lazy").unwrap();
+    engine.select_group("auto", "Pick").unwrap();
+    engine.health().set_selected("auto", "Pick");
+    engine.health().record("hy", Some(1));
+    let local = &state.group_health["auto"].observations;
+    local.record("hy", None);
+    let tcp = || state.resolve_flow_route("auto", None).unwrap();
+    let first = route(&state, "auto");
+    let second = route(&state, "auto");
+    for (session, expected) in [(first, "a"), (second, "b")] {
+        assert_eq!(session.outbound_name, "a");
+        let feedback = session.udp.unwrap();
+        feedback.on_reply();
+        feedback.on_quic_stall();
+        assert_eq!(route(&state, "auto").outbound_name, "b");
+        let application = tcp();
+        assert_eq!(application.outbound_name, expected);
+        assert!(application.tcp.is_some());
+        assert_eq!(engine.group_now("auto").as_deref(), Some(expected));
+    }
+    assert_eq!(engine.group_fixed("auto").as_deref(), Some("Pick"));
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("Pick"));
+    assert_eq!(state.resolve_route("auto", 0).unwrap().0, "a");
+    let lazy = state.group_health["Lazy"].activation.as_ref().unwrap();
+    let provider = state.provider_health["sub"].activation.as_ref().unwrap();
+    assert!(!lazy.is_active());
+    assert!(!provider.is_active());
+
+    local.record("hy", Some(100));
+    assert_eq!(engine.group_now("auto").as_deref(), Some("Pick"));
+    assert_eq!(tcp().outbound_name, "hy");
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+}
+
+#[tokio::test(start_paused = true)]
 async fn repeated_failures_follow_the_live_tcp_preference_and_leave_its_expiry_intact() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, hy, b]}
