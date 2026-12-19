@@ -602,7 +602,19 @@ run `.github/workflows/ci.yml` directly.
   flagging unrelated ignored tests.
   The zh-CN translation of the Arch, namespace CI and GKI host-closure updates
   is pending.
-- Linux aarch64 and musl static cross-builds remain to be added.
+- `linux-cross` (`.github/workflows/linux-cross.yml`, GitHub-hosted): builds the
+  lean `xudao --no-default-features` release binary for
+  `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-musl` on Rust 1.88.0
+  with the committed lockfile. It installs `gcc-aarch64-linux-gnu` or
+  `musl-tools`, checks that the lean graph has no `aya` or `xudao-ebpf`,
+  verifies the `AArch64` or `X86-64` ELF machine type, and requires the musl
+  binary to have no `PT_INTERP` segment or `DT_NEEDED` entry. The lean graph
+  excludes the default `ebpf` feature, so these binaries do not embed an eBPF
+  object and are not release-package inputs. The workflow has no
+  `workflow_call` trigger and is not part of Release, so it does not gate
+  nightly or stable publishing. It runs on relevant pushes and pull requests,
+  or by manual dispatch. The zh-CN translation of this cross-build matrix entry
+  is pending.
 - Nightly fuzzing and broader Android emulator and device coverage are
   planned CI jobs. The Android workflow builds the ABI libraries, runs the
   Kotlin/JVM tests, assembles the APK, and runs instrumentation on API 24 and

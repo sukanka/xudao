@@ -1,0 +1,145 @@
+name: Linux cross-builds
+
+on:
+  push:
+    paths: &cross-paths
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "third_party/**"
+      - ".cargo/**"
+      - ".github/workflows/linux-cross.yml"
+  pull_request:
+    paths: *cross-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-cross-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross:
+    name: cross (${{ matrix.target }}, lean/no eBPF)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            packages: gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils file
+            machine_pattern: AArch64
+            expect_static: "no"
+          - target: x86_64-unknown-linux-musl
+            packages: musl-tools binutils file
+            machine_pattern: X86-64
+            expect_static: "yes"
+    env:
+      # The lean CLI graph supports the 1.88 workspace MSRV. The default CLI
+      # adds aya/eBPF and needs Rust 1.98, so this job builds only the lean
+      # fallback binary with --no-default-features.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      AR_x86_64_unknown_linux_musl: ar
+      # Keep readelf and file output parseable on any runner locale.
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-cross-${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Install the cross C toolchain
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          set -eu
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $PACKAGES
+      - name: Check the lean cross dependency graph
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          mkdir -p target
+          tree="target/lean-tree-$TARGET.txt"
+          cargo tree --locked -p xudao --no-default-features --target "$TARGET" -e normal > "$tree"
+          if grep -Eq 'aya v|xudao-ebpf' "$tree"; then
+            echo 'eBPF loader dependencies leaked into the lean cross graph' >&2
+            exit 1
+          fi
+      - name: Build lean release binary without eBPF
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          # This verifies the lean fallback binary only. It embeds no eBPF
+          # object and is not a release-package input.
+          cargo build --locked --release -p xudao --no-default-features --target "$TARGET"
+      - name: Verify ELF machine type and musl static linking
+        env:
+          TARGET: ${{ matrix.target }}
+          MACHINE_PATTERN: ${{ matrix.machine_pattern }}
+          EXPECT_STATIC: ${{ matrix.expect_static }}
+        run: |
+          set -eu
+          binary="target/$TARGET/release/xudao"
+          test -s "$binary"
+          file "$binary"
+          header="target/elf-header-$TARGET.txt"
+          readelf -h "$binary" > "$header"
+          if ! grep -Eq 'Class:[[:space:]]+ELF64' "$header"; then
+            echo 'cross binary is not ELF64' >&2
+            exit 1
+          fi
+          if ! grep -Eq 'Data:.*little endian' "$header"; then
+            echo 'cross binary is not little-endian' >&2
+            exit 1
+          fi
+          if ! grep -Eq "Machine:.*$MACHINE_PATTERN" "$header"; then
+            echo "cross binary machine does not match $MACHINE_PATTERN" >&2
+            exit 1
+          fi
+          if grep -aq 'XUDAO_RULES_V4' "$binary"; then
+            echo 'eBPF loader strings leaked into the lean cross binary' >&2
+            exit 1
+          fi
+          if [ "$EXPECT_STATIC" = yes ]; then
+            if readelf -l "$binary" | grep -q 'INTERP'; then
+              echo 'musl cross binary has a PT_INTERP segment' >&2
+              exit 1
+            fi
+            if readelf -d "$binary" 2>&1 | grep -q 'NEEDED'; then
+              echo 'musl cross binary has dynamic NEEDED entries' >&2
+              exit 1
+            fi
+            if ! file "$binary" | grep -Eq 'static(ally|-pie)? linked'; then
+              echo 'musl cross binary is not reported as static' >&2
+              exit 1
+            fi
+          fi
+      - name: Record the cross-build scope
+        if: success()
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          {
+            echo "### Linux cross-build ($TARGET)"
+            echo ""
+            echo "- Graph: lean \`--no-default-features\` (no \`aya\`, no embedded eBPF object)"
+            echo "- Toolchain: Rust 1.88.0 (workspace MSRV)"
+            echo "- Checks: ELF machine type; static musl linking when applicable"
+          } >> "$GITHUB_STEP_SUMMARY"
