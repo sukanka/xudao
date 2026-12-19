@@ -29,13 +29,18 @@ runs as root.
   routing, interface details, opt-in foreground subscription updates, version
   and bundled licenses.
 
+While the VPN runs in the foreground, only the dashboard and proxies screens
+read proxy groups periodically. A failed group refresh backs off independently
+of the traffic counters.
+
 The **Connections** screen lists live targets, rule kind, route, upload and
 download counters, with search and per-connection or all-connection disconnect
 that leaves the VPN running. The **Logs** screen keeps at most the latest 200
 app events in memory, with search, an errors-only filter and clearing. It is an
 activity log of lifecycle changes, user actions and sanitized errors, not the
 engine's raw log or packet capture; it never contains profile contents,
-credentials, payloads or subscription URLs.
+credentials, payloads or subscription URLs. Both screens keep search visible
+while scrolling, and the logs screen keeps the errors-only filter beside it.
 
 ## Quick start
 
