@@ -88,6 +88,131 @@ impl<'a> RetryRoute<'a> {
     }
 }
 
+/// Admission can retain a sniffed host even when the tracker is at capacity.
+#[derive(Default)]
+pub(super) struct RelayMeta<'a> {
+    pub(super) host: Option<&'a str>,
+    pub(super) inbound_type: InboundType,
+    pub(super) tracked: Option<&'a TrackedConnection>,
+}
+
+/// The relay reports each QUIC symptom at most once per session. Only the
+/// automatic route's existing feedback can authorize a client retry.
+struct QuicDiagnostics<'a> {
+    route: &'a Route<'a>,
+    target: &'a Target,
+    meta: &'a RelayMeta<'a>,
+    transport: &'static str,
+    started: Instant,
+}
+
+impl<'a> QuicDiagnostics<'a> {
+    fn new(route: &'a Route<'a>, target: &'a Target, meta: &'a RelayMeta<'a>) -> Option<Self> {
+        if target.port != 443 || !tracing::event_enabled!(tracing::Level::DEBUG) {
+            return None;
+        }
+        // Use only the protocol label. The outbound itself contains credentials.
+        let transport = match route.outbound {
+            ProxyOutbound::Hysteria2(_) => "Hysteria2",
+            ProxyOutbound::Tuic(_) => "Tuic",
+            ProxyOutbound::Socks5 { .. } => "Socks5",
+            ProxyOutbound::Shadowsocks { .. } => "Shadowsocks",
+            ProxyOutbound::Trojan { .. } => "Trojan",
+            ProxyOutbound::Vless { .. } => "Vless",
+            ProxyOutbound::Vmess { .. } => "Vmess",
+            // Preserve existing observations for automatic groups containing DIRECT.
+            ProxyOutbound::Direct if route.udp.is_some() => "Direct",
+            _ => return None,
+        };
+        Some(Self {
+            route,
+            target,
+            meta,
+            transport,
+            started: Instant::now(),
+        })
+    }
+
+    fn report(&self, message: &'static str, retry: bool) {
+        let record = self.meta.tracked.map(TrackedConnection::record);
+        tracing::debug!(
+            target = %TcpTarget(self.target),
+            host = self.meta.host.or_else(|| self.target.domain()).map(tcp_log_host),
+            outbound = log_outbound(self.route.outbound_name),
+            transport = self.transport,
+            inbound_type = self.meta.inbound_type.as_str(),
+            connection_id = record.map(|r| r.id),
+            upload_bytes = record.map(|r| r.upload()),
+            download_bytes = record.map(|r| r.download()),
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            retry,
+            "{message}"
+        );
+    }
+}
+
+pub(super) fn log_outbound(name: &str) -> &str {
+    if name.len() > 255
+        || name.contains("://")
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        "<redacted>"
+    } else {
+        name
+    }
+}
+
+impl udp::UdpObserver for QuicDiagnostics<'_> {
+    fn on_reply(&self) {
+        if let Some(feedback) = &self.route.udp {
+            feedback.on_reply();
+        }
+    }
+
+    fn on_unanswered_initials(&self) -> bool {
+        let retry = self
+            .route
+            .udp
+            .as_ref()
+            .is_some_and(udp::UdpObserver::on_unanswered_initials);
+        self.report("[udp-quic-no-reply] unanswered QUIC Initials", retry);
+        retry
+    }
+
+    fn on_quic_stall(&self) {
+        if let Some(feedback) = &self.route.udp {
+            feedback.on_quic_stall();
+        }
+        self.report("[udp-quic-stall] suspected QUIC stall after a reply", false);
+    }
+
+    fn on_relay_error(&self, error: &ProxyError) {
+        if let Some(feedback) = &self.route.udp {
+            feedback.on_relay_error(error);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const ISOLATED_NO_REPLY: &str = "unanswered QUIC Initials [udp-quic-no-reply]";
+
+/// Keep the isolated policy's local timeout code without logging arbitrary peer errors.
+pub(super) struct LogError<'a>(pub(super) &'a ProxyError);
+
+impl fmt::Display for LogError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(target_os = "linux")]
+        if let ProxyError::Timeout(reason) = self.0
+            && reason == ISOLATED_NO_REPLY
+        {
+            return self.0.fmt(f);
+        }
+        TcpError(self.0).fmt(f)
+    }
+}
+
 pub(super) struct Client {
     pub(super) packets: udp::InboundPackets,
     pub(super) replies: udp::OutboundReplies,
@@ -102,8 +227,10 @@ impl Client {
         route: &Route<'_>,
         target: &Target,
         state: &EngineState,
-        tracked: Option<&TrackedConnection>,
+        meta: Option<RelayMeta<'_>>,
     ) -> xudao_proxy::Result<Option<Self>> {
+        let meta = meta.unwrap_or_default();
+        let tracked = meta.tracked;
         let relay = async {
             #[cfg(target_os = "linux")]
             let path = state
@@ -137,7 +264,12 @@ impl Client {
                     if let Some(feedback) = &route.udp {
                         feedback.on_setup_error(&error);
                     }
-                    tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP outbound unavailable");
+                    tracing::debug!(
+                        target = %TcpTarget(target),
+                        outbound = %log_outbound(route.outbound_name),
+                        error = %LogError(&error),
+                        "UDP outbound unavailable"
+                    );
                     let Some(deadline) = self.retry_deadline else {
                         return Err(error);
                     };
@@ -150,10 +282,11 @@ impl Client {
                 upload: connection.upload_counter(),
                 download: connection.download_counter(),
             });
-            let observer = route
-                .udp
-                .as_ref()
-                .map(|feedback| feedback as &dyn udp::UdpObserver);
+            let diagnostics = QuicDiagnostics::new(route, target, &meta);
+            let observer: Option<&dyn udp::UdpObserver> = match &diagnostics {
+                Some(diagnostics) => Some(diagnostics),
+                None => route.udp.as_ref().map(|feedback| feedback as _),
+            };
             #[cfg(target_os = "linux")]
             let observer = path
                 .as_ref()
@@ -174,9 +307,9 @@ impl Client {
                 // A policy stall ends this flow. Never hand its channels to a retry.
                 return match exit {
                     Ok(udp::RelayExit::Closed) => Ok(None),
-                    Ok(udp::RelayExit::Stalled { .. }) => Err(ProxyError::Timeout(
-                        "unanswered QUIC Initials [udp-quic-no-reply]".into(),
-                    )),
+                    Ok(udp::RelayExit::Stalled { .. }) => {
+                        Err(ProxyError::Timeout(ISOLATED_NO_REPLY.into()))
+                    }
                     Err(error) => {
                         // The relay can return Protocol or Unsupported while encoding
                         // a local datagram. Only transport failures implicate the path.
@@ -205,7 +338,6 @@ impl Client {
             else {
                 return Ok(None);
             };
-            tracing::debug!(%target, outbound = %route.outbound_name, "[udp-quic-no-reply] retired silent UDP session, waiting for a client retry");
             Self::wait_for_retry(packets, replies, idle_deadline).await
         };
         let Some(connection) = tracked else {
@@ -214,7 +346,11 @@ impl Client {
         tokio::select! {
             biased;
             _ = connection.closed() => {
-                tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed through the API");
+                tracing::debug!(
+                    target = %TcpTarget(target),
+                    outbound = %log_outbound(route.outbound_name),
+                    "UDP flow closed through the API"
+                );
                 Ok(None)
             }
             result = relay => result,
@@ -253,7 +389,147 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
     use tokio::time;
+    use tracing::span::{Attributes, Id, Record};
     use udp::UdpObserver;
+
+    #[derive(Default)]
+    struct QuicEvents(Mutex<Vec<BTreeMap<&'static str, String>>>);
+
+    impl tracing::Subscriber for QuicEvents {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::DEBUG && metadata.is_event()
+        }
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = BTreeMap::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn fmt::Debug| {
+                    fields.insert(field.name(), format!("{value:?}"));
+                },
+            );
+            if fields
+                .get("message")
+                .is_some_and(|m| m.starts_with("[udp-quic-"))
+            {
+                self.0.lock().unwrap().push(fields);
+            }
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            unreachable!()
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_quic_diagnostics_never_retry_or_record_health() {
+        let config = xudao_config::parse_mihomo(
+            "mixed-port: 7890
+proxies:
+  - {name: hy, type: hysteria2, server: private.test, port: 8443, password: private-token}
+rules: ['MATCH,hy']",
+        )
+        .unwrap()
+        .config;
+        let state = Engine::new(config).unwrap().current();
+        let route = state.resolve_udp_route("hy", None, 443).unwrap();
+        let target = Target::parse_authority("[2001:db8::1]:443").unwrap();
+        let meta = RelayMeta {
+            host: Some("video.test"),
+            inbound_type: InboundType::Tun,
+            tracked: None,
+        };
+        let before = state.shared.tracker.udp_quality_snapshot();
+        assert!(route.udp.is_none());
+        assert!(QuicDiagnostics::new(&route, &target, &meta).is_none());
+        let events = Arc::new(QuicEvents::default());
+        let _guard = tracing::subscriber::set_default(Arc::clone(&events));
+        let direct = state.resolve_udp_route(DIRECT, None, 443).unwrap();
+        assert!(QuicDiagnostics::new(&direct, &target, &meta).is_none());
+        let other = Target::parse_authority("video.test:8443").unwrap();
+        assert!(QuicDiagnostics::new(&route, &other, &meta).is_none());
+
+        let observer = QuicDiagnostics::new(&route, &target, &meta).unwrap();
+        time::advance(Duration::from_secs(2)).await;
+        assert!(!observer.on_unanswered_initials());
+        observer.on_reply();
+        time::advance(Duration::from_secs(4)).await;
+        observer.on_quic_stall();
+        observer.on_relay_error(&ProxyError::Io(io::ErrorKind::BrokenPipe.into()));
+        assert_eq!(state.shared.tracker.udp_quality_snapshot(), before);
+
+        let events = events.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[0]["message"].starts_with("[udp-quic-no-reply]"));
+        assert_eq!(events[0]["elapsed_ms"], "2000");
+        assert!(events[1]["message"].starts_with("[udp-quic-stall]"));
+        assert_eq!(events[1]["elapsed_ms"], "6000");
+        for event in events.iter() {
+            assert_eq!(event["target"], "[2001:db8::1]:443");
+            assert_eq!(event["host"], "\"video.test\"");
+            assert_eq!(event["outbound"], "\"hy\"");
+            assert_eq!(event["transport"], "\"Hysteria2\"");
+            assert_eq!(event["retry"], "false");
+            assert!(!event.contains_key("connection_id"));
+            assert!(event.values().all(|value| !value.contains("private")));
+        }
+    }
+
+    #[test]
+    fn automatic_diagnostics_redact_untrusted_fields_and_keep_feedback_without_handoff() {
+        let config = xudao_config::parse_mihomo(
+            "mixed-port: 7890
+proxies:
+  - {name: only, type: socks5, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: auto, type: fallback, proxies: [only]}
+rules: ['MATCH,auto']",
+        )
+        .unwrap()
+        .config;
+        let state = Engine::new(config).unwrap().current();
+        let mut route = state.resolve_udp_route("auto", None, 443).unwrap();
+        route.outbound_name = "only\nprivate";
+        let target = Target::new(
+            TargetHost::Domain("user:private@site.test/path".into()),
+            443,
+        )
+        .unwrap();
+        let meta = RelayMeta {
+            host: Some("site.test\r\nprivate"),
+            ..RelayMeta::default()
+        };
+        let events = Arc::new(QuicEvents::default());
+        let _guard = tracing::subscriber::set_default(Arc::clone(&events));
+        let observer = QuicDiagnostics::new(&route, &target, &meta).unwrap();
+        assert!(!observer.on_unanswered_initials());
+        observer.on_reply();
+        observer.on_quic_stall();
+        observer.on_relay_error(&ProxyError::Io(io::ErrorKind::BrokenPipe.into()));
+        let quality = state.shared.tracker.udp_quality_snapshot();
+        assert_eq!(quality.unanswered_initials, 1);
+        assert_eq!(quality.first_replies, 1);
+        assert_eq!(quality.quic_stalls, 1);
+        assert_eq!(quality.relay_failures, 1);
+        let events = events.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        for event in events.iter() {
+            assert_eq!(event["target"], "<redacted>:443");
+            assert_eq!(event["host"], "\"<redacted>\"");
+            assert_eq!(event["outbound"], "\"<redacted>\"");
+            assert_eq!(event["retry"], "false");
+            assert!(event.values().all(|value| !value.contains("private")));
+        }
+        assert_eq!(log_outbound(&"a".repeat(256)), "<redacted>");
+        assert_eq!(log_outbound("proxy://user:private@host"), "<redacted>");
+        let peer = ProxyError::Protocol("peer\nprivate".into());
+        assert_eq!(LogError(&peer).to_string(), "protocol error");
+        let isolated = ProxyError::Timeout(ISOLATED_NO_REPLY.into());
+        assert_eq!(LogError(&isolated).to_string(), isolated.to_string());
+    }
 
     #[test]
     fn a_pending_retry_keeps_the_admitted_selector_prefix_and_rejects_inner_redirects() {
@@ -360,6 +636,7 @@ rules: ['MATCH,DIRECT']",
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = xudao_config::parse_mihomo(&format!(
             "mixed-port: 7890
+sniffer: {{enable: true, parse-pure-ip: true, sniff: {{QUIC: {{ports: [443]}}}}}}
 proxies:
   - {{name: silent, type: vless, server: 127.0.0.1, port: {}, uuid: 00000000-0000-0000-0000-000000000000, udp: true}}
 proxy-groups:
@@ -389,8 +666,9 @@ rules: ['MATCH,auto']", listener.local_addr().unwrap().port()
             udp::OutboundReplies::Charged(replies, Arc::clone(&queues)),
             InboundType::Tun,
         );
+        let events = Arc::new(QuicEvents::default());
+        let _guard = tracing::subscriber::set_default(Arc::clone(&events));
         let close = async {
-            let (mut peer, _) = listener.accept().await.unwrap();
             for (count, gap) in [(1, 250), (2, 2000)] {
                 tx.try_send(queues.try_ingress(INITIAL).unwrap()).unwrap();
                 while engine.tracker().totals().0 < count * INITIAL.len() as u64 {
@@ -400,8 +678,21 @@ rules: ['MATCH,auto']", listener.local_addr().unwrap().port()
                 time::advance(Duration::from_millis(gap)).await;
                 time::resume();
             }
+            let (mut peer, _) = listener.accept().await.unwrap();
             peer.read_to_end(&mut Vec::new()).await.unwrap();
             let id = engine.tracker().snapshot().connections[0].id;
+            let events = events.0.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            let event = &events[0];
+            assert!(event["message"].starts_with("[udp-quic-no-reply]"));
+            assert_eq!(event["target"], "127.0.0.1:443");
+            assert_eq!(event["host"], "\"example.com\"");
+            assert_eq!(event["transport"], "\"Vless\"");
+            assert_eq!(event["inbound_type"], "\"Tun\"");
+            assert_eq!(event["connection_id"], id.to_string());
+            assert_eq!(event["upload_bytes"], (2 * INITIAL.len()).to_string());
+            assert_eq!(event["download_bytes"], "0");
+            assert_eq!(event["retry"], "true");
             assert!(engine.tracker().close(id));
             // Make cancellation and ingress ready on the same poll.
             tx.try_send(queues.try_ingress(INITIAL).unwrap()).unwrap();

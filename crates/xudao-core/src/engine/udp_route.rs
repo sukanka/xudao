@@ -97,7 +97,6 @@ pub(super) struct Feedback<'a> {
     revision: u64,
     pub(super) stalled_selection: OnceLock<Arc<Selections>>,
     health: &'a UdpHealth,
-    outbound: &'a str,
     failed: AtomicBool,
     group: &'a str,
     member_depth: usize,
@@ -152,7 +151,6 @@ impl udp::UdpObserver for Feedback<'_> {
 
     fn on_quic_stall(&self) {
         self.fail(Failure::QuicStall);
-        tracing::debug!(outbound = %self.outbound, "[udp-quic-stall] suspected QUIC stall after a reply, keeping the established UDP session");
     }
 
     fn on_relay_error(&self, error: &ProxyError) {
@@ -407,7 +405,6 @@ impl EngineState {
                 revision: selected.revision,
                 stalled_selection: OnceLock::new(),
                 health,
-                outbound: next.name,
                 failed: AtomicBool::new(false),
                 group: name,
                 member_depth,

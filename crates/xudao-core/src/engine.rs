@@ -4318,18 +4318,37 @@ impl EngineState {
                 inbound_type,
             );
             let target = &admitted.target;
-            tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
+            tracing::debug!(
+                target = %TcpTarget(target),
+                client = %flow.client,
+                outbound = %udp_relay::log_outbound(route.outbound_name),
+                "opening UDP flow"
+            );
 
-            let next = client.relay(&route, target, self, tracked.as_ref()).await;
+            let relay_meta = udp_relay::RelayMeta {
+                host: admitted.host.as_deref(),
+                inbound_type,
+                tracked: tracked.as_ref(),
+            };
+            let next = client.relay(&route, target, self, Some(relay_meta)).await;
             drop(tracked);
             match next {
                 Ok(Some(next)) => client = next,
                 Ok(None) => {
-                    tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed");
+                    tracing::debug!(
+                        target = %TcpTarget(target),
+                        outbound = %udp_relay::log_outbound(route.outbound_name),
+                        "UDP flow closed"
+                    );
                     return Ok(());
                 }
                 Err(error) => {
-                    tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP flow closed with error");
+                    tracing::debug!(
+                        target = %TcpTarget(target),
+                        outbound = %udp_relay::log_outbound(route.outbound_name),
+                        error = %udp_relay::LogError(&error),
+                        "UDP flow closed with error"
+                    );
                     return Err(error);
                 }
             }
