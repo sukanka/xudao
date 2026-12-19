@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
 
-use xudao_config::HealthCheckConfig;
+use xudao_config::{HealthCheckConfig, ProxyGroup};
 use xudao_proxy::probe;
 
 pub const DEFAULT_HEALTH_URL: &str = probe::DEFAULT_HEALTH_URL;
@@ -90,11 +90,37 @@ impl Default for MemberHealth {
     }
 }
 
+/// A url-test choice plus its position in the group that recorded it.
+struct SelectedMember {
+    name: String,
+    index: Option<usize>,
+}
+
+fn resolve_selected(selection: &SelectedMember, members: &[String]) -> Option<usize> {
+    if let Some(index) = selection.index
+        && members
+            .get(index)
+            .is_some_and(|member| member == &selection.name)
+    {
+        return Some(index);
+    }
+    // The same membership may be reordered or use different casing across
+    // snapshots. Prefer an exact name before the case-insensitive fallback.
+    members
+        .iter()
+        .position(|member| member.as_str() == selection.name.as_str())
+        .or_else(|| {
+            members
+                .iter()
+                .position(|member| member.eq_ignore_ascii_case(&selection.name))
+        })
+}
+
 /// Health-check results and the selected member of url-test groups.
 #[derive(Default)]
 pub struct HealthState {
     entries: RwLock<BTreeMap<String, MemberHealth>>,
-    selected: RwLock<BTreeMap<String, String>>,
+    selected: RwLock<BTreeMap<String, SelectedMember>>,
 }
 
 impl HealthState {
@@ -156,11 +182,42 @@ impl HealthState {
     }
 
     pub fn selected(&self, group: &str) -> Option<String> {
-        read_lock(&self.selected).get(group).cloned()
+        read_lock(&self.selected)
+            .get(group)
+            .map(|selected| selected.name.clone())
     }
 
     pub fn set_selected(&self, group: &str, member: &str) {
-        write_lock(&self.selected).insert(group.to_string(), member.to_string());
+        write_lock(&self.selected).insert(
+            group.to_string(),
+            SelectedMember {
+                name: member.to_string(),
+                index: None,
+            },
+        );
+    }
+
+    pub(crate) fn set_selected_index(&self, group: &str, member: &str, index: usize) {
+        write_lock(&self.selected).insert(
+            group.to_string(),
+            SelectedMember {
+                name: member.to_string(),
+                index: Some(index),
+            },
+        );
+    }
+
+    /// Resolve the saved choice against a pinned membership slice. A retired
+    /// snapshot may see a choice recorded by a newer group, so the saved index
+    /// and name must agree with this slice before it is trusted.
+    pub(crate) fn selected_for<'a>(
+        &self,
+        group: &str,
+        members: &'a [String],
+    ) -> Option<&'a String> {
+        let selected = read_lock(&self.selected);
+        let selection = selected.get(group)?;
+        resolve_selected(selection, members).and_then(|index| members.get(index))
     }
 
     /// Carry forward group-specific observations for surviving probe targets.
@@ -178,15 +235,18 @@ impl HealthState {
     pub(crate) fn retain(
         &self,
         outbounds: &BTreeSet<String>,
-        groups: &BTreeMap<String, Vec<String>>,
+        groups: &BTreeMap<String, ProxyGroup>,
     ) {
         write_lock(&self.entries).retain(|name, _| outbounds.contains(name));
-        write_lock(&self.selected).retain(|group, member| {
-            groups.get(group).is_some_and(|members| {
-                members
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(member))
-            })
+        write_lock(&self.selected).retain(|group, selected| {
+            let Some(members) = groups.get(group).map(|group| group.members.as_slice()) else {
+                return false;
+            };
+            let Some(index) = resolve_selected(selected, members) else {
+                return false;
+            };
+            selected.index = Some(index);
+            true
         });
     }
 }
@@ -294,5 +354,46 @@ mod tests {
         assert_eq!(state.selected("auto"), None);
         state.set_selected("auto", "proxy-a");
         assert_eq!(state.selected("auto").as_deref(), Some("proxy-a"));
+    }
+
+    #[test]
+    fn resolves_saved_choices_against_pinned_members() {
+        let state = HealthState::new();
+        let members = vec!["A".to_string(), "B".to_string()];
+        state.set_selected_index("auto", "B", 0);
+        assert_eq!(
+            state.selected_for("auto", &members).map(String::as_str),
+            Some("B")
+        );
+
+        state.set_selected("auto", "b");
+        assert_eq!(
+            state.selected_for("auto", &members).map(String::as_str),
+            Some("B")
+        );
+        assert_eq!(state.selected_for("auto", &["A".to_string()]), None);
+    }
+
+    #[test]
+    fn retain_refreshes_the_saved_choice_index() {
+        use xudao_config::GroupKind;
+
+        let state = HealthState::new();
+        state.set_selected_index("auto", "B", 0);
+        let groups = BTreeMap::from([(
+            "auto".to_string(),
+            ProxyGroup::new(
+                "auto",
+                GroupKind::Select,
+                vec!["A".to_string(), "B".to_string()],
+            ),
+        )]);
+        state.retain(&BTreeSet::new(), &groups);
+        assert_eq!(
+            read_lock(&state.selected)
+                .get("auto")
+                .and_then(|selected| selected.index),
+            Some(1)
+        );
     }
 }

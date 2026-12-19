@@ -5,13 +5,15 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, Uri, header::UPGRADE};
 use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde::ser::Serializer;
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use xudao_common::{LogEvent, log_bus};
 use xudao_core::Engine;
-use xudao_core::tracker::{ConnectionRecord, format_rfc3339};
+use xudao_core::tracker::{ConnectionRecord, TrackerSnapshot, format_rfc3339};
 
 use super::{
     ApiState, accept_websocket, authorize, authorize_browser_origin, authorize_websocket,
@@ -194,14 +196,18 @@ impl Feed {
                 ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
                     ticks.tick().await;
-                    let value = match snapshot.read(&state).await {
-                        Ok(value) => value,
-                        Err(status) => {
-                            tracing::debug!(%status, "WebSocket snapshot failed");
-                            return Ok(());
-                        }
+                    // Serialize and drop the tracker records before waiting on the socket.
+                    let payload = {
+                        let value = match snapshot.read(&state).await {
+                            Ok(value) => value,
+                            Err(status) => {
+                                tracing::debug!(%status, "WebSocket snapshot failed");
+                                return Ok(());
+                            }
+                        };
+                        serde_json::to_string(&value).map_err(std::io::Error::other)?
                     };
-                    send_frame(writer, &value.to_string()).await?;
+                    send_frame(writer, &payload).await?;
                 }
             }
             Self::Traffic(engine) => {
@@ -240,100 +246,249 @@ enum Snapshot {
 }
 
 impl Snapshot {
-    async fn read(&self, state: &ApiState) -> Result<Value, StatusCode> {
+    async fn read(&self, state: &ApiState) -> Result<SnapshotBody, StatusCode> {
         let rss = state.live.rss.bytes().await;
         match self {
             Self::Connections => {
-                let snapshot = state.engine.tracker().snapshot();
+                let TrackerSnapshot {
+                    connections,
+                    upload_total,
+                    download_total,
+                } = state.engine.tracker().snapshot();
                 let quality = state.engine.tracker().udp_quality_snapshot();
-                let mut response = json!({
-                    "downloadTotal": snapshot.download_total,
-                    "uploadTotal": snapshot.upload_total,
-                    "memory": rss.unwrap_or(0),
-                    "udpQuality": {
-                        "firstReplies": quality.first_replies,
-                        "setupFailures": quality.setup_failures,
-                        "unansweredInitials": quality.unanswered_initials,
-                        "quicStalls": quality.quic_stalls,
-                        "relayFailures": quality.relay_failures,
+                Ok(SnapshotBody::Connections(Box::new(ConnectionsSnapshot {
+                    connections: Connections(connections),
+                    download_total,
+                    memory: rss.unwrap_or(0),
+                    #[cfg(target_os = "linux")]
+                    tcp_admission: {
+                        let admission = state.engine.tcp_admission_snapshot();
+                        TcpAdmissionJson {
+                            accepted: admission.accepted,
+                            active: admission.active,
+                            emfile: admission.emfile,
+                            enfile: admission.enfile,
+                            handshake_timeouts: admission.handshake_timeouts,
+                            limit: admission.limit,
+                            rejected: admission.rejected,
+                        }
                     },
-                });
-                response["connections"] = snapshot
-                    .connections
-                    .iter()
-                    .map(|record| connection_json(record))
-                    .collect();
-                #[cfg(target_os = "linux")]
-                {
-                    let admission = state.engine.tcp_admission_snapshot();
-                    response["tcpAdmission"] = json!({
-                        "limit": admission.limit,
-                        "active": admission.active,
-                        "accepted": admission.accepted,
-                        "rejected": admission.rejected,
-                        "handshakeTimeouts": admission.handshake_timeouts,
-                        "emfile": admission.emfile,
-                        "enfile": admission.enfile,
-                    });
-                    let queues = state.engine.udp_queue_snapshot();
-                    let mut udp = json!({
-                        "flowDrops": queues.flow_drops,
-                        "ingressSlotDrops": queues.ingress_slot_drops,
-                        "writerSlotDrops": queues.writer_slot_drops,
-                    });
-                    for (name, budget) in [("ingress", queues.ingress), ("replies", queues.replies)]
-                    {
-                        udp[name] = json!({
-                            "limitBytes": budget.limit_bytes,
-                            "chargedBytes": budget.charged_bytes,
-                            "peakBytes": budget.peak_bytes,
-                            "byteDrops": budget.byte_drops,
-                        });
-                    }
-                    response["udpQueues"] = udp;
-                }
-                Ok(response)
+                    udp_quality: UdpQualityJson {
+                        first_replies: quality.first_replies,
+                        quic_stalls: quality.quic_stalls,
+                        relay_failures: quality.relay_failures,
+                        setup_failures: quality.setup_failures,
+                        unanswered_initials: quality.unanswered_initials,
+                    },
+                    #[cfg(target_os = "linux")]
+                    udp_queues: {
+                        let queues = state.engine.udp_queue_snapshot();
+                        UdpQueuesJson {
+                            flow_drops: queues.flow_drops,
+                            ingress: UdpBudgetJson {
+                                byte_drops: queues.ingress.byte_drops,
+                                charged_bytes: queues.ingress.charged_bytes,
+                                limit_bytes: queues.ingress.limit_bytes,
+                                peak_bytes: queues.ingress.peak_bytes,
+                            },
+                            ingress_slot_drops: queues.ingress_slot_drops,
+                            replies: UdpBudgetJson {
+                                byte_drops: queues.replies.byte_drops,
+                                charged_bytes: queues.replies.charged_bytes,
+                                limit_bytes: queues.replies.limit_bytes,
+                                peak_bytes: queues.replies.peak_bytes,
+                            },
+                            writer_slot_drops: queues.writer_slot_drops,
+                        }
+                    },
+                    upload_total,
+                })))
             }
-            Self::Memory => Ok(json!({ "inuse": rss?, "oslimit": 0 })),
+            Self::Memory => Ok(SnapshotBody::Memory(MemorySnapshot {
+                inuse: rss?,
+                oslimit: 0,
+            })),
         }
     }
 }
 
-fn connection_json(record: &ConnectionRecord) -> Value {
-    let destination_ip = record
-        .destination_ip
-        .map(|address| address.to_string())
-        .unwrap_or_default();
-    let mut connection = json!({
-        "id": record.id.to_string(),
-        "metadata": {
-            "network": record.network.as_str(),
-            "type": record.inbound_type.as_str(),
-            "sourceIP": record.source.ip().to_string(),
-            "sourcePort": record.source.port().to_string(),
-            "destinationIP": destination_ip,
-            "destinationPort": record.destination_port.to_string(),
-            "host": record.host.as_deref().unwrap_or_default(),
-            "remoteDestination": record.destination,
-            "inboundName": record.inbound,
-            "inboundPort": record.inbound_port,
-            "uid": record.uid.unwrap_or(0),
-            "process": record.process_name.as_deref().unwrap_or_default(),
-            "processPath": record.process_path.as_deref().unwrap_or_default(),
-        },
-        "upload": record.upload(),
-        "download": record.download(),
-        "start": format_rfc3339(record.started),
-        "rule": record.rule.as_deref().unwrap_or_default(),
-        "rulePayload": "",
-    });
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SnapshotBody {
+    Connections(Box<ConnectionsSnapshot>),
+    Memory(MemorySnapshot),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionsSnapshot {
+    connections: Connections,
+    download_total: u64,
+    memory: u64,
     #[cfg(target_os = "linux")]
+    tcp_admission: TcpAdmissionJson,
+    udp_quality: UdpQualityJson,
+    #[cfg(target_os = "linux")]
+    udp_queues: UdpQueuesJson,
+    upload_total: u64,
+}
+
+/// Serializes each record in place so no whole-array `Value` tree is built.
+struct Connections(Vec<Arc<ConnectionRecord>>);
+
+impl Serialize for Connections {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
     {
-        connection["metadata"]["domainSource"] = json!(record.domain.source.as_str());
-        connection["metadata"]["domainStatus"] = json!(record.domain.status.as_str());
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|record| ConnectionJson::new(record.as_ref())),
+        )
     }
-    connection["chains"] = record.chains().collect();
-    connection
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionJson<'a> {
+    chains: Chains<'a>,
+    download: u64,
+    id: String,
+    metadata: MetadataJson<'a>,
+    rule: &'a str,
+    rule_payload: &'static str,
+    start: String,
+    upload: u64,
+}
+
+impl<'a> ConnectionJson<'a> {
+    fn new(record: &'a ConnectionRecord) -> Self {
+        Self {
+            chains: Chains(record),
+            download: record.download(),
+            id: record.id.to_string(),
+            metadata: MetadataJson::new(record),
+            rule: record.rule.as_deref().unwrap_or_default(),
+            rule_payload: "",
+            start: format_rfc3339(record.started),
+            upload: record.upload(),
+        }
+    }
+}
+
+struct Chains<'a>(&'a ConnectionRecord);
+
+impl Serialize for Chains<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(self.0.chains())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetadataJson<'a> {
+    #[serde(rename = "destinationIP")]
+    destination_ip: String,
+    destination_port: String,
+    #[cfg(target_os = "linux")]
+    domain_source: &'static str,
+    #[cfg(target_os = "linux")]
+    domain_status: &'static str,
+    host: &'a str,
+    inbound_name: &'a str,
+    inbound_port: u16,
+    network: &'static str,
+    process: &'a str,
+    process_path: &'a str,
+    remote_destination: &'a str,
+    #[serde(rename = "sourceIP")]
+    source_ip: String,
+    source_port: String,
+    #[serde(rename = "type")]
+    inbound_type: &'static str,
+    uid: u32,
+}
+
+impl<'a> MetadataJson<'a> {
+    fn new(record: &'a ConnectionRecord) -> Self {
+        Self {
+            destination_ip: record
+                .destination_ip
+                .map(|address| address.to_string())
+                .unwrap_or_default(),
+            destination_port: record.destination_port.to_string(),
+            #[cfg(target_os = "linux")]
+            domain_source: record.domain.source.as_str(),
+            #[cfg(target_os = "linux")]
+            domain_status: record.domain.status.as_str(),
+            host: record.host.as_deref().unwrap_or_default(),
+            inbound_name: record.inbound.as_str(),
+            inbound_port: record.inbound_port,
+            network: record.network.as_str(),
+            process: record.process_name.as_deref().unwrap_or_default(),
+            process_path: record.process_path.as_deref().unwrap_or_default(),
+            remote_destination: record.destination.as_str(),
+            source_ip: record.source.ip().to_string(),
+            source_port: record.source.port().to_string(),
+            inbound_type: record.inbound_type.as_str(),
+            uid: record.uid.unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UdpQualityJson {
+    first_replies: u64,
+    quic_stalls: u64,
+    relay_failures: u64,
+    setup_failures: u64,
+    unanswered_initials: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TcpAdmissionJson {
+    accepted: u64,
+    active: usize,
+    emfile: u64,
+    enfile: u64,
+    handshake_timeouts: u64,
+    limit: usize,
+    rejected: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UdpQueuesJson {
+    flow_drops: u64,
+    ingress: UdpBudgetJson,
+    ingress_slot_drops: u64,
+    replies: UdpBudgetJson,
+    writer_slot_drops: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UdpBudgetJson {
+    byte_drops: u64,
+    charged_bytes: usize,
+    limit_bytes: usize,
+    peak_bytes: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemorySnapshot {
+    inuse: u64,
+    oslimit: u64,
 }
 
 #[derive(Default)]

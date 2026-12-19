@@ -426,3 +426,134 @@ async fn reload_recanonicalizes_valid_choices_and_drops_stale_or_read_only_ones(
     assert_eq!(engine.group_fixed("Fast"), None);
     assert_eq!(engine.group_fixed("Backup"), None);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn retired_url_test_snapshot_ignores_a_choice_outside_its_members() {
+    let mut config = Config::default();
+    for name in ["old-a", "old-b"] {
+        config.outbounds.insert(name.into(), ConfigOutbound::Direct);
+    }
+    config.groups.insert(
+        "auto".into(),
+        ProxyGroup::new(
+            "auto",
+            GroupKind::UrlTest,
+            vec!["old-a".into(), "old-b".into()],
+        ),
+    );
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let mut server = server_without_listeners(&engine);
+    let old = engine.current();
+    engine.health().record("old-a", Some(10));
+    engine.health().record("old-b", Some(20));
+    old.refresh_url_test("auto");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("old-a"));
+    assert_eq!(
+        old.resolve_flow_route("auto", None).unwrap().outbound_name,
+        "old-a"
+    );
+
+    // The published group loses both old members and chooses DIRECT. A flow
+    // still pinned to the old snapshot must ignore that shared choice.
+    config.groups.insert(
+        "auto".into(),
+        ProxyGroup::new("auto", GroupKind::UrlTest, vec![DIRECT.into()]),
+    );
+    config.outbounds.remove("old-a");
+    config.outbounds.remove("old-b");
+    server.reload(config).unwrap();
+    let new = engine.current();
+    engine.health().record(DIRECT, Some(1));
+    new.refresh_url_test("auto");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some(DIRECT));
+
+    for _ in 0..2 {
+        let route = old.resolve_flow_route("auto", None).unwrap();
+        assert_ne!(route.outbound_name, DIRECT);
+        assert!(["old-a", "old-b"].contains(&route.outbound_name));
+        assert_eq!(
+            new.resolve_flow_route("auto", None).unwrap().outbound_name,
+            DIRECT
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn retired_url_test_snapshot_resolves_moved_and_recased_membership() {
+    let mut config = Config::default();
+    for name in ["Node", "Other"] {
+        config.outbounds.insert(name.into(), ConfigOutbound::Direct);
+    }
+    config.groups.insert(
+        "auto".into(),
+        ProxyGroup::new(
+            "auto",
+            GroupKind::UrlTest,
+            vec!["Node".into(), "Other".into()],
+        ),
+    );
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let mut server = server_without_listeners(&engine);
+    let old = engine.current();
+    engine.health().record("Node", Some(10));
+    engine.health().record("Other", Some(20));
+    old.refresh_url_test("auto");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("Node"));
+    assert_eq!(
+        old.resolve_flow_route("auto", None).unwrap().outbound_name,
+        "Node"
+    );
+
+    // The same members move: the saved index now names a different member, so
+    // the retired snapshot must fall back to an exact name lookup. Old health
+    // still ranks Node first, so routing Other proves the saved name was used.
+    config.groups.insert(
+        "auto".into(),
+        ProxyGroup::new(
+            "auto",
+            GroupKind::UrlTest,
+            vec!["Other".into(), "Node".into()],
+        ),
+    );
+    server.reload(config.clone()).unwrap();
+    engine.health().set_selected_index("auto", "Other", 0);
+    let reordered = engine.current();
+    assert_eq!(
+        old.resolve_flow_route("auto", None).unwrap().outbound_name,
+        "Other"
+    );
+    assert_eq!(
+        reordered
+            .resolve_flow_route("auto", None)
+            .unwrap()
+            .outbound_name,
+        "Other"
+    );
+
+    // The same members change case: the retired snapshot resolves its own
+    // membership slice case-insensitively and still prefers it over ranking.
+    config.groups.insert(
+        "auto".into(),
+        ProxyGroup::new(
+            "auto",
+            GroupKind::UrlTest,
+            vec!["other".into(), "node".into()],
+        ),
+    );
+    server.reload(config).unwrap();
+    engine.health().set_selected_index("auto", "other", 0);
+    let recased = engine.current();
+    assert_eq!(
+        old.resolve_flow_route("auto", None).unwrap().outbound_name,
+        "Other"
+    );
+    assert_eq!(
+        recased
+            .resolve_flow_route("auto", None)
+            .unwrap()
+            .outbound_name,
+        "Other"
+    );
+}

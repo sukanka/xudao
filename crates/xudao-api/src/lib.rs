@@ -1006,25 +1006,44 @@ async fn probe_members(
     delays
 }
 
+// Serializing borrowed rows avoids building one serde_json::Value per rule.
+#[derive(Serialize)]
+struct RuleRow<'a> {
+    #[serde(rename = "no-resolve")]
+    no_resolve: bool,
+    payload: String,
+    proxy: &'a str,
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+struct RuleRows(Arc<Engine>);
+
+impl Serialize for RuleRows {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rules = self.0.rules();
+        serializer.collect_seq(rules.iter().map(|rule| RuleRow {
+            no_resolve: rule.no_resolve(),
+            payload: rule.payload(),
+            proxy: rule.target(),
+            kind: rule.kind(),
+        }))
+    }
+}
+
+#[derive(Serialize)]
+struct RuleList {
+    rules: RuleRows,
+}
+
 async fn rules(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<RuleList>, StatusCode> {
     authorize(&state, &headers)?;
-    let rules: Vec<Value> = state
-        .engine
-        .rules()
-        .iter()
-        .map(|rule| {
-            json!({
-                "type": rule.kind(),
-                "payload": rule.payload(),
-                "proxy": rule.target(),
-                "no-resolve": rule.no_resolve(),
-            })
-        })
-        .collect();
-    Ok(Json(json!({ "rules": rules })))
+    Ok(Json(RuleList {
+        rules: RuleRows(Arc::clone(&state.engine)),
+    }))
 }
 
 async fn close_connections(
