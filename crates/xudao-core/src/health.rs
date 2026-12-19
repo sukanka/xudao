@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
 
-use xudao_config::HealthCheckConfig;
+use xudao_config::{HealthCheckConfig, ProxyGroup};
 use xudao_proxy::probe;
 
 pub const DEFAULT_HEALTH_URL: &str = probe::DEFAULT_HEALTH_URL;
@@ -235,11 +235,11 @@ impl HealthState {
     pub(crate) fn retain(
         &self,
         outbounds: &BTreeSet<String>,
-        groups: &BTreeMap<String, Vec<String>>,
+        groups: &BTreeMap<String, ProxyGroup>,
     ) {
         write_lock(&self.entries).retain(|name, _| outbounds.contains(name));
         write_lock(&self.selected).retain(|group, selected| {
-            let Some(members) = groups.get(group) else {
+            let Some(members) = groups.get(group).map(|group| group.members.as_slice()) else {
                 return false;
             };
             let Some(index) = resolve_selected(selected, members) else {
@@ -376,9 +376,18 @@ mod tests {
 
     #[test]
     fn retain_refreshes_the_saved_choice_index() {
+        use xudao_config::GroupKind;
+
         let state = HealthState::new();
         state.set_selected_index("auto", "B", 0);
-        let groups = BTreeMap::from([("auto".to_string(), vec!["A".to_string(), "B".to_string()])]);
+        let groups = BTreeMap::from([(
+            "auto".to_string(),
+            ProxyGroup::new(
+                "auto",
+                GroupKind::Select,
+                vec!["A".to_string(), "B".to_string()],
+            ),
+        )]);
         state.retain(&BTreeSet::new(), &groups);
         assert_eq!(
             read_lock(&state.selected)

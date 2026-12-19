@@ -412,12 +412,7 @@ impl SharedState {
                 }
             }
         }
-        let groups: BTreeMap<String, Vec<String>> = state
-            .groups
-            .iter()
-            .map(|(name, group)| (name.clone(), group.members.clone()))
-            .collect();
-        self.health.retain(&outbounds, &groups);
+        self.health.retain(&outbounds, &state.groups);
     }
 }
 
