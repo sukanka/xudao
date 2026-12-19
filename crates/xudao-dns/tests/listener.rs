@@ -11,13 +11,6 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use xudao_dns::{ListenerOptions, Resolver, ResolverOptions, start_with_resolver};
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
-    let port = listener.local_addr().expect("probe address").port();
-    drop(listener);
-    port
-}
-
 fn assert_address(message: &Message, expected: [u8; 4]) {
     assert_eq!(message.answers.len(), 1);
     let RData::A(address) = &message.answers[0].data else {
@@ -36,7 +29,7 @@ async fn serves_udp_and_tcp_queries() {
         Resolver::new(ResolverOptions::new([format!("udp://{upstream}")])).expect("resolver"),
     );
     let service = start_with_resolver(ListenerOptions {
-        listen: SocketAddr::from(([127, 0, 0, 1], free_port())),
+        listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         resolver,
         mark: None,
     })
