@@ -55,6 +55,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0057: URL-test UDP/443 affinity](0057-url-test-udp-443.md)
 - [0065: Automatic proxy stability on weak links](0065-automatic-proxy-stability.md)
 - [0066: QUIC transfer health after the first reply](0066-quic-transfer-health.md)
+- [0069: Automatic-group recovery with a fixed preference](0069-automatic-recovery.md)
 
 ## Daemon
 
