@@ -760,12 +760,11 @@ pub(crate) fn parse_input(
     }
     // A misspelled DNS protection setting must not go unnoticed, even without an include.
     crate::warn_extra(warnings, "dns", &raw.dns.extra);
+    // Unknown keys never carry values, so standalone and overlay report them alike.
     // In an overlay, typos would silently keep the included YAML value (ADR 0047).
-    if included {
-        crate::warn_extra(warnings, "general", &raw.general.extra);
-        if let Some(api) = raw.api.as_ref() {
-            crate::warn_extra(warnings, "api", &api.extra);
-        }
+    crate::warn_extra(warnings, "general", &raw.general.extra);
+    if let Some(api) = raw.api.as_ref() {
+        crate::warn_extra(warnings, "api", &api.extra);
     }
 
     Ok(raw)
@@ -3397,11 +3396,14 @@ target = "DIRECT"
     }
 
     #[test]
-    fn standalone_toml_warns_about_unknown_dns_keys_but_not_general_keys() {
+    fn standalone_toml_warns_about_unknown_dns_general_and_api_keys() {
         let config = r#"
 version = 1
 [general]
 log_leve = "debug"
+[api]
+listen = "127.0.0.1:9090"
+secrett = "private-value"
 [dns]
 strcit = true
 nameserver = ["private-value"]
@@ -3414,7 +3416,19 @@ target = "DIRECT"
         let result = parse(config).expect("config should load");
         assert_eq!(
             result.warnings,
-            ["dns has unsupported keys: nameserver, strcit"]
+            [
+                "dns has unsupported keys: nameserver, strcit",
+                "general has unsupported keys: log_leve",
+                "api has unsupported keys: secrett",
+            ]
+        );
+        assert!(
+            !result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("private-value")),
+            "warnings leaked a value: {:?}",
+            result.warnings
         );
     }
 }

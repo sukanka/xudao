@@ -429,50 +429,53 @@ fn load_provider(
     parse_provider(name, &spec.path, spec.format, spec.behavior, &text)
 }
 
-pub(crate) fn parse_provider(
+fn validate_entries<'a>(
     name: &str,
-    path: &Path,
-    format: ProviderFormat,
-    behavior: ProviderBehavior,
-    text: &str,
-) -> Result<ProviderRules, ConfigError> {
-    let entries = match format {
-        ProviderFormat::Yaml => parse_yaml(name, path, text)?,
-        ProviderFormat::Text => text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(str::to_string)
-            .collect(),
-    };
-    if entries.len() > MAX_PROVIDER_ENTRIES {
-        return Err(ConfigError::Invalid(format!(
-            "rule provider `{name}` has {} entries, limit is {MAX_PROVIDER_ENTRIES}",
-            entries.len()
-        )));
-    }
-    for entry in &entries {
+    entries: impl Iterator<Item = &'a str>,
+) -> Result<usize, ConfigError> {
+    // Count and check entry sizes in one pass, but report the count limit
+    // first to preserve the existing error priority.
+    let mut count = 0usize;
+    let mut oversized = false;
+    for entry in entries {
+        count += 1;
         if entry.len() > MAX_ENTRY_BYTES {
-            return Err(ConfigError::Invalid(format!(
-                "rule provider `{name}` has an entry longer than {MAX_ENTRY_BYTES} bytes"
-            )));
+            oversized = true;
         }
     }
+    if count > MAX_PROVIDER_ENTRIES {
+        return Err(ConfigError::Invalid(format!(
+            "rule provider `{name}` has {count} entries, limit is {MAX_PROVIDER_ENTRIES}"
+        )));
+    }
+    if oversized {
+        return Err(ConfigError::Invalid(format!(
+            "rule provider `{name}` has an entry longer than {MAX_ENTRY_BYTES} bytes"
+        )));
+    }
+    Ok(count)
+}
 
+fn compile_entries<'a>(
+    name: &str,
+    behavior: ProviderBehavior,
+    count: usize,
+    entries: impl Iterator<Item = &'a str>,
+) -> Result<ProviderRules, ConfigError> {
     match behavior {
         ProviderBehavior::Domain => {
             let mut matcher = DomainMatcher::new();
-            for (index, entry) in entries.iter().enumerate() {
+            for (index, entry) in entries.enumerate() {
                 matcher.push_suffix(normalize_domain(name, index, entry)?);
             }
             Ok(ProviderRules::Domain {
                 matcher: Arc::new(matcher.build()),
-                count: entries.len(),
+                count,
             })
         }
         ProviderBehavior::IpCidr => {
             let mut matcher = IpMatcher::new();
-            for (index, entry) in entries.iter().enumerate() {
+            for (index, entry) in entries.enumerate() {
                 let network = entry.parse::<IpNet>().map_err(|_| {
                     ConfigError::Invalid(format!(
                         "rule provider `{name}` entry {} is not a CIDR",
@@ -483,10 +486,40 @@ pub(crate) fn parse_provider(
             }
             Ok(ProviderRules::IpCidr {
                 matcher: Arc::new(matcher),
-                count: entries.len(),
+                count,
             })
         }
-        ProviderBehavior::Classical => Ok(ProviderRules::Classical(entries)),
+        ProviderBehavior::Classical => Ok(ProviderRules::Classical(
+            entries.map(str::to_owned).collect(),
+        )),
+    }
+}
+
+pub(crate) fn parse_provider(
+    name: &str,
+    path: &Path,
+    format: ProviderFormat,
+    behavior: ProviderBehavior,
+    text: &str,
+) -> Result<ProviderRules, ConfigError> {
+    match format {
+        ProviderFormat::Yaml => {
+            let entries = parse_yaml(name, path, text)?;
+            let count = validate_entries(name, entries.iter().map(String::as_str))?;
+            match behavior {
+                // Move the owned payload instead of re-collecting it.
+                ProviderBehavior::Classical => Ok(ProviderRules::Classical(entries)),
+                _ => compile_entries(name, behavior, count, entries.iter().map(String::as_str)),
+            }
+        }
+        ProviderFormat::Text => {
+            let entries = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'));
+            let count = validate_entries(name, entries.clone())?;
+            compile_entries(name, behavior, count, entries)
+        }
     }
 }
 
@@ -506,7 +539,7 @@ fn parse_yaml(name: &str, path: &Path, text: &str) -> Result<Vec<String>, Config
     Ok(document.payload)
 }
 
-fn normalize_domain(name: &str, index: usize, entry: &str) -> Result<String, ConfigError> {
+fn normalize_domain<'a>(name: &str, index: usize, entry: &'a str) -> Result<&'a str, ConfigError> {
     let entry = entry.trim();
     let entry = entry
         .strip_prefix("+.")
@@ -529,7 +562,7 @@ fn normalize_domain(name: &str, index: usize, entry: &str) -> Result<String, Con
             index + 1
         )));
     }
-    Ok(entry.to_string())
+    Ok(entry)
 }
 
 #[cfg(test)]
@@ -593,6 +626,43 @@ mod tests {
             }
             other => panic!("expected compiled domain rule set, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn text_entries_skip_comments_and_blank_lines_without_dropping_duplicates() {
+        let rules = parse_provider(
+            "text",
+            Path::new("domains.txt"),
+            ProviderFormat::Text,
+            ProviderBehavior::Domain,
+            "# comment\r\n\r\n  example.com  \r\nEXAMPLE.com\r\n+.example.org\r\n",
+        )
+        .expect("parse provider");
+        match rules {
+            ProviderRules::Domain { matcher, count } => {
+                assert_eq!(count, 3);
+                assert!(matcher.matches("www.example.com"));
+                assert!(matcher.matches("sub.example.org"));
+                assert!(!matcher.matches("other.invalid"));
+            }
+            other => panic!("expected compiled domain rules, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_entries_report_filtered_indexes() {
+        let error = parse_provider(
+            "cidrs",
+            Path::new("cidrs.txt"),
+            ProviderFormat::Text,
+            ProviderBehavior::IpCidr,
+            "# comment\n\nnot-a-cidr\n",
+        )
+        .expect_err("invalid CIDR");
+        assert!(
+            error.to_string().contains("entry 1 is not a CIDR"),
+            "{error}"
+        );
     }
 
     #[test]

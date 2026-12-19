@@ -74,12 +74,13 @@ cargo run -p xudao -- run --config examples/minimal.toml
 ```
 
 Validate TOML or mihomo YAML without starting listeners. For a read-only
-import check, combine the two optional flags.
+import check, combine `--offline` with `--strict`.
 
 ```sh
 cargo run -p xudao -- check --offline --strict -f examples/full.toml
 cargo run -p xudao -- check --offline --strict -f examples/minimal.yaml
 cargo run -p xudao -- check --offline --strict -d /var/lib/mihomo -f /var/lib/mihomo/config.yaml
+cargo run -p xudao -- check --offline --summary -f examples/minimal.toml
 ```
 
 `-f/--config` selects the file. `-d/--directory` defaults to its parent and
@@ -99,6 +100,17 @@ download.
   proxies, deferred providers, unreadable selector snapshots and validation
   warnings. Later engine logs, including stale choices and fake-IP restore
   warnings, do not count. `--strict` alone still allows downloads.
+- `--summary` prints a concise overview to stderr after a successful validation
+  and publication. It reports configured rule, outbound, group, proxy-provider,
+  rule-provider and load-warning counts, the offline/online mode, and a
+  `--strict` hint when warnings exist. It prints no names, URLs or values and
+  does not change the normal `configuration is valid` line on stdout. Outbound
+  counts include the built-in `DIRECT` and `REJECT` outbounds. Rule counts
+  reflect the loaded configuration after classical rule-set expansion rather
+  than the raw file.
+
+Unknown keys in a standalone native TOML `[general]` or `[api]` table warn like
+overlay keys; `--summary` counts them and `--strict` rejects them.
 
 A nonzero top-level `routing-mark` in mihomo YAML warns because xudao manages
 its own capture marks. **Review profiles with `dns.respect-rules: true`**:
