@@ -454,6 +454,12 @@ struct ProxyList<T> {
     proxies: T,
 }
 
+// Serializing the map directly avoids copying every provider Value through json!.
+#[derive(Serialize)]
+struct ProviderList {
+    providers: Map<String, Value>,
+}
+
 struct ProxyMap(Arc<ApiState>);
 
 impl Serialize for ProxyMap {
@@ -530,13 +536,14 @@ async fn proxy(
 
 fn outbound_json(state: &ApiState, name: &str, outbound: Option<&Outbound>) -> Value {
     let health = state.engine.health_entry(name);
-    json!({
+    let mut value = json!({
         "name": name,
         "type": outbound.map(outbound_type).unwrap_or("Unknown"),
         "alive": health.as_ref().map_or(outbound.is_some(), |entry| entry.alive),
         "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
-        "history": history_json(health.as_ref()),
-    })
+    });
+    value["history"] = Value::Array(history_json(health.as_ref()));
+    value
 }
 
 fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup) -> Value {
@@ -561,8 +568,8 @@ fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup)
         "now": now,
         "alive": state.engine.is_alive(name),
         "delay": delay,
-        "history": history,
     });
+    value["history"] = Value::Array(history);
     value["all"] = if name == GLOBAL && !config.groups.contains_key(GLOBAL) {
         // Only reorder the display: the first runtime member sets the default route.
         let nodes = group
@@ -627,7 +634,7 @@ fn find_rule_provider<'a>(config: &'a Config, name: &str) -> Option<(&'a str, &'
 async fn provider_proxies(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ProviderList>, StatusCode> {
     authorize(&state, &headers)?;
     let config = state.engine.config();
     let mut providers = Map::new();
@@ -637,7 +644,7 @@ async fn provider_proxies(
             proxy_provider_json(&state, &config, name, provider),
         );
     }
-    Ok(Json(json!({ "providers": providers })))
+    Ok(Json(ProviderList { providers }))
 }
 
 async fn provider_proxy(
@@ -673,8 +680,8 @@ fn proxy_provider_json(
         "name": name,
         "type": "Proxy",
         "vehicleType": provider_vehicle_type(provider.kind),
-        "proxies": nodes,
     });
+    json["proxies"] = Value::Array(nodes);
     add_provider_initial_status(&mut json, config, ProviderSource::Proxy, name);
     json
 }
@@ -701,14 +708,14 @@ async fn provider_healthcheck(
 async fn provider_rules(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ProviderList>, StatusCode> {
     authorize(&state, &headers)?;
     let config = state.engine.config();
     let mut providers = Map::new();
     for (name, provider) in &config.rule_providers {
         providers.insert(name.clone(), rule_provider_json(&config, name, provider));
     }
-    Ok(Json(json!({ "providers": providers })))
+    Ok(Json(ProviderList { providers }))
 }
 
 async fn provider_rule(

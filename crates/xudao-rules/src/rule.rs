@@ -212,14 +212,19 @@ impl DomainMatcher {
     }
 }
 
+const IP_LINEAR_SCAN_LIMIT: usize = 8;
+
 /// A compact IP/CIDR matcher.
 ///
-/// Matching is a linear scan over the stored networks. GeoIP country sets are
-/// small enough for this to be acceptable; this is the place to add a prefix
-/// trie if larger sets appear.
+/// Prefixes are stored in insertion order. Sets of up to eight prefixes and
+/// sets that may overlap, nest, duplicate, or arrive out of order use the
+/// original linear scan. Larger sorted disjoint sets check the first prefix,
+/// then binary-search the remaining prefixes by `network()`. Queries do not
+/// allocate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IpMatcher {
     networks: Vec<IpNet>,
+    requires_scan: bool,
 }
 
 impl IpMatcher {
@@ -228,6 +233,14 @@ impl IpMatcher {
     }
 
     pub fn push(&mut self, value: IpNet) {
+        if !self.requires_scan
+            && self
+                .networks
+                .last()
+                .is_some_and(|previous| value.network() <= previous.broadcast())
+        {
+            self.requires_scan = true;
+        }
         self.networks.push(value);
     }
 
@@ -239,11 +252,29 @@ impl IpMatcher {
         self.networks.len()
     }
 
+    #[inline]
     pub fn contains(&self, address: IpAddr) -> bool {
-        self.networks
-            .iter()
-            .any(|network| network.contains(&address))
+        if self.requires_scan || self.networks.len() <= IP_LINEAR_SCAN_LIMIT {
+            return self
+                .networks
+                .iter()
+                .any(|network| network.contains(&address));
+        }
+
+        let Some((first, rest)) = self.networks.split_first() else {
+            return false;
+        };
+        if first.contains(&address) {
+            return true;
+        }
+
+        contains_sorted(rest, &address)
     }
+}
+
+fn contains_sorted(networks: &[IpNet], address: &IpAddr) -> bool {
+    let end = networks.partition_point(|network| network.network() <= *address);
+    end > 0 && networks[end - 1].contains(address)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1328,6 +1359,78 @@ mod tests {
         assert!(matcher.contains("2001:db8::1".parse().expect("ip")));
         assert!(!matcher.contains("192.0.2.1".parse().expect("ip")));
         assert!(!matcher.contains("2001:db9::1".parse().expect("ip")));
+    }
+
+    fn assert_matches_linear_oracle(networks: &[IpNet], probes: &[IpAddr]) {
+        let mut matcher = IpMatcher::new();
+        for &network in networks {
+            matcher.push(network);
+        }
+
+        assert_eq!(matcher.networks.as_slice(), networks);
+        for &probe in probes {
+            assert_eq!(
+                matcher.contains(probe),
+                networks.iter().any(|network| network.contains(&probe)),
+                "networks {networks:?}, probe {probe}"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_matcher_matches_linear_oracle() {
+        let probes: Vec<IpAddr> = [
+            "0.0.0.0",
+            "0.0.0.7",
+            "0.0.0.8",
+            "10.0.0.1",
+            "10.200.0.1",
+            "10.255.255.255",
+            "192.0.2.200",
+            "198.51.100.1",
+            "203.0.113.127",
+            "203.0.113.200",
+            "255.255.255.255",
+            "::",
+            "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:db8::1",
+            "2001:db9::1",
+            "2001:dba::1",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ]
+        .into_iter()
+        .map(|probe| probe.parse().expect("probe"))
+        .collect();
+
+        // Eight sorted /32s sit exactly on the linear-scan boundary.
+        let base: Vec<IpNet> = (0..IP_LINEAR_SCAN_LIMIT)
+            .map(|i| format!("0.0.0.{i}/32").parse().expect("base prefix"))
+            .collect();
+
+        assert_matches_linear_oracle(&[], &probes);
+        assert_matches_linear_oracle(&base[..2], &probes);
+        assert_matches_linear_oracle(&base, &probes);
+
+        let cases: &[&[&str]] = &[
+            &["10.0.0.0/8", "192.0.2.0/24", "203.0.113.128/25"],
+            &["10.1.2.3/8", "203.0.113.77/24"],
+            &["2001:db8::/48", "2001:db9::/32", "2001:dba::/32"],
+            &["10.0.0.0/8", "2001:db8::/32"],
+            &["203.0.113.0/24", "10.0.0.0/8"],
+            &["10.0.0.0/8", "10.1.0.0/16"],
+            &["198.51.100.0/24", "198.51.100.0/24"],
+            &["2001:db9::/32", "2001:db8::/32"],
+            &["0.0.0.0/0"],
+        ];
+
+        for tail in cases {
+            let mut networks = base.clone();
+            networks.extend(
+                tail.iter()
+                    .map(|prefix| prefix.parse::<IpNet>().expect("cidr")),
+            );
+            assert_matches_linear_oracle(&networks, &probes);
+        }
     }
 
     #[test]
