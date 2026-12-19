@@ -86,10 +86,11 @@ async fn prepare_config_inner(
 ) -> Result<xudao_config::PreparedConfig, CoreError> {
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
+        use xudao_config::ProviderSeedResponseFetcher;
         let fetch =
             |outbound: &xudao_proxy::Outbound, dialer: &xudao_proxy::Dialer, url, headers| {
                 runtime
-                    .block_on(xudao_proxy::http_download::get(
+                    .block_on(xudao_proxy::http_download::get_provider(
                         outbound,
                         dialer,
                         url,
@@ -107,7 +108,7 @@ async fn prepare_config_inner(
                     fetch(&xudao_proxy::Outbound::Direct, &dialer, url, headers)
                 };
                 return with_geo_fetcher(live, |geo_fetch| {
-                    xudao_config::prepare_daemon_config(
+                    xudao_config::prepare_daemon_config_response(
                         &path,
                         &base,
                         Some(&literal_direct),
@@ -119,7 +120,7 @@ async fn prepare_config_inner(
         };
 
         let engine = std::cell::RefCell::<Option<std::sync::Arc<engine::EngineState>>>::new(None);
-        let routed: &xudao_config::ProviderSeedFetcher<'_> = &|config, outbound, url, headers| {
+        let routed: &ProviderSeedResponseFetcher<'_> = &|config, outbound, url, headers| {
             if outbound.eq_ignore_ascii_case(xudao_config::DIRECT)
                 && matches!(
                     config.outbounds.get(outbound),
@@ -152,7 +153,7 @@ async fn prepare_config_inner(
         geo_policy
             .with_fetcher(None, |geo_fetch| {
                 let store = ProfileStore::new(&base);
-                xudao_config::prepare_daemon_config_with_profile(
+                xudao_config::prepare_daemon_config_with_profile_response(
                     &path,
                     &base,
                     routed,

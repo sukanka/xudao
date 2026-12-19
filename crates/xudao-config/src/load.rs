@@ -16,8 +16,9 @@ use crate::model::{
 };
 use crate::native;
 use crate::provider_files::{
-    CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, PENDING_ROUTE, ProviderFiles,
-    ProviderSeedFetcher, SeedFetcher, SelectionLoader, publish_seeds,
+    CACHE_PUBLICATION, DirectSeedFetcher, DirectSeedResponseFetcher, ObservedProviders,
+    PENDING_ROUTE, ProviderFiles, ProviderSeedFetcher, ProviderSeedResponseFetcher, SeedFetcher,
+    SelectionLoader, publish_seeds,
 };
 use crate::provider_update::{ProviderInputs, ProviderSource};
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
@@ -146,7 +147,11 @@ impl ProviderCachePublication {
         if let Some(geo) = &prepared.geo {
             geo.verify()?;
         }
-        publish_seeds(prepared.seeds)?;
+        publish_seeds(&prepared.seeds)?;
+        prepared
+            .loaded
+            .config
+            .persist_seed_subscriptions(&prepared.seeds);
         #[cfg(target_os = "linux")]
         if let Some(mut geo) = prepared.geo {
             geo.publish()?;
@@ -196,6 +201,24 @@ pub fn prepare_daemon_config(
     bootstrap: Option<&DirectSeedFetcher<'_>>,
     geo_fetch: &GeoFetcher<'_>,
 ) -> Result<PreparedConfig, ConfigError> {
+    let adapted = bootstrap
+        .map(|fetcher| move |url, headers, capture| fetcher(url, headers, capture).map(Into::into));
+    source_from_path(path, base, ConfigLoadOptions::default())?.prepare_file(
+        adapted
+            .as_ref()
+            .map(|fetcher| SeedFetcher::LiteralDirect(fetcher)),
+        Some(geo_fetch),
+    )
+}
+
+/// Prepare a Linux daemon load that keeps metadata from each DIRECT response.
+#[cfg(target_os = "linux")]
+pub fn prepare_daemon_config_response(
+    path: &Path,
+    base: &Path,
+    bootstrap: Option<&DirectSeedResponseFetcher<'_>>,
+    geo_fetch: &GeoFetcher<'_>,
+) -> Result<PreparedConfig, ConfigError> {
     source_from_path(path, base, ConfigLoadOptions::default())?
         .prepare_file(bootstrap.map(SeedFetcher::LiteralDirect), Some(geo_fetch))
 }
@@ -218,6 +241,25 @@ pub fn prepare_daemon_config_with_profile(
     path: &Path,
     base: &Path,
     bootstrap: &ProviderSeedFetcher<'_>,
+    selections: Option<&SelectionLoader<'_>>,
+    geo_fetch: &GeoFetcher<'_>,
+) -> Result<PreparedConfig, ConfigError> {
+    let adapted =
+        move |config: &Config, outbound: &str, url: url::Url, headers: http::HeaderMap| {
+            bootstrap(config, outbound, url, headers).map(Into::into)
+        };
+    source_from_path(path, base, ConfigLoadOptions::default())?.prepare_file(
+        Some(SeedFetcher::Routed(&adapted, selections)),
+        Some(geo_fetch),
+    )
+}
+
+/// Prepare a Linux daemon load that keeps metadata from each routed response.
+#[cfg(target_os = "linux")]
+pub fn prepare_daemon_config_with_profile_response(
+    path: &Path,
+    base: &Path,
+    bootstrap: &ProviderSeedResponseFetcher<'_>,
     selections: Option<&SelectionLoader<'_>>,
     geo_fetch: &GeoFetcher<'_>,
 ) -> Result<PreparedConfig, ConfigError> {
@@ -269,10 +311,14 @@ pub fn prepare_from_path_with_options(
     bootstrap: Option<&DirectSeedFetcher<'_>>,
     options: ConfigLoadOptions,
 ) -> Result<PreparedConfig, ConfigError> {
+    let adapted = bootstrap
+        .map(|fetcher| move |url, headers, capture| fetcher(url, headers, capture).map(Into::into));
     prepare_path(
         path,
         base,
-        bootstrap.map(SeedFetcher::LiteralDirect),
+        adapted
+            .as_ref()
+            .map(|fetcher| SeedFetcher::LiteralDirect(fetcher)),
         options,
     )
 }
@@ -293,10 +339,14 @@ pub fn prepare_from_path_with_profile(
     bootstrap: &ProviderSeedFetcher<'_>,
     selections: Option<&SelectionLoader<'_>>,
 ) -> Result<PreparedConfig, ConfigError> {
+    let adapted =
+        move |config: &Config, outbound: &str, url: url::Url, headers: http::HeaderMap| {
+            bootstrap(config, outbound, url, headers).map(Into::into)
+        };
     prepare_path(
         path,
         base,
-        Some(SeedFetcher::Routed(bootstrap, selections)),
+        Some(SeedFetcher::Routed(&adapted, selections)),
         ConfigLoadOptions::default(),
     )
 }
@@ -674,6 +724,9 @@ impl ProviderConfigSource {
         if track_provider_source {
             let mut inputs = files.inputs.take();
             inputs.identify_shared_paths(&result.config, self.private.is_some());
+            if self.private.is_none() {
+                inputs.init_subscriptions(&result.config, &files.subscriptions);
+            }
             inputs.validate(&result.config)?;
             for ((kind, name), entry) in &inputs.deferred {
                 let status = if entry.code == PENDING_ROUTE {

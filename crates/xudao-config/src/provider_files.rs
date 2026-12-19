@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use http::HeaderMap;
 use sha2::{Digest, Sha256};
+use xudao_common::subscription::{ProviderDownload, SubscriptionInfo};
 
 use crate::embedded::{PrivateFiles, bounded_bytes};
 use crate::load::ConfigLoadOptions;
@@ -157,9 +158,17 @@ impl ObservedProviders {
 pub type DirectSeedFetcher<'a> =
     dyn Fn(Url, HeaderMap, bool) -> Result<Vec<u8>, ProviderRefreshError> + 'a;
 
+/// Fetch a literal-IP DIRECT seed and keep the final response metadata.
+pub type DirectSeedResponseFetcher<'a> =
+    dyn Fn(Url, HeaderMap, bool) -> Result<ProviderDownload, ProviderRefreshError> + 'a;
+
 /// Fetch a seed through a resolved outbound in the current startup routing table.
 pub type ProviderSeedFetcher<'a> =
     dyn Fn(&Config, &str, Url, HeaderMap) -> Result<Vec<u8>, ProviderRefreshError> + 'a;
+
+/// Fetch a routed seed and keep the final response metadata.
+pub type ProviderSeedResponseFetcher<'a> =
+    dyn Fn(&Config, &str, Url, HeaderMap) -> Result<ProviderDownload, ProviderRefreshError> + 'a;
 
 /// Load saved select members keyed by ASCII-lowercase group name before routed bootstrap.
 /// Errors must be safe to include in configuration warnings.
@@ -167,8 +176,11 @@ pub type SelectionLoader<'a> = dyn Fn() -> Result<BTreeMap<String, String>, &'st
 
 #[derive(Clone, Copy)]
 pub(crate) enum SeedFetcher<'a> {
-    LiteralDirect(&'a DirectSeedFetcher<'a>),
-    Routed(&'a ProviderSeedFetcher<'a>, Option<&'a SelectionLoader<'a>>),
+    LiteralDirect(&'a DirectSeedResponseFetcher<'a>),
+    Routed(
+        &'a ProviderSeedResponseFetcher<'a>,
+        Option<&'a SelectionLoader<'a>>,
+    ),
     #[cfg(target_os = "linux")]
     CacheOnly(&'a SelectionLoader<'a>),
 }
@@ -181,6 +193,9 @@ pub(crate) struct ProviderFiles<'a> {
     bootstrap: Option<SeedFetcher<'a>>,
     bootstrap_config: Option<Config>,
     pub(crate) selections: Option<BTreeMap<String, String>>,
+    /// Accepted metadata, including an absent header, for HTTP proxy providers
+    /// in this load.
+    pub(crate) subscriptions: BTreeMap<String, Option<SubscriptionInfo>>,
     pub(crate) ignored_group_defaults: BTreeSet<String>,
     pub(crate) isolated_udp_disabled: BTreeSet<String>,
     selection_error: Option<&'static str>,
@@ -194,7 +209,7 @@ pub(crate) struct ProviderFiles<'a> {
 
 impl<'a> ProviderFiles<'a> {
     #[cfg(test)]
-    pub(crate) fn load(bootstrap: Option<&'a DirectSeedFetcher<'a>>) -> Self {
+    pub(crate) fn load(bootstrap: Option<&'a DirectSeedResponseFetcher<'a>>) -> Self {
         Self::with_options(
             bootstrap.map(SeedFetcher::LiteralDirect),
             ConfigLoadOptions::default(),
@@ -215,6 +230,7 @@ impl<'a> ProviderFiles<'a> {
             bootstrap,
             bootstrap_config: None,
             selections: Some(BTreeMap::new()),
+            subscriptions: BTreeMap::new(),
             ignored_group_defaults: BTreeSet::new(),
             isolated_udp_disabled: BTreeSet::new(),
             selection_error: None,
@@ -407,7 +423,7 @@ impl<'a> ProviderFiles<'a> {
                     path.display()
                 )));
             }
-            crate::refresh::download_direct_provider(kind, name, url, headers)
+            crate::refresh::download_direct_provider_response(kind, name, url, headers)
         };
         self.accept_download(source, name, path, result)?;
         Ok(())
@@ -494,11 +510,14 @@ impl<'a> ProviderFiles<'a> {
         source: ProviderSource,
         name: &str,
         path: &Path,
-        result: Result<Vec<u8>, ProviderRefreshError>,
+        result: Result<ProviderDownload, ProviderRefreshError>,
     ) -> Result<bool, ConfigError> {
         let kind = source.label();
-        let bytes = match result {
-            Ok(bytes) => bytes,
+        let ProviderDownload {
+            body,
+            subscription_info,
+        } = match result {
+            Ok(download) => download,
             Err(error) if error.is_temporary() => {
                 self.defer(source, name, path, error.code());
                 return Ok(false);
@@ -510,8 +529,14 @@ impl<'a> ProviderFiles<'a> {
                 )));
             }
         };
-        self.account_bytes(kind, name, bytes.len())?;
-        self.staged.insert(path.to_path_buf(), bytes);
+        self.account_bytes(kind, name, body.len())?;
+        self.staged.insert(path.to_path_buf(), body);
+        // Only an accepted HTTP proxy provider response may contribute metadata,
+        // keyed by canonical name so rule providers cannot collide with it.
+        if source == ProviderSource::Proxy {
+            self.subscriptions
+                .insert(name.to_owned(), subscription_info);
+        }
         self.inputs
             .get_mut()
             .deferred
@@ -577,8 +602,8 @@ impl<'a> ProviderFiles<'a> {
 }
 
 // Called with the publication lock held. Check every destination before writing any.
-pub(crate) fn publish_seeds(seeds: BTreeMap<PathBuf, Vec<u8>>) -> Result<(), ConfigError> {
-    for (path, bytes) in &seeds {
+pub(crate) fn publish_seeds(seeds: &BTreeMap<PathBuf, Vec<u8>>) -> Result<(), ConfigError> {
+    for (path, bytes) in seeds {
         if path.try_exists().map_err(|source| ConfigError::Read {
             path: path.clone(),
             source,
@@ -592,7 +617,7 @@ pub(crate) fn publish_seeds(seeds: BTreeMap<PathBuf, Vec<u8>>) -> Result<(), Con
         }
     }
     for (path, bytes) in seeds {
-        seed_atomic(&path, &bytes).map_err(|source| {
+        seed_atomic(path, bytes).map_err(|source| {
             ConfigError::Invalid(format!(
                 "failed to publish provider seed at {}: {source} [provider-cache-write]",
                 path.display()

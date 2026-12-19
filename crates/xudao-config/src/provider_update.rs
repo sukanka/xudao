@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
+use xudao_common::subscription::{ProviderDownload, SubscriptionInfo};
 use xudao_rules::Rule;
 
 use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders};
 use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
 use crate::refresh::store_provider_cache;
+use crate::subscription_cache::SubscriptionCache;
 use crate::{Config, ConfigError, ProviderCacheStatus, ProviderRefreshError, ProxyProviderKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,12 +28,43 @@ impl ProviderSource {
     }
 }
 
+/// Accepted metadata for one HTTP proxy provider. Cloning shares the slot, so a
+/// same-body refresh can publish new headers into the current snapshot without
+/// rebuilding it.
+#[derive(Clone, Default)]
+struct SubscriptionSlot(Arc<Mutex<Option<SubscriptionInfo>>>);
+
+impl SubscriptionSlot {
+    fn new(info: Option<SubscriptionInfo>) -> Self {
+        Self(Arc::new(Mutex::new(info)))
+    }
+
+    fn get(&self) -> Option<SubscriptionInfo> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn store(&self, info: Option<SubscriptionInfo>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = info;
+    }
+}
+
+impl PartialEq for SubscriptionSlot {
+    fn eq(&self, other: &Self) -> bool {
+        // Acquire one lock at a time; a slot may already be locked by the caller.
+        Arc::ptr_eq(&self.0, &other.0) || self.get() == other.get()
+    }
+}
+
+impl Eq for SubscriptionSlot {}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProviderInputs {
     pub(crate) digests: BTreeMap<PathBuf, [u8; 32]>,
     pub(crate) deferred: BTreeMap<(ProviderSource, String), DeferredProvider>,
     pub(crate) groups_without_static_members: BTreeSet<String>,
     pub(crate) guarded_selections: BTreeMap<String, GuardedSelection>,
+    /// Accepted HTTP proxy provider metadata keyed by canonical provider name.
+    subscriptions: BTreeMap<String, SubscriptionSlot>,
     uses: Vec<RuleSetUse>,
     shared_paths: BTreeSet<PathBuf>,
 }
@@ -122,6 +155,39 @@ impl ProviderInputs {
             range: start..start + len,
         });
     }
+
+    /// Seed metadata for every provider whose body was accepted in this load.
+    /// A present key records the accepted response, including `None` for one
+    /// without a valid header; absent keys may reuse matching cache metadata.
+    pub(crate) fn init_subscriptions(
+        &mut self,
+        config: &Config,
+        seeds: &BTreeMap<String, Option<SubscriptionInfo>>,
+    ) {
+        for (name, provider) in &config.proxy_providers {
+            if provider.kind != ProxyProviderKind::Http
+                || self
+                    .deferred
+                    .contains_key(&(ProviderSource::Proxy, name.clone()))
+                || self.shared_paths.contains(&provider.path)
+            {
+                continue;
+            }
+            let Some(digest) = self.digests.get(&provider.path) else {
+                continue;
+            };
+            let info = seeds
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| SubscriptionCache::new(provider, digest).read(&provider.path));
+            self.subscriptions
+                .insert(name.clone(), SubscriptionSlot::new(info));
+        }
+    }
+
+    fn subscription_info(&self, name: &str) -> Option<SubscriptionInfo> {
+        self.subscriptions.get(name).and_then(SubscriptionSlot::get)
+    }
 }
 
 /// A named update validated against one active configuration. The runtime builds
@@ -131,14 +197,30 @@ pub struct PreparedProviderUpdate {
     /// Compatibility and validation warnings from a changed candidate.
     pub warnings: Vec<String>,
     path: PathBuf,
-    download: Option<Vec<u8>>,
+    download: Option<ProviderDownload>,
+    subscription: Option<SubscriptionCommit>,
     observed: ObservedProviders,
+}
+
+/// Staged metadata committed only after the cache write succeeds. A changed
+/// body already carries its info in the fresh candidate slot, so only an
+/// accepted unchanged body needs to mutate the active slot here.
+struct SubscriptionCommit {
+    cache: SubscriptionCache,
+    active_slot: Option<SubscriptionSlot>,
 }
 
 impl PreparedProviderUpdate {
     /// HTTP response bytes for revalidating the candidate after a geo update.
     pub fn downloaded_bytes(&self) -> Option<&[u8]> {
-        self.download.as_deref()
+        self.download
+            .as_ref()
+            .map(|download| download.body.as_slice())
+    }
+
+    /// The full download, including metadata, for rebuilding a stale candidate.
+    pub fn downloaded_provider(&self) -> Option<&ProviderDownload> {
+        self.download.as_ref()
     }
 
     /// Verify the local input, commit the cache and install the already built
@@ -151,10 +233,21 @@ impl PreparedProviderUpdate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.observed.verify().map_err(|_| conflict())?;
-        let cache = match self.download {
-            Some(bytes) => store_provider_cache("provider", "", &self.path, &bytes)?,
+        let cache = match &self.download {
+            Some(download) => store_provider_cache("provider", "", &self.path, &download.body)?,
             None => ProviderCacheStatus::Unchanged,
         };
+        // A rejected or unwritten body must leave the previous metadata intact.
+        if let Some(commit) = self.subscription {
+            let info = self
+                .download
+                .as_ref()
+                .and_then(|download| download.subscription_info);
+            commit.cache.write(&self.path, info);
+            if let Some(slot) = commit.active_slot {
+                slot.store(info);
+            }
+        }
         install();
         Ok(cache)
     }
@@ -183,6 +276,19 @@ impl Config {
         source: ProviderSource,
         name: &str,
         download: Option<Vec<u8>>,
+    ) -> Result<PreparedProviderUpdate, ProviderRefreshError> {
+        self.prepare_provider_download(rules, source, name, download.map(ProviderDownload::from))
+    }
+
+    /// Stage one provider download, including any subscription metadata from its
+    /// final response. Metadata for an accepted body is committed only after the
+    /// cache write succeeds, and a failed update never changes the previous one.
+    pub fn prepare_provider_download(
+        &self,
+        rules: &[Rule],
+        source: ProviderSource,
+        name: &str,
+        download: Option<ProviderDownload>,
     ) -> Result<PreparedProviderUpdate, ProviderRefreshError> {
         let (kind, path) = match source {
             ProviderSource::Proxy => self.proxy_providers.get(name).map(|p| (p.kind, &p.path)),
@@ -214,14 +320,20 @@ impl Config {
         }
         let mut observed = ObservedProviders::new(original.private.clone());
         observed.observe(path).map_err(|_| conflict())?;
-        let bytes = match download {
-            Some(bytes) => bytes,
-            None => observed.read(source.label(), name, path).map_err(|_| {
-                ProviderRefreshError::new(
-                    "provider-file-read",
-                    "could not read provider file within the size limit",
-                )
-            })?,
+        let (bytes, subscription_info) = match download {
+            Some(ProviderDownload {
+                body,
+                subscription_info,
+            }) => (body, subscription_info),
+            None => (
+                observed.read(source.label(), name, path).map_err(|_| {
+                    ProviderRefreshError::new(
+                        "provider-file-read",
+                        "could not read provider file within the size limit",
+                    )
+                })?,
+                None,
+            ),
         };
         if bytes.len() as u64 > crate::MAX_PROVIDER_BYTES {
             return Err(ProviderRefreshError::new(
@@ -230,13 +342,35 @@ impl Config {
             ));
         }
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let provider = match source {
+            ProviderSource::Proxy => self.proxy_providers.get(name),
+            ProviderSource::Rule => None,
+        };
+        // Metadata is exclusively an HTTP proxy provider concern, and private
+        // embedded caches must never be reached through a host path.
+        let eligible = source == ProviderSource::Proxy
+            && kind == ProxyProviderKind::Http
+            && original.private.is_none();
+        let unchanged = original.inputs.digests.get(path) == Some(&digest);
+        // Only an accepted unchanged body mutates the active slot; a changed body
+        // carries metadata in its fresh candidate slot.
+        let active_slot = if eligible && unchanged {
+            original.inputs.subscriptions.get(name).cloned()
+        } else {
+            None
+        };
         let mut warnings = Vec::new();
-        let config = if original.inputs.digests.get(path) == Some(&digest) {
+        let config = if unchanged {
             None
         } else {
             let mut config = self.clone();
             let mut next = original.clone();
             next.inputs.deferred.remove(&(source, name.to_owned()));
+            if eligible {
+                next.inputs
+                    .subscriptions
+                    .insert(name.to_owned(), SubscriptionSlot::new(subscription_info));
+            }
             match source {
                 ProviderSource::Proxy => {
                     let mut files = original
@@ -284,13 +418,59 @@ impl Config {
                 .map_err(|_| invalid())?;
             Some(config)
         };
+        let subscription = match (eligible, provider) {
+            (true, Some(provider)) => Some(SubscriptionCommit {
+                cache: SubscriptionCache::new(provider, &digest),
+                active_slot,
+            }),
+            _ => None,
+        };
         Ok(PreparedProviderUpdate {
             config,
             warnings,
             path: path.clone(),
-            download: (kind == ProxyProviderKind::Http).then_some(bytes),
+            download: (kind == ProxyProviderKind::Http).then_some(ProviderDownload {
+                body: bytes,
+                subscription_info,
+            }),
+            subscription,
             observed,
         })
+    }
+
+    /// Store metadata for caches whose bodies were accepted during bootstrap.
+    /// Only accepted subscriptions bound to actual seed files are written, and
+    /// `None` clears a stale attribute.
+    pub(crate) fn persist_seed_subscriptions(&self, seeds: &BTreeMap<PathBuf, Vec<u8>>) {
+        if seeds.is_empty() {
+            return;
+        }
+        let Some(source) = self.provider_source.as_deref() else {
+            return;
+        };
+        if source.private.is_some() {
+            return;
+        }
+        for (name, slot) in &source.inputs.subscriptions {
+            let Some(provider) = self.proxy_providers.get(name) else {
+                continue;
+            };
+            if !seeds.contains_key(&provider.path) {
+                continue;
+            }
+            let Some(digest) = source.inputs.digests.get(&provider.path) else {
+                continue;
+            };
+            SubscriptionCache::new(provider, digest).write(&provider.path, slot.get());
+        }
+    }
+
+    /// Accepted metadata for a canonical HTTP proxy provider name.
+    pub fn subscription_info(&self, name: &str) -> Option<SubscriptionInfo> {
+        self.provider_source
+            .as_ref()?
+            .inputs
+            .subscription_info(name)
     }
 }
 
