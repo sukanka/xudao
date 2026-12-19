@@ -87,9 +87,10 @@ def screen_size() -> tuple[int, int]:
 VPN_ADDR = "10.111.0.1"
 
 
-# API 24's dumpsys connectivity predates the "Current Networks:" section, so
-# the ip addr check below remains the evidence path for older emulators. A
-# missing section is not treated as proof that no VPN exists.
+# dumpsys connectivity reports a "Current Networks:" section whose
+# NetworkAgentInfo blocks carry the interface name, link addresses and
+# transports, including on API 24. If a dump omits that section, the caller
+# falls back to ip addr; a missing section is never proof that no VPN exists.
 def _current_networks(output: str) -> str:
     start = output.find("Current Networks:")
     if start < 0:
