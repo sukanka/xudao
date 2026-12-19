@@ -1040,11 +1040,15 @@ This pass ignores post-reply QUIC stalls and relay failures.
 
 Automatic groups rank ready leaves (UDP-capable and out of cooldown) ahead
 of cooling ones, then favor HTTP-live members. For new application UDP/443
-flows, an unpinned `url-test` prefers its usual TCP choice in the first pass
-when that leaf is ready. A preferred [TCP backup](#automatic-group-stability)
-takes precedence over the saved live HTTP choice. Without either, `url-test`
-ranks live leaves by HTTP delay, then configured order, including unmeasured
-leaves.
+flows through a `url-test` or `fallback` group, a stored manual preference
+takes priority when HTTP health considers it alive, its route is UDP-capable,
+and it is not cooling. A live pin that is UDP-unsupported or cooling keeps the
+existing UDP fallback order. When no live pin exists, whether none is stored or
+HTTP health marks it dead, an eligible confirmed
+[TCP backup](#automatic-group-stability) takes priority over the saved live
+HTTP choice. For a `url-test` group, a usable saved live HTTP winner outranks
+raw current delay. Only an absent or dead saved choice is recomputed by HTTP
+delay and configured order. [ADR 0069](adr/0069-automatic-recovery.md)
 
 If that choice lacks UDP support, is cooling or is unavailable, `url-test`
 favors alternatives with a recent first UDP/443 reply. Ties favor lower HTTP
@@ -1099,47 +1103,62 @@ An interval of 30–60 seconds catches a real failure without probing too often.
 differences, and `max-failed-times: 2` keeps it through one failed probe. Avoid
 `load-balance` for sessions that depend on the public IP because each connection
 can use a different exit. When the same public IP matters, use a `select` group
-with a single stable proxy. A pin on a `url-test` or `fallback` group can still
-fail over when the HTTP health check marks that member dead.
+with a single stable proxy. A stored pin on a `url-test` or `fallback` group
+stays authoritative while HTTP health considers it alive. When HTTP health
+marks it dead, the group's bounded recovery below can carry new flows, and the
+stored pin returns for new flows after it recovers. A `fallback` pin still
+clears after its health checks reach `max-failed-times`. A `url-test` pin stays
+stored through the outage.
 
-A new TCP flow through an unpinned `url-test` or `fallback` group can make one
-sequential setup retry to a different healthy proxy leaf in the same group. The
-retry applies only when the first attempt fails with a transient transport error
-or stalls. Manual `select` layers above the automatic group are allowed. With a
-healthy alternate, a stalled first attempt is dropped after 5 seconds, and that
-window includes name resolution. The retry still finishes within the original
-30-second outbound setup deadline. The scope is narrow. The automatic group must
-list proxy nodes directly, with no group between it and the leaf, no other
-automatic group in the path, no implicit `DIRECT` or `REJECT`, and no
+A new TCP flow through a `url-test` or `fallback` group with no live stored pin
+can make one sequential setup retry to a different healthy proxy leaf in the
+same group. A stored pin that HTTP health marks dead no longer blocks the
+retry. The retry applies only when the first attempt fails with a transient
+transport error or stalls. The retry rechecks the stored pin before it starts
+and before it confirms a backup, so a pin that recovers during setup takes
+precedence. Manual `select` layers above the automatic group are allowed. With
+a healthy alternate, a stalled first attempt is dropped after 5 seconds, and
+that window includes name resolution. The retry still finishes within the
+original 30-second outbound setup deadline. The scope is narrow. The automatic
+group must list proxy nodes directly, with no group between it and the leaf, no
+other automatic group in the path, no implicit `DIRECT` or `REJECT`, and no
 isolated-policy flow. A returned typed DNS error is terminal. Socket-policy
 failures and TCP port 53 are not retried. Protocol rejection, authentication
-failure, and certificate failure are terminal. Manual selection wins, existing
-flows stay on their original path, and no application byte is replayed.
+failure, and certificate failure are terminal. A live manual selection wins,
+existing flows stay on their original path, and no application byte is
+replayed.
 
 A backup becomes preferred only after it carries the first actual upstream data
 within the original 30-second setup deadline. The group then prefers it for new
-connections for 60 seconds while it stays healthy. The preference covers
-application TCP except port 53 and application UDP/443 when the backup carries
-UDP and is not cooling. Internal DNS, health probes, and subscription downloads
-do not follow it. [ADR 0065](adr/0065-automatic-proxy-stability.md)
+connections, the group preview, and eligible UDP/443 flows for 60 seconds while
+it stays healthy. The preference covers application TCP except port 53 and
+application UDP/443 when the backup carries UDP and is not cooling. A stored pin
+that is HTTP-live takes priority over the transient backup and prevents new
+setup retries. A stored pin that recovers returns for new flows immediately.
+Internal DNS, health probes, and subscription downloads do not follow the
+backup preference. [ADR 0065](adr/0065-automatic-proxy-stability.md)
 
-If the first automatic group is an unpinned `url-test`, it checks its usual
-TCP choice, including any preferred backup. While that outbound is cooling
-and **at least two distinct UDP/443 sessions** on it have failed in the rolling
-60-second window, new application TCP connections and the group's `now` preview
-follow the same proxy the group would choose for application UDP/443. Both
-proxies must be direct members of the group. The alternative must be HTTP-live,
-UDP-capable and out of cooldown, and socket policy must permit its transport.
-Otherwise TCP keeps its usual choice.
-[ADR 0066](adr/0066-quic-transfer-health.md)
+If the first automatic group is a `url-test` with no live stored pin, it checks
+its usual TCP choice, including any preferred backup. While that outbound is
+cooling and **at least two distinct UDP/443 sessions** on it have failed in the
+rolling 60-second window, new application TCP connections and the group's `now`
+preview follow the same proxy the group would choose for application UDP/443. A
+live stored pin keeps TCP on the pinned choice. Both proxies must be direct
+members of the group. The alternative must be HTTP-live, UDP-capable and out of
+cooldown, and socket policy must permit its transport. Otherwise TCP keeps its
+usual choice. [ADR 0066](adr/0066-quic-transfer-health.md)
+
+Each automatic group, including a nested one, evaluates its own health
+observations and `max-failed-times` threshold.
 
 This excludes TCP/53, internal DNS, probes, provider and geo downloads, and
 isolated execution. The check never substitutes `DIRECT` or `REJECT`, guesses
-a domain, changes the matched rule, or creates or extends a TCP preference.
+a domain, changes the matched rule, rewrites a stored pin, or creates or extends
+a TCP preference.
 Different rules, later probes or nested groups can still yield different exits.
 See `/connections` → `chains` for each flow's actual path. UDP/443 observation
 adds no settings. Automatic selection cannot guarantee site verification,
-risk checks or captcha outcomes.
+risk checks or captcha outcomes. [ADR 0069](adr/0069-automatic-recovery.md)
 
 `/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
 (milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
@@ -2417,6 +2436,14 @@ relay watches for two signs of QUIC trouble.
 Silence alone, short bursts and ordinary one-way UDP cannot trigger a stall.
 A reply does not guarantee continued reachability.
 
+At debug level, `[udp-quic-no-reply]` and `[udp-quic-stall]` report the known
+domain, transport, inbound type and outbound, available byte counters, and the
+retry decision. They never include payload or credentials. For an automatic
+route, the observer still updates `udpQuality` and path health. For an explicit
+proxy at UDP/443, the events are diagnostic only and do not retire the session,
+grant a retry or change the counters. Explicit `DIRECT` and isolated paths are
+excluded.
+
 SOCKS-enabled inbounds (mixed or SOCKS-only) also accept `UDP ASSOCIATE`
 (command 0x03). At startup every inbound that enables `socks` binds one UDP
 relay socket on the same listen address and port as its TCP listener; HTTP-only
@@ -2468,7 +2495,10 @@ Limitations:
   associations are ignored for datagram delivery until the first one closes.
 - Hysteria2 uses the proxy dialer's UDP socket for its `rsteria2` QUIC transport.
   TCP streams, UDP sessions, and health checks through the same Hysteria2
-  connection share that socket's mark and interface binding.
+  connection share that socket's mark and interface binding. UDP sends wait for
+  QUIC datagram capacity for each whole datagram or fragment. Replies keep
+  flowing while an upload waits, and the ten-second UDP send deadline bounds the
+  upload.
 - VMess UDP uses command 0x02 and one AEAD chunk per datagram. It cannot
   represent zero-length datagrams (an empty chunk terminates the session),
   caps payloads at 65,519 bytes, and its 16-bit chunk counter allows at most
@@ -2887,7 +2917,10 @@ returns the group or `404` if `GLOBAL` is a standalone outbound.
 - A `url-test` group keeps a fixed preference while its member is unhealthy and
   resumes that preference when health recovers. A `fallback` group clears the
   preference after the fixed member's health checks reach the configured
-  `max-failed-times` threshold and resumes automatic selection.
+  `max-failed-times` threshold and resumes automatic selection. While a fixed
+  member is HTTP-dead, new flows may use the retry, confirmed backup, and UDP
+  alignment described under [automatic group stability](#automatic-group-stability).
+  A `url-test` preference remains stored through the outage.
 - A fixed member applies to new flows; existing connections keep their member.
   For UDP, an automatic group honors the fixed member only while it is healthy,
   UDP-capable, and not cooling; otherwise the normal UDP fallback order applies.
