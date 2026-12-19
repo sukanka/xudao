@@ -574,8 +574,9 @@ run `.github/workflows/ci.yml` directly.
 - Linux aarch64 and musl static cross-builds remain to be added.
 - Nightly fuzzing and broader Android emulator and device coverage are
   planned CI jobs. The Android workflow builds the ABI libraries, runs the
-  Kotlin/JVM tests, assembles the APK, and runs instrumentation on API 34
-  x86_64.
+  Kotlin/JVM tests, assembles the APK, and runs instrumentation on API 24 and
+  API 34 x86_64. The instrumentation script grants `ACTIVATE_VPN` on both and
+  `START_FOREGROUND` only from API 28, where that app-op exists.
 - Performance: criterion microbenchmarks are compile-checked in CI; nightly
   throughput runs on a fixed machine are still pending. Regressions above 5%
   need justification.

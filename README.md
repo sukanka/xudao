@@ -11,9 +11,9 @@ native TOML and [a subset of mihomo YAML](docs/config.md#5-mihomo-yaml-frontend)
 and UDP, fake-IP DNS, rule-based routing and optional eBPF. Outbounds include
 Shadowsocks, Trojan, VLESS, VMess AEAD, Hysteria2 and TUIC v5. Android runs
 through the unrooted `VpnService` library; the native Compose client UI is
-implemented. CI runs a narrow instrumentation gate on an API 34 x86_64
-emulator; broader emulator, device, battery and throughput qualification is
-still pending — see [Android app](docs/android-app.md).
+implemented. CI runs a narrow instrumentation gate on API 24 and API 34
+x86_64 emulators; broader emulator, device, battery and throughput
+qualification is still pending — see [Android app](docs/android-app.md).
 
 [Install](INSTALL.md) · [Choose a configuration](#choose-a-configuration) · [Migrate from mihomo](#migrate-from-mihomo-and-enable-ebpf) · [Build and run](docs/cli.md) · [Features and limits](docs/features.md)
 

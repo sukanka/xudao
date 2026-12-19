@@ -3,7 +3,7 @@
 [Android VPN 服务库](../../android-service.md) · [私有配置](../../android-private-config.md) · [ADR 0067](../../adr/0067-android-client.md)
 
 **状态：客户端界面已实现，除一个范围很窄的 CI 门禁外，验证尚未完成。** Compose 客户端及其配置、订阅、
-监控和设置流程已经实现。CI 仅在 API 34 x86_64 模拟器上运行可选的转发插桩；
+监控和设置流程已经实现。CI 仅在 API 24 和 API 34 x86_64 模拟器上运行可选的转发插桩；
 更广泛的模拟器、设备、电池和吞吐量验证仍在进行中。以下构建命令与当前 Gradle 配置一致。
 
 原生客户端采用 Kotlin Jetpack Compose 和 Material 3（包名 `io.xudao.android`，
@@ -125,7 +125,7 @@ Android 会继承默认网络的 DNS；在配置中启用 DNS 后，客户端使
   快捷设置磁贴、HTTP 控制 API、WebView 或遥测。
 - 不按数据包或域名逐条记录日志，界面不显示原始连接和 DNS 载荷数据。
 - 超过 4 MiB 的配置、不支持的功能和非 HTTPS 订阅都会失败关闭。
-- 客户端界面已实现。CI 仅在 API 34 x86_64 上执行服务插桩；更广泛的模拟器、
+- 客户端界面已实现。CI 仅在 API 24 和 API 34 x86_64 上执行服务插桩；更广泛的模拟器、
   设备、电池和吞吐量验证仍未完成。
 
 ## 构建
@@ -183,9 +183,10 @@ gradle -p android --max-workers=1 :app:testDebugUnitTest
 ```
 
 设备插桩测试需要手动开启，并使用一台专用的免 root 设备；参见
-[设备插桩测试](../../android-service.md#device-instrumentation)。CI 会在 API 34 x86_64
-模拟器上运行同一测试，并向插桩目标应用授予 VPN 和后台前台服务 app-op；这只是范围很窄的
-冒烟门禁，不代表设备验证，也不覆盖电池消耗或吞吐量。
+[设备插桩测试](../../android-service.md#device-instrumentation)。CI 会在 API 24（支持的最低级别）
+和 API 34 x86_64 模拟器上运行同一测试，向插桩目标应用授予 VPN app-op，并仅在 API 28 及以上
+（该 app-op 存在）授予后台前台服务 app-op；这只是范围很窄的冒烟门禁，不代表设备验证，也不覆盖
+电池消耗或吞吐量。
 
 ## 持续集成
 
@@ -196,8 +197,9 @@ GitHub Actions 工作流 `.github/workflows/android.yml` 会在与 Android 相�
 `xudao-vpn-debug-androidTest.apk` 插桩 APK（保留 7 天）。
 依赖它的 smoke 任务会校验校验和，启动 Android 14（API 34、x86_64、SELinux enforcing）模拟器运行
 `.github/scripts/android_smoke.py`，并上传 `android-smoke-screenshots`（保留 7 天，脚本失败时也上传）。
-另有独立的 instrumentation 任务，同样仅覆盖 API 34 x86_64：它安装调试应用和测试 APK，
-向插桩目标应用授予 VPN 与后台前台服务 app-op，然后运行 `.github/scripts/android_instrumentation.sh`。
-该门禁不覆盖其他 API 级别、ABI、真机、16 KB 页面系统、电池消耗或吞吐量。
+另有独立的 instrumentation 任务，同样仅覆盖 API 24 和 API 34 x86_64：它安装调试应用和测试 APK，
+向插桩目标应用授予 VPN app-op，并仅在 API 28 及以上授予后台前台服务 app-op，然后运行
+`.github/scripts/android_instrumentation.sh`。该门禁不覆盖其他 API 级别、ABI、真机、16 KB 页面系统、
+电池消耗或吞吐量。
 
 调试版 APK 使用临时调试签名密钥，不能用于分发。本文不声明 CI 已通过。

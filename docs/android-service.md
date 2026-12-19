@@ -72,6 +72,6 @@ adb shell am instrument -w -e xudaoTestClient TEST_CLIENT_PACKAGE TEST_APK_PACKA
 
 The runner exercises rejected and accepted startup, protection of an unbound socket through the registered service, stats, rejected and accepted reload and repeated idle stop. End-to-end device traffic, Binder attribution, system revoke, process kill and APK loading on 4 KB and 16 KB systems require device qualification of the consuming APK.
 
-GitHub Actions also runs this fixture, but only on an API 34 x86_64 emulator: it installs the debug app and test APK, grants VPN and background foreground-service app-ops to the instrumentation target application, and requires a passing result. That gate does not cover other API levels, ABIs, real devices, 16 KB page systems, battery use or throughput.
+GitHub Actions also runs this fixture, but only on API 24 and API 34 x86_64 emulators: it installs the debug app and test APK, grants the VPN app-op (`ACTIVATE_VPN`, present from API 24) to the instrumentation target application, adds the background foreground-service app-op (`START_FOREGROUND`) only from API 28 where it exists, and requires a passing result. That gate does not cover other API levels, ABIs, real devices, 16 KB page systems, battery use or throughput.
 
 Simplified Chinese translation pending.

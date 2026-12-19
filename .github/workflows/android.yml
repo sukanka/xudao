@@ -185,9 +185,23 @@ jobs:
           retention-days: 7
 
   instrumentation:
+    name: instrumentation (API ${{ matrix.api }})
     needs: apk
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      # Report both levels even when one fails.
+      fail-fast: false
+      matrix:
+        # Qualification stays deliberately narrow: x86_64 emulators only.
+        # API 24 is the provisional minimum; API 34 covers the foreground
+        # service type and notification-permission behavior.
+        include:
+          - api: 24
+            # Explicit software GPU mode for the older system image.
+            gpu: swiftshader_indirect
+          - api: 34
+            gpu: swiftshader
     steps:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -201,23 +215,23 @@ jobs:
           test -s xudao-vpn-debug-androidTest.apk
       - name: Grant the runner access to KVM
         run: sudo chown "$(id -u)" /dev/kvm
-      - name: Run instrumentation on Android 14 (API 34, x86_64)
+      - name: Run instrumentation on API ${{ matrix.api }} (x86_64)
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         timeout-minutes: 20
         with:
-          api-level: 34
+          api-level: ${{ matrix.api }}
           target: default
           arch: x86_64
           profile: pixel_6
           emulator-boot-timeout: 360
           disable-linux-hw-accel: false
-          emulator-options: -accel on -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -skin 1080x1920
-          # Qualification scope is deliberately narrow: API 34 x86_64 only.
+          emulator-options: -accel on -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -skin 1080x1920
+          # The runner waits for boot and sets ANDROID_SERIAL for each command.
           script: |
             test "$(timeout 15s adb shell getenforce | tr -d '\r')" = Enforcing
-            test "$(timeout 15s adb shell getprop ro.build.version.sdk | tr -d '\r')" = 34
+            test "$(timeout 15s adb shell getprop ro.build.version.sdk | tr -d '\r')" = "${{ matrix.api }}"
             test "$(timeout 15s adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
-            echo "Instrumentation scope: API 34 x86_64 only."
+            echo "Instrumentation scope: API ${{ matrix.api }} x86_64 only."
             sh .github/scripts/android_instrumentation.sh \
               target/android/xudao-debug.apk \
               target/android/xudao-vpn-debug-androidTest.apk \
