@@ -790,14 +790,18 @@ impl FlowEntry {
 struct Registration {
     sender: FlowEntry,
     superseded: Arc<AtomicBool>,
+    stop: oneshot::Sender<()>,
 }
 
 impl Registration {
-    fn new(sender: FlowEntry) -> Self {
-        Self {
+    fn new(sender: FlowEntry) -> (Self, oneshot::Receiver<()>) {
+        let (stop, stopped) = oneshot::channel();
+        let registration = Self {
             sender,
             superseded: Arc::new(AtomicBool::new(false)),
-        }
+            stop,
+        };
+        (registration, stopped)
     }
 }
 
@@ -932,17 +936,23 @@ impl UdpRelay {
                 (entry, FlowInput::Plain(Arc::clone(&self.handler), packets))
             }
         };
-        let registration = Registration::new(entry);
+        let (registration, stopped) = Registration::new(entry);
         let superseded = Arc::clone(&registration.superseded);
-        if let Some(old) = table.entries.insert(key, registration) {
+        let previous = table.entries.insert(key, registration);
+        if let Some(old) = &previous {
             old.superseded.store(true, Ordering::Relaxed);
         } else {
             table.full_warned = false;
         }
         drop(table);
+        // Closing ingress need not finish the handler. Wake its drive after unlocking.
+        if let Some(old) = previous {
+            let _ = old.stop.send(());
+        }
         let flow = ActiveFlow {
             key,
             superseded,
+            stopped,
             table: Arc::clone(&self.table),
             inbound: Arc::clone(&self.inbound),
             tcp_port: self.tcp_port,
@@ -958,6 +968,7 @@ impl UdpRelay {
 struct ActiveFlow {
     key: FlowKey,
     superseded: Arc<AtomicBool>,
+    stopped: oneshot::Receiver<()>,
     table: Arc<Mutex<FlowTable>>,
     inbound: Arc<str>,
     tcp_port: u16,
@@ -991,14 +1002,15 @@ impl ActiveFlow {
         })
     }
 
-    async fn run(self, input: FlowInput) {
+    async fn run(mut self, input: FlowInput) {
+        let metadata = self.metadata();
         let result = match input {
             FlowInput::Plain(handler, packets) => {
                 self.drive(
                     async |replies| {
                         handler
                             .handle_udp_with_inbound_type(
-                                self.metadata()?,
+                                metadata?,
                                 packets,
                                 replies,
                                 InboundType::Tun,
@@ -1010,15 +1022,16 @@ impl ActiveFlow {
                 .await
             }
             FlowInput::Charged(target, packets) => {
+                let queues = Arc::clone(&self.queues);
                 self.drive(
                     async |replies| {
                         let packets = InboundPackets::Charged(packets);
-                        let replies = OutboundReplies::Charged(replies, Arc::clone(&self.queues));
+                        let replies = OutboundReplies::Charged(replies, queues);
                         match target {
                             ChargedTarget::Handler(handler) => {
                                 handler
                                     .handle_queued_udp(
-                                        self.metadata()?,
+                                        metadata?,
                                         packets,
                                         replies,
                                         InboundType::Tun,
@@ -1055,10 +1068,14 @@ impl ActiveFlow {
     }
 
     async fn drive<T>(
-        &self,
+        &mut self,
         handle: impl AsyncFnOnce(mpsc::Sender<T>) -> xudao_proxy::Result<()>,
         charge: impl Fn(&UdpQueues, T) -> Option<Queued<Vec<u8>>>,
     ) -> xudao_proxy::Result<()> {
+        // A ready handler could otherwise win select on the very first poll.
+        if self.superseded.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         // Plain handlers join the reply budget here. Charged handlers and DNS
         // move the existing reservation through both drains until writer dequeue.
         let forward = |payload| {
@@ -1080,6 +1097,7 @@ impl ActiveFlow {
         let result = loop {
             tokio::select! {
                 _ = &mut shutdown => return Ok(()),
+                _ = &mut self.stopped => return Ok(()),
                 Some(payload) = replies.recv() => forward(payload),
                 result = &mut future => break result,
             }
@@ -1650,7 +1668,7 @@ mod tests {
             };
             table
                 .entries
-                .insert(key, Registration::new(FlowEntry::Plain(sender.clone())));
+                .insert(key, Registration::new(FlowEntry::Plain(sender.clone())).0);
         }
         receiver
     }

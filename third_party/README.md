@@ -9,4 +9,5 @@ The vendored source also carries these Hysteria2 datagram fixes.
 - `protocol.rs` reassembles interleaved UDP fragments with limited per-session state and rejects conflicting metadata, oversized payloads, and fragment counts that cannot be encoded.
 - `udp.rs` and `client.rs` release UDP sessions when the QUIC connection closes, report the close reason after queued replies are delivered, report datagrams that cannot be split, and preserve transport errors on send.
 - `udp.rs` makes `UdpSession::send` asynchronous so whole datagrams and fragments wait for Quinn send-buffer space without evicting earlier datagrams. xudao applies its existing UDP send timeout to the entire operation.
+- `udp.rs` and `lib.rs` expose `UdpSender` so the relay can receive replies while a send waits for capacity on the same session. The original `UdpSession` owns reply registration and fragment reassembly.
 - `transport/socket.rs` splits batched Salamander receives into individual datagrams before unmasking, using reusable scratch sized from the inner socket.

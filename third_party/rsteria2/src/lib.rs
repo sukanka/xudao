@@ -42,4 +42,4 @@ pub use connect::{connect, connect_with_socket};
 pub use error::{Error, Result};
 pub use reconnect::ReconnectableClient;
 pub use stream::DuplexStream;
-pub use udp::UdpSession;
+pub use udp::{UdpSender, UdpSession};

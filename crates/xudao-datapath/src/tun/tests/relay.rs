@@ -174,9 +174,62 @@ fn concurrent_arrivals_replace_one_closed_flow_at_capacity() {
 }
 
 #[tokio::test]
+async fn supersession_wakes_pending_handler_after_ingress_closes() {
+    let (relay, _writer) = relay(64, 64);
+    let (mut old, input) = relay.admit(packet(443, b"old")).expect("first flow");
+    let (ready, started) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        old.drive(
+            async |replies| {
+                drop(input);
+                ready.send(replies).expect("handler started");
+                std::future::pending().await
+            },
+            |_, payload| Some(payload),
+        )
+        .await
+        .expect("old drive");
+    });
+    let replies = started.await.expect("ingress closed");
+    assert!(relay.admit(packet(443, &[0; 65])).is_none());
+    tokio::task::yield_now().await;
+    assert!(
+        !replies.is_closed(),
+        "byte refusal must leave the handler live"
+    );
+
+    let fresh = relay.admit(packet(443, b"fresh")).expect("replacement");
+    timeout(Duration::from_secs(1), task)
+        .await
+        .expect("replacement must wake the pending drive")
+        .expect("old task exited");
+    assert!(replies.is_closed());
+    assert_eq!(lock_table(&relay.table).entries.len(), 1);
+    drop(fresh);
+    assert_released(&relay);
+}
+
+#[tokio::test]
+async fn supersession_before_first_poll_skips_handler() {
+    let (relay, _writer) = relay(64, 64);
+    let (mut old, input) = relay.admit(packet(443, b"old")).expect("first flow");
+    drop(input);
+    let drive = old.drive(
+        async |_| panic!("superseded handler was polled"),
+        UdpQueues::try_reply,
+    );
+    let fresh = relay.admit(packet(443, b"fresh")).expect("replacement");
+    drive.await.expect("old drive");
+    drop(old);
+    drop(fresh);
+    assert_released(&relay);
+}
+
+#[tokio::test]
 async fn replacement_discards_queued_and_late_replies_only_after_admission() {
     let (relay, mut replies) = relay(128, 192);
-    let (old, input) = relay.admit(packet(443, b"old")).expect("first flow");
+    let (mut old, input) = relay.admit(packet(443, b"old")).expect("first flow");
+    let superseded = Arc::clone(&old.superseded);
     let mut replacement = None;
     old.drive(
         async |sender| {
@@ -186,7 +239,7 @@ async fn replacement_discards_queued_and_late_replies_only_after_admission() {
             drop(input);
             assert!(relay.admit(packet(443, &[0; 129])).is_none());
             assert_eq!(relay.queues.snapshot().ingress.byte_drops, 1);
-            assert!(!old.superseded.load(Ordering::Relaxed));
+            assert!(!superseded.load(Ordering::Relaxed));
             replacement = relay.admit(packet(443, b"fresh"));
             let late = relay.queues.try_reply(b"late".to_vec()).expect("budget");
             sender.send(late).await.expect("late reply");

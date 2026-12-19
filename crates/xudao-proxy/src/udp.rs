@@ -198,6 +198,18 @@ pub trait UdpSession: Send {
 
     /// Receive one datagram from the flow target.
     async fn recv(&mut self) -> Result<Vec<u8>>;
+
+    /// Optional handle for sending while `recv` is pending on the same session.
+    /// The relay requests this once and keeps at most one send in flight.
+    fn independent_sender(&self) -> Option<Box<dyn UdpSender>> {
+        None
+    }
+}
+
+/// An upload must be able to progress independently of a pending receive.
+#[async_trait]
+pub trait UdpSender: Send {
+    async fn send(&mut self, payload: &[u8]) -> Result<()>;
 }
 
 /// Passive, per-flow feedback for the outbound selected by the caller.
@@ -469,6 +481,24 @@ pub async fn run_queued_observed(
             observer.on_relay_error(error);
         }
     };
+    let forward_reply = |reply: Vec<u8>, observation: &mut Observation| {
+        if reply.len() > MAX_UDP_DATAGRAM {
+            return Err(ProxyError::Protocol(format!(
+                "UDP reply is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
+                reply.len()
+            )));
+        }
+        if let Some(observer) = observer {
+            observation.reply(observer);
+        }
+        if let Some(counters) = &counters {
+            counters
+                .download
+                .fetch_add(reply.len() as u64, Ordering::Relaxed);
+        }
+        Ok(replies.send(reply))
+    };
+    let mut sender = session.independent_sender();
     let mut observation = Observation::AwaitingReply(Initials::Waiting);
     #[cfg(target_os = "linux")]
     let mut first_send_reported = false;
@@ -535,7 +565,6 @@ pub async fn run_queued_observed(
                 }
             }
         };
-        drop(recv);
         match datagram {
             Datagram::Upload(payload) => {
                 if payload.len() > MAX_UDP_DATAGRAM {
@@ -544,9 +573,34 @@ pub async fn run_queued_observed(
                         payload.len()
                     )));
                 }
-                timeout(UDP_SEND_TIMEOUT, session.send(&payload))
-                    .await
-                    .unwrap_or_else(|_| Err(ProxyError::Timeout("UDP send timed out".to_string())))
+                let mut delivery = std::pin::pin!(None);
+                let sent = if let Some(sender) = &mut sender {
+                    // Keep one send and deadline across all fragments and replies.
+                    // Poll it first even when replies are continuously ready or full.
+                    let mut send = std::pin::pin!(timeout(UDP_SEND_TIMEOUT, sender.send(&payload)));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut send => break result,
+                            reply = &mut recv, if delivery.is_none() => {
+                                drop(recv);
+                                let reply = reply.inspect_err(report_error)?;
+                                delivery.set(Some(forward_reply(reply, &mut observation)?));
+                                recv = session.recv();
+                            }
+                            Some(result) = async { Some(delivery.as_mut().as_pin_mut()?.await) } => {
+                                if result.is_err() {
+                                    return Ok(RelayExit::Closed);
+                                }
+                                delivery.set(None);
+                            }
+                        }
+                    }
+                } else {
+                    drop(recv);
+                    timeout(UDP_SEND_TIMEOUT, session.send(&payload)).await
+                };
+                sent.unwrap_or_else(|_| Err(ProxyError::Timeout("UDP send timed out".to_string())))
                     .inspect_err(report_error)?;
                 if observer.is_some() {
                     #[cfg(target_os = "linux")]
@@ -564,23 +618,16 @@ pub async fn run_queued_observed(
                         .upload
                         .fetch_add(payload.len() as u64, Ordering::Relaxed);
                 }
+                // A successful send must not cancel a reply waiting for a client slot.
+                if let Some(pending) = delivery.as_mut().as_pin_mut()
+                    && pending.await.is_err()
+                {
+                    return Ok(RelayExit::Closed);
+                }
             }
             Datagram::Reply(reply) => {
-                if reply.len() > MAX_UDP_DATAGRAM {
-                    return Err(ProxyError::Protocol(format!(
-                        "UDP reply is {} bytes, maximum is {MAX_UDP_DATAGRAM}",
-                        reply.len()
-                    )));
-                }
-                if let Some(observer) = observer {
-                    observation.reply(observer);
-                }
-                if let Some(counters) = &counters {
-                    counters
-                        .download
-                        .fetch_add(reply.len() as u64, Ordering::Relaxed);
-                }
-                if replies.send(reply).await.is_err() {
+                drop(recv);
+                if forward_reply(reply, &mut observation)?.await.is_err() {
                     return Ok(RelayExit::Closed);
                 }
             }

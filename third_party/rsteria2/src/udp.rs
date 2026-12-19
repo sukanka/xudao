@@ -66,8 +66,10 @@ impl UdpSessionManager {
             sessions.insert(id, tx);
         }
         Ok(UdpSession {
-            id,
-            conn: self.conn.clone(),
+            sender: UdpSender {
+                id,
+                conn: self.conn.clone(),
+            },
             rx,
             defrag: Defragger::default(),
             mgr: Arc::downgrade(self),
@@ -115,19 +117,20 @@ fn send_error(error: quinn::SendDatagramError) -> Error {
 /// A UDP relay session. Send and receive datagrams to/from arbitrary
 /// destination addresses through the proxy.
 pub struct UdpSession {
-    id: u32,
-    conn: quinn::Connection,
+    sender: UdpSender,
     rx: mpsc::Receiver<UdpMessage>,
     defrag: Defragger,
     mgr: Weak<UdpSessionManager>,
 }
 
-impl UdpSession {
-    /// The Session ID assigned by the client.
-    pub fn id(&self) -> u32 {
-        self.id
-    }
+/// Send handle for an existing session. The session owns reply registration.
+#[derive(Clone)]
+pub struct UdpSender {
+    id: u32,
+    conn: quinn::Connection,
+}
 
+impl UdpSender {
     /// Send `data` to `addr` (`host:port`) through the proxy, fragmenting if the
     /// payload exceeds the current QUIC datagram limit. Wait for queue space
     /// without evicting earlier datagrams on the shared connection. The caller
@@ -178,13 +181,31 @@ impl UdpSession {
         }
         Ok(())
     }
+}
+
+impl UdpSession {
+    /// The Session ID assigned by the client.
+    pub fn id(&self) -> u32 {
+        self.sender.id
+    }
+
+    /// Send while the original session continues receiving replies.
+    pub fn sender(&self) -> UdpSender {
+        self.sender.clone()
+    }
+
+    /// Send one payload, waiting for space for all its fragments.
+    pub async fn send(&self, data: &[u8], addr: &str) -> Result<()> {
+        self.sender.send(data, addr).await
+    }
 
     /// Receive the next datagram, returning `(payload, source_addr)`.
     /// Returns an error once the session or connection is closed.
     pub async fn recv(&mut self) -> Result<(Vec<u8>, String)> {
         loop {
             let msg = self.rx.recv().await.ok_or_else(|| {
-                self.conn
+                self.sender
+                    .conn
                     .close_reason()
                     .map(Error::Connection)
                     .unwrap_or_else(|| Error::Protocol("udp session closed".into()))
@@ -200,7 +221,7 @@ impl UdpSession {
 impl Drop for UdpSession {
     fn drop(&mut self) {
         if let Some(mgr) = self.mgr.upgrade() {
-            mgr.remove(self.id);
+            mgr.remove(self.id());
         }
     }
 }
