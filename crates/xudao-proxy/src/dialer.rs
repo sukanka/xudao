@@ -54,6 +54,15 @@ enum ResolveKind {
     DirectFamily(IpFamily),
 }
 
+impl ResolveKind {
+    /// Ordinary proxy-server and direct dials share the sequential address
+    /// budget. Proxy targets use one address, and family downloads keep their
+    /// provider-specific policy.
+    fn shares_sequential_budget(self) -> bool {
+        matches!(self, Self::ProxyServer | Self::Direct)
+    }
+}
+
 /// Optional TCP keep-alive tuning for outbound sockets.
 ///
 /// Unset values leave the operating-system default in place. Wrapping the
@@ -321,8 +330,9 @@ impl Dialer {
                 .map(Some);
         }
 
+        let shares_budget = kind.shares_sequential_budget();
         let mut addresses = self.resolve(&host, port, kind).await?;
-        if matches!(kind, ResolveKind::ProxyServer) && !self.tcp.concurrent {
+        if shares_budget && !self.tcp.concurrent {
             dedupe_addresses(&mut addresses);
         }
         if addresses.is_empty() {
@@ -351,7 +361,7 @@ impl Dialer {
                     &self.sockets,
                     self.tcp,
                     deadline,
-                    matches!(kind, ResolveKind::ProxyServer),
+                    shares_budget,
                 )
                 .await
             }
@@ -419,6 +429,11 @@ async fn connect_addr_until(
     tcp: TcpOptions,
     limit: Duration,
 ) -> Result<TcpStream> {
+    // Skip attempts with no budget before opening a socket. The error keeps the
+    // timeout classification so callers still treat it as a transient stall.
+    if limit.is_zero() {
+        return Err(connect_timed_out(address));
+    }
     let future = async {
         let socket = Socket::new(
             Domain::for_address(address),
@@ -454,12 +469,16 @@ async fn connect_addr_until(
     match timeout(limit, future).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(error)) => Err(error),
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{address}: connection timed out"),
-        )
-        .into()),
+        Err(_) => Err(connect_timed_out(address)),
     }
+}
+
+fn connect_timed_out(address: SocketAddr) -> ProxyError {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("{address}: connection timed out"),
+    )
+    .into()
 }
 
 /// Apply disabled Nagle and the configured TCP keep-alive settings.
@@ -506,8 +525,8 @@ fn dedupe_addresses(addresses: &mut Vec<IpAddr>) {
     addresses.retain(|address| seen.insert(*address));
 }
 
-/// Give each nonfinal proxy-server candidate a fair share of the shared
-/// deadline so one stalled address cannot starve the rest of its family.
+/// Give each nonfinal candidate a fair share of the shared deadline so one
+/// stalled address cannot starve the rest of its family.
 fn sequential_attempt_budget(remaining: Duration, candidates: usize) -> Duration {
     if candidates <= 1 {
         return remaining;
@@ -530,7 +549,9 @@ async fn dial_sequential(
     let mut last_error = None;
     for (index, address) in addresses.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if fair_budget && remaining.is_zero() {
+        if remaining.is_zero() {
+            let error = connect_timed_out(SocketAddr::new(*address, port));
+            remember_dial_error(&mut last_error, error);
             break;
         }
         let limit = if fair_budget {
