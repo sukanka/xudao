@@ -16,6 +16,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -630,17 +631,26 @@ fn spawn_udp(
     (reader, writer)
 }
 
-type QueuedReply = (FlowKey, Queued<Vec<u8>>);
+struct QueuedReply {
+    key: FlowKey,
+    superseded: Arc<AtomicBool>,
+    payload: Queued<Vec<u8>>,
+}
 
 struct WriterReplies(mpsc::Receiver<QueuedReply>);
 
 impl WriterReplies {
     async fn recv(&mut self) -> Option<Reply> {
-        let (key, payload) = self.0.recv().await?;
-        Some(Reply {
-            key,
-            payload: payload.into_inner(),
-        })
+        while let Some(reply) = self.0.recv().await {
+            // A replacement can win after the old flow handed off its reply.
+            if !reply.superseded.load(Ordering::Relaxed) {
+                return Some(Reply {
+                    key: reply.key,
+                    payload: reply.payload.into_inner(),
+                });
+            }
+        }
+        None
     }
 }
 
@@ -725,10 +735,24 @@ async fn reader_loop(tun: Arc<AsyncFd<File>>, relay: UdpRelay) {
 
 type ChargedPacket = Queued<Box<[u8]>>;
 
-#[derive(Clone)]
 enum FlowEntry {
     Plain(mpsc::Sender<Vec<u8>>),
     Charged(mpsc::Sender<ChargedPacket>),
+}
+
+enum IngressSlot {
+    Plain(mpsc::OwnedPermit<Vec<u8>>),
+    Charged(mpsc::OwnedPermit<ChargedPacket>),
+}
+
+impl IngressSlot {
+    fn send(self, queues: &UdpQueues, payload: &[u8]) -> Option<()> {
+        match self {
+            Self::Plain(permit) => drop(permit.send(payload.to_vec())),
+            Self::Charged(permit) => drop(permit.send(queues.try_ingress(payload)?)),
+        }
+        Some(())
+    }
 }
 
 impl FlowEntry {
@@ -737,34 +761,48 @@ impl FlowEntry {
         (Self::Charged(sender), receiver)
     }
 
-    fn enqueue(&self, queues: &UdpQueues, payload: &[u8]) -> Option<()> {
-        fn slot<'a, T>(
-            sender: &'a mpsc::Sender<T>,
+    fn reserve(&self, queues: &UdpQueues) -> Result<IngressSlot, TrySendError<()>> {
+        fn slot<T>(
+            sender: &mpsc::Sender<T>,
             queues: &UdpQueues,
-        ) -> Option<mpsc::Permit<'a, T>> {
-            match sender.try_reserve() {
-                Ok(permit) => Some(permit),
+        ) -> Result<mpsc::OwnedPermit<T>, TrySendError<()>> {
+            match sender.clone().try_reserve_owned() {
+                Ok(permit) => Ok(permit),
                 Err(TrySendError::Full(_)) => {
                     queues.record_ingress_slot_drop();
-                    None
+                    Err(TrySendError::Full(()))
                 }
-                Err(TrySendError::Closed(_)) => None,
+                Err(TrySendError::Closed(_)) => Err(TrySendError::Closed(())),
             }
         }
 
         match self {
-            Self::Plain(sender) => slot(sender, queues)?.send(payload.to_vec()),
-            Self::Charged(sender) => {
-                let permit = slot(sender, queues)?;
-                permit.send(queues.try_ingress(payload)?);
-            }
+            Self::Plain(sender) => slot(sender, queues).map(IngressSlot::Plain),
+            Self::Charged(sender) => slot(sender, queues).map(IngressSlot::Charged),
         }
-        Some(())
+    }
+
+    fn enqueue(&self, queues: &UdpQueues, payload: &[u8]) -> Option<()> {
+        self.reserve(queues).ok()?.send(queues, payload)
+    }
+}
+
+struct Registration {
+    sender: FlowEntry,
+    superseded: Arc<AtomicBool>,
+}
+
+impl Registration {
+    fn new(sender: FlowEntry) -> Self {
+        Self {
+            sender,
+            superseded: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
 struct FlowTable {
-    entries: HashMap<FlowKey, FlowEntry>,
+    entries: HashMap<FlowKey, Registration>,
     full_warned: bool,
     // try_ingress reserves bytes and copies together. Keep one empty channel
     // so even the first copy has a slot and a refusal allocates no channel.
@@ -844,13 +882,19 @@ impl UdpRelay {
             target: parsed.dst,
         };
         let mut table = lock_table(&self.table);
-        if let Some(entry) = table.entries.get(&key) {
-            let entry = entry.clone();
-            drop(table);
-            entry.enqueue(&self.queues, parsed.payload);
-            return None;
-        }
-        if table.entries.len() >= FLOW_CAPACITY {
+        if let Some(current) = table.entries.get(&key) {
+            // Reserve under the table lock so only one caller can replace a closed
+            // receiver. An owned permit lets live flows copy after unlocking.
+            match current.sender.reserve(&self.queues) {
+                Ok(slot) => {
+                    drop(table);
+                    slot.send(&self.queues, parsed.payload);
+                    return None;
+                }
+                Err(TrySendError::Full(())) => return None,
+                Err(TrySendError::Closed(())) => {}
+            }
+        } else if table.entries.len() >= FLOW_CAPACITY {
             let warn = !table.full_warned;
             table.full_warned = true;
             drop(table);
@@ -888,11 +932,17 @@ impl UdpRelay {
                 (entry, FlowInput::Plain(Arc::clone(&self.handler), packets))
             }
         };
-        table.entries.insert(key, entry);
-        table.full_warned = false;
+        let registration = Registration::new(entry);
+        let superseded = Arc::clone(&registration.superseded);
+        if let Some(old) = table.entries.insert(key, registration) {
+            old.superseded.store(true, Ordering::Relaxed);
+        } else {
+            table.full_warned = false;
+        }
         drop(table);
         let flow = ActiveFlow {
             key,
+            superseded,
             table: Arc::clone(&self.table),
             inbound: Arc::clone(&self.inbound),
             tcp_port: self.tcp_port,
@@ -904,9 +954,10 @@ impl UdpRelay {
 }
 
 // Own the registration before spawning so aborting an unpolled task also
-// removes its sender. A key cannot be replaced while registered.
+// removes its sender. Only successful reuse invalidates a flow's final replies.
 struct ActiveFlow {
     key: FlowKey,
+    superseded: Arc<AtomicBool>,
     table: Arc<Mutex<FlowTable>>,
     inbound: Arc<str>,
     tcp_port: u16,
@@ -917,8 +968,10 @@ struct ActiveFlow {
 impl Drop for ActiveFlow {
     fn drop(&mut self) {
         let mut table = lock_table(&self.table);
-        table.entries.remove(&self.key);
-        table.full_warned = false;
+        if !self.superseded.load(Ordering::Relaxed) {
+            table.entries.remove(&self.key);
+            table.full_warned = false;
+        }
     }
 }
 
@@ -1009,8 +1062,13 @@ impl ActiveFlow {
         // Plain handlers join the reply budget here. Charged handlers and DNS
         // move the existing reservation through both drains until writer dequeue.
         let forward = |payload| {
-            if let Some(payload) = charge(&self.queues, payload)
-                && let Err(TrySendError::Full(_)) = self.writer.try_send((self.key, payload))
+            if !self.superseded.load(Ordering::Relaxed)
+                && let Some(payload) = charge(&self.queues, payload)
+                && let Err(TrySendError::Full(_)) = self.writer.try_send(QueuedReply {
+                    key: self.key,
+                    superseded: Arc::clone(&self.superseded),
+                    payload,
+                })
             {
                 self.queues.record_writer_slot_drop();
             }
@@ -1582,6 +1640,21 @@ mod tests {
         }
     }
 
+    fn fill_flow_table(relay: &UdpRelay) -> mpsc::Receiver<Vec<u8>> {
+        let (sender, receiver) = mpsc::channel(1);
+        let mut table = lock_table(&relay.table);
+        for port in 1..=(FLOW_CAPACITY - table.entries.len()) as u16 {
+            let key = FlowKey {
+                client: v6_client(),
+                target: SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            };
+            table
+                .entries
+                .insert(key, Registration::new(FlowEntry::Plain(sender.clone())));
+        }
+        receiver
+    }
+
     #[tokio::test]
     async fn relay_preserves_inbound_and_keeps_distinct_targets_under_one_cap() {
         let (record, mut flows) = mpsc::channel(2);
@@ -1619,18 +1692,8 @@ mod tests {
         assert_eq!(snapshot.ingress.peak_bytes, 0);
         assert_eq!(snapshot.replies.peak_bytes, 64);
         assert_eq!(snapshot.replies.charged_bytes, 0);
-        let (sender, _rx) = mpsc::channel(1);
-        {
-            let mut table = lock_table(&relay.table);
-            assert_eq!(table.entries.len(), 2);
-            for port in 1..=(FLOW_CAPACITY - 2) as u16 {
-                let key = FlowKey {
-                    client: v6_client(),
-                    target: SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
-                };
-                table.entries.insert(key, FlowEntry::Plain(sender.clone()));
-            }
-        }
+        assert_eq!(lock_table(&relay.table).entries.len(), 2);
+        let _rx = fill_flow_table(&relay);
         send(443);
         assert!(lock_table(&relay.table).full_warned);
         assert_eq!(relay.queues.snapshot().flow_drops, 1);

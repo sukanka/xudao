@@ -85,6 +85,127 @@ async fn wait_for_reply(replies: &WriterReplies) {
     .expect("live flow forwarded its reply");
 }
 
+fn readmit_closed_flow(relay: &UdpRelay) -> (ActiveFlow, FlowInput) {
+    let (old, input) = relay.admit(packet(443, b"old")).expect("first flow");
+    drop(input);
+    // The handler has closed ingress but ActiveFlow can still be draining replies.
+    let (fresh, input) = relay
+        .admit(packet(443, b"initial"))
+        .expect("closed receiver must not lose the next Initial");
+    assert_eq!(fresh.key, old.key);
+    drop(old);
+    assert!(relay.admit(packet(443, b"next")).is_none());
+    assert_eq!(lock_table(&relay.table).entries.len(), 1);
+    let snapshot = relay.queues.snapshot();
+    assert_eq!(snapshot.flow_drops, 0);
+    assert_eq!(snapshot.ingress_slot_drops, 0);
+    assert_eq!(snapshot.ingress.byte_drops, 0);
+    (fresh, input)
+}
+
+#[test]
+fn closed_charged_receiver_readmits_initial_before_old_guard_drops() {
+    let (relay, _writer) = relay(128, 0);
+    let (flow, input) = readmit_closed_flow(&relay);
+    let FlowInput::Charged(_, mut packets) = input else {
+        panic!("expected charged ingress")
+    };
+    assert_eq!(relay.queues.snapshot().ingress.charged_bytes, 128);
+    assert_eq!(
+        &*packets.try_recv().expect("initial").into_inner(),
+        b"initial"
+    );
+    assert_eq!(&*packets.try_recv().expect("next").into_inner(), b"next");
+    assert!(packets.try_recv().is_err());
+    drop(flow);
+    assert_released(&relay);
+}
+
+#[test]
+fn closed_plain_receiver_readmits_initial_before_old_guard_drops() {
+    let (record, _flows) = mpsc::channel(1);
+    let (relay, _writer) = UdpRelay::new("plain".into(), 7893, None, Arc::new(RecordFlow(record)));
+    let (flow, input) = readmit_closed_flow(&relay);
+    let FlowInput::Plain(_, mut packets) = input else {
+        panic!("expected plain ingress")
+    };
+    assert_eq!(relay.queues.snapshot().ingress.peak_bytes, 0);
+    assert_eq!(packets.try_recv().expect("initial"), b"initial");
+    assert_eq!(packets.try_recv().expect("next"), b"next");
+    assert!(packets.try_recv().is_err());
+    drop(flow);
+    assert_released(&relay);
+}
+
+#[test]
+fn concurrent_arrivals_replace_one_closed_flow_at_capacity() {
+    let (relay, _writer) = relay(128, 0);
+    let (old, input) = relay.admit(packet(443, b"old")).expect("first flow");
+    drop(input);
+    let _rx = fill_flow_table(&relay);
+    assert!(relay.admit(packet(80, b"other key")).is_none());
+
+    let start = std::sync::Barrier::new(2);
+    let send = |payload: &[u8]| {
+        start.wait();
+        relay.admit(packet(443, payload))
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| send(b"a"));
+        let b = send(b"b");
+        (a.join().expect("first admission"), b)
+    });
+    assert_ne!(a.is_some(), b.is_some());
+    let (flow, FlowInput::Charged(_, mut packets)) = a.or(b).expect("one replacement") else {
+        panic!("expected charged ingress")
+    };
+    drop(old);
+    assert_eq!(lock_table(&relay.table).entries.len(), FLOW_CAPACITY);
+    assert!(lock_table(&relay.table).full_warned);
+    assert_eq!(relay.queues.snapshot().flow_drops, 1);
+    let first = packets.try_recv().expect("first arrival").into_inner();
+    let second = packets.try_recv().expect("second arrival").into_inner();
+    assert!(matches!((&*first, &*second), (b"a", b"b") | (b"b", b"a")));
+    assert!(packets.try_recv().is_err());
+    assert_eq!(relay.queues.snapshot().ingress.charged_bytes, 0);
+    drop(flow);
+    assert_eq!(lock_table(&relay.table).entries.len(), FLOW_CAPACITY - 1);
+    assert!(!lock_table(&relay.table).full_warned);
+}
+
+#[tokio::test]
+async fn replacement_discards_queued_and_late_replies_only_after_admission() {
+    let (relay, mut replies) = relay(128, 192);
+    let (old, input) = relay.admit(packet(443, b"old")).expect("first flow");
+    let mut replacement = None;
+    old.drive(
+        async |sender| {
+            let queued = relay.queues.try_reply(b"queued".to_vec()).expect("budget");
+            sender.send(queued).await.expect("queued reply");
+            wait_for_reply(&replies).await;
+            drop(input);
+            assert!(relay.admit(packet(443, &[0; 129])).is_none());
+            assert_eq!(relay.queues.snapshot().ingress.byte_drops, 1);
+            assert!(!old.superseded.load(Ordering::Relaxed));
+            replacement = relay.admit(packet(443, b"fresh"));
+            let late = relay.queues.try_reply(b"late".to_vec()).expect("budget");
+            sender.send(late).await.expect("late reply");
+            Ok(())
+        },
+        |_, payload| Some(payload),
+    )
+    .await
+    .expect("old handler");
+    drop(old);
+    assert_eq!(relay.queues.snapshot().replies.charged_bytes, 64);
+    let (fresh, input) = replacement.expect("replacement");
+    relay.dispatch(packet(443, b"last"));
+    fresh.run(input).await;
+    assert_eq!(replies.recv().await.expect("first echo").payload, b"fresh");
+    assert_eq!(replies.recv().await.expect("final echo").payload, b"last");
+    assert_released(&relay);
+}
+
 #[test]
 fn byte_refusals_leave_no_flow_and_one_receive_restores_capacity() {
     let (relay, _writer) = relay(129, 0);
@@ -119,18 +240,29 @@ fn byte_refusals_leave_no_flow_and_one_receive_restores_capacity() {
 
 #[test]
 fn slot_refusals_precede_byte_admission_and_exclude_closed_channels() {
-    let queues = UdpQueues::new(64, 0);
-    let (sender, receiver) = mpsc::channel(1);
-    let entry = FlowEntry::Charged(sender);
-    assert!(entry.enqueue(&queues, &[0; 65]).is_none());
-    assert!(entry.enqueue(&queues, b"fits").is_some());
-    assert!(entry.enqueue(&queues, b"full").is_none());
-    drop(receiver);
-    assert!(entry.enqueue(&queues, b"closed").is_none());
-    let snapshot = queues.snapshot();
+    let (relay, _writer) = relay(64 * UDP_CHANNEL_CAPACITY, 0);
+    let (flow, FlowInput::Charged(_, mut packets)) =
+        relay.admit(packet(443, b"first")).expect("first flow")
+    else {
+        panic!("expected charged ingress")
+    };
+    for _ in 1..UDP_CHANNEL_CAPACITY - 1 {
+        assert!(relay.admit(packet(443, b"fits")).is_none());
+    }
+    // A byte refusal must release the last slot for a smaller packet.
+    assert!(relay.admit(packet(443, &[0; 65])).is_none());
+    assert!(relay.admit(packet(443, b"fits")).is_none());
+    assert!(relay.admit(packet(443, b"full")).is_none());
+    assert_eq!(&*packets.try_recv().expect("first").into_inner(), b"first");
+    assert!(relay.admit(packet(443, b"next")).is_none());
+    assert_eq!(packets.len(), UDP_CHANNEL_CAPACITY);
+    drop(packets);
+    let replacement = relay.admit(packet(443, b"closed")).expect("replacement");
+    let snapshot = relay.queues.snapshot();
     assert_eq!(snapshot.ingress.byte_drops, 1);
     assert_eq!(snapshot.ingress_slot_drops, 1);
-    assert_eq!(snapshot.ingress.charged_bytes, 0);
+    drop((flow, replacement));
+    assert_released(&relay);
 }
 
 #[test]
@@ -280,9 +412,14 @@ async fn losing_either_endpoint_stops_the_peer_and_releases_a_racing_send() {
         let table = Arc::clone(&relay.table);
         let (flow, input) = relay.admit(packet(443, b"live")).expect("admitted");
         let key = flow.key;
+        let superseded = Arc::clone(&flow.superseded);
         let task = tokio::spawn(flow.run(input));
         wait_for_reply(&replies).await;
-        let late = queues.try_reply(vec![1]).expect("racing reply");
+        let late = QueuedReply {
+            key,
+            superseded,
+            payload: queues.try_reply(vec![1]).expect("racing reply"),
+        };
         let permit = relay
             .writer
             .clone()
@@ -310,7 +447,7 @@ async fn losing_either_endpoint_stops_the_peer_and_releases_a_racing_send() {
         })
         .await
         .expect("endpoint shutdown");
-        drop(permit.send((key, late)));
+        drop(permit.send(late));
         assert!(lock_table(&table).entries.is_empty());
         let snapshot = queues.snapshot();
         assert_eq!(snapshot.ingress.charged_bytes, 0);
