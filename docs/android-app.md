@@ -2,10 +2,12 @@
 
 [Android VPN service library](android-service.md) · [Private configuration](android-private-config.md) · [ADR 0067](adr/0067-android-client.md)
 
-**Status: client UI implemented; qualification pending.** The Compose client and
-its profile, subscription, monitoring and settings flows are implemented.
-Emulator, device, battery and throughput qualification is still pending. The
-build commands below match the current Gradle configuration.
+**Status: client UI implemented; qualification pending beyond a narrow CI
+gate.** The Compose client and its profile, subscription, monitoring and
+settings flows are implemented. CI runs the opt-in forwarding fixture on an
+API 34 x86_64 emulator only; broader emulator, device, battery and throughput
+qualification is still pending. The build commands below match the current
+Gradle configuration.
 
 The native client is a Kotlin Jetpack Compose Material 3 application
 (`io.xudao.android`, `minSdk` 24) backed by the `:vpn` library and the embedded
@@ -164,8 +166,9 @@ to routing every app.
 - No per-packet or per-domain logging. The UI hides raw connection and DNS payloads.
 - Profiles over 4 MiB, unsupported features and non-HTTPS subscriptions fail
   closed.
-- The client UI is implemented, but emulator, device, battery and throughput
-  qualification is still pending.
+- The client UI is implemented. CI exercises the service fixture on API 34
+  x86_64 only; broader emulator, device, battery and throughput qualification is
+  still pending.
 
 ## Build
 
@@ -227,8 +230,10 @@ gradle -p android --max-workers=1 :app:testDebugUnitTest
 ```
 
 Device instrumentation is opt-in and requires a dedicated unrooted device; see
-[device instrumentation](android-service.md#device-instrumentation). Passing
-the host build does not qualify device behavior, battery use or throughput.
+[device instrumentation](android-service.md#device-instrumentation). CI runs
+the same fixture on an API 34 x86_64 emulator with VPN and background
+foreground-service app-ops granted to the test package. That is a narrow smoke
+gate, not device qualification, and does not cover battery use or throughput.
 
 ## Continuous integration
 
@@ -237,10 +242,16 @@ Android-related pushes and pull requests and on manual dispatch. Its host-JNI
 job runs formatting, clippy, the Rust tests and the host JNI fixture. The APK
 job builds the three API 24 ABIs, verifies 16 KB ELF and ZIP alignment and the
 packaged libraries, and uploads the `xudao-android-debug` artifact containing
-`xudao-debug.apk` and `xudao-debug.apk.sha256` (7 days). A dependent smoke job
-verifies the checksum and boots an Android 14 (API 34, x86_64, SELinux
+`xudao-debug.apk`, `xudao-debug.apk.sha256` and the
+`xudao-vpn-debug-androidTest.apk` instrumentation APK (7 days). A dependent
+smoke job verifies the checksum and boots an Android 14 (API 34, x86_64, SELinux
 enforcing) emulator to run `.github/scripts/android_smoke.py`; it uploads
-`android-smoke-screenshots` (7 days, even when the script fails).
+`android-smoke-screenshots` (7 days, even when the script fails). A separate
+instrumentation job also runs on API 34 x86_64 only: it installs the debug app
+and test APK, grants VPN and background foreground-service app-ops to the test
+package, and runs `.github/scripts/android_instrumentation.sh`. Passing this
+gate does not cover other API levels, ABIs, real devices, 16 KB page systems,
+battery use or throughput.
 
 Debug APKs use temporary debug signing keys, not distribution keys. This guide
 does not claim that a CI run has passed.

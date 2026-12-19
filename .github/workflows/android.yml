@@ -15,6 +15,7 @@ on:
       - ".github/actions/rust-nightly/**"
       - ".github/scripts/android_notices.py"
       - ".github/scripts/android_smoke.py"
+      - ".github/scripts/android_instrumentation.sh"
       - ".github/workflows/android.yml"
   pull_request:
     paths: *android-paths
@@ -98,11 +99,14 @@ jobs:
         run: |
           gradle -p android --no-daemon --max-workers=2 \
             -PxudaoJniDir="$JNI_DIR" "-PxudaoNativeBundle=../target/android" \
-            :app:testDebugUnitTest :vpn:testDebugUnitTest :vpn:compileDebugAndroidTestKotlin \
+            :app:testDebugUnitTest :vpn:testDebugUnitTest :vpn:assembleDebugAndroidTest \
             :app:lintDebug :vpn:lintDebug :app:assembleDebug
       - name: Verify APK signature, 16 KB ZIP alignment, libraries and licenses
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk xudao-debug.apk
+          test_apk=$(find android/vpn/build/outputs/apk/androidTest -name '*.apk' -print -quit)
+          test -n "$test_apk"
+          cp "$test_apk" xudao-vpn-debug-androidTest.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --verbose xudao-debug.apk
           "$tools/zipalign" -c -P 16 4 xudao-debug.apk
@@ -125,6 +129,9 @@ jobs:
                   entry = apk.getinfo(f'lib/{lib}')
                   if entry.compress_type != ZIP_STORED or apk.read(entry) != (Path(os.environ['JNI_DIR']) / lib).read_bytes():
                       raise SystemExit(f'Compressed or modified JNI library: {lib}')
+              with ZipFile('xudao-vpn-debug-androidTest.apk') as test_apk:
+                  if 'lib/x86_64/libxudao_android.so' not in test_apk.namelist():
+                      raise SystemExit('androidTest APK is missing the x86_64 JNI library')
           PY
           sha256sum xudao-debug.apk > xudao-debug.apk.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -133,6 +140,7 @@ jobs:
           path: |
             xudao-debug.apk
             xudao-debug.apk.sha256
+            xudao-vpn-debug-androidTest.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -175,3 +183,42 @@ jobs:
           name: android-smoke-screenshots
           path: target/android-smoke
           retention-days: 7
+
+  instrumentation:
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: xudao-android-debug
+          path: target/android
+      - name: Verify downloaded APKs
+        working-directory: target/android
+        run: |
+          sha256sum -c xudao-debug.apk.sha256
+          test -s xudao-vpn-debug-androidTest.apk
+      - name: Grant the runner access to KVM
+        run: sudo chown "$(id -u)" /dev/kvm
+      - name: Run instrumentation on Android 14 (API 34, x86_64)
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        timeout-minutes: 20
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-boot-timeout: 360
+          disable-linux-hw-accel: false
+          emulator-options: -accel on -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -skin 1080x1920
+          # Qualification scope is deliberately narrow: API 34 x86_64 only.
+          script: |
+            test "$(timeout 15s adb shell getenforce | tr -d '\r')" = Enforcing
+            test "$(timeout 15s adb shell getprop ro.build.version.sdk | tr -d '\r')" = 34
+            test "$(timeout 15s adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
+            echo "Instrumentation scope: API 34 x86_64 only."
+            sh .github/scripts/android_instrumentation.sh \
+              target/android/xudao-debug.apk \
+              target/android/xudao-vpn-debug-androidTest.apk \
+              io.xudao.android

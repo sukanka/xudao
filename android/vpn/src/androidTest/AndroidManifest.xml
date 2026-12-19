@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+        ServiceForwardingTest names an installed client package so the allowlist
+        confines capture. Android 11+ package visibility requires the test APK
+        to query that package explicitly. Settings is the fallback when the
+        instrumentation targets the host app itself.
+    -->
+    <queries>
+        <package android:name="io.xudao.android" />
+        <package android:name="com.android.settings" />
+    </queries>
+</manifest>
