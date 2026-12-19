@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use ipnet::IpNet;
 use serde::Deserialize;
 use xudao_common::vless::VlessUdpMode;
@@ -2470,51 +2470,44 @@ fn expand_group(
         .map(|pattern| CompiledFilter::new(pattern, &context))
         .transpose()?;
 
-    let mut provider_nodes = Vec::new();
+    // Deduplicate borrowed provider names in declaration order before filtering,
+    // then reuse the drained set for exact case-sensitive member deduplication.
+    let mut provider_nodes: IndexSet<&str> = IndexSet::new();
     for provider_name in &group.providers {
         let provider = providers.get(provider_name).ok_or_else(|| {
             ConfigError::Invalid(format!(
                 "proxy group `{name}` references unknown proxy provider `{provider_name}`"
             ))
         })?;
-        for node in &provider.nodes {
-            if !provider_nodes.iter().any(|existing| existing == node) {
-                provider_nodes.push(node.clone());
-            }
-        }
+        provider_nodes.extend(provider.nodes.iter().map(String::as_str));
     }
 
-    let mut derived = Vec::new();
-    for node in provider_nodes {
+    let mut derived = Vec::with_capacity(provider_nodes.len());
+    for node in provider_nodes.drain(..) {
         if let Some(filter) = &include
-            && !filter.is_match(&node, &context)?
+            && !filter.is_match(node, &context)?
         {
             continue;
         }
         if let Some(filter) = &exclude
-            && filter.is_match(&node, &context)?
+            && filter.is_match(node, &context)?
         {
             continue;
         }
         derived.push(node);
     }
 
-    let mut members = Vec::new();
+    let mut members = provider_nodes;
     for member in &group.proxies {
         if member.trim().is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "proxy group `{name}` has an empty member"
             )));
         }
-        if !members.contains(member) {
-            members.push(member.clone());
-        }
+        members.insert(member.as_str());
     }
-    for node in derived {
-        if !members.contains(&node) {
-            members.push(node);
-        }
-    }
+    members.extend(derived);
+    let mut members: Vec<String> = members.into_iter().map(str::to_owned).collect();
     let mut fallback = group.empty_fallback.clone();
     if members.is_empty() {
         // Only an unavailable subscription can supply a temporary fallback.
@@ -3005,6 +2998,13 @@ proxy-groups:
     use: [p]
     default-selected: missing
     empty-fallback: REJECT
+  - name: dedup
+    type: select
+    use: [p, p]
+    proxies: ['[p]JP 01', '[p]JP 01', '[p]hk 01']
+    filter: '^\[p\]'
+    exclude-filter: 'VM'
+    empty-fallback: REJECT
 rules: ['MATCH,all']
 "#;
 
@@ -3015,6 +3015,12 @@ rules: ['MATCH,all']
         );
         assert_eq!(result.config.groups["only-hk"].members, ["[p]HK 01"]);
         assert_eq!(result.config.groups["none"].members, ["REJECT"]);
+        // Explicit JP wins its position; provider-only HK follows, and only
+        // case-exact names merge.
+        assert_eq!(
+            result.config.groups["dedup"].members,
+            ["[p]JP 01", "[p]hk 01", "[p]HK 01"]
+        );
         assert!(
             result.config.groups["stale-default"]
                 .default_selected
