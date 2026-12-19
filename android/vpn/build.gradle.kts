@@ -22,9 +22,8 @@ android {
         consumerProguardFiles("consumer-rules.pro")
     }
 
-    // The opt-in forwarding instrumentation loads libxudao_android.so from the
-    // self-instrumenting test APK, so stage the same JNI tree as :app.
-    sourceSets.getByName("debug").jniLibs.srcDir(debugJniDir)
+    // :app owns the debug JNI tree. The self-instrumenting test APK gets its
+    // own copy from the androidTest source set so neither has two owners.
     sourceSets.getByName("androidTest").jniLibs.srcDir(debugJniDir)
     buildTypes.getByName("debug").ndk.abiFilters += debugAbis
 
@@ -89,7 +88,7 @@ val verifyDebugJni by tasks.registering {
 
 tasks.configureEach {
     when (name) {
-        "mergeDebugNativeLibs", "mergeDebugAndroidTestNativeLibs", "assembleDebugAndroidTest" ->
+        "mergeDebugAndroidTestNativeLibs", "assembleDebugAndroidTest" ->
             dependsOn(verifyDebugJni)
     }
 }

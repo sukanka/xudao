@@ -3,9 +3,10 @@
 
     <!--
         ServiceForwardingTest names an installed client package so the allowlist
-        confines capture. Android 11+ package visibility requires the test APK
-        to query that package explicitly. Settings is the fallback when the
-        instrumentation targets the host app itself.
+        confines capture. A self-instrumenting test APK must query that client
+        on Android 11+. A host-targeted test instead relies on the host app's
+        own package visibility, whose launcher query exposes the Settings
+        fallback.
     -->
     <queries>
         <package android:name="io.xudao.android" />

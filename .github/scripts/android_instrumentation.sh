@@ -20,14 +20,16 @@ target=$(printf '%s\n' "$listing" | sed -n 's/.*ServiceForwardingTest.*target=\(
 test -n "$component"
 test -n "$target"
 if [ "$client" = "$target" ]; then
-    # The allowlist must differ from the host. A host-targeted test APK would
-    # otherwise hit the own-package rejection; Settings is always installed.
+    # The allowlist must differ from the instrumented application. A
+    # host-targeted test APK would otherwise hit the own-package rejection;
+    # Settings is always installed.
     client=com.android.settings
 fi
 adb shell pm list packages | tr -d '\r' | grep -qx "package:$client"
 
 # Hosted emulators have no human to accept VPN consent or allow a background
-# foreground-service start. Grant both only to the test package.
+# foreground-service start. Grant both only to the instrumentation target
+# application.
 adb shell appops set "$target" ACTIVATE_VPN allow
 adb shell appops set "$target" START_FOREGROUND allow
 

@@ -184,7 +184,7 @@ gradle -p android --max-workers=1 :app:testDebugUnitTest
 
 设备插桩测试需要手动开启，并使用一台专用的免 root 设备；参见
 [设备插桩测试](../../android-service.md#device-instrumentation)。CI 会在 API 34 x86_64
-模拟器上运行同一测试，并向测试包授予 VPN 和后台前台服务 app-op；这只是范围很窄的
+模拟器上运行同一测试，并向插桩目标应用授予 VPN 和后台前台服务 app-op；这只是范围很窄的
 冒烟门禁，不代表设备验证，也不覆盖电池消耗或吞吐量。
 
 ## 持续集成
@@ -197,7 +197,7 @@ GitHub Actions 工作流 `.github/workflows/android.yml` 会在与 Android 相�
 依赖它的 smoke 任务会校验校验和，启动 Android 14（API 34、x86_64、SELinux enforcing）模拟器运行
 `.github/scripts/android_smoke.py`，并上传 `android-smoke-screenshots`（保留 7 天，脚本失败时也上传）。
 另有独立的 instrumentation 任务，同样仅覆盖 API 34 x86_64：它安装调试应用和测试 APK，
-向测试包授予 VPN 与后台前台服务 app-op，然后运行 `.github/scripts/android_instrumentation.sh`。
+向插桩目标应用授予 VPN 与后台前台服务 app-op，然后运行 `.github/scripts/android_instrumentation.sh`。
 该门禁不覆盖其他 API 级别、ABI、真机、16 KB 页面系统、电池消耗或吞吐量。
 
 调试版 APK 使用临时调试签名密钥，不能用于分发。本文不声明 CI 已通过。

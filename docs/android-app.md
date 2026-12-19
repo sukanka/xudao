@@ -232,8 +232,9 @@ gradle -p android --max-workers=1 :app:testDebugUnitTest
 Device instrumentation is opt-in and requires a dedicated unrooted device; see
 [device instrumentation](android-service.md#device-instrumentation). CI runs
 the same fixture on an API 34 x86_64 emulator with VPN and background
-foreground-service app-ops granted to the test package. That is a narrow smoke
-gate, not device qualification, and does not cover battery use or throughput.
+foreground-service app-ops granted to the instrumentation target application.
+That is a narrow smoke gate, not device qualification, and does not cover
+battery use or throughput.
 
 ## Continuous integration
 
@@ -248,10 +249,11 @@ smoke job verifies the checksum and boots an Android 14 (API 34, x86_64, SELinux
 enforcing) emulator to run `.github/scripts/android_smoke.py`; it uploads
 `android-smoke-screenshots` (7 days, even when the script fails). A separate
 instrumentation job also runs on API 34 x86_64 only: it installs the debug app
-and test APK, grants VPN and background foreground-service app-ops to the test
-package, and runs `.github/scripts/android_instrumentation.sh`. Passing this
-gate does not cover other API levels, ABIs, real devices, 16 KB page systems,
-battery use or throughput.
+and test APK, grants VPN and background foreground-service app-ops to the
+instrumentation target application, and runs
+`.github/scripts/android_instrumentation.sh`. Passing this gate does not cover
+other API levels, ABIs, real devices, 16 KB page systems, battery use or
+throughput.
 
 Debug APKs use temporary debug signing keys, not distribution keys. This guide
 does not claim that a CI run has passed.
