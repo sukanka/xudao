@@ -148,13 +148,13 @@ fn read_attribute(fd: &OwnedFd) -> Option<[u8; PAYLOAD_BYTES]> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use rustix::io::Errno;
-    use xudao_common::subscription::SubscriptionInfo;
+    use xudao_common::subscription::{ProviderDownload, SubscriptionInfo};
 
     use super::{ATTR, SubscriptionCache, open_cache};
-    use crate::{HealthCheckConfig, ProxyProvider, ProxyProviderKind};
+    use crate::{HealthCheckConfig, ProviderSource::Proxy, ProxyProvider, ProxyProviderKind};
 
     fn provider(url: &str) -> ProxyProvider {
         ProxyProvider {
@@ -172,25 +172,79 @@ mod tests {
         }
     }
 
+    fn supports_xattrs(path: &Path) -> bool {
+        let fd = open_cache(path).expect("open cache file");
+        match rustix::fs::fsetxattr(&fd, ATTR, b"probe", rustix::fs::XattrFlags::empty()) {
+            Ok(()) => {
+                let _ = rustix::fs::fremovexattr(&fd, ATTR);
+                true
+            }
+            Err(Errno::NOTSUP | Errno::NOSYS | Errno::ROFS | Errno::PERM) => false,
+            Err(error) => panic!("unexpected xattr probe error: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_subscription_reuses_only_the_matching_http_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  east: {type: http, proxy: DIRECT, path: sub.yaml, url: 'http://127.0.0.1/sub', filter: east}
+  west: {type: http, proxy: DIRECT, path: sub.yaml, url: 'http://127.0.0.1/sub', filter: west}
+  headers: {type: http, proxy: DIRECT, path: sub.yaml, url: 'http://127.0.0.1/sub', header: {X-Plan: other}, filter: unused}
+  other: {type: http, proxy: DIRECT, path: sub.yaml, url: 'http://127.0.0.1/other', filter: unused}
+  local: {type: file, path: sub.yaml, filter: unused}
+rule-providers:
+  domains: {type: file, path: sub.yaml, behavior: domain}
+rules: ['RULE-SET,domains,REJECT', 'MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let info = SubscriptionInfo {
+            total: 42,
+            ..Default::default()
+        };
+        let fetched = std::cell::Cell::new(false);
+        let fetch = |_, _, _| {
+            assert!(!fetched.replace(true));
+            Ok(ProviderDownload {
+                body: b"proxies: [{name: east, type: direct}, {name: west, type: direct}]\npayload: [example.org]\n".to_vec(),
+                subscription_info: Some(info),
+            })
+        };
+        for expected in [Some(info), supports_xattrs(&path).then_some(info)] {
+            let config =
+                crate::prepare_daemon_config_response(&path, dir.path(), Some(&fetch), &|_, _| {
+                    panic!("unexpected geo fetch")
+                })
+                .unwrap()
+                .publish()
+                .unwrap()
+                .config;
+            for name in ["east", "west"] {
+                assert_eq!(config.subscription_info(name), expected, "{name}");
+                let error = config
+                    .prepare_provider_update(&config.rules, Proxy, name, Some(vec![]))
+                    .err()
+                    .expect("shared path cannot be updated individually");
+                assert_eq!(error.code(), "provider-path-shared");
+            }
+            for name in ["headers", "other", "local", "domains"] {
+                assert_eq!(config.subscription_info(name), None, "{name}");
+            }
+        }
+    }
+
     #[test]
     fn roundtrip_and_invalidation() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let path = dir.path().join("cache.yaml");
         std::fs::write(&path, b"provider body").expect("write cache file");
-
-        // The test's own regular file must open; only xattr support may skip.
-        let fd = open_cache(&path).expect("open cache file");
-        let supported =
-            match rustix::fs::fsetxattr(&fd, ATTR, b"probe", rustix::fs::XattrFlags::empty()) {
-                Ok(()) => {
-                    let _ = rustix::fs::fremovexattr(&fd, ATTR);
-                    true
-                }
-                Err(Errno::NOTSUP | Errno::NOSYS | Errno::ROFS | Errno::PERM) => false,
-                Err(error) => panic!("unexpected xattr probe error: {error:?}"),
-            };
-        drop(fd);
-        if !supported {
+        if !supports_xattrs(&path) {
             return;
         }
 

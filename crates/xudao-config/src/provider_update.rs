@@ -156,30 +156,38 @@ impl ProviderInputs {
         });
     }
 
-    /// Seed metadata for every provider whose body was accepted in this load.
-    /// A present key records the accepted response, including `None` for one
-    /// without a valid header; absent keys may reuse matching cache metadata.
+    /// Only the first registration downloads a missing path. Other filters can
+    /// use that same staged body and header only for the same HTTP source.
     pub(crate) fn init_subscriptions(
         &mut self,
         config: &Config,
         seeds: &BTreeMap<String, Option<SubscriptionInfo>>,
     ) {
+        let by_path: BTreeMap<_, _> = seeds
+            .iter()
+            .filter_map(|(name, &info)| {
+                let origin = config.proxy_providers.get(name)?;
+                Some((&origin.path, (origin, info)))
+            })
+            .collect();
         for (name, provider) in &config.proxy_providers {
             if provider.kind != ProxyProviderKind::Http
-                || self
-                    .deferred
-                    .contains_key(&(ProviderSource::Proxy, name.clone()))
-                || self.shared_paths.contains(&provider.path)
+                || self.is_deferred(ProviderSource::Proxy, name)
             {
                 continue;
             }
             let Some(digest) = self.digests.get(&provider.path) else {
                 continue;
             };
-            let info = seeds
-                .get(name)
-                .copied()
-                .unwrap_or_else(|| SubscriptionCache::new(provider, digest).read(&provider.path));
+            let info = if let Some((origin, info)) = by_path.get(&provider.path) {
+                // A different source must neither inherit nor clear the seed's attribute.
+                if origin.url != provider.url || origin.headers != provider.headers {
+                    continue;
+                }
+                *info
+            } else {
+                SubscriptionCache::new(provider, digest).read(&provider.path)
+            };
             self.subscriptions
                 .insert(name.clone(), SubscriptionSlot::new(info));
         }
