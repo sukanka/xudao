@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,30 +69,40 @@ fun ConnectionsScreen(state: AppState, vm: AppViewModel) {
         }
     }
     val total = state.dashboard?.count ?: state.connections.size
+    val headerVisible = state.running && (state.dashboard != null || state.connections.isNotEmpty())
+    val list = rememberLazyListState()
+    var lastQuery by remember { mutableStateOf(query) }
+    LaunchedEffect(query) {
+        if (query == lastQuery) return@LaunchedEffect
+        lastQuery = query
+        if (headerVisible && list.firstVisibleItemIndex > 1) list.requestScrollToItem(1)
+    }
     LazyColumn(
-        Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
+        state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (!state.running || (state.dashboard == null && state.connections.isEmpty())) {
+        if (!headerVisible) {
             item { ConnectionStatus(state) }
             return@LazyColumn
         }
         item {
             ConnectionSummary(total, canDisconnect = total > 0 || state.connections.isNotEmpty(), onCloseAll = vm::closeAll)
         }
-        item {
-            OutlinedTextField(
-                value = query, onValueChange = { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp), label = { Text(stringResource(R.string.monitor_search_targets)) },
-                leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
-                            Icon(Icons.Rounded.Close, stringResource(R.string.monitor_clear_search))
+        stickyHeader {
+            Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.background) {
+                OutlinedTextField(
+                    value = query, onValueChange = { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(22.dp), label = { Text(stringResource(R.string.monitor_search_targets)) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(Icons.Rounded.Close, stringResource(R.string.monitor_clear_search))
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
         }
         if (state.connectionsTruncated) {
             item {

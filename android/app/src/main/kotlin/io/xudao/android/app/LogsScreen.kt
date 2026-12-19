@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -35,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,9 +74,17 @@ fun LogsScreen(state: AppState, vm: AppViewModel) {
         query = ""
         errorsOnly = false
     }
+    val list = rememberLazyListState()
+    val filterKey = query to errorsOnly
+    var lastFilter by remember { mutableStateOf(filterKey) }
+    LaunchedEffect(filterKey) {
+        if (filterKey == lastFilter) return@LaunchedEffect
+        lastFilter = filterKey
+        if (state.logs.isNotEmpty() && list.firstVisibleItemIndex > 1) list.requestScrollToItem(1)
+    }
 
     LazyColumn(
-        Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
+        state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
@@ -84,38 +94,40 @@ fun LogsScreen(state: AppState, vm: AppViewModel) {
             })
         }
         if (state.logs.isNotEmpty()) {
-            item {
-                OutlinedTextField(
-                    value = query, onValueChange = { query = it }, singleLine = true,
-                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
-                    label = { Text(stringResource(R.string.monitor_search_logs)) },
-                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            IconButton(onClick = { query = "" }) {
-                                Icon(Icons.Rounded.Close, stringResource(R.string.monitor_clear_search))
+            stickyHeader {
+                Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.background) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = query, onValueChange = { query = it }, singleLine = true,
+                            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
+                            label = { Text(stringResource(R.string.monitor_search_logs)) },
+                            leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                            trailingIcon = {
+                                if (query.isNotEmpty()) {
+                                    IconButton(onClick = { query = "" }) {
+                                        Icon(Icons.Rounded.Close, stringResource(R.string.monitor_clear_search))
+                                    }
+                                }
+                            },
+                        )
+                        FlowRow(
+                            Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilterChip(
+                                selected = errorsOnly, onClick = { errorsOnly = !errorsOnly }, shape = CircleShape,
+                                leadingIcon = {
+                                    Icon(if (errorsOnly) Icons.Rounded.Check else Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp))
+                                },
+                                label = { Text(stringResource(R.string.monitor_errors_only, errorCount)) },
+                            )
+                            if (errorsOnly || query.isNotBlank()) {
+                                Text(
+                                    stringResource(R.string.monitor_filtered_count, visible.size, state.logs.size),
+                                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
-                    },
-                )
-            }
-            item {
-                FlowRow(
-                    Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FilterChip(
-                        selected = errorsOnly, onClick = { errorsOnly = !errorsOnly }, shape = CircleShape,
-                        leadingIcon = {
-                            Icon(if (errorsOnly) Icons.Rounded.Check else Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp))
-                        },
-                        label = { Text(stringResource(R.string.monitor_errors_only, errorCount)) },
-                    )
-                    if (errorsOnly || query.isNotBlank()) {
-                        Text(
-                            stringResource(R.string.monitor_filtered_count, visible.size, state.logs.size),
-                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }
