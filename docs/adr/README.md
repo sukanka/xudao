@@ -33,6 +33,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0047: Include one mihomo YAML file in native TOML](0047-mihomo-dropin.md)
 - [0056: Defer failed managed geo downloads at cold startup](0056-deferred-managed-geo.md)
 - [0060: Dashboard proxy-group order](0060-dashboard-group-order.md)
+- [0071: Subscription metadata for HTTP proxy providers](0071-subscription-metadata.md)
 
 ## Routing
 
