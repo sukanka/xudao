@@ -109,6 +109,9 @@ download.
   reflect the loaded configuration after classical rule-set expansion rather
   than the raw file.
 
+Unknown keys in a standalone native TOML `[general]` or `[api]` table warn like
+overlay keys; `--summary` counts them and `--strict` rejects them.
+
 A nonzero top-level `routing-mark` in mihomo YAML warns because xudao manages
 its own capture marks. **Review profiles with `dns.respect-rules: true`**:
 this previously ignored setting now routes untagged upstreams by server
