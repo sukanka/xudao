@@ -444,9 +444,13 @@ rules: ['MATCH,hy']",
         };
         let before = state.shared.tracker.udp_quality_snapshot();
         assert!(route.udp.is_none());
-        assert!(QuicDiagnostics::new(&route, &target, &meta).is_none());
         let events = Arc::new(QuicEvents::default());
         let _guard = tracing::subscriber::set_default(Arc::clone(&events));
+        // Register both dispatchers before the first check. An unscoped thread
+        // can cache `never` for the callsite while another test is capturing it.
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
+            assert!(QuicDiagnostics::new(&route, &target, &meta).is_none());
+        });
         let direct = state.resolve_udp_route(DIRECT, None, 443).unwrap();
         assert!(QuicDiagnostics::new(&direct, &target, &meta).is_none());
         let other = Target::parse_authority("video.test:8443").unwrap();
