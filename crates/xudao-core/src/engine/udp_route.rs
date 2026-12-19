@@ -551,12 +551,16 @@ impl<'a, 's> Planner<'a, 's> {
     ) -> Option<Choice<'a>> {
         let health = self.state.group_health_view(name, group);
         let url_test = group.kind == GroupKind::UrlTest;
-        let manual = self.selected.preference(name, group);
-        let preferred = if self.application_443 && (url_test || group.kind == GroupKind::Fallback) {
-            manual.or_else(|| tcp::preferred(group, health, self.selected))
+        let backup = if self.application_443 && (url_test || group.kind == GroupKind::Fallback) {
+            tcp::preferred(group, health, self.selected).filter(|_| {
+                self.state
+                    .live_preference(name, group, self.selected)
+                    .is_none()
+            })
         } else {
-            manual
+            None
         };
+        let preferred = backup.or_else(|| self.selected.preference(name, group));
         let mut use_http_choice = url_test;
         if let Some(member) = preferred
             && let Some(candidate) = self.candidate(member, depth)
@@ -566,7 +570,7 @@ impl<'a, 's> Planner<'a, 's> {
                 return Some(Choice::fixed(candidate));
             }
             // A live TCP backup replaces the HTTP winner even when UDP needs an alternative.
-            if manual.is_none() {
+            if backup.is_some() {
                 use_http_choice = false;
             }
         }

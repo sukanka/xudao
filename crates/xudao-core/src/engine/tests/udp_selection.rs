@@ -97,6 +97,57 @@ async fn tcp_backup_only_affects_application_tcp_udp_443_and_group_now() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dead_pin_allows_a_confirmed_backup_until_http_recovery() {
+    for kind in ["url-test", "fallback"] {
+        let engine = Engine::new(config(&format!(
+            "  - {{name: auto, type: {kind}, proxies: [a, B, hy], max-failed-times: 2}}"
+        )))
+        .unwrap();
+        let state = engine.current();
+        engine.select_group("auto", "hy").unwrap();
+        let pinned = state.group_selection.load_full();
+        engine.health().record("a", Some(5));
+        engine.health().record("b", Some(20));
+        if kind == "url-test" {
+            engine.health().set_selected("auto", "a");
+        }
+        let tcp = || state.resolve_flow_route("auto", None).unwrap();
+        let udp = || route(&state, "auto").outbound_name;
+        engine.health().record("hy", None);
+        assert_eq!(tcp().outbound_name, "hy");
+        assert!(tcp().tcp.is_none());
+        assert_eq!(udp(), "hy");
+
+        engine.health().record("hy", None);
+        assert_eq!(tcp().outbound_name, "a");
+        confirm_backup(&state, "auto").await;
+        assert_eq!(engine.group_now("auto").as_deref(), Some("B"));
+        assert_eq!(tcp().outbound_name, "b");
+        assert_eq!(udp(), "b");
+        assert_eq!(state.resolve_route("auto", 0).unwrap().0, "a");
+        assert_eq!(
+            state
+                .resolve_udp_route("auto", None, 8443)
+                .unwrap()
+                .outbound_name,
+            "a"
+        );
+        assert_eq!(engine.group_fixed("auto").as_deref(), Some("hy"));
+
+        engine.health().record("hy", Some(100));
+        assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
+        assert_eq!(tcp().outbound_name, "hy");
+        assert!(tcp().tcp.is_none());
+        assert_eq!(udp(), "hy");
+        fail_two_sessions(&state, "auto");
+        assert_eq!(udp(), "a");
+        assert_eq!(tcp().outbound_name, "hy");
+        assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
+        assert!(Arc::ptr_eq(&pinned, &state.group_selection.load()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn udp_dns_keeps_setup_and_reply_evidence_but_ignores_transfer_failures() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, DIRECT]}
