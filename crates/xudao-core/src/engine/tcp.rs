@@ -69,7 +69,6 @@ impl<'a> Retry<'a> {
         let (name, group) = state.groups.get_key_value(last)?;
         if !matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback)
             || group.members.len() < 2
-            || selected.fixed(name).is_some()
             || matches!(outbound, ProxyOutbound::Direct | ProxyOutbound::Reject)
             || !outer.iter().all(|name| {
                 state
@@ -77,6 +76,7 @@ impl<'a> Retry<'a> {
                     .get(name)
                     .is_some_and(|g| g.kind == GroupKind::Select)
             })
+            || state.live_preference(name, group, selected).is_some()
         {
             return None;
         }
@@ -90,7 +90,15 @@ impl<'a> Retry<'a> {
 
     fn current(&self) -> Option<std::sync::RwLockReadGuard<'a, bool>> {
         let active = self.state.generation_active.try_read().ok()?;
-        (*active && self.state.group_selection.load().revision == self.revision).then_some(active)
+        let selected = self.state.group_selection.load();
+        if !*active || selected.revision != self.revision {
+            return None;
+        }
+        // The pin can recover during setup without a selector edit.
+        self.state
+            .live_preference(self.name, self.group, &selected)
+            .is_none()
+            .then_some(active)
     }
 
     fn backup(&self, primary: &str) -> Option<Backup<'a>> {
@@ -357,7 +365,7 @@ rules: ['MATCH,auto']
     }
 
     #[test]
-    fn explicit_nested_balanced_and_non_proxy_routes_never_retry() {
+    fn live_pins_nested_balanced_and_non_proxy_routes_never_retry() {
         let mut config = config(
             "  - {name: auto, type: url-test, proxies: [a, b]}
   - {name: pick, type: select, proxies: [a, b]}
@@ -379,8 +387,7 @@ rules: ['MATCH,auto']
                 "{name}"
             );
         }
-        engine.select_group("auto", "a").unwrap();
-        engine.health().record("a", None);
+        engine.select_group("auto", "b").unwrap();
         let route = state.resolve_flow_route("auto", None).unwrap();
         assert_eq!(route.outbound_name, "b");
         assert!(route.tcp.is_none());
@@ -423,6 +430,37 @@ rules: ['MATCH,auto']
         assert!(retry.backup("a").is_none());
         retry.confirm(&backup);
         assert!(state.group_health["auto"].tcp_preference.load().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pin_recovery_blocks_pending_retries_and_late_confirmation() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, b, c]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        engine.select_group("auto", "c").unwrap();
+        engine.health().record("c", None);
+        let primary = state.resolve_flow_route("auto", None).unwrap();
+        assert_eq!(primary.outbound_name, "a");
+        let retry = primary.tcp.unwrap();
+        let backup = retry.backup("a").unwrap();
+        assert_eq!(backup.name, "b");
+        let (stream, mut peer) = duplex(1);
+        let mut remote = retry.observe(
+            backup,
+            Box::new(stream),
+            Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+        );
+
+        engine.health().record("c", Some(100));
+        assert!(retry.backup("a").is_none());
+        peer.write_u8(7).await.unwrap();
+        assert_eq!(remote.read_u8().await.unwrap(), 7);
+        assert!(state.group_health["auto"].tcp_preference.load().is_none());
+        assert_eq!(engine.group_now("auto").as_deref(), Some("c"));
+        engine.health().record("c", None);
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
     }
 
     #[test]

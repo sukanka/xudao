@@ -97,6 +97,57 @@ async fn tcp_backup_only_affects_application_tcp_udp_443_and_group_now() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dead_pin_allows_a_confirmed_backup_until_http_recovery() {
+    for kind in ["url-test", "fallback"] {
+        let engine = Engine::new(config(&format!(
+            "  - {{name: auto, type: {kind}, proxies: [a, B, hy], max-failed-times: 2}}"
+        )))
+        .unwrap();
+        let state = engine.current();
+        engine.select_group("auto", "hy").unwrap();
+        let pinned = state.group_selection.load_full();
+        engine.health().record("a", Some(5));
+        engine.health().record("b", Some(20));
+        if kind == "url-test" {
+            engine.health().set_selected("auto", "a");
+        }
+        let tcp = || state.resolve_flow_route("auto", None).unwrap();
+        let udp = || route(&state, "auto").outbound_name;
+        engine.health().record("hy", None);
+        assert_eq!(tcp().outbound_name, "hy");
+        assert!(tcp().tcp.is_none());
+        assert_eq!(udp(), "hy");
+
+        engine.health().record("hy", None);
+        assert_eq!(tcp().outbound_name, "a");
+        confirm_backup(&state, "auto").await;
+        assert_eq!(engine.group_now("auto").as_deref(), Some("B"));
+        assert_eq!(tcp().outbound_name, "b");
+        assert_eq!(udp(), "b");
+        assert_eq!(state.resolve_route("auto", 0).unwrap().0, "a");
+        assert_eq!(
+            state
+                .resolve_udp_route("auto", None, 8443)
+                .unwrap()
+                .outbound_name,
+            "a"
+        );
+        assert_eq!(engine.group_fixed("auto").as_deref(), Some("hy"));
+
+        engine.health().record("hy", Some(100));
+        assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
+        assert_eq!(tcp().outbound_name, "hy");
+        assert!(tcp().tcp.is_none());
+        assert_eq!(udp(), "hy");
+        fail_two_sessions(&state, "auto");
+        assert_eq!(udp(), "a");
+        assert_eq!(tcp().outbound_name, "hy");
+        assert_eq!(engine.group_now("auto").as_deref(), Some("hy"));
+        assert!(Arc::ptr_eq(&pinned, &state.group_selection.load()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn udp_dns_keeps_setup_and_reply_evidence_but_ignores_transfer_failures() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, DIRECT]}
@@ -256,6 +307,60 @@ async fn repeated_stalls_align_tcp_with_the_verified_alternative_without_editing
     assert_eq!(tcp(), "a");
     assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
     assert_eq!(route(&state, "auto").outbound_name, "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dead_nested_pin_allows_alignment_after_repeated_quic_stalls_without_waking_probes() {
+    let mut config = config(
+        "  - {name: auto, type: url-test, proxies: [Pick, a, b], url: 'http://group.test/'}
+  - {name: Pick, type: select, proxies: [tuic, Lazy]}
+  - {name: Lazy, type: fallback, proxies: [hy], lazy: true}",
+    );
+    config.proxy_providers.insert(
+        "sub".into(),
+        proxy_provider(
+            vec!["hy".into()],
+            HealthCheckConfig {
+                enabled: true,
+                lazy: Some(true),
+                ..Default::default()
+            },
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.select_group("Pick", "Lazy").unwrap();
+    engine.select_group("auto", "Pick").unwrap();
+    engine.health().set_selected("auto", "Pick");
+    engine.health().record("hy", Some(1));
+    let local = &state.group_health["auto"].observations;
+    local.record("hy", None);
+    let tcp = || state.resolve_flow_route("auto", None).unwrap();
+    let first = route(&state, "auto");
+    let second = route(&state, "auto");
+    for (session, expected) in [(first, "a"), (second, "b")] {
+        assert_eq!(session.outbound_name, "a");
+        let feedback = session.udp.unwrap();
+        feedback.on_reply();
+        feedback.on_quic_stall();
+        assert_eq!(route(&state, "auto").outbound_name, "b");
+        let application = tcp();
+        assert_eq!(application.outbound_name, expected);
+        assert!(application.tcp.is_some());
+        assert_eq!(engine.group_now("auto").as_deref(), Some(expected));
+    }
+    assert_eq!(engine.group_fixed("auto").as_deref(), Some("Pick"));
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("Pick"));
+    assert_eq!(state.resolve_route("auto", 0).unwrap().0, "a");
+    let lazy = state.group_health["Lazy"].activation.as_ref().unwrap();
+    let provider = state.provider_health["sub"].activation.as_ref().unwrap();
+    assert!(!lazy.is_active());
+    assert!(!provider.is_active());
+
+    local.record("hy", Some(100));
+    assert_eq!(engine.group_now("auto").as_deref(), Some("Pick"));
+    assert_eq!(tcp().outbound_name, "hy");
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
 }
 
 #[tokio::test(start_paused = true)]

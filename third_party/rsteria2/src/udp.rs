@@ -129,8 +129,10 @@ impl UdpSession {
     }
 
     /// Send `data` to `addr` (`host:port`) through the proxy, fragmenting if the
-    /// payload exceeds the current QUIC datagram limit.
-    pub fn send(&self, data: &[u8], addr: &str) -> Result<()> {
+    /// payload exceeds the current QUIC datagram limit. Wait for queue space
+    /// without evicting earlier datagrams on the shared connection. The caller
+    /// bounds the whole send. Cancellation leaves any queued fragments in place.
+    pub async fn send(&self, data: &[u8], addr: &str) -> Result<()> {
         let msg = UdpMessage {
             session_id: self.id,
             packet_id: 0,
@@ -143,7 +145,9 @@ impl UdpSession {
         // Fast path: try to send unfragmented.
         let mut buf = vec![0u8; msg.size().max(MAX_UDP_SIZE)];
         if let Some(n) = msg.serialize(&mut buf) {
-            match self.conn.send_datagram(Bytes::copy_from_slice(&buf[..n])) {
+            let frame = Bytes::copy_from_slice(&buf[..n]);
+            drop(buf);
+            match self.conn.send_datagram_wait(frame).await {
                 Ok(()) => return Ok(()),
                 Err(quinn::SendDatagramError::TooLarge) => { /* fall through to fragment */ }
                 Err(e) => return Err(send_error(e)),
@@ -155,19 +159,22 @@ impl UdpSession {
             .conn
             .max_datagram_size()
             .unwrap_or(MAX_DATAGRAM_FRAME_SIZE as usize);
-        let mut frag = msg;
-        frag.packet_id = rand::rng().random_range(1..=u16::MAX);
-        let fragments = frag_udp_message(&frag, max);
+        let fragments = {
+            let mut frag = msg;
+            frag.packet_id = rand::rng().random_range(1..=u16::MAX);
+            frag_udp_message(&frag, max)
+        };
         if fragments.is_empty() {
             return Err(Error::Protocol("UDP message cannot be fragmented".into()));
         }
         for f in fragments {
             let mut fbuf = vec![0u8; f.size()];
-            if let Some(n) = f.serialize(&mut fbuf) {
-                self.conn
-                    .send_datagram(Bytes::copy_from_slice(&fbuf[..n]))
-                    .map_err(send_error)?;
-            }
+            f.serialize(&mut fbuf)
+                .ok_or_else(|| Error::Protocol("UDP fragment cannot be encoded".into()))?;
+            self.conn
+                .send_datagram_wait(Bytes::from(fbuf))
+                .await
+                .map_err(send_error)?;
         }
         Ok(())
     }

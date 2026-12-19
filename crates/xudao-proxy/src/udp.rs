@@ -482,10 +482,22 @@ pub async fn run_queued_observed(
                 .filter(|&at| at < idle_timer.deadline());
             tokio::select! {
                 packet = async {
-                    match first_packet.take() {
-                        Some(payload) => Some(payload),
-                        None => packets.recv().await,
+                    if let Some(payload) = first_packet.take() {
+                        return Some(payload);
                     }
+                    let (Observation::AwaitingReply(_), Some(at)) = (&observation, deadline) else {
+                        return packets.recv().await;
+                    };
+                    // The select can stay parked across expiry. Check on each poll so
+                    // the receive timeout below gets the last look at the session
+                    // before either session takes the next queued datagram.
+                    let mut next = std::pin::pin!(packets.recv());
+                    poll_fn(|cx| {
+                        if Instant::now() >= at {
+                            return Poll::Pending;
+                        }
+                        next.as_mut().poll(cx)
+                    }).await
                 } => match packet {
                     Some(payload) => break Datagram::Upload(payload),
                     None => return Ok(RelayExit::Closed),

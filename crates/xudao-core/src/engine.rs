@@ -2887,19 +2887,25 @@ impl EngineState {
         selected: &Selections,
     ) -> Option<String> {
         let first = group.members.first()?;
-        let health = self.group_health_view(canonical, group);
         self.activate_group(canonical);
-        let preference = selected
-            .preference(canonical, group)
-            .or_else(|| match purpose {
-                RoutePurpose::Application
-                | RoutePurpose::NestedApplication
-                | RoutePurpose::Preview => tcp::preferred(group, health, selected),
-                RoutePurpose::Infrastructure => None,
-            });
-        let alive =
-            |member: &str| self.member_alive(member, 0, health, preference.map(|_| selected));
-        if let Some(member) = preference.filter(|member| alive(member)) {
+        if let Some(member) = self.live_preference(canonical, group, selected) {
+            return Some(member.clone());
+        }
+        let health = self.group_health_view(canonical, group);
+        let backup = match purpose {
+            RoutePurpose::Application | RoutePurpose::NestedApplication | RoutePurpose::Preview => {
+                tcp::preferred(group, health, selected)
+            }
+            RoutePurpose::Infrastructure => None,
+        };
+        // Do not revisit the failed pin during ranking and wake its lazy children.
+        let dead_pin = selected.preference(canonical, group);
+        let preferred_path = dead_pin.or(backup).map(|_| selected);
+        let alive = |member: &str| {
+            !dead_pin.is_some_and(|pin| pin.eq_ignore_ascii_case(member))
+                && self.member_alive(member, 0, health, preferred_path)
+        };
+        if let Some(member) = backup.filter(|member| alive(member)) {
             return Some(member.clone());
         }
         match group.kind {
@@ -3010,6 +3016,22 @@ impl EngineState {
             max_failed_times: group_max_failed_times(group),
             activate_nested_groups: true,
         }
+    }
+
+    /// A stored pin can outlive its HTTP route. Checking it must not wake lazy groups.
+    fn live_preference<'s>(
+        &self,
+        canonical: &str,
+        group: &ProxyGroup,
+        selected: &'s Selections,
+    ) -> Option<&'s String> {
+        let member = selected.preference(canonical, group)?;
+        let health = HealthView {
+            activate_nested_groups: false,
+            ..self.group_health_view(canonical, group)
+        };
+        self.member_alive(member, 0, health, Some(selected))
+            .then_some(member)
     }
 
     fn outbound_observations<'a>(
@@ -4318,18 +4340,37 @@ impl EngineState {
                 inbound_type,
             );
             let target = &admitted.target;
-            tracing::debug!(%target, client = %flow.client, outbound = %route.outbound_name, "opening UDP flow");
+            tracing::debug!(
+                target = %TcpTarget(target),
+                client = %flow.client,
+                outbound = %udp_relay::log_outbound(route.outbound_name),
+                "opening UDP flow"
+            );
 
-            let next = client.relay(&route, target, self, tracked.as_ref()).await;
+            let relay_meta = udp_relay::RelayMeta {
+                host: admitted.host.as_deref(),
+                inbound_type,
+                tracked: tracked.as_ref(),
+            };
+            let next = client.relay(&route, target, self, Some(relay_meta)).await;
             drop(tracked);
             match next {
                 Ok(Some(next)) => client = next,
                 Ok(None) => {
-                    tracing::debug!(%target, outbound = %route.outbound_name, "UDP flow closed");
+                    tracing::debug!(
+                        target = %TcpTarget(target),
+                        outbound = %udp_relay::log_outbound(route.outbound_name),
+                        "UDP flow closed"
+                    );
                     return Ok(());
                 }
                 Err(error) => {
-                    tracing::debug!(%target, outbound = %route.outbound_name, %error, "UDP flow closed with error");
+                    tracing::debug!(
+                        target = %TcpTarget(target),
+                        outbound = %udp_relay::log_outbound(route.outbound_name),
+                        error = %udp_relay::LogError(&error),
+                        "UDP flow closed with error"
+                    );
                     return Err(error);
                 }
             }

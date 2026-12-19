@@ -97,7 +97,6 @@ pub(super) struct Feedback<'a> {
     revision: u64,
     pub(super) stalled_selection: OnceLock<Arc<Selections>>,
     health: &'a UdpHealth,
-    outbound: &'a str,
     failed: AtomicBool,
     group: &'a str,
     member_depth: usize,
@@ -152,7 +151,6 @@ impl udp::UdpObserver for Feedback<'_> {
 
     fn on_quic_stall(&self) {
         self.fail(Failure::QuicStall);
-        tracing::debug!(outbound = %self.outbound, "[udp-quic-stall] suspected QUIC stall after a reply, keeping the established UDP session");
     }
 
     fn on_relay_error(&self, error: &ProxyError) {
@@ -296,15 +294,13 @@ impl EngineState {
         if self.shared.isolated_exec {
             return None;
         }
-        if group.kind != GroupKind::UrlTest
-            || group.members.len() < 2
-            || selected.fixed(name).is_some()
-        {
+        if group.kind != GroupKind::UrlTest || group.members.len() < 2 {
             return None;
         }
         let (_, leaf) = self.find_runtime(winner)?;
         if matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
             || !leaf.udp.as_ref()?.repeatedly_failing(self.udp_now())
+            || self.live_preference(name, group, selected).is_some()
             || !group
                 .members
                 .iter()
@@ -407,7 +403,6 @@ impl EngineState {
                 revision: selected.revision,
                 stalled_selection: OnceLock::new(),
                 health,
-                outbound: next.name,
                 failed: AtomicBool::new(false),
                 group: name,
                 member_depth,
@@ -551,12 +546,16 @@ impl<'a, 's> Planner<'a, 's> {
     ) -> Option<Choice<'a>> {
         let health = self.state.group_health_view(name, group);
         let url_test = group.kind == GroupKind::UrlTest;
-        let manual = self.selected.preference(name, group);
-        let preferred = if self.application_443 && (url_test || group.kind == GroupKind::Fallback) {
-            manual.or_else(|| tcp::preferred(group, health, self.selected))
+        let backup = if self.application_443 && (url_test || group.kind == GroupKind::Fallback) {
+            tcp::preferred(group, health, self.selected).filter(|_| {
+                self.state
+                    .live_preference(name, group, self.selected)
+                    .is_none()
+            })
         } else {
-            manual
+            None
         };
+        let preferred = backup.or_else(|| self.selected.preference(name, group));
         let mut use_http_choice = url_test;
         if let Some(member) = preferred
             && let Some(candidate) = self.candidate(member, depth)
@@ -566,7 +565,7 @@ impl<'a, 's> Planner<'a, 's> {
                 return Some(Choice::fixed(candidate));
             }
             // A live TCP backup replaces the HTTP winner even when UDP needs an alternative.
-            if manual.is_none() {
+            if backup.is_some() {
                 use_http_choice = false;
             }
         }
