@@ -9,6 +9,7 @@ use std::time::Duration;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use ipnet::IpNet;
 use serde::Deserialize;
+use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
@@ -19,6 +20,18 @@ const MAX_ROUTE_DUMP_BYTES: u64 = 2 * 1024 * 1024;
 const DUMP_TIMEOUT: Duration = Duration::from_secs(3);
 const UPDATE_DELAY: Duration = Duration::from_secs(1);
 const RESYNC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Marker source for failures produced by local Linux egress policy.
+///
+/// Keeps the original [`io::ErrorKind`] and `E_TUN_EGRESS` message while letting
+/// callers distinguish local route-policy rejections from remote failures.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub(crate) struct LocalEgressError(&'static str);
+
+pub(crate) fn local_egress_error(kind: io::ErrorKind, message: &'static str) -> io::Error {
+    io::Error::new(kind, LocalEgressError(message))
+}
 
 pub(crate) struct Egress {
     configured_tun: String,
@@ -54,13 +67,13 @@ impl Egress {
         if let Some(device) = pin {
             if device.is_empty() || device.len() >= libc::IFNAMSIZ || device.as_bytes().contains(&0)
             {
-                return Err(io::Error::new(
+                return Err(local_egress_error(
                     io::ErrorKind::InvalidInput,
                     "E_TUN_EGRESS: invalid outbound interface name",
                 ));
             }
             if device.as_ref() == active.tun {
-                return Err(io::Error::new(
+                return Err(local_egress_error(
                     io::ErrorKind::InvalidInput,
                     "E_TUN_EGRESS: outbound interface is the capture TUN",
                 ));
@@ -208,7 +221,7 @@ impl Routes {
 
     fn device_for(&self, address: IpAddr) -> io::Result<Option<Arc<str>>> {
         if matches_prefix(&self.capture, address) {
-            return Err(io::Error::new(
+            return Err(local_egress_error(
                 io::ErrorKind::NetworkUnreachable,
                 "E_TUN_EGRESS: destination has a route to the capture TUN",
             ));
@@ -223,7 +236,7 @@ impl Routes {
             &self.v6
         };
         device.clone().map(Some).ok_or_else(|| {
-            io::Error::new(
+            local_egress_error(
                 io::ErrorKind::NetworkUnreachable,
                 "E_TUN_EGRESS: no usable default uplink for the destination address family",
             )

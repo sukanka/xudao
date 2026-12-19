@@ -1,6 +1,8 @@
 use std::sync::atomic::AtomicI64;
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::egress::LocalEgressError;
 use crate::tracker::UdpQuality;
 
 const COOLDOWN_MS: i64 = 30_000;
@@ -108,6 +110,17 @@ impl Feedback<'_> {
     }
 
     pub(super) fn on_setup_error(&self, error: &ProxyError) {
+        #[cfg(target_os = "linux")]
+        {
+            // Local egress policy rejection, not a remote failure with the same kind.
+            if let ProxyError::Io(error) = error
+                && error
+                    .get_ref()
+                    .is_some_and(|source| source.is::<LocalEgressError>())
+            {
+                return;
+            }
+        }
         // Preserve the original UDP negotiation classifier. EOF on an established
         // control stream is a relay failure, but EOF during setup stays neutral.
         let unavailable = match error {
