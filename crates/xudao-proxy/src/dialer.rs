@@ -331,6 +331,7 @@ impl Dialer {
         }
 
         let shares_budget = kind.shares_sequential_budget();
+        let direct_recovery = matches!(kind, ResolveKind::Direct);
         let mut addresses = self.resolve(&host, port, kind).await?;
         if shares_budget && !self.tcp.concurrent {
             dedupe_addresses(&mut addresses);
@@ -361,7 +362,10 @@ impl Dialer {
                     &self.sockets,
                     self.tcp,
                     deadline,
-                    shares_budget,
+                    SequentialPolicy {
+                        fair_budget: shares_budget,
+                        direct_recovery,
+                    },
                 )
                 .await
             }
@@ -422,6 +426,22 @@ fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_string()
 }
 
+/// Result of one connection attempt.
+enum Attempt {
+    Connected(TcpStream),
+    /// Our own per-address slice expired before the attempt finished.
+    SliceExpired,
+    /// The target actively refused the TCP connection.
+    Refused(io::Error),
+    /// Any other failure, including setup, policy, or OS-level errors.
+    Failed(ProxyError),
+}
+
+/// Only a TCP connect or its asynchronous check can report a real refusal.
+fn is_tcp_refusal(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ConnectionRefused
+}
+
 async fn connect_addr_until(
     address: SocketAddr,
     mark: Option<u32>,
@@ -429,10 +449,25 @@ async fn connect_addr_until(
     tcp: TcpOptions,
     limit: Duration,
 ) -> Result<TcpStream> {
-    // Skip attempts with no budget before opening a socket. The error keeps the
-    // timeout classification so callers still treat it as a transient stall.
+    match connect_addr_outcome(address, mark, sockets, tcp, limit).await {
+        Attempt::Connected(stream) => Ok(stream),
+        Attempt::SliceExpired => Err(connect_timed_out(address)),
+        Attempt::Refused(error) => Err(ProxyError::Io(error)),
+        Attempt::Failed(error) => Err(error),
+    }
+}
+
+async fn connect_addr_outcome(
+    address: SocketAddr,
+    mark: Option<u32>,
+    sockets: &OutboundSockets,
+    tcp: TcpOptions,
+    limit: Duration,
+) -> Attempt {
+    // Skip attempts with no budget before opening a socket. Report the slice
+    // expiry explicitly so callers can tell it apart from socket errors.
     if limit.is_zero() {
-        return Err(connect_timed_out(address));
+        return Attempt::SliceExpired;
     }
     let future = async {
         let socket = Socket::new(
@@ -456,20 +491,24 @@ async fn connect_addr_until(
             Err(error)
                 if error.raw_os_error() == Some(libc::EINPROGRESS)
                     || error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if is_tcp_refusal(&error) => return Ok(Attempt::Refused(error)),
             Err(error) => return Err(ProxyError::Io(error)),
         }
         let stream = TcpStream::from_std(socket.into())?;
         stream.writable().await?;
         if let Some(error) = stream.take_error()? {
+            if is_tcp_refusal(&error) {
+                return Ok(Attempt::Refused(error));
+            }
             return Err(ProxyError::Io(error));
         }
-        Ok(stream)
+        Ok(Attempt::Connected(stream))
     };
 
     match timeout(limit, future).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(connect_timed_out(address)),
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => Attempt::Failed(error),
+        Err(_) => Attempt::SliceExpired,
     }
 }
 
@@ -537,6 +576,16 @@ fn sequential_attempt_budget(remaining: Duration, candidates: usize) -> Duration
         .min(remaining)
 }
 
+/// Per-address budget policy for a sequential dial.
+#[derive(Clone, Copy)]
+struct SequentialPolicy {
+    /// Split the remaining deadline across candidates instead of spending it
+    /// all on the first address.
+    fair_budget: bool,
+    /// Allow one final attempt to a slow first ordinary-DIRECT address.
+    direct_recovery: bool,
+}
+
 async fn dial_sequential(
     addresses: &[IpAddr],
     port: u16,
@@ -544,30 +593,55 @@ async fn dial_sequential(
     sockets: &OutboundSockets,
     tcp: TcpOptions,
     deadline: Instant,
-    fair_budget: bool,
+    policy: SequentialPolicy,
 ) -> Result<TcpStream> {
     let mut last_error = None;
+    // Set only when the first non-final address is cut off by our own slice.
+    // Any later attempt that is not a TCP refusal clears the candidate.
+    let mut recovery = None;
     for (index, address) in addresses.iter().enumerate() {
+        let target = SocketAddr::new(*address, port);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let error = connect_timed_out(SocketAddr::new(*address, port));
-            remember_dial_error(&mut last_error, error);
+            recovery = None;
+            remember_dial_error(&mut last_error, connect_timed_out(target));
             break;
         }
-        let limit = if fair_budget {
+        let limit = if policy.fair_budget {
             sequential_attempt_budget(remaining, addresses.len() - index)
         } else {
             remaining
         };
-        let address = SocketAddr::new(*address, port);
-        match connect_addr_until(address, mark, sockets, tcp, limit).await {
-            Ok(stream) => return Ok(stream),
-            Err(error @ ProxyError::Io(_)) => {
-                remember_dial_error(&mut last_error, error);
+        match connect_addr_outcome(target, mark, sockets, tcp, limit).await {
+            Attempt::Connected(stream) => return Ok(stream),
+            Attempt::SliceExpired => {
+                if index == 0 && policy.direct_recovery && addresses.len() > 1 {
+                    recovery = Some((target, limit));
+                } else {
+                    recovery = None;
+                }
+                remember_dial_error(&mut last_error, connect_timed_out(target));
             }
-            Err(error) => return Err(error),
+            Attempt::Refused(error) => {
+                remember_dial_error(&mut last_error, ProxyError::Io(error));
+            }
+            Attempt::Failed(error) => {
+                recovery = None;
+                match error {
+                    ProxyError::Io(_) => remember_dial_error(&mut last_error, error),
+                    other => return Err(other),
+                }
+            }
         }
     }
+
+    if let Some((target, slice)) = recovery {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining > slice {
+            return connect_addr_until(target, mark, sockets, tcp, remaining).await;
+        }
+    }
+
     Err(last_error.unwrap_or_else(|| {
         ProxyError::Connect("no connection attempt had time remaining".to_string())
     }))
@@ -601,7 +675,7 @@ async fn dial_dual_stack(
     sockets: &OutboundSockets,
     tcp: TcpOptions,
     deadline: Instant,
-    fair_budget: bool,
+    policy: SequentialPolicy,
 ) -> Result<TcpStream> {
     let (ipv4, ipv6): (Vec<IpAddr>, Vec<IpAddr>) = addresses
         .iter()
@@ -609,21 +683,21 @@ async fn dial_dual_stack(
         .partition(|address| address.is_ipv4());
     match (ipv4.is_empty(), ipv6.is_empty()) {
         (true, true) => Err(ProxyError::Connect("no addresses returned".to_string())),
-        (false, true) => {
-            dial_sequential(&ipv4, port, mark, sockets, tcp, deadline, fair_budget).await
-        }
-        (true, false) => {
-            dial_sequential(&ipv6, port, mark, sockets, tcp, deadline, fair_budget).await
-        }
+        (false, true) => dial_sequential(&ipv4, port, mark, sockets, tcp, deadline, policy).await,
+        (true, false) => dial_sequential(&ipv6, port, mark, sockets, tcp, deadline, policy).await,
         // With no per-outbound address-family preference, mihomo races the two
         // family groups and keeps the first success, dialing sequentially
-        // inside each family.
+        // inside each family. The race is never eligible for DIRECT recovery.
         (false, false) => {
             let mut tasks = JoinSet::new();
             for family in [ipv4, ipv6] {
                 let sockets = OutboundSockets::clone(sockets);
+                let policy = SequentialPolicy {
+                    fair_budget: policy.fair_budget,
+                    direct_recovery: false,
+                };
                 tasks.spawn(async move {
-                    dial_sequential(&family, port, mark, &sockets, tcp, deadline, fair_budget).await
+                    dial_sequential(&family, port, mark, &sockets, tcp, deadline, policy).await
                 });
             }
             collect_first(tasks).await
