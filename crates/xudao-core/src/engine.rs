@@ -2911,10 +2911,10 @@ impl EngineState {
         match group.kind {
             GroupKind::Select => selected.member(canonical, group).cloned(),
             GroupKind::UrlTest => {
-                if let Some(current) = self.shared.health.selected(canonical)
-                    && alive(&current)
+                if let Some(member) = self.shared.health.selected_for(canonical, &group.members)
+                    && alive(member)
                 {
-                    return Some(current);
+                    return Some(member.clone());
                 }
                 let mut best: Option<(String, u32)> = None;
                 for member in &group.members {
@@ -3774,8 +3774,8 @@ impl EngineState {
         let selected = self.group_selection.load();
         let current = self.shared.health.selected(canonical);
         let mut current_delay = None;
-        let mut fastest: Option<(&str, u32)> = None;
-        for member in &group.members {
+        let mut fastest: Option<(&str, u32, usize)> = None;
+        for (index, member) in group.members.iter().enumerate() {
             let saved = current
                 .as_ref()
                 .is_some_and(|name| name.eq_ignore_ascii_case(member));
@@ -3791,17 +3791,19 @@ impl EngineState {
             if saved {
                 current_delay = Some(delay);
             }
-            if fastest.is_none_or(|(_, best)| delay < best) {
-                fastest = Some((member, delay));
+            if fastest.is_none_or(|(_, best, _)| delay < best) {
+                fastest = Some((member, delay, index));
             }
         }
-        let Some((fastest_member, fastest_delay)) = fastest else {
+        let Some((fastest_member, fastest_delay, fastest_index)) = fastest else {
             return;
         };
         let tolerance = u32::try_from(group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS))
             .unwrap_or(u32::MAX);
         if current_delay.is_none_or(|delay| delay > fastest_delay.saturating_add(tolerance)) {
-            self.shared.health.set_selected(canonical, fastest_member);
+            self.shared
+                .health
+                .set_selected_index(canonical, fastest_member, fastest_index);
         }
     }
 }
