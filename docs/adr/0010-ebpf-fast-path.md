@@ -857,23 +857,23 @@ net for unsupported or unavailable kernels.
 
 ### 10. Observability
 
-- Per-CPU counters from `XUDAO_STATS`, scraped on a timer (not per packet),
-  summed across CPUs, and exposed as:
-  - `xudao_ebpf_direct_packets_total{family="ipv4|ipv6"}`
-  - `xudao_ebpf_punt_packets_total{reason="dns|quic|fragment|ext_header|parse|disabled|no_generation|rule|mapped_v6|vlan|other|no_rule"}`
-  - `xudao_ebpf_state{enabled="true|false",generation="0|1",abi="1"}`
-  - `xudao_ebpf_attached{interface="..."}`
-  - `xudao_ebpf_fallback_total{reason="btf|cap|kernel|object|abi|verifier|map|attach|nft|plan"}`
-  - `xudao_ebpf_rule_count{family="ipv4|ipv6"}`
-  - `xudao_ebpf_update_duration_seconds`
-  - `xudao_ebpf_program_id`, `xudao_ebpf_link_id{interface="..."}`
-- Startup, reload, and fallback emit structured `tracing` events with the
-  stable codes in the fallback table. Verifier logs are bounded and
-  rate-limited; no per-packet logging, no packet contents, no addresses beyond
-  an interface name.
-- A control API status endpoint may expose the same values; the first slice
-  can log and use the existing metrics convention. Stats are diagnostics, not
-  a source of truth for routing.
+- The eBPF classifier increments per-CPU counters in `XUDAO_STATS`. The loader
+  and stats reader scrape those counters on timer or diagnostic paths, sum them
+  across CPUs, and return the existing fast-path stats view. The netns lifecycle
+  checks and benchmark before/after snapshots consume these counters. The
+  `xudao status` CLI provides a separate bounded capture-status snapshot for
+  nftables, routes, and BPF attachments.
+- Startup, reload, and fallback paths emit structured `tracing` events with the
+  stable `ebpf.*` codes in the fallback table. These events and codes provide
+  the current fallback diagnostics.
+- Prometheus-style metric names, including
+  `xudao_ebpf_direct_packets_total` and `xudao_ebpf_fallback_total`, remain
+  planned. No Prometheus exporter or public metric registration currently
+  exposes those names. Complete fallback metric exposure remains pending, as do
+  program and link IDs as public metrics.
+- The observability boundary remains strict. There is no per-packet logging or
+  packet content in diagnostics, and verifier diagnostics stay bounded. Stats
+  are diagnostic evidence and do not determine routing.
 
 ### 11. Test and benchmark plan
 
