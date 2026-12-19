@@ -93,6 +93,23 @@ Update failures return an English `message` and a stable `code`, for example
 Authentication failures use the same empty 401 response as the other controller
 endpoints.
 
+## Subscription usage metadata
+
+MetaCubeXD reads quota and expiry from `subscriptionInfo` in the proxy provider
+list and detail responses. The object appears only for HTTP proxy providers
+whose upstream returns `Subscription-Userinfo`. Keys are strings and values are
+numeric. `Upload`, `Download` and `Total` are byte counts. `Expire` is a Unix
+timestamp in seconds, where zero means no supplied expiry. If at least one
+recognized field parses, missing or malformed fields are zero. xudao omits the
+whole object when no recognized field has a valid numeric value.
+
+GET returns stored values only and never starts a download. A successful
+provider update replaces the stored values even when the body is identical. A
+failed update keeps the previous values. Older caches need one dashboard
+provider update or a scheduled refresh before the object appears. On Linux,
+xudao also makes a best-effort attempt to store the values in a user extended
+attribute on the cache file when the filesystem supports it.
+
 ## What changes
 
 - **File providers.** PUT reads the configured file immediately, including when
