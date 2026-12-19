@@ -28,7 +28,7 @@ Run the workspace checks from the repository root.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo bench --workspace --no-run
+cargo bench --workspace --all-targets --no-run
 cargo xtask compat --suite mihomo
 cargo deny check
 cargo audit
@@ -40,8 +40,9 @@ microbenchmarks under `crates/xudao-rules/benches/`,
 rule matching, fast-path compilation, native and mihomo configuration parsing,
 and the relay primitives. Setup is deterministic and the benchmarks need no
 network, root, or kernel features. `cargo xtask bench --no-run` compiles the
-benchmark targets without executing them. CI invokes the equivalent
-`cargo bench --workspace --no-run` directly.
+benchmark targets without executing them. CI runs
+`cargo bench --workspace --all-targets --no-run` so the unused dev-dependency
+check also compiles integration tests.
 
 `cargo deny check` reads `deny.toml` and checks advisories, licenses, bans, and
 sources; `cargo audit` is the complementary RustSec scan. Both fetch the
@@ -544,7 +545,8 @@ run `.github/workflows/ci.yml` directly.
 
 - `check` (GitHub-hosted): `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`, and `cargo bench --workspace --no-run`.
+  `cargo test --workspace`, and
+  `cargo bench --workspace --all-targets --no-run`.
   On pushes and pull requests it also runs `bash -n packaging/arch/PKGBUILD`,
   `sh packaging/arch/build-arch.test.sh` and
   `sh packaging/common/verify-ebpf-object.test.sh`. The staging test uses

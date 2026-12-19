@@ -53,7 +53,8 @@ jobs:
           sudo modprobe udp_diag
           sudo modprobe tcp_diag
       - run: cargo test --workspace
-      - run: cargo bench --workspace --no-run
+      # --all-targets makes the unused dev-dependency check cover integration tests.
+      - run: cargo bench --workspace --all-targets --no-run
       - name: Default CLI falls back without an embedded object
         run: |
           set -eu
