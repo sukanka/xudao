@@ -461,7 +461,7 @@ ip netns exec "$CLIENT_NS" python3 "$ROOT/tests/netns/ebpf_client.py" \
 sleep 0.2
 grep -Fq "socks connect $PROXIED_IP $TCP_PORT" "$SOCKS_LOG" ||
     fail "mock SOCKS did not see CONNECT $PROXIED_IP:$TCP_PORT"
-assert_flow connecting "$PROXIED_IP:$TCP_PORT" PROXY
+assert_flow "TCP route" "$PROXIED_IP:$TCP_PORT" PROXY
 direct_after_proxy_tcp=$(stats_total 0) || fail "cannot read XUDAO_STATS index 0"
 [ "$direct_after_proxy_tcp" -eq "$direct_after_udp" ] ||
     fail "proxied TCP unexpectedly increased the DIRECT counter: $direct_after_udp -> $direct_after_proxy_tcp"
