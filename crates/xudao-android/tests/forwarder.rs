@@ -413,6 +413,23 @@ fn private_tcp_limit_caps_flows_and_requires_restart_on_change() {
 }
 
 #[test]
+fn omitting_private_tcp_limit_requires_restart_after_explicit_cap() {
+    let storage = tempfile::tempdir().unwrap();
+    let root = storage.path().join("profiles");
+    std::fs::create_dir(&root).unwrap();
+    let path = profile(&root, "max-tcp-connections: 32\nrules: ['MATCH,DIRECT']\n");
+    let (original, _peer) = pair(true);
+    let (options, _, _) = options();
+    let mut engine =
+        AndroidForwarder::start(&root, &path, original.as_fd(), MTU as i32, options).unwrap();
+
+    profile(&root, "rules: ['MATCH,DIRECT']\n");
+    assert_eq!(engine.reload(&path), Err(ForwarderError::RestartRequired));
+    assert_eq!(engine.stats().unwrap().tcp.live_flows, 0);
+    assert_eq!(engine.stop().unwrap().terminal, TerminalReason::Stopped);
+}
+
+#[test]
 fn failed_start_preserves_caller_descriptor_and_status_flags() {
     let root = tempfile::tempdir().unwrap();
     let path = profile(root.path(), "dns: [");
