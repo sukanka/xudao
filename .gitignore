@@ -1,5 +1,8 @@
 /target
 /.worktrees
+
+# Private local configuration; root-only so tracked test fixtures stay visible.
+/config.yaml
 /android/.gradle/
 /android/.kotlin/
 /android/local.properties
