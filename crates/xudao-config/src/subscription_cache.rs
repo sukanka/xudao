@@ -1,6 +1,6 @@
 //! Best-effort storage for HTTP proxy subscription metadata in a versioned
 //! `user.` extended attribute bound to the provider source and cached body.
-//! Unsupported, malformed, mismatched, or failing access reads as `None`.
+//! Distinguish absent metadata from unavailable storage on plain reload.
 
 use std::path::Path;
 
@@ -42,22 +42,24 @@ impl SubscriptionCache {
         Self { fingerprint }
     }
 
-    pub(crate) fn read(&self, path: &Path) -> Option<SubscriptionInfo> {
-        let fd = open_cache(path)?;
-        let payload = read_attribute(&fd)?;
+    pub(crate) fn read(&self, path: &Path) -> Result<Option<SubscriptionInfo>, ()> {
+        let fd = open_cache(path).ok_or(())?;
+        let Some(payload) = read_attribute(&fd)? else {
+            return Ok(None);
+        };
         let (stored, fields) = payload.split_at(self.fingerprint.len());
         if stored != self.fingerprint.as_slice() {
-            return None;
+            return Ok(None);
         }
         let ([upload, download, total, expire], []) = fields.as_chunks::<8>() else {
-            return None;
+            return Ok(None);
         };
-        Some(SubscriptionInfo {
+        Ok(Some(SubscriptionInfo {
             upload: u64::from_le_bytes(*upload),
             download: u64::from_le_bytes(*download),
             total: u64::from_le_bytes(*total),
             expire: u64::from_le_bytes(*expire),
-        })
+        }))
     }
 
     pub(crate) fn write(&self, path: &Path, info: Option<SubscriptionInfo>) {
@@ -65,13 +67,13 @@ impl SubscriptionCache {
             return;
         };
         let Some(info) = info else {
-            if read_attribute(&fd).is_some() {
+            if let Ok(Some(_)) = read_attribute(&fd) {
                 let _ = fremovexattr(&fd, ATTR);
             }
             return;
         };
         let payload = self.encode(info);
-        if read_attribute(&fd) != Some(payload) {
+        if read_attribute(&fd) != Ok(Some(payload)) {
             let _ = fsetxattr(&fd, ATTR, &payload, XattrFlags::empty());
         }
     }
@@ -94,8 +96,8 @@ impl SubscriptionCache {
         Self {}
     }
 
-    pub(crate) fn read(&self, _path: &Path) -> Option<SubscriptionInfo> {
-        None
+    pub(crate) fn read(&self, _path: &Path) -> Result<Option<SubscriptionInfo>, ()> {
+        Err(())
     }
 
     pub(crate) fn write(&self, _path: &Path, _info: Option<SubscriptionInfo>) {}
@@ -139,10 +141,14 @@ fn open_cache(path: &Path) -> Option<OwnedFd> {
 /// A single bounded read: oversize attributes fail with `ERANGE`, and any
 /// other size is rejected.
 #[cfg(target_os = "linux")]
-fn read_attribute(fd: &OwnedFd) -> Option<[u8; PAYLOAD_BYTES]> {
+fn read_attribute(fd: &OwnedFd) -> Result<Option<[u8; PAYLOAD_BYTES]>, ()> {
+    use rustix::io::Errno;
     let mut payload = [0u8; PAYLOAD_BYTES];
-    let len = fgetxattr(fd, ATTR, &mut payload).ok()?;
-    (len == PAYLOAD_BYTES).then_some(payload)
+    match fgetxattr(fd, ATTR, &mut payload) {
+        Ok(len) => Ok((len == PAYLOAD_BYTES).then_some(payload)),
+        Err(Errno::NODATA | Errno::RANGE) => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -240,6 +246,50 @@ rules: ['RULE-SET,domains,REJECT', 'MATCH,DIRECT']
     }
 
     #[test]
+    fn plain_reload_rechecks_subscription_after_same_body_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.yaml");
+        let body = b"proxies: [{name: node, type: direct}]\n";
+        std::fs::write(dir.path().join("sub.yaml"), body).unwrap();
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  feed: {type: http, proxy: DIRECT, path: sub.yaml, url: 'http://127.0.0.1/sub'}
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let load = || crate::load_from_path(&path).unwrap().config;
+        let active = load();
+        let supported = supports_xattrs(&path);
+        for total in [Some(10), Some(20), None] {
+            let stale = load();
+            let subscription_info = total.map(|total| SubscriptionInfo {
+                total,
+                ..Default::default()
+            });
+            let response = ProviderDownload {
+                body: body.to_vec(),
+                subscription_info,
+            };
+            let update = active
+                .prepare_provider_download(&active.rules, Proxy, "feed", Some(response))
+                .unwrap();
+            assert!(update.config.is_none());
+            update.publish(|| {}).unwrap();
+            assert_eq!(active.subscription_info("feed"), subscription_info);
+            let _publication =
+                crate::ProviderCachePublication::for_loaded(stale.provider_source.as_deref())
+                    .unwrap();
+            if supported {
+                assert_eq!(stale.subscription_info("feed"), subscription_info);
+            }
+        }
+    }
+
+    #[test]
     fn roundtrip_and_invalidation() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let path = dir.path().join("cache.yaml");
@@ -256,16 +306,16 @@ rules: ['RULE-SET,domains,REJECT', 'MATCH,DIRECT']
             expire: 4,
         };
         cache.write(&path, Some(info));
-        assert_eq!(cache.read(&path), Some(info));
+        assert_eq!(cache.read(&path), Ok(Some(info)));
 
         let other_source =
             SubscriptionCache::new(&provider("https://example.invalid/other"), &[7; 32]);
-        assert_eq!(other_source.read(&path), None);
+        assert_eq!(other_source.read(&path), Ok(None));
 
         let other_body = SubscriptionCache::new(&provider("https://example.invalid/sub"), &[8; 32]);
-        assert_eq!(other_body.read(&path), None);
+        assert_eq!(other_body.read(&path), Ok(None));
 
         cache.write(&path, None);
-        assert_eq!(cache.read(&path), None);
+        assert_eq!(cache.read(&path), Ok(None));
     }
 }

@@ -136,6 +136,8 @@ impl ProviderCachePublication {
                     ));
                 }
             }
+            // Same-body refreshes can change or clear usage without changing any digest.
+            source.inputs.reload_subscriptions();
         }
         Ok(Self { _lock: lock })
     }

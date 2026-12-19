@@ -31,27 +31,34 @@ impl ProviderSource {
 /// Accepted metadata for one HTTP proxy provider. Cloning shares the slot, so a
 /// same-body refresh can publish new headers into the current snapshot without
 /// rebuilding it.
-#[derive(Clone, Default)]
-struct SubscriptionSlot(Arc<Mutex<Option<SubscriptionInfo>>>);
+struct SubscriptionSlot {
+    path: PathBuf,
+    cache: SubscriptionCache,
+    info: Mutex<Option<SubscriptionInfo>>,
+}
 
 impl SubscriptionSlot {
-    fn new(info: Option<SubscriptionInfo>) -> Self {
-        Self(Arc::new(Mutex::new(info)))
+    fn new(path: &Path, cache: SubscriptionCache, info: Option<SubscriptionInfo>) -> Arc<Self> {
+        Arc::new(Self {
+            path: path.to_owned(),
+            cache,
+            info: Mutex::new(info),
+        })
     }
 
     fn get(&self) -> Option<SubscriptionInfo> {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.info.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn store(&self, info: Option<SubscriptionInfo>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = info;
+        *self.info.lock().unwrap_or_else(PoisonError::into_inner) = info;
     }
 }
 
 impl PartialEq for SubscriptionSlot {
     fn eq(&self, other: &Self) -> bool {
         // Acquire one lock at a time; a slot may already be locked by the caller.
-        Arc::ptr_eq(&self.0, &other.0) || self.get() == other.get()
+        std::ptr::eq(self, other) || self.get() == other.get()
     }
 }
 
@@ -64,7 +71,7 @@ pub(crate) struct ProviderInputs {
     pub(crate) groups_without_static_members: BTreeSet<String>,
     pub(crate) guarded_selections: BTreeMap<String, GuardedSelection>,
     /// Accepted HTTP proxy provider metadata keyed by canonical provider name.
-    subscriptions: BTreeMap<String, SubscriptionSlot>,
+    subscriptions: BTreeMap<String, Arc<SubscriptionSlot>>,
     uses: Vec<RuleSetUse>,
     shared_paths: BTreeSet<PathBuf>,
 }
@@ -179,6 +186,7 @@ impl ProviderInputs {
             let Some(digest) = self.digests.get(&provider.path) else {
                 continue;
             };
+            let cache = SubscriptionCache::new(provider, digest);
             let info = if let Some((origin, info)) = by_path.get(&provider.path) {
                 // A different source must neither inherit nor clear the seed's attribute.
                 if origin.url != provider.url || origin.headers != provider.headers {
@@ -186,15 +194,25 @@ impl ProviderInputs {
                 }
                 *info
             } else {
-                SubscriptionCache::new(provider, digest).read(&provider.path)
+                cache.read(&provider.path).unwrap_or_default()
             };
-            self.subscriptions
-                .insert(name.clone(), SubscriptionSlot::new(info));
+            self.subscriptions.insert(
+                name.clone(),
+                SubscriptionSlot::new(&provider.path, cache, info),
+            );
+        }
+    }
+
+    pub(crate) fn reload_subscriptions(&self) {
+        for slot in self.subscriptions.values() {
+            if let Ok(info) = slot.cache.read(&slot.path) {
+                slot.store(info);
+            }
         }
     }
 
     fn subscription_info(&self, name: &str) -> Option<SubscriptionInfo> {
-        self.subscriptions.get(name).and_then(SubscriptionSlot::get)
+        self.subscriptions.get(name)?.get()
     }
 }
 
@@ -215,7 +233,7 @@ pub struct PreparedProviderUpdate {
 /// accepted unchanged body needs to mutate the active slot here.
 struct SubscriptionCommit {
     cache: SubscriptionCache,
-    active_slot: Option<SubscriptionSlot>,
+    active_slot: Option<Arc<SubscriptionSlot>>,
 }
 
 impl PreparedProviderUpdate {
@@ -367,6 +385,13 @@ impl Config {
         } else {
             None
         };
+        let subscription = match (eligible, provider) {
+            (true, Some(provider)) => Some(SubscriptionCommit {
+                cache: SubscriptionCache::new(provider, &digest),
+                active_slot,
+            }),
+            _ => None,
+        };
         let mut warnings = Vec::new();
         let config = if unchanged {
             None
@@ -374,10 +399,11 @@ impl Config {
             let mut config = self.clone();
             let mut next = original.clone();
             next.inputs.deferred.remove(&(source, name.to_owned()));
-            if eligible {
-                next.inputs
-                    .subscriptions
-                    .insert(name.to_owned(), SubscriptionSlot::new(subscription_info));
+            if let Some(commit) = &subscription {
+                next.inputs.subscriptions.insert(
+                    name.to_owned(),
+                    SubscriptionSlot::new(path, commit.cache.clone(), subscription_info),
+                );
             }
             match source {
                 ProviderSource::Proxy => {
@@ -426,13 +452,6 @@ impl Config {
                 .map_err(|_| invalid())?;
             Some(config)
         };
-        let subscription = match (eligible, provider) {
-            (true, Some(provider)) => Some(SubscriptionCommit {
-                cache: SubscriptionCache::new(provider, &digest),
-                active_slot,
-            }),
-            _ => None,
-        };
         Ok(PreparedProviderUpdate {
             config,
             warnings,
@@ -459,17 +478,10 @@ impl Config {
         if source.private.is_some() {
             return;
         }
-        for (name, slot) in &source.inputs.subscriptions {
-            let Some(provider) = self.proxy_providers.get(name) else {
-                continue;
-            };
-            if !seeds.contains_key(&provider.path) {
-                continue;
+        for slot in source.inputs.subscriptions.values() {
+            if seeds.contains_key(&slot.path) {
+                slot.cache.write(&slot.path, slot.get());
             }
-            let Some(digest) = source.inputs.digests.get(&provider.path) else {
-                continue;
-            };
-            SubscriptionCache::new(provider, digest).write(&provider.path, slot.get());
         }
     }
 
