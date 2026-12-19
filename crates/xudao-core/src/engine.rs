@@ -19,6 +19,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use xudao_common::fast_path::FastPathPlan;
 use xudao_common::net::{IpFamily, OutboundSockets, ProtectError, SocketPath};
+use xudao_common::subscription::ProviderDownload;
 use xudao_common::vless::VlessUdpMode;
 use xudao_config::{
     CacheAlgorithm as ConfigCacheAlgorithm, Config, ConfigError, DIRECT, DnsConfig,
@@ -2662,11 +2663,14 @@ impl EngineState {
         &self,
         source: ProviderSource,
         name: &str,
-        bytes: Option<Vec<u8>>,
+        download: Option<ProviderDownload>,
     ) -> Result<(PreparedProviderUpdate, Option<Arc<Self>>), ProviderRefreshError> {
-        let mut prepared =
-            self.config
-                .prepare_provider_update(&self.rules_for_update(), source, name, bytes)?;
+        let mut prepared = self.config.prepare_provider_download(
+            &self.rules_for_update(),
+            source,
+            name,
+            download,
+        )?;
         let candidate = prepared
             .config
             .take()

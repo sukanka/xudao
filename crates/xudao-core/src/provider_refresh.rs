@@ -6,10 +6,11 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
+use xudao_common::subscription::ProviderDownload;
 use xudao_config::{
     Config, DIRECT, MAX_PROVIDER_BYTES, MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus,
     ProviderConfigSource, ProviderFileIdentity, ProviderRefreshError, ProviderSource,
-    ProxyProviderKind, download_direct_provider, routed_provider_request,
+    ProxyProviderKind, download_direct_provider_response, routed_provider_request,
 };
 
 use crate::Engine;
@@ -137,7 +138,7 @@ fn specs(config: &Config) -> impl Iterator<Item = Spec<'_>> {
 }
 
 impl Spec<'_> {
-    async fn download(&self, state: &EngineState) -> Result<Option<Vec<u8>>> {
+    async fn download(&self, state: &EngineState) -> Result<Option<ProviderDownload>> {
         if self.kind == ProxyProviderKind::File {
             return Ok(None);
         }
@@ -152,7 +153,7 @@ impl Spec<'_> {
             #[cfg(not(target_os = "linux"))]
             let (outbound, dialer) = state.provider_route(selector)?;
             let (url, headers) = routed_provider_request(kind, self.name, url, self.headers)?;
-            return xudao_proxy::http_download::get(
+            return xudao_proxy::http_download::get_provider(
                 outbound,
                 dialer,
                 url,
@@ -166,10 +167,12 @@ impl Spec<'_> {
         let name = self.name.to_owned();
         let url = url.to_owned();
         let headers = self.headers.clone();
-        tokio::task::spawn_blocking(move || download_direct_provider(kind, &name, &url, &headers))
-            .await
-            .map_err(worker_error)?
-            .map(Some)
+        tokio::task::spawn_blocking(move || {
+            download_direct_provider_response(kind, &name, &url, &headers)
+        })
+        .await
+        .map_err(worker_error)?
+        .map(Some)
     }
 }
 
@@ -281,10 +284,10 @@ async fn update(
                 .find(|spec| spec.source == source && spec.name.eq_ignore_ascii_case(name))
         })
         .ok_or_else(|| ProviderRefreshError::new("provider-not-found", "unknown provider"))?;
-    let bytes = tokio::select! {
+    let download = tokio::select! {
         biased;
         _ = stop.changed() => return Err(retired()),
-        bytes = spec.download(&state) => bytes?,
+        download = spec.download(&state) => download?,
     };
     let name = spec.name.to_owned();
     drop(state);
@@ -303,14 +306,17 @@ async fn update(
         // Providers are serialized and reload stops this worker under the lock.
         // Only geo can replace the snapshot during a live download or validation.
         let state = lock_live()?.current();
-        let (mut prepared, mut candidate) = state.stage_provider(source, &name, bytes)?;
+        let (mut prepared, mut candidate) = state.stage_provider(source, &name, download)?;
         let mut live = lock_live()?;
         let current = live.current();
         if !Arc::ptr_eq(&state, &current) {
             // Rebuild once under the lock, retaining the original cache observation.
-            let bytes = prepared.downloaded_bytes().ok_or_else(retired)?;
+            let download = prepared
+                .downloaded_provider()
+                .cloned()
+                .ok_or_else(retired)?;
             drop(candidate);
-            let (latest, rebuilt) = current.stage_provider(source, &name, Some(bytes.to_vec()))?;
+            let (latest, rebuilt) = current.stage_provider(source, &name, Some(download))?;
             prepared.warnings = latest.warnings;
             candidate = rebuilt;
         }

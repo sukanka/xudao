@@ -682,6 +682,16 @@ fn proxy_provider_json(
         "vehicleType": provider_vehicle_type(provider.kind),
     });
     json["proxies"] = Value::Array(nodes);
+    if provider.kind == ProxyProviderKind::Http
+        && let Some(info) = config.subscription_info(name)
+    {
+        json["subscriptionInfo"] = json!({
+            "Upload": info.upload,
+            "Download": info.download,
+            "Total": info.total,
+            "Expire": info.expire,
+        });
+    }
     add_provider_initial_status(&mut json, config, ProviderSource::Proxy, name);
     json
 }

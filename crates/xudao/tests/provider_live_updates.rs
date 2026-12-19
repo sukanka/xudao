@@ -209,3 +209,107 @@ rules: ['RULE-SET,shared,REJECT', 'MATCH,exit']
         assert_eq!(get(api, "/proxies/exit").await["all"], serde_json::json!(["after"]));
     }).await.expect("controller and restart completed");
 }
+
+async fn serve(origin: &TcpListener, header: &str, body: &str) {
+    let mut stream = download_request(origin).await;
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{header}Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(reply.as_bytes())
+        .await
+        .expect("response header");
+    stream
+        .write_all(body.as_bytes())
+        .await
+        .expect("response body");
+}
+
+async fn proxy_update(
+    api: SocketAddr,
+    origin: &TcpListener,
+    header: &str,
+    body: &str,
+) -> (u16, String) {
+    let put =
+        tokio::spawn(async move { request(api, "PUT", "/providers/proxies/sub", AUTH).await });
+    serve(origin, header, body).await;
+    put.await.expect("PUT finished")
+}
+
+#[tokio::test]
+async fn subscription_metadata_tracks_direct_and_routed_http_providers() {
+    timeout(Duration::from_secs(30), async {
+        let first = "proxies: [{name: node, type: direct}]\n";
+        let second = "proxies: [{name: node, type: direct}, {name: extra, type: direct}]\n";
+        let responses = [
+            ("Subscription-Userinfo: upload=11; download=22; total=1000; expire=1700000000\r\n", first),
+            ("Subscription-Userinfo: upload=111; download=222; total=2000; expire=1700000500\r\n", first),
+            ("Subscription-Userinfo: upload=111; download=222; total=2000; expire=1700000500\r\n", second),
+            ("Subscription-Userinfo: upload=999; download=999; total=999; expire=1700000999\r\n", "proxies: [\n"),
+            ("", first),
+        ];
+        let initial = serde_json::json!({"Upload": 11, "Download": 22, "Total": 1000, "Expire": 1_700_000_000u64});
+        let updated = serde_json::json!({"Upload": 111, "Download": 222, "Total": 2000, "Expire": 1_700_000_500u64});
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin");
+        let address = origin.local_addr().expect("origin address");
+        for selector in ["", "proxy: DIRECT"] {
+            let directory = tempfile::tempdir().expect("data directory");
+            let config = directory.path().join("config.yaml");
+            let controller = TcpListener::bind("127.0.0.1:0").await.expect("reserve controller");
+            let api = controller.local_addr().expect("controller address");
+            let inbound = TcpListener::bind("127.0.0.1:0").await.expect("reserve inbound");
+            let port = inbound.local_addr().expect("inbound address").port();
+            drop((controller, inbound));
+            fs::write(&config, format!(r#"
+port: {port}
+external-controller: '{api}'
+secret: dashboard-test
+proxy-providers:
+  sub:
+    type: http
+    path: sub.yaml
+    url: 'http://{address}/rule?token=test-origin-secret'
+    header: {{Authorization: 'Bearer header-secret'}}
+    {selector}
+proxy-groups:
+  - {{name: exit, type: select, use: [sub]}}
+rules: ['MATCH,exit']
+"#)).expect("write configuration");
+            let (daemon, ()) = tokio::join!(
+                Daemon::start(&config, api),
+                serve(&origin, responses[0].0, responses[0].1)
+            );
+            let list = get(api, "/providers/proxies").await;
+            let detail = get(api, "/providers/proxies/sub").await;
+            assert_eq!(list["providers"]["sub"]["subscriptionInfo"], initial);
+            assert_eq!(detail["subscriptionInfo"], initial);
+            assert_eq!(detail["proxies"][0]["name"], "node");
+            assert!(!format!("{list}{detail}").contains("test-origin-secret"));
+            assert!(!format!("{list}{detail}").contains("header-secret"));
+
+            assert_eq!(proxy_update(api, &origin, responses[1].0, responses[1].1).await.0, 204);
+            assert_eq!(get(api, "/providers/proxies/sub").await["subscriptionInfo"], updated);
+
+            assert_eq!(proxy_update(api, &origin, responses[2].0, responses[2].1).await.0, 204);
+            let detail = get(api, "/providers/proxies/sub").await;
+            assert_eq!(detail["subscriptionInfo"], updated);
+            assert_eq!(detail["proxies"].as_array().expect("proxies").len(), 2);
+            assert_eq!(detail["proxies"][1]["name"], "extra");
+
+            assert_eq!(proxy_update(api, &origin, responses[3].0, responses[3].1).await.0, 422);
+            let detail = get(api, "/providers/proxies/sub").await;
+            assert_eq!(detail["subscriptionInfo"], updated);
+            assert_eq!(detail["proxies"].as_array().expect("proxies").len(), 2);
+
+            assert_eq!(proxy_update(api, &origin, responses[4].0, responses[4].1).await.0, 204);
+            let detail = get(api, "/providers/proxies/sub").await;
+            assert!(detail.get("subscriptionInfo").is_none());
+            assert!(get(api, "/providers/proxies").await["providers"]["sub"]
+                .get("subscriptionInfo")
+                .is_none());
+            drop(daemon);
+        }
+    }).await.expect("subscription metadata regression completed");
+}
