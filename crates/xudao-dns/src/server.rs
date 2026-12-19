@@ -643,19 +643,15 @@ mod tests {
         bytes
     }
 
-    async fn start_service(upstreams: Vec<Upstream>) -> (DnsService, Arc<DomainMap>) {
-        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe bind");
-        let port = probe.local_addr().expect("probe addr").port();
-        drop(probe);
-        let map = Arc::new(DomainMap::new());
-        let service = start(
-            Options {
-                listen: SocketAddr::from(([127, 0, 0, 1], port)),
-                upstreams,
-                mark: None,
-            },
-            Arc::clone(&map),
-        )
+    async fn start_service(upstream: String) -> (DnsService, Arc<DomainMap>) {
+        let options = ResolverOptions::new([upstream]);
+        let map = Arc::clone(&options.domain_map);
+        let resolver = Resolver::new(options).expect("resolver");
+        let service = start_with_resolver(ListenerOptions {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            resolver: Arc::new(resolver),
+            mark: None,
+        })
         .await
         .expect("dns service");
         (service, map)
@@ -779,7 +775,7 @@ mod tests {
     #[test]
     fn dns_bind_returns_last_tcp_error_after_allowed_attempts() -> io::Result<()> {
         let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
-        let fixed = std::net::UdpSocket::bind(ephemeral)?.local_addr()?;
+        let fixed = std::net::UdpSocket::bind(ephemeral)?;
         for (listen, kind, limit) in [
             (
                 ephemeral,
@@ -787,12 +783,15 @@ mod tests {
                 EPHEMERAL_BIND_RETRIES + 1,
             ),
             (ephemeral, io::ErrorKind::PermissionDenied, 1),
-            (fixed, io::ErrorKind::AddrInUse, 1),
+            (fixed.local_addr()?, io::ErrorKind::AddrInUse, 1),
         ] {
             let mut attempts = 0;
             let error = bind_pair(
                 listen,
-                |address| bind_udp(address, None),
+                |address| match address.port() {
+                    0 => bind_udp(address, None),
+                    _ => fixed.try_clone(),
+                },
                 |_| {
                     attempts += 1;
                     assert!(attempts <= limit, "unexpected extra bind attempt");
@@ -850,7 +849,7 @@ mod tests {
                 .expect("upstream send");
         });
 
-        let (service, map) = start_service(vec![Upstream::Udp(upstream_addr)]).await;
+        let (service, map) = start_service(format!("udp://{upstream_addr}")).await;
         let response = query(&service).await;
         assert_eq!(response.answers.len(), 1);
         assert_eq!(
@@ -883,7 +882,7 @@ mod tests {
             stream.write_all(&response).await.expect("response");
         });
 
-        let (service, _) = start_service(vec![Upstream::Tcp(upstream_addr)]).await;
+        let (service, _) = start_service(format!("tcp://{upstream_addr}")).await;
         let response = query(&service).await;
         assert_eq!(response.answers.len(), 1);
 
@@ -893,9 +892,14 @@ mod tests {
 
     #[tokio::test]
     async fn retries_truncated_udp_over_tcp() {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.expect("udp bind");
-        let upstream_addr = udp.local_addr().expect("udp addr");
-        let tcp = TcpListener::bind(upstream_addr).await.expect("tcp bind");
+        let (upstream_addr, udp, tcp) = bind_pair(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            |address| bind_udp(address, None),
+            |address| bind_tcp(address, None),
+        )
+        .expect("upstream bind");
+        let udp = UdpSocket::from_std(udp).expect("udp socket");
+        let tcp = TcpListener::from_std(tcp).expect("tcp listener");
 
         let udp_task = tokio::spawn(async move {
             let mut buffer = [0u8; 1500];
@@ -920,7 +924,7 @@ mod tests {
             stream.write_all(&response).await.expect("response");
         });
 
-        let (service, _) = start_service(vec![Upstream::Udp(upstream_addr)]).await;
+        let (service, _) = start_service(format!("udp://{upstream_addr}")).await;
         let response = query(&service).await;
         assert_eq!(response.answers.len(), 1);
 
