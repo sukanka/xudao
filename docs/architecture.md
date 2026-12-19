@@ -37,7 +37,7 @@ Linux requires **6.18 or newer**; older kernels are unsupported and untested.
 
 - Unrooted devices use `VpnService`; this path has no kernel-version gate beyond
   what Android itself requires.
-- Keep `minSdk` low (24 provisional) and guard newer APIs with
+- The Android client uses `minSdk` 24. Guard newer APIs with
   `Build.VERSION.SDK_INT`. Do not raise `minSdk` merely to simplify code.
 - Rooted devices use eBPF as the primary datapath. GKI 6.1 is the baseline for the
   eBPF variant; validate BTF and SELinux policy on real devices.
@@ -193,12 +193,15 @@ and rooted Android support remain future work.
 
 ### 5.1 Unrooted: VpnService
 
-The Kotlin `:vpn` library handles consent, per-app policy and foreground service
-lifecycle. It lends the nonblocking TUN to the JNI owner after registering socket
-protection and optional UID lookup. One Rust worker forwards TCP, UDP and DNS
-using an app-private profile. With DNS enabled, protected TCP and UDP sockets carry
-port 53 traffic to the embedded loopback listener. Reload, stats and terminal events belong to one
-service generation. Device qualification is pending.
+The native Compose client (`io.xudao.android`) uses the Kotlin `:vpn` library
+for consent, per-app policy and foreground service lifecycle. It lends the
+nonblocking TUN to the JNI owner after registering socket protection and optional
+UID lookup. One Rust worker forwards TCP, UDP and DNS using an app-private
+profile. With DNS enabled, protected TCP and UDP sockets carry port 53 traffic to
+the embedded loopback listener. Reload, stats and terminal events belong to one
+service generation. CI covers API 24 and API 34 x86_64 emulator instrumentation.
+Broader Android emulator/device qualification, including real-device 16 KB
+loading plus battery and throughput measurements, remains pending.
 [Packet forwarder](android-forwarder.md) · [Private VPN configuration](android-private-config.md) · [TCP adapter](android-tcp.md) · [Service library](android-service.md) · [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
 
 ```mermaid
@@ -469,6 +472,10 @@ TCP DIRECT is implemented in ADR 0039 and exercised by the privileged local
 fixture. An opt-in eBPF UDP socket datapath delivers captured UDP without a TUN
 (ADR 0048). TC redirect, the full rule subset, flow/NAT state, Android GKI 6.1
 device and root-helper support, and forwarding CPU qualification remain.
+The unrooted Android `VpnService` path and native Compose client are implemented.
+CI covers a narrow API 24/API 34 x86_64 emulator gate. Broader Android
+emulator/device qualification, including real-device 16 KB loading, battery, and
+throughput measurements, remains pending.
 [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md)
 
 ### Phase 0 — Bootstrap
@@ -483,28 +490,33 @@ config reload is atomic; CI is green.
 
 ### Phase 1 — Transparent vertical slice
 
-TPROXY and TUN backends on Linux, Android `VpnService` vertical slice, lwIP
-netstack, SS-2022 outbound, DNS interception/fake-IP, original-destination
-fidelity, UDP relay, basic rules and groups. eBPF DIRECT slice with a documented
-result.
+Implemented baseline: TPROXY and TUN backends on Linux, the Android
+`VpnService` vertical slice, native Compose client, SS-2022 outbound,
+DNS interception/fake-IP, original-destination fidelity, UDP relay, basic rules
+and groups, and the initial eBPF DIRECT slices. Android currently uses `smoltcp`
+for bring-up. The production netstack choice remains open.
 
-Exit: LAN and local traffic are transparently proxied on a supported Linux kernel;
-Android proxies device traffic without root; netns e2e covers TCP, UDP, DNS, IPv6.
+Current status: LAN and local traffic are transparently proxied on a supported
+Linux kernel, and Android proxies device traffic without root. The Linux netns
+e2e suite and API 24/API 34 x86_64 instrumentation cover their respective
+integration scopes.
 
 ### Phase 2 — Protocol and configuration parity
 
-VMess, VLESS, Trojan, WebSocket, HTTP/2, gRPC, multiplexing, TLS; GEOIP/GEOSITE,
-rule sets, logical rules, process/UID matching; subscriptions; DoH/DoT; sniffing;
-fallback/load-balance groups; mihomo config corpus.
+Implemented for the documented subset: VMess, VLESS, Trojan, WebSocket, HTTP/2,
+gRPC, multiplexing, TLS, GEOIP/GEOSITE, rule sets, logical rules, process/UID
+matching, subscriptions, DoH/DoT, sniffing, fallback/load-balance groups, and
+mihomo configuration compatibility.
 
-Exit: curated mihomo configs load with documented deviations; wire interop passes
-against reference peers.
+Current status: documented configurations load with documented deviations.
+Broader mihomo compatibility and wire interop coverage remain.
 
 ### Phase 3 — eBPF production path
 
-TC redirect, kernel rule subset, real-direct bypass, DNS/domain association,
-process matching, full-cone UDP NAT, atomic rule-map reload, capability/cleanup
-hardening, Android GKI 6.1 variant and root helper.
+Remaining work includes TC redirect, the full kernel rule subset, real-direct
+bypass, DNS/domain association, process matching, full-cone UDP NAT, atomic
+rule-map reload, capability/cleanup hardening, Android GKI 6.1 device/VM
+validation, the root helper, and forwarding CPU/performance qualification.
 
 Exit: direct forwarding stays in the kernel on Linux; rooted Android uses eBPF;
 fallback to TPROXY is automatic and observable.
@@ -515,24 +527,24 @@ TUIC v5 supports TCP streams and native UDP relay. [TUIC v5](tuic-v5.md)
 
 The opt-in SSH TCP outbound requires host-key pins. [ADR 0030](adr/0030-ssh-outbound.md)
 
-WireGuard, Reality/uTLS, SS plugins, fuzzing, security review,
-Android productization, APK packaging, and final tuning remain on the roadmap.
+WireGuard, Reality/uTLS, SS plugins, fuzzing, security review, Android
+release/distribution packaging, broader device qualification including
+real-device 16 KB loading, and final performance tuning remain on the roadmap.
+The CI debug APK is a test artifact and does not complete product release.
 Hysteria2 is available, and Debian, Arch, and RPM recipes package a prebuilt
 Linux binary.
 [Linux distribution packages](packaging-linux.md)
 
 ## 12. Open decisions
 
-1. Android `minSdk`, application ID, and UI stack.
-2. Rooted Android delivery: helper binary vs Magisk module; SELinux policy and
+1. Rooted Android delivery: helper binary vs Magisk module; SELinux policy and
    device validation matrix.
-3. TUN netstack: lwIP vs gVisor after benchmarks; `smoltcp` remains bring-up only.
-4. Final TOML schema and mihomo YAML compatibility coverage.
-5. Control API compatibility level: read-only first vs full dashboard parity.
-6. Process matching on Android: UID/per-app only, or command-line matching where
+2. TUN netstack: lwIP vs gVisor after benchmarks; `smoltcp` remains bring-up only.
+3. Final TOML schema and mihomo YAML compatibility coverage.
+4. Control API compatibility level: read-only first vs full dashboard parity.
+5. Process matching on Android: UID/per-app only, or command-line matching where
    SELinux permits.
-7. `io_uring` adoption on Linux.
-8. GPL-3.0-only vs GPL-3.0-or-later (currently assumed only).
+6. `io_uring` adoption on Linux.
 
 ## 13. References
 

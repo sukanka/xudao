@@ -5,9 +5,10 @@ short: project facts and non-negotiable rules only. Plans, commands, and design
 details live under `docs/`.
 
 > **Status: early development.** The userspace proxy pipeline and the Linux
-> hybrid TPROXY/TUN datapath are implemented; eBPF, broader protocol support,
-> and the Android app are in progress. See `README.md` for the current feature
-> list.
+> hybrid TPROXY/TUN datapath are implemented. The native Compose Android client
+> and unrooted `VpnService` path are implemented. Production eBPF, rooted
+> Android, device qualification, and broader protocol support remain in
+> progress. See `README.md` for the current feature list.
 
 ## Project
 

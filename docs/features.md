@@ -144,9 +144,12 @@
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - Additional VLESS REALITY modes and XTLS flows, legacy/non-AEAD VMess, and
   sharing one VLESS XUDP connection among multiple UDP flows.
-- Android host APK packaging and device validation. Protected mode blocks
-  TUIC v5 and remote provider downloads. Proxied DNS needs a
-  dialer eligible for the selected route.
+- Android release/distribution packaging, broader device qualification, and
+  real-device 16 KB native-library loading qualification remain pending. The CI
+  debug APK and API 24/API 34 x86_64 emulator instrumentation gate are test
+  artifacts and do not complete product release or device coverage. Protected
+  mode blocks TUIC v5 and remote provider downloads. Proxied DNS needs a dialer
+  eligible for the selected route.
 - Full Clash dashboard parity.
 
 ## UDP support

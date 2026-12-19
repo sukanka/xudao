@@ -118,8 +118,9 @@
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - 其他 VLESS REALITY 模式和 XTLS `flow`、旧版或非 AEAD VMess，以及在一条 VLESS XUDP 连接上复用多个 UDP 流。
-- Android 宿主 APK 打包和真机验证。保护模式会
-  阻止 TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
+- Android 发布/分发打包、更广泛的设备资格验证，以及真机 16 KB 原生库加载资格验证仍待完成。
+  CI debug APK 和 API 24/API 34 x86_64 模拟器插桩门禁只是测试产物，不能代表产品发布完成或真机覆盖。
+  保护模式会阻止 TUIC v5 和远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 
 ## UDP 支持
