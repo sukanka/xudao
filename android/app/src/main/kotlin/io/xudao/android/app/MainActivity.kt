@@ -123,6 +123,9 @@ private fun AppShell(state: AppState, vm: AppViewModel) {
 
     var tab by rememberSaveable { mutableStateOf(Tab.DASHBOARD) }
     var detail by rememberSaveable { mutableStateOf<Detail?>(null) }
+    // Group pages are heavy, so fetch them only while the dashboard or proxies are in view.
+    val groupsVisible = detail == null && (tab == Tab.DASHBOARD || tab == Tab.PROXIES)
+    LaunchedEffect(groupsVisible, vm) { vm.showGroups(groupsVisible) }
     val screens = rememberSaveableStateHolder()
     val connect = rememberConnect(vm)
     val connections = { detail = Detail.CONNECTIONS }

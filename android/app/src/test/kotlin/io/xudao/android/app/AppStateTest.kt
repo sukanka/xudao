@@ -71,4 +71,53 @@ class AppStateTest {
         assertEquals(Issue.E_INTERNAL, Issue.from("https://example.org/private"))
         assertEquals(Issue.E_INTERNAL, Issue.from(999))
     }
+
+    @Test
+    fun pollScheduleFetchesGroupsOnlyWhileVisibleAndOnEntry() {
+        val schedule = PollSchedule()
+        assertFalse(schedule.groupsDue(0))
+        schedule.showGroups(true)
+        assertTrue(schedule.groupsDue(0))
+        schedule.groupsRefreshed(0)
+        assertFalse(schedule.groupsDue(4_999))
+        assertTrue(schedule.groupsDue(5_000))
+        schedule.showGroups(false)
+        assertFalse(schedule.groupsDue(10_000))
+        schedule.showGroups(true)
+        assertTrue(schedule.groupsDue(10_000))
+    }
+
+    @Test
+    fun engineFailuresBackOffIndependentlyAndSessionResetRequestsAgain() {
+        val schedule = PollSchedule()
+        schedule.showGroups(true)
+        schedule.showConnections(true)
+        schedule.dashboardFailed(1_000)
+        schedule.groupsFailed(1_000)
+        schedule.connectionsFailed(1_000)
+        assertFalse(schedule.dashboardDue(1_001))
+        assertFalse(schedule.groupsDue(1_001))
+        assertFalse(schedule.connectionsDue(1_001))
+        assertTrue(schedule.groupsDue(6_000))
+        assertTrue(schedule.connectionsDue(6_000))
+        // A dashboard success must not advance the group or connection retry.
+        schedule.dashboardRefreshed()
+        assertTrue(schedule.dashboardDue(6_000))
+        assertFalse(schedule.groupsDue(5_999))
+        assertFalse(schedule.connectionsDue(5_999))
+        // A new session makes visible pages due immediately without losing visibility.
+        schedule.reset()
+        assertTrue(schedule.dashboardDue(0))
+        assertTrue(schedule.groupsDue(0))
+        assertTrue(schedule.connectionsDue(0))
+        schedule.showGroups(false)
+        assertFalse(schedule.groupsDue(0))
+    }
+
+    @Test
+    fun clearSessionDropsLoadedGroups() {
+        val state = AppState(groupsLoaded = true, groups = listOf(ProxyGroup("G", "select", "a", null, emptyList())))
+        assertTrue(state.clearSession().groups.isEmpty())
+        assertFalse(state.clearSession().groupsLoaded)
+    }
 }

@@ -353,7 +353,7 @@ private fun ProxyStatus(state: AppState) {
         VpnLifecycleState.STOPPING -> R.string.monitor_stopping to null
         VpnLifecycleState.ERROR -> R.string.monitor_error to R.string.monitor_proxies_offline
         VpnLifecycleState.STOPPED -> R.string.monitor_offline to R.string.monitor_proxies_offline
-        VpnLifecycleState.RUNNING -> if (state.dashboard == null) R.string.monitor_groups_loading to null
+        VpnLifecycleState.RUNNING -> if (!state.groupsLoaded) R.string.monitor_groups_loading to null
             else R.string.monitor_groups_empty to R.string.monitor_groups_hint
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
