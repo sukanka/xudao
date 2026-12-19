@@ -71,6 +71,39 @@ status 77. Invalid inputs, a wrong ABI, path mismatch, and workload failures
 produce a nonzero exit. Use results only when the output has a final
 `complete` record and the command exits successfully.
 
+### Scheduled CI run
+
+`.github/workflows/ebpf-benchmark.yml` runs this benchmark weekly and by manual
+dispatch on the trusted `xudao-netns` runner. It is measurement-only: the
+workflow is not a `workflow_call` target and is not part of the Release
+workflow's `publish` needs, so its result neither blocks nor delays nightly or
+stable publishing. The job refuses any ref other than `refs/heads/master`;
+pull requests and feature-branch dispatches never reach the privileged runner.
+
+The workflow checks the same privileged prerequisites as the functional netns
+job, builds and verifies the generic eBPF object, then builds a release binary
+with `XUDAO_EBPF_OBJECT` pointing at that object and verifies the embedded
+bytes. It does not build or run the Android GKI variant. It then runs:
+
+```sh
+sudo python3 -B tests/netns/ebpf_bench.py --run \
+  --bin "$PWD/target/release/xudao" --candidate-abi 3 \
+  --iterations 3 --sizes 64 512 1400 --seconds 2 --warmup 0.5 \
+  --pps 10000 --short-requests 64 --drain 0.25 --timeout 0.5 \
+  > ebpf-benchmark.jsonl 2> ebpf-benchmark.log
+```
+
+The artifact `ebpf-benchmark-<run>-<attempt>` keeps the JSONL samples, the
+stderr log, and `benchmark-env.txt` with the commit, kernel, CPU model,
+frequency governor, tool versions, and binary hashes for 30 days. The job
+summary repeats the environment metadata and the run result. A nonzero exit,
+an exit-77 skip, malformed JSON, or JSONL that does not end with a `complete`
+record fails the workflow; the artifact is still uploaded so the reason stays
+available. The fixed profile is deliberately short and fixed. It does not
+enforce a throughput target or a 5% regression threshold; those decisions still
+require the dedicated-host repeats described under
+[Qualification pending](#qualification-pending).
+
 ## Fixture and workloads
 
 Each trial creates fresh anonymous client, router, and WAN namespaces. The

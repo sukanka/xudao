@@ -608,9 +608,21 @@ run `.github/workflows/ci.yml` directly.
   Kotlin/JVM tests, assembles the APK, and runs instrumentation on API 24 and
   API 34 x86_64. The instrumentation script grants `ACTIVATE_VPN` on both and
   `START_FOREGROUND` only from API 28, where that app-op exists.
-- Performance: criterion microbenchmarks are compile-checked in CI; nightly
-  throughput runs on a fixed machine are still pending. Regressions above 5%
-  need justification.
+- Performance: criterion microbenchmarks are compile-checked in CI. The
+  independent `.github/workflows/ebpf-benchmark.yml` workflow runs a fixed ABI 3
+  benchmark profile weekly and by manual dispatch on the trusted `xudao-netns`
+  runner. It has no pull-request trigger, refuses any ref other than
+  `refs/heads/master`, and is neither a `workflow_call` target nor a dependency
+  of the Release workflow's `publish` job, so it never gates nightly or stable
+  artifacts. Each run builds and verifies the generic eBPF object and a release
+  binary with that object embedded, then uploads the newline-delimited JSON
+  samples, stderr log and environment metadata for 30 days. Benchmark errors,
+  including an exit-77 skip, fail the workflow instead of reporting success.
+  These runs are measurement-only evidence for the dedicated-host repeat and
+  the 5% regression decision; the fixed-host throughput gate and full
+  forwarding CPU measurements remain pending. Regressions above 5% need
+  justification.
+  The zh-CN translation of this CI matrix update is pending.
 
 ## 14. Performance methodology
 

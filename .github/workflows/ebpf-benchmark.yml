@@ -1,0 +1,216 @@
+# Linux eBPF datapath benchmark. This workflow is measurement-only: it records
+# hybrid TPROXY/TUN and eBPF ABI 3 results so the dedicated-host and 5%
+# regression decisions can be made from evidence. It is not a release gate and
+# must never appear in the Release workflow's `publish` needs.
+#
+# Keep this workflow out of pull-request paths. The self-hosted runner group
+# must only expose xudao-netns to trusted branches and callers; the job guard
+# below is a second line of defence, not the only one.
+name: Linux eBPF benchmark
+
+on:
+  schedule:
+    # Weekly, one hour after the functional netns verification.
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The benchmark needs an exclusive privileged runner and is not time-critical.
+concurrency:
+  group: linux-ebpf-benchmark
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: Linux eBPF benchmark (trusted xudao-netns runner)
+    # Scheduled runs and manual dispatches use master. Refuse feature-branch
+    # and tag dispatches so a modified caller cannot reach the privileged
+    # runner.
+    if: github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, linux, x64, xudao-netns]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check privileged prerequisites
+        run: |
+          set -eu
+          test "$(id -u)" -ne 0 || { echo 'Run Cargo as a non-root user' >&2; exit 1; }
+          kernel=$(uname -r)
+          major=${kernel%%.*}
+          rest=${kernel#*.}
+          minor=${rest%%.*}
+          if [ "$major" -lt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -lt 18 ]; }; then
+            echo "kernel $kernel is older than the required 6.18" >&2
+            exit 1
+          fi
+          test -r /sys/kernel/btf/vmlinux || {
+            echo "kernel BTF (/sys/kernel/btf/vmlinux) is required" >&2
+            exit 1
+          }
+          test -c /dev/net/tun || { echo '/dev/net/tun is required' >&2; exit 1; }
+          for tool in bpftool ethtool ip mount nft nsenter prlimit python3 setpriv \
+                      ss sudo sysctl taskset timeout unshare; do
+            command -v "$tool" >/dev/null || {
+              echo "$tool is required" >&2
+              exit 1
+            }
+          done
+          unshare --map-root-user --net -- true
+          if [ "$(nproc)" -lt 3 ]; then
+            echo 'three available CPUs are required for client, router and peer pinning' >&2
+            exit 1
+          fi
+      - uses: ./.github/actions/rust-nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ebpf-benchmark
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+      - name: Build and verify the generic eBPF object
+        run: |
+          cargo xtask ebpf build
+          cargo xtask ebpf verify
+      - name: Build and verify the release binary
+        env:
+          XUDAO_EBPF_OBJECT: ${{ github.workspace }}/target/ebpf/xudao-ebpf.o
+        run: |
+          set -eu
+          cargo build --locked --release -p xudao
+          sh packaging/common/verify-ebpf-object.sh embedded \
+            "$XUDAO_EBPF_OBJECT" target/release/xudao
+      - name: Record environment metadata
+        run: |
+          set -eu
+          {
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "event=$GITHUB_EVENT_NAME"
+            echo "ref=$GITHUB_REF"
+            echo "commit=$GITHUB_SHA"
+            echo "kernel=$(uname -r)"
+            echo "uname=$(uname -a)"
+            echo "nproc=$(nproc)"
+            echo "cpu_affinity=$(taskset -pc $$ 2>/dev/null || echo unavailable)"
+            echo "cpu_model=$(awk -F: '/^(model name|Hardware)/ { sub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo)"
+            echo "cpu_governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unavailable)"
+            echo "python=$(python3 --version 2>&1)"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            echo "ip=$(ip -Version)"
+            echo "tc=$(tc -Version)"
+            echo "nft=$(nft --version)"
+            echo "ethtool=$(ethtool --version 2>&1 | head -n 1)"
+            echo "bpftool=$(bpftool version)"
+            echo "xudao_sha256=$(sha256sum target/release/xudao | awk '{ print $1 }')"
+            echo "ebpf_object_sha256=$(sha256sum target/ebpf/xudao-ebpf.o | awk '{ print $1 }')"
+          } | tee benchmark-env.txt
+      - name: Run the measurement-only eBPF benchmark
+        run: |
+          set -o pipefail
+          set +e
+          # The runner user owns the workspace, so the redirects stay
+          # unprivileged and only the benchmark process runs as root.
+          # shellcheck disable=SC2024
+          sudo -n python3 -B tests/netns/ebpf_bench.py --run \
+            --bin "$PWD/target/release/xudao" \
+            --candidate-abi 3 \
+            --iterations 3 \
+            --sizes 64 512 1400 \
+            --seconds 2 \
+            --warmup 0.5 \
+            --pps 10000 \
+            --short-requests 64 \
+            --drain 0.25 \
+            --timeout 0.5 \
+            > ebpf-benchmark.jsonl 2> ebpf-benchmark.log
+          status=$?
+          set -e
+          cat ebpf-benchmark.log >&2 || true
+          case "$status" in
+            0) ;;
+            77)
+              echo '::error::eBPF benchmark skipped (exit 77); runner prerequisites are missing or unusable' >&2
+              exit 1
+              ;;
+            *)
+              echo "::error::eBPF benchmark failed with exit status $status" >&2
+              exit "$status"
+              ;;
+          esac
+          python3 - <<'PY'
+          import json
+          import sys
+
+          records = []
+          with open('ebpf-benchmark.jsonl', encoding='utf-8') as stream:
+              for number, line in enumerate(stream, 1):
+                  if not line.strip():
+                      continue
+                  try:
+                      records.append(json.loads(line))
+                  except json.JSONDecodeError as error:
+                      sys.exit(f'ebpf-benchmark.jsonl line {number} is not JSON: {error}')
+          if not records:
+              sys.exit('ebpf-benchmark.jsonl is empty')
+          if records[0].get('record') != 'metadata':
+              sys.exit('ebpf-benchmark.jsonl must start with a metadata record')
+          if records[-1].get('record') != 'complete':
+              sys.exit('ebpf-benchmark.jsonl must end with a complete record')
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ebpf-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ebpf-benchmark.jsonl
+            ebpf-benchmark.log
+            benchmark-env.txt
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Summarize the benchmark
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          artifact="ebpf-benchmark-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          {
+            echo '## Linux eBPF benchmark (measurement-only)'
+            echo
+            echo '| Field | Value |'
+            echo '| --- | --- |'
+            echo "| Result | **$JOB_STATUS** |"
+            echo "| Commit | \`$GITHUB_SHA\` |"
+            echo "| Ref | \`$GITHUB_REF\` |"
+            echo "| Event | \`$GITHUB_EVENT_NAME\` |"
+            echo "| Run | $RUN_URL |"
+            echo "| Artifact | \`$artifact\` |"
+            echo '| Profile | ABI 3 candidate, 3 iterations, sizes 64/512/1400, 2 s windows, 10k pps |'
+            echo '| Gate | measurement-only; not part of nightly or stable publishing |'
+            echo
+            echo '### Environment'
+            echo
+            echo '```'
+            cat benchmark-env.txt 2>/dev/null || echo 'environment metadata unavailable'
+            echo '```'
+            if [ -f ebpf-benchmark.jsonl ] && [ -s ebpf-benchmark.jsonl ]; then
+              echo
+              echo "Raw newline-delimited JSON is in \`ebpf-benchmark.jsonl\`; progress and"
+              echo "any skip or failure reason is in \`ebpf-benchmark.log\`. Review results"
+              echo "only when the run succeeded and the JSONL ends with \`complete\`."
+            else
+              echo
+              echo 'No benchmark JSONL was produced. Inspect the job log and artifact.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report a failed benchmark
+        if: failure()
+        run: |
+          echo '::error::Linux eBPF benchmark failed; this is a measurement run and does not block nightly or stable releases.'
