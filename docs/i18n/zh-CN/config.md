@@ -81,7 +81,8 @@ xudao check --offline --strict -f xudao.toml
 [引用的 YAML](#引用单个-mihomo-yaml-文件)。取值为 1 到 65536 的整数，默认值为 8192。
 启动时，Linux 守护进程将默认值或配置值限制在 `max(1, floor(soft RLIMIT_NOFILE / 4))` 以内。
 例如，软限制为 1024 时最多允许 256 个会话。添加、修改或删除该设置都需要重启。
-Android VPN 会忽略该设置并发出警告。
+Android VPN 会将 1 到 1024 的显式值映射到用户态 TCP adapter 的活动流上限。
+超过 1024 的值会在私有配置验证时返回 `E_CONFIG`。
 
 混合、HTTP、SOCKS5 和透明 TCP 监听器共用这一上限，覆盖转发 TPROXY、本机 REDIRECT
 和专用 TCP 套接字。接收连接后先申请名额，再启动处理任务。名额用尽时立即关闭超额连接，

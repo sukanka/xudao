@@ -140,6 +140,7 @@ struct Reload {
 pub struct AndroidForwarder {
     profiles: Option<config::ProfileLoader>,
     active_profile: PathBuf,
+    tcp_limits: TcpLimits,
     dns: Option<SocketAddr>,
     stats: Option<mpsc::Sender<StatsRequest>>,
     reloads: mpsc::Sender<Reload>,
@@ -174,13 +175,15 @@ impl AndroidForwarder {
     ) -> Result<(Self, Startup), ForwarderError> {
         let (profiles, loaded) = config::ProfileLoader::open(private_dir, path, mtu)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
+        let tcp_limits = config::tcp_limits(&loaded.config, options.tcp_limits)
+            .map_err(|error| ForwarderError::from_code(error.code()))?;
         let engine = Arc::new(
             Engine::new_protected(loaded.config, options.sockets.clone())
                 .map_err(ForwarderError::core)?,
         );
         let tcp = TcpAdapter::new(
             mtu as usize,
-            options.tcp_limits,
+            tcp_limits,
             engine.clone(),
             options.owner_uid.clone(),
         )
@@ -220,6 +223,7 @@ impl AndroidForwarder {
         let forwarder = Self {
             profiles: Some(profiles),
             active_profile: path.to_owned(),
+            tcp_limits,
             dns: None,
             stats: Some(stats),
             reloads,
@@ -286,6 +290,11 @@ impl AndroidForwarder {
             .ok_or(ForwarderError::NotRunning)?
             .load(path)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
+        let tcp_limits = config::tcp_limits(&loaded.config, self.tcp_limits)
+            .map_err(|error| ForwarderError::from_code(error.code()))?;
+        if tcp_limits.max_flows != self.tcp_limits.max_flows {
+            return Err(ForwarderError::RestartRequired);
+        }
         let (reply, result) = sync::sync_channel(1);
         let same_profile = self.active_profile == path;
         self.reloads

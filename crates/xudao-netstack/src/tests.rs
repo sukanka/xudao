@@ -10,6 +10,18 @@ use super::*;
 
 const MTU: usize = 1500;
 
+#[test]
+fn validates_tcp_limits_against_stack_bounds() {
+    let mut limits = TcpLimits::default();
+    assert!(limits.validate().is_ok());
+
+    limits.max_flows = MAX_TCP_FLOWS + 1;
+    assert!(matches!(limits.validate(), Err(TcpConfigError::Limits)));
+    limits.max_flows = 1;
+    limits.new_flows_per_second = MAX_TCP_NEW_FLOWS_PER_SECOND + 1;
+    assert!(matches!(limits.validate(), Err(TcpConfigError::Limits)));
+}
+
 fn wire(
     tuple: Tuple,
     control: TcpControl,

@@ -24,17 +24,20 @@ join the pump's descriptor workers, and await `TcpAdapter::stop` to join
 remaining handler tasks. [Descriptor ownership](android-native.md)
 
 By default, one adapter allows 256 socket rows and 128 admissions in a rolling
-second. Half-open rows expire after 10 seconds and established sockets expire
-after 120 seconds without peer activity. Each socket has 16 KiB receive and
-transmit buffers. Each stream bridge has 16 KiB per direction and a 16 KiB
-receive reserve for draining on close. The egress queue holds 32 MTU-sized
-packets. Congestion in the handler's receive direction leaves bytes in the
-TCP receive buffer, so smoltcp advertises the available window. TCP checksums,
-IPv4 header checksums and exact packet lengths are verified. Fragments, IPv6
-extension headers, and unsupported transports are dropped. Valid unmatched
-TCP input follows smoltcp reset handling, including rejection at the flow and
-admission caps. A task error resets its connection. Stop cancels local flows
-and discards remaining egress.
+second. An Android private profile can set `general.max_tcp_connections` or
+`max-tcp-connections` from 1 through 1024 to override the live-flow cap. Values
+above 1024 fail validation, and changing the effective cap requires a restart.
+The new-flow rate and timeouts remain 128 per second, 10 seconds for the
+handshake, and 120 seconds for idle established sockets. Each socket has 16 KiB
+receive and transmit buffers. Each stream bridge has 16 KiB per direction and a
+16 KiB receive reserve for draining on close. The egress queue holds 32 MTU-sized
+packets. Congestion in the handler's receive direction leaves bytes in the TCP
+receive buffer, so smoltcp advertises the available window. TCP checksums, IPv4
+header checksums and exact packet lengths are verified. Fragments, IPv6
+extension headers, and unsupported transports are dropped. Valid unmatched TCP
+input follows smoltcp reset handling, including rejection at the flow and
+admission caps. A task error resets its connection. Stop cancels local flows and
+discards remaining egress.
 
 With embedded DNS enabled, the forwarder relays TCP/53 to the local DNS listener
 through a protected socket, preserving DNS length framing. With DNS disabled,
@@ -49,7 +52,9 @@ requires Linux with `/dev/net/tun`, user and network namespaces, `unshare`,
 `ip`, and `timeout`. Kernel TCP clients connect through a dual-stack TUN. The
 fixture checks the original tuple and UID lookup, then the embedded core uses
 the sniffed HTTP host and UID to select DIRECT. A loopback server checks the
-request bytes and observes both client half-close and cancellation on stop.
+request bytes and observes both client half-close and cancellation on stop. The
+host tests also check private-profile TCP limit mapping, the 1024-flow boundary,
+and restart behavior for an effective limit change.
 
 ```sh
 cargo fmt --all -- --check

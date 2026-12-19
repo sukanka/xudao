@@ -28,8 +28,8 @@ use stream::{BUFFER_BYTES, Bridge};
 
 const MIN_MTU: usize = 1280;
 const MAX_MTU: usize = u16::MAX as usize;
-const MAX_FLOWS: usize = 1024;
-const MAX_NEW_FLOWS: usize = 1024;
+pub const MAX_TCP_FLOWS: usize = 1024;
+pub const MAX_TCP_NEW_FLOWS_PER_SECOND: usize = 1024;
 const ADMISSION_WINDOW: Duration = Duration::from_secs(1);
 const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
 
@@ -70,6 +70,21 @@ impl TcpConfigError {
             Self::Mtu(_) | Self::Limits => 1,
             Self::Interface => 11,
         }
+    }
+}
+
+impl TcpLimits {
+    /// Validate limits against the bounded smoltcp adapter contract.
+    pub fn validate(&self) -> Result<(), TcpConfigError> {
+        let timeouts = Duration::from_millis(1)..=MAX_TIMEOUT;
+        if !(1..=MAX_TCP_FLOWS).contains(&self.max_flows)
+            || !(1..=MAX_TCP_NEW_FLOWS_PER_SECOND).contains(&self.new_flows_per_second)
+            || !timeouts.contains(&self.handshake_timeout)
+            || !timeouts.contains(&self.idle_timeout)
+        {
+            return Err(TcpConfigError::Limits);
+        }
+        Ok(())
     }
 }
 
@@ -171,14 +186,7 @@ impl SmoltcpNetStack {
         if !(MIN_MTU..=MAX_MTU).contains(&mtu) {
             return Err(TcpConfigError::Mtu(mtu));
         }
-        let timeouts = Duration::from_millis(1)..=MAX_TIMEOUT;
-        if !(1..=MAX_FLOWS).contains(&limits.max_flows)
-            || !(1..=MAX_NEW_FLOWS).contains(&limits.new_flows_per_second)
-            || !timeouts.contains(&limits.handshake_timeout)
-            || !timeouts.contains(&limits.idle_timeout)
-        {
-            return Err(TcpConfigError::Limits);
-        }
+        limits.validate()?;
         let mut packets = PacketQueue::new(mtu);
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = rand::random();

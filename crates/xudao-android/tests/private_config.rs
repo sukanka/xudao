@@ -78,7 +78,7 @@ listen = '0.0.0.0:1053'
     assert_eq!(tun.dns_hijack, ["tcp://any:53"]);
     assert!(config.inbounds.is_empty() && config.api.is_none() && config.routing_mark.is_none());
     assert_eq!(config.ebpf, EbpfConfig::default());
-    assert_eq!(config.max_tcp_connections, None);
+    assert_eq!(config.max_tcp_connections, Some(32));
     assert_eq!(config.interface_name, None);
     assert_eq!(config.find_process_mode, Some(FindProcessMode::Always));
     assert!(config.dns.enable);
@@ -93,7 +93,6 @@ listen = '0.0.0.0:1053'
         "dns-hijack",
         "inbound",
         "control API",
-        "max-tcp-connections",
         "network interface",
     ] {
         assert!(
@@ -113,7 +112,7 @@ listen = '0.0.0.0:1053'
 }
 
 #[test]
-fn private_mihomo_ignores_linux_only_settings_before_checking_device_names() {
+fn private_mihomo_maps_tcp_limit_before_checking_device_names() {
     let root = tempdir().unwrap();
     let path = root.path().join("private.yaml");
     write_private(
@@ -122,16 +121,14 @@ fn private_mihomo_ignores_linux_only_settings_before_checking_device_names() {
     );
     let loaded = load(root.path(), &path, 1500).expect("VpnService selects the interface");
     assert_eq!(loaded.config.interface_name, None);
-    assert_eq!(loaded.config.max_tcp_connections, None);
+    assert_eq!(loaded.config.max_tcp_connections, Some(1));
     assert_eq!(loaded.config.ebpf, EbpfConfig::default());
-    for field in ["network interface", "max-tcp-connections"] {
-        assert!(
-            loaded
-                .warnings
-                .iter()
-                .any(|warning| warning.contains(field))
-        );
-    }
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("network interface"))
+    );
 }
 
 #[test]
@@ -289,6 +286,11 @@ fn reports_stable_argument_config_and_unsupported_errors() {
         ("bad.yaml", "rules: ['MATCH,unknown-target']", 2),
         ("bad.toml", "version = 1\n[tun]\nmtu = 1400", 2),
         ("bad.yaml", "tun: {mtu: 1400}", 2),
+        (
+            "bad.toml",
+            "version = 1\n[general]\nmax_tcp_connections = 1025",
+            2,
+        ),
         ("bad.yaml", "routing-mark: 0", 10),
         ("bad.toml", "version = 1\n[general]\nrouting_mark = 42", 10),
         (

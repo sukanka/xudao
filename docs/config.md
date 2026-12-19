@@ -1395,7 +1395,9 @@ Set `max_tcp_connections = 4096` under `[general]` in TOML or
 The setting accepts integers from 1 to 65536 and defaults to 8192. At startup
 the daemon caps the value at `max(1, floor(soft RLIMIT_NOFILE / 4))`.
 For example, a soft limit of 1024 allows at most 256 sessions. Adding, changing
-or removing the setting requires a restart. Android VPN ignores it with a warning.
+or removing the setting requires a restart. Android VPN maps an explicit value
+from 1 through 1024 to the userspace TCP adapter's live-flow cap. Values above
+1024 fail private-profile validation with `E_CONFIG`.
 
 Mixed, HTTP, SOCKS5 and transparent TCP listeners share one limit, including
 forwarded TPROXY, local REDIRECT and private TCP sockets. Each accepted socket

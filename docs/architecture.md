@@ -244,6 +244,11 @@ Recommendation: lwIP for production, with a small safe Rust wrapper and a dedica
 thread with bounded queues. Keep `smoltcp` as a test/bring-up implementation, not
 the performance path. Benchmark against gVisor before locking the choice.
 
+The current qualification slice first makes the Android profile's TCP flow cap
+explicit and verifies its bounded behavior on the host. [ADR 0072](adr/0072-android-netstack-qualification.md)
+records that boundary and leaves the production-netstack choice open until a
+repeatable arm64 benchmark covers throughput and resource use.
+
 ## 6. Datapath backends
 
 Linux has three ingress modes. With **explicit** proxying, applications use a

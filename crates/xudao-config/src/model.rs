@@ -1049,8 +1049,9 @@ pub struct Config {
     pub ipv6: bool,
     pub unified_delay: Option<bool>,
     pub tcp_concurrent: Option<bool>,
-    /// Linux daemon TCP admission override (1..=65536) before descriptor clamping.
-    /// `None` selects the daemon default. Android VPN profiles ignore this setting.
+    /// TCP admission override (1..=65536) before platform-specific clamping.
+    /// Linux applies descriptor clamping. Android accepts 1..=1024 and maps the
+    /// value to the VpnService adapter's live-flow cap.
     pub max_tcp_connections: Option<usize>,
     pub find_process_mode: Option<FindProcessMode>,
     pub keep_alive_idle_secs: Option<u64>,

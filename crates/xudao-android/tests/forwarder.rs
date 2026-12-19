@@ -370,6 +370,49 @@ fn mixed_packets_reach_embedded_dns_and_reload_keeps_the_listener() {
 }
 
 #[test]
+fn private_tcp_limit_caps_flows_and_requires_restart_on_change() {
+    let storage = tempfile::tempdir().unwrap();
+    let root = storage.path().join("profiles");
+    std::fs::create_dir(&root).unwrap();
+    let path = profile(&root, "max-tcp-connections: 1\nrules: ['MATCH,DIRECT']\n");
+    let (original, peer) = pair(true);
+    let (options, _, _) = options();
+    let mut engine =
+        AndroidForwarder::start(&root, &path, original.as_fd(), MTU as i32, options).unwrap();
+
+    send(
+        &peer,
+        &segment(
+            SocketAddr::from((CLIENT4, 41000)),
+            SocketAddr::from((REMOTE4, 443)),
+            TcpControl::Syn,
+            TcpSeqNumber(120),
+            None,
+            &[],
+        ),
+    );
+    send(
+        &peer,
+        &segment(
+            SocketAddr::from((CLIENT6, 41000)),
+            SocketAddr::from((REMOTE6, 443)),
+            TcpControl::Syn,
+            TcpSeqNumber(220),
+            None,
+            &[],
+        ),
+    );
+    wait_for_stats(&engine, |stats| stats.tcp.flow_limit >= 1);
+    let stats = engine.stats().unwrap();
+    assert_eq!(stats.tcp.live_flows, 1);
+    assert_eq!(stats.tcp.flow_limit, 1);
+
+    profile(&root, "max-tcp-connections: 2\nrules: ['MATCH,DIRECT']\n");
+    assert_eq!(engine.reload(&path), Err(ForwarderError::RestartRequired));
+    assert_eq!(engine.stop().unwrap().terminal, TerminalReason::Stopped);
+}
+
+#[test]
 fn failed_start_preserves_caller_descriptor_and_status_flags() {
     let root = tempfile::tempdir().unwrap();
     let path = profile(root.path(), "dns: [");

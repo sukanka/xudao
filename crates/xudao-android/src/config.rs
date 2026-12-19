@@ -12,6 +12,7 @@ use rustix::process::geteuid;
 use xudao_config::{
     Config, ConfigError, EbpfConfig, LoadedConfig, PrivateFileOpener, load_private_config,
 };
+use xudao_netstack::{MAX_TCP_FLOWS, TcpConfigError, TcpLimits};
 
 const PATH_LIMIT: usize = libc::PATH_MAX as usize;
 
@@ -85,6 +86,17 @@ impl ProfileLoader {
     }
 }
 
+pub(crate) fn tcp_limits(
+    config: &Config,
+    mut defaults: TcpLimits,
+) -> Result<TcpLimits, TcpConfigError> {
+    if let Some(max_flows) = config.max_tcp_connections {
+        defaults.max_flows = max_flows;
+    }
+    defaults.validate()?;
+    Ok(defaults)
+}
+
 fn valid_argument(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -93,6 +105,13 @@ fn valid_argument(path: &Path) -> bool {
 }
 
 fn normalize(config: &mut Config, warnings: &mut Vec<String>, mtu: u16) -> Result<(), ConfigError> {
+    if config.max_tcp_connections.is_some() {
+        tcp_limits(config, TcpLimits::default()).map_err(|_| {
+            ConfigError::Invalid(format!(
+                "general.max_tcp_connections must be in 1..={MAX_TCP_FLOWS} on Android VPN [max-tcp-connections]"
+            ))
+        })?;
+    }
     if config.routing_mark.is_some() {
         return Err(ConfigError::Unsupported(
             "Android VPN does not support routing marks".into(),
@@ -144,9 +163,6 @@ fn normalize(config: &mut Config, warnings: &mut Vec<String>, mtu: u16) -> Resul
     if config.api.take().is_some() || config.external_controller_cors.is_some() {
         config.external_controller_cors = None;
         warnings.push("Android disables the control API".into());
-    }
-    if config.max_tcp_connections.take().is_some() {
-        warnings.push("Android VPN ignores the Linux daemon's max-tcp-connections setting".into());
     }
     if config.interface_name.take().is_some() {
         warnings.push("Android VpnService selects the network interface".into());
@@ -253,4 +269,57 @@ fn check_directory(directory: &File) -> io::Result<()> {
 
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_tcp_limit_overrides_the_forwarder_default() {
+        let config = Config {
+            max_tcp_connections: Some(32),
+            ..Config::default()
+        };
+        let defaults = TcpLimits {
+            max_flows: 64,
+            ..TcpLimits::default()
+        };
+        let limits = tcp_limits(&config, defaults).expect("valid Android TCP limits");
+        assert_eq!(limits.max_flows, 32);
+        assert_eq!(limits.new_flows_per_second, defaults.new_flows_per_second);
+    }
+
+    #[test]
+    fn absent_profile_tcp_limit_keeps_the_forwarder_value() {
+        let config = Config::default();
+        let defaults = TcpLimits {
+            max_flows: 64,
+            ..TcpLimits::default()
+        };
+        assert_eq!(tcp_limits(&config, defaults).unwrap().max_flows, 64);
+    }
+
+    #[test]
+    fn profile_tcp_limit_uses_the_netstack_boundary() {
+        let accepted = Config {
+            max_tcp_connections: Some(MAX_TCP_FLOWS),
+            ..Config::default()
+        };
+        assert_eq!(
+            tcp_limits(&accepted, TcpLimits::default())
+                .expect("the Android TCP flow boundary is inclusive")
+                .max_flows,
+            MAX_TCP_FLOWS
+        );
+
+        let rejected = Config {
+            max_tcp_connections: Some(MAX_TCP_FLOWS + 1),
+            ..Config::default()
+        };
+        assert!(matches!(
+            tcp_limits(&rejected, TcpLimits::default()),
+            Err(TcpConfigError::Limits)
+        ));
+    }
 }
