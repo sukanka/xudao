@@ -572,9 +572,10 @@ run `.github/workflows/ci.yml` directly.
   flagging unrelated ignored tests.
   The zh-CN translation of the Arch and namespace CI updates is pending.
 - Linux aarch64 and musl static cross-builds remain to be added.
-- Android ABI builds, Kotlin tests, and nightly fuzzing are planned CI jobs.
-  The Android workflow runs instrumentation only on API 34 x86_64; broader
-  emulator and device coverage is still planned.
+- Nightly fuzzing and broader Android emulator and device coverage are
+  planned CI jobs. The Android workflow builds the ABI libraries, runs the
+  Kotlin/JVM tests, assembles the APK, and runs instrumentation on API 34
+  x86_64.
 - Performance: criterion microbenchmarks are compile-checked in CI; nightly
   throughput runs on a fixed machine are still pending. Regressions above 5%
   need justification.
