@@ -84,8 +84,8 @@ internal fun File.prepareBackup(previous: ByteArray): File {
     }
 }
 
-internal fun File.readPrivate(limit: Int): ByteArray = withPrivateFile { fd, _ ->
-    FileInputStream(fd).use { it.boundedBytes(limit) }
+internal fun File.readPrivate(limit: Int): ByteArray = withPrivateFile { fd, stat ->
+    FileInputStream(fd).use { it.exactBytes(stat.st_size.toInt(), limit) }
 }
 
 internal inline fun <T> File.withPrivateFile(block: (FileDescriptor, StructStat) -> T): T {

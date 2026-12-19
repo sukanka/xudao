@@ -70,6 +70,20 @@ internal fun InputStream.boundedBytes(limit: Int = PROFILE_LIMIT): ByteArray {
     return output.toByteArray()
 }
 
+internal fun InputStream.exactBytes(expected: Int, limit: Int = PROFILE_LIMIT): ByteArray {
+    checkProfile(expected in 1..limit && limit <= PROFILE_LIMIT, NativeErrorCode.CONFIG)
+    val bytes = ByteArray(expected)
+    var offset = 0
+    while (offset < expected) {
+        val count = read(bytes, offset, expected - offset)
+        checkProfile(count > 0 && count <= expected - offset, NativeErrorCode.CONFIG)
+        offset += count
+    }
+    // The file shrank if EOF came early, and grew if any byte trails the stat size.
+    checkProfile(read() == -1, NativeErrorCode.CONFIG)
+    return bytes
+}
+
 internal fun profileBytes(text: String): ByteArray {
     checkProfile(text.length in 1..PROFILE_LIMIT, NativeErrorCode.CONFIG)
     val bytes = try {
