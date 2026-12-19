@@ -224,6 +224,14 @@ Yamux 测试还验证客户端半关闭后仍能收到对端数据。
 完整测试还会验证 Trojan gRPC 的正常关闭。mihomo 发送完整消息后，即使不附带
 状态尾部标头，客户端也能读到 EOF。可通过 `MIHOMO_BIN` 指定其他二进制。
 
+独立的 [Mihomo 协议互操作工作流](../../../.github/workflows/protocol-interop.yml)
+在 GitHub-hosted runner 上仅按计划或手动触发。它下载固定的官方
+`v1.19.34` `mihomo-linux-amd64-v1.19.34.gz` 资源，并校验 SHA256
+`223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc`，然后调用现有脚本的
+`mihomo_reference_interop`、`mihomo_reference_http2_interop` 和
+`mihomo_reference_grpc_clean_close_interop`。工作流会上传互操作日志和版本元数据。
+其结果独立于 Release，不会成为 nightly 或 stable 发布门禁。
+
 VLESS 线协议测试在回环接口上比较 TCP 和 HTTP/1.1 WebSocket 的 ClientHello，
 检查证书校验、TCP 和 XUDP 回显、Vision 的 UDP/443，以及错误公钥和短 ID 的拒绝行为。测试密钥在本地生成。
 REALITY 参考测试使用 Mihomo 担任客户端和服务端。

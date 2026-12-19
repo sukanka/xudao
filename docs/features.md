@@ -276,6 +276,16 @@ The full suite checks that a Trojan gRPC stream reaches EOF after a complete
 message when mihomo closes without status trailers. Set `MIHOMO_BIN` to use a
 different binary.
 
+The independent [Mihomo protocol interop workflow](../.github/workflows/protocol-interop.yml)
+runs on a GitHub-hosted runner by schedule or manual dispatch. It downloads the
+pinned official `v1.19.34` `mihomo-linux-amd64-v1.19.34.gz` asset and verifies
+SHA256 `223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc`
+before invoking the existing script for
+`mihomo_reference_interop`, `mihomo_reference_http2_interop`, and
+`mihomo_reference_grpc_clean_close_interop`. It uploads the interop log and
+version metadata. Its result is independent of Release and does not gate
+nightly or stable publishing.
+
 The loopback VLESS wire fixture compares ClientHello captures over TCP and
 HTTP/1.1 WebSocket and checks certificate validation, TCP and XUDP echo, UDP/443 with Vision,
 and rejection of incorrect public keys and short IDs. The fixtures generate

@@ -1,0 +1,170 @@
+name: Mihomo protocol interop
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mihomo-protocol-interop
+  cancel-in-progress: false
+
+jobs:
+  interop:
+    name: Mihomo wire interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MIHOMO_VERSION: v1.19.34
+      MIHOMO_ASSET: mihomo-linux-amd64-v1.19.34.gz
+      MIHOMO_URL: https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-v1.19.34.gz
+      MIHOMO_ARCHIVE_SHA256: 223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare interop metadata
+        shell: bash
+        run: |
+          set -eu
+          log_dir="$RUNNER_TEMP/mihomo-protocol-interop"
+          mkdir -p "$log_dir"
+          : > "$log_dir/interop.log"
+          {
+            printf 'mihomo_version=%s\n' "$MIHOMO_VERSION"
+            printf 'mihomo_asset=%s\n' "$MIHOMO_ASSET"
+            printf 'mihomo_url=%s\n' "$MIHOMO_URL"
+            printf 'expected_archive_sha256=%s\n' "$MIHOMO_ARCHIVE_SHA256"
+            printf 'repository=%s\n' "$GITHUB_REPOSITORY"
+            printf 'commit=%s\n' "$GITHUB_SHA"
+            printf 'ref=%s\n' "$GITHUB_REF"
+            printf 'event=%s\n' "$GITHUB_EVENT_NAME"
+            printf 'run_url=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'focused_cases=%s\n' 'mihomo_reference_interop,mihomo_reference_http2_interop,mihomo_reference_grpc_clean_close_interop'
+          } > "$log_dir/metadata.txt"
+
+      - name: Check runner prerequisites
+        shell: bash
+        run: |
+          set -eu
+          for command in bash curl gzip openssl sha256sum; do
+            command -v "$command" >/dev/null || {
+              echo "$command is required for mihomo wire interop" >&2
+              exit 1
+            }
+          done
+          openssl version
+
+      - name: Download and verify pinned Mihomo
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="$RUNNER_TEMP/mihomo-protocol-interop"
+          archive="$RUNNER_TEMP/$MIHOMO_ASSET"
+          binary="$RUNNER_TEMP/mihomo"
+          {
+            echo "Downloading $MIHOMO_URL"
+            curl --fail --location --retry 3 --retry-delay 2 \
+              --connect-timeout 20 --max-time 300 \
+              --output "$archive" "$MIHOMO_URL"
+            printf 'archive_size_bytes=%s\n' "$(stat -c '%s' "$archive")" >> "$log_dir/metadata.txt"
+            actual_archive=$(sha256sum "$archive")
+            printf 'actual_archive_sha256=%s\n' "${actual_archive%% *}" >> "$log_dir/metadata.txt"
+            printf '%s  %s\n' "$MIHOMO_ARCHIVE_SHA256" "$archive" |
+              sha256sum --check --status -
+            gzip --decompress --stdout "$archive" > "$binary"
+            chmod +x "$binary"
+            actual_binary=$(sha256sum "$binary")
+            printf 'mihomo_binary_sha256=%s\n' "${actual_binary%% *}" >> "$log_dir/metadata.txt"
+            printf 'mihomo_binary=%s\n' "$binary" >> "$log_dir/metadata.txt"
+            mihomo_version_output=$("$binary" -v)
+            printf 'mihomo_version_output=%s\n' "$mihomo_version_output" >> "$log_dir/metadata.txt"
+            echo 'Mihomo version'
+            printf '%s\n' "$mihomo_version_output"
+          } 2>&1 | tee "$log_dir/download-and-verify.log"
+
+      - uses: ./.github/actions/rust-nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: protocol-interop
+
+      - name: Check Rust test dependencies
+        shell: bash
+        run: |
+          set -eu
+          command -v cargo >/dev/null || { echo 'cargo is required' >&2; exit 1; }
+          command -v rustc >/dev/null || { echo 'rustc is required' >&2; exit 1; }
+          test -x "$RUNNER_TEMP/mihomo" || {
+            echo 'verified mihomo binary is missing' >&2
+            exit 1
+          }
+          cargo --version
+          rustc --version
+
+      - name: Run focused mihomo wire interop
+        shell: bash
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/mihomo-protocol-interop/interop.log"
+          : > "$log"
+          status=0
+          cases=(
+            mihomo_reference_interop
+            mihomo_reference_http2_interop
+            mihomo_reference_grpc_clean_close_interop
+          )
+          for test_name in "${cases[@]}"; do
+            printf '\n=== %s ===\n' "$test_name" | tee -a "$log"
+            if MIHOMO_BIN="$RUNNER_TEMP/mihomo" RUST_BACKTRACE=1 \
+              bash tests/interop/run-mihomo.sh --exact "$test_name" 2>&1 |
+              tee -a "$log"; then
+              printf 'case=%s result=PASS\n' "$test_name" | tee -a "$log"
+            else
+              case_status=$?
+              status=1
+              printf 'case=%s result=FAIL exit=%s\n' "$test_name" "$case_status" |
+                tee -a "$log"
+            fi
+          done
+          exit "$status"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mihomo-protocol-interop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mihomo-protocol-interop/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summarize interop
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+          ARTIFACT_NAME: mihomo-protocol-interop-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -eu
+          {
+            echo '## Mihomo protocol wire interop'
+            echo
+            echo '| Field | Value |'
+            echo '| --- | --- |'
+            printf '| Result | **%s** |\n' "$JOB_STATUS"
+            printf '| Mihomo | `%s` |\n' "$MIHOMO_VERSION"
+            printf '| Release asset | `%s` |\n' "$MIHOMO_ASSET"
+            printf '| Archive SHA256 | `%s` |\n' "$MIHOMO_ARCHIVE_SHA256"
+            printf '| Focused cases | `%s` |\n' 'VMess/VLESS/Trojan TCP, TLS and WebSocket, plus gRPC'
+            printf '| Event | `%s` |\n' "$GITHUB_EVENT_NAME"
+            printf '| Commit | `%s` |\n' "$GITHUB_SHA"
+            printf '| Log artifact | `%s` |\n' "$ARTIFACT_NAME"
+            echo '| Release gate | independent workflow, excluded from nightly and stable publishing |'
+            if [ "$JOB_STATUS" != success ]; then
+              echo
+              echo 'The interop run failed. Inspect the uploaded logs and pinned artifact metadata.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
