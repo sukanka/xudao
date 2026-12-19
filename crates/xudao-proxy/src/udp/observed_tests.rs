@@ -120,6 +120,34 @@ impl UdpSession for Peer {
     }
 }
 
+struct Duplex(Peer);
+struct Sender(mpsc::Sender<Vec<u8>>);
+
+#[async_trait]
+impl UdpSender for Sender {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        self.0
+            .send(payload.to_vec())
+            .await
+            .map_err(|_| ProxyError::Rejected)
+    }
+}
+
+#[async_trait]
+impl UdpSession for Duplex {
+    fn independent_sender(&self) -> Option<Box<dyn UdpSender>> {
+        Some(Box::new(Sender(self.0.tx.clone())))
+    }
+
+    async fn send(&mut self, _: &[u8]) -> Result<()> {
+        panic!("the relay must use the independent sender")
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        self.0.recv().await
+    }
+}
+
 // Drive only the relay at each explicit time. No background task or automatic
 // clock advance can race assertions about an in-flight send or ready reply.
 fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
@@ -826,6 +854,90 @@ async fn observation_never_extends_or_replaces_an_earlier_idle_timeout() {
     flow.retry().await;
     advance(Duration::from_secs(3)).await;
     flow.pending();
+}
+
+#[tokio::test(start_paused = true)]
+async fn duplex_blocked_send_keeps_its_deadline_and_pending_reply_charge() {
+    enum Finish {
+        Sent,
+        TimedOut,
+        Cancelled,
+    }
+    for finish in [Finish::Sent, Finish::TimedOut, Finish::Cancelled] {
+        let observer = Observer::retiring();
+        let (session, mut remote) = pair();
+        let queues = Arc::new(UdpQueues::new(64, 128));
+        let (tx, rx) = mpsc::channel(1);
+        let (replies, mut client) = mpsc::channel(1);
+        let upload = AtomicU64::new(0);
+        let download = AtomicU64::new(0);
+        let mut relay = Box::pin(run_queued_observed(
+            Box::new(Duplex(session)),
+            InboundPackets::Charged(rx),
+            OutboundReplies::Charged(replies, Arc::clone(&queues)),
+            Duration::from_secs(1),
+            Some(UdpCounters {
+                upload: &upload,
+                download: &download,
+            }),
+            Some(V1.to_vec()),
+            Some(&observer),
+        ));
+        // The Initial fills the upload slot. One more upload can be in flight.
+        tx.try_send(queues.try_ingress(DATA).unwrap()).unwrap();
+        let start = Instant::now();
+        assert!(poll_once(relay.as_mut()).is_pending());
+        assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
+        tx.try_send(queues.try_ingress(b"next").unwrap()).unwrap();
+        for byte in [1, 2] {
+            advance(Duration::from_secs(4)).await;
+            remote.tx.try_send(vec![byte]).unwrap();
+            assert!(poll_once(relay.as_mut()).is_pending());
+        }
+        assert_eq!(observer.counts(), (0, 1));
+        assert_eq!(download.load(Ordering::Relaxed), 2);
+        assert_eq!(upload.load(Ordering::Relaxed), V1.len() as u64);
+        assert_eq!(queues.snapshot().ingress.charged_bytes, 64);
+        assert_eq!(queues.snapshot().replies.charged_bytes, 128);
+
+        if matches!(finish, Finish::Sent) {
+            // The upload must still progress with a full client channel. Its
+            // completion cannot cancel or re-charge the second reply.
+            assert_eq!(remote.rx.try_recv().unwrap(), V1);
+            assert!(poll_once(relay.as_mut()).is_pending());
+            assert_eq!(remote.rx.try_recv().unwrap(), DATA);
+            assert_eq!(
+                upload.load(Ordering::Relaxed),
+                (V1.len() + DATA.len()) as u64
+            );
+            assert_eq!(queues.snapshot().replies.charged_bytes, 128);
+            assert_eq!(client.try_recv().unwrap().into_inner(), [1]);
+            assert!(poll_once(relay.as_mut()).is_pending());
+            assert_eq!(client.try_recv().unwrap().into_inner(), [2]);
+            assert_eq!(remote.rx.try_recv().unwrap(), b"next");
+        } else {
+            if matches!(finish, Finish::TimedOut) {
+                assert!(matches!(relay.await, Err(ProxyError::Timeout(_))));
+                assert_eq!(start.elapsed(), UDP_SEND_TIMEOUT);
+            } else {
+                drop(relay);
+            }
+            assert_eq!(upload.load(Ordering::Relaxed), V1.len() as u64);
+            assert_eq!(queues.snapshot().replies.charged_bytes, 64);
+            assert_eq!(client.try_recv().unwrap().into_inner(), [1]);
+            assert!(client.is_empty());
+        }
+        assert_eq!(observer.counts(), (0, 1));
+        let timeouts = u64::from(matches!(finish, Finish::TimedOut));
+        assert_eq!(observer.errors.load(Ordering::Relaxed), timeouts);
+        assert_eq!(observer.timeouts.load(Ordering::Relaxed), timeouts);
+        assert_eq!(observer.stalls.load(Ordering::Relaxed), 0);
+        assert_eq!(queues.snapshot().replies.charged_bytes, 0);
+        assert_eq!(queues.snapshot().replies.byte_drops, 0);
+        assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(observer.idle.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -18,7 +18,7 @@ use crate::BoxedStream;
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
-use crate::udp::UdpSession;
+use crate::udp::{UdpSender, UdpSession};
 
 const TCP_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -435,8 +435,30 @@ struct DatagramSession {
     _slot: Arc<ClientSlot>,
 }
 
+struct DatagramSender {
+    sender: rsteria2::UdpSender,
+    target: String,
+}
+
+#[async_trait]
+impl UdpSender for DatagramSender {
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        self.sender
+            .send(payload, &self.target)
+            .await
+            .map_err(udp_error)
+    }
+}
+
 #[async_trait]
 impl UdpSession for DatagramSession {
+    fn independent_sender(&self) -> Option<Box<dyn UdpSender>> {
+        Some(Box::new(DatagramSender {
+            sender: self.session.sender(),
+            target: self.target.clone(),
+        }))
+    }
+
     async fn send(&mut self, payload: &[u8]) -> Result<()> {
         self.session
             .send(payload, &self.target)
@@ -751,6 +773,82 @@ mod tests {
             assert_eq!(&tail[8..header], &first[8..header]);
             assert_eq!(&head[header..], &split[..exact.len()]);
             assert_eq!(&tail[header..], &split[exact.len()..]);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_relay_delivers_a_reply_while_a_fragment_waits_for_capacity() -> TestResult {
+        use crate::udp;
+        use tokio::sync::mpsc;
+
+        let (endpoint, Outbound::Hysteria2(outbound), target) = loopback_outbound()? else {
+            unreachable!()
+        };
+        let (dialer, _) = loopback_dialer(1);
+        timeout(Duration::from_secs(5), async {
+            let (peer, session) =
+                tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &dialer));
+            let (peer, _h3) = peer?;
+            let mut session = session?;
+            let slot = outbound.shared.slot(&dialer);
+            let client = outbound.shared.client(&slot).await?;
+            let mut other = client.udp()?;
+            session.send(b"echo").await?;
+            let echo = peer.read_datagram().await?;
+            other.send(b"barrier", &target.authority()).await?;
+            let barrier = peer.read_datagram().await?;
+
+            // Leave space for the head only. The relay cannot finish until it
+            // sends the tail, even though this is the last queued upload.
+            let conn = client.connection();
+            let limit = conn.max_datagram_size().ok_or("missing DATAGRAM support")?;
+            let filler = bytes::Bytes::from(vec![0; limit]);
+            let capacity = conn.datagram_send_buffer_space();
+            conn.send_datagram(filler.clone())?;
+            let charge = capacity - conn.datagram_send_buffer_space();
+            let padding = (capacity - limit) / charge;
+            for _ in 1..padding {
+                conn.send_datagram(filler.clone())?;
+            }
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send(vec![0x41; 2 * (limit - 9 - target.authority().len())])?;
+            drop(tx);
+            let (replies, mut delivered) = mpsc::channel(1);
+            let mut relay =
+                std::pin::pin!(udp::run(session, rx, replies, udp::UDP_IDLE_TIMEOUT, None));
+            assert_pending(relay.as_mut()).await;
+            assert!(conn.datagram_send_buffer_space() < limit);
+
+            let fragment = || async {
+                loop {
+                    let frame = peer.read_datagram().await?;
+                    if frame != filler {
+                        return Ok::<_, quinn::ConnectionError>(frame);
+                    }
+                }
+            };
+            let head = fragment().await?;
+            assert_eq!(&head[..4], &echo[..4]);
+            assert_eq!(&head[6..8], &[0, 2]);
+
+            // Wait for the shared reader to dispatch the echo. Refill the queue
+            // before polling the relay again so the tail is still blocked.
+            peer.send_datagram(echo)?;
+            peer.send_datagram(barrier)?;
+            assert_eq!(other.recv().await?.0, b"barrier");
+            for _ in 0..=padding {
+                conn.send_datagram(filler.clone())?;
+            }
+            assert!(conn.datagram_send_buffer_space() < limit);
+            assert_pending(relay.as_mut()).await;
+            assert_eq!(delivered.try_recv(), Ok(b"echo".to_vec()));
+            relay.await?;
+
+            let tail = fragment().await?;
+            assert_eq!(&head[..6], &tail[..6]);
+            assert_eq!(&tail[6..8], &[1, 2]);
             Ok(())
         })
         .await?
