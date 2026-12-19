@@ -89,16 +89,19 @@ enum Command {
     },
     /// Validate a configuration file without starting listeners.
     Check {
-        /// Use only local files and existing caches, without downloading or writing data.
+        /// Read-only on its own. Use only local files and existing caches without downloading or writing data.
         #[arg(long)]
         offline: bool,
-        /// Fail on configuration warnings, even when logging is silent.
+        /// Fail on configuration warnings even when logging is silent. May download data. Publishes caches only on success.
         #[arg(long)]
         strict: bool,
-        /// Data directory for providers and CLI profile state (mihomo `-d`).
+        /// Print configuration counts and load warnings on stderr after a successful check.
+        #[arg(long)]
+        summary: bool,
+        /// Data directory for providers, geo discovery and CLI profiles (default: the config file's parent).
         #[arg(short = 'd', long = "directory")]
         directory: Option<PathBuf>,
-        /// Path to a TOML or mihomo YAML configuration file.
+        /// Path to a TOML or mihomo YAML configuration file (for example, examples/minimal.toml).
         #[arg(short = 'f', long = "config")]
         config: PathBuf,
     },
@@ -262,7 +265,8 @@ fn main() -> anyhow::Result<ExitCode> {
             config,
             offline,
             strict,
-        } => check(config, directory, offline, strict)?,
+            summary,
+        } => check(config, directory, offline, strict, summary)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -503,6 +507,7 @@ async fn check(
     directory: Option<PathBuf>,
     offline: bool,
     strict: bool,
+    summary: bool,
 ) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
     let profile = ProfileStore::new(&base);
@@ -527,10 +532,32 @@ async fn check(
     profile
         .build_engine(&prepared)
         .context("failed to validate engine configuration")?;
+    let summary_counts = summary.then(|| {
+        let config = &loaded.config;
+        (
+            config.rules.len(),
+            config.outbounds.len(),
+            config.groups.len(),
+            config.proxy_providers.len(),
+            config.rule_providers.len(),
+            loaded.warnings.len(),
+        )
+    });
     if !offline {
         prepared
             .publish()
             .context("failed to publish configuration caches")?;
+    }
+    if let Some((rules, outbounds, groups, proxy_providers, rule_providers, warnings)) =
+        summary_counts
+    {
+        let status = if offline { "Offline" } else { "Online" };
+        eprintln!(
+            "{status} check  rules={rules}  outbounds={outbounds}  groups={groups}  proxy-providers={proxy_providers}  rule-providers={rule_providers}  warnings={warnings}"
+        );
+        if warnings > 0 {
+            eprintln!("Use --strict to fail on warnings.");
+        }
     }
     println!("configuration is valid");
     Ok(())

@@ -85,6 +85,10 @@ impl Fixture {
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(!stdout.contains("sensitive-") && !stderr.contains("sensitive-"));
+        if flags.contains(&"--summary") && error.is_none() {
+            assert!(stderr.contains(" check  rules="), "{stderr}");
+            assert!(!stdout.contains(" check  rules="), "{stdout}");
+        }
         assert_eq!(output.status.success(), error.is_none(), "{stdout}{stderr}");
         if let Some(error) = error {
             assert!(stderr.contains(error), "{stderr}");
@@ -386,4 +390,62 @@ fn offline_strict_composes_toml_include_and_rejects_changed_yaml_warning() {
     .unwrap();
     let log = fixture.check(&["--offline", "--strict"], Some("[config-warnings]"));
     assert!(log.contains("MATCH"), "{log}");
+}
+
+#[test]
+fn summary_is_opt_in_and_reports_counts_without_configuration_values() {
+    let fixture = Fixture::new("config.yaml");
+    let yaml = r#"
+mixed-port: 7890
+proxies:
+  - {name: sensitive-node, type: http, server: 127.0.0.1, port: 80}
+proxy-groups:
+  - {name: sensitive-group, type: select, proxies: [sensitive-node, DIRECT]}
+rules: ['DOMAIN,example.org,sensitive-group', 'MATCH,DIRECT']
+"#;
+    fixture.write(yaml);
+
+    let log = fixture.check(&["--offline"], None);
+    assert!(!log.contains(" check  rules="), "{log}");
+
+    let log = fixture.check(&["--offline", "--summary"], None);
+    assert!(
+        log.contains(
+            "Offline check  rules=2  outbounds=3  groups=1  proxy-providers=0  \
+             rule-providers=0  warnings=0"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("--strict"), "{log}");
+    assert!(!log.contains("sensitive-node"), "{log}");
+    assert!(!log.contains("sensitive-group"), "{log}");
+}
+
+#[test]
+fn summary_reports_load_warnings_under_silent_logging_and_strict_skips_it() {
+    let mut fixture = Fixture::new("config.yaml");
+    let yaml = "mixed-port: 7890\nlog-level: error\nrules: ['MATCH,DIRECT']\n";
+    fixture.write(&format!(
+        "{yaml}routing-mark: 7\nunknown-key: sensitive-value\n"
+    ));
+    fixture.log_filter = Some("off");
+
+    let log = fixture.check(&["--offline", "--summary"], None);
+    assert!(
+        log.contains(
+            "Offline check  rules=1  outbounds=2  groups=0  proxy-providers=0  \
+             rule-providers=0  warnings=2"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("Use --strict to fail on warnings."), "{log}");
+    assert!(!log.contains("sensitive-value"), "{log}");
+    assert!(!log.contains("routing-mark"), "{log}");
+    assert!(!log.contains("unknown-key"), "{log}");
+
+    let log = fixture.check(
+        &["--offline", "--summary", "--strict"],
+        Some("[config-warnings]"),
+    );
+    assert!(!log.contains(" check  rules="), "{log}");
 }
