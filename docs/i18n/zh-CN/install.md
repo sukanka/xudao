@@ -14,13 +14,13 @@ Debian 和 RPM 软件包升级时可能会重启正在运行的服务。Arch 需
 选择[最新稳定版](https://github.com/sukanka/xudao/releases/latest)，或用标签以 `nightly-` 开头的[每夜构建版](https://github.com/sukanka/xudao/releases)测试新改动。
 从同一版本下载与发行版和 CPU 架构匹配的软件包及 `SHA256SUMS`。
 运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选文件显示 `OK`。
-按发行版选择一条命令，将 `0.2.2` 示例中的文件名换成实际下载的文件名。
+按发行版选择一条命令，将 `0.2.3` 示例中的文件名换成实际下载的文件名。
 
 | 发行版                                                          | 安装本地软件包                                      | 首次安装                            |
 | --------------------------------------------------------------- | --------------------------------------------------- | ----------------------------------- |
-| [Debian](../../packaging-linux.md#install-upgrade-and-remove)   | `sudo apt install ./xudao_0.2.2-1_amd64.deb`        | 仅在 `config.toml` 不存在时复制示例 |
-| [Fedora](../../packaging-linux.md#install-upgrade-and-remove-1) | `sudo dnf install ./xudao-0.2.2-1.x86_64.rpm`       | 仅在 `config.toml` 不存在时复制示例 |
-| [Arch Linux](packaging-linux.md#安装升级回滚与卸载)             | `sudo pacman -U ./xudao-0.2.2-1-x86_64.pkg.tar.zst` | 需要自行准备 `config.toml`          |
+| [Debian](../../packaging-linux.md#install-upgrade-and-remove)   | `sudo apt install ./xudao_0.2.3-1_amd64.deb`        | 仅在 `config.toml` 不存在时复制示例 |
+| [Fedora](../../packaging-linux.md#install-upgrade-and-remove-1) | `sudo dnf install ./xudao-0.2.3-1.x86_64.rpm`       | 仅在 `config.toml` 不存在时复制示例 |
+| [Arch Linux](packaging-linux.md#安装升级回滚与卸载)             | `sudo pacman -U ./xudao-0.2.3-1-x86_64.pkg.tar.zst` | 需要自行准备 `config.toml`          |
 
 首次安装不会启动 `xudao.service`，也不会设置开机自启。`.tar.gz` 压缩包中的 `config.full.toml` 和
 `config.full.zh-CN.toml` 与 `minimal.toml`、`xudao` 位于同一目录。解压不会创建服务账号或安装
