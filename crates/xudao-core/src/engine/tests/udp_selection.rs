@@ -1235,6 +1235,78 @@ async fn setup_only_cools_a_capable_leaf_on_transport_or_negotiation_failure() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn local_egress_policy_does_not_cool_udp_or_realign_tcp() {
+    let engine = Engine::new(config("  - {name: auto, type: url-test, proxies: [a, b]}")).unwrap();
+    let state = engine.current();
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+
+    // Build the rejection through the production helper. The marker must keep
+    // the original I/O kind and the stable diagnostic message.
+    let local = ProxyError::Io(crate::egress::local_egress_error(
+        io::ErrorKind::NetworkUnreachable,
+        "E_TUN_EGRESS: no usable default uplink for the destination address family",
+    ));
+    let ProxyError::Io(inner) = &local else {
+        unreachable!()
+    };
+    assert_eq!(inner.kind(), io::ErrorKind::NetworkUnreachable);
+    assert_eq!(
+        inner.to_string(),
+        "E_TUN_EGRESS: no usable default uplink for the destination address family"
+    );
+
+    // Two local route-policy observations are not proxy failures: neither the
+    // UDP choice nor the aligned application TCP route may move.
+    for _ in 0..2 {
+        route(&state, "auto").udp.unwrap().on_setup_error(&local);
+        assert_eq!(route(&state, "auto").outbound_name, "a");
+        assert_eq!(
+            state
+                .resolve_flow_route("auto", None)
+                .unwrap()
+                .outbound_name,
+            "a"
+        );
+    }
+    assert_eq!(
+        state.shared.tracker.udp_quality_snapshot().setup_failures,
+        0
+    );
+
+    // A genuine remote NetworkUnreachable keeps its existing categorization:
+    // two observations cool the leaf and realign application TCP.
+    let remote = ProxyError::Io(io::ErrorKind::NetworkUnreachable.into());
+    let one = route(&state, "auto");
+    let two = route(&state, "auto");
+    assert_eq!(one.outbound_name, "a");
+    assert_eq!(two.outbound_name, "a");
+    one.udp.unwrap().on_setup_error(&remote);
+    two.udp.unwrap().on_setup_error(&remote);
+    assert_eq!(
+        state.shared.tracker.udp_quality_snapshot().setup_failures,
+        2
+    );
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    assert_eq!(
+        state
+            .resolve_flow_route("auto", None)
+            .unwrap()
+            .outbound_name,
+        "b"
+    );
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "a");
+    assert_eq!(
+        state
+            .resolve_flow_route("auto", None)
+            .unwrap()
+            .outbound_name,
+        "a"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn relay_only_penalizes_typed_transient_transport_errors() {
     use std::io::ErrorKind;
