@@ -278,6 +278,65 @@ async fn sniffed_charged_initial_and_late_retry_are_sent_once_before_retirement(
 }
 
 #[tokio::test(start_paused = true)]
+async fn expired_initial_deadline_leaves_the_queued_retry_for_the_replacement() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    // Put the exact deadline between Tokio's millisecond timer ticks.
+    advance(Duration::from_micros(500)).await;
+    flow.retry().await;
+    let idle = Instant::now() + UDP_IDLE_TIMEOUT;
+
+    // The relay is already parked. Make expiry and ingress ready on the same poll.
+    advance(Duration::from_millis(1800)).await;
+    flow.client.tx.try_send(V1.to_vec()).unwrap();
+    let RelayExit::Stalled {
+        mut packets,
+        idle_deadline,
+        ..
+    } = flow.relay.await.unwrap()
+    else {
+        panic!("expected retirement");
+    };
+    assert_eq!(observer.counts(), (1, 0));
+    assert!(flow.remote.rx.is_empty());
+    assert_eq!(idle_deadline, idle);
+    drop(flow.client.tx);
+    assert_eq!(packets.recv().await.as_deref(), Some(V1));
+    assert!(packets.recv().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_reply_at_initial_deadline_precedes_a_blocked_retry() {
+    let observer = Observer::retiring();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.retry().await;
+    // Fill the outbound slot so sending the retry first would hide the reply.
+    flow.client.tx.try_send(DATA.to_vec()).unwrap();
+    flow.pending();
+    advance(Duration::from_millis(1800)).await;
+    flow.client.tx.try_send(V1.to_vec()).unwrap();
+    flow.reply(b"ready");
+    assert_eq!(observer.counts(), (0, 1));
+    assert_eq!(flow.remote.rx.try_recv().unwrap(), DATA);
+    flow.pending();
+    assert_eq!(flow.remote.rx.try_recv().unwrap(), V1);
+    assert!(flow.remote.rx.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn declining_retirement_sends_the_queued_retry_once_on_the_same_session() {
+    let observer = Observer::default();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.retry().await;
+    advance(Duration::from_millis(1801)).await;
+    flow.send(V1);
+    assert_eq!(observer.counts(), (1, 0));
+    flow.reply(b"late");
+    assert!(flow.remote.rx.is_empty());
+    assert_eq!(observer.counts(), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn ready_reply_wins_at_deadline_and_permanently_disables_retirement() {
     let observer = Observer::retiring();
     let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
