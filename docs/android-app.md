@@ -2,12 +2,14 @@
 
 [Android VPN service library](android-service.md) · [Private configuration](android-private-config.md) · [ADR 0067](adr/0067-android-client.md)
 
-**Status: client UI implemented; qualification pending beyond a narrow CI
-gate.** The Compose client and its profile, subscription, monitoring and
-settings flows are implemented. CI runs the opt-in forwarding fixture on API
-24 and API 34 x86_64 emulators only; broader emulator, device, battery and
-throughput qualification is still pending. The build commands below match the
-current Gradle configuration.
+**Status: client UI implemented; qualification pending beyond narrow CI
+gates.** The Compose client and its profile, subscription, monitoring and
+settings flows are implemented. CI runs real APK/UI/VpnService traffic smoke
+and the opt-in forwarding fixture on API 24 and API 34 x86_64 emulators only;
+broader emulator, real-device, arm64, 16 KB page, battery and throughput
+qualification is still pending. An API 24 emulator run is not a real-device
+minSdk qualification. The build commands below match the current Gradle
+configuration.
 
 The native client is a Kotlin Jetpack Compose Material 3 application
 (`io.xudao.android`, `minSdk` 24) backed by the `:vpn` library and the embedded
@@ -166,9 +168,10 @@ to routing every app.
 - No per-packet or per-domain logging. The UI hides raw connection and DNS payloads.
 - Profiles over 4 MiB, unsupported features and non-HTTPS subscriptions fail
   closed.
-- The client UI is implemented. CI exercises the service fixture on API 24 and
-  API 34 x86_64 only; broader emulator, device, battery and throughput
-  qualification is still pending.
+- The client UI is implemented. CI exercises real traffic smoke and the
+  service fixture on API 24 and API 34 x86_64 only; broader emulator,
+  real-device, arm64, 16 KB page, battery and throughput qualification is
+  still pending.
 
 ## Build
 
@@ -231,11 +234,12 @@ gradle -p android --max-workers=1 :app:testDebugUnitTest
 
 Device instrumentation is opt-in and requires a dedicated unrooted device; see
 [device instrumentation](android-service.md#device-instrumentation). CI runs
-the same fixture on API 24 (the minimum supported level) and API 34 x86_64
-emulators, granting the VPN app-op to the instrumentation target application
-and the background foreground-service app-op only from API 28, where that
-app-op exists. That is a narrow smoke gate, not device qualification, and does
-not cover battery use or throughput.
+real traffic smoke and the same fixture on API 24 (the minimum supported level)
+and API 34 x86_64 emulators, granting the VPN app-op to the instrumentation
+target application and the background foreground-service app-op only from API
+28, where that app-op exists. That is a narrow smoke gate, not device or minSdk
+real-device qualification, and does not cover arm64, 16 KB page systems,
+battery use or throughput.
 
 ## Continuous integration
 
@@ -246,15 +250,20 @@ job builds the three API 24 ABIs, verifies 16 KB ELF and ZIP alignment and the
 packaged libraries, and uploads the `xudao-android-debug` artifact containing
 `xudao-debug.apk`, `xudao-debug.apk.sha256` and the
 `xudao-vpn-debug-androidTest.apk` instrumentation APK (7 days). A dependent
-smoke job verifies the checksum and boots an Android 14 (API 34, x86_64, SELinux
-enforcing) emulator to run `.github/scripts/android_smoke.py`; it uploads
-`android-smoke-screenshots` (7 days, even when the script fails). A separate
-instrumentation job also runs on API 24 and API 34 x86_64 only: it installs
-the debug app and test APK, grants the VPN app-op to the instrumentation target
-application, adds the background foreground-service app-op only from API 28,
-and runs `.github/scripts/android_instrumentation.sh`. Passing this gate does
-not cover other API levels, ABIs, real devices, 16 KB page systems, battery use
-or throughput.
+smoke job verifies the checksum and runs the same `xudao-android-debug`
+artifact on an API 24 and API 34 x86_64, SELinux enforcing emulator matrix.
+API 24 uses the older system image's `swiftshader_indirect` GPU mode; API 34
+keeps `swiftshader`. Both smoke jobs pass `--api` and run
+`.github/scripts/android_smoke.py`, which refuses an actual API/ABI mismatch, a
+non-emulator or non-enforcing SELinux. Each job uploads
+`android-smoke-screenshots-api<api>` (7 days, even when the script fails). A
+separate instrumentation job also runs on API 24 and API 34 x86_64 only: it
+installs the debug app and test APK, grants the VPN app-op to the
+instrumentation target application, adds the background foreground-service
+app-op only from API 28, and runs `.github/scripts/android_instrumentation.sh`.
+Passing these gates does not cover other API levels, ABIs, real devices, arm64,
+16 KB page systems, battery use or throughput, and an API 24 emulator run is
+not a real-device minSdk qualification.
 
 Debug APKs use temporary debug signing keys, not distribution keys. This guide
 does not claim that a CI run has passed.

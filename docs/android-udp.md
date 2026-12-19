@@ -230,7 +230,7 @@ when present to turn off checksum offload.
   TCP adapter and UDP packets to the dispatcher. [Packet forwarder](android-forwarder.md) · [TCP adapter](android-tcp.md)
 - Protected mode blocks remote provider downloads. Use local provider data.
 - The three API 24 shared libraries pass the 16 KB ELF check. CI verifies the
-  APK signature and 16 KB ZIP alignment, and runs service instrumentation on
-  4 KB x86_64 emulators at API 24 and 34; loading and instrumentation on a
-  16 KB page system remain pending.
-  [Build and verification](android-native.md#build-and-verify)
+  APK signature and 16 KB ZIP alignment, and runs real APK/UI/VpnService
+  traffic smoke plus service instrumentation on 4 KB x86_64 emulators at API
+  24 and 34; loading and instrumentation on a 16 KB page system remain
+  pending. [Build and verification](android-native.md#build-and-verify)

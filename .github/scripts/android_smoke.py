@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """GitHub CI-only smoke test for the integrated Xudao Android APK.
 
-Expects an already-running isolated Android 34 AOSP x86_64 emulator reachable
-through adb. The caller selects it with ANDROID_SERIAL or leaves exactly one
-emulator device. The script never starts an emulator, never requests root,
-never changes SELinux, and refuses non-emulator serials.
+Expects an already-running isolated Android x86_64 emulator reachable through
+adb. The expected API level defaults to 34 and can be overridden with the
+XUDAO_EXPECTED_API environment variable or --api. The caller selects the
+emulator with ANDROID_SERIAL or leaves exactly one emulator device. The script
+never starts an emulator, never requests root, never changes SELinux, and
+refuses non-emulator serials.
 
-Usage: python3 .github/scripts/android_smoke.py <apk path>
+Usage: python3 .github/scripts/android_smoke.py [--api LEVEL] <apk path>
 """
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shutil
@@ -29,6 +32,8 @@ SHOTS: set[str] = set()
 ADB = ""
 SERIAL = ""
 DEADLINE = 0.0
+EXPECTED_API = "34"
+ACTUAL_API = ""
 SDIR = Path()
 SCREEN_W, SCREEN_H = 1080, 1920
 FIXTURE_PORT = 0
@@ -82,6 +87,9 @@ def screen_size() -> tuple[int, int]:
 VPN_ADDR = "10.111.0.1"
 
 
+# API 24's dumpsys connectivity predates the "Current Networks:" section, so
+# the ip addr check below remains the evidence path for older emulators. A
+# missing section is not treated as proof that no VPN exists.
 def _current_networks(output: str) -> str:
     start = output.find("Current Networks:")
     if start < 0:
@@ -334,8 +342,11 @@ def select_serial() -> str:
 
 
 def validate() -> None:
-    if getprop("ro.build.version.sdk") != "34":
-        raise SmokeError("emulator is not Android 34")
+    global ACTUAL_API
+    ACTUAL_API = getprop("ro.build.version.sdk").strip()
+    if ACTUAL_API != EXPECTED_API:
+        raise SmokeError(
+            f"emulator is API {ACTUAL_API or 'unknown'}; expected API {EXPECTED_API}")
     if getprop("ro.product.cpu.abi") != "x86_64":
         raise SmokeError("emulator is not x86_64")
     if getprop("ro.kernel.qemu") != "1":
@@ -344,16 +355,31 @@ def validate() -> None:
         raise SmokeError("SELinux must be Enforcing")
 
 
-def main() -> int:
+def parse_args(args: list[str]) -> tuple[Path, str]:
+    parser = argparse.ArgumentParser(
+        description="Run the CI-only Xudao Android traffic smoke test.")
+    parser.add_argument(
+        "--api", metavar="LEVEL",
+        default=(os.environ.get("XUDAO_EXPECTED_API") or "34").strip(),
+        help="expected Android API level (default: XUDAO_EXPECTED_API or 34)")
+    parser.add_argument("apk", type=Path, help="debug APK to install")
+    parsed = parser.parse_args(args)
+    expected = parsed.api.strip()
+    if not re.fullmatch(r"[0-9]+", expected):
+        parser.error("--api must be a non-negative integer")
+    return parsed.apk, expected
+
+
+def main(argv: list[str] | None = None) -> int:
     global ADB, SERIAL, DEADLINE, SDIR, SCREEN_W, SCREEN_H, FIXTURE_PORT
-    if len(sys.argv) != 2:
-        print("usage: android_smoke.py <apk path>", file=sys.stderr)
-        return 2
+    global EXPECTED_API
+    argv = sys.argv if argv is None else argv
+    apk_arg, EXPECTED_API = parse_args(argv[1:])
     if os.environ.get("GITHUB_ACTIONS") != "true":
         print("GITHUB_ACTIONS=true is required for this CI-only smoke test",
               file=sys.stderr)
         return 2
-    apk = Path(sys.argv[1]).resolve()
+    apk = apk_arg.resolve()
     if not apk.is_file():
         print("APK not found", file=sys.stderr)
         return 2
@@ -436,7 +462,7 @@ def main() -> int:
         wait("Disconnected", 30)
         screenshot("disconnected.png")
         wait_vpn("absent", 30)
-        print("PASS: Android 34 x86_64 smoke test")
+        print(f"PASS: Android {ACTUAL_API} x86_64 smoke test")
         return 0
     except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
