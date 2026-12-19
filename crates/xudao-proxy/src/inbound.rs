@@ -563,16 +563,20 @@ async fn http_handshake(stream: &mut TcpStream) -> Result<(Target, InboundType)>
     };
 
     if request.method.eq_ignore_ascii_case("CONNECT") {
-        // CONNECT has no body. Resolve the authority first, then consume exactly
-        // the peeked head so a coalesced first tunnel payload stays queued.
-        let target = match Target::parse_authority(request.target) {
+        // CONNECT has no body. Parse the authority first, but consume exactly the
+        // peeked head before matching the result: a head left unread would make
+        // the kernel reset the connection instead of delivering the 400 and a
+        // clean FIN. Reading exactly the head also keeps a coalesced first
+        // tunnel payload queued for the relay.
+        let parsed = Target::parse_authority(request.target);
+        stream.read_exact(&mut head).await?;
+        let target = match parsed {
             Ok(target) => target,
             Err(error) => {
                 http::write_status(stream, "400 Bad Request").await?;
                 return Err(error);
             }
         };
-        stream.read_exact(&mut head).await?;
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;

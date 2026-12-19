@@ -240,6 +240,30 @@ async fn connect_handshake_leaves_a_coalesced_payload_for_the_tunnel() {
 }
 
 #[tokio::test]
+async fn malformed_connect_authority_gets_a_400_and_a_clean_close() {
+    let admission = Arc::new(TcpAdmission::new(1));
+    let (address, _task) = listen(Arc::new(Echo(admission.clone())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    // No port: the request line parses, but the CONNECT authority does not.
+    client
+        .write_all(b"CONNECT example.test HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    timeout(WAIT, client.read_to_end(&mut response))
+        .await
+        .expect("close timeout")
+        .expect("400 reply followed by a clean EOF");
+    assert_eq!(
+        response,
+        b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    let snapshot = wait_active(&admission, 0).await;
+    assert_eq!(snapshot.accepted, 1);
+    assert_eq!(snapshot.handshake_timeouts, 0);
+}
+
+#[tokio::test]
 async fn partial_http_and_socks_progress_never_restart_the_deadline() {
     let admission = Arc::new(TcpAdmission::new(1));
     let (address, _task) = listen(Arc::new(Echo(admission.clone())), false).await;
