@@ -438,7 +438,10 @@ struct DatagramSession {
 #[async_trait]
 impl UdpSession for DatagramSession {
     async fn send(&mut self, payload: &[u8]) -> Result<()> {
-        self.session.send(payload, &self.target).map_err(udp_error)
+        self.session
+            .send(payload, &self.target)
+            .await
+            .map_err(udp_error)
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
@@ -686,6 +689,123 @@ mod tests {
         assert!(poll.is_pending());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_fragments_wait_without_evicting_an_accepted_datagram() -> TestResult {
+        let (endpoint, Outbound::Hysteria2(outbound), target) = loopback_outbound()? else {
+            unreachable!()
+        };
+        let (dialer, _) = loopback_dialer(1);
+        timeout(Duration::from_secs(5), async {
+            let (peer, session) =
+                tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &dialer));
+            let (peer, _h3) = peer?;
+            let mut session = session?;
+            let slot = outbound.shared.slot(&dialer);
+            let conn = outbound.shared.client(&slot).await?.connection();
+            let limit = conn.max_datagram_size().ok_or("missing DATAGRAM support")?;
+            let address = target.authority();
+            assert!(address.len() < 64); // Single-byte address length.
+            let header = 8 + 1 + address.len();
+            let capacity = conn.datagram_send_buffer_space();
+            let exact = vec![0x41; limit - header];
+            session.send(&exact).await?;
+            // Quinn charges metadata as well as the frame. On a single thread the
+            // driver cannot drain the queue until we yield.
+            let charge = capacity - conn.datagram_send_buffer_space();
+            assert!(charge >= limit);
+            let filler = bytes::Bytes::from(vec![0x42; limit]);
+            for _ in 1..capacity / charge {
+                conn.send_datagram(filler.clone())?;
+            }
+            let room = conn.datagram_send_buffer_space();
+            assert!(room < charge);
+            let mut split = vec![0x43; exact.len()];
+            split.push(0x44);
+            let mut send = session.send(&split);
+            let poll = std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await;
+            let first = peer.read_datagram().await?;
+            assert_eq!(first.len(), limit);
+            assert_eq!(&first[9..header], address.as_bytes());
+            assert_eq!(&first[4..8], &[0, 0, 0, 1]);
+            assert_eq!(&first[header..], exact);
+            assert!(poll.is_pending(), "send with {room} bytes free: {poll:?}");
+            send.await?;
+
+            // Ignore padding frames. A blocked send must resume at the same fragment.
+            let mut head = peer.read_datagram().await?;
+            for _ in 1..capacity / charge {
+                if head != filler {
+                    break;
+                }
+                head = peer.read_datagram().await?;
+            }
+            let tail = peer.read_datagram().await?;
+
+            assert_eq!((head.len(), tail.len()), (limit, header + 1));
+            assert_eq!(&head[..4], &first[..4]);
+            assert_ne!(&head[4..6], &[0, 0]);
+            assert_eq!(&head[..6], &tail[..6]);
+            assert_eq!(&head[6..8], &[0, 2]);
+            assert_eq!(&tail[6..8], &[1, 2]);
+            assert_eq!(&head[8..header], &first[8..header]);
+            assert_eq!(&tail[8..header], &first[8..header]);
+            assert_eq!(&head[header..], &split[..exact.len()]);
+            assert_eq!(&tail[header..], &split[exact.len()..]);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_cancels_a_blocked_tail_and_reports_peer_close_to_the_next_send() -> TestResult {
+        let (endpoint, Outbound::Hysteria2(outbound), target) = loopback_outbound()? else {
+            unreachable!()
+        };
+        let (dialer, _) = loopback_dialer(1);
+        timeout(Duration::from_secs(5), async {
+            let (peer, session) =
+                tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &dialer));
+            let (peer, _h3) = peer?;
+            let mut session = session?;
+            let slot = outbound.shared.slot(&dialer);
+            let conn = outbound.shared.client(&slot).await?.connection();
+            let limit = conn.max_datagram_size().ok_or("missing DATAGRAM support")?;
+            let filler = bytes::Bytes::from(vec![0; limit]);
+            let capacity = conn.datagram_send_buffer_space();
+            conn.send_datagram(filler.clone())?;
+            let charge = capacity - conn.datagram_send_buffer_space();
+            // Leave room for exactly one full-sized fragment.
+            for _ in 1..capacity / limit {
+                if conn.datagram_send_buffer_space() < limit + charge {
+                    break;
+                }
+                conn.send_datagram(filler.clone())?;
+            }
+            let room = conn.datagram_send_buffer_space();
+            assert!((limit..limit + charge).contains(&room));
+            let payload = limit - 9 - target.authority().len();
+            let split = vec![0x41; 2 * payload];
+            let mut partial = session.send(&split);
+            assert_pending(Pin::new(&mut partial)).await;
+            assert_eq!(
+                conn.datagram_send_buffer_space(),
+                room.saturating_sub(charge)
+            );
+            drop(partial);
+
+            let mut whole = session.send(&split[..payload]);
+            assert_pending(Pin::new(&mut whole)).await;
+            peer.close(1u32.into(), b"shutdown");
+            conn.closed().await;
+            assert!(matches!(
+                whole.await,
+                Err(ProxyError::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset
+            ));
+            Ok(())
+        })
+        .await?
+    }
+
     #[tokio::test]
     async fn cached_client_drains_udp_replies_and_wakes_receivers_on_quic_close() -> TestResult {
         let (endpoint, Outbound::Hysteria2(outbound), target) = loopback_outbound()? else {
@@ -702,7 +822,7 @@ mod tests {
             let mut queued = client.udp()?;
 
             // Wait for a second echo so the first has reached the receive loop before close.
-            queued.send(b"queued", &target.authority())?;
+            queued.send(b"queued", &target.authority()).await?;
             peer.send_datagram(peer.read_datagram().await?)?;
             session.send(b"ready").await?;
             peer.send_datagram(peer.read_datagram().await?)?;
