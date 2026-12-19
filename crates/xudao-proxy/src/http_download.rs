@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use url::{Host, Origin, Position, Url};
 use xudao_common::net::{IpFamily, is_transient_connection_error};
+use xudao_common::subscription::{ProviderDownload, parse_subscription_userinfo};
 
 use crate::{BoxedStream, Dialer, Outbound, ProxyError, Target, TargetHost, tls::wrap_tls};
 
@@ -93,6 +94,20 @@ pub async fn get(
     headers: &HeaderMap,
     max_bytes: u64,
 ) -> Result<Vec<u8>, DownloadError> {
+    get_provider(outbound, dialer, url, headers, max_bytes)
+        .await
+        .map(|download| download.body)
+}
+
+/// Fetch a provider through one outbound and keep subscription metadata from
+/// the final response.
+pub async fn get_provider(
+    outbound: &Outbound,
+    dialer: &Dialer,
+    url: Url,
+    headers: &HeaderMap,
+    max_bytes: u64,
+) -> Result<ProviderDownload, DownloadError> {
     let policy = DownloadPolicy::Provider(url.origin());
     download(outbound, dialer, url, headers, max_bytes, policy).await
 }
@@ -120,6 +135,7 @@ pub async fn get_geo_via(
         DownloadPolicy::Geo,
     )
     .await
+    .map(|download| download.body)
 }
 
 enum DownloadPolicy {
@@ -150,7 +166,7 @@ async fn download(
     headers: &HeaderMap,
     max_bytes: u64,
     policy: DownloadPolicy,
-) -> Result<Vec<u8>, DownloadError> {
+) -> Result<ProviderDownload, DownloadError> {
     if !dialer.permits(xudao_common::net::SocketPath::ProviderDownload) {
         return Err(DownloadError::Protect);
     }
@@ -168,7 +184,7 @@ async fn download(
         )
         .await?
         {
-            Response::Body(bytes) => return Ok(bytes),
+            Response::Body(download) => return Ok(download),
             Response::Redirect(location) => {
                 if hop == MAX_REDIRECTS {
                     return Err(DownloadError::Redirect);
@@ -205,7 +221,7 @@ fn valid_url(url: &Url) -> bool {
 
 enum Response {
     Redirect(String),
-    Body(Vec<u8>),
+    Body(ProviderDownload),
 }
 
 async fn with_io_timeout<T>(
@@ -448,6 +464,14 @@ async fn exchange_request(
     {
         return Err(DownloadError::Encoding);
     }
+    let subscription_info = match policy {
+        DownloadPolicy::Provider(_) => response
+            .headers()
+            .get("subscription-userinfo")
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_subscription_userinfo),
+        DownloadPolicy::Geo => None,
+    };
     let mut body = response.into_body();
     if body.size_hint().lower() > max_bytes {
         return Err(DownloadError::TooLarge);
@@ -464,7 +488,10 @@ async fn exchange_request(
             bytes.extend_from_slice(&data);
         }
     }
-    Ok(Response::Body(bytes))
+    Ok(Response::Body(ProviderDownload {
+        body: bytes,
+        subscription_info,
+    }))
 }
 
 #[cfg(test)]

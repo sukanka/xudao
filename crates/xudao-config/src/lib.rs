@@ -66,7 +66,7 @@ pub use provider_files::{
 pub use provider_update::{PreparedProviderUpdate, ProviderSource};
 pub use refresh::{
     MIN_PROVIDER_REFRESH_INTERVAL_SECS, ProviderCacheStatus, ProviderRefreshError,
-    download_direct_provider, routed_provider_request,
+    download_direct_provider, download_direct_provider_response, routed_provider_request,
 };
 
 pub use smux::{SmuxConfig, SmuxProtocol};

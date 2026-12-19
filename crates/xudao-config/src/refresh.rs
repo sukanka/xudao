@@ -4,6 +4,7 @@ use std::path::Path;
 
 use http::HeaderMap;
 use url::Url;
+use xudao_common::subscription::ProviderDownload;
 
 use crate::fetch::{
     FetchError, MAX_PROVIDER_BYTES, fetch, read_bounded, routed_request, validate_headers,
@@ -74,6 +75,16 @@ pub fn download_direct_provider(
     url: &str,
     headers: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<u8>, ProviderRefreshError> {
+    download_direct_provider_response(kind, name, url, headers).map(|download| download.body)
+}
+
+/// Validate and download a provider plus any subscription metadata.
+pub fn download_direct_provider_response(
+    kind: &str,
+    name: &str,
+    url: &str,
+    headers: &BTreeMap<String, Vec<String>>,
+) -> Result<ProviderDownload, ProviderRefreshError> {
     validate_http_url(url, kind, name)
         .map_err(|error| ProviderRefreshError::new("invalid-url", error.to_string()))?;
     validate_headers(headers, kind, name)

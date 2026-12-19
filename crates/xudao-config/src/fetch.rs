@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use url::Url;
+use xudao_common::subscription::{ProviderDownload, parse_subscription_userinfo};
 
 use crate::error::ConfigError;
 
@@ -337,7 +338,7 @@ pub(crate) fn validate_headers(
 pub(crate) fn fetch(
     url: &str,
     headers: &BTreeMap<String, Vec<String>>,
-) -> Result<Vec<u8>, FetchError> {
+) -> Result<ProviderDownload, FetchError> {
     #[cfg(unix)]
     if !xudao_common::net::OutboundSockets::default()
         .permits(xudao_common::net::SocketPath::ProviderDownload)
@@ -371,13 +372,19 @@ pub(crate) fn fetch(
             {
                 return Err(FetchError::TooLarge);
             }
+            let subscription_info = response
+                .header("Subscription-Userinfo")
+                .and_then(parse_subscription_userinfo);
             let mut reader = response.into_reader().take(MAX_PROVIDER_BYTES + 1);
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).map_err(body_error)?;
             if bytes.len() as u64 > MAX_PROVIDER_BYTES {
                 return Err(FetchError::TooLarge);
             }
-            Ok(bytes)
+            Ok(ProviderDownload {
+                body: bytes,
+                subscription_info,
+            })
         }
         Err(ureq::Error::Status(code, _)) => Err(FetchError::HttpStatus(code)),
         Err(ureq::Error::Transport(error)) => {
