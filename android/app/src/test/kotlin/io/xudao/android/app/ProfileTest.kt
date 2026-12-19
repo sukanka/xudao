@@ -2,6 +2,7 @@ package io.xudao.android.app
 
 import io.xudao.android.vpn.NativeErrorCode
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,6 +13,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 
 class ProfileTest {
     @get:Rule val folder = TemporaryFolder()
@@ -149,6 +151,41 @@ class ProfileTest {
             val error = assertThrows(ProfileError::class.java) { profileBytes(invalid) }
             assertEquals(NativeErrorCode.CONFIG, error.code)
         }
+    }
+
+    private class ChunkedInput(private val data: ByteArray, private val chunk: Int) : InputStream() {
+        private var position = 0
+
+        override fun read(): Int = if (position < data.size) data[position++].toInt() and 0xff else -1
+
+        override fun read(target: ByteArray, offset: Int, length: Int): Int {
+            if (position >= data.size) return -1
+            val count = minOf(length, chunk, data.size - position)
+            data.copyInto(target, offset, position, position + count)
+            position += count
+            return count
+        }
+    }
+
+    @Test
+    fun knownSizeReadsFollowTheStatSizeAndNeverExceedTheLimit() {
+        val expected = 32
+        val exact = ByteArray(expected) { it.toByte() }
+        assertArrayEquals(exact, ChunkedInput(exact, 3).exactBytes(expected, 64))
+
+        for (data in listOf(exact.copyOf(expected - 1), exact.copyOf(expected + 1))) {
+            val error = assertThrows(ProfileError::class.java) {
+                ChunkedInput(data, 4).exactBytes(expected, 64)
+            }
+            assertEquals(NativeErrorCode.CONFIG, error.code)
+        }
+
+        val atLimit = ByteArray(PROFILE_LIMIT)
+        assertArrayEquals(atLimit, atLimit.inputStream().exactBytes(PROFILE_LIMIT, PROFILE_LIMIT))
+        val oversized = assertThrows(ProfileError::class.java) {
+            ByteArray(1).inputStream().exactBytes(PROFILE_LIMIT + 1, PROFILE_LIMIT)
+        }
+        assertEquals(NativeErrorCode.CONFIG, oversized.code)
     }
 
     @Test

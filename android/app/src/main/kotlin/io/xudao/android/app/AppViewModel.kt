@@ -52,22 +52,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val polling = Mutex()
     private val writing = Mutex()
+    private val schedule = PollSchedule()
     private var pendingStart: VpnServiceStatus? = null
     private var startDeadline = 0L
     private var stopping = false
     private var started = 0L
     private var revision = 0L
-    private var retryAt = 0L
-    private var nextGroups = 0L
     private var nextProbe = 0L
     private var probeJob: Job? = null
     private var nextUpdate = 0L
     private var editingFile: String? = null
     private var scheduledRefresh: Pair<String, Job>? = null
-    private var connectionsOpen = false
     private var commanding = false
     private val mutating get() = current.busy || commanding || current.probing != null
-    private var pollError: Issue? = null
+    private var dashboardIssue: Issue? = null
+    private var groupsIssue: Issue? = null
+    private var connectionsIssue: Issue? = null
 
     init {
         load(validate = false)
@@ -164,7 +164,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 while (isActive) {
                     observeService()
-                    if (current.running && elapsedRealtime() >= retryAt) sample()
+                    if (current.running) sample()
                     delay(1_000)
                 }
             } finally {
@@ -178,9 +178,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         probeJob?.cancel()
         current = current.clearSession().copy(activeFile = activeFile)
         revision++
-        retryAt = 0
-        nextGroups = 0
-        pollError = null
+        schedule.reset()
+        dashboardIssue = null
+        groupsIssue = null
+        connectionsIssue = null
     }
 
     private fun valid(version: Long = revision) = revision == version && current.running &&
@@ -189,36 +190,70 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun sample() {
         val version = revision
+        val now = elapsedRealtime()
+        if (schedule.dashboardDue(now)) sampleDashboard(version)
+        // A session change can occur while the dashboard request suspends.
+        if (valid(version) && schedule.groupsDue(elapsedRealtime())) sampleGroups(version)
+        if (valid(version) && schedule.connectionsDue(elapsedRealtime())) sampleConnections(version)
+    }
+
+    private suspend fun sampleDashboard(version: Long) {
         try {
             val dashboard = engine.dashboard()
             if (!valid(version)) return
             current = current.sample(dashboard, elapsedRealtime() - started)
-            if (connectionsOpen) {
-                val page = engine.connections()
-                if (!valid(version)) return
-                if (connectionsOpen) current = current.copy(connections = page.items, connectionsTruncated = page.truncated)
-            }
-            if (elapsedRealtime() >= nextGroups) {
-                val previous = current.groups
-                val page = engine.groups()
-                // A probe can publish a newer delay while this page is in flight.
-                if (!valid(version) || current.groups !== previous) return
-                current = current.copy(groups = page.items, groupsTruncated = page.truncated)
-                nextGroups = elapsedRealtime() + 5_000
-            }
-            pollError = null
+            schedule.dashboardRefreshed()
+            dashboardIssue = null
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             if (!valid(version)) return
+            schedule.dashboardFailed(elapsedRealtime())
             val issue = failure.issue()
-            if (pollError != issue) report(issue)
-            pollError = issue
-            retryAt = elapsedRealtime() + 5_000
+            if (dashboardIssue != issue) report(issue)
+            dashboardIssue = issue
         }
     }
 
+    private suspend fun sampleGroups(version: Long) {
+        val previous = current.groups
+        try {
+            val page = engine.groups()
+            // A probe or a page change can supersede this result while it is in flight.
+            if (!valid(version) || !schedule.groupsVisible || current.groups !== previous) return
+            current = current.copy(groups = page.items, groupsTruncated = page.truncated, groupsLoaded = true)
+            schedule.groupsRefreshed(elapsedRealtime())
+            groupsIssue = null
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!valid(version) || !schedule.groupsVisible) return
+            schedule.groupsFailed(elapsedRealtime())
+            val issue = failure.issue()
+            if (groupsIssue != issue) report(issue)
+            groupsIssue = issue
+        }
+    }
+
+    private suspend fun sampleConnections(version: Long) {
+        try {
+            val page = engine.connections()
+            if (!valid(version) || !schedule.connectionsVisible) return
+            current = current.copy(connections = page.items, connectionsTruncated = page.truncated)
+            schedule.connectionsRefreshed()
+            connectionsIssue = null
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!valid(version) || !schedule.connectionsVisible) return
+            schedule.connectionsFailed(elapsedRealtime())
+            val issue = failure.issue()
+            if (connectionsIssue != issue) report(issue)
+            connectionsIssue = issue
+        }
+    }
+
+    fun showGroups(visible: Boolean) = schedule.showGroups(visible)
+
     fun showConnections(open: Boolean) {
-        connectionsOpen = open
+        schedule.showConnections(open)
         if (!open) clearConnections()
     }
 
@@ -234,7 +269,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             commanding = true
             try {
                 if (attempt(action) != null && valid(version)) {
-                    if (refreshGroups) nextGroups = 0
+                    if (refreshGroups) schedule.requestGroups()
                     revision++
                     record(app.getString(message))
                 }

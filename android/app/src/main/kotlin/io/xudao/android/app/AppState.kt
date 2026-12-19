@@ -52,6 +52,7 @@ data class AppState(
     val history: List<Rate> = emptyList(),
     val groups: List<ProxyGroup> = emptyList(),
     val groupsTruncated: Boolean = false,
+    val groupsLoaded: Boolean = false,
     val probing: String? = null,
     val connections: List<Connection> = emptyList(),
     val connectionsTruncated: Boolean = false,
@@ -96,12 +97,62 @@ data class AppState(
 
     internal fun clearSession() = copy(
         dashboard = null, elapsedMillis = 0, history = emptyList(), probing = null,
-        groups = emptyList(), groupsTruncated = false, connections = emptyList(), connectionsTruncated = false,
+        groups = emptyList(), groupsTruncated = false, groupsLoaded = false,
+        connections = emptyList(), connectionsTruncated = false,
     )
 
     internal fun record(entry: LogEntry) = copy(logs = (logs + entry).takeLast(200))
 
     internal fun due(now: Long) = profiles.filter { it.subscription && !it.snapshot && now - it.updatedAt >= 86_400_000L }
+}
+
+/**
+ * Polling cadence for the engine pages. Times are absolute monotonic values supplied by the caller.
+ * Dashboard and heavy pages back off independently so one failing request does not stall the other.
+ */
+internal class PollSchedule(
+    private val groupsInterval: Long = 5_000,
+    private val retryInterval: Long = 5_000,
+) {
+    var groupsVisible = false
+        private set
+    var connectionsVisible = false
+        private set
+    private var dashboardAt = 0L
+    private var groupsAt = 0L
+    private var connectionsAt = 0L
+
+    fun showGroups(visible: Boolean) {
+        groupsVisible = visible
+        if (visible) groupsAt = 0
+    }
+
+    fun showConnections(visible: Boolean) {
+        connectionsVisible = visible
+        if (visible) connectionsAt = 0
+    }
+
+    /** Request a fresh group page on the next tick, for example after a selection. */
+    fun requestGroups() { groupsAt = 0 }
+
+    fun dashboardDue(now: Long) = now >= dashboardAt
+    fun groupsDue(now: Long) = groupsVisible && now >= groupsAt
+    fun connectionsDue(now: Long) = connectionsVisible && now >= connectionsAt
+
+    fun dashboardRefreshed() { dashboardAt = 0 }
+    fun groupsRefreshed(now: Long) { groupsAt = now + groupsInterval }
+    fun connectionsRefreshed() { connectionsAt = 0 }
+
+    fun dashboardFailed(now: Long) { dashboardAt = now + retryInterval }
+    fun groupsFailed(now: Long) { groupsAt = now + retryInterval }
+    fun connectionsFailed(now: Long) { connectionsAt = now + retryInterval }
+
+    /** A new session starts fresh but keeps the current page visibility. */
+    fun reset() {
+        dashboardAt = 0
+        groupsAt = 0
+        connectionsAt = 0
+    }
 }
 
 // Only allowlisted codes reach the UI. Neither exception text nor service messages are displayable.
