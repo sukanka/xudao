@@ -9,29 +9,17 @@ use std::time::Duration;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use ipnet::IpNet;
 use serde::Deserialize;
-use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use xudao_common::net::local_egress_error;
 use xudao_datapath::route_events::RouteEvents;
 
 const MAX_ROUTE_DUMP_BYTES: u64 = 2 * 1024 * 1024;
 const DUMP_TIMEOUT: Duration = Duration::from_secs(3);
 const UPDATE_DELAY: Duration = Duration::from_secs(1);
 const RESYNC_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Marker source for failures produced by local Linux egress policy.
-///
-/// Keeps the original [`io::ErrorKind`] and `E_TUN_EGRESS` message while letting
-/// callers distinguish local route-policy rejections from remote failures.
-#[derive(Debug, Error)]
-#[error("{0}")]
-pub(crate) struct LocalEgressError(&'static str);
-
-pub(crate) fn local_egress_error(kind: io::ErrorKind, message: &'static str) -> io::Error {
-    io::Error::new(kind, LocalEgressError(message))
-}
 
 pub(crate) struct Egress {
     configured_tun: String,

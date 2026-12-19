@@ -263,6 +263,112 @@ fn sequential_budget_covers_proxy_and_ordinary_direct_only() {
     assert!(!ResolveKind::DirectFamily(IpFamily::V6).shares_sequential_budget());
 }
 
+#[cfg(target_os = "linux")]
+fn marked_local_egress(message: &'static str) -> ProxyError {
+    ProxyError::Io(xudao_common::net::local_egress_error(
+        io::ErrorKind::NetworkUnreachable,
+        message,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn is_marked_local_egress(error: &ProxyError) -> bool {
+    matches!(
+        error,
+        ProxyError::Io(error) if xudao_common::net::is_local_egress_error(error)
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dial_errors_prefer_permanent_then_transient_then_local() {
+    let permanent = || ProxyError::Io(io::ErrorKind::PermissionDenied.into());
+    let transient = || ProxyError::Io(io::ErrorKind::NetworkUnreachable.into());
+
+    // A non-transient failure wins in either order.
+    for errors in [
+        [marked_local_egress("E_TUN_EGRESS: first"), permanent()],
+        [permanent(), marked_local_egress("E_TUN_EGRESS: second")],
+    ] {
+        let mut last = None;
+        for error in errors {
+            remember_dial_error(&mut last, error);
+        }
+        let ProxyError::Io(error) = last.expect("error") else {
+            panic!("expected an I/O error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    // A genuine transient failure wins over a marked local one in either order.
+    for errors in [
+        [marked_local_egress("E_TUN_EGRESS: first"), transient()],
+        [transient(), marked_local_egress("E_TUN_EGRESS: second")],
+    ] {
+        let mut last = None;
+        for error in errors {
+            remember_dial_error(&mut last, error);
+        }
+        assert!(!is_marked_local_egress(&last.expect("error")));
+    }
+
+    // With only local failures, the last one is returned.
+    let mut last = None;
+    remember_dial_error(&mut last, marked_local_egress("E_TUN_EGRESS: first"));
+    remember_dial_error(&mut last, marked_local_egress("E_TUN_EGRESS: second"));
+    let last = last.expect("error");
+    assert!(is_marked_local_egress(&last));
+    assert!(last.to_string().contains("second"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unmarked_network_unreachable_remains_a_genuine_transient() {
+    let mut last = None;
+    remember_dial_error(
+        &mut last,
+        ProxyError::Io(io::ErrorKind::NetworkUnreachable.into()),
+    );
+    let error = last.expect("error");
+    assert!(error.is_transient_transport());
+    assert!(!is_marked_local_egress(&error));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sequential_dial_keeps_a_genuine_failure_over_a_local_egress_marker() {
+    let sockets = OutboundSockets::default().with_egress_selector(|remote| {
+        if remote.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            Err(xudao_common::net::local_egress_error(
+                io::ErrorKind::NetworkUnreachable,
+                "E_TUN_EGRESS: no usable default uplink",
+            ))
+        } else {
+            Err(io::Error::from(io::ErrorKind::NetworkUnreachable))
+        }
+    });
+    let addresses = [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+    ];
+    let error = dial_sequential(
+        &addresses,
+        1,
+        None,
+        &sockets,
+        TcpOptions::new(false, None),
+        Instant::now() + Duration::from_secs(5),
+        SequentialPolicy {
+            fair_budget: false,
+            direct_recovery: false,
+        },
+    )
+    .await
+    .expect_err("both marked and genuine failures reject the dial");
+    assert!(!is_marked_local_egress(&error));
+    assert!(error.is_transient_transport());
+}
+
 #[tokio::test]
 async fn sequential_dial_stops_when_the_deadline_is_gone() {
     let addresses = [IpAddr::V4(Ipv4Addr::LOCALHOST)];

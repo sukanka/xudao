@@ -1244,7 +1244,7 @@ async fn local_egress_policy_does_not_cool_udp_or_realign_tcp() {
 
     // Build the rejection through the production helper. The marker must keep
     // the original I/O kind and the stable diagnostic message.
-    let local = ProxyError::Io(crate::egress::local_egress_error(
+    let local = ProxyError::Io(xudao_common::net::local_egress_error(
         io::ErrorKind::NetworkUnreachable,
         "E_TUN_EGRESS: no usable default uplink for the destination address family",
     ));

@@ -1,8 +1,6 @@
 use std::sync::atomic::AtomicI64;
 
 use super::*;
-#[cfg(target_os = "linux")]
-use crate::egress::LocalEgressError;
 use crate::tracker::UdpQuality;
 
 const COOLDOWN_MS: i64 = 30_000;
@@ -114,9 +112,7 @@ impl Feedback<'_> {
         {
             // Local egress policy rejection, not a remote failure with the same kind.
             if let ProxyError::Io(error) = error
-                && error
-                    .get_ref()
-                    .is_some_and(|source| source.is::<LocalEgressError>())
+                && xudao_common::net::is_local_egress_error(error)
             {
                 return;
             }

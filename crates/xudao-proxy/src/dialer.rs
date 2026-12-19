@@ -546,12 +546,26 @@ fn apply_tcp_options(socket: &Socket, tcp: TcpOptions) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keep the most useful failure: non-transient, then genuine transient, then
+/// a locally marked transient egress failure. The last value wins within a tier.
 fn remember_dial_error(last: &mut Option<ProxyError>, error: ProxyError) {
-    if !error.is_transient_transport()
-        || last.as_ref().is_none_or(ProxyError::is_transient_transport)
+    if last
+        .as_ref()
+        .is_none_or(|last| dial_error_priority(last) >= dial_error_priority(&error))
     {
         *last = Some(error);
     }
+}
+
+fn dial_error_priority(error: &ProxyError) -> u8 {
+    if !error.is_transient_transport() {
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(error, ProxyError::Io(io) if xudao_common::net::is_local_egress_error(io)) {
+        return 2;
+    }
+    1
 }
 
 /// Drop repeated addresses while preserving resolver order.
