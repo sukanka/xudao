@@ -162,11 +162,7 @@ impl GeoSiteData {
             |error| ConfigError::Invalid(format!("failed to parse geosite data {label}: {error}"));
         let mut requested = BTreeSet::new();
         for code in codes {
-            let (base_code, _) = split_attribute(code);
-            let base_code = base_code.trim();
-            if !base_code.is_empty() {
-                requested.insert(base_code.to_ascii_lowercase());
-            }
+            requested.insert(split_attribute(code).0.to_ascii_lowercase());
         }
         let mut selected = GeoSiteList::default();
         let mut list = GeoSiteList::default();
@@ -1305,6 +1301,38 @@ mod tests {
             vec!["+.first.example".to_string()]
         );
         assert!(selected.matcher("MISSING").is_err());
+    }
+
+    #[test]
+    fn geosite_selection_preserves_country_code_whitespace() {
+        let data = geosite_rs::encode_geosite(GeoSiteList {
+            entry: vec![GeoSite {
+                country_code: "CUSTOM ".to_string(),
+                domain: vec![domain(DomainType::Domain, "custom.example", None)],
+            }],
+        });
+        let full = GeoSiteData::decode(&data, &"fixture").expect("full geosite");
+        assert!(
+            full.matcher("CUSTOM ")
+                .expect("padded code matches in full loader")
+                .matches("custom.example")
+        );
+        assert!(full.matcher("CUSTOM").is_err());
+
+        let padded = BTreeSet::from(["CUSTOM ".to_string()]);
+        let selected =
+            GeoSiteData::decode_selected(&data, &"fixture", &padded).expect("selected geosite");
+        assert!(
+            selected
+                .matcher("CUSTOM ")
+                .expect("selected padded code")
+                .matches("custom.example")
+        );
+
+        let unpadded = BTreeSet::from(["CUSTOM".to_string()]);
+        let selected =
+            GeoSiteData::decode_selected(&data, &"fixture", &unpadded).expect("selected geosite");
+        assert!(selected.matcher("CUSTOM").is_err());
     }
 
     #[test]
