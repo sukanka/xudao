@@ -222,6 +222,24 @@ async fn absolute_form_http_preserves_the_head_and_reuses_the_admitted_stream() 
 }
 
 #[tokio::test]
+async fn connect_handshake_leaves_a_coalesced_payload_for_the_tunnel() {
+    let admission = Arc::new(TcpAdmission::new(1));
+    let (address, _task) = listen(Arc::new(Echo(admission.clone())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    // The first tunnel bytes arrive in the same write as the request head.
+    client
+        .write_all(b"CONNECT example.test:443 HTTP/1.1\r\n\r\nearly")
+        .await
+        .unwrap();
+    expect_bytes(&mut client, ESTABLISHED).await;
+    expect_bytes(&mut client, b"early").await;
+    drop(client);
+    let snapshot = wait_active(&admission, 0).await;
+    assert_eq!(snapshot.accepted, 1);
+    assert_eq!(snapshot.handshake_timeouts, 0);
+}
+
+#[tokio::test]
 async fn partial_http_and_socks_progress_never_restart_the_deadline() {
     let admission = Arc::new(TcpAdmission::new(1));
     let (address, _task) = listen(Arc::new(Echo(admission.clone())), false).await;
