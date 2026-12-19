@@ -38,6 +38,20 @@ pub(super) fn preferred<'a>(
     group.members.get(preference.member)
 }
 
+impl EngineState {
+    pub(super) fn permits_tcp_alternative(&self, outbound: &ProxyOutbound) -> bool {
+        // Native transports open their own sockets even for TCP streams.
+        // Actual socket creation still requires per-descriptor approval.
+        let path = match outbound {
+            ProxyOutbound::Direct | ProxyOutbound::Reject => return false,
+            ProxyOutbound::Tuic(_) => SocketPath::Tuic,
+            ProxyOutbound::Hysteria2(_) => SocketPath::Hysteria2,
+            _ => SocketPath::DialerTcp,
+        };
+        self.sockets.permits(path)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Retry<'a> {
     state: &'a EngineState,
@@ -116,8 +130,7 @@ impl<'a> Retry<'a> {
         // Do not descend into child groups, wake their probes or advance a cursor.
         let candidate = |member: usize| {
             let (name, outbound) = self.state.find_outbound(self.group.members.get(member)?)?;
-            if name == primary || matches!(outbound, ProxyOutbound::Direct | ProxyOutbound::Reject)
-            {
+            if name == primary || !self.state.permits_tcp_alternative(outbound) {
                 return None;
             }
             let (failures, delay) = self.state.outbound_health(name, health);

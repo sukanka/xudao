@@ -663,6 +663,54 @@ async fn replacing_a_nested_proxy_still_charges_its_original_mixed_pool() {
 }
 
 #[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn dead_pin_tcp_retry_requires_a_permitted_backup() {
+    let mut config = config(
+        "  - {name: auto, type: url-test, proxies: [a, tuic, web]}
+  - {name: ordered, type: fallback, proxies: [a, tuic, b, web]}",
+    );
+    config.inbounds.clear();
+    let plain = Engine::new(config.clone()).unwrap();
+    let slot = Arc::new(xudao_common::net::ProtectorSlot::default());
+    slot.install(|_: std::os::fd::BorrowedFd<'_>| Ok(()))
+        .unwrap();
+    let protected =
+        Engine::new_protected(config, OutboundSockets::protected(Arc::clone(&slot))).unwrap();
+    for engine in [&plain, &protected] {
+        engine.select_group("auto", "web").unwrap();
+        engine.select_group("ordered", "web").unwrap();
+        engine.health().record("web", None);
+        engine.health().record("a", Some(1));
+        engine.health().record("tuic", Some(2));
+    }
+    confirm_backup(&plain.current(), "auto").await;
+    assert_eq!(plain.group_now("auto").as_deref(), Some("tuic"));
+
+    let state = protected.current();
+    let slow_primary = |group| {
+        let route = state.resolve_flow_route(group, None).unwrap();
+        assert_eq!(route.outbound_name, "a");
+        assert!(route.tcp.is_some());
+        tcp::attempt(route.tcp, route.outbound_name, async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(())
+        })
+    };
+    assert!(matches!(
+        slow_primary("auto").await,
+        Ok(tcp::Attempt::Connected(()))
+    ));
+
+    let pending = slow_primary("ordered");
+    confirm_backup(&state, "ordered").await;
+    assert_eq!(protected.group_now("ordered").as_deref(), Some("b"));
+    assert_eq!(protected.group_fixed("ordered").as_deref(), Some("web"));
+    // The pending setup must recheck even a concurrently confirmed backup.
+    slot.revoke();
+    assert!(matches!(pending.await, Ok(tcp::Attempt::Connected(()))));
+}
+
+#[cfg(not(target_os = "android"))]
 #[test]
 fn protected_tcp_and_preview_require_a_permitted_udp_winner() {
     let mut config = config(
