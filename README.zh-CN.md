@@ -19,6 +19,7 @@ VMess AEAD、Hysteria2 和 TUIC v5。Android 通过免 root 的 `VpnService` 运
 
 Linux 6.18 及以上版本可下载[最新稳定版](https://github.com/sukanka/xudao/releases/latest)（`vX.Y.Z`）。
 如需测试 `master` 上的新改动，可在[全部版本](https://github.com/sukanka/xudao/releases)中选择标签以 `nightly-` 开头的每夜构建版。
+每夜构建版仅在可信的 Linux 网络命名空间验证任务成功后发布。
 
 - [Arch Linux](docs/i18n/zh-CN/packaging-linux.md#安装升级回滚与卸载) · `.pkg.tar.zst` · `x86_64`、`aarch64`
 - [Debian](docs/packaging-linux.md#install-upgrade-and-remove) · `.deb` · `amd64`、`arm64`

@@ -20,7 +20,9 @@ implemented, with emulator and device qualification still pending — see
 
 For Linux 6.18+, download the [latest stable release](https://github.com/sukanka/xudao/releases/latest)
 (`vX.Y.Z`). To test changes on `master`, choose a `nightly-` prerelease from
-[all releases](https://github.com/sukanka/xudao/releases).
+[all releases](https://github.com/sukanka/xudao/releases). Nightly prereleases
+are published only after the trusted Linux network-namespace verification job
+succeeds.
 
 - [Arch Linux](docs/packaging-linux.md#install-upgrade-roll-back-and-remove) · `.pkg.tar.zst` · `x86_64`, `aarch64`
 - [Debian](docs/packaging-linux.md#install-upgrade-and-remove) · `.deb` · `amd64`, `arm64`

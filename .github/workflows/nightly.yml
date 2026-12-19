@@ -26,6 +26,13 @@ jobs:
     if: needs.prepare.outputs.channel == 'nightly'
     uses: ./.github/workflows/ci.yml
 
+  netns:
+    needs: prepare
+    # Nightly artifacts wait for the privileged datapath suite. Stable releases
+    # never depend on a self-hosted runner that may be offline.
+    if: needs.prepare.outputs.channel == 'nightly'
+    uses: ./.github/workflows/netns.yml
+
   build:
     needs: prepare
     strategy:
@@ -94,7 +101,21 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: [prepare, build]
+    # Stable releases skip both nightly-only gates and must stay independent of
+    # the self-hosted netns runner. Nightly publishing requires both to pass.
+    needs: [prepare, build, ci, netns]
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.build.result == 'success' &&
+      (
+        (needs.prepare.outputs.channel == 'stable' &&
+          needs.ci.result == 'skipped' &&
+          needs.netns.result == 'skipped') ||
+        (needs.prepare.outputs.channel == 'nightly' &&
+          needs.ci.result == 'success' &&
+          needs.netns.result == 'success')
+      )
     runs-on: ubuntu-26.04
     permissions:
       contents: write

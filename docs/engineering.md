@@ -265,9 +265,12 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   Section 14 covers the separate network-namespace datapath benchmark.
 - **Property tests:** rule-compiler equivalence, DNS cache TTL, framing.
 - **Integration:** protocol peers over in-memory duplex streams.
-- The manual `netns` job runs the **Linux E2E suite**. To reproduce it, use a
-  trusted checkout on a dedicated runner meeting the [CI requirements](#13-ci-matrix).
-  Run these commands as an ordinary user from the repository root.
+- The trusted Linux E2E suite runs in the reusable
+  `.github/workflows/netns.yml` workflow. It runs weekly on the default branch,
+  after nightly merges, and by manual dispatch; pull requests never reach the
+  self-hosted runner. To reproduce it, use a trusted checkout on a dedicated
+  runner meeting the [CI requirements](#13-ci-matrix). Run these commands as an
+  ordinary user from the repository root.
 
   ```sh
   cargo xtask ebpf build
@@ -281,7 +284,9 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   The helper checks for an available TUN and dual-stack `UDP_SEGMENT` and
   `UDP_GRO` support in a private namespace. It builds the ignored tests with
   `cargo test --no-run`, checks their names and runs them serially with
-  `XUDAO_NETNS_E2E=1` and `XUDAO_BIN` pointing at the verified daemon.
+  `XUDAO_NETNS_E2E=1` and `XUDAO_BIN` pointing at the verified daemon. Before
+  building, it verifies that every `#[ignore]` fixture in the curated netns
+  test sources is listed in `TESTS`; `--check-manifest` runs that guard alone.
   User namespaces cover hybrid TCP/UDP and DNS, standalone TPROXY DNS,
   live SIGHUP reload and `capture_health_netns`
   (loss of nftables rules, policy rules or defaults, failure exit and cleanup
@@ -313,7 +318,7 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   permission failure with no verifier log maps to the latter. Do not add
   capabilities, raise memlock, or weaken the unit.
 
-  The manual job runs the `no-plan`, `combined` and `gso`
+  The trusted netns job runs the `no-plan`, `combined` and `gso`
   [UDP socket profiles](../tests/netns/ebpf_udp_socket.py).
   For a standalone run, use Python 3.12+ with `os.setns` and `os.CLONE_NEWNET`,
   a TCX-aware `bpftool` and an absolute path to the trusted Linux daemon built
@@ -381,7 +386,7 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
 ### Opt-in Linux tests
 
 Use the verified build above on a trusted [namespace runner](#13-ci-matrix)
-with Python 3.12+. All peers run in disposable network namespaces. The manual
+with Python 3.12+. All peers run in disposable network namespaces. The trusted
 `tests/netns/run_ci.py` job includes admission, interface pinning and UDP GSO.
 Run them individually as shown below. The capacity checks, the two Rust tests
 below and [HTTP/3](#http3-and-udp-pressure) are separate.
@@ -504,12 +509,13 @@ is an independent fixture, not an upstream-product cross-check.
 ## 13. CI matrix
 
 `.github/workflows/nightly.yml` is the Release workflow and the only push entry
-point on `master`. It calls `.github/workflows/ci.yml` through `workflow_call`
-for nightly channels, running the checks in parallel with packaging, and
-publishing does not wait for them. A `release: vX.Y.Z` tip matching the
-workspace version runs Release alone without those checks. Non-`master` pushes,
-tags, pull requests and manual CI dispatch still run `.github/workflows/ci.yml`
-directly.
+point on `master`. For nightly channels it calls `.github/workflows/ci.yml` and
+`.github/workflows/netns.yml` through `workflow_call`; packaging runs in
+parallel, but publishing waits for both reusable workflows to succeed. A
+`release: vX.Y.Z` tip matching the workspace version runs Release alone without
+those checks, so stable publishing never depends on the self-hosted netns
+runner. Non-`master` pushes, tags, pull requests and manual CI dispatch still
+run `.github/workflows/ci.yml` directly.
 
 - `check` (GitHub-hosted): `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
@@ -533,8 +539,22 @@ directly.
   warnings are reported without failing.
 - `ebpf` (GitHub-hosted, nightly): installs `rust-src` and `bpf-linker`, then
   runs `cargo xtask ebpf build`/`verify` and the `--gki` variants.
-- Dispatch `netns` manually with `workflow_dispatch` and `netns` enabled on a
-  trusted revision. The `xudao-netns` self-hosted Linux x64 runner needs a
+- `netns` is a reusable and scheduled workflow, not a pull-request job. It runs
+  weekly on the default branch (`schedule`), on manual `workflow_dispatch`, and
+  after each nightly merge through Release. Manual CI dispatch can still opt in
+  with the declared `workflow_call`/`workflow_dispatch` input `netns`. The
+  caller job is `if: inputs.netns`, and the netns job itself refuses any ref
+  other than `refs/heads/master`; pull requests, tag pushes and feature-branch
+  dispatches therefore never reach the self-hosted runner. Restrict the runner
+  group to trusted branches and callers as well: a workflow condition cannot
+  protect a runner exposed to fork pull requests.
+  The job writes a `Linux netns verification` step summary with the commit,
+  result, run URL and log artifact name, and uploads
+  `netns-verification-log-<run>-<attempt>` for 14 days. Failure blocks nightly
+  publishing because `publish` needs both `ci` and `netns`; skipped nightly-only
+  gates are allowed for stable releases. If the `xudao-netns` runner is offline,
+  nightly artifacts wait for it, while stable releases continue.
+  The `xudao-netns` self-hosted Linux x64 runner needs a
   non-root account with passwordless sudo, Linux 6.18+ with BTF, IPv6, TUN, TCX,
   `bpf_sk_assign`, dual-stack `UDP_SEGMENT` and `UDP_GRO`, unprivileged user
   namespaces, nftables with TPROXY and NFQUEUE, and preloaded `nft_compat`
@@ -544,6 +564,12 @@ directly.
   `sysctl`, `timeout` and a local `nobody` account. UID 65534 must be able to
   execute the built daemon for the service profile. Missing prerequisites or
   ignored tests fail the job.
+  The unprivileged `check` job runs
+  `python3 tests/netns/run_ci.py --check-manifest`; the guard compares the
+  curated sources in `SOURCES` with the `#[ignore]` fixtures in `TESTS` and
+  discovers conventional `netns_*.rs` files in `xudao-core` and `*_netns.rs`
+  in `xudao-datapath`, so a new fixture cannot silently miss `TESTS` without
+  flagging unrelated ignored tests.
   The zh-CN translation of the Arch and namespace CI updates is pending.
 - Linux aarch64 and musl static cross-builds remain to be added.
 - Android ABI builds, Kotlin tests, emulator instrumentation, and nightly

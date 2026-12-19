@@ -3,11 +3,26 @@
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
+import sys
 
 
 NETNS_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+# Test targets built by this script. SOURCES maps the same targets to the files
+# that define their ignored fixtures, so verify_manifest can catch a new test
+# that was not added to TESTS. Only these files and new conventional netns test
+# files in the two packages below are considered; unrelated ignored tests
+# elsewhere in the workspace are intentionally out of scope.
+SOURCES = {
+    "netns_udp": "crates/xudao-core/tests/netns_udp.rs",
+    "netns_tproxy_dns": "crates/xudao-core/tests/netns_tproxy_dns.rs",
+    "netns_reload": "crates/xudao-core/tests/netns_reload.rs",
+    "netns_process": "crates/xudao-core/tests/netns_process.rs",
+    "netns_ebpf": "crates/xudao-core/tests/netns_ebpf.rs",
+    "ebpf_netns": "crates/xudao-datapath/tests/ebpf_netns.rs",
+}
 TESTS = {
     "netns_udp": ["hybrid_udp_datapath_netns"],
     "netns_tproxy_dns": ["standalone_dns_redirect_netns"],
@@ -23,6 +38,99 @@ TESTS = {
     ],
     "ebpf_netns": ["ebpf_direct_lifecycle_in_netns"],
 }
+
+_IGNORE = re.compile(r"^\s*#\[ignore(?:\s|=|\])")
+_FN = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
+_ATTR = re.compile(r"^\s*#\[")
+
+
+def ignored_tests(source):
+    """Return the top-level test functions marked #[ignore] in *source*."""
+    names = []
+    lines = source.read_text(encoding="utf-8").splitlines()
+    index = 0
+    while index < len(lines):
+        if not _IGNORE.match(lines[index]):
+            index += 1
+            continue
+        cursor = index + 1
+        while cursor < len(lines):
+            line = lines[cursor]
+            if not line.strip() or line.lstrip().startswith("//"):
+                cursor += 1
+                continue
+            if _ATTR.match(line):
+                cursor += 1
+                continue
+            match = _FN.match(line)
+            if match:
+                names.append(match[1])
+                break
+            raise SystemExit(
+                f"{source}: expected a function after #[ignore] at line {index + 1}"
+            )
+        else:
+            raise SystemExit(
+                f"{source}: #[ignore] at line {index + 1} is not followed by a function"
+            )
+        index = cursor + 1
+    return names
+
+
+def discover_netns_sources(root):
+    """Find conventional netns test files in the packages this script builds."""
+    patterns = (
+        "crates/xudao-core/tests/netns_*.rs",
+        "crates/xudao-datapath/tests/*_netns.rs",
+    )
+    return {
+        path.relative_to(root).as_posix()
+        for pattern in patterns
+        for path in root.glob(pattern)
+    }
+
+
+def verify_manifest():
+    """Fail when an ignored netns test is missing from TESTS or vice versa."""
+    problems = []
+    if set(SOURCES) != set(TESTS):
+        problems.append(
+            "SOURCES and TESTS targets differ: "
+            + ", ".join(sorted(set(SOURCES) ^ set(TESTS)))
+        )
+    root = Path(__file__).resolve().parents[2]
+    for source in sorted(discover_netns_sources(root) - set(SOURCES.values())):
+        problems.append(
+            f"new netns test source {source} is not in SOURCES and TESTS"
+        )
+    for target, names in TESTS.items():
+        source = SOURCES.get(target)
+        if source is None:
+            continue
+        path = root / source
+        if not path.is_file():
+            problems.append(f"{target}: missing source file {source}")
+            continue
+        declared = ignored_tests(path)
+        missing = [name for name in declared if name not in names]
+        extra = [name for name in names if name not in declared]
+        if missing:
+            problems.append(
+                f"{target}: add ignored tests to TESTS: {', '.join(missing)}"
+            )
+        if extra:
+            problems.append(
+                f"{target}: TESTS lists tests that are not ignored fixtures: "
+                + ", ".join(extra)
+            )
+        if len(names) != len(set(names)):
+            problems.append(f"{target}: TESTS contains duplicate entries")
+    if problems:
+        raise SystemExit("netns manifest is incomplete:\n" + "\n".join(problems))
+    print(
+        "Verified "
+        f"{sum(len(names) for names in TESTS.values())} ignored netns tests"
+    )
 
 
 def namespace(target, name, daemon):
@@ -78,6 +186,10 @@ def check_prerequisites():
 
 
 def main():
+    if "--check-manifest" in sys.argv[1:]:
+        verify_manifest()
+        return
+    verify_manifest()
     if os.geteuid() == 0:
         raise SystemExit("Run Cargo as a non-root user")
     daemon = Path("target/debug/xudao").resolve()

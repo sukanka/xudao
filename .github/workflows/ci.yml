@@ -6,6 +6,11 @@ on:
     tags: ['**']
   pull_request:
   workflow_call:
+    inputs:
+      netns:
+        description: Run the privileged Linux netns suite on the trusted runner
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       netns:
@@ -25,6 +30,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
+      - name: Verify the Linux netns test manifest
+        run: python3 tests/netns/run_ci.py --check-manifest
       - name: Test release scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Check the Arch recipe, staging and eBPF object verifier
@@ -160,57 +167,8 @@ jobs:
           fi
 
   netns:
-    # Dispatch only trusted revisions. Some fixtures run as root inside unshare.
-    if: github.event_name == 'workflow_dispatch' && inputs.netns
-    runs-on: [self-hosted, linux, x64, xudao-netns]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check privileged prerequisites
-        run: |
-          set -eu
-          test "$(id -u)" -ne 0 || { echo 'Run Cargo as a non-root user' >&2; exit 1; }
-          kernel=$(uname -r)
-          major=${kernel%%.*}
-          rest=${kernel#*.}
-          minor=${rest%%.*}
-          if [ "$major" -lt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -lt 18 ]; }; then
-            echo "kernel $kernel is older than the required 6.18" >&2
-            exit 1
-          fi
-          test -r /sys/kernel/btf/vmlinux || {
-            echo "kernel BTF (/sys/kernel/btf/vmlinux) is required" >&2
-            exit 1
-          }
-          test -c /dev/net/tun || { echo '/dev/net/tun is required' >&2; exit 1; }
-          for tool in bpftool ethtool ip mount nft nsenter prlimit python3 setpriv \
-                      ss sudo sysctl taskset tc timeout unshare; do
-            command -v "$tool" >/dev/null || {
-              echo "$tool is required" >&2
-              exit 1
-            }
-          done
-          unshare --map-root-user --net -- true
-          for module in nft_compat xt_bpf; do
-            test -d "/sys/module/$module" || {
-              echo "$module must be loaded before running the local-output TCP DIRECT test" >&2
-              exit 1
-            }
-          done
-      - uses: ./.github/actions/rust-nightly
-        with:
-          components: rust-src
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: netns
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: bpf-linker
-      - run: cargo xtask ebpf build
-      - run: cargo xtask ebpf verify
-      - name: Build the default CLI with the embedded object
-        run: |
-          cargo build --locked -p xudao --target-dir target
-          sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf.o target/debug/xudao
-      - run: cargo test --locked -p xudao-core --features ebpf --test process_uid
-      - name: Run hybrid, TPROXY DNS, reload, capture health, UID and eBPF namespace tests
-        run: python3 tests/netns/run_ci.py
+    # Only a manual dispatch or a trusted reusable caller can opt in. Pull
+    # requests and tag pushes have no input and never reach the self-hosted
+    # runner. The runner group must also be restricted to trusted branches.
+    if: inputs.netns
+    uses: ./.github/workflows/netns.yml
