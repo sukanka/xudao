@@ -6,9 +6,10 @@
 - Related: [0002](0002-hybrid-linux-datapath.md),
   [0005](0005-ipv6-tcp-transparent.md),
   [0010](0010-ebpf-fast-path.md)
-- Implementation: partially implemented. Linux local TCP and TUN UDP
-  attribution is in place; Android UID lookup, eBPF metadata, runtime
-  warnings/metrics, and IPv6 e2e coverage remain pending. See the checklist
+- Implementation: Linux attribution and Android UID lookup are implemented.
+  Linux netns IPv4/IPv6 attribution coverage, including the
+  IPv6 e2e fixture, has passed. Android device qualification, eBPF metadata,
+  runtime warnings/metrics, and benchmarks remain pending. See the checklist
   below.
 
 ## Linux service amendment, 2026-12-11
@@ -574,13 +575,14 @@ None, path: None }` and stop. No `/proc` access is needed.
 - Cache staleness, inode/PID reuse, wildcard binds, `SO_REUSEPORT`, and
   permission errors can produce a false negative. They must not produce a
   guessed identity; ambiguous results are discarded.
-- **Implementation status:** partially implemented. Linux local TCP and TUN UDP
-  flows are attributed through `NETLINK_SOCK_DIAG`; a bounded `/proc` scan
-  supplies process name/path only when a loaded rule requires it. The TPROXY,
-  TUN, and mixed paths populate `client_remote`, and `xudao-core` resolves once
-  per connection/flow and wires `find-process-mode`. Android
-  `getConnectionOwnerUid`, eBPF metadata, runtime warnings/metrics, and IPv6 e2e
-  coverage remain pending.
+- **Implementation status:** Linux local TCP and TUN UDP flows are attributed
+  through `NETLINK_SOCK_DIAG`; a bounded `/proc` scan supplies process name/path
+  only when a loaded rule requires it. The TPROXY, TUN, and mixed paths populate
+  `client_remote`, and `xudao-core` resolves once per connection/flow and wires
+  `find-process-mode`. Android `getConnectionOwnerUid` is implemented, and the
+  Linux netns IPv4/IPv6 attribution coverage, including the IPv6 e2e fixture, has
+  passed. Android device qualification, eBPF metadata, runtime warnings/metrics,
+  and benchmarks remain pending.
 
 ### Validation plan
 
@@ -625,11 +627,15 @@ None, path: None }` and stop. No `/proc` access is needed.
 - [ ] Warnings and metrics for rules that cannot be satisfied by the selected
       datapath/platform; the config-load warning still needs narrowing. The new
       process/UID documentation has a `zh-CN` pending marker.
-- [ ] Remaining netns e2e coverage (including IPv6) and benchmarks listed in the
-      validation plan.
-- [ ] `xudao-android`: Kotlin `getConnectionOwnerUid` provider (API 29+),
-      JNI bridge, bounded cache, runtime guard, and instrumentation tests; no
-      `/proc` dependency.
+- [x] Linux netns IPv4/IPv6 attribution coverage, including local and forwarded
+      UID attribution fixtures, passes.
+- [ ] Benchmark coverage listed in the validation plan remains pending.
+- [x] `xudao-android`: Kotlin `getConnectionOwnerUid` provider (API 29+), JNI
+      bridge, bounded cache, runtime guard, and host-side coverage; no `/proc`
+      dependency.
+- [ ] Android device instrumentation and real-device qualification for UID owner
+      lookup remain pending. API 24/API 34 service and traffic smoke coverage
+      does not complete this qualification.
 - [ ] `xudao-ebpf` follow-up: socket-cookie/4-tuple metadata maps, current
       UID/PID/comm helpers, cgroup/TC integration, and a GKI 6.1-compatible
       profile. Not a prerequisite for the SOCK_DIAG `/proc` stages.
