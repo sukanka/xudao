@@ -237,7 +237,9 @@ impl Client {
                 .shared
                 .isolated_policy()
                 .map(|policy| quality::UdpFeedback::new(policy, target, route.outbound_name));
-            let setup = setup_outbound(route.outbound.connect_udp(target, &state.dialer));
+            // One allocation per setup keeps the large dial future off the relay
+            // state machine; it is dropped as soon as setup settles or cancels.
+            let setup = setup_outbound(Box::pin(route.outbound.connect_udp(target, &state.dialer)));
             let result = match self.retry_deadline {
                 #[cfg(target_os = "linux")]
                 None if path.is_some() => tokio::select! {
