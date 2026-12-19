@@ -99,6 +99,14 @@ cargo build --release -p xudao --no-default-features  # lean, no aya
 - The embedded object is the only eBPF bytecode ever loaded. Do not load objects
   from runtime paths.
 
+Embed the GKI object into a separate target directory when checking the host-side
+loader/ABI closure without replacing the generic object or daemon:
+
+```sh
+XUDAO_EBPF_OBJECT=target/ebpf/xudao-ebpf-gki.o cargo build --locked -p xudao --target-dir target/gki
+sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf-gki.o target/gki/debug/xudao
+```
+
 Build the Android TCP/UDP/DNS forwarder and its JNI lifecycle with `cargo ndk`
 and `--features jni`. Check 16 KB `PT_LOAD` alignment for each ABI before
 bundling the libraries into the Kotlin `:vpn` release AAR. The service lifecycle
@@ -484,6 +492,23 @@ build without that object. Each profile emits JSON separating echoes from
 deliberately unanswered traffic. The [paired release
 measurements](adr/0054-linux-udp-memory.md#pending-measurements) remain pending.
 
+#### Host-side GKI closure
+
+The trusted netns job also builds `cargo xtask ebpf build --gki`, embeds
+`target/ebpf/xudao-ebpf-gki.o` into `target/gki/debug/xudao` with
+`XUDAO_EBPF_OBJECT`, verifies the exact bytes with
+`packaging/common/verify-ebpf-object.sh embedded`, and runs the existing
+transport-rule fixture against that daemon:
+
+```sh
+sudo -n python3 -B tests/netns/ebpf_port_rules.py --run --bin "$PWD/target/gki/debug/xudao"
+```
+
+This proves the classifier-only GKI object loads, attaches, applies DIRECT and
+PUNT transport rules, reloads and cleans up on the Linux runner. It is a
+host-side loader/ABI/fixture closure only; it does not validate Android GKI 6.1,
+SELinux, netd, or the root helper.
+
 ### Independent HTTP/2 PUT reference peer
 
 `tests/interop/run-h2-go-peer.sh` builds `tests/interop/h2-go-peer`, a
@@ -550,10 +575,15 @@ run `.github/workflows/ci.yml` directly.
   protect a runner exposed to fork pull requests.
   The job writes a `Linux netns verification` step summary with the commit,
   result, run URL and log artifact name, and uploads
-  `netns-verification-log-<run>-<attempt>` for 14 days. Failure blocks nightly
+  `netns-verification-log-<run>-<attempt>` for 14 days. The artifact also carries
+  `netns-ebpf-gki.log` from the GKI transport-rule run. Failure blocks nightly
   publishing because `publish` needs both `ci` and `netns`; skipped nightly-only
   gates are allowed for stable releases. If the `xudao-netns` runner is offline,
-  nightly artifacts wait for it, while stable releases continue.
+  nightly artifacts wait for it, while stable releases continue. The job also
+  builds the GKI object, embeds it in a separate `target/gki` daemon, verifies
+  the embedded bytes, and runs the transport-rule fixture against that daemon.
+  This host-side closure does not establish Android GKI 6.1 device behavior,
+  SELinux, netd, or the root helper.
   The `xudao-netns` self-hosted Linux x64 runner needs a
   non-root account with passwordless sudo, Linux 6.18+ with BTF, IPv6, TUN, TCX,
   `bpf_sk_assign`, dual-stack `UDP_SEGMENT` and `UDP_GRO`, unprivileged user
@@ -570,7 +600,8 @@ run `.github/workflows/ci.yml` directly.
   discovers conventional `netns_*.rs` files in `xudao-core` and `*_netns.rs`
   in `xudao-datapath`, so a new fixture cannot silently miss `TESTS` without
   flagging unrelated ignored tests.
-  The zh-CN translation of the Arch and namespace CI updates is pending.
+  The zh-CN translation of the Arch, namespace CI and GKI host-closure updates
+  is pending.
 - Linux aarch64 and musl static cross-builds remain to be added.
 - Nightly fuzzing and broader Android emulator and device coverage are
   planned CI jobs. The Android workflow builds the ABI libraries, runs the

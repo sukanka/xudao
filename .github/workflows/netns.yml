@@ -71,6 +71,20 @@ jobs:
           tool: bpf-linker
       - run: cargo xtask ebpf build
       - run: cargo xtask ebpf verify
+      - name: Build and verify the Android GKI 6.1 object
+        run: |
+          cargo xtask ebpf build --gki
+          cargo xtask ebpf verify --gki
+      - name: Build a GKI-embedded CLI in an isolated target directory
+        env:
+          # Embed the GKI variant without replacing the generic object in
+          # target/ebpf or the generic daemon in target/debug.
+          XUDAO_EBPF_OBJECT: target/ebpf/xudao-ebpf-gki.o
+        run: |
+          set -eu
+          cargo build --locked -p xudao --target-dir target/gki
+          sh packaging/common/verify-ebpf-object.sh embedded \
+            target/ebpf/xudao-ebpf-gki.o target/gki/debug/xudao
       - name: Build the default CLI with the embedded object
         run: |
           cargo build --locked -p xudao --target-dir target
@@ -82,11 +96,18 @@ jobs:
         run: |
           set -o pipefail
           python3 tests/netns/run_ci.py 2>&1 | tee netns-verification.log
+      - name: Run GKI classifier transport-rule namespace test
+        run: |
+          set -o pipefail
+          sudo -n python3 -B tests/netns/ebpf_port_rules.py --run \
+            --bin "$PWD/target/gki/debug/xudao" 2>&1 | tee netns-ebpf-gki.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: netns-verification-log-${{ github.run_id }}-${{ github.run_attempt }}
-          path: netns-verification.log
+          path: |
+            netns-verification.log
+            netns-ebpf-gki.log
           if-no-files-found: ignore
           retention-days: 14
       - name: Summarize verification
@@ -106,6 +127,7 @@ jobs:
             echo "| Event | \`$GITHUB_EVENT_NAME\` |"
             echo "| Run | $RUN_URL |"
             echo "| Log artifact | \`netns-verification-log-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT\` |"
+            echo '| GKI closure | host-side loader/ABI only; GKI 6.1 device, SELinux, netd and root helper pending |'
             if [ "$JOB_STATUS" != success ]; then
               echo
               echo 'Nightly publishing requires this job to succeed.'

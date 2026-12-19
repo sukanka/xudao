@@ -172,6 +172,11 @@ coverage while xudao is stopped.
 `cargo xtask ebpf verify` checks the generic Linux object and both nested ELFs,
 `xudao_udp_elf` and `xudao_tcp_elf`, for three ELFs total. Only the matching
 socket mode loads each nested ELF. The Android GKI object stays classifier-only.
+The scheduled netns job builds that GKI object, embeds it into a separate
+`target/gki` daemon, verifies the bytes, and runs the transport-rule fixture
+against it. This host-side closure covers the loader, ABI, attach, DIRECT/PUNT,
+reload and cleanup on Linux. It does not establish Android GKI 6.1 device
+behavior, SELinux, netd, or the root helper.
 Run the [namespace tests](engineering.md#12-testing) with Python 3.12+
 (`os.setns`). The [UDP fixture](../tests/netns/ebpf_udp_socket.py) also tests
 local TCP DIRECT and TCX link loss with `--profile combined`. The
@@ -217,6 +222,11 @@ flowchart LR
    opts out of always-on VPN. Quick settings tiles are planned.
 
 ### 5.2 Rooted: eBPF
+
+Host-side closure of the classifier-only GKI object is covered by the scheduled
+Linux netns job. Real GKI 6.1 device/VM validation, SELinux policy, netd
+integration and the root helper remain pending; this section is the target
+design.
 
 A minimal root helper performs privileged setup:
 

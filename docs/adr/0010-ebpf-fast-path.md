@@ -3,10 +3,12 @@
 - Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers
-- Linux forwarded-ingress DIRECT was implemented on 2026-12-09. The benchmark report
-  compares this slice with hybrid capture and ABI 2. Android GKI 6.1 device
-  validation, the root helper, and forwarding CPU qualification are pending.
-  [Datapath benchmarks](../ebpf-benchmarks.md)
+- Linux forwarded-ingress DIRECT was implemented on 2026-12-09. The benchmark
+  report compares this slice with hybrid capture and ABI 2. The classifier-only
+  GKI object now has a host-side netns closure (build, embed, load, attach,
+  transport rules, reload, cleanup) on the Linux runner. Android GKI 6.1 device
+  validation, SELinux/netd integration, the root helper, and forwarding CPU
+  qualification are pending. [Datapath benchmarks](../ebpf-benchmarks.md)
 - Related: [0002](0002-hybrid-linux-datapath.md),
   [0005](0005-ipv6-tcp-transparent.md),
   [0007](0007-zero-downtime-reload.md),
@@ -327,8 +329,9 @@ list` was empty after each experiment. No host network state was touched.
   the program's packet parser were tested separately. The implemented netns
   e2e now covers forwarded IPv4/IPv6 TCP/UDP DIRECT bypass and proxied punts
   (section 11).
-- No Android GKI 6.1 device or VM was used. The GKI object now builds, but it
-  remains untested on GKI 6.1.
+- No Android GKI 6.1 device or VM was used. The GKI object now builds and passes
+  the host-side netns loader/ABI/transport-rule closure, but remains untested on
+  GKI 6.1 device/VM conditions, SELinux, netd, and the root helper.
 - No end-to-end performance measurement exists. The expected wins below are
   hypotheses with a measurement plan, not results.
 
@@ -845,10 +848,12 @@ build` produced `target/ebpf/xudao-ebpf.o` with `.BTF`, `.BTF.ext`, `.maps`,
 and `classifier` sections; `cargo xtask ebpf build --gki` produced the GKI-named
 object; `cargo xtask ebpf verify` accepted both; and a host build with
 `--features ebpf` embedded the classifier. The ignored root netns e2e was run
-for the first slice (section 11). The GKI object has not been tested on
-a GKI 6.1 device, the Android root helper is not implemented, and no benchmark
-exists yet. Fallback remains the safety net for unsupported or unavailable
-kernels.
+for the first slice (section 11). The scheduled netns job now embeds the GKI
+object into a separate daemon and runs the transport-rule fixture against it
+(section 11), which closes the host-side loader/ABI/fixture path. It does not
+test GKI 6.1 device/VM conditions, SELinux, netd, or the Android root helper,
+which is not implemented; no benchmark exists yet. Fallback remains the safety
+net for unsupported or unavailable kernels.
 
 ### 10. Observability
 
@@ -896,6 +901,10 @@ DIRECT bypass, proxied IPv4 TCP/UDP punts through SOCKS/TUN, a SIGHUP plan
 generation change with a held direct flow, cleanup after SIGTERM, and a
 `require = true` missing-interface startup failure. The remaining cases below,
 the parser test-run/fuzz harness, and GKI 6.1 hardware validation are pending.
+The scheduled netns job added a host-side GKI closure on 2026-12-20: it builds
+`target/ebpf/xudao-ebpf-gki.o`, embeds it into a separate daemon, verifies the
+bytes, and runs the transport-rule fixture. This is not Android GKI 6.1
+validation.
 The namespace benchmark records forwarding results and outstanding measurements.
 [Datapath benchmarks](../ebpf-benchmarks.md)
 
@@ -939,7 +948,9 @@ The namespace benchmark records forwarding results and outstanding measurements.
     deleted.
 13. Android GKI 6.1: load the `gki` object on a GKI 6.1 VM/device, verify BTF,
     SELinux, netlink attach, direct/fallback behavior, and that the app process
-    never calls `bpf()`.
+    never calls `bpf()`. The host-side Linux netns closure now covers build,
+    embed, load, attach, transport rules, reload and cleanup; this device/VM
+    case remains pending.
 
 Fuzzing: a `cargo fuzz` or test-run harness for arbitrary frame bytes and
 truncated headers; the program must always return `TC_ACT_OK` and increment a
@@ -981,8 +992,9 @@ First-slice status (2026-12-09):
       netns e2e, fallback/reload, and cleanup tests exist.
 - [ ] Add metrics with the stable fallback codes; the stable codes and
       per-event logs exist, but metric exposure does not.
-- [ ] Validate the GKI 6.1 object on a device/VM and add the Android root-helper
-      interface; do not make unrooted Android depend on eBPF.
+- [ ] Validate the GKI 6.1 object on a device/VM, including SELinux and netd,
+      and add the Android root-helper interface; the host-side Linux netns
+      closure exists, but do not make unrooted Android depend on eBPF.
 - [ ] Run and publish the benchmark matrix; the functional checks and netns e2e
       pass, and the English docs plus the zh-CN README are updated.
 
