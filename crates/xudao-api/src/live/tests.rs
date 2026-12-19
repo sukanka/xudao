@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use xudao_config::{ApiConfig, Config, ExternalControllerCors};
@@ -713,4 +714,105 @@ async fn assert_stream_ends(stream: &mut TcpStream) {
         .await
         .expect("server should close without waiting for the next frame")
         .expect("read EOF");
+}
+
+fn assert_keys_in_order(json: &str, keys: &[&str]) {
+    let mut offset = 0;
+    for key in keys {
+        let needle = format!("\"{key}\":");
+        let found = json[offset..]
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {needle} after byte {offset} in {json}"));
+        offset += found + needle.len();
+    }
+}
+
+#[tokio::test]
+async fn connections_snapshot_serializes_protocol_field_order_types_and_escapes() {
+    let (engine, server) = controller(None).await;
+    let _tracked = engine
+        .track_connection(ConnectionInfo {
+            source: "127.0.0.1:12345".parse().expect("client"),
+            inbound: "mixed".to_owned(),
+            inbound_port: 7890,
+            destination: "example.org:443".to_owned(),
+            host: Some("exa\"mple\\org\n".to_owned()),
+            destination_ip: None,
+            destination_port: 443,
+            outbound: "DIRECT".to_owned(),
+            rule: Some("DomainSuffix,exa\"mple".to_owned()),
+            uid: Some(1000),
+            process_name: Some("pr\"oc".to_owned()),
+            process_path: Some("/tmp/a\\b".to_owned()),
+        })
+        .expect("track connection");
+    let snapshot = Snapshot::Connections
+        .read(&server.state)
+        .await
+        .expect("connections snapshot");
+    let raw = serde_json::to_string(&snapshot).expect("serialize snapshot");
+
+    let mut top = vec!["connections", "downloadTotal", "memory"];
+    #[cfg(target_os = "linux")]
+    top.push("tcpAdmission");
+    top.push("udpQuality");
+    #[cfg(target_os = "linux")]
+    top.push("udpQueues");
+    top.push("uploadTotal");
+    assert_keys_in_order(&raw, &top);
+
+    assert_keys_in_order(
+        &raw,
+        &[
+            "chains",
+            "download",
+            "id",
+            "metadata",
+            "rule",
+            "rulePayload",
+            "start",
+            "upload",
+        ],
+    );
+
+    let mut metadata = vec!["destinationIP", "destinationPort"];
+    #[cfg(target_os = "linux")]
+    metadata.extend(["domainSource", "domainStatus"]);
+    metadata.extend([
+        "host",
+        "inboundName",
+        "inboundPort",
+        "network",
+        "process",
+        "processPath",
+        "remoteDestination",
+        "sourceIP",
+        "sourcePort",
+        "type",
+        "uid",
+    ]);
+    assert_keys_in_order(&raw, &metadata);
+
+    assert!(raw.contains("exa\\\"mple\\\\org\\n"));
+    let value: Value = serde_json::from_str(&raw).expect("raw JSON");
+    let row = &value["connections"][0];
+    let meta = &row["metadata"];
+    assert!(row["id"].is_string());
+    assert!(row["upload"].is_u64());
+    assert!(row["download"].is_u64());
+    assert!(row["chains"].is_array());
+    assert_eq!(row["rulePayload"], "");
+    assert_eq!(meta["destinationIP"], "");
+    assert!(meta["destinationPort"].is_string());
+    assert_eq!(meta["destinationPort"], "443");
+    assert!(meta["sourcePort"].is_string());
+    assert_eq!(meta["sourcePort"], "12345");
+    assert!(meta["inboundPort"].is_u64());
+    assert_eq!(meta["inboundPort"], 7890);
+    assert!(meta["uid"].is_u64());
+    assert_eq!(meta["uid"], 1000);
+    assert_eq!(meta["host"], "exa\"mple\\org\n");
+    assert_eq!(meta["process"], "pr\"oc");
+    assert_eq!(meta["processPath"], "/tmp/a\\b");
+    assert_eq!(row["rule"], "DomainSuffix,exa\"mple");
 }
