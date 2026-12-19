@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::io;
@@ -459,10 +459,11 @@ impl LazyActivation {
 struct GroupHealthPlan {
     settings: ProbeSettings,
     activation: Option<LazyActivation>,
-    targets: BTreeSet<String>,
+    /// Interned per build; only the immutable membership is shared.
+    targets: Arc<BTreeSet<String>>,
     shared_providers: BTreeSet<String>,
     /// Provider-owned nodes that require a distinct check for this group.
-    overrides: BTreeSet<String>,
+    overrides: Arc<BTreeSet<String>>,
     observations: HealthState,
     tcp_preference: arc_swap::ArcSwapOption<tcp::Preference>,
 }
@@ -2426,6 +2427,7 @@ impl EngineState {
             );
         }
 
+        let mut interned_sets = HashSet::new();
         for (name, group) in &self.groups {
             if group.kind == GroupKind::Select {
                 continue;
@@ -2456,6 +2458,8 @@ impl EngineState {
                     }
                 }
             }
+            let targets = intern_health_set(&mut interned_sets, targets);
+            let overrides = intern_health_set(&mut interned_sets, overrides);
             self.group_health.insert(
                 name.clone(),
                 GroupHealthPlan {
@@ -4907,6 +4911,18 @@ fn group_max_failed_times(group: &ProxyGroup) -> u32 {
         .max(1)
 }
 
+fn intern_health_set(
+    interned: &mut HashSet<Arc<BTreeSet<String>>>,
+    set: BTreeSet<String>,
+) -> Arc<BTreeSet<String>> {
+    if let Some(existing) = interned.get(&set) {
+        return Arc::clone(existing);
+    }
+    let set = Arc::new(set);
+    interned.insert(Arc::clone(&set));
+    set
+}
+
 fn validate_probe_url(owner: &str, name: &str, settings: &ProbeSettings) -> Result<(), CoreError> {
     probe::HttpUrl::parse(&settings.url).map_err(|_| {
         CoreError::InvalidConfig(format!(
@@ -6001,6 +6017,72 @@ mod tests {
         config.groups.insert("manual".to_string(), stale);
         let engine = Engine::new(config).expect("engine");
         assert_eq!(engine.group_now("manual").as_deref(), Some("DIRECT"));
+    }
+
+    #[test]
+    fn group_health_plans_share_identical_membership_only() {
+        let mut config = Config::default();
+        for node in ["a", "b", "c"] {
+            config
+                .outbounds
+                .insert(node.to_string(), ConfigOutbound::Direct);
+        }
+        for (name, kind, members, url) in [
+            (
+                "first",
+                GroupKind::Fallback,
+                vec!["a".to_string(), "b".to_string()],
+                "http://127.0.0.1:1/health",
+            ),
+            (
+                "second",
+                GroupKind::UrlTest,
+                vec!["b".to_string(), "a".to_string()],
+                "http://127.0.0.1:2/health",
+            ),
+            (
+                "other",
+                GroupKind::Fallback,
+                vec!["c".to_string()],
+                "http://127.0.0.1:3/health",
+            ),
+        ] {
+            let mut group = ProxyGroup::new(name, kind, members);
+            group.url = Some(url.to_string());
+            config.groups.insert(name.to_string(), group);
+        }
+        // Doesn't cover the other group's schedule, so `c` needs its own check.
+        config.proxy_providers.insert(
+            "provider".to_string(),
+            proxy_provider(
+                vec!["c".to_string()],
+                HealthCheckConfig {
+                    enabled: true,
+                    url: Some("http://127.0.0.1:4/health".to_string()),
+                    ..HealthCheckConfig::default()
+                },
+            ),
+        );
+
+        let engine = Engine::new(config).expect("engine");
+        let state = engine.current();
+        let plans = &state.group_health;
+        let first = &plans["first"];
+        let second = &plans["second"];
+        let other = &plans["other"];
+
+        assert_eq!(first.targets.as_ref(), second.targets.as_ref());
+        assert!(Arc::ptr_eq(&first.targets, &second.targets));
+        assert!(Arc::ptr_eq(&first.overrides, &second.overrides));
+        assert!(!Arc::ptr_eq(&first.targets, &other.targets));
+        assert!(!Arc::ptr_eq(&first.overrides, &other.overrides));
+        assert!(other.overrides.contains("c"));
+
+        // Shared membership must not share mutable observations or settings.
+        first.observations.record("a", Some(12));
+        assert!(second.observations.get("a").is_none());
+        assert_eq!(first.settings.url, "http://127.0.0.1:1/health");
+        assert_eq!(second.settings.url, "http://127.0.0.1:2/health");
     }
 
     #[tokio::test]
