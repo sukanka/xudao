@@ -80,7 +80,9 @@ fun LogsScreen(state: AppState, vm: AppViewModel) {
     LaunchedEffect(filterKey) {
         if (filterKey == lastFilter) return@LaunchedEffect
         lastFilter = filterKey
-        if (state.logs.isNotEmpty() && list.firstVisibleItemIndex > 1) list.requestScrollToItem(1)
+        if (state.logs.isNotEmpty() && (list.firstVisibleItemIndex > 1 ||
+                list.firstVisibleItemIndex == 1 && list.firstVisibleItemScrollOffset > 0)
+        ) list.requestScrollToItem(1)
     }
 
     LazyColumn(

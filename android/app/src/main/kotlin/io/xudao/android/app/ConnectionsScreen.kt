@@ -68,14 +68,16 @@ fun ConnectionsScreen(state: AppState, vm: AppViewModel) {
             it.target.contains(search, ignoreCase = true)
         }
     }
-    val total = state.dashboard?.count ?: state.connections.size
-    val headerVisible = state.running && (state.dashboard != null || state.connections.isNotEmpty())
+    val total = state.connectionCount ?: 0
+    val headerVisible = state.running && state.connectionCount != null
     val list = rememberLazyListState()
     var lastQuery by remember { mutableStateOf(query) }
     LaunchedEffect(query) {
         if (query == lastQuery) return@LaunchedEffect
         lastQuery = query
-        if (headerVisible && list.firstVisibleItemIndex > 1) list.requestScrollToItem(1)
+        if (headerVisible && (list.firstVisibleItemIndex > 1 ||
+                list.firstVisibleItemIndex == 1 && list.firstVisibleItemScrollOffset > 0)
+        ) list.requestScrollToItem(1)
     }
     LazyColumn(
         state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
@@ -86,7 +88,7 @@ fun ConnectionsScreen(state: AppState, vm: AppViewModel) {
             return@LazyColumn
         }
         item {
-            ConnectionSummary(total, canDisconnect = total > 0 || state.connections.isNotEmpty(), onCloseAll = vm::closeAll)
+            ConnectionSummary(total, canDisconnect = total > 0, onCloseAll = vm::closeAll)
         }
         stickyHeader {
             Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.background) {
@@ -249,7 +251,7 @@ private fun ConnectionStatus(state: AppState) {
         VpnLifecycleState.STOPPING -> R.string.monitor_stopping to null
         VpnLifecycleState.ERROR -> R.string.monitor_error to R.string.monitor_connections_offline
         VpnLifecycleState.STOPPED -> R.string.monitor_offline to R.string.monitor_connections_offline
-        VpnLifecycleState.RUNNING -> if (state.dashboard?.count == 0) {
+        VpnLifecycleState.RUNNING -> if (state.connectionCount == 0) {
             R.string.monitor_connections_empty to R.string.monitor_connections_hint
         } else R.string.monitor_connections_loading to null
     }

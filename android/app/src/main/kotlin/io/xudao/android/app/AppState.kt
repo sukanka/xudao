@@ -56,12 +56,26 @@ data class AppState(
     val probing: String? = null,
     val connections: List<Connection> = emptyList(),
     val connectionsTruncated: Boolean = false,
+    val connectionsLoaded: Boolean = false,
     val logs: List<LogEntry> = emptyList(),
     val importPrompt: ImportPrompt? = null,
 ) {
     val running get() = status == VpnLifecycleState.RUNNING
     val selected get() = profiles.find { it.file == (activeFile ?: preferences.selectedFile) }
     val rate get() = history.lastOrNull()
+
+    /**
+     * Connections to report in the summary and use to distinguish empty from loading. A loaded,
+     * untruncated list is authoritative even when the dashboard sample is stale or unavailable.
+     * A truncated list prefers the dashboard total but never reports fewer than the visible rows.
+     */
+    val connectionCount: Int?
+        get() = if (connectionsLoaded && !connectionsTruncated) {
+            connections.size
+        } else {
+            dashboard?.count?.coerceAtLeast(connections.size)
+                ?: connections.size.takeIf { connectionsLoaded || connections.isNotEmpty() }
+        }
 
     // In rule mode preview the first declared group. Each connection can have a different route.
     val activeProxy: String?
@@ -98,7 +112,7 @@ data class AppState(
     internal fun clearSession() = copy(
         dashboard = null, elapsedMillis = 0, history = emptyList(), probing = null,
         groups = emptyList(), groupsTruncated = false, groupsLoaded = false,
-        connections = emptyList(), connectionsTruncated = false,
+        connections = emptyList(), connectionsTruncated = false, connectionsLoaded = false,
     )
 
     internal fun record(entry: LogEntry) = copy(logs = (logs + entry).takeLast(200))

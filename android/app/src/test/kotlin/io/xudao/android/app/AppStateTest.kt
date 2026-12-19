@@ -120,4 +120,25 @@ class AppStateTest {
         assertTrue(state.clearSession().groups.isEmpty())
         assertFalse(state.clearSession().groupsLoaded)
     }
+
+    @Test
+    fun loadedConnectionsDriveCountAndResetWhenSessionEnds() {
+        val rows = listOf(Connection(1, "tcp", "a.example", "", emptyList(), 0, 0))
+        val loaded = AppState(connections = rows, connectionsLoaded = true)
+        assertEquals(1, loaded.connectionCount)
+        assertEquals(1, loaded.copy(dashboard = Dashboard(Mode.RULE, 0, 0, 0)).connectionCount)
+        assertEquals(0, loaded.copy(connections = emptyList()).connectionCount)
+        assertNull(AppState().connectionCount)
+        assertFalse(loaded.clearSession().connectionsLoaded)
+        assertNull(loaded.clearSession().connectionCount)
+    }
+
+    @Test
+    fun truncatedConnectionsReportDashboardCountButNotBelowVisibleRows() {
+        val rows = (1L..3L).map { Connection(it, "tcp", "host$it", "", emptyList(), 0, 0) }
+        val truncated = AppState(connections = rows, connectionsTruncated = true, connectionsLoaded = true)
+        assertEquals(3, truncated.connectionCount)
+        assertEquals(9, truncated.copy(dashboard = Dashboard(Mode.RULE, 0, 0, 9)).connectionCount)
+        assertEquals(3, truncated.copy(dashboard = Dashboard(Mode.RULE, 0, 0, 1)).connectionCount)
+    }
 }

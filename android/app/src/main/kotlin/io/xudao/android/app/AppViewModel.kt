@@ -237,7 +237,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val page = engine.connections()
             if (!valid(version) || !schedule.connectionsVisible) return
-            current = current.copy(connections = page.items, connectionsTruncated = page.truncated)
+            current = current.copy(
+                connections = page.items, connectionsTruncated = page.truncated, connectionsLoaded = true,
+            )
             schedule.connectionsRefreshed()
             connectionsIssue = null
         } catch (failure: Exception) {
@@ -258,7 +260,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun clearConnections() {
-        current = current.copy(connections = emptyList(), connectionsTruncated = false)
+        current = current.copy(connections = emptyList(), connectionsTruncated = false, connectionsLoaded = false)
     }
 
     private fun command(message: Int, refreshGroups: Boolean = false, action: suspend () -> Unit) {
