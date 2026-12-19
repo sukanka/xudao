@@ -2972,11 +2972,23 @@ connection.
   directly.
 - The whole hostname dial shares one connect budget, so a dead address cannot
   multiply the timeout by the number of resolved addresses. With
-  `tcp-concurrent: false`, proxy-server dialing gives each non-final IP of a
-  family one to two seconds, capped by the time remaining, and the last IP the
-  rest of the original 10-second budget, so a stalled first address cannot hide
-  a later one. No extra concurrent sockets are opened, and `DIRECT` target
-  dialing is unchanged.
+  `tcp-concurrent: false`, proxy-server and ordinary `DIRECT` dialing give each
+  non-final IP of a family one to two seconds, capped by the time remaining, and
+  the last IP the rest of the original 10-second budget, so a stalled first
+  address cannot hide a later one. Duplicate addresses are removed in resolver
+  order before dialing. No extra concurrent sockets are opened. An attempt with
+  no budget left is skipped before its socket is created and still reported as
+  a timeout. Provider download `DIRECT` family dialing keeps its existing
+  policy. A healthy address after a slow one is reached sooner. Ordinary
+  sequential `DIRECT` dialing gives a first non-final address that exhausted
+  its own slice one final attempt when every later address was actively
+  refused, the candidates share one address family, and the original 10-second
+  deadline still has more time than the slice. The attempt stays within the
+  original budget, reuses the same socket policy, and replays no application
+  bytes. Single addresses, dual-family or concurrent dials, `DIRECT` family
+  downloads, proxy servers, resolution and socket-policy failures, operating
+  system timeouts, and other errors do not retry. A slow first address can
+  still fail when a later address does not refuse promptly or no slice remains.
 - `keep-alive-idle` and `keep-alive-interval` are seconds. Setting either value
   enables `SO_KEEPALIVE` and writes the corresponding `TCP_KEEPIDLE` or
   `TCP_KEEPINTVL`. Omitting both enables keep-alive with operating-system
@@ -2989,8 +3001,9 @@ connection.
   connection establishment. If the second request fails on an HTTP health-check
   URL, the first response and its full elapsed time are reported.
 
-Sequential proxy-server budget sharing follows
-[ADR 0065](adr/0065-automatic-proxy-stability.md).
+Sequential budget sharing follows
+[ADR 0065](adr/0065-automatic-proxy-stability.md), which covers proxy-server
+fallback. Ordinary `DIRECT` targets extend that approach.
 
 These options are read from the mihomo frontend. Native TOML does not expose
 them yet.

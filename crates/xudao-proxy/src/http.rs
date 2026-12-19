@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::TcpStream;
 
 use crate::error::{ProxyError, Result};
@@ -122,6 +122,10 @@ fn parse_host(host: &str) -> Result<TargetHost> {
 
 /// Read an HTTP head without consuming it from the stream.
 ///
+/// The buffer starts small and only grows when a peek fills it without
+/// exposing the terminating CRLFCRLF, so idle handshakes stay cheap. The
+/// returned vector holds exactly the head and never takes bytes from the
+/// socket.
 pub(crate) async fn peek_head(
     stream: &TcpStream,
     limit: usize,
@@ -136,25 +140,48 @@ pub(crate) async fn peek_head(
 }
 
 async fn peek_head_inner(stream: &TcpStream, limit: usize) -> Result<Vec<u8>> {
-    let mut buffer = vec![0u8; limit];
+    const INITIAL: usize = 512;
+    let closed =
+        || ProxyError::Protocol("connection closed before the HTTP request head".to_string());
+    let mut buffer = vec![0u8; INITIAL.min(limit)];
+    // Bytes before this offset were already searched. The three-byte overlap
+    // catches an end marker split across two peeks.
+    let mut searched = 0usize;
+    let mut after_shutdown = false;
     loop {
         let available = stream.peek(&mut buffer).await?;
         if available == 0 {
-            return Err(ProxyError::Protocol(
-                "connection closed before the HTTP request head".to_string(),
-            ));
+            return Err(closed());
         }
-        if let Some(position) = buffer[..available]
+        let start = searched.min(available).saturating_sub(3);
+        if let Some(position) = buffer[start..available]
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
         {
-            let end = position + 4;
-            return Ok(buffer[..end].to_vec());
+            let end = start + position + 4;
+            buffer.truncate(end);
+            return Ok(buffer);
         }
+        searched = available;
         if available >= limit {
             return Err(ProxyError::Protocol(format!(
                 "HTTP header exceeds {limit} bytes"
             )));
+        }
+        if available == buffer.len() {
+            // A full buffer may hide the rest of the head. Grow and peek again
+            // without waiting, since the data may already be queued.
+            let grown = buffer.len().saturating_mul(2).min(limit);
+            buffer.resize(grown, 0);
+            continue;
+        }
+        if after_shutdown {
+            return Err(closed());
+        }
+        if stream.ready(Interest::READABLE).await?.is_read_closed() {
+            // Data and FIN can arrive together, so re-peek once before failing.
+            after_shutdown = true;
+            continue;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -249,5 +276,107 @@ mod tests {
         assert!(parse_forward_target("http://bad..example/").is_err());
         assert!(parse_forward_target("http://[2001:db8::1/").is_err());
         assert!(parse_forward_target("http://:80/").is_err());
+    }
+
+    #[tokio::test]
+    async fn peek_head_grows_across_the_initial_buffer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let writer = tokio::spawn(async move {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            // Put CRLFCRLF across the 512-byte initial buffer.
+            client.write_all(&[b'A'; 510]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client.write_all(b"\r\n\r\n").await.unwrap();
+            client
+        });
+        let (mut server, _) = listener.accept().await.unwrap();
+        let head = peek_head(&server, 16 * 1024, Duration::from_secs(2))
+            .await
+            .expect("fragmented head");
+        assert_eq!(head.len(), 514);
+        assert!(head.ends_with(b"\r\n\r\n"));
+        // The head remains in the socket for the caller to consume.
+        let mut consumed = vec![0u8; head.len()];
+        server.read_exact(&mut consumed).await.unwrap();
+        assert_eq!(consumed, head);
+        drop(writer.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn peek_head_enforces_the_exact_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limit = 16 * 1024;
+
+        let mut at_limit = vec![b'A'; limit - 4];
+        at_limit.extend_from_slice(b"\r\n\r\n");
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        client.write_all(&at_limit).await.unwrap();
+        assert_eq!(
+            peek_head(&server, limit, Duration::from_secs(2))
+                .await
+                .expect("head at limit"),
+            at_limit
+        );
+
+        let mut over_limit = vec![b'A'; limit];
+        over_limit.extend_from_slice(b"\r\n\r\n");
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        client.write_all(&over_limit).await.unwrap();
+        let error = peek_head(&server, limit, Duration::from_secs(2))
+            .await
+            .expect_err("head over limit");
+        assert!(matches!(error, ProxyError::Protocol(message) if message.contains("exceeds")));
+    }
+
+    // Linux epoll reports EPOLLRDHUP with EPOLLIN, so the close is visible with buffered data.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn peek_head_rejects_a_partial_head_followed_by_fin_without_waiting_for_the_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        client
+            .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: exa")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            peek_head(&server, 16 * 1024, Duration::from_secs(10)),
+        )
+        .await
+        .expect("partial head plus FIN waited for the absolute timeout")
+        .expect_err("truncated head");
+        assert!(matches!(error, ProxyError::Protocol(message) if message.contains("closed")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn peek_head_accepts_a_full_head_above_the_initial_buffer_after_fin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut head = vec![b'A'; 596];
+        head.extend_from_slice(b"\r\n\r\n");
+        client.write_all(&head).await.unwrap();
+        client.shutdown().await.unwrap();
+        let peeked = tokio::time::timeout(
+            Duration::from_secs(2),
+            peek_head(&server, 16 * 1024, Duration::from_secs(2)),
+        )
+        .await
+        .expect("head plus FIN")
+        .expect("complete head delivered with FIN");
+        assert_eq!(peeked, head);
+        // The head stays in the socket for the caller to consume after the FIN.
+        let mut consumed = vec![0u8; peeked.len()];
+        server.read_exact(&mut consumed).await.unwrap();
+        assert_eq!(consumed, head);
     }
 }

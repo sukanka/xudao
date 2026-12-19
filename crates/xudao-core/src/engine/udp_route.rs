@@ -108,6 +108,15 @@ impl Feedback<'_> {
     }
 
     pub(super) fn on_setup_error(&self, error: &ProxyError) {
+        #[cfg(target_os = "linux")]
+        {
+            // Local egress policy rejection, not a remote failure with the same kind.
+            if let ProxyError::Io(error) = error
+                && xudao_common::net::is_local_egress_error(error)
+            {
+                return;
+            }
+        }
         // Preserve the original UDP negotiation classifier. EOF on an established
         // control stream is a relay failure, but EOF during setup stays neutral.
         let unavailable = match error {

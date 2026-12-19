@@ -25,6 +25,30 @@ pub fn is_transient_connection_error(kind: io::ErrorKind) -> bool {
     )
 }
 
+/// Marker source for failures produced by local Linux egress policy.
+///
+/// Keeps the original [`io::ErrorKind`] and stable `E_TUN_EGRESS` message while
+/// letting callers distinguish local route-policy rejections from remote
+/// failures with the same kind.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct LocalEgressError(&'static str);
+
+/// Build an I/O error that [`is_local_egress_error`] can identify.
+#[cfg(target_os = "linux")]
+pub fn local_egress_error(kind: io::ErrorKind, message: &'static str) -> io::Error {
+    io::Error::new(kind, LocalEgressError(message))
+}
+
+/// Whether an I/O error came from local Linux egress policy.
+#[cfg(target_os = "linux")]
+pub fn is_local_egress_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<LocalEgressError>())
+}
+
 /// Identify a peer close during a TLS handshake without a protocol error.
 pub fn is_tls_handshake_eof(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::UnexpectedEof

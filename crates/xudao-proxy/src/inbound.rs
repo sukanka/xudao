@@ -548,7 +548,7 @@ async fn socks5_reply(stream: &mut TcpStream, code: u8) {
 }
 
 async fn http_handshake(stream: &mut TcpStream) -> Result<(Target, InboundType)> {
-    let head = match http::peek_head(stream, 16 * 1024, http::HEAD_TIMEOUT).await {
+    let mut head = match http::peek_head(stream, 16 * 1024, http::HEAD_TIMEOUT).await {
         Ok(head) => head,
         Err(error) => {
             let _ = http::write_status(stream, "400 Bad Request").await;
@@ -563,10 +563,14 @@ async fn http_handshake(stream: &mut TcpStream) -> Result<(Target, InboundType)>
     };
 
     if request.method.eq_ignore_ascii_case("CONNECT") {
-        // CONNECT has no body; consume the head so the tunnel starts with
-        // application bytes.
-        http::read_head(stream, 16 * 1024).await?;
-        let target = match Target::parse_authority(request.target) {
+        // CONNECT has no body. Parse the authority first, but consume exactly the
+        // peeked head before matching the result: a head left unread would make
+        // the kernel reset the connection instead of delivering the 400 and a
+        // clean FIN. Reading exactly the head also keeps a coalesced first
+        // tunnel payload queued for the relay.
+        let parsed = Target::parse_authority(request.target);
+        stream.read_exact(&mut head).await?;
+        let target = match parsed {
             Ok(target) => target,
             Err(error) => {
                 http::write_status(stream, "400 Bad Request").await?;
