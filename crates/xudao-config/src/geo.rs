@@ -47,7 +47,12 @@ pub(crate) fn expand_with_geo_paths(
                 .map(|path| load_geoip(path, codes))
                 .transpose()
         },
-        || geosite_path().as_deref().map(GeoSiteData::load).transpose(),
+        |codes| {
+            geosite_path()
+                .as_deref()
+                .map(|path| GeoSiteData::load_selected(path, codes))
+                .transpose()
+        },
         warnings,
     )
 }
@@ -56,13 +61,14 @@ pub(crate) fn expand_with_geo_data(
     rules: Vec<Rule>,
     [pending_ip, pending_site]: [bool; 2],
     load_ip: impl FnOnce(&BTreeSet<String>) -> Result<Option<GeoIpEntries>, ConfigError>,
-    load_site: impl FnOnce() -> Result<Option<GeoSiteData>, ConfigError>,
+    load_site: impl FnOnce(&BTreeSet<String>) -> Result<Option<GeoSiteData>, ConfigError>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Rule>, ConfigError> {
     let needs_geoip = !pending_ip && rules.iter().any(|rule| rule_needs_geoip(rule, false));
     let needs_geosite = !pending_site && rules.iter().any(|rule| rule_needs_geosite(rule, false));
 
     let geoip_codes = collect_geoip_codes(&rules);
+    let geosite_codes = collect_geosite_codes(&rules);
     let mut geoip = if needs_geoip {
         match load_ip(&geoip_codes)? {
             Some(data) => Some(data),
@@ -92,7 +98,7 @@ pub(crate) fn expand_with_geo_data(
     drop(geoip);
 
     let geosite = if needs_geosite {
-        match load_site()? {
+        match load_site(&geosite_codes)? {
             Some(data) => Some(data),
             None => {
                 let count = count_geosite(&rules);
@@ -108,7 +114,7 @@ pub(crate) fn expand_with_geo_data(
 
     let mut geosite_sets = BTreeMap::new();
     if let Some(list) = geosite.as_ref() {
-        for code in collect_geosite_codes(&rules) {
+        for code in geosite_codes {
             let matcher = list.matcher_with_warnings(&code, warnings)?;
             geosite_sets.insert(code, matcher);
         }
@@ -131,11 +137,52 @@ impl GeoSiteData {
         Self::decode(&read_file(path)?, &path.display())
     }
 
-    pub(crate) fn decode(data: &[u8], label: &impl std::fmt::Display) -> Result<Self, ConfigError> {
+    pub(crate) fn load_selected(
+        path: &Path,
+        codes: &BTreeSet<String>,
+    ) -> Result<Self, ConfigError> {
+        Self::decode_selected(&read_file(path)?, &path.display(), codes)
+    }
+
+    fn decode(data: &[u8], label: &impl std::fmt::Display) -> Result<Self, ConfigError> {
         let list = decode_geosite(data).map_err(|error| {
             ConfigError::Invalid(format!("failed to parse geosite data {label}: {error}"))
         })?;
         Ok(Self { list })
+    }
+
+    /// Decode the whole wire and retain only entries for the requested base
+    /// codes. Unselected messages are still validated by Prost.
+    pub(crate) fn decode_selected(
+        mut data: &[u8],
+        label: &impl std::fmt::Display,
+        codes: &BTreeSet<String>,
+    ) -> Result<Self, ConfigError> {
+        let invalid =
+            |error| ConfigError::Invalid(format!("failed to parse geosite data {label}: {error}"));
+        let mut requested = BTreeSet::new();
+        for code in codes {
+            let (base_code, _) = split_attribute(code);
+            let base_code = base_code.trim();
+            if !base_code.is_empty() {
+                requested.insert(base_code.to_ascii_lowercase());
+            }
+        }
+        let mut selected = GeoSiteList::default();
+        let mut list = GeoSiteList::default();
+        // Merge one field at a time so Prost validates even unused entries and
+        // skips unknown fields without retaining the entire database.
+        while !data.is_empty() {
+            let (tag, wire_type) = decode_key(&mut data).map_err(invalid)?;
+            list.merge_field(tag, wire_type, &mut data, DecodeContext::default())
+                .map_err(invalid)?;
+            if let Some(entry) = list.entry.pop()
+                && requested.remove(&entry.country_code.to_ascii_lowercase())
+            {
+                selected.entry.push(entry);
+            }
+        }
+        Ok(Self { list: selected })
     }
 
     /// Compile `code` into the same compact matcher used by rules.
@@ -267,10 +314,10 @@ impl Config {
         {
             return Ok(Some(matchers.clone()));
         }
-        compile_dns_geosites(&self.dns, rules, self.geosite_path.is_some(), || {
+        compile_dns_geosites(&self.dns, rules, self.geosite_path.is_some(), |codes| {
             self.geosite_path
                 .as_deref()
-                .map(GeoSiteData::load)
+                .map(|path| GeoSiteData::load_selected(path, codes))
                 .transpose()
         })
     }
@@ -293,7 +340,7 @@ pub(crate) fn compile_dns_geosites(
     dns: &DnsConfig,
     rules: &[Rule],
     available: bool,
-    load: impl FnOnce() -> Result<Option<GeoSiteData>, ConfigError>,
+    load: impl FnOnce(&BTreeSet<String>) -> Result<Option<GeoSiteData>, ConfigError>,
 ) -> Result<Option<DnsGeoSites>, ConfigError> {
     let codes = dns.geosite_codes();
     let mut compiled = HashMap::with_capacity(codes.len());
@@ -303,14 +350,25 @@ pub(crate) fn compile_dns_geosites(
     if !available {
         return Ok(None);
     }
+    let mut needed = BTreeSet::new();
+    let resolved = codes
+        .into_iter()
+        .map(|code| {
+            let matcher = routing_geosite_matcher(rules, &code).map(Arc::clone);
+            if matcher.is_none() {
+                needed.insert(code.clone());
+            }
+            (code, matcher)
+        })
+        .collect::<Vec<_>>();
     let mut load = Some(load);
     let mut data = None;
-    for code in codes {
-        let matcher = if let Some(matcher) = routing_geosite_matcher(rules, &code) {
-            Arc::clone(matcher)
+    for (code, matcher) in resolved {
+        let matcher = if let Some(matcher) = matcher {
+            matcher
         } else {
             if let Some(load) = load.take() {
-                data = load().map_err(|error| {
+                data = load(&needed).map_err(|error| {
                     ConfigError::Invalid(format!(
                         "failed to load geosite data for DNS settings: {error}"
                     ))
@@ -762,6 +820,20 @@ mod tests {
         }
     }
 
+    fn domain(r#type: DomainType, value: &str, attribute: Option<&str>) -> Domain {
+        Domain {
+            r#type: r#type as i32,
+            value: value.to_string(),
+            attribute: attribute
+                .into_iter()
+                .map(|key| Attribute {
+                    key: key.to_string(),
+                    typed_value: None,
+                })
+                .collect(),
+        }
+    }
+
     fn write_geo_files(directory: &tempfile::TempDir) -> (PathBuf, PathBuf) {
         let geoip_path = directory.path().join("geoip.dat");
         let geosite_path = directory.path().join("geosite.dat");
@@ -1195,6 +1267,134 @@ mod tests {
         let filtered = data.domains("test@CN").expect("expand attribute");
         assert_eq!(filtered, vec!["+.example.com".to_string()]);
         assert!(data.domains("MISSING").is_err());
+    }
+
+    #[test]
+    fn geosite_selection_keeps_requested_base_codes_and_first_entry() {
+        let data = geosite_rs::encode_geosite(GeoSiteList {
+            entry: vec![
+                GeoSite {
+                    country_code: "OTHER".to_string(),
+                    domain: vec![domain(DomainType::Domain, "other.example", None)],
+                },
+                GeoSite {
+                    country_code: "TeSt".to_string(),
+                    domain: vec![domain(DomainType::Domain, "first.example", Some("CN"))],
+                },
+                GeoSite {
+                    country_code: "test".to_string(),
+                    domain: vec![domain(DomainType::Domain, "second.example", None)],
+                },
+            ],
+        });
+        let codes = BTreeSet::from(["TEST@cn".to_string(), "other".to_string()]);
+        let selected =
+            GeoSiteData::decode_selected(&data, &"fixture", &codes).expect("selected geosite");
+
+        let matcher = selected.matcher("test").expect("selected TEST");
+        assert!(matcher.matches("first.example"));
+        assert!(!matcher.matches("second.example"));
+        assert!(
+            selected
+                .matcher("OTHER")
+                .expect("selected OTHER")
+                .matches("other.example")
+        );
+        assert_eq!(
+            selected.domains("TEST@CN").expect("filtered domains"),
+            vec!["+.first.example".to_string()]
+        );
+        assert!(selected.matcher("MISSING").is_err());
+    }
+
+    #[test]
+    fn geosite_selection_validates_unselected_entries_and_tails() {
+        let valid = geosite_rs::encode_geosite(GeoSiteList {
+            entry: vec![GeoSite {
+                country_code: "KEEP".to_string(),
+                domain: vec![domain(DomainType::Domain, "keep.example", None)],
+            }],
+        });
+        let codes = BTreeSet::from(["KEEP".to_string()]);
+        let unknown = [valid.as_slice(), &[0x10, 1]].concat();
+        let selected = GeoSiteData::decode_selected(&unknown, &"fixture", &codes)
+            .expect("unknown fields are skipped");
+        assert!(
+            selected
+                .matcher("KEEP")
+                .expect("selected")
+                .matches("keep.example")
+        );
+
+        let nested = [
+            0x0a, 0x0d, 0x0a, 6, b'U', b'N', b'U', b'S', b'E', b'D', 0x12, 3, 0x12, 1, 0xff,
+        ];
+        for tail in [
+            &[0x80][..],               // Truncated key.
+            &[0x12, 2, 0],             // Truncated unknown field.
+            &[0x08, 1],                // Wrong wire type for an entry.
+            &[0x0a, 4, 0x0a, 1, b'A'], // Truncated duplicate.
+            &[0x0a, 3, 0x0a, 1, 0xff], // Invalid UTF-8 in an unused entry.
+            &[0x0a, 2, 0x08, 1],       // Wrong wire type in an unused entry.
+            &nested[..],               // Invalid nested field in an unused entry.
+        ] {
+            let malformed = [valid.as_slice(), tail].concat();
+            assert!(geosite_rs::decode_geosite(&malformed).is_err());
+            let error = GeoSiteData::decode_selected(&malformed, &"fixture", &codes)
+                .err()
+                .expect("reject malformed GeoSite data");
+            assert!(
+                error
+                    .to_string()
+                    .contains("failed to parse geosite data fixture")
+            );
+        }
+    }
+
+    #[test]
+    fn dns_geosites_select_only_codes_without_routing_matchers() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("geosite.dat");
+        let data = geosite_rs::encode_geosite(GeoSiteList {
+            entry: vec![
+                GeoSite {
+                    country_code: "TEST".to_string(),
+                    domain: vec![domain(DomainType::Domain, "routing.example", None)],
+                },
+                GeoSite {
+                    country_code: "DNS".to_string(),
+                    domain: vec![domain(DomainType::Domain, "dns.example", None)],
+                },
+                GeoSite {
+                    country_code: "UNUSED".to_string(),
+                    domain: vec![domain(DomainType::Domain, "unused.example", None)],
+                },
+            ],
+        });
+        std::fs::write(&path, data).expect("write geosite");
+
+        let dns = DnsConfig {
+            fake_ip_filter: vec!["geosite:TEST".to_string(), "geosite:DNS".to_string()],
+            ..DnsConfig::default()
+        };
+        let routing = Arc::new(DomainMatcher::new().build());
+        let rules = [Rule::GeoSiteSet {
+            code: "TEST".to_string(),
+            matcher: Arc::clone(&routing),
+            target: String::new(),
+        }];
+        let requested = std::cell::Cell::new(None);
+        let compiled = compile_dns_geosites(&dns, &rules, true, |codes| {
+            requested.set(Some(codes.clone()));
+            Ok(Some(GeoSiteData::load_selected(&path, codes)?))
+        })
+        .expect("compile DNS geosites")
+        .expect("database available");
+
+        assert_eq!(requested.take(), Some(BTreeSet::from(["dns".to_string()])));
+        assert!(Arc::ptr_eq(&compiled["test"], &routing));
+        assert!(compiled["dns"].matches("dns.example"));
+        assert!(!compiled["dns"].matches("unused.example"));
     }
 
     #[test]

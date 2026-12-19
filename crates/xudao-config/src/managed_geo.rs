@@ -317,12 +317,12 @@ impl ManagedGeo {
             .transpose()
     }
 
-    fn load_site(&self) -> Result<Option<GeoSiteData>, ConfigError> {
+    fn load_site(&self, codes: &BTreeSet<String>) -> Result<Option<GeoSiteData>, ConfigError> {
         if let Some(path) = &self.paths[Database::Site.index()] {
-            return GeoSiteData::load(path).map(Some);
+            return GeoSiteData::load_selected(path, codes).map(Some);
         }
         self.read(Database::Site)?
-            .map(|bytes| GeoSiteData::decode(&bytes, &"from the managed cache"))
+            .map(|bytes| GeoSiteData::decode_selected(&bytes, &"from the managed cache", codes))
             .transpose()
     }
 
@@ -335,7 +335,7 @@ impl ManagedGeo {
             rules,
             self.pending,
             |codes| self.load_ip(codes),
-            || self.load_site(),
+            |codes| self.load_site(codes),
             warnings,
         )
     }
@@ -348,7 +348,9 @@ impl ManagedGeo {
         config: &Config,
         rules: Vec<Rule>,
     ) -> Result<Vec<Rule>, ConfigError> {
-        let load_site = || GeoSiteData::decode(bytes, &"from the managed cache").map(Some);
+        let load_site = |codes: &BTreeSet<String>| {
+            GeoSiteData::decode_selected(bytes, &"from the managed cache", codes).map(Some)
+        };
         let rules = geo::expand_with_geo_data(
             rules,
             Database::ALL.map(|other| other != db),
@@ -367,8 +369,8 @@ impl ManagedGeo {
         if self.dns.is_none() && !self.pending[Database::Site.index()] {
             let available = self.paths[Database::Site.index()].is_some()
                 || self.entry(Database::Site).is_some();
-            self.dns = geo::compile_dns_geosites(&config.dns, &config.rules, available, || {
-                self.load_site()
+            self.dns = geo::compile_dns_geosites(&config.dns, &config.rules, available, |codes| {
+                self.load_site(codes)
             })?
             .map(Arc::new);
         }
@@ -1418,6 +1420,51 @@ rules: ['RULE-SET,sites,DIRECT', 'MATCH,DIRECT']
             previous
         );
         assert!(!base.join(".xudao-geo/.staged").exists());
+    }
+
+    #[test]
+    fn managed_geosite_rejects_malformed_unselected_entries_and_tails() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let base = directory.path();
+        let text = format!("{SETTINGS}{DNS}{BOTH}");
+        prepare(base, &text, &fetch)
+            .expect("initial profile")
+            .publish()
+            .expect("initial bundle");
+        let previous = fs::read(base.join(BUNDLE_FILE)).expect("initial bundle bytes");
+        let changed = text.replace("/site", "/site2");
+        let valid = site("next.invalid", true);
+        let nested = [
+            0x0a, 0x0d, 0x0a, 6, b'U', b'N', b'U', b'S', b'E', b'D', 0x12, 3, 0x12, 1, 0xff,
+        ];
+        for tail in [
+            &[0x80][..],               // Truncated key.
+            &[0x0a, 2, 0x08, 1],       // Wrong wire type in an unused entry.
+            &[0x0a, 3, 0x0a, 1, 0xff], // Invalid UTF-8 in an unused entry.
+            &nested[..],               // Invalid nested field in an unused entry.
+        ] {
+            let malformed = [valid.as_slice(), tail].concat();
+            let error = prepare(base, &changed, &|url, _| {
+                Ok(if url.path() == "/ip" {
+                    ip(3)
+                } else {
+                    malformed.clone()
+                })
+            })
+            .err()
+            .expect("candidate contains malformed unselected GeoSite data");
+            assert!(
+                error
+                    .to_string()
+                    .contains("failed to parse geosite data from the managed cache"),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read(base.join(BUNDLE_FILE)).expect("kept bundle"),
+                previous
+            );
+            assert!(!base.join(".xudao-geo/.staged").exists());
+        }
     }
 
     #[test]
