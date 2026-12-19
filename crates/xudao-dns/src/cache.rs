@@ -45,8 +45,9 @@ impl RecencyList {
         self.keys.insert(seq, key);
     }
 
-    fn remove(&mut self, seq: u64) {
-        self.keys.remove(&seq);
+    /// Remove and return the key stored at `seq`, if still present.
+    fn remove(&mut self, seq: u64) -> Option<CacheKey> {
+        self.keys.remove(&seq)
     }
 
     /// Remove and return the oldest key.
@@ -80,15 +81,18 @@ impl LruCache {
     }
 
     fn get(&mut self, key: &CacheKey, now: Instant) -> Option<(Vec<u8>, Instant)> {
-        let mut entry = self.entries.remove(key)?;
-        self.order.remove(entry.seq);
+        // Keep the stored keys instead of cloning the lookup key back into
+        // both maps.
+        let (key, mut entry) = self.entries.remove_entry(key)?;
+        let order_key = self.order.remove(entry.seq);
         if entry.expires <= now {
             return None;
         }
+        let order_key = order_key.unwrap_or_else(|| key.clone());
         entry.seq = self.next_seq();
         let response = (entry.response.clone(), entry.expires);
-        self.order.insert(entry.seq, key.clone());
-        self.entries.insert(key.clone(), entry);
+        self.order.insert(entry.seq, order_key);
+        self.entries.insert(key, entry);
         Some(response)
     }
 
@@ -159,28 +163,32 @@ impl ArcCache {
     }
 
     fn get(&mut self, key: &CacheKey, now: Instant) -> Option<(Vec<u8>, Instant)> {
-        let mut entry = self.take_cached(key)?;
+        let (key, order_key, mut entry) = self.take_cached(key)?;
         if entry.expires <= now {
             return None;
         }
         // Case I hit: both T1 and T2 entries move to the most-recent T2 slot.
+        // Reuse both stored keys; a clone is only needed if the recency entry
+        // is missing.
+        let order_key = order_key.unwrap_or_else(|| key.clone());
         entry.seq = self.next_seq();
         let seq = entry.seq;
         let response = (entry.response.clone(), entry.expires);
-        self.t2.insert(key.clone(), entry);
-        self.t2_order.insert(seq, key.clone());
+        self.t2.insert(key, entry);
+        self.t2_order.insert(seq, order_key);
         Some(response)
     }
 
     fn insert(&mut self, key: CacheKey, response: &[u8], expires: Instant, now: Instant) {
         // A concurrent insert can race with this one; refresh as a hit.
-        if let Some(mut entry) = self.take_cached(&key) {
+        if let Some((key, order_key, mut entry)) = self.take_cached(&key) {
             entry.response = response.to_vec();
             entry.expires = expires;
             entry.seq = self.next_seq();
             let seq = entry.seq;
-            self.t2.insert(key.clone(), entry);
-            self.t2_order.insert(seq, key);
+            let order_key = order_key.unwrap_or_else(|| key.clone());
+            self.t2.insert(key, entry);
+            self.t2_order.insert(seq, order_key);
             return;
         }
 
@@ -263,14 +271,18 @@ impl ArcCache {
         }
     }
 
-    fn take_cached(&mut self, key: &CacheKey) -> Option<Entry> {
-        if let Some(entry) = self.t1.remove(key) {
-            self.t1_order.remove(entry.seq);
-            return Some(entry);
+    /// Remove a cached entry together with its recency key.
+    ///
+    /// The recency key is only missing if the defensive invariants are broken;
+    /// callers fall back to cloning the map key.
+    fn take_cached(&mut self, key: &CacheKey) -> Option<(CacheKey, Option<CacheKey>, Entry)> {
+        if let Some((key, entry)) = self.t1.remove_entry(key) {
+            let order_key = self.t1_order.remove(entry.seq);
+            return Some((key, order_key, entry));
         }
-        if let Some(entry) = self.t2.remove(key) {
-            self.t2_order.remove(entry.seq);
-            return Some(entry);
+        if let Some((key, entry)) = self.t2.remove_entry(key) {
+            let order_key = self.t2_order.remove(entry.seq);
+            return Some((key, order_key, entry));
         }
         None
     }
@@ -651,5 +663,76 @@ mod tests {
         cache.replace(false, now);
         assert!(cache.t1.is_empty());
         assert!(cache.b1.is_empty());
+    }
+
+    #[test]
+    fn lru_hits_keep_recency_in_sync() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(60);
+        let mut cache = LruCache::new(2);
+        cache.insert(key(1), &response(60), expires);
+        cache.insert(key(2), &response(60), expires);
+        assert!(cache.get(&key(1), now).is_some());
+        assert!(cache.get(&key(1), now).is_some());
+        assert_eq!(cache.order.keys.len(), cache.entries.len());
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.order.keys.values().any(|cached| cached == &key(1)));
+    }
+
+    #[test]
+    fn arc_hits_keep_recency_in_sync() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(60);
+        let mut cache = ArcCache::new(4);
+        cache.insert(key(1), &response(60), expires, now);
+        cache.insert(key(2), &response(60), expires, now);
+        assert!(cache.get(&key(1), now).is_some());
+        assert!(cache.get(&key(1), now).is_some());
+        assert_eq!(cache.t1_order.keys.len(), cache.t1.len());
+        assert_eq!(cache.t2_order.keys.len(), cache.t2.len());
+        assert_eq!(cache.t1.len(), 1);
+        assert!(cache.t1.contains_key(&key(2)));
+        assert_eq!(cache.t2.len(), 1);
+        assert!(cache.t2.contains_key(&key(1)));
+        assert!(cache.t2_order.keys.values().any(|cached| cached == &key(1)));
+    }
+
+    #[test]
+    fn expired_hits_drop_entries_and_recency() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(1);
+
+        let mut lru = LruCache::new(4);
+        lru.insert(key(1), &response(60), past);
+        assert!(lru.get(&key(1), now).is_none());
+        assert!(lru.entries.is_empty());
+        assert!(lru.order.keys.is_empty());
+
+        let mut arc = ArcCache::new(4);
+        arc.insert(key(1), &response(60), past, now);
+        assert!(arc.get(&key(1), now).is_none());
+        assert!(arc.t1.is_empty() && arc.t2.is_empty());
+        assert!(arc.t1_order.keys.is_empty() && arc.t2_order.keys.is_empty());
+    }
+
+    #[test]
+    fn hits_without_recency_entries_do_not_panic() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(60);
+
+        let mut lru = LruCache::new(4);
+        lru.insert(key(1), &response(60), expires);
+        lru.order.keys.clear();
+        assert!(lru.get(&key(1), now).is_some());
+        assert_eq!(lru.order.keys.len(), lru.entries.len());
+        assert!(lru.order.keys.values().any(|cached| cached == &key(1)));
+
+        let mut arc = ArcCache::new(4);
+        arc.insert(key(1), &response(60), expires, now);
+        arc.t1_order.keys.clear();
+        assert!(arc.get(&key(1), now).is_some());
+        assert!(arc.t1_order.keys.is_empty());
+        assert_eq!(arc.t2_order.keys.len(), arc.t2.len());
+        assert!(arc.t2_order.keys.values().any(|cached| cached == &key(1)));
     }
 }
