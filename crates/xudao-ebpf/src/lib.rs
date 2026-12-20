@@ -13,6 +13,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod abi;
+#[cfg(any(
+    test,
+    all(
+        target_arch = "bpf",
+        not(any(feature = "tcp-socket-object", feature = "udp-socket-object"))
+    )
+))]
+pub(crate) mod parser;
+
+#[cfg(test)]
+mod test_frame;
+#[cfg(all(test, feature = "userspace", target_os = "linux"))]
+mod test_run;
 
 #[cfg(all(
     target_arch = "bpf",
