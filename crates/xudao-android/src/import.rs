@@ -4,6 +4,7 @@ use ipnet::IpNet;
 use serde_json::{Value as Json, json};
 use serde_yaml_ng::{Mapping, Value};
 use xudao_config::{DIRECT, REJECT, routed_provider_request};
+use xudao_netstack::MAX_TCP_FLOWS;
 
 use crate::ForwarderError::{self, Config, Unsupported};
 
@@ -89,6 +90,7 @@ fn rewrite(text: &str) -> Result<Json, ForwarderError> {
     let mut document = parse(text)?;
     validate(&document, 0)?;
     let root = document.as_mapping_mut().ok_or(Unsupported)?;
+    reject_out_of_range_tcp_limit(root)?;
     let exclude = exclusions(root)?;
     let mut resources = Vec::new();
     for (key, kind) in [("proxy-providers", "proxy"), ("rule-providers", "rule")] {
@@ -113,6 +115,17 @@ fn rewrite(text: &str) -> Result<Json, ForwarderError> {
         return Err(Config);
     }
     Ok(json!({"code": 0, "yaml": yaml, "resources": resources, "exclude": exclude}))
+}
+
+/// Reject a TCP flow cap the Android netstack cannot represent before the caller
+/// downloads any linked provider. Absent and non-integer values stay untouched
+/// so the shared loader keeps its existing typing and warning behavior.
+fn reject_out_of_range_tcp_limit(root: &Mapping) -> Result<(), ForwarderError> {
+    let limit = root.get("max-tcp-connections").and_then(Value::as_u64);
+    if limit.is_some_and(|limit| !(1..=MAX_TCP_FLOWS as u64).contains(&limit)) {
+        return Err(Config);
+    }
+    Ok(())
 }
 
 fn localize_geo(root: &mut Mapping, resources: &mut Vec<Json>) -> Result<(), ForwarderError> {
@@ -313,4 +326,35 @@ fn exclusions(root: &mut Mapping) -> Result<Vec<String>, ForwarderError> {
         return Err(Unsupported);
     }
     Ok(nets.iter().map(ToString::to_string).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider_profile(extra: &str) -> String {
+        format!(
+            "proxy-providers:\n  sub:\n    type: http\n    url: https://example.com/sub.yaml\n    path: ./sub.yaml\n{extra}"
+        )
+    }
+
+    #[test]
+    fn rejects_an_out_of_range_tcp_cap_before_planning_downloads() {
+        assert!(matches!(
+            plan(&provider_profile("max-tcp-connections: 1025\n")),
+            Err(ForwarderError::Config)
+        ));
+    }
+
+    #[test]
+    fn keeps_absent_and_in_range_tcp_caps() {
+        for extra in [
+            "",
+            "max-tcp-connections: 1\n",
+            "max-tcp-connections: 1024\n",
+        ] {
+            let planned = plan(&provider_profile(extra)).expect("valid import plan");
+            assert_eq!(planned["resources"].as_array().map(Vec::len), Some(1));
+        }
+    }
 }
