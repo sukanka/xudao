@@ -28,6 +28,8 @@ HTTP 提供器以及声明了 `url` 的提供器均返回 `E_UNSUPPORTED`，包�
 | `general.max_tcp_connections` / `max-tcp-connections`     | 显式值 1 到 1024 会设置 TCP adapter 的活动流上限。默认值仍为 256。更改生效上限需要重启。超过 1024 返回 `E_CONFIG`。 |
 | 规则、代理组、出站、DNS 策略、嗅探器及进程匹配模式        | 由共享前端保留。Android 在可用时提供 UID 归属信息。                                                                 |
 
+使用 `AndroidForwarder::start` 和 `AndroidForwarder::reload` 应用配置中的 TCP 流上限。转发器以生效的 `TcpLimits` 创建 TCP adapter，并拒绝在运行中更改上限。单独创建的嵌入式 `Engine` 不包含 Android TCP adapter，无法控制 `general.max_tcp_connections`，也不会改变活动流预算。
+
 `AndroidConfigError::code()` 对无效路径参数或 VPN MTU 返回 `1`（`E_INVALID_ARGUMENT`），对文件、解析、验证错误或 MTU 不匹配返回 `2`（`E_CONFIG`），对不支持的功能返回 `10`（`E_UNSUPPORTED`）。错误消息可以通过 JNI 返回，不包含提供器凭据或解析输入。
 
 [ADR 0011 §5.1](../../adr/0011-android-vpnservice.md#51-config-source-and-validation)

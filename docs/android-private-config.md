@@ -30,6 +30,8 @@ Local GeoIP and GeoSite databases support explicit paths or discovery beside the
 | `general.max_tcp_connections` / `max-tcp-connections`                                    | An explicit value from 1 through 1024 sets the TCP adapter live-flow cap. The default remains 256. Changing the effective cap requires a restart. Values above 1024 fail with `E_CONFIG`. |
 | Rules, groups, outbounds, DNS policy, sniffer and process mode                           | The shared frontends retain these settings. Android supplies UID attribution where available.                                                                                             |
 
+Use `AndroidForwarder::start` and `AndroidForwarder::reload` to apply the profile's TCP flow cap. The forwarder creates the TCP adapter with the effective `TcpLimits` and rejects a live cap change. A standalone embedded `Engine` has no Android TCP adapter, so it cannot control `general.max_tcp_connections` or change the flow budget.
+
 `AndroidConfigError::code()` returns `1` (`E_INVALID_ARGUMENT`) for an invalid path argument or VPN MTU, `2` (`E_CONFIG`) for file, parse, validation or MTU mismatch errors, and `10` (`E_UNSUPPORTED`) for unsupported features. Its messages are safe to expose across JNI. Provider credentials and parser input stay out of the error.
 
 [ADR 0011 §5.1](adr/0011-android-vpnservice.md#51-config-source-and-validation)
