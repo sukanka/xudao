@@ -99,7 +99,13 @@ jobs:
             echo "nproc=$(nproc)"
             echo "cpu_affinity=$(taskset -pc $$ 2>/dev/null || echo unavailable)"
             echo "cpu_model=$(awk -F: '/^(model name|Hardware)/ { sub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo)"
-            echo "cpu_governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unavailable)"
+            governors=""
+            for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+              name=${cpu##*/}
+              value=$(cat "$cpu/cpufreq/scaling_governor" 2>/dev/null || echo unavailable)
+              governors="$governors $name=$value"
+            done
+            echo "cpu_governors=${governors# }"
             echo "python=$(python3 --version 2>&1)"
             echo "rustc=$(rustc --version)"
             echo "cargo=$(cargo --version)"
@@ -117,8 +123,12 @@ jobs:
           set +e
           # The runner user owns the workspace, so the redirects stay
           # unprivileged and only the benchmark process runs as root.
+          # The PID namespace and --kill-child bound any daemon, peer, or
+          # namespace anchor leaked by a failed or interrupted run.
           # shellcheck disable=SC2024
-          sudo -n python3 -B tests/netns/ebpf_bench.py --run \
+          sudo -n unshare --mount --pid --fork --kill-child --mount-proc \
+            --propagation private -- \
+            python3 -B tests/netns/ebpf_bench.py --run \
             --bin "$PWD/target/release/xudao" \
             --candidate-abi 3 \
             --iterations 3 \
@@ -144,26 +154,7 @@ jobs:
               exit "$status"
               ;;
           esac
-          python3 - <<'PY'
-          import json
-          import sys
-
-          records = []
-          with open('ebpf-benchmark.jsonl', encoding='utf-8') as stream:
-              for number, line in enumerate(stream, 1):
-                  if not line.strip():
-                      continue
-                  try:
-                      records.append(json.loads(line))
-                  except json.JSONDecodeError as error:
-                      sys.exit(f'ebpf-benchmark.jsonl line {number} is not JSON: {error}')
-          if not records:
-              sys.exit('ebpf-benchmark.jsonl is empty')
-          if records[0].get('record') != 'metadata':
-              sys.exit('ebpf-benchmark.jsonl must start with a metadata record')
-          if records[-1].get('record') != 'complete':
-              sys.exit('ebpf-benchmark.jsonl must end with a complete record')
-          PY
+          python3 -B tests/netns/ebpf_bench_ci.py ebpf-benchmark.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
