@@ -41,8 +41,8 @@ rule matching, fast-path compilation, native and mihomo configuration parsing,
 and the relay primitives. Setup is deterministic and the benchmarks need no
 network, root, or kernel features. `cargo xtask bench --no-run` compiles the
 benchmark targets without executing them. CI runs
-`cargo bench --workspace --all-targets --no-run` so the unused dev-dependency
-check also compiles integration tests.
+`cargo bench --workspace --all-targets --no-run` to widen the compile check to
+integration tests and every benchmark target.
 
 `cargo deny check` reads `deny.toml` and checks advisories, licenses, bans, and
 sources; `cargo audit` is the complementary RustSec scan. Both fetch the
@@ -534,14 +534,16 @@ is an independent fixture, not an upstream-product cross-check.
 
 ## 13. CI matrix
 
-`.github/workflows/nightly.yml` is the Release workflow and the only push entry
-point on `master`. For nightly channels it calls `.github/workflows/ci.yml` and
+`.github/workflows/nightly.yml` is the Release workflow for pushes to `master`.
+For nightly channels it calls `.github/workflows/ci.yml` and
 `.github/workflows/netns.yml` through `workflow_call`; packaging runs in
 parallel, but publishing waits for both reusable workflows to succeed. A
-`release: vX.Y.Z` tip matching the workspace version runs Release alone without
-those checks, so stable publishing never depends on the self-hosted netns
-runner. Non-`master` pushes, tags, pull requests and manual CI dispatch still
-run `.github/workflows/ci.yml` directly.
+`release: vX.Y.Z` tip matching the workspace version skips those reusable
+checks, so stable publishing never depends on the self-hosted netns runner.
+Independent workflows such as Android and Linux cross-builds may also run on a
+`master` push, but Release neither waits for them nor is blocked by them.
+Non-`master` pushes, tags, pull requests and manual CI dispatch still run
+`.github/workflows/ci.yml` directly.
 
 - `check` (GitHub-hosted): `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
@@ -566,7 +568,7 @@ run `.github/workflows/ci.yml` directly.
   `223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc`, then
   runs the existing focused VMess, VLESS and Trojan TCP, TLS, WebSocket and
   gRPC cases. Each case must exit zero and report a libtest summary of exactly
-  one passed test with the expected name; a zero-match or ignored libtest run
+  one passed test with the expected name. A zero-match or ignored libtest run
   fails the workflow even though libtest itself exits zero. Logs and version
   metadata are uploaded even when a case fails.
   A failure only fails this workflow and never gates nightly or stable
