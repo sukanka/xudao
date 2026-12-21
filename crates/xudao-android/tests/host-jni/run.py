@@ -14,13 +14,31 @@ args = parser.parse_args()
 source = Path(__file__).with_name("NativeBridge.java")
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
+    nodes = "proxies: [{name: local, type: http, server: 127.0.0.1, port: 8080}]\n"
+    toml_nodes = "version = 1\n[outbounds.web]\ntype = 'http'\nserver = '127.0.0.1'\nport = 8080\n"
     for name, text in {
         "vpn.yaml": "dns: {enable: false}\nrules: ['MATCH,DIRECT']\n",
         "dns.yaml": "dns: {enable: true}\nrules: ['MATCH,DIRECT']\n",
         "bad.yaml": "dns: [",
         "bad-dns.yaml": "dns: {enable: true, nameserver: ['127.0.0.1:0']}\nrules: ['MATCH,DIRECT']\n",
         "dns-only.yaml": "dns: {enable: true}\n",
-        "proxy-only.yaml": "proxies: [{name: local, type: http, server: 127.0.0.1, port: 8080}]\n",
+        "proxy-only.yaml": nodes,
+        "profile-global-0123456789abcdef0123456789abcdef.yaml": nodes,
+        "direct.yaml": nodes + "mode: direct\n",
+        "global.yaml": nodes + "mode: global\n",
+        "reject.yaml": nodes + "rules: ['MATCH,REJECT']\n",
+        "invalid-node.yaml": nodes
+        + "dns: {enable: true, nameserver: ['127.0.0.1:0']}\n",
+        "nodes.toml": toml_nodes,
+        "global-direct.toml": toml_nodes + "[outbounds.GLOBAL]\ntype = 'direct'\n",
+        "direct-alias.toml": toml_nodes + "[outbounds.bypass]\ntype = 'direct'\n",
+        "reject-alias.toml": toml_nodes + "[outbounds.deny]\ntype = 'reject'\n",
+        "global-node.yaml": nodes.replace("local", "gLoBaL"),
+        "fixed.yaml": nodes
+        + "proxy-groups: [{name: GLOBAL, type: select, proxies: [DIRECT]}]\n",
+        "group.yaml": nodes
+        + "proxy-groups: [{name: pick, type: select, proxies: [local]}]\n",
+        "aliases.toml": "version = 1\n[outbounds.local]\ntype = 'direct'\n[outbounds.deny]\ntype = 'reject'\n",
         "group-only.yaml": "proxy-groups: [{name: pick, type: select, proxies: [DIRECT]}]\n",
         "defaults.yaml": "{}\n",
         "expired.yaml": "message: expired\n",

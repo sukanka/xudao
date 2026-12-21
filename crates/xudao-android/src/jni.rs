@@ -9,7 +9,7 @@ use jni::sys::{
     JNI_ERR, JNI_OK, JNI_VERSION_1_6, JNIEnv, JavaVM, jclass, jint, jlong, jstring, jvalue,
 };
 use jni::{Env, EnvUnowned, JValue, Outcome, jni_sig, jni_str};
-use xudao_config::{DIRECT, REJECT};
+use xudao_config::{DIRECT, Mode, REJECT};
 use xudao_core::{CoreError, Engine};
 
 use crate::boundary::{DescriptorSlot, catch_status};
@@ -21,6 +21,8 @@ static DESCRIPTOR: DescriptorSlot = DescriptorSlot::new();
 const E_ALREADY_RUNNING: jint = 3;
 const E_PROTECT: jint = 8;
 const E_INTERNAL: jint = 9;
+const E_SUBSCRIPTION_RULES: jint = 13;
+const E_ROUTING_REQUIRED: jint = 14;
 const MAX_IMPORT_YAML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMPORT_RESPONSE_BYTES: usize = 9 * 1024 * 1024;
 
@@ -169,6 +171,7 @@ fn native_call<'local, T: Copy>(
 
 struct ProfileInfo {
     code: jint,
+    subscription_code: jint,
     dns: bool,
     routing: bool,
 }
@@ -181,6 +184,7 @@ fn profile_info(
 ) -> jni::errors::Result<ProfileInfo> {
     let failure = |code| ProfileInfo {
         code,
+        subscription_code: code,
         dns: false,
         routing: false,
     };
@@ -203,11 +207,22 @@ fn profile_info(
             .keys()
             .any(|name| !name.eq_ignore_ascii_case(DIRECT) && !name.eq_ignore_ascii_case(REJECT));
 
+    let subscription_code = if !routing {
+        ForwarderError::Config.code()
+    } else if crate::config::pure_proxy_list(&config) {
+        E_SUBSCRIPTION_RULES
+    } else if config.mode == Mode::Rule && config.rules.is_empty() {
+        E_ROUTING_REQUIRED
+    } else {
+        JNI_OK
+    };
+
     // Construct the resolver and routes offline. Only nativeStart needs the
     // service's socket protector and starts listeners or health probes.
     Ok(match Engine::new(config) {
         Ok(_) => ProfileInfo {
             code: JNI_OK,
+            subscription_code,
             dns,
             routing,
         },
@@ -227,6 +242,20 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeValidateConfig<'
 ) -> jint {
     native_call(env, E_INTERNAL, |env| {
         Ok(profile_info(env, &directory, &profile, mtu)?.code)
+    })
+}
+
+// SAFETY: matches NativeBridge.nativeSubscriptionStatus(String, String, int): int.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeSubscriptionStatus<'l>(
+    env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    root: JString<'l>,
+    profile: JString<'l>,
+    mtu: jint,
+) -> jint {
+    native_call(env, E_INTERNAL, |env| {
+        Ok(profile_info(env, &root, &profile, mtu)?.subscription_code)
     })
 }
 
@@ -302,6 +331,32 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStart<'l>(
     fd: jint,
     mtu: jint,
 ) -> jint {
+    start(env, class, id, (directory, profile), fd, mtu, false)
+}
+
+// SAFETY: matches NativeBridge.nativeStartGlobalNodes(long, String, String, int, int): int.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStartGlobalNodes<'l>(
+    env: EnvUnowned<'l>,
+    class: JClass<'l>,
+    id: jlong,
+    directory: JString<'l>,
+    profile: JString<'l>,
+    fd: jint,
+    mtu: jint,
+) -> jint {
+    start(env, class, id, (directory, profile), fd, mtu, true)
+}
+
+fn start<'l>(
+    env: EnvUnowned<'l>,
+    class: JClass<'l>,
+    id: jlong,
+    (directory, profile): (JString<'l>, JString<'l>),
+    fd: jint,
+    mtu: jint,
+    global_nodes: bool,
+) -> jint {
     native_call(env, E_INTERNAL, |env| {
         let (Some(directory), Some(profile)) =
             (path_arg(env, &directory)?, path_arg(env, &profile)?)
@@ -320,6 +375,7 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStart<'l>(
                 id,
                 directory,
                 profile,
+                global_nodes,
                 fd,
                 mtu,
             },
@@ -354,7 +410,20 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeUpdateConfig<'l>
     profile: JString<'l>,
 ) -> jint {
     native_call(env, E_INTERNAL, |env| {
-        Ok(path_arg(env, &profile)?.map_or(1, |path| management::reload(id, path)))
+        Ok(path_arg(env, &profile)?.map_or(1, |path| management::reload(id, path, false)))
+    })
+}
+
+// SAFETY: matches NativeBridge.nativeUpdateGlobalNodes(long, String): int.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeUpdateGlobalNodes<'l>(
+    env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    id: jlong,
+    profile: JString<'l>,
+) -> jint {
+    native_call(env, E_INTERNAL, |env| {
+        Ok(path_arg(env, &profile)?.map_or(1, |path| management::reload(id, path, true)))
     })
 }
 

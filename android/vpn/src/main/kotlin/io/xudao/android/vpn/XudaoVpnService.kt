@@ -106,6 +106,7 @@ class XudaoVpnService : VpnService() {
         }
         engine.id = VpnManagement.nextGeneration()
         engine.profileName = try {
+            engine.globalNodes = intent.getBooleanExtra(EXTRA_GLOBAL_NODES, false)
             if (intent.hasExtra(EXTRA_PROFILE)) intent.getStringExtra(EXTRA_PROFILE).orEmpty() else VpnProfiles.DEFAULT
         } catch (_: RuntimeException) { "" }
         val decision = lifecycle.requestStart(engine.id)
@@ -194,7 +195,7 @@ class XudaoVpnService : VpnService() {
         return engine.stopCode
     }
 
-    internal fun reload(profileName: String): Int = engine.reload(profileName).also { code ->
+    internal fun reload(profileName: String, globalNodes: Boolean): Int = engine.reload(profileName, globalNodes).also { code ->
         if (code == NativeErrorCode.OK && !terminal) publishStatus()
     }
     internal fun stats(): String = engine.stats()
@@ -273,6 +274,7 @@ class XudaoVpnService : VpnService() {
         const val ACTION_STOP = "io.xudao.android.vpn.action.STOP"
 
         internal const val EXTRA_PROFILE = "io.xudao.android.vpn.PROFILE"
+        internal const val EXTRA_GLOBAL_NODES = "io.xudao.android.vpn.GLOBAL_NODES"
         const val EXTRA_MODE = "io.xudao.android.vpn.MODE"
         const val EXTRA_ALLOW = "io.xudao.android.vpn.ALLOW"
         const val EXTRA_DENY = "io.xudao.android.vpn.DENY"

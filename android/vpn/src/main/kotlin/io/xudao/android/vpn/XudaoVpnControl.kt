@@ -50,6 +50,12 @@ object XudaoVpnControl {
         return controls.validate(profileName, requireRouting) { app.noBackupFilesDir }
     }
 
+    /** Check a subscription document. SUBSCRIPTION_RULES requires explicit Global consent (ADR 0073). */
+    fun subscriptionStatus(context: Context, profileName: String): CompletableFuture<Int> {
+        val app = context.applicationContext
+        return controls.subscriptionStatus(profileName) { app.noBackupFilesDir }
+    }
+
     /** Plan an offline import. The returned JSON may contain credentials and must stay private. */
     fun planImport(yaml: String): CompletableFuture<String> = controls.planImport(yaml)
 
@@ -69,9 +75,12 @@ object XudaoVpnControl {
     }
 
     /** Results are ADR 0011 codes. A topology change requires an explicit reconnect. */
-    fun reload(profileName: String): CompletableFuture<Int> = VpnManagement.submit {
-        if (!VpnProfiles.valid(profileName)) NativeErrorCode.INVALID_ARGUMENT
-        else VpnManagement.active?.reload(profileName) ?: NativeErrorCode.NOT_RUNNING
+    fun reload(profileName: String): CompletableFuture<Int> = reload(profileName, globalNodes = false)
+
+    /** Pass globalNodes only with explicit consent for this subscription. */
+    fun reload(profileName: String, globalNodes: Boolean): CompletableFuture<Int> = VpnManagement.submit {
+        if (!VpnProfiles.valid(profileName) || (globalNodes && '/' in profileName)) NativeErrorCode.INVALID_ARGUMENT
+        else VpnManagement.active?.reload(profileName, globalNodes) ?: NativeErrorCode.NOT_RUNNING
     }
 
     /** Bounded aggregate JSON with a numeric `code` field. */
@@ -101,8 +110,18 @@ object XudaoVpnControl {
         context: Context,
         profileName: String,
         request: PerAppRequest = PerAppRequest(PerAppMode.ALL),
+    ): XudaoVpnStartResult = startIfGranted(context, profileName, request, globalNodes = false)
+
+    /** Pass globalNodes only with explicit consent for this subscription. */
+    fun startIfGranted(
+        context: Context,
+        profileName: String,
+        request: PerAppRequest,
+        globalNodes: Boolean,
     ): XudaoVpnStartResult {
-        if (!VpnProfiles.valid(profileName)) return XudaoVpnStartResult.Refused(NativeErrorCode.error(NativeErrorCode.INVALID_ARGUMENT))
+        if (!VpnProfiles.valid(profileName) || (globalNodes && '/' in profileName)) {
+            return XudaoVpnStartResult.Refused(NativeErrorCode.error(NativeErrorCode.INVALID_ARGUMENT))
+        }
         return try {
             val app = context.applicationContext
             if (!VpnPermission.isGranted(app)) return XudaoVpnStartResult.ConsentRequired
@@ -110,6 +129,7 @@ object XudaoVpnControl {
             val intent = Intent(app, XudaoVpnService::class.java)
                 .setAction(XudaoVpnService.ACTION_START)
                 .putExtra(XudaoVpnService.EXTRA_PROFILE, profileName)
+                .putExtra(XudaoVpnService.EXTRA_GLOBAL_NODES, globalNodes)
                 .putExtra(XudaoVpnService.EXTRA_MODE, request.mode.name)
                 .putStringArrayListExtra(XudaoVpnService.EXTRA_ALLOW, ArrayList(request.allowPackages))
                 .putStringArrayListExtra(XudaoVpnService.EXTRA_DENY, ArrayList(request.denyPackages))

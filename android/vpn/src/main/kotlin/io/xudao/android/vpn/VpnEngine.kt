@@ -39,14 +39,24 @@ internal object VpnProfiles {
         val routes: VpnRoutes.Plan? = null,
     )
 
+    // Resolve Android system aliases in the trusted parent only. Rust checks
+    // the private directory and each profile component with O_NOFOLLOW.
+    private fun root(storage: File): File? = storage.parentFile?.let { File(it.canonicalFile, storage.name) }
+
+    fun subscriptionStatus(name: String, privateDirectory: () -> File): Int = try {
+        val root = root(privateDirectory())
+        if (root == null) NativeErrorCode.CONFIG
+        else NativeBridge.subscriptionStatus(root.path, File(root, name).path, XudaoVpnService.DEFAULT_MTU)
+    } catch (_: IOException) {
+        NativeErrorCode.IO
+    } catch (_: SecurityException) {
+        NativeErrorCode.IO
+    }
+
     fun validate(name: String, privateDirectory: () -> File, requireRouting: Boolean = false): Validation {
         if (!canValidate(name)) return Validation(NativeErrorCode.INVALID_ARGUMENT)
         return try {
-            // Resolve Android system aliases in the trusted parent only. Rust checks
-            // the private directory and each profile component with O_NOFOLLOW.
-            val storage = privateDirectory()
-            val parent = storage.parentFile ?: return Validation(NativeErrorCode.CONFIG)
-            val root = File(parent.canonicalFile, storage.name)
+            val root = root(privateDirectory()) ?: return Validation(NativeErrorCode.CONFIG)
             val routes = VpnRoutes.forProfile(root, name) ?: return Validation(NativeErrorCode.CONFIG)
             val info = JSONObject(NativeBridge.profileInfo(root.path, File(root, name).path, XudaoVpnService.DEFAULT_MTU))
             val code = info.opt("code") as? Int ?: return Validation(NativeErrorCode.INTERNAL)
@@ -69,6 +79,7 @@ internal object VpnProfiles {
 internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEngine {
     var id = 0L
     var profileName = VpnProfiles.DEFAULT
+    var globalNodes = false
     private var validated: VpnProfiles.Validation? = null
     val dnsEnabled: Boolean get() = validated?.dnsEnabled == true
     val routes: List<VpnRoute> get() = checkNotNull(validated?.routes).included
@@ -77,7 +88,7 @@ internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEn
 
     override fun readiness(): EngineReadiness {
         // A direct service intent must never activate an unpublished staging directory.
-        val validation = if (VpnProfiles.valid(profileName)) {
+        val validation = if (VpnProfiles.valid(profileName) && !(globalNodes && '/' in profileName)) {
             VpnProfiles.validate(profileName, privateDirectory)
         } else VpnProfiles.Validation(NativeErrorCode.INVALID_ARGUMENT)
         validated = validation.takeIf { it.code == NativeErrorCode.OK }
@@ -87,13 +98,13 @@ internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEn
 
     override fun start(tunFd: Int): EngineStartResult {
         val root = validated?.root ?: return EngineStartResult.Failed(NativeErrorCode.error(NativeErrorCode.CONFIG))
-        val code = NativeBridge.start(id, root.path, File(root, profileName).path, tunFd, XudaoVpnService.DEFAULT_MTU)
+        val code = NativeBridge.start(id, root.path, File(root, profileName).path, tunFd, XudaoVpnService.DEFAULT_MTU, globalNodes)
         return if (code == NativeErrorCode.OK) EngineStartResult.Started
         else EngineStartResult.Failed(NativeErrorCode.error(code))
     }
 
-    fun reload(name: String): Int {
-        if (!VpnProfiles.valid(name)) return NativeErrorCode.INVALID_ARGUMENT
+    fun reload(name: String, globalNodes: Boolean = false): Int {
+        if (!VpnProfiles.valid(name) || (globalNodes && '/' in name)) return NativeErrorCode.INVALID_ARGUMENT
         val active = validated ?: return NativeErrorCode.NOT_RUNNING
         val root = active.root ?: return NativeErrorCode.NOT_RUNNING
         // Plain profiles have no sidecar. Native reload already checks their topology atomically.
@@ -104,7 +115,7 @@ internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEn
                 return NativeErrorCode.RESTART_REQUIRED
             }
         }
-        val code = NativeBridge.reload(id, File(root, name).path)
+        val code = NativeBridge.reload(id, File(root, name).path, globalNodes)
         if (code == NativeErrorCode.OK) profileName = name
         return code
     }

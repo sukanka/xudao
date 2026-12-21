@@ -71,6 +71,34 @@ class VpnControlTest {
     }
 
     @Test
+    fun subscriptionPreflightOnlyChecksPlainProfilesAndFailsClosedWithoutNativeCode() {
+        val queue = VpnControlQueue(currentGeneration = { error("queried a service") })
+        for (name in listOf("../bad.yaml", "bundle-${"a".repeat(32)}/profile.yaml")) {
+            val result = queue.subscriptionStatus(name) { error("read storage") }
+            assertEquals(NativeErrorCode.INVALID_ARGUMENT, result.get(2, SECONDS))
+        }
+        assertEquals(NativeErrorCode.CONFIG, queue.subscriptionStatus("work.yaml") { File("no-parent") }.get(2, SECONDS))
+        assertEquals(NativeErrorCode.IO, queue.subscriptionStatus("work.yaml") { File("/private") }.get(2, SECONDS))
+        val string = String::class.java
+        val method = NativeBridge::class.java.getDeclaredMethod("nativeSubscriptionStatus", string, string, Int::class.javaPrimitiveType)
+        assertTrue(Modifier.isStatic(method.modifiers) && Modifier.isNative(method.modifiers))
+        assertEquals(Int::class.javaPrimitiveType, method.returnType)
+        assertEquals("E_SUBSCRIPTION_RULES", NativeErrorCode.error(13).code)
+        assertEquals("E_ROUTING_REQUIRED", NativeErrorCode.error(14).code)
+    }
+
+    @Test
+    fun globalConsentCannotTargetSnapshotsAndLegacyReloadStillAcceptsTheirNames() {
+        val bundle = "bundle-${"a".repeat(32)}/profile.yaml"
+        assertEquals(NativeErrorCode.INVALID_ARGUMENT, XudaoVpnControl.reload(bundle, true).get(2, SECONDS))
+        assertEquals(NativeErrorCode.NOT_RUNNING, XudaoVpnControl.reload(bundle).get(2, SECONDS))
+        val engine = NativeVpnEngine { error("read a snapshot with a routing override") }
+        engine.profileName = bundle
+        engine.globalNodes = true
+        assertTrue(engine.readiness() is EngineReadiness.Unavailable)
+    }
+
+    @Test
     fun profileInfoAndBothValidationOverloadsKeepTheirJvmSignatures() {
         val string = String::class.java
         val method = NativeBridge::class.java.getDeclaredMethod("nativeProfileInfo", string, string, Int::class.javaPrimitiveType)

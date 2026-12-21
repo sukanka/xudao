@@ -16,7 +16,10 @@ import java.util.concurrent.TimeUnit;
 public final class NativeBridge {
     private static native int nativeValidateConfig(String directory, String profile, int mtu);
     private static native String nativeProfileInfo(String root, String profile, int mtu);
+    private static native int nativeSubscriptionStatus(String root, String profile, int mtu);
     private static native int nativeStart(long generation, String root, String profile, int fd, int mtu);
+    private static native int nativeStartGlobalNodes(long generation, String root, String profile, int fd, int mtu);
+    private static native int nativeUpdateGlobalNodes(long generation, String profile);
     private static native int nativeStop(long generation);
     private static native int nativeUpdateConfig(long generation, String profile);
     private static native String nativeStats(long generation);
@@ -31,6 +34,9 @@ public final class NativeBridge {
     private static volatile boolean ownerFound;
     private static volatile boolean probing;
     private static volatile boolean probeProtected;
+    private static final String LEGACY_NAME = "/profile-global-0123456789abcdef0123456789abcdef.yaml";
+    private static final String[] NEED_POLICY = { "/group-only.yaml", "/aliases.toml", "/direct-alias.toml",
+        "/reject-alias.toml", "/global-direct.toml", "/global-node.yaml", "/fixed.yaml", "/group.yaml" };
     private static final String DASHBOARD = "{\"op\":\"dashboard\"}";
     private static final String STOPPED = "{\"code\":4}";
     private static final String OK = "{\"code\":0}";
@@ -164,6 +170,20 @@ public final class NativeBridge {
         expectProfile(root, "expired.yaml", 0, false, false);
         expectProfile(root, "bad-dns.yaml", 2, false, false);
         expectProfile(root, "unsupported.yaml", 10, false, false);
+        for (String file : new String[] { "/proxy-only.yaml", LEGACY_NAME, "/nodes.toml" }) {
+            expect(nativeSubscriptionStatus(root, root + file, 1500) == 13);
+        }
+        for (String file : new String[] { "/vpn.yaml", "/direct.yaml", "/global.yaml", "/reject.yaml" }) {
+            expect(nativeSubscriptionStatus(root, root + file, 1500) == 0);
+        }
+        for (String file : NEED_POLICY) {
+            expect(nativeSubscriptionStatus(root, root + file, 1500) == 14);
+        }
+        for (String file : new String[] { "/expired.yaml", "/invalid-node.yaml" }) {
+            expect(nativeSubscriptionStatus(root, root + file, 1500) == 2);
+        }
+        expect(nativeSubscriptionStatus(root, root + "/unsupported.yaml", 1500) == 10);
+        expect(nativeSubscriptionStatus(root, profile, 0) == 1);
         expect("{\"code\":1,\"dns\":false,\"routing\":false}".equals(nativeProfileInfo(root, profile, 0)));
         expect(nativeValidateConfig(null, profile, 1500) == 1);
         expect(nativeValidateConfig(root, "/" + "a".repeat(4096), 1500) == 1);
@@ -210,10 +230,26 @@ public final class NativeBridge {
         }
         expect("5/0".equals(events.poll(6, TimeUnit.SECONDS)) && aliases(traffic) == 1);
         expect(nativeInstallSocketProtector() == 0);
-        expect(nativeStart(6, root, profile, idle, 1500) == 0 && nativeStop(5) == 0);
+        expect(nativeStartGlobalNodes(6, root, root + "/global-direct.toml", idle, 1500) == 2);
+        expect(aliases(idle) == 1);
+        expect(nativeStart(6, root, root + LEGACY_NAME, idle, 1500) == 0 && nativeStop(5) == 0);
+        expect(nativeControl(6, DASHBOARD).contains("\"mode\":\"rule\""));
+        expect(nativeUpdateGlobalNodes(6, root + "/proxy-only.yaml") == 0);
+        expect(nativeControl(6, DASHBOARD).contains("\"mode\":\"global\""));
+        expect(nativeControl(6, "{\"op\":\"groups\"}").contains("\"now\":\"local\""));
+        for (String file : NEED_POLICY) expect(nativeUpdateGlobalNodes(6, root + file) == 2);
+        for (String file : new String[] { "/direct.yaml", "/global.yaml", "/reject.yaml" }) {
+            expect(nativeUpdateGlobalNodes(6, root + file) == 2);
+        }
+        expect(nativeControl(6, DASHBOARD).contains("\"mode\":\"global\""));
+        expect(nativeUpdateConfig(6, root + LEGACY_NAME) == 0);
+        expect(nativeControl(6, DASHBOARD).contains("\"mode\":\"rule\""));
+        expect(Files.mismatch(Path.of(root + LEGACY_NAME), Path.of(root + "/proxy-only.yaml")) == -1);
         expect(nativeStop(6) == 0 && "6/0".equals(events.poll(5, TimeUnit.SECONDS)));
         expect(nativeRevokeSocketProtector() == 0 && nativeRevokeSocketProtector() == 0);
-        expect(nativeInstallSocketProtector() == 0 && nativeStart(7, root, profile, idle, 1500) == 0);
+        expect(nativeInstallSocketProtector() == 0);
+        expect(nativeStartGlobalNodes(7, root, root + "/nodes.toml", idle, 1500) == 0);
+        expect(nativeControl(7, DASHBOARD).contains("\"mode\":\"global\""));
         expect(aliases(idle) == 2);
         // The parent checks peer EOF after an exit with both descriptors live.
         Runtime.getRuntime().halt(0);

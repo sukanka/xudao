@@ -27,6 +27,13 @@ internal class VpnControlQueue(
         return submit(NativeErrorCode.IO) { VpnProfiles.validate(profileName, privateDirectory, requireRouting).code }
     }
 
+    fun subscriptionStatus(profileName: String, privateDirectory: () -> File): CompletableFuture<Int> {
+        if (!VpnProfiles.valid(profileName) || '/' in profileName) {
+            return CompletableFuture.completedFuture(NativeErrorCode.INVALID_ARGUMENT)
+        }
+        return submit(NativeErrorCode.IO) { VpnProfiles.subscriptionStatus(profileName, privateDirectory) }
+    }
+
     fun planImport(yaml: String): CompletableFuture<String> {
         // Bound queued UTF-16 strings here. JNI checks strict UTF-8 size on the worker.
         if (yaml.length !in 1..MAX_IMPORT_CHARS) return CompletableFuture.completedFuture("{\"code\":1}")

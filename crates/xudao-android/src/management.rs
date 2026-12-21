@@ -14,7 +14,7 @@ use crate::{AndroidForwarder, ForwarderError as Error, ForwarderOptions, Forward
 type Reply<T> = sync::SyncSender<T>;
 
 enum Command {
-    Reload(PathBuf, Reply<i32>),
+    Reload(PathBuf, bool, Reply<i32>),
     Stats(Reply<Result<ForwarderStats, Error>>),
     Stop(Reply<i32>),
 }
@@ -53,6 +53,7 @@ pub(crate) struct Start {
     pub id: i64,
     pub directory: PathBuf,
     pub profile: PathBuf,
+    pub global_nodes: bool,
     pub fd: RawFd,
     pub mtu: i32,
 }
@@ -112,6 +113,7 @@ fn run_session(
             start.fd,
             start.mtu,
             options,
+            start.global_nodes,
         ) {
             Ok(pair) => pair,
             Err(error) => return error.code(),
@@ -168,8 +170,9 @@ fn serve(
                 command = requests.recv(), if listening => command,
             };
             let reply = match command {
-                Some(Command::Reload(path, reply)) => {
-                    let _ = reply.send(engine.reload(&path).map_or_else(Error::code, |()| 0));
+                Some(Command::Reload(path, global_nodes, reply)) => {
+                    let status = engine.reload_with_consent(&path, global_nodes);
+                    let _ = reply.send(status.map_or_else(Error::code, |()| 0));
                     continue;
                 }
                 Some(Command::Stats(reply)) => {
@@ -222,9 +225,9 @@ fn send(id: i64, command: Command) -> Result<(), Error> {
         })
 }
 
-pub(crate) fn reload(id: i64, path: PathBuf) -> i32 {
+pub(crate) fn reload(id: i64, path: PathBuf, global_nodes: bool) -> i32 {
     let (reply, result) = sync::sync_channel(1);
-    send(id, Command::Reload(path, reply)).map_or_else(Error::code, |()| {
+    send(id, Command::Reload(path, global_nodes, reply)).map_or_else(Error::code, |()| {
         result.recv().unwrap_or(Error::NotRunning.code())
     })
 }

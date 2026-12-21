@@ -10,7 +10,8 @@ use std::sync::Arc;
 use rustix::fs::{Mode, OFlags, open, openat};
 use rustix::process::geteuid;
 use xudao_config::{
-    Config, ConfigError, EbpfConfig, LoadedConfig, PrivateFileOpener, load_private_config,
+    Config, ConfigError, DIRECT, EbpfConfig, LoadedConfig, Mode as RoutingMode, Outbound,
+    PrivateFileOpener, REJECT, load_private_config,
 };
 use xudao_netstack::{MAX_TCP_FLOWS, TcpConfigError, TcpLimits};
 
@@ -84,6 +85,28 @@ impl ProfileLoader {
             _ => AndroidConfigError::Config,
         })
     }
+}
+
+// Only an implicit GLOBAL made from proxy nodes is safe to offer (ADR 0073).
+// TUIC cannot satisfy Android socket protection and cannot be the only choice.
+pub(crate) fn pure_proxy_list(config: &Config) -> bool {
+    if config.mode != RoutingMode::Rule || !config.rules.is_empty() || !config.groups.is_empty() {
+        return false;
+    }
+    let mut usable = false;
+    for (name, outbound) in &config.outbounds {
+        if name.eq_ignore_ascii_case("GLOBAL") {
+            return false;
+        }
+        match outbound {
+            Outbound::Direct if name == DIRECT => (),
+            Outbound::Reject if name == REJECT => (),
+            Outbound::Direct | Outbound::Reject => return false,
+            Outbound::Tuic(_) => (),
+            _ => usable = true,
+        }
+    }
+    usable
 }
 
 pub(crate) fn tcp_limits(

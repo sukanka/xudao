@@ -13,7 +13,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 use xudao_android::config::{AndroidConfigError, load};
 use xudao_config::{
-    EbpfConfig, FindProcessMode, GeoSiteData, ProviderCachePublication, ProviderSource,
+    EbpfConfig, FindProcessMode, GeoSiteData, Mode, ProviderCachePublication, ProviderSource,
     load_from_path,
 };
 use xudao_core::Engine;
@@ -129,6 +129,43 @@ fn private_mihomo_maps_tcp_limit_before_checking_device_names() {
             .iter()
             .any(|warning| warning.contains("network interface"))
     );
+}
+
+#[test]
+fn private_profile_names_never_grant_global_consent() {
+    let root = tempdir().unwrap();
+    let approved = "profile-global-0123456789abcdef0123456789abcdef.yml";
+    let path = root.path().join(approved);
+    write_private(
+        &root.path().join("node.yaml"),
+        "proxies: [{name: local, type: http, server: 127.0.0.1, port: 8080}]\n",
+    );
+    let nodes = "proxy-providers:\n  nodes: {type: file, path: ./node.yaml}\nproxy-groups: [{name: pick, type: select, use: [nodes]}]\n";
+    for (policy, expected) in [
+        ("mode: rule\nrules: []", Mode::Rule),
+        ("mode: direct", Mode::Direct),
+        ("rules: ['MATCH,REJECT']", Mode::Rule),
+        ("rules: ['DOMAIN,example.org,pick']", Mode::Rule),
+    ] {
+        write_private(&path, format!("{nodes}{policy}\n"));
+        assert_eq!(
+            load(root.path(), &path, 1500).unwrap().config.mode,
+            expected
+        );
+    }
+    let nested = root.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    for other in [
+        path,
+        nested.join(approved),
+        root.path().join("profile-global-personal.yaml"),
+    ] {
+        write_private(&other, fs::read(root.path().join("node.yaml")).unwrap());
+        assert_eq!(
+            load(root.path(), &other, 1500).unwrap().config.mode,
+            Mode::Rule
+        );
+    }
 }
 
 #[test]

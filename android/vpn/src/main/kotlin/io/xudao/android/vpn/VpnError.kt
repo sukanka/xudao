@@ -32,6 +32,8 @@ object NativeErrorCode {
     const val UNSUPPORTED = 10
     const val IO = 11
     const val SHUTDOWN_TIMEOUT = 12
+    const val SUBSCRIPTION_RULES = 13
+    const val ROUTING_REQUIRED = 14
 
     internal fun error(code: Int): VpnError = VpnError(when (code) {
         INVALID_ARGUMENT -> VpnErrorCode.INVALID_REQUEST
@@ -45,6 +47,8 @@ object NativeErrorCode {
         UNSUPPORTED -> "E_UNSUPPORTED"
         IO -> "E_IO"
         SHUTDOWN_TIMEOUT -> "E_SHUTDOWN_TIMEOUT"
+        SUBSCRIPTION_RULES -> "E_SUBSCRIPTION_RULES"
+        ROUTING_REQUIRED -> "E_ROUTING_REQUIRED"
         else -> VpnErrorCode.INTERNAL
     }, describe(code))
 
@@ -62,6 +66,8 @@ object NativeErrorCode {
         UNSUPPORTED -> "unsupported"
         IO -> "I/O failure"
         SHUTDOWN_TIMEOUT -> "shutdown timed out"
+        SUBSCRIPTION_RULES -> "subscription has proxy nodes but no routing rules"
+        ROUTING_REQUIRED -> "subscription requires routing rules or an explicit mode"
         else -> "unknown native error"
     }
 }

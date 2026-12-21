@@ -151,6 +151,17 @@ pub struct AndroidForwarder {
     exit: watch::Receiver<Option<Outcome>>,
 }
 
+fn apply_global_consent(config: &mut Config, global_nodes: bool) -> Result<(), ForwarderError> {
+    if global_nodes {
+        // Recheck the exact snapshot that will be published, including expanded providers.
+        if !config::pure_proxy_list(config) {
+            return Err(ForwarderError::Config);
+        }
+        config.mode = xudao_config::Mode::Global;
+    }
+    Ok(())
+}
+
 impl AndroidForwarder {
     pub fn start(
         private_dir: &Path,
@@ -160,7 +171,7 @@ impl AndroidForwarder {
         options: ForwarderOptions,
     ) -> Result<Self, ForwarderError> {
         let (mut forwarder, started) =
-            Self::launch(private_dir, path, packet.as_raw_fd(), mtu, options)?;
+            Self::launch(private_dir, path, packet.as_raw_fd(), mtu, options, false)?;
         forwarder.wait_ready(started)?;
         Ok(forwarder)
     }
@@ -173,9 +184,11 @@ impl AndroidForwarder {
         packet: RawFd,
         mtu: i32,
         options: ForwarderOptions,
+        global_nodes: bool,
     ) -> Result<(Self, Startup), ForwarderError> {
-        let (profiles, loaded) = config::ProfileLoader::open(private_dir, path, mtu)
+        let (profiles, mut loaded) = config::ProfileLoader::open(private_dir, path, mtu)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
+        apply_global_consent(&mut loaded.config, global_nodes)?;
         let tcp_defaults = options.tcp_limits;
         let tcp_limits = config::tcp_limits(&loaded.config, tcp_defaults)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
@@ -284,15 +297,24 @@ impl AndroidForwarder {
     }
 
     pub fn reload(&mut self, path: &Path) -> Result<(), ForwarderError> {
+        self.reload_with_consent(path, false)
+    }
+
+    pub(crate) fn reload_with_consent(
+        &mut self,
+        path: &Path,
+        global_nodes: bool,
+    ) -> Result<(), ForwarderError> {
         if self.exit.borrow().is_some() {
             return Err(ForwarderError::NotRunning);
         }
-        let loaded = self
+        let mut loaded = self
             .profiles
             .as_ref()
             .ok_or(ForwarderError::NotRunning)?
             .load(path)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
+        apply_global_consent(&mut loaded.config, global_nodes)?;
         let tcp_limits = config::tcp_limits(&loaded.config, self.tcp_defaults)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
         if tcp_limits.max_flows != self.tcp_limits.max_flows {
