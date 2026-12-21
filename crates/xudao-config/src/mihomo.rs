@@ -158,6 +158,14 @@ pub(crate) struct MihomoGroup {
     #[serde(default)]
     exclude_filter: Option<String>,
     #[serde(default)]
+    exclude_type: Option<String>,
+    #[serde(default)]
+    include_all: bool,
+    #[serde(default)]
+    include_all_proxies: bool,
+    #[serde(default)]
+    include_all_providers: bool,
+    #[serde(default)]
     pub(crate) default_selected: Option<String>,
     #[serde(default)]
     empty_fallback: Option<String>,
@@ -191,6 +199,8 @@ struct MihomoProxyProvider {
     #[serde(default)]
     exclude_filter: Option<String>,
     #[serde(default)]
+    exclude_type: Option<String>,
+    #[serde(default)]
     health_check: Option<MihomoHealthCheck>,
     #[serde(default)]
     proxy: Option<String>,
@@ -205,6 +215,8 @@ struct MihomoProxyProvider {
 struct MihomoProviderOverride {
     #[serde(default)]
     additional_prefix: Option<String>,
+    #[serde(default)]
+    udp: Option<bool>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -752,8 +764,12 @@ pub(crate) fn parse_with_files(
     })?;
     let mut warnings = Vec::new();
     let yaml_names = raw.proxy_groups.iter().map(|group| &group.name);
-    let (native, group_order) = if let Some(overlay) = overlay {
+    let (native, group_order, native_group_names) = if let Some(overlay) = overlay {
         let mut native = native::parse_input(&overlay.toml, true, files, &mut warnings)?;
+        let native_group_names: BTreeSet<String> = native
+            .group_names()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
         // Keep the original slot but use the replacement's spelling. Leave expansion
         // and duplicate validation to the effective declarations below.
         let group_order = yaml_names
@@ -777,13 +793,15 @@ pub(crate) fn parse_with_files(
         {
             *path = resolve_path(base, path);
         }
-        (native, group_order)
+        (native, group_order, native_group_names)
     } else {
         (
             native::NativeConfig::default(),
             yaml_names.cloned().collect(),
+            BTreeSet::new(),
         )
     };
+    files.inputs.get_mut().native_group_names = native_group_names;
     crate::load::validate_max_tcp_connections(raw.max_tcp_connections)?;
     let interface_name =
         crate::load::outbound_interface_name(raw.interface_name, files.embedded())?;
@@ -947,6 +965,48 @@ pub(crate) fn parse_with_files(
             names.add_group(&group.name)?;
         }
     }
+    // Capture usable top-level nodes before provider conversion so
+    // `include-all-proxies` never adopts subscription nodes, and so provider
+    // updates can replay the same snapshot from the accepted source.
+    let auto_proxies = raw
+        .proxy_groups
+        .iter()
+        .any(|group| group.include_all || group.include_all_proxies);
+    let auto_providers = raw
+        .proxy_groups
+        .iter()
+        .any(|group| group.include_all || group.include_all_providers);
+    let needs_exclude = raw
+        .proxy_groups
+        .iter()
+        .any(|group| group.exclude_type.is_some());
+    let top_level_proxies: Vec<String> = if auto_proxies {
+        outbounds
+            .keys()
+            .filter(|name| !is_reserved(name))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut auto_budget = AutoMemberBudget::default();
+    let mut outbound_types = BTreeMap::new();
+    let mut group_kinds = BTreeMap::new();
+    if auto_proxies || auto_providers || needs_exclude {
+        if needs_exclude {
+            outbound_types = outbound_type_names(&outbounds);
+            group_kinds = group_kinds_by_name(&raw.proxy_groups);
+        }
+        normalize_groups(
+            &mut raw.proxy_groups,
+            &raw.proxy_providers,
+            &top_level_proxies,
+            &outbound_types,
+            &group_kinds,
+            &mut auto_budget,
+        )?;
+    }
+    files.inputs.get_mut().top_level_proxies = top_level_proxies;
     let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
     dns.validate_strict()?;
     files.set_download_policy(
@@ -1004,12 +1064,27 @@ pub(crate) fn parse_with_files(
     )?;
 
     let mut groups: BTreeMap<String, ProxyGroup> = BTreeMap::new();
+    if needs_exclude {
+        // Provider nodes are now typed; extend the top-level map instead of
+        // rebuilding every lowercased name.
+        for provider in proxy_providers.values() {
+            for node in &provider.nodes {
+                if let Some(outbound) = outbounds.get(node) {
+                    outbound_types.insert(node.to_ascii_lowercase(), outbound_type_name(outbound));
+                }
+            }
+        }
+        refilter_explicit_types(&mut raw.proxy_groups, &outbound_types, &group_kinds);
+    }
+    let outbound_types = needs_exclude.then_some(&outbound_types);
     for group in &raw.proxy_groups {
         let expanded = expand_group(
             group,
             &proxy_providers,
+            outbound_types,
             files.inputs.get_mut(),
             &mut warnings,
+            &mut auto_budget,
         )?;
         if groups
             .keys()
@@ -2241,6 +2316,7 @@ fn convert_proxy_providers(
             .as_deref()
             .map(|pattern| CompiledFilter::new(pattern, &context))
             .transpose()?;
+        let exclude_types = compile_exclude_types(provider.exclude_type.as_deref());
 
         let health_check = match provider.health_check {
             Some(health) => {
@@ -2261,7 +2337,7 @@ fn convert_proxy_providers(
             None => HealthCheckConfig::default(),
         };
 
-        let (additional_prefix, override_warnings) = match provider.override_config {
+        let (additional_prefix, override_udp, override_warnings) = match provider.override_config {
             Some(override_config) => {
                 let mut nested = Vec::new();
                 warn_extra(
@@ -2269,9 +2345,13 @@ fn convert_proxy_providers(
                     &format!("proxy provider `{name}` override"),
                     &override_config.extra,
                 );
-                (override_config.additional_prefix, nested)
+                (
+                    override_config.additional_prefix,
+                    override_config.udp,
+                    nested,
+                )
             }
-            None => (None, Vec::new()),
+            None => (None, None, Vec::new()),
         };
         warnings.extend(override_warnings);
 
@@ -2317,6 +2397,11 @@ fn convert_proxy_providers(
 
         let mut nodes = Vec::new();
         for mut proxy in document.proxies {
+            // Provider `exclude-type` matches the declared type token, and it
+            // applies before validation so excluded nodes stay inert.
+            if provider_type_excluded(&proxy.kind, &exclude_types) {
+                continue;
+            }
             let source_name = proxy.name.clone();
             require_proxy_name(&source_name, &format!("proxy provider `{name}` proxy"))?;
             if let Some(filter) = &include
@@ -2349,6 +2434,9 @@ fn convert_proxy_providers(
             }
 
             proxy.name = final_name.clone();
+            if let Some(udp) = override_udp {
+                proxy.udp = Some(udp);
+            }
             let udp = proxy.udp;
             if let Some(outbound) =
                 convert_proxy(proxy, None, global_client_fingerprint, stats, warnings)?
@@ -2395,6 +2483,25 @@ pub(crate) fn replace_proxy_provider(
             "proxy provider `{name}` is absent from the loaded source"
         ))
     })?;
+    let needs_exclude = raw
+        .proxy_groups
+        .iter()
+        .any(|group| group.exclude_type.is_some());
+    let previous_nodes: BTreeSet<String> = if needs_exclude {
+        config
+            .proxy_providers
+            .get(name)
+            .map(|provider| {
+                provider
+                    .nodes
+                    .iter()
+                    .map(|node| node.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
     if let Some(previous) = config.proxy_providers.get(name) {
         for node in &previous.nodes {
             config.outbounds.remove(node);
@@ -2412,26 +2519,451 @@ pub(crate) fn replace_proxy_provider(
     )?;
     config.proxy_providers.extend(updated);
     stats.finish(warnings);
-    // A native replacement has no subscription dependencies. Only the active
-    // groups consuming this provider may be re-expanded from the accepted YAML.
-    for group in &raw.proxy_groups {
-        if config
-            .groups
-            .get(&group.name)
-            .is_some_and(|active| active.providers.iter().any(|provider| provider == name))
-        {
-            let expanded = expand_group(group, &config.proxy_providers, &source.inputs, warnings)?;
-            config.groups.insert(expanded.name.clone(), expanded);
+    // Re-expand groups that consume this provider or whose explicit members are
+    // typed by its changed nodes. Native TOML overrides keep their own expansion.
+    let outbound_types = if needs_exclude {
+        outbound_type_names(&config.outbounds)
+    } else {
+        BTreeMap::new()
+    };
+    let group_kinds = if needs_exclude {
+        group_kinds_from_config(config)
+    } else {
+        BTreeMap::new()
+    };
+    let mut type_dependencies = BTreeSet::new();
+    if needs_exclude {
+        let mut changed_nodes = previous_nodes;
+        changed_nodes.extend(
+            config
+                .proxy_providers
+                .get(name)
+                .into_iter()
+                .flat_map(|provider| provider.nodes.iter().map(|node| node.to_ascii_lowercase())),
+        );
+        for group in &raw.proxy_groups {
+            if group.exclude_type.is_none()
+                || source
+                    .inputs
+                    .native_group_names
+                    .contains(&group.name.to_ascii_lowercase())
+            {
+                continue;
+            }
+            if group
+                .proxies
+                .iter()
+                .any(|member| changed_nodes.contains(&member.to_ascii_lowercase()))
+            {
+                type_dependencies.insert(group.name.to_ascii_lowercase());
+            }
         }
     }
+    let mut budget = AutoMemberBudget::default();
+    let mut rebuilt = BTreeSet::new();
+    for group in &mut raw.proxy_groups {
+        let key = group.name.to_ascii_lowercase();
+        if source.inputs.native_group_names.contains(&key) {
+            continue;
+        }
+        let provider_dependency = config
+            .groups
+            .get(&group.name)
+            .is_some_and(|active| active.providers.iter().any(|provider| provider == name));
+        if !(provider_dependency || type_dependencies.contains(&key)) {
+            continue;
+        }
+        normalize_group(
+            group,
+            &config.proxy_providers,
+            &source.inputs.top_level_proxies,
+            &outbound_types,
+            &group_kinds,
+            &mut budget,
+        )?;
+        let expanded = expand_group(
+            group,
+            &config.proxy_providers,
+            needs_exclude.then_some(&outbound_types),
+            &source.inputs,
+            warnings,
+            &mut budget,
+        )?;
+        config.groups.insert(expanded.name.clone(), expanded);
+        rebuilt.insert(key);
+    }
+    raw.proxy_groups
+        .retain(|group| rebuilt.contains(&group.name.to_ascii_lowercase()));
     Ok(raw.proxy_groups)
+}
+
+/// Bounds members copied by automatic inclusion. These apply only when an
+/// `include-all*` group expands, so ordinary configurations are unaffected.
+const MAX_AUTO_GROUP_MEMBERS: usize = 1_000_000;
+const MAX_AUTO_GROUP_BYTES: usize = 64 * 1024 * 1024;
+
+struct AutoMemberBudget {
+    members: usize,
+    bytes: usize,
+    member_limit: usize,
+    byte_limit: usize,
+}
+
+impl Default for AutoMemberBudget {
+    fn default() -> Self {
+        Self {
+            members: 0,
+            bytes: 0,
+            member_limit: MAX_AUTO_GROUP_MEMBERS,
+            byte_limit: MAX_AUTO_GROUP_BYTES,
+        }
+    }
+}
+
+impl AutoMemberBudget {
+    #[cfg(test)]
+    fn with_limits(member_limit: usize, byte_limit: usize) -> Self {
+        Self {
+            members: 0,
+            bytes: 0,
+            member_limit,
+            byte_limit,
+        }
+    }
+
+    fn add(&mut self, name: &str, context: &str) -> Result<(), ConfigError> {
+        self.members = self.members.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(name.len());
+        if self.members > self.member_limit || self.bytes > self.byte_limit {
+            return Err(ConfigError::Invalid(format!(
+                "{context} automatic expansion exceeds {} members or {} bytes [mihomo-auto-group-limit]",
+                self.member_limit, self.byte_limit
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn outbound_type_name(outbound: &Outbound) -> &'static str {
+    match outbound {
+        Outbound::Direct => "Direct",
+        Outbound::Reject => "Reject",
+        Outbound::Socks5(_) => "Socks5",
+        Outbound::Http(_) => "Http",
+        Outbound::Shadowsocks(_) => "Shadowsocks",
+        Outbound::Trojan(_) => "Trojan",
+        Outbound::Vless(_) => "Vless",
+        Outbound::Vmess(_) => "Vmess",
+        Outbound::Hysteria2(_) => "Hysteria2",
+        Outbound::Tuic(_) => "Tuic",
+        Outbound::Ssh(_) => "Ssh",
+    }
+}
+
+fn outbound_type_names(outbounds: &BTreeMap<String, Outbound>) -> BTreeMap<String, &'static str> {
+    outbounds
+        .iter()
+        .map(|(name, outbound)| (name.to_ascii_lowercase(), outbound_type_name(outbound)))
+        .collect()
+}
+
+fn group_kinds_by_name(groups: &[MihomoGroup]) -> BTreeMap<String, GroupKind> {
+    groups
+        .iter()
+        .filter_map(|group| {
+            GroupKind::parse(&group.kind).map(|kind| (group.name.to_ascii_lowercase(), kind))
+        })
+        .collect()
+}
+
+fn group_kinds_from_config(config: &Config) -> BTreeMap<String, GroupKind> {
+    config
+        .groups
+        .iter()
+        .map(|(name, group)| (name.to_ascii_lowercase(), group.kind))
+        .collect()
+}
+
+fn member_type_name(
+    name: &str,
+    outbounds: &BTreeMap<String, &'static str>,
+    groups: Option<&BTreeMap<String, GroupKind>>,
+) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case(DIRECT) {
+        return Some("Direct");
+    }
+    if name.eq_ignore_ascii_case(REJECT) {
+        return Some("Reject");
+    }
+    let key = name.to_ascii_lowercase();
+    outbounds.get(&key).copied().or_else(|| {
+        groups
+            .and_then(|groups| groups.get(&key))
+            .map(|kind| kind.clash_type())
+    })
+}
+
+/// `exclude-type` uses full upstream type names; whitespace is significant.
+fn compile_exclude_types(value: Option<&str>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let mut types: Vec<String> = value
+        .split('|')
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    types.sort_unstable();
+    types.dedup();
+    types
+}
+
+fn ascii_ignore_case_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+fn type_list_contains(excluded: &[String], kind: &str) -> bool {
+    !excluded.is_empty()
+        && excluded
+            .binary_search_by(|probe| ascii_ignore_case_cmp(probe, kind))
+            .is_ok()
+}
+
+/// Provider `exclude-type` matches the declared proxy type token, unlike the
+/// group form, which matches the resolved outbound type name.
+fn provider_type_excluded(kind: &str, excluded: &[String]) -> bool {
+    type_list_contains(excluded, kind)
+}
+
+fn type_excluded(
+    name: &str,
+    excluded: &[String],
+    outbounds: &BTreeMap<String, &'static str>,
+    groups: Option<&BTreeMap<String, GroupKind>>,
+) -> bool {
+    member_type_name(name, outbounds, groups).is_some_and(|kind| type_list_contains(excluded, kind))
+}
+
+/// `filter`, `exclude-filter`, and `exclude-type` over one group declaration.
+struct GroupFilters {
+    include: Option<CompiledFilter>,
+    exclude: Option<CompiledFilter>,
+    exclude_types: Vec<String>,
+}
+
+impl GroupFilters {
+    fn new(group: &MihomoGroup, context: &str) -> Result<Self, ConfigError> {
+        let include = group
+            .filter
+            .as_deref()
+            .map(|pattern| CompiledFilter::new(pattern, context))
+            .transpose()?;
+        let exclude = group
+            .exclude_filter
+            .as_deref()
+            .map(|pattern| CompiledFilter::new(pattern, context))
+            .transpose()?;
+        Ok(Self {
+            include,
+            exclude,
+            exclude_types: compile_exclude_types(group.exclude_type.as_deref()),
+        })
+    }
+
+    /// Name filters apply only to automatically derived members.
+    fn allows_name(&self, name: &str, context: &str) -> Result<bool, ConfigError> {
+        if let Some(filter) = &self.include
+            && !filter.is_match(name, context)?
+        {
+            return Ok(false);
+        }
+        if let Some(filter) = &self.exclude
+            && filter.is_match(name, context)?
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Type exclusion applies to explicit and automatic members alike.
+    fn excludes_member(
+        &self,
+        name: &str,
+        outbounds: &BTreeMap<String, &'static str>,
+        groups: Option<&BTreeMap<String, GroupKind>>,
+    ) -> bool {
+        type_excluded(name, &self.exclude_types, outbounds, groups)
+    }
+
+    /// Provider nodes are proxies, so only outbound types can match.
+    fn excludes_provider_member(
+        &self,
+        name: &str,
+        outbounds: Option<&BTreeMap<String, &'static str>>,
+    ) -> bool {
+        let Some(outbounds) = outbounds else {
+            return false;
+        };
+        type_excluded(name, &self.exclude_types, outbounds, None)
+    }
+}
+
+/// Add `include-all-proxies` nodes to `members` in sorted top-level order.
+fn add_auto_top_level_members(
+    filters: &GroupFilters,
+    top_level: &[String],
+    outbounds: &BTreeMap<String, &'static str>,
+    groups: &BTreeMap<String, GroupKind>,
+    context: &str,
+    members: &mut IndexSet<String>,
+    budget: &mut AutoMemberBudget,
+) -> Result<(), ConfigError> {
+    for name in top_level {
+        if is_reserved(name)
+            || !filters.allows_name(name, context)?
+            || filters.excludes_member(name, outbounds, Some(groups))
+            || members.contains(name)
+        {
+            continue;
+        }
+        budget.add(name, context)?;
+        members.insert(name.clone());
+    }
+    Ok(())
+}
+
+/// Replace the declaration's explicit and automatic top-level members with the
+/// effective static list, and its provider set with the effective provider set.
+/// Expansion and cold bootstrap then see only filtered, deduplicated results.
+fn normalize_group<V>(
+    group: &mut MihomoGroup,
+    providers: &BTreeMap<String, V>,
+    top_level: &[String],
+    outbounds: &BTreeMap<String, &'static str>,
+    group_kinds: &BTreeMap<String, GroupKind>,
+    budget: &mut AutoMemberBudget,
+) -> Result<(), ConfigError> {
+    let auto_proxies = group.include_all || group.include_all_proxies;
+    let auto_providers = group.include_all || group.include_all_providers;
+    if !auto_proxies && !auto_providers && group.exclude_type.is_none() {
+        return Ok(());
+    }
+    let context = format!("proxy group `{}`", group.name);
+    let filters = GroupFilters::new(group, &context)?;
+    let mut members = IndexSet::new();
+    for member in std::mem::take(&mut group.proxies) {
+        if member.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{context} has an empty member"
+            )));
+        }
+        if filters.excludes_member(&member, outbounds, Some(group_kinds)) {
+            continue;
+        }
+        members.insert(member);
+    }
+    if auto_proxies {
+        add_auto_top_level_members(
+            &filters,
+            top_level,
+            outbounds,
+            group_kinds,
+            &context,
+            &mut members,
+            budget,
+        )?;
+    }
+    group.proxies = members.into_iter().collect();
+    if auto_providers {
+        let mut names = Vec::with_capacity(providers.len());
+        for name in providers.keys() {
+            budget.add(name, &context)?;
+            names.push(name.clone());
+        }
+        group.providers = names;
+    }
+    Ok(())
+}
+
+fn normalize_groups<V>(
+    groups: &mut [MihomoGroup],
+    providers: &BTreeMap<String, V>,
+    top_level: &[String],
+    outbounds: &BTreeMap<String, &'static str>,
+    group_kinds: &BTreeMap<String, GroupKind>,
+    budget: &mut AutoMemberBudget,
+) -> Result<(), ConfigError> {
+    for group in groups {
+        normalize_group(group, providers, top_level, outbounds, group_kinds, budget)?;
+    }
+    Ok(())
+}
+
+/// Re-apply `exclude-type` once provider node types are known. This pass only
+/// removes static members and cannot add new ones.
+fn refilter_explicit_types(
+    groups: &mut [MihomoGroup],
+    outbounds: &BTreeMap<String, &'static str>,
+    group_kinds: &BTreeMap<String, GroupKind>,
+) {
+    for group in groups {
+        let excluded = compile_exclude_types(group.exclude_type.as_deref());
+        if excluded.is_empty() {
+            continue;
+        }
+        group
+            .proxies
+            .retain(|member| !type_excluded(member, &excluded, outbounds, Some(group_kinds)));
+    }
+}
+
+fn provider_group_members<'a>(
+    group: &MihomoGroup,
+    providers: &'a BTreeMap<String, ProxyProvider>,
+    filters: &GroupFilters,
+    outbounds: Option<&BTreeMap<String, &'static str>>,
+    context: &str,
+    budget: &mut AutoMemberBudget,
+    members: &mut IndexSet<&'a str>,
+) -> Result<(), ConfigError> {
+    let automatic = group.include_all || group.include_all_providers;
+    let mut seen = IndexSet::new();
+    // Deduplicate `use` before filtering so a repeated name scans its provider once.
+    for provider_name in group
+        .providers
+        .iter()
+        .filter(|name| seen.insert(name.as_str()))
+    {
+        let provider = providers.get(provider_name).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "{context} references unknown proxy provider `{provider_name}`"
+            ))
+        })?;
+        for node in &provider.nodes {
+            if !filters.allows_name(node, context)?
+                || filters.excludes_provider_member(node, outbounds)
+                || members.contains(node.as_str())
+            {
+                continue;
+            }
+            if automatic {
+                budget.add(node, context)?;
+            }
+            members.insert(node.as_str());
+        }
+    }
+    Ok(())
 }
 
 fn expand_group(
     group: &MihomoGroup,
     providers: &BTreeMap<String, ProxyProvider>,
+    outbounds: Option<&BTreeMap<String, &'static str>>,
     inputs: &crate::provider_update::ProviderInputs,
     warnings: &mut Vec<String>,
+    budget: &mut AutoMemberBudget,
 ) -> Result<ProxyGroup, ConfigError> {
     let name = group.name.clone();
     require_proxy_name(&name, "proxy group")?;
@@ -2459,62 +2991,35 @@ fn expand_group(
         ))
     })?;
     let context = format!("proxy group `{name}`");
-    let include = group
-        .filter
-        .as_deref()
-        .map(|pattern| CompiledFilter::new(pattern, &context))
-        .transpose()?;
-    let exclude = group
-        .exclude_filter
-        .as_deref()
-        .map(|pattern| CompiledFilter::new(pattern, &context))
-        .transpose()?;
+    let filters = GroupFilters::new(group, &context)?;
 
-    // Deduplicate borrowed provider names in declaration order before filtering,
-    // then reuse the drained set for exact case-sensitive member deduplication.
-    let mut provider_nodes: IndexSet<&str> = IndexSet::new();
-    for provider_name in &group.providers {
-        let provider = providers.get(provider_name).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "proxy group `{name}` references unknown proxy provider `{provider_name}`"
-            ))
-        })?;
-        provider_nodes.extend(provider.nodes.iter().map(String::as_str));
-    }
-
-    let mut derived = Vec::with_capacity(provider_nodes.len());
-    for node in provider_nodes.drain(..) {
-        if let Some(filter) = &include
-            && !filter.is_match(node, &context)?
-        {
-            continue;
-        }
-        if let Some(filter) = &exclude
-            && filter.is_match(node, &context)?
-        {
-            continue;
-        }
-        derived.push(node);
-    }
-
-    let mut members = provider_nodes;
+    let mut members: IndexSet<&str> = IndexSet::new();
     for member in &group.proxies {
         if member.trim().is_empty() {
             return Err(ConfigError::Invalid(format!(
-                "proxy group `{name}` has an empty member"
+                "{context} has an empty member"
             )));
         }
         members.insert(member.as_str());
     }
-    members.extend(derived);
+    provider_group_members(
+        group,
+        providers,
+        &filters,
+        outbounds,
+        &context,
+        budget,
+        &mut members,
+    )?;
+    let provider_names = group.providers.clone();
     let mut members: Vec<String> = members.into_iter().map(str::to_owned).collect();
+
     let mut fallback = group.empty_fallback.clone();
     if members.is_empty() {
         // Only an unavailable subscription can supply a temporary fallback.
         // Keep its declaration unchanged so recovery restores normal expansion.
         if fallback.is_none()
-            && group
-                .providers
+            && provider_names
                 .iter()
                 .any(|provider| inputs.is_deferred(crate::ProviderSource::Proxy, provider))
         {
@@ -2539,7 +3044,7 @@ fn expand_group(
         kind,
         GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance
     ) && url.is_none()
-        && let Some((provider_name, health)) = group.providers.iter().find_map(|provider_name| {
+        && let Some((provider_name, health)) = provider_names.iter().find_map(|provider_name| {
             providers
                 .get(provider_name)
                 .filter(|provider| provider.health_check.enabled)
@@ -2572,7 +3077,7 @@ fn expand_group(
     parsed.url = url;
     parsed.interval_secs = interval_secs;
     parsed.tolerance_ms = group.tolerance;
-    parsed.providers = group.providers.clone();
+    parsed.providers = provider_names;
     parsed.filter = group.filter.clone();
     parsed.exclude_filter = group.exclude_filter.clone();
     parsed.default_selected = default_selected;
@@ -4028,6 +4533,568 @@ rules: ['MATCH,Edge']
         let omitted = parse(&yaml.replace(", udp: false", "")).unwrap();
         assert_eq!(disabled.config, omitted.config);
         assert_eq!(disabled.warnings, omitted.warnings);
+    }
+
+    #[test]
+    fn include_all_orders_explicit_then_sorted_proxies_then_sorted_provider_nodes() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("prov-zb.yaml"),
+            "proxies:\n  - {name: 'zb:y9', type: socks5, server: 127.0.0.1, port: 1}\n  - {name: 'zb:b1', type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("provider");
+        std::fs::write(
+            directory.path().join("prov-aa.yaml"),
+            "proxies:\n  - {name: 'aa:z9', type: socks5, server: 127.0.0.1, port: 1}\n  - {name: 'aa:a1', type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("provider");
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - {name: zeta, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: alpha, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: mike, type: socks5, server: 127.0.0.1, port: 1}
+proxy-providers:
+  zb: {type: file, path: prov-zb.yaml}
+  aa: {type: file, path: prov-aa.yaml}
+proxy-groups:
+  - {name: all, type: select, include-all: true, use: [zb], proxies: [mike]}
+  - {name: providers, type: select, include-all-providers: true, use: [zb]}
+  - {name: ordinary, type: select, use: [zb]}
+rules: ['MATCH,DIRECT']
+"#;
+        let result = parse_with_base(config, directory.path());
+        let all = &result.config.groups["all"];
+        assert_eq!(
+            all.members,
+            ["mike", "alpha", "zeta", "aa:z9", "aa:a1", "zb:y9", "zb:b1"]
+        );
+        assert_eq!(all.providers, ["aa", "zb"]);
+        let providers = &result.config.groups["providers"];
+        assert_eq!(providers.members, ["aa:z9", "aa:a1", "zb:y9", "zb:b1"]);
+        assert_eq!(providers.providers, ["aa", "zb"]);
+        let ordinary = &result.config.groups["ordinary"];
+        assert_eq!(ordinary.members, ["zb:y9", "zb:b1"]);
+        assert_eq!(ordinary.providers, ["zb"]);
+    }
+
+    #[test]
+    fn include_all_proxies_filters_top_level_and_keeps_explicit_use() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("prov-aa.yaml"),
+            "proxies:\n  - {name: 'aa:one', type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("provider");
+        std::fs::write(
+            directory.path().join("prov-bb.yaml"),
+            "proxies:\n  - {name: 'bb:one', type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("provider");
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - {name: zeta, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: alpha, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: mike, type: socks5, server: 127.0.0.1, port: 1}
+proxy-providers:
+  aa: {type: file, path: prov-aa.yaml}
+  bb: {type: file, path: prov-bb.yaml}
+proxy-groups:
+  - {name: filtered, type: select, include-all-proxies: true, use: [aa], proxies: [mike], filter: '^(alpha|zeta|aa)'}
+  - {name: excluded, type: select, include-all-proxies: true, exclude-filter: 'mike'}
+rules: ['MATCH,DIRECT']
+"#;
+        let result = parse_with_base(config, directory.path());
+        // Explicit members ignore name filters; only automatic top-level nodes are
+        // filtered, and `use` still names exactly one provider.
+        assert_eq!(
+            result.config.groups["filtered"].members,
+            ["mike", "alpha", "zeta", "aa:one"]
+        );
+        assert_eq!(result.config.groups["filtered"].providers, ["aa"]);
+        assert_eq!(result.config.groups["excluded"].members, ["alpha", "zeta"]);
+        assert!(result.config.groups["excluded"].providers.is_empty());
+    }
+
+    #[test]
+    fn exclude_type_matches_canonical_types_case_insensitively_and_filters_explicit_members() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("prov-aa.yaml"),
+            "proxies:\n  - {name: 'aa:s1', type: socks5, server: 127.0.0.1, port: 1}\n  - {name: 'aa:ss', type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\n",
+        )
+        .expect("provider");
+        let config = r#"
+mixed-port: 7890
+proxies:
+  - {name: zeta, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: ssone, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}
+  - {name: directnode, type: direct}
+  - {name: rejectnode, type: reject}
+proxy-providers:
+  aa: {type: file, path: prov-aa.yaml}
+proxy-groups:
+  - {name: inner, type: select, proxies: ['DIRECT']}
+  - {name: explicit-type, type: select, proxies: [ssone, inner, directnode, rejectnode, zeta, DIRECT, REJECT], exclude-type: 'Shadowsocks|SELECTOR|Direct|Reject'}
+  - {name: auto-type, type: select, include-all: true, exclude-type: 'SOCKS5'}
+  - {name: full-match, type: select, proxies: [zeta], exclude-type: 'Sock'}
+  - {name: spaced-type, type: select, proxies: [zeta], exclude-type: ' Socks5 '}
+  - {name: fallback, type: select, proxies: [zeta], exclude-type: 'socks5', empty-fallback: REJECT, default-selected: zeta}
+rules: ['MATCH,DIRECT']
+"#;
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(result.config.groups["explicit-type"].members, ["zeta"]);
+        assert_eq!(
+            result.config.groups["auto-type"].members,
+            ["directnode", "rejectnode", "ssone", "aa:ss"]
+        );
+        assert_eq!(result.config.groups["full-match"].members, ["zeta"]);
+        // Full type names keep their whitespace; `exclude-type` does not trim.
+        assert_eq!(result.config.groups["spaced-type"].members, ["zeta"]);
+        let fallback = &result.config.groups["fallback"];
+        assert_eq!(fallback.members, ["REJECT"]);
+        assert!(fallback.default_selected.is_none());
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("default-selected `zeta`")),
+            "{:?}",
+            result.warnings
+        );
+
+        let error = crate::parse_mihomo(
+            "mixed-port: 7890\nproxies: [{name: zeta, type: socks5, server: 127.0.0.1, port: 1}]\nproxy-groups: [{name: empty, type: select, proxies: [zeta], exclude-type: socks5}]\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect_err("no members and no fallback");
+        assert!(error.to_string().contains("no members"), "{error}");
+    }
+
+    #[test]
+    fn include_all_group_grounds_routed_provider_cold_start() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxies:
+  - {name: staticnode, type: socks5, server: 127.0.0.1, port: 1}
+proxy-providers:
+  feed: {type: http, proxy: auto, path: feed.yaml, url: 'https://feed.invalid/proxy'}
+proxy-groups:
+  - {name: auto, type: select, include-all: true}
+rules: ['MATCH,auto']
+"#,
+        )
+        .expect("configuration");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let fetch = |_: &crate::Config, outbound: &str, _: url::Url, _: http::HeaderMap| {
+            seen.borrow_mut().push(outbound.to_owned());
+            Ok(b"proxies: [{name: fetched, type: direct}]\n".to_vec())
+        };
+        let selections = || -> Result<std::collections::BTreeMap<String, String>, &'static str> {
+            Ok(std::collections::BTreeMap::new())
+        };
+        let prepared = crate::prepare_from_path_with_profile(
+            &path,
+            directory.path(),
+            &fetch,
+            Some(&selections as &crate::SelectionLoader),
+        )
+        .expect("routed cold start");
+        assert!(
+            !seen.borrow().is_empty()
+                && seen
+                    .borrow()
+                    .iter()
+                    .all(|outbound| outbound == "staticnode"),
+            "{:?}",
+            seen.borrow()
+        );
+        let config = prepared.publish().expect("publish").config;
+        assert_eq!(config.groups["auto"].members, ["staticnode", "fetched"]);
+        assert_eq!(config.groups["auto"].providers, ["feed"]);
+    }
+
+    #[test]
+    fn include_all_reexpands_on_provider_update_without_mixing_peer_nodes() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("prov-aa.yaml"),
+            "proxies:\n  - {name: 'aa:old1', type: socks5, server: 127.0.0.1, port: 1}\n  - {name: 'aa:old2', type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("provider");
+        std::fs::write(
+            directory.path().join("prov-zb.yaml"),
+            "proxies:\n  - {name: 'zb:keep', type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("provider");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxies:
+  - {name: zeta, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: alpha, type: socks5, server: 127.0.0.1, port: 1}
+proxy-providers:
+  aa: {type: file, path: prov-aa.yaml}
+  zb: {type: file, path: prov-zb.yaml}
+proxy-groups:
+  - {name: all, type: select, include-all: true, use: [zb]}
+  - {name: proxies-only, type: select, include-all-proxies: true}
+  - {name: use-aa, type: select, use: [aa]}
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("configuration");
+        let config = crate::load_from_path(&path).expect("load").config;
+        assert_eq!(
+            config.groups["all"].members,
+            ["alpha", "zeta", "aa:old1", "aa:old2", "zb:keep"]
+        );
+        assert_eq!(config.groups["proxies-only"].members, ["alpha", "zeta"]);
+        assert_eq!(config.groups["use-aa"].members, ["aa:old1", "aa:old2"]);
+
+        std::fs::write(
+            directory.path().join("prov-aa.yaml"),
+            "proxies:\n  - {name: 'aa:new', type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("updated provider");
+        let update = config
+            .prepare_provider_update(&config.rules, crate::ProviderSource::Proxy, "aa", None)
+            .expect("accepted provider update");
+        let next = update.config.expect("changed provider body");
+        assert_eq!(
+            next.groups["all"].members,
+            ["alpha", "zeta", "aa:new", "zb:keep"]
+        );
+        // A provider update must not leak peer or updated nodes into the
+        // include-all-proxies-only group, and must re-expand the `use` group.
+        assert_eq!(next.groups["proxies-only"].members, ["alpha", "zeta"]);
+        assert_eq!(next.groups["use-aa"].members, ["aa:new"]);
+        assert!(!next.outbounds.contains_key("aa:old1"));
+        assert!(next.outbounds.contains_key("aa:new"));
+        assert!(next.outbounds.contains_key("zb:keep"));
+    }
+
+    #[test]
+    fn automatic_member_budget_counts_only_effective_members() {
+        let top_level = ["keep1".to_owned(), "drop1".to_owned(), "keep2".to_owned()];
+        let mut group = MihomoGroup {
+            name: "auto".into(),
+            kind: "select".into(),
+            include_all_proxies: true,
+            filter: Some("^keep".into()),
+            ..MihomoGroup::default()
+        };
+        let mut budget = AutoMemberBudget::with_limits(2, 1024);
+        normalize_group(
+            &mut group,
+            &BTreeMap::<String, ()>::new(),
+            &top_level,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut budget,
+        )
+        .expect("filtered-out nodes do not consume the budget");
+        assert_eq!(group.proxies, ["keep1", "keep2"]);
+
+        let mut group = MihomoGroup {
+            name: "auto".into(),
+            kind: "select".into(),
+            include_all_proxies: true,
+            ..MihomoGroup::default()
+        };
+        let mut budget = AutoMemberBudget::with_limits(2, 1024);
+        let error = normalize_group(
+            &mut group,
+            &BTreeMap::<String, ()>::new(),
+            &top_level,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut budget,
+        )
+        .expect_err("third effective member exceeds the budget");
+        assert!(
+            error.to_string().contains("mihomo-auto-group-limit"),
+            "{error}"
+        );
+
+        let mut budget = AutoMemberBudget::with_limits(10, 3);
+        budget.add("abc", "test").expect("fits");
+        assert!(budget.add("d", "test").is_err());
+    }
+
+    #[test]
+    fn provider_update_skips_unrelated_exclude_type_groups_and_guards_rebuilt_groups() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("peer.yaml"),
+            "proxies:\n  - {name: peer-old, type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("peer provider");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  chosen: {type: http, proxy: DIRECT, path: chosen.yaml, url: 'https://chosen.invalid/list'}
+  peer: {type: file, path: peer.yaml}
+proxy-groups:
+  - {name: route, type: select, proxies: [DIRECT], use: [chosen], default-selected: chosen-node, exclude-type: Socks5}
+  - {name: peer-group, type: select, use: [peer]}
+rules: ['MATCH,route']
+"#,
+        )
+        .expect("configuration");
+        let fetch = |_: &crate::Config, _: &str, _: url::Url, _: http::HeaderMap| {
+            Err::<Vec<u8>, _>(crate::ProviderRefreshError::new(
+                "fetch-transport",
+                "synthetic timeout",
+            ))
+        };
+        let config = crate::prepare_from_path_with_routes(
+            &path,
+            directory.path(),
+            &fetch as &crate::ProviderSeedFetcher,
+        )
+        .expect("prepare deferred chosen provider")
+        .publish()
+        .expect("publish")
+        .config;
+        assert_eq!(config.groups["route"].members, ["DIRECT", "REJECT"]);
+        assert_eq!(
+            config.groups["route"].default_member().map(String::as_str),
+            Some("REJECT")
+        );
+
+        std::fs::write(
+            directory.path().join("peer.yaml"),
+            "proxies:\n  - {name: peer-new, type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("updated peer provider");
+        let next = config
+            .prepare_provider_update(&config.rules, crate::ProviderSource::Proxy, "peer", None)
+            .expect("peer update")
+            .config
+            .expect("changed peer body");
+        assert_eq!(next.groups["peer-group"].members, ["peer-new"]);
+        assert_eq!(next.groups["route"].members, ["DIRECT", "REJECT"]);
+        assert_eq!(
+            next.groups["route"].default_member().map(String::as_str),
+            Some("REJECT")
+        );
+
+        let body = b"proxies: [{name: chosen-node, type: direct}]\n".to_vec();
+        let next = next
+            .prepare_provider_update(
+                &next.rules,
+                crate::ProviderSource::Proxy,
+                "chosen",
+                Some(body),
+            )
+            .expect("chosen update")
+            .config
+            .expect("changed chosen body");
+        assert_eq!(next.groups["route"].members, ["DIRECT", "chosen-node"]);
+        assert_eq!(
+            next.groups["route"].default_member().map(String::as_str),
+            Some("chosen-node")
+        );
+    }
+
+    #[test]
+    fn recovered_excluded_guarded_member_keeps_reject_protection() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  chosen: {type: http, proxy: DIRECT, path: chosen.yaml, url: 'https://chosen.invalid/list'}
+proxy-groups:
+  - {name: route, type: select, proxies: [DIRECT], use: [chosen], default-selected: chosen-node, exclude-type: Socks5}
+rules: ['MATCH,route']
+"#,
+        )
+        .expect("configuration");
+        let fetch = |_: &crate::Config, _: &str, _: url::Url, _: http::HeaderMap| {
+            Err::<Vec<u8>, _>(crate::ProviderRefreshError::new(
+                "fetch-transport",
+                "synthetic timeout",
+            ))
+        };
+        let config = crate::prepare_from_path_with_routes(
+            &path,
+            directory.path(),
+            &fetch as &crate::ProviderSeedFetcher,
+        )
+        .expect("prepare deferred chosen provider")
+        .publish()
+        .expect("publish")
+        .config;
+        assert_eq!(config.groups["route"].members, ["DIRECT", "REJECT"]);
+
+        let body =
+            b"proxies: [{name: chosen-node, type: socks5, server: 127.0.0.1, port: 1}]\n".to_vec();
+        let published = config
+            .prepare_provider_update(
+                &config.rules,
+                crate::ProviderSource::Proxy,
+                "chosen",
+                Some(body),
+            )
+            .expect("chosen update");
+        let next = published.config.clone().expect("changed chosen body");
+        published.publish(|| {}).expect("publish chosen update");
+        // The guard may be the only record of a saved selection that the engine
+        // still needs after recovery, so a response without the chosen member
+        // keeps the ADR 0037 REJECT protection rather than falling through.
+        assert_eq!(next.groups["route"].members, ["DIRECT", "REJECT"]);
+        assert_eq!(
+            next.groups["route"].default_member().map(String::as_str),
+            Some("REJECT")
+        );
+
+        let reloaded = crate::prepare_from_path_with_routes(
+            &path,
+            directory.path(),
+            &fetch as &crate::ProviderSeedFetcher,
+        )
+        .expect("reload cached chosen provider")
+        .publish()
+        .expect("publish reload")
+        .config;
+        assert_eq!(reloaded.groups["route"].members, ["DIRECT"]);
+        assert!(reloaded.groups["route"].default_member().is_none());
+    }
+
+    #[test]
+    fn include_all_providers_alone_is_normalized_and_updates() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("feed.yaml"),
+            "proxies:\n  - {name: old, type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("provider");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  feed: {type: file, path: feed.yaml}
+proxy-groups:
+  - {name: all, type: select, include-all-providers: true}
+rules: ['MATCH,all']
+"#,
+        )
+        .expect("configuration");
+        let config = crate::load_from_path(&path).expect("load").config;
+        assert_eq!(config.groups["all"].members, ["old"]);
+        assert_eq!(config.groups["all"].providers, ["feed"]);
+
+        std::fs::write(
+            directory.path().join("feed.yaml"),
+            "proxies:\n  - {name: new, type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("updated provider");
+        let next = config
+            .prepare_provider_update(&config.rules, crate::ProviderSource::Proxy, "feed", None)
+            .expect("accepted provider update")
+            .config
+            .expect("changed provider body");
+        assert_eq!(next.groups["all"].members, ["new"]);
+        assert_eq!(next.groups["all"].providers, ["feed"]);
+    }
+
+    #[test]
+    fn provider_type_change_reexpands_explicit_exclude_type_members() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("feed.yaml"),
+            "proxies:\n  - {name: typed, type: direct}\n",
+        )
+        .expect("provider");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxies:
+  - {name: directnode, type: direct}
+proxy-providers:
+  feed: {type: file, path: feed.yaml}
+proxy-groups:
+  - {name: typed-group, type: select, proxies: [typed, directnode], exclude-type: socks5}
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("configuration");
+        let config = crate::load_from_path(&path).expect("load").config;
+        assert_eq!(
+            config.groups["typed-group"].members,
+            ["typed", "directnode"]
+        );
+
+        // The changed node is filtered out during normalization, so dependency
+        // detection must use the pre-normalization member list.
+        std::fs::write(
+            directory.path().join("feed.yaml"),
+            "proxies:\n  - {name: typed, type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("updated provider");
+        let update = config
+            .prepare_provider_update(&config.rules, crate::ProviderSource::Proxy, "feed", None)
+            .expect("accepted provider update");
+        let next = update.config.expect("changed provider body");
+        assert_eq!(next.groups["typed-group"].members, ["directnode"]);
+    }
+
+    #[test]
+    fn provider_update_does_not_replace_native_toml_groups() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("feed.yaml"),
+            "proxies:\n  - {name: typed, type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("provider");
+        std::fs::write(
+            directory.path().join("profile.yaml"),
+            r#"
+mixed-port: 7890
+proxy-providers:
+  feed: {type: file, path: feed.yaml}
+proxy-groups:
+  - {name: shared, type: select, proxies: [typed], exclude-type: socks5}
+rules: ['MATCH,shared']
+"#,
+        )
+        .expect("YAML");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "version = 1\ninclude = 'profile.yaml'\n[proxy-groups.shared]\ntype = 'select'\nproxies = ['DIRECT']\n",
+        )
+        .expect("TOML");
+        let config = crate::load_from_path(&path).expect("load").config;
+        assert_eq!(config.groups["shared"].members, ["DIRECT"]);
+
+        std::fs::write(
+            directory.path().join("feed.yaml"),
+            "proxies:\n  - {name: typed, type: direct}\n",
+        )
+        .expect("updated provider");
+        let update = config
+            .prepare_provider_update(&config.rules, crate::ProviderSource::Proxy, "feed", None)
+            .expect("accepted provider update");
+        let next = update.config.expect("changed provider body");
+        assert_eq!(next.groups["shared"].members, ["DIRECT"]);
     }
 
     #[test]

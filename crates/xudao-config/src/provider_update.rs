@@ -70,6 +70,13 @@ pub(crate) struct ProviderInputs {
     pub(crate) deferred: BTreeMap<(ProviderSource, String), DeferredProvider>,
     pub(crate) groups_without_static_members: BTreeSet<String>,
     pub(crate) guarded_selections: BTreeMap<String, GuardedSelection>,
+    /// Sorted canonical names of usable top-level proxies, excluding provider-
+    /// contributed nodes and the `DIRECT`/`REJECT` builtins. Kept only when a
+    /// group uses automatic inclusion, so provider updates can replay it.
+    pub(crate) top_level_proxies: Vec<String>,
+    /// ASCII-lowercase names explicitly declared by the TOML overlay. Provider
+    /// updates must not re-expand or replace these native groups from YAML.
+    pub(crate) native_group_names: BTreeSet<String>,
     /// Accepted HTTP proxy provider metadata keyed by canonical provider name.
     subscriptions: BTreeMap<String, Arc<SubscriptionSlot>>,
     uses: Vec<RuleSetUse>,
@@ -424,7 +431,7 @@ impl Config {
                         &mut config,
                         &mut next.inputs,
                         None,
-                        Some(name),
+                        None,
                     );
                     config.rules = rules.to_vec();
                 }

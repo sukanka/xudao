@@ -2501,6 +2501,36 @@ ports = []
         assert!(config.sniffer.protocols[&crate::SnifferProtocol::Tls].is_empty());
     }
 
+    #[test]
+    fn include_keeps_yaml_automatic_groups_and_native_overrides_replace_them() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            directory.path().join("profile.yaml"),
+            r#"
+mixed-port: 7890
+proxies:
+  - {name: zeta, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: alpha, type: socks5, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: auto, type: select, include-all: true}
+  - {name: replaced, type: select, include-all: true}
+rules: ['MATCH,auto']
+"#,
+        )
+        .expect("write YAML");
+        std::fs::write(
+            &path,
+            "version = 1\ninclude = 'profile.yaml'\n[proxy-groups.replaced]\ntype = 'select'\nproxies = ['DIRECT']\n",
+        )
+        .expect("write TOML");
+        let config = load_from_path(&path).expect("composed").config;
+        assert_eq!(config.groups["auto"].members, ["alpha", "zeta"]);
+        assert!(config.groups["auto"].providers.is_empty());
+        assert_eq!(config.groups["replaced"].members, ["DIRECT"]);
+        assert!(config.groups["replaced"].providers.is_empty());
+    }
+
     fn socket_flags(ebpf: &crate::EbpfConfig, field: &str) -> (bool, bool) {
         match field {
             "udp_socket" => (ebpf.udp_socket, ebpf.udp_socket_requested()),
