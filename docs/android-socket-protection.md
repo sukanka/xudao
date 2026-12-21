@@ -22,7 +22,7 @@ Serialize service registration and teardown. Revoke before releasing the service
 | Capability ID | Constructor      | Consumers                                                                                  |
 | ------------- | ---------------- | ------------------------------------------------------------------------------------------ |
 | `1`           | Proxy dialer TCP | DIRECT TCP, proxy-server TCP, stream transports and health probes using those outbounds    |
-| `2`           | Proxy dialer UDP | Connected DIRECT and proxy-server UDP, SOCKS5 relay and Hysteria2 QUIC sockets                    |
+| `2`           | Proxy dialer UDP | Connected DIRECT and proxy-server UDP, SOCKS5 relay, Hysteria2 and TUIC v5 QUIC sockets |
 | `3`           | Resolver TCP     | Plain TCP, UDP truncation retry, TCP bootstrap, direct DoT and DoH                         |
 | `4`           | Resolver UDP     | Plain upstream queries, UDP bootstrap, system IP nameservers and direct DoQ                |
 
@@ -32,7 +32,7 @@ All other JNI IDs return `false`. Each listed constructor also returns `false` f
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Operating-system hostname lookup    | Blocked before `lookup_host`. Supply a protected `HostResolver` for names. Numeric destinations need no lookup. Proxy-server names and DIRECT targets retain separate resolution methods.                                    |
 | Hysteria2 TCP, UDP and port hopping | The proxy dialer protects each new QUIC socket before bind. `rsteria2` reuses the fd across hops. Reconnects require fresh approval, and revocation blocks new use of cached connections. |
-| TUIC v5 TCP and UDP | Returns `E_PROTECT` before resolving the peer or opening a socket. Quinn can create additional UDP sockets. [TUIC v5](tuic-v5.md) |
+| TUIC v5 TCP and UDP | The dialer protects a fresh UDP socket before bind for each peer address attempt. Quinn uses only that socket without native probes. A protection failure stops retries. [TUIC v5](tuic-v5.md) |
 | Direct DoQ, including `#DIRECT`     | The resolver protects the UDP fd before bind and gives Quinn the bound socket through an adapter that opens no extra sockets. Bootstrap uses protected DNS sockets and TLS verifies the configured hostname.                  |
 | Proxied DNS, including proxied DoQ  | Requires a `DnsDialer` that opts in for the selected route. Proxied DoQ supplies Quinn with an abstract datagram socket. Its underlying session must protect every real socket, including retries through a pinned outbound. |
 | Remote provider downloads           | The direct and routed downloaders return `E_PROTECT` before network I/O. Embedded core startup and reload reject remote provider URLs and accept local file providers.                                                 |

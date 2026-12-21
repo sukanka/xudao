@@ -150,8 +150,8 @@
   real-device 16 KB native-library loading qualification remain pending. The CI
   debug APK and API 24/API 34 x86_64 emulator instrumentation gate are test
   artifacts and do not complete product release or device coverage. Protected
-  mode blocks TUIC v5 and remote provider downloads. Proxied DNS needs a dialer
-  eligible for the selected route.
+  mode blocks remote provider downloads. Proxied DNS needs a dialer eligible
+  for the selected route.
 - Full Clash dashboard parity.
 
 ## UDP support

@@ -134,7 +134,7 @@ Android 会继承默认网络的 DNS；在配置中启用 DNS 后，客户端使
 ## 限制
 
 - 仅支持免 root 的 `VpnService`。eBPF 和 root helper 不属于此客户端。
-- Android 不支持 TUIC v5 出站：强制套接字保护会在打开套接字前以 `E_PROTECT` 拒绝 TUIC 流。
+- [TUIC v5](tuic-v5.md) 支持 TCP 和 UDP。每次连接都需由 `VpnService` 批准保护其 UDP 套接字，拒绝时拨号终止并返回 `E_PROTECT`。
 - 不支持后台启动、始终开启 VPN、锁定模式、开机启动、电池优化豁免、
   快捷设置磁贴、HTTP 控制 API、WebView 或遥测。
 - 不按数据包或域名逐条记录日志，界面不显示原始连接和 DNS 载荷数据。

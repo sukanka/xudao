@@ -108,9 +108,10 @@ QUIC 保活。流和连接窗口均为 256 KiB，收发 DATAGRAM 缓冲区各为
 mark 的套接字时，即使设置了 `block_quic = true`，也可以连接 UDP/443 上的 TUIC
 对端。该入站选项仍会丢弃捕获到的客户端 UDP/443 流量。
 
-要求保护套接字时（包括 Android `VpnService`），原生 TUIC 的 TCP 和 UDP 路径都会
-在 DNS 查询或创建套接字前拒绝连接，并返回 `E_PROTECT`。Quinn 的原生后端可能在
-拨号器提供的套接字之外另行创建 UDP 探测套接字。
+在 Android `VpnService` 等要求保护套接字的环境中，每条 TCP 流和每个 UDP 关联都使用
+绑定前已获批准的 UDP 套接字。每次尝试新的对端地址都要重新申请保护。Quinn 通过该
+套接字逐个收发数据报，不另开探测套接字。保护回调未注册、被撤销、拒绝保护，或显式
+设置路由 mark（包括零）时，拨号会返回 `E_PROTECT`，不再尝试其他地址。
 [Android 套接字保护](../../android-socket-protection.md)
 
 ## 拒绝的选项

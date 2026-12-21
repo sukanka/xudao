@@ -178,8 +178,8 @@ to routing every app.
 
 - Unrooted `VpnService` only. eBPF and the root helper are not part of this
   client.
-- Android does not support TUIC v5 outbounds: mandatory socket protection
-  rejects TUIC flows with `E_PROTECT` before a socket is opened.
+- [TUIC v5](tuic-v5.md) supports TCP and UDP. Each connection attempt requires
+  `VpnService` approval for its UDP socket. Refusal stops the dial with `E_PROTECT`.
 - No background start, always-on VPN, lockdown, boot start, battery exemption,
   quick-settings tile, HTTP control API, WebView or telemetry.
 - No per-packet or per-domain logging. The UI hides raw connection and DNS payloads.

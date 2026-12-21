@@ -122,10 +122,12 @@ capture exempts that mark, so a TUIC peer on UDP/443 works with
 `block_quic = true` when the socket carries the outbound mark. The inbound
 setting still blocks captured client UDP/443 traffic.
 
-When socket protection is required, including Android `VpnService`, native
-TUIC fails closed with `E_PROTECT` before DNS lookup or socket creation for
-both TCP and UDP. Quinn's native backend can open UDP probe sockets beyond
-the socket provided by the dialer.
+In protected mode, including Android `VpnService`, each TCP flow and UDP
+association uses a UDP socket approved before bind. Each peer address attempt
+requires fresh approval. Quinn sends and receives one datagram at a time on
+that socket without opening probe sockets. A missing or revoked protector,
+refusal or an explicit routing mark (including zero) ends the dial with
+`E_PROTECT` without trying another address.
 [Android socket protection](android-socket-protection.md)
 
 ## Rejected options
