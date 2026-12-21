@@ -23,6 +23,7 @@ use crate::model::{
 };
 use crate::native;
 use crate::provider_files::ProviderFiles;
+use crate::provider_update::AutoMemberUsage;
 use crate::providers::{ProviderSet, RuleProviderInput, normalize_headers, warn_provider_interval};
 use crate::smux::SmuxInput;
 use crate::sniffer::{SnifferInput, convert_sniffer};
@@ -1100,6 +1101,7 @@ pub(crate) fn parse_with_files(
         }
         groups.insert(expanded.name.clone(), expanded);
     }
+    files.inputs.get_mut().auto_usage = auto_budget.finish();
 
     let mut providers = ProviderSet::load(raw.rule_providers, base, files, &mut warnings)?;
     let rules = match native.rules {
@@ -2476,7 +2478,7 @@ pub(crate) fn replace_proxy_provider(
     name: &str,
     config: &mut Config,
     warnings: &mut Vec<String>,
-) -> Result<Vec<MihomoGroup>, ConfigError> {
+) -> Result<(Vec<MihomoGroup>, BTreeMap<String, AutoMemberUsage>), ConfigError> {
     let mut raw: MihomoConfig = serde_yaml_ng::from_str(&source.text)?;
     let definition = raw.proxy_providers.remove(name).ok_or_else(|| {
         ConfigError::Invalid(format!(
@@ -2559,9 +2561,8 @@ pub(crate) fn replace_proxy_provider(
             }
         }
     }
-    let mut budget = AutoMemberBudget::default();
-    let mut rebuilt = BTreeSet::new();
-    for group in &mut raw.proxy_groups {
+    let mut to_rebuild = BTreeSet::new();
+    for group in &raw.proxy_groups {
         let key = group.name.to_ascii_lowercase();
         if source.inputs.native_group_names.contains(&key) {
             continue;
@@ -2570,7 +2571,19 @@ pub(crate) fn replace_proxy_provider(
             .groups
             .get(&group.name)
             .is_some_and(|active| active.providers.iter().any(|provider| provider == name));
-        if !(provider_dependency || type_dependencies.contains(&key)) {
+        if provider_dependency || type_dependencies.contains(&key) {
+            to_rebuild.insert(key);
+        }
+    }
+    let mut budget = AutoMemberBudget::default();
+    for (group, usage) in &source.inputs.auto_usage {
+        if !to_rebuild.contains(group) {
+            budget.carry(group, *usage);
+        }
+    }
+    for group in &mut raw.proxy_groups {
+        let key = group.name.to_ascii_lowercase();
+        if !to_rebuild.contains(&key) {
             continue;
         }
         normalize_group(
@@ -2590,11 +2603,10 @@ pub(crate) fn replace_proxy_provider(
             &mut budget,
         )?;
         config.groups.insert(expanded.name.clone(), expanded);
-        rebuilt.insert(key);
     }
     raw.proxy_groups
-        .retain(|group| rebuilt.contains(&group.name.to_ascii_lowercase()));
-    Ok(raw.proxy_groups)
+        .retain(|group| to_rebuild.contains(&group.name.to_ascii_lowercase()));
+    Ok((raw.proxy_groups, budget.finish()))
 }
 
 /// Bounds members copied by automatic inclusion. These apply only when an
@@ -2607,6 +2619,8 @@ struct AutoMemberBudget {
     bytes: usize,
     member_limit: usize,
     byte_limit: usize,
+    usage: BTreeMap<String, AutoMemberUsage>,
+    active: Option<String>,
 }
 
 impl Default for AutoMemberBudget {
@@ -2616,6 +2630,8 @@ impl Default for AutoMemberBudget {
             bytes: 0,
             member_limit: MAX_AUTO_GROUP_MEMBERS,
             byte_limit: MAX_AUTO_GROUP_BYTES,
+            usage: BTreeMap::new(),
+            active: None,
         }
     }
 }
@@ -2628,12 +2644,39 @@ impl AutoMemberBudget {
             bytes: 0,
             member_limit,
             byte_limit,
+            usage: BTreeMap::new(),
+            active: None,
         }
+    }
+
+    fn begin_group(&mut self, group: &str) {
+        let key = group.to_ascii_lowercase();
+        self.usage.entry(key.clone()).or_default();
+        self.active = Some(key);
+    }
+
+    fn carry(&mut self, group: &str, usage: AutoMemberUsage) {
+        self.members = self.members.saturating_add(usage.members);
+        self.bytes = self.bytes.saturating_add(usage.bytes);
+        self.usage.insert(group.to_ascii_lowercase(), usage);
+    }
+
+    fn finish(self) -> BTreeMap<String, AutoMemberUsage> {
+        self.usage
+            .into_iter()
+            .filter(|(_, usage)| usage.members > 0 || usage.bytes > 0)
+            .collect()
     }
 
     fn add(&mut self, name: &str, context: &str) -> Result<(), ConfigError> {
         self.members = self.members.saturating_add(1);
         self.bytes = self.bytes.saturating_add(name.len());
+        if let Some(group) = &self.active
+            && let Some(usage) = self.usage.get_mut(group)
+        {
+            usage.members = usage.members.saturating_add(1);
+            usage.bytes = usage.bytes.saturating_add(name.len());
+        }
         if self.members > self.member_limit || self.bytes > self.byte_limit {
             return Err(ConfigError::Invalid(format!(
                 "{context} automatic expansion exceeds {} members or {} bytes [mihomo-auto-group-limit]",
@@ -2851,6 +2894,7 @@ fn normalize_group<V>(
         return Ok(());
     }
     let context = format!("proxy group `{}`", group.name);
+    budget.begin_group(&group.name);
     let filters = GroupFilters::new(group, &context)?;
     let mut members = IndexSet::new();
     for member in std::mem::take(&mut group.proxies) {
@@ -2992,6 +3036,9 @@ fn expand_group(
     })?;
     let context = format!("proxy group `{name}`");
     let filters = GroupFilters::new(group, &context)?;
+    if group.include_all || group.include_all_providers {
+        budget.begin_group(&name);
+    }
 
     let mut members: IndexSet<&str> = IndexSet::new();
     for member in &group.proxies {
@@ -4826,6 +4873,39 @@ rules: ['MATCH,DIRECT']
         let mut budget = AutoMemberBudget::with_limits(10, 3);
         budget.add("abc", "test").expect("fits");
         assert!(budget.add("d", "test").is_err());
+    }
+
+    #[test]
+    fn automatic_budget_carries_unrebuilt_groups_during_incremental_update() {
+        let carried = AutoMemberUsage {
+            members: 3,
+            bytes: 12,
+        };
+        let mut budget = AutoMemberBudget::with_limits(4, 1024);
+        budget.carry("static", carried);
+        budget.begin_group("rebuilt");
+        budget.add("new", "test").expect("incremental member fits");
+        let error = budget
+            .add("extra", "test")
+            .expect_err("carried usage participates in the total");
+        assert!(
+            error.to_string().contains("mihomo-auto-group-limit"),
+            "{error}"
+        );
+
+        let mut budget = AutoMemberBudget::with_limits(10, 1024);
+        budget.carry("static", carried);
+        budget.begin_group("rebuilt");
+        budget.add("new", "test").expect("fits");
+        let usage = budget.finish();
+        assert_eq!(usage["static"], carried);
+        assert_eq!(
+            usage["rebuilt"],
+            AutoMemberUsage {
+                members: 1,
+                bytes: 3
+            }
+        );
     }
 
     #[test]

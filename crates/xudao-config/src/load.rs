@@ -673,7 +673,6 @@ impl ProviderConfigSource {
                         &mut result.config,
                         files.inputs.get_mut(),
                         files.selections.as_ref(),
-                        None,
                     );
                     if rounds == MAX_ROUTED_SEED_ROUNDS
                         || !files.resume_routed_seeds(&groups, &result.config)?

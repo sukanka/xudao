@@ -12,7 +12,6 @@ pub(crate) fn guard_deferred_selections(
     config: &mut Config,
     inputs: &mut ProviderInputs,
     saved: Option<&BTreeMap<String, String>>,
-    updated_provider: Option<&str>,
 ) {
     if inputs.guarded_selections.is_empty()
         && inputs.groups_without_static_members.is_empty()
@@ -27,11 +26,6 @@ pub(crate) fn guard_deferred_selections(
         let Some(group) = config.groups.get_mut(&raw.name) else {
             continue;
         };
-        if updated_provider
-            .is_some_and(|updated| !group.providers.iter().any(|name| name == updated))
-        {
-            continue;
-        }
         let pending = group
             .providers
             .iter()

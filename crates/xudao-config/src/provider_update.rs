@@ -64,6 +64,12 @@ impl PartialEq for SubscriptionSlot {
 
 impl Eq for SubscriptionSlot {}
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AutoMemberUsage {
+    pub(crate) members: usize,
+    pub(crate) bytes: usize,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProviderInputs {
     pub(crate) digests: BTreeMap<PathBuf, [u8; 32]>,
@@ -77,6 +83,9 @@ pub(crate) struct ProviderInputs {
     /// ASCII-lowercase names explicitly declared by the TOML overlay. Provider
     /// updates must not re-expand or replace these native groups from YAML.
     pub(crate) native_group_names: BTreeSet<String>,
+    /// Accepted automatic-expansion usage keyed by ASCII-lowercase group name.
+    /// Provider updates carry the entries of groups they do not rebuild.
+    pub(crate) auto_usage: BTreeMap<String, AutoMemberUsage>,
     /// Accepted HTTP proxy provider metadata keyed by canonical provider name.
     subscriptions: BTreeMap<String, Arc<SubscriptionSlot>>,
     uses: Vec<RuleSetUse>,
@@ -418,7 +427,7 @@ impl Config {
                         .files(None)
                         .with_candidate(path, bytes.clone())
                         .map_err(|_| conflict())?;
-                    let groups = crate::mihomo::replace_proxy_provider(
+                    let (groups, auto_usage) = crate::mihomo::replace_proxy_provider(
                         &next,
                         &mut files,
                         name,
@@ -426,11 +435,11 @@ impl Config {
                         &mut warnings,
                     )
                     .map_err(|_| invalid())?;
+                    next.inputs.auto_usage = auto_usage;
                     crate::provider_routes::guard_deferred_selections(
                         &groups,
                         &mut config,
                         &mut next.inputs,
-                        None,
                         None,
                     );
                     config.rules = rules.to_vec();
