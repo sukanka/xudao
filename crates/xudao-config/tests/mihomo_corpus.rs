@@ -226,7 +226,7 @@ fn groups_fixture() {
     let loaded = load("groups");
     let config = &loaded.config;
 
-    assert_eq!(config.groups.len(), 5);
+    assert_eq!(config.groups.len(), 10);
 
     let manual = &config.groups["manual"];
     assert_eq!(manual.kind, GroupKind::Select);
@@ -268,6 +268,51 @@ fn groups_fixture() {
     assert_eq!(empty.kind, GroupKind::Select);
     assert_eq!(empty.members, ["REJECT"]);
     assert_eq!(empty.empty_fallback.as_deref(), Some("REJECT"));
+
+    // include-all: explicit members, sorted top-level proxies, then provider
+    // nodes in provider-name order with each provider's file order preserved.
+    let all_nodes = &config.groups["all-nodes"];
+    assert_eq!(
+        all_nodes.members,
+        [
+            "DIRECT",
+            "node-a",
+            "node-b",
+            "node-c",
+            "HK 01",
+            "HK 02",
+            "HK backup",
+            "JP 01",
+            "JP 02",
+        ]
+    );
+    assert_eq!(all_nodes.providers, ["hk", "jp"]);
+
+    // include-all-proxies covers top-level proxies only.
+    let top_level = &config.groups["top-level"];
+    assert_eq!(top_level.members, ["node-a", "node-b", "node-c"]);
+    assert!(top_level.providers.is_empty());
+
+    // include-all-providers ignores `use` and applies exclude-type to every
+    // provider node.
+    let provider_only = &config.groups["provider-only"];
+    assert_eq!(provider_only.members, ["HK 01", "HK 02", "JP 01", "JP 02"]);
+    assert_eq!(provider_only.providers, ["hk", "jp"]);
+
+    // Region filters only affect provider-derived members. Explicit members
+    // are stable-deduped, keep their order, and ignore the name filter.
+    let regional = &config.groups["regional"];
+    assert_eq!(
+        regional.members,
+        ["DIRECT", "JP 02", "HK 01", "HK 02", "HK backup"]
+    );
+    assert_eq!(regional.providers, ["hk", "jp"]);
+
+    // An automatic group filtered to nothing must use empty-fallback, not
+    // DIRECT.
+    let empty_auto = &config.groups["empty-auto"];
+    assert_eq!(empty_auto.members, ["REJECT"]);
+    assert_eq!(empty_auto.empty_fallback.as_deref(), Some("REJECT"));
 }
 
 #[test]

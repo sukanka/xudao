@@ -1,0 +1,4 @@
+# Desensitized JP subscription template.
+proxies:
+  - { name: 'JP 01', type: vmess, server: 192.0.2.83, port: 443, uuid: 00000000-0000-0000-0000-000000000083, alterId: 0, cipher: auto }
+  - { name: 'JP 02', type: ss, server: 192.0.2.84, port: 443, cipher: aes-128-gcm, password: fixture-jp-02, udp: true }

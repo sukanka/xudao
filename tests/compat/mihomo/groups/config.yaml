@@ -1,10 +1,19 @@
-# Select, url-test, fallback, and load-balance groups.
+# Select, url-test, fallback, and load-balance groups, plus automatic
+# include-* expansion over a small HK/JP subscription corpus.
 mixed-port: 7890
 
 proxies:
   - { name: node-a, type: direct }
   - { name: node-b, type: direct }
   - { name: node-c, type: direct }
+
+proxy-providers:
+  hk:
+    type: file
+    path: ./providers/hk.yaml
+  jp:
+    type: file
+    path: ./providers/jp.yaml
 
 proxy-groups:
   - name: manual
@@ -33,6 +42,36 @@ proxy-groups:
     url: https://example.invalid/generate_204
   - name: empty
     type: select
+    empty-fallback: REJECT
+  # Explicit members come first, then sorted top-level proxies, then provider
+  # nodes in provider-name order. Explicit DIRECT is preserved.
+  - name: all-nodes
+    type: select
+    proxies: [DIRECT]
+    include-all: true
+  # include-all-proxies never adopts provider nodes.
+  - name: top-level
+    type: select
+    include-all-proxies: true
+    filter: "^node-"
+  # include-all-providers ignores `use`; exclude-type keeps the non-SOCKS5 nodes.
+  - name: provider-only
+    type: select
+    use: [hk]
+    include-all-providers: true
+    exclude-type: Socks5
+  # Region filter applies to provider nodes only. The repeated explicit JP node
+  # is stable-deduped and survives the HK filter.
+  - name: regional
+    type: select
+    proxies: [DIRECT, "JP 02", "JP 02"]
+    use: [hk, jp]
+    filter: "^HK"
+  # An automatic group filtered to nothing uses its fallback, never DIRECT.
+  - name: empty-auto
+    type: select
+    include-all: true
+    filter: "^NOPE"
     empty-fallback: REJECT
 
 rules:

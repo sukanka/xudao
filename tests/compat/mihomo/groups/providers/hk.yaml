@@ -1,0 +1,5 @@
+# Desensitized HK subscription template.
+proxies:
+  - { name: 'HK 01', type: ss, server: 192.0.2.80, port: 443, cipher: aes-128-gcm, password: fixture-hk-01, udp: true }
+  - { name: 'HK 02', type: ss, server: 192.0.2.81, port: 443, cipher: aes-128-gcm, password: fixture-hk-02, udp: true }
+  - { name: 'HK backup', type: socks5, server: 192.0.2.82, port: 1080, username: fixture, password: fixture }
