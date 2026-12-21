@@ -81,14 +81,23 @@ which applies the engine's `SO_MARK` before bind, and pass that socket to
 that outbound mark, including when the peer uses UDP/443.
 [Linux capture rules](../../crates/xudao-datapath/src/nft.rs)
 
-Add a native TUIC `SocketPath` and reject it with `E_PROTECT` whenever socket
-protection is required, before DNS or any socket creation, for both TCP and
-UDP. Quinn's native UDP backend can create its own GSO/GRO probe sockets, so
-protecting the supplied fd alone cannot meet the VPN contract. The JNI
-capability remains false for native TUIC. An Android follow-up can use
-`Endpoint::new_with_abstract_socket` over a dialer-owned UDP fd with pre-bind
-approval for every real socket and retry, without native probes. A mark,
-including zero, is incompatible with that protected path. [Android socket protection](../android-socket-protection.md)
+#### Amendment of 2026-12-21 for protected sockets
+
+Enable `SocketPath::Tuic` for TCP and native UDP under an active protector.
+Reject a missing registration or any explicit mark, including zero, before
+peer resolution. For each address attempt, `Dialer::bind_udp` must obtain
+approval on the new fd before bind. Refusal or revocation during approval
+returns `E_PROTECT` and ends the dial without an address retry.
+
+When protection is required, give that socket to
+`Endpoint::new_with_abstract_socket` for single-datagram I/O. Quinn's native
+backend opens extra GSO/GRO probe sockets and remains exclusive to unprotected
+operation. Discard oversized UDP packets even if the receive buffer would
+truncate them to the advertised 1,400-byte limit. Keep the same TLS identity,
+congestion control, relay targets and flow limits on both paths. The existing
+JNI dialer UDP capability covers this constructor. A TUIC-only list can meet
+[ADR 0073](0073-android-subscription-routing.md)'s usable proxy requirement.
+[Android socket protection](../android-socket-protection.md)
 
 ### Wire behavior and limits
 
@@ -141,8 +150,9 @@ while any preceding endpoint is still draining.
    through their loaders. Check failed refresh or reload after an invalid
    UUID or active unsupported option. Test the runtime through its normal TCP
    and UDP entry points, including preserved domain/IP targets, proxy-server
-   DNS, a proxied DNS exchange, socket mark application and the protection
-   refusal before lookup or bind. Use local fixtures for bad fragments, bounds,
+   DNS, a proxied DNS exchange and socket mark application. Exercise protected
+   TCP and UDP on loopback, including fresh approvals on retries, refusal,
+   revocation and oversized packets. Use local fixtures for bad fragments, bounds,
    saturation, timeout, close and cancellation.
 2. Use the dedicated [`run-tuic-v5.sh`](../../tests/interop/run-tuic-v5.sh)
    harness to launch the installed Mihomo **1.19.34** as a real `type: tuic`
@@ -170,6 +180,6 @@ while any preceding endpoint is still draining.
 Each flow pays for its own QUIC handshake. This keeps credentials, resolver
 context, socket policy and UDP reassembly scoped to that flow. Linux provides
 verified TUIC v5 TCP and native UDP once the acceptance tests pass. Protected
-VPN mode returns an explicit capability error. Shared QUIC connections and
+VPN mode trades UDP batching for control over every fd. Shared QUIC connections and
 unidirectional-stream UDP would add lifecycle and receive dispatch state and
 can be evaluated independently.
