@@ -84,26 +84,62 @@ class ProfileTest {
         val target = folder.newFile("profile.yaml").apply { writeText("nodes") }
         val record = folder.newFile("profile.bin").apply { writeText("approved") }
         val candidate = folder.newFile("new.yaml").apply { writeText("rules") }
-        var restored = false
         try {
             val revoke = ConsentRevocation(record) { throw IOException() }
-            publishUpdate(target, candidate, target.copyForRollback(), revoke) { _, restoring ->
-                restored = restoring
-                NativeErrorCode.OK
+            publishUpdate(target, candidate, target.copyForRollback(), revoke) { _, _ ->
+                throw AssertionError("Reloaded before consent was written")
             }
             throw AssertionError("Accepted update without clearing consent")
         } catch (_: IOException) {
-            assertTrue(restored)
             assertEquals("nodes", target.readText())
             assertEquals("approved", record.readText())
         }
         candidate.writeText("rules")
         val revoke = ConsentRevocation(record) { it.writeText("ordinary") }
+        try {
+            publishUpdate(target, candidate, target.copyForRollback(), revoke) { _, restoring ->
+                assertFalse(restoring)
+                assertEquals("ordinary", record.readText())
+                assertEquals("approved", record.profileBackup.readText())
+                NativeErrorCode.RESTART_REQUIRED
+            }
+            throw AssertionError("Accepted a rejected reload")
+        } catch (failure: ProfileError) {
+            assertEquals(NativeErrorCode.RESTART_REQUIRED, failure.code)
+            assertEquals("nodes", target.readText())
+            assertEquals("approved", record.readText())
+        }
+        candidate.writeText("rules")
         publishUpdate(target, candidate, target.copyForRollback(), revoke) { _, _ -> NativeErrorCode.OK }
         assertEquals("rules", target.readText())
         assertEquals("ordinary", record.readText())
         assertFalse(record.profileBackup.exists())
         assertFalse(target.profileBackup.exists())
+    }
+
+    @Test
+    fun failedMetadataRecoveryKeepsTheCommitMarkerUntilRetry() {
+        val target = folder.newFile("profile.yaml").apply { writeText("rules") }
+        val record = folder.newFolder("profile.bin") // A directory blocks rename over the record.
+        target.profileBackup.writeText("nodes")
+        record.profileBackup.writeText("approved")
+        fun recover() = recoverUpdate(target, record) { it.profileBackup.takeIf(File::exists) }
+
+        assertEquals(NativeErrorCode.IO, assertThrows(ProfileError::class.java) { recover() }.code)
+        assertEquals("nodes", target.profileBackup.readText())
+        assertEquals("approved", record.profileBackup.readText())
+        assertTrue(record.delete())
+        recover()
+        assertEquals("nodes", target.readText())
+        assertEquals("approved", record.readText())
+        assertFalse(target.profileBackup.exists())
+        assertFalse(record.profileBackup.exists())
+
+        record.writeText("ordinary")
+        record.profileBackup.writeText("stale")
+        recover()
+        assertEquals("ordinary", record.readText())
+        assertFalse(record.profileBackup.exists())
     }
 
     @Test

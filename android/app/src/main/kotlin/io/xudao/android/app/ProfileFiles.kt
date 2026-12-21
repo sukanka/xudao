@@ -62,11 +62,11 @@ internal fun File.discardPending() {
     if (pendingFiles.matches(name) && statIfPresent()?.isPrivateFile() == true) delete()
 }
 
-internal fun File.restoreBackup() {
+internal fun File.privateBackup(): File? {
     val backup = profileBackup
-    val stat = backup.statIfPresent() ?: return
+    val stat = backup.statIfPresent() ?: return null
     stat.checkPrivate()
-    backup.renameOver(this)
+    return backup
 }
 
 internal fun File.prepareBackup(previous: ByteArray): File {

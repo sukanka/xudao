@@ -179,20 +179,10 @@ class ProfileStore(context: Context) {
     private fun entry(file: String): Entry {
         checkProfile(profileFiles.matches(file))
         val target = File(root, file)
-        // The profile backup is the commit marker for both files after process death.
-        val interrupted = target.profileBackup.statIfPresent() != null
-        val metadata = ProfileMetadata.load(file) {
-            val record = record(file)
-            if (interrupted) {
-                record.restoreBackup()
-            } else if (record.profileBackup.statIfPresent() != null) {
-                checkProfile(record.profileBackup.delete(), NativeErrorCode.IO)
-            }
-            record.readPrivate(16 * 1024)
-        }
-        if (interrupted) target.restoreBackup()
+        val record = record(file)
+        recoverUpdate(target, record)
         target.privateStat()
-        return Entry(target, metadata)
+        return Entry(target, ProfileMetadata.load(file) { record.readPrivate(16 * 1024) })
     }
 
     // Only an unsupported original YAML candidate may request an offline import.

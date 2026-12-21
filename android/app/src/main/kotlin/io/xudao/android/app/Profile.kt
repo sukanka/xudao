@@ -125,6 +125,18 @@ internal fun File.renameOver(target: File) {
     checkProfile(renameTo(target), NativeErrorCode.IO)
 }
 
+internal fun recoverUpdate(target: File, record: File, backupOf: (File) -> File? = File::privateBackup) {
+    val pending = backupOf(target)
+    val saved = backupOf(record)
+    if (pending != null) {
+        // Consume the commit marker last so a failed restore can be retried.
+        saved?.renameOver(record)
+        pending.renameOver(target)
+    } else if (saved != null) {
+        checkProfile(saved.delete(), NativeErrorCode.IO)
+    }
+}
+
 internal class ConsentRevocation(val record: File, val writeCleared: (File) -> Unit)
 
 internal suspend fun publishUpdate(
@@ -144,14 +156,15 @@ internal suspend fun publishUpdate(
     var applied = false
     var savedMetadata: File? = null
     try {
-        val code = reload(target.name, false)
-        checkProfile(code == NativeErrorCode.OK, code)
-        applied = true
         if (revoke != null) {
             revoke.record.renameOver(revoke.record.profileBackup)
             savedMetadata = revoke.record
             revoke.writeCleared(revoke.record)
         }
+        // A successful reload may drop a selected node that the new profile omits.
+        val code = reload(target.name, false)
+        checkProfile(code == NativeErrorCode.OK, code)
+        applied = true
         checkProfile(backup.delete(), NativeErrorCode.IO)
     } catch (failure: Throwable) {
         savedMetadata?.let { it.profileBackup.renameOver(it) }
