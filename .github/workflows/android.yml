@@ -245,7 +245,4 @@ jobs:
             test "$(timeout 15s adb shell getprop ro.build.version.sdk | tr -d '\r')" = "${{ matrix.api }}"
             test "$(timeout 15s adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
             echo "Instrumentation scope: API ${{ matrix.api }} x86_64 only."
-            sh .github/scripts/android_instrumentation.sh \
-              target/android/xudao-debug.apk \
-              target/android/xudao-vpn-debug-androidTest.apk \
-              io.xudao.android
+            sh .github/scripts/android_instrumentation.sh target/android/xudao-debug.apk target/android/xudao-vpn-debug-androidTest.apk io.xudao.android
