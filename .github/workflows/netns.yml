@@ -100,7 +100,12 @@ jobs:
       - name: Run GKI classifier transport-rule namespace test
         run: |
           set -o pipefail
-          sudo -n python3 -B tests/netns/ebpf_port_rules.py --run \
+          # Reuse the private namespace isolation used by the Rust fixtures: a
+          # PID namespace with --kill-child reaps surviving helpers and stray
+          # daemons when this step fails or is cancelled.
+          sudo -n unshare --mount --net --propagation private --pid --fork \
+            --kill-child --mount-proc -- \
+            python3 -B tests/netns/ebpf_port_rules.py --run \
             --bin "$PWD/target/gki/debug/xudao" 2>&1 | tee netns-ebpf-gki.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
