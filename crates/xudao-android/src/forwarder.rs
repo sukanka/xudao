@@ -318,6 +318,10 @@ impl AndroidForwarder {
         let tcp_limits = config::tcp_limits(&loaded.config, self.tcp_defaults)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
         if tcp_limits.max_flows != self.tcp_limits.max_flows {
+            // Validate the candidate offline before reporting a restart. An
+            // invalid profile must fail with its real error instead of hiding
+            // behind the cap change. The ordinary reload path needs no engine.
+            Engine::new(loaded.config).map_err(ForwarderError::core)?;
             return Err(ForwarderError::RestartRequired);
         }
         let (reply, result) = sync::sync_channel(1);
