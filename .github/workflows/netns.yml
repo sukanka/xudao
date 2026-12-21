@@ -13,11 +13,10 @@ on:
 permissions:
   contents: read
 
-# The suite needs one exclusive privileged runner. Do not cancel a running
-# nightly release gate when a scheduled run arrives.
-concurrency:
-  group: linux-netns-verification
-  cancel-in-progress: false
+# Do not add a workflow-level concurrency group. GitHub keeps only one pending
+# run per group, so a later push or schedule would cancel a queued nightly
+# release gate. The single privileged runner already serializes runs without
+# discarding them.
 
 jobs:
   netns:
