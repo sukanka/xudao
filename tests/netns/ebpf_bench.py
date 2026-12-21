@@ -36,6 +36,8 @@ from ebpf_map import state_generation, stats_total
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TRAFFIC = HERE / "ebpf_bench_traffic.py"
+CPU_ROOT = Path("/sys/devices/system/cpu")
+NODE_ROOT = Path("/sys/devices/system/node")
 LAN = "bench-lan"
 WAN = "bench-wan"
 TUN = "xdbench0"
@@ -52,6 +54,11 @@ BUSY_STAT_FIELDS = ("user", "nice", "system", "irq", "softirq")
 REQUIRED_STAT_FIELDS = STAT_FIELDS.index("steal") + 1
 ROUTER_CPU_METRICS = ("busy_seconds", "seconds_per_completion",
                       "microseconds_per_completion", "cpu_seconds_per_gbit")
+ROUTER_CPU_SUMMARY_METRICS = {
+    key: "router_cpu_seconds_per_gbit" if key == "cpu_seconds_per_gbit"
+    else f"router_cpu_{key}"
+    for key in ROUTER_CPU_METRICS
+}
 TC_STATS = {
     "direct4": 0,
     "direct6": 1,
@@ -855,7 +862,7 @@ def summarize(samples, modes, selected_cases, router_cpu=False):
     cpu_metrics = ("user_seconds", "system_seconds", "total_seconds", "microseconds_per_completion")
     metrics = [*traffic_metrics, *(f"daemon_cpu_{key}" for key in cpu_metrics)]
     if router_cpu:
-        metrics += [f"router_cpu_{key}" for key in ROUTER_CPU_METRICS]
+        metrics += list(ROUTER_CPU_SUMMARY_METRICS.values())
     for case in selected_cases:
         by_mode = {mode: {} for mode, _, _ in modes}
         for sample in samples:
@@ -863,7 +870,7 @@ def summarize(samples, modes, selected_cases, router_cpu=False):
                 values = {key: sample["traffic"][key] for key in traffic_metrics}
                 values.update({f"daemon_cpu_{key}": sample["daemon_cpu"][key] for key in cpu_metrics})
                 if router_cpu:
-                    values.update({f"router_cpu_{key}": sample["router_cpu"][key]
+                    values.update({ROUTER_CPU_SUMMARY_METRICS[key]: sample["router_cpu"][key]
                                    for key in ROUTER_CPU_METRICS})
                 by_mode[sample["mode"]][sample["iteration"]] = values
         for mode, _, _ in modes:
@@ -883,6 +890,89 @@ def file_hash(path):
         for chunk in iter(lambda: stream.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def parse_cpu_list(text):
+    try:
+        cpus = set()
+        for item in text.strip().split(","):
+            if not item:
+                continue
+            if "-" in item:
+                first, last = item.split("-", 1)
+                cpus.update(range(int(first), int(last) + 1))
+            else:
+                cpus.add(int(item))
+        return cpus
+    except ValueError:
+        return None
+
+
+def cpu_topology(affinity):
+    cores = {}
+    for cpu in affinity:
+        topology = CPU_ROOT / f"cpu{cpu}" / "topology"
+        try:
+            siblings = parse_cpu_list((topology / "thread_siblings_list").read_text())
+        except OSError:
+            siblings = None
+        if siblings:
+            cores[cpu] = frozenset(siblings)
+            continue
+        try:
+            package = int((topology / "physical_package_id").read_text())
+            core = int((topology / "core_id").read_text())
+        except (OSError, ValueError):
+            return None
+        cores[cpu] = (package, core)
+    nodes = {}
+    available = set(affinity)
+    paths = sorted(NODE_ROOT.glob("node[0-9]*/cpulist"))
+    if not paths:
+        return cores, {cpu: 0 for cpu in affinity}
+    for path in paths:
+        try:
+            node = int(path.parent.name[4:])
+            cpus = parse_cpu_list(path.read_text())
+        except (OSError, ValueError):
+            return None
+        if cpus is None:
+            return None
+        for cpu in cpus & available:
+            nodes[cpu] = node
+    if not available.issubset(nodes):
+        return None
+    return cores, nodes
+
+
+def choose_router_cpus(affinity, cores, nodes):
+    if len(affinity) <= 3:
+        return (affinity[:3], False, False,
+                "only three or fewer logical CPUs are available")
+    by_core = {}
+    for cpu in affinity:
+        by_core.setdefault(cores[cpu], []).append(cpu)
+    representatives = [min(cpus) for cpus in by_core.values()]
+    by_node = {}
+    for cpu in representatives:
+        by_node.setdefault(nodes[cpu], []).append(cpu)
+    same_node = [sorted(cpus) for cpus in by_node.values() if len(cpus) >= 3]
+    if same_node:
+        return max(same_node, key=len)[:3], True, True, None
+    if len(representatives) >= 3:
+        return (sorted(representatives)[:3], True, False,
+                "physical cores span multiple NUMA nodes")
+    return (affinity[:3], False, False,
+            "fewer than three distinct physical cores are available")
+
+
+def select_router_cpus(affinity):
+    if len(affinity) <= 3:
+        return choose_router_cpus(affinity, {}, {})
+    topology = cpu_topology(affinity)
+    if topology is None:
+        return (affinity[:3], False, False, "CPU topology is unavailable")
+    return choose_router_cpus(affinity, *topology)
 
 
 def available(args):
@@ -912,7 +1002,21 @@ def available(args):
     if args.cpus is None:
         if len(available_cpus) < 3:
             raise Skip("three available CPUs are needed for client, router and peer pinning")
-        args.cpus = available_cpus[:3]
+        if getattr(args, "router_cpu", False):
+            cpus, physical, same_numa, reason = select_router_cpus(available_cpus)
+            args.cpus = cpus
+            args.cpu_selection = {"source": "auto", "physical_cores": physical,
+                                  "same_numa": same_numa}
+            if reason:
+                args.cpu_selection["reason"] = reason
+            if not physical:
+                print(f"warning: router CPU auto-selection could not verify independent "
+                      f"physical cores because {reason}. Using CPUs {cpus}", file=sys.stderr)
+        else:
+            args.cpus = available_cpus[:3]
+            args.cpu_selection = {"source": "default"}
+    else:
+        args.cpu_selection = {"source": "explicit"}
     if len(set(args.cpus)) != 3 or not set(args.cpus).issubset(available_cpus):
         raise BenchmarkError(f"--cpus must select three distinct allowed CPUs from {available_cpus}")
 
@@ -969,6 +1073,7 @@ def benchmark(args, selected_cases):
     emit("metadata", schema=3, kernel=platform.release(), architecture=platform.machine(),
          cpu_model=model[1] if model else None, python=platform.python_version(),
          cpus=dict(zip(("client", "router", "peer"), args.cpus)), mtu=MTU, tools=tools,
+         cpu_selection=args.cpu_selection,
          clock_ticks_per_second=args.clock_ticks_per_second,
          binaries={mode: {"path": str(binary), "sha256": hashes[mode], "abi": abi}
                    for mode, binary, abi in modes},
@@ -1184,6 +1289,31 @@ def smoke():
         pass
     else:
         raise BenchmarkError("smoke accepted a short /proc/stat line")
+    for affinity, cores, nodes, physical, same_numa, reason in (
+        ([0, 1, 2], {}, {}, False, False, "three or fewer"),
+        ([0, 1, 2, 3], {0: 0, 1: 0, 2: 1, 3: 1}, {0: 0, 1: 0, 2: 0, 3: 0},
+         False, False, "fewer than three"),
+        ([0, 1, 2, 3, 4, 5], {0: 0, 1: 0, 2: 1, 3: 1, 4: 2, 5: 2},
+         {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0}, True, True, None),
+        ([0, 1, 2, 3, 4, 5, 6, 7],
+         {0: 0, 1: 0, 2: 1, 3: 1, 4: 2, 5: 2, 6: 3, 7: 3},
+         {0: 0, 1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 1},
+         True, False, "multiple"),
+    ):
+        chosen, observed_physical, observed_numa, observed_reason = choose_router_cpus(
+            affinity, cores, nodes)
+        if (len(chosen) != min(3, len(affinity)) or len(set(chosen)) != len(chosen)
+                or observed_physical != physical or observed_numa != same_numa):
+            raise BenchmarkError(f"smoke selected invalid router CPUs: {chosen}")
+        if physical and len({cores[cpu] for cpu in chosen}) != 3:
+            raise BenchmarkError(f"smoke lost a distinct physical core: {chosen}")
+        if reason is not None and reason not in (observed_reason or ""):
+            raise BenchmarkError(f"smoke router CPU reason mismatch: {observed_reason}")
+    affinity = sorted(os.sched_getaffinity(0))
+    chosen, _, _, _ = select_router_cpus(affinity)
+    if (len(chosen) != min(3, len(affinity)) or len(set(chosen)) != len(chosen)
+            or not set(chosen).issubset(affinity)):
+        raise BenchmarkError(f"smoke selected invalid CPUs {chosen} from {affinity}")
     smoke_map_layouts()
     emit("smoke", status="passed", loopback=loopback)
 

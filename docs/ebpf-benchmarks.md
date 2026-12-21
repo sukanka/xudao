@@ -20,9 +20,15 @@ Use a dedicated Linux 6.18+ host with readable kernel BTF, an accessible
 (`ip`, `tc`), nftables, bpftool, ethtool, util-linux (`unshare`,
 `nsenter`, `taskset`), and `sysctl`. Select three distinct allowed CPUs
 for the client, router, and WAN peer in that order. The first three allowed
-CPUs are the default. For measurements, choose separate physical cores on the
-same NUMA node and record the machine's CPU governor, frequency policy and
-background load with the results.
+CPUs are the default. With `--router-cpu` and no `--cpus`, the harness tries
+to pick three distinct physical cores on one NUMA node from the current
+process affinity and sysfs topology. It falls back to the first three allowed
+CPUs when topology is missing. It also falls back when only three or fewer
+logical CPUs are available, or when fewer than three distinct cores can be
+identified. The fallback is recorded in metadata and reported on stderr. An
+explicit `--cpus` selection is used unchanged. For measurements, choose
+separate physical cores on the same NUMA node and record the machine's CPU
+governor, frequency policy and background load with the results.
 
 Build the generic eBPF object before the release binary. The object build
 requires the toolchain described in [Engineering](engineering.md#1-toolchain-and-repository).
@@ -102,24 +108,24 @@ sudo -n unshare --mount --pid --fork --kill-child --mount-proc \
 ```
 
 The private PID and mount namespace with `--kill-child` bounds a failed or
-interrupted run: leaked daemons, peers, and namespace anchors die with the
-namespace. `--router-cpu` records the tick-sampled router CPU cost in the
-same run.
+interrupted run. Leaked daemons, peers, and namespace anchors die with the
+namespace. `--router-cpu` records the tick-sampled router CPU cost in the same
+run.
 
 The artifact `ebpf-benchmark-<run>-<attempt>` keeps the JSONL samples, the
 stderr log, and `benchmark-env.txt` with the commit, kernel, CPU model, the
-governor of every online CPU, tool versions, and binary hashes for 30 days. The
-job summary repeats the environment metadata and the run result. A nonzero
-exit, an exit-77 skip, malformed JSON, JSONL that does not start with
-`metadata` or end with `complete`, a round that omits a mode from
-`metadata.binaries`, a sample sequence that does not match `metadata.cases` and
-`metadata.trial_order`, a missing router CPU record when metadata enables it, a
-duplicate summary, or a `complete.samples` count that differs from the actual
-samples fails the workflow; the artifact is still uploaded so the reason stays
-available. The fixed profile is deliberately short and fixed. It does not
-enforce a throughput target or a 5% regression threshold; those decisions still
-require the dedicated-host repeats described under
-[Qualification pending](#qualification-pending).
+governor of every online CPU, tool versions, and binary hashes for 30 days.
+The job summary repeats the environment metadata and the run result. A nonzero
+exit or an exit-77 skip fails the workflow. The workflow also fails for
+malformed JSON, JSONL that does not start with `metadata` or end with
+`complete`, a round that omits a mode from `metadata.binaries`, a sample
+sequence that does not match `metadata.cases` and `metadata.trial_order`, a
+missing router CPU record while metadata enables it, a duplicate summary, or a
+`complete.samples` count that differs from the actual samples. The artifact is
+still uploaded so the reason stays available. The fixed profile is deliberately
+short and fixed. It does not enforce a throughput target or a 5% regression
+threshold. Those decisions still require the dedicated-host repeats described
+under [Qualification pending](#qualification-pending).
 
 ## Fixture and workloads
 
@@ -211,22 +217,25 @@ other processes and kernel contexts, including TC, nftables, and forwarding
 work that runs outside the daemon. Full forwarding PMU cycles are pending.
 
 With `--router-cpu`, the sample also reports a `router_cpu` object for the
-assigned router CPU, sampled from that CPU's `/proc/stat` line in the same
-measurement window. `busy_ticks` and `busy_seconds` exclude idle, iowait, and
-steal; `guest` and `guest_nice` are not added again because the kernel already
-counts them in `user` and `nice`. `steal_ticks` is reported separately and is
-not part of the busy time. The object reports `seconds_per_completion`,
-`microseconds_per_completion`, and `cpu_seconds_per_gbit` normalized by the
-verified one-way reply payload (`completed * size * 8` bits), plus
-`tick_seconds` for the local `SC_CLK_TCK` precision. The CPU line must have the
-columns through `steal`; a shorter line fails the sample. Reset detection covers
-only the busy counters, so idle, iowait, guest, and steal readings may decrease
-without failing the sample. This is a whole-CPU measurement: it includes every
-task, interrupt, and softirq on the assigned CPU, including work unrelated to
-the fixture. Softirq processing can run on a different CPU, so the figure is
-not a precise per-packet cost. A tick-sampled busy time is not a PMU hardware
-cycle count; `perf` cycles remain pending. Without `--router-cpu`, samples have
-no `router_cpu` object and metadata records `enabled: false`.
+assigned router CPU. It is sampled from that CPU's `/proc/stat` line in the
+same measurement window. `busy_ticks` and `busy_seconds` exclude idle, iowait,
+and steal. `guest` and `guest_nice` are not added again because the kernel
+already counts them in `user` and `nice`. `steal_ticks` is reported separately
+and is not part of the busy time. The object reports
+`seconds_per_completion`, `microseconds_per_completion`, and
+`cpu_seconds_per_gbit` normalized by the verified one-way reply payload
+(`completed * size * 8` bits). It also reports `tick_seconds` for the local
+`SC_CLK_TCK` precision. The CPU line must have the columns through `steal`.
+A shorter line fails the sample. Reset detection covers only the busy counters.
+Idle, iowait, guest, and steal readings may decrease without failing the
+sample. This is a whole-CPU measurement. It includes every task, interrupt,
+and softirq on the assigned CPU, including work unrelated to the fixture.
+Softirq processing can run on a different CPU, so the figure is not a precise
+per-packet cost. A tick-sampled busy time is not a PMU hardware cycle count.
+`perf` cycles remain pending. Without `--router-cpu`, samples have no
+`router_cpu` object. Metadata records `enabled` as false. When `--router-cpu`
+is used without `--cpus`, metadata's `cpu_selection` records whether the
+harness verified distinct physical cores and same-NUMA placement.
 
 Summaries report the median, median absolute deviation, minimum, and maximum
 of each per-trial metric, including daemon CPU time and, with `--router-cpu`,
