@@ -3,6 +3,11 @@ package io.xudao.android.app
 import io.xudao.android.vpn.NativeErrorCode
 import io.xudao.android.vpn.PerAppRouting
 import io.xudao.android.vpn.VpnErrorCode
+import io.xudao.android.vpn.VpnLifecycleState
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -10,6 +15,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppStateTest {
+    @Test
+    fun notificationRequestWaitsForPreflightAndAcceptsFastStarts() = runBlocking {
+        for ((status, shouldAsk) in listOf(
+            VpnLifecycleState.STARTING to true,
+            VpnLifecycleState.RUNNING to true,
+            VpnLifecycleState.STOPPED to false,
+            VpnLifecycleState.ERROR to false,
+        )) {
+            val state = MutableStateFlow(AppState(busy = true))
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { state.awaitStartForNotifications() }
+            assertFalse(pending.isCompleted)
+            state.value = AppState(status = status)
+            assertEquals(shouldAsk, pending.await())
+        }
+    }
+
     @Test
     fun measuresBothDirectionsByElapsedTimeAndRestartsAfterCounterReset() {
         val first = Dashboard(Mode.RULE, 1_000, 20_000, 5)

@@ -76,6 +76,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.xudao.android.vpn.VpnLifecycleState
 import io.xudao.android.vpn.VpnPermission
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -220,20 +222,35 @@ private fun Tabs(selected: Tab, select: (Tab) -> Unit) {
     }
 }
 
+internal suspend fun StateFlow<AppState>.awaitStartForNotifications(): Boolean {
+    // Preflight runs asynchronously. A fast start may already have reached RUNNING.
+    val result = first { !it.busy }
+    return result.status == VpnLifecycleState.STARTING || result.running
+}
+
 @Composable
 private fun rememberConnect(vm: AppViewModel): () -> Unit {
     val context = LocalContext.current
     var askedNotifications by rememberSaveable { mutableStateOf(false) }
+    var awaitingStart by rememberSaveable { mutableStateOf(false) }
     val notifications = rememberLauncherForActivityResult(RequestPermission()) {}
-    fun start() {
-        // The service rechecks VPN consent. Notification permission only affects visibility.
-        vm.start()
-        if (Build.VERSION.SDK_INT >= 33 && !askedNotifications && vm.state.value.status == VpnLifecycleState.STARTING &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            askedNotifications = true
-            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+    if (Build.VERSION.SDK_INT >= 33 && awaitingStart && !askedNotifications) {
+        val owner = LocalLifecycleOwner.current
+        LaunchedEffect(owner, vm) {
+            owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                val started = vm.state.awaitStartForNotifications()
+                awaitingStart = false
+                if (!started || askedNotifications) return@repeatOnLifecycle
+                if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    askedNotifications = true
+                    notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
         }
+    }
+    fun start() {
+        vm.start()
+        awaitingStart = Build.VERSION.SDK_INT >= 33 && !askedNotifications
     }
     val consent = rememberLauncherForActivityResult(StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK) start() else vm.consentDenied()
