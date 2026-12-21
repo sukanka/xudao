@@ -9,7 +9,13 @@ import java.io.File
 import java.io.InputStream
 import java.nio.charset.CharacterCodingException
 
-data class Profile(val file: String, val name: String, val subscription: Boolean, val updatedAt: Long) {
+data class Profile(
+    val file: String,
+    val name: String,
+    val subscription: Boolean,
+    val updatedAt: Long,
+    val metadataAvailable: Boolean = true,
+) {
     val snapshot: Boolean get() = bundleFiles.matches(file)
 }
 
@@ -18,7 +24,8 @@ data class ImportSummary(val providers: Int, val geoFiles: Int, val exclusions: 
 class ProfileError(val code: Int) : Exception()
 
 internal const val PROFILE_LIMIT = 4 * 1024 * 1024
-internal val profileFiles = Regex("profile-[a-f0-9]{32}\\.(toml|yaml|yml)")
+// Keep older private names discoverable without assigning them a routing policy.
+internal val profileFiles = Regex("profile-(?:global-)?[a-f0-9]{32}\\.(toml|yaml|yml)")
 internal val bundleDirectories = Regex("bundle-[a-f0-9]{32}")
 internal val bundleFiles = Regex("${bundleDirectories.pattern}/profile\\.yaml")
 internal val stagingDirectories = Regex("staging-[a-f0-9]{32}")
@@ -41,6 +48,18 @@ internal suspend fun <T> profileIo(action: suspend () -> T): T = withContext(Dis
         // Even suppressed close errors and parser causes can include credentials.
         throw ProfileError((error as? ProfileError)?.code ?: NativeErrorCode.IO)
     }
+}
+
+internal suspend fun installSubscription(
+    approveGlobal: suspend () -> Boolean,
+    install: suspend (globalApproved: Boolean) -> Profile?,
+): Profile? = try {
+    install(false)
+} catch (error: ProfileError) {
+    if (error.code != NativeErrorCode.SUBSCRIPTION_RULES) throw error
+    // The first attempt discarded its pending file and released the storage lock.
+    checkProfile(approveGlobal(), 101)
+    install(true)
 }
 
 internal fun profileName(input: String): String {
@@ -106,11 +125,14 @@ internal fun File.renameOver(target: File) {
     checkProfile(renameTo(target), NativeErrorCode.IO)
 }
 
+internal class ConsentRevocation(val record: File, val writeCleared: (File) -> Unit)
+
 internal suspend fun publishUpdate(
     target: File,
     candidate: File,
     backup: File?,
-    reload: suspend (String) -> Int,
+    revoke: ConsentRevocation? = null,
+    reload: suspend (file: String, restoring: Boolean) -> Int,
 ) {
     try {
         candidate.renameOver(target)
@@ -120,15 +142,23 @@ internal suspend fun publishUpdate(
     }
     if (backup == null) return
     var applied = false
+    var savedMetadata: File? = null
     try {
-        val code = reload(target.name)
+        val code = reload(target.name, false)
         checkProfile(code == NativeErrorCode.OK, code)
         applied = true
+        if (revoke != null) {
+            revoke.record.renameOver(revoke.record.profileBackup)
+            savedMetadata = revoke.record
+            revoke.writeCleared(revoke.record)
+        }
         checkProfile(backup.delete(), NativeErrorCode.IO)
     } catch (failure: Throwable) {
+        savedMetadata?.let { it.profileBackup.renameOver(it) }
         backup.renameOver(target)
         // If committing the accepted update failed, restore the running snapshot too.
-        if (applied) reload(target.name)
+        if (applied) reload(target.name, true)
         throw failure
     }
+    savedMetadata?.profileBackup?.delete()
 }

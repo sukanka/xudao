@@ -35,7 +35,7 @@ data class Connection(
 data class LogEntry(val timeMillis: Long, val message: String, val error: Boolean)
 
 class ImportPrompt internal constructor(
-    internal val summary: ImportSummary,
+    internal val snapshot: ImportSummary?,
     internal val answer: (Boolean) -> Unit,
 )
 
@@ -184,6 +184,8 @@ internal enum class Issue(val message: Int, val native: Int? = null) {
     E_PROVIDER_IMPORT(R.string.state_provider_import),
     E_GEO_IMPORT(R.string.state_geo_import),
     E_SUBSCRIPTION_DOCUMENT(R.string.state_subscription_document),
+    E_SUBSCRIPTION_RULES(R.string.state_subscription_rules, NativeErrorCode.SUBSCRIPTION_RULES),
+    E_ROUTING_REQUIRED(R.string.state_routing_required, NativeErrorCode.ROUTING_REQUIRED),
     E_SNAPSHOT_CONFIG(R.string.state_snapshot_config),
     E_IO(R.string.state_io, NativeErrorCode.IO),
     E_SHUTDOWN_TIMEOUT(R.string.state_timeout, NativeErrorCode.SHUTDOWN_TIMEOUT),

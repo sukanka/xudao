@@ -127,15 +127,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val file = current.selected?.file ?: return warn(R.string.state_pick_profile)
         val request = current.preferences.routing()
         if (request.mode == PerAppMode.ALLOW && request.allowPackages.isEmpty()) return report(Issue.E_PER_APP_EMPTY_ALLOW)
-        val before = vpn.status
-        when (val result = vpn.startIfGranted(app, file, request)) {
-            XudaoVpnStartResult.ConsentRequired -> consentDenied()
-            is XudaoVpnStartResult.Refused -> report(Issue.from(result.error.code))
-            XudaoVpnStartResult.Started -> {
-                pendingStart = before
-                startDeadline = elapsedRealtime() + 10_000
-                current = current.copy(status = VpnLifecycleState.STARTING, error = null)
-                record(app.getString(R.string.state_starting))
+        profileTask {
+            val globalNodes = store.validateForActivation(file)
+            val before = vpn.status
+            when (val result = vpn.startIfGranted(app, file, request, globalNodes)) {
+                XudaoVpnStartResult.ConsentRequired -> consentDenied()
+                is XudaoVpnStartResult.Refused -> report(Issue.from(result.error.code))
+                XudaoVpnStartResult.Started -> {
+                    pendingStart = before
+                    startDeadline = elapsedRealtime() + 10_000
+                    current = current.copy(status = VpnLifecycleState.STARTING, error = null)
+                    record(app.getString(R.string.state_starting))
+                }
             }
         }
     }
@@ -323,7 +326,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         current = current.copy(ready = true, preferences = preferences, profiles = profiles)
         if (validate) {
             val selected = current.selected ?: return@profileTask warn(R.string.state_pick_profile)
-            checkCode(vpn.validate(app, selected.file).await())
+            store.validateForActivation(selected.file)
             record(app.getString(R.string.state_checked), notify = true)
         }
     }
@@ -361,10 +364,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             record(app.getString(if (profile.snapshot) R.string.state_snapshot_imported else message), notify = true)
         }
 
-    private suspend fun approveImport(summary: ImportSummary): Boolean = withContext(Dispatchers.Main.immediate) {
+    private suspend fun approveImport(snapshot: ImportSummary?): Boolean = withContext(Dispatchers.Main.immediate) {
         if (current.importPrompt != null) return@withContext false
         val decision = CompletableDeferred<Boolean>()
-        current = current.copy(importPrompt = ImportPrompt(summary) { decision.complete(it) })
+        current = current.copy(importPrompt = ImportPrompt(snapshot) { decision.complete(it) })
         try {
             decision.await()
         } finally {
@@ -376,7 +379,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun createLocal(name: String, text: String, onSuccess: () -> Unit = {}) =
         save(R.string.state_created, onSuccess) { store.createLocal(name, text, ::approveImport) }
     fun subscribe(name: String, url: String, onSuccess: () -> Unit = {}) =
-        save(R.string.state_subscribed, onSuccess) { store.subscribe(name, url, ::approveImport) }
+        save(R.string.state_subscribed, onSuccess) {
+            store.subscribe(name, url, ::approveImport, approveGlobal = { approveImport(snapshot = null) })
+        }
     fun refresh(file: String) = save(R.string.state_refreshed) { store.refresh(file) }
 
     fun editingProfile(file: String?) {
@@ -398,10 +403,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun switchProfile(file: String) = profileTask {
         checkProfile(current.profiles.any { it.file == file })
         val session = started
-        checkCode(vpn.validate(app, file).await())
+        val globalNodes = store.validateForActivation(file)
         if (session != 0L) {
             checkProfile(session == started && valid(), NativeErrorCode.NOT_RUNNING)
-            checkCode(vpn.reload(file).await())
+            checkCode(vpn.reload(file, globalNodes).await())
         } else {
             checkProfile(vpn.startedAtMillis == 0L, NativeErrorCode.ALREADY_RUNNING)
         }

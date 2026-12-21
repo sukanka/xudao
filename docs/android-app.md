@@ -94,7 +94,24 @@ Subscriptions cannot be base64 node lists, share links or HTML pages.
 - The response is validated as a private profile before it is installed.
   Subscription names and URLs are stored encrypted with an Android Keystore
   key.
-- The profile must include rules, proxy groups or at least one non-`DIRECT` outbound.
+- The profile must include rules, a proxy group or a named outbound beyond the
+  built-in `DIRECT` and `REJECT`.
+
+In **Rule** mode (the default), a subscription without rules cannot route
+ordinary traffic. For a pure proxy list, choose **Use Global** or **Cancel**.
+You can change the node in **Proxies** after connecting. This option requires
+at least one proxy supported on Android, no groups, no outbound named `GLOBAL`
+and no aliases for `DIRECT` or `REJECT`. For other ruleless lists,
+`E_ROUTING_REQUIRED` asks for routing rules or an explicit `global` or `direct`
+mode. A rule such as `MATCH,REJECT` remains effective.
+
+Xudao keeps the downloaded text intact and stores consent in the encrypted
+subscription record. A filename never grants consent. If the record is missing
+or unreadable, activation and updates are blocked. Updates can reuse consent
+only while both revisions are pure proxy lists. Saving or accepting rules or
+an explicit mode clears consent. A later node-only update leaves the current
+profile intact and reports `E_SUBSCRIPTION_RULES`. Add the subscription
+separately to choose Global. [ADR 0073](adr/0073-android-subscription-routing.md)
 
 Only subscriptions support **Refresh**. With daily updates enabled, the app
 refreshes subscriptions last updated at least 24 hours ago. This runs only

@@ -92,12 +92,16 @@ class ProfileStore(context: Context) {
         name: String,
         url: String,
         approve: suspend (ImportSummary) -> Boolean = { false },
+        approveGlobal: suspend () -> Boolean = { false },
     ): Profile = profileIo {
         val metadata = ProfileMetadata(profileName(name), url)
         val uri = subscriptionUri(url)
         val bytes = subscriptionResponse { downloads.withLock { downloadSubscription(uri) } }
-        subscriptionResponse { storage.withLock { create(metadata, profileExtension(uri.rawPath), bytes) } }
-            ?: snapshot(metadata, bytes, approve)
+        subscriptionResponse {
+            installSubscription(approveGlobal) { globalApproved ->
+                storage.withLock { create(metadata, profileExtension(uri.rawPath), bytes, globalApproved) }
+            }
+        } ?: snapshot(metadata, bytes, approve)
     }
 
     suspend fun refresh(file: String): Profile = profileIo {
@@ -109,9 +113,25 @@ class ProfileStore(context: Context) {
                 val bytes = subscriptionResponse { downloadSubscription(subscriptionUri(url)) }
                 storage.withLock {
                     checkProfile(original.st_ino == before.target.privateStat().st_ino, NativeErrorCode.IO)
-                    update(before, bytes, refreshing = true)
+                    val current = entry(file)
+                    checkProfile(current.metadata.url == url, NativeErrorCode.IO)
+                    update(current, bytes, refreshing = true)
                 }
             }
+        }
+    }
+
+    /** Return true only for a validated subscription with authenticated Global consent. */
+    suspend fun validateForActivation(file: String): Boolean = profileIo {
+        storage.withLock {
+            if (!bundleFiles.matches(file)) {
+                val metadata = entry(file).metadata
+                checkProfile(metadata.available, NativeErrorCode.IO)
+                if (metadata.url != null) return@withLock metadata.useGlobal(subscriptionStatus(file))
+            }
+            val code = XudaoVpnControl.validate(app, file).await()
+            checkProfile(code == NativeErrorCode.OK, code)
+            false
         }
     }
 
@@ -146,7 +166,7 @@ class ProfileStore(context: Context) {
     }
 
     private class Entry(val target: File, val metadata: ProfileMetadata) {
-        fun profile() = Profile(target.name, metadata.name, metadata.url != null, target.lastModified())
+        fun profile() = Profile(target.name, metadata.name, metadata.url != null, target.lastModified(), metadata.available)
     }
 
     private fun record(file: String, create: Boolean = false): File {
@@ -159,36 +179,52 @@ class ProfileStore(context: Context) {
     private fun entry(file: String): Entry {
         checkProfile(profileFiles.matches(file))
         val target = File(root, file)
-        // An outstanding backup means publication did not finish before process death.
-        target.restoreBackup()
+        // The profile backup is the commit marker for both files after process death.
+        val interrupted = target.profileBackup.statIfPresent() != null
+        val metadata = ProfileMetadata.load(file) {
+            val record = record(file)
+            if (interrupted) {
+                record.restoreBackup()
+            } else if (record.profileBackup.statIfPresent() != null) {
+                checkProfile(record.profileBackup.delete(), NativeErrorCode.IO)
+            }
+            record.readPrivate(16 * 1024)
+        }
+        if (interrupted) target.restoreBackup()
         target.privateStat()
-        return Entry(target, ProfileMetadata.load(file) { record(file).readPrivate(16 * 1024) })
+        return Entry(target, metadata)
     }
 
     // Only an unsupported original YAML candidate may request an offline import.
-    private suspend fun create(metadata: ProfileMetadata, extension: String?, bytes: ByteArray): Profile? {
+    private suspend fun create(
+        metadata: ProfileMetadata,
+        extension: String?,
+        bytes: ByteArray,
+        globalApproved: Boolean = false,
+    ): Profile? {
         val requireRouting = metadata.url != null
-        val candidate = try {
+        val staged = try {
             stage(extension ?: "yaml", bytes, requireRouting)
         } catch (error: ProfileError) {
             if (extension != "toml" && error.code == NativeErrorCode.UNSUPPORTED) return null
             if (extension != null || error.code != NativeErrorCode.CONFIG) throw error
             stage("toml", bytes, requireRouting)
         }
+        val candidate = staged.file
         try {
-
+            val installed = metadata.forInstall(staged.nodesOnly, globalApproved)
             val file = "profile-" + UUID.randomUUID().toString().replace("-", "") + "." + candidate.extension
             val target = File(root, file)
             checkProfile(target.statIfPresent() == null && target.profileBackup.statIfPresent() == null, NativeErrorCode.IO)
             val record = record(file, create = true)
-            record.writeNew(metadata.encrypt(file))
+            record.writeNew(installed.encrypt(file))
             try {
                 candidate.renameOver(target)
             } catch (error: Exception) {
                 record.delete()
                 throw error
             }
-            return Entry(target, metadata).profile()
+            return Entry(target, installed).profile()
         } finally {
             candidate.delete()
         }
@@ -232,14 +268,23 @@ class ProfileStore(context: Context) {
         }
     }
 
-    private suspend fun stage(extension: String, bytes: ByteArray, requireRouting: Boolean): File {
+    private class Staged(val file: File, val nodesOnly: Boolean)
+
+    private suspend fun subscriptionStatus(file: String): Int = XudaoVpnControl.subscriptionStatus(app, file).await()
+
+    private suspend fun stage(extension: String, bytes: ByteArray, requireRouting: Boolean): Staged {
         val candidate = root.pendingFile(extension)
         candidate.writeNew(bytes)
         try {
-            val code = XudaoVpnControl.validate(app, candidate.name, requireRouting = requireRouting).await()
-            checkProfile(code == NativeErrorCode.OK, code)
+            val code = if (requireRouting) {
+                subscriptionStatus(candidate.name)
+            } else {
+                XudaoVpnControl.validate(app, candidate.name).await()
+            }
+            val nodesOnly = requireRouting && code == NativeErrorCode.SUBSCRIPTION_RULES
+            checkProfile(code == NativeErrorCode.OK || nodesOnly, code)
             currentCoroutineContext().ensureActive()
-            return candidate
+            return Staged(candidate, nodesOnly)
         } catch (failure: Throwable) {
             candidate.delete()
             throw failure
@@ -248,21 +293,36 @@ class ProfileStore(context: Context) {
 
     private suspend fun update(current: Entry, bytes: ByteArray, refreshing: Boolean = false): Profile {
         val target = current.target
-        val candidate = if (refreshing) {
+        val metadata = current.metadata
+        checkProfile(metadata.available, NativeErrorCode.IO)
+        val staged = if (refreshing) {
             subscriptionResponse { stage(target.extension, bytes, requireRouting = true) }
         } else {
             stage(target.extension, bytes, requireRouting = current.metadata.url != null)
         }
+        val candidate = staged.file
         try {
+            if (staged.nodesOnly) {
+                checkProfile(metadata.globalNodes, NativeErrorCode.SUBSCRIPTION_RULES)
+                checkProfile(metadata.useGlobal(subscriptionStatus(target.name)), NativeErrorCode.SUBSCRIPTION_RULES)
+            }
+            val revoke = if (metadata.globalNodes && !staged.nodesOnly) {
+                val cleared = ProfileMetadata(metadata.name, metadata.url).encrypt(target.name)
+                ConsentRevocation(record(target.name)) { it.writeNew(cleared) }
+            } else null
             // Once the live pathname changes, finish the reload or restore the
             // previous inode even if the calling screen has been dismissed.
             withContext(NonCancellable) {
                 val previous = if (refreshing) target.readPrivate(PROFILE_LIMIT) else null
-                if (previous != null && target.touchIfUnchanged(previous, bytes)) return@withContext
-                val backup = if (target.name == XudaoVpnControl.activeProfile) {
+                if (revoke == null && previous != null && target.touchIfUnchanged(previous, bytes)) return@withContext
+                val active = target.name == XudaoVpnControl.activeProfile
+                val backup = if (active || revoke != null) {
                     target.prepareBackup(previous ?: target.readPrivate(PROFILE_LIMIT))
                 } else null
-                publishUpdate(target, candidate, backup) { XudaoVpnControl.reload(it).await() }
+                publishUpdate(target, candidate, backup, revoke) { file, restoring ->
+                    val globalNodes = if (restoring) metadata.globalNodes else staged.nodesOnly
+                    if (active) XudaoVpnControl.reload(file, globalNodes).await() else NativeErrorCode.OK
+                }
             }
             return current.profile()
         } finally {

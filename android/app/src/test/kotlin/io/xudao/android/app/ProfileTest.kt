@@ -30,6 +30,83 @@ class ProfileTest {
     }
 
     @Test
+    fun nodeSubscriptionNeedsConsentBeforeInstallation() {
+        val installed = mutableListOf<ProfileMetadata>()
+        val metadata = ProfileMetadata("work", "https://example.org/feed")
+        fun add(nodesOnly: Boolean, approve: () -> Boolean) = runBlocking {
+            installSubscription(approve) { accepted ->
+                installed.add(metadata.forInstall(nodesOnly, accepted))
+                Profile("profile.yaml", "work", true, 0)
+            }
+        }
+        val cancelled = assertThrows(ProfileError::class.java) { add(true) { false } }
+        assertEquals(101, cancelled.code)
+        assertTrue(installed.isEmpty())
+        add(true) { true }
+        add(false) { error("prompted for a complete profile") }
+        assertEquals(2, installed.size)
+        assertTrue(installed.first().globalNodes)
+        assertFalse(installed.last().globalNodes)
+        assertNull(runBlocking { installSubscription({ error("prompted for a snapshot") }) { null } })
+        val invalid = assertThrows(ProfileError::class.java) {
+            runBlocking { installSubscription({ error("prompted on error") }) { throw ProfileError(NativeErrorCode.CONFIG) } }
+        }
+        assertEquals(NativeErrorCode.CONFIG, invalid.code)
+    }
+
+    @Test
+    fun onlyAuthenticatedSubscriptionRecordsCanGrantGlobalForEligibleLists() {
+        val legacy = "profile-global-${"a".repeat(32)}.toml"
+        val file = "profile-${"b".repeat(32)}.yaml"
+        val record = "work\nhttps://example.org/feed"
+        val nodes = NativeErrorCode.SUBSCRIPTION_RULES
+        assertEquals(listOf(legacy), profileNames(arrayOf("$legacy.bak")))
+        for (name in listOf(legacy, file)) {
+            val ordinary = ProfileMetadata.parseRecord(name, record)
+            val refused = assertThrows(ProfileError::class.java) { ordinary.useGlobal(nodes) }
+            assertEquals(Issue.E_SUBSCRIPTION_RULES, Issue.from(refused.code))
+            val approved = ProfileMetadata.parseRecord(name, "$record\nglobal-nodes-v1")
+            assertTrue(approved.useGlobal(nodes))
+            assertFalse(approved.useGlobal(NativeErrorCode.OK))
+            for (code in listOf(NativeErrorCode.ROUTING_REQUIRED, NativeErrorCode.CONFIG, NativeErrorCode.IO)) {
+                assertEquals(code, assertThrows(ProfileError::class.java) { approved.useGlobal(code) }.code)
+            }
+        }
+        for (invalid in listOf("work\n\nglobal-nodes-v1", "$record\nunknown", "$record\nglobal-nodes-v1\n")) {
+            assertThrows(ProfileError::class.java) { ProfileMetadata.parseRecord(file, invalid) }
+        }
+        assertThrows(ProfileError::class.java) { ProfileMetadata("local").forInstall(true, true) }
+        assertEquals(Issue.E_ROUTING_REQUIRED, Issue.from(NativeErrorCode.ROUTING_REQUIRED))
+    }
+
+    @Test
+    fun ruleUpdatesRetireConsentAndFailedRevocationRestoresBothFiles() = runBlocking {
+        val target = folder.newFile("profile.yaml").apply { writeText("nodes") }
+        val record = folder.newFile("profile.bin").apply { writeText("approved") }
+        val candidate = folder.newFile("new.yaml").apply { writeText("rules") }
+        var restored = false
+        try {
+            val revoke = ConsentRevocation(record) { throw IOException() }
+            publishUpdate(target, candidate, target.copyForRollback(), revoke) { _, restoring ->
+                restored = restoring
+                NativeErrorCode.OK
+            }
+            throw AssertionError("Accepted update without clearing consent")
+        } catch (_: IOException) {
+            assertTrue(restored)
+            assertEquals("nodes", target.readText())
+            assertEquals("approved", record.readText())
+        }
+        candidate.writeText("rules")
+        val revoke = ConsentRevocation(record) { it.writeText("ordinary") }
+        publishUpdate(target, candidate, target.copyForRollback(), revoke) { _, _ -> NativeErrorCode.OK }
+        assertEquals("rules", target.readText())
+        assertEquals("ordinary", record.readText())
+        assertFalse(record.profileBackup.exists())
+        assertFalse(target.profileBackup.exists())
+    }
+
+    @Test
     fun interruptedUpdatesUseOnlyCompleteBackupsAndOwnedPendingNames() {
         val name = "profile-" + "a".repeat(32) + ".yaml"
         val target = folder.newFile(name).apply { writeText("original") }
@@ -57,8 +134,9 @@ class ProfileTest {
             val candidate = folder.newFile("pending.yaml").apply { writeText("new") }
             val backup = target.copyForRollback()
             try {
-                publishUpdate(target, candidate, backup) {
-                    assertEquals(target.name, it)
+                publishUpdate(target, candidate, backup) { file, restoring ->
+                    assertFalse(restoring)
+                    assertEquals(target.name, file)
                     assertEquals("new", target.readText())
                     if (code == NativeErrorCode.IO) throw IOException()
                     code
@@ -80,11 +158,11 @@ class ProfileTest {
         val target = folder.newFile("profile.toml").apply { writeText("previous") }
         val backup = target.copyForRollback()
         val candidate = folder.newFile("pending.toml").apply { writeText("one") }
-        publishUpdate(target, candidate, backup) { NativeErrorCode.OK }
+        publishUpdate(target, candidate, backup) { _, _ -> NativeErrorCode.OK }
         assertFalse(backup.exists())
         assertEquals("one", target.readText())
         candidate.writeText("two")
-        publishUpdate(target, candidate, null) { throw AssertionError("Reloaded an inactive profile") }
+        publishUpdate(target, candidate, null) { _, _ -> throw AssertionError("Reloaded an inactive profile") }
         assertEquals("two", target.readText())
     }
 
@@ -110,6 +188,13 @@ class ProfileTest {
         val corrupt = ProfileMetadata.load(file) { byteArrayOf(1, 2, 3) }
         assertEquals(file, corrupt.name)
         assertNull(corrupt.url)
+        for (metadata in listOf(missing, corrupt)) {
+            assertFalse(metadata.available)
+            assertFalse(metadata.globalNodes)
+            assertEquals(NativeErrorCode.IO, assertThrows(ProfileError::class.java) {
+                metadata.useGlobal(NativeErrorCode.SUBSCRIPTION_RULES)
+            }.code)
+        }
         assertThrows(ProfileError::class.java) { ProfileMetadata.load("../$file") { byteArrayOf() } }
     }
 

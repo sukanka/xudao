@@ -386,6 +386,7 @@ private fun ProfileCard(
                         stringResource(
                             when {
                                 profile.snapshot -> R.string.profiles_snapshot
+                                !profile.metadataAvailable -> R.string.profiles_unavailable
                                 profile.subscription -> R.string.profiles_subscription
                                 else -> R.string.profiles_local
                             },
@@ -413,7 +414,7 @@ private fun ProfileCard(
                     style = MaterialTheme.typography.labelLarge,
                     color = if (selected) colors.primary else colors.onSurfaceVariant,
                 )
-                if (!profile.snapshot) {
+                if (!profile.snapshot && profile.metadataAvailable) {
                     if (profile.subscription) {
                         IconButton(onClick = onRefresh, enabled = enabled) {
                             Icon(Icons.Rounded.Refresh, stringResource(R.string.profiles_refresh, profile.name))
@@ -438,22 +439,24 @@ private fun ProfileCard(
 
 @Composable
 internal fun ImportConfirmation(prompt: ImportPrompt) {
-    val summary = prompt.summary
-    val downloads = summary.providers.toLong() + summary.geoFiles
+    val summary = prompt.snapshot
     val message: String
     val confirm: Int
-    if (downloads == 0L) {
+    if (summary == null) {
+        message = stringResource(R.string.profiles_global_message)
+        confirm = R.string.profiles_global_confirm
+    } else if (summary.providers == 0 && summary.geoFiles == 0) {
         message = stringResource(R.string.profiles_snapshot_exclusions, summary.exclusions)
         confirm = R.string.profiles_snapshot_import
     } else {
         message = stringResource(
-            R.string.profiles_snapshot_message, downloads, summary.providers, summary.geoFiles,
-            summary.overrides, summary.exclusions,
+            R.string.profiles_snapshot_message, summary.providers.toLong() + summary.geoFiles,
+            summary.providers, summary.geoFiles, summary.overrides, summary.exclusions,
         )
         confirm = R.string.profiles_snapshot_confirm
     }
     ProfileConfirmation(
-        title = stringResource(R.string.profiles_snapshot_title),
+        title = stringResource(if (summary == null) R.string.profiles_global_title else R.string.profiles_snapshot_title),
         message = message,
         confirm = stringResource(confirm),
         cancel = stringResource(R.string.profiles_cancel),

@@ -16,7 +16,11 @@
 
     <string name="profiles_subscription">Subscription · %1$s</string>
     <string name="profiles_local">Local · %1$s</string>
+    <string name="profiles_unavailable">Profile details unavailable · %1$s</string>
     <string name="profiles_snapshot">Read-only snapshot · %1$s</string>
+    <string name="profiles_global_title">Use Global for this subscription?</string>
+    <string name="profiles_global_message">This subscription has only proxy nodes. Rule mode cannot route traffic without rules. Use Global to send VPN traffic through a proxy. You can change the node in Proxies after connecting. This choice applies only while the subscription remains a list of nodes. The original text stays unchanged.</string>
+    <string name="profiles_global_confirm">Use Global</string>
     <string name="profiles_snapshot_title">Import a snapshot?</string>
     <string name="profiles_snapshot_message">Linked downloads: %1$d\nProviders: %2$d · Geo files: %3$d\nProxy overrides: %4$d · Excluded networks: %5$d\n\nXudao downloads these files directly outside the VPN, overriding any configured provider download proxies. Traffic to excluded networks bypasses the VPN.\n\nThe snapshot is read-only. Re-import the profile to update it.</string>
     <string name="profiles_snapshot_confirm">Download and import</string>

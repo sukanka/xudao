@@ -16,7 +16,11 @@
 
     <string name="profiles_subscription">订阅 · %1$s</string>
     <string name="profiles_local">本地 · %1$s</string>
+    <string name="profiles_unavailable">配置信息不可用 · %1$s</string>
     <string name="profiles_snapshot">只读快照 · %1$s</string>
+    <string name="profiles_global_title">此订阅使用全局代理？</string>
+    <string name="profiles_global_message">此订阅只有代理节点，没有分流规则，规则模式无法转发流量。使用全局代理后，VPN 流量将通过代理节点转发，连接后可在“代理”中更换节点。仅当订阅仍为纯节点列表时才沿用此选择，订阅原文保持不变。</string>
+    <string name="profiles_global_confirm">使用全局代理</string>
     <string name="profiles_snapshot_title">导入配置快照？</string>
     <string name="profiles_snapshot_message">关联下载共 %1$d 项\n提供者 %2$d 个 · 地理数据文件 %3$d 个\n覆盖下载代理设置 %4$d 项 · 排除网段 %5$d 个\n\n隧道会绕过 VPN 直接下载这些文件，忽略为提供者配置的所有下载代理。访问排除网段的流量也会绕过 VPN。\n\n快照为只读。如需更新，请重新导入配置。</string>
     <string name="profiles_snapshot_confirm">下载并导入</string>
