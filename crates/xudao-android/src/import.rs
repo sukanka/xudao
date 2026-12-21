@@ -177,7 +177,8 @@ fn localize(
     for key in provider.keys() {
         match key.as_str().ok_or(Unsupported)? {
             "type" | "url" | "path" | "interval" | "header" | "proxy" => {}
-            "filter" | "exclude-filter" | "health-check" | "override" if kind == "proxy" => {}
+            "filter" | "exclude-filter" | "exclude-type" | "health-check" | "override"
+                if kind == "proxy" => {}
             "behavior" | "format" if kind == "rule" => {}
             _ => return Err(Unsupported),
         }
