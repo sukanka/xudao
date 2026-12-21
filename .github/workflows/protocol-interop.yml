@@ -110,7 +110,8 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          log="$RUNNER_TEMP/mihomo-protocol-interop/interop.log"
+          log_dir="$RUNNER_TEMP/mihomo-protocol-interop"
+          log="$log_dir/interop.log"
           : > "$log"
           status=0
           cases=(
@@ -119,16 +120,32 @@ jobs:
             mihomo_reference_grpc_clean_close_interop
           )
           for test_name in "${cases[@]}"; do
+            case_log="$log_dir/$test_name.log"
+            : > "$case_log"
             printf '\n=== %s ===\n' "$test_name" | tee -a "$log"
             if MIHOMO_BIN="$RUNNER_TEMP/mihomo" RUST_BACKTRACE=1 \
               bash tests/interop/run-mihomo.sh --exact "$test_name" 2>&1 |
-              tee -a "$log"; then
-              printf 'case=%s result=PASS\n' "$test_name" | tee -a "$log"
+              tee -a "$log" "$case_log"; then
+              case_status=0
+              tee_status=0
             else
-              case_status=$?
+              statuses=("${PIPESTATUS[@]}")
+              case_status=${statuses[0]}
+              tee_status=${statuses[1]}
+            fi
+            # libtest exits zero when --exact selects no test or the selected
+            # test is ignored, so require the exact case prefix and summary.
+            if [ "$case_status" -ne 0 ] || [ "$tee_status" -ne 0 ]; then
               status=1
-              printf 'case=%s result=FAIL exit=%s\n' "$test_name" "$case_status" |
+              printf 'case=%s result=FAIL exit=%s tee=%s\n' \
+                "$test_name" "$case_status" "$tee_status" | tee -a "$log"
+            elif ! grep -Eq "^test $test_name \.\.\. " "$case_log" ||
+              ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$case_log"; then
+              status=1
+              printf 'case=%s result=FAIL reason=libtest-summary\n' "$test_name" |
                 tee -a "$log"
+            else
+              printf 'case=%s result=PASS\n' "$test_name" | tee -a "$log"
             fi
           done
           exit "$status"

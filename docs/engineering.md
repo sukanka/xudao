@@ -565,7 +565,10 @@ run `.github/workflows/ci.yml` directly.
   It verifies the pinned mihomo `v1.19.34` release asset with SHA256
   `223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc`, then
   runs the existing focused VMess, VLESS and Trojan TCP, TLS, WebSocket and
-  gRPC cases. Logs and version metadata are uploaded even when a case fails.
+  gRPC cases. Each case must exit zero and report a libtest summary of exactly
+  one passed test with the expected name; a zero-match or ignored libtest run
+  fails the workflow even though libtest itself exits zero. Logs and version
+  metadata are uploaded even when a case fails.
   A failure only fails this workflow and never gates nightly or stable
   publishing. There is no same-name zh-CN engineering document, so the Chinese
   translation of this workflow status is pending.
