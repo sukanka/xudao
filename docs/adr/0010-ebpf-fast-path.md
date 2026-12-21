@@ -693,6 +693,10 @@ conntrack marks cannot keep traffic on the direct path.
 
 ### 7. Fallback and activation
 
+Current default since ADR 0038: Linux builds ship the `ebpf` feature and default
+`ebpf.enable = true` with `ebpf.require = false`; attachment still requires an
+explicit ingress list. The opt-in text below records the original design.
+
 Configuration is opt-in:
 
 ```toml
@@ -715,6 +719,9 @@ requires a process restart, like `tun.enable` in ADR 0007. Only the contents of
 protocol below.
 
 Probe and fallback order:
+
+The table records the designed probe and fallback codes; `ebpf.link.lost` and
+`ebpf.reload.publish` remain design entries and are not currently emitted.
 
 | Condition / failure                                     | Behavior                                                                                                                                                | Log code                  |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |

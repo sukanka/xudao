@@ -628,8 +628,9 @@ None, path: None }` and stop. No `/proc` access is needed.
 - [ ] Warnings and metrics for rules that cannot be satisfied by the selected
       datapath/platform; the config-load warning still needs narrowing. The new
       process/UID documentation has a `zh-CN` pending marker.
-- [x] Linux netns IPv4/IPv6 attribution coverage, including local UID
-      attribution and forwarded no-metadata fixtures, passes.
+- [x] Linux netns IPv4/IPv6 attribution coverage: local UID attribution
+      passes; the forwarded case covers only the fallback path and does not
+      prove that original metadata is unavailable.
 - [ ] Benchmark coverage listed in the validation plan remains pending.
 - [x] `xudao-android`: Kotlin `getConnectionOwnerUid` provider (API 29+), JNI
       bridge, bounded lookup queue with per-flow reuse, runtime guard, and
