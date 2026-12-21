@@ -332,7 +332,9 @@ list` was empty after each experiment. No host network state was touched.
 - No Android GKI 6.1 device or VM was used. The GKI object now builds and passes
   the host-side netns loader/ABI/transport-rule closure, but remains untested on
   GKI 6.1 device/VM conditions, SELinux, netd, and the root helper.
-- No end-to-end performance measurement exists. The expected wins below are
+- No end-to-end physical-NIC measurement exists, and no Android GKI 6.1
+  device/VM measurement exists. The Linux namespace benchmark results are in
+  [Datapath benchmarks](../ebpf-benchmarks.md). The expected wins below are
   hypotheses with a measurement plan, not results.
 
 ## Decision
@@ -852,20 +854,23 @@ for the first slice (section 11). The scheduled netns job now embeds the GKI
 object into a separate daemon and runs the transport-rule fixture against it
 (section 11), which closes the host-side loader/ABI/fixture path. It does not
 test GKI 6.1 device/VM conditions, SELinux, netd, or the Android root helper,
-which is not implemented; no benchmark exists yet. Fallback remains the safety
-net for unsupported or unavailable kernels.
+which is not implemented; no GKI 6.1 benchmark exists yet. Fallback remains the
+safety net for unsupported or unavailable kernels.
 
 ### 10. Observability
 
-- The eBPF classifier increments per-CPU counters in `XUDAO_STATS`. The loader
-  and stats reader scrape those counters on timer or diagnostic paths, sum them
-  across CPUs, and return the existing fast-path stats view. The netns lifecycle
-  checks and benchmark before/after snapshots consume these counters. The
-  `xudao status` CLI provides a separate bounded capture-status snapshot for
-  nftables, routes, and BPF attachments.
-- Startup, reload, and fallback paths emit structured `tracing` events with the
-  stable `ebpf.*` codes in the fallback table. These events and codes provide
-  the current fallback diagnostics.
+- The eBPF classifier increments per-CPU counters in `XUDAO_STATS`. The stats
+  reader scrapes those counters on demand from diagnostic paths, sums them
+  across CPUs, and returns the existing fast-path stats view; no periodic
+  scraper or timer runs. The netns lifecycle checks and benchmark before/after
+  snapshots consume these counters. The `xudao status` CLI provides a separate
+  bounded capture-status snapshot for nftables, routes, and BPF attachments.
+- Startup, reload, and fallback paths emit structured `tracing` events with
+  stable `ebpf.*` codes. The fallback table covers the probe and loader codes.
+  Plan compilation reports `ebpf.plan.unsupported`, local TCP admission reports
+  `ebpf.local_tcp.plan` and `ebpf.local_tcp.publish`, and unsupported
+  configuration reports `ebpf.unavailable.unsupported`. These events and codes
+  provide the current fallback diagnostics.
 - Prometheus-style metric names, including
   `xudao_ebpf_direct_packets_total` and `xudao_ebpf_fallback_total`, remain
   planned. No Prometheus exporter or public metric registration currently
