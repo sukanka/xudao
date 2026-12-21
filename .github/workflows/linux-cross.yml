@@ -123,9 +123,9 @@ jobs:
               echo 'musl cross binary has a PT_INTERP segment' >&2
               exit 1
             fi
-            # A static binary has no dynamic section, so readelf -d exits
-            # non-zero; that is the expected case for the musl target.
-            dynamic_section=$(readelf -d "$binary" 2>&1 || true)
+            # GNU readelf reports a missing dynamic section without failing,
+            # so a non-zero status means the probe itself failed.
+            dynamic_section=$(readelf -d "$binary" 2>&1)
             if grep -q 'NEEDED' <<<"$dynamic_section"; then
               echo 'musl cross binary has dynamic NEEDED entries' >&2
               exit 1
