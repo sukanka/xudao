@@ -91,6 +91,8 @@ VPN_ADDR = "10.111.0.1"
 # NetworkAgentInfo blocks carry the interface name, link addresses and
 # transports, including on API 24. If a dump omits that section, the caller
 # falls back to ip addr; a missing section is never proof that no VPN exists.
+# When neither source is usable, vpn_state reports an error instead of
+# absence.
 def _current_networks(output: str) -> str:
     start = output.find("Current Networks:")
     if start < 0:
@@ -128,25 +130,31 @@ def _ip_vpn(output: str) -> bool:
 def vpn_state() -> tuple[str, str]:
     dumpsys = run(["shell", "dumpsys", "connectivity"], timeout=45)
     ip_addr = run(["shell", "ip", "addr", "show"], timeout=30)
-    section = _current_networks(dumpsys.stdout or "") if dumpsys.returncode == 0 else ""
-    if _dumpsys_vpn(section) or (ip_addr.returncode == 0 and _ip_vpn(ip_addr.stdout or "")):
+    dumpsys_ok = dumpsys.returncode == 0
+    dumpsys_usable = dumpsys_ok and "Current Networks:" in (dumpsys.stdout or "")
+    section = _current_networks(dumpsys.stdout or "") if dumpsys_usable else ""
+    ip_ok = ip_addr.returncode == 0
+    if _dumpsys_vpn(section) or (ip_ok and _ip_vpn(ip_addr.stdout or "")):
         return "present", "dumpsys/ip addr evidence"
     diagnostics = []
-    if dumpsys.returncode == 0:
-        lines = [line for line in section.splitlines()
-                 if re.search(r"InterfaceName|VPN|tun|" + re.escape(VPN_ADDR), line)]
-        diagnostics.append("dumpsys current VPN lines: " + " | ".join(lines[:4]))
+    if dumpsys_ok:
+        if dumpsys_usable:
+            lines = [line for line in section.splitlines()
+                     if re.search(r"InterfaceName|VPN|tun|" + re.escape(VPN_ADDR), line)]
+            diagnostics.append("dumpsys current VPN lines: " + " | ".join(lines[:4]))
+        else:
+            diagnostics.append("dumpsys connectivity omitted Current Networks")
     else:
         diagnostics.append(f"dumpsys connectivity rc={dumpsys.returncode}: "
                            f"{text(dumpsys).strip()[:200]}")
-    if ip_addr.returncode == 0:
+    if ip_ok:
         lines = [line for line in ip_addr.stdout.splitlines()
                  if re.search(r"tun|" + re.escape(VPN_ADDR), line)]
         diagnostics.append("ip addr tun lines: " + " | ".join(lines[:4]))
     else:
         diagnostics.append(f"ip addr show rc={ip_addr.returncode}: "
                            f"{text(ip_addr).strip()[:200]}")
-    if dumpsys.returncode != 0 and ip_addr.returncode != 0:
+    if not dumpsys_usable and not ip_ok:
         return "error", "\n".join(diagnostics)
     return "absent", "\n".join(diagnostics)
 
@@ -294,15 +302,72 @@ def wait(label: str, timeout: int = 45, contains: bool = False):
     raise SmokeError(f"timed out waiting for {label!r}")
 
 
-def http_ok() -> bool:
+PROBE_COMMANDS = (("toybox", "nc"), ("nc",))
+PROBE_UNAVAILABLE = (
+    "not found",
+    "inaccessible",
+    "no such file",
+    "unknown command",
+    "unknown option",
+    "unrecognized option",
+    "invalid option",
+    "permission denied",
+    "usage:",
+)
+PROBE_BLOCKED = (
+    "connection refused",
+    "connection reset",
+    "connection timed out",
+    "network is unreachable",
+    "no route to host",
+    "timed out",
+)
+
+
+def http_probe(command: tuple[str, ...] | None = None
+               ) -> tuple[str, tuple[str, ...] | None]:
+    """Probe the fixture and classify the remote command's result.
+
+    The wrapper always appends ``XUDAO_NC_EXIT=<code>`` after nc returns, so a
+    missing marker means adb or the remote shell failed and is never a block.
+    With a marker, nc ran: payload is "ok", exit 0 or a recognized connection
+    failure is "blocked", and 126/127 or an unknown result is "unavailable".
+    """
     payload = (f"GET /payload HTTP/1.0\r\nHost: 10.0.2.2\r\n"
                f"Connection: close\r\n\r\n").encode()
-    for command in (("toybox", "nc"), ("nc",)):
-        proc = run(["shell", *command, "-w", "6", "10.0.2.2",
-                    str(FIXTURE_PORT)], timeout=14, data=payload, binary=True)
-        if b"xudao-local-ok" in (proc.stdout or b""):
-            return True
-    return False
+    candidates = (command,) if command is not None else PROBE_COMMANDS
+    for candidate in candidates:
+        # adb joins argv into one device-shell command, so quote the wrapper.
+        remote = (f"{' '.join(candidate)} -w 6 10.0.2.2 {FIXTURE_PORT}; "
+                  "rc=$?; echo; echo XUDAO_NC_EXIT=$rc")
+        try:
+            proc = run(["shell", "sh", "-c", f"'{remote}'"], timeout=14,
+                       data=payload, binary=True)
+        except subprocess.TimeoutExpired:
+            return "unavailable", candidate
+        output = ((proc.stdout or b"") + b"\n" +
+                  (proc.stderr or b"")).replace(b"\r", b"")
+        if b"xudao-local-ok" in output:
+            return "ok", candidate
+        marker = re.search(rb"XUDAO_NC_EXIT=([0-9]+)", output)
+        if marker is None:
+            return "unavailable", candidate
+        code = int(marker.group(1))
+        text = output.decode("utf-8", "replace").lower()
+        if code in (126, 127):
+            status = "unavailable"
+        elif code == 0:
+            status = "blocked"
+        elif any(word in text for word in PROBE_UNAVAILABLE):
+            status = "unavailable"
+        elif any(word in text for word in PROBE_BLOCKED):
+            status = "blocked"
+        else:
+            status = "unavailable"
+        if status == "unavailable" and command is None:
+            continue
+        return status, candidate
+    return "unavailable", None
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -433,18 +498,33 @@ def main(argv: list[str] | None = None) -> int:
         tap("Proxies")
         wait("Route", 30)
         screenshot("proxies.png")
+        tap("DIRECT")
+        wait("Current · DIRECT", 18, contains=True)
+        state, probe = http_probe()
+        if state == "unavailable":
+            raise SmokeError("HTTP probe unavailable on the DIRECT route")
+        if state != "ok":
+            raise SmokeError("DIRECT route blocked local traffic")
+        for _ in range(2):
+            state, _ = http_probe(probe)
+            if state != "ok":
+                raise SmokeError("DIRECT route did not stay reachable")
         tap("REJECT")
         wait("Current · REJECT", 18, contains=True)
         screenshot("proxies-reject.png")
-        if http_ok():
+        state, _ = http_probe(probe)
+        if state == "unavailable":
+            raise SmokeError("HTTP probe unavailable on the REJECT route")
+        if state == "ok":
             raise SmokeError("REJECT route allowed local traffic")
         tap("DIRECT")
         wait("Current · DIRECT", 18, contains=True)
         screenshot("proxies-direct.png")
-        if not http_ok():
+        state, _ = http_probe(probe)
+        if state == "unavailable":
+            raise SmokeError("HTTP probe unavailable after restoring DIRECT")
+        if state != "ok":
             raise SmokeError("DIRECT route blocked local traffic")
-        for _ in range(2):
-            http_ok()
         tap("Dashboard")
         wait("Connected", 20)
         time.sleep(2)
