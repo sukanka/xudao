@@ -246,6 +246,39 @@ DNS 或路由失败时不会改用独立的直连下载器。若没有可用的�
 
 订阅尚不可用时，受影响的空组默认使用 `REJECT`。如果选择组的默认成员或已保存成员暂时缺失，该组会使用 `REJECT` 等待成员恢复。定时重试和手动 PUT 均会重新校验提供者节点的 TLS 配置，包括 Hysteria2 指纹和 VLESS REALITY 配置。校验成功后才提交缓存并发布新的代理组。[提供者热更新](provider-live-updates.md)
 
+# 代理组自动包含与类型过滤
+
+以下选项以前会作为不支持的键告警并被忽略，现在会生效。升级前请检查已有配置。
+
+`include-all` 会加入所有可用的顶层代理节点（不包含代理组）和全部代理提供者，并用
+全部提供者替换 `use`。`include-all-proxies` 只加入顶层节点并保留 `use`。
+`include-all-providers` 用全部提供者替换 `use`。显式 `proxies` 会保留，但仍受
+`exclude-type` 过滤。最终顺序为：显式 `proxies` 按声明顺序，自动加入的顶层节点按名称
+排序，随后是提供者节点（显式 `use` 按声明顺序，自动加入的提供者按名称排序，提供者内
+保持节点顺序）。同名成员保留首次出现。`filter`/`exclude-filter` 只作用于自动加入的
+顶层和提供者节点，不作用于显式 `proxies`。提供者级过滤匹配加前缀前的原始名称。
+提供者均可用时，若展开和过滤后没有成员且未设置 `empty-fallback`，配置校验失败。
+一次加载或提供者更新中，所有自动加入的成员共享 1,000,000 个成员或 64 MiB 名称的
+预算（计入自动加入的提供者名），超过任一限制会以 `[mihomo-auto-group-limit]` 失败。
+未知 `use` 提供者仅在 `use` 仍然生效时报错，例如普通组和 `include-all-proxies` 组。
+`include-all` 和 `include-all-providers` 会替换 `use`，原列表中的未知名称不再检查。
+提供者生成的节点名重复仍会导致校验失败。
+
+组的 `exclude-type` 匹配转换后的规范出站类型名（如 `Shadowsocks`、`Selector`、
+`Direct`、`Reject`），并过滤显式成员和自动成员。提供者的 `exclude-type` 匹配节点
+声明的原始 `type`（如 `ss`、`http`）。同一个声明为 `type: ss` 的节点，会在转换后
+被组的 `exclude-type: Shadowsocks` 过滤；提供者要过滤它则须写 `exclude-type: ss`。
+两者都用 `|` 分隔，ASCII 不区分大小写，空白有意义，且不是正则表达式。
+
+提供者的 `exclude-type` 在提供者文档完成 YAML 解析和字段反序列化之后执行。被排除的
+节点仍须满足文档结构和字段类型，例如 `port: 70000` 会在 `u16` 反序列化阶段失败。
+排除只发生在协议转换和名称冲突校验之前。
+
+提供者的 `override.udp` 会覆盖其中每个节点的 `udp` 字段，但不会增加协议本身不具备的
+能力。HTTP 和 SSH 仍只支持 TCP，HTTP 在 `udp: true` 时告警。VLESS 按该值启用或禁用
+XUDP。TUIC 不接受 `udp: false`，会以 `[tuic-unsupported-option]` 失败，请设为 `true`
+或省略。该覆盖只作用于该提供者的节点，不是全局 UDP 开关。
+
 # 出站 TCP 多路复用
 
 [English](../../config.md#outbound-tcp-multiplexing)

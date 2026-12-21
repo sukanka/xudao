@@ -38,8 +38,9 @@
   TCP 查询的域名可用于选路，并在活动连接中显示。出站仍连接客户端指定的 DNS
   服务器。[DNS 报文嗅探](../../sniff-dns.md)
 - 代理组：select、url-test、fallback、load-balance，支持 HTTP/HTTPS 健康检查、
-  `default-selected`、`timeout`、`expected-status`、`max-failed-times`、延迟启动
-  检查，以及通过 API 切换 select、url-test 和 fallback 组。
+  `default-selected`、`timeout`、`expected-status`、`max-failed-times`、
+  `include-all`、`include-all-proxies`、`include-all-providers`、`exclude-type`、
+  延迟启动检查，以及通过 API 切换 select、url-test 和 fallback 组。
 - 面向仪表盘和工具的 [Clash 兼容 API](control-api.md)：代理与代理组（包括按名称读取和组延迟
   探测）、provider、规则、`/connections`、`/memory`、`/traffic` 和 `/logs` WebSocket、
   select、url-test 与 fallback 组切换、模式切换、提供者更新、延迟探测、DNS 查询与缓存清理，
@@ -84,7 +85,8 @@
 - 文件型与 HTTP rule provider，带本地缓存、就地编译的 `RULE-SET` 匹配器，两者
   都支持定时和按需更新。
 - 代理提供者（`http`/`file`），支持组的 `use`、`filter`、`exclude-filter`、
-  `empty-fallback` 和 `default-selected` 展开。启用健康检查后，即使没有组
+  `exclude-type`、`override.udp`、`empty-fallback` 和 `default-selected` 展开。
+  启用健康检查后，即使没有组
   引用该 provider，也会检查其所有已加载节点。HTTP provider 缓存按配置的
   interval 抓取，文件型 provider 按 interval 轮询文件变化（最小 60 秒）；
   每次定时刷新或控制器 PUT 只更新指定的提供者及其关联的路由和组。HTTP 提供者可指定
@@ -151,6 +153,9 @@
 | VMess       | 支持：UDP 命令 0x02，每个数据报一个 AEAD 分块                                      |
 | Trojan      | 支持：在配置的流式传输上使用命令 0x03，载荷上限 8192 字节                          |
 | HTTP        | 仅支持 TCP CONNECT，UDP 流返回错误                                                 |
+
+代理提供者的 `override.udp` 只改写每个节点的 `udp` 字段，不会为协议增加其原本
+不具备的 UDP 能力，也不是全局 UDP 开关。TUIC 拒绝 `udp: false`。
 
 Trojan UDP 在配置的传输上建立关联，每个数据报发送一个
 SOCKS5 地址帧：地址、大端长度、CRLF 和载荷。单帧上限 8192 字节，不做拆分；

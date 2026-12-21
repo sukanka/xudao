@@ -1672,9 +1672,11 @@ covers:
   `external-controller-cors`, `secret`, `profile`, `geodata-mode`,
   `geodata-loader`, `geo-auto-update`, `geo-update-interval`, and `geox-url`;
 - `proxies` and the supported proxy types;
-- `proxy-providers` with local files and HTTP subscription caches;
-- `proxy-groups` with `use`, `filter`, `exclude-filter`, `empty-fallback`,
-  `default-selected`, and health-check settings;
+- `proxy-providers` with local files, HTTP subscription caches, `exclude-type`,
+  and `override.udp`;
+- `proxy-groups` with `use`, `filter`, `exclude-filter`, `exclude-type`,
+  `include-all`, `include-all-proxies`, `include-all-providers`,
+  `empty-fallback`, `default-selected`, and health-check settings;
 - `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
 - top-level `hosts` with exact names, wildcard and suffix patterns, static
   addresses, and domain aliases (5.2);
@@ -1921,8 +1923,10 @@ proxy-providers:
       User-Agent: [clashmeta]
     filter: "^HK"
     exclude-filter: "quota|expire"
+    exclude-type: "http"
     override:
       additional-prefix: "[sub]"
+      udp: true
     health-check:
       enable: true
       url: https://example.invalid/generate_204
@@ -1939,6 +1943,10 @@ proxy-groups:
     exclude-filter: "backup"
     empty-fallback: REJECT
     default-selected: "[sub]HK 01"
+  - name: all
+    type: select
+    include-all: true
+    exclude-type: "Shadowsocks|Direct|Reject"
 ```
 
 Proxy-provider `path` values follow the same rule: `type: file` resolves against
@@ -1946,13 +1954,51 @@ the data directory as an input, while `type: http` caches below `/var/lib/xudao`
 when `-d /etc/xudao` is used.
 
 Provider `filter`/`exclude-filter` match node names before the prefix is
-applied; group filters match the prefixed names and apply only to
-provider-derived members, never to explicit `proxies`. Members are explicit
-proxies first, then provider nodes in provider order, deduplicated. An empty
-group uses its `empty-fallback`. With all providers available, an empty group
-requires an explicit fallback, and a missing `default-selected` produces a
-warning and selects the first member. An unknown `use` provider or duplicate
-resulting node name fails validation.
+applied. Group filters match the prefixed names and apply only to automatically
+included nodes, never to explicit `proxies`. Members are explicit proxies in
+declaration order, then automatic top-level proxy nodes sorted by name, then
+provider nodes in provider order (explicit `use` order, or provider name
+order for automatic inclusion) and node order. Exact duplicate names keep the
+first occurrence. An empty group uses its `empty-fallback`. After expansion and
+filtering, when all providers are available, a group with no members and no
+fallback fails validation. A missing `default-selected` produces a warning and
+selects the first member. An unknown `use` provider fails validation only when
+`use` is retained, as in ordinary groups and `include-all-proxies` groups.
+`include-all` and `include-all-providers` replace `use`, so unknown names in
+the original list are not checked. A duplicate resulting node name fails
+validation.
+
+`include-all` adds every usable top-level proxy node (not proxy groups) and
+every proxy provider, replacing `use` with all providers. `include-all-proxies`
+adds only top-level nodes and keeps `use`. `include-all-providers` replaces
+`use` with every provider. Explicit `proxies` are kept, subject to
+`exclude-type`. Automatic inclusion in one load or provider update shares a
+bound of 1,000,000 members or 64 MiB of names, including provider names.
+Exceeding either fails with `[mihomo-auto-group-limit]`.
+
+`exclude-type` is a `|`-separated list matched ignoring ASCII case. Whitespace
+is significant and values are not regular expressions. On a group it matches
+the canonical outbound type name after conversion (`Shadowsocks`, `Selector`,
+`Direct`, `Reject`, ...) and filters explicit and automatic members. On a proxy
+provider it matches the raw declared `type` token (`ss`, `http`, ...). The same
+node declared as `type: ss` is filtered by a group `exclude-type: Shadowsocks`
+after conversion, while the provider must use `exclude-type: ss`.
+
+Provider `exclude-type` runs after the provider document has been parsed as
+YAML and its fields deserialized. An excluded node still has to satisfy the
+document structure and field types, so `port: 70000` fails during `u16`
+deserialization. Exclusion happens before protocol conversion and name-conflict
+checks.
+
+Provider `override.udp` sets the same `udp` field on every included node. It
+does not add UDP support. HTTP stays TCP-only and warns on `udp: true`. SSH
+stays TCP-only. VLESS follows the flag (XUDP when true, disabled when false).
+TUIC rejects `udp: false` with `[tuic-unsupported-option]`, so leave it true or
+unset. This is a per-provider rewrite, not a global UDP switch.
+
+Group `include-all*`, group and provider `exclude-type`, and provider
+`override.udp` were previously reported under `has unsupported keys` and
+ignored. They now take effect. Review imported profiles before upgrading.
 
 At cold startup an uncached HTTP subscription can be deferred after a transient
 fetch failure or when its download route needs live selection or unavailable

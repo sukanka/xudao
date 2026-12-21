@@ -46,8 +46,9 @@
   the original resolver. [DNS message sniffing](sniff-dns.md)
 - Proxy groups: select, url-test, fallback, and load-balance, with HTTP/HTTPS
   health checks, `default-selected`, `timeout`, `expected-status`,
-  `max-failed-times`, lazy activation, and API switching for select, url-test,
-  and fallback groups.
+  `max-failed-times`, `include-all`, `include-all-proxies`,
+  `include-all-providers`, `exclude-type`, lazy activation, and API switching
+  for select, url-test, and fallback groups.
 - [Clash-compatible API endpoints](control-api.md) for dashboards and tooling: proxies and
   groups (including per-name reads and group delay probes), providers, rules,
   `/connections`, `/memory`, `/traffic`, and `/logs` WebSockets, group and mode
@@ -102,7 +103,8 @@
 - File and HTTP rule providers with local caches, in-place compiled `RULE-SET`
   matchers, and scheduled and on-demand updates for both kinds.
 - Proxy providers (`http` and `file`) with group `use`, `filter`,
-  `exclude-filter`, `empty-fallback`, and `default-selected` expansion. Enabled
+  `exclude-filter`, `exclude-type`, `override.udp`, `empty-fallback`, and
+  `default-selected` expansion. Enabled
   provider health checks cover every loaded node, including providers with no
   groups. HTTP provider caches are fetched and file providers are polled at
   their configured interval (60-second minimum). A scheduled check or controller
@@ -186,6 +188,10 @@ do for any other UDP flow.
 | VMess       | Yes: command 0x02, one AEAD chunk per datagram                                          |
 | Trojan      | Yes: command 0x03 over the configured stream transport, 8192-byte maximum               |
 | HTTP        | TCP CONNECT only. UDP returns an unsupported error                                      |
+
+A proxy-provider `override.udp` only rewrites each node's `udp` flag. It does
+not add UDP where the protocol lacks it or act as a global UDP switch. TUIC
+rejects `udp: false`.
 
 Trojan UDP opens an association over the configured transport and sends one
 SOCKS5-addressed frame per datagram with its address, big-endian length, CRLF,
