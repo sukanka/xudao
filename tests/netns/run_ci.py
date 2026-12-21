@@ -42,6 +42,9 @@ TESTS = {
 _IGNORE = re.compile(r"^\s*#\[ignore(?:\s|=|\])")
 _FN = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
 _ATTR = re.compile(r"^\s*#\[")
+# libtest prints one `<full test name>: test` line per listed test, followed by
+# a blank line and a summary. Ignore benchmark entries and the summary.
+_LISTED = re.compile(r"^(?P<name>.+): test$")
 
 
 def ignored_tests(source):
@@ -88,6 +91,31 @@ def discover_netns_sources(root):
         for pattern in patterns
         for path in root.glob(pattern)
     }
+
+
+def parse_listing(output):
+    """Return the full test names from libtest's `--list` output."""
+    names = set()
+    for line in output.splitlines():
+        match = _LISTED.match(line)
+        if match:
+            names.add(match["name"])
+    return names
+
+
+def verify_listing(target, names, listed):
+    """Fail unless the compiled and manifest ignored-test sets are identical."""
+    missing = [name for name in names if name not in listed]
+    extra = [name for name in listed if name not in names]
+    if missing or extra:
+        problems = []
+        if missing:
+            problems.append("missing from the runner: " + ", ".join(missing))
+        if extra:
+            problems.append("not in TESTS: " + ", ".join(extra))
+        raise SystemExit(
+            f"{target} ignored test listing differs: {'; '.join(problems)}"
+        )
 
 
 def verify_manifest():
@@ -219,11 +247,11 @@ def main():
         if target not in runners:
             raise SystemExit(f"Cargo did not build the {target} test executable")
         runner = runners[target]
-        listing = subprocess.check_output([runner, "--ignored", "--list"], text=True).splitlines()
+        # libtest succeeds when an exact filter matches zero tests, so verify
+        # the actual compiled names both ways before requesting each one.
+        listing = subprocess.check_output([runner, "--ignored", "--list"], text=True)
+        verify_listing(target, names, parse_listing(listing))
         for name in names:
-            # libtest succeeds when an exact filter matches zero tests.
-            if f"{name}: test" not in listing:
-                raise SystemExit(f"Missing ignored test {target}::{name}")
             print(f"Running {target}::{name}", flush=True)
             command = [*namespace(target, name, daemon), runner, "--ignored", "--exact", name, "--nocapture"]
             status = subprocess.run(command).returncode
